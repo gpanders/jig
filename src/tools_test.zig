@@ -169,7 +169,7 @@ test "read cap reports the line to continue from" {
     const capped = dir.call(arena, "read", "{\"files\":[{\"path\":\"big.txt\"}]}");
     try testing.expect(!capped.is_error);
     try testing.expect(std.mem.startsWith(u8, capped.text, "== big.txt (lines 1-2500 of 2500) ==\n1:0| L1\n"));
-    try testing.expect(std.mem.endsWith(u8, capped.text, "[output capped; continue with start=2001]\n"));
+    try testing.expect(std.mem.endsWith(u8, capped.text, "[output capped in big.txt; continue with start=2001]\n"));
     try testing.expectEqual(@as(usize, 2000), countLines(capped.text, "| L"));
 
     const rest = dir.call(arena, "read", "{\"files\":[{\"path\":\"big.txt\",\"start\":2001}]}");
@@ -386,6 +386,38 @@ test "edit writes no file when one file fails" {
     try testing.expectEqualStrings("bbb", try dir.read(arena, "b.txt"));
 }
 
+test "edit rejects the same file twice in one call" {
+    var dir = try Dir.init();
+    defer dir.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try dir.write("d.txt", "abc");
+
+    const result = dir.call(
+        arena,
+        "edit",
+        "{\"files\":[" ++
+            "{\"path\":\"d.txt\",\"changes\":[{\"pos\":0,\"old\":\"a\",\"new\":\"A\"}]}," ++
+            "{\"path\":\"d.txt\",\"changes\":[{\"pos\":1,\"old\":\"b\",\"new\":\"B\"}]}]}",
+    );
+    try testing.expect(result.is_error);
+    try testing.expectEqualStrings("abc", try dir.read(arena, "d.txt"));
+}
+
+test "write refuses a dangling symlink that points outside the root" {
+    var dir = try Dir.init();
+    defer dir.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try dir.tmp.dir.symLink(io, "../escaped.txt", "dangling", .{});
+
+    const result = dir.call(arena, "write", "{\"path\":\"dangling\",\"content\":\"x\"}");
+    try testing.expect(result.is_error);
+    try testing.expectError(error.FileNotFound, dir.tmp.parent_dir.access(io, "escaped.txt", .{}));
+}
+
 test "paths outside the working directory are rejected" {
     var dir = try Dir.init();
     defer dir.deinit();
@@ -578,6 +610,45 @@ test "bash interrupt stops the command within a second" {
     const ctx = tools.Context{ .io = io, .root = dir.root, .abort = flag };
     const started = std.Io.Clock.awake.now(io);
     const result = tools.run(ctx, arena, "bash", "{\"command\":\"sleep 30\",\"cwd\":\".\",\"timeout\":60}");
+    const wall: f64 = @as(f64, @floatFromInt(started.untilNow(io, .awake).nanoseconds)) / std.time.ns_per_s;
+
+    try testing.expect(!result.is_error);
+    _ = try expectStatus(result.text, "[aborted by user, elapsed ");
+    try testing.expect(wall < 1.0);
+}
+
+test "bash timeout holds while the output never stops" {
+    var dir = try Dir.init();
+    defer dir.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const started = std.Io.Clock.awake.now(io);
+    const result = dir.call(arena, "bash", "{\"command\":\"yes\",\"cwd\":\".\",\"timeout\":1}");
+    const wall: f64 = @as(f64, @floatFromInt(started.untilNow(io, .awake).nanoseconds)) / std.time.ns_per_s;
+
+    try testing.expect(!result.is_error);
+    _ = try expectStatus(result.text, "[timed out after 1s, killed, elapsed ");
+    try testing.expect(wall < 2.0);
+}
+
+test "bash interrupt holds while the output never stops" {
+    var dir = try Dir.init();
+    defer dir.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const flag = try gpa.create(std.atomic.Value(bool));
+    defer gpa.destroy(flag);
+    flag.* = .init(false);
+    const thread = try std.Thread.spawn(.{}, setFlagAfter, .{ flag, 300 });
+    defer thread.join();
+
+    const ctx = tools.Context{ .io = io, .root = dir.root, .abort = flag };
+    const started = std.Io.Clock.awake.now(io);
+    const result = tools.run(ctx, arena, "bash", "{\"command\":\"yes\",\"cwd\":\".\",\"timeout\":60}");
     const wall: f64 = @as(f64, @floatFromInt(started.untilNow(io, .awake).nanoseconds)) / std.time.ns_per_s;
 
     try testing.expect(!result.is_error);

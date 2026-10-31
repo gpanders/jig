@@ -105,11 +105,6 @@ fn fail(arena: Allocator, comptime fmt: []const u8, args: anytype) Result {
     return .{ .text = text, .display = text, .is_error = true };
 }
 
-fn ok(arena: Allocator, comptime fmt: []const u8, args: anytype) Result {
-    const text = std.fmt.allocPrint(arena, fmt, args) catch "out of memory";
-    return .{ .text = text, .display = text, .is_error = false };
-}
-
 fn appendFmt(arena: Allocator, list: *std.ArrayList(u8), comptime fmt: []const u8, args: anytype) void {
     list.print(arena, fmt, args) catch {};
 }
@@ -129,15 +124,22 @@ fn asString(value: Value) ?[]const u8 {
     };
 }
 
-fn asInt(value: Value) ?i64 {
-    return switch (value) {
+fn stringField(object: ObjectMap, name: []const u8) ?[]const u8 {
+    return switch (object.get(name) orelse return null) {
+        .string => |text| text,
+        else => null,
+    };
+}
+
+fn intField(object: ObjectMap, name: []const u8) ?i64 {
+    return switch (object.get(name) orelse return null) {
         .integer => |number| number,
         else => null,
     };
 }
 
-fn asArray(value: Value) ?std.json.Array {
-    return switch (value) {
+fn arrayField(object: ObjectMap, name: []const u8) ?std.json.Array {
+    return switch (object.get(name) orelse return null) {
         .array => |array| array,
         else => null,
     };
@@ -148,21 +150,6 @@ fn asObject(value: Value) ?ObjectMap {
         .object => |object| object,
         else => null,
     };
-}
-
-fn stringField(object: ObjectMap, name: []const u8) ?[]const u8 {
-    const value = object.get(name) orelse return null;
-    return asString(value);
-}
-
-fn intField(object: ObjectMap, name: []const u8) ?i64 {
-    const value = object.get(name) orelse return null;
-    return asInt(value);
-}
-
-fn arrayField(object: ObjectMap, name: []const u8) ?std.json.Array {
-    const value = object.get(name) orelse return null;
-    return asArray(value);
 }
 
 const PathError = error{ OutsideRoot, NotFound, AccessDenied, Unexpected } || Allocator.Error;
@@ -216,6 +203,18 @@ fn resolveNew(ctx: Context, arena: Allocator, path: []const u8) PathError![]cons
             else => return error.Unexpected,
         };
         const rest = std.mem.trimStart(u8, abs[prefix.len..], std.fs.path.sep_str);
+        // realpath reports a dangling symlink as missing, so a component that does
+        // not exist yet is checked for a link before the file is created through it.
+        if (rest.len != 0) {
+            var probe: []const u8 = real;
+            var components = std.mem.splitScalar(u8, rest, std.fs.path.sep);
+            while (components.next()) |component| {
+                if (component.len == 0) continue;
+                probe = try std.fs.path.join(arena, &.{ probe, component });
+                const stat = std.Io.Dir.statFile(.cwd(), ctx.io, probe, .{ .follow_symlinks = false }) catch continue;
+                if (stat.kind == .sym_link) return error.Unexpected;
+            }
+        }
         const full = if (rest.len == 0) real else try std.fs.path.resolve(arena, &.{ real, rest });
         return stripRoot(ctx.root, full) orelse error.OutsideRoot;
     }
@@ -246,20 +245,6 @@ fn lineCount(data: []const u8) usize {
     return count;
 }
 
-fn lineBounds(data: []const u8, line: usize) struct { start: usize, end: usize } {
-    var line_no: usize = 1;
-    var start: usize = 0;
-    while (start < data.len) {
-        const rest = data[start..];
-        const end = start + (std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len);
-        if (line_no == line) return .{ .start = start, .end = end };
-        if (end == data.len) break;
-        start = end + 1;
-        line_no += 1;
-    }
-    return .{ .start = data.len, .end = data.len };
-}
-
 fn readFiles(ctx: Context, arena: Allocator, args_json: []const u8) Result {
     const args = parseObject(arena, args_json) orelse return fail(arena, "read: arguments must be a JSON object", .{});
     const files = arrayField(args, "files") orelse return fail(arena, "read: \"files\" must be an array", .{});
@@ -267,28 +252,36 @@ fn readFiles(ctx: Context, arena: Allocator, args_json: []const u8) Result {
     var dir = ctx.rootDir() catch |err| return fail(arena, "read: {s}", .{ioMessage(err)});
     defer dir.close(ctx.io);
 
-    const Entry = struct { path: []const u8, spec: ObjectMap, rel: ?[]const u8 };
+    const Entry = struct {
+        path: []const u8,
+        spec: ObjectMap,
+        rel: ?[]const u8,
+        failure: ?[]const u8,
+    };
     var entries: std.ArrayList(Entry) = .empty;
     for (files.items) |item| {
         const spec = asObject(item) orelse return fail(arena, "read: every entry of \"files\" must be an object", .{});
         const path = stringField(spec, "path") orelse return fail(arena, "read: every entry of \"files\" needs a string \"path\"", .{});
-        const rel = resolveExisting(ctx, arena, path) catch |err| blk: {
+        var entry: Entry = .{ .path = path, .spec = spec, .rel = null, .failure = null };
+        if (resolveExisting(ctx, arena, path)) |rel| {
+            entry.rel = rel;
+        } else |err| {
             if (err == error.OutsideRoot) return fail(arena, "{s}", .{pathMessage(err)});
-            break :blk null;
-        };
-        entries.append(arena, .{ .path = path, .spec = spec, .rel = rel }) catch {};
+            entry.failure = pathMessage(err);
+        }
+        entries.append(arena, entry) catch {};
     }
 
     var out: std.ArrayList(u8) = .empty;
     var lines_emitted: usize = 0;
     var files_read: usize = 0;
-    var cap_line: ?usize = null;
+    var cap: ?struct { line: usize, path: []const u8 } = null;
 
     for (entries.items) |entry| {
-        if (cap_line != null) break;
+        if (cap != null) break;
         const spec = entry.spec;
         const rel = entry.rel orelse {
-            appendFmt(arena, &out, "{s}: no such file or directory\n", .{entry.path});
+            appendFmt(arena, &out, "{s}: {s}\n", .{ entry.path, entry.failure orelse "cannot resolve the path" });
             continue;
         };
         const data = dir.readFileAlloc(ctx.io, subPath(rel), arena, .limited(max_file_bytes)) catch |err| {
@@ -313,20 +306,33 @@ fn readFiles(ctx: Context, arena: Allocator, args_json: []const u8) Result {
         appendFmt(arena, &out, "== {s} (lines {d}-{d} of {d}) ==\n", .{ entry.path, if (total == 0) 0 else start_line, end_line, total });
         files_read += 1;
 
-        var line_no = start_line;
-        while (line_no <= end_line) : (line_no += 1) {
-            const bounds = lineBounds(data, line_no);
-            const text = data[bounds.start..bounds.end];
-            if (lines_emitted == max_output_lines or out.items.len + text.len > max_output_bytes) {
-                cap_line = line_no;
-                break;
+        var line_no: usize = 1;
+        var offset: usize = 0;
+        while (offset < data.len and line_no <= end_line) {
+            const newline = std.mem.indexOfScalarPos(u8, data, offset, '\n') orelse data.len;
+            if (line_no >= start_line) {
+                const text = data[offset..newline];
+                if (lines_emitted > 0 and (lines_emitted == max_output_lines or out.items.len + text.len + 32 > max_output_bytes)) {
+                    cap = .{ .line = line_no, .path = entry.path };
+                    break;
+                }
+                appendFmt(arena, &out, "{d}:{d}| {s}\n", .{ line_no, offset, text });
+                lines_emitted += 1;
             }
-            appendFmt(arena, &out, "{d}:{d}| {s}\n", .{ line_no, bounds.start, text });
-            lines_emitted += 1;
+            if (newline == data.len) break;
+            offset = newline + 1;
+            line_no += 1;
         }
     }
 
-    if (cap_line) |line| appendFmt(arena, &out, "[output capped; continue with start={d}]\n", .{line});
+    if (cap) |capped| {
+        appendFmt(
+            arena,
+            &out,
+            "[output capped in {s}; continue with start={d}]\n",
+            .{ capped.path, capped.line },
+        );
+    }
 
     const result: Result = .{
         .text = out.items,
@@ -354,7 +360,11 @@ fn writeFile(ctx: Context, arena: Allocator, args_json: []const u8) Result {
         return fail(arena, "write: {s}: {s}", .{ path, ioMessage(err) });
     };
 
-    return ok(arena, "wrote {d} bytes to {s}", .{ content.len, path });
+    return .{
+        .text = std.fmt.allocPrint(arena, "wrote {d} bytes to {s}", .{ content.len, path }) catch "out of memory",
+        .display = std.fmt.allocPrint(arena, "wrote {d} bytes to {s}", .{ content.len, path }) catch "out of memory",
+        .is_error = false,
+    };
 }
 
 const Change = struct {
@@ -383,7 +393,13 @@ fn editFiles(ctx: Context, arena: Allocator, args_json: []const u8) Result {
         const path = stringField(file, "path") orelse return fail(arena, "edit: every entry of \"files\" needs a string \"path\"", .{});
         const changes_value = arrayField(file, "changes") orelse return fail(arena, "edit: {s} needs an array \"changes\"", .{path});
 
-        const rel = resolveExisting(ctx, arena, path) catch |err| return fail(arena, "{s}", .{pathMessage(err)});
+        const rel = resolveExisting(ctx, arena, path) catch |err| {
+            if (err == error.OutsideRoot) return fail(arena, "{s}", .{pathMessage(err)});
+            return fail(arena, "edit: {s}: {s}", .{ path, pathMessage(err) });
+        };
+        for (plans.items) |plan| {
+            if (std.mem.eql(u8, plan.rel, rel)) return fail(arena, "edit: {s} appears twice in one call", .{path});
+        }
         const data = dir.readFileAlloc(ctx.io, subPath(rel), arena, .limited(max_file_bytes)) catch |err| {
             return fail(arena, "{s}: {s}", .{ path, ioMessage(err) });
         };
@@ -402,7 +418,7 @@ fn editFiles(ctx: Context, arena: Allocator, args_json: []const u8) Result {
                 const found = data[at..@min(data.len, at + 200)];
                 return fail(arena, "edit: {s} change {d} does not match the file contents; found at pos {d}: \"{s}\"", .{ path, index + 1, at, found });
             }
-            changes.append(arena, .{ .pos = at, .old = old, .new = new }) catch {};
+            changes.append(arena, .{ .pos = at, .old = old, .new = new }) catch return fail(arena, "edit: out of memory", .{});
         }
 
         for (changes.items, 0..) |a, i| {
@@ -414,13 +430,13 @@ fn editFiles(ctx: Context, arena: Allocator, args_json: []const u8) Result {
             }
         }
 
-        plans.append(arena, .{ .path = path, .rel = rel, .data = data, .changes = changes.items }) catch {};
+        plans.append(arena, .{ .path = path, .rel = rel, .data = data, .changes = changes.items }) catch return fail(arena, "edit: out of memory", .{});
     }
 
     var out: std.ArrayList(u8) = .empty;
     for (plans.items) |plan| {
         var content: std.ArrayList(u8) = .empty;
-        content.appendSlice(arena, plan.data) catch {};
+        content.appendSlice(arena, plan.data) catch return fail(arena, "edit: out of memory", .{});
         const order = arena.alloc(usize, plan.changes.len) catch return fail(arena, "edit: out of memory", .{});
         for (order, 0..) |*slot, i| slot.* = i;
         std.mem.sort(usize, order, plan.changes, struct {
@@ -430,7 +446,7 @@ fn editFiles(ctx: Context, arena: Allocator, args_json: []const u8) Result {
         }.lessThan);
         for (order) |index| {
             const change = plan.changes[index];
-            content.replaceRange(arena, change.pos, change.old.len, change.new) catch {};
+            content.replaceRange(arena, change.pos, change.old.len, change.new) catch return fail(arena, "edit: out of memory", .{});
         }
         dir.writeFile(ctx.io, .{ .sub_path = subPath(plan.rel), .data = content.items }) catch |err| {
             return fail(arena, "{s}: {s}", .{ plan.path, ioMessage(err) });
@@ -446,49 +462,70 @@ fn editFiles(ctx: Context, arena: Allocator, args_json: []const u8) Result {
     };
 }
 
+/// Keeps the newest bytes of the output stream in a fixed ring.
 const Tail = struct {
-    lines: [max_output_lines][]const u8 = undefined,
-    head: usize = 0,
-    count: usize = 0,
-    partial: std.ArrayList(u8) = .empty,
-    arena: Allocator,
+    buffer: []u8,
+    start: usize = 0,
+    len: usize = 0,
+    truncated: bool = false,
 
-    fn feed(self: *Tail, data: []const u8) void {
+    fn init(arena: Allocator) Tail {
+        return .{ .buffer = arena.alloc(u8, max_output_bytes) catch &.{} };
+    }
+
+    fn write(self: *Tail, data: []const u8) void {
+        if (self.buffer.len == 0) return;
         var rest = data;
-        while (std.mem.indexOfScalar(u8, rest, '\n')) |index| {
-            self.partial.appendSlice(self.arena, rest[0..index]) catch {};
-            self.push(self.partial.items);
-            self.partial.clearRetainingCapacity();
-            rest = rest[index + 1 ..];
+        if (rest.len >= self.buffer.len) {
+            rest = rest[rest.len - self.buffer.len ..];
+            self.start = 0;
+            self.len = 0;
+            self.truncated = true;
         }
-        self.partial.appendSlice(self.arena, rest) catch {};
+        const overflow = if (self.len + rest.len > self.buffer.len) self.len + rest.len - self.buffer.len else 0;
+        if (overflow > 0) {
+            self.start = (self.start + overflow) % self.buffer.len;
+            self.len -= overflow;
+            self.truncated = true;
+        }
+        var offset = (self.start + self.len) % self.buffer.len;
+        var remaining = rest;
+        while (remaining.len > 0) {
+            const chunk = @min(remaining.len, self.buffer.len - offset);
+            @memcpy(self.buffer[offset..][0..chunk], remaining[0..chunk]);
+            offset = (offset + chunk) % self.buffer.len;
+            self.len += chunk;
+            remaining = remaining[chunk..];
+        }
     }
 
-    fn push(self: *Tail, line: []const u8) void {
-        const copy = self.arena.dupe(u8, line) catch return;
-        if (self.count == max_output_lines) {
-            self.lines[self.head] = copy;
-            self.head = (self.head + 1) % max_output_lines;
-        } else {
-            self.lines[(self.head + self.count) % max_output_lines] = copy;
-            self.count += 1;
+    fn render(self: *Tail, arena: Allocator) []const u8 {
+        if (self.len == 0) return "";
+        var linear: std.ArrayList(u8) = .empty;
+        const first = @min(self.len, self.buffer.len - self.start);
+        linear.appendSlice(arena, self.buffer[self.start..][0..first]) catch return "";
+        linear.appendSlice(arena, self.buffer[0 .. self.len - first]) catch return "";
+        var data = linear.items;
+        if (self.truncated) {
+            data = if (std.mem.indexOfScalar(u8, data, '\n')) |index| data[index + 1 ..] else "";
         }
-    }
 
-    fn render(self: *Tail) []const u8 {
-        var out: std.ArrayList(u8) = .empty;
-        for (0..self.count) |i| {
-            if (i != 0) out.append(self.arena, '\n') catch {};
-            out.appendSlice(self.arena, self.lines[(self.head + i) % max_output_lines]) catch {};
+        var end = data.len;
+        if (end > 0 and data[end - 1] == '\n') end -= 1;
+        var start = end;
+        var seen: usize = 0;
+        while (start > 0) {
+            start -= 1;
+            if (data[start] == '\n') {
+                seen += 1;
+                if (seen == max_output_lines) {
+                    start += 1;
+                    break;
+                }
+            }
         }
-        if (self.partial.items.len > 0) {
-            if (self.count > 0) out.append(self.arena, '\n') catch {};
-            out.appendSlice(self.arena, self.partial.items) catch {};
-        }
-        if (out.items.len <= max_output_bytes) return out.items;
-        const tail = out.items[out.items.len - max_output_bytes ..];
-        const start = (std.mem.indexOfScalar(u8, tail, '\n') orelse 0) + 1;
-        return tail[@min(start, tail.len)..];
+        while (start < end and (data[start] & 0xc0) == 0x80) start += 1;
+        return data[start..end];
     }
 };
 
@@ -532,13 +569,23 @@ fn runBash(ctx: Context, arena: Allocator, args_json: []const u8) Result {
     const start = Io.Clock.awake.now(ctx.io);
     const timeout_ns: i96 = @as(i96, timeout) * std.time.ns_per_s;
 
-    var tail: Tail = .{ .arena = arena };
+    var tail: Tail = .init(arena);
     var buffer: [64 * 1024]u8 = undefined;
     const Killed = enum { timed_out, aborted };
     var killed: ?Killed = null;
     var at_end = false;
 
     while (true) {
+        // The checks come first so a command that never stops writing cannot
+        // outlast an interrupt or the deadline.
+        if (ctx.abort.load(.acquire)) {
+            killed = .aborted;
+            break;
+        }
+        if (start.untilNow(ctx.io, .awake).nanoseconds >= timeout_ns) {
+            killed = .timed_out;
+            break;
+        }
         const chunk = os.readAvailable(pipe.read, &buffer) catch |err| {
             os.killGroup(@intCast(child.id.?));
             child.kill(ctx.io);
@@ -549,16 +596,8 @@ fn runBash(ctx: Context, arena: Allocator, args_json: []const u8) Result {
                 at_end = true;
                 break;
             }
-            tail.feed(buffer[0..size]);
+            tail.write(buffer[0..size]);
             continue;
-        }
-        if (ctx.abort.load(.acquire)) {
-            killed = .aborted;
-            break;
-        }
-        if (start.untilNow(ctx.io, .awake).nanoseconds >= timeout_ns) {
-            killed = .timed_out;
-            break;
         }
         Io.sleep(ctx.io, .fromMilliseconds(5), .awake) catch {};
     }
@@ -586,7 +625,7 @@ fn runBash(ctx: Context, arena: Allocator, args_json: []const u8) Result {
         .aborted => std.fmt.allocPrint(arena, "[aborted by user, elapsed {d:.2}s]", .{seconds}) catch "",
     } else std.fmt.allocPrint(arena, "[exit code {d}, elapsed {d:.2}s]", .{ exit_code, seconds }) catch "";
 
-    const output = tail.render();
+    const output = tail.render(arena);
     const text = if (output.len == 0) status else std.fmt.allocPrint(arena, "{s}\n{s}", .{ output, status }) catch status;
 
     return .{
