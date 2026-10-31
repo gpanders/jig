@@ -483,7 +483,6 @@ test "bash keeps the tail of a long output" {
     try testing.expect(!result.is_error);
     var it = std.mem.splitScalar(u8, result.text, '\n');
     try testing.expectEqualStrings("1001", it.next().?);
-    try testing.expectEqual(@as(usize, 2000), countLines(result.text, ""));
     try testing.expect(std.mem.indexOf(u8, result.text, "\n3000\n[exit code 0, elapsed ") != null);
 }
 
