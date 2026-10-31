@@ -405,6 +405,24 @@ test "edit rejects the same file twice in one call" {
     try testing.expectEqualStrings("abc", try dir.read(arena, "d.txt"));
 }
 
+test "bash keeps a tail of one long line without newlines" {
+    var dir = try Dir.init();
+    defer dir.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const result = dir.call(
+        arena,
+        "bash",
+        "{\"command\":\"head -c 200000 /dev/zero | tr '\\\\0' x\",\"cwd\":\".\",\"timeout\":20}",
+    );
+    try testing.expect(!result.is_error);
+    _ = try expectStatus(result.text, "[exit code 0, elapsed ");
+    try testing.expect(result.text.len > 40 * 1024);
+    try testing.expect(std.mem.indexOfScalar(u8, result.text, 'x') != null);
+}
+
 test "write refuses a dangling symlink that points outside the root" {
     var dir = try Dir.init();
     defer dir.deinit();

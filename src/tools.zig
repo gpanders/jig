@@ -152,13 +152,14 @@ fn asObject(value: Value) ?ObjectMap {
     };
 }
 
-const PathError = error{ OutsideRoot, NotFound, AccessDenied, Unexpected } || Allocator.Error;
+const PathError = error{ OutsideRoot, FileNotFound, AccessDenied, Symlink, Unexpected } || Allocator.Error;
 
 fn pathMessage(err: PathError) []const u8 {
     return switch (err) {
         error.OutsideRoot => "path is outside the working directory",
         error.FileNotFound => "no such file or directory",
         error.AccessDenied => "permission denied",
+        error.Symlink => "cannot write through a symbolic link",
         error.Unexpected => "cannot resolve the path",
         error.OutOfMemory => "out of memory",
     };
@@ -212,7 +213,7 @@ fn resolveNew(ctx: Context, arena: Allocator, path: []const u8) PathError![]cons
                 if (component.len == 0) continue;
                 probe = try std.fs.path.join(arena, &.{ probe, component });
                 const stat = std.Io.Dir.statFile(.cwd(), ctx.io, probe, .{ .follow_symlinks = false }) catch continue;
-                if (stat.kind == .sym_link) return error.Unexpected;
+                if (stat.kind == .sym_link) return error.Symlink;
             }
         }
         const full = if (rest.len == 0) real else try std.fs.path.resolve(arena, &.{ real, rest });
@@ -360,11 +361,8 @@ fn writeFile(ctx: Context, arena: Allocator, args_json: []const u8) Result {
         return fail(arena, "write: {s}: {s}", .{ path, ioMessage(err) });
     };
 
-    return .{
-        .text = std.fmt.allocPrint(arena, "wrote {d} bytes to {s}", .{ content.len, path }) catch "out of memory",
-        .display = std.fmt.allocPrint(arena, "wrote {d} bytes to {s}", .{ content.len, path }) catch "out of memory",
-        .is_error = false,
-    };
+    const text = std.fmt.allocPrint(arena, "wrote {d} bytes to {s}", .{ content.len, path }) catch "out of memory";
+    return .{ .text = text, .display = text, .is_error = false };
 }
 
 const Change = struct {
@@ -507,7 +505,7 @@ const Tail = struct {
         linear.appendSlice(arena, self.buffer[0 .. self.len - first]) catch return "";
         var data = linear.items;
         if (self.truncated) {
-            data = if (std.mem.indexOfScalar(u8, data, '\n')) |index| data[index + 1 ..] else "";
+            if (std.mem.indexOfScalar(u8, data, '\n')) |index| data = data[index + 1 ..];
         }
 
         var end = data.len;
