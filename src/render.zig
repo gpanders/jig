@@ -24,9 +24,11 @@ pub const Scroll = struct {
     offset: usize = 0,
     /// Rows rendered last frame, used to keep a scrolled-up view in place.
     last_total: usize = 0,
+    /// Transcript rows visible in the last frame; a page is one viewport.
+    viewport: usize = 1,
 
-    pub fn up(self: *Scroll, rows: usize, max_offset: usize) void {
-        self.offset = @min(self.offset + rows, max_offset);
+    pub fn up(self: *Scroll, rows: usize) void {
+        self.offset += rows;
     }
 
     pub fn down(self: *Scroll, rows: usize) void {
@@ -71,6 +73,7 @@ pub fn draw(
     const lines = try buildLines(arena, transcript, win.width);
     const total: usize = lines.len;
     const hidden = total -| viewport;
+    scroll.viewport = viewport;
     // A view that the user scrolled up keeps its rows when output arrives.
     if (scroll.offset > 0) scroll.offset = @min(scroll.offset + (total -| scroll.last_total), hidden);
     if (scroll.offset > hidden) scroll.offset = hidden;
@@ -540,7 +543,7 @@ test "scrolling shows older rows and offset zero follows the newest" {
     // viewport is 3 rows here; the newest item is visible at the bottom
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(3, arena), "three"));
 
-    draw_state.scroll.up(2, 10);
+    draw_state.scroll.up(2);
     try draw_state.redraw();
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "two"));
 
@@ -557,24 +560,6 @@ fn joinText(arena: std.mem.Allocator, parts: []const []const u8) ![]const u8 {
 fn elapsedText(arena: std.mem.Allocator, nanos: u64) ![]const u8 {
     const centis = (nanos + 5_000_000) / 10_000_000;
     return std.fmt.allocPrint(arena, "{d}.{d:0>2}s", .{ centis / 100, centis % 100 });
-}
-
-/// Rows the transcript can scroll up, given the current window and prompt height.
-pub fn maxScroll(frame: *Frame, win: vaxis.Window, transcript: *const transcripts.Transcript, editor: *editors.Editor) usize {
-    _ = frame.arena.reset(.retain_capacity);
-    const arena = frame.arena.allocator();
-    const prompt_rows = editor.height(arena, win.width) catch 1;
-    const viewport = win.height -| (3 + @as(u16, @intCast(prompt_rows)));
-    const lines = buildLines(arena, transcript, win.width) catch return 0;
-    return lines.len -| viewport;
-}
-
-/// Visible transcript rows for the current window and prompt height.
-pub fn viewportRows(editor: *editors.Editor, win: vaxis.Window) u16 {
-    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena_state.deinit();
-    const prompt_rows = @min(editor.height(arena_state.allocator(), win.width) catch 1, win.height -| 3);
-    return win.height -| (3 + prompt_rows);
 }
 
 /// First `max` lines of a text, so a long tool output cannot fill the transcript.
@@ -662,7 +647,7 @@ test "a scrolled up view keeps its rows when new output arrives" {
     draw_state.assistant("three");
     try draw_state.redraw();
 
-    draw_state.scroll.up(1, 10);
+    draw_state.scroll.up(1);
     try draw_state.redraw();
     const before = draw_state.scroll.offset;
     try testing.expectEqual(@as(usize, 1), before);

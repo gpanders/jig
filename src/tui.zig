@@ -133,8 +133,8 @@ pub fn run(
                         }
                     },
                     .insert_newline => try editor.newline(),
-                    .page_up => scroll.up(@as(usize, render.viewportRows(&editor, vx.window())), render.maxScroll(&frame, vx.window(), &transcript, &editor)),
-                    .page_down => scroll.down(@as(usize, render.viewportRows(&editor, vx.window()))),
+                    .page_up => scroll.up(scroll.viewport),
+                    .page_down => scroll.down(scroll.viewport),
                     .none => {
                         _ = key_arena_state.reset(.retain_capacity);
                         try editKey(&editor, key, key_arena_state.allocator(), vx.window().width);
@@ -142,7 +142,9 @@ pub fn run(
                 }
             },
             .mouse => |mouse| switch (mouse.button) {
-                .wheel_up => scroll.up(3, render.maxScroll(&frame, vx.window(), &transcript, &editor)),
+                .wheel_up => scroll.up(
+                    3,
+                ),
                 .wheel_down => scroll.down(3),
                 else => {},
             },
