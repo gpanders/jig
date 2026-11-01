@@ -3,10 +3,11 @@ const vaxis = @import("vaxis");
 
 const agent = @import("agent.zig");
 const editors = @import("editor.zig");
-const provider = @import("provider.zig");
 const render = @import("render.zig");
 const transcripts = @import("transcript.zig");
 const tools = @import("tools.zig");
+
+const Provider = @import("provider.zig").Provider;
 
 pub const Event = union(enum) {
     key_press: vaxis.Key,
@@ -19,6 +20,11 @@ pub const Event = union(enum) {
     tick,
 };
 
+const TerminalState = struct {
+    working: bool,
+    has_text: bool,
+};
+
 pub const Action = enum {
     none,
     submit,
@@ -28,22 +34,40 @@ pub const Action = enum {
     page_up,
     page_down,
     insert_newline,
-};
 
-/// Keys that do not depend on the terminal state. Ctrl-C interrupts a run, then clears
-/// a filled prompt, and quits only from an empty prompt.
-pub fn actionFor(key: vaxis.Key, working: bool, has_text: bool) Action {
-    if (key.matches('c', .{ .ctrl = true })) {
-        if (working) return .interrupt;
-        return if (has_text) .clear_prompt else .quit;
+    /// Get the Action for the given key, depending on the current terminal state.
+    pub fn forKey(key: vaxis.Key, state: TerminalState) Action {
+        if (key.matches('c', .{ .ctrl = true })) {
+            if (state.working) {
+                return .interrupt;
+            }
+
+            return if (state.has_text) .clear_prompt else .quit;
+        }
+
+        if (key.matches(vaxis.Key.escape, .{})) {
+            return if (state.working) .interrupt else .none;
+        }
+
+        if (key.matches(vaxis.Key.enter, .{ .shift = true }) or key.matches(vaxis.Key.enter, .{ .alt = true })) {
+            return .insert_newline;
+        }
+
+        if (key.matches(vaxis.Key.enter, .{})) {
+            return if (state.working) .none else .submit;
+        }
+
+        if (key.matches(vaxis.Key.page_up, .{})) {
+            return .page_up;
+        }
+
+        if (key.matches(vaxis.Key.page_down, .{})) {
+            return .page_down;
+        }
+
+        return .none;
     }
-    if (key.matches(vaxis.Key.escape, .{})) return if (working) .interrupt else .none;
-    if (key.matches(vaxis.Key.enter, .{ .shift = true }) or key.matches(vaxis.Key.enter, .{ .alt = true })) return .insert_newline;
-    if (key.matches(vaxis.Key.enter, .{})) return if (working) .none else .submit;
-    if (key.matches(vaxis.Key.page_up, .{})) return .page_up;
-    if (key.matches(vaxis.Key.page_down, .{})) return .page_down;
-    return .none;
-}
+};
 
 const Sink = struct {
     loop: *vaxis.Loop(Event),
@@ -60,7 +84,7 @@ pub fn run(
     io: std.Io,
     env_map: *std.process.Environ.Map,
     model: []const u8,
-    streamer: provider.Provider,
+    provider: Provider,
     cwd: []const u8,
     system_prompt: []const u8,
 ) !void {
@@ -83,12 +107,14 @@ pub fn run(
     var abort: tools.Abort = .{};
     var transcript = transcripts.Transcript.init(gpa);
     defer transcript.deinit();
+
     var editor = editors.Editor.init(gpa);
     defer editor.deinit();
+
     var frame = render.Frame.init(gpa);
     defer frame.deinit();
 
-    var agent_state = agent.Agent.init(gpa, io, streamer, &abort, system_prompt);
+    var agent_state = agent.Agent.init(gpa, io, provider, &abort, system_prompt);
     defer agent_state.deinit();
 
     var key_arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -121,14 +147,17 @@ pub fn run(
         const event = try loop.nextEvent();
         switch (event) {
             .key_press => |key| {
-                const action = actionFor(key, working, !editor.isEmpty());
+                const action = Action.forKey(key, .{
+                    .working = working,
+                    .has_text = !editor.isEmpty(),
+                });
+
                 switch (action) {
                     .quit => return,
                     .interrupt => abort.set(io),
                     .clear_prompt => editor.clear(),
                     .submit => {
                         if (!editor.isEmpty()) {
-                            // The model sees the expanded text, the transcript keeps the markers.
                             const prompt = try editor.expanded(gpa);
                             const display = try editor.take();
                             try transcript.items.append(gpa, .{ .user = display });
@@ -208,18 +237,61 @@ fn editKey(editor: *editors.Editor, key: vaxis.Key, arena: std.mem.Allocator, wi
 const testing = std.testing;
 
 test "the key table maps the interrupt and quit keys" {
-    try testing.expectEqual(Action.interrupt, actionFor(.{ .codepoint = 'c', .mods = .{ .ctrl = true } }, true, false));
-    try testing.expectEqual(Action.quit, actionFor(.{ .codepoint = 'c', .mods = .{ .ctrl = true } }, false, false));
-    try testing.expectEqual(Action.clear_prompt, actionFor(.{ .codepoint = 'c', .mods = .{ .ctrl = true } }, false, true));
-    try testing.expectEqual(Action.interrupt, actionFor(.{ .codepoint = vaxis.Key.escape }, true, false));
-    try testing.expectEqual(Action.none, actionFor(.{ .codepoint = vaxis.Key.escape }, false, false));
+    try testing.expectEqual(Action.interrupt, Action.forKey(.{
+        .codepoint = 'c',
+        .mods = .{ .ctrl = true },
+    }, .{
+        .working = true,
+        .has_text = false,
+    }));
+
+    try testing.expectEqual(Action.quit, Action.forKey(.{
+        .codepoint = 'c',
+        .mods = .{ .ctrl = true },
+    }, .{
+        .working = false,
+        .has_text = false,
+    }));
+
+    try testing.expectEqual(Action.clear_prompt, Action.forKey(.{
+        .codepoint = 'c',
+        .mods = .{ .ctrl = true },
+    }, .{
+        .working = false,
+        .has_text = true,
+    }));
+
+    try testing.expectEqual(Action.interrupt, Action.forKey(.{ .codepoint = vaxis.Key.escape }, .{
+        .working = true,
+        .has_text = false,
+    }));
+
+    try testing.expectEqual(Action.none, Action.forKey(.{ .codepoint = vaxis.Key.escape }, .{
+        .working = false,
+        .has_text = false,
+    }));
 }
 
 test "enter submits only while idle and shift enter inserts a newline" {
-    try testing.expectEqual(Action.submit, actionFor(.{ .codepoint = vaxis.Key.enter }, false, false));
-    try testing.expectEqual(Action.none, actionFor(.{ .codepoint = vaxis.Key.enter }, true, false));
-    try testing.expectEqual(Action.insert_newline, actionFor(.{ .codepoint = vaxis.Key.enter, .mods = .{ .shift = true } }, false, false));
-    try testing.expectEqual(Action.page_up, actionFor(.{ .codepoint = vaxis.Key.page_up }, false, false));
+    try testing.expectEqual(Action.submit, Action.forKey(.{ .codepoint = vaxis.Key.enter }, .{
+        .working = false,
+        .has_text = false,
+    }));
+
+    try testing.expectEqual(Action.none, Action.forKey(.{ .codepoint = vaxis.Key.enter }, .{
+        .working = true,
+        .has_text = false,
+    }));
+
+    try testing.expectEqual(Action.insert_newline, Action.forKey(.{ .codepoint = vaxis.Key.enter, .mods = .{ .shift = true } }, .{
+        .working = false,
+        .has_text = false,
+    }));
+
+    try testing.expectEqual(Action.page_up, Action.forKey(.{ .codepoint = vaxis.Key.page_up }, .{
+        .working = false,
+        .has_text = false,
+    }));
 }
 
 const Ticker = struct {
