@@ -23,11 +23,11 @@ pub const Fake = struct {
         const self: *Fake = @ptrCast(@alignCast(ctx));
         // A message after a tool result is the closing answer of the script.
         if (request.messages.len > 0 and request.messages[request.messages.len - 1] == .tool_result) {
-            return say(out, "done", .stop);
+            return say(out, "done");
         }
         const prompt = lastUser(request.messages);
 
-        if (std.mem.eql(u8, prompt, "ping")) return say(out, "pong", .stop);
+        if (std.mem.eql(u8, prompt, "ping")) return say(out, "pong");
         if (std.mem.eql(u8, prompt, "tools")) return toolTour(out);
         if (std.mem.eql(u8, prompt, "sleep")) return sleepCall(out);
         if (std.mem.eql(u8, prompt, "slow")) return self.slow(out, abort);
@@ -76,9 +76,9 @@ pub const Fake = struct {
         return .stop;
     }
 
-    fn say(out: *provider.StreamSink, text: []const u8, finish: provider.Finish) provider.Finish {
+    fn say(out: *provider.StreamSink, text: []const u8) provider.Finish {
         out.text_delta(out.ctx, text);
-        return finish;
+        return .stop;
     }
 
     fn sleepCall(out: *provider.StreamSink) provider.Finish {
@@ -116,11 +116,6 @@ const Recorder = struct {
 
     fn deinit(self: *Recorder) void {
         self.text.deinit(self.gpa);
-        for (self.calls.items) |call| {
-            self.gpa.free(call.id);
-            self.gpa.free(call.name);
-            self.gpa.free(call.args_json);
-        }
         self.calls.deinit(self.gpa);
     }
 
@@ -135,11 +130,8 @@ const Recorder = struct {
 
     fn onCall(ctx: *anyopaque, call: agent.ToolCall) void {
         const self: *Recorder = @ptrCast(@alignCast(ctx));
-        self.calls.append(self.gpa, .{
-            .id = self.gpa.dupe(u8, call.id) catch return,
-            .name = self.gpa.dupe(u8, call.name) catch return,
-            .args_json = self.gpa.dupe(u8, call.args_json) catch return,
-        }) catch {};
+        // The fake passes static strings, so the recorder keeps them as they are.
+        self.calls.append(self.gpa, call) catch {};
     }
 };
 
