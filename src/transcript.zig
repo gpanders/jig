@@ -51,15 +51,14 @@ pub const Transcript = struct {
                 .args_json = call.args_json,
             } }) catch self.freeCall(call),
             .tool_result => |result| {
-                self.gpa.free(result.output.text);
                 const item = self.findTool(result.call_id);
                 if (item) |tool| {
                     self.gpa.free(tool.display);
-                    tool.state = if (result.output.is_error) .failed else .ok;
-                    tool.display = result.output.display;
-                    tool.elapsed_ns = result.output.elapsed_ns;
+                    tool.state = if (result.is_error) .failed else .ok;
+                    tool.display = result.display;
+                    tool.elapsed_ns = result.elapsed_ns;
                 } else {
-                    self.gpa.free(result.output.display);
+                    self.gpa.free(result.display);
                 }
                 self.gpa.free(result.call_id);
             },
@@ -162,12 +161,9 @@ test "a tool result finds its call and sets the state" {
     transcript.apply(.{ .tool_call = makeCall(testing.allocator, "call-1", "bash") });
     transcript.apply(.{ .tool_result = .{
         .call_id = dupe(testing.allocator, "call-1"),
-        .output = .{
-            .text = dupe(testing.allocator, "out"),
-            .display = dupe(testing.allocator, "shown"),
-            .is_error = false,
-            .elapsed_ns = 42,
-        },
+        .display = dupe(testing.allocator, "shown"),
+        .is_error = false,
+        .elapsed_ns = 42,
     } });
 
     try testing.expectEqual(@as(usize, 1), transcript.items.items.len);
@@ -184,7 +180,8 @@ test "a failed result marks the tool failed and notices are kept" {
     transcript.apply(.{ .tool_call = makeCall(testing.allocator, "call-1", "read") });
     transcript.apply(.{ .tool_result = .{
         .call_id = dupe(testing.allocator, "call-1"),
-        .output = .{ .text = dupe(testing.allocator, "bad"), .display = dupe(testing.allocator, "bad"), .is_error = true },
+        .display = dupe(testing.allocator, "bad"),
+        .is_error = true,
     } });
     transcript.apply(.{ .notice = .{ .level = .interrupted, .text = dupe(testing.allocator, "interrupted") } });
 

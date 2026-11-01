@@ -31,7 +31,7 @@ pub const Event = union(enum) {
     text_delta: []const u8,
     thinking_delta: []const u8,
     tool_call: ToolCall,
-    tool_result: struct { call_id: []const u8, output: tools.Output },
+    tool_result: struct { call_id: []const u8, display: []const u8, is_error: bool, elapsed_ns: ?u64 = null },
     notice: struct { level: NoticeLevel, text: []const u8 },
     run_end,
 };
@@ -189,12 +189,9 @@ pub const Agent = struct {
         try self.appendToolResult(call_id, text);
         sink.send(sink.ctx, .{ .tool_result = .{
             .call_id = try self.gpa.dupe(u8, call_id),
-            .output = .{
-                .text = try self.gpa.dupe(u8, text),
-                .display = try self.gpa.dupe(u8, display),
-                .is_error = is_error,
-                .elapsed_ns = elapsed_ns,
-            },
+            .display = try self.gpa.dupe(u8, display),
+            .is_error = is_error,
+            .elapsed_ns = elapsed_ns,
         } });
     }
 };
@@ -427,10 +424,9 @@ const Collector = struct {
                 self.keep(call.args_json);
             },
             .tool_result => |result| {
-                owned = .{ .kind = .tool_result, .text = result.output.text, .call_id = result.call_id };
+                owned = .{ .kind = .tool_result, .text = result.display, .call_id = result.call_id };
                 self.keep(result.call_id);
-                self.keep(result.output.text);
-                self.keep(result.output.display);
+                self.keep(result.display);
             },
             .notice => |notice| {
                 owned = .{
@@ -660,8 +656,7 @@ pub fn freeEvent(gpa: std.mem.Allocator, event: Event) void {
         .tool_call => |call| freeToolCall(gpa, call),
         .tool_result => |result| {
             gpa.free(result.call_id);
-            gpa.free(result.output.text);
-            gpa.free(result.output.display);
+            gpa.free(result.display);
         },
         .notice => |notice| gpa.free(notice.text),
         .run_end => {},
