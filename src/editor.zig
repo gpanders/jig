@@ -356,3 +356,85 @@ test "a twenty line prompt keeps eight visible rows and follows the cursor" {
     try testing.expectEqual(@as(usize, 8), try editor.height(arena, 20));
     try testing.expectEqual(@as(usize, 0), editor.scroll);
 }
+
+test "a large paste becomes one marker and expands on submit" {
+    var editor = Editor.init(testing.allocator);
+    defer editor.deinit();
+
+    try editor.insertPaste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl");
+    try testing.expectEqualStrings("[paste #1 +12 lines]", editor.slice());
+    try testing.expectEqual(@as(usize, 1), editor.pasteCount());
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const expanded = try editor.expanded(arena_state.allocator());
+    try testing.expectEqualStrings("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl", expanded);
+
+    const display = try editor.take();
+    defer testing.allocator.free(display);
+    try testing.expectEqualStrings("[paste #1 +12 lines]", display);
+    try testing.expectEqual(@as(usize, 0), editor.pasteCount());
+}
+
+test "a small paste is inserted literally with normalized newlines and tabs" {
+    var editor = Editor.init(testing.allocator);
+    defer editor.deinit();
+
+    try editor.insertPaste("a\r\nb\rc\td");
+    try testing.expectEqualStrings("a\nb\nc    d", editor.slice());
+    try testing.expectEqual(@as(usize, 0), editor.pasteCount());
+}
+
+test "a long single line paste uses a character marker" {
+    var editor = Editor.init(testing.allocator);
+    defer editor.deinit();
+
+    const long = try testing.allocator.alloc(u8, 1001);
+    defer testing.allocator.free(long);
+    @memset(long, 'x');
+    try editor.insertPaste(long);
+    try testing.expectEqualStrings("[paste #1 1001 chars]", editor.slice());
+}
+
+test "backspace removes a marker and its paste as one unit" {
+    var editor = Editor.init(testing.allocator);
+    defer editor.deinit();
+
+    try editor.insertPaste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk");
+    editor.backspace();
+    try testing.expectEqualStrings("", editor.slice());
+    try testing.expectEqual(@as(usize, 0), editor.pasteCount());
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectEqualStrings("", try editor.expanded(arena_state.allocator()));
+}
+
+test "the cursor jumps over a marker" {
+    var editor = Editor.init(testing.allocator);
+    defer editor.deinit();
+
+    try editor.insertPaste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk");
+    editor.left();
+    try testing.expectEqual(@as(usize, 0), editor.cursor);
+    editor.right();
+    try testing.expectEqualStrings("[paste #1 +11 lines]", editor.slice());
+    try testing.expectEqual(@as(usize, 21), editor.cursor);
+}
+
+test "paste ids count up and restart after submit" {
+    var editor = Editor.init(testing.allocator);
+    defer editor.deinit();
+
+    try editor.insertPaste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk");
+    const second = try std.fmt.allocPrint(testing.allocator, "[paste #2 +11 lines]");
+    defer testing.allocator.free(second);
+    try testing.insertPaste("0\n1\n2\n3\n4\n5\n6\n7\n8\n9\nX");
+    try testing.expect(std.mem.indexOf(u8, editor.slice(), "[paste #1 +11 lines]") != null);
+    try testing.expect(std.mem.indexOf(u8, editor.slice(), second) != null);
+
+    const display = try editor.take();
+    testing.allocator.free(display);
+    try editor.insertPaste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk");
+    try testing.expectEqualStrings("[paste #1 +11 lines]", editor.slice());
+}
