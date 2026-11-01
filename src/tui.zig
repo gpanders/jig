@@ -236,13 +236,9 @@ pub fn run(
         worker.stop();
     }
 
-    var ticking = std.atomic.Value(bool).init(true);
-    var ticker: Ticker = .{ .loop = &loop, .io = io, .running = &ticking };
-    const ticker_thread = try std.Thread.spawn(.{}, tickLoop, .{&ticker});
-    defer {
-        ticking.store(false, .release);
-        ticker_thread.join();
-    }
+    var ticker: Ticker(*vaxis.Loop(Event)) = .{ .io = io, .poster = &loop, .post = postTick };
+    try ticker.start();
+    defer ticker.stop();
 
     while (true) {
         const event = try loop.nextEvent();
@@ -268,6 +264,7 @@ pub fn run(
                                 // The transcript shows the text the agent receives.
                                 try transcript.items.append(gpa, .{ .user = try gpa.dupe(u8, prompt) });
                                 view_state.setWorking(true);
+                                ticker.setWorking(true);
                                 view_state.toBottom();
                                 abort.reset();
                                 worker.submit(prompt);
@@ -291,6 +288,7 @@ pub fn run(
                 .agent => |agent_event| {
                     if (agent_event == .run_end) {
                         view_state.setWorking(false);
+                        ticker.setWorking(false);
                     } else {
                         transcript.apply(agent_event);
                     }
@@ -318,6 +316,65 @@ const RunContext = struct {
         self.agent_state.run(prompt, .{ .ctx = self.sink, .send = Sink.send });
     }
 };
+
+fn postTick(loop: *vaxis.Loop(Event)) void {
+    loop.postEvent(.tick) catch {};
+}
+
+/// Posts a tick every 80 ms while the agent works and waits on a condition
+/// while it is idle, so the thread does not wake for nothing.
+fn Ticker(comptime Poster: type) type {
+    return struct {
+        const Self = @This();
+
+        io: std.Io,
+        poster: Poster,
+        post: *const fn (Poster) void,
+        interval: std.Io.Duration = .fromMilliseconds(80),
+        mutex: std.Io.Mutex = .init,
+        condition: std.Io.Condition = .init,
+        working: bool = false,
+        stopping: bool = false,
+        thread: ?std.Thread = null,
+
+        fn start(self: *Self) !void {
+            self.thread = try std.Thread.spawn(.{}, tickLoop, .{self});
+        }
+
+        /// Wakes the ticker when a run starts and parks it when a run ends.
+        fn setWorking(self: *Self, working: bool) void {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            self.working = working;
+            self.condition.signal(self.io);
+        }
+
+        fn stop(self: *Self) void {
+            self.mutex.lockUncancelable(self.io);
+            self.stopping = true;
+            self.condition.signal(self.io);
+            self.mutex.unlock(self.io);
+            if (self.thread) |thread| thread.join();
+            self.thread = null;
+        }
+
+        fn tickLoop(self: *Self) void {
+            self.mutex.lockUncancelable(self.io);
+            while (true) {
+                while (!self.working and !self.stopping) self.condition.waitUncancelable(self.io, &self.mutex);
+                if (self.stopping) {
+                    self.mutex.unlock(self.io);
+                    return;
+                }
+                // Posted under the lock, so no tick arrives after setWorking(false).
+                self.post(self.poster);
+                self.mutex.unlock(self.io);
+                self.io.sleep(self.interval, .awake) catch {};
+                self.mutex.lockUncancelable(self.io);
+            }
+        }
+    };
+}
 
 const StubRun = struct {
     io: std.Io,
@@ -520,16 +577,54 @@ test "a paste of more than ten lines becomes one marker that expands for the age
     try testing.expectEqualStrings("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl", taken);
 }
 
-const Ticker = struct {
-    loop: *vaxis.Loop(Event),
+const StubPoster = struct {
     io: std.Io,
-    running: *std.atomic.Value(bool),
+    mutex: std.Io.Mutex = .init,
+    condition: std.Io.Condition = .init,
+    ticks: usize = 0,
+
+    fn post(self: *StubPoster) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.ticks += 1;
+        self.condition.broadcast(self.io);
+    }
+
+    fn waitForTicks(self: *StubPoster, ticks: usize) !void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        while (self.ticks < ticks) {
+            try self.condition.waitTimeout(self.io, &self.mutex, .{ .duration = .{ .raw = std.Io.Duration.fromSeconds(5), .clock = .awake } });
+        }
+    }
+
+    fn idleFor(self: *StubPoster, duration: std.Io.Duration) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.condition.waitTimeout(self.io, &self.mutex, .{ .duration = .{ .raw = duration, .clock = .awake } }) catch {};
+    }
 };
 
-/// Posts a tick every 80 ms so the spinner advances while the agent works.
-fn tickLoop(ticker: *Ticker) void {
-    while (ticker.running.load(.acquire)) {
-        ticker.loop.postEvent(.tick) catch return;
-        ticker.io.sleep(.fromMilliseconds(80), .awake) catch {};
-    }
+test "the ticker posts ticks only while the agent works" {
+    var stub: StubPoster = .{ .io = testing.io };
+    var ticker: Ticker(*StubPoster) = .{
+        .io = testing.io,
+        .poster = &stub,
+        .post = StubPoster.post,
+        .interval = .fromMilliseconds(2),
+    };
+    try ticker.start();
+    defer ticker.stop();
+
+    // While idle the thread waits on the condition and posts nothing.
+    stub.idleFor(.fromMilliseconds(30));
+    try testing.expectEqual(@as(usize, 0), stub.ticks);
+
+    ticker.setWorking(true);
+    try stub.waitForTicks(2);
+
+    ticker.setWorking(false);
+    const ticks = stub.ticks;
+    stub.idleFor(.fromMilliseconds(30));
+    try testing.expectEqual(ticks, stub.ticks);
 }
