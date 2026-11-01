@@ -117,7 +117,7 @@ fn buildLines(arena: std.mem.Allocator, transcript: *const transcripts.Transcrip
                 } } };
                 try lines.append(arena, .{ .style = style, .full = true });
                 const params = try paramsText(arena, tool);
-                const first = try joinText(arena, &.{ tool.name, " ", params });
+                const first = try std.fmt.allocPrint(arena, "{s} {s}", .{ tool.name, params });
                 const elapsed = if (tool.elapsed_ns) |nanos| try elapsedText(arena, nanos) else "";
                 try appendWrapped(arena, &lines, first, style, 1, width -| 2, true);
                 if (lines.items.len > 0) {
@@ -135,7 +135,7 @@ fn buildLines(arena: std.mem.Allocator, transcript: *const transcripts.Transcrip
                     // One padding cell stays free on the right of the block.
                     const edge = width -| 1;
                     if (used + span < edge) {
-                        first_line.text = try joinText(arena, &.{ first_line.text, try spaces(arena, edge - used - span), elapsed });
+                        first_line.text = try std.fmt.allocPrint(arena, "{s}{s: >[2]}", .{ first_line.text, elapsed, edge - used });
                     }
                 }
                 if (tool.state != .running and tool.display.len > 0) {
@@ -171,12 +171,6 @@ fn columns(text: []const u8) u16 {
     return vaxis.gwidth.gwidth(text, .wcwidth);
 }
 
-fn spaces(arena: std.mem.Allocator, count: u16) ![]const u8 {
-    const buffer = try arena.alloc(u8, count);
-    @memset(buffer, ' ');
-    return buffer;
-}
-
 fn drawLine(win: vaxis.Window, row: u16, line: Line) !void {
     if (line.full and line.style.bg != .default) {
         var col: u16 = 0;
@@ -204,7 +198,7 @@ fn drawBorders(win: vaxis.Window, arena: std.mem.Allocator, top: u16, bottom: u1
     try fillRow(win, top, "─", .{});
     win.writeCell(1, top, .{ .char = .{ .grapheme = " ", .width = 1 } });
     const frame = spinner_frames[(status.spinner_frame % 10) * 3 ..][0..3];
-    const label = try joinText(arena, &.{ frame, " Working " });
+    const label = try std.fmt.allocPrint(arena, "{s} Working ", .{frame});
     var segment = [_]vaxis.Segment{.{ .text = label }};
     _ = win.print(&segment, .{ .row_offset = top, .col_offset = 2, .wrap = .none });
 }
@@ -236,7 +230,7 @@ fn drawEditor(win: vaxis.Window, editor: *editors.Editor, arena: std.mem.Allocat
 
 fn drawFooter(win: vaxis.Window, arena: std.mem.Allocator, status: Status) !void {
     const row = win.height - 1;
-    const left = try joinText(arena, &.{ status.model, " · ", status.cwd });
+    const left = try std.fmt.allocPrint(arena, "{s} · {s}", .{ status.model, status.cwd });
     var left_segment = [_]vaxis.Segment{.{ .text = left }};
     _ = win.print(&left_segment, .{ .row_offset = row, .wrap = .none });
 
@@ -259,7 +253,7 @@ fn paramsText(arena: std.mem.Allocator, tool: transcripts.Tool) ![]const u8 {
     if (std.mem.eql(u8, tool.name, "bash")) {
         const command = jsonString(object, "command") orelse "";
         const cwd = jsonString(object, "cwd") orelse "";
-        return joinText(arena, &.{ command, " (", cwd, ")" });
+        return std.fmt.allocPrint(arena, "{s} ({s})", .{ command, cwd });
     }
     if (std.mem.eql(u8, tool.name, "write")) return jsonString(object, "path") orelse "";
 
@@ -280,10 +274,7 @@ fn paramsText(arena: std.mem.Allocator, tool: transcripts.Tool) ![]const u8 {
         },
         else => {},
     };
-    if (changes > 0) {
-        var digits: [20]u8 = undefined;
-        return joinText(arena, &.{ names.items, " (", decimal(&digits, changes), " change(s))" });
-    }
+    if (changes > 0) return std.fmt.allocPrint(arena, "{s} ({d} change(s))", .{ names.items, changes });
     return names.items;
 }
 
@@ -562,30 +553,10 @@ fn joinText(arena: std.mem.Allocator, parts: []const []const u8) ![]const u8 {
     return std.mem.concat(arena, u8, parts);
 }
 
-/// Seconds with two decimals, formatted by hand so no formatting writer runs
-/// while cells are being drawn.
+/// Seconds with two decimals.
 fn elapsedText(arena: std.mem.Allocator, nanos: u64) ![]const u8 {
     const centis = (nanos + 5_000_000) / 10_000_000;
-    var whole: [20]u8 = undefined;
-    var fraction: [2]u8 = undefined;
-    fraction[0] = '0' + @as(u8, @intCast((centis / 10) % 10));
-    fraction[1] = '0' + @as(u8, @intCast(centis % 10));
-    return joinText(arena, &.{ decimal(&whole, centis / 100), ".", &fraction, "s" });
-}
-
-fn decimal(buffer: []u8, value: u64) []const u8 {
-    var index = buffer.len;
-    var remaining = value;
-    if (remaining == 0) {
-        buffer[index - 1] = '0';
-        return buffer[index - 1 ..];
-    }
-    while (remaining > 0) {
-        index -= 1;
-        buffer[index] = '0' + @as(u8, @intCast(remaining % 10));
-        remaining /= 10;
-    }
-    return buffer[index..];
+    return std.fmt.allocPrint(arena, "{d}.{d:0>2}s", .{ centis / 100, centis % 100 });
 }
 
 /// Rows the transcript can scroll up, given the current window and prompt height.
@@ -633,7 +604,7 @@ fn ellipsize(arena: std.mem.Allocator, text: []const u8, width: u16) ![]const u8
         used += glyph_width;
         cut += bytes.len;
     }
-    return joinText(arena, &.{ line[0..cut], "…" });
+    return std.mem.concat(arena, u8, &.{ line[0..cut], "…" });
 }
 
 test "a long tool display is capped at fifteen lines" {
