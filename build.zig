@@ -1,6 +1,6 @@
 const std = @import("std");
 
-/// Test roots: each file runs its own tests and the tests of the modules it imports.
+/// Test roots: each file runs its own tests and the tests of the files it references.
 const test_roots = [_][]const u8{
     "src/tools.zig",
     "src/agent.zig",

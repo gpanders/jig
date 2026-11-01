@@ -3,9 +3,9 @@ const vaxis = @import("vaxis");
 
 const agent = @import("agent.zig");
 const editors = @import("editor.zig");
-const render = @import("render.zig");
 const transcripts = @import("transcript.zig");
 const tools = @import("tools.zig");
+const view = @import("view.zig");
 
 const Provider = @import("provider.zig").Provider;
 
@@ -158,20 +158,19 @@ pub fn run(
     var editor = editors.Editor.init(gpa);
     defer editor.deinit();
 
-    var frame = render.Frame.init(gpa);
-    defer frame.deinit();
-
     var agent_state = agent.Agent.init(gpa, io, provider, &abort, system_prompt);
     defer agent_state.deinit();
 
     var key_arena_state = std.heap.ArenaAllocator.init(gpa);
     defer key_arena_state.deinit();
 
-    var scroll: render.Scroll = .{};
+    var view_state: view.root.View = .init(gpa, io, &transcript, &editor);
+    defer view_state.deinit();
+    view_state.model = model;
+    view_state.cwd = cwd;
+
     var paste = PasteBuffer.init(gpa);
     defer paste.deinit();
-    var spinner: usize = 0;
-    var working = false;
     var worker: ?std.Thread = null;
     var sink: Sink = .{ .loop = &loop, .gpa = gpa };
 
@@ -201,7 +200,7 @@ pub fn run(
             switch (event) {
                 .key_press => |key| {
                     const action = Action.forKey(key, .{
-                        .working = working,
+                        .working = view_state.working,
                         .has_text = !editor.isEmpty(),
                     });
 
@@ -214,21 +213,20 @@ pub fn run(
                                 const prompt = try editor.expanded(gpa);
                                 const display = try editor.take();
                                 try transcript.items.append(gpa, .{ .user = display });
-                                working = true;
-                                spinner = 0;
-                                scroll = .{};
+                                view_state.setWorking(true);
+                                view_state.toBottom();
                                 abort.reset();
                                 worker = std.Thread.spawn(.{}, workerRun, .{ &agent_state, &sink, prompt }) catch |err| blk: {
                                     gpa.free(prompt);
-                                    working = false;
+                                    view_state.setWorking(false);
                                     try transcript.items.append(gpa, .{ .notice = .{ .level = .err, .text = try gpa.dupe(u8, @errorName(err)) } });
                                     break :blk null;
                                 };
                             }
                         },
                         .insert_newline => try editor.newline(),
-                        .page_up => scroll.up(scroll.viewport),
-                        .page_down => scroll.down(scroll.viewport),
+                        .page_up => view_state.pageUp(),
+                        .page_down => view_state.pageDown(),
                         .none => {
                             _ = key_arena_state.reset(.retain_capacity);
                             try editKey(&editor, key, key_arena_state.allocator(), vx.window().width);
@@ -236,8 +234,8 @@ pub fn run(
                     }
                 },
                 .mouse => |mouse| switch (mouse.button) {
-                    .wheel_up => scroll.up(3),
-                    .wheel_down => scroll.down(3),
+                    .wheel_up => view_state.scrollUp(3),
+                    .wheel_down => view_state.scrollDown(3),
                     else => {},
                 },
                 .winsize => |size| try vx.resize(gpa, tty.writer(), size),
@@ -245,7 +243,7 @@ pub fn run(
                 .paste_start, .paste_end => {},
                 .agent => |agent_event| {
                     if (agent_event == .run_end) {
-                        working = false;
+                        view_state.setWorking(false);
                         if (worker) |thread| {
                             thread.join();
                             worker = null;
@@ -254,22 +252,14 @@ pub fn run(
                         transcript.apply(agent_event);
                     }
                 },
-                .tick => {
-                    if (working) spinner +%= 1;
-                },
+                .tick => view_state.tick(),
             }
         }
 
         // One redraw when the paste ends instead of one per pasted character.
         if (paste.active) continue;
 
-        const status: render.Status = .{
-            .working = working,
-            .spinner_frame = spinner,
-            .model = model,
-            .cwd = cwd,
-        };
-        try render.draw(&frame, vx.window(), &transcript, &editor, status, &scroll);
+        try view_state.render(vx.window());
         try vx.render(tty.writer());
     }
 }
