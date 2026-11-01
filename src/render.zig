@@ -22,6 +22,8 @@ pub const Status = struct {
 /// Rows scrolled up from the newest output; zero follows new output.
 pub const Scroll = struct {
     offset: usize = 0,
+    /// Rows rendered last frame, used to keep a scrolled-up view in place.
+    last_total: usize = 0,
 
     pub fn up(self: *Scroll, rows: usize, max_offset: usize) void {
         self.offset = @min(self.offset + rows, max_offset);
@@ -69,7 +71,10 @@ pub fn draw(
     const lines = try buildLines(arena, transcript, win.width);
     const total: usize = lines.len;
     const hidden = total -| viewport;
+    // A view that the user scrolled up keeps its rows when output arrives.
+    if (scroll.offset > 0) scroll.offset = @min(scroll.offset + (total -| scroll.last_total), hidden);
     if (scroll.offset > hidden) scroll.offset = hidden;
+    scroll.last_total = total;
     const first = hidden - scroll.offset;
     for (lines[first..@min(total, first + viewport)], 0..) |line, row| {
         try drawLine(win, @intCast(row), line);
@@ -134,13 +139,13 @@ fn buildLines(arena: std.mem.Allocator, transcript: *const transcripts.Transcrip
                     }
                 }
                 if (tool.state != .running and tool.display.len > 0) {
-                    try appendWrapped(arena, &lines, tool.display, style, 1, width -| 2, true);
+                    try appendWrapped(arena, &lines, firstLines(tool.display, 15), style, 1, width -| 2, true);
                 }
                 try lines.append(arena, .{ .style = style, .full = true });
             },
             .notice => |notice| {
                 const style: Style = .{ .fg = .{ .index = if (notice.level == .err) 1 else 3 } };
-                try appendWrapped(arena, &lines, notice.text, style, 0, width, true);
+                try lines.append(arena, .{ .text = try ellipsize(arena, notice.text, width), .style = style });
             },
         }
     }
@@ -233,7 +238,7 @@ fn drawBorders(win: vaxis.Window, arena: std.mem.Allocator, top: u16, bottom: u1
     try fillRow(win, top, "─", .{});
     win.writeCell(1, top, .{ .char = .{ .grapheme = " ", .width = 1 } });
     const frame = spinner_frames[(status.spinner_frame % 10) * 3 ..][0..3];
-    const label = try joinText(arena, &.{ frame, " Working" });
+    const label = try joinText(arena, &.{ frame, " Working " });
     var segment = [_]vaxis.Segment{.{ .text = label }};
     _ = win.print(&segment, .{ .row_offset = top, .col_offset = 2, .wrap = .none });
 }
@@ -641,4 +646,100 @@ pub fn viewportRows(editor: *editors.Editor, win: vaxis.Window) u16 {
     defer arena_state.deinit();
     const prompt_rows = @min(editor.height(arena_state.allocator(), win.width) catch 1, win.height -| 3);
     return win.height -| (3 + prompt_rows);
+}
+
+/// First `max` lines of a text, so a long tool output cannot fill the transcript.
+fn firstLines(text: []const u8, max: usize) []const u8 {
+    var seen: usize = 0;
+    for (text, 0..) |byte, index| {
+        if (byte == '\n') {
+            seen += 1;
+            if (seen == max) return text[0..index];
+        }
+    }
+    return text;
+}
+
+/// One line of at most `width` columns, ending in an ellipsis when cut.
+fn ellipsize(arena: std.mem.Allocator, text: []const u8, width: u16) ![]const u8 {
+    const single = std.mem.indexOfScalar(u8, text, '\n') orelse text.len;
+    const line = text[0..single];
+    if (columns(line) <= width) return line;
+    var cut: usize = 0;
+    var used: u16 = 0;
+    var iter = vaxis.unicode.graphemeIterator(line);
+    while (iter.next()) |grapheme| {
+        const bytes = grapheme.bytes(line);
+        const glyph_width = vaxis.gwidth.gwidth(bytes, .wcwidth);
+        if (used + glyph_width + 1 > width) break;
+        used += glyph_width;
+        cut += bytes.len;
+    }
+    return joinText(arena, &.{ line[0..cut], "…" });
+}
+
+test "a long tool display is capped at fifteen lines" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var draw_state: Draw = undefined;
+    try draw_state.init(30, 20);
+    defer draw_state.deinit();
+    var display: std.ArrayList(u8) = .empty;
+    for (0..20) |line| {
+        try display.print(arena, "line {d}\n", .{line});
+    }
+    draw_state.tool("bash", "{\"command\":\"seq 20\",\"timeout\":10,\"cwd\":\".\"}", .ok, display.items, null);
+
+    try draw_state.redraw();
+
+    var seen: usize = 0;
+    var row: u16 = 0;
+    while (row < 30) : (row += 1) {
+        const text = try draw_state.fixture.row(row, arena);
+        if (std.mem.indexOf(u8, text, "line ") != null) seen += 1;
+    }
+    try testing.expectEqual(@as(usize, 15), seen);
+}
+
+test "a notice stays on one line and ends in an ellipsis" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var draw_state: Draw = undefined;
+    try draw_state.init(12, 20);
+    defer draw_state.deinit();
+    draw_state.notice(.err, "a very long error message that will not fit\nand a second line");
+
+    try draw_state.redraw();
+
+    const row = try draw_state.fixture.row(0, arena);
+    try testing.expect(std.mem.endsWith(u8, row, "…"));
+    try testing.expect(std.mem.indexOf(u8, try draw_state.fixture.row(1, arena), "second") == null);
+}
+
+test "a scrolled up view keeps its rows when new output arrives" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var draw_state: Draw = undefined;
+    try draw_state.init(8, 20);
+    defer draw_state.deinit();
+    draw_state.assistant("one");
+    draw_state.assistant("two");
+    draw_state.assistant("three");
+    try draw_state.redraw();
+
+    draw_state.scroll.up(1, 10);
+    try draw_state.redraw();
+    const before = draw_state.scroll.offset;
+    try testing.expectEqual(@as(usize, 1), before);
+
+    draw_state.assistant("four");
+    try draw_state.redraw();
+    try testing.expect(draw_state.scroll.offset > before);
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "one"));
 }

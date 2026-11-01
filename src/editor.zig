@@ -81,8 +81,10 @@ pub const Editor = struct {
 
     pub fn endOfLine(self: *Editor, arena: std.mem.Allocator, width: usize) !void {
         const wrapped = try self.rows(arena, width);
-        const row = rowOf(wrapped, self.cursor);
-        self.cursor = wrapped[row].end;
+        const line = wrapped[rowOf(wrapped, self.cursor)];
+        const text = self.text.items;
+        // A soft-wrapped row ends where the next row starts, so stop on its last grapheme.
+        self.cursor = if (line.end < text.len and text[line.end] != 0x0a) previousBoundary(text, line.end) else line.end;
     }
 
     pub fn up(self: *Editor, arena: std.mem.Allocator, width: usize) !void {
@@ -315,4 +317,17 @@ test "take returns the text and clears the buffer" {
     try testing.expectEqualStrings("hello", taken);
     try testing.expect(editor.isEmpty());
     try testing.expectEqual(@as(usize, 0), editor.cursor);
+}
+
+test "end stops at the last grapheme of a soft-wrapped row" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var editor = Editor.init(testing.allocator);
+    defer editor.deinit();
+    try editor.insert("one two three");
+
+    editor.cursor = 2;
+    try editor.endOfLine(arena, 7);
+    try testing.expectEqual(@as(usize, 3), editor.cursor);
 }
