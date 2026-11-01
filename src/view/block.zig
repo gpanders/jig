@@ -26,8 +26,22 @@ fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Er
 }
 
 pub fn draw(self: *const Block, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-    _ = ctx;
-    return vxfw.Surface.empty(self.widget());
+    const width = ctx.max.width orelse return vxfw.Surface.empty(self.widget());
+    const inner = width -| 2;
+    const child = try self.child.draw(ctx.withConstraints(
+        .{ .width = inner, .height = 0 },
+        .{ .width = inner, .height = null },
+    ));
+    const children = try ctx.arena.alloc(vxfw.SubSurface, 1);
+    children[0] = .{ .origin = .{ .row = 1, .col = 1 }, .surface = child };
+    const surface = try vxfw.Surface.initWithChildren(
+        ctx.arena,
+        self.widget(),
+        .{ .width = width, .height = child.size.height + 2 },
+        children,
+    );
+    @memset(surface.buffer, .{ .style = self.style });
+    return surface;
 }
 
 test "the block fills the width with its background and insets the child" {
@@ -49,6 +63,9 @@ test "the block fills the width with its background and insets the child" {
     try testing.expectEqual(@as(u16, 3), surface.size.height);
     for (surface.buffer) |cell| try testing.expectEqual(@as(u8, 8), cell.style.bg.index);
     try testing.expectEqualStrings(" ", surface.readCell(0, 1).char.grapheme);
-    try testing.expectEqualStrings("h", surface.readCell(1, 1).char.grapheme);
-    try testing.expectEqualStrings("i", surface.readCell(2, 1).char.grapheme);
+    // the child is drawn inside the padding
+    const child = surface.children[0].surface;
+    try testing.expectEqual(@as(u16, 4), child.size.width);
+    try testing.expectEqualStrings("h", child.readCell(0, 0).char.grapheme);
+    try testing.expectEqualStrings("i", child.readCell(1, 0).char.grapheme);
 }
