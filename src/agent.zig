@@ -139,10 +139,7 @@ pub const Agent = struct {
             for (calls, 0..) |call, index| {
                 // The flag can be set between two calls, so it is checked before each one.
                 if (self.abort.load(.acquire)) {
-                    for (calls[index..]) |rest| {
-                        const skip = "not run: aborted by user";
-                        try self.recordResult(rest.id, skip, skip, true, null, sink);
-                    }
+                    try self.skipRemaining(calls[index..], sink);
                     sendNotice(self.gpa, sink, .interrupted, "interrupted");
                     return;
                 }
@@ -151,10 +148,7 @@ pub const Agent = struct {
                 const text = if (interrupted) "aborted by user" else output.text;
                 try self.recordResult(call.id, text, output.display, output.is_error or interrupted, output.elapsed_ns, sink);
                 if (interrupted) {
-                    for (calls[index + 1 ..]) |rest| {
-                        const skip = "not run: aborted by user";
-                        try self.recordResult(rest.id, skip, skip, true, null, sink);
-                    }
+                    try self.skipRemaining(calls[index + 1 ..], sink);
                     sendNotice(self.gpa, sink, .interrupted, "interrupted");
                     return;
                 }
@@ -171,6 +165,11 @@ pub const Agent = struct {
                 .text = try self.gpa.dupe(u8, result.text),
             } },
         });
+    }
+
+    fn skipRemaining(self: *Agent, calls: []const ToolCall, sink: Sink) !void {
+        const skip = "not run: aborted by user";
+        for (calls) |call| try self.recordResult(call.id, skip, skip, true, null, sink);
     }
 
     fn appendToolResult(self: *Agent, call_id: []const u8, text: []const u8) !void {
@@ -206,13 +205,7 @@ const Stream = struct {
     gpa: std.mem.Allocator,
     sink: Sink,
     text: std.ArrayList(u8) = .empty,
-    calls: std.ArrayList(OwnedCall) = .empty,
-
-    const OwnedCall = struct {
-        id: []const u8,
-        name: []const u8,
-        args_json: []const u8,
-    };
+    calls: std.ArrayList(ToolCall) = .empty,
 
     fn deinit(self: *Stream) void {
         self.text.deinit(self.gpa);
@@ -243,7 +236,7 @@ const Stream = struct {
 
     fn onCall(ctx: *anyopaque, call: ToolCall) void {
         const self: *Stream = @ptrCast(@alignCast(ctx));
-        const owned: OwnedCall = .{
+        const owned: ToolCall = .{
             .id = self.gpa.dupe(u8, call.id) catch return,
             .name = self.gpa.dupe(u8, call.name) catch return,
             .args_json = self.gpa.dupe(u8, call.args_json) catch return,
@@ -261,14 +254,9 @@ const Stream = struct {
         return try self.text.toOwnedSlice(self.gpa);
     }
 
-    /// Hands the streamed calls to the history; the copies live for the history.
+    /// Hands the streamed calls to the history.
     fn takeCalls(self: *Stream) ![]const ToolCall {
-        const list = try self.gpa.alloc(ToolCall, self.calls.items.len);
-        for (self.calls.items, 0..) |call, index| {
-            list[index] = .{ .id = call.id, .name = call.name, .args_json = call.args_json };
-        }
-        self.calls.clearRetainingCapacity();
-        return list;
+        return self.calls.toOwnedSlice(self.gpa);
     }
 };
 
