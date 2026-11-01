@@ -35,62 +35,27 @@ const Watch = struct {
     abort: *const std.atomic.Value(bool),
     start: std.Io.Timestamp,
     timeout_ns: i96,
-    killed: std.atomic.Value(Killed) = .init(.none),
+    /// Written only by the watcher; the caller reads it after join.
+    killed: Killed = .none,
     done: std.atomic.Value(bool) = .init(false),
 };
 
 fn watch(w: *Watch) void {
     while (!w.done.load(.acquire)) {
-        const expired = w.start.untilNow(w.io, .awake).nanoseconds >= w.timeout_ns;
-        if (w.abort.load(.acquire)) {
-            if (w.killed.load(.acquire) == .none) w.killed.store(.aborted, .release);
-            os.killGroup(w.pid);
-        } else if (expired) {
-            if (w.killed.load(.acquire) == .none) w.killed.store(.timed_out, .release);
-            os.killGroup(w.pid);
+        if (w.killed == .none) {
+            const expired = w.start.untilNow(w.io, .awake).nanoseconds >= w.timeout_ns;
+            w.killed = if (w.abort.load(.acquire)) .aborted else if (expired) .timed_out else .none;
         }
+        // Keep killing until the group is gone, so a stuck wait also ends.
+        if (w.killed != .none) os.killGroup(w.pid);
         std.Io.sleep(w.io, .fromMilliseconds(50), .awake) catch {};
     }
 }
 
-/// Keeps a bounded tail of the output in memory.
-const Tail = struct {
-    buffer: std.ArrayList(u8) = .empty,
-
-    fn write(self: *Tail, arena: std.mem.Allocator, data: []const u8) void {
-        self.buffer.appendSlice(arena, data) catch return;
-        const limit = 4 * tools.max_output_bytes;
-        if (self.buffer.items.len <= limit) return;
-        const window = self.buffer.items[self.buffer.items.len - tools.max_output_bytes ..];
-        const cut = if (std.mem.indexOfScalar(u8, window, '\n')) |index|
-            self.buffer.items.len - tools.max_output_bytes + index + 1
-        else
-            limit;
-        self.buffer.replaceRange(arena, 0, cut, &.{}) catch {};
-    }
-
-    fn render(self: *Tail) []const u8 {
-        var data = self.buffer.items;
-        if (data.len > tools.max_output_bytes) data = data[data.len - tools.max_output_bytes ..];
-        if (data.len > 0 and data[data.len - 1] == '\n') data = data[0 .. data.len - 1];
-        return lastLines(data, tools.max_output_lines);
-    }
-};
-
 fn lastLines(text: []const u8, max: usize) []const u8 {
-    var start = text.len;
-    var seen: usize = 0;
-    while (start > 0) {
-        start -= 1;
-        if (text[start] == '\n') {
-            seen += 1;
-            if (seen == max) {
-                start += 1;
-                break;
-            }
-        }
-    }
-    return text[start..];
+    var end = text.len;
+    for (0..max) |_| end = std.mem.lastIndexOfScalar(u8, text[0..end], '\n') orelse return text;
+    return text[end + 1 ..];
 }
 
 fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
@@ -117,18 +82,23 @@ fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
     };
     const watcher = try std.Thread.spawn(.{}, watch, .{&watch_state});
 
-    var tail: Tail = .{};
+    var buffer: [2 * tools.max_output_bytes]u8 = undefined;
+    var length: usize = 0;
     var read_buffer: [4096]u8 = undefined;
     var reader = child.stdout.?.reader(ctx.io, &read_buffer);
-    var chunk: [64 * 1024]u8 = undefined;
     while (true) {
-        const size = try reader.interface.readSliceShort(&chunk);
+        if (length == buffer.len) {
+            const keep = buffer[buffer.len - tools.max_output_bytes ..];
+            std.mem.copyForwards(u8, buffer[0..keep.len], keep);
+            length = keep.len;
+        }
+        const size = try reader.interface.readSliceShort(buffer[length..]);
         if (size == 0) break;
-        tail.write(arena, chunk[0..size]);
+        length += size;
     }
 
     const term = try child.wait(ctx.io);
-    const killed = watch_state.killed.load(.acquire);
+    const killed = watch_state.killed;
     watch_state.done.store(true, .release);
     watcher.join();
 
@@ -147,32 +117,25 @@ fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
         },
     };
 
-    const output = tail.render();
+    var data: []const u8 = buffer[0..length];
+    if (data.len > tools.max_output_bytes) data = data[data.len - tools.max_output_bytes ..];
+    if (data.len > 0 and data[data.len - 1] == '\n') data = data[0 .. data.len - 1];
+    const output = lastLines(data, tools.max_output_lines);
     const text = if (output.len == 0) status else try std.fmt.allocPrint(arena, "{s}\n{s}", .{ output, status });
     return .{ .text = text, .display = lastLines(text, 15), .elapsed_ns = elapsed_ns };
 }
-
 const testing = std.testing;
 const support = @import("test_support.zig");
 
-fn bashJson(arena: std.mem.Allocator, command: []const u8, cwd: []const u8, timeout: u32) ![]const u8 {
-    var escaped: std.ArrayList(u8) = .empty;
-    for (command) |byte| switch (byte) {
-        '"' => try escaped.appendSlice(arena, "\\\""),
-        '\\' => try escaped.appendSlice(arena, "\\\\"),
-        else => try escaped.append(arena, byte),
-    };
-    return std.fmt.allocPrint(arena, "{{\"command\":\"{s}\",\"timeout\":{d},\"cwd\":\"{s}\"}}", .{ escaped.items, timeout, cwd });
+fn bash(dir: *support.Dir, command: []const u8, timeout: u32) tools.Result {
+    return dir.call("bash", .{ .command = command, .timeout = timeout, .cwd = dir.root });
 }
 
 test "bash reports a zero exit code" {
     var dir = try support.Dir.init();
     defer dir.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
 
-    const result = dir.call(arena, "bash", try bashJson(arena, "echo hi", dir.root, 10));
+    const result = bash(&dir, "echo hi", 10);
     try testing.expect(!result.is_error);
     try testing.expect(std.mem.startsWith(u8, result.text, "hi\n[exit code 0, elapsed "));
     _ = try support.expectStatus(result.text, "[exit code 0, elapsed ");
@@ -182,11 +145,8 @@ test "bash reports a zero exit code" {
 test "bash reports a non-zero exit code as a normal result" {
     var dir = try support.Dir.init();
     defer dir.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
 
-    const result = dir.call(arena, "bash", try bashJson(arena, "exit 3", dir.root, 10));
+    const result = bash(&dir, "exit 3", 10);
     try testing.expect(!result.is_error);
     _ = try support.expectStatus(result.text, "[exit code 3, elapsed ");
 }
@@ -194,11 +154,8 @@ test "bash reports a non-zero exit code as a normal result" {
 test "bash merges stderr into the output" {
     var dir = try support.Dir.init();
     defer dir.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
 
-    const result = dir.call(arena, "bash", try bashJson(arena, "echo out; echo err 1>&2", dir.root, 10));
+    const result = bash(&dir, "echo out; echo err 1>&2", 10);
     try testing.expect(!result.is_error);
     try testing.expect(std.mem.indexOf(u8, result.text, "out\n") != null);
     try testing.expect(std.mem.indexOf(u8, result.text, "err\n") != null);
@@ -207,11 +164,8 @@ test "bash merges stderr into the output" {
 test "bash keeps the tail of a long output" {
     var dir = try support.Dir.init();
     defer dir.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
 
-    const result = dir.call(arena, "bash", try bashJson(arena, "seq 1 3000", dir.root, 20));
+    const result = bash(&dir, "seq 1 3000", 20);
     try testing.expect(!result.is_error);
     var it = std.mem.splitScalar(u8, result.text, '\n');
     try testing.expectEqualStrings("1001", it.next().?);
@@ -221,12 +175,8 @@ test "bash keeps the tail of a long output" {
 test "bash keeps a tail of one long line without newlines" {
     var dir = try support.Dir.init();
     defer dir.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
 
-    const command = "awk 'BEGIN{for(i=0;i<200000;i++)printf \"x\"}'";
-    const result = dir.call(arena, "bash", try bashJson(arena, command, dir.root, 20));
+    const result = bash(&dir, "awk 'BEGIN{for(i=0;i<200000;i++)printf \"x\"}'", 20);
     try testing.expect(!result.is_error);
     _ = try support.expectStatus(result.text, "[exit code 0, elapsed ");
     try testing.expect(result.text.len > 40 * 1024);
@@ -236,38 +186,31 @@ test "bash keeps a tail of one long line without newlines" {
 test "bash runs in the requested cwd" {
     var dir = try support.Dir.init();
     defer dir.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const sub = try dir.path(arena, "sub");
-    _ = try dir.write(arena, "sub/keep.txt", "x");
+    const sub = try dir.path("sub");
+    _ = try dir.write("sub/keep.txt", "x");
 
-    const result = dir.call(arena, "bash", try bashJson(arena, "pwd", sub, 10));
+    const result = bash(&dir, "pwd", 10);
+    const in_sub = dir.call("bash", .{ .command = "pwd", .timeout = @as(u32, 10), .cwd = sub });
     try testing.expect(!result.is_error);
-    try testing.expect(std.mem.startsWith(u8, result.text, sub));
+    try testing.expect(!in_sub.is_error);
+    try testing.expect(std.mem.startsWith(u8, in_sub.text, sub));
 }
 
 test "bash reports a missing cwd as an error" {
     var dir = try support.Dir.init();
     defer dir.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const missing = try dir.path(arena, "nope");
+    const missing = try dir.path("nope");
 
-    const result = dir.call(arena, "bash", try bashJson(arena, "pwd", missing, 10));
+    const result = dir.call("bash", .{ .command = "pwd", .timeout = @as(u32, 10), .cwd = missing });
     try testing.expect(result.is_error);
 }
 
 test "bash timeout kills the command and reports it" {
     var dir = try support.Dir.init();
     defer dir.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
 
     const started = std.Io.Clock.awake.now(testing.io);
-    const result = dir.call(arena, "bash", try bashJson(arena, "sleep 30", dir.root, 1));
+    const result = bash(&dir, "sleep 30", 1);
     const wall: f64 = @as(f64, @floatFromInt(started.untilNow(testing.io, .awake).nanoseconds)) / std.time.ns_per_s;
 
     try testing.expect(!result.is_error);
@@ -278,12 +221,9 @@ test "bash timeout kills the command and reports it" {
 test "bash timeout holds while the output never stops" {
     var dir = try support.Dir.init();
     defer dir.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
 
     const started = std.Io.Clock.awake.now(testing.io);
-    const result = dir.call(arena, "bash", try bashJson(arena, "yes", dir.root, 1));
+    const result = bash(&dir, "yes", 1);
     const wall: f64 = @as(f64, @floatFromInt(started.untilNow(testing.io, .awake).nanoseconds)) / std.time.ns_per_s;
 
     try testing.expect(!result.is_error);
@@ -294,18 +234,13 @@ test "bash timeout holds while the output never stops" {
 test "bash timeout kills a backgrounded child" {
     var dir = try support.Dir.init();
     defer dir.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
 
-    const command = "sleep 30 & echo $! > child.pid; wait";
-    const result = dir.call(arena, "bash", try bashJson(arena, command, dir.root, 1));
+    const result = bash(&dir, "sleep 30 & echo $! > child.pid; wait", 1);
     _ = try support.expectStatus(result.text, "[timed out after 1s, killed, elapsed ");
 
-    const check = try std.fmt.allocPrint(arena, "cd '{s}' && (kill -0 $(cat child.pid) 2>/dev/null && echo alive || echo gone)", .{dir.root});
     var gone = false;
     for (0..40) |_| {
-        const probe = dir.call(arena, "bash", try bashJson(arena, check, dir.root, 10));
+        const probe = bash(&dir, "kill -0 $(cat child.pid) 2>/dev/null && echo alive || echo gone", 10);
         if (std.mem.indexOf(u8, probe.text, "gone") != null) {
             gone = true;
             break;
@@ -318,11 +253,8 @@ test "bash timeout kills a backgrounded child" {
 test "bash elapsed time is measured" {
     var dir = try support.Dir.init();
     defer dir.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
 
-    const result = dir.call(arena, "bash", try bashJson(arena, "sleep 0.3", dir.root, 10));
+    const result = bash(&dir, "sleep 0.3", 10);
     try testing.expect(!result.is_error);
     const elapsed = try support.expectStatus(result.text, "[exit code 0, elapsed ");
     try testing.expect(elapsed >= 0.25);
@@ -335,15 +267,12 @@ test "bash elapsed time is measured" {
 test "bash interrupt stops the command within a second" {
     var dir = try support.Dir.init();
     defer dir.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
 
     const thread = try std.Thread.spawn(.{}, support.setFlagAfter, .{ &dir.abort, 300 });
     defer thread.join();
 
     const started = std.Io.Clock.awake.now(testing.io);
-    const result = dir.call(arena, "bash", try bashJson(arena, "sleep 30", dir.root, 60));
+    const result = bash(&dir, "sleep 30", 60);
     const wall: f64 = @as(f64, @floatFromInt(started.untilNow(testing.io, .awake).nanoseconds)) / std.time.ns_per_s;
 
     try testing.expect(!result.is_error);
@@ -354,15 +283,12 @@ test "bash interrupt stops the command within a second" {
 test "bash interrupt holds while the output never stops" {
     var dir = try support.Dir.init();
     defer dir.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
 
     const thread = try std.Thread.spawn(.{}, support.setFlagAfter, .{ &dir.abort, 300 });
     defer thread.join();
 
     const started = std.Io.Clock.awake.now(testing.io);
-    const result = dir.call(arena, "bash", try bashJson(arena, "yes", dir.root, 60));
+    const result = bash(&dir, "yes", 60);
     const wall: f64 = @as(f64, @floatFromInt(started.untilNow(testing.io, .awake).nanoseconds)) / std.time.ns_per_s;
 
     try testing.expect(!result.is_error);

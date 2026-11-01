@@ -29,24 +29,20 @@ fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
     const text = try std.fmt.allocPrint(arena, "wrote {d} bytes to {s}", .{ args.content.len, args.path });
     return .{ .text = text, .display = text };
 }
-
 const testing = std.testing;
 const support = @import("test_support.zig");
 
 test "write creates parent directories and overwrites" {
     var dir = try support.Dir.init();
     defer dir.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const path = try dir.path(arena, "a/b/c.txt");
+    const path = try dir.path("a/b/c.txt");
 
-    const created = dir.call(arena, "write", try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\",\"content\":\"hi\"}}", .{path}));
+    const created = dir.call("write", .{ .path = path, .content = "hi" });
     try testing.expect(!created.is_error);
-    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "wrote 2 bytes to {s}", .{path}), created.text);
-    try testing.expectEqualStrings("hi", try dir.read(arena, "a/b/c.txt"));
+    try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "wrote 2 bytes to {s}", .{path}), created.text);
+    try testing.expectEqualStrings("hi", try dir.read("a/b/c.txt"));
 
-    const overwritten = dir.call(arena, "write", try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\",\"content\":\"yo\"}}", .{path}));
+    const overwritten = dir.call("write", .{ .path = path, .content = "yo" });
     try testing.expect(!overwritten.is_error);
-    try testing.expectEqualStrings("yo", try dir.read(arena, "a/b/c.txt"));
+    try testing.expectEqualStrings("yo", try dir.read("a/b/c.txt"));
 }

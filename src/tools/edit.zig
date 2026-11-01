@@ -46,8 +46,8 @@ pub const Args = struct {
 
 const Plan = struct {
     path: []const u8,
-    data: []const u8,
-    changes: []const Change,
+    content: []const u8,
+    count: usize,
 };
 
 fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
@@ -77,28 +77,23 @@ fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
             }
         }
 
-        try plans.append(arena, .{ .path = file.path, .data = data, .changes = file.changes });
+        var content: std.ArrayList(u8) = .empty;
+        try content.appendSlice(arena, data);
+        const sorted = try arena.dupe(Change, file.changes);
+        std.mem.sort(Change, sorted, {}, struct {
+            fn higher(_: void, a: Change, b: Change) bool {
+                return a.pos > b.pos;
+            }
+        }.higher);
+        for (sorted) |change| try content.replaceRange(arena, change.pos, change.old.len, change.new);
+
+        try plans.append(arena, .{ .path = file.path, .content = content.items, .count = file.changes.len });
     }
 
     var out: std.ArrayList(u8) = .empty;
     for (plans.items) |plan| {
-        var content: std.ArrayList(u8) = .empty;
-        try content.appendSlice(arena, plan.data);
-
-        const order = try arena.alloc(usize, plan.changes.len);
-        for (order, 0..) |*slot, i| slot.* = i;
-        std.mem.sort(usize, order, plan.changes, struct {
-            fn lessThan(changes: []const Change, a: usize, b: usize) bool {
-                return changes[a].pos > changes[b].pos;
-            }
-        }.lessThan);
-        for (order) |index| {
-            const change = plan.changes[index];
-            try content.replaceRange(arena, change.pos, change.old.len, change.new);
-        }
-
-        try cwd.writeFile(ctx.io, .{ .sub_path = plan.path, .data = content.items });
-        try out.print(arena, "edited {s}: {d} change(s)\n", .{ plan.path, plan.changes.len });
+        try cwd.writeFile(ctx.io, .{ .sub_path = plan.path, .data = plan.content });
+        try out.print(arena, "edited {s}: {d} change(s)\n", .{ plan.path, plan.count });
     }
 
     if (out.items.len > 0) out.items.len -= 1;
@@ -109,155 +104,131 @@ fn fail(ctx: tools.Context, arena: std.mem.Allocator, comptime fmt: []const u8, 
     if (ctx.message) |slot| slot.* = std.fmt.allocPrint(arena, fmt, args) catch null;
     return error.InvalidChange;
 }
-
 const testing = std.testing;
 const support = @import("test_support.zig");
-
-fn editJson(arena: std.mem.Allocator, path: []const u8, changes: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(arena, "{{\"files\":[{{\"path\":\"{s}\",\"changes\":[{s}]}}]}}", .{ path, changes });
-}
 
 test "edit replaces bytes at a position" {
     var dir = try support.Dir.init();
     defer dir.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const path = try dir.write(arena, "f.txt", "hello world");
+    const path = try dir.write("f.txt", "hello world");
 
-    const result = dir.call(arena, "edit", try editJson(arena, path, "{\"pos\":6,\"old\":\"world\",\"new\":\"there\"}"));
+    const changes = &.{.{ .pos = @as(u32, 6), .old = "world", .new = "there" }};
+    const result = dir.call("edit", .{ .files = &.{.{ .path = path, .changes = changes }} });
     try testing.expect(!result.is_error);
-    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "edited {s}: 1 change(s)", .{path}), result.text);
-    try testing.expectEqualStrings("hello there", try dir.read(arena, "f.txt"));
+    try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "edited {s}: 1 change(s)", .{path}), result.text);
+    try testing.expectEqualStrings("hello there", try dir.read("f.txt"));
 }
 
 test "edit applies several changes from the original positions" {
     var dir = try support.Dir.init();
     defer dir.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const path = try dir.write(arena, "f.txt", "abcdef");
+    const path = try dir.write("f.txt", "abcdef");
 
-    const changes = "{\"pos\":0,\"old\":\"ab\",\"new\":\"XY\"},{\"pos\":4,\"old\":\"ef\",\"new\":\"Z\"}";
-    const result = dir.call(arena, "edit", try editJson(arena, path, changes));
+    const changes = &.{
+        .{ .pos = @as(u32, 0), .old = "ab", .new = "XY" },
+        .{ .pos = @as(u32, 4), .old = "ef", .new = "Z" },
+    };
+    const result = dir.call("edit", .{ .files = &.{.{ .path = path, .changes = changes }} });
     try testing.expect(!result.is_error);
-    try testing.expectEqualStrings("XYcdZ", try dir.read(arena, "f.txt"));
+    try testing.expectEqualStrings("XYcdZ", try dir.read("f.txt"));
 }
 
 test "edit inserts with an empty old at start, middle and end" {
     var dir = try support.Dir.init();
     defer dir.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const path = try dir.write(arena, "ins.txt", "abc");
+    const path = try dir.write("ins.txt", "abc");
 
-    const changes = "{\"pos\":1,\"old\":\"\",\"new\":\"X\"},{\"pos\":0,\"old\":\"\",\"new\":\"0\"},{\"pos\":3,\"old\":\"\",\"new\":\"Z\"}";
-    const result = dir.call(arena, "edit", try editJson(arena, path, changes));
+    const changes = &.{
+        .{ .pos = @as(u32, 1), .old = "", .new = "X" },
+        .{ .pos = @as(u32, 0), .old = "", .new = "0" },
+        .{ .pos = @as(u32, 3), .old = "", .new = "Z" },
+    };
+    const result = dir.call("edit", .{ .files = &.{.{ .path = path, .changes = changes }} });
     try testing.expect(!result.is_error);
-    try testing.expectEqualStrings("0aXbcZ", try dir.read(arena, "ins.txt"));
+    try testing.expectEqualStrings("0aXbcZ", try dir.read("ins.txt"));
 }
 
 test "edit mismatch reports the found text and writes nothing" {
     var dir = try support.Dir.init();
     defer dir.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const path = try dir.write(arena, "f.txt", "hello world");
+    const path = try dir.write("f.txt", "hello world");
 
-    const result = dir.call(arena, "edit", try editJson(arena, path, "{\"pos\":6,\"old\":\"there\",\"new\":\"x\"}"));
+    const changes = &.{.{ .pos = @as(u32, 6), .old = "there", .new = "x" }};
+    const result = dir.call("edit", .{ .files = &.{.{ .path = path, .changes = changes }} });
     try testing.expect(result.is_error);
     try testing.expect(std.mem.indexOf(u8, result.text, path) != null);
     try testing.expect(std.mem.indexOf(u8, result.text, "change 1") != null);
     try testing.expect(std.mem.indexOf(u8, result.text, "does not match") != null);
     try testing.expect(std.mem.indexOf(u8, result.text, "\"world\"") != null);
-    try testing.expectEqualStrings("hello world", try dir.read(arena, "f.txt"));
+    try testing.expectEqualStrings("hello world", try dir.read("f.txt"));
 }
 
 test "edit rejects overlapping changes" {
     var dir = try support.Dir.init();
     defer dir.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const path = try dir.write(arena, "f.txt", "abcdef");
+    const path = try dir.write("f.txt", "abcdef");
 
-    const changes = "{\"pos\":0,\"old\":\"abc\",\"new\":\"x\"},{\"pos\":1,\"old\":\"bcd\",\"new\":\"y\"}";
-    const result = dir.call(arena, "edit", try editJson(arena, path, changes));
+    const changes = &.{
+        .{ .pos = @as(u32, 0), .old = "abc", .new = "x" },
+        .{ .pos = @as(u32, 1), .old = "bcd", .new = "y" },
+    };
+    const result = dir.call("edit", .{ .files = &.{.{ .path = path, .changes = changes }} });
     try testing.expect(result.is_error);
     try testing.expect(std.mem.indexOf(u8, result.text, "overlap") != null);
-    try testing.expectEqualStrings("abcdef", try dir.read(arena, "f.txt"));
+    try testing.expectEqualStrings("abcdef", try dir.read("f.txt"));
 }
 
 test "edit rejects two changes at the same position" {
     var dir = try support.Dir.init();
     defer dir.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const path = try dir.write(arena, "f.txt", "abc");
+    const path = try dir.write("f.txt", "abc");
 
-    const changes = "{\"pos\":2,\"old\":\"\",\"new\":\"x\"},{\"pos\":2,\"old\":\"\",\"new\":\"y\"}";
-    const result = dir.call(arena, "edit", try editJson(arena, path, changes));
+    const changes = &.{
+        .{ .pos = @as(u32, 2), .old = "", .new = "x" },
+        .{ .pos = @as(u32, 2), .old = "", .new = "y" },
+    };
+    const result = dir.call("edit", .{ .files = &.{.{ .path = path, .changes = changes }} });
     try testing.expect(result.is_error);
     try testing.expect(std.mem.indexOf(u8, result.text, "pos 2") != null);
-    try testing.expectEqualStrings("abc", try dir.read(arena, "f.txt"));
+    try testing.expectEqualStrings("abc", try dir.read("f.txt"));
 }
 
 test "edit rejects a position beyond the end of the file" {
     var dir = try support.Dir.init();
     defer dir.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const path = try dir.write(arena, "f.txt", "abc");
+    const path = try dir.write("f.txt", "abc");
 
-    const result = dir.call(arena, "edit", try editJson(arena, path, "{\"pos\":99,\"old\":\"\",\"new\":\"x\"}"));
+    const changes = &.{.{ .pos = @as(u32, 99), .old = "", .new = "x" }};
+    const result = dir.call("edit", .{ .files = &.{.{ .path = path, .changes = changes }} });
     try testing.expect(result.is_error);
     try testing.expect(std.mem.indexOf(u8, result.text, "99") != null);
-    try testing.expectEqualStrings("abc", try dir.read(arena, "f.txt"));
+    try testing.expectEqualStrings("abc", try dir.read("f.txt"));
 }
 
 test "edit writes no file when one file fails" {
     var dir = try support.Dir.init();
     defer dir.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const first = try dir.write(arena, "a.txt", "aaa");
-    const second = try dir.write(arena, "b.txt", "bbb");
+    const first = try dir.write("a.txt", "aaa");
+    const second = try dir.write("b.txt", "bbb");
 
-    const args = try std.fmt.allocPrint(
-        arena,
-        "{{\"files\":[" ++
-            "{{\"path\":\"{s}\",\"changes\":[{{\"pos\":0,\"old\":\"aaa\",\"new\":\"AAA\"}}]}}," ++
-            "{{\"path\":\"{s}\",\"changes\":[{{\"pos\":0,\"old\":\"zzz\",\"new\":\"Z\"}}]}}]}}",
-        .{ first, second },
-    );
-    const result = dir.call(arena, "edit", args);
+    const result = dir.call("edit", .{ .files = &.{
+        .{ .path = first, .changes = &.{.{ .pos = @as(u32, 0), .old = "aaa", .new = "AAA" }} },
+        .{ .path = second, .changes = &.{.{ .pos = @as(u32, 0), .old = "zzz", .new = "Z" }} },
+    } });
     try testing.expect(result.is_error);
-    try testing.expectEqualStrings("aaa", try dir.read(arena, "a.txt"));
-    try testing.expectEqualStrings("bbb", try dir.read(arena, "b.txt"));
+    try testing.expectEqualStrings("aaa", try dir.read("a.txt"));
+    try testing.expectEqualStrings("bbb", try dir.read("b.txt"));
 }
 
 test "edit rejects the same file twice in one call" {
     var dir = try support.Dir.init();
     defer dir.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const path = try dir.write(arena, "d.txt", "abc");
+    const path = try dir.write("d.txt", "abc");
 
-    const args = try std.fmt.allocPrint(
-        arena,
-        "{{\"files\":[" ++
-            "{{\"path\":\"{s}\",\"changes\":[{{\"pos\":0,\"old\":\"a\",\"new\":\"A\"}}]}}," ++
-            "{{\"path\":\"{s}\",\"changes\":[{{\"pos\":1,\"old\":\"b\",\"new\":\"B\"}}]}}]}}",
-        .{ path, path },
-    );
-    const result = dir.call(arena, "edit", args);
+    const result = dir.call("edit", .{ .files = &.{
+        .{ .path = path, .changes = &.{.{ .pos = @as(u32, 0), .old = "a", .new = "A" }} },
+        .{ .path = path, .changes = &.{.{ .pos = @as(u32, 1), .old = "b", .new = "B" }} },
+    } });
     try testing.expect(result.is_error);
-    try testing.expectEqualStrings("abc", try dir.read(arena, "d.txt"));
+    try testing.expectEqualStrings("abc", try dir.read("d.txt"));
 }

@@ -92,23 +92,18 @@ fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
         .display = try std.fmt.allocPrint(arena, "read {d} file(s), {d} lines", .{ files_read, lines }),
     };
 }
-
 const testing = std.testing;
 const support = @import("test_support.zig");
 
 test "read returns one block with byte offsets" {
     var dir = try support.Dir.init();
     defer dir.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const path = try dir.write(arena, "hello.txt", "one\ntwo\nthree\n");
+    const path = try dir.write("hello.txt", "one\ntwo\nthree\n");
 
-    const args = try std.fmt.allocPrint(arena, "{{\"files\":[{{\"path\":\"{s}\"}}]}}", .{path});
-    const result = dir.call(arena, "read", args);
+    const result = dir.call("read", .{ .files = &.{.{ .path = path }} });
     try testing.expect(!result.is_error);
     const expected = try std.fmt.allocPrint(
-        arena,
+        dir.arena(),
         "<file path=\"{s}\" start=\"1\" end=\"3\">\n" ++
             "1:0| one\n" ++
             "2:4| two\n" ++
@@ -123,16 +118,12 @@ test "read returns one block with byte offsets" {
 test "read returns a line range" {
     var dir = try support.Dir.init();
     defer dir.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const path = try dir.write(arena, "f.txt", "a\nbb\nccc\ndddd\neeeee\n");
+    const path = try dir.write("f.txt", "a\nbb\nccc\ndddd\neeeee\n");
 
-    const args = try std.fmt.allocPrint(arena, "{{\"files\":[{{\"path\":\"{s}\",\"start\":2,\"end\":3}}]}}", .{path});
-    const result = dir.call(arena, "read", args);
+    const result = dir.call("read", .{ .files = &.{.{ .path = path, .start = @as(u32, 2), .end = @as(u32, 3) }} });
     try testing.expect(!result.is_error);
     const expected = try std.fmt.allocPrint(
-        arena,
+        dir.arena(),
         "<file path=\"{s}\" start=\"2\" end=\"3\">\n" ++
             "2:2| bb\n" ++
             "3:5| ccc\n" ++
@@ -145,17 +136,13 @@ test "read returns a line range" {
 test "read returns several files in one call" {
     var dir = try support.Dir.init();
     defer dir.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const first = try dir.write(arena, "x.txt", "alpha\nbeta\n");
-    const second = try dir.write(arena, "y.txt", "gamma\n");
+    const first = try dir.write("x.txt", "alpha\nbeta\n");
+    const second = try dir.write("y.txt", "gamma\n");
 
-    const args = try std.fmt.allocPrint(arena, "{{\"files\":[{{\"path\":\"{s}\"}},{{\"path\":\"{s}\"}}]}}", .{ first, second });
-    const result = dir.call(arena, "read", args);
+    const result = dir.call("read", .{ .files = &.{ .{ .path = first }, .{ .path = second } } });
     try testing.expect(!result.is_error);
     const expected = try std.fmt.allocPrint(
-        arena,
+        dir.arena(),
         "<file path=\"{s}\" start=\"1\" end=\"2\">\n" ++
             "1:0| alpha\n" ++
             "2:6| beta\n" ++
@@ -172,16 +159,12 @@ test "read returns several files in one call" {
 test "read offsets are byte offsets for multibyte text and a last line without newline" {
     var dir = try support.Dir.init();
     defer dir.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const path = try dir.write(arena, "u.txt", "h\u{e9}llo\nw\u{f6}rld");
+    const path = try dir.write("u.txt", "h\u{e9}llo\nw\u{f6}rld");
 
-    const args = try std.fmt.allocPrint(arena, "{{\"files\":[{{\"path\":\"{s}\"}}]}}", .{path});
-    const result = dir.call(arena, "read", args);
+    const result = dir.call("read", .{ .files = &.{.{ .path = path }} });
     try testing.expect(!result.is_error);
     const expected = try std.fmt.allocPrint(
-        arena,
+        dir.arena(),
         "<file path=\"{s}\" start=\"1\" end=\"2\">\n" ++
             "1:0| h\u{e9}llo\n" ++
             "2:7| w\u{f6}rld\n" ++
@@ -194,28 +177,23 @@ test "read offsets are byte offsets for multibyte text and a last line without n
 test "read cap names the line to continue from" {
     var dir = try support.Dir.init();
     defer dir.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
 
     var content: std.ArrayList(u8) = .empty;
     for (1..2501) |i| {
-        try content.appendSlice(arena, try std.fmt.allocPrint(arena, "L{d}\n", .{i}));
+        try content.appendSlice(dir.arena(), try std.fmt.allocPrint(dir.arena(), "L{d}\n", .{i}));
     }
-    const path = try dir.write(arena, "big.txt", content.items);
+    const path = try dir.write("big.txt", content.items);
 
-    const args = try std.fmt.allocPrint(arena, "{{\"files\":[{{\"path\":\"{s}\"}}]}}", .{path});
-    const capped = dir.call(arena, "read", args);
+    const capped = dir.call("read", .{ .files = &.{.{ .path = path }} });
     try testing.expect(!capped.is_error);
-    const header = try std.fmt.allocPrint(arena, "<file path=\"{s}\" start=\"1\" end=\"2000\">\n1:0| L1\n", .{path});
+    const header = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" start=\"1\" end=\"2000\">\n1:0| L1\n", .{path});
     try testing.expect(std.mem.startsWith(u8, capped.text, header));
-    const hint = try std.fmt.allocPrint(arena, "[output capped in {s}; continue with start=2001]\n", .{path});
+    const hint = try std.fmt.allocPrint(dir.arena(), "[output capped in {s}; continue with start=2001]\n", .{path});
     try testing.expect(std.mem.endsWith(u8, capped.text, hint));
 
-    const rest_args = try std.fmt.allocPrint(arena, "{{\"files\":[{{\"path\":\"{s}\",\"start\":2001}}]}}", .{path});
-    const rest = dir.call(arena, "read", rest_args);
+    const rest = dir.call("read", .{ .files = &.{.{ .path = path, .start = @as(u32, 2001) }} });
     try testing.expect(!rest.is_error);
-    const rest_header = try std.fmt.allocPrint(arena, "<file path=\"{s}\" start=\"2001\" end=\"2500\">\n", .{path});
+    const rest_header = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" start=\"2001\" end=\"2500\">\n", .{path});
     try testing.expect(std.mem.startsWith(u8, rest.text, rest_header));
     try testing.expect(std.mem.indexOf(u8, rest.text, "[output capped") == null);
     try testing.expect(std.mem.endsWith(u8, rest.text, "\n</file>\n"));
@@ -224,18 +202,14 @@ test "read cap names the line to continue from" {
 test "read keeps good files when one file is missing" {
     var dir = try support.Dir.init();
     defer dir.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const good = try dir.write(arena, "good.txt", "ok\n");
-    const missing = try dir.path(arena, "missing.txt");
+    const good = try dir.write("good.txt", "ok\n");
+    const missing = try dir.path("missing.txt");
 
-    const args = try std.fmt.allocPrint(arena, "{{\"files\":[{{\"path\":\"{s}\"}},{{\"path\":\"{s}\"}}]}}", .{ missing, good });
-    const result = dir.call(arena, "read", args);
+    const result = dir.call("read", .{ .files = &.{ .{ .path = missing }, .{ .path = good } } });
     try testing.expect(!result.is_error);
-    const error_block = try std.fmt.allocPrint(arena, "<file path=\"{s}\" error=\"no such file or directory\"/>\n", .{missing});
+    const error_block = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" error=\"no such file or directory\"/>\n", .{missing});
     try testing.expect(std.mem.startsWith(u8, result.text, error_block));
-    const good_block = try std.fmt.allocPrint(arena, "<file path=\"{s}\" start=\"1\" end=\"1\">\n1:0| ok\n</file>\n", .{good});
+    const good_block = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" start=\"1\" end=\"1\">\n1:0| ok\n</file>\n", .{good});
     try testing.expect(std.mem.indexOf(u8, result.text, good_block) != null);
     try testing.expectEqualStrings("read 1 file(s), 1 lines", result.display);
 }
@@ -243,13 +217,9 @@ test "read keeps good files when one file is missing" {
 test "read reports a binary file" {
     var dir = try support.Dir.init();
     defer dir.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const path = try dir.write(arena, "bin.dat", "abc\x00def\n");
+    const path = try dir.write("bin.dat", "abc\x00def\n");
 
-    const args = try std.fmt.allocPrint(arena, "{{\"files\":[{{\"path\":\"{s}\"}}]}}", .{path});
-    const result = dir.call(arena, "read", args);
-    const block = try std.fmt.allocPrint(arena, "<file path=\"{s}\" error=\"binary file\"/>\n", .{path});
+    const result = dir.call("read", .{ .files = &.{.{ .path = path }} });
+    const block = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" error=\"binary file\"/>\n", .{path});
     try testing.expect(std.mem.startsWith(u8, result.text, block));
 }

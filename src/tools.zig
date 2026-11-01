@@ -22,15 +22,11 @@ pub const Context = struct {
 pub const Output = struct {
     text: []const u8,
     display: []const u8,
+    is_error: bool = false,
     elapsed_ns: ?u64 = null,
 };
 
-pub const Result = struct {
-    text: []const u8,
-    display: []const u8,
-    is_error: bool,
-    elapsed_ns: ?u64 = null,
-};
+pub const Result = Output;
 
 pub const Definition = struct {
     name: []const u8,
@@ -56,7 +52,7 @@ pub fn run(ctx: Context, arena: Allocator, name: []const u8, args_json: []const 
     inline for (tool_list) |tool| {
         if (std.mem.eql(u8, tool.name, name)) return runTool(tool, ctx, arena, args_json);
     }
-    return errorResult(arena, "unknown tool: {s}", .{name});
+    return fail(arena, "unknown tool: {s}", .{name});
 }
 
 fn runTool(comptime tool: anytype, ctx: Context, arena: Allocator, args_json: []const u8) Result {
@@ -65,24 +61,16 @@ fn runTool(comptime tool: anytype, ctx: Context, arena: Allocator, args_json: []
     inner.message = &detail;
 
     const args = std.json.parseFromSliceLeaky(tool.Args, arena, args_json, .{ .ignore_unknown_fields = true }) catch |err| {
-        return errorResult(arena, "invalid arguments for {s}: {s}", .{ tool.name, @errorName(err) });
+        return fail(arena, "invalid arguments for {s}: {s}", .{ tool.name, @errorName(err) });
     };
 
-    const output = tool.run(inner, arena, args) catch |err| {
-        const text = detail orelse
-            std.fmt.allocPrint(arena, "{s}: {s}", .{ tool.name, message(err) }) catch "out of memory";
-        return .{ .text = text, .display = text, .is_error = true };
-    };
-
-    return .{
-        .text = output.text,
-        .display = output.display,
-        .is_error = false,
-        .elapsed_ns = output.elapsed_ns,
+    return tool.run(inner, arena, args) catch |err| {
+        if (detail) |text| return fail(arena, "{s}", .{text});
+        return fail(arena, "{s}: {s}", .{ tool.name, message(err) });
     };
 }
 
-fn errorResult(arena: Allocator, comptime fmt: []const u8, args: anytype) Result {
+pub fn fail(arena: Allocator, comptime fmt: []const u8, args: anytype) Output {
     const text = std.fmt.allocPrint(arena, fmt, args) catch "out of memory";
     return .{ .text = text, .display = text, .is_error = true };
 }
@@ -96,7 +84,6 @@ fn typeJson(comptime T: type, comptime doc: ?[]const u8) []const u8 {
     return switch (@typeInfo(T)) {
         .optional => |info| typeJson(info.child, doc),
         .int => wrapJson("integer", doc, ""),
-        .bool => wrapJson("boolean", doc, ""),
         .pointer => |info| blk: {
             if (info.size != .slice) @compileError("unsupported tool argument type: " ++ @typeName(T));
             if (info.child == u8) break :blk wrapJson("string", doc, "");
@@ -134,10 +121,7 @@ fn requiredJson(comptime T: type) []const u8 {
 }
 
 fn docOf(comptime T: type, comptime name: []const u8) ?[]const u8 {
-    if (!@hasDecl(T, "field_docs")) return null;
-    const docs = T.field_docs;
-    if (!@hasField(@TypeOf(docs), name)) return null;
-    return @field(docs, name);
+    return @field(T.field_docs, name);
 }
 
 /// Model-visible text for an error returned by a tool.
@@ -186,18 +170,15 @@ test "the definitions name the tools" {
 test "bad calls are error results" {
     var dir = try support.Dir.init();
     defer dir.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
 
-    const unknown = dir.call(arena, "nope", "{}");
+    const unknown = dir.callJson("nope", "{}");
     try testing.expect(unknown.is_error);
     try testing.expect(std.mem.indexOf(u8, unknown.text, "unknown tool") != null);
 
-    try testing.expect(dir.call(arena, "read", "{").is_error);
-    try testing.expect(dir.call(arena, "read", "{}").is_error);
-    try testing.expect(dir.call(arena, "read", "{\"files\":\"x\"}").is_error);
-    try testing.expect(dir.call(arena, "write", "{\"path\":\"a.txt\"}").is_error);
-    try testing.expect(dir.call(arena, "write", "{\"path\":5,\"content\":\"x\"}").is_error);
-    try testing.expect(dir.call(arena, "bash", "{\"command\":\"true\",\"timeout\":10,\"cwd\":5}").is_error);
+    try testing.expect(dir.callJson("read", "{").is_error);
+    try testing.expect(dir.callJson("read", "{}").is_error);
+    try testing.expect(dir.callJson("read", "{\"files\":\"x\"}").is_error);
+    try testing.expect(dir.callJson("write", "{\"path\":\"a.txt\"}").is_error);
+    try testing.expect(dir.callJson("write", "{\"path\":5,\"content\":\"x\"}").is_error);
+    try testing.expect(dir.callJson("bash", "{\"command\":\"true\",\"timeout\":10,\"cwd\":5}").is_error);
 }

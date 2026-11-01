@@ -5,55 +5,65 @@ const tools = @import("../tools.zig");
 /// absolute, so the process working directory does not have to change.
 pub const Dir = struct {
     tmp: std.testing.TmpDir,
+    arena_state: std.heap.ArenaAllocator,
     root: []const u8,
     abort: std.atomic.Value(bool) = .init(false),
+
+    const io = std.testing.io;
 
     pub fn init() !Dir {
         var tmp = std.testing.tmpDir(.{});
         errdefer tmp.cleanup();
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        errdefer arena_state.deinit();
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const length = try tmp.dir.realPath(std.testing.io, &buffer);
-        return .{
-            .tmp = tmp,
-            .root = try std.testing.allocator.dupe(u8, buffer[0..length]),
-        };
+        const length = try tmp.dir.realPath(io, &buffer);
+
+        // The arena is filled after it sits in its final place, so its state is not copied mid-use.
+        var dir: Dir = .{ .tmp = tmp, .arena_state = arena_state, .root = &.{} };
+        dir.root = try dir.arena_state.allocator().dupe(u8, buffer[0..length]);
+        return dir;
     }
 
     pub fn deinit(self: *Dir) void {
-        std.testing.allocator.free(self.root);
         self.tmp.cleanup();
+        self.arena_state.deinit();
     }
 
-    pub fn path(self: *Dir, arena: std.mem.Allocator, sub: []const u8) ![]const u8 {
-        return std.fs.path.join(arena, &.{ self.root, sub });
+    pub fn arena(self: *Dir) std.mem.Allocator {
+        return self.arena_state.allocator();
     }
 
-    pub fn write(self: *Dir, arena: std.mem.Allocator, sub: []const u8, data: []const u8) ![]const u8 {
-        if (std.fs.path.dirname(sub)) |parent| try self.tmp.dir.createDirPath(std.testing.io, parent);
-        try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = sub, .data = data });
-        return self.path(arena, sub);
+    pub fn path(self: *Dir, sub: []const u8) ![]const u8 {
+        return std.fs.path.join(self.arena(), &.{ self.root, sub });
     }
 
-    pub fn read(self: *Dir, arena: std.mem.Allocator, sub: []const u8) ![]u8 {
-        return self.tmp.dir.readFileAlloc(std.testing.io, sub, arena, .limited(1 << 22));
+    pub fn write(self: *Dir, sub: []const u8, data: []const u8) ![]const u8 {
+        if (std.fs.path.dirname(sub)) |parent| try self.tmp.dir.createDirPath(io, parent);
+        try self.tmp.dir.writeFile(io, .{ .sub_path = sub, .data = data });
+        return self.path(sub);
     }
 
-    pub fn call(self: *Dir, arena: std.mem.Allocator, name: []const u8, args: []const u8) tools.Result {
+    pub fn read(self: *Dir, sub: []const u8) ![]u8 {
+        return self.tmp.dir.readFileAlloc(io, sub, self.arena(), .limited(1 << 22));
+    }
+
+    pub fn call(self: *Dir, name: []const u8, args: anytype) tools.Result {
+        const json = std.json.Stringify.valueAlloc(self.arena(), args, .{}) catch unreachable;
+        return self.callJson(name, json);
+    }
+
+    pub fn callJson(self: *Dir, name: []const u8, args_json: []const u8) tools.Result {
         var message: ?[]const u8 = null;
-        return tools.run(.{ .io = std.testing.io, .abort = &self.abort, .message = &message }, arena, name, args);
+        const ctx: tools.Context = .{ .io = io, .abort = &self.abort, .message = &message };
+        return tools.run(ctx, self.arena(), name, args_json);
     }
 };
 
-pub fn lastLine(text: []const u8) []const u8 {
-    var it = std.mem.splitScalar(u8, text, '\n');
-    var last: []const u8 = "";
-    while (it.next()) |line| last = line;
-    return last;
-}
-
 /// Checks the bash status line shape `PREFIX<seconds>s]` and returns the seconds.
 pub fn expectStatus(text: []const u8, prefix: []const u8) !f64 {
-    const last = lastLine(text);
+    var it = std.mem.splitBackwardsScalar(u8, text, '\n');
+    const last = it.first();
     try std.testing.expect(std.mem.startsWith(u8, last, prefix));
     try std.testing.expect(std.mem.endsWith(u8, last, "s]"));
     return std.fmt.parseFloat(f64, last[prefix.len .. last.len - 2]);
