@@ -10,7 +10,7 @@ const editors = @import("../editor.zig");
 
 const testing = std.testing;
 
-const Prompt = @This();
+pub const Prompt = @This();
 
 editor: *editors.Editor,
 rows: u16,

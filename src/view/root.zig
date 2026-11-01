@@ -62,8 +62,60 @@ pub const View = struct {
     }
 
     pub fn draw(self: *View, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-        _ = ctx;
-        return vxfw.Surface.empty(self.widget());
+        const size = ctx.max.size();
+        var surface = try vxfw.Surface.init(ctx.arena, self.widget(), size);
+        self.focused = self.widget();
+        if (size.height < 4 or size.width < 2) return surface;
+
+        const prompt_rows: u16 = @intCast(@min(try self.editor.height(ctx.arena, size.width), size.height - 3));
+        const bottom_row = size.height - 2;
+        const prompt_row = bottom_row - prompt_rows;
+        const top_row = prompt_row - 1;
+        self.viewport = top_row;
+
+        var children: std.ArrayList(vxfw.SubSurface) = .empty;
+
+        const list = try self.list.draw(ctx.withConstraints(
+            .{ .width = size.width, .height = top_row },
+            .{ .width = size.width, .height = top_row },
+        ));
+        try children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = list });
+
+        const top_border: *chrome.Border = try ctx.arena.create(chrome.Border);
+        top_border.* = .{ .spinner = if (self.working) &self.spinner else null, .label = " Working " };
+        try children.append(ctx.arena, .{
+            .origin = .{ .row = top_row, .col = 0 },
+            .surface = try top_border.draw(rowContext(ctx, size.width, 1)),
+        });
+
+        const prompt: *prompt_view.Prompt = try ctx.arena.create(prompt_view.Prompt);
+        prompt.* = .{ .editor = self.editor, .rows = prompt_rows };
+        self.focused = prompt.widget();
+        try children.append(ctx.arena, .{
+            .origin = .{ .row = prompt_row, .col = 0 },
+            .surface = try prompt.draw(rowContext(ctx, size.width, prompt_rows)),
+        });
+
+        const bottom_border: *chrome.Border = try ctx.arena.create(chrome.Border);
+        bottom_border.* = .{};
+        try children.append(ctx.arena, .{
+            .origin = .{ .row = bottom_row, .col = 0 },
+            .surface = try bottom_border.draw(rowContext(ctx, size.width, 1)),
+        });
+
+        const footer: *chrome.Footer = try ctx.arena.create(chrome.Footer);
+        footer.* = .{
+            .left = try std.fmt.allocPrint(ctx.arena, "{s} · {s}", .{ self.model, self.cwd }),
+            .right = if (self.working) "esc to interrupt" else "",
+        };
+        try children.append(ctx.arena, .{
+            .origin = .{ .row = size.height - 1, .col = 0 },
+            .surface = try footer.draw(rowContext(ctx, size.width, 1)),
+        });
+
+        surface.children = children.items;
+        self.follow = !self.list.scroll.has_more;
+        return surface;
     }
 
     /// Draws one frame into the window.
