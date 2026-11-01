@@ -50,8 +50,21 @@ const Item = struct {
     }
 
     pub fn draw(self: *const Item, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-        _ = ctx;
-        return vxfw.Surface.empty(self.widget());
+        const width = ctx.max.width orelse return vxfw.Surface.empty(self.widget());
+        const content = try contentWidget(self.item, ctx.arena);
+        const surface = try content.draw(ctx.withConstraints(
+            .{ .width = width, .height = 0 },
+            .{ .width = width, .height = null },
+        ));
+        const top: u16 = @intFromBool(self.separator);
+        const children = try ctx.arena.alloc(vxfw.SubSurface, 1);
+        children[0] = .{ .origin = .{ .row = top, .col = 0 }, .surface = surface };
+        return .{
+            .size = .{ .width = width, .height = surface.size.height + top },
+            .widget = self.widget(),
+            .buffer = &.{},
+            .children = children,
+        };
     }
 };
 
@@ -73,10 +86,180 @@ const Tool = struct {
     }
 
     pub fn draw(self: *const Tool, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-        _ = ctx;
-        return vxfw.Surface.empty(self.widget());
+        const width = ctx.max.width orelse return vxfw.Surface.empty(self.widget());
+        const block_style = self.style();
+
+        const header_widget = try self.header(ctx.arena);
+        const head = try header_widget.draw(ctx.withConstraints(
+            .{ .width = width, .height = 0 },
+            .{ .width = width, .height = null },
+        ));
+        var height = head.size.height;
+
+        var children: std.ArrayList(vxfw.SubSurface) = .empty;
+        try children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = head });
+
+        if (self.tool.elapsed_ns) |nanos| {
+            const elapsed = try elapsedText(ctx.arena, nanos);
+            const span = ctx.stringWidth(elapsed);
+            if (usedWidth(head) + span < width) {
+                const text = try textWidget(ctx.arena, elapsed, block_style, false);
+                const surface = try text.draw(ctx.withConstraints(
+                    .{ .width = @intCast(span), .height = 1 },
+                    .{ .width = @intCast(span), .height = 1 },
+                ));
+                try children.append(ctx.arena, .{
+                    .origin = .{ .row = 0, .col = @intCast(@as(usize, width) - span) },
+                    .surface = surface,
+                });
+            }
+        }
+
+        if (self.tool.state != .running and self.tool.display.len > 0) {
+            const text = try textWidget(ctx.arena, firstLines(self.tool.display, 15), block_style, true);
+            const surface = try text.draw(ctx.withConstraints(
+                .{ .width = width, .height = 0 },
+                .{ .width = width, .height = null },
+            ));
+            try children.append(ctx.arena, .{ .origin = .{ .row = height, .col = 0 }, .surface = surface });
+            height += surface.size.height;
+        }
+
+        return .{
+            .size = .{ .width = width, .height = height },
+            .widget = self.widget(),
+            .buffer = &.{},
+            .children = children.items,
+        };
+    }
+
+    fn style(self: Tool) vaxis.Style {
+        return .{ .bg = .{ .index = switch (self.tool.state) {
+            .running => 8,
+            .ok => 2,
+            .failed => 1,
+        } } };
+    }
+
+    /// The name in bold, then the parameters, wrapped together at the width.
+    fn header(self: Tool, arena: std.mem.Allocator) std.mem.Allocator.Error!vxfw.Widget {
+        const block_style = self.style();
+        const spans = try arena.alloc(vaxis.Segment, 3);
+        spans[0] = .{ .text = self.tool.name, .style = .{ .bg = block_style.bg, .bold = true } };
+        spans[1] = .{ .text = " ", .style = block_style };
+        spans[2] = .{ .text = try paramsText(arena, self.tool), .style = block_style };
+        const rich = try arena.create(vxfw.RichText);
+        rich.* = .{ .text = spans, .base_style = block_style, .width_basis = .parent };
+        return rich.widget();
     }
 };
+
+fn contentWidget(item: transcripts.Item, arena: std.mem.Allocator) std.mem.Allocator.Error!vxfw.Widget {
+    switch (item) {
+        .user => |text| {
+            const padded = try arena.create(block.Block);
+            padded.* = .{ .style = user_style, .child = try textWidget(arena, text, user_style, true) };
+            return padded.widget();
+        },
+        .assistant_text => |text| return textWidget(arena, text, .{}, true),
+        .thinking => |text| return textWidget(arena, text, .{ .italic = true }, true),
+        .notice => |notice| {
+            const style: vaxis.Style = .{ .fg = .{ .index = if (notice.level == .err) 1 else 3 } };
+            const line = notice.text[0 .. std.mem.indexOfScalar(u8, notice.text, '\n') orelse notice.text.len];
+            return textWidget(arena, line, style, false);
+        },
+        .tool => |tool| {
+            const widget = try arena.create(Tool);
+            widget.* = .{ .tool = tool };
+            const padded = try arena.create(block.Block);
+            padded.* = .{ .style = widget.style(), .child = widget.widget() };
+            return padded.widget();
+        },
+    }
+}
+
+fn textWidget(arena: std.mem.Allocator, text: []const u8, style: vaxis.Style, softwrap: bool) std.mem.Allocator.Error!vxfw.Widget {
+    const widget = try arena.create(vxfw.Text);
+    widget.* = .{
+        .text = text,
+        .style = style,
+        .softwrap = softwrap,
+        .width_basis = .parent,
+    };
+    return widget.widget();
+}
+
+/// Columns used by the first row of a drawn surface.
+fn usedWidth(surface: vxfw.Surface) usize {
+    var col = surface.size.width;
+    while (col > 0) : (col -= 1) {
+        const cell = surface.readCell(col - 1, 0);
+        if (!std.mem.eql(u8, cell.char.grapheme, " ")) return col;
+    }
+    return 0;
+}
+
+/// Seconds with two decimals.
+fn elapsedText(arena: std.mem.Allocator, nanos: u64) std.mem.Allocator.Error![]const u8 {
+    const centis = (nanos + 5_000_000) / 10_000_000;
+    return std.fmt.allocPrint(arena, "{d}.{d:0>2}s", .{ centis / 100, centis % 100 });
+}
+
+/// First `max` lines of a text, so a long tool output cannot fill the transcript.
+fn firstLines(text: []const u8, max: usize) []const u8 {
+    var seen: usize = 0;
+    for (text, 0..) |byte, index| {
+        if (byte == '\n') {
+            seen += 1;
+            if (seen == max) return text[0..index];
+        }
+    }
+    return text;
+}
+
+/// Parameters shown on the first line of a tool block.
+fn paramsText(arena: std.mem.Allocator, tool: transcripts.Tool) std.mem.Allocator.Error![]const u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, arena, tool.args_json, .{}) catch return "";
+    const object = switch (parsed.value) {
+        .object => |map| map,
+        else => return "",
+    };
+
+    if (std.mem.eql(u8, tool.name, "bash")) {
+        const command = jsonString(object, "command") orelse "";
+        const cwd = jsonString(object, "cwd") orelse "";
+        return std.fmt.allocPrint(arena, "{s} ({s})", .{ command, cwd });
+    }
+    if (std.mem.eql(u8, tool.name, "write")) return jsonString(object, "path") orelse "";
+
+    var names: std.ArrayList(u8) = .empty;
+    var changes: usize = 0;
+    if (object.get("files")) |files| switch (files) {
+        .array => |list| for (list.items, 0..) |entry, index| {
+            const file = switch (entry) {
+                .object => |map| map,
+                else => continue,
+            };
+            if (index > 0) try names.appendSlice(arena, ", ");
+            try names.appendSlice(arena, jsonString(file, "path") orelse "");
+            if (file.get("changes")) |change_list| switch (change_list) {
+                .array => |array| changes += array.items.len,
+                else => {},
+            };
+        },
+        else => {},
+    };
+    if (changes > 0) return std.fmt.allocPrint(arena, "{s} ({d} change(s))", .{ names.items, changes });
+    return names.items;
+}
+
+fn jsonString(object: std.json.ObjectMap, name: []const u8) ?[]const u8 {
+    const value = object.get(name) orelse return null;
+    return switch (value) {
+        .string => |text| text,
+        else => null,
+    };
+}
 
 fn context(arena: std.mem.Allocator, width: u16) vxfw.DrawContext {
     return .{

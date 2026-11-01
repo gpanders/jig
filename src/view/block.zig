@@ -8,7 +8,7 @@ const vxfw = vaxis.vxfw;
 
 const testing = std.testing;
 
-const Block = @This();
+pub const Block = @This();
 
 style: vaxis.Style = .{},
 child: vxfw.Widget,
