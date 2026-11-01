@@ -105,14 +105,13 @@ pub const Agent = struct {
                 &stream_sink,
                 self.abort,
             ) catch |err| {
-                switch (err) {
-                    error.Aborted => sendNotice(self.gpa, sink, .interrupted, "interrupted"),
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => {
-                        const detail = self.provider.last_error(self.provider.ctx);
-                        sendNotice(self.gpa, sink, .err, if (detail.len == 0) "provider error" else detail);
-                    },
+                if (self.abort.load(.acquire)) {
+                    sendNotice(self.gpa, sink, .interrupted, "interrupted");
+                    return;
                 }
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                const detail = self.provider.last_error(self.provider.ctx);
+                sendNotice(self.gpa, sink, .err, if (detail.len == 0) "provider error" else detail);
                 return;
             };
 
@@ -131,7 +130,8 @@ pub const Agent = struct {
 
             if (finish == .length) {
                 for (calls) |call| {
-                    try self.appendToolResult(call.id, "the output was truncated; re-issue the call");
+                    const truncated = "the output was truncated; re-issue the call";
+                    try self.recordResult(call.id, truncated, truncated, true, null, sink);
                 }
                 continue;
             }
@@ -140,28 +140,11 @@ pub const Agent = struct {
                 const output = tools.run(.{ .io = self.io, .abort = self.abort }, arena, call.name, call.args_json);
                 const interrupted = self.abort.load(.acquire);
                 const text = if (interrupted) "aborted by user" else output.text;
-                try self.appendToolResult(call.id, text);
-                sink.send(sink.ctx, .{ .tool_result = .{
-                    .call_id = try self.gpa.dupe(u8, call.id),
-                    .output = .{
-                        .text = try self.gpa.dupe(u8, output.text),
-                        .display = try self.gpa.dupe(u8, output.display),
-                        .is_error = output.is_error or interrupted,
-                        .elapsed_ns = output.elapsed_ns,
-                    },
-                } });
+                try self.recordResult(call.id, text, text, output.is_error or interrupted, output.elapsed_ns, sink);
                 if (interrupted) {
                     for (calls[index + 1 ..]) |rest| {
-                        const notice = "not run: aborted by user";
-                        try self.appendToolResult(rest.id, notice);
-                        sink.send(sink.ctx, .{ .tool_result = .{
-                            .call_id = try self.gpa.dupe(u8, rest.id),
-                            .output = .{
-                                .text = try self.gpa.dupe(u8, notice),
-                                .display = try self.gpa.dupe(u8, notice),
-                                .is_error = true,
-                            },
-                        } });
+                        const skip = "not run: aborted by user";
+                        try self.recordResult(rest.id, skip, skip, true, null, sink);
                     }
                     sendNotice(self.gpa, sink, .interrupted, "interrupted");
                     return;
@@ -183,6 +166,27 @@ pub const Agent = struct {
 
     fn appendToolResult(self: *Agent, call_id: []const u8, text: []const u8) !void {
         try self.append(.{ .tool_result = .{ .call_id = call_id, .text = text } });
+    }
+
+    fn recordResult(
+        self: *Agent,
+        call_id: []const u8,
+        text: []const u8,
+        display: []const u8,
+        is_error: bool,
+        elapsed_ns: ?u64,
+        sink: Sink,
+    ) !void {
+        try self.appendToolResult(call_id, text);
+        sink.send(sink.ctx, .{ .tool_result = .{
+            .call_id = try self.gpa.dupe(u8, call_id),
+            .output = .{
+                .text = try self.gpa.dupe(u8, text),
+                .display = try self.gpa.dupe(u8, display),
+                .is_error = is_error,
+                .elapsed_ns = elapsed_ns,
+            },
+        } });
     }
 };
 
@@ -526,7 +530,7 @@ test "a truncated stream answers every call with an error and keeps going" {
     const result = agent.history.items[2].tool_result;
     try testing.expect(std.mem.indexOf(u8, result.text, "truncated") != null);
     try testing.expectEqualStrings("done", agent.history.items[3].assistant.text);
-    _ = try testing.expectEqual(@as(usize, 0), collector.count(.tool_result));
+    _ = try testing.expectEqual(@as(usize, 1), collector.count(.tool_result));
 }
 
 test "a provider error ends the run with a notice" {

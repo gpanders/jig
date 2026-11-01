@@ -9,8 +9,6 @@ pub const Fake = struct {
     io: std.Io,
     /// Delay between characters for the `slow` script.
     slow_delay: std.Io.Duration = .fromSeconds(1),
-    /// Requests already served for the current prompt.
-    step: u8 = 0,
 
     pub fn asProvider(self: *Fake) provider.Provider {
         return .{ .ctx = self, .stream = stream };
@@ -23,10 +21,14 @@ pub const Fake = struct {
         abort: *const std.atomic.Value(bool),
     ) provider.StreamError!provider.Finish {
         const self: *Fake = @ptrCast(@alignCast(ctx));
+        // A message after a tool result is the closing answer of the script.
+        if (request.messages.len > 0 and request.messages[request.messages.len - 1] == .tool_result) {
+            return say(out, "done", .stop);
+        }
         const prompt = lastUser(request.messages);
 
         if (std.mem.eql(u8, prompt, "ping")) return say(out, "pong", .stop);
-        if (std.mem.eql(u8, prompt, "tools")) return self.toolTour(out);
+        if (std.mem.eql(u8, prompt, "tools")) return toolTour(out);
         if (std.mem.eql(u8, prompt, "sleep")) return sleepCall(out);
         if (std.mem.eql(u8, prompt, "slow")) return self.slow(out, abort);
 
@@ -34,9 +36,7 @@ pub const Fake = struct {
         return .stop;
     }
 
-    fn toolTour(self: *Fake, out: *provider.StreamSink) provider.StreamError!provider.Finish {
-        if (self.step > 0) return say(out, "done", .stop);
-        self.step = 1;
+    fn toolTour(out: *provider.StreamSink) provider.StreamError!provider.Finish {
         out.text_delta(out.ctx, "running the tools");
         out.tool_call(out.ctx, .{
             .id = "call-read",
@@ -62,10 +62,16 @@ pub const Fake = struct {
     }
 
     fn slow(self: *Fake, out: *provider.StreamSink, abort: *const std.atomic.Value(bool)) provider.StreamError!provider.Finish {
-        for (0..60) |_| {
+        const delay_ms: i64 = @intCast(self.slow_delay.toMilliseconds());
+        var index: usize = 0;
+        while (index < 60) : (index += 1) {
+            var waited_ms: i64 = 0;
+            while (waited_ms < delay_ms) : (waited_ms += 50) {
+                if (abort.load(.acquire)) return error.Aborted;
+                self.io.sleep(.fromMilliseconds(50), .awake) catch {};
+            }
             if (abort.load(.acquire)) return error.Aborted;
             out.text_delta(out.ctx, ".");
-            self.io.sleep(self.slow_delay, .awake) catch {};
         }
         return .stop;
     }
@@ -172,12 +178,19 @@ test "tools makes four calls and then a final text" {
     try testing.expectEqualStrings("bash", recorder.calls.items[3].name);
 
     recorder.text.clearRetainingCapacity();
-    try testing.expectEqual(provider.Finish.stop, try runScript(&fake, "tools", &recorder));
-    try testing.expectEqual(@as(usize, 0), recorder.calls.items.len);
+    var sink = recorder.sink();
+    var abort = std.atomic.Value(bool).init(false);
+    const after = [_]agent.Message{ .{ .user = "tools" }, .{ .tool_result = .{ .call_id = "call-bash", .text = "ok" } } };
+    try testing.expectEqual(provider.Finish.stop, try fake.asProvider().stream(&fake, .{
+        .system = "system",
+        .messages = &after,
+        .tools = &tools.definitions,
+    }, &sink, &abort));
+    try testing.expectEqual(@as(usize, 4), recorder.calls.items.len);
     try testing.expectEqualStrings("done", recorder.text.items);
 }
 
-test "sleep asks for a bash sleep call" {
+test "sleep asks for a bash sleep call and then ends" {
     const gpa = testing.allocator;
     var fake: Fake = .{ .io = testing.io };
     var recorder = Recorder.init(gpa);
@@ -187,6 +200,17 @@ test "sleep asks for a bash sleep call" {
     try testing.expectEqual(@as(usize, 1), recorder.calls.items.len);
     try testing.expectEqualStrings("bash", recorder.calls.items[0].name);
     try testing.expect(std.mem.indexOf(u8, recorder.calls.items[0].args_json, "sleep 60") != null);
+
+    recorder.text.clearRetainingCapacity();
+    var sink = recorder.sink();
+    var abort = std.atomic.Value(bool).init(false);
+    const after = [_]agent.Message{ .{ .user = "sleep" }, .{ .tool_result = .{ .call_id = "call-sleep", .text = "ok" } } };
+    try testing.expectEqual(provider.Finish.stop, try fake.asProvider().stream(&fake, .{
+        .system = "system",
+        .messages = &after,
+        .tools = &tools.definitions,
+    }, &sink, &abort));
+    try testing.expectEqualStrings("done", recorder.text.items);
 }
 
 test "other prompts are echoed" {
