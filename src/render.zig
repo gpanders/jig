@@ -124,7 +124,7 @@ fn buildLines(arena: std.mem.Allocator, transcript: *const transcripts.Transcrip
                 }
                 if (elapsed.len > 0) {
                     const last = &lines.items[lines.items.len - 1];
-                    const used = columns(last.text) + last.pad;
+                    const used = columns(last.prefix) + columns(last.text) + last.pad;
                     const span = @as(u16, @intCast(elapsed.len));
                     const pad_to = if (used + span < width) width - span else used + 1;
                     last.text = try joinText(arena, &.{ last.text, try spaces(arena, pad_to - used), elapsed });
@@ -207,9 +207,17 @@ fn drawLine(win: vaxis.Window, row: u16, line: Line) !void {
         var col: u16 = 0;
         while (col < win.width) : (col += 1) win.writeCell(col, row, .{ .style = line.style });
     }
+    var col = line.pad;
+    if (line.prefix.len > 0) {
+        var bold = line.style;
+        bold.bold = true;
+        var prefix_segment = [_]vaxis.Segment{.{ .text = line.prefix, .style = bold }};
+        _ = win.print(&prefix_segment, .{ .row_offset = row, .col_offset = col, .wrap = .none });
+        col += columns(line.prefix);
+    }
     if (line.text.len == 0) return;
     var segment = [_]vaxis.Segment{.{ .text = line.text, .style = line.style }};
-    _ = win.print(&segment, .{ .row_offset = row, .col_offset = line.pad, .wrap = .none });
+    _ = win.print(&segment, .{ .row_offset = row, .col_offset = col, .wrap = .none });
 }
 
 fn drawBorders(win: vaxis.Window, arena: std.mem.Allocator, top: u16, bottom: u16, status: Status) !void {
