@@ -148,8 +148,9 @@ pub const Editor = struct {
                 offset = next;
             }
         }
+        const owned = try out.toOwnedSlice(self.gpa);
         self.clear();
-        return try out.toOwnedSlice(self.gpa);
+        return owned;
     }
 
     /// Byte offset of the first live paste label at or after `offset`.
