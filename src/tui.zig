@@ -1,5 +1,3 @@
-//! The terminal UI: vaxis event loop, key handling and the worker that runs the agent.
-
 const std = @import("std");
 const vaxis = @import("vaxis");
 
@@ -21,11 +19,24 @@ pub const Event = union(enum) {
     tick,
 };
 
-pub const Action = enum { none, submit, interrupt, quit, page_up, page_down, insert_newline };
+pub const Action = enum {
+    none,
+    submit,
+    interrupt,
+    clear_prompt,
+    quit,
+    page_up,
+    page_down,
+    insert_newline,
+};
 
-/// Keys that do not depend on the terminal state.
-pub fn actionFor(key: vaxis.Key, working: bool) Action {
-    if (key.matches('c', .{ .ctrl = true })) return if (working) .interrupt else .quit;
+/// Keys that do not depend on the terminal state. Ctrl-C interrupts a run, then clears
+/// a filled prompt, and quits only from an empty prompt.
+pub fn actionFor(key: vaxis.Key, working: bool, has_text: bool) Action {
+    if (key.matches('c', .{ .ctrl = true })) {
+        if (working) return .interrupt;
+        return if (has_text) .clear_prompt else .quit;
+    }
     if (key.matches(vaxis.Key.escape, .{})) return if (working) .interrupt else .none;
     if (key.matches(vaxis.Key.enter, .{ .shift = true }) or key.matches(vaxis.Key.enter, .{ .alt = true })) return .insert_newline;
     if (key.matches(vaxis.Key.enter, .{})) return if (working) .none else .submit;
@@ -110,10 +121,11 @@ pub fn run(
         const event = try loop.nextEvent();
         switch (event) {
             .key_press => |key| {
-                const action = actionFor(key, working);
+                const action = actionFor(key, working, !editor.isEmpty());
                 switch (action) {
                     .quit => return,
                     .interrupt => abort.set(io),
+                    .clear_prompt => editor.clear(),
                     .submit => {
                         if (!editor.isEmpty()) {
                             // The model sees the expanded text, the transcript keeps the markers.
@@ -196,17 +208,18 @@ fn editKey(editor: *editors.Editor, key: vaxis.Key, arena: std.mem.Allocator, wi
 const testing = std.testing;
 
 test "the key table maps the interrupt and quit keys" {
-    try testing.expectEqual(Action.interrupt, actionFor(.{ .codepoint = 'c', .mods = .{ .ctrl = true } }, true));
-    try testing.expectEqual(Action.quit, actionFor(.{ .codepoint = 'c', .mods = .{ .ctrl = true } }, false));
-    try testing.expectEqual(Action.interrupt, actionFor(.{ .codepoint = vaxis.Key.escape }, true));
-    try testing.expectEqual(Action.none, actionFor(.{ .codepoint = vaxis.Key.escape }, false));
+    try testing.expectEqual(Action.interrupt, actionFor(.{ .codepoint = 'c', .mods = .{ .ctrl = true } }, true, false));
+    try testing.expectEqual(Action.quit, actionFor(.{ .codepoint = 'c', .mods = .{ .ctrl = true } }, false, false));
+    try testing.expectEqual(Action.clear_prompt, actionFor(.{ .codepoint = 'c', .mods = .{ .ctrl = true } }, false, true));
+    try testing.expectEqual(Action.interrupt, actionFor(.{ .codepoint = vaxis.Key.escape }, true, false));
+    try testing.expectEqual(Action.none, actionFor(.{ .codepoint = vaxis.Key.escape }, false, false));
 }
 
 test "enter submits only while idle and shift enter inserts a newline" {
-    try testing.expectEqual(Action.submit, actionFor(.{ .codepoint = vaxis.Key.enter }, false));
-    try testing.expectEqual(Action.none, actionFor(.{ .codepoint = vaxis.Key.enter }, true));
-    try testing.expectEqual(Action.insert_newline, actionFor(.{ .codepoint = vaxis.Key.enter, .mods = .{ .shift = true } }, false));
-    try testing.expectEqual(Action.page_up, actionFor(.{ .codepoint = vaxis.Key.page_up }, false));
+    try testing.expectEqual(Action.submit, actionFor(.{ .codepoint = vaxis.Key.enter }, false, false));
+    try testing.expectEqual(Action.none, actionFor(.{ .codepoint = vaxis.Key.enter }, true, false));
+    try testing.expectEqual(Action.insert_newline, actionFor(.{ .codepoint = vaxis.Key.enter, .mods = .{ .shift = true } }, false, false));
+    try testing.expectEqual(Action.page_up, actionFor(.{ .codepoint = vaxis.Key.page_up }, false, false));
 }
 
 const Ticker = struct {

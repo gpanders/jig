@@ -6,6 +6,12 @@ const vaxis = @import("vaxis");
 /// Maximum number of visible prompt rows.
 pub const max_rows = 8;
 
+/// Maximum number of pasted lines before using a paste marker.
+pub const max_paste_lines = 10;
+
+/// Maximum number of bytes in a paste before using a paste marker.
+pub const max_paste_chars = 1000;
+
 pub const Row = struct {
     /// Byte range of the row in the text buffer; the newline is not included.
     start: usize,
@@ -65,14 +71,14 @@ pub const Editor = struct {
         for (text) |byte| {
             if (byte == '\n') lines += 1;
         }
-        if (lines <= 10 and text.len <= 1000) {
+        if (lines <= max_paste_lines and text.len <= max_paste_chars) {
             try self.insert(text);
             normalized.deinit(self.gpa);
             return;
         }
         const id = self.next_paste_id;
         self.next_paste_id += 1;
-        const label = if (lines > 10)
+        const label = if (lines > max_paste_lines)
             try std.fmt.allocPrint(self.gpa, "[paste #{d} +{d} lines]", .{ id, lines })
         else
             try std.fmt.allocPrint(self.gpa, "[paste #{d} {d} chars]", .{ id, text.len });
