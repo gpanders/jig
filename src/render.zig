@@ -80,7 +80,7 @@ pub fn draw(
     scroll.last_total = total;
     const first = hidden - scroll.offset;
     for (lines[first..@min(total, first + viewport)], 0..) |line, row| {
-        try drawLine(win, @intCast(row), line);
+        drawLine(win, @intCast(row), line);
     }
 
     try drawBorders(win, arena, top_border, bottom_border, status);
@@ -123,12 +123,10 @@ fn buildLines(arena: std.mem.Allocator, transcript: *const transcripts.Transcrip
                 const first = try std.fmt.allocPrint(arena, "{s} {s}", .{ tool.name, params });
                 const elapsed = if (tool.elapsed_ns) |nanos| try elapsedText(arena, nanos) else "";
                 try appendWrapped(arena, &lines, first, style, 1, width -| 2, true);
-                if (lines.items.len > 0) {
-                    const named = &lines.items[lines.items.len - 1];
-                    if (std.mem.startsWith(u8, named.text, tool.name)) {
-                        named.prefix = named.text[0..tool.name.len];
-                        named.text = named.text[tool.name.len..];
-                    }
+                const named = &lines.items[lines.items.len - 1];
+                if (std.mem.startsWith(u8, named.text, tool.name)) {
+                    named.prefix = named.text[0..tool.name.len];
+                    named.text = named.text[tool.name.len..];
                 }
                 if (elapsed.len > 0) {
                     // The time sits on the first line of the block, one cell from the right edge.
@@ -174,7 +172,7 @@ fn columns(text: []const u8) u16 {
     return vaxis.gwidth.gwidth(text, .wcwidth);
 }
 
-fn drawLine(win: vaxis.Window, row: u16, line: Line) !void {
+fn drawLine(win: vaxis.Window, row: u16, line: Line) void {
     if (line.full and line.style.bg != .default) {
         var col: u16 = 0;
         while (col < win.width) : (col += 1) win.writeCell(col, row, .{ .style = line.style });
@@ -193,12 +191,9 @@ fn drawLine(win: vaxis.Window, row: u16, line: Line) !void {
 }
 
 fn drawBorders(win: vaxis.Window, arena: std.mem.Allocator, top: u16, bottom: u16, status: Status) !void {
-    try fillRow(win, bottom, "─", .{});
-    if (!status.working) {
-        try fillRow(win, top, "─", .{});
-        return;
-    }
-    try fillRow(win, top, "─", .{});
+    fillRow(win, bottom, "─");
+    fillRow(win, top, "─");
+    if (!status.working) return;
     win.writeCell(1, top, .{ .char = .{ .grapheme = " ", .width = 1 } });
     const frame = spinner_frames[(status.spinner_frame % 10) * 3 ..][0..3];
     const label = try std.fmt.allocPrint(arena, "{s} Working ", .{frame});
@@ -206,10 +201,10 @@ fn drawBorders(win: vaxis.Window, arena: std.mem.Allocator, top: u16, bottom: u1
     _ = win.print(&segment, .{ .row_offset = top, .col_offset = 2, .wrap = .none });
 }
 
-fn fillRow(win: vaxis.Window, row: u16, glyph: []const u8, style: Style) !void {
+fn fillRow(win: vaxis.Window, row: u16, glyph: []const u8) void {
     var col: u16 = 0;
     while (col < win.width) : (col += 1) {
-        win.writeCell(col, row, .{ .char = .{ .grapheme = glyph, .width = 1 }, .style = style });
+        win.writeCell(col, row, .{ .char = .{ .grapheme = glyph, .width = 1 } });
     }
 }
 
