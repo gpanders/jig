@@ -27,8 +27,30 @@ pub const Border = struct {
     }
 
     pub fn draw(self: *const Border, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-        _ = ctx;
-        return vxfw.Surface.empty(self.widget());
+        const width = ctx.max.width orelse return vxfw.Surface.empty(self.widget());
+        var surface = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = width, .height = 1 });
+        @memset(surface.buffer, .{ .char = .{ .grapheme = "─", .width = 1 } });
+
+        const spinner = self.spinner orelse return surface;
+        // The spinner glyph and the label replace the line from column 2 on.
+        surface.writeCell(1, 0, .{ .char = .{ .grapheme = " ", .width = 1 } });
+        var children: std.ArrayList(vxfw.SubSurface) = .empty;
+        const spin = try spinner.draw(ctx.withConstraints(
+            .{ .width = 1, .height = 1 },
+            .{ .width = 1, .height = 1 },
+        ));
+        try children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = 2 }, .surface = spin });
+        if (self.label.len > 0) {
+            const label: *vxfw.Text = try ctx.arena.create(vxfw.Text);
+            label.* = .{ .text = self.label, .softwrap = false, .width_basis = .longest_line };
+            const text = try label.draw(ctx.withConstraints(
+                .{ .width = 0, .height = 1 },
+                .{ .width = width -| 3, .height = 1 },
+            ));
+            try children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = 3 }, .surface = text });
+        }
+        surface.children = children.items;
+        return surface;
     }
 };
 
@@ -50,8 +72,47 @@ pub const Footer = struct {
     }
 
     pub fn draw(self: *const Footer, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-        _ = ctx;
-        return vxfw.Surface.empty(self.widget());
+        const width = ctx.max.width orelse return vxfw.Surface.empty(self.widget());
+        var surface = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = width, .height = 1 });
+        var children: std.ArrayList(vxfw.SubSurface) = .empty;
+
+        const hint = ctx.stringWidth(self.right);
+        const show_hint = hint > 0 and hint < width;
+        const left_width = if (show_hint) width - @as(u16, @intCast(hint)) else width;
+
+        const left: *vxfw.Text = try ctx.arena.create(vxfw.Text);
+        left.* = .{
+            .text = self.left,
+            .softwrap = false,
+            .overflow = .clip,
+            .width_basis = .longest_line,
+        };
+        const left_surface = try left.draw(ctx.withConstraints(
+            .{ .width = 0, .height = 1 },
+            .{ .width = left_width, .height = 1 },
+        ));
+        try children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = left_surface });
+
+        if (show_hint) {
+            const right: *vxfw.Text = try ctx.arena.create(vxfw.Text);
+            right.* = .{
+                .text = self.right,
+                .softwrap = false,
+                .overflow = .clip,
+                .width_basis = .longest_line,
+            };
+            const right_surface = try right.draw(ctx.withConstraints(
+                .{ .width = 0, .height = 1 },
+                .{ .width = @intCast(hint), .height = 1 },
+            ));
+            try children.append(ctx.arena, .{
+                .origin = .{ .row = 0, .col = @intCast(width - hint) },
+                .surface = right_surface,
+            });
+        }
+
+        surface.children = children.items;
+        return surface;
     }
 };
 
