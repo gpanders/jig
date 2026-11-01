@@ -652,3 +652,28 @@ test "a scrolled up view keeps its rows when new output arrives" {
     try testing.expect(draw_state.scroll.offset > before);
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "one"));
 }
+
+test "a twenty line prompt draws eight rows and keeps the transcript height" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var draw_state: Draw = undefined;
+    try draw_state.init(20, 20);
+    defer draw_state.deinit();
+    for (0..20) |line| {
+        try draw_state.editor.insert("l");
+        try draw_state.editor.insert(try std.fmt.allocPrint(arena, "{d}", .{line}));
+        if (line < 19) try draw_state.editor.newline();
+    }
+
+    try draw_state.redraw();
+
+    // footer 19, bottom border 18, eight prompt rows 10-17, top border 9, transcript 0-8
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(19, arena), "fake · /tmp"));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(18, arena), "────"));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(17, arena), "l19"));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(10, arena), "l12"));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(9, arena), "────"));
+    try testing.expect(std.mem.indexOf(u8, try draw_state.fixture.row(8, arena), "─") == null);
+}

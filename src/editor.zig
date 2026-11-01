@@ -335,3 +335,24 @@ test "end stops at the last grapheme of a soft-wrapped row" {
     try editor.endOfLine(arena, 7);
     try testing.expectEqual(@as(usize, 3), editor.cursor);
 }
+
+test "a twenty line prompt keeps eight visible rows and follows the cursor" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var editor = Editor.init(testing.allocator);
+    defer editor.deinit();
+    for (0..20) |line| {
+        try editor.insert("l");
+        try editor.insert(try std.fmt.allocPrint(arena, "{d}", .{line}));
+        if (line < 19) try editor.newline();
+    }
+
+    try testing.expectEqual(@as(usize, 8), try editor.height(arena, 20));
+    // The cursor sits on the last row, so the window shows the last eight rows.
+    try testing.expectEqual(@as(usize, 12), editor.scroll);
+
+    editor.cursor = 0;
+    try testing.expectEqual(@as(usize, 8), try editor.height(arena, 20));
+    try testing.expectEqual(@as(usize, 0), editor.scroll);
+}
