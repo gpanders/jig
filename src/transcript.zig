@@ -49,7 +49,7 @@ pub const Transcript = struct {
                 .id = call.id,
                 .name = call.name,
                 .args_json = call.args_json,
-            } }) catch self.freeCall(call),
+            } }) catch agent.freeToolCall(self.gpa, call),
             .tool_result => |result| {
                 const item = self.findTool(result.call_id);
                 if (item) |tool| {
@@ -111,12 +111,6 @@ pub const Transcript = struct {
             },
             .notice => |notice| self.gpa.free(notice.text),
         }
-    }
-
-    fn freeCall(self: *Transcript, tool_call: agent.ToolCall) void {
-        self.gpa.free(tool_call.id);
-        self.gpa.free(tool_call.name);
-        self.gpa.free(tool_call.args_json);
     }
 };
 

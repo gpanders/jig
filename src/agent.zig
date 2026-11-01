@@ -275,7 +275,7 @@ fn freeMessage(gpa: std.mem.Allocator, message: Message) void {
     }
 }
 
-fn freeToolCall(gpa: std.mem.Allocator, call: ToolCall) void {
+pub fn freeToolCall(gpa: std.mem.Allocator, call: ToolCall) void {
     gpa.free(call.id);
     gpa.free(call.name);
     gpa.free(call.args_json);
