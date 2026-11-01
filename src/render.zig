@@ -127,7 +127,8 @@ fn buildLines(arena: std.mem.Allocator, transcript: *const transcripts.Transcrip
                     const first_line = &lines.items[lines.items.len -| 1];
                     const used = columns(first_line.prefix) + columns(first_line.text) + first_line.pad;
                     const span = @as(u16, @intCast(elapsed.len));
-                    const edge = width;
+                    // One padding cell stays free on the right of the block.
+                    const edge = width -| 1;
                     if (used + span < edge) {
                         first_line.text = try joinText(arena, &.{ first_line.text, try spaces(arena, edge - used - span), elapsed });
                     }
@@ -504,7 +505,7 @@ test "the elapsed time is right aligned on the bash first line" {
 
     const first = try draw_state.fixture.row(1, arena);
     try testing.expect(std.mem.startsWith(u8, first, " bash echo hi (.)"));
-    try testing.expect(std.mem.endsWith(u8, first, "1.23s"));
+    try testing.expect(std.mem.endsWith(u8, first, "1.23s "));
 }
 
 test "notices are red for errors and yellow when interrupted" {
