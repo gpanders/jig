@@ -19,7 +19,7 @@ pub const Dir = struct {
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
         const length = try tmp.dir.realPath(io, &buffer);
 
-        // The arena is filled after it sits in its final place, so its state is not copied mid-use.
+        // The arena is filled after it is in place in this struct.
         var dir: Dir = .{ .tmp = tmp, .arena_state = arena_state, .root = &.{} };
         dir.root = try dir.arena_state.allocator().dupe(u8, buffer[0..length]);
         return dir;
@@ -48,14 +48,13 @@ pub const Dir = struct {
         return self.tmp.dir.readFileAlloc(io, sub, self.arena(), .limited(1 << 22));
     }
 
-    pub fn call(self: *Dir, name: []const u8, args: anytype) tools.Result {
+    pub fn call(self: *Dir, name: []const u8, args: anytype) tools.Output {
         const json = std.json.Stringify.valueAlloc(self.arena(), args, .{}) catch unreachable;
         return self.callJson(name, json);
     }
 
-    pub fn callJson(self: *Dir, name: []const u8, args_json: []const u8) tools.Result {
-        var message: ?[]const u8 = null;
-        const ctx: tools.Context = .{ .io = io, .abort = &self.abort, .message = &message };
+    pub fn callJson(self: *Dir, name: []const u8, args_json: []const u8) tools.Output {
+        const ctx: tools.Context = .{ .io = io, .abort = &self.abort };
         return tools.run(ctx, self.arena(), name, args_json);
     }
 };

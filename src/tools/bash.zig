@@ -98,9 +98,9 @@ fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
     }
 
     const term = try child.wait(ctx.io);
-    const killed = watch_state.killed;
     watch_state.done.store(true, .release);
     watcher.join();
+    const killed = watch_state.killed;
 
     const elapsed_ns: u64 = @intCast(start.untilNow(ctx.io, .awake).nanoseconds);
     const seconds = @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_s;
@@ -127,7 +127,7 @@ fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
 const testing = std.testing;
 const support = @import("test_support.zig");
 
-fn bash(dir: *support.Dir, command: []const u8, timeout: u32) tools.Result {
+fn bash(dir: *support.Dir, command: []const u8, timeout: u32) tools.Output {
     return dir.call("bash", .{ .command = command, .timeout = timeout, .cwd = dir.root });
 }
 

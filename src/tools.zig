@@ -26,8 +26,6 @@ pub const Output = struct {
     elapsed_ns: ?u64 = null,
 };
 
-pub const Result = Output;
-
 pub const Definition = struct {
     name: []const u8,
     description: []const u8,
@@ -48,14 +46,14 @@ pub const definitions = blk: {
     break :blk list;
 };
 
-pub fn run(ctx: Context, arena: Allocator, name: []const u8, args_json: []const u8) Result {
+pub fn run(ctx: Context, arena: Allocator, name: []const u8, args_json: []const u8) Output {
     inline for (tool_list) |tool| {
         if (std.mem.eql(u8, tool.name, name)) return runTool(tool, ctx, arena, args_json);
     }
     return fail(arena, "unknown tool: {s}", .{name});
 }
 
-fn runTool(comptime tool: anytype, ctx: Context, arena: Allocator, args_json: []const u8) Result {
+fn runTool(comptime tool: anytype, ctx: Context, arena: Allocator, args_json: []const u8) Output {
     var detail: ?[]const u8 = null;
     var inner = ctx;
     inner.message = &detail;
@@ -104,7 +102,7 @@ fn fieldsJson(comptime T: type) []const u8 {
     var out: []const u8 = "";
     inline for (info.field_names, info.field_types) |name, FieldType| {
         if (out.len != 0) out = out ++ ",";
-        out = out ++ "\"" ++ name ++ "\":" ++ typeJson(FieldType, docOf(T, name));
+        out = out ++ "\"" ++ name ++ "\":" ++ typeJson(FieldType, @field(T.field_docs, name));
     }
     return out;
 }
@@ -118,10 +116,6 @@ fn requiredJson(comptime T: type) []const u8 {
         out = out ++ "\"" ++ name ++ "\"";
     }
     return out;
-}
-
-fn docOf(comptime T: type, comptime name: []const u8) ?[]const u8 {
-    return @field(T.field_docs, name);
 }
 
 /// Model-visible text for an error returned by a tool.
