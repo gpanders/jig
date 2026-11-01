@@ -17,7 +17,7 @@ pub const ConfigError = error{ MissingModel, UnknownModel, MissingAccountId, Mis
 
 /// Parses the command line and the environment. Returns the model name and the
 /// provider, or an error whose text names the problem.
-pub fn configure(args: []const []const u8, env: std.process.Environ.Map) ConfigError!Model {
+pub fn configure(args: []const [:0]const u8, env: std.process.Environ.Map) ConfigError!Model {
     var name: ?[]const u8 = null;
     var index: usize = 1;
     while (index < args.len) : (index += 1) {
@@ -52,13 +52,12 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
 
-    var argv: std.ArrayList([]const u8) = .empty;
-    defer argv.deinit(gpa);
-    var iterator = try std.process.Args.Iterator.initAllocator(init.minimal.args, gpa);
-    defer iterator.deinit();
-    while (iterator.next()) |argument| try argv.append(gpa, argument);
+    var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd_length = std.process.currentPath(io, &cwd_buffer) catch 0;
+    const cwd = cwd_buffer[0..cwd_length];
 
-    const model = configure(argv.items, init.environ_map.*) catch |err| {
+    const argv = try init.minimal.args.toSlice(init.arena.allocator());
+    const model = configure(argv, init.environ_map.*) catch |err| {
         const text = switch (err) {
             error.MissingModel => "--model NAME is required",
             error.UnknownModel => "unknown model; known models: deepseek-v4.1-flash, fake",
@@ -75,13 +74,11 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(1);
         },
         .fake => {
-            var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
-            const length = std.process.currentPath(io, &cwd_buffer) catch 0;
-            const prompt = try std.fmt.allocPrint(gpa, "{s}Working directory: {s}", .{ system_prompt, cwd_buffer[0..length] });
+            const prompt = try std.fmt.allocPrint(gpa, "{s}Working directory: {s}", .{ system_prompt, cwd });
             defer gpa.free(prompt);
 
             var fake: providers.fake.Fake = .{ .io = io };
-            try tui.run(gpa, io, init.environ_map, model.name, fake.asProvider(), prompt);
+            try tui.run(gpa, io, init.environ_map, model.name, fake.asProvider(), cwd, prompt);
         },
     }
 }
@@ -110,7 +107,6 @@ test "fake needs no credentials" {
     var map = try environment(testing.allocator, &.{});
     defer map.deinit();
     const model = try configure(&.{ "rav", "--model", "fake" }, map);
-    try testing.expectEqualStrings("fake", model.name);
     try testing.expectEqual(Model{ .name = "fake", .kind = .fake }, model);
 }
 

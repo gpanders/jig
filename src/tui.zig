@@ -49,12 +49,9 @@ pub fn run(
     env_map: *std.process.Environ.Map,
     model: []const u8,
     streamer: provider.Provider,
+    cwd: []const u8,
     system_prompt: []const u8,
 ) !void {
-    var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const cwd_length = std.process.currentPath(io, &cwd_buffer) catch 0;
-    const cwd = cwd_buffer[0..cwd_length];
-
     var tty_buffer: [4096]u8 = undefined;
     var tty = try vaxis.Tty.init(io, &tty_buffer);
     defer tty.deinit();
