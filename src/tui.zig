@@ -69,6 +69,53 @@ pub const Action = enum {
     }
 };
 
+/// Collects the per-character key events that vaxis delivers between paste_start
+/// and paste_end, so that a bracketed paste becomes one editor insert.
+const PasteBuffer = struct {
+    gpa: std.mem.Allocator,
+    text: std.ArrayList(u8) = .empty,
+    active: bool = false,
+
+    fn init(gpa: std.mem.Allocator) PasteBuffer {
+        return .{ .gpa = gpa };
+    }
+
+    fn deinit(self: *PasteBuffer) void {
+        self.text.deinit(self.gpa);
+    }
+
+    /// Handles paste events. Returns true when the event belongs to a paste and
+    /// the caller must not run the key action table.
+    fn handle(self: *PasteBuffer, event: Event, editor: *editors.Editor) !bool {
+        switch (event) {
+            .paste_start => {
+                self.active = true;
+                self.text.clearRetainingCapacity();
+                return true;
+            },
+            .paste_end => {
+                if (!self.active) return false;
+                self.active = false;
+                try editor.insertPaste(self.text.items);
+                self.text.clearRetainingCapacity();
+                return true;
+            },
+            .key_press => |key| {
+                if (!self.active) return false;
+                if (key.text) |text| {
+                    try self.text.appendSlice(self.gpa, text);
+                } else if (key.matches(vaxis.Key.enter, .{}) or key.matches('j', .{ .ctrl = true })) {
+                    try self.text.append(self.gpa, '\n');
+                } else if (key.matches(vaxis.Key.tab, .{})) {
+                    try self.text.append(self.gpa, '\t');
+                }
+                return true;
+            },
+            else => return false,
+        }
+    }
+};
+
 const Sink = struct {
     loop: *vaxis.Loop(Event),
     gpa: std.mem.Allocator,
@@ -121,6 +168,8 @@ pub fn run(
     defer key_arena_state.deinit();
 
     var scroll: render.Scroll = .{};
+    var paste = PasteBuffer.init(gpa);
+    defer paste.deinit();
     var spinner: usize = 0;
     var working = false;
     var worker: ?std.Thread = null;
@@ -145,66 +194,74 @@ pub fn run(
 
     while (true) {
         const event = try loop.nextEvent();
-        switch (event) {
-            .key_press => |key| {
-                const action = Action.forKey(key, .{
-                    .working = working,
-                    .has_text = !editor.isEmpty(),
-                });
+        // vaxis sends a bracketed paste as paste_start, one key per character and
+        // paste_end. Collect it so the paste is one insert and never reaches the
+        // key action table, where an Enter inside it would submit the prompt.
+        if (!try paste.handle(event, &editor)) {
+            switch (event) {
+                .key_press => |key| {
+                    const action = Action.forKey(key, .{
+                        .working = working,
+                        .has_text = !editor.isEmpty(),
+                    });
 
-                switch (action) {
-                    .quit => return,
-                    .interrupt => abort.set(io),
-                    .clear_prompt => editor.clear(),
-                    .submit => {
-                        if (!editor.isEmpty()) {
-                            const prompt = try editor.expanded(gpa);
-                            const display = try editor.take();
-                            try transcript.items.append(gpa, .{ .user = display });
-                            working = true;
-                            spinner = 0;
-                            scroll = .{};
-                            abort.reset();
-                            worker = std.Thread.spawn(.{}, workerRun, .{ &agent_state, &sink, prompt }) catch |err| blk: {
-                                gpa.free(prompt);
-                                working = false;
-                                try transcript.items.append(gpa, .{ .notice = .{ .level = .err, .text = try gpa.dupe(u8, @errorName(err)) } });
-                                break :blk null;
-                            };
-                        }
-                    },
-                    .insert_newline => try editor.newline(),
-                    .page_up => scroll.up(scroll.viewport),
-                    .page_down => scroll.down(scroll.viewport),
-                    .none => {
-                        _ = key_arena_state.reset(.retain_capacity);
-                        try editKey(&editor, key, key_arena_state.allocator(), vx.window().width);
-                    },
-                }
-            },
-            .mouse => |mouse| switch (mouse.button) {
-                .wheel_up => scroll.up(3),
-                .wheel_down => scroll.down(3),
-                else => {},
-            },
-            .winsize => |size| try vx.resize(gpa, tty.writer(), size),
-            .paste => |text| try editor.insertPaste(text),
-            .paste_start, .paste_end => {},
-            .agent => |agent_event| {
-                if (agent_event == .run_end) {
-                    working = false;
-                    if (worker) |thread| {
-                        thread.join();
-                        worker = null;
+                    switch (action) {
+                        .quit => return,
+                        .interrupt => abort.set(io),
+                        .clear_prompt => editor.clear(),
+                        .submit => {
+                            if (!editor.isEmpty()) {
+                                const prompt = try editor.expanded(gpa);
+                                const display = try editor.take();
+                                try transcript.items.append(gpa, .{ .user = display });
+                                working = true;
+                                spinner = 0;
+                                scroll = .{};
+                                abort.reset();
+                                worker = std.Thread.spawn(.{}, workerRun, .{ &agent_state, &sink, prompt }) catch |err| blk: {
+                                    gpa.free(prompt);
+                                    working = false;
+                                    try transcript.items.append(gpa, .{ .notice = .{ .level = .err, .text = try gpa.dupe(u8, @errorName(err)) } });
+                                    break :blk null;
+                                };
+                            }
+                        },
+                        .insert_newline => try editor.newline(),
+                        .page_up => scroll.up(scroll.viewport),
+                        .page_down => scroll.down(scroll.viewport),
+                        .none => {
+                            _ = key_arena_state.reset(.retain_capacity);
+                            try editKey(&editor, key, key_arena_state.allocator(), vx.window().width);
+                        },
                     }
-                } else {
-                    transcript.apply(agent_event);
-                }
-            },
-            .tick => {
-                if (working) spinner +%= 1;
-            },
+                },
+                .mouse => |mouse| switch (mouse.button) {
+                    .wheel_up => scroll.up(3),
+                    .wheel_down => scroll.down(3),
+                    else => {},
+                },
+                .winsize => |size| try vx.resize(gpa, tty.writer(), size),
+                .paste => |text| try editor.insertPaste(text),
+                .paste_start, .paste_end => {},
+                .agent => |agent_event| {
+                    if (agent_event == .run_end) {
+                        working = false;
+                        if (worker) |thread| {
+                            thread.join();
+                            worker = null;
+                        }
+                    } else {
+                        transcript.apply(agent_event);
+                    }
+                },
+                .tick => {
+                    if (working) spinner +%= 1;
+                },
+            }
         }
+
+        // One redraw when the paste ends instead of one per pasted character.
+        if (paste.active) continue;
 
         const status: render.Status = .{
             .working = working,
