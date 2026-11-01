@@ -17,10 +17,11 @@ const testing = std.testing;
 pub const View = struct {
     io: std.Io,
     arena: std.heap.ArenaAllocator,
-    transcript: *const transcripts.Transcript,
-    editor: *editors.Editor,
     list: vxfw.ListView = .{ .children = .{ .slice = &.{} }, .draw_cursor = false },
+    builder: transcript_view.Builder,
+    prompt: prompt_view.Prompt,
     spinner: vxfw.Spinner,
+    top_border: chrome.Border = .{},
     working: bool = false,
     /// True while the view follows new output, i.e. while it sits at the bottom.
     follow: bool = true,
@@ -28,7 +29,10 @@ pub const View = struct {
     viewport: u16 = 1,
     model: []const u8 = "",
     cwd: []const u8 = "",
-    focused: vxfw.Widget = undefined,
+
+    /// A scroll large enough to run past the last item, so that a last item
+    /// taller than the viewport shows its bottom instead of its top.
+    const follow_rows: i17 = 1 << 14;
 
     pub fn init(
         gpa: std.mem.Allocator,
@@ -39,8 +43,8 @@ pub const View = struct {
         return .{
             .io = io,
             .arena = .init(gpa),
-            .transcript = transcript,
-            .editor = editor,
+            .builder = .{ .transcript = transcript, .arena = gpa },
+            .prompt = .{ .editor = editor, .rows = 1 },
             .spinner = .{ .io = io },
         };
     }
@@ -64,69 +68,93 @@ pub const View = struct {
     pub fn draw(self: *View, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
         const size = ctx.max.size();
         var surface = try vxfw.Surface.init(ctx.arena, self.widget(), size);
-        self.focused = self.widget();
         if (size.height < 4 or size.width < 2) return surface;
 
-        const prompt_rows: u16 = @intCast(@min(try self.editor.height(ctx.arena, size.width), size.height - 3));
+        const prompt_rows: u16 = @intCast(@min(try self.prompt.editor.height(ctx.arena, size.width), size.height - 3));
+        self.prompt.rows = prompt_rows;
         const bottom_row = size.height - 2;
         const prompt_row = bottom_row - prompt_rows;
         const top_row = prompt_row - 1;
         self.viewport = top_row;
 
-        var children: std.ArrayList(vxfw.SubSurface) = .empty;
-
         const list = try self.list.draw(ctx.withConstraints(
             .{ .width = size.width, .height = top_row },
             .{ .width = size.width, .height = top_row },
         ));
-        try children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = list });
+        self.follow = self.atBottom(list, self.builder.transcript.items.items.len, self.list.scroll.top, top_row);
+        self.top_border.spinner = if (self.working) &self.spinner else null;
 
-        const top_border: *chrome.Border = try ctx.arena.create(chrome.Border);
-        top_border.* = .{ .spinner = if (self.working) &self.spinner else null, .label = " Working " };
+        var children: std.ArrayList(vxfw.SubSurface) = .empty;
+        try children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = list });
         try children.append(ctx.arena, .{
             .origin = .{ .row = top_row, .col = 0 },
-            .surface = try top_border.draw(rowContext(ctx, size.width, 1)),
+            .surface = try self.top_border.draw(rowContext(ctx, size.width, 1)),
         });
-
-        const prompt: *prompt_view.Prompt = try ctx.arena.create(prompt_view.Prompt);
-        prompt.* = .{ .editor = self.editor, .rows = prompt_rows };
-        self.focused = prompt.widget();
         try children.append(ctx.arena, .{
             .origin = .{ .row = prompt_row, .col = 0 },
-            .surface = try prompt.draw(rowContext(ctx, size.width, prompt_rows)),
+            .surface = try self.prompt.draw(rowContext(ctx, size.width, prompt_rows)),
         });
-
-        const bottom_border: *chrome.Border = try ctx.arena.create(chrome.Border);
-        bottom_border.* = .{};
         try children.append(ctx.arena, .{
             .origin = .{ .row = bottom_row, .col = 0 },
             .surface = try bottom_border.draw(rowContext(ctx, size.width, 1)),
         });
-
-        const footer: *chrome.Footer = try ctx.arena.create(chrome.Footer);
-        footer.* = .{
-            .left = try std.fmt.allocPrint(ctx.arena, "{s} · {s}", .{ self.model, self.cwd }),
-            .right = if (self.working) "esc to interrupt" else "",
-        };
         try children.append(ctx.arena, .{
             .origin = .{ .row = size.height - 1, .col = 0 },
-            .surface = try footer.draw(rowContext(ctx, size.width, 1)),
+            .surface = try self.footer(ctx, size.width),
         });
 
         surface.children = children.items;
-        self.follow = !self.list.scroll.has_more;
         return surface;
+    }
+
+    /// `MODEL · CWD` on the left, the interrupt hint on the right.
+    fn footer(self: *View, ctx: vxfw.DrawContext, width: u16) std.mem.Allocator.Error!vxfw.Surface {
+        const left: *vxfw.Text = try ctx.arena.create(vxfw.Text);
+        left.* = .{
+            .text = try std.fmt.allocPrint(ctx.arena, "{s} · {s}", .{ self.model, self.cwd }),
+            .softwrap = false,
+            .overflow = .clip,
+            .width_basis = .parent,
+        };
+        const hint = "esc to interrupt";
+        const right: *vxfw.Text = try ctx.arena.create(vxfw.Text);
+        right.* = .{
+            // A hint that would take the whole row is left out, like the prompt
+            // text it would hide.
+            .text = if (self.working and ctx.stringWidth(hint) < width) hint else "",
+            .softwrap = false,
+            .width_basis = .longest_line,
+        };
+        const items = try ctx.arena.alloc(vxfw.FlexItem, 2);
+        items[0] = .{ .widget = left.widget(), .flex = 1 };
+        items[1] = .{ .widget = right.widget(), .flex = 0 };
+        const row: *vxfw.FlexRow = try ctx.arena.create(vxfw.FlexRow);
+        row.* = .{ .children = items };
+        return row.draw(rowContext(ctx, width, 1));
+    }
+
+    /// True when the last transcript row is on screen, so new output stays visible.
+    fn atBottom(self: *View, list: vxfw.Surface, count: usize, top: u32, viewport: u16) bool {
+        // A window this short draws no transcript; keep the position it had.
+        if (viewport == 0) return self.follow;
+        if (list.children.len == 0) return true;
+        const last = list.children[list.children.len - 1];
+        const index = @as(usize, top) + list.children.len - 1;
+        return index + 1 == count and
+            last.origin.row + @as(i17, @intCast(last.surface.size.height)) <= viewport;
     }
 
     /// Draws one frame into the window.
     pub fn render(self: *View, win: vaxis.Window) !void {
         _ = self.arena.reset(.retain_capacity);
         const arena = self.arena.allocator();
-        self.list.item_count = @intCast(self.transcript.items.items.len);
-        const builder: *transcript_view.Builder = try arena.create(transcript_view.Builder);
-        builder.* = .{ .transcript = self.transcript, .arena = arena };
-        self.list.children = builder.source();
-        if (self.follow) self.list.scrollToBottom();
+        self.builder.arena = arena;
+        self.list.item_count = @intCast(self.builder.transcript.items.items.len);
+        self.list.children = self.builder.source();
+        if (self.follow) {
+            self.list.scrollToBottom();
+            self.list.scroll.pending_lines = follow_rows;
+        }
 
         const screen = win.screen;
         vxfw.DrawContext.init(screen.width_method);
@@ -140,7 +168,7 @@ pub const View = struct {
             },
         });
         win.hideCursor();
-        surface.render(win, self.focused);
+        surface.render(win, self.prompt.widget());
     }
 
     pub fn setWorking(self: *View, working: bool) void {
@@ -194,6 +222,8 @@ fn rowContext(ctx: vxfw.DrawContext, width: u16, height: u16) vxfw.DrawContext {
         .{ .width = width, .height = height },
     );
 }
+
+const bottom_border: chrome.Border = .{};
 
 const Fixture = struct {
     screen: vaxis.Screen,
@@ -433,31 +463,6 @@ test "the status rows show borders, the spinner and the footer" {
     try testing.expect(std.mem.endsWith(u8, top, "────"));
 }
 
-test "scrolling shows older rows and offset zero follows the newest" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var draw_state: Draw = undefined;
-    try draw_state.init(8, 20);
-    defer draw_state.deinit();
-    draw_state.assistant("one");
-    draw_state.assistant("two");
-    draw_state.assistant("three");
-
-    try draw_state.redraw();
-    // viewport is 4 rows here; the newest item is visible at the bottom
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(3, arena), "three"));
-
-    draw_state.view.scrollUp(2);
-    try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "two"));
-
-    draw_state.view.scrollDown(2);
-    try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(3, arena), "three"));
-}
-
 test "a long tool display is capped at fifteen lines" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -569,6 +574,54 @@ test "submitting jumps to the newest output" {
     draw_state.view.toBottom();
     try draw_state.redraw();
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(3, arena), "three"));
+}
+
+test "the view follows a reply taller than the viewport" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var draw_state: Draw = undefined;
+    try draw_state.init(8, 20);
+    defer draw_state.deinit();
+    draw_state.assistant("one");
+    draw_state.assistant("a\nb\nc\nd\ne\nf");
+
+    try draw_state.redraw();
+
+    // The bottom rows of the tall item are visible and the view keeps following.
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(3, arena), "f"));
+    try testing.expect(draw_state.view.follow);
+
+    draw_state.assistant("last");
+    try draw_state.redraw();
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(3, arena), "last"));
+}
+
+test "scrolling back to the bottom follows new output again" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var draw_state: Draw = undefined;
+    try draw_state.init(8, 20);
+    defer draw_state.deinit();
+    draw_state.assistant("one");
+    draw_state.assistant("two");
+    draw_state.assistant("three");
+    try draw_state.redraw();
+
+    draw_state.view.scrollUp(1);
+    try draw_state.redraw();
+    try testing.expect(!draw_state.view.follow);
+
+    draw_state.view.scrollDown(1);
+    try draw_state.redraw();
+    try testing.expect(draw_state.view.follow);
+
+    draw_state.assistant("four");
+    try draw_state.redraw();
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(3, arena), "four"));
 }
 
 test "a twenty line prompt draws eight rows and keeps the transcript height" {

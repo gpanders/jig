@@ -72,6 +72,7 @@ const Item = struct {
 /// the result below it once the call has finished.
 const Tool = struct {
     tool: transcripts.Tool,
+    style: vaxis.Style,
 
     pub fn widget(self: *const Tool) vxfw.Widget {
         return .{
@@ -87,7 +88,6 @@ const Tool = struct {
 
     pub fn draw(self: *const Tool, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
         const width = ctx.max.width orelse return vxfw.Surface.empty(self.widget());
-        const block_style = self.style();
 
         const header_widget = try self.header(ctx.arena);
         const head = try header_widget.draw(ctx.withConstraints(
@@ -103,7 +103,7 @@ const Tool = struct {
             const elapsed = try elapsedText(ctx.arena, nanos);
             const span = ctx.stringWidth(elapsed);
             if (usedWidth(head) + span < width) {
-                const text = try textWidget(ctx.arena, elapsed, block_style, false);
+                const text = try textWidget(ctx.arena, elapsed, self.style, false);
                 const surface = try text.draw(ctx.withConstraints(
                     .{ .width = @intCast(span), .height = 1 },
                     .{ .width = @intCast(span), .height = 1 },
@@ -116,7 +116,7 @@ const Tool = struct {
         }
 
         if (self.tool.state != .running and self.tool.display.len > 0) {
-            const text = try textWidget(ctx.arena, firstLines(self.tool.display, 15), block_style, true);
+            const text = try textWidget(ctx.arena, firstLines(self.tool.display, 15), self.style, true);
             const surface = try text.draw(ctx.withConstraints(
                 .{ .width = width, .height = 0 },
                 .{ .width = width, .height = null },
@@ -133,23 +133,14 @@ const Tool = struct {
         };
     }
 
-    fn style(self: Tool) vaxis.Style {
-        return .{ .bg = .{ .index = switch (self.tool.state) {
-            .running => 8,
-            .ok => 2,
-            .failed => 1,
-        } } };
-    }
-
     /// The name in bold, then the parameters, wrapped together at the width.
     fn header(self: Tool, arena: std.mem.Allocator) std.mem.Allocator.Error!vxfw.Widget {
-        const block_style = self.style();
         const spans = try arena.alloc(vaxis.Segment, 3);
-        spans[0] = .{ .text = self.tool.name, .style = .{ .bg = block_style.bg, .bold = true } };
-        spans[1] = .{ .text = " ", .style = block_style };
-        spans[2] = .{ .text = try paramsText(arena, self.tool), .style = block_style };
+        spans[0] = .{ .text = self.tool.name, .style = .{ .bg = self.style.bg, .bold = true } };
+        spans[1] = .{ .text = " ", .style = self.style };
+        spans[2] = .{ .text = try paramsText(arena, self.tool), .style = self.style };
         const rich = try arena.create(vxfw.RichText);
-        rich.* = .{ .text = spans, .base_style = block_style, .width_basis = .parent };
+        rich.* = .{ .text = spans, .base_style = self.style, .width_basis = .parent };
         return rich.widget();
     }
 };
@@ -169,10 +160,15 @@ fn contentWidget(item: transcripts.Item, arena: std.mem.Allocator) std.mem.Alloc
             return textWidget(arena, line, style, false);
         },
         .tool => |tool| {
+            const style: vaxis.Style = .{ .bg = .{ .index = switch (tool.state) {
+                .running => 8,
+                .ok => 2,
+                .failed => 1,
+            } } };
             const widget = try arena.create(Tool);
-            widget.* = .{ .tool = tool };
+            widget.* = .{ .tool = tool, .style = style };
             const padded = try arena.create(block.Block);
-            padded.* = .{ .style = widget.style(), .child = widget.widget() };
+            padded.* = .{ .style = style, .child = widget.widget() };
             return padded.widget();
         },
     }
