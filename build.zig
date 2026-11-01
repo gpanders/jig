@@ -6,6 +6,7 @@ const test_roots = [_][]const u8{
     "src/agent.zig",
     "src/editor.zig",
     "src/transcript.zig",
+    "src/render.zig",
     "src/providers.zig",
 };
 
