@@ -1,12 +1,13 @@
 const std = @import("std");
 const tools = @import("../tools.zig");
 const os = @import("../os.zig");
+const schema = @import("schema.zig");
 
 pub const definition = .{
     .name = "bash",
     .description =
-    \\Run a command with bash -c in cwd. Stdin is empty and stdout and stderr are
-    \\merged. timeout is whole seconds, 1 to 600; the process group is killed on
+    \\Run a command with bash in cwd. Stdin is empty and stdout and stderr are
+    \\merged. timeout is whole seconds; the process group is killed on
     \\timeout or on user interrupt. The result is the last 2000 lines or 50 KB of
     \\output, then a status line with the exit code and elapsed time. A non-zero
     \\exit code is a normal result, not an error.
@@ -16,15 +17,9 @@ pub const definition = .{
 };
 
 pub const Args = struct {
-    command: []const u8,
-    timeout: u32,
-    cwd: []const u8,
-
-    pub const field_docs = .{
-        .command = "Command to run with bash -c.",
-        .timeout = "Seconds before the process group is killed, 1 to 600.",
-        .cwd = "Working directory for the command.",
-    };
+    command: schema.String(.{ .description = "Command to run with bash." }),
+    timeout: schema.Integer(.{ .description = "Seconds before the process group is killed.", .min = 1, .max = 1800 }),
+    cwd: schema.String(.{ .description = "Working directory for the command." }),
 };
 
 const Killed = enum(u8) { none, timed_out, aborted };
@@ -59,12 +54,12 @@ fn lastLines(text: []const u8, max: usize) []const u8 {
 }
 
 fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
-    if (args.timeout < 1 or args.timeout > 600) return error.InvalidTimeout;
+    const timeout: u32 = @intCast(args.timeout.value);
 
-    const script = try std.fmt.allocPrint(arena, "exec 2>&1\n{s}", .{args.command});
+    const script = try std.fmt.allocPrint(arena, "exec 2>&1; {s}", .{args.command.value});
     var child = try std.process.spawn(ctx.io, .{
         .argv = &.{ "bash", "-c", script },
-        .cwd = .{ .path = args.cwd },
+        .cwd = .{ .path = args.cwd.value },
         .pgid = 0,
         .stdin = .ignore,
         .stdout = .pipe,
@@ -78,7 +73,7 @@ fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
         .io = ctx.io,
         .abort = ctx.abort,
         .start = start,
-        .timeout_ns = @as(i96, args.timeout) * std.time.ns_per_s,
+        .timeout_ns = @as(i96, timeout) * std.time.ns_per_s,
     };
     const watcher = try std.Thread.spawn(.{}, watch, .{&watch_state});
 
@@ -106,7 +101,7 @@ fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
     const seconds = @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_s;
     const status = switch (killed) {
         .aborted => try std.fmt.allocPrint(arena, "[aborted by user, elapsed {d:.2}s]", .{seconds}),
-        .timed_out => try std.fmt.allocPrint(arena, "[timed out after {d}s, killed, elapsed {d:.2}s]", .{ args.timeout, seconds }),
+        .timed_out => try std.fmt.allocPrint(arena, "[timed out after {d}s, killed, elapsed {d:.2}s]", .{ timeout, seconds }),
         .none => blk: {
             const code: u32 = switch (term) {
                 .exited => |code| code,
@@ -203,6 +198,30 @@ test "bash reports a missing cwd as an error" {
 
     const result = dir.call("bash", .{ .command = "pwd", .timeout = @as(u32, 10), .cwd = missing });
     try testing.expect(result.is_error);
+}
+
+test "bash accepts a cwd relative to the working directory" {
+    var dir = try support.Dir.init();
+    defer dir.deinit();
+    _ = try dir.write("sub/keep.txt", "x");
+    const relative = try dir.relative("sub");
+
+    const result = dir.call("bash", .{ .command = "pwd", .timeout = @as(u32, 10), .cwd = relative });
+    try testing.expect(!result.is_error);
+    try testing.expect(std.mem.startsWith(u8, result.text, dir.root));
+}
+
+test "bash timeout kills a child that closed its stdout" {
+    var dir = try support.Dir.init();
+    defer dir.deinit();
+
+    const started = std.Io.Clock.awake.now(testing.io);
+    const result = bash(&dir, "exec >&-; sleep 30", 1);
+    const wall: f64 = @as(f64, @floatFromInt(started.untilNow(testing.io, .awake).nanoseconds)) / std.time.ns_per_s;
+
+    try testing.expect(!result.is_error);
+    _ = try support.expectStatus(result.text, "[timed out after 1s, killed, elapsed ");
+    try testing.expect(wall < 2.0);
 }
 
 test "bash timeout kills the command and reports it" {

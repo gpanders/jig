@@ -1,5 +1,6 @@
 const std = @import("std");
 const tools = @import("../tools.zig");
+const schema = @import("schema.zig");
 
 pub const definition = .{
     .name = "write",
@@ -12,21 +13,17 @@ pub const definition = .{
 };
 
 pub const Args = struct {
-    path: []const u8,
-    content: []const u8,
-
-    pub const field_docs = .{
-        .path = "File path, relative to the working directory or absolute.",
-        .content = "Full file content.",
-    };
+    path: schema.String(.{ .description = "File path, relative to the working directory or absolute." }),
+    content: schema.String(.{ .description = "Full file content." }),
 };
 
 fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
     const cwd = std.Io.Dir.cwd();
-    if (std.fs.path.dirname(args.path)) |parent| try cwd.createDirPath(ctx.io, parent);
-    try cwd.writeFile(ctx.io, .{ .sub_path = args.path, .data = args.content });
+    const path = args.path.value;
+    if (std.fs.path.dirname(path)) |parent| try cwd.createDirPath(ctx.io, parent);
+    try cwd.writeFile(ctx.io, .{ .sub_path = path, .data = args.content.value });
 
-    const text = try std.fmt.allocPrint(arena, "wrote {d} bytes to {s}", .{ args.content.len, args.path });
+    const text = try std.fmt.allocPrint(arena, "wrote {d} bytes to {s}", .{ args.content.value.len, path });
     return .{ .text = text, .display = text };
 }
 const testing = std.testing;

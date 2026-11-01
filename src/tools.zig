@@ -6,6 +6,7 @@ pub const read = @import("tools/read.zig");
 pub const write = @import("tools/write.zig");
 pub const edit = @import("tools/edit.zig");
 pub const bash = @import("tools/bash.zig");
+pub const schema = @import("tools/schema.zig");
 
 /// Limits shared by the tools that return large amounts of text.
 pub const max_output_lines = 2000;
@@ -16,7 +17,7 @@ pub const Context = struct {
     io: std.Io,
     abort: *const std.atomic.Value(bool),
     /// Receives the detail of a failed call; the shared layer prefers it over the error name.
-    message: ?*?[]const u8 = null,
+    detail: ?*?[]const u8 = null,
 };
 
 pub const Output = struct {
@@ -40,7 +41,7 @@ pub const definitions = blk: {
         list[index] = .{
             .name = tool.name,
             .description = tool.description,
-            .parameters_json = schemaJson(tool.Args),
+            .parameters_json = schema.schemaJson(tool.Args),
         };
     }
     break :blk list;
@@ -56,7 +57,7 @@ pub fn run(ctx: Context, arena: Allocator, name: []const u8, args_json: []const 
 fn runTool(comptime tool: anytype, ctx: Context, arena: Allocator, args_json: []const u8) Output {
     var detail: ?[]const u8 = null;
     var inner = ctx;
-    inner.message = &detail;
+    inner.detail = &detail;
 
     const args = std.json.parseFromSliceLeaky(tool.Args, arena, args_json, .{ .ignore_unknown_fields = true }) catch |err| {
         return fail(arena, "invalid arguments for {s}: {s}", .{ tool.name, @errorName(err) });
@@ -71,51 +72,6 @@ fn runTool(comptime tool: anytype, ctx: Context, arena: Allocator, args_json: []
 pub fn fail(arena: Allocator, comptime fmt: []const u8, args: anytype) Output {
     const text = std.fmt.allocPrint(arena, fmt, args) catch "out of memory";
     return .{ .text = text, .display = text, .is_error = true };
-}
-
-/// JSON schema for the arguments of a tool, built from the Zig type at comptime.
-pub fn schemaJson(comptime T: type) []const u8 {
-    return typeJson(T, null);
-}
-
-fn typeJson(comptime T: type, comptime doc: ?[]const u8) []const u8 {
-    return switch (@typeInfo(T)) {
-        .optional => |info| typeJson(info.child, doc),
-        .int => wrapJson("integer", doc, ""),
-        .pointer => |info| blk: {
-            if (info.size != .slice) @compileError("unsupported tool argument type: " ++ @typeName(T));
-            if (info.child == u8) break :blk wrapJson("string", doc, "");
-            break :blk wrapJson("array", doc, ",\"items\":" ++ typeJson(info.child, null));
-        },
-        .@"struct" => wrapJson("object", doc, ",\"properties\":{" ++ fieldsJson(T) ++ "},\"required\":[" ++ requiredJson(T) ++ "]"),
-        else => @compileError("unsupported tool argument type: " ++ @typeName(T)),
-    };
-}
-
-fn wrapJson(comptime kind: []const u8, comptime doc: ?[]const u8, comptime rest: []const u8) []const u8 {
-    const description = if (doc) |text| ",\"description\":\"" ++ text ++ "\"" else "";
-    return "{\"type\":\"" ++ kind ++ "\"" ++ description ++ rest ++ "}";
-}
-
-fn fieldsJson(comptime T: type) []const u8 {
-    const info = @typeInfo(T).@"struct";
-    var out: []const u8 = "";
-    inline for (info.field_names, info.field_types) |name, FieldType| {
-        if (out.len != 0) out = out ++ ",";
-        out = out ++ "\"" ++ name ++ "\":" ++ typeJson(FieldType, @field(T.field_docs, name));
-    }
-    return out;
-}
-
-fn requiredJson(comptime T: type) []const u8 {
-    const info = @typeInfo(T).@"struct";
-    var out: []const u8 = "";
-    inline for (info.field_names, info.field_types, info.field_attrs) |name, FieldType, attrs| {
-        if (attrs.defaultValue(FieldType) != null) continue;
-        if (out.len != 0) out = out ++ ",";
-        out = out ++ "\"" ++ name ++ "\"";
-    }
-    return out;
 }
 
 /// Model-visible text for an error returned by a tool.
@@ -135,7 +91,7 @@ const support = @import("tools/test_support.zig");
 
 test "the schema of each tool matches its expected JSON" {
     try testing.expectEqualStrings(
-        "{\"type\":\"object\",\"properties\":{\"files\":{\"type\":\"array\",\"description\":\"Files to read.\",\"items\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path, relative to the working directory or absolute.\"},\"start\":{\"type\":\"integer\",\"description\":\"First line, 1-based and inclusive.\"},\"end\":{\"type\":\"integer\",\"description\":\"Last line, 1-based and inclusive.\"}},\"required\":[\"path\"]}}},\"required\":[\"files\"]}",
+        "{\"type\":\"object\",\"properties\":{\"files\":{\"type\":\"array\",\"description\":\"Files to read.\",\"items\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path, relative to the working directory or absolute.\"},\"start\":{\"type\":\"integer\",\"description\":\"First line, 1-based and inclusive.\",\"minimum\":1},\"end\":{\"type\":\"integer\",\"description\":\"Last line, 1-based and inclusive.\",\"minimum\":1}},\"required\":[\"path\"]}},\"minItems\":1},\"required\":[\"files\"]}",
         definitions[0].parameters_json,
     );
     try testing.expectEqualStrings(
@@ -143,11 +99,11 @@ test "the schema of each tool matches its expected JSON" {
         definitions[1].parameters_json,
     );
     try testing.expectEqualStrings(
-        "{\"type\":\"object\",\"properties\":{\"files\":{\"type\":\"array\",\"description\":\"Files to edit.\",\"items\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path, relative to the working directory or absolute.\"},\"changes\":{\"type\":\"array\",\"description\":\"Changes to apply, in any order.\",\"items\":{\"type\":\"object\",\"properties\":{\"pos\":{\"type\":\"integer\",\"description\":\"0-based byte offset in the file.\"},\"old\":{\"type\":\"string\",\"description\":\"Text expected at pos; empty inserts.\"},\"new\":{\"type\":\"string\",\"description\":\"Replacement text.\"}},\"required\":[\"pos\",\"old\",\"new\"]}}},\"required\":[\"path\",\"changes\"]}}},\"required\":[\"files\"]}",
+        "{\"type\":\"object\",\"properties\":{\"files\":{\"type\":\"array\",\"description\":\"Files to edit.\",\"items\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path, relative to the working directory or absolute.\"},\"changes\":{\"type\":\"array\",\"description\":\"Changes to apply, in any order.\",\"items\":{\"type\":\"object\",\"properties\":{\"pos\":{\"type\":\"integer\",\"description\":\"0-based byte offset in the file.\",\"minimum\":0},\"old\":{\"type\":\"string\",\"description\":\"Text expected at pos; empty inserts.\"},\"new\":{\"type\":\"string\",\"description\":\"Replacement text.\"}},\"required\":[\"pos\",\"old\",\"new\"]}},\"minItems\":1}},\"required\":[\"path\",\"changes\"]}},\"minItems\":1},\"required\":[\"files\"]}",
         definitions[2].parameters_json,
     );
     try testing.expectEqualStrings(
-        "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Command to run with bash -c.\"},\"timeout\":{\"type\":\"integer\",\"description\":\"Seconds before the process group is killed, 1 to 600.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Working directory for the command.\"}},\"required\":[\"command\",\"timeout\",\"cwd\"]}",
+        "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Command to run with bash.\"},\"timeout\":{\"type\":\"integer\",\"description\":\"Seconds before the process group is killed.\",\"minimum\":1,\"maximum\":1800},\"cwd\":{\"type\":\"string\",\"description\":\"Working directory for the command.\"}},\"required\":[\"command\",\"timeout\",\"cwd\"]}",
         definitions[3].parameters_json,
     );
 }
@@ -172,7 +128,27 @@ test "bad calls are error results" {
     try testing.expect(dir.callJson("read", "{").is_error);
     try testing.expect(dir.callJson("read", "{}").is_error);
     try testing.expect(dir.callJson("read", "{\"files\":\"x\"}").is_error);
+    try testing.expect(dir.callJson("read", "{\"files\":[]}").is_error);
     try testing.expect(dir.callJson("write", "{\"path\":\"a.txt\"}").is_error);
     try testing.expect(dir.callJson("write", "{\"path\":5,\"content\":\"x\"}").is_error);
     try testing.expect(dir.callJson("bash", "{\"command\":\"true\",\"timeout\":10,\"cwd\":5}").is_error);
+    try testing.expect(dir.callJson("bash", "{\"command\":\"true\",\"timeout\":1801,\"cwd\":\".\"}").is_error);
+}
+
+test "read, write and edit accept paths relative to the working directory" {
+    var dir = try support.Dir.init();
+    defer dir.deinit();
+    const relative = try dir.relative("rel.txt");
+
+    const wrote = dir.call("write", .{ .path = relative, .content = "abc" });
+    try testing.expect(!wrote.is_error);
+
+    const read_back = dir.call("read", .{ .files = &.{.{ .path = relative }} });
+    try testing.expect(!read_back.is_error);
+    try testing.expect(std.mem.indexOf(u8, read_back.text, "1:0| abc") != null);
+
+    const changes = &.{.{ .pos = @as(i64, 0), .old = "a", .new = "A" }};
+    const edited = dir.call("edit", .{ .files = &.{.{ .path = relative, .changes = changes }} });
+    try testing.expect(!edited.is_error);
+    try testing.expectEqualStrings("Abc", try dir.read("rel.txt"));
 }

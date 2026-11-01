@@ -38,6 +38,11 @@ pub const Dir = struct {
         return std.fs.path.join(self.arena(), &.{ self.root, sub });
     }
 
+    /// Path relative to the process working directory.
+    pub fn relative(self: *Dir, sub: []const u8) ![]const u8 {
+        return std.fs.path.join(self.arena(), &.{ ".zig-cache", "tmp", &self.tmp.sub_path, sub });
+    }
+
     pub fn write(self: *Dir, sub: []const u8, data: []const u8) ![]const u8 {
         if (std.fs.path.dirname(sub)) |parent| try self.tmp.dir.createDirPath(io, parent);
         try self.tmp.dir.writeFile(io, .{ .sub_path = sub, .data = data });

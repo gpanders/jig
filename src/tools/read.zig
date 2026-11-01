@@ -1,5 +1,6 @@
 const std = @import("std");
 const tools = @import("../tools.zig");
+const schema = @import("schema.zig");
 
 pub const definition = .{
     .name = "read",
@@ -17,23 +18,13 @@ pub const definition = .{
 };
 
 pub const FileSpec = struct {
-    path: []const u8,
-    start: ?u32 = null,
-    end: ?u32 = null,
-
-    pub const field_docs = .{
-        .path = "File path, relative to the working directory or absolute.",
-        .start = "First line, 1-based and inclusive.",
-        .end = "Last line, 1-based and inclusive.",
-    };
+    path: schema.String(.{ .description = "File path, relative to the working directory or absolute." }),
+    start: ?schema.Integer(.{ .description = "First line, 1-based and inclusive.", .min = 1 }) = null,
+    end: ?schema.Integer(.{ .description = "Last line, 1-based and inclusive.", .min = 1 }) = null,
 };
 
 pub const Args = struct {
-    files: []const FileSpec,
-
-    pub const field_docs = .{
-        .files = "Files to read.",
-    };
+    files: schema.Array(FileSpec, .{ .description = "Files to read.", .min_items = 1 }),
 };
 
 fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
@@ -41,25 +32,26 @@ fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
     var out: std.ArrayList(u8) = .empty;
     var lines: usize = 0;
     var files_read: usize = 0;
-    var capped: ?struct { path: []const u8, line: u32 } = null;
+    var capped: ?struct { path: []const u8, line: i64 } = null;
 
-    for (args.files) |spec| {
+    for (args.files.items) |spec| {
         if (capped != null) break;
 
-        const data = cwd.readFileAlloc(ctx.io, spec.path, arena, .limited(tools.max_file_bytes)) catch |err| {
-            try out.print(arena, "<file path=\"{s}\" error=\"{s}\"/>\n", .{ spec.path, tools.message(err) });
+        const path = spec.path.value;
+        const data = cwd.readFileAlloc(ctx.io, path, arena, .limited(tools.max_file_bytes)) catch |err| {
+            try out.print(arena, "<file path=\"{s}\" error=\"{s}\"/>\n", .{ path, tools.message(err) });
             continue;
         };
         if (std.mem.indexOfScalar(u8, data[0..@min(data.len, 8192)], 0) != null) {
-            try out.print(arena, "<file path=\"{s}\" error=\"binary file\"/>\n", .{spec.path});
+            try out.print(arena, "<file path=\"{s}\" error=\"binary file\"/>\n", .{path});
             continue;
         }
 
-        const first: u32 = @max(spec.start orelse 1, 1);
-        const last: u32 = spec.end orelse std.math.maxInt(u32);
+        const first: i64 = if (spec.start) |start| start.value else 1;
+        const last: i64 = if (spec.end) |end| end.value else std.math.maxInt(i64);
         var body: std.ArrayList(u8) = .empty;
-        var last_emitted: u32 = first;
-        var line: u32 = 1;
+        var last_emitted: i64 = first;
+        var line: i64 = 1;
         var offset: usize = 0;
         while (offset < data.len and line <= last) : (line += 1) {
             const newline = std.mem.indexOfScalarPos(u8, data, offset, '\n') orelse data.len;
@@ -68,7 +60,7 @@ fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
                 const full = lines == tools.max_output_lines or
                     out.items.len + body.items.len + text.len + 32 > tools.max_output_bytes;
                 if (lines > 0 and full) {
-                    capped = .{ .path = spec.path, .line = line };
+                    capped = .{ .path = path, .line = line };
                     break;
                 }
                 try body.print(arena, "{d}:{d}| {s}\n", .{ line, offset, text });
@@ -80,7 +72,7 @@ fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
         }
 
         files_read += 1;
-        try out.print(arena, "<file path=\"{s}\" start=\"{d}\" end=\"{d}\">\n{s}</file>\n", .{ spec.path, first, last_emitted, body.items });
+        try out.print(arena, "<file path=\"{s}\" start=\"{d}\" end=\"{d}\">\n{s}</file>\n", .{ path, first, last_emitted, body.items });
     }
 
     if (capped) |cap| {
@@ -92,6 +84,7 @@ fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
         .display = try std.fmt.allocPrint(arena, "read {d} file(s), {d} lines", .{ files_read, lines }),
     };
 }
+
 const testing = std.testing;
 const support = @import("test_support.zig");
 

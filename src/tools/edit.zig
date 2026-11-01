@@ -1,5 +1,6 @@
 const std = @import("std");
 const tools = @import("../tools.zig");
+const schema = @import("schema.zig");
 
 pub const definition = .{
     .name = "edit",
@@ -15,33 +16,18 @@ pub const definition = .{
 };
 
 pub const Change = struct {
-    pos: u32,
-    old: []const u8,
-    new: []const u8,
-
-    pub const field_docs = .{
-        .pos = "0-based byte offset in the file.",
-        .old = "Text expected at pos; empty inserts.",
-        .new = "Replacement text.",
-    };
+    pos: schema.Integer(.{ .description = "0-based byte offset in the file.", .min = 0 }),
+    old: schema.String(.{ .description = "Text expected at pos; empty inserts." }),
+    new: schema.String(.{ .description = "Replacement text." }),
 };
 
 pub const FileEdit = struct {
-    path: []const u8,
-    changes: []const Change,
-
-    pub const field_docs = .{
-        .path = "File path, relative to the working directory or absolute.",
-        .changes = "Changes to apply, in any order.",
-    };
+    path: schema.String(.{ .description = "File path, relative to the working directory or absolute." }),
+    changes: schema.Array(Change, .{ .description = "Changes to apply, in any order.", .min_items = 1 }),
 };
 
 pub const Args = struct {
-    files: []const FileEdit,
-
-    pub const field_docs = .{
-        .files = "Files to edit.",
-    };
+    files: schema.Array(FileEdit, .{ .description = "Files to edit.", .min_items = 1 }),
 };
 
 const Plan = struct {
@@ -54,40 +40,46 @@ fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
     const cwd = std.Io.Dir.cwd();
 
     var plans: std.ArrayList(Plan) = .empty;
-    for (args.files) |file| {
-        const data = try cwd.readFileAlloc(ctx.io, file.path, arena, .limited(tools.max_file_bytes));
+    for (args.files.items) |file| {
+        const path = file.path.value;
+        const data = try cwd.readFileAlloc(ctx.io, path, arena, .limited(tools.max_file_bytes));
 
         for (plans.items) |plan| {
-            if (std.mem.eql(u8, plan.path, file.path)) return fail(ctx, arena, "{s} appears twice in one call", .{file.path});
+            if (std.mem.eql(u8, plan.path, path)) return fail(ctx, arena, "{s} appears twice in one call", .{path});
         }
 
-        for (file.changes, 0..) |change, index| {
-            const at: usize = change.pos;
-            if (at > data.len) return fail(ctx, arena, "{s} change {d}: pos {d} is beyond the end of the file (length {d})", .{ file.path, index + 1, at, data.len });
-            if (at + change.old.len > data.len or !std.mem.eql(u8, data[at..][0..change.old.len], change.old)) {
+        for (file.changes.items, 0..) |change, index| {
+            const at: usize = @intCast(change.pos.value);
+            if (at > data.len) return fail(ctx, arena, "{s} change {d}: pos {d} is beyond the end of the file (length {d})", .{ path, index + 1, at, data.len });
+            const old = change.old.value;
+            if (at + old.len > data.len or !std.mem.eql(u8, data[at..][0..old.len], old)) {
                 const found = data[at..@min(data.len, at + 200)];
-                return fail(ctx, arena, "{s} change {d} does not match the file contents; found at pos {d}: \"{s}\"", .{ file.path, index + 1, at, found });
+                return fail(ctx, arena, "{s} change {d} does not match the file contents; found at pos {d}: \"{s}\"", .{ path, index + 1, at, found });
             }
         }
 
-        for (file.changes, 0..) |a, i| {
-            for (file.changes[i + 1 ..], i + 1..) |b, j| {
-                if (a.pos == b.pos) return fail(ctx, arena, "{s} changes {d} and {d} both start at pos {d}", .{ file.path, i + 1, j + 1, a.pos });
-                if (a.pos < b.pos + b.old.len and b.pos < a.pos + a.old.len) return fail(ctx, arena, "{s} changes {d} and {d} overlap", .{ file.path, i + 1, j + 1 });
+        for (file.changes.items, 0..) |a, i| {
+            for (file.changes.items[i + 1 ..], i + 1..) |b, j| {
+                if (a.pos.value == b.pos.value) return fail(ctx, arena, "{s} changes {d} and {d} both start at pos {d}", .{ path, i + 1, j + 1, a.pos.value });
+                if (a.pos.value < b.pos.value + @as(i64, @intCast(b.old.value.len)) and b.pos.value < a.pos.value + @as(i64, @intCast(a.old.value.len))) {
+                    return fail(ctx, arena, "{s} changes {d} and {d} overlap", .{ path, i + 1, j + 1 });
+                }
             }
         }
 
         var content: std.ArrayList(u8) = .empty;
         try content.appendSlice(arena, data);
-        const sorted = try arena.dupe(Change, file.changes);
+        const sorted = try arena.dupe(Change, file.changes.items);
         std.mem.sort(Change, sorted, {}, struct {
             fn higher(_: void, a: Change, b: Change) bool {
-                return a.pos > b.pos;
+                return a.pos.value > b.pos.value;
             }
         }.higher);
-        for (sorted) |change| try content.replaceRange(arena, change.pos, change.old.len, change.new);
+        for (sorted) |change| {
+            try content.replaceRange(arena, @intCast(change.pos.value), change.old.value.len, change.new.value);
+        }
 
-        try plans.append(arena, .{ .path = file.path, .content = content.items, .count = file.changes.len });
+        try plans.append(arena, .{ .path = path, .content = content.items, .count = file.changes.items.len });
     }
 
     var out: std.ArrayList(u8) = .empty;
@@ -101,9 +93,10 @@ fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
 }
 
 fn fail(ctx: tools.Context, arena: std.mem.Allocator, comptime fmt: []const u8, args: anytype) anyerror {
-    if (ctx.message) |slot| slot.* = std.fmt.allocPrint(arena, fmt, args) catch null;
+    if (ctx.detail) |slot| slot.* = std.fmt.allocPrint(arena, fmt, args) catch null;
     return error.InvalidChange;
 }
+
 const testing = std.testing;
 const support = @import("test_support.zig");
 
