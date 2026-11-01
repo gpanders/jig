@@ -26,7 +26,7 @@ const Killed = enum(u8) { none, timed_out, aborted };
 const Watch = struct {
     pid: std.posix.pid_t,
     io: std.Io,
-    abort: *const std.atomic.Value(bool),
+    abort: *const tools.Abort,
     start: std.Io.Timestamp,
     timeout_ns: i96,
     /// Written only by the watcher; the caller reads it after join.
@@ -36,13 +36,23 @@ const Watch = struct {
 
 fn watch(w: *Watch) void {
     while (!w.done.load(.acquire)) {
-        if (w.killed == .none) {
-            const expired = w.start.untilNow(w.io, .awake).nanoseconds >= w.timeout_ns;
-            w.killed = if (w.abort.load(.acquire)) .aborted else if (expired) .timed_out else .none;
+        if (w.abort.isSet()) {
+            if (w.killed == .none) w.killed = .aborted;
+            std.posix.kill(-w.pid, .KILL) catch {};
+            continue;
         }
-        // Keep killing until the group is gone, so a stuck wait also ends.
-        if (w.killed != .none) std.posix.kill(-w.pid, .KILL) catch {};
-        std.Io.sleep(w.io, .fromMilliseconds(50), .awake) catch {};
+        const elapsed = w.start.untilNow(w.io, .awake).nanoseconds;
+        if (elapsed >= w.timeout_ns) {
+            if (w.killed == .none) w.killed = .timed_out;
+            std.posix.kill(-w.pid, .KILL) catch {};
+            continue;
+        }
+        // Sleep until the deadline or until the abort signal wakes us.
+        // The abort signal wakes this at once; the short slice only bounds how
+        // often the done flag is seen after the command finished on its own.
+        const slice_ns = @min(w.timeout_ns - elapsed, 5 * std.time.ns_per_ms);
+        const timeout: std.Io.Timeout = .{ .duration = .{ .raw = std.Io.Duration.fromNanoseconds(slice_ns), .clock = .awake } };
+        _ = w.abort.wait(w.io, timeout);
     }
 }
 
@@ -122,9 +132,9 @@ fn bash(dir: *tools.TestDir, command: []const u8, timeout: u32) tools.Output {
     return dir.call("bash", .{ .command = command, .timeout = timeout, .cwd = dir.root });
 }
 
-fn setFlagAfter(flag: *std.atomic.Value(bool), ms: u64) void {
+fn setFlagAfter(flag: *tools.Abort, ms: u64) void {
     std.Io.sleep(std.testing.io, .fromMilliseconds(@intCast(ms)), .awake) catch {};
-    flag.store(true, .release);
+    flag.set(std.testing.io);
 }
 
 /// Checks the bash status line shape `PREFIX<seconds>s]` and returns the seconds.

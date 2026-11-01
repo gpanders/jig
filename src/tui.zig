@@ -8,6 +8,7 @@ const editors = @import("editor.zig");
 const provider = @import("provider.zig");
 const render = @import("render.zig");
 const transcripts = @import("transcript.zig");
+const tools = @import("tools.zig");
 
 pub const Event = union(enum) {
     key_press: vaxis.Key,
@@ -68,7 +69,7 @@ pub fn run(
     try vx.setBracketedPaste(tty.writer(), true);
     try vx.queryTerminal(tty.writer(), .fromMilliseconds(200));
 
-    var abort = std.atomic.Value(bool).init(false);
+    var abort: tools.Abort = .{};
     var transcript = transcripts.Transcript.init(gpa);
     defer transcript.deinit();
     var editor = editors.Editor.init(gpa);
@@ -90,7 +91,7 @@ pub fn run(
 
     // Every exit path, including an error, stops the worker before the terminal closes.
     defer {
-        abort.store(true, .release);
+        abort.set(io);
         if (worker) |thread| {
             thread.join();
             worker = null;
@@ -112,7 +113,7 @@ pub fn run(
                 const action = actionFor(key, working);
                 switch (action) {
                     .quit => return,
-                    .interrupt => abort.store(true, .release),
+                    .interrupt => abort.set(io),
                     .submit => {
                         if (!editor.isEmpty()) {
                             // The model sees the expanded text, the transcript keeps the markers.
@@ -122,7 +123,7 @@ pub fn run(
                             working = true;
                             spinner = 0;
                             scroll = .{};
-                            abort.store(false, .release);
+                            abort.reset();
                             worker = std.Thread.spawn(.{}, workerRun, .{ &agent_state, &sink, prompt }) catch |err| blk: {
                                 gpa.free(prompt);
                                 working = false;

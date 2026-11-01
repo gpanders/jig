@@ -49,7 +49,7 @@ pub const Agent = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     provider: provider.Provider,
-    abort: *const std.atomic.Value(bool),
+    abort: *const tools.Abort,
     system_prompt: []const u8,
     history: std.ArrayList(Message) = .empty,
 
@@ -57,7 +57,7 @@ pub const Agent = struct {
         gpa: std.mem.Allocator,
         io: std.Io,
         streamer: provider.Provider,
-        abort: *const std.atomic.Value(bool),
+        abort: *const tools.Abort,
         system_prompt: []const u8,
     ) Agent {
         return .{
@@ -105,7 +105,7 @@ pub const Agent = struct {
                 &stream_sink,
                 self.abort,
             ) catch |err| {
-                if (self.abort.load(.acquire)) {
+                if (self.abort.isSet()) {
                     sendNotice(self.gpa, sink, .interrupted, "interrupted");
                     return;
                 }
@@ -116,7 +116,7 @@ pub const Agent = struct {
             };
 
             // A partial answer is not part of the history: it may hold incomplete tool calls.
-            if (self.abort.load(.acquire)) {
+            if (self.abort.isSet()) {
                 sendNotice(self.gpa, sink, .interrupted, "interrupted");
                 return;
             }
@@ -138,13 +138,13 @@ pub const Agent = struct {
 
             for (calls, 0..) |call, index| {
                 // The flag can be set between two calls, so it is checked before each one.
-                if (self.abort.load(.acquire)) {
+                if (self.abort.isSet()) {
                     try self.skipRemaining(calls[index..], sink);
                     sendNotice(self.gpa, sink, .interrupted, "interrupted");
                     return;
                 }
                 const output = tools.run(.{ .io = self.io, .abort = self.abort }, arena, call.name, call.args_json);
-                const interrupted = self.abort.load(.acquire);
+                const interrupted = self.abort.isSet();
                 const text = if (interrupted) "aborted by user" else output.text;
                 try self.recordResult(call.id, text, output.display, output.is_error or interrupted, output.elapsed_ns, sink);
                 if (interrupted) {
@@ -289,7 +289,7 @@ test "the agent loop forwards a text-only run" {
     });
     defer provider_state.deinit();
 
-    var abort = std.atomic.Value(bool).init(false);
+    var abort: tools.Abort = .{};
     var agent: Agent = .init(testing.allocator, testing.io, provider_state.asProvider(), &abort, "system");
     defer agent.deinit();
 
@@ -341,7 +341,7 @@ const Scripted = struct {
     /// Set by the scripted stream when it wants the loop to observe an interrupt.
     var abort_target: ?*std.atomic.Value(bool) = null;
 
-    fn stream(ctx: *anyopaque, request: provider.Request, out: *provider.StreamSink, abort: *const std.atomic.Value(bool)) provider.StreamError!provider.Finish {
+    fn stream(ctx: *anyopaque, request: provider.Request, out: *provider.StreamSink, abort: *const tools.Abort) provider.StreamError!provider.Finish {
         _ = request;
         const self: *Scripted = @ptrCast(@alignCast(ctx));
         const run = if (self.cycle) self.runs[self.position % self.runs.len] else self.runs[self.position];
@@ -349,14 +349,14 @@ const Scripted = struct {
         for (run.text) |delta| {
             if (run.interrupt_midway) {
                 out.text_delta(out.ctx, delta);
-                @constCast(abort).store(true, .release);
+                @constCast(abort).set(testing.io);
                 return error.Aborted;
             }
             out.text_delta(out.ctx, delta);
         }
         for (run.thinking) |delta| out.thinking_delta(out.ctx, delta);
         for (run.calls) |call| out.tool_call(out.ctx, .{ .id = call.id, .name = call.name, .args_json = call.args_json });
-        if (run.set_abort) @constCast(abort).store(true, .release);
+        if (run.set_abort) @constCast(abort).set(testing.io);
         if (run.fail) |failure| return failure;
         return run.finish;
     }
@@ -463,7 +463,7 @@ test "a tool call runs and the loop continues to a final answer" {
         .{ .calls = &.{toolCall("call-1", "write", args)}, .finish = .tool_calls },
         .{ .text = &.{"done"}, .finish = .stop },
     });
-    var abort = std.atomic.Value(bool).init(false);
+    var abort: tools.Abort = .{};
     var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &abort, "system");
     defer agent.deinit();
     var collector = Collector.init(testing.allocator);
@@ -491,7 +491,7 @@ test "two tool calls in one message run in order" {
         },
         .{ .text = &.{"done"}, .finish = .stop },
     });
-    var abort = std.atomic.Value(bool).init(false);
+    var abort: tools.Abort = .{};
     var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &abort, "system");
     defer agent.deinit();
     var collector = Collector.init(testing.allocator);
@@ -513,7 +513,7 @@ test "a truncated stream answers every call with an error and keeps going" {
         },
         .{ .text = &.{"done"}, .finish = .stop },
     });
-    var abort = std.atomic.Value(bool).init(false);
+    var abort: tools.Abort = .{};
     var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &abort, "system");
     defer agent.deinit();
     var collector = Collector.init(testing.allocator);
@@ -532,7 +532,7 @@ test "a provider error ends the run with a notice" {
     var scripted = Scripted.init(testing.allocator, &.{
         .{ .fail = error.Http, .finish = .stop },
     });
-    var abort = std.atomic.Value(bool).init(false);
+    var abort: tools.Abort = .{};
     var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &abort, "system");
     defer agent.deinit();
     var collector = Collector.init(testing.allocator);
@@ -550,7 +550,7 @@ test "the loop stops at the request cap" {
         .{ .calls = &.{toolCall("call-1", "bash", "{\"command\":\"true\",\"timeout\":10,\"cwd\":\".\"}")}, .finish = .tool_calls },
     });
     scripted.cycle = true;
-    var abort = std.atomic.Value(bool).init(false);
+    var abort: tools.Abort = .{};
     var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &abort, "system");
     defer agent.deinit();
     var collector = Collector.init(testing.allocator);
@@ -567,7 +567,7 @@ test "an interrupt while streaming drops the partial answer from the history" {
     var scripted = Scripted.init(testing.allocator, &.{
         .{ .text = &.{"par"}, .finish = .stop, .interrupt_midway = true },
     });
-    var abort = std.atomic.Value(bool).init(false);
+    var abort: tools.Abort = .{};
     var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &abort, "system");
     defer agent.deinit();
     var collector = Collector.init(testing.allocator);
@@ -591,16 +591,16 @@ test "an interrupt during a tool keeps the history valid" {
             .finish = .tool_calls,
         },
     });
-    var abort = std.atomic.Value(bool).init(false);
+    var abort: tools.Abort = .{};
     var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &abort, "system");
     defer agent.deinit();
     var collector = Collector.init(testing.allocator);
     defer collector.deinit();
 
     const thread = try std.Thread.spawn(.{}, struct {
-        fn set(flag: *std.atomic.Value(bool)) void {
+        fn set(flag: *tools.Abort) void {
             std.Io.sleep(testing.io, .fromMilliseconds(200), .awake) catch {};
-            flag.store(true, .release);
+            flag.set(testing.io);
         }
     }.set, .{&abort});
     defer thread.join();
@@ -621,14 +621,14 @@ test "a second prompt after an interrupt works" {
         .{ .text = &.{"par"}, .finish = .stop, .interrupt_midway = true },
         .{ .text = &.{"pong"}, .finish = .stop },
     });
-    var abort = std.atomic.Value(bool).init(false);
+    var abort: tools.Abort = .{};
     var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &abort, "system");
     defer agent.deinit();
     var collector = Collector.init(testing.allocator);
     defer collector.deinit();
 
     agent.run("first", collector.sink());
-    abort.store(false, .release);
+    abort.reset();
     agent.run("second", collector.sink());
 
     _ = try testing.expectEqual(@as(usize, 3), agent.history.items.len);
@@ -655,7 +655,7 @@ test "abort ends a running bash call quickly" {
     var scripted = Scripted.init(testing.allocator, &.{
         .{ .calls = &.{toolCall("call-1", "bash", "{\"command\":\"sleep 60\",\"timeout\":120,\"cwd\":\".\"}")}, .finish = .tool_calls },
     });
-    var abort = std.atomic.Value(bool).init(false);
+    var abort: tools.Abort = .{};
     var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &abort, "system");
     defer agent.deinit();
     var collector = Collector.init(testing.allocator);
@@ -665,10 +665,10 @@ test "abort ends a running bash call quickly" {
     defer testing.allocator.destroy(stamp);
     stamp.* = .init(0);
     const thread = try std.Thread.spawn(.{}, struct {
-        fn run(flag: *std.atomic.Value(bool), mark: *std.atomic.Value(i64)) void {
+        fn run(flag: *tools.Abort, mark: *std.atomic.Value(i64)) void {
             std.Io.sleep(testing.io, .fromMilliseconds(300), .awake) catch {};
             mark.store(@intCast(std.Io.Clock.awake.now(testing.io).nanoseconds), .release);
-            flag.store(true, .release);
+            flag.set(testing.io);
         }
     }.run, .{ &abort, stamp });
     defer thread.join();
