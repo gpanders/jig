@@ -547,10 +547,6 @@ test "scrolling shows older rows and offset zero follows the newest" {
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(3, arena), "three"));
 }
 
-fn joinText(arena: std.mem.Allocator, parts: []const []const u8) ![]const u8 {
-    return std.mem.concat(arena, u8, parts);
-}
-
 /// Seconds with two decimals.
 fn elapsedText(arena: std.mem.Allocator, nanos: u64) ![]const u8 {
     const centis = (nanos + 5_000_000) / 10_000_000;

@@ -95,7 +95,7 @@ pub const Editor = struct {
                 offset += 1;
             }
         }
-        return out.items;
+        return try out.toOwnedSlice(arena);
     }
 
     fn pasteStartingAt(self: *const Editor, offset: usize) ?Paste {

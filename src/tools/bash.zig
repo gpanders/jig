@@ -36,20 +36,14 @@ const Watch = struct {
 
 fn watch(w: *Watch) void {
     while (!w.done.load(.acquire)) {
-        if (w.abort.isSet()) {
-            if (w.killed == .none) w.killed = .aborted;
-            std.posix.kill(-w.pid, .KILL) catch {};
-            continue;
-        }
         const elapsed = w.start.untilNow(w.io, .awake).nanoseconds;
-        if (elapsed >= w.timeout_ns) {
-            if (w.killed == .none) w.killed = .timed_out;
+        const why: Killed = if (w.abort.isSet()) .aborted else if (elapsed >= w.timeout_ns) .timed_out else .none;
+        if (why != .none) {
+            if (w.killed == .none) w.killed = why;
             std.posix.kill(-w.pid, .KILL) catch {};
             continue;
         }
-        // Sleep until the deadline or until the abort signal wakes us.
-        // The abort signal wakes this at once; the short slice only bounds how
-        // often the done flag is seen after the command finished on its own.
+        // Abort wakes this at once; the short slice only bounds how soon a finished command is seen.
         const slice_ns = @min(w.timeout_ns - elapsed, 5 * std.time.ns_per_ms);
         const timeout: std.Io.Timeout = .{ .duration = .{ .raw = std.Io.Duration.fromNanoseconds(slice_ns), .clock = .awake } };
         _ = w.abort.wait(w.io, timeout);

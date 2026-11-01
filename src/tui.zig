@@ -142,9 +142,7 @@ pub fn run(
                 }
             },
             .mouse => |mouse| switch (mouse.button) {
-                .wheel_up => scroll.up(
-                    3,
-                ),
+                .wheel_up => scroll.up(3),
                 .wheel_down => scroll.down(3),
                 else => {},
             },

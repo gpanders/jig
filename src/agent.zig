@@ -661,21 +661,18 @@ test "abort ends a running bash call quickly" {
     var collector = Collector.init(testing.allocator);
     defer collector.deinit();
 
-    const stamp = try testing.allocator.create(std.atomic.Value(i64));
-    defer testing.allocator.destroy(stamp);
-    stamp.* = .init(0);
+    var stamp: std.atomic.Value(i64) = .init(0);
     const thread = try std.Thread.spawn(.{}, struct {
         fn run(flag: *tools.Abort, mark: *std.atomic.Value(i64)) void {
             std.Io.sleep(testing.io, .fromMilliseconds(300), .awake) catch {};
             mark.store(@intCast(std.Io.Clock.awake.now(testing.io).nanoseconds), .release);
             flag.set(testing.io);
         }
-    }.run, .{ &abort, stamp });
+    }.run, .{ &abort, &stamp });
     defer thread.join();
 
     agent.run("go", collector.sink());
     const after: i64 = @intCast(std.Io.Clock.awake.now(testing.io).nanoseconds);
     const latency_ms = @as(f64, @floatFromInt(after - stamp.load(.acquire))) / std.time.ns_per_ms;
-    std.debug.print("abort latency: {d:.1} ms\n", .{latency_ms});
     try testing.expect(latency_ms < 25);
 }
