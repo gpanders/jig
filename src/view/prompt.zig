@@ -28,8 +28,35 @@ fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Er
 }
 
 pub fn draw(self: *const Prompt, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-    _ = ctx;
-    return vxfw.Surface.empty(self.widget());
+    const width = ctx.max.width orelse return vxfw.Surface.empty(self.widget());
+    var surface = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = width, .height = self.rows });
+
+    const rows = try self.editor.rows(ctx.arena, width);
+    const text = self.editor.slice();
+    var row: u16 = 0;
+    while (row < self.rows) : (row += 1) {
+        const index = self.editor.scroll + row;
+        if (index >= rows.len) break;
+        const line = text[rows[index].start..rows[index].end];
+        var col: u16 = 0;
+        var iter = ctx.graphemeIterator(line);
+        while (iter.next()) |grapheme| {
+            const bytes = grapheme.bytes(line);
+            const glyph_width: u8 = @intCast(ctx.stringWidth(bytes));
+            surface.writeCell(col, row, .{ .char = .{ .grapheme = bytes, .width = glyph_width } });
+            col += glyph_width;
+        }
+    }
+
+    const cursor_row = editors.rowOf(rows, self.editor.cursor);
+    if (cursor_row >= self.editor.scroll and cursor_row < self.editor.scroll + self.rows) {
+        const line = rows[cursor_row];
+        surface.cursor = .{
+            .row = @intCast(cursor_row - self.editor.scroll),
+            .col = @intCast(ctx.stringWidth(text[line.start..self.editor.cursor])),
+        };
+    }
+    return surface;
 }
 
 test "the prompt draws the visible rows and places the cursor" {
