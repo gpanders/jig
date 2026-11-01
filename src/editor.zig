@@ -137,12 +137,22 @@ pub const Editor = struct {
                 try out.appendSlice(self.gpa, paste.content);
                 offset += paste.label.len;
             } else {
-                try out.append(self.gpa, text[offset]);
-                offset += 1;
+                const next = self.nextPasteOffset(offset);
+                try out.appendSlice(self.gpa, text[offset..next]);
+                offset = next;
             }
         }
         self.clear();
         return try out.toOwnedSlice(self.gpa);
+    }
+
+    /// Byte offset of the first live paste label at or after `offset`.
+    fn nextPasteOffset(self: *const Editor, offset: usize) usize {
+        var next = self.text.items.len;
+        for (self.pastes.items) |paste| {
+            if (std.mem.indexOfPos(u8, self.text.items, offset, paste.label)) |index| next = @min(next, index);
+        }
+        return next;
     }
 
     fn pasteStartingAt(self: *const Editor, offset: usize) ?Paste {
@@ -531,6 +541,30 @@ test "a twenty line prompt keeps eight visible rows and follows the cursor" {
     editor.cursor = 0;
     try testing.expectEqual(@as(usize, 8), try editor.height(arena, 20));
     try testing.expectEqual(@as(usize, 0), editor.scroll);
+}
+
+test "take expands adjacent markers" {
+    var editor = Editor.init(testing.allocator);
+    defer editor.deinit();
+
+    try editor.insertPaste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk");
+    try editor.insertPaste("0\n1\n2\n3\n4\n5\n6\n7\n8\n9\nX");
+
+    const taken = try editor.take();
+    defer testing.allocator.free(taken);
+    try testing.expectEqualStrings("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk0\n1\n2\n3\n4\n5\n6\n7\n8\n9\nX", taken);
+}
+
+test "take keeps marker look-alikes that are not live pastes" {
+    var editor = Editor.init(testing.allocator);
+    defer editor.deinit();
+
+    try editor.insertPaste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk");
+    try editor.insert("[paste #9 +11 lines]");
+
+    const taken = try editor.take();
+    defer testing.allocator.free(taken);
+    try testing.expectEqualStrings("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk[paste #9 +11 lines]", taken);
 }
 
 test "a large paste becomes one marker and expands on submit" {
