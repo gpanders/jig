@@ -76,9 +76,189 @@ pub const Agent = struct {
 
     /// Runs one prompt: every failure becomes a notice event and a run_end event always follows.
     pub fn run(self: *Agent, prompt: []const u8, sink: Sink) void {
-        _ = self;
-        _ = prompt;
-        _ = sink;
+        self.runInner(prompt, sink) catch |err| sendNotice(self.gpa, sink, .err, @errorName(err));
+        sink.send(sink.ctx, .run_end);
+    }
+
+    fn runInner(self: *Agent, prompt: []const u8, sink: Sink) !void {
+        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        try self.append(.{ .user = prompt });
+
+        var requests: usize = 0;
+        while (true) {
+            if (requests == max_requests) {
+                sendNotice(self.gpa, sink, .err, "request limit reached, the run ended");
+                return;
+            }
+            requests += 1;
+
+            var stream: Stream = .{ .gpa = self.gpa, .sink = sink };
+            defer stream.deinit();
+            var stream_sink = stream.make();
+
+            const finish = self.provider.stream(
+                self.provider.ctx,
+                .{ .system = self.system_prompt, .messages = self.history.items, .tools = &tools.definitions },
+                &stream_sink,
+                self.abort,
+            ) catch |err| {
+                switch (err) {
+                    error.Aborted => sendNotice(self.gpa, sink, .interrupted, "interrupted"),
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {
+                        const detail = self.provider.last_error(self.provider.ctx);
+                        sendNotice(self.gpa, sink, .err, if (detail.len == 0) "provider error" else detail);
+                    },
+                }
+                return;
+            };
+
+            // A partial answer is not part of the history: it may hold incomplete tool calls.
+            if (self.abort.load(.acquire)) {
+                sendNotice(self.gpa, sink, .interrupted, "interrupted");
+                return;
+            }
+
+            const tool_calls = try stream.takeCalls();
+            const answer = try stream.takeText();
+            try self.history.append(self.gpa, .{ .assistant = .{ .text = answer, .tool_calls = tool_calls } });
+            const calls = self.history.items[self.history.items.len - 1].assistant.tool_calls;
+
+            if (calls.len == 0) return;
+
+            if (finish == .length) {
+                for (calls) |call| {
+                    try self.appendToolResult(call.id, "the output was truncated; re-issue the call");
+                }
+                continue;
+            }
+
+            for (calls, 0..) |call, index| {
+                const output = tools.run(.{ .io = self.io, .abort = self.abort }, arena, call.name, call.args_json);
+                const interrupted = self.abort.load(.acquire);
+                const text = if (interrupted) "aborted by user" else output.text;
+                try self.appendToolResult(call.id, text);
+                sink.send(sink.ctx, .{ .tool_result = .{
+                    .call_id = try self.gpa.dupe(u8, call.id),
+                    .output = .{
+                        .text = try self.gpa.dupe(u8, output.text),
+                        .display = try self.gpa.dupe(u8, output.display),
+                        .is_error = output.is_error or interrupted,
+                        .elapsed_ns = output.elapsed_ns,
+                    },
+                } });
+                if (interrupted) {
+                    for (calls[index + 1 ..]) |rest| {
+                        const notice = "not run: aborted by user";
+                        try self.appendToolResult(rest.id, notice);
+                        sink.send(sink.ctx, .{ .tool_result = .{
+                            .call_id = try self.gpa.dupe(u8, rest.id),
+                            .output = .{
+                                .text = try self.gpa.dupe(u8, notice),
+                                .display = try self.gpa.dupe(u8, notice),
+                                .is_error = true,
+                            },
+                        } });
+                    }
+                    sendNotice(self.gpa, sink, .interrupted, "interrupted");
+                    return;
+                }
+            }
+        }
+    }
+
+    fn append(self: *Agent, message: Message) !void {
+        try self.history.append(self.gpa, switch (message) {
+            .user => |text| .{ .user = try self.gpa.dupe(u8, text) },
+            .assistant => unreachable,
+            .tool_result => |result| .{ .tool_result = .{
+                .call_id = try self.gpa.dupe(u8, result.call_id),
+                .text = try self.gpa.dupe(u8, result.text),
+            } },
+        });
+    }
+
+    fn appendToolResult(self: *Agent, call_id: []const u8, text: []const u8) !void {
+        try self.append(.{ .tool_result = .{ .call_id = call_id, .text = text } });
+    }
+};
+
+fn sendNotice(gpa: std.mem.Allocator, sink: Sink, level: NoticeLevel, text: []const u8) void {
+    const copy = gpa.dupe(u8, text) catch return;
+    sink.send(sink.ctx, .{ .notice = .{ .level = level, .text = copy } });
+}
+
+/// Collects the streamed answer and forwards every delta to the sink.
+const Stream = struct {
+    gpa: std.mem.Allocator,
+    sink: Sink,
+    text: std.ArrayList(u8) = .empty,
+    calls: std.ArrayList(OwnedCall) = .empty,
+
+    const OwnedCall = struct {
+        id: []const u8,
+        name: []const u8,
+        args_json: []const u8,
+    };
+
+    fn deinit(self: *Stream) void {
+        self.text.deinit(self.gpa);
+        for (self.calls.items) |call| {
+            self.gpa.free(call.id);
+            self.gpa.free(call.name);
+            self.gpa.free(call.args_json);
+        }
+        self.calls.deinit(self.gpa);
+    }
+
+    fn make(self: *Stream) provider.StreamSink {
+        return .{ .ctx = self, .text_delta = onText, .thinking_delta = onThinking, .tool_call = onCall };
+    }
+
+    fn onText(ctx: *anyopaque, delta: []const u8) void {
+        const self: *Stream = @ptrCast(@alignCast(ctx));
+        self.text.appendSlice(self.gpa, delta) catch return;
+        const copy = self.gpa.dupe(u8, delta) catch return;
+        self.sink.send(self.sink.ctx, .{ .text_delta = copy });
+    }
+
+    fn onThinking(ctx: *anyopaque, delta: []const u8) void {
+        const self: *Stream = @ptrCast(@alignCast(ctx));
+        const copy = self.gpa.dupe(u8, delta) catch return;
+        self.sink.send(self.sink.ctx, .{ .thinking_delta = copy });
+    }
+
+    fn onCall(ctx: *anyopaque, call: ToolCall) void {
+        const self: *Stream = @ptrCast(@alignCast(ctx));
+        const owned: OwnedCall = .{
+            .id = self.gpa.dupe(u8, call.id) catch return,
+            .name = self.gpa.dupe(u8, call.name) catch return,
+            .args_json = self.gpa.dupe(u8, call.args_json) catch return,
+        };
+        self.calls.append(self.gpa, owned) catch return;
+        self.sink.send(self.sink.ctx, .{ .tool_call = .{
+            .id = self.gpa.dupe(u8, call.id) catch return,
+            .name = self.gpa.dupe(u8, call.name) catch return,
+            .args_json = self.gpa.dupe(u8, call.args_json) catch return,
+        } });
+    }
+
+    /// Hands the streamed text to the history.
+    fn takeText(self: *Stream) ![]const u8 {
+        return try self.text.toOwnedSlice(self.gpa);
+    }
+
+    /// Hands the streamed calls to the history; the copies live for the history.
+    fn takeCalls(self: *Stream) ![]const ToolCall {
+        const list = try self.gpa.alloc(ToolCall, self.calls.items.len);
+        for (self.calls.items, 0..) |call, index| {
+            list[index] = .{ .id = call.id, .name = call.name, .args_json = call.args_json };
+        }
+        self.calls.clearRetainingCapacity();
+        return list;
     }
 };
 
@@ -185,6 +365,7 @@ const Scripted = struct {
 const Collector = struct {
     gpa: std.mem.Allocator,
     events: std.ArrayList(Owned) = .empty,
+    strings: std.ArrayList([]const u8) = .empty,
 
     const Owned = struct {
         kind: Kind,
@@ -199,11 +380,13 @@ const Collector = struct {
     }
 
     fn deinit(self: *Collector) void {
-        for (self.events.items) |event| {
-            if (event.text.len > 0) self.gpa.free(event.text);
-            if (event.call_id.len > 0) self.gpa.free(event.call_id);
-        }
+        for (self.strings.items) |text| self.gpa.free(text);
+        self.strings.deinit(self.gpa);
         self.events.deinit(self.gpa);
+    }
+
+    fn keep(self: *Collector, text: []const u8) void {
+        self.strings.append(self.gpa, text) catch {};
     }
 
     fn sink(self: *Collector) Sink {
@@ -214,13 +397,32 @@ const Collector = struct {
         const self: *Collector = @ptrCast(@alignCast(ctx));
         var owned: Owned = .{ .kind = .run_end };
         switch (event) {
-            .text_delta => |text| owned = .{ .kind = .text_delta, .text = text },
-            .thinking_delta => |text| owned = .{ .kind = .thinking_delta, .text = text },
-            .tool_call => |call| owned = .{ .kind = .tool_call, .text = call.name, .call_id = call.id },
-            .tool_result => |result| owned = .{ .kind = .tool_result, .text = result.output.text, .call_id = result.call_id },
-            .notice => |notice| owned = .{
-                .kind = if (notice.level == .err) .err_notice else .interrupted_notice,
-                .text = notice.text,
+            .text_delta => |text| {
+                owned = .{ .kind = .text_delta, .text = text };
+                self.keep(text);
+            },
+            .thinking_delta => |text| {
+                owned = .{ .kind = .thinking_delta, .text = text };
+                self.keep(text);
+            },
+            .tool_call => |call| {
+                owned = .{ .kind = .tool_call, .text = call.name, .call_id = call.id };
+                self.keep(call.id);
+                self.keep(call.name);
+                self.keep(call.args_json);
+            },
+            .tool_result => |result| {
+                owned = .{ .kind = .tool_result, .text = result.output.text, .call_id = result.call_id };
+                self.keep(result.call_id);
+                self.keep(result.output.text);
+                self.keep(result.output.display);
+            },
+            .notice => |notice| {
+                owned = .{
+                    .kind = if (notice.level == .err) .err_notice else .interrupted_notice,
+                    .text = notice.text,
+                };
+                self.keep(notice.text);
             },
             .run_end => {},
         }
@@ -406,9 +608,11 @@ test "an interrupt during a tool keeps the history valid" {
 
     agent.run("go", collector.sink());
 
-    _ = try testing.expectEqual(@as(usize, 3), agent.history.items.len);
+    _ = try testing.expectEqual(@as(usize, 4), agent.history.items.len);
     try testing.expectEqualStrings("call-1", agent.history.items[2].tool_result.call_id);
     try testing.expectEqualStrings("aborted by user", agent.history.items[2].tool_result.text);
+    try testing.expectEqualStrings("call-2", agent.history.items[3].tool_result.call_id);
+    try testing.expectEqualStrings("not run: aborted by user", agent.history.items[3].tool_result.text);
     _ = try testing.expectEqual(@as(usize, 2), collector.count(.tool_result));
     _ = try testing.expectEqual(@as(usize, 1), collector.count(.interrupted_notice));
 }

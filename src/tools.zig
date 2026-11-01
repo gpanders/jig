@@ -132,7 +132,7 @@ pub const TestDir = struct {
 
 const testing = std.testing;
 
-const definitions = blk: {
+pub const definitions = blk: {
     var list: [tool_list.len]Definition = undefined;
     for (tool_list, 0..) |tool, index| {
         list[index] = .{
