@@ -42,10 +42,6 @@ pub const Dir = struct {
         var message: ?[]const u8 = null;
         return tools.run(.{ .io = std.testing.io, .abort = &self.abort, .message = &message }, arena, name, args);
     }
-
-    pub fn context(self: *Dir) tools.Context {
-        return .{ .io = std.testing.io, .abort = &self.abort };
-    }
 };
 
 pub fn lastLine(text: []const u8) []const u8 {

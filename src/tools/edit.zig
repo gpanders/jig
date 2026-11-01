@@ -44,11 +44,70 @@ pub const Args = struct {
     };
 };
 
+const Plan = struct {
+    path: []const u8,
+    data: []const u8,
+    changes: []const Change,
+};
+
 fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
-    _ = ctx;
-    _ = arena;
-    _ = args;
-    return error.NotImplemented;
+    const cwd = std.Io.Dir.cwd();
+
+    var plans: std.ArrayList(Plan) = .empty;
+    for (args.files) |file| {
+        const data = try cwd.readFileAlloc(ctx.io, file.path, arena, .limited(tools.max_file_bytes));
+
+        for (plans.items) |plan| {
+            if (std.mem.eql(u8, plan.path, file.path)) return fail(ctx, arena, "{s} appears twice in one call", .{file.path});
+        }
+
+        for (file.changes, 0..) |change, index| {
+            const at: usize = change.pos;
+            if (at > data.len) return fail(ctx, arena, "{s} change {d}: pos {d} is beyond the end of the file (length {d})", .{ file.path, index + 1, at, data.len });
+            if (at + change.old.len > data.len or !std.mem.eql(u8, data[at..][0..change.old.len], change.old)) {
+                const found = data[at..@min(data.len, at + 200)];
+                return fail(ctx, arena, "{s} change {d} does not match the file contents; found at pos {d}: \"{s}\"", .{ file.path, index + 1, at, found });
+            }
+        }
+
+        for (file.changes, 0..) |a, i| {
+            for (file.changes[i + 1 ..], i + 1..) |b, j| {
+                if (a.pos == b.pos) return fail(ctx, arena, "{s} changes {d} and {d} both start at pos {d}", .{ file.path, i + 1, j + 1, a.pos });
+                if (a.pos < b.pos + b.old.len and b.pos < a.pos + a.old.len) return fail(ctx, arena, "{s} changes {d} and {d} overlap", .{ file.path, i + 1, j + 1 });
+            }
+        }
+
+        try plans.append(arena, .{ .path = file.path, .data = data, .changes = file.changes });
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    for (plans.items) |plan| {
+        var content: std.ArrayList(u8) = .empty;
+        try content.appendSlice(arena, plan.data);
+
+        const order = try arena.alloc(usize, plan.changes.len);
+        for (order, 0..) |*slot, i| slot.* = i;
+        std.mem.sort(usize, order, plan.changes, struct {
+            fn lessThan(changes: []const Change, a: usize, b: usize) bool {
+                return changes[a].pos > changes[b].pos;
+            }
+        }.lessThan);
+        for (order) |index| {
+            const change = plan.changes[index];
+            try content.replaceRange(arena, change.pos, change.old.len, change.new);
+        }
+
+        try cwd.writeFile(ctx.io, .{ .sub_path = plan.path, .data = content.items });
+        try out.print(arena, "edited {s}: {d} change(s)\n", .{ plan.path, plan.changes.len });
+    }
+
+    if (out.items.len > 0) out.items.len -= 1;
+    return .{ .text = out.items, .display = out.items };
+}
+
+fn fail(ctx: tools.Context, arena: std.mem.Allocator, comptime fmt: []const u8, args: anytype) anyerror {
+    if (ctx.message) |slot| slot.* = std.fmt.allocPrint(arena, fmt, args) catch null;
+    return error.InvalidChange;
 }
 
 const testing = std.testing;

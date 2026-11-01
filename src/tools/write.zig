@@ -22,10 +22,12 @@ pub const Args = struct {
 };
 
 fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
-    _ = ctx;
-    _ = arena;
-    _ = args;
-    return error.NotImplemented;
+    const cwd = std.Io.Dir.cwd();
+    if (std.fs.path.dirname(args.path)) |parent| try cwd.createDirPath(ctx.io, parent);
+    try cwd.writeFile(ctx.io, .{ .sub_path = args.path, .data = args.content });
+
+    const text = try std.fmt.allocPrint(arena, "wrote {d} bytes to {s}", .{ args.content.len, args.path });
+    return .{ .text = text, .display = text };
 }
 
 const testing = std.testing;

@@ -37,10 +37,60 @@ pub const Args = struct {
 };
 
 fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
-    _ = ctx;
-    _ = arena;
-    _ = args;
-    return error.NotImplemented;
+    const cwd = std.Io.Dir.cwd();
+    var out: std.ArrayList(u8) = .empty;
+    var lines: usize = 0;
+    var files_read: usize = 0;
+    var capped: ?struct { path: []const u8, line: u32 } = null;
+
+    for (args.files) |spec| {
+        if (capped != null) break;
+
+        const data = cwd.readFileAlloc(ctx.io, spec.path, arena, .limited(tools.max_file_bytes)) catch |err| {
+            try out.print(arena, "<file path=\"{s}\" error=\"{s}\"/>\n", .{ spec.path, tools.message(err) });
+            continue;
+        };
+        if (std.mem.indexOfScalar(u8, data[0..@min(data.len, 8192)], 0) != null) {
+            try out.print(arena, "<file path=\"{s}\" error=\"binary file\"/>\n", .{spec.path});
+            continue;
+        }
+
+        const first: u32 = @max(spec.start orelse 1, 1);
+        const last: u32 = spec.end orelse std.math.maxInt(u32);
+        var body: std.ArrayList(u8) = .empty;
+        var last_emitted: u32 = first;
+        var line: u32 = 1;
+        var offset: usize = 0;
+        while (offset < data.len and line <= last) : (line += 1) {
+            const newline = std.mem.indexOfScalarPos(u8, data, offset, '\n') orelse data.len;
+            if (line >= first) {
+                const text = data[offset..newline];
+                const full = lines == tools.max_output_lines or
+                    out.items.len + body.items.len + text.len + 32 > tools.max_output_bytes;
+                if (lines > 0 and full) {
+                    capped = .{ .path = spec.path, .line = line };
+                    break;
+                }
+                try body.print(arena, "{d}:{d}| {s}\n", .{ line, offset, text });
+                lines += 1;
+                last_emitted = line;
+            }
+            if (newline == data.len) break;
+            offset = newline + 1;
+        }
+
+        files_read += 1;
+        try out.print(arena, "<file path=\"{s}\" start=\"{d}\" end=\"{d}\">\n{s}</file>\n", .{ spec.path, first, last_emitted, body.items });
+    }
+
+    if (capped) |cap| {
+        try out.print(arena, "[output capped in {s}; continue with start={d}]\n", .{ cap.path, cap.line });
+    }
+
+    return .{
+        .text = out.items,
+        .display = try std.fmt.allocPrint(arena, "read {d} file(s), {d} lines", .{ files_read, lines }),
+    };
 }
 
 const testing = std.testing;

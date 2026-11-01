@@ -60,9 +60,26 @@ pub fn run(ctx: Context, arena: Allocator, name: []const u8, args_json: []const 
 }
 
 fn runTool(comptime tool: anytype, ctx: Context, arena: Allocator, args_json: []const u8) Result {
-    _ = ctx;
-    _ = args_json;
-    return errorResult(arena, "{s}: not implemented", .{tool.name});
+    var detail: ?[]const u8 = null;
+    var inner = ctx;
+    inner.message = &detail;
+
+    const args = std.json.parseFromSliceLeaky(tool.Args, arena, args_json, .{ .ignore_unknown_fields = true }) catch |err| {
+        return errorResult(arena, "invalid arguments for {s}: {s}", .{ tool.name, @errorName(err) });
+    };
+
+    const output = tool.run(inner, arena, args) catch |err| {
+        const text = detail orelse
+            std.fmt.allocPrint(arena, "{s}: {s}", .{ tool.name, message(err) }) catch "out of memory";
+        return .{ .text = text, .display = text, .is_error = true };
+    };
+
+    return .{
+        .text = output.text,
+        .display = output.display,
+        .is_error = false,
+        .elapsed_ns = output.elapsed_ns,
+    };
 }
 
 fn errorResult(arena: Allocator, comptime fmt: []const u8, args: anytype) Result {
@@ -72,13 +89,67 @@ fn errorResult(arena: Allocator, comptime fmt: []const u8, args: anytype) Result
 
 /// JSON schema for the arguments of a tool, built from the Zig type at comptime.
 pub fn schemaJson(comptime T: type) []const u8 {
-    _ = T;
-    return "";
+    return typeJson(T, null);
+}
+
+fn typeJson(comptime T: type, comptime doc: ?[]const u8) []const u8 {
+    return switch (@typeInfo(T)) {
+        .optional => |info| typeJson(info.child, doc),
+        .int => wrapJson("integer", doc, ""),
+        .bool => wrapJson("boolean", doc, ""),
+        .pointer => |info| blk: {
+            if (info.size != .slice) @compileError("unsupported tool argument type: " ++ @typeName(T));
+            if (info.child == u8) break :blk wrapJson("string", doc, "");
+            break :blk wrapJson("array", doc, ",\"items\":" ++ typeJson(info.child, null));
+        },
+        .@"struct" => wrapJson("object", doc, ",\"properties\":{" ++ fieldsJson(T) ++ "},\"required\":[" ++ requiredJson(T) ++ "]"),
+        else => @compileError("unsupported tool argument type: " ++ @typeName(T)),
+    };
+}
+
+fn wrapJson(comptime kind: []const u8, comptime doc: ?[]const u8, comptime rest: []const u8) []const u8 {
+    const description = if (doc) |text| ",\"description\":\"" ++ text ++ "\"" else "";
+    return "{\"type\":\"" ++ kind ++ "\"" ++ description ++ rest ++ "}";
+}
+
+fn fieldsJson(comptime T: type) []const u8 {
+    const info = @typeInfo(T).@"struct";
+    var out: []const u8 = "";
+    inline for (info.field_names, info.field_types) |name, FieldType| {
+        if (out.len != 0) out = out ++ ",";
+        out = out ++ "\"" ++ name ++ "\":" ++ typeJson(FieldType, docOf(T, name));
+    }
+    return out;
+}
+
+fn requiredJson(comptime T: type) []const u8 {
+    const info = @typeInfo(T).@"struct";
+    var out: []const u8 = "";
+    inline for (info.field_names, info.field_types, info.field_attrs) |name, FieldType, attrs| {
+        if (attrs.defaultValue(FieldType) != null) continue;
+        if (out.len != 0) out = out ++ ",";
+        out = out ++ "\"" ++ name ++ "\"";
+    }
+    return out;
+}
+
+fn docOf(comptime T: type, comptime name: []const u8) ?[]const u8 {
+    if (!@hasDecl(T, "field_docs")) return null;
+    const docs = T.field_docs;
+    if (!@hasField(@TypeOf(docs), name)) return null;
+    return @field(docs, name);
 }
 
 /// Model-visible text for an error returned by a tool.
 pub fn message(err: anyerror) []const u8 {
-    return @errorName(err);
+    return switch (err) {
+        error.FileNotFound => "no such file or directory",
+        error.AccessDenied => "permission denied",
+        error.IsDir => "is a directory",
+        error.NotDir => "not a directory",
+        error.StreamTooLong => "file too large",
+        else => @errorName(err),
+    };
 }
 
 const testing = std.testing;
@@ -128,5 +199,5 @@ test "bad calls are error results" {
     try testing.expect(dir.call(arena, "read", "{\"files\":\"x\"}").is_error);
     try testing.expect(dir.call(arena, "write", "{\"path\":\"a.txt\"}").is_error);
     try testing.expect(dir.call(arena, "write", "{\"path\":5,\"content\":\"x\"}").is_error);
-    try testing.expect(dir.call(arena, "bash", "{\"command\":\"true\",\"timeout\":\"10\",\"cwd\":\".\"}").is_error);
+    try testing.expect(dir.call(arena, "bash", "{\"command\":\"true\",\"timeout\":10,\"cwd\":5}").is_error);
 }
