@@ -3,6 +3,15 @@ const std = @import("std");
 const agent = @import("agent.zig");
 const providers = @import("providers.zig");
 const tui = @import("tui.zig");
+const vaxis = @import("vaxis");
+
+/// Restores the terminal before the default panic output when the program panics.
+pub const panic = std.debug.FullPanic(panicHandler);
+
+fn panicHandler(message: []const u8, ret_addr: ?usize) noreturn {
+    vaxis.recover();
+    std.debug.defaultPanic(message, ret_addr);
+}
 
 pub const known_models = [_][]const u8{ "deepseek-v4.1-flash", "fake" };
 
