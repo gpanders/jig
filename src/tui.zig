@@ -20,7 +20,7 @@ pub const Event = union(enum) {
     tick,
 };
 
-pub const Action = enum { none, submit, interrupt, quit, scroll_up, scroll_down, page_up, page_down, insert_newline };
+pub const Action = enum { none, submit, interrupt, quit, page_up, page_down, insert_newline };
 
 /// Keys that do not depend on the terminal state.
 pub fn actionFor(key: vaxis.Key, working: bool) Action {
@@ -133,8 +133,6 @@ pub fn run(
                         }
                     },
                     .insert_newline => try editor.newline(),
-                    .scroll_up => scroll.up(3, render.maxScroll(&frame, vx.window(), &transcript, &editor)),
-                    .scroll_down => scroll.down(3),
                     .page_up => scroll.up(@as(usize, render.viewportRows(&editor, vx.window())), render.maxScroll(&frame, vx.window(), &transcript, &editor)),
                     .page_down => scroll.down(@as(usize, render.viewportRows(&editor, vx.window()))),
                     .none => {

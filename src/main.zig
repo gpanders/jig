@@ -13,9 +13,7 @@ fn panicHandler(message: []const u8, ret_addr: ?usize) noreturn {
     std.debug.defaultPanic(message, ret_addr);
 }
 
-pub const known_models = [_][]const u8{ "deepseek-v4.1-flash", "fake" };
-
-pub const ConfigError = error{ MissingModel, UnknownModel, MissingAccountId, MissingApiToken, ProviderNotImplemented };
+pub const ConfigError = error{ MissingModel, UnknownModel, MissingAccountId, MissingApiToken };
 
 /// Parses the command line and the environment. Returns the model name and the
 /// provider, or an error whose text names the problem.
@@ -66,7 +64,6 @@ pub fn main(init: std.process.Init) !void {
             error.UnknownModel => "unknown model; known models: deepseek-v4.1-flash, fake",
             error.MissingAccountId => "CLOUDFLARE_ACCOUNT_ID is not set",
             error.MissingApiToken => "CLOUDFLARE_API_TOKEN (or CLOUDFLARE_AUTH_TOKEN) is not set",
-            error.ProviderNotImplemented => "this provider is not implemented yet",
         };
         std.debug.print("{s}\n", .{text});
         std.process.exit(1);
