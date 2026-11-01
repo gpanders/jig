@@ -140,7 +140,7 @@ pub const Agent = struct {
                 const output = tools.run(.{ .io = self.io, .abort = self.abort }, arena, call.name, call.args_json);
                 const interrupted = self.abort.load(.acquire);
                 const text = if (interrupted) "aborted by user" else output.text;
-                try self.recordResult(call.id, text, text, output.is_error or interrupted, output.elapsed_ns, sink);
+                try self.recordResult(call.id, text, output.display, output.is_error or interrupted, output.elapsed_ns, sink);
                 if (interrupted) {
                     for (calls[index + 1 ..]) |rest| {
                         const skip = "not run: aborted by user";

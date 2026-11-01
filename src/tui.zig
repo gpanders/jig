@@ -14,6 +14,8 @@ pub const Event = union(enum) {
     mouse: vaxis.Mouse,
     winsize: vaxis.Winsize,
     paste: []const u8,
+    paste_start,
+    paste_end,
     agent: agent.Event,
     tick,
 };
@@ -66,6 +68,7 @@ pub fn run(
 
     try vx.enterAltScreen(tty.writer());
     try vx.setMouseMode(tty.writer(), true);
+    try vx.setBracketedPaste(tty.writer(), true);
     try vx.queryTerminal(tty.writer(), .fromMilliseconds(200));
 
     var abort = std.atomic.Value(bool).init(false);
@@ -111,25 +114,26 @@ pub fn run(
                     },
                     .interrupt => abort.store(true, .release),
                     .submit => {
-                        if (editor.isEmpty()) break;
-                        const prompt = try editor.take();
-                        try transcript.items.append(gpa, .{ .user = try gpa.dupe(u8, prompt) });
-                        working = true;
-                        spinner = 0;
-                        scroll = .{};
-                        abort.store(false, .release);
-                        worker = std.Thread.spawn(.{}, workerRun, .{ &agent_state, &sink, prompt }) catch |err| {
-                            gpa.free(prompt);
-                            working = false;
-                            try transcript.items.append(gpa, .{ .notice = .{ .level = .err, .text = try gpa.dupe(u8, @errorName(err)) } });
-                            break;
-                        };
+                        if (!editor.isEmpty()) {
+                            const prompt = try editor.take();
+                            try transcript.items.append(gpa, .{ .user = try gpa.dupe(u8, prompt) });
+                            working = true;
+                            spinner = 0;
+                            scroll = .{};
+                            abort.store(false, .release);
+                            worker = std.Thread.spawn(.{}, workerRun, .{ &agent_state, &sink, prompt }) catch |err| blk: {
+                                gpa.free(prompt);
+                                working = false;
+                                try transcript.items.append(gpa, .{ .notice = .{ .level = .err, .text = try gpa.dupe(u8, @errorName(err)) } });
+                                break :blk null;
+                            };
+                        }
                     },
                     .insert_newline => try editor.newline(),
                     .scroll_up => scroll.up(3, render.maxScroll(&frame, vx.window(), &transcript, &editor)),
                     .scroll_down => scroll.down(3),
-                    .page_up => scroll.up(vx.window().height, render.maxScroll(&frame, vx.window(), &transcript, &editor)),
-                    .page_down => scroll.down(vx.window().height),
+                    .page_up => scroll.up(@as(usize, render.viewportRows(&editor, vx.window())), render.maxScroll(&frame, vx.window(), &transcript, &editor)),
+                    .page_down => scroll.down(@as(usize, render.viewportRows(&editor, vx.window()))),
                     .none => {
                         _ = key_arena_state.reset(.retain_capacity);
                         try editKey(&editor, key, key_arena_state.allocator(), vx.window().width);
@@ -142,10 +146,8 @@ pub fn run(
                 else => {},
             },
             .winsize => |size| try vx.resize(gpa, tty.writer(), size),
-            .paste => |text| {
-                defer gpa.free(text);
-                try editor.insert(text);
-            },
+            .paste => |text| try editor.insert(text),
+            .paste_start, .paste_end => {},
             .agent => |agent_event| {
                 if (agent_event == .run_end) {
                     working = false;

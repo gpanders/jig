@@ -60,7 +60,7 @@ pub fn draw(
     win.clear();
     if (win.height < 4 or win.width < 2) return;
 
-    const prompt_rows = try editor.height(arena, win.width);
+    const prompt_rows = @min(try editor.height(arena, win.width), win.height - 3);
     const bottom_border: u16 = win.height - 2;
     const editor_top: u16 = bottom_border - @as(u16, @intCast(prompt_rows));
     const top_border: u16 = editor_top - 1;
@@ -123,11 +123,14 @@ fn buildLines(arena: std.mem.Allocator, transcript: *const transcripts.Transcrip
                     }
                 }
                 if (elapsed.len > 0) {
-                    const last = &lines.items[lines.items.len - 1];
-                    const used = columns(last.prefix) + columns(last.text) + last.pad;
+                    // The time sits on the first line of the block, one cell from the right edge.
+                    const first_line = &lines.items[lines.items.len -| 1];
+                    const used = columns(first_line.prefix) + columns(first_line.text) + first_line.pad;
                     const span = @as(u16, @intCast(elapsed.len));
-                    const pad_to = if (used + span < width) width - span else used + 1;
-                    last.text = try joinText(arena, &.{ last.text, try spaces(arena, pad_to - used), elapsed });
+                    const edge = width;
+                    if (used + span < edge) {
+                        first_line.text = try joinText(arena, &.{ first_line.text, try spaces(arena, edge - used - span), elapsed });
+                    }
                 }
                 if (tool.state != .running and tool.display.len > 0) {
                     try appendWrapped(arena, &lines, tool.display, style, 1, width -| 2, true);
@@ -228,7 +231,7 @@ fn drawBorders(win: vaxis.Window, arena: std.mem.Allocator, top: u16, bottom: u1
     }
     try fillRow(win, top, "─", .{});
     win.writeCell(1, top, .{ .char = .{ .grapheme = " ", .width = 1 } });
-    const frame = spinner_frames[status.spinner_frame % spinner_frames.len ..][0..3];
+    const frame = spinner_frames[(status.spinner_frame % 10) * 3 ..][0..3];
     const label = try joinText(arena, &.{ frame, " Working" });
     var segment = [_]vaxis.Segment{.{ .text = label }};
     _ = win.print(&segment, .{ .row_offset = top, .col_offset = 2, .wrap = .none });
@@ -629,4 +632,12 @@ pub fn maxScroll(frame: *Frame, win: vaxis.Window, transcript: *const transcript
     const viewport = win.height -| (3 + @as(u16, @intCast(prompt_rows)));
     const lines = buildLines(arena, transcript, win.width) catch return 0;
     return lines.len -| viewport;
+}
+
+/// Visible transcript rows for the current window and prompt height.
+pub fn viewportRows(editor: *editors.Editor, win: vaxis.Window) u16 {
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena_state.deinit();
+    const prompt_rows = @min(editor.height(arena_state.allocator(), win.width) catch 1, win.height -| 3);
+    return win.height -| (3 + prompt_rows);
 }
