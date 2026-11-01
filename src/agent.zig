@@ -650,3 +650,32 @@ pub fn freeEvent(gpa: std.mem.Allocator, event: Event) void {
         .run_end => {},
     }
 }
+
+test "abort ends a running bash call quickly" {
+    var scripted = Scripted.init(testing.allocator, &.{
+        .{ .calls = &.{toolCall("call-1", "bash", "{\"command\":\"sleep 60\",\"timeout\":120,\"cwd\":\".\"}")}, .finish = .tool_calls },
+    });
+    var abort = std.atomic.Value(bool).init(false);
+    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &abort, "system");
+    defer agent.deinit();
+    var collector = Collector.init(testing.allocator);
+    defer collector.deinit();
+
+    const stamp = try testing.allocator.create(std.atomic.Value(i64));
+    defer testing.allocator.destroy(stamp);
+    stamp.* = .init(0);
+    const thread = try std.Thread.spawn(.{}, struct {
+        fn run(flag: *std.atomic.Value(bool), mark: *std.atomic.Value(i64)) void {
+            std.Io.sleep(testing.io, .fromMilliseconds(300), .awake) catch {};
+            mark.store(@intCast(std.Io.Clock.awake.now(testing.io).nanoseconds), .release);
+            flag.store(true, .release);
+        }
+    }.run, .{ &abort, stamp });
+    defer thread.join();
+
+    agent.run("go", collector.sink());
+    const after: i64 = @intCast(std.Io.Clock.awake.now(testing.io).nanoseconds);
+    const latency_ms = @as(f64, @floatFromInt(after - stamp.load(.acquire))) / std.time.ns_per_ms;
+    std.debug.print("abort latency: {d:.1} ms\n", .{latency_ms});
+    try testing.expect(latency_ms < 25);
+}
