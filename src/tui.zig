@@ -126,6 +126,63 @@ const Sink = struct {
     }
 };
 
+/// Runs prompts on one long-lived thread. The queue holds at most one prompt;
+/// Enter is ignored while the agent works, so a second submit cannot arrive
+/// before the worker takes the first. The worker frees each prompt it runs.
+fn Worker(comptime Context: type) type {
+    return struct {
+        const Self = @This();
+
+        io: std.Io,
+        gpa: std.mem.Allocator,
+        context: Context,
+        run: *const fn (Context, []const u8) void,
+        mutex: std.Io.Mutex = .init,
+        condition: std.Io.Condition = .init,
+        prompt: ?[]const u8 = null,
+        stopping: bool = false,
+        thread: ?std.Thread = null,
+
+        fn start(self: *Self) !void {
+            self.thread = try std.Thread.spawn(.{}, waitForWork, .{self});
+        }
+
+        fn submit(self: *Self, prompt: []const u8) void {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            std.debug.assert(self.prompt == null);
+            self.prompt = prompt;
+            self.condition.signal(self.io);
+        }
+
+        /// Runs the prompt in flight, then joins the thread.
+        fn stop(self: *Self) void {
+            self.mutex.lockUncancelable(self.io);
+            self.stopping = true;
+            self.condition.signal(self.io);
+            self.mutex.unlock(self.io);
+            if (self.thread) |thread| thread.join();
+            self.thread = null;
+        }
+
+        fn waitForWork(self: *Self) void {
+            self.mutex.lockUncancelable(self.io);
+            while (true) {
+                while (self.prompt == null and !self.stopping) self.condition.waitUncancelable(self.io, &self.mutex);
+                const prompt = self.prompt orelse {
+                    self.mutex.unlock(self.io);
+                    return;
+                };
+                self.prompt = null;
+                self.mutex.unlock(self.io);
+                self.run(self.context, prompt);
+                self.gpa.free(prompt);
+                self.mutex.lockUncancelable(self.io);
+            }
+        }
+    };
+}
+
 pub fn run(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -171,16 +228,15 @@ pub fn run(
 
     var paste = PasteBuffer.init(gpa);
     defer paste.deinit();
-    var worker: ?std.Thread = null;
     var sink: Sink = .{ .loop = &loop, .gpa = gpa };
+    var run_context: RunContext = .{ .agent_state = &agent_state, .sink = &sink };
+    var worker: Worker(*RunContext) = .{ .io = io, .gpa = gpa, .context = &run_context, .run = RunContext.run };
+    try worker.start();
 
     // Every exit path, including an error, stops the worker before the terminal closes.
     defer {
         abort.set(io);
-        if (worker) |*thread| {
-            thread.join();
-            thread.* = null;
-        }
+        worker.stop();
     }
 
     var ticking = std.atomic.Value(bool).init(true);
@@ -210,18 +266,14 @@ pub fn run(
                         .clear_prompt => editor.clear(),
                         .submit => {
                             if (!editor.isEmpty()) {
-                                const prompt = try editor.expand(gpa);
-                                const display = try editor.take();
-                                try transcript.items.append(gpa, .{ .user = display });
+                                const prompt = try editor.take();
+                                errdefer gpa.free(prompt);
+                                // The transcript shows the text the agent receives.
+                                try transcript.items.append(gpa, .{ .user = try gpa.dupe(u8, prompt) });
                                 view_state.setWorking(true);
                                 view_state.toBottom();
                                 abort.reset();
-                                worker = std.Thread.spawn(.{}, workerRun, .{ &agent_state, &sink, prompt }) catch |err| blk: {
-                                    gpa.free(prompt);
-                                    view_state.setWorking(false);
-                                    try transcript.items.append(gpa, .{ .notice = .{ .level = .err, .text = try gpa.dupe(u8, @errorName(err)) } });
-                                    break :blk null;
-                                };
+                                worker.submit(prompt);
                             }
                         },
                         .insert_newline => try editor.newline(),
@@ -245,10 +297,6 @@ pub fn run(
                 .agent => |agent_event| {
                     if (agent_event == .run_end) {
                         view_state.setWorking(false);
-                        if (worker) |thread| {
-                            thread.join();
-                            worker = null;
-                        }
                     } else {
                         transcript.apply(agent_event);
                     }
@@ -267,9 +315,77 @@ pub fn run(
     }
 }
 
-fn workerRun(agent_state: *agent.Agent, sink: *Sink, prompt: []const u8) void {
-    defer agent_state.gpa.free(prompt);
-    agent_state.run(prompt, .{ .ctx = sink, .send = Sink.send });
+/// The agent run that the worker thread performs for one prompt.
+const RunContext = struct {
+    agent_state: *agent.Agent,
+    sink: *Sink,
+
+    fn run(self: *RunContext, prompt: []const u8) void {
+        self.agent_state.run(prompt, .{ .ctx = self.sink, .send = Sink.send });
+    }
+};
+
+const StubRun = struct {
+    io: std.Io,
+    mutex: std.Io.Mutex = .init,
+    condition: std.Io.Condition = .init,
+    runs: usize = 0,
+    text: [32]u8 = undefined,
+    len: usize = 0,
+
+    fn run(self: *StubRun, prompt: []const u8) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.runs += 1;
+        self.len = @min(prompt.len, self.text.len);
+        @memcpy(self.text[0..self.len], prompt[0..self.len]);
+        self.condition.broadcast(self.io);
+    }
+
+    fn waitForRuns(self: *StubRun, runs: usize) !void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        while (self.runs < runs) {
+            try self.condition.waitTimeout(self.io, &self.mutex, .{ .duration = .{ .raw = std.Io.Duration.fromSeconds(5), .clock = .awake } });
+        }
+    }
+};
+
+test "one worker thread runs the queued prompts until it is stopped" {
+    var stub: StubRun = .{ .io = testing.io };
+    var worker: Worker(*StubRun) = .{
+        .io = testing.io,
+        .gpa = testing.allocator,
+        .context = &stub,
+        .run = StubRun.run,
+    };
+    try worker.start();
+    defer worker.stop();
+
+    worker.submit(try testing.allocator.dupe(u8, "first"));
+    try stub.waitForRuns(1);
+    try testing.expectEqualStrings("first", stub.text[0..stub.len]);
+
+    // The same thread serves the next prompt, so the app spawns no thread per run.
+    worker.submit(try testing.allocator.dupe(u8, "second"));
+    try stub.waitForRuns(2);
+    try testing.expectEqualStrings("second", stub.text[0..stub.len]);
+}
+
+test "the worker stops without work and frees a prompt queued at shutdown" {
+    var stub: StubRun = .{ .io = testing.io };
+    var worker: Worker(*StubRun) = .{
+        .io = testing.io,
+        .gpa = testing.allocator,
+        .context = &stub,
+        .run = StubRun.run,
+    };
+    try worker.start();
+    worker.submit(try testing.allocator.dupe(u8, "queued"));
+    worker.stop();
+
+    try stub.waitForRuns(1);
+    try testing.expectEqualStrings("queued", stub.text[0..stub.len]);
 }
 
 const testing = std.testing;
@@ -405,9 +521,9 @@ test "a paste of more than ten lines becomes one marker that expands for the age
     try testing.expectEqualStrings("[paste #1 +12 lines]", editor.slice());
     try testing.expectEqual(@as(usize, 1), editor.pasteCount());
 
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    try testing.expectEqualStrings("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl", try editor.expand(arena_state.allocator()));
+    const taken = try editor.take();
+    defer testing.allocator.free(taken);
+    try testing.expectEqualStrings("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl", taken);
 }
 
 const Ticker = struct {

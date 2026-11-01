@@ -125,21 +125,24 @@ pub const Editor = struct {
         try self.insert(label);
     }
 
-    /// Text with every live marker replaced by its content.
-    pub fn expand(self: *const Editor, arena: std.mem.Allocator) ![]const u8 {
+    /// Expanded text with every live marker replaced by its content; the buffer
+    /// is cleared and the caller owns the result.
+    pub fn take(self: *Editor) ![]const u8 {
         var out: std.ArrayList(u8) = .empty;
-        var offset: usize = 0;
+        errdefer out.deinit(self.gpa);
         const text = self.text.items;
+        var offset: usize = 0;
         while (offset < text.len) {
             if (self.pasteStartingAt(offset)) |paste| {
-                try out.appendSlice(arena, paste.content);
+                try out.appendSlice(self.gpa, paste.content);
                 offset += paste.label.len;
             } else {
-                try out.append(arena, text[offset]);
+                try out.append(self.gpa, text[offset]);
                 offset += 1;
             }
         }
-        return try out.toOwnedSlice(arena);
+        self.clear();
+        return try out.toOwnedSlice(self.gpa);
     }
 
     fn pasteStartingAt(self: *const Editor, offset: usize) ?Paste {
@@ -258,13 +261,6 @@ pub const Editor = struct {
 
     pub fn down(self: *Editor, arena: std.mem.Allocator, width: usize) !void {
         try self.moveRow(arena, width, 1);
-    }
-
-    /// Takes the text and clears the buffer; the caller owns the returned slice.
-    pub fn take(self: *Editor) ![]const u8 {
-        const owned = try self.gpa.dupe(u8, self.text.items);
-        self.clear();
-        return owned;
     }
 
     /// Wrapped rows of the buffer at `width` columns.
@@ -488,6 +484,21 @@ test "take returns the text and clears the buffer" {
     try testing.expectEqual(@as(usize, 0), editor.cursor);
 }
 
+test "take expands the paste markers so the agent and the user see the same text" {
+    var editor = Editor.init(testing.allocator);
+    defer editor.deinit();
+
+    try editor.insertPaste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl");
+    try editor.insert("!");
+
+    const taken = try editor.take();
+    defer testing.allocator.free(taken);
+
+    try testing.expectEqualStrings("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl!", taken);
+    try testing.expect(editor.isEmpty());
+    try testing.expectEqual(@as(usize, 0), editor.pasteCount());
+}
+
 test "end stops at the last grapheme of a soft-wrapped row" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -530,14 +541,9 @@ test "a large paste becomes one marker and expands on submit" {
     try testing.expectEqualStrings("[paste #1 +12 lines]", editor.slice());
     try testing.expectEqual(@as(usize, 1), editor.pasteCount());
 
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const expanded = try editor.expand(arena_state.allocator());
-    try testing.expectEqualStrings("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl", expanded);
-
-    const display = try editor.take();
-    defer testing.allocator.free(display);
-    try testing.expectEqualStrings("[paste #1 +12 lines]", display);
+    const taken = try editor.take();
+    defer testing.allocator.free(taken);
+    try testing.expectEqualStrings("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl", taken);
     try testing.expectEqual(@as(usize, 0), editor.pasteCount());
 }
 
@@ -570,9 +576,9 @@ test "backspace removes a marker and its paste as one unit" {
     try testing.expectEqualStrings("", editor.slice());
     try testing.expectEqual(@as(usize, 0), editor.pasteCount());
 
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    try testing.expectEqualStrings("", try editor.expand(arena_state.allocator()));
+    const taken = try editor.take();
+    defer testing.allocator.free(taken);
+    try testing.expectEqualStrings("", taken);
 }
 
 test "the cursor jumps over a marker" {
