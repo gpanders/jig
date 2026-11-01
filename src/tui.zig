@@ -294,6 +294,84 @@ test "enter submits only while idle and shift enter inserts a newline" {
     }));
 }
 
+test "a bracketed paste inserts once and never submits" {
+    var paste = PasteBuffer.init(testing.allocator);
+    defer paste.deinit();
+
+    var editor = editors.Editor.init(testing.allocator);
+    defer editor.deinit();
+
+    // Keys outside a paste belong to the key action table.
+    try testing.expect(!try paste.handle(.{ .key_press = .{ .codepoint = 'x', .text = "x" } }, &editor));
+    try testing.expectEqualStrings("", editor.slice());
+
+    // Enter alone submits the prompt, so a paste must keep it away from the table.
+    try testing.expectEqual(Action.submit, Action.forKey(.{ .codepoint = vaxis.Key.enter }, .{
+        .working = false,
+        .has_text = true,
+    }));
+
+    // vaxis sends paste_start, one key per character (a newline is Enter) and paste_end.
+    const events = [_]Event{
+        .paste_start,
+        .{ .key_press = .{ .codepoint = 'a', .text = "a" } },
+        .{ .key_press = .{ .codepoint = vaxis.Key.enter } },
+        .{ .key_press = .{ .codepoint = 'b', .text = "b" } },
+        .paste_end,
+    };
+    for (events) |event| try testing.expect(try paste.handle(event, &editor));
+
+    try testing.expect(!paste.active);
+    try testing.expectEqualStrings("a\nb", editor.slice());
+}
+
+test "a paste maps control keys to text and ignores the rest" {
+    var paste = PasteBuffer.init(testing.allocator);
+    defer paste.deinit();
+
+    var editor = editors.Editor.init(testing.allocator);
+    defer editor.deinit();
+
+    const events = [_]Event{
+        .paste_start,
+        .{ .key_press = .{ .codepoint = 'a', .text = "a" } },
+        .{ .key_press = .{ .codepoint = 'j', .mods = .{ .ctrl = true } } },
+        .{ .key_press = .{ .codepoint = vaxis.Key.tab } },
+        .{ .key_press = .{ .codepoint = vaxis.Key.left } },
+        .{ .key_press = .{ .codepoint = 'b', .text = "b" } },
+        .paste_end,
+    };
+    for (events) |event| try testing.expect(try paste.handle(event, &editor));
+
+    // insertPaste expands tabs, so the tab arrives as four spaces.
+    try testing.expectEqualStrings("a\n    b", editor.slice());
+}
+
+test "a paste of more than ten lines becomes one marker that expands for the agent" {
+    var paste = PasteBuffer.init(testing.allocator);
+    defer paste.deinit();
+
+    var editor = editors.Editor.init(testing.allocator);
+    defer editor.deinit();
+
+    try testing.expect(try paste.handle(.paste_start, &editor));
+    var buf: [1]u8 = undefined;
+    for ("abcdefghijkl", 0..) |char, index| {
+        if (index > 0) try testing.expect(try paste.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }, &editor));
+        buf[0] = char;
+        try testing.expect(try paste.handle(.{ .key_press = .{ .codepoint = char, .text = &buf } }, &editor));
+    }
+    try testing.expect(try paste.handle(.paste_end, &editor));
+
+    // A single insert produces the marker; one insert per character would not.
+    try testing.expectEqualStrings("[paste #1 +12 lines]", editor.slice());
+    try testing.expectEqual(@as(usize, 1), editor.pasteCount());
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectEqualStrings("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl", try editor.expanded(arena_state.allocator()));
+}
+
 const Ticker = struct {
     loop: *vaxis.Loop(Event),
     io: std.Io,
