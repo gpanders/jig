@@ -7,14 +7,27 @@ const test_roots = [_][]const u8{
     "src/editor.zig",
     "src/transcript.zig",
     "src/render.zig",
+    "src/tui.zig",
+    "src/main.zig",
     "src/providers.zig",
 };
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-
     const vaxis = b.dependency("vaxis", .{ .target = target, .optimize = optimize });
+    const vaxis_module = vaxis.module("vaxis");
+
+    const exe = b.addExecutable(.{
+        .name = "rav",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "vaxis", .module = vaxis_module }},
+        }),
+    });
+    b.installArtifact(exe);
 
     const test_step = b.step("test", "Run tests");
     for (test_roots) |root| {
@@ -23,7 +36,7 @@ pub fn build(b: *std.Build) void {
                 .root_source_file = b.path(root),
                 .target = target,
                 .optimize = optimize,
-                .imports = &.{.{ .name = "vaxis", .module = vaxis.module("vaxis") }},
+                .imports = &.{.{ .name = "vaxis", .module = vaxis_module }},
             }),
         });
         const run_tests = b.addRunArtifact(tests);

@@ -620,3 +620,13 @@ fn decimal(buffer: []u8, value: u64) []const u8 {
     }
     return buffer[index..];
 }
+
+/// Rows the transcript can scroll up, given the current window and prompt height.
+pub fn maxScroll(frame: *Frame, win: vaxis.Window, transcript: *const transcripts.Transcript, editor: *editors.Editor) usize {
+    _ = frame.arena.reset(.retain_capacity);
+    const arena = frame.arena.allocator();
+    const prompt_rows = editor.height(arena, win.width) catch 1;
+    const viewport = win.height -| (3 + @as(u16, @intCast(prompt_rows)));
+    const lines = buildLines(arena, transcript, win.width) catch return 0;
+    return lines.len -| viewport;
+}

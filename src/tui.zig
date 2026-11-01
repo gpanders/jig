@@ -5,6 +5,7 @@ const vaxis = @import("vaxis");
 
 const agent = @import("agent.zig");
 const editors = @import("editor.zig");
+const provider = @import("provider.zig");
 const render = @import("render.zig");
 const transcripts = @import("transcript.zig");
 
@@ -19,7 +20,7 @@ pub const Event = union(enum) {
 
 pub const Action = enum { none, submit, interrupt, quit, scroll_up, scroll_down, page_up, page_down, insert_newline };
 
-/// Key handling for the parts that do not depend on the terminal.
+/// Keys that do not depend on the terminal state.
 pub fn actionFor(key: vaxis.Key, working: bool) Action {
     if (key.matches('c', .{ .ctrl = true })) return if (working) .interrupt else .quit;
     if (key.matches(vaxis.Key.escape, .{})) return if (working) .interrupt else .none;
@@ -30,61 +31,33 @@ pub fn actionFor(key: vaxis.Key, working: bool) Action {
     return .none;
 }
 
-pub const Runner = struct {
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    model: []const u8,
-    streamer: @import("provider.zig").Provider,
-    agent: agent.Agent,
-    transcript: transcripts.Transcript,
-    editor: editors.Editor,
-    frame: render.Frame,
-    scroll: render.Scroll = .{},
-    abort: std.atomic.Value(bool) = .init(false),
-    working: bool = false,
-    spinner: usize = 0,
-    worker: ?std.Thread = null,
-
-    pub fn init(gpa: std.mem.Allocator, io: std.Io, model: []const u8, streamer: @import("provider.zig").Provider, system_prompt: []const u8) Runner {
-        return .{
-            .gpa = gpa,
-            .io = io,
-            .model = model,
-            .streamer = streamer,
-            .agent = agent.Agent.init(gpa, io, streamer, undefined, system_prompt),
-            .transcript = transcripts.Transcript.init(gpa),
-            .editor = editors.Editor.init(gpa),
-            .frame = render.Frame.init(gpa),
-        };
-    }
-
-    pub fn deinit(self: *Runner) void {
-        self.transcript.deinit();
-        self.editor.deinit();
-        self.frame.deinit();
-        self.agent.deinit();
-    }
-};
-
 const Sink = struct {
     loop: *vaxis.Loop(Event),
     gpa: std.mem.Allocator,
 
     fn send(ctx: *anyopaque, event: agent.Event) void {
         const self: *Sink = @ptrCast(@alignCast(ctx));
-        self.loop.postEvent(.{ .agent = event }) catch self.gpa.free(event);
+        self.loop.postEvent(.{ .agent = event }) catch agent.freeEvent(self.gpa, event);
     }
 };
 
-pub fn run(gpa: std.mem.Allocator, io: std.Io, model: []const u8, streamer: @import("provider.zig").Provider, system_prompt: []const u8) !void {
+pub fn run(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env_map: *std.process.Environ.Map,
+    model: []const u8,
+    streamer: provider.Provider,
+    system_prompt: []const u8,
+) !void {
+    var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd_length = std.process.currentPath(io, &cwd_buffer) catch 0;
+    const cwd = cwd_buffer[0..cwd_length];
+
     var tty_buffer: [4096]u8 = undefined;
     var tty = try vaxis.Tty.init(io, &tty_buffer);
     defer tty.deinit();
 
-    var vx = try vaxis.init(io, gpa, init: {
-        const map = try gpa.create(std.process.Environ.Map);
-        break :init map;
-    }, .{});
+    var vx = try vaxis.init(io, gpa, env_map, .{});
     defer vx.deinit(gpa, tty.writer());
 
     var loop: vaxis.Loop(Event) = .init(io, &tty, &vx);
@@ -95,98 +68,125 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, model: []const u8, streamer: @imp
     try vx.setMouseMode(tty.writer(), true);
     try vx.queryTerminal(tty.writer(), .fromMilliseconds(200));
 
-    var runner = Runner.init(gpa, io, model, streamer, system_prompt);
-    defer runner.deinit();
-    runner.agent.abort = &runner.abort;
+    var abort = std.atomic.Value(bool).init(false);
+    var transcript = transcripts.Transcript.init(gpa);
+    defer transcript.deinit();
+    var editor = editors.Editor.init(gpa);
+    defer editor.deinit();
+    var frame = render.Frame.init(gpa);
+    defer frame.deinit();
 
+    var agent_state = agent.Agent.init(gpa, io, streamer, &abort, system_prompt);
+    defer agent_state.deinit();
+
+    var key_arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer key_arena_state.deinit();
+
+    var scroll: render.Scroll = .{};
+    var spinner: usize = 0;
+    var working = false;
+    var worker: ?std.Thread = null;
     var sink: Sink = .{ .loop = &loop, .gpa = gpa };
+
+    var ticking = std.atomic.Value(bool).init(true);
+    var ticker: Ticker = .{ .loop = &loop, .io = io, .running = &ticking };
+    const ticker_thread = try std.Thread.spawn(.{}, tickLoop, .{&ticker});
+    defer {
+        ticking.store(false, .release);
+        ticker_thread.join();
+    }
 
     while (true) {
         const event = try loop.nextEvent();
         switch (event) {
             .key_press => |key| {
-                const action = actionFor(key, runner.working);
+                const action = actionFor(key, working);
                 switch (action) {
-                    .quit => return,
-                    .interrupt => runner.abort.store(true, .release),
-                    .submit => {
-                        if (runner.editor.isEmpty()) continue;
-                        const prompt = try runner.editor.take();
-                        defer gpa.free(prompt);
-                        runner.transcript.items.append(gpa, .{ .user = try gpa.dupe(u8, prompt) }) catch {};
-                        runner.working = true;
-                        runner.spinner = 0;
-                        runner.abort.store(false, .release);
-                        runner.scroll = .{};
-                        runner.worker = try std.Thread.spawn(.{}, workerRun, .{ &runner, prompt, &sink });
+                    .quit => {
+                        if (working) {
+                            abort.store(true, .release);
+                            if (worker) |thread| thread.join();
+                        }
+                        return;
                     },
-                    .insert_newline => try runner.editor.newline(),
-                    .scroll_up => runner.scroll.up(3, maxScroll(&runner, &vx)),
-                    .scroll_down => runner.scroll.down(3),
-                    .page_up => runner.scroll.up(@intCast(vx.window().height), maxScroll(&runner, &vx)),
-                    .page_down => runner.scroll.down(@intCast(vx.window().height)),
-                    .none => try editKey(&runner.editor, key, vx.window().width),
+                    .interrupt => abort.store(true, .release),
+                    .submit => {
+                        if (editor.isEmpty()) break;
+                        const prompt = try editor.take();
+                        try transcript.items.append(gpa, .{ .user = try gpa.dupe(u8, prompt) });
+                        working = true;
+                        spinner = 0;
+                        scroll = .{};
+                        abort.store(false, .release);
+                        worker = std.Thread.spawn(.{}, workerRun, .{ &agent_state, &sink, prompt }) catch |err| {
+                            gpa.free(prompt);
+                            working = false;
+                            try transcript.items.append(gpa, .{ .notice = .{ .level = .err, .text = try gpa.dupe(u8, @errorName(err)) } });
+                            break;
+                        };
+                    },
+                    .insert_newline => try editor.newline(),
+                    .scroll_up => scroll.up(3, render.maxScroll(&frame, vx.window(), &transcript, &editor)),
+                    .scroll_down => scroll.down(3),
+                    .page_up => scroll.up(vx.window().height, render.maxScroll(&frame, vx.window(), &transcript, &editor)),
+                    .page_down => scroll.down(vx.window().height),
+                    .none => {
+                        _ = key_arena_state.reset(.retain_capacity);
+                        try editKey(&editor, key, key_arena_state.allocator(), vx.window().width);
+                    },
                 }
             },
-            .mouse => |mouse| switch (mouse.type) {
-                .wheel_up => runner.scroll.up(3, maxScroll(&runner, &vx)),
-                .wheel_down => runner.scroll.down(3),
+            .mouse => |mouse| switch (mouse.button) {
+                .wheel_up => scroll.up(3, render.maxScroll(&frame, vx.window(), &transcript, &editor)),
+                .wheel_down => scroll.down(3),
                 else => {},
             },
             .winsize => |size| try vx.resize(gpa, tty.writer(), size),
             .paste => |text| {
                 defer gpa.free(text);
-                try runner.editor.insert(text);
+                try editor.insert(text);
             },
             .agent => |agent_event| {
-                const ended = agent_event == .run_end;
-                runner.transcript.apply(agent_event);
-                if (ended) {
-                    runner.working = false;
-                    if (runner.worker) |thread| {
+                if (agent_event == .run_end) {
+                    working = false;
+                    if (worker) |thread| {
                         thread.join();
-                        runner.worker = null;
+                        worker = null;
                     }
+                } else {
+                    transcript.apply(agent_event);
                 }
             },
             .tick => {
-                if (runner.working) runner.spinner +%= 1;
+                if (working) spinner +%= 1;
             },
         }
 
         const status: render.Status = .{
-            .working = runner.working,
-            .spinner_frame = runner.spinner,
-            .model = runner.model,
-            .cwd = cwd_buffer[0..cwd_len],
+            .working = working,
+            .spinner_frame = spinner,
+            .model = model,
+            .cwd = cwd,
         };
-        try render.draw(&runner.frame, vx.window(), &runner.transcript, &runner.editor, status, &runner.scroll);
+        try render.draw(&frame, vx.window(), &transcript, &editor, status, &scroll);
         try vx.render(tty.writer());
     }
 }
 
-const cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
-const cwd_len: usize = 0;
-
-fn workerRun(runner: *Runner, prompt: []const u8, sink: *Sink) void {
-    runner.agent.run(prompt, .{ .ctx = sink, .send = Sink.send });
+fn workerRun(agent_state: *agent.Agent, sink: *Sink, prompt: []const u8) void {
+    defer agent_state.gpa.free(prompt);
+    agent_state.run(prompt, .{ .ctx = sink, .send = Sink.send });
 }
 
-fn maxScroll(runner: *Runner, vx: *vaxis.Vaxis) usize {
-    _ = runner;
-    _ = vx;
-    return 1000;
-}
-
-fn editKey(editor: *editors.Editor, key: vaxis.Key, width: u16) !void {
+fn editKey(editor: *editors.Editor, key: vaxis.Key, arena: std.mem.Allocator, width: u16) !void {
     if (key.matches(vaxis.Key.backspace, .{})) return editor.backspace();
     if (key.matches(vaxis.Key.delete, .{})) return editor.delete();
     if (key.matches(vaxis.Key.left, .{})) return editor.left();
     if (key.matches(vaxis.Key.right, .{})) return editor.right();
-    if (key.matches(vaxis.Key.home, .{})) return editor.home(std.heap.page_allocator, width);
-    if (key.matches(vaxis.Key.end, .{})) return editor.endOfLine(std.heap.page_allocator, width);
-    if (key.matches(vaxis.Key.up, .{})) return editor.up(std.heap.page_allocator, width);
-    if (key.matches(vaxis.Key.down, .{})) return editor.down(std.heap.page_allocator, width);
+    if (key.matches(vaxis.Key.home, .{})) return editor.home(arena, width);
+    if (key.matches(vaxis.Key.end, .{})) return editor.endOfLine(arena, width);
+    if (key.matches(vaxis.Key.up, .{})) return editor.up(arena, width);
+    if (key.matches(vaxis.Key.down, .{})) return editor.down(arena, width);
     if (key.text) |text| try editor.insert(text);
 }
 
@@ -204,4 +204,18 @@ test "enter submits only while idle and shift enter inserts a newline" {
     try testing.expectEqual(Action.none, actionFor(.{ .codepoint = vaxis.Key.enter }, true));
     try testing.expectEqual(Action.insert_newline, actionFor(.{ .codepoint = vaxis.Key.enter, .mods = .{ .shift = true } }, false));
     try testing.expectEqual(Action.page_up, actionFor(.{ .codepoint = vaxis.Key.page_up }, false));
+}
+
+const Ticker = struct {
+    loop: *vaxis.Loop(Event),
+    io: std.Io,
+    running: *std.atomic.Value(bool),
+};
+
+/// Posts a tick every 80 ms so the spinner advances while the agent works.
+fn tickLoop(ticker: *Ticker) void {
+    while (ticker.running.load(.acquire)) {
+        ticker.loop.postEvent(.tick) catch return;
+        ticker.io.sleep(.fromMilliseconds(80), .awake) catch {};
+    }
 }

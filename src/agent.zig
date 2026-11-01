@@ -640,3 +640,19 @@ test "a second prompt after an interrupt works" {
     try testing.expectEqualStrings("second", agent.history.items[1].user);
     try testing.expectEqualStrings("pong", agent.history.items[2].assistant.text);
 }
+
+/// Frees an event that a sink could not deliver.
+pub fn freeEvent(gpa: std.mem.Allocator, event: Event) void {
+    switch (event) {
+        .text_delta => |text| gpa.free(text),
+        .thinking_delta => |text| gpa.free(text),
+        .tool_call => |call| freeToolCall(gpa, call),
+        .tool_result => |result| {
+            gpa.free(result.call_id);
+            gpa.free(result.output.text);
+            gpa.free(result.output.display);
+        },
+        .notice => |notice| gpa.free(notice.text),
+        .run_end => {},
+    }
+}
