@@ -149,7 +149,7 @@ pub fn run(
     try vx.enterAltScreen(tty.writer());
     try vx.setMouseMode(tty.writer(), true);
     try vx.setBracketedPaste(tty.writer(), true);
-    try vx.queryTerminal(tty.writer(), .fromMilliseconds(200));
+    try vx.queryTerminal(tty.writer(), .fromSeconds(1));
 
     var abort: tools.Abort = .{};
     var transcript = transcripts.Transcript.init(gpa);
@@ -177,9 +177,9 @@ pub fn run(
     // Every exit path, including an error, stops the worker before the terminal closes.
     defer {
         abort.set(io);
-        if (worker) |thread| {
+        if (worker) |*thread| {
             thread.join();
-            worker = null;
+            thread.* = null;
         }
     }
 
@@ -210,7 +210,7 @@ pub fn run(
                         .clear_prompt => editor.clear(),
                         .submit => {
                             if (!editor.isEmpty()) {
-                                const prompt = try editor.expanded(gpa);
+                                const prompt = try editor.expand(gpa);
                                 const display = try editor.take();
                                 try transcript.items.append(gpa, .{ .user = display });
                                 view_state.setWorking(true);
@@ -229,18 +229,19 @@ pub fn run(
                         .page_down => view_state.pageDown(),
                         .none => {
                             _ = key_arena_state.reset(.retain_capacity);
-                            try editKey(&editor, key, key_arena_state.allocator(), vx.window().width);
+                            try editor.handleKey(key, key_arena_state.allocator(), vx.window().width);
                         },
                     }
                 },
                 .mouse => |mouse| switch (mouse.button) {
+                    // TODO: make scroll size/rate configurable
                     .wheel_up => view_state.scrollUp(3),
                     .wheel_down => view_state.scrollDown(3),
                     else => {},
                 },
                 .winsize => |size| try vx.resize(gpa, tty.writer(), size),
                 .paste => |text| try editor.insertPaste(text),
-                .paste_start, .paste_end => {},
+                .paste_start, .paste_end => {}, // Handled by paste.handle
                 .agent => |agent_event| {
                     if (agent_event == .run_end) {
                         view_state.setWorking(false);
@@ -257,7 +258,9 @@ pub fn run(
         }
 
         // One redraw when the paste ends instead of one per pasted character.
-        if (paste.active) continue;
+        if (paste.active) {
+            continue;
+        }
 
         try view_state.render(vx.window());
         try vx.render(tty.writer());
@@ -267,18 +270,6 @@ pub fn run(
 fn workerRun(agent_state: *agent.Agent, sink: *Sink, prompt: []const u8) void {
     defer agent_state.gpa.free(prompt);
     agent_state.run(prompt, .{ .ctx = sink, .send = Sink.send });
-}
-
-fn editKey(editor: *editors.Editor, key: vaxis.Key, arena: std.mem.Allocator, width: u16) !void {
-    if (key.matches(vaxis.Key.backspace, .{})) return editor.backspace();
-    if (key.matches(vaxis.Key.delete, .{})) return editor.delete();
-    if (key.matches(vaxis.Key.left, .{})) return editor.left();
-    if (key.matches(vaxis.Key.right, .{})) return editor.right();
-    if (key.matches(vaxis.Key.home, .{})) return editor.home(arena, width);
-    if (key.matches(vaxis.Key.end, .{})) return editor.endOfLine(arena, width);
-    if (key.matches(vaxis.Key.up, .{})) return editor.up(arena, width);
-    if (key.matches(vaxis.Key.down, .{})) return editor.down(arena, width);
-    if (key.text) |text| try editor.insert(text);
 }
 
 const testing = std.testing;
@@ -416,7 +407,7 @@ test "a paste of more than ten lines becomes one marker that expands for the age
 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    try testing.expectEqualStrings("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl", try editor.expanded(arena_state.allocator()));
+    try testing.expectEqualStrings("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl", try editor.expand(arena_state.allocator()));
 }
 
 const Ticker = struct {

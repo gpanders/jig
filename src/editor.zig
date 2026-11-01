@@ -51,6 +51,44 @@ pub const Editor = struct {
         return self.pastes.items.len;
     }
 
+    pub fn handleKey(self: *Editor, key: vaxis.Key, arena: std.mem.Allocator, width: u16) !void {
+        if (key.matches(vaxis.Key.backspace, .{})) {
+            return self.backspace();
+        }
+
+        if (key.matches(vaxis.Key.delete, .{})) {
+            return self.delete();
+        }
+
+        if (key.matches(vaxis.Key.left, .{})) {
+            return self.left();
+        }
+
+        if (key.matches(vaxis.Key.right, .{})) {
+            return self.right();
+        }
+
+        if (key.matches(vaxis.Key.home, .{})) {
+            return self.home(arena, width);
+        }
+
+        if (key.matches(vaxis.Key.end, .{})) {
+            return self.endOfLine(arena, width);
+        }
+
+        if (key.matches(vaxis.Key.up, .{})) {
+            return self.up(arena, width);
+        }
+
+        if (key.matches(vaxis.Key.down, .{})) {
+            return self.down(arena, width);
+        }
+
+        if (key.text) |text| {
+            try self.insert(text);
+        }
+    }
+
     /// Inserts pasted text: normalizes newlines and tabs, and stores large pastes
     /// behind a marker that behaves as one unit.
     pub fn insertPaste(self: *Editor, raw: []const u8) !void {
@@ -88,7 +126,7 @@ pub const Editor = struct {
     }
 
     /// Text with every live marker replaced by its content.
-    pub fn expanded(self: *const Editor, arena: std.mem.Allocator) ![]const u8 {
+    pub fn expand(self: *const Editor, arena: std.mem.Allocator) ![]const u8 {
         var out: std.ArrayList(u8) = .empty;
         var offset: usize = 0;
         const text = self.text.items;
@@ -494,7 +532,7 @@ test "a large paste becomes one marker and expands on submit" {
 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    const expanded = try editor.expanded(arena_state.allocator());
+    const expanded = try editor.expand(arena_state.allocator());
     try testing.expectEqualStrings("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl", expanded);
 
     const display = try editor.take();
@@ -534,7 +572,7 @@ test "backspace removes a marker and its paste as one unit" {
 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    try testing.expectEqualStrings("", try editor.expanded(arena_state.allocator()));
+    try testing.expectEqualStrings("", try editor.expand(arena_state.allocator()));
 }
 
 test "the cursor jumps over a marker" {
