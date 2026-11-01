@@ -1,0 +1,318 @@
+//! Prompt editor model: a text buffer with a grapheme-aligned cursor and word wrapping.
+
+const std = @import("std");
+const vaxis = @import("vaxis");
+
+/// Maximum number of visible prompt rows.
+pub const max_rows = 8;
+
+pub const Row = struct {
+    /// Byte range of the row in the text buffer; the newline is not included.
+    start: usize,
+    end: usize,
+};
+
+pub const Editor = struct {
+    gpa: std.mem.Allocator,
+    text: std.ArrayList(u8) = .empty,
+    /// Byte offset of the cursor; always on a grapheme boundary.
+    cursor: usize = 0,
+    /// First visible row when the wrapped text is taller than `max_rows`.
+    scroll: usize = 0,
+
+    pub fn init(gpa: std.mem.Allocator) Editor {
+        return .{ .gpa = gpa };
+    }
+
+    pub fn deinit(self: *Editor) void {
+        self.text.deinit(self.gpa);
+    }
+
+    pub fn slice(self: *const Editor) []const u8 {
+        return self.text.items;
+    }
+
+    pub fn isEmpty(self: *const Editor) bool {
+        return self.text.items.len == 0;
+    }
+
+    pub fn clear(self: *Editor) void {
+        self.text.clearRetainingCapacity();
+        self.cursor = 0;
+        self.scroll = 0;
+    }
+
+    /// Inserts text at the cursor and moves the cursor after it.
+    pub fn insert(self: *Editor, bytes: []const u8) !void {
+        try self.text.insertSlice(self.gpa, self.cursor, bytes);
+        self.cursor += bytes.len;
+    }
+
+    pub fn newline(self: *Editor) !void {
+        try self.insert("\n");
+    }
+
+    pub fn backspace(self: *Editor) void {
+        if (self.cursor == 0) return;
+        const start = previousBoundary(self.text.items, self.cursor);
+        self.text.replaceRange(self.gpa, start, self.cursor - start, &.{}) catch return;
+        self.cursor = start;
+    }
+
+    pub fn delete(self: *Editor) void {
+        if (self.cursor >= self.text.items.len) return;
+        const limit = nextBoundary(self.text.items, self.cursor);
+        self.text.replaceRange(self.gpa, self.cursor, limit - self.cursor, &.{}) catch return;
+    }
+
+    pub fn left(self: *Editor) void {
+        self.cursor = previousBoundary(self.text.items, self.cursor);
+    }
+
+    pub fn right(self: *Editor) void {
+        self.cursor = nextBoundary(self.text.items, self.cursor);
+    }
+
+    pub fn home(self: *Editor, arena: std.mem.Allocator, width: usize) !void {
+        const wrapped = try self.rows(arena, width);
+        const row = rowOf(wrapped, self.cursor);
+        self.cursor = wrapped[row].start;
+    }
+
+    pub fn endOfLine(self: *Editor, arena: std.mem.Allocator, width: usize) !void {
+        const wrapped = try self.rows(arena, width);
+        const row = rowOf(wrapped, self.cursor);
+        self.cursor = wrapped[row].end;
+    }
+
+    pub fn up(self: *Editor, arena: std.mem.Allocator, width: usize) !void {
+        try self.moveRow(arena, width, -1);
+    }
+
+    pub fn down(self: *Editor, arena: std.mem.Allocator, width: usize) !void {
+        try self.moveRow(arena, width, 1);
+    }
+
+    /// Takes the text and clears the buffer; the caller owns the returned slice.
+    pub fn take(self: *Editor) ![]const u8 {
+        const owned = try self.gpa.dupe(u8, self.text.items);
+        self.clear();
+        return owned;
+    }
+
+    /// Wrapped rows of the buffer at `width` columns.
+    pub fn rows(self: *const Editor, arena: std.mem.Allocator, width: usize) ![]Row {
+        var list: std.ArrayList(Row) = .empty;
+        const text = self.text.items;
+        const columns = @max(width, 1);
+        var start: usize = 0;
+        while (true) {
+            const limit = rowEnd(text, start, columns);
+            try list.append(arena, .{ .start = start, .end = limit });
+            if (limit >= text.len) break;
+            start = if (text[limit] == 0x0a) limit + 1 else limit;
+            if (start >= text.len) {
+                try list.append(arena, .{ .start = text.len, .end = text.len });
+                break;
+            }
+        }
+        return list.items;
+    }
+
+    /// Visible height, 1 to `max_rows`, keeping the cursor row in view.
+    pub fn height(self: *Editor, arena: std.mem.Allocator, width: usize) !usize {
+        const wrapped = try self.rows(arena, width);
+        const rows_count = wrapped.len;
+        const cursor_row = rowOf(wrapped, self.cursor);
+        if (cursor_row < self.scroll) self.scroll = cursor_row;
+        if (cursor_row >= self.scroll + max_rows) self.scroll = cursor_row + 1 - max_rows;
+        const visible = @min(rows_count, max_rows);
+        if (self.scroll > rows_count -| visible) self.scroll = rows_count -| visible;
+        return visible;
+    }
+
+    fn moveRow(self: *Editor, arena: std.mem.Allocator, width: usize, delta: i8) !void {
+        const wrapped = try self.rows(arena, width);
+        const current = rowOf(wrapped, self.cursor);
+        const column = columnsOf(self.text.items[wrapped[current].start..self.cursor]);
+        const target: isize = @as(isize, @intCast(current)) + delta;
+        if (target < 0 or target >= @as(isize, @intCast(wrapped.len))) return;
+        const row = wrapped[@intCast(target)];
+        self.cursor = offsetAtColumn(self.text.items[row.start..row.end], column) + row.start;
+    }
+};
+
+fn rowOf(wrapped: []const Row, cursor: usize) usize {
+    var index: usize = 0;
+    for (wrapped, 0..) |row, i| {
+        if (cursor >= row.start) index = i;
+    }
+    return index;
+}
+
+fn columnsOf(text: []const u8) usize {
+    var columns: usize = 0;
+    var iter = vaxis.unicode.graphemeIterator(text);
+    while (iter.next()) |grapheme| columns += vaxis.gwidth.gwidth(grapheme.bytes(text), .wcwidth);
+    return columns;
+}
+
+/// Byte offset in `text` whose column is closest to `column` without passing it.
+fn offsetAtColumn(text: []const u8, column: usize) usize {
+    var columns: usize = 0;
+    var offset: usize = 0;
+    var iter = vaxis.unicode.graphemeIterator(text);
+    while (iter.next()) |grapheme| {
+        const bytes = grapheme.bytes(text);
+        const width = vaxis.gwidth.gwidth(bytes, .wcwidth);
+        if (columns + width > column) return offset;
+        columns += width;
+        offset += bytes.len;
+    }
+    return offset;
+}
+
+/// End of the row that starts at `start`: the next newline, the last space that
+/// fits, or a hard break when a single grapheme is wider than the row.
+fn rowEnd(text: []const u8, start: usize, width: usize) usize {
+    var columns: usize = 0;
+    var offset = start;
+    var break_at: ?usize = null;
+    var iter = vaxis.unicode.graphemeIterator(text[start..]);
+    while (iter.next()) |grapheme| {
+        const bytes = grapheme.bytes(text[start..]);
+        if (std.mem.eql(u8, bytes, "\n")) return offset;
+        const glyph_width = vaxis.gwidth.gwidth(bytes, .wcwidth);
+        if (columns + glyph_width > width) {
+            return break_at orelse if (offset == start) offset + bytes.len else offset;
+        }
+        columns += glyph_width;
+        offset += bytes.len;
+        if (std.mem.eql(u8, bytes, " ")) break_at = offset;
+    }
+    return offset;
+}
+
+fn previousBoundary(text: []const u8, from: usize) usize {
+    if (from == 0) return 0;
+    var last_start: usize = 0;
+    var offset: usize = 0;
+    var iter = vaxis.unicode.graphemeIterator(text[0..from]);
+    while (iter.next()) |grapheme| {
+        last_start = offset;
+        offset += grapheme.bytes(text[0..from]).len;
+    }
+    return last_start;
+}
+
+fn nextBoundary(text: []const u8, from: usize) usize {
+    if (from >= text.len) return text.len;
+    var iter = vaxis.unicode.graphemeIterator(text[from..]);
+    const grapheme = iter.next() orelse return text.len;
+    return from + grapheme.bytes(text[from..]).len;
+}
+
+const testing = std.testing;
+
+test "typing inserts at the cursor" {
+    var editor = Editor.init(testing.allocator);
+    defer editor.deinit();
+
+    try editor.insert("ab");
+    try editor.insert("c");
+    try testing.expectEqualStrings("abc", editor.slice());
+    try testing.expectEqual(@as(usize, 3), editor.cursor);
+    try editor.newline();
+    try editor.insert("d");
+    try testing.expectEqualStrings("abc\nd", editor.slice());
+}
+
+test "backspace and delete remove one grapheme" {
+    var editor = Editor.init(testing.allocator);
+    defer editor.deinit();
+
+    try editor.insert("a\u{e9}b");
+    editor.backspace();
+    try testing.expectEqualStrings("a\u{e9}", editor.slice());
+    editor.backspace();
+    try testing.expectEqualStrings("a", editor.slice());
+    try testing.expectEqual(@as(usize, 1), editor.cursor);
+
+    editor.cursor = 0;
+    editor.delete();
+    try testing.expectEqualStrings("", editor.slice());
+}
+
+test "arrow keys move by grapheme" {
+    var editor = Editor.init(testing.allocator);
+    defer editor.deinit();
+    try editor.insert("a\u{e9}b");
+
+    editor.left();
+    try testing.expectEqual(@as(usize, 3), editor.cursor);
+    editor.left();
+    try testing.expectEqual(@as(usize, 1), editor.cursor);
+    editor.right();
+    try testing.expectEqual(@as(usize, 3), editor.cursor);
+    editor.left();
+    editor.left();
+    editor.left();
+    try testing.expectEqual(@as(usize, 0), editor.cursor);
+}
+
+test "home and end move within the wrapped row" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var editor = Editor.init(testing.allocator);
+    defer editor.deinit();
+    try editor.insert("one two three");
+
+    try editor.home(arena, 7);
+    try testing.expectEqual(@as(usize, 8), editor.cursor);
+    try editor.endOfLine(arena, 7);
+    try testing.expectEqual(@as(usize, 13), editor.cursor);
+}
+
+test "up and down move between wrapped rows" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var editor = Editor.init(testing.allocator);
+    defer editor.deinit();
+    try editor.insert("one two three");
+
+    editor.cursor = 2;
+    try editor.down(arena, 7);
+    try testing.expectEqual(@as(usize, 6), editor.cursor);
+    try editor.up(arena, 7);
+    try testing.expectEqual(@as(usize, 2), editor.cursor);
+}
+
+test "the editor wraps by display width and grows to eight rows" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var editor = Editor.init(testing.allocator);
+    defer editor.deinit();
+    try editor.insert("aaaa bbbb cccc");
+
+    try testing.expectEqual(@as(usize, 2), (try editor.rows(arena, 10)).len);
+    try testing.expectEqual(@as(usize, 2), try editor.height(arena, 10));
+
+    try editor.insert("\n1\n2\n3\n4\n5\n6\n7");
+    try testing.expectEqual(@as(usize, 8), try editor.height(arena, 10));
+    try testing.expect(editor.scroll > 0);
+}
+
+test "take returns the text and clears the buffer" {
+    var editor = Editor.init(testing.allocator);
+    defer editor.deinit();
+    try editor.insert("hello");
+    const taken = try editor.take();
+    defer testing.allocator.free(taken);
+
+    try testing.expectEqualStrings("hello", taken);
+    try testing.expect(editor.isEmpty());
+    try testing.expectEqual(@as(usize, 0), editor.cursor);
+}
