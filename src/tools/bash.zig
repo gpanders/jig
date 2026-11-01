@@ -118,34 +118,33 @@ fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
     return .{ .text = text, .display = lastLines(text, 15), .elapsed_ns = elapsed_ns };
 }
 const testing = std.testing;
-const support = @import("test_support.zig");
 
-fn bash(dir: *support.Dir, command: []const u8, timeout: u32) tools.Output {
+fn bash(dir: *tools.Dir, command: []const u8, timeout: u32) tools.Output {
     return dir.call("bash", .{ .command = command, .timeout = timeout, .cwd = dir.root });
 }
 
 test "bash reports a zero exit code" {
-    var dir = try support.Dir.init();
+    var dir = try tools.Dir.init();
     defer dir.deinit();
 
     const result = bash(&dir, "echo hi", 10);
     try testing.expect(!result.is_error);
     try testing.expect(std.mem.startsWith(u8, result.text, "hi\n[exit code 0, elapsed "));
-    _ = try support.expectStatus(result.text, "[exit code 0, elapsed ");
+    _ = try tools.expectStatus(result.text, "[exit code 0, elapsed ");
     try testing.expectEqualStrings(result.text, result.display);
 }
 
 test "bash reports a non-zero exit code as a normal result" {
-    var dir = try support.Dir.init();
+    var dir = try tools.Dir.init();
     defer dir.deinit();
 
     const result = bash(&dir, "exit 3", 10);
     try testing.expect(!result.is_error);
-    _ = try support.expectStatus(result.text, "[exit code 3, elapsed ");
+    _ = try tools.expectStatus(result.text, "[exit code 3, elapsed ");
 }
 
 test "bash merges stderr into the output" {
-    var dir = try support.Dir.init();
+    var dir = try tools.Dir.init();
     defer dir.deinit();
 
     const result = bash(&dir, "echo out; echo err 1>&2", 10);
@@ -155,7 +154,7 @@ test "bash merges stderr into the output" {
 }
 
 test "bash keeps the tail of a long output" {
-    var dir = try support.Dir.init();
+    var dir = try tools.Dir.init();
     defer dir.deinit();
 
     const result = bash(&dir, "seq 1 3000", 20);
@@ -166,18 +165,18 @@ test "bash keeps the tail of a long output" {
 }
 
 test "bash keeps a tail of one long line without newlines" {
-    var dir = try support.Dir.init();
+    var dir = try tools.Dir.init();
     defer dir.deinit();
 
     const result = bash(&dir, "awk 'BEGIN{for(i=0;i<200000;i++)printf \"x\"}'", 20);
     try testing.expect(!result.is_error);
-    _ = try support.expectStatus(result.text, "[exit code 0, elapsed ");
+    _ = try tools.expectStatus(result.text, "[exit code 0, elapsed ");
     try testing.expect(result.text.len > 40 * 1024);
     try testing.expect(std.mem.indexOfScalar(u8, result.text, 'x') != null);
 }
 
 test "bash runs in the requested cwd" {
-    var dir = try support.Dir.init();
+    var dir = try tools.Dir.init();
     defer dir.deinit();
     const sub = try dir.path("sub");
     _ = try dir.write("sub/keep.txt", "x");
@@ -190,7 +189,7 @@ test "bash runs in the requested cwd" {
 }
 
 test "bash reports a missing cwd as an error" {
-    var dir = try support.Dir.init();
+    var dir = try tools.Dir.init();
     defer dir.deinit();
     const missing = try dir.path("nope");
 
@@ -199,7 +198,7 @@ test "bash reports a missing cwd as an error" {
 }
 
 test "bash accepts a cwd relative to the working directory" {
-    var dir = try support.Dir.init();
+    var dir = try tools.Dir.init();
     defer dir.deinit();
     _ = try dir.write("sub/keep.txt", "x");
     const relative = try dir.relative("sub");
@@ -210,7 +209,7 @@ test "bash accepts a cwd relative to the working directory" {
 }
 
 test "bash timeout kills a child that closed its stdout" {
-    var dir = try support.Dir.init();
+    var dir = try tools.Dir.init();
     defer dir.deinit();
 
     const started = std.Io.Clock.awake.now(testing.io);
@@ -218,12 +217,12 @@ test "bash timeout kills a child that closed its stdout" {
     const wall: f64 = @as(f64, @floatFromInt(started.untilNow(testing.io, .awake).nanoseconds)) / std.time.ns_per_s;
 
     try testing.expect(!result.is_error);
-    _ = try support.expectStatus(result.text, "[timed out after 1s, killed, elapsed ");
+    _ = try tools.expectStatus(result.text, "[timed out after 1s, killed, elapsed ");
     try testing.expect(wall < 2.0);
 }
 
 test "bash timeout kills the command and reports it" {
-    var dir = try support.Dir.init();
+    var dir = try tools.Dir.init();
     defer dir.deinit();
 
     const started = std.Io.Clock.awake.now(testing.io);
@@ -231,12 +230,12 @@ test "bash timeout kills the command and reports it" {
     const wall: f64 = @as(f64, @floatFromInt(started.untilNow(testing.io, .awake).nanoseconds)) / std.time.ns_per_s;
 
     try testing.expect(!result.is_error);
-    _ = try support.expectStatus(result.text, "[timed out after 1s, killed, elapsed ");
+    _ = try tools.expectStatus(result.text, "[timed out after 1s, killed, elapsed ");
     try testing.expect(wall < 2.0);
 }
 
 test "bash timeout holds while the output never stops" {
-    var dir = try support.Dir.init();
+    var dir = try tools.Dir.init();
     defer dir.deinit();
 
     const started = std.Io.Clock.awake.now(testing.io);
@@ -244,16 +243,16 @@ test "bash timeout holds while the output never stops" {
     const wall: f64 = @as(f64, @floatFromInt(started.untilNow(testing.io, .awake).nanoseconds)) / std.time.ns_per_s;
 
     try testing.expect(!result.is_error);
-    _ = try support.expectStatus(result.text, "[timed out after 1s, killed, elapsed ");
+    _ = try tools.expectStatus(result.text, "[timed out after 1s, killed, elapsed ");
     try testing.expect(wall < 2.0);
 }
 
 test "bash timeout kills a backgrounded child" {
-    var dir = try support.Dir.init();
+    var dir = try tools.Dir.init();
     defer dir.deinit();
 
     const result = bash(&dir, "sleep 30 & echo $! > child.pid; wait", 1);
-    _ = try support.expectStatus(result.text, "[timed out after 1s, killed, elapsed ");
+    _ = try tools.expectStatus(result.text, "[timed out after 1s, killed, elapsed ");
 
     var gone = false;
     for (0..40) |_| {
@@ -268,12 +267,12 @@ test "bash timeout kills a backgrounded child" {
 }
 
 test "bash elapsed time is measured" {
-    var dir = try support.Dir.init();
+    var dir = try tools.Dir.init();
     defer dir.deinit();
 
     const result = bash(&dir, "sleep 0.3", 10);
     try testing.expect(!result.is_error);
-    const elapsed = try support.expectStatus(result.text, "[exit code 0, elapsed ");
+    const elapsed = try tools.expectStatus(result.text, "[exit code 0, elapsed ");
     try testing.expect(elapsed >= 0.25);
     try testing.expect(elapsed <= 2.0);
 
@@ -282,10 +281,10 @@ test "bash elapsed time is measured" {
 }
 
 test "bash interrupt stops the command within a second" {
-    var dir = try support.Dir.init();
+    var dir = try tools.Dir.init();
     defer dir.deinit();
 
-    const thread = try std.Thread.spawn(.{}, support.setFlagAfter, .{ &dir.abort, 300 });
+    const thread = try std.Thread.spawn(.{}, tools.setFlagAfter, .{ &dir.abort, 300 });
     defer thread.join();
 
     const started = std.Io.Clock.awake.now(testing.io);
@@ -293,15 +292,15 @@ test "bash interrupt stops the command within a second" {
     const wall: f64 = @as(f64, @floatFromInt(started.untilNow(testing.io, .awake).nanoseconds)) / std.time.ns_per_s;
 
     try testing.expect(!result.is_error);
-    _ = try support.expectStatus(result.text, "[aborted by user, elapsed ");
+    _ = try tools.expectStatus(result.text, "[aborted by user, elapsed ");
     try testing.expect(wall < 1.0);
 }
 
 test "bash interrupt holds while the output never stops" {
-    var dir = try support.Dir.init();
+    var dir = try tools.Dir.init();
     defer dir.deinit();
 
-    const thread = try std.Thread.spawn(.{}, support.setFlagAfter, .{ &dir.abort, 300 });
+    const thread = try std.Thread.spawn(.{}, tools.setFlagAfter, .{ &dir.abort, 300 });
     defer thread.join();
 
     const started = std.Io.Clock.awake.now(testing.io);
@@ -309,6 +308,6 @@ test "bash interrupt holds while the output never stops" {
     const wall: f64 = @as(f64, @floatFromInt(started.untilNow(testing.io, .awake).nanoseconds)) / std.time.ns_per_s;
 
     try testing.expect(!result.is_error);
-    _ = try support.expectStatus(result.text, "[aborted by user, elapsed ");
+    _ = try tools.expectStatus(result.text, "[aborted by user, elapsed ");
     try testing.expect(wall < 1.0);
 }

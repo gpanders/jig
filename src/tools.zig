@@ -33,7 +33,12 @@ pub const Definition = struct {
     parameters_json: []const u8,
 };
 
-const tool_list = .{ read.definition, write.definition, edit.definition, bash.definition };
+const tool_list = .{
+    read.definition,
+    write.definition,
+    edit.definition,
+    bash.definition,
+};
 
 pub const definitions = blk: {
     var list: [tool_list.len]Definition = undefined;
@@ -65,7 +70,7 @@ fn runTool(comptime tool: anytype, ctx: Context, arena: Allocator, args_json: []
 
     return tool.run(inner, arena, args) catch |err| {
         if (detail) |text| return fail(arena, "{s}", .{text});
-        return fail(arena, "{s}: {s}", .{ tool.name, message(err) });
+        return fail(arena, "{s}: {s}", .{ tool.name, @errorName(err) });
     };
 }
 
@@ -74,20 +79,84 @@ pub fn fail(arena: Allocator, comptime fmt: []const u8, args: anytype) Output {
     return .{ .text = text, .display = text, .is_error = true };
 }
 
-/// Model-visible text for an error returned by a tool.
-pub fn message(err: anyerror) []const u8 {
-    return switch (err) {
-        error.FileNotFound => "no such file or directory",
-        error.AccessDenied => "permission denied",
-        error.IsDir => "is a directory",
-        error.NotDir => "not a directory",
-        error.StreamTooLong => "file too large",
-        else => @errorName(err),
-    };
+/// Temporary directory used by the tool tests. Paths handed to the tools are
+/// absolute, so the process working directory does not have to change.
+pub const Dir = struct {
+    tmp: std.testing.TmpDir,
+    arena_state: std.heap.ArenaAllocator,
+    root: []const u8,
+    abort: std.atomic.Value(bool) = .init(false),
+
+    const io = std.testing.io;
+
+    pub fn init() !Dir {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        errdefer arena_state.deinit();
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const length = try tmp.dir.realPath(io, &buffer);
+
+        // The arena is filled after it is in place in this struct.
+        var dir: Dir = .{ .tmp = tmp, .arena_state = arena_state, .root = &.{} };
+        dir.root = try dir.arena_state.allocator().dupe(u8, buffer[0..length]);
+        return dir;
+    }
+
+    pub fn deinit(self: *Dir) void {
+        self.tmp.cleanup();
+        self.arena_state.deinit();
+    }
+
+    pub fn arena(self: *Dir) std.mem.Allocator {
+        return self.arena_state.allocator();
+    }
+
+    pub fn path(self: *Dir, sub: []const u8) ![]const u8 {
+        return std.fs.path.join(self.arena(), &.{ self.root, sub });
+    }
+
+    /// Path relative to the process working directory.
+    pub fn relative(self: *Dir, sub: []const u8) ![]const u8 {
+        return std.fs.path.join(self.arena(), &.{ ".zig-cache", "tmp", &self.tmp.sub_path, sub });
+    }
+
+    pub fn write(self: *Dir, sub: []const u8, data: []const u8) ![]const u8 {
+        if (std.fs.path.dirname(sub)) |parent| try self.tmp.dir.createDirPath(io, parent);
+        try self.tmp.dir.writeFile(io, .{ .sub_path = sub, .data = data });
+        return self.path(sub);
+    }
+
+    pub fn read(self: *Dir, sub: []const u8) ![]u8 {
+        return self.tmp.dir.readFileAlloc(io, sub, self.arena(), .limited(1 << 22));
+    }
+
+    pub fn call(self: *Dir, name: []const u8, args: anytype) Output {
+        const json = std.json.Stringify.valueAlloc(self.arena(), args, .{}) catch unreachable;
+        return self.callJson(name, json);
+    }
+
+    pub fn callJson(self: *Dir, name: []const u8, args_json: []const u8) Output {
+        const ctx: Context = .{ .io = io, .abort = &self.abort };
+        return run(ctx, self.arena(), name, args_json);
+    }
+};
+
+/// Checks the bash status line shape `PREFIX<seconds>s]` and returns the seconds.
+pub fn expectStatus(text: []const u8, prefix: []const u8) !f64 {
+    var it = std.mem.splitBackwardsScalar(u8, text, '\n');
+    const last = it.first();
+    try std.testing.expect(std.mem.startsWith(u8, last, prefix));
+    try std.testing.expect(std.mem.endsWith(u8, last, "s]"));
+    return std.fmt.parseFloat(f64, last[prefix.len .. last.len - 2]);
+}
+
+pub fn setFlagAfter(flag: *std.atomic.Value(bool), ms: u64) void {
+    std.Io.sleep(std.testing.io, .fromMilliseconds(@intCast(ms)), .awake) catch {};
+    flag.store(true, .release);
 }
 
 const testing = std.testing;
-const support = @import("tools/test_support.zig");
 
 test "the schema of each tool matches its expected JSON" {
     try testing.expectEqualStrings(
@@ -118,7 +187,7 @@ test "the definitions name the tools" {
 }
 
 test "bad calls are error results" {
-    var dir = try support.Dir.init();
+    var dir = try Dir.init();
     defer dir.deinit();
 
     const unknown = dir.callJson("nope", "{}");
@@ -136,7 +205,7 @@ test "bad calls are error results" {
 }
 
 test "read, write and edit accept paths relative to the working directory" {
-    var dir = try support.Dir.init();
+    var dir = try Dir.init();
     defer dir.deinit();
     const relative = try dir.relative("rel.txt");
 

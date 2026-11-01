@@ -39,7 +39,7 @@ fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
 
         const path = spec.path.value;
         const data = cwd.readFileAlloc(ctx.io, path, arena, .limited(tools.max_file_bytes)) catch |err| {
-            try out.print(arena, "<file path=\"{s}\" error=\"{s}\"/>\n", .{ path, tools.message(err) });
+            try out.print(arena, "<file path=\"{s}\" error=\"{s}\"/>\n", .{ path, @errorName(err) });
             continue;
         };
         if (std.mem.indexOfScalar(u8, data[0..@min(data.len, 8192)], 0) != null) {
@@ -86,10 +86,9 @@ fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
 }
 
 const testing = std.testing;
-const support = @import("test_support.zig");
 
 test "read returns one block with byte offsets" {
-    var dir = try support.Dir.init();
+    var dir = try tools.Dir.init();
     defer dir.deinit();
     const path = try dir.write("hello.txt", "one\ntwo\nthree\n");
 
@@ -109,7 +108,7 @@ test "read returns one block with byte offsets" {
 }
 
 test "read returns a line range" {
-    var dir = try support.Dir.init();
+    var dir = try tools.Dir.init();
     defer dir.deinit();
     const path = try dir.write("f.txt", "a\nbb\nccc\ndddd\neeeee\n");
 
@@ -127,7 +126,7 @@ test "read returns a line range" {
 }
 
 test "read returns several files in one call" {
-    var dir = try support.Dir.init();
+    var dir = try tools.Dir.init();
     defer dir.deinit();
     const first = try dir.write("x.txt", "alpha\nbeta\n");
     const second = try dir.write("y.txt", "gamma\n");
@@ -150,7 +149,7 @@ test "read returns several files in one call" {
 }
 
 test "read offsets are byte offsets for multibyte text and a last line without newline" {
-    var dir = try support.Dir.init();
+    var dir = try tools.Dir.init();
     defer dir.deinit();
     const path = try dir.write("u.txt", "h\u{e9}llo\nw\u{f6}rld");
 
@@ -168,7 +167,7 @@ test "read offsets are byte offsets for multibyte text and a last line without n
 }
 
 test "read cap names the line to continue from" {
-    var dir = try support.Dir.init();
+    var dir = try tools.Dir.init();
     defer dir.deinit();
 
     var content: std.ArrayList(u8) = .empty;
@@ -193,22 +192,22 @@ test "read cap names the line to continue from" {
 }
 
 test "read keeps good files when one file is missing" {
-    var dir = try support.Dir.init();
+    var dir = try tools.Dir.init();
     defer dir.deinit();
     const good = try dir.write("good.txt", "ok\n");
     const missing = try dir.path("missing.txt");
 
     const result = dir.call("read", .{ .files = &.{ .{ .path = missing }, .{ .path = good } } });
     try testing.expect(!result.is_error);
-    const error_block = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" error=\"no such file or directory\"/>\n", .{missing});
-    try testing.expect(std.mem.startsWith(u8, result.text, error_block));
+    const error_block = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" error=\"FileNotFound\"/>\n", .{missing});
+    try testing.expectStringStartsWith(result.text, error_block);
     const good_block = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" start=\"1\" end=\"1\">\n1:0| ok\n</file>\n", .{good});
     try testing.expect(std.mem.indexOf(u8, result.text, good_block) != null);
     try testing.expectEqualStrings("read 1 file(s), 1 lines", result.display);
 }
 
 test "read reports a binary file" {
-    var dir = try support.Dir.init();
+    var dir = try tools.Dir.init();
     defer dir.deinit();
     const path = try dir.write("bin.dat", "abc\x00def\n");
 

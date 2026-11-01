@@ -27,10 +27,9 @@ fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
     return .{ .text = text, .display = text };
 }
 const testing = std.testing;
-const support = @import("test_support.zig");
 
 test "write creates parent directories and overwrites" {
-    var dir = try support.Dir.init();
+    var dir = try tools.Dir.init();
     defer dir.deinit();
     const path = try dir.path("a/b/c.txt");
 
