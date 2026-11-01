@@ -137,6 +137,15 @@ pub const Agent = struct {
             }
 
             for (calls, 0..) |call, index| {
+                // The flag can be set between two calls, so it is checked before each one.
+                if (self.abort.load(.acquire)) {
+                    for (calls[index..]) |rest| {
+                        const skip = "not run: aborted by user";
+                        try self.recordResult(rest.id, skip, skip, true, null, sink);
+                    }
+                    sendNotice(self.gpa, sink, .interrupted, "interrupted");
+                    return;
+                }
                 const output = tools.run(.{ .io = self.io, .abort = self.abort }, arena, call.name, call.args_json);
                 const interrupted = self.abort.load(.acquire);
                 const text = if (interrupted) "aborted by user" else output.text;
@@ -323,6 +332,7 @@ const Scripted = struct {
         finish: provider.Finish = .stop,
         fail: ?provider.StreamError = null,
         interrupt_midway: bool = false,
+        set_abort: bool = false,
     };
 
     const Call = struct {
@@ -361,6 +371,7 @@ const Scripted = struct {
         }
         for (run.thinking) |delta| out.thinking_delta(out.ctx, delta);
         for (run.calls) |call| out.tool_call(out.ctx, .{ .id = call.id, .name = call.name, .args_json = call.args_json });
+        if (run.set_abort) @constCast(abort).store(true, .release);
         if (run.fail) |failure| return failure;
         return run.finish;
     }
