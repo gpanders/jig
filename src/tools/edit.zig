@@ -100,7 +100,7 @@ fn fail(ctx: tools.Context, arena: std.mem.Allocator, comptime fmt: []const u8, 
 const testing = std.testing;
 
 test "edit replaces bytes at a position" {
-    var dir = try tools.Dir.init();
+    var dir = try tools.TestDir.init();
     defer dir.deinit();
     const path = try dir.write("f.txt", "hello world");
 
@@ -112,7 +112,7 @@ test "edit replaces bytes at a position" {
 }
 
 test "edit applies several changes from the original positions" {
-    var dir = try tools.Dir.init();
+    var dir = try tools.TestDir.init();
     defer dir.deinit();
     const path = try dir.write("f.txt", "abcdef");
 
@@ -126,7 +126,7 @@ test "edit applies several changes from the original positions" {
 }
 
 test "edit inserts with an empty old at start, middle and end" {
-    var dir = try tools.Dir.init();
+    var dir = try tools.TestDir.init();
     defer dir.deinit();
     const path = try dir.write("ins.txt", "abc");
 
@@ -141,7 +141,7 @@ test "edit inserts with an empty old at start, middle and end" {
 }
 
 test "edit mismatch reports the found text and writes nothing" {
-    var dir = try tools.Dir.init();
+    var dir = try tools.TestDir.init();
     defer dir.deinit();
     const path = try dir.write("f.txt", "hello world");
 
@@ -156,7 +156,7 @@ test "edit mismatch reports the found text and writes nothing" {
 }
 
 test "edit rejects overlapping changes" {
-    var dir = try tools.Dir.init();
+    var dir = try tools.TestDir.init();
     defer dir.deinit();
     const path = try dir.write("f.txt", "abcdef");
 
@@ -171,7 +171,7 @@ test "edit rejects overlapping changes" {
 }
 
 test "edit rejects two changes at the same position" {
-    var dir = try tools.Dir.init();
+    var dir = try tools.TestDir.init();
     defer dir.deinit();
     const path = try dir.write("f.txt", "abc");
 
@@ -186,7 +186,7 @@ test "edit rejects two changes at the same position" {
 }
 
 test "edit rejects a position beyond the end of the file" {
-    var dir = try tools.Dir.init();
+    var dir = try tools.TestDir.init();
     defer dir.deinit();
     const path = try dir.write("f.txt", "abc");
 
@@ -198,7 +198,7 @@ test "edit rejects a position beyond the end of the file" {
 }
 
 test "edit writes no file when one file fails" {
-    var dir = try tools.Dir.init();
+    var dir = try tools.TestDir.init();
     defer dir.deinit();
     const first = try dir.write("a.txt", "aaa");
     const second = try dir.write("b.txt", "bbb");
@@ -213,7 +213,7 @@ test "edit writes no file when one file fails" {
 }
 
 test "edit rejects the same file twice in one call" {
-    var dir = try tools.Dir.init();
+    var dir = try tools.TestDir.init();
     defer dir.deinit();
     const path = try dir.write("d.txt", "abc");
 

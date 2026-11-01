@@ -29,7 +29,7 @@ fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
 const testing = std.testing;
 
 test "write creates parent directories and overwrites" {
-    var dir = try tools.Dir.init();
+    var dir = try tools.TestDir.init();
     defer dir.deinit();
     const path = try dir.path("a/b/c.txt");
 

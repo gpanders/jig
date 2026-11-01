@@ -88,7 +88,7 @@ fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
 const testing = std.testing;
 
 test "read returns one block with byte offsets" {
-    var dir = try tools.Dir.init();
+    var dir = try tools.TestDir.init();
     defer dir.deinit();
     const path = try dir.write("hello.txt", "one\ntwo\nthree\n");
 
@@ -108,7 +108,7 @@ test "read returns one block with byte offsets" {
 }
 
 test "read returns a line range" {
-    var dir = try tools.Dir.init();
+    var dir = try tools.TestDir.init();
     defer dir.deinit();
     const path = try dir.write("f.txt", "a\nbb\nccc\ndddd\neeeee\n");
 
@@ -126,7 +126,7 @@ test "read returns a line range" {
 }
 
 test "read returns several files in one call" {
-    var dir = try tools.Dir.init();
+    var dir = try tools.TestDir.init();
     defer dir.deinit();
     const first = try dir.write("x.txt", "alpha\nbeta\n");
     const second = try dir.write("y.txt", "gamma\n");
@@ -149,7 +149,7 @@ test "read returns several files in one call" {
 }
 
 test "read offsets are byte offsets for multibyte text and a last line without newline" {
-    var dir = try tools.Dir.init();
+    var dir = try tools.TestDir.init();
     defer dir.deinit();
     const path = try dir.write("u.txt", "h\u{e9}llo\nw\u{f6}rld");
 
@@ -167,7 +167,7 @@ test "read offsets are byte offsets for multibyte text and a last line without n
 }
 
 test "read cap names the line to continue from" {
-    var dir = try tools.Dir.init();
+    var dir = try tools.TestDir.init();
     defer dir.deinit();
 
     var content: std.ArrayList(u8) = .empty;
@@ -192,7 +192,7 @@ test "read cap names the line to continue from" {
 }
 
 test "read keeps good files when one file is missing" {
-    var dir = try tools.Dir.init();
+    var dir = try tools.TestDir.init();
     defer dir.deinit();
     const good = try dir.write("good.txt", "ok\n");
     const missing = try dir.path("missing.txt");
@@ -207,7 +207,7 @@ test "read keeps good files when one file is missing" {
 }
 
 test "read reports a binary file" {
-    var dir = try tools.Dir.init();
+    var dir = try tools.TestDir.init();
     defer dir.deinit();
     const path = try dir.write("bin.dat", "abc\x00def\n");
 
