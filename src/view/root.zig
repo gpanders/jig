@@ -171,26 +171,17 @@ pub const View = struct {
         surface.render(win, self.prompt.widget());
     }
 
-    pub fn setWorking(self: *View, working: bool) void {
-        if (self.working == working) return;
+    /// Starts or stops the spinner and returns the tick it wants next, so the
+    /// caller can arm its timer with the widget that armed it.
+    pub fn setWorking(self: *View, working: bool) ?vxfw.Tick {
+        if (self.working == working) return null;
         self.working = working;
         if (working) {
-            _ = self.spinner.start();
-        } else {
-            self.spinner.stop();
+            const command = self.spinner.start() orelse return null;
+            return command.tick;
         }
-    }
-
-    /// Advances the spinner one frame. The frame arena holds the tick command
-    /// that the widget returns, and the next frame resets it.
-    pub fn tick(self: *View) void {
-        if (!self.working) return;
-        var ctx: vxfw.EventContext = .{
-            .io = self.io,
-            .alloc = self.arena.allocator(),
-            .cmds = .empty,
-        };
-        self.spinner.handleEvent(&ctx, .tick) catch {};
+        self.spinner.stop();
+        return null;
     }
 
     pub fn scrollUp(self: *View, rows: u16) void {
@@ -449,7 +440,7 @@ test "the status rows show borders, the spinner and the footer" {
     try draw_state.init(10, 40);
     defer draw_state.deinit();
     draw_state.editor.insert("hi") catch unreachable;
-    draw_state.view.setWorking(true);
+    _ = draw_state.view.setWorking(true);
 
     try draw_state.redraw();
 

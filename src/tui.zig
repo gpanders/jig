@@ -1,13 +1,15 @@
 const std = @import("std");
+const testing = std.testing;
+
 const vaxis = @import("vaxis");
+const vxfw = vaxis.vxfw;
 
 const agent = @import("agent.zig");
 const editors = @import("editor.zig");
-const transcripts = @import("transcript.zig");
-const tools = @import("tools.zig");
-const view = @import("view.zig");
-
 const Provider = @import("provider.zig").Provider;
+const tools = @import("tools.zig");
+const transcripts = @import("transcript.zig");
+const view = @import("view.zig");
 
 pub const Event = union(enum) {
     key_press: vaxis.Key,
@@ -17,7 +19,7 @@ pub const Event = union(enum) {
     paste_start,
     paste_end,
     agent: agent.Event,
-    tick,
+    tick: vxfw.Tick,
 };
 
 const TerminalState = struct {
@@ -157,27 +159,33 @@ fn Worker(comptime Context: type) type {
 
         /// Runs the prompt in flight, then joins the thread.
         fn stop(self: *Self) void {
-            self.mutex.lockUncancelable(self.io);
-            self.stopping = true;
-            self.condition.signal(self.io);
-            self.mutex.unlock(self.io);
+            {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                self.stopping = true;
+                self.condition.signal(self.io);
+            }
             if (self.thread) |thread| thread.join();
             self.thread = null;
         }
 
         fn waitForWork(self: *Self) void {
-            self.mutex.lockUncancelable(self.io);
             while (true) {
-                while (self.prompt == null and !self.stopping) self.condition.waitUncancelable(self.io, &self.mutex);
-                const prompt = self.prompt orelse {
-                    self.mutex.unlock(self.io);
-                    return;
+                const prompt = blk: {
+                    self.mutex.lockUncancelable(self.io);
+                    defer self.mutex.unlock(self.io);
+
+                    while (self.prompt == null and !self.stopping) {
+                        self.condition.waitUncancelable(self.io, &self.mutex);
+                    }
+
+                    const prompt = self.prompt orelse return;
+                    self.prompt = null;
+                    break :blk prompt;
                 };
-                self.prompt = null;
-                self.mutex.unlock(self.io);
+
                 self.run(self.context, prompt);
                 self.gpa.free(prompt);
-                self.mutex.lockUncancelable(self.io);
             }
         }
     };
@@ -209,6 +217,8 @@ pub fn run(
     try vx.queryTerminal(tty.writer(), .fromSeconds(1));
 
     var abort: tools.Abort = .{};
+    defer abort.set(io);
+
     var transcript = transcripts.Transcript.init(gpa);
     defer transcript.deinit();
 
@@ -225,18 +235,30 @@ pub fn run(
 
     var paste = PasteBuffer.init(gpa);
     defer paste.deinit();
+
     var sink: Sink = .{ .loop = &loop, .gpa = gpa };
     var run_context: RunContext = .{ .agent_state = &agent_state, .sink = &sink };
-    var worker: Worker(*RunContext) = .{ .io = io, .gpa = gpa, .context = &run_context, .run = RunContext.run };
+    var worker: Worker(*RunContext) = .{
+        .io = io,
+        .gpa = gpa,
+        .context = &run_context,
+        .run = RunContext.run,
+    };
     try worker.start();
+    defer worker.stop();
 
-    // Every exit path, including an error, stops the worker before the terminal closes.
-    defer {
-        abort.set(io);
-        worker.stop();
-    }
+    var ctx: vxfw.EventContext = .{
+        .io = io,
+        .alloc = gpa,
+        .phase = .capturing,
+        .cmds = .empty,
+        .consume_event = false,
+        .redraw = false,
+        .quit = false,
+    };
+    defer ctx.cmds.deinit(gpa);
 
-    var ticker: Ticker(*vaxis.Loop(Event)) = .{ .io = io, .poster = &loop, .post = postTick };
+    var ticker: Ticker = .{ .io = io, .loop = &loop };
     try ticker.start();
     defer ticker.stop();
 
@@ -262,9 +284,10 @@ pub fn run(
                                 const prompt = try editor.take();
                                 errdefer gpa.free(prompt);
                                 // The transcript shows the text the agent receives.
-                                try transcript.items.append(gpa, .{ .user = try gpa.dupe(u8, prompt) });
-                                view_state.setWorking(true);
-                                ticker.setWorking(true);
+                                const user = try gpa.dupe(u8, prompt);
+                                errdefer gpa.free(user);
+                                try transcript.items.append(gpa, .{ .user = user });
+                                ticker.arm(view_state.setWorking(true));
                                 view_state.toBottom();
                                 abort.reset();
                                 worker.submit(prompt);
@@ -287,13 +310,22 @@ pub fn run(
                 .paste_start, .paste_end => {}, // Handled by paste.handle
                 .agent => |agent_event| {
                     if (agent_event == .run_end) {
-                        view_state.setWorking(false);
-                        ticker.setWorking(false);
+                        ticker.arm(view_state.setWorking(false));
                     } else {
                         transcript.apply(agent_event);
                     }
                 },
-                .tick => view_state.tick(),
+                .tick => |tick| {
+                    ctx.consume_event = false;
+                    ctx.redraw = true;
+                    ctx.phase = .at_target;
+                    try tick.widget.handleEvent(&ctx, .tick);
+                    for (ctx.cmds.items) |command| switch (command) {
+                        .tick => |next| ticker.arm(next),
+                        else => {},
+                    };
+                    ctx.cmds.clearRetainingCapacity();
+                },
             }
         }
 
@@ -307,7 +339,6 @@ pub fn run(
     }
 }
 
-/// The agent run that the worker thread performs for one prompt.
 const RunContext = struct {
     agent_state: *agent.Agent,
     sink: *Sink,
@@ -317,64 +348,74 @@ const RunContext = struct {
     }
 };
 
-fn postTick(loop: *vaxis.Loop(Event)) void {
-    loop.postEvent(.tick) catch {};
-}
+/// Posts the ticks the view asks for. A tick carries the widget that armed it, so
+/// the loop can hand it back to that widget, as `vxfw.App` does with its timers.
+const Ticker = struct {
+    io: std.Io,
+    loop: *vaxis.Loop(Event),
+    tick: ?vxfw.Tick = null,
+    mutex: std.Io.Mutex = .init,
+    condition: std.Io.Condition = .init,
+    stopping: bool = false,
+    thread: ?std.Thread = null,
 
-/// Posts a tick every 80 ms while the agent works and waits on a condition
-/// while it is idle, so the thread does not wake for nothing.
-fn Ticker(comptime Poster: type) type {
-    return struct {
-        const Self = @This();
-
-        io: std.Io,
-        poster: Poster,
-        post: *const fn (Poster) void,
-        interval: std.Io.Duration = .fromMilliseconds(80),
-        mutex: std.Io.Mutex = .init,
-        condition: std.Io.Condition = .init,
-        working: bool = false,
-        stopping: bool = false,
-        thread: ?std.Thread = null,
-
-        fn start(self: *Self) !void {
-            self.thread = try std.Thread.spawn(.{}, tickLoop, .{self});
-        }
-
-        /// Wakes the ticker when a run starts and parks it when a run ends.
-        fn setWorking(self: *Self, working: bool) void {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
-            self.working = working;
-            self.condition.signal(self.io);
-        }
-
-        fn stop(self: *Self) void {
-            self.mutex.lockUncancelable(self.io);
-            self.stopping = true;
-            self.condition.signal(self.io);
-            self.mutex.unlock(self.io);
-            if (self.thread) |thread| thread.join();
-            self.thread = null;
-        }
-
-        fn tickLoop(self: *Self) void {
-            self.mutex.lockUncancelable(self.io);
-            while (true) {
-                while (!self.working and !self.stopping) self.condition.waitUncancelable(self.io, &self.mutex);
+    fn run(self: *Ticker) void {
+        while (true) {
+            const tick = tick: {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
                 if (self.stopping) {
-                    self.mutex.unlock(self.io);
                     return;
                 }
-                // Posted under the lock, so no tick arrives after setWorking(false).
-                self.post(self.poster);
-                self.mutex.unlock(self.io);
-                self.io.sleep(self.interval, .awake) catch {};
-                self.mutex.lockUncancelable(self.io);
-            }
+
+                const timeout: std.Io.Timeout = if (self.tick) |tick| timeout: {
+                    const now = std.Io.Timestamp.now(self.io, .awake);
+                    const duration = now.durationTo(tick.deadline);
+                    if (duration.nanoseconds <= 0) {
+                        break :tick tick;
+                    }
+
+                    break :timeout .{ .duration = .{ .raw = duration, .clock = .awake } };
+                } else .none;
+
+                if (self.condition.waitTimeout(self.io, &self.mutex, timeout)) {
+                    // Condition variable was signaled, did not reach deadline.
+                    continue;
+                } else |_| {
+                    // Timeout expired, deadline reached.
+                    const tick = self.tick.?;
+                    self.tick = null;
+                    break :tick tick;
+                }
+            };
+
+            self.loop.postEvent(.{ .tick = tick }) catch {};
         }
-    };
-}
+    }
+
+    fn start(self: *Ticker) !void {
+        self.thread = try std.Thread.spawn(.{}, Ticker.run, .{self});
+    }
+
+    /// Arms the next tick, or parks the thread when there is none.
+    fn arm(self: *Ticker, tick: ?vxfw.Tick) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.tick = tick;
+        self.condition.signal(self.io);
+    }
+
+    fn stop(self: *Ticker) void {
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            self.stopping = true;
+            self.condition.signal(self.io);
+        }
+        if (self.thread) |thread| thread.join();
+        self.thread = null;
+    }
+};
 
 const StubRun = struct {
     io: std.Io,
@@ -438,8 +479,6 @@ test "the worker stops without work and frees a prompt queued at shutdown" {
     try stub.waitForRuns(1);
     try testing.expectEqualStrings("queued", stub.text[0..stub.len]);
 }
-
-const testing = std.testing;
 
 test "the key table maps the interrupt and quit keys" {
     try testing.expectEqual(Action.interrupt, Action.forKey(.{
@@ -577,16 +616,20 @@ test "a paste of more than ten lines becomes one marker that expands for the age
     try testing.expectEqualStrings("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl", taken);
 }
 
+/// Records the ticks a ticker posts, so its timing can be tested without a terminal.
 const StubPoster = struct {
     io: std.Io,
     mutex: std.Io.Mutex = .init,
     condition: std.Io.Condition = .init,
     ticks: usize = 0,
+    last: ?vxfw.Tick = null,
 
-    fn post(self: *StubPoster) void {
+    fn post(ctx: *anyopaque, tick: vxfw.Tick) void {
+        const self: *StubPoster = @ptrCast(@alignCast(ctx));
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         self.ticks += 1;
+        self.last = tick;
         self.condition.broadcast(self.io);
     }
 
@@ -594,37 +637,143 @@ const StubPoster = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         while (self.ticks < ticks) {
-            try self.condition.waitTimeout(self.io, &self.mutex, .{ .duration = .{ .raw = std.Io.Duration.fromSeconds(5), .clock = .awake } });
+            try self.condition.waitTimeout(self.io, &self.mutex, .{
+                .duration = .{ .raw = std.Io.Duration.fromSeconds(5), .clock = .awake },
+            });
         }
     }
 
     fn idleFor(self: *StubPoster, duration: std.Io.Duration) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        self.condition.waitTimeout(self.io, &self.mutex, .{ .duration = .{ .raw = duration, .clock = .awake } }) catch {};
+        self.condition.waitTimeout(self.io, &self.mutex, .{
+            .duration = .{ .raw = duration, .clock = .awake },
+        }) catch {};
+    }
+
+    fn count(self: *StubPoster) usize {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.ticks;
     }
 };
 
-test "the ticker posts ticks only while the agent works" {
+/// A widget that re-arms itself once, like the spinner does.
+const RearmingWidget = struct {
+    calls: usize = 0,
+
+    fn widget(self: *RearmingWidget) vxfw.Widget {
+        return .{ .userdata = self, .eventHandler = handle, .drawFn = draw };
+    }
+
+    fn handle(ctx_ptr: *anyopaque, ectx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
+        const self: *RearmingWidget = @ptrCast(@alignCast(ctx_ptr));
+        switch (event) {
+            .tick => {
+                self.calls += 1;
+                try ectx.tick(5, self.widget());
+            },
+            else => {},
+        }
+    }
+
+    fn draw(ctx_ptr: *anyopaque, dctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+        const self: *RearmingWidget = @ptrCast(@alignCast(ctx_ptr));
+        return vxfw.Surface.init(dctx.arena, self.widget(), .{ .width = 1, .height = 1 });
+    }
+};
+
+fn deadlineIn(io: std.Io, ms: u32) std.Io.Timestamp {
+    return std.Io.Timestamp.now(io, .awake).addDuration(.fromMilliseconds(ms));
+}
+
+fn tickIn(io: std.Io, ms: u32, widget: vxfw.Widget) vxfw.Tick {
+    return .{ .deadline = deadlineIn(io, ms), .widget = widget };
+}
+
+test "the ticker posts the armed tick when its deadline passes" {
+    var widget_state: RearmingWidget = .{};
     var stub: StubPoster = .{ .io = testing.io };
-    var ticker: Ticker(*StubPoster) = .{
-        .io = testing.io,
-        .poster = &stub,
-        .post = StubPoster.post,
-        .interval = .fromMilliseconds(2),
-    };
+    var ticker: Ticker = .{ .io = testing.io, .ctx = &stub, .post = StubPoster.post };
     try ticker.start();
     defer ticker.stop();
 
-    // While idle the thread waits on the condition and posts nothing.
-    stub.idleFor(.fromMilliseconds(30));
-    try testing.expectEqual(@as(usize, 0), stub.ticks);
+    const armed = tickIn(testing.io, 10, widget_state.widget());
+    ticker.arm(armed);
+    try stub.waitForTicks(1);
 
-    ticker.setWorking(true);
-    try stub.waitForTicks(2);
+    try testing.expect(stub.last.?.widget.eql(armed.widget));
+}
 
-    ticker.setWorking(false);
-    const ticks = stub.ticks;
-    stub.idleFor(.fromMilliseconds(30));
-    try testing.expectEqual(ticks, stub.ticks);
+test "the ticker posts nothing while it has no armed tick" {
+    var stub: StubPoster = .{ .io = testing.io };
+    var ticker: Ticker = .{ .io = testing.io, .ctx = &stub, .post = StubPoster.post };
+    try ticker.start();
+    defer ticker.stop();
+
+    stub.idleFor(.fromMilliseconds(40));
+    try testing.expectEqual(@as(usize, 0), stub.count());
+
+    var widget_state: RearmingWidget = .{};
+    ticker.arm(tickIn(testing.io, 10, widget_state.widget()));
+    try stub.waitForTicks(1);
+
+    ticker.arm(null);
+    const ticks = stub.count();
+    stub.idleFor(.fromMilliseconds(40));
+    try testing.expectEqual(ticks, stub.count());
+}
+
+test "a moved deadline takes effect before the old one expires" {
+    var widget_state: RearmingWidget = .{};
+    var stub: StubPoster = .{ .io = testing.io };
+    var ticker: Ticker = .{ .io = testing.io, .ctx = &stub, .post = StubPoster.post };
+    try ticker.start();
+    defer ticker.stop();
+
+    ticker.arm(tickIn(testing.io, 10_000, widget_state.widget()));
+    stub.idleFor(.fromMilliseconds(10));
+    ticker.arm(tickIn(testing.io, 10, widget_state.widget()));
+    try stub.waitForTicks(1);
+}
+
+test "stopping the ticker interrupts a long wait and posts nothing" {
+    var widget_state: RearmingWidget = .{};
+    var stub: StubPoster = .{ .io = testing.io };
+    var ticker: Ticker = .{ .io = testing.io, .ctx = &stub, .post = StubPoster.post };
+    try ticker.start();
+
+    ticker.arm(tickIn(testing.io, 10_000, widget_state.widget()));
+    stub.idleFor(.fromMilliseconds(10));
+    ticker.stop();
+
+    try testing.expectEqual(@as(usize, 0), stub.count());
+}
+
+test "a tick re-arms the ticker through the command the widget returns" {
+    var widget_state: RearmingWidget = .{};
+    var stub: StubPoster = .{ .io = testing.io };
+    var ticker: Ticker = .{ .io = testing.io, .ctx = &stub, .post = StubPoster.post };
+    try ticker.start();
+    defer ticker.stop();
+
+    var ctx: vxfw.EventContext = .{
+        .io = testing.io,
+        .alloc = testing.allocator,
+        .cmds = .empty,
+    };
+    defer ctx.cmds.deinit(testing.allocator);
+
+    // The same path the event loop takes for a tick event.
+    const armed = tickIn(testing.io, 0, widget_state.widget());
+    try armed.widget.handleEvent(&ctx, .tick);
+    try testing.expectEqual(@as(usize, 1), widget_state.calls);
+    try testing.expectEqual(@as(usize, 1), ctx.cmds.items.len);
+
+    const next = ctx.cmds.items[0].tick;
+    try testing.expect(next.deadline.nanoseconds > armed.deadline.nanoseconds);
+
+    ticker.arm(next);
+    try stub.waitForTicks(1);
+    try testing.expect(stub.last.?.widget.eql(armed.widget));
 }
