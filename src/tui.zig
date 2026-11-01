@@ -115,8 +115,10 @@ pub fn run(
                     .interrupt => abort.store(true, .release),
                     .submit => {
                         if (!editor.isEmpty()) {
-                            const prompt = try editor.take();
-                            try transcript.items.append(gpa, .{ .user = try gpa.dupe(u8, prompt) });
+                            // The model sees the expanded text, the transcript keeps the markers.
+                            const prompt = try editor.expanded(gpa);
+                            const display = try editor.take();
+                            try transcript.items.append(gpa, .{ .user = display });
                             working = true;
                             spinner = 0;
                             scroll = .{};
@@ -146,7 +148,7 @@ pub fn run(
                 else => {},
             },
             .winsize => |size| try vx.resize(gpa, tty.writer(), size),
-            .paste => |text| try editor.insert(text),
+            .paste => |text| try editor.insertPaste(text),
             .paste_start, .paste_end => {},
             .agent => |agent_event| {
                 if (agent_event == .run_end) {

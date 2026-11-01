@@ -12,9 +12,17 @@ pub const Row = struct {
     end: usize,
 };
 
+pub const Paste = struct {
+    id: usize,
+    label: []const u8,
+    content: []const u8,
+};
+
 pub const Editor = struct {
     gpa: std.mem.Allocator,
     text: std.ArrayList(u8) = .empty,
+    pastes: std.ArrayList(Paste) = .empty,
+    next_paste_id: usize = 1,
     /// Byte offset of the cursor; always on a grapheme boundary.
     cursor: usize = 0,
     /// First visible row when the wrapped text is taller than `max_rows`.
@@ -26,6 +34,93 @@ pub const Editor = struct {
 
     pub fn deinit(self: *Editor) void {
         self.text.deinit(self.gpa);
+        for (self.pastes.items) |paste| {
+            self.gpa.free(paste.label);
+            self.gpa.free(paste.content);
+        }
+        self.pastes.deinit(self.gpa);
+    }
+
+    pub fn pasteCount(self: *const Editor) usize {
+        return self.pastes.items.len;
+    }
+
+    /// Inserts pasted text: normalizes newlines and tabs, and stores large pastes
+    /// behind a marker that behaves as one unit.
+    pub fn insertPaste(self: *Editor, raw: []const u8) !void {
+        var normalized: std.ArrayList(u8) = .empty;
+        var index: usize = 0;
+        while (index < raw.len) : (index += 1) {
+            switch (raw[index]) {
+                '\r' => {
+                    try normalized.append(self.gpa, '\n');
+                    if (index + 1 < raw.len and raw[index + 1] == '\n') index += 1;
+                },
+                '\t' => try normalized.appendSlice(self.gpa, "    "),
+                else => try normalized.append(self.gpa, raw[index]),
+            }
+        }
+        const text = normalized.items;
+        var lines: usize = 1;
+        for (text) |byte| {
+            if (byte == '\n') lines += 1;
+        }
+        if (lines <= 10 and text.len <= 1000) {
+            try self.insert(text);
+            normalized.deinit(self.gpa);
+            return;
+        }
+        const id = self.next_paste_id;
+        self.next_paste_id += 1;
+        const label = if (lines > 10)
+            try std.fmt.allocPrint(self.gpa, "[paste #{d} +{d} lines]", .{ id, lines })
+        else
+            try std.fmt.allocPrint(self.gpa, "[paste #{d} {d} chars]", .{ id, text.len });
+        const content = try normalized.toOwnedSlice(self.gpa);
+        try self.pastes.append(self.gpa, .{ .id = id, .label = label, .content = content });
+        try self.insert(label);
+    }
+
+    /// Text with every live marker replaced by its content.
+    pub fn expanded(self: *const Editor, arena: std.mem.Allocator) ![]const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        var offset: usize = 0;
+        const text = self.text.items;
+        while (offset < text.len) {
+            if (self.pasteStartingAt(offset)) |paste| {
+                try out.appendSlice(arena, paste.content);
+                offset += paste.label.len;
+            } else {
+                try out.append(arena, text[offset]);
+                offset += 1;
+            }
+        }
+        return out.items;
+    }
+
+    fn pasteStartingAt(self: *const Editor, offset: usize) ?Paste {
+        for (self.pastes.items) |paste| {
+            if (std.mem.startsWith(u8, self.text.items[offset..], paste.label)) return paste;
+        }
+        return null;
+    }
+
+    fn pasteEndingAt(self: *const Editor, offset: usize) ?Paste {
+        for (self.pastes.items) |paste| {
+            if (offset >= paste.label.len and std.mem.endsWith(u8, self.text.items[0..offset], paste.label)) return paste;
+        }
+        return null;
+    }
+
+    fn dropPaste(self: *Editor, paste: Paste) void {
+        for (self.pastes.items, 0..) |item, index| {
+            if (item.id == paste.id) {
+                self.gpa.free(item.label);
+                self.gpa.free(item.content);
+                _ = self.pastes.orderedRemove(index);
+                return;
+            }
+        }
     }
 
     pub fn slice(self: *const Editor) []const u8 {
@@ -38,6 +133,12 @@ pub const Editor = struct {
 
     pub fn clear(self: *Editor) void {
         self.text.clearRetainingCapacity();
+        for (self.pastes.items) |paste| {
+            self.gpa.free(paste.label);
+            self.gpa.free(paste.content);
+        }
+        self.pastes.clearRetainingCapacity();
+        self.next_paste_id = 1;
         self.cursor = 0;
         self.scroll = 0;
     }
@@ -54,6 +155,13 @@ pub const Editor = struct {
 
     pub fn backspace(self: *Editor) void {
         if (self.cursor == 0) return;
+        if (self.pasteEndingAt(self.cursor)) |paste| {
+            const start = self.cursor - paste.label.len;
+            self.text.replaceRange(self.gpa, start, paste.label.len, &.{}) catch return;
+            self.dropPaste(paste);
+            self.cursor = start;
+            return;
+        }
         const start = previousBoundary(self.text.items, self.cursor);
         self.text.replaceRange(self.gpa, start, self.cursor - start, &.{}) catch return;
         self.cursor = start;
@@ -61,15 +169,28 @@ pub const Editor = struct {
 
     pub fn delete(self: *Editor) void {
         if (self.cursor >= self.text.items.len) return;
+        if (self.pasteStartingAt(self.cursor)) |paste| {
+            self.text.replaceRange(self.gpa, self.cursor, paste.label.len, &.{}) catch return;
+            self.dropPaste(paste);
+            return;
+        }
         const limit = nextBoundary(self.text.items, self.cursor);
         self.text.replaceRange(self.gpa, self.cursor, limit - self.cursor, &.{}) catch return;
     }
 
     pub fn left(self: *Editor) void {
+        if (self.pasteEndingAt(self.cursor)) |paste| {
+            self.cursor -= paste.label.len;
+            return;
+        }
         self.cursor = previousBoundary(self.text.items, self.cursor);
     }
 
     pub fn right(self: *Editor) void {
+        if (self.pasteStartingAt(self.cursor)) |paste| {
+            self.cursor += paste.label.len;
+            return;
+        }
         self.cursor = nextBoundary(self.text.items, self.cursor);
     }
 
@@ -419,7 +540,7 @@ test "the cursor jumps over a marker" {
     try testing.expectEqual(@as(usize, 0), editor.cursor);
     editor.right();
     try testing.expectEqualStrings("[paste #1 +11 lines]", editor.slice());
-    try testing.expectEqual(@as(usize, 21), editor.cursor);
+    try testing.expectEqual(@as(usize, 20), editor.cursor);
 }
 
 test "paste ids count up and restart after submit" {
@@ -427,9 +548,9 @@ test "paste ids count up and restart after submit" {
     defer editor.deinit();
 
     try editor.insertPaste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk");
-    const second = try std.fmt.allocPrint(testing.allocator, "[paste #2 +11 lines]");
+    const second = try testing.allocator.dupe(u8, "[paste #2 +11 lines]");
     defer testing.allocator.free(second);
-    try testing.insertPaste("0\n1\n2\n3\n4\n5\n6\n7\n8\n9\nX");
+    try editor.insertPaste("0\n1\n2\n3\n4\n5\n6\n7\n8\n9\nX");
     try testing.expect(std.mem.indexOf(u8, editor.slice(), "[paste #1 +11 lines]") != null);
     try testing.expect(std.mem.indexOf(u8, editor.slice(), second) != null);
 
