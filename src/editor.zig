@@ -104,21 +104,7 @@ pub const Editor = struct {
 
     /// Wrapped rows of the buffer at `width` columns.
     pub fn rows(self: *const Editor, arena: std.mem.Allocator, width: usize) ![]Row {
-        var list: std.ArrayList(Row) = .empty;
-        const text = self.text.items;
-        const columns = @max(width, 1);
-        var start: usize = 0;
-        while (true) {
-            const limit = rowEnd(text, start, columns);
-            try list.append(arena, .{ .start = start, .end = limit });
-            if (limit >= text.len) break;
-            start = if (text[limit] == 0x0a) limit + 1 else limit;
-            if (start >= text.len) {
-                try list.append(arena, .{ .start = text.len, .end = text.len });
-                break;
-            }
-        }
-        return list.items;
+        return wrap(arena, self.text.items, width);
     }
 
     /// Visible height, 1 to `max_rows`, keeping the cursor row in view.
@@ -144,7 +130,25 @@ pub const Editor = struct {
     }
 };
 
-fn rowOf(wrapped: []const Row, cursor: usize) usize {
+/// Wrapped rows of `text` at `width` columns: newlines, spaces, and hard breaks.
+pub fn wrap(arena: std.mem.Allocator, text: []const u8, width: usize) ![]Row {
+    var list: std.ArrayList(Row) = .empty;
+    const columns = @max(width, 1);
+    var start: usize = 0;
+    while (true) {
+        const limit = rowEnd(text, start, columns);
+        try list.append(arena, .{ .start = start, .end = limit });
+        if (limit >= text.len) break;
+        start = if (text[limit] == 0x0a) limit + 1 else limit;
+        if (start >= text.len) {
+            try list.append(arena, .{ .start = text.len, .end = text.len });
+            break;
+        }
+    }
+    return list.items;
+}
+
+pub fn rowOf(wrapped: []const Row, cursor: usize) usize {
     var index: usize = 0;
     for (wrapped, 0..) |row, i| {
         if (cursor >= row.start) index = i;

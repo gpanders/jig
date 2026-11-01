@@ -162,47 +162,13 @@ fn appendWrapped(
     width: u16,
     full: bool,
 ) !void {
-    if (text.len == 0) {
-        try lines.append(arena, .{ .style = style, .pad = pad, .full = full });
-        return;
+    for (try editors.wrap(arena, text, width)) |row| {
+        try lines.append(arena, .{ .text = text[row.start..row.end], .style = style, .pad = pad, .full = full });
     }
-    var start: usize = 0;
-    while (start <= text.len) {
-        const end = rowEnd(text, start, width);
-        try lines.append(arena, .{ .text = text[start..end], .style = style, .pad = pad, .full = full });
-        if (end >= text.len) break;
-        start = if (text[end] == '\n') end + 1 else end;
-        if (start >= text.len) {
-            try lines.append(arena, .{ .style = style, .pad = pad, .full = full });
-            break;
-        }
-    }
-}
-
-fn rowEnd(text: []const u8, start: usize, width: u16) usize {
-    var columns_used: usize = 0;
-    var offset = start;
-    var break_at: ?usize = null;
-    var iter = vaxis.unicode.graphemeIterator(text[start..]);
-    while (iter.next()) |grapheme| {
-        const bytes = grapheme.bytes(text[start..]);
-        if (std.mem.eql(u8, bytes, "\n")) return offset;
-        const glyph_width = vaxis.gwidth.gwidth(bytes, .wcwidth);
-        if (columns_used + glyph_width > width) {
-            return break_at orelse if (offset == start) offset + bytes.len else offset;
-        }
-        columns_used += glyph_width;
-        offset += bytes.len;
-        if (std.mem.eql(u8, bytes, " ")) break_at = offset;
-    }
-    return offset;
 }
 
 fn columns(text: []const u8) u16 {
-    var total: u16 = 0;
-    var iter = vaxis.unicode.graphemeIterator(text);
-    while (iter.next()) |grapheme| total += vaxis.gwidth.gwidth(grapheme.bytes(text), .wcwidth);
-    return total;
+    return vaxis.gwidth.gwidth(text, .wcwidth);
 }
 
 fn spaces(arena: std.mem.Allocator, count: u16) ![]const u8 {
@@ -252,7 +218,7 @@ fn fillRow(win: vaxis.Window, row: u16, glyph: []const u8, style: Style) !void {
 
 fn drawEditor(win: vaxis.Window, editor: *editors.Editor, arena: std.mem.Allocator, top: u16, height: u16) !void {
     const rows = try editor.rows(arena, win.width);
-    const cursor_row = cursorRow(rows, editor.cursor);
+    const cursor_row = editors.rowOf(rows, editor.cursor);
     var index: usize = 0;
     var row: u16 = 0;
     while (row < height) : (row += 1) {
@@ -266,14 +232,6 @@ fn drawEditor(win: vaxis.Window, editor: *editors.Editor, arena: std.mem.Allocat
         const column = columns(editor.slice()[cursor_line.start..editor.cursor]);
         win.showCursor(column, top + @as(u16, @intCast(cursor_row - editor.scroll)));
     }
-}
-
-fn cursorRow(rows: []const editors.Row, cursor: usize) usize {
-    var index: usize = 0;
-    for (rows, 0..) |row, i| {
-        if (cursor >= row.start) index = i;
-    }
-    return index;
 }
 
 fn drawFooter(win: vaxis.Window, arena: std.mem.Allocator, status: Status) !void {
