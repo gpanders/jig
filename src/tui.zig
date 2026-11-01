@@ -218,9 +218,6 @@ pub fn run(
     var agent_state = agent.Agent.init(gpa, io, provider, &abort, system_prompt);
     defer agent_state.deinit();
 
-    var key_arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer key_arena_state.deinit();
-
     var view_state: view.root.View = .init(gpa, io, &transcript, &editor);
     defer view_state.deinit();
     view_state.model = model;
@@ -279,10 +276,7 @@ pub fn run(
                         .insert_newline => try editor.newline(),
                         .page_up => view_state.pageUp(),
                         .page_down => view_state.pageDown(),
-                        .none => {
-                            _ = key_arena_state.reset(.retain_capacity);
-                            try editor.handleKey(key, key_arena_state.allocator(), vx.window().width);
-                        },
+                        .none => try editor.handleKey(key, vx.window().width),
                     }
                 },
                 .mouse => |mouse| switch (mouse.button) {

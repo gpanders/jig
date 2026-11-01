@@ -26,6 +26,8 @@ pub const Paste = struct {
 
 pub const Editor = struct {
     gpa: std.mem.Allocator,
+    /// Scratch space for the wrapping done while a key moves the cursor; reset per key.
+    arena: std.heap.ArenaAllocator,
     text: std.ArrayList(u8) = .empty,
     pastes: std.ArrayList(Paste) = .empty,
     next_paste_id: usize = 1,
@@ -35,10 +37,11 @@ pub const Editor = struct {
     scroll: usize = 0,
 
     pub fn init(gpa: std.mem.Allocator) Editor {
-        return .{ .gpa = gpa };
+        return .{ .gpa = gpa, .arena = std.heap.ArenaAllocator.init(gpa) };
     }
 
     pub fn deinit(self: *Editor) void {
+        self.arena.deinit();
         self.text.deinit(self.gpa);
         for (self.pastes.items) |paste| {
             self.gpa.free(paste.label);
@@ -51,7 +54,10 @@ pub const Editor = struct {
         return self.pastes.items.len;
     }
 
-    pub fn handleKey(self: *Editor, key: vaxis.Key, arena: std.mem.Allocator, width: u16) !void {
+    pub fn handleKey(self: *Editor, key: vaxis.Key, width: u16) !void {
+        _ = self.arena.reset(.retain_capacity);
+        const arena = self.arena.allocator();
+
         if (key.matches(vaxis.Key.backspace, .{})) {
             return self.backspace();
         }
