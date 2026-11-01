@@ -54,8 +54,6 @@ fn lastLines(text: []const u8, max: usize) []const u8 {
 }
 
 fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
-    const timeout: u32 = @intCast(args.timeout.value);
-
     const script = try std.fmt.allocPrint(arena, "exec 2>&1; {s}", .{args.command.value});
     var child = try std.process.spawn(ctx.io, .{
         .argv = &.{ "bash", "-c", script },
@@ -73,7 +71,7 @@ fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
         .io = ctx.io,
         .abort = ctx.abort,
         .start = start,
-        .timeout_ns = @as(i96, timeout) * std.time.ns_per_s,
+        .timeout_ns = @as(i96, args.timeout.value) * std.time.ns_per_s,
     };
     const watcher = try std.Thread.spawn(.{}, watch, .{&watch_state});
 
@@ -101,7 +99,7 @@ fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
     const seconds = @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_s;
     const status = switch (killed) {
         .aborted => try std.fmt.allocPrint(arena, "[aborted by user, elapsed {d:.2}s]", .{seconds}),
-        .timed_out => try std.fmt.allocPrint(arena, "[timed out after {d}s, killed, elapsed {d:.2}s]", .{ timeout, seconds }),
+        .timed_out => try std.fmt.allocPrint(arena, "[timed out after {d}s, killed, elapsed {d:.2}s]", .{ args.timeout.value, seconds }),
         .none => blk: {
             const code: u32 = switch (term) {
                 .exited => |code| code,

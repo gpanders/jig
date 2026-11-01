@@ -13,7 +13,7 @@ pub fn String(comptime options: Options) type {
     return struct {
         value: []const u8 = "",
 
-        pub const json_schema = "{\"type\":\"string\"" ++ descriptionJson(options) ++ "}";
+        pub const json_schema = "{\"type\":\"string\"" ++ descriptionJson(options) ++ constraintsJson(options) ++ "}";
 
         pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, parse_options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!@This() {
             return .{ .value = try std.json.innerParse([]const u8, allocator, source, parse_options) };
@@ -25,7 +25,7 @@ pub fn Integer(comptime options: Options) type {
     return struct {
         value: i64 = 0,
 
-        pub const json_schema = "{\"type\":\"integer\"" ++ descriptionJson(options) ++ rangeJson(options) ++ "}";
+        pub const json_schema = "{\"type\":\"integer\"" ++ descriptionJson(options) ++ constraintsJson(options) ++ "}";
 
         pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, parse_options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!@This() {
             const value = try std.json.innerParse(i64, allocator, source, parse_options);
@@ -42,7 +42,7 @@ pub fn Array(comptime Item: type, comptime options: Options) type {
         items: []const Item = &.{},
 
         pub const json_schema = "{\"type\":\"array\"" ++ descriptionJson(options) ++
-            ",\"items\":" ++ schemaJson(Item) ++ minItemsJson(options) ++ "}";
+            ",\"items\":" ++ schemaJson(Item) ++ constraintsJson(options) ++ "}";
 
         pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, parse_options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!@This() {
             const items = try std.json.innerParse([]const Item, allocator, source, parse_options);
@@ -88,34 +88,21 @@ fn descriptionJson(comptime options: Options) []const u8 {
     return if (options.description) |text| ",\"description\":\"" ++ escape(text) ++ "\"" else "";
 }
 
-fn rangeJson(comptime options: Options) []const u8 {
+fn constraintsJson(comptime options: Options) []const u8 {
     var out: []const u8 = "";
-    if (options.min) |min| out = out ++ ",\"minimum\":" ++ std.fmt.comptimePrint("{d}", .{min})[0..];
-    if (options.max) |max| out = out ++ ",\"maximum\":" ++ std.fmt.comptimePrint("{d}", .{max})[0..];
+    if (options.min) |min| out = out ++ std.fmt.comptimePrint(",\"minimum\":{d}", .{min});
+    if (options.max) |max| out = out ++ std.fmt.comptimePrint(",\"maximum\":{d}", .{max});
+    if (options.min_items) |min| out = out ++ std.fmt.comptimePrint(",\"minItems\":{d}", .{min});
     return out;
-}
-
-fn minItemsJson(comptime options: Options) []const u8 {
-    return if (options.min_items) |count| ",\"minItems\":" ++ std.fmt.comptimePrint("{d}", .{count})[0..] else "";
 }
 
 fn escape(comptime text: []const u8) []const u8 {
-    const hex = "0123456789abcdef";
-    var out: []const u8 = "";
-    for (text, 0..) |byte, index| {
-        out = out ++ switch (byte) {
-            '"' => "\\\"",
-            '\\' => "\\\\",
-            '\n' => "\\n",
-            '\r' => "\\r",
-            '\t' => "\\t",
-            else => if (byte < 0x20)
-                "\\u00" ++ hex[byte >> 4 ..][0..1] ++ hex[byte & 0xf ..][0..1]
-            else
-                text[index..][0..1],
-        };
-    }
-    return out;
+    return comptime blk: {
+        var buffer: [text.len * 6]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buffer);
+        std.json.Stringify.encodeJsonStringChars(text, .{}, &writer) catch unreachable;
+        break :blk buffer[0..writer.end];
+    };
 }
 
 test "schema descriptions are JSON escaped" {
