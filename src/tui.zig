@@ -91,6 +91,15 @@ pub fn run(
     var worker: ?std.Thread = null;
     var sink: Sink = .{ .loop = &loop, .gpa = gpa };
 
+    // Every exit path, including an error, stops the worker before the terminal closes.
+    defer {
+        abort.store(true, .release);
+        if (worker) |thread| {
+            thread.join();
+            worker = null;
+        }
+    }
+
     var ticking = std.atomic.Value(bool).init(true);
     var ticker: Ticker = .{ .loop = &loop, .io = io, .running = &ticking };
     const ticker_thread = try std.Thread.spawn(.{}, tickLoop, .{&ticker});
@@ -105,13 +114,7 @@ pub fn run(
             .key_press => |key| {
                 const action = actionFor(key, working);
                 switch (action) {
-                    .quit => {
-                        if (working) {
-                            abort.store(true, .release);
-                            if (worker) |thread| thread.join();
-                        }
-                        return;
-                    },
+                    .quit => return,
                     .interrupt => abort.store(true, .release),
                     .submit => {
                         if (!editor.isEmpty()) {
