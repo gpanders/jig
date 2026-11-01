@@ -1,6 +1,5 @@
 const std = @import("std");
 const tools = @import("../tools.zig");
-const os = @import("../os.zig");
 const schema = @import("schema.zig");
 
 pub const definition = .{
@@ -42,7 +41,7 @@ fn watch(w: *Watch) void {
             w.killed = if (w.abort.load(.acquire)) .aborted else if (expired) .timed_out else .none;
         }
         // Keep killing until the group is gone, so a stuck wait also ends.
-        if (w.killed != .none) os.killGroup(w.pid);
+        if (w.killed != .none) std.posix.kill(-w.pid, .KILL) catch {};
         std.Io.sleep(w.io, .fromMilliseconds(50), .awake) catch {};
     }
 }
