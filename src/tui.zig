@@ -126,6 +126,153 @@ fn wakeLoop(ctx: *const anyopaque) void {
     _ = loop.tryPostEvent(.wake) catch {};
 }
 
+/// Owns the TUI state: the transcript, the editor, the widgets, the ticker and
+/// the agent. The terminal and the event loop stay in `run`, so a test can build
+/// one of these without a pty.
+///
+/// Never copy or move a `Tui` after `init`: the view holds pointers into the
+/// transcript and the editor. `init` takes the pointer so that cannot happen by
+/// accident.
+pub const Tui = struct {
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    transcript: transcripts.Transcript,
+    editor: editors.Editor,
+    view: view.root.View,
+    paste: PasteBuffer,
+    ticker: Ticker,
+    tick_mailbox: TickMailbox,
+    agent_mailbox: agent.Mailbox,
+    agent_state: agent.Agent,
+    ctx: vxfw.EventContext,
+
+    pub fn init(
+        self: *Tui,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        provider: Provider,
+        model: []const u8,
+        cwd: []const u8,
+        system_prompt: []const u8,
+    ) void {
+        self.* = undefined;
+        self.io = io;
+        self.gpa = gpa;
+        self.transcript = .init(gpa);
+        self.editor = .init(gpa);
+        self.view = .init(gpa, io, &self.transcript, &self.editor);
+        self.view.model = model;
+        self.view.cwd = cwd;
+        self.paste = PasteBuffer.init(gpa);
+        self.tick_mailbox = .{ .io = io };
+        self.ticker = Ticker.init(io, &self.tick_mailbox);
+        self.agent_mailbox = .{ .io = io };
+        self.agent_state = .init(gpa, io, provider, &self.agent_mailbox, system_prompt);
+        self.ctx = .{
+            .io = io,
+            .alloc = gpa,
+            .phase = .capturing,
+            .cmds = .empty,
+            .consume_event = false,
+            .redraw = false,
+            .quit = false,
+        };
+    }
+
+    pub fn deinit(self: *Tui) void {
+        self.stop();
+        self.ctx.cmds.deinit(self.gpa);
+        self.agent_state.deinit();
+        self.tick_mailbox.close();
+        self.agent_mailbox.close();
+        self.paste.deinit();
+        self.view.deinit();
+        self.editor.deinit();
+        self.transcript.deinit();
+    }
+
+    /// Wakes both mailboxes into the loop and starts the agent and ticker threads.
+    pub fn start(self: *Tui, loop: *vaxis.Loop(Event)) !void {
+        self.agent_mailbox.wake = .{ .ctx = loop, .notify = wakeLoop };
+        self.tick_mailbox.wake = .{ .ctx = loop, .notify = wakeLoop };
+        try self.agent_state.start();
+        try self.ticker.start();
+    }
+
+    /// Stops the threads and frees events that were never applied.
+    pub fn stop(self: *Tui) void {
+        self.agent_state.stop();
+        self.ticker.stop();
+        var pending = self.agent_mailbox.drain();
+        defer pending.deinit();
+        while (pending.next()) |event| agent.freeEvent(self.gpa, event);
+    }
+
+    pub fn interrupt(self: *Tui) void {
+        self.agent_state.interrupt();
+    }
+
+    /// Applies one agent event. The transcript takes ownership of the event's
+    /// strings, so nothing is freed here; undelivered events are freed in stop().
+    pub fn applyEvent(self: *Tui, event: agent.Event) void {
+        switch (event) {
+            // The agent reports when it picks work up and when it runs out, so
+            // the spinner follows the run and not the submit.
+            .run_start => {
+                if (self.view.setWorking(true)) |tick| self.ticker.arm(tick);
+            },
+            .run_end => self.ticker.arm(self.view.setWorking(false)),
+            else => self.transcript.apply(event),
+        }
+    }
+
+    /// Drains the agent mailbox into the transcript.
+    pub fn drainAgentEvents(self: *Tui) void {
+        var pending = self.agent_mailbox.drain();
+        defer pending.deinit();
+        while (pending.next()) |event| self.applyEvent(event);
+    }
+
+    /// Delivers the queued ticks to the widgets that armed them and arms the
+    /// next one from the commands each widget returns.
+    pub fn handleTicks(self: *Tui) !void {
+        var ticks = self.tick_mailbox.drain();
+        defer ticks.deinit();
+        while (ticks.next()) |tick| {
+            self.ctx.consume_event = false;
+            self.ctx.redraw = true;
+            self.ctx.phase = .at_target;
+            try tick.widget.handleEvent(&self.ctx, .tick);
+        }
+
+        for (self.ctx.cmds.items) |command| switch (command) {
+            .tick => |next| self.ticker.arm(next),
+            else => {},
+        };
+        self.ctx.cmds.clearRetainingCapacity();
+    }
+
+    /// Sends the prompt in the editor to the agent, or reports why not.
+    pub fn submit(self: *Tui) !void {
+        if (self.editor.isEmpty()) return;
+        const prompt = try self.editor.take();
+        if (self.agent_state.submit(prompt)) {
+            // The transcript shows the text the agent receives.
+            const user = try self.gpa.dupe(u8, prompt);
+            try self.transcript.items.append(self.gpa, .{ .user = user });
+            self.view.toBottom();
+        } else {
+            self.gpa.free(prompt);
+            const notice = try self.gpa.dupe(u8, "the agent is busy; the prompt was dropped");
+            try self.transcript.items.append(self.gpa, .{ .notice = .{ .level = .err, .text = notice } });
+        }
+    }
+
+    pub fn draw(self: *Tui, win: vaxis.Window) !void {
+        try self.view.render(win);
+    }
+};
+
 pub fn run(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -151,154 +298,60 @@ pub fn run(
     try vx.setBracketedPaste(tty.writer(), true);
     try vx.queryTerminal(tty.writer(), .fromSeconds(1));
 
-    var transcript = transcripts.Transcript.init(gpa);
-    defer transcript.deinit();
-
-    var editor = editors.Editor.init(gpa);
-    defer editor.deinit();
-
-    var agent_mailbox: agent.Mailbox = .{ .io = io, .wake = .{ .ctx = &loop, .notify = wakeLoop } };
-    defer {
-        agent_mailbox.close();
-        var pending = agent_mailbox.drain();
-        defer pending.deinit();
-        while (pending.next()) |ev| agent.freeEvent(gpa, ev);
-    }
-
-    var agent_state = agent.Agent.init(gpa, io, provider, &agent_mailbox, system_prompt);
-    try agent_state.start();
-    defer agent_state.deinit();
-
-    var view_state: view.root.View = .init(gpa, io, &transcript, &editor);
-    defer view_state.deinit();
-    view_state.model = model;
-    view_state.cwd = cwd;
-
-    var paste = PasteBuffer.init(gpa);
-    defer paste.deinit();
-
-    var ctx: vxfw.EventContext = .{
-        .io = io,
-        .alloc = gpa,
-        .phase = .capturing,
-        .cmds = .empty,
-        .consume_event = false,
-        .redraw = false,
-        .quit = false,
-    };
-    defer ctx.cmds.deinit(gpa);
-
-    var tick_mailbox: TickMailbox = .{ .io = io, .wake = .{ .ctx = &loop, .notify = wakeLoop } };
-    defer tick_mailbox.close();
-
-    var ticker: Ticker = .init(io, &tick_mailbox);
-    try ticker.start();
-    defer ticker.stop();
+    var tui: Tui = undefined;
+    tui.init(gpa, io, provider, model, cwd, system_prompt);
+    defer tui.deinit();
+    try tui.start(&loop);
 
     while (true) {
         const event = try loop.nextEvent();
         // vaxis sends a bracketed paste as paste_start, one key per character and
         // paste_end. Collect it so the paste is one insert and never reaches the
         // key action table, where an Enter inside it would submit the prompt.
-        if (!try paste.handle(event, &editor)) {
+        if (!try tui.paste.handle(event, &tui.editor)) {
             switch (event) {
                 .key_press => |key| {
                     const action = Action.forKey(key, .{
-                        .working = view_state.working,
-                        .has_text = !editor.isEmpty(),
+                        .working = tui.view.working,
+                        .has_text = !tui.editor.isEmpty(),
                     });
 
                     switch (action) {
                         .quit => return,
-                        .interrupt => agent_state.interrupt(),
-                        .clear_prompt => editor.clear(),
-                        .submit => {
-                            if (!editor.isEmpty()) {
-                                const prompt = try editor.take();
-                                if (agent_state.submit(prompt)) {
-                                    // The transcript shows the text the agent receives.
-                                    const user = try gpa.dupe(u8, prompt);
-                                    try transcript.items.append(gpa, .{ .user = user });
-                                    view_state.toBottom();
-                                } else {
-                                    gpa.free(prompt);
-                                    const notice = try gpa.dupe(u8, "the agent is busy; the prompt was dropped");
-                                    try transcript.items.append(gpa, .{ .notice = .{ .level = .err, .text = notice } });
-                                }
-                            }
-                        },
-                        .insert_newline => try editor.newline(),
-                        .page_up => view_state.pageUp(),
-                        .page_down => view_state.pageDown(),
-                        .none => try editor.handleKey(key, vx.window().width),
+                        .interrupt => tui.interrupt(),
+                        .clear_prompt => tui.editor.clear(),
+                        .submit => try tui.submit(),
+                        .insert_newline => try tui.editor.newline(),
+                        .page_up => tui.view.pageUp(),
+                        .page_down => tui.view.pageDown(),
+                        .none => try tui.editor.handleKey(key, vx.window().width),
                     }
                 },
                 .mouse => |mouse| switch (mouse.button) {
                     // TODO: make scroll size/rate configurable
-                    .wheel_up => view_state.scrollUp(3),
-                    .wheel_down => view_state.scrollDown(3),
+                    .wheel_up => tui.view.scrollUp(3),
+                    .wheel_down => tui.view.scrollDown(3),
                     else => {},
                 },
                 .winsize => |size| try vx.resize(gpa, tty.writer(), size),
-                .paste => |text| try editor.insertPaste(text),
+                .paste => |text| try tui.editor.insertPaste(text),
                 .paste_start, .paste_end => {}, // Handled by paste.handle
                 .wake => {
-                    // Deliver the newest tick, if one is waiting, then the agent
-                    // events. One redraw follows for the whole batch.
-                    var ticks = tick_mailbox.drain();
-                    defer ticks.deinit();
-                    while (ticks.next()) |tick| {
-                        ctx.consume_event = false;
-                        ctx.redraw = true;
-                        ctx.phase = .at_target;
-                        try tick.widget.handleEvent(&ctx, .tick);
-                    }
-
-                    for (ctx.cmds.items) |command| switch (command) {
-                        .tick => |next| ticker.arm(next),
-                        else => {},
-                    };
-                    ctx.cmds.clearRetainingCapacity();
-
-                    var pending = agent_mailbox.drain();
-                    defer pending.deinit();
-                    while (pending.next()) |agent_event| {
-                        applyAgentEvent(&transcript, &view_state, &ticker, agent_event);
-                    }
+                    try tui.handleTicks();
+                    tui.drainAgentEvents();
                 },
             }
         }
 
         // One redraw when the paste ends instead of one per pasted character.
-        if (paste.active) {
+        if (tui.paste.active) {
             continue;
         }
 
-        try view_state.render(vx.window());
+        try tui.draw(vx.window());
         try vx.render(tty.writer());
     }
 }
-
-/// Applies one agent event. The transcript takes ownership of the event's
-/// strings, so nothing is freed here; only undelivered events are freed, and
-/// that happens where the send fails.
-fn applyAgentEvent(
-    transcript: *transcripts.Transcript,
-    view_state: *view.root.View,
-    ticker: *Ticker,
-    agent_event: agent.Event,
-) void {
-    switch (agent_event) {
-        .run_start => {
-            if (view_state.setWorking(true)) |tick| ticker.arm(tick);
-        },
-        .run_end => ticker.arm(view_state.setWorking(false)),
-        else => transcript.apply(agent_event),
-    }
-}
-
-/// Posts the ticks the view asks for. A tick carries the widget that armed it, so
-/// the loop can hand it back to that widget, as `vxfw.App` does with its timers.
 /// One tick is enough: a newer deadline replaces an undelivered tick.
 const TickMailbox = mailbox.Mailbox(vxfw.Tick, 1);
 
@@ -678,39 +731,58 @@ test "a tick re-arms the ticker through the command the widget returns" {
     const posted = try queue.next(.fromSeconds(5));
     try testing.expect(posted.widget.eql(armed.widget));
 }
+/// A provider that is never called, so a test can build a Tui without an agent.
+const IdleProvider = struct {
+    fn stream(
+        _: *anyopaque,
+        _: @import("provider.zig").Request,
+        _: *@import("provider.zig").StreamSink,
+        _: *const @import("abort.zig").Abort,
+    ) @import("provider.zig").StreamError!@import("provider.zig").Finish {
+        return error.Provider;
+    }
+
+    fn provider() Provider {
+        return .{ .ctx = undefined, .stream = stream };
+    }
+};
 
 test "an applied agent event is freed exactly once" {
-    var transcript = transcripts.Transcript.init(testing.allocator);
-    defer transcript.deinit();
-    var editor = editors.Editor.init(testing.allocator);
-    defer editor.deinit();
-    var view_state = view.root.View.init(testing.allocator, testing.io, &transcript, &editor);
-    defer view_state.deinit();
-    var tick_mailbox: TickMailbox = .{ .io = testing.io };
-    var ticker = Ticker.init(testing.io, &tick_mailbox);
+    var tui: Tui = undefined;
+    tui.init(testing.allocator, testing.io, IdleProvider.provider(), "fake", "/tmp", "system");
+    defer tui.deinit();
 
-    var outbox: agent.Mailbox = .{ .io = testing.io };
-    try testing.expect(outbox.send(.{ .tool_call = .{
+    try testing.expect(tui.agent_mailbox.send(.{ .tool_call = .{
         .id = try testing.allocator.dupe(u8, "call-1"),
         .name = try testing.allocator.dupe(u8, "bash"),
         .args_json = try testing.allocator.dupe(u8, "{}"),
     } }, .instant));
-    try testing.expect(outbox.send(.{ .tool_result = .{
+    try testing.expect(tui.agent_mailbox.send(.{ .tool_result = .{
         .call_id = try testing.allocator.dupe(u8, "call-1"),
         .display = try testing.allocator.dupe(u8, "exit 0, 0.1s"),
         .is_error = false,
     } }, .instant));
-    try testing.expect(outbox.send(.run_start, .instant));
-    try testing.expect(outbox.send(.run_end, .instant));
+    try testing.expect(tui.agent_mailbox.send(.run_start, .instant));
+    try testing.expect(tui.agent_mailbox.send(.run_end, .instant));
 
     // The same path the event loop takes. The transcript takes ownership of the
     // event strings, so a free here as well would be a double free.
-    var pending = outbox.drain();
-    defer pending.deinit();
-    while (pending.next()) |agent_event| {
-        applyAgentEvent(&transcript, &view_state, &ticker, agent_event);
-    }
+    tui.drainAgentEvents();
 
-    try testing.expectEqual(@as(usize, 1), transcript.items.items.len);
-    try testing.expectEqualStrings("exit 0, 0.1s", transcript.items.items[0].tool.display);
+    try testing.expectEqual(@as(usize, 1), tui.transcript.items.items.len);
+    try testing.expectEqualStrings("exit 0, 0.1s", tui.transcript.items.items[0].tool.display);
+}
+
+test "a submitted prompt reaches the agent and the transcript" {
+    var tui: Tui = undefined;
+    tui.init(testing.allocator, testing.io, IdleProvider.provider(), "fake", "/tmp", "system");
+    defer tui.deinit();
+
+    try tui.editor.insert("ping");
+    try tui.submit();
+
+    try testing.expect(tui.editor.isEmpty());
+    try testing.expectEqual(@as(usize, 1), tui.transcript.items.items.len);
+    try testing.expectEqualStrings("ping", tui.transcript.items.items[0].user);
+    try testing.expectEqual(@as(usize, 1), tui.agent_state.prompts.count());
 }
