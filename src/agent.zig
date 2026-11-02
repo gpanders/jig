@@ -2,6 +2,7 @@ const std = @import("std");
 
 const provider = @import("provider.zig");
 const tools = @import("tools.zig");
+const mailbox = @import("mailbox.zig");
 
 pub const ToolCall = struct {
     id: []const u8,
@@ -36,11 +37,12 @@ pub const Event = union(enum) {
     run_end,
 };
 
-/// The receiver owns every string in an event and frees it with its own allocator.
-pub const Sink = struct {
-    ctx: *anyopaque,
-    send: *const fn (ctx: *anyopaque, event: Event) void,
-};
+/// Messages the agent sends to the UI. A run streams one event per delta, so the
+/// queue holds a burst while the UI catches up. A producer waits when it is
+/// full, and gives up when the mailbox closes. The receiver owns every string in
+/// an event and frees it.
+pub const Mailbox = mailbox.Mailbox(Event, 1024);
+pub const Sink = Mailbox.Sender;
 
 /// Safety cap for one user prompt.
 pub const max_requests = 50;
@@ -77,7 +79,7 @@ pub const Agent = struct {
     /// Runs one prompt: every failure becomes a notice event and a run_end event always follows.
     pub fn run(self: *Agent, prompt: []const u8, sink: Sink) void {
         self.runInner(prompt, sink) catch |err| sendNotice(self.gpa, sink, .err, @errorName(err));
-        sink.send(sink.ctx, .run_end);
+        emit(self.gpa, sink, .run_end);
     }
 
     fn runInner(self: *Agent, prompt: []const u8, sink: Sink) !void {
@@ -186,7 +188,7 @@ pub const Agent = struct {
         sink: Sink,
     ) !void {
         try self.appendToolResult(call_id, text);
-        sink.send(sink.ctx, .{ .tool_result = .{
+        emit(self.gpa, sink, .{ .tool_result = .{
             .call_id = try self.gpa.dupe(u8, call_id),
             .display = try self.gpa.dupe(u8, display),
             .is_error = is_error,
@@ -197,7 +199,12 @@ pub const Agent = struct {
 
 fn sendNotice(gpa: std.mem.Allocator, sink: Sink, level: NoticeLevel, text: []const u8) void {
     const copy = gpa.dupe(u8, text) catch return;
-    sink.send(sink.ctx, .{ .notice = .{ .level = level, .text = copy } });
+    emit(gpa, sink, .{ .notice = .{ .level = level, .text = copy } });
+}
+
+/// Hands an event to the UI and frees it when the mailbox refuses it.
+fn emit(gpa: std.mem.Allocator, sink: Sink, event: Event) void {
+    if (!sink.send(event, .forever)) freeEvent(gpa, event);
 }
 
 /// Collects the streamed answer and forwards every delta to the sink.
@@ -225,13 +232,13 @@ const Stream = struct {
         const self: *Stream = @ptrCast(@alignCast(ctx));
         self.text.appendSlice(self.gpa, delta) catch return;
         const copy = self.gpa.dupe(u8, delta) catch return;
-        self.sink.send(self.sink.ctx, .{ .text_delta = copy });
+        emit(self.gpa, self.sink, .{ .text_delta = copy });
     }
 
     fn onThinking(ctx: *anyopaque, delta: []const u8) void {
         const self: *Stream = @ptrCast(@alignCast(ctx));
         const copy = self.gpa.dupe(u8, delta) catch return;
-        self.sink.send(self.sink.ctx, .{ .thinking_delta = copy });
+        emit(self.gpa, self.sink, .{ .thinking_delta = copy });
     }
 
     fn onCall(ctx: *anyopaque, call: ToolCall) void {
@@ -242,7 +249,7 @@ const Stream = struct {
             .args_json = self.gpa.dupe(u8, call.args_json) catch return,
         };
         self.calls.append(self.gpa, owned) catch return;
-        self.sink.send(self.sink.ctx, .{ .tool_call = .{
+        emit(self.gpa, self.sink, .{ .tool_call = .{
             .id = self.gpa.dupe(u8, call.id) catch return,
             .name = self.gpa.dupe(u8, call.name) catch return,
             .args_json = self.gpa.dupe(u8, call.args_json) catch return,
@@ -362,81 +369,57 @@ const Scripted = struct {
     }
 };
 
+/// Records the events of a run, so a test can count them by kind.
 const Collector = struct {
     gpa: std.mem.Allocator,
-    events: std.ArrayList(Owned) = .empty,
-    strings: std.ArrayList([]const u8) = .empty,
-
-    const Owned = struct {
-        kind: Kind,
-        text: []const u8 = "",
-        call_id: []const u8 = "",
-    };
+    mailbox: Mailbox,
+    kinds: std.ArrayList(Kind) = .empty,
 
     const Kind = enum { text_delta, thinking_delta, tool_call, tool_result, err_notice, interrupted_notice, run_end };
 
     fn init(gpa: std.mem.Allocator) Collector {
-        return .{ .gpa = gpa };
+        return .{ .gpa = gpa, .mailbox = .{ .io = testing.io } };
     }
 
     fn deinit(self: *Collector) void {
-        for (self.strings.items) |text| self.gpa.free(text);
-        self.strings.deinit(self.gpa);
-        self.events.deinit(self.gpa);
-    }
-
-    fn keep(self: *Collector, text: []const u8) void {
-        self.strings.append(self.gpa, text) catch {};
+        var it = self.mailbox.drain();
+        defer it.deinit();
+        while (it.next()) |event| freeEvent(self.gpa, event);
+        self.kinds.deinit(self.gpa);
     }
 
     fn sink(self: *Collector) Sink {
-        return .{ .ctx = self, .send = send };
+        return self.mailbox.sender();
     }
 
-    fn send(ctx: *anyopaque, event: Event) void {
-        const self: *Collector = @ptrCast(@alignCast(ctx));
-        var owned: Owned = .{ .kind = .run_end };
-        switch (event) {
-            .text_delta => |text| {
-                owned = .{ .kind = .text_delta, .text = text };
-                self.keep(text);
-            },
-            .thinking_delta => |text| {
-                owned = .{ .kind = .thinking_delta, .text = text };
-                self.keep(text);
-            },
-            .tool_call => |call| {
-                owned = .{ .kind = .tool_call, .text = call.name, .call_id = call.id };
-                self.keep(call.id);
-                self.keep(call.name);
-                self.keep(call.args_json);
-            },
-            .tool_result => |result| {
-                owned = .{ .kind = .tool_result, .text = result.display, .call_id = result.call_id };
-                self.keep(result.call_id);
-                self.keep(result.display);
-            },
-            .notice => |notice| {
-                owned = .{
-                    .kind = if (notice.level == .err) .err_notice else .interrupted_notice,
-                    .text = notice.text,
-                };
-                self.keep(notice.text);
-            },
-            .run_end => {},
+    /// Drains the mailbox, keeping the kind of each event and freeing the event.
+    fn record(self: *Collector) void {
+        var it = self.mailbox.drain();
+        defer it.deinit();
+        while (it.next()) |event| {
+            const kind: Kind = switch (event) {
+                .text_delta => .text_delta,
+                .thinking_delta => .thinking_delta,
+                .tool_call => .tool_call,
+                .tool_result => .tool_result,
+                .notice => |notice| if (notice.level == .err) .err_notice else .interrupted_notice,
+                .run_end => .run_end,
+            };
+            self.kinds.append(self.gpa, kind) catch {};
+            freeEvent(self.gpa, event);
         }
-        self.events.append(self.gpa, owned) catch return;
     }
 
-    fn count(self: Collector, kind: Kind) usize {
+    fn count(self: *Collector, kind: Kind) usize {
+        self.record();
         var total: usize = 0;
-        for (self.events.items) |event| {
-            if (event.kind == kind) total += 1;
+        for (self.kinds.items) |recorded| {
+            if (recorded == kind) total += 1;
         }
         return total;
     }
 
-    fn notices(self: Collector) usize {
+    fn notices(self: *Collector) usize {
         return self.count(.err_notice) + self.count(.interrupted_notice);
     }
 };
