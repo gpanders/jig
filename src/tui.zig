@@ -126,69 +126,6 @@ fn wakeLoop(ctx: *const anyopaque) void {
     _ = loop.tryPostEvent(.wake) catch {};
 }
 
-/// Runs prompts on one long-lived thread. The queue holds at most one prompt;
-/// Enter is ignored while the agent works, so a second submit cannot arrive
-/// before the worker takes the first. The worker frees each prompt it runs.
-fn Worker(comptime Context: type) type {
-    return struct {
-        const Self = @This();
-
-        io: std.Io,
-        gpa: std.mem.Allocator,
-        context: Context,
-        run: *const fn (Context, []const u8) void,
-        mutex: std.Io.Mutex = .init,
-        condition: std.Io.Condition = .init,
-        prompt: ?[]const u8 = null,
-        stopping: bool = false,
-        thread: ?std.Thread = null,
-
-        fn start(self: *Self) !void {
-            self.thread = try std.Thread.spawn(.{}, waitForWork, .{self});
-        }
-
-        fn submit(self: *Self, prompt: []const u8) void {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
-            std.debug.assert(self.prompt == null);
-            self.prompt = prompt;
-            self.condition.signal(self.io);
-        }
-
-        /// Runs the prompt in flight, then joins the thread.
-        fn stop(self: *Self) void {
-            {
-                self.mutex.lockUncancelable(self.io);
-                defer self.mutex.unlock(self.io);
-                self.stopping = true;
-                self.condition.signal(self.io);
-            }
-            if (self.thread) |thread| thread.join();
-            self.thread = null;
-        }
-
-        fn waitForWork(self: *Self) void {
-            while (true) {
-                const prompt = blk: {
-                    self.mutex.lockUncancelable(self.io);
-                    defer self.mutex.unlock(self.io);
-
-                    while (self.prompt == null and !self.stopping) {
-                        self.condition.waitUncancelable(self.io, &self.mutex);
-                    }
-
-                    const prompt = self.prompt orelse return;
-                    self.prompt = null;
-                    break :blk prompt;
-                };
-
-                self.run(self.context, prompt);
-                self.gpa.free(prompt);
-            }
-        }
-    };
-}
-
 pub fn run(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -213,18 +150,18 @@ pub fn run(
     try vx.setMouseMode(tty.writer(), true);
     try vx.setBracketedPaste(tty.writer(), true);
     try vx.queryTerminal(tty.writer(), .fromSeconds(1));
-
-    var abort: tools.Abort = .{};
-    defer abort.set(io);
-
     var transcript = transcripts.Transcript.init(gpa);
     defer transcript.deinit();
 
     var editor = editors.Editor.init(gpa);
     defer editor.deinit();
 
-    var agent_state = agent.Agent.init(gpa, io, provider, &abort, system_prompt);
+    var agent_mailbox: agent.Mailbox = .{ .io = io, .wake = .{ .ctx = &loop, .notify = wakeLoop } };
+    var tick_mailbox: TickMailbox = .{ .io = io, .wake = .{ .ctx = &loop, .notify = wakeLoop } };
+
+    var agent_state = agent.Agent.init(gpa, io, provider, &agent_mailbox, system_prompt);
     defer agent_state.deinit();
+    try agent_state.start();
 
     var view_state: view.root.View = .init(gpa, io, &transcript, &editor);
     defer view_state.deinit();
@@ -234,26 +171,14 @@ pub fn run(
     var paste = PasteBuffer.init(gpa);
     defer paste.deinit();
 
-    var agent_mailbox: agent.Mailbox = .{ .io = io, .wake = .{ .ctx = &loop, .notify = wakeLoop } };
-    defer agent_mailbox.close();
-    var tick_mailbox: TickMailbox = .{ .io = io, .wake = .{ .ctx = &loop, .notify = wakeLoop } };
-
-    var run_context: RunContext = .{ .agent_state = &agent_state, .sink = &agent_mailbox };
-    var worker: Worker(*RunContext) = .{
-        .io = io,
-        .gpa = gpa,
-        .context = &run_context,
-        .run = RunContext.run,
-    };
-    try worker.start();
-    // Closing the mailbox first releases the worker if it waits for room.
+    // Interrupting, joining the agent and freeing undelivered events happens
+    // before the terminal is restored.
     defer {
-        abort.set(io);
+        agent_state.stop();
         agent_mailbox.close();
         var pending = agent_mailbox.drain();
         defer pending.deinit();
         while (pending.next()) |agent_event| agent.freeEvent(gpa, agent_event);
-        worker.stop();
     }
 
     var ctx: vxfw.EventContext = .{
@@ -286,20 +211,23 @@ pub fn run(
 
                     switch (action) {
                         .quit => return,
-                        .interrupt => abort.set(io),
+                        .interrupt => agent_state.interrupt(),
                         .clear_prompt => editor.clear(),
                         .submit => {
                             if (!editor.isEmpty()) {
                                 const prompt = try editor.take();
-                                errdefer gpa.free(prompt);
-                                // The transcript shows the text the agent receives.
-                                const user = try gpa.dupe(u8, prompt);
-                                errdefer gpa.free(user);
-                                try transcript.items.append(gpa, .{ .user = user });
-                                ticker.arm(view_state.setWorking(true));
-                                view_state.toBottom();
-                                abort.reset();
-                                worker.submit(prompt);
+                                if (agent_state.submit(prompt)) {
+                                    // The transcript shows the text the agent receives.
+                                    const user = try gpa.dupe(u8, prompt);
+                                    try transcript.items.append(gpa, .{ .user = user });
+                                    // A second submit keeps the running tick armed.
+                                    if (view_state.setWorking(true)) |tick| ticker.arm(tick);
+                                    view_state.toBottom();
+                                } else {
+                                    gpa.free(prompt);
+                                    const notice = try gpa.dupe(u8, "the agent is busy; the prompt was dropped");
+                                    try transcript.items.append(gpa, .{ .notice = .{ .level = .err, .text = notice } });
+                                }
                             }
                         },
                         .insert_newline => try editor.newline(),
@@ -359,16 +287,6 @@ pub fn run(
     }
 }
 
-const RunContext = struct {
-    agent_state: *agent.Agent,
-    sink: agent.Sink,
-
-    fn run(self: *RunContext, prompt: []const u8) void {
-        self.agent_state.run(prompt, self.sink);
-    }
-};
-
-/// Posts the ticks the view asks for. A tick carries the widget that armed it, so
 /// Posts the ticks the view asks for. A tick carries the widget that armed it, so
 /// the loop can hand it back to that widget, as `vxfw.App` does with its timers.
 /// One tick is enough: a newer deadline replaces an undelivered tick.
@@ -440,69 +358,6 @@ const Ticker = struct {
         self.thread = null;
     }
 };
-
-const StubRun = struct {
-    io: std.Io,
-    mutex: std.Io.Mutex = .init,
-    condition: std.Io.Condition = .init,
-    runs: usize = 0,
-    text: [32]u8 = undefined,
-    len: usize = 0,
-
-    fn run(self: *StubRun, prompt: []const u8) void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        self.runs += 1;
-        self.len = @min(prompt.len, self.text.len);
-        @memcpy(self.text[0..self.len], prompt[0..self.len]);
-        self.condition.broadcast(self.io);
-    }
-
-    fn waitForRuns(self: *StubRun, runs: usize) !void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        while (self.runs < runs) {
-            try self.condition.waitTimeout(self.io, &self.mutex, .{ .duration = .{ .raw = std.Io.Duration.fromSeconds(5), .clock = .awake } });
-        }
-    }
-};
-
-test "one worker thread runs the queued prompts until it is stopped" {
-    var stub: StubRun = .{ .io = testing.io };
-    var worker: Worker(*StubRun) = .{
-        .io = testing.io,
-        .gpa = testing.allocator,
-        .context = &stub,
-        .run = StubRun.run,
-    };
-    try worker.start();
-    defer worker.stop();
-
-    worker.submit(try testing.allocator.dupe(u8, "first"));
-    try stub.waitForRuns(1);
-    try testing.expectEqualStrings("first", stub.text[0..stub.len]);
-
-    // The same thread serves the next prompt, so the app spawns no thread per run.
-    worker.submit(try testing.allocator.dupe(u8, "second"));
-    try stub.waitForRuns(2);
-    try testing.expectEqualStrings("second", stub.text[0..stub.len]);
-}
-
-test "the worker stops without work and frees a prompt queued at shutdown" {
-    var stub: StubRun = .{ .io = testing.io };
-    var worker: Worker(*StubRun) = .{
-        .io = testing.io,
-        .gpa = testing.allocator,
-        .context = &stub,
-        .run = StubRun.run,
-    };
-    try worker.start();
-    worker.submit(try testing.allocator.dupe(u8, "queued"));
-    worker.stop();
-
-    try stub.waitForRuns(1);
-    try testing.expectEqualStrings("queued", stub.text[0..stub.len]);
-}
 
 test "the key table maps the interrupt and quit keys" {
     try testing.expectEqual(Action.interrupt, Action.forKey(.{

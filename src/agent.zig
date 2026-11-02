@@ -48,38 +48,140 @@ pub const Sink = *Mailbox;
 /// Safety cap for one user prompt.
 pub const max_requests = 50;
 
+/// Work queued for the agent thread. Several prompts can wait, and the type
+/// widens to a command union when steering arrives.
+pub const Prompts = mailbox.Mailbox([]const u8, 8);
+
 pub const Agent = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     provider: provider.Provider,
-    abort: *const tools.Abort,
+    /// Where the agent sends its events. The UI owns the mailbox and drains it.
+    sink: Sink,
     system_prompt: []const u8,
     history: std.ArrayList(Message) = .empty,
+    abort: tools.Abort = .{},
+    prompts: Prompts = undefined,
+    /// Guards `work` and `stopping`, which the mailbox wake callback sets.
+    mutex: std.Io.Mutex = .init,
+    condition: std.Io.Condition = .init,
+    work: bool = false,
+    stopping: bool = false,
+    thread: ?std.Thread = null,
 
     pub fn init(
         gpa: std.mem.Allocator,
         io: std.Io,
         streamer: provider.Provider,
-        abort: *const tools.Abort,
+        sink: Sink,
         system_prompt: []const u8,
     ) Agent {
         return .{
             .gpa = gpa,
             .io = io,
             .provider = streamer,
-            .abort = abort,
+            .sink = sink,
             .system_prompt = system_prompt,
+            .prompts = .{ .io = io },
         };
     }
 
+    /// Starts the thread that runs queued prompts.
+    pub fn start(self: *Agent) !void {
+        self.prompts.wake = .{ .ctx = self, .notify = wake };
+        self.thread = try std.Thread.spawn(.{}, threadMain, .{self});
+    }
+
+    /// Queues a prompt. Returns false when the queue is full; the caller keeps
+    /// ownership of the string in that case.
+    pub fn submit(self: *Agent, prompt: []const u8) bool {
+        return self.prompts.send(prompt, .instant);
+    }
+
+    /// Asks the running prompt to stop.
+    pub fn interrupt(self: *Agent) void {
+        self.abort.set(self.io);
+    }
+
+    /// Stops the thread and frees a prompt that never ran.
+    pub fn stop(self: *Agent) void {
+        self.abort.set(self.io);
+        self.prompts.close();
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            self.stopping = true;
+            self.condition.signal(self.io);
+        }
+        if (self.thread) |thread| thread.join();
+        self.thread = null;
+
+        var pending = self.prompts.drain();
+        defer pending.deinit();
+        while (pending.next()) |prompt| self.gpa.free(prompt);
+    }
+
     pub fn deinit(self: *Agent) void {
+        self.stop();
         for (self.history.items) |message| freeMessage(self.gpa, message);
         self.history.deinit(self.gpa);
     }
 
-    /// Runs one prompt: every failure becomes a notice event and a run_end event always follows.
-    pub fn run(self: *Agent, prompt: []const u8, sink: Sink) void {
+    /// Wakes the thread when a prompt arrives. A dropped wake is harmless: the
+    /// thread checks the queue before it waits.
+    fn wake(ctx: *const anyopaque) void {
+        const self: *Agent = @ptrCast(@alignCast(@constCast(ctx)));
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.work = true;
+        self.condition.signal(self.io);
+    }
+
+    fn threadMain(self: *Agent) void {
+        while (true) {
+            {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+                while (!self.work and !self.stopping and self.prompts.count() == 0) {
+                    self.condition.waitUncancelable(self.io, &self.mutex);
+                }
+                if (self.stopping) return;
+                self.work = false;
+            }
+
+            // Collect the batch first: draining holds the mailbox lock, and a
+            // prompt must not run under it.
+            var batch: std.ArrayList([]const u8) = .empty;
+            defer batch.deinit(self.gpa);
+            {
+                var pending = self.prompts.drain();
+                defer pending.deinit();
+                while (pending.next()) |prompt| {
+                    batch.append(self.gpa, prompt) catch self.gpa.free(prompt);
+                }
+            }
+
+            for (batch.items, 0..) |prompt, index| {
+                self.runOnce(prompt, self.sink);
+                self.gpa.free(prompt);
+                // Idle only when this was the last prompt and nothing arrived
+                // meanwhile, so the UI does not flicker between queued prompts.
+                if (index + 1 == batch.items.len and self.prompts.count() == 0) {
+                    emit(self.gpa, self.sink, .run_end);
+                }
+            }
+        }
+    }
+
+    /// Runs one prompt: every failure becomes a notice event.
+    fn runOnce(self: *Agent, prompt: []const u8, sink: Sink) void {
+        self.abort.reset();
         self.runInner(prompt, sink) catch |err| sendNotice(self.gpa, sink, .err, @errorName(err));
+    }
+
+    /// Runs one prompt and reports the end of the run.
+    pub fn run(self: *Agent, prompt: []const u8, sink: Sink) void {
+        self.runOnce(prompt, sink);
         emit(self.gpa, sink, .run_end);
     }
 
@@ -106,7 +208,7 @@ pub const Agent = struct {
                 self.provider.ctx,
                 .{ .system = self.system_prompt, .messages = self.history.items, .tools = &tools.definitions },
                 &stream_sink,
-                self.abort,
+                &self.abort,
             ) catch |err| {
                 if (self.abort.isSet()) {
                     sendNotice(self.gpa, sink, .interrupted, "interrupted");
@@ -146,7 +248,7 @@ pub const Agent = struct {
                     sendNotice(self.gpa, sink, .interrupted, "interrupted");
                     return;
                 }
-                const output = tools.run(.{ .io = self.io, .abort = self.abort }, arena, call.name, call.args_json);
+                const output = tools.run(.{ .io = self.io, .abort = &self.abort }, arena, call.name, call.args_json);
                 const interrupted = self.abort.isSet();
                 const text = if (interrupted) "aborted by user" else output.text;
                 try self.recordResult(call.id, text, output.display, output.is_error or interrupted, output.elapsed_ns, sink);
@@ -297,8 +399,8 @@ test "the agent loop forwards a text-only run" {
     });
     defer provider_state.deinit();
 
-    var abort: tools.Abort = .{};
-    var agent: Agent = .init(testing.allocator, testing.io, provider_state.asProvider(), &abort, "system");
+    var outbox: Mailbox = .{ .io = testing.io };
+    var agent: Agent = .init(testing.allocator, testing.io, provider_state.asProvider(), &outbox, "system");
     defer agent.deinit();
 
     var collector = Collector.init(testing.allocator);
@@ -447,8 +549,8 @@ test "a tool call runs and the loop continues to a final answer" {
         .{ .calls = &.{toolCall("call-1", "write", args)}, .finish = .tool_calls },
         .{ .text = &.{"done"}, .finish = .stop },
     });
-    var abort: tools.Abort = .{};
-    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &abort, "system");
+    var outbox: Mailbox = .{ .io = testing.io };
+    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &outbox, "system");
     defer agent.deinit();
     var collector = Collector.init(testing.allocator);
     defer collector.deinit();
@@ -475,8 +577,8 @@ test "two tool calls in one message run in order" {
         },
         .{ .text = &.{"done"}, .finish = .stop },
     });
-    var abort: tools.Abort = .{};
-    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &abort, "system");
+    var outbox: Mailbox = .{ .io = testing.io };
+    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &outbox, "system");
     defer agent.deinit();
     var collector = Collector.init(testing.allocator);
     defer collector.deinit();
@@ -497,8 +599,8 @@ test "a truncated stream answers every call with an error and keeps going" {
         },
         .{ .text = &.{"done"}, .finish = .stop },
     });
-    var abort: tools.Abort = .{};
-    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &abort, "system");
+    var outbox: Mailbox = .{ .io = testing.io };
+    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &outbox, "system");
     defer agent.deinit();
     var collector = Collector.init(testing.allocator);
     defer collector.deinit();
@@ -516,8 +618,8 @@ test "a provider error ends the run with a notice" {
     var scripted = Scripted.init(testing.allocator, &.{
         .{ .fail = error.Http, .finish = .stop },
     });
-    var abort: tools.Abort = .{};
-    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &abort, "system");
+    var outbox: Mailbox = .{ .io = testing.io };
+    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &outbox, "system");
     defer agent.deinit();
     var collector = Collector.init(testing.allocator);
     defer collector.deinit();
@@ -534,8 +636,8 @@ test "the loop stops at the request cap" {
         .{ .calls = &.{toolCall("call-1", "bash", "{\"command\":\"true\",\"timeout\":10,\"cwd\":\".\"}")}, .finish = .tool_calls },
     });
     scripted.cycle = true;
-    var abort: tools.Abort = .{};
-    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &abort, "system");
+    var outbox: Mailbox = .{ .io = testing.io };
+    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &outbox, "system");
     defer agent.deinit();
     var collector = Collector.init(testing.allocator);
     defer collector.deinit();
@@ -551,8 +653,8 @@ test "an interrupt while streaming drops the partial answer from the history" {
     var scripted = Scripted.init(testing.allocator, &.{
         .{ .text = &.{"par"}, .finish = .stop, .interrupt_midway = true },
     });
-    var abort: tools.Abort = .{};
-    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &abort, "system");
+    var outbox: Mailbox = .{ .io = testing.io };
+    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &outbox, "system");
     defer agent.deinit();
     var collector = Collector.init(testing.allocator);
     defer collector.deinit();
@@ -575,8 +677,8 @@ test "an interrupt during a tool keeps the history valid" {
             .finish = .tool_calls,
         },
     });
-    var abort: tools.Abort = .{};
-    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &abort, "system");
+    var outbox: Mailbox = .{ .io = testing.io };
+    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &outbox, "system");
     defer agent.deinit();
     var collector = Collector.init(testing.allocator);
     defer collector.deinit();
@@ -586,7 +688,7 @@ test "an interrupt during a tool keeps the history valid" {
             std.Io.sleep(testing.io, .fromMilliseconds(200), .awake) catch {};
             flag.set(testing.io);
         }
-    }.set, .{&abort});
+    }.set, .{&agent.abort});
     defer thread.join();
 
     agent.run("go", collector.sink());
@@ -605,14 +707,14 @@ test "a second prompt after an interrupt works" {
         .{ .text = &.{"par"}, .finish = .stop, .interrupt_midway = true },
         .{ .text = &.{"pong"}, .finish = .stop },
     });
-    var abort: tools.Abort = .{};
-    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &abort, "system");
+    var outbox: Mailbox = .{ .io = testing.io };
+    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &outbox, "system");
     defer agent.deinit();
     var collector = Collector.init(testing.allocator);
     defer collector.deinit();
 
     agent.run("first", collector.sink());
-    abort.reset();
+    // runOnce resets the abort flag, so the second prompt runs normally.
     agent.run("second", collector.sink());
 
     _ = try testing.expectEqual(@as(usize, 3), agent.history.items.len);
@@ -639,8 +741,8 @@ test "abort ends a running bash call quickly" {
     var scripted = Scripted.init(testing.allocator, &.{
         .{ .calls = &.{toolCall("call-1", "bash", "{\"command\":\"sleep 60\",\"timeout\":120,\"cwd\":\".\"}")}, .finish = .tool_calls },
     });
-    var abort: tools.Abort = .{};
-    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &abort, "system");
+    var outbox: Mailbox = .{ .io = testing.io };
+    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &outbox, "system");
     defer agent.deinit();
     var collector = Collector.init(testing.allocator);
     defer collector.deinit();
@@ -652,11 +754,78 @@ test "abort ends a running bash call quickly" {
             mark.store(@intCast(std.Io.Clock.awake.now(testing.io).nanoseconds), .release);
             flag.set(testing.io);
         }
-    }.run, .{ &abort, &stamp });
+    }.run, .{ &agent.abort, &stamp });
     defer thread.join();
 
     agent.run("go", collector.sink());
     const after: i64 = @intCast(std.Io.Clock.awake.now(testing.io).nanoseconds);
     const latency_ms = @as(f64, @floatFromInt(after - stamp.load(.acquire))) / std.time.ns_per_ms;
     try testing.expect(latency_ms < 25);
+}
+
+/// Waits until the agent reports the end of a run.
+fn waitForRunEnd(collector: *Collector) !void {
+    const deadline = std.Io.Timestamp.now(testing.io, .awake).addDuration(.fromSeconds(5));
+    while (collector.count(.run_end) == 0) {
+        if (std.Io.Timestamp.now(testing.io, .awake).durationTo(deadline).nanoseconds <= 0) {
+            return error.Timeout;
+        }
+        testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+    }
+}
+
+test "one agent thread runs the queued prompts in order" {
+    var scripted = Scripted.init(testing.allocator, &.{
+        .{ .text = &.{"one"}, .finish = .stop },
+        .{ .text = &.{"two"}, .finish = .stop },
+    });
+    var collector = Collector.init(testing.allocator);
+    defer collector.deinit();
+    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &collector.mailbox, "system");
+    defer agent.deinit();
+
+    try agent.start();
+    try testing.expect(agent.submit(try testing.allocator.dupe(u8, "first")));
+    try testing.expect(agent.submit(try testing.allocator.dupe(u8, "second")));
+
+    try waitForRunEnd(&collector);
+
+    // Both prompts ran on the one thread, in order, with one end for the batch.
+    try testing.expectEqual(@as(usize, 4), agent.history.items.len);
+    try testing.expectEqualStrings("first", agent.history.items[0].user);
+    try testing.expectEqualStrings("second", agent.history.items[2].user);
+    try testing.expectEqual(@as(usize, 1), collector.count(.run_end));
+}
+
+test "submit refuses a prompt when the queue is full" {
+    var scripted = Scripted.init(testing.allocator, &.{
+        .{ .text = &.{"one"}, .finish = .stop },
+    });
+    var outbox: Mailbox = .{ .io = testing.io };
+    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &outbox, "system");
+    defer agent.deinit();
+
+    var accepted: usize = 0;
+    while (true) {
+        const prompt = try testing.allocator.dupe(u8, "queued");
+        if (!agent.submit(prompt)) {
+            testing.allocator.free(prompt);
+            break;
+        }
+        accepted += 1;
+    }
+    try testing.expectEqual(agent.prompts.capacity(), accepted);
+}
+
+test "stopping the agent frees a prompt that never ran" {
+    var scripted = Scripted.init(testing.allocator, &.{
+        .{ .text = &.{"one"}, .finish = .stop },
+    });
+    var outbox: Mailbox = .{ .io = testing.io };
+    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &outbox, "system");
+    defer agent.deinit();
+
+    try testing.expect(agent.submit(try testing.allocator.dupe(u8, "never")));
+    // The test allocator fails the test if stop() leaks the queued prompt.
+    agent.stop();
 }
