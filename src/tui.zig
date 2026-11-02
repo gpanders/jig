@@ -10,6 +10,7 @@ const Provider = @import("provider.zig").Provider;
 const tools = @import("tools.zig");
 const transcripts = @import("transcript.zig");
 const view = @import("view.zig");
+const mailbox = @import("mailbox.zig");
 
 pub const Event = union(enum) {
     key_press: vaxis.Key,
@@ -18,9 +19,8 @@ pub const Event = union(enum) {
     paste: []const u8,
     paste_start,
     paste_end,
-    /// The agent queued events in its mailbox; drain it before the next frame.
-    agent_wake,
-    tick: vxfw.Tick,
+    /// A thread queued work in a mailbox; drain it before the next frame.
+    wake,
 };
 
 const TerminalState = struct {
@@ -119,11 +119,11 @@ const PasteBuffer = struct {
     }
 };
 
-/// Wakes the loop after the agent queues an event. A dropped wake is harmless:
-/// the next event wakes the loop again.
+/// Wakes the loop after a thread queues a message. A dropped wake is harmless:
+/// the next message wakes the loop again.
 fn wakeLoop(ctx: *const anyopaque) void {
     const loop: *vaxis.Loop(Event) = @ptrCast(@alignCast(@constCast(ctx)));
-    _ = loop.tryPostEvent(.agent_wake) catch {};
+    _ = loop.tryPostEvent(.wake) catch {};
 }
 
 /// Runs prompts on one long-lived thread. The queue holds at most one prompt;
@@ -236,6 +236,7 @@ pub fn run(
 
     var agent_mailbox: agent.Mailbox = .{ .io = io, .wake = .{ .ctx = &loop, .notify = wakeLoop } };
     defer agent_mailbox.close();
+    var tick_mailbox: TickMailbox = .{ .io = io, .wake = .{ .ctx = &loop, .notify = wakeLoop } };
 
     var run_context: RunContext = .{ .agent_state = &agent_state, .sink = agent_mailbox.sender() };
     var worker: Worker(*RunContext) = .{
@@ -266,7 +267,7 @@ pub fn run(
     };
     defer ctx.cmds.deinit(gpa);
 
-    var ticker: Ticker = .{ .io = io, .loop = &loop };
+    var ticker: Ticker = .init(io, tick_mailbox.sender());
     try ticker.start();
     defer ticker.stop();
 
@@ -316,8 +317,24 @@ pub fn run(
                 .winsize => |size| try vx.resize(gpa, tty.writer(), size),
                 .paste => |text| try editor.insertPaste(text),
                 .paste_start, .paste_end => {}, // Handled by paste.handle
-                .agent_wake => {
-                    // One lock and one redraw for the whole batch.
+                .wake => {
+                    // Deliver the newest tick, if one is waiting, then the agent
+                    // events. One redraw follows for the whole batch.
+                    var ticks = tick_mailbox.drain();
+                    const due = ticks.next();
+                    ticks.deinit();
+                    if (due) |tick| {
+                        ctx.consume_event = false;
+                        ctx.redraw = true;
+                        ctx.phase = .at_target;
+                        try tick.widget.handleEvent(&ctx, .tick);
+                        for (ctx.cmds.items) |command| switch (command) {
+                            .tick => |next| ticker.arm(next),
+                            else => {},
+                        };
+                        ctx.cmds.clearRetainingCapacity();
+                    }
+
                     var pending = agent_mailbox.drain();
                     defer pending.deinit();
                     while (pending.next()) |agent_event| {
@@ -328,17 +345,6 @@ pub fn run(
                         }
                         agent.freeEvent(gpa, agent_event);
                     }
-                },
-                .tick => |tick| {
-                    ctx.consume_event = false;
-                    ctx.redraw = true;
-                    ctx.phase = .at_target;
-                    try tick.widget.handleEvent(&ctx, .tick);
-                    for (ctx.cmds.items) |command| switch (command) {
-                        .tick => |next| ticker.arm(next),
-                        else => {},
-                    };
-                    ctx.cmds.clearRetainingCapacity();
                 },
             }
         }
@@ -363,47 +369,51 @@ const RunContext = struct {
 };
 
 /// Posts the ticks the view asks for. A tick carries the widget that armed it, so
+/// Posts the ticks the view asks for. A tick carries the widget that armed it, so
 /// the loop can hand it back to that widget, as `vxfw.App` does with its timers.
+/// One tick is enough: a newer deadline replaces an undelivered tick.
+const TickMailbox = mailbox.Mailbox(vxfw.Tick, 1);
+
 const Ticker = struct {
     io: std.Io,
-    loop: *vaxis.Loop(Event),
+    sink: TickMailbox.Sender,
     tick: ?vxfw.Tick = null,
     mutex: std.Io.Mutex = .init,
     condition: std.Io.Condition = .init,
     stopping: bool = false,
     thread: ?std.Thread = null,
 
+    fn init(io: std.Io, sink: TickMailbox.Sender) Ticker {
+        return .{ .io = io, .sink = sink };
+    }
+
     fn run(self: *Ticker) void {
         while (true) {
             const tick = tick: {
                 self.mutex.lockUncancelable(self.io);
                 defer self.mutex.unlock(self.io);
-                if (self.stopping) {
-                    return;
-                }
+                if (self.stopping) return;
 
-                const timeout: std.Io.Timeout = if (self.tick) |tick| timeout: {
+                const timeout: std.Io.Timeout = if (self.tick) |armed| timeout: {
                     const now = std.Io.Timestamp.now(self.io, .awake);
-                    const duration = now.durationTo(tick.deadline);
-                    if (duration.nanoseconds <= 0) {
-                        break :tick tick;
-                    }
-
-                    break :timeout .{ .duration = .{ .raw = duration, .clock = .awake } };
+                    const remaining = now.durationTo(armed.deadline);
+                    if (remaining.nanoseconds <= 0) break :tick armed;
+                    break :timeout .{ .duration = .{ .raw = remaining, .clock = .awake } };
                 } else .none;
 
-                if (self.condition.waitTimeout(self.io, &self.mutex, timeout)) {
-                    // Condition variable was signaled, did not reach deadline.
-                    continue;
-                } else |_| {
-                    // Timeout expired, deadline reached.
-                    const tick = self.tick.?;
+                self.condition.waitTimeout(self.io, &self.mutex, timeout) catch {
+                    const armed = self.tick orelse continue;
+                    const now = std.Io.Timestamp.now(self.io, .awake);
+                    if (now.durationTo(armed.deadline).nanoseconds > 0) continue;
                     self.tick = null;
-                    break :tick tick;
-                }
+                    break :tick armed;
+                };
+                continue;
             };
 
-            self.loop.postEvent(.{ .tick = tick }) catch {};
+            // Dropped when a tick is already waiting: the next one carries the
+            // newer deadline, and the loop wakes on the one that is queued.
+            _ = self.sink.send(tick, .instant);
         }
     }
 
@@ -630,27 +640,6 @@ test "a paste of more than ten lines becomes one marker that expands for the age
     try testing.expectEqualStrings("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl", taken);
 }
 
-/// A loop whose queue works without a terminal: the ticker only posts to it, so
-/// the terminal pointers are never read.
-fn testLoop() vaxis.Loop(Event) {
-    return .init(testing.io, undefined, undefined);
-}
-
-/// Waits for the next tick event, draining anything else.
-fn nextTick(loop: *vaxis.Loop(Event), timeout: std.Io.Duration) !vxfw.Tick {
-    const deadline = std.Io.Timestamp.now(testing.io, .awake).addDuration(timeout);
-    while (true) {
-        while (try loop.tryEvent()) |event| switch (event) {
-            .tick => |tick| return tick,
-            else => {},
-        };
-        if (std.Io.Timestamp.now(testing.io, .awake).durationTo(deadline).nanoseconds <= 0) {
-            return error.Timeout;
-        }
-        testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
-    }
-}
-
 /// A widget that re-arms itself, like the spinner does.
 const RearmingWidget = struct {
     calls: usize = 0,
@@ -681,43 +670,101 @@ fn tickIn(ms: u32, widget: vxfw.Widget) vxfw.Tick {
     return .{ .deadline = deadline, .widget = widget };
 }
 
-test "the ticker posts the armed tick when its deadline passes" {
+/// A tick mailbox that signals a condition when a tick arrives, so tests wait
+/// for the wake instead of polling.
+const TickQueue = struct {
+    io: std.Io,
+    mailbox: TickMailbox = undefined,
+    mutex: std.Io.Mutex = .init,
+    condition: std.Io.Condition = .init,
+    arrivals: usize = 0,
+
+    fn init(self: *TickQueue) void {
+        self.* = .{ .io = testing.io };
+        self.mailbox = .{ .io = self.io, .wake = .{ .ctx = self, .notify = notify } };
+    }
+
+    fn notify(ctx: *const anyopaque) void {
+        const self: *TickQueue = @ptrCast(@alignCast(@constCast(ctx)));
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.arrivals += 1;
+        self.condition.broadcast(self.io);
+    }
+
+    fn sender(self: *TickQueue) TickMailbox.Sender {
+        return self.mailbox.sender();
+    }
+
+    /// Waits for the next tick, then drains the mailbox.
+    fn next(self: *TickQueue, timeout: std.Io.Duration) !vxfw.Tick {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        while (self.arrivals == 0) {
+            try self.condition.waitTimeout(self.io, &self.mutex, .{
+                .duration = .{ .raw = timeout, .clock = .awake },
+            });
+        }
+        self.arrivals -= 1;
+
+        var pending = self.mailbox.drain();
+        defer pending.deinit();
+        return pending.next() orelse error.NoTick;
+    }
+
+    fn count(self: *TickQueue) usize {
+        return self.mailbox.count();
+    }
+
+    fn idleFor(self: *TickQueue, duration: std.Io.Duration) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.condition.waitTimeout(self.io, &self.mutex, .{
+            .duration = .{ .raw = duration, .clock = .awake },
+        }) catch {};
+    }
+};
+
+test "the ticker queues the armed tick when its deadline passes" {
     var widget_state: RearmingWidget = .{};
-    var loop = testLoop();
-    var ticker: Ticker = .{ .io = testing.io, .loop = &loop };
+    var queue: TickQueue = undefined;
+    queue.init();
+    var ticker = Ticker.init(testing.io, queue.sender());
     try ticker.start();
     defer ticker.stop();
 
     const armed = tickIn(10, widget_state.widget());
     ticker.arm(armed);
 
-    const posted = try nextTick(&loop, .fromSeconds(5));
+    const posted = try queue.next(.fromSeconds(5));
     try testing.expect(posted.widget.eql(armed.widget));
     try testing.expectEqual(armed.deadline.nanoseconds, posted.deadline.nanoseconds);
 }
 
-test "the ticker posts nothing while it has no armed tick" {
+test "the ticker queues nothing while it has no armed tick" {
     var widget_state: RearmingWidget = .{};
-    var loop = testLoop();
-    var ticker: Ticker = .{ .io = testing.io, .loop = &loop };
+    var queue: TickQueue = undefined;
+    queue.init();
+    var ticker = Ticker.init(testing.io, queue.sender());
     try ticker.start();
     defer ticker.stop();
 
-    testing.io.sleep(.fromMilliseconds(40), .awake) catch {};
-    try testing.expect(try loop.tryEvent() == null);
+    queue.idleFor(.fromMilliseconds(40));
+    try testing.expectEqual(@as(usize, 0), queue.count());
 
     ticker.arm(tickIn(10, widget_state.widget()));
-    _ = try nextTick(&loop, .fromSeconds(5));
+    _ = try queue.next(.fromSeconds(5));
 
     ticker.arm(null);
-    testing.io.sleep(.fromMilliseconds(40), .awake) catch {};
-    try testing.expect(try loop.tryEvent() == null);
+    queue.idleFor(.fromMilliseconds(40));
+    try testing.expectEqual(@as(usize, 0), queue.count());
 }
 
 test "a moved deadline takes effect before the old one expires" {
     var widget_state: RearmingWidget = .{};
-    var loop = testLoop();
-    var ticker: Ticker = .{ .io = testing.io, .loop = &loop };
+    var queue: TickQueue = undefined;
+    queue.init();
+    var ticker = Ticker.init(testing.io, queue.sender());
     try ticker.start();
     defer ticker.stop();
 
@@ -725,26 +772,28 @@ test "a moved deadline takes effect before the old one expires" {
     testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
     ticker.arm(tickIn(10, widget_state.widget()));
 
-    _ = try nextTick(&loop, .fromSeconds(5));
+    _ = try queue.next(.fromSeconds(5));
 }
 
-test "stopping the ticker interrupts a long wait and posts nothing" {
+test "stopping the ticker interrupts a long wait and queues nothing" {
     var widget_state: RearmingWidget = .{};
-    var loop = testLoop();
-    var ticker: Ticker = .{ .io = testing.io, .loop = &loop };
+    var queue: TickQueue = undefined;
+    queue.init();
+    var ticker = Ticker.init(testing.io, queue.sender());
     try ticker.start();
 
     ticker.arm(tickIn(10_000, widget_state.widget()));
     testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
     ticker.stop();
 
-    try testing.expect(try loop.tryEvent() == null);
+    try testing.expectEqual(@as(usize, 0), queue.count());
 }
 
 test "a tick re-arms the ticker through the command the widget returns" {
     var widget_state: RearmingWidget = .{};
-    var loop = testLoop();
-    var ticker: Ticker = .{ .io = testing.io, .loop = &loop };
+    var queue: TickQueue = undefined;
+    queue.init();
+    var ticker = Ticker.init(testing.io, queue.sender());
     try ticker.start();
     defer ticker.stop();
 
@@ -765,6 +814,6 @@ test "a tick re-arms the ticker through the command the widget returns" {
     try testing.expect(next.deadline.nanoseconds > armed.deadline.nanoseconds);
 
     ticker.arm(next);
-    const posted = try nextTick(&loop, .fromSeconds(5));
+    const posted = try queue.next(.fromSeconds(5));
     try testing.expect(posted.widget.eql(armed.widget));
 }
