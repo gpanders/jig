@@ -9,6 +9,7 @@ const test_roots = [_][]const u8{
     "src/view.zig",
     "src/tui.zig",
     "src/mailbox.zig",
+    "src/abort.zig",
     "src/main.zig",
     "src/providers.zig",
 };

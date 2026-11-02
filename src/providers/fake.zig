@@ -4,6 +4,7 @@ const std = @import("std");
 const agent = @import("../agent.zig");
 const provider = @import("../provider.zig");
 const tools = @import("../tools.zig");
+const Abort = @import("../abort.zig").Abort;
 
 pub const Fake = struct {
     io: std.Io,
@@ -18,7 +19,7 @@ pub const Fake = struct {
         ctx: *anyopaque,
         request: provider.Request,
         out: *provider.StreamSink,
-        abort: *const tools.Abort,
+        abort: *const Abort,
     ) provider.StreamError!provider.Finish {
         const self: *Fake = @ptrCast(@alignCast(ctx));
         // A message after a tool result is the closing answer of the script.
@@ -61,7 +62,7 @@ pub const Fake = struct {
         return .tool_calls;
     }
 
-    fn slow(self: *Fake, out: *provider.StreamSink, abort: *const tools.Abort) provider.StreamError!provider.Finish {
+    fn slow(self: *Fake, out: *provider.StreamSink, abort: *const Abort) provider.StreamError!provider.Finish {
         var index: usize = 0;
         while (index < 60) : (index += 1) {
             out.text_delta(out.ctx, ".");
@@ -132,7 +133,7 @@ const Recorder = struct {
 
 fn runScript(fake: *Fake, prompt: []const u8, recorder: *Recorder) !provider.Finish {
     const user = [_]agent.Message{.{ .user = prompt }};
-    var abort: tools.Abort = .{};
+    var abort: Abort = .{};
     var sink = recorder.sink();
     return fake.asProvider().stream(fake, .{
         .system = "system",
@@ -166,7 +167,7 @@ test "tools makes four calls and then a final text" {
 
     recorder.text.clearRetainingCapacity();
     var sink = recorder.sink();
-    var abort: tools.Abort = .{};
+    var abort: Abort = .{};
     const after = [_]agent.Message{ .{ .user = "tools" }, .{ .tool_result = .{ .call_id = "call-bash", .text = "ok" } } };
     try testing.expectEqual(provider.Finish.stop, try fake.asProvider().stream(&fake, .{
         .system = "system",
@@ -190,7 +191,7 @@ test "sleep asks for a bash sleep call and then ends" {
 
     recorder.text.clearRetainingCapacity();
     var sink = recorder.sink();
-    var abort: tools.Abort = .{};
+    var abort: Abort = .{};
     const after = [_]agent.Message{ .{ .user = "sleep" }, .{ .tool_result = .{ .call_id = "call-sleep", .text = "ok" } } };
     try testing.expectEqual(provider.Finish.stop, try fake.asProvider().stream(&fake, .{
         .system = "system",
@@ -216,13 +217,13 @@ test "slow streams until the abort flag is set" {
     var recorder = Recorder.init(gpa);
     defer recorder.deinit();
 
-    var abort: tools.Abort = .{};
+    var abort: Abort = .{};
     const user = [_]agent.Message{.{ .user = "slow" }};
     var sink = recorder.sink();
     defer abort.set(testing.io);
 
     const thread = try std.Thread.spawn(.{}, struct {
-        fn set(flag: *tools.Abort) void {
+        fn set(flag: *Abort) void {
             std.Io.sleep(testing.io, .fromMilliseconds(20), .awake) catch {};
             flag.set(testing.io);
         }

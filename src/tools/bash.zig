@@ -1,5 +1,6 @@
 const std = @import("std");
 const tools = @import("../tools.zig");
+const Abort = @import("../abort.zig").Abort;
 const schema = @import("schema.zig");
 
 pub const definition = .{
@@ -26,7 +27,7 @@ const Killed = enum(u8) { none, timed_out, aborted };
 const Watch = struct {
     pid: std.posix.pid_t,
     io: std.Io,
-    abort: *const tools.Abort,
+    abort: *const Abort,
     start: std.Io.Timestamp,
     timeout_ns: i96,
     /// Written only by the watcher; the caller reads it after join.
@@ -126,7 +127,7 @@ fn bash(dir: *tools.TestDir, command: []const u8, timeout: u32) tools.Output {
     return dir.call("bash", .{ .command = command, .timeout = timeout, .cwd = dir.root });
 }
 
-fn setFlagAfter(flag: *tools.Abort, ms: u64) void {
+fn setFlagAfter(flag: *Abort, ms: u64) void {
     std.Io.sleep(std.testing.io, .fromMilliseconds(@intCast(ms)), .awake) catch {};
     flag.set(std.testing.io);
 }

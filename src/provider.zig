@@ -1,6 +1,7 @@
 const std = @import("std");
 const agent = @import("agent.zig");
 const tools = @import("tools.zig");
+const Abort = @import("abort.zig").Abort;
 
 pub const Request = struct {
     system: []const u8,
@@ -26,7 +27,7 @@ pub const Provider = struct {
         ctx: *anyopaque,
         request: Request,
         out: *StreamSink,
-        abort: *const tools.Abort,
+        abort: *const Abort,
     ) StreamError!Finish,
     /// Detail for the last Http or Provider error, valid until the next call.
     last_error: *const fn (ctx: *anyopaque) []const u8 = noError,

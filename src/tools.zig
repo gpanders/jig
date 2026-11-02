@@ -2,6 +2,8 @@ const std = @import("std");
 
 const Allocator = std.mem.Allocator;
 
+const Abort = @import("abort.zig").Abort;
+
 pub const read = @import("tools/read.zig");
 pub const write = @import("tools/write.zig");
 pub const edit = @import("tools/edit.zig");
@@ -12,30 +14,6 @@ pub const schema = @import("tools/schema.zig");
 pub const max_output_lines = 2000;
 pub const max_output_bytes = 50 * 1024;
 pub const max_file_bytes = 64 * 1024 * 1024;
-
-/// Shared abort signal: the UI sets it and every waiter wakes at once.
-pub const Abort = struct {
-    event: std.Io.Event = .unset,
-
-    pub fn set(self: *Abort, io: std.Io) void {
-        self.event.set(io);
-    }
-
-    pub fn isSet(self: *const Abort) bool {
-        return self.event.isSet();
-    }
-
-    pub fn reset(self: *Abort) void {
-        self.event.reset();
-    }
-
-    /// Returns true when the signal is set, false when the timeout expired first.
-    pub fn wait(self: *const Abort, io: std.Io, timeout: std.Io.Timeout) bool {
-        const event = @constCast(&self.event);
-        event.waitTimeout(io, timeout) catch return event.isSet();
-        return true;
-    }
-};
 
 pub const Context = struct {
     io: std.Io,

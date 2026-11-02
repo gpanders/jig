@@ -2,6 +2,7 @@ const std = @import("std");
 
 const provider = @import("provider.zig");
 const tools = @import("tools.zig");
+const Abort = @import("abort.zig").Abort;
 const mailbox = @import("mailbox.zig");
 
 pub const ToolCall = struct {
@@ -60,7 +61,7 @@ pub const Agent = struct {
     sink: Sink,
     system_prompt: []const u8,
     history: std.ArrayList(Message) = .empty,
-    abort: tools.Abort = .{},
+    abort: Abort = .{},
     prompts: Prompts = undefined,
     /// Guards `work` and `stopping`, which the mailbox wake callback sets.
     mutex: std.Io.Mutex = .init,
@@ -451,7 +452,7 @@ const Scripted = struct {
     /// Set by the scripted stream when it wants the loop to observe an interrupt.
     var abort_target: ?*std.atomic.Value(bool) = null;
 
-    fn stream(ctx: *anyopaque, request: provider.Request, out: *provider.StreamSink, abort: *const tools.Abort) provider.StreamError!provider.Finish {
+    fn stream(ctx: *anyopaque, request: provider.Request, out: *provider.StreamSink, abort: *const Abort) provider.StreamError!provider.Finish {
         _ = request;
         const self: *Scripted = @ptrCast(@alignCast(ctx));
         const run = if (self.cycle) self.runs[self.position % self.runs.len] else self.runs[self.position];
@@ -684,7 +685,7 @@ test "an interrupt during a tool keeps the history valid" {
     defer collector.deinit();
 
     const thread = try std.Thread.spawn(.{}, struct {
-        fn set(flag: *tools.Abort) void {
+        fn set(flag: *Abort) void {
             std.Io.sleep(testing.io, .fromMilliseconds(200), .awake) catch {};
             flag.set(testing.io);
         }
@@ -749,7 +750,7 @@ test "abort ends a running bash call quickly" {
 
     var stamp: std.atomic.Value(i64) = .init(0);
     const thread = try std.Thread.spawn(.{}, struct {
-        fn run(flag: *tools.Abort, mark: *std.atomic.Value(i64)) void {
+        fn run(flag: *Abort, mark: *std.atomic.Value(i64)) void {
             std.Io.sleep(testing.io, .fromMilliseconds(300), .awake) catch {};
             mark.store(@intCast(std.Io.Clock.awake.now(testing.io).nanoseconds), .release);
             flag.set(testing.io);
