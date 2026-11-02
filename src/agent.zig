@@ -42,7 +42,8 @@ pub const Event = union(enum) {
 /// full, and gives up when the mailbox closes. The receiver owns every string in
 /// an event and frees it.
 pub const Mailbox = mailbox.Mailbox(Event, 1024);
-pub const Sink = Mailbox.Sender;
+/// The send side of the mailbox. The agent only sends; the UI drains it.
+pub const Sink = *Mailbox;
 
 /// Safety cap for one user prompt.
 pub const max_requests = 50;
@@ -389,7 +390,7 @@ const Collector = struct {
     }
 
     fn sink(self: *Collector) Sink {
-        return self.mailbox.sender();
+        return &self.mailbox;
     }
 
     /// Drains the mailbox, keeping the kind of each event and freeing the event.

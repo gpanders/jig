@@ -238,7 +238,7 @@ pub fn run(
     defer agent_mailbox.close();
     var tick_mailbox: TickMailbox = .{ .io = io, .wake = .{ .ctx = &loop, .notify = wakeLoop } };
 
-    var run_context: RunContext = .{ .agent_state = &agent_state, .sink = agent_mailbox.sender() };
+    var run_context: RunContext = .{ .agent_state = &agent_state, .sink = &agent_mailbox };
     var worker: Worker(*RunContext) = .{
         .io = io,
         .gpa = gpa,
@@ -267,7 +267,7 @@ pub fn run(
     };
     defer ctx.cmds.deinit(gpa);
 
-    var ticker: Ticker = .init(io, tick_mailbox.sender());
+    var ticker: Ticker = .init(io, &tick_mailbox);
     try ticker.start();
     defer ticker.stop();
 
@@ -376,14 +376,14 @@ const TickMailbox = mailbox.Mailbox(vxfw.Tick, 1);
 
 const Ticker = struct {
     io: std.Io,
-    sink: TickMailbox.Sender,
+    sink: *TickMailbox,
     tick: ?vxfw.Tick = null,
     mutex: std.Io.Mutex = .init,
     condition: std.Io.Condition = .init,
     stopping: bool = false,
     thread: ?std.Thread = null,
 
-    fn init(io: std.Io, sink: TickMailbox.Sender) Ticker {
+    fn init(io: std.Io, sink: *TickMailbox) Ticker {
         return .{ .io = io, .sink = sink };
     }
 
@@ -692,10 +692,6 @@ const TickQueue = struct {
         self.condition.broadcast(self.io);
     }
 
-    fn sender(self: *TickQueue) TickMailbox.Sender {
-        return self.mailbox.sender();
-    }
-
     /// Waits for the next tick, then drains the mailbox.
     fn next(self: *TickQueue, timeout: std.Io.Duration) !vxfw.Tick {
         self.mutex.lockUncancelable(self.io);
@@ -729,7 +725,7 @@ test "the ticker queues the armed tick when its deadline passes" {
     var widget_state: RearmingWidget = .{};
     var queue: TickQueue = undefined;
     queue.init();
-    var ticker = Ticker.init(testing.io, queue.sender());
+    var ticker = Ticker.init(testing.io, &queue.mailbox);
     try ticker.start();
     defer ticker.stop();
 
@@ -745,7 +741,7 @@ test "the ticker queues nothing while it has no armed tick" {
     var widget_state: RearmingWidget = .{};
     var queue: TickQueue = undefined;
     queue.init();
-    var ticker = Ticker.init(testing.io, queue.sender());
+    var ticker = Ticker.init(testing.io, &queue.mailbox);
     try ticker.start();
     defer ticker.stop();
 
@@ -764,7 +760,7 @@ test "a moved deadline takes effect before the old one expires" {
     var widget_state: RearmingWidget = .{};
     var queue: TickQueue = undefined;
     queue.init();
-    var ticker = Ticker.init(testing.io, queue.sender());
+    var ticker = Ticker.init(testing.io, &queue.mailbox);
     try ticker.start();
     defer ticker.stop();
 
@@ -779,7 +775,7 @@ test "stopping the ticker interrupts a long wait and queues nothing" {
     var widget_state: RearmingWidget = .{};
     var queue: TickQueue = undefined;
     queue.init();
-    var ticker = Ticker.init(testing.io, queue.sender());
+    var ticker = Ticker.init(testing.io, &queue.mailbox);
     try ticker.start();
 
     ticker.arm(tickIn(10_000, widget_state.widget()));
@@ -793,7 +789,7 @@ test "a tick re-arms the ticker through the command the widget returns" {
     var widget_state: RearmingWidget = .{};
     var queue: TickQueue = undefined;
     queue.init();
-    var ticker = Ticker.init(testing.io, queue.sender());
+    var ticker = Ticker.init(testing.io, &queue.mailbox);
     try ticker.start();
     defer ticker.stop();
 
