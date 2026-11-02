@@ -35,6 +35,10 @@ pub const Event = union(enum) {
     tool_call: ToolCall,
     tool_result: struct { call_id: []const u8, display: []const u8, is_error: bool, elapsed_ns: ?u64 = null },
     notice: struct { level: NoticeLevel, text: []const u8 },
+    /// A prompt started running. Sent when the agent picks work up, not when
+    /// the prompt was submitted, so queued prompts do not flicker the UI.
+    run_start,
+    /// Nothing is queued any more.
     run_end,
 };
 
@@ -139,6 +143,7 @@ pub const Agent = struct {
     }
 
     fn threadMain(self: *Agent) void {
+        var running = false;
         while (true) {
             {
                 self.mutex.lockUncancelable(self.io);
@@ -163,12 +168,17 @@ pub const Agent = struct {
             }
 
             for (batch.items, 0..) |prompt, index| {
+                if (!running) {
+                    emit(self.gpa, self.sink, .run_start);
+                    running = true;
+                }
                 self.runOnce(prompt, self.sink);
                 self.gpa.free(prompt);
                 // Idle only when this was the last prompt and nothing arrived
                 // meanwhile, so the UI does not flicker between queued prompts.
                 if (index + 1 == batch.items.len and self.prompts.count() == 0) {
                     emit(self.gpa, self.sink, .run_end);
+                    running = false;
                 }
             }
         }
@@ -180,8 +190,9 @@ pub const Agent = struct {
         self.runInner(prompt, sink) catch |err| sendNotice(self.gpa, sink, .err, @errorName(err));
     }
 
-    /// Runs one prompt and reports the end of the run.
+    /// Runs one prompt and reports the start and end of the run.
     pub fn run(self: *Agent, prompt: []const u8, sink: Sink) void {
+        emit(self.gpa, sink, .run_start);
         self.runOnce(prompt, sink);
         emit(self.gpa, sink, .run_end);
     }
@@ -479,7 +490,7 @@ const Collector = struct {
     mailbox: Mailbox,
     kinds: std.ArrayList(Kind) = .empty,
 
-    const Kind = enum { text_delta, thinking_delta, tool_call, tool_result, err_notice, interrupted_notice, run_end };
+    const Kind = enum { text_delta, thinking_delta, tool_call, tool_result, err_notice, interrupted_notice, run_start, run_end };
 
     fn init(gpa: std.mem.Allocator) Collector {
         return .{ .gpa = gpa, .mailbox = .{ .io = testing.io } };
@@ -507,6 +518,7 @@ const Collector = struct {
                 .tool_call => .tool_call,
                 .tool_result => .tool_result,
                 .notice => |notice| if (notice.level == .err) .err_notice else .interrupted_notice,
+                .run_start => .run_start,
                 .run_end => .run_end,
             };
             self.kinds.append(self.gpa, kind) catch {};
@@ -734,7 +746,7 @@ pub fn freeEvent(gpa: std.mem.Allocator, event: Event) void {
             gpa.free(result.display);
         },
         .notice => |notice| gpa.free(notice.text),
-        .run_end => {},
+        .run_start, .run_end => {},
     }
 }
 
@@ -829,4 +841,37 @@ test "stopping the agent frees a prompt that never ran" {
     try testing.expect(agent.submit(try testing.allocator.dupe(u8, "never")));
     // The test allocator fails the test if stop() leaks the queued prompt.
     agent.stop();
+}
+
+test "a run reports its start before its events and its end when idle" {
+    var scripted = Scripted.init(testing.allocator, &.{
+        .{ .text = &.{"one"}, .finish = .stop },
+    });
+    var collector = Collector.init(testing.allocator);
+    defer collector.deinit();
+    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &collector.mailbox, "system");
+    defer agent.deinit();
+
+    agent.run("go", collector.sink());
+    try testing.expectEqual(@as(usize, 1), collector.count(.run_start));
+    try testing.expectEqual(@as(usize, 1), collector.count(.run_end));
+}
+
+test "queued prompts report one start and one end for the batch" {
+    var scripted = Scripted.init(testing.allocator, &.{
+        .{ .text = &.{"one"}, .finish = .stop },
+        .{ .text = &.{"two"}, .finish = .stop },
+    });
+    var collector = Collector.init(testing.allocator);
+    defer collector.deinit();
+    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &collector.mailbox, "system");
+    defer agent.deinit();
+
+    try agent.start();
+    try testing.expect(agent.submit(try testing.allocator.dupe(u8, "first")));
+    try testing.expect(agent.submit(try testing.allocator.dupe(u8, "second")));
+    try waitForRunEnd(&collector);
+
+    try testing.expectEqual(@as(usize, 1), collector.count(.run_start));
+    try testing.expectEqual(@as(usize, 1), collector.count(.run_end));
 }

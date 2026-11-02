@@ -63,7 +63,7 @@ pub const Transcript = struct {
                 self.gpa.free(result.call_id);
             },
             .notice => |notice| self.items.append(self.gpa, .{ .notice = .{ .level = notice.level, .text = notice.text } }) catch self.gpa.free(notice.text),
-            .run_end => {},
+            .run_start, .run_end => {},
         }
     }
 

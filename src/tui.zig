@@ -150,6 +150,7 @@ pub fn run(
     try vx.setMouseMode(tty.writer(), true);
     try vx.setBracketedPaste(tty.writer(), true);
     try vx.queryTerminal(tty.writer(), .fromSeconds(1));
+
     var transcript = transcripts.Transcript.init(gpa);
     defer transcript.deinit();
 
@@ -157,11 +158,16 @@ pub fn run(
     defer editor.deinit();
 
     var agent_mailbox: agent.Mailbox = .{ .io = io, .wake = .{ .ctx = &loop, .notify = wakeLoop } };
-    var tick_mailbox: TickMailbox = .{ .io = io, .wake = .{ .ctx = &loop, .notify = wakeLoop } };
+    defer {
+        agent_mailbox.close();
+        var pending = agent_mailbox.drain();
+        defer pending.deinit();
+        while (pending.next()) |ev| agent.freeEvent(gpa, ev);
+    }
 
     var agent_state = agent.Agent.init(gpa, io, provider, &agent_mailbox, system_prompt);
-    defer agent_state.deinit();
     try agent_state.start();
+    defer agent_state.deinit();
 
     var view_state: view.root.View = .init(gpa, io, &transcript, &editor);
     defer view_state.deinit();
@@ -170,16 +176,6 @@ pub fn run(
 
     var paste = PasteBuffer.init(gpa);
     defer paste.deinit();
-
-    // Interrupting, joining the agent and freeing undelivered events happens
-    // before the terminal is restored.
-    defer {
-        agent_state.stop();
-        agent_mailbox.close();
-        var pending = agent_mailbox.drain();
-        defer pending.deinit();
-        while (pending.next()) |agent_event| agent.freeEvent(gpa, agent_event);
-    }
 
     var ctx: vxfw.EventContext = .{
         .io = io,
@@ -191,6 +187,9 @@ pub fn run(
         .quit = false,
     };
     defer ctx.cmds.deinit(gpa);
+
+    var tick_mailbox: TickMailbox = .{ .io = io, .wake = .{ .ctx = &loop, .notify = wakeLoop } };
+    defer tick_mailbox.close();
 
     var ticker: Ticker = .init(io, &tick_mailbox);
     try ticker.start();
@@ -220,8 +219,6 @@ pub fn run(
                                     // The transcript shows the text the agent receives.
                                     const user = try gpa.dupe(u8, prompt);
                                     try transcript.items.append(gpa, .{ .user = user });
-                                    // A second submit keeps the running tick armed.
-                                    if (view_state.setWorking(true)) |tick| ticker.arm(tick);
                                     view_state.toBottom();
                                 } else {
                                     gpa.free(prompt);
@@ -249,27 +246,31 @@ pub fn run(
                     // Deliver the newest tick, if one is waiting, then the agent
                     // events. One redraw follows for the whole batch.
                     var ticks = tick_mailbox.drain();
-                    const due = ticks.next();
-                    ticks.deinit();
-                    if (due) |tick| {
+                    defer ticks.deinit();
+                    while (ticks.next()) |tick| {
                         ctx.consume_event = false;
                         ctx.redraw = true;
                         ctx.phase = .at_target;
                         try tick.widget.handleEvent(&ctx, .tick);
-                        for (ctx.cmds.items) |command| switch (command) {
-                            .tick => |next| ticker.arm(next),
-                            else => {},
-                        };
-                        ctx.cmds.clearRetainingCapacity();
                     }
+
+                    for (ctx.cmds.items) |command| switch (command) {
+                        .tick => |next| ticker.arm(next),
+                        else => {},
+                    };
+                    ctx.cmds.clearRetainingCapacity();
 
                     var pending = agent_mailbox.drain();
                     defer pending.deinit();
                     while (pending.next()) |agent_event| {
-                        if (agent_event == .run_end) {
-                            ticker.arm(view_state.setWorking(false));
-                        } else {
-                            transcript.apply(agent_event);
+                        switch (agent_event) {
+                            // The agent reports when it picks work up and when it runs
+                            // out, so the spinner follows the run and not the submit.
+                            .run_start => {
+                                if (view_state.setWorking(true)) |tick| ticker.arm(tick);
+                            },
+                            .run_end => ticker.arm(view_state.setWorking(false)),
+                            else => transcript.apply(agent_event),
                         }
                         agent.freeEvent(gpa, agent_event);
                     }
