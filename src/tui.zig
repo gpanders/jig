@@ -263,16 +263,7 @@ pub fn run(
                     var pending = agent_mailbox.drain();
                     defer pending.deinit();
                     while (pending.next()) |agent_event| {
-                        switch (agent_event) {
-                            // The agent reports when it picks work up and when it runs
-                            // out, so the spinner follows the run and not the submit.
-                            .run_start => {
-                                if (view_state.setWorking(true)) |tick| ticker.arm(tick);
-                            },
-                            .run_end => ticker.arm(view_state.setWorking(false)),
-                            else => transcript.apply(agent_event),
-                        }
-                        agent.freeEvent(gpa, agent_event);
+                        applyAgentEvent(&transcript, &view_state, &ticker, agent_event);
                     }
                 },
             }
@@ -285,6 +276,24 @@ pub fn run(
 
         try view_state.render(vx.window());
         try vx.render(tty.writer());
+    }
+}
+
+/// Applies one agent event. The transcript takes ownership of the event's
+/// strings, so nothing is freed here; only undelivered events are freed, and
+/// that happens where the send fails.
+fn applyAgentEvent(
+    transcript: *transcripts.Transcript,
+    view_state: *view.root.View,
+    ticker: *Ticker,
+    agent_event: agent.Event,
+) void {
+    switch (agent_event) {
+        .run_start => {
+            if (view_state.setWorking(true)) |tick| ticker.arm(tick);
+        },
+        .run_end => ticker.arm(view_state.setWorking(false)),
+        else => transcript.apply(agent_event),
     }
 }
 
@@ -668,4 +677,40 @@ test "a tick re-arms the ticker through the command the widget returns" {
     ticker.arm(next);
     const posted = try queue.next(.fromSeconds(5));
     try testing.expect(posted.widget.eql(armed.widget));
+}
+
+test "an applied agent event is freed exactly once" {
+    var transcript = transcripts.Transcript.init(testing.allocator);
+    defer transcript.deinit();
+    var editor = editors.Editor.init(testing.allocator);
+    defer editor.deinit();
+    var view_state = view.root.View.init(testing.allocator, testing.io, &transcript, &editor);
+    defer view_state.deinit();
+    var tick_mailbox: TickMailbox = .{ .io = testing.io };
+    var ticker = Ticker.init(testing.io, &tick_mailbox);
+
+    var outbox: agent.Mailbox = .{ .io = testing.io };
+    try testing.expect(outbox.send(.{ .tool_call = .{
+        .id = try testing.allocator.dupe(u8, "call-1"),
+        .name = try testing.allocator.dupe(u8, "bash"),
+        .args_json = try testing.allocator.dupe(u8, "{}"),
+    } }, .instant));
+    try testing.expect(outbox.send(.{ .tool_result = .{
+        .call_id = try testing.allocator.dupe(u8, "call-1"),
+        .display = try testing.allocator.dupe(u8, "exit 0, 0.1s"),
+        .is_error = false,
+    } }, .instant));
+    try testing.expect(outbox.send(.run_start, .instant));
+    try testing.expect(outbox.send(.run_end, .instant));
+
+    // The same path the event loop takes. The transcript takes ownership of the
+    // event strings, so a free here as well would be a double free.
+    var pending = outbox.drain();
+    defer pending.deinit();
+    while (pending.next()) |agent_event| {
+        applyAgentEvent(&transcript, &view_state, &ticker, agent_event);
+    }
+
+    try testing.expectEqual(@as(usize, 1), transcript.items.items.len);
+    try testing.expectEqualStrings("exit 0, 0.1s", transcript.items.items[0].tool.display);
 }
