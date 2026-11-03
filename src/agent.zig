@@ -10,6 +10,14 @@ pub const ToolCall = struct {
     name: []const u8,
     args_json: []const u8,
 
+    pub fn dupe(self: ToolCall, gpa: std.mem.Allocator) error{OutOfMemory}!ToolCall {
+        const id = try gpa.dupe(u8, self.id);
+        errdefer gpa.free(id);
+        const name = try gpa.dupe(u8, self.name);
+        errdefer gpa.free(name);
+        return .{ .id = id, .name = name, .args_json = try gpa.dupe(u8, self.args_json) };
+    }
+
     pub fn deinit(self: ToolCall, gpa: std.mem.Allocator) void {
         gpa.free(self.id);
         gpa.free(self.name);
@@ -227,10 +235,6 @@ pub const Agent = struct {
     }
 
     fn runInner(self: *Agent, prompt: []const u8, sink: Sink) !void {
-        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-
         try self.append(.{ .user = prompt });
 
         var requests: usize = 0;
@@ -289,7 +293,9 @@ pub const Agent = struct {
                     sendNotice(self.gpa, sink, .interrupted, "interrupted");
                     return;
                 }
-                const result = tools.execute(.{ .io = self.io, .abort = &self.abort }, arena, call.name, call.args_json);
+                var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+                defer arena_state.deinit();
+                const result = tools.execute(.{ .io = self.io, .abort = &self.abort }, arena_state.allocator(), call.name, call.args_json);
                 const interrupted = self.abort.isSet();
                 const text = if (interrupted) "aborted by user" else result.text;
                 const details = if (interrupted) "" else result.details_json;
@@ -360,11 +366,7 @@ const Stream = struct {
 
     fn deinit(self: *Stream) void {
         self.text.deinit(self.gpa);
-        for (self.calls.items) |call| {
-            self.gpa.free(call.id);
-            self.gpa.free(call.name);
-            self.gpa.free(call.args_json);
-        }
+        for (self.calls.items) |call| call.deinit(self.gpa);
         self.calls.deinit(self.gpa);
     }
 
@@ -387,17 +389,9 @@ const Stream = struct {
 
     fn onCall(ctx: *anyopaque, call: ToolCall) void {
         const self: *Stream = @ptrCast(@alignCast(ctx));
-        const owned: ToolCall = .{
-            .id = self.gpa.dupe(u8, call.id) catch return,
-            .name = self.gpa.dupe(u8, call.name) catch return,
-            .args_json = self.gpa.dupe(u8, call.args_json) catch return,
-        };
-        self.calls.append(self.gpa, owned) catch return;
-        emit(self.gpa, self.sink, .{ .tool_call = .{
-            .id = self.gpa.dupe(u8, call.id) catch return,
-            .name = self.gpa.dupe(u8, call.name) catch return,
-            .args_json = self.gpa.dupe(u8, call.args_json) catch return,
-        } });
+        const owned = call.dupe(self.gpa) catch return;
+        self.calls.append(self.gpa, owned) catch return owned.deinit(self.gpa);
+        emit(self.gpa, self.sink, .{ .tool_call = call.dupe(self.gpa) catch return });
     }
 
     /// Hands the streamed text to the history.

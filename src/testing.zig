@@ -111,11 +111,7 @@ pub const Scripted = struct {
             .user => |text| .{ .user = try arena.dupe(u8, text) },
             .assistant => |assistant| blk: {
                 const calls = try arena.alloc(agent.ToolCall, assistant.tool_calls.len);
-                for (assistant.tool_calls, calls) |call, *copy| copy.* = .{
-                    .id = try arena.dupe(u8, call.id),
-                    .name = try arena.dupe(u8, call.name),
-                    .args_json = try arena.dupe(u8, call.args_json),
-                };
+                for (assistant.tool_calls, calls) |call, *copy| copy.* = try call.dupe(arena);
                 break :blk .{ .assistant = .{ .text = try arena.dupe(u8, assistant.text), .tool_calls = calls } };
             },
             .tool_result => |result| .{ .tool_result = .{
