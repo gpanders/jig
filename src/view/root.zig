@@ -27,6 +27,9 @@ pub const View = struct {
     follow: bool = true,
     /// Transcript rows drawn last frame; a page is one viewport.
     viewport: u16 = 1,
+    /// The surface drawn last frame, for hit testing. Valid until the next
+    /// frame resets the arena.
+    last: ?vxfw.Surface = null,
     model: []const u8 = "",
     cwd: []const u8 = "",
 
@@ -37,7 +40,7 @@ pub const View = struct {
     pub fn init(
         gpa: std.mem.Allocator,
         io: std.Io,
-        transcript: *const transcripts.Transcript,
+        transcript: *transcripts.Transcript,
         editor: *editors.Editor,
     ) View {
         return .{
@@ -146,6 +149,7 @@ pub const View = struct {
 
     /// Draws one frame into the window.
     pub fn render(self: *View, win: vaxis.Window) !void {
+        self.last = null;
         _ = self.arena.reset(.retain_capacity);
         const arena = self.arena.allocator();
         self.builder.arena = arena;
@@ -169,6 +173,14 @@ pub const View = struct {
         });
         win.hideCursor();
         surface.render(win, self.prompt.widget());
+        self.last = surface;
+    }
+
+    /// Appends the widgets under a point from the last frame, innermost last.
+    pub fn hitTest(self: *View, gpa: std.mem.Allocator, point: vxfw.Point, hits: *std.ArrayList(vxfw.HitResult)) !void {
+        const surface = self.last orelse return;
+        if (point.row >= surface.size.height or point.col >= surface.size.width) return;
+        try surface.hitTest(gpa, hits, point);
     }
 
     /// Starts or stops the spinner and returns the tick it wants next, so the
@@ -375,6 +387,42 @@ test "tool blocks use the state color and a bold name" {
     try testing.expectEqual(@as(u8, 1), draw_state.fixture.style(0, 12).bg.index);
     try testing.expect(draw_state.fixture.style(1, 1).bold);
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(1, arena), " read a.txt"));
+}
+
+test "a click on a tool block expands only that block" {
+    var draw_state: Draw = undefined;
+    try draw_state.init(20, 40);
+    defer draw_state.deinit();
+    const args = "{\"command\":\"echo hi\",\"timeout\":10,\"cwd\":\".\"}";
+    const output = "hi\n[exit code 0, elapsed 1.20s]";
+    draw_state.tool("bash", args, .ok, output, false);
+    draw_state.tool("bash", args, .ok, output, false);
+    try draw_state.redraw();
+
+    var hits: std.ArrayList(vxfw.HitResult) = .empty;
+    defer hits.deinit(testing.allocator);
+    try draw_state.view.hitTest(testing.allocator, .{ .row = 1, .col = 2 }, &hits);
+    try testing.expect(hits.items.len > 0);
+    const target = hits.items[hits.items.len - 1];
+
+    var ctx: vxfw.EventContext = .{
+        .io = testing.io,
+        .alloc = testing.allocator,
+        .phase = .at_target,
+        .cmds = .empty,
+    };
+    defer ctx.cmds.deinit(testing.allocator);
+    try target.widget.handleEvent(&ctx, .{ .mouse = .{
+        .row = 1,
+        .col = 2,
+        .button = .left,
+        .mods = .{},
+        .type = .press,
+    } });
+
+    try testing.expect(ctx.redraw);
+    try testing.expect(draw_state.transcript.items.items[0].tool.expanded);
+    try testing.expect(!draw_state.transcript.items.items[1].tool.expanded);
 }
 
 test "a collapsed bash call shows the command and its status line" {

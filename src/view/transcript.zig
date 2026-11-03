@@ -25,7 +25,7 @@ const Styles = struct {
 
 /// Builds one widget per transcript item for a ListView.
 pub const Builder = struct {
-    transcript: *const transcripts.Transcript,
+    transcript: *transcripts.Transcript,
     arena: std.mem.Allocator,
 
     pub fn source(self: *const Builder) vxfw.ListView.Source {
@@ -34,24 +34,42 @@ pub const Builder = struct {
 
     fn build(ptr: *const anyopaque, index: usize, _: usize) ?vxfw.Widget {
         const self: *const Builder = @ptrCast(@alignCast(ptr));
-        const items = self.transcript.items.items;
-        if (index >= items.len) return null;
+        if (index >= self.transcript.items.items.len) return null;
         const item = self.arena.create(Item) catch return null;
-        item.* = .{ .item = items[index], .separator = index > 0 };
+        item.* = .{ .transcript = self.transcript, .index = index, .separator = index > 0 };
         return item.widget();
     }
 };
 
-/// One item, with the blank row that separates it from the item above.
+/// One item, with the blank row that separates it from the item above. It holds
+/// its place in the transcript, not a copy, so a click can change the item.
 const Item = struct {
-    item: transcripts.Transcript.Item,
+    transcript: *transcripts.Transcript,
+    index: usize,
     separator: bool,
+
+    fn item(self: *const Item) transcripts.Transcript.Item {
+        return self.transcript.items.items[self.index];
+    }
 
     pub fn widget(self: *const Item) vxfw.Widget {
         return .{
             .userdata = @constCast(self),
             .drawFn = typeErasedDrawFn,
+            .eventHandler = typeErasedEventHandler,
         };
+    }
+
+    fn typeErasedEventHandler(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
+        const self: *Item = @ptrCast(@alignCast(ptr));
+        switch (event) {
+            .mouse => |mouse| {
+                if (mouse.type != .press) return;
+                self.transcript.toggleItem(self.index);
+                ctx.consumeAndRedraw();
+            },
+            else => {},
+        }
     }
 
     fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
@@ -61,7 +79,7 @@ const Item = struct {
 
     pub fn draw(self: *const Item, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
         const width = ctx.max.width orelse return vxfw.Surface.empty(self.widget());
-        const content = try contentWidget(self.item, ctx.arena) orelse return vxfw.Surface.empty(self.widget());
+        const content = try contentWidget(self.item(), ctx.arena) orelse return vxfw.Surface.empty(self.widget());
         const surface = try content.draw(ctx.withConstraints(
             .{ .width = width, .height = 0 },
             .{ .width = width, .height = null },
@@ -228,15 +246,18 @@ test "a tool block pads its call line and its result" {
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    const item: transcripts.Transcript.Item = .{ .tool = .{
-        .id = "call",
-        .name = "bash",
-        .args_json = "{\"command\":\"echo hi\",\"cwd\":\".\"}",
+    var owned = transcripts.Transcript.init(testing.allocator);
+    defer owned.deinit();
+    try owned.items.append(testing.allocator, .{ .tool = .{
+        .id = try testing.allocator.dupe(u8, "call"),
+        .name = try testing.allocator.dupe(u8, "bash"),
+        .args_json = try testing.allocator.dupe(u8, "{\"command\":\"echo hi\",\"cwd\":\".\"}"),
         .state = .ok,
-        .text = "hi\n[exit code 0, elapsed 1.23s]",
-    } };
+        .text = try testing.allocator.dupe(u8, "hi\n[exit code 0, elapsed 1.23s]"),
+    } });
+
     const widget = try arena.create(Item);
-    widget.* = .{ .item = item, .separator = false };
+    widget.* = .{ .transcript = &owned, .index = 0, .separator = false };
     const surface = try widget.widget().draw(context(arena, 40));
 
     // One padding row, the call line, the collapsed result and one padding row.
@@ -269,11 +290,14 @@ test "a notice stays on one line" {
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
+    var owned = transcripts.Transcript.init(testing.allocator);
+    defer owned.deinit();
+    try owned.items.append(testing.allocator, .{
+        .notice = .{ .level = .err, .text = try testing.allocator.dupe(u8, "a long message\nsecond line") },
+    });
+
     const widget = try arena.create(Item);
-    widget.* = .{
-        .item = .{ .notice = .{ .level = .err, .text = "a long message\nsecond line" } },
-        .separator = false,
-    };
+    widget.* = .{ .transcript = &owned, .index = 0, .separator = false };
     const surface = try widget.widget().draw(context(arena, 10));
 
     try testing.expectEqual(@as(u16, 1), surface.size.height);

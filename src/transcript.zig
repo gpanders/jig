@@ -25,6 +25,9 @@ pub const Notice = struct {
 pub const Transcript = struct {
     gpa: std.mem.Allocator,
     items: std.ArrayList(Item) = .empty,
+    /// Whether tool calls start expanded. Toggling every call flips this, so
+    /// later calls follow the same choice.
+    expanded_all: bool = false,
 
     pub fn init(gpa: std.mem.Allocator) Transcript {
         return .{ .gpa = gpa };
@@ -43,6 +46,7 @@ pub const Transcript = struct {
                 .id = call.id,
                 .name = call.name,
                 .args_json = call.args_json,
+                .expanded = self.expanded_all,
             } }) catch call.deinit(self.gpa),
             .tool_result => |result| {
                 const item = self.findToolResult(result.call_id);
@@ -84,6 +88,24 @@ pub const Transcript = struct {
             }
         }
         self.items.append(self.gpa, @unionInit(Item, @tagName(tag), text)) catch self.gpa.free(text);
+    }
+
+    /// Expands or collapses every tool call, and makes later calls follow.
+    pub fn toggleExpanded(self: *Transcript) void {
+        self.expanded_all = !self.expanded_all;
+        for (self.items.items) |*item| switch (item.*) {
+            .tool => |*tool| tool.expanded = self.expanded_all,
+            else => {},
+        };
+    }
+
+    /// Expands or collapses one tool call.
+    pub fn toggleItem(self: *Transcript, index: usize) void {
+        if (index >= self.items.items.len) return;
+        switch (self.items.items[index]) {
+            .tool => |*tool| tool.expanded = !tool.expanded,
+            else => {},
+        }
     }
 
     fn findToolResult(self: *Transcript, call_id: []const u8) ?*ToolResult {
@@ -197,4 +219,44 @@ test "a failed result marks the tool failed and notices are kept" {
     try testing.expectEqual(State.failed, transcript.items.items[0].tool.state);
     try testing.expectEqual(@as(usize, 2), transcript.items.items.len);
     try testing.expectEqual(agent.NoticeLevel.interrupted, transcript.items.items[1].notice.level);
+}
+
+test "toggling every tool call flips each block and later calls follow" {
+    const gpa = testing.allocator;
+    var transcript = Transcript.init(gpa);
+    defer transcript.deinit();
+
+    transcript.apply(.{ .tool_call = try makeCall(gpa, "call-1", "bash") });
+    transcript.apply(.{ .tool_call = try makeCall(gpa, "call-2", "read") });
+    try testing.expect(!transcript.items.items[0].tool.expanded);
+    try testing.expect(!transcript.items.items[1].tool.expanded);
+
+    transcript.toggleExpanded();
+    try testing.expect(transcript.items.items[0].tool.expanded);
+    try testing.expect(transcript.items.items[1].tool.expanded);
+
+    transcript.apply(.{ .tool_call = try makeCall(gpa, "call-3", "write") });
+    try testing.expect(transcript.items.items[2].tool.expanded);
+
+    transcript.toggleExpanded();
+    try testing.expect(!transcript.items.items[0].tool.expanded);
+    try testing.expect(!transcript.items.items[2].tool.expanded);
+}
+
+test "toggling one item leaves the others alone" {
+    const gpa = testing.allocator;
+    var transcript = Transcript.init(gpa);
+    defer transcript.deinit();
+
+    transcript.apply(.{ .tool_call = try makeCall(gpa, "call-1", "bash") });
+    transcript.apply(.{ .text_delta = try gpa.dupe(u8, "text") });
+    transcript.apply(.{ .tool_call = try makeCall(gpa, "call-2", "read") });
+
+    transcript.toggleItem(0);
+    try testing.expect(transcript.items.items[0].tool.expanded);
+    try testing.expect(!transcript.items.items[2].tool.expanded);
+
+    transcript.toggleItem(1);
+    try testing.expectEqualStrings("text", transcript.items.items[1].assistant);
+    transcript.toggleItem(9);
 }

@@ -32,6 +32,7 @@ pub const Action = enum {
     page_up,
     page_down,
     insert_newline,
+    toggle_expanded,
 
     const TerminalState = struct {
         working: bool,
@@ -46,6 +47,10 @@ pub const Action = enum {
             }
 
             return if (state.has_text) .clear_prompt else .quit;
+        }
+
+        if (key.matches('o', .{ .ctrl = true })) {
+            return .toggle_expanded;
         }
 
         if (key.matches(vaxis.Key.escape, .{})) {
@@ -271,6 +276,19 @@ pub const Tui = struct {
         }
     }
 
+    /// Hands a click to the widget under the pointer, so a tool block expands.
+    fn click(self: *Tui, mouse: vaxis.Mouse) !void {
+        if (mouse.type != .press or mouse.row < 0 or mouse.col < 0) return;
+        var hits: std.ArrayList(vxfw.HitResult) = .empty;
+        defer hits.deinit(self.gpa);
+        try self.view.hitTest(self.gpa, .{ .row = @intCast(mouse.row), .col = @intCast(mouse.col) }, &hits);
+        const target = hits.getLastOrNull() orelse return;
+        self.ctx.consume_event = false;
+        self.ctx.redraw = false;
+        self.ctx.phase = .at_target;
+        try target.widget.handleEvent(&self.ctx, .{ .mouse = mouse });
+    }
+
     pub fn draw(self: *Tui, win: vaxis.Window) !void {
         try self.view.render(win);
     }
@@ -325,6 +343,7 @@ pub fn run(
                         .clear_prompt => tui.editor.clear(),
                         .submit => try tui.submit(),
                         .insert_newline => try tui.editor.newline(),
+                        .toggle_expanded => tui.transcript.toggleExpanded(),
                         .page_up => tui.view.pageUp(),
                         .page_down => tui.view.pageDown(),
                         .none => try tui.editor.handleKey(key, vx.window().width),
@@ -334,7 +353,7 @@ pub fn run(
                     // TODO: make scroll size/rate configurable
                     .wheel_up => tui.view.scrollUp(3),
                     .wheel_down => tui.view.scrollDown(3),
-                    else => {},
+                    else => try tui.click(mouse),
                 },
                 .winsize => |size| try vx.resize(gpa, tty.writer(), size),
                 .paste => |text| try tui.editor.insertPaste(text),
@@ -456,6 +475,18 @@ test "the key table maps the interrupt and quit keys" {
         .working = false,
         .has_text = false,
     }));
+}
+
+test "ctrl o toggles the expanded state" {
+    for ([_]bool{ false, true }) |working| {
+        try testing.expectEqual(Action.toggle_expanded, Action.forKey(.{
+            .codepoint = 'o',
+            .mods = .{ .ctrl = true },
+        }, .{
+            .working = working,
+            .has_text = true,
+        }));
+    }
 }
 
 test "enter submits only while idle and shift enter inserts a newline" {
