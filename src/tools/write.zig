@@ -23,17 +23,19 @@ pub const Output = struct {
 };
 
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
-    const cwd = std.Io.Dir.cwd();
     const path = args.path.value;
-    if (std.fs.path.dirname(path)) |parent| try cwd.createDirPath(ctx.io, parent);
-    try cwd.writeFile(ctx.io, .{ .sub_path = path, .data = args.content.value });
+    if (path.len > 0 and std.fs.path.isSep(path[path.len - 1])) return error.IsDir;
+    // Opening the parent follows a symlinked directory.
+    var dir = try std.Io.Dir.cwd().createDirPathOpen(ctx.io, std.fs.path.dirname(path) orelse ".", .{});
+    defer dir.close(ctx.io);
+    try dir.writeFile(ctx.io, .{ .sub_path = std.fs.path.basename(path), .data = args.content.value });
 
     const text = try std.fmt.allocPrint(arena, "wrote {d} bytes to {s}", .{ args.content.value.len, path });
     return .{ .text = text };
 }
 const testing = std.testing;
 
-test "write creates parent directories and overwrites" {
+test "write creates parent directories, follows a symlinked parent, overwrites and rejects a directory path" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     const path = try dir.path("a/b/c.txt");
@@ -46,6 +48,13 @@ test "write creates parent directories and overwrites" {
     const overwritten = dir.call("write", .{ .path = path, .content = "yo" });
     try testing.expect(!overwritten.is_error);
     try testing.expectEqualStrings("yo", try dir.read("a/b/c.txt"));
+
+    try dir.tmp.dir.symLink(testing.io, "a", "link", .{ .is_directory = true });
+    const linked = dir.call("write", .{ .path = try dir.path("link/d.txt"), .content = "ok" });
+    try testing.expect(!linked.is_error);
+    try testing.expectEqualStrings("ok", try dir.read("a/d.txt"));
+
+    try testing.expect(dir.call("write", .{ .path = try dir.path("a/e/"), .content = "no" }).is_error);
 }
 
 /// The path being written.
