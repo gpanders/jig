@@ -6,6 +6,7 @@ const std = @import("std");
 const agent = @import("agent.zig");
 const provider = @import("provider.zig");
 const Abort = @import("abort.zig").Abort;
+const expired = @import("abort.zig").expired;
 
 const io = std.testing.io;
 
@@ -158,7 +159,8 @@ pub const EventLog = struct {
             self.collect();
             if (self.count(tag) >= wanted) return;
             self.arrived.waitTimeout(io, deadline) catch |err| switch (err) {
-                error.Timeout => return error.Timeout,
+                // A spurious wakeup also reports a timeout.
+                error.Timeout => if (expired(io, deadline)) return error.Timeout,
                 error.Canceled => unreachable,
             };
         }

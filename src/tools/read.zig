@@ -10,7 +10,8 @@ pub const definition = .{
     \\</file>. OFFSET is the 0-based byte offset of the first byte of that line;
     \\pass it to edit as pos. start and end are 1-based inclusive line numbers.
     \\Output is capped at 2000 lines or 50 KB per call and then names the line to
-    \\continue from. A missing, unreadable or binary file gives
+    \\continue from and how many of the next files were not read. A line that
+    \\cannot fit in one call is cut. A missing, unreadable or binary file gives
     \\<file path="PATH" error="MESSAGE"/> and the other files are still returned.
     ,
     .Args = Args,
@@ -43,10 +44,14 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     var out: std.ArrayList(u8) = .empty;
     var lines: usize = 0;
     var files_read: usize = 0;
-    var capped: ?struct { path: []const u8, line: i64 } = null;
+    var capped: ?struct { path: []const u8, line: i64, cut: ?i64 = null, more: bool = true } = null;
+    var unread: usize = 0;
 
-    for (args.files.items) |spec| {
-        if (capped != null) break;
+    for (args.files.items, 0..) |spec, index| {
+        if (capped != null) {
+            unread = args.files.items.len - index;
+            break;
+        }
 
         const path = spec.path.value;
         const data = cwd.readFileAlloc(ctx.io, path, arena, .limited(tools.max_file_bytes)) catch |err| {
@@ -61,33 +66,64 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
         const first: i64 = if (spec.start) |start| start.value else 1;
         const last: i64 = if (spec.end) |end| end.value else std.math.maxInt(i64);
         var body: std.ArrayList(u8) = .empty;
+        var file_lines: usize = 0;
         var last_emitted: i64 = first;
         var line: i64 = 1;
         var offset: usize = 0;
+        // Room for one line prefix, the file tags and the cap hint, which hold the path.
+        const reserve = 2 * path.len + 160;
         while (offset < data.len and line <= last) : (line += 1) {
             const newline = std.mem.indexOfScalarPos(u8, data, offset, '\n') orelse data.len;
             if (line >= first) {
                 const text = data[offset..newline];
-                const full = lines == tools.max_output_lines or
-                    out.items.len + body.items.len + text.len + 32 > tools.max_output_bytes;
-                if (lines > 0 and full) {
-                    capped = .{ .path = path, .line = line };
+                const used = out.items.len + body.items.len + reserve;
+                const full = lines == tools.max_output_lines or used + text.len > tools.max_output_bytes;
+                var end = text.len;
+                if (full) {
+                    // Cut only a line that would not fit in a call of its own.
+                    const alone = text.len + reserve <= tools.max_output_bytes;
+                    end = tools.max_output_bytes -| used;
+                    if (lines > 0 or alone or end < 1024) {
+                        capped = .{ .path = path, .line = line };
+                        break;
+                    }
+                    while (end > 0 and text[end] & 0xC0 == 0x80) end -= 1;
+                }
+                try body.print(arena, "{d}:{d}| {s}\n", .{ line, offset, text[0..end] });
+                lines += 1;
+                file_lines += 1;
+                last_emitted = line;
+                if (full) {
+                    const more = newline + 1 < data.len and line < last;
+                    capped = .{ .path = path, .line = line + 1, .cut = line, .more = more };
                     break;
                 }
-                try body.print(arena, "{d}:{d}| {s}\n", .{ line, offset, text });
-                lines += 1;
-                last_emitted = line;
             }
             if (newline == data.len) break;
             offset = newline + 1;
         }
 
+        if (file_lines == 0 and capped != null) {
+            unread = args.files.items.len - index - 1;
+            break;
+        }
+        if (file_lines == 0 and first > 1) {
+            const count = std.mem.countScalar(u8, data, '\n') + @intFromBool(data.len > 0 and data[data.len - 1] != '\n');
+            if (first > count) {
+                try out.print(arena, "<file path=\"{s}\" error=\"start {d} is past the last line {d}\"/>\n", .{ path, first, count });
+                continue;
+            }
+        }
         files_read += 1;
         try out.print(arena, "<file path=\"{s}\" start=\"{d}\" end=\"{d}\">\n{s}</file>\n", .{ path, first, last_emitted, body.items });
     }
 
     if (capped) |cap| {
-        try out.print(arena, "[output capped in {s}; continue with start={d}]\n", .{ cap.path, cap.line });
+        try out.print(arena, "[output capped in {s}", .{cap.path});
+        if (cap.cut) |cut| try out.print(arena, "; line {d} was cut", .{cut});
+        if (cap.more) try out.print(arena, "; continue with start={d}", .{cap.line});
+        if (unread > 0) try out.print(arena, "; the next {d} file(s) were not read", .{unread});
+        try out.appendSlice(arena, "]\n");
     }
 
     return .{
@@ -200,6 +236,90 @@ test "read cap names the line to continue from" {
     try testing.expect(std.mem.startsWith(u8, rest.text, rest_header));
     try testing.expect(std.mem.indexOf(u8, rest.text, "[output capped") == null);
     try testing.expect(std.mem.endsWith(u8, rest.text, "\n</file>\n"));
+}
+
+test "read cuts a line longer than the output cap at a character boundary" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    // One ASCII byte first, so the cut can land inside a two-byte character.
+    const long = try dir.arena().alloc(u8, 2 * tools.max_output_bytes + 1);
+    long[0] = 'x';
+    for (0..tools.max_output_bytes) |i| long[1 + 2 * i ..][0..2].* = "\u{e9}".*;
+    const path = try dir.write("long.txt", try std.mem.concat(dir.arena(), u8, &.{ "a\n", long, "\nshort\n" }));
+
+    const result = dir.call("read", .{ .files = &.{.{ .path = path, .start = @as(u32, 2) }} });
+    try testing.expect(!result.is_error);
+    try testing.expect(result.text.len <= tools.max_output_bytes);
+    const header = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" start=\"2\" end=\"2\">\n2:2| x", .{path});
+    try testing.expectStringStartsWith(result.text, header);
+    const cut_line = result.text[header.len..std.mem.indexOf(u8, result.text, "\n</file>").?];
+    try testing.expect(std.unicode.utf8ValidateSlice(cut_line));
+    const hint = try std.fmt.allocPrint(dir.arena(), "[output capped in {s}; line 2 was cut; continue with start=3]\n", .{path});
+    try testing.expectStringEndsWith(result.text, hint);
+}
+
+test "a cut last line ends the output without a line to continue from" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const long = try dir.arena().alloc(u8, 2 * tools.max_output_bytes);
+    @memset(long, 'x');
+    const path = try dir.write("long.txt", long);
+
+    const result = dir.call("read", .{ .files = &.{.{ .path = path }} });
+    try testing.expect(!result.is_error);
+    const hint = try std.fmt.allocPrint(dir.arena(), "[output capped in {s}; line 1 was cut]\n", .{path});
+    try testing.expectStringEndsWith(result.text, hint);
+}
+
+test "a capped call says how many files it did not read" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const long = try dir.arena().alloc(u8, 2 * tools.max_output_bytes);
+    @memset(long, 'x');
+    const first = try dir.write("long.txt", long);
+    const second = try dir.write("b.txt", "b\n");
+
+    const result = dir.call("read", .{ .files = &.{ .{ .path = first }, .{ .path = second }, .{ .path = second } } });
+    try testing.expect(!result.is_error);
+    const hint = try std.fmt.allocPrint(dir.arena(), "[output capped in {s}; line 1 was cut; the next 2 file(s) were not read]\n", .{first});
+    try testing.expectStringEndsWith(result.text, hint);
+}
+
+test "an empty line range gives an empty block" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const path = try dir.write("f.txt", "a\nb\nc\nd\n");
+
+    const result = dir.call("read", .{ .files = &.{.{ .path = path, .start = @as(u32, 3), .end = @as(u32, 2) }} });
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" start=\"3\" end=\"3\">\n</file>\n", .{path}), result.text);
+}
+
+test "the output stays within the cap when the path is long" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const name: [200]u8 = @splat('d');
+    const row: [99]u8 = @splat('y');
+    var content: std.ArrayList(u8) = .empty;
+    for (0..1000) |_| try content.appendSlice(dir.arena(), &row ++ "\n");
+    const path = try dir.write(&name ++ "/" ++ &name ++ "/" ++ &name ++ "/f.txt", content.items);
+
+    const result = dir.call("read", .{ .files = &.{ .{ .path = path }, .{ .path = path, .start = @as(u32, 500) } } });
+    try testing.expect(!result.is_error);
+    try testing.expect(std.mem.indexOf(u8, result.text, "[output capped in ") != null);
+    try testing.expect(result.text.len <= tools.max_output_bytes);
+}
+
+test "read reports a start past the end of the file" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const path = try dir.write("f.txt", "a\nb\nc\n");
+
+    const result = dir.call("read", .{ .files = &.{.{ .path = path, .start = @as(u32, 4) }} });
+    try testing.expect(!result.is_error);
+    const block = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" error=\"start 4 is past the last line 3\"/>\n", .{path});
+    try testing.expectEqualStrings(block, result.text);
+    try testing.expectEqualStrings("{\"files\":0,\"lines\":0}", result.details_json);
 }
 
 test "read keeps good files when one file is missing" {

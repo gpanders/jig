@@ -18,13 +18,29 @@ pub const Abort = struct {
         self.event.reset();
     }
 
-    /// Returns true when the signal is set, false when the timeout expired first.
+    /// Returns true when the signal is set, false when the timeout expired or the
+    /// wait was canceled first.
     pub fn wait(self: *const Abort, io: std.Io, timeout: std.Io.Timeout) bool {
         const event = @constCast(&self.event);
-        event.waitTimeout(io, timeout) catch return event.isSet();
-        return true;
+        const deadline = timeout.toDeadline(io);
+        while (true) {
+            event.waitTimeout(io, deadline) catch |err| switch (err) {
+                error.Canceled => return event.isSet(),
+                // A spurious wakeup also reports a timeout.
+                error.Timeout => if (expired(io, deadline)) return event.isSet() else continue,
+            };
+            return true;
+        }
     }
 };
+
+/// Whether `deadline` has passed. It must be `.none`, which never expires, or a
+/// `.deadline` value from `Timeout.toDeadline`.
+pub fn expired(io: std.Io, deadline: std.Io.Timeout) bool {
+    std.debug.assert(deadline != .duration);
+    const left = deadline.toDurationFromNow(io) orelse return false;
+    return left.raw.nanoseconds <= 0;
+}
 
 const testing = std.testing;
 
