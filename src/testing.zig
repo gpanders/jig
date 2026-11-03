@@ -122,28 +122,29 @@ pub const Scripted = struct {
     }
 };
 
-/// Receives agent events on the test thread and keeps them in arrival order.
-/// Do not move it after `init`.
+/// Receives agent events and keeps them in arrival order. The test thread reads
+/// `events`, which `collect` fills. Do not move it after `init`.
 pub const EventLog = struct {
-    mailbox: agent.Mailbox,
+    mutex: std.Io.Mutex = .init,
+    incoming: std.ArrayList(agent.Event) = .empty,
     events: std.ArrayList(agent.Event) = .empty,
     arrived: std.Io.Event = .unset,
 
     pub const Tag = std.meta.Tag(agent.Event);
 
     pub fn init(self: *EventLog) void {
-        self.* = .{ .mailbox = .init(io) };
-        self.mailbox.wake = .{ .ctx = self, .notify = notify };
+        self.* = .{};
     }
 
     pub fn deinit(self: *EventLog) void {
         self.collect();
         for (self.events.items) |event| event.deinit(std.testing.allocator);
         self.events.deinit(std.testing.allocator);
+        self.incoming.deinit(std.testing.allocator);
     }
 
     pub fn sink(self: *EventLog) agent.Sink {
-        return &self.mailbox;
+        return .{ .ctx = self, .sendFn = send };
     }
 
     /// Waits until `count` events with `tag` have arrived in total.
@@ -187,16 +188,23 @@ pub const EventLog = struct {
 
     /// Takes the events that arrived since the last collect.
     pub fn collect(self: *EventLog) void {
-        var pending = self.mailbox.drain();
-        defer pending.deinit();
-        while (pending.next()) |event| {
-            self.events.append(std.testing.allocator, event) catch event.deinit(std.testing.allocator);
-        }
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.events.appendSlice(std.testing.allocator, self.incoming.items) catch {
+            for (self.incoming.items) |event| event.deinit(std.testing.allocator);
+        };
+        self.incoming.clearRetainingCapacity();
     }
 
-    fn notify(ctx: *const anyopaque) void {
-        const self: *EventLog = @ptrCast(@alignCast(@constCast(ctx)));
+    fn send(ctx: *anyopaque, event: agent.Event) bool {
+        const self: *EventLog = @ptrCast(@alignCast(ctx));
+        {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            self.incoming.append(std.testing.allocator, event) catch return false;
+        }
         self.arrived.set(io);
+        return true;
     }
 };
 

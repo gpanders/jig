@@ -3,7 +3,6 @@ const std = @import("std");
 const provider = @import("provider.zig");
 const tools = @import("tools.zig");
 const Abort = @import("abort.zig").Abort;
-const mailbox = @import("mailbox.zig");
 
 pub const ToolCall = struct {
     id: []const u8,
@@ -86,65 +85,71 @@ pub const Event = union(enum) {
     }
 };
 
-/// Messages the agent sends to the UI. A run streams one event per delta, so the
-/// queue holds a burst while the UI catches up. A producer waits when it is
-/// full, and gives up when the mailbox closes. The receiver owns every string in
-/// an event and frees it.
-pub const Mailbox = mailbox.Mailbox(Event, 1024);
-/// The send side of the mailbox. The agent only sends; the UI drains it.
-pub const Sink = *Mailbox;
+/// Where the agent sends its events. `send` may block while the receiver
+/// catches up. It takes ownership of the event and returns true, or returns
+/// false when the receiver is gone, and then the agent frees the event.
+pub const Sink = struct {
+    ctx: *anyopaque,
+    sendFn: *const fn (ctx: *anyopaque, event: Event) bool,
+
+    pub fn send(self: Sink, event: Event) bool {
+        return self.sendFn(self.ctx, event);
+    }
+};
 
 /// Safety cap for one user prompt.
 pub const max_requests = 50;
 
-/// Work queued for the agent thread. Several prompts can wait, and the type
-/// widens to a command union when steering arrives.
-pub const Prompts = mailbox.Mailbox([]const u8, 8);
+/// How many prompts can wait while the agent is busy.
+pub const max_queued = 8;
 
 pub const Agent = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     provider: provider.Provider,
-    /// Where the agent sends its events. The UI owns the mailbox and drains it.
     sink: Sink,
     system_prompt: []const u8,
     history: std.ArrayList(Message) = .empty,
     abort: Abort = .{},
-    prompts: Prompts,
-    /// Guards `work` and `stopping`, which the mailbox wake callback sets.
+    prompts: std.Io.Queue([]const u8),
+    prompt_buffer: [max_queued][]const u8,
+    /// Guards `stopping` and the abort reset, so a stop cannot fall between
+    /// the reset and the check.
     mutex: std.Io.Mutex = .init,
-    condition: std.Io.Condition = .init,
-    work: bool = false,
     stopping: bool = false,
     thread: ?std.Thread = null,
 
+    /// Do not move the agent after `init`: the prompt queue points into it.
     pub fn init(
+        self: *Agent,
         gpa: std.mem.Allocator,
         io: std.Io,
         streamer: provider.Provider,
         sink: Sink,
         system_prompt: []const u8,
-    ) Agent {
-        return .{
+    ) void {
+        self.* = .{
             .gpa = gpa,
             .io = io,
             .provider = streamer,
             .sink = sink,
             .system_prompt = system_prompt,
-            .prompts = .{ .io = io },
+            .prompts = undefined,
+            .prompt_buffer = undefined,
         };
+        self.prompts = .init(&self.prompt_buffer);
     }
 
     /// Starts the thread that runs queued prompts.
     pub fn start(self: *Agent) !void {
-        self.prompts.wake = .{ .ctx = self, .notify = wake };
         self.thread = try std.Thread.spawn(.{}, threadMain, .{self});
     }
 
-    /// Queues a prompt. Returns false when the queue is full; the caller keeps
-    /// ownership of the string in that case.
+    /// Queues a prompt. Returns false when the queue is full or the agent has
+    /// stopped; the caller keeps ownership of the string in that case.
     pub fn submit(self: *Agent, prompt: []const u8) bool {
-        return self.prompts.send(prompt, .instant);
+        const queued = self.prompts.putUncancelable(self.io, &.{prompt}, 0) catch return false;
+        return queued == 1;
     }
 
     /// Asks the running prompt to stop.
@@ -152,22 +157,23 @@ pub const Agent = struct {
         self.abort.set(self.io);
     }
 
-    /// Stops the thread and frees a prompt that never ran.
+    /// Stops the thread and frees the prompts that never ran.
     pub fn stop(self: *Agent) void {
-        self.abort.set(self.io);
-        self.prompts.close();
         {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             self.stopping = true;
-            self.condition.signal(self.io);
+            self.abort.set(self.io);
         }
+        self.prompts.close(self.io);
         if (self.thread) |thread| thread.join();
         self.thread = null;
 
-        var pending = self.prompts.drain();
-        defer pending.deinit();
-        while (pending.next()) |prompt| self.gpa.free(prompt);
+        var prompt: [1][]const u8 = undefined;
+        while (self.prompts.getUncancelable(self.io, &prompt, 0)) |got| {
+            if (got == 0) break;
+            self.gpa.free(prompt[0]);
+        } else |_| {}
     }
 
     pub fn deinit(self: *Agent) void {
@@ -176,62 +182,37 @@ pub const Agent = struct {
         self.history.deinit(self.gpa);
     }
 
-    /// Wakes the thread when a prompt arrives. A dropped wake is harmless: the
-    /// thread checks the queue before it waits.
-    fn wake(ctx: *const anyopaque) void {
-        const self: *Agent = @ptrCast(@alignCast(@constCast(ctx)));
+    /// Clears the abort for the next prompt. Returns false once the agent stops.
+    fn startPrompt(self: *Agent) bool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        self.work = true;
-        self.condition.signal(self.io);
+        if (self.stopping) return false;
+        self.abort.reset();
+        return true;
     }
 
     fn threadMain(self: *Agent) void {
         var running = false;
-        while (true) {
-            {
-                self.mutex.lockUncancelable(self.io);
-                defer self.mutex.unlock(self.io);
-                while (!self.work and !self.stopping and self.prompts.count() == 0) {
-                    self.condition.waitUncancelable(self.io, &self.mutex);
-                }
-                if (self.stopping) return;
-                self.work = false;
+        var prompt: [1][]const u8 = undefined;
+        // Idle only when nothing is queued, so the UI does not flicker between queued prompts.
+        while (self.prompts.getUncancelable(self.io, &prompt, @intFromBool(!running))) |got| {
+            if (got == 0) {
+                emit(self.gpa, self.sink, .run_end);
+                running = false;
+                continue;
             }
-
-            // Collect the batch first: draining holds the mailbox lock, and a
-            // prompt must not run under it.
-            var batch: std.ArrayList([]const u8) = .empty;
-            defer batch.deinit(self.gpa);
-            {
-                var pending = self.prompts.drain();
-                defer pending.deinit();
-                while (pending.next()) |prompt| {
-                    batch.append(self.gpa, prompt) catch self.gpa.free(prompt);
-                }
+            defer self.gpa.free(prompt[0]);
+            // Each prompt starts with a clear abort, so an interrupt that lands as
+            // one prompt ends does not reach the next.
+            if (!self.startPrompt()) continue;
+            // The UI allows an interrupt after run_start, so the reset comes first.
+            if (!running) {
+                emit(self.gpa, self.sink, .run_start);
+                running = true;
             }
-
-            for (batch.items, 0..) |prompt, index| {
-                if (!running) {
-                    emit(self.gpa, self.sink, .run_start);
-                    running = true;
-                }
-                self.runOnce(prompt, self.sink);
-                self.gpa.free(prompt);
-                // Idle only when this was the last prompt and nothing arrived
-                // meanwhile, so the UI does not flicker between queued prompts.
-                if (index + 1 == batch.items.len and self.prompts.count() == 0) {
-                    emit(self.gpa, self.sink, .run_end);
-                    running = false;
-                }
-            }
-        }
-    }
-
-    /// Runs one prompt: every failure becomes a notice event.
-    fn runOnce(self: *Agent, prompt: []const u8, sink: Sink) void {
-        self.abort.reset();
-        self.runInner(prompt, sink) catch |err| sendNotice(self.gpa, sink, .err, @errorName(err));
+            self.runInner(prompt[0], self.sink) catch |err| sendNotice(self.gpa, self.sink, .err, @errorName(err));
+        } else |_| {}
+        if (running) emit(self.gpa, self.sink, .run_end);
     }
 
     fn runInner(self: *Agent, prompt: []const u8, sink: Sink) !void {
@@ -358,9 +339,8 @@ fn sendNotice(gpa: std.mem.Allocator, sink: Sink, level: NoticeLevel, text: []co
     emit(gpa, sink, .{ .notice = .{ .level = level, .text = copy } });
 }
 
-/// Hands an event to the UI and frees it when the mailbox refuses it.
 fn emit(gpa: std.mem.Allocator, sink: Sink, event: Event) void {
-    if (!sink.send(event, .forever)) event.deinit(gpa);
+    if (!sink.send(event)) event.deinit(gpa);
 }
 
 /// Collects the streamed answer and forwards every delta to the sink.
@@ -427,7 +407,7 @@ const Harness = struct {
     fn init(self: *Harness, steps: []const Scripted.Step) !void {
         self.log.init();
         self.script = .init(steps);
-        self.agent = .init(testing.allocator, testing.io, self.script.asProvider(), self.log.sink(), "system");
+        self.agent.init(testing.allocator, testing.io, self.script.asProvider(), self.log.sink(), "system");
         try self.agent.start();
     }
 
@@ -847,12 +827,25 @@ test "a full queue refuses a prompt and stopping frees the queued ones" {
     var script: Scripted = .init(&.{});
     defer script.deinit();
     // Never started, so nothing takes prompts off the queue.
-    var agent: Agent = .init(testing.allocator, testing.io, script.asProvider(), log.sink(), "system");
+    var agent: Agent = undefined;
+    agent.init(testing.allocator, testing.io, script.asProvider(), log.sink(), "system");
     defer agent.deinit();
 
     var queued: usize = 0;
     while (helpers.submit(&agent, "queued")) : (queued += 1) {} else |err| try testing.expectEqual(error.QueueFull, err);
-    try testing.expect(queued > 0);
+    try testing.expectEqual(max_queued, queued);
+}
+
+test "stopping the agent drops the queued prompts" {
+    var harness: Harness = undefined;
+    try harness.init(&.{.{ .text = &.{"a"}, .wait_for_abort = true }});
+    defer harness.deinit();
+
+    try helpers.submit(&harness.agent, "first");
+    try helpers.submit(&harness.agent, "second");
+    try harness.log.waitFor(.text_delta, 1);
+    harness.agent.stop();
+    try testing.expectEqual(@as(usize, 1), harness.script.requests.items.len);
 }
 
 test "stopping the agent during a run ends the run" {

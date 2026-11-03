@@ -10,7 +10,6 @@ const Provider = @import("provider.zig").Provider;
 const tools = @import("tools.zig");
 const transcripts = @import("transcript.zig");
 const view = @import("view.zig");
-const mailbox = @import("mailbox.zig");
 
 pub const Event = union(enum) {
     key_press: vaxis.Key,
@@ -19,9 +18,14 @@ pub const Event = union(enum) {
     paste: []const u8,
     paste_start,
     paste_end,
-    /// A thread queued work in a mailbox; drain it before the next frame.
-    wake,
+    /// An agent event. The TUI frees it.
+    agent: agent.Event,
+    /// The timer of this widget expired.
+    tick: vxfw.Widget,
 };
+
+/// The one queue the TUI reads: input, agent events and timers all arrive here.
+pub const Queue = vaxis.Queue(Event, 512);
 
 pub const Action = enum {
     none,
@@ -124,7 +128,7 @@ const PasteBuffer = struct {
     }
 };
 
-/// Owns the TUI state: the transcript, the editor, the widgets, the ticker and
+/// Owns the TUI state: the transcript, the editor, the widgets, the timers and
 /// the agent. The terminal and the event loop stay in `run`, so a test can build
 /// one of these without a pty.
 ///
@@ -138,9 +142,8 @@ pub const Tui = struct {
     editor: editors.Editor,
     view: view.root.View,
     paste: PasteBuffer,
-    ticker: Ticker,
-    tick_mailbox: TickMailbox,
-    agent_mailbox: agent.Mailbox,
+    queue: *Queue,
+    timers: Timers,
     agent_state: agent.Agent,
     ctx: vxfw.EventContext,
 
@@ -148,6 +151,7 @@ pub const Tui = struct {
         self: *Tui,
         gpa: std.mem.Allocator,
         io: std.Io,
+        queue: *Queue,
         provider: Provider,
         // TODO: `model` should not be owned by Tui.init, likely not `cwd`
         // either (these are both state of the core, not the TUI, so these
@@ -165,10 +169,9 @@ pub const Tui = struct {
         self.view.model = model;
         self.view.cwd = cwd;
         self.paste = PasteBuffer.init(gpa);
-        self.tick_mailbox = .{ .io = io };
-        self.ticker = Ticker.init(io, &self.tick_mailbox);
-        self.agent_mailbox = .{ .io = io };
-        self.agent_state = .init(gpa, io, provider, &self.agent_mailbox, system_prompt);
+        self.queue = queue;
+        self.timers = .init(gpa, io, queue);
+        self.agent_state.init(gpa, io, provider, .{ .ctx = queue, .sendFn = sendAgentEvent }, system_prompt);
         self.ctx = .{
             .io = io,
             .alloc = gpa,
@@ -180,95 +183,116 @@ pub const Tui = struct {
         };
     }
 
+    /// Closes the queue, stops the threads and frees the events nobody read.
     pub fn deinit(self: *Tui) void {
-        self.stop();
-        self.ctx.cmds.deinit(self.gpa);
+        // The threads wait while the queue is full, so it closes before they are joined.
+        self.queue.close(error.Closed);
         self.agent_state.deinit();
-        self.tick_mailbox.close();
-        self.agent_mailbox.close();
+        self.timers.deinit();
+        while (self.queue.tryPop() catch null) |event| switch (event) {
+            .agent => |unread| unread.deinit(self.gpa),
+            else => {},
+        };
+        self.ctx.cmds.deinit(self.gpa);
         self.paste.deinit();
         self.view.deinit();
         self.editor.deinit();
         self.transcript.deinit();
     }
 
-    /// Wakes both mailboxes into the loop and starts the agent and ticker threads.
-    pub fn start(self: *Tui, loop: *vaxis.Loop(Event)) !void {
-        self.agent_mailbox.wake = .{ .ctx = loop, .notify = wake };
-        self.tick_mailbox.wake = .{ .ctx = loop, .notify = wake };
+    /// Starts the agent and timer threads.
+    pub fn start(self: *Tui) !void {
         try self.agent_state.start();
-        try self.ticker.start();
+        try self.timers.start();
     }
 
-    /// Wakes the loop after a thread queues a message. A dropped wake is harmless:
-    /// the next message wakes the loop again.
-    fn wake(ctx: *const anyopaque) void {
-        const loop: *vaxis.Loop(Event) = @ptrCast(@alignCast(@constCast(ctx)));
-        _ = loop.tryPostEvent(.wake) catch {};
+    fn sendAgentEvent(ctx: *anyopaque, event: agent.Event) bool {
+        const queue: *Queue = @ptrCast(@alignCast(ctx));
+        queue.push(.{ .agent = event }) catch return false;
+        return true;
     }
 
-    /// Stops the threads and frees events that were never applied.
-    pub fn stop(self: *Tui) void {
-        self.agent_state.stop();
-        self.ticker.stop();
-        var pending = self.agent_mailbox.drain();
-        defer pending.deinit();
-        while (pending.next()) |event| event.deinit(self.gpa);
-    }
-
-    pub fn interrupt(self: *Tui) void {
-        self.agent_state.interrupt();
-    }
-
-    /// Drain events posted to the TUI's mailboxes.
-    pub fn drainEvents(self: *Tui) !void {
-        var agent_events = self.agent_mailbox.drain();
-        defer agent_events.deinit();
-        while (agent_events.next()) |event| switch (event) {
-            // The agent reports when it picks work up and when it runs out, so
-            // the spinner follows the run and not the submit.
-            .run_start => {
-                if (self.view.setWorking(true)) |tick| self.ticker.arm(tick);
+    /// Applies one event. Returns false when the user quits. A resize is the
+    /// caller's, because it needs the terminal.
+    pub fn handle(self: *Tui, event: Event, width: u16) !bool {
+        // vaxis sends a bracketed paste as paste_start, one key per character and
+        // paste_end. Collect it so the paste is one insert and never reaches the
+        // key action table, where an Enter inside it would submit the prompt.
+        if (try self.paste.handle(event, &self.editor)) return true;
+        switch (event) {
+            .key_press => |key| {
+                const action = Action.forKey(key, .{
+                    .working = self.view.working,
+                    .has_text = !self.editor.isEmpty(),
+                });
+                switch (action) {
+                    .quit => return false,
+                    .interrupt => self.agent_state.interrupt(),
+                    .clear_prompt => self.editor.clear(),
+                    .submit => try self.submit(),
+                    .insert_newline => try self.editor.newline(),
+                    .toggle_expanded => self.transcript.toggleExpanded(),
+                    .page_up => self.view.pageUp(),
+                    .page_down => self.view.pageDown(),
+                    .none => try self.editor.handleKey(key, width),
+                }
             },
-            .run_end => self.ticker.arm(self.view.setWorking(false)),
-            .text_delta,
-            .thinking_delta,
-            .tool_call,
-            .tool_result,
-            .notice,
-            => self.transcript.apply(event),
-        };
-
-        var ticks = self.tick_mailbox.drain();
-        defer ticks.deinit();
-        while (ticks.next()) |tick| {
-            self.ctx.consume_event = false;
-            self.ctx.redraw = true;
-            self.ctx.phase = .at_target;
-            try tick.widget.handleEvent(&self.ctx, .tick);
+            .mouse => |mouse| switch (mouse.button) {
+                // TODO: make scroll size/rate configurable
+                .wheel_up => self.view.scrollUp(3),
+                .wheel_down => self.view.scrollDown(3),
+                else => try self.click(mouse),
+            },
+            .paste => |text| try self.editor.insertPaste(text),
+            .winsize, .paste_start, .paste_end => {},
+            .agent => |update| switch (update) {
+                // The agent reports when it picks work up and when it runs out, so
+                // the spinner follows the run and not the submit.
+                .run_start => if (self.view.setWorking(true)) |tick| try self.timers.arm(tick),
+                .run_end => _ = self.view.setWorking(false),
+                .text_delta,
+                .thinking_delta,
+                .tool_call,
+                .tool_result,
+                .notice,
+                => self.transcript.apply(update),
+            },
+            .tick => |widget| {
+                self.ctx.consume_event = false;
+                self.ctx.redraw = true;
+                self.ctx.phase = .at_target;
+                try widget.handleEvent(&self.ctx, .tick);
+                try self.runCommands();
+            },
         }
+        return true;
+    }
 
+    fn runCommands(self: *Tui) !void {
+        defer self.ctx.cmds.clearRetainingCapacity();
         for (self.ctx.cmds.items) |command| switch (command) {
-            .tick => |next| self.ticker.arm(next),
+            .tick => |next| try self.timers.arm(next),
             else => {},
         };
-
-        self.ctx.cmds.clearRetainingCapacity();
     }
 
     /// Sends the prompt in the editor to the agent, or reports why not.
     pub fn submit(self: *Tui) !void {
         if (self.editor.isEmpty()) return;
         const prompt = try self.editor.take();
+        // The transcript shows the text the agent receives. Copy it first: the
+        // agent can run the prompt and free it before `submit` returns.
+        const user = self.gpa.dupe(u8, prompt) catch |err| {
+            self.gpa.free(prompt);
+            return err;
+        };
         if (self.agent_state.submit(prompt)) {
-            // The transcript shows the text the agent receives.
-            const user = try self.gpa.dupe(u8, prompt);
             errdefer self.gpa.free(user);
-
             try self.transcript.items.append(self.gpa, .{ .user = user });
             self.view.toBottom();
         } else {
             self.gpa.free(prompt);
+            self.gpa.free(user);
             const notice = try self.gpa.dupe(u8, "the agent is busy; the prompt was dropped");
             errdefer self.gpa.free(notice);
 
@@ -288,6 +312,7 @@ pub const Tui = struct {
         self.ctx.redraw = false;
         self.ctx.phase = .at_target;
         try target.widget.handleEvent(&self.ctx, .{ .mouse = mouse });
+        try self.runCommands();
     }
 
     pub fn draw(self: *Tui, win: vaxis.Window) !void {
@@ -321,124 +346,93 @@ pub fn run(
     try vx.queryTerminal(tty.writer(), .fromSeconds(1));
 
     var tui: Tui = undefined;
-    tui.init(gpa, io, provider, model, cwd, system_prompt);
+    tui.init(gpa, io, &loop.queue, provider, model, cwd, system_prompt);
     defer tui.deinit();
-    try tui.start(&loop);
+    try tui.start();
 
     while (true) {
-        const event = try loop.nextEvent();
-        // vaxis sends a bracketed paste as paste_start, one key per character and
-        // paste_end. Collect it so the paste is one insert and never reaches the
-        // key action table, where an Enter inside it would submit the prompt.
-        if (!try tui.paste.handle(event, &tui.editor)) {
-            switch (event) {
-                .key_press => |key| {
-                    const action = Action.forKey(key, .{
-                        .working = tui.view.working,
-                        .has_text = !tui.editor.isEmpty(),
-                    });
-
-                    switch (action) {
-                        .quit => return,
-                        .interrupt => tui.interrupt(),
-                        .clear_prompt => tui.editor.clear(),
-                        .submit => try tui.submit(),
-                        .insert_newline => try tui.editor.newline(),
-                        .toggle_expanded => tui.transcript.toggleExpanded(),
-                        .page_up => tui.view.pageUp(),
-                        .page_down => tui.view.pageDown(),
-                        .none => try tui.editor.handleKey(key, vx.window().width),
-                    }
-                },
-                .mouse => |mouse| switch (mouse.button) {
-                    // TODO: make scroll size/rate configurable
-                    .wheel_up => tui.view.scrollUp(3),
-                    .wheel_down => tui.view.scrollDown(3),
-                    else => try tui.click(mouse),
-                },
-                .winsize => |size| try vx.resize(gpa, tty.writer(), size),
-                .paste => |text| try tui.editor.insertPaste(text),
-                .paste_start, .paste_end => {}, // Handled by paste.handle
-                .wake => try tui.drainEvents(),
-            }
-        }
+        // Apply every queued event, then draw once.
+        var next: ?Event = try loop.nextEvent();
+        while (next) |event| : (next = try loop.tryEvent()) switch (event) {
+            .winsize => |size| try vx.resize(gpa, tty.writer(), size),
+            else => if (!try tui.handle(event, vx.window().width)) return,
+        };
 
         // One redraw when the paste ends instead of one per pasted character.
-        if (tui.paste.active) {
-            continue;
-        }
+        if (tui.paste.active) continue;
 
         try tui.draw(vx.window());
         try vx.render(tty.writer());
     }
 }
-/// One tick is enough: a newer deadline replaces an undelivered tick.
-const TickMailbox = mailbox.Mailbox(vxfw.Tick, 1);
 
-const Ticker = struct {
+/// Posts a `.tick` event when the deadline of a widget's timer passes. A
+/// widget has at most one timer: arming it again moves the deadline.
+const Timers = struct {
+    gpa: std.mem.Allocator,
     io: std.Io,
-    sink: *TickMailbox,
-    tick: ?vxfw.Tick = null,
+    queue: *Queue,
+    armed: std.ArrayList(vxfw.Tick) = .empty,
     mutex: std.Io.Mutex = .init,
-    condition: std.Io.Condition = .init,
+    changed: std.Io.Condition = .init,
     stopping: bool = false,
     thread: ?std.Thread = null,
 
-    fn init(io: std.Io, sink: *TickMailbox) Ticker {
-        return .{ .io = io, .sink = sink };
+    fn init(gpa: std.mem.Allocator, io: std.Io, queue: *Queue) Timers {
+        return .{ .gpa = gpa, .io = io, .queue = queue };
     }
 
-    fn run(self: *Ticker) void {
-        while (true) {
-            const tick = tick: {
-                self.mutex.lockUncancelable(self.io);
-                defer self.mutex.unlock(self.io);
-                if (self.stopping) return;
-
-                const timeout: std.Io.Timeout = if (self.tick) |armed| timeout: {
-                    const now = std.Io.Timestamp.now(self.io, .awake);
-                    const remaining = now.durationTo(armed.deadline);
-                    if (remaining.nanoseconds <= 0) break :tick armed;
-                    break :timeout .{ .duration = .{ .raw = remaining, .clock = .awake } };
-                } else .none;
-
-                self.condition.waitTimeout(self.io, &self.mutex, timeout) catch {
-                    const armed = self.tick orelse continue;
-                    const now = std.Io.Timestamp.now(self.io, .awake);
-                    if (now.durationTo(armed.deadline).nanoseconds > 0) continue;
-                    self.tick = null;
-                    break :tick armed;
-                };
-                continue;
-            };
-
-            // Dropped when a tick is already waiting: the next one carries the
-            // newer deadline, and the loop wakes on the one that is queued.
-            _ = self.sink.send(tick, .instant);
-        }
-    }
-
-    fn start(self: *Ticker) !void {
-        self.thread = try std.Thread.spawn(.{}, Ticker.run, .{self});
-    }
-
-    /// Arms the next tick, or parks the thread when there is none.
-    fn arm(self: *Ticker, tick: ?vxfw.Tick) void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        self.tick = tick;
-        self.condition.signal(self.io);
-    }
-
-    fn stop(self: *Ticker) void {
+    /// Stops the thread. Close the queue first if it can be full.
+    fn deinit(self: *Timers) void {
         {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             self.stopping = true;
-            self.condition.signal(self.io);
+            self.changed.signal(self.io);
         }
         if (self.thread) |thread| thread.join();
-        self.thread = null;
+        self.armed.deinit(self.gpa);
+    }
+
+    fn start(self: *Timers) !void {
+        self.thread = try std.Thread.spawn(.{}, threadMain, .{self});
+    }
+
+    fn arm(self: *Timers, tick: vxfw.Tick) !void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (self.armed.items) |*armed| {
+            if (armed.widget.eql(tick.widget)) {
+                armed.deadline = tick.deadline;
+                break;
+            }
+        } else try self.armed.append(self.gpa, tick);
+        self.changed.signal(self.io);
+    }
+
+    fn threadMain(self: *Timers) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        while (!self.stopping) {
+            if (self.armed.items.len == 0) {
+                self.changed.waitUncancelable(self.io, &self.mutex);
+                continue;
+            }
+            var first: usize = 0;
+            for (self.armed.items, 0..) |armed, index| {
+                if (armed.deadline.nanoseconds < self.armed.items[first].deadline.nanoseconds) first = index;
+            }
+            const due = self.armed.items[first];
+            if (std.Io.Timestamp.now(self.io, .awake).durationTo(due.deadline).nanoseconds > 0) {
+                // Wakes early when a timer changes; a spurious wakeup only loops.
+                self.changed.waitTimeout(self.io, &self.mutex, .{ .deadline = .{ .raw = due.deadline, .clock = .awake } }) catch {};
+                continue;
+            }
+            _ = self.armed.swapRemove(first);
+            self.mutex.unlock(self.io);
+            defer self.mutex.lockUncancelable(self.io);
+            self.queue.push(.{ .tick = due.widget }) catch {};
+        }
     }
 };
 
@@ -620,173 +614,113 @@ fn tickIn(ms: u32, widget: vxfw.Widget) vxfw.Tick {
     return .{ .deadline = deadline, .widget = widget };
 }
 
-/// A tick mailbox that signals a condition when a tick arrives, so tests wait
-/// for the wake instead of polling.
-const TickQueue = struct {
-    io: std.Io,
-    mailbox: TickMailbox = undefined,
-    mutex: std.Io.Mutex = .init,
-    condition: std.Io.Condition = .init,
-    arrivals: usize = 0,
+/// Closes a queue after a while, so a test that waits for an event fails and
+/// does not hang.
+const Watchdog = struct {
+    future: std.Io.Future(void),
 
-    fn init(self: *TickQueue) void {
-        self.* = .{ .io = testing.io };
-        self.mailbox = .{ .io = self.io, .wake = .{ .ctx = self, .notify = notify } };
+    fn start(queue: *Queue) !Watchdog {
+        return .{ .future = try testing.io.concurrent(closeLater, .{queue}) };
     }
 
-    fn notify(ctx: *const anyopaque) void {
-        const self: *TickQueue = @ptrCast(@alignCast(@constCast(ctx)));
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        self.arrivals += 1;
-        self.condition.broadcast(self.io);
+    fn stop(self: *Watchdog) void {
+        self.future.cancel(testing.io);
     }
 
-    /// Waits for the next tick, then drains the mailbox.
-    fn next(self: *TickQueue, timeout: std.Io.Duration) !vxfw.Tick {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        while (self.arrivals == 0) {
-            try self.condition.waitTimeout(self.io, &self.mutex, .{
-                .duration = .{ .raw = timeout, .clock = .awake },
-            });
-        }
-        self.arrivals -= 1;
-
-        var pending = self.mailbox.drain();
-        defer pending.deinit();
-        return pending.next() orelse error.NoTick;
-    }
-
-    fn count(self: *TickQueue) usize {
-        return self.mailbox.count();
-    }
-
-    fn idleFor(self: *TickQueue, duration: std.Io.Duration) void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        self.condition.waitTimeout(self.io, &self.mutex, .{
-            .duration = .{ .raw = duration, .clock = .awake },
-        }) catch {};
+    fn closeLater(queue: *Queue) void {
+        testing.io.sleep(.fromSeconds(10), .awake) catch return;
+        queue.close(error.Timeout);
     }
 };
 
-test "the ticker queues the armed tick when its deadline passes" {
-    var widget_state: RearmingWidget = .{};
-    var queue: TickQueue = undefined;
-    queue.init();
-    var ticker = Ticker.init(testing.io, &queue.mailbox);
-    try ticker.start();
-    defer ticker.stop();
+/// Started timers that post into their own queue. Do not move it after `init`.
+const TimerTest = struct {
+    queue: Queue,
+    timers: Timers,
+    watchdog: Watchdog,
 
-    const armed = tickIn(10, widget_state.widget());
-    ticker.arm(armed);
+    fn init(self: *TimerTest) !void {
+        self.queue = .init(testing.io);
+        self.timers = .init(testing.allocator, testing.io, &self.queue);
+        try self.timers.start();
+        self.watchdog = try .start(&self.queue);
+    }
 
-    const posted = try queue.next(.fromSeconds(5));
-    try testing.expect(posted.widget.eql(armed.widget));
-    try testing.expectEqual(armed.deadline.nanoseconds, posted.deadline.nanoseconds);
+    fn deinit(self: *TimerTest) void {
+        self.watchdog.stop();
+        self.queue.close(error.Closed);
+        self.timers.deinit();
+    }
+
+    fn expectTick(self: *TimerTest, widget: vxfw.Widget) !void {
+        const event = try self.queue.pop();
+        try testing.expect(event == .tick and event.tick.eql(widget));
+    }
+};
+
+test "a timer posts a tick for its widget when its deadline passes" {
+    var widget: RearmingWidget = .{};
+    var timers: TimerTest = undefined;
+    try timers.init();
+    defer timers.deinit();
+
+    try timers.timers.arm(tickIn(10, widget.widget()));
+    try timers.expectTick(widget.widget());
 }
 
-test "the ticker queues nothing while it has no armed tick" {
-    var widget_state: RearmingWidget = .{};
-    var queue: TickQueue = undefined;
-    queue.init();
-    var ticker = Ticker.init(testing.io, &queue.mailbox);
-    try ticker.start();
-    defer ticker.stop();
+test "a fired timer does not fire again" {
+    var first: RearmingWidget = .{};
+    var second: RearmingWidget = .{};
+    var timers: TimerTest = undefined;
+    try timers.init();
+    defer timers.deinit();
 
-    queue.idleFor(.fromMilliseconds(40));
-    try testing.expectEqual(@as(usize, 0), queue.count());
-
-    ticker.arm(tickIn(10, widget_state.widget()));
-    _ = try queue.next(.fromSeconds(5));
-
-    ticker.arm(null);
-    queue.idleFor(.fromMilliseconds(40));
-    try testing.expectEqual(@as(usize, 0), queue.count());
+    try timers.timers.arm(tickIn(0, first.widget()));
+    try timers.expectTick(first.widget());
+    try timers.timers.arm(tickIn(20, second.widget()));
+    try timers.expectTick(second.widget());
 }
 
-test "a moved deadline takes effect before the old one expires" {
-    var widget_state: RearmingWidget = .{};
-    var queue: TickQueue = undefined;
-    queue.init();
-    var ticker = Ticker.init(testing.io, &queue.mailbox);
-    try ticker.start();
-    defer ticker.stop();
+test "timers fire in deadline order" {
+    var late: RearmingWidget = .{};
+    var early: RearmingWidget = .{};
+    var timers: TimerTest = undefined;
+    try timers.init();
+    defer timers.deinit();
 
-    ticker.arm(tickIn(10_000, widget_state.widget()));
-    testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
-    ticker.arm(tickIn(10, widget_state.widget()));
-
-    _ = try queue.next(.fromSeconds(5));
+    try timers.timers.arm(tickIn(40, late.widget()));
+    try timers.timers.arm(tickIn(0, early.widget()));
+    try timers.expectTick(early.widget());
+    try timers.expectTick(late.widget());
 }
 
-test "stopping the ticker interrupts a long wait and queues nothing" {
-    var widget_state: RearmingWidget = .{};
-    var queue: TickQueue = undefined;
-    queue.init();
-    var ticker = Ticker.init(testing.io, &queue.mailbox);
-    try ticker.start();
+test "arming a widget again replaces its deadline" {
+    var moved: RearmingWidget = .{};
+    var other: RearmingWidget = .{};
+    var timers: TimerTest = undefined;
+    try timers.init();
+    defer timers.deinit();
 
-    ticker.arm(tickIn(10_000, widget_state.widget()));
-    testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
-    ticker.stop();
-
-    try testing.expectEqual(@as(usize, 0), queue.count());
+    try timers.timers.arm(tickIn(200, moved.widget()));
+    try timers.timers.arm(tickIn(60_000, moved.widget()));
+    try timers.timers.arm(tickIn(400, other.widget()));
+    try timers.expectTick(other.widget());
 }
 
-test "a tick re-arms the ticker through the command the widget returns" {
-    var widget_state: RearmingWidget = .{};
-    var queue: TickQueue = undefined;
-    queue.init();
-    var ticker = Ticker.init(testing.io, &queue.mailbox);
-    try ticker.start();
-    defer ticker.stop();
-
-    var ctx: vxfw.EventContext = .{
-        .io = testing.io,
-        .alloc = testing.allocator,
-        .cmds = .empty,
-    };
-    defer ctx.cmds.deinit(testing.allocator);
-
-    // The path the event loop takes for a tick event.
-    const armed = tickIn(0, widget_state.widget());
-    try armed.widget.handleEvent(&ctx, .tick);
-    try testing.expectEqual(@as(usize, 1), widget_state.calls);
-    try testing.expectEqual(@as(usize, 1), ctx.cmds.items.len);
-
-    const next = ctx.cmds.items[0].tick;
-    try testing.expect(next.deadline.nanoseconds > armed.deadline.nanoseconds);
-
-    ticker.arm(next);
-    const posted = try queue.next(.fromSeconds(5));
-    try testing.expect(posted.widget.eql(armed.widget));
-}
 const Fixture = @import("view/testing.zig").Fixture;
 const Fake = @import("providers/fake.zig").Fake;
+const Scripted = @import("testing.zig").Scripted;
 
-fn setEvent(ctx: *const anyopaque) void {
-    const event: *std.Io.Event = @ptrCast(@alignCast(@constCast(ctx)));
-    event.set(testing.io);
-}
-
-/// Applies agent events until the agent is idle and the transcript ends with `answer`.
-fn applyUntilAnswer(tui: *Tui, arrived: *std.Io.Event, answer: []const u8) !void {
-    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } };
-    const deadline = timeout.toDeadline(testing.io);
+/// Applies queued events until the agent is idle and the transcript ends with `answer`.
+fn applyUntilAnswer(tui: *Tui, answer: []const u8) !void {
+    var watchdog: Watchdog = try .start(tui.queue);
+    defer watchdog.stop();
     while (true) {
-        arrived.reset();
-        try tui.drainEvents();
+        _ = try tui.handle(try tui.queue.pop(), 80);
         const items = tui.transcript.items.items;
         const last = if (items.len > 0) items[items.len - 1] else null;
         const answered = last != null and last.? == .assistant and std.mem.eql(u8, last.?.assistant, answer);
         if (answered and !tui.view.working) return;
-        arrived.waitTimeout(testing.io, deadline) catch |err| switch (err) {
-            // A spurious wakeup also reports a timeout.
-            error.Timeout => if (@import("abort.zig").expired(testing.io, deadline)) return error.Timeout,
-            error.Canceled => unreachable,
-        };
     }
 }
 
@@ -798,16 +732,15 @@ test "the tools prompt shows every tool call as done and then the answer" {
     defer dir.deinit();
 
     var fake: Fake = .{ .io = testing.io, .cwd = dir.root };
+    var queue: Queue = .init(testing.io);
     var tui: Tui = undefined;
-    tui.init(testing.allocator, testing.io, fake.asProvider(), "fake", dir.root, "system");
+    tui.init(testing.allocator, testing.io, &queue, fake.asProvider(), "fake", dir.root, "system");
     defer tui.deinit();
-    var arrived: std.Io.Event = .unset;
-    tui.agent_mailbox.wake = .{ .ctx = &arrived, .notify = setEvent };
-    try tui.agent_state.start();
+    try tui.start();
 
     try tui.editor.insert("tools");
     try tui.submit();
-    try applyUntilAnswer(&tui, &arrived, "done");
+    try applyUntilAnswer(&tui, "done");
     try testing.expectEqualStrings("ho", try dir.read("fake.txt"));
 
     var screen: Fixture = undefined;
@@ -837,4 +770,63 @@ test "the tools prompt shows every tool call as done and then the answer" {
         found += 1;
     }
     try testing.expectEqual(expected.len, found);
+}
+
+test "a tick runs its widget and arms the timer the widget asks for" {
+    var fake: Fake = .{ .io = testing.io, .cwd = "." };
+    var queue: Queue = .init(testing.io);
+    var tui: Tui = undefined;
+    tui.init(testing.allocator, testing.io, &queue, fake.asProvider(), "fake", ".", "system");
+    defer tui.deinit();
+    try tui.start();
+    var watchdog: Watchdog = try .start(&queue);
+    defer watchdog.stop();
+
+    var widget: RearmingWidget = .{};
+    try testing.expect(try tui.handle(.{ .tick = widget.widget() }, 80));
+    try testing.expectEqual(@as(usize, 1), widget.calls);
+    const event = try queue.pop();
+    try testing.expect(event == .tick and event.tick.eql(widget.widget()));
+}
+
+test "closing the TUI while the agent waits for room in the queue frees every event" {
+    const deltas: [2 * 512][]const u8 = @splat("x");
+    var script: Scripted = .init(&.{.{ .text = &deltas }});
+    defer script.deinit();
+    var queue: Queue = .init(testing.io);
+    var tui: Tui = undefined;
+    tui.init(testing.allocator, testing.io, &queue, script.asProvider(), "fake", ".", "system");
+    defer tui.deinit();
+    try tui.start();
+
+    try tui.editor.insert("go");
+    try tui.submit();
+    // A watchdog alive during deinit would close the queue and hide a wrong
+    // shutdown order, so that failure shows as a hang.
+    var watchdog: Watchdog = try .start(&queue);
+    defer watchdog.stop();
+    const first = try queue.pop();
+    try testing.expect(first == .agent and first.agent == .run_start);
+}
+
+test "run_start arms the spinner timer" {
+    var script: Scripted = .init(&.{.{ .text = &.{"a"}, .hold = true }});
+    defer script.deinit();
+    var queue: Queue = .init(testing.io);
+    var tui: Tui = undefined;
+    tui.init(testing.allocator, testing.io, &queue, script.asProvider(), "fake", ".", "system");
+    defer tui.deinit();
+    defer script.release();
+    try tui.start();
+
+    try tui.editor.insert("go");
+    try tui.submit();
+    var watchdog: Watchdog = try .start(&queue);
+    defer watchdog.stop();
+    while (true) {
+        const event = try queue.pop();
+        _ = try tui.handle(event, 80);
+        if (event == .tick) break;
+    }
+    try testing.expect(tui.view.working);
 }
