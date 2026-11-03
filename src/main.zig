@@ -88,7 +88,6 @@ test {
     _ = @import("agent.zig");
     _ = @import("editor.zig");
     _ = @import("mailbox.zig");
-    _ = @import("providers/fake.zig");
     _ = @import("tools.zig");
     _ = @import("tools/bash.zig");
     _ = @import("tools/edit.zig");

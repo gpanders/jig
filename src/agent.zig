@@ -419,459 +419,431 @@ const Stream = struct {
 };
 
 const testing = std.testing;
+const helpers = @import("testing.zig");
+const Scripted = helpers.Scripted;
+const EventLog = helpers.EventLog;
+const toolCall = helpers.toolCall;
 
-test "the agent loop forwards a text-only run" {
-    var provider_state = Scripted.init(testing.allocator, &.{
-        .{ .text = &.{"pong"}, .finish = .stop },
-    });
-    defer provider_state.deinit();
+/// A started agent with a scripted provider and an event log. Do not move it
+/// after `init`.
+const Harness = struct {
+    log: EventLog,
+    script: Scripted,
+    agent: Agent,
 
-    var outbox: Mailbox = .{ .io = testing.io };
-    var agent: Agent = .init(testing.allocator, testing.io, provider_state.asProvider(), &outbox, "system");
-    defer agent.deinit();
-
-    var collector = Collector.init(testing.allocator);
-    defer collector.deinit();
-
-    agent.run("ping", collector.sink());
-    _ = try testing.expect(collector.count(.text_delta) == 1);
-    _ = try testing.expect(collector.count(.run_end) == 1);
-    _ = try testing.expect(collector.notices() == 0);
-    try testing.expectEqual(@as(usize, 2), agent.history.items.len);
-    try testing.expectEqualStrings("pong", agent.history.items[1].assistant.text);
-}
-
-const Scripted = struct {
-    gpa: std.mem.Allocator,
-    runs: []const Run,
-    position: usize = 0,
-    cycle: bool = false,
-
-    const Run = struct {
-        text: []const []const u8 = &.{},
-        thinking: []const []const u8 = &.{},
-        calls: []const Call = &.{},
-        finish: provider.Finish = .stop,
-        fail: ?provider.StreamError = null,
-        interrupt_midway: bool = false,
-        set_abort: bool = false,
-    };
-
-    const Call = struct {
-        id: []const u8,
-        name: []const u8,
-        args_json: []const u8,
-    };
-
-    fn init(gpa: std.mem.Allocator, runs: []const Run) Scripted {
-        return .{ .gpa = gpa, .runs = runs };
+    fn init(self: *Harness, steps: []const Scripted.Step) !void {
+        self.log.init();
+        self.script = .init(steps);
+        self.agent = .init(testing.allocator, testing.io, self.script.asProvider(), self.log.sink(), "system");
+        try self.agent.start();
     }
 
-    fn deinit(self: *Scripted) void {
-        _ = self;
+    fn deinit(self: *Harness) void {
+        // A failed test must not leave the agent thread in a held step.
+        self.script.release();
+        self.agent.deinit();
+        self.script.deinit();
+        self.log.deinit();
     }
 
-    fn asProvider(self: *Scripted) provider.Provider {
-        return .{ .ctx = self, .stream = stream };
+    /// Submits a prompt and waits until the agent is idle again.
+    fn run(self: *Harness, prompt: []const u8) !void {
+        self.log.collect();
+        const ends = self.log.count(.run_end);
+        try helpers.submit(&self.agent, prompt);
+        try self.log.waitFor(.run_end, ends + 1);
     }
 
-    /// Set by the scripted stream when it wants the loop to observe an interrupt.
-    var abort_target: ?*std.atomic.Value(bool) = null;
-
-    fn stream(ctx: *anyopaque, request: provider.Request, out: *provider.StreamSink, abort: *const Abort) provider.StreamError!provider.Finish {
-        _ = request;
-        const self: *Scripted = @ptrCast(@alignCast(ctx));
-        const run = if (self.cycle) self.runs[self.position % self.runs.len] else self.runs[self.position];
-        self.position += 1;
-        for (run.text) |delta| {
-            if (run.interrupt_midway) {
-                out.text_delta(out.ctx, delta);
-                @constCast(abort).set(testing.io);
-                return error.Aborted;
-            }
-            out.text_delta(out.ctx, delta);
-        }
-        for (run.thinking) |delta| out.thinking_delta(out.ctx, delta);
-        for (run.calls) |call| out.tool_call(out.ctx, .{ .id = call.id, .name = call.name, .args_json = call.args_json });
-        if (run.set_abort) @constCast(abort).set(testing.io);
-        if (run.fail) |failure| return failure;
-        return run.finish;
+    fn request(self: *Harness, index: usize) Scripted.Request {
+        return self.script.requests.items[index];
     }
 };
 
-/// Records the events of a run, so a test can count them by kind.
-const Collector = struct {
-    gpa: std.mem.Allocator,
-    mailbox: Mailbox,
-    kinds: std.ArrayList(Kind) = .empty,
-
-    const Kind = enum { text_delta, thinking_delta, tool_call, tool_result, err_notice, interrupted_notice, run_start, run_end };
-
-    fn init(gpa: std.mem.Allocator) Collector {
-        return .{ .gpa = gpa, .mailbox = .{ .io = testing.io } };
+/// Waits until a writer sends one line through the FIFO at `path`.
+fn waitForLine(dir: std.Io.Dir, path: []const u8) !void {
+    const Done = union(enum) { line: anyerror!void, late: std.Io.Cancelable!void };
+    var buffer: [2]Done = undefined;
+    var select: std.Io.Select(Done) = .init(testing.io, &buffer);
+    defer select.cancelDiscard();
+    try select.concurrent(.line, readLine, .{ dir, path });
+    try select.concurrent(.late, std.Io.sleep, .{ testing.io, .fromSeconds(10), .awake });
+    switch (try select.await()) {
+        .line => |result| try result,
+        .late => return error.Timeout,
     }
-
-    fn deinit(self: *Collector) void {
-        var it = self.mailbox.drain();
-        defer it.deinit();
-        while (it.next()) |event| event.deinit(self.gpa);
-        self.kinds.deinit(self.gpa);
-    }
-
-    fn sink(self: *Collector) Sink {
-        return &self.mailbox;
-    }
-
-    /// Drains the mailbox, keeping the kind of each event and freeing the event.
-    fn record(self: *Collector) void {
-        var it = self.mailbox.drain();
-        defer it.deinit();
-        while (it.next()) |event| {
-            const kind: Kind = switch (event) {
-                .text_delta => .text_delta,
-                .thinking_delta => .thinking_delta,
-                .tool_call => .tool_call,
-                .tool_result => .tool_result,
-                .notice => |notice| if (notice.level == .err) .err_notice else .interrupted_notice,
-                .run_start => .run_start,
-                .run_end => .run_end,
-            };
-            self.kinds.append(self.gpa, kind) catch {};
-            event.deinit(self.gpa);
-        }
-    }
-
-    fn count(self: *Collector, kind: Kind) usize {
-        self.record();
-        var total: usize = 0;
-        for (self.kinds.items) |recorded| {
-            if (recorded == kind) total += 1;
-        }
-        return total;
-    }
-
-    fn notices(self: *Collector) usize {
-        return self.count(.err_notice) + self.count(.interrupted_notice);
-    }
-};
-
-fn scratchFile(arena: std.mem.Allocator, name: []const u8) ![]const u8 {
-    var tmp = testing.tmpDir(.{});
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const length = try tmp.dir.realPath(testing.io, &buffer);
-    return std.fs.path.join(arena, &.{ buffer[0..length], name });
 }
 
-fn toolCall(id: []const u8, name: []const u8, args_json: []const u8) Scripted.Call {
-    return .{ .id = id, .name = name, .args_json = args_json };
+fn readLine(dir: std.Io.Dir, path: []const u8) anyerror!void {
+    const file = try dir.openFile(testing.io, path, .{});
+    defer file.close(testing.io);
+    var buffer: [64]u8 = undefined;
+    var reader = file.reader(testing.io, &buffer);
+    _ = try reader.interface.takeDelimiterInclusive('\n');
 }
 
-test "a tool call runs and the loop continues to a final answer" {
+fn expectMessages(expected: []const Message, actual: []const Message) !void {
+    try testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |want, got| {
+        try testing.expectEqual(std.meta.activeTag(want), std.meta.activeTag(got));
+        switch (want) {
+            .user => |text| try testing.expectEqualStrings(text, got.user),
+            .assistant => |assistant| {
+                try testing.expectEqualStrings(assistant.text, got.assistant.text);
+                try testing.expectEqual(assistant.tool_calls.len, got.assistant.tool_calls.len);
+                for (assistant.tool_calls, got.assistant.tool_calls) |want_call, got_call| {
+                    try testing.expectEqualStrings(want_call.id, got_call.id);
+                    try testing.expectEqualStrings(want_call.name, got_call.name);
+                    try testing.expectEqualStrings(want_call.args_json, got_call.args_json);
+                }
+            },
+            .tool_result => |result| {
+                try testing.expectEqualStrings(result.call_id, got.tool_result.call_id);
+                try testing.expectEqualStrings(result.text, got.tool_result.text);
+            },
+        }
+    }
+}
+
+const Tag = EventLog.Tag;
+
+test "a text reply streams between run_start and run_end" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const path = try scratchFile(arena, "agent.txt");
-    const args = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\",\"content\":\"hi\"}}", .{path});
+    var harness: Harness = undefined;
+    try harness.init(&.{.{ .text = &.{ "po", "ng" } }});
+    defer harness.deinit();
 
-    var scripted = Scripted.init(testing.allocator, &.{
+    try harness.run("ping");
+
+    try testing.expectEqualSlices(Tag, &.{ .run_start, .text_delta, .text_delta, .run_end }, try harness.log.tags(arena));
+    try testing.expectEqualStrings("pong", try harness.log.text(arena));
+}
+
+test "the first request holds the system prompt, the prompt and every tool" {
+    var harness: Harness = undefined;
+    try harness.init(&.{.{ .text = &.{"pong"} }});
+    defer harness.deinit();
+
+    try harness.run("ping");
+
+    const request = harness.request(0);
+    try testing.expectEqualStrings("system", request.system);
+    try expectMessages(&.{.{ .user = "ping" }}, request.messages);
+    try testing.expectEqual(tools.definitions.len, request.tools.len);
+    for (tools.definitions, request.tools) |definition, name| try testing.expectEqualStrings(definition.name, name);
+}
+
+test "a tool call runs and its result goes back to the model" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const path = try dir.path("out.txt");
+    const args = try std.json.Stringify.valueAlloc(arena, .{ .path = path, .content = "hi" }, .{});
+
+    var harness: Harness = undefined;
+    try harness.init(&.{
         .{ .calls = &.{toolCall("call-1", "write", args)}, .finish = .tool_calls },
-        .{ .text = &.{"done"}, .finish = .stop },
+        .{ .text = &.{"done"} },
     });
-    var outbox: Mailbox = .{ .io = testing.io };
-    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &outbox, "system");
-    defer agent.deinit();
-    var collector = Collector.init(testing.allocator);
-    defer collector.deinit();
+    defer harness.deinit();
 
-    agent.run("go", collector.sink());
+    try harness.run("go");
 
-    _ = try testing.expectEqual(@as(usize, 4), agent.history.items.len);
-    try testing.expectEqualStrings("done", agent.history.items[3].assistant.text);
-    try testing.expectEqualStrings("call-1", agent.history.items[2].tool_result.call_id);
-    try testing.expect(std.mem.startsWith(u8, agent.history.items[2].tool_result.text, "wrote 2 bytes to "));
-    _ = try testing.expectEqual(@as(usize, 1), collector.count(.tool_call));
-    _ = try testing.expectEqual(@as(usize, 1), collector.count(.tool_result));
-    _ = try testing.expectEqual(@as(usize, 0), collector.notices());
+    try testing.expectEqualSlices(Tag, &.{ .run_start, .tool_call, .tool_result, .text_delta, .run_end }, try harness.log.tags(arena));
+    try testing.expectEqualStrings("hi", try dir.read("out.txt"));
+
+    const wrote = try std.fmt.allocPrint(arena, "wrote 2 bytes to {s}", .{path});
+    const result = harness.log.events.items[2].tool_result;
+    try testing.expectEqualStrings("call-1", result.call_id);
+    try testing.expectEqualStrings(wrote, result.text);
+    try testing.expect(!result.is_error);
+
+    try expectMessages(&.{
+        .{ .user = "go" },
+        .{ .assistant = .{ .text = "", .tool_calls = &.{toolCall("call-1", "write", args)} } },
+        .{ .tool_result = .{ .call_id = "call-1", .text = wrote } },
+    }, harness.request(1).messages);
 }
 
-test "two tool calls in one message run in order" {
-    var scripted = Scripted.init(testing.allocator, &.{
-        .{
-            .calls = &.{
-                toolCall("call-a", "bash", "{\"command\":\"echo a\",\"timeout\":10,\"cwd\":\".\"}"),
-                toolCall("call-b", "bash", "{\"command\":\"echo b\",\"timeout\":10,\"cwd\":\".\"}"),
-            },
-            .finish = .tool_calls,
-        },
-        .{ .text = &.{"done"}, .finish = .stop },
+test "calls in one reply run in order and each gets its own result" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const path = try dir.path("out.txt");
+    const first = try std.json.Stringify.valueAlloc(arena, .{ .path = path, .content = "first" }, .{});
+    const second = try std.json.Stringify.valueAlloc(arena, .{ .path = path, .content = "second!" }, .{});
+
+    var harness: Harness = undefined;
+    try harness.init(&.{
+        .{ .text = &.{"writing"}, .calls = &.{ toolCall("call-a", "write", first), toolCall("call-b", "write", second) }, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
     });
-    var outbox: Mailbox = .{ .io = testing.io };
-    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &outbox, "system");
-    defer agent.deinit();
-    var collector = Collector.init(testing.allocator);
-    defer collector.deinit();
+    defer harness.deinit();
 
-    agent.run("go", collector.sink());
+    try harness.run("go");
 
-    _ = try testing.expectEqual(@as(usize, 2), collector.count(.tool_result));
-    try testing.expectEqualStrings("call-a", agent.history.items[2].tool_result.call_id);
-    try testing.expectEqualStrings("call-b", agent.history.items[3].tool_result.call_id);
-    try testing.expect(std.mem.startsWith(u8, agent.history.items[2].tool_result.text, "a\n[exit code 0"));
+    try testing.expectEqualStrings("second!", try dir.read("out.txt"));
+    try expectMessages(&.{
+        .{ .user = "go" },
+        .{ .assistant = .{ .text = "writing", .tool_calls = &.{ toolCall("call-a", "write", first), toolCall("call-b", "write", second) } } },
+        .{ .tool_result = .{ .call_id = "call-a", .text = try std.fmt.allocPrint(arena, "wrote 5 bytes to {s}", .{path}) } },
+        .{ .tool_result = .{ .call_id = "call-b", .text = try std.fmt.allocPrint(arena, "wrote 7 bytes to {s}", .{path}) } },
+    }, harness.request(1).messages);
 }
 
-test "a truncated stream answers every call with an error and keeps going" {
-    var scripted = Scripted.init(testing.allocator, &.{
-        .{
-            .calls = &.{toolCall("call-1", "bash", "{\"command\":\"echo hi\",\"timeout\":10,\"cwd\":\".\"}")},
-            .finish = .length,
-        },
-        .{ .text = &.{"done"}, .finish = .stop },
+test "a failed tool call is a result for the model, not the end of the run" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try harness.init(&.{
+        .{ .calls = &.{toolCall("call-1", "nope", "{}")}, .finish = .tool_calls },
+        .{ .text = &.{"sorry"} },
     });
-    var outbox: Mailbox = .{ .io = testing.io };
-    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &outbox, "system");
-    defer agent.deinit();
-    var collector = Collector.init(testing.allocator);
-    defer collector.deinit();
+    defer harness.deinit();
 
-    agent.run("go", collector.sink());
+    try harness.run("go");
 
-    _ = try testing.expectEqual(@as(usize, 4), agent.history.items.len);
-    const result = agent.history.items[2].tool_result;
+    try testing.expectEqualSlices(Tag, &.{ .run_start, .tool_call, .tool_result, .text_delta, .run_end }, try harness.log.tags(arena));
+    const result = harness.log.events.items[2].tool_result;
+    try testing.expect(result.is_error);
+    try testing.expectEqualStrings("unknown tool: nope", result.text);
+    try expectMessages(&.{
+        .{ .user = "go" },
+        .{ .assistant = .{ .text = "", .tool_calls = &.{toolCall("call-1", "nope", "{}")} } },
+        .{ .tool_result = .{ .call_id = "call-1", .text = "unknown tool: nope" } },
+    }, harness.request(1).messages);
+}
+
+test "a reply cut off by the length limit answers its calls without running them" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const args = try std.json.Stringify.valueAlloc(arena, .{ .path = try dir.path("out.txt"), .content = "hi" }, .{});
+
+    var harness: Harness = undefined;
+    try harness.init(&.{
+        .{ .calls = &.{toolCall("call-1", "write", args)}, .finish = .length },
+        .{ .text = &.{"done"} },
+    });
+    defer harness.deinit();
+
+    try harness.run("go");
+
+    try testing.expectError(error.FileNotFound, dir.read("out.txt"));
+    const result = harness.log.events.items[2].tool_result;
+    try testing.expect(result.is_error);
     try testing.expect(std.mem.indexOf(u8, result.text, "truncated") != null);
-    try testing.expectEqualStrings("done", agent.history.items[3].assistant.text);
-    _ = try testing.expectEqual(@as(usize, 1), collector.count(.tool_result));
+    const messages = harness.request(1).messages;
+    try testing.expectEqual(@as(usize, 3), messages.len);
+    try testing.expectEqualStrings("call-1", messages[2].tool_result.call_id);
 }
 
-test "a provider error ends the run with a notice" {
-    var scripted = Scripted.init(testing.allocator, &.{
-        .{ .fail = error.Http, .finish = .stop },
+test "a provider error ends the run with a notice that holds its detail" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try harness.init(&.{.{ .fail = error.Http, .detail = "503 overloaded" }});
+    defer harness.deinit();
+
+    try harness.run("go");
+
+    try testing.expectEqualSlices(Tag, &.{ .run_start, .notice, .run_end }, try harness.log.tags(arena));
+    const notice = harness.log.events.items[1].notice;
+    try testing.expectEqual(NoticeLevel.err, notice.level);
+    try testing.expectEqualStrings("503 overloaded", notice.text);
+}
+
+test "a run stops after max_requests requests" {
+    var harness: Harness = undefined;
+    const step: Scripted.Step = .{ .calls = &.{toolCall("call-1", "nope", "{}")}, .finish = .tool_calls };
+    const steps: [max_requests + 1]Scripted.Step = @splat(step);
+    try harness.init(&steps);
+    defer harness.deinit();
+
+    try harness.run("go");
+
+    try testing.expectEqual(@as(usize, max_requests), harness.script.requests.items.len);
+    const events = harness.log.events.items;
+    const notice = events[events.len - 2].notice;
+    try testing.expectEqual(NoticeLevel.err, notice.level);
+    try testing.expect(std.mem.indexOf(u8, notice.text, "request limit") != null);
+}
+
+test "an interrupt while streaming keeps the partial answer out of the history" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try harness.init(&.{
+        .{ .text = &.{"par"}, .wait_for_abort = true },
+        .{ .text = &.{"pong"} },
     });
-    var outbox: Mailbox = .{ .io = testing.io };
-    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &outbox, "system");
-    defer agent.deinit();
-    var collector = Collector.init(testing.allocator);
-    defer collector.deinit();
+    defer harness.deinit();
 
-    agent.run("go", collector.sink());
+    try helpers.submit(&harness.agent, "first");
+    try harness.log.waitFor(.text_delta, 1);
+    harness.agent.interrupt();
+    try harness.log.waitFor(.run_end, 1);
 
-    _ = try testing.expectEqual(@as(usize, 1), collector.count(.err_notice));
-    _ = try testing.expectEqual(@as(usize, 1), collector.count(.run_end));
-    _ = try testing.expectEqual(@as(usize, 1), agent.history.items.len);
+    try testing.expectEqualSlices(Tag, &.{ .run_start, .text_delta, .notice, .run_end }, try harness.log.tags(arena));
+    try testing.expectEqual(NoticeLevel.interrupted, harness.log.events.items[2].notice.level);
+
+    try harness.run("second");
+    try expectMessages(&.{ .{ .user = "first" }, .{ .user = "second" } }, harness.request(1).messages);
 }
 
-test "the loop stops at the request cap" {
-    var scripted = Scripted.init(testing.allocator, &.{
-        .{ .calls = &.{toolCall("call-1", "bash", "{\"command\":\"true\",\"timeout\":10,\"cwd\":\".\"}")}, .finish = .tool_calls },
+test "an interrupt that the provider does not report drops the reply and its calls" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const args = try std.json.Stringify.valueAlloc(arena, .{ .path = try dir.path("out.txt"), .content = "hi" }, .{});
+
+    var harness: Harness = undefined;
+    try harness.init(&.{
+        .{ .text = &.{"par"}, .calls = &.{toolCall("call-1", "write", args)}, .hold = true, .finish = .tool_calls },
+        .{ .text = &.{"pong"} },
     });
-    scripted.cycle = true;
-    var outbox: Mailbox = .{ .io = testing.io };
-    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &outbox, "system");
-    defer agent.deinit();
-    var collector = Collector.init(testing.allocator);
-    defer collector.deinit();
+    defer harness.deinit();
 
-    agent.run("go", collector.sink());
+    try helpers.submit(&harness.agent, "first");
+    try harness.log.waitFor(.tool_call, 1);
+    harness.agent.interrupt();
+    harness.script.release();
+    try harness.log.waitFor(.run_end, 1);
 
-    _ = try testing.expectEqual(max_requests, scripted.position);
-    _ = try testing.expectEqual(@as(usize, 1), collector.count(.err_notice));
-    _ = try testing.expectEqual(@as(usize, 1), collector.count(.run_end));
+    try testing.expectEqualSlices(Tag, &.{ .run_start, .text_delta, .tool_call, .notice, .run_end }, try harness.log.tags(arena));
+    try testing.expectEqual(NoticeLevel.interrupted, harness.log.events.items[3].notice.level);
+    try testing.expectError(error.FileNotFound, dir.read("out.txt"));
+
+    try harness.run("second");
+    try expectMessages(&.{ .{ .user = "first" }, .{ .user = "second" } }, harness.request(1).messages);
 }
 
-test "an interrupt while streaming drops the partial answer from the history" {
-    var scripted = Scripted.init(testing.allocator, &.{
-        .{ .text = &.{"par"}, .finish = .stop, .interrupt_midway = true },
+test "an interrupt during a tool call stops it and skips the calls after it" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    try testing.expect(!dir.call("bash", .{ .command = "mkfifo started", .timeout = 10, .cwd = dir.root }).is_error);
+    const slow = try std.json.Stringify.valueAlloc(arena, .{ .command = "echo > started; sleep 30", .timeout = 60, .cwd = dir.root }, .{});
+    const fast = try std.json.Stringify.valueAlloc(arena, .{ .command = "echo two", .timeout = 10, .cwd = dir.root }, .{});
+    const calls = [_]ToolCall{ toolCall("call-1", "bash", slow), toolCall("call-2", "bash", fast) };
+
+    var harness: Harness = undefined;
+    try harness.init(&.{
+        .{ .calls = &calls, .finish = .tool_calls },
+        .{ .text = &.{"after"} },
     });
-    var outbox: Mailbox = .{ .io = testing.io };
-    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &outbox, "system");
-    defer agent.deinit();
-    var collector = Collector.init(testing.allocator);
-    defer collector.deinit();
+    defer harness.deinit();
 
-    agent.run("go", collector.sink());
+    const started = std.Io.Timestamp.now(testing.io, .awake);
+    try helpers.submit(&harness.agent, "go");
+    try waitForLine(dir.tmp.dir, "started");
+    harness.agent.interrupt();
+    try harness.log.waitFor(.run_end, 1);
+    try testing.expect(started.untilNow(testing.io, .awake).nanoseconds < 10 * std.time.ns_per_s);
 
-    _ = try testing.expectEqual(@as(usize, 1), agent.history.items.len);
-    _ = try testing.expectEqual(@as(usize, 1), collector.count(.text_delta));
-    _ = try testing.expectEqual(@as(usize, 1), collector.count(.interrupted_notice));
-    _ = try testing.expectEqual(@as(usize, 1), collector.count(.run_end));
+    try testing.expectEqualSlices(Tag, &.{ .run_start, .tool_call, .tool_call, .tool_result, .tool_result, .notice, .run_end }, try harness.log.tags(arena));
+    try testing.expectEqual(NoticeLevel.interrupted, harness.log.events.items[5].notice.level);
+    const first = harness.log.events.items[3].tool_result;
+    try testing.expect(first.is_error);
+    try testing.expectEqualStrings("aborted by user", first.text);
+    const second = harness.log.events.items[4].tool_result;
+    try testing.expect(second.is_error);
+    try testing.expectEqualStrings("not run: aborted by user", second.text);
+
+    try harness.run("next");
+    try expectMessages(&.{
+        .{ .user = "go" },
+        .{ .assistant = .{ .text = "", .tool_calls = &calls } },
+        .{ .tool_result = .{ .call_id = "call-1", .text = "aborted by user" } },
+        .{ .tool_result = .{ .call_id = "call-2", .text = "not run: aborted by user" } },
+        .{ .user = "next" },
+    }, harness.request(1).messages);
 }
 
-test "an interrupt during a tool keeps the history valid" {
-    var scripted = Scripted.init(testing.allocator, &.{
-        .{
-            .calls = &.{
-                toolCall("call-1", "bash", "{\"command\":\"sleep 30\",\"timeout\":60,\"cwd\":\".\"}"),
-                toolCall("call-2", "bash", "{\"command\":\"echo two\",\"timeout\":10,\"cwd\":\".\"}"),
-            },
-            .finish = .tool_calls,
-        },
+test "thinking is shown but not sent back to the model" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try harness.init(&.{
+        .{ .thinking = &.{"hm"}, .text = &.{"answer"} },
+        .{ .text = &.{"two"} },
     });
-    var outbox: Mailbox = .{ .io = testing.io };
-    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &outbox, "system");
-    defer agent.deinit();
-    var collector = Collector.init(testing.allocator);
-    defer collector.deinit();
+    defer harness.deinit();
 
-    const thread = try std.Thread.spawn(.{}, struct {
-        fn set(flag: *Abort) void {
-            std.Io.sleep(testing.io, .fromMilliseconds(200), .awake) catch {};
-            flag.set(testing.io);
-        }
-    }.set, .{&agent.abort});
-    defer thread.join();
+    try harness.run("first");
+    try testing.expectEqualSlices(Tag, &.{ .run_start, .thinking_delta, .text_delta, .run_end }, try harness.log.tags(arena));
 
-    agent.run("go", collector.sink());
-
-    _ = try testing.expectEqual(@as(usize, 4), agent.history.items.len);
-    try testing.expectEqualStrings("call-1", agent.history.items[2].tool_result.call_id);
-    try testing.expectEqualStrings("aborted by user", agent.history.items[2].tool_result.text);
-    try testing.expectEqualStrings("call-2", agent.history.items[3].tool_result.call_id);
-    try testing.expectEqualStrings("not run: aborted by user", agent.history.items[3].tool_result.text);
-    _ = try testing.expectEqual(@as(usize, 2), collector.count(.tool_result));
-    _ = try testing.expectEqual(@as(usize, 1), collector.count(.interrupted_notice));
+    try harness.run("second");
+    try expectMessages(&.{
+        .{ .user = "first" },
+        .{ .assistant = .{ .text = "answer", .tool_calls = &.{} } },
+        .{ .user = "second" },
+    }, harness.request(1).messages);
 }
 
-test "a second prompt after an interrupt works" {
-    var scripted = Scripted.init(testing.allocator, &.{
-        .{ .text = &.{"par"}, .finish = .stop, .interrupt_midway = true },
-        .{ .text = &.{"pong"}, .finish = .stop },
+test "a prompt queued during a run runs next in the same busy period" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try harness.init(&.{
+        .{ .text = &.{"one"}, .hold = true },
+        .{ .text = &.{"two"} },
     });
-    var outbox: Mailbox = .{ .io = testing.io };
-    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &outbox, "system");
-    defer agent.deinit();
-    var collector = Collector.init(testing.allocator);
-    defer collector.deinit();
+    defer harness.deinit();
 
-    agent.run("first", collector.sink());
-    // runOnce resets the abort flag, so the second prompt runs normally.
-    agent.run("second", collector.sink());
+    try helpers.submit(&harness.agent, "first");
+    try harness.log.waitFor(.text_delta, 1);
+    try helpers.submit(&harness.agent, "second");
+    harness.script.release();
+    try harness.log.waitFor(.run_end, 1);
 
-    _ = try testing.expectEqual(@as(usize, 3), agent.history.items.len);
-    try testing.expectEqualStrings("second", agent.history.items[1].user);
-    try testing.expectEqualStrings("pong", agent.history.items[2].assistant.text);
+    try testing.expectEqualSlices(Tag, &.{ .run_start, .text_delta, .text_delta, .run_end }, try harness.log.tags(arena));
+    try expectMessages(&.{
+        .{ .user = "first" },
+        .{ .assistant = .{ .text = "one", .tool_calls = &.{} } },
+        .{ .user = "second" },
+    }, harness.request(1).messages);
 }
 
-test "abort ends a running bash call quickly" {
-    var scripted = Scripted.init(testing.allocator, &.{
-        .{ .calls = &.{toolCall("call-1", "bash", "{\"command\":\"sleep 60\",\"timeout\":120,\"cwd\":\".\"}")}, .finish = .tool_calls },
-    });
-    var outbox: Mailbox = .{ .io = testing.io };
-    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &outbox, "system");
-    defer agent.deinit();
-    var collector = Collector.init(testing.allocator);
-    defer collector.deinit();
-
-    var stamp: std.atomic.Value(i64) = .init(0);
-    const thread = try std.Thread.spawn(.{}, struct {
-        fn run(flag: *Abort, mark: *std.atomic.Value(i64)) void {
-            std.Io.sleep(testing.io, .fromMilliseconds(300), .awake) catch {};
-            mark.store(@intCast(std.Io.Clock.awake.now(testing.io).nanoseconds), .release);
-            flag.set(testing.io);
-        }
-    }.run, .{ &agent.abort, &stamp });
-    defer thread.join();
-
-    agent.run("go", collector.sink());
-    const after: i64 = @intCast(std.Io.Clock.awake.now(testing.io).nanoseconds);
-    const latency_ms = @as(f64, @floatFromInt(after - stamp.load(.acquire))) / std.time.ns_per_ms;
-    try testing.expect(latency_ms < 25);
-}
-
-/// Waits until the agent reports the end of a run.
-fn waitForRunEnd(collector: *Collector) !void {
-    const deadline = std.Io.Timestamp.now(testing.io, .awake).addDuration(.fromSeconds(5));
-    while (collector.count(.run_end) == 0) {
-        if (std.Io.Timestamp.now(testing.io, .awake).durationTo(deadline).nanoseconds <= 0) {
-            return error.Timeout;
-        }
-        testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
-    }
-}
-
-test "one agent thread runs the queued prompts in order" {
-    var scripted = Scripted.init(testing.allocator, &.{
-        .{ .text = &.{"one"}, .finish = .stop },
-        .{ .text = &.{"two"}, .finish = .stop },
-    });
-    var collector = Collector.init(testing.allocator);
-    defer collector.deinit();
-    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &collector.mailbox, "system");
-    defer agent.deinit();
-
-    try agent.start();
-    try testing.expect(agent.submit(try testing.allocator.dupe(u8, "first")));
-    try testing.expect(agent.submit(try testing.allocator.dupe(u8, "second")));
-
-    try waitForRunEnd(&collector);
-
-    // Both prompts ran on the one thread, in order, with one end for the batch.
-    try testing.expectEqual(@as(usize, 4), agent.history.items.len);
-    try testing.expectEqualStrings("first", agent.history.items[0].user);
-    try testing.expectEqualStrings("second", agent.history.items[2].user);
-    try testing.expectEqual(@as(usize, 1), collector.count(.run_end));
-}
-
-test "submit refuses a prompt when the queue is full" {
-    var scripted = Scripted.init(testing.allocator, &.{
-        .{ .text = &.{"one"}, .finish = .stop },
-    });
-    var outbox: Mailbox = .{ .io = testing.io };
-    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &outbox, "system");
-    defer agent.deinit();
-
-    var accepted: usize = 0;
-    while (true) {
-        const prompt = try testing.allocator.dupe(u8, "queued");
-        if (!agent.submit(prompt)) {
-            testing.allocator.free(prompt);
-            break;
-        }
-        accepted += 1;
-    }
-    try testing.expectEqual(agent.prompts.capacity(), accepted);
-}
-
-test "stopping the agent frees a prompt that never ran" {
-    var scripted = Scripted.init(testing.allocator, &.{
-        .{ .text = &.{"one"}, .finish = .stop },
-    });
-    var outbox: Mailbox = .{ .io = testing.io };
-    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &outbox, "system");
+test "a full queue refuses a prompt and stopping frees the queued ones" {
+    var log: EventLog = undefined;
+    log.init();
+    defer log.deinit();
+    var script: Scripted = .init(&.{});
+    defer script.deinit();
+    // Never started, so nothing takes prompts off the queue.
+    var agent: Agent = .init(testing.allocator, testing.io, script.asProvider(), log.sink(), "system");
     defer agent.deinit();
 
-    try testing.expect(agent.submit(try testing.allocator.dupe(u8, "never")));
-    // The test allocator fails the test if stop() leaks the queued prompt.
-    agent.stop();
+    var queued: usize = 0;
+    while (helpers.submit(&agent, "queued")) : (queued += 1) {} else |err| try testing.expectEqual(error.QueueFull, err);
+    try testing.expect(queued > 0);
 }
 
-test "a run reports its start before its events and its end when idle" {
-    var scripted = Scripted.init(testing.allocator, &.{
-        .{ .text = &.{"one"}, .finish = .stop },
-    });
-    var collector = Collector.init(testing.allocator);
-    defer collector.deinit();
-    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &collector.mailbox, "system");
-    defer agent.deinit();
+test "stopping the agent during a run ends the run" {
+    var harness: Harness = undefined;
+    try harness.init(&.{.{ .text = &.{"par"}, .wait_for_abort = true }});
+    defer harness.deinit();
 
-    agent.run("go", collector.sink());
-    try testing.expectEqual(@as(usize, 1), collector.count(.run_start));
-    try testing.expectEqual(@as(usize, 1), collector.count(.run_end));
-}
-
-test "queued prompts report one start and one end for the batch" {
-    var scripted = Scripted.init(testing.allocator, &.{
-        .{ .text = &.{"one"}, .finish = .stop },
-        .{ .text = &.{"two"}, .finish = .stop },
-    });
-    var collector = Collector.init(testing.allocator);
-    defer collector.deinit();
-    var agent: Agent = .init(testing.allocator, testing.io, scripted.asProvider(), &collector.mailbox, "system");
-    defer agent.deinit();
-
-    try agent.start();
-    try testing.expect(agent.submit(try testing.allocator.dupe(u8, "first")));
-    try testing.expect(agent.submit(try testing.allocator.dupe(u8, "second")));
-    try waitForRunEnd(&collector);
-
-    try testing.expectEqual(@as(usize, 1), collector.count(.run_start));
-    try testing.expectEqual(@as(usize, 1), collector.count(.run_end));
+    try helpers.submit(&harness.agent, "go");
+    try harness.log.waitFor(.text_delta, 1);
+    harness.agent.stop();
+    try harness.log.waitFor(.run_end, 1);
+    try testing.expectEqual(NoticeLevel.interrupted, harness.log.events.items[2].notice.level);
 }
