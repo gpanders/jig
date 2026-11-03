@@ -45,3 +45,19 @@ pub const Fixture = struct {
         return self.screen.readCell(col, line).?.style;
     }
 };
+
+/// The cell at a point of a surface tree, from the topmost child that covers it.
+pub fn cellAt(surface: vaxis.vxfw.Surface, col: u16, row: u16) ?vaxis.Cell {
+    var i = surface.children.len;
+    while (i > 0) {
+        i -= 1;
+        const child = surface.children[i];
+        if (row < child.origin.row or col < child.origin.col) continue;
+        const r: u16 = @intCast(row - child.origin.row);
+        const c: u16 = @intCast(col - child.origin.col);
+        if (r >= child.surface.size.height or c >= child.surface.size.width) continue;
+        if (cellAt(child.surface, c, r)) |cell| return cell;
+    }
+    if (surface.buffer.len == 0) return null;
+    return surface.readCell(col, row);
+}

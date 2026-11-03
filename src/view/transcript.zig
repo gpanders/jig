@@ -11,6 +11,7 @@ const transcripts = @import("../transcript.zig");
 const view_tool = @import("tool.zig");
 
 const testing = std.testing;
+const cellAt = @import("testing.zig").cellAt;
 
 const Styles = struct {
     const user: vaxis.Style = .{ .bg = .{ .index = 8 } };
@@ -99,58 +100,6 @@ const Item = struct {
     }
 };
 
-/// A tool call: the call line, and the result below it once the call has
-/// finished.
-const ToolCall = struct {
-    style: vaxis.Style,
-    call: ?vxfw.Widget,
-    result: ?vxfw.Widget,
-
-    pub fn widget(self: *const ToolCall) vxfw.Widget {
-        return .{
-            .userdata = @constCast(self),
-            .drawFn = typeErasedDrawFn,
-        };
-    }
-
-    fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-        const self: *const ToolCall = @ptrCast(@alignCast(ptr));
-        return self.draw(ctx);
-    }
-
-    pub fn draw(self: *const ToolCall, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-        const width = ctx.max.width orelse return vxfw.Surface.empty(self.widget());
-        var children: std.ArrayList(vxfw.SubSurface) = .empty;
-        var height: u16 = 0;
-
-        if (self.call) |call_widget| {
-            const surface = try call_widget.draw(ctx.withConstraints(
-                .{ .width = width, .height = 0 },
-                .{ .width = width, .height = null },
-            ));
-            try children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = surface });
-            height += surface.size.height;
-        }
-
-        if (self.result) |result_widget| {
-            const surface = try result_widget.draw(ctx.withConstraints(
-                .{ .width = width, .height = 0 },
-                .{ .width = width, .height = null },
-            ));
-            try children.append(ctx.arena, .{ .origin = .{ .row = height, .col = 0 }, .surface = surface });
-            height += surface.size.height;
-        }
-
-        if (height == 0) return vxfw.Surface.empty(self.widget());
-        return .{
-            .size = .{ .width = width, .height = height },
-            .widget = self.widget(),
-            .buffer = &.{},
-            .children = children.items,
-        };
-    }
-};
-
 fn contentWidget(item: transcripts.Transcript.Item, arena: std.mem.Allocator) std.mem.Allocator.Error!?vxfw.Widget {
     switch (item) {
         .user => |text| {
@@ -170,28 +119,23 @@ fn contentWidget(item: transcripts.Transcript.Item, arena: std.mem.Allocator) st
                 .ok => Styles.toolSuccess,
                 .failed => Styles.toolError,
             };
-            const call = try view_tool.layout(arena, tool.call, style);
-            const result = try view_tool.layout(arena, if (tool.open) tool.expanded else tool.collapsed, style);
-            if (call == null and result == null) return null;
+            var parts: std.ArrayList(vxfw.Widget) = .empty;
+            if (try view_tool.layout(arena, tool.call, style)) |call| try parts.append(arena, call);
+            if (try view_tool.layout(arena, if (tool.open) tool.expanded else tool.collapsed, style)) |result| try parts.append(arena, result);
+            if (parts.items.len == 0) return null;
 
-            const widget = try arena.create(ToolCall);
-            widget.* = .{ .style = style, .call = call, .result = result };
+            const column = try arena.create(view_tool.Column);
+            column.* = .{ .children = parts.items };
             const padded = try arena.create(block.Block);
-            padded.* = .{ .style = style, .child = widget.widget() };
+            padded.* = .{ .style = style, .child = column.widget() };
             return padded.widget();
         },
     }
 }
 
 fn textWidget(arena: std.mem.Allocator, text: []const u8, style: vaxis.Style, softwrap: bool) std.mem.Allocator.Error!vxfw.Widget {
-    const widget = try arena.create(vxfw.Text);
-    widget.* = .{
-        .text = text,
-        .style = style,
-        .softwrap = softwrap,
-        .width_basis = .parent,
-    };
-    return widget.widget();
+    const segments = try arena.dupe(vaxis.Segment, &.{.{ .text = text, .style = style }});
+    return view_tool.text(arena, segments, style, softwrap);
 }
 
 fn context(arena: std.mem.Allocator, width: u16) vxfw.DrawContext {
@@ -249,26 +193,20 @@ test "a tool block pads its call line and its result" {
 
     // One padding row, the call line, the collapsed result and one padding row.
     try testing.expectEqual(@as(u16, 4), surface.size.height);
-    const block_surface = surface.children[0].surface;
-    try testing.expectEqual(@as(u8, 2), block_surface.readCell(0, 0).style.bg.index);
-
-    const tool_surface = block_surface.children[0].surface;
-    const call = tool_surface.children[0].surface;
-    try testing.expect(call.readCell(0, 0).style.bold);
-    try testing.expectEqualStrings("b", call.readCell(0, 0).char.grapheme);
-
-    const result = tool_surface.children[1].surface;
-    try testing.expectEqualStrings("e", result.readCell(0, 0).char.grapheme);
+    try testing.expectEqual(@as(u8, 2), cellAt(surface, 0, 0).?.style.bg.index);
+    try testing.expect(cellAt(surface, 1, 1).?.style.bold);
+    try testing.expectEqualStrings("b", cellAt(surface, 1, 1).?.char.grapheme);
+    try testing.expectEqualStrings("e", cellAt(surface, 1, 2).?.char.grapheme);
 }
 
-test "a tool with no call and no result draws nothing" {
+test "an empty column draws nothing" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    const tool_call: ToolCall = .{ .style = .{}, .call = null, .result = null };
-    try testing.expectEqual(@as(u16, 0), (try tool_call.draw(context(arena, 20))).size.height);
+    const column: view_tool.Column = .{ .children = &.{} };
+    try testing.expectEqual(@as(u16, 0), (try column.draw(context(arena, 20))).size.height);
 }
 
 test "a notice stays on one line" {
@@ -291,4 +229,107 @@ test "a notice stays on one line" {
     const text = surface.children[0].surface;
     try testing.expectEqual(@as(u16, 1), text.size.height);
     try testing.expectEqual(@as(u8, 1), text.readCell(0, 0).style.fg.index);
+}
+
+test "a long reply and an expanded long tool result draw every line" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var text: std.ArrayList(u8) = .empty;
+    for (0..999) |_| try text.appendSlice(arena, "a\n");
+    try text.appendSlice(arena, "z");
+
+    var owned = transcripts.Transcript.init(testing.allocator);
+    defer owned.deinit();
+    try owned.items.append(testing.allocator, .{ .assistant = try testing.allocator.dupe(u8, text.items) });
+    try owned.items.append(testing.allocator, .{ .tool = .{
+        .id = try testing.allocator.dupe(u8, "call"),
+        .state = .ok,
+        .open = true,
+        .call = try .init(testing.allocator, &.{.{ .text = "bash" }}),
+        .collapsed = try .init(testing.allocator, &.{.{ .text = "exit 0" }}),
+        .expanded = try .init(testing.allocator, &.{ .{ .text = text.items[0..1000] }, .{ .text = text.items[1000..] } }),
+    } });
+
+    const reply = try arena.create(Item);
+    reply.* = .{ .transcript = &owned, .index = 0, .separator = false };
+    const reply_surface = try reply.widget().draw(context(arena, 300));
+    try testing.expectEqual(@as(u16, 1000), reply_surface.size.height);
+    try testing.expectEqualStrings("z", cellAt(reply_surface, 0, 999).?.char.grapheme);
+
+    const tool = try arena.create(Item);
+    tool.* = .{ .transcript = &owned, .index = 1, .separator = false };
+    const tool_surface = try tool.widget().draw(context(arena, 300));
+    // One padding row, the call line, the result and one padding row.
+    try testing.expectEqual(@as(u16, 1003), tool_surface.size.height);
+    try testing.expectEqualStrings("z", cellAt(tool_surface, 1, 1001).?.char.grapheme);
+    try testing.expectEqual(@as(u8, 2), cellAt(tool_surface, 299, 1001).?.style.bg.index);
+}
+
+test "a long line without newlines draws every character" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var owned = transcripts.Transcript.init(testing.allocator);
+    defer owned.deinit();
+    for ([_][]const u8{ "x", "€" }) |char| {
+        var text: std.ArrayList(u8) = .empty;
+        for (0..100_000) |_| try text.appendSlice(arena, char);
+        try owned.items.append(testing.allocator, .{ .assistant = try testing.allocator.dupe(u8, text.items) });
+    }
+
+    for ([_][]const u8{ "x", "€" }, 0..) |char, index| {
+        const reply = try arena.create(Item);
+        reply.* = .{ .transcript = &owned, .index = index, .separator = false };
+        const surface = try reply.widget().draw(context(arena, 300));
+        var count: usize = 0;
+        for (0..surface.size.height) |row| for (0..300) |col| {
+            const grapheme = cellAt(surface, @intCast(col), @intCast(row)).?.char.grapheme;
+            if (std.mem.eql(u8, grapheme, char)) count += 1 else try testing.expectEqualStrings(" ", grapheme);
+        };
+        try testing.expectEqual(@as(usize, 100_000), count);
+    }
+}
+
+test "lines that cross a chunk boundary stay whole" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var text: std.ArrayList(u8) = .empty;
+    for (0..100) |_| {
+        try text.appendNTimes(arena, 'x', 299);
+        try text.append(arena, '\n');
+    }
+    var owned = transcripts.Transcript.init(testing.allocator);
+    defer owned.deinit();
+    try owned.items.append(testing.allocator, .{ .assistant = try testing.allocator.dupe(u8, text.items) });
+
+    const reply = try arena.create(Item);
+    reply.* = .{ .transcript = &owned, .index = 0, .separator = false };
+    try testing.expectEqual(@as(u16, 100), (try reply.widget().draw(context(arena, 300))).size.height);
+}
+
+test "an item taller than the row limit is cut at the limit" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var text: std.ArrayList(u8) = .empty;
+    for (0..70_000) |_| try text.appendSlice(arena, "a\n");
+    var owned = transcripts.Transcript.init(testing.allocator);
+    defer owned.deinit();
+    try owned.items.append(testing.allocator, .{ .assistant = try testing.allocator.dupe(u8, "one") });
+    try owned.items.append(testing.allocator, .{ .user = try testing.allocator.dupe(u8, text.items) });
+
+    const prompt = try arena.create(Item);
+    prompt.* = .{ .transcript = &owned, .index = 1, .separator = true };
+    const surface = try prompt.widget().draw(context(arena, 4));
+    try testing.expectEqual(@as(u16, std.math.maxInt(u16)), surface.size.height);
 }
