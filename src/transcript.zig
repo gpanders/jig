@@ -260,3 +260,29 @@ test "toggling one item leaves the others alone" {
     try testing.expectEqualStrings("text", transcript.items.items[1].assistant);
     transcript.toggleItem(9);
 }
+
+test "a result with no call and a repeated result free their strings" {
+    const gpa = testing.allocator;
+    var transcript = Transcript.init(gpa);
+    defer transcript.deinit();
+
+    transcript.apply(.{ .tool_result = .{
+        .call_id = try gpa.dupe(u8, "gone"),
+        .text = try gpa.dupe(u8, "orphan"),
+        .details_json = try gpa.dupe(u8, "{}"),
+        .is_error = false,
+    } });
+
+    transcript.apply(.{ .tool_call = try makeCall(gpa, "call-1", "bash") });
+    for ([_][]const u8{ "first", "second" }) |text| {
+        transcript.apply(.{ .tool_result = .{
+            .call_id = try gpa.dupe(u8, "call-1"),
+            .text = try gpa.dupe(u8, text),
+            .details_json = try gpa.dupe(u8, "{}"),
+            .is_error = false,
+        } });
+    }
+
+    try testing.expectEqual(@as(usize, 1), transcript.items.items.len);
+    try testing.expectEqualStrings("second", transcript.items.items[0].tool.text);
+}

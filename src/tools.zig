@@ -214,3 +214,16 @@ test "read, write and edit accept paths relative to the working directory" {
     try testing.expect(!edited.is_error);
     try testing.expectEqualStrings("Abc", try dir.read("rel.txt"));
 }
+
+test "a tool without details reports none" {
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    const path = try dir.path("a.txt");
+
+    const wrote = dir.call("write", .{ .path = path, .content = "hi" });
+    try testing.expectEqualStrings("", wrote.details_json);
+    try testing.expect(std.mem.startsWith(u8, wrote.text, "wrote 2 bytes to "));
+
+    const edited = dir.call("edit", .{ .files = &.{.{ .path = path, .changes = &.{.{ .pos = @as(u32, 0), .old = "hi", .new = "ho" }} }} });
+    try testing.expectEqualStrings("", edited.details_json);
+}

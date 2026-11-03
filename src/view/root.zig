@@ -397,10 +397,14 @@ test "a click on a tool block expands only that block" {
     const output = "hi\n[exit code 0, elapsed 1.20s]";
     draw_state.tool("bash", args, .ok, output, "", false);
     draw_state.tool("bash", args, .ok, output, "", false);
-    try draw_state.redraw();
 
+    // Nothing was drawn yet, so there is nothing to hit.
     var hits: std.ArrayList(vxfw.HitResult) = .empty;
     defer hits.deinit(testing.allocator);
+    try draw_state.view.hitTest(testing.allocator, .{ .row = 1, .col = 2 }, &hits);
+    try testing.expectEqual(@as(usize, 0), hits.items.len);
+
+    try draw_state.redraw();
     try draw_state.view.hitTest(testing.allocator, .{ .row = 1, .col = 2 }, &hits);
     try testing.expect(hits.items.len > 0);
     const target = hits.items[hits.items.len - 1];
