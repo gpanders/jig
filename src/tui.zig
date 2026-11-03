@@ -263,7 +263,7 @@ pub const Tui = struct {
         if (self.agent_state.submit(prompt)) {
             // The transcript shows the text the agent receives.
             const user = try self.gpa.dupe(u8, prompt);
-            errdefer self.gpa.free(prompt);
+            errdefer self.gpa.free(user);
 
             try self.transcript.items.append(self.gpa, .{ .user = user });
             self.view.toBottom();
