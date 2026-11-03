@@ -122,7 +122,7 @@ fn environment(gpa: std.mem.Allocator, entries: []const [2][]const u8) !std.proc
 test "a model flag without a name is reported" {
     var map = try environment(testing.allocator, &.{});
     defer map.deinit();
-    try testing.expectError(error.MissingModel, configure(&.{ "rav", "--model" }, map));
+    try testing.expectError(error.MissingModel, configure(&.{ "jig", "--model" }, map));
 }
 
 test "without a model flag the default model is used" {
@@ -131,20 +131,20 @@ test "without a model flag the default model is used" {
         .{ "CLOUDFLARE_API_TOKEN", "t" },
     });
     defer map.deinit();
-    const model = try configure(&.{"rav"}, map);
+    const model = try configure(&.{"jig"}, map);
     try testing.expectEqualStrings("deepseek-v4.1-flash", model.name);
 }
 
 test "an unknown model is reported" {
     var map = try environment(testing.allocator, &.{});
     defer map.deinit();
-    try testing.expectError(error.UnknownModel, configure(&.{ "rav", "--model", "gpt" }, map));
+    try testing.expectError(error.UnknownModel, configure(&.{ "jig", "--model", "gpt" }, map));
 }
 
 test "fake needs no credentials" {
     var map = try environment(testing.allocator, &.{});
     defer map.deinit();
-    const model = try configure(&.{ "rav", "--model", "fake" }, map);
+    const model = try configure(&.{ "jig", "--model", "fake" }, map);
     try testing.expectEqualStrings("fake", model.name);
     try testing.expect(model.kind == .fake);
 }
@@ -152,18 +152,18 @@ test "fake needs no credentials" {
 test "a real model needs the account id and a token" {
     var map = try environment(testing.allocator, &.{});
     defer map.deinit();
-    try testing.expectError(error.MissingAccountId, configure(&.{ "rav", "--model", "deepseek-v4.1-flash" }, map));
+    try testing.expectError(error.MissingAccountId, configure(&.{ "jig", "--model", "deepseek-v4.1-flash" }, map));
 
     var with_id = try environment(testing.allocator, &.{.{ "CLOUDFLARE_ACCOUNT_ID", "1" }});
     defer with_id.deinit();
-    try testing.expectError(error.MissingApiToken, configure(&.{ "rav", "--model", "deepseek-v4.1-flash" }, with_id));
+    try testing.expectError(error.MissingApiToken, configure(&.{ "jig", "--model", "deepseek-v4.1-flash" }, with_id));
 
     var full = try environment(testing.allocator, &.{
         .{ "CLOUDFLARE_ACCOUNT_ID", "1" },
         .{ "CLOUDFLARE_AUTH_TOKEN", "t" },
     });
     defer full.deinit();
-    const model = try configure(&.{ "rav", "--model", "deepseek-v4.1-flash" }, full);
+    const model = try configure(&.{ "jig", "--model", "deepseek-v4.1-flash" }, full);
     try testing.expectEqualStrings("deepseek-v4.1-flash", model.name);
     const workers_ai = model.kind.workers_ai;
     try testing.expectEqualStrings("@cf/deepseek-ai/deepseek-v4.1-flash-1017", workers_ai.id);
@@ -178,5 +178,5 @@ test "the API token wins over the auth token" {
         .{ "CLOUDFLARE_AUTH_TOKEN", "auth" },
     });
     defer map.deinit();
-    try testing.expectEqualStrings("api", (try configure(&.{"rav"}, map)).kind.workers_ai.token);
+    try testing.expectEqualStrings("api", (try configure(&.{"jig"}, map)).kind.workers_ai.token);
 }

@@ -1,7 +1,7 @@
 .{
-    .name = .ravel,
+    .name = .jig,
     .version = "0.0.0",
-    .fingerprint = 0xca5872a7732efb6e,
+    .fingerprint = 0xdde8b3f1933ddfa2,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .vaxis = .{

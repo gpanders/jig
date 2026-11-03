@@ -1,4 +1,4 @@
-# Agent instructions for working on Ravel
+# Agent instructions for working on Jig
 
 ## Design goals
 
@@ -6,7 +6,7 @@ Always keep the following design goals and principles in mind when evaluating tr
 
 1. Performance and small resource footprint
 
-   Ravel should consume as few system resources as possible. Avoid unnecessary memory allocations, optimize CPU bound sections, avoid doing work at runtime when it can be done at compile time.
+   Jig should consume as few system resources as possible. Avoid unnecessary memory allocations, optimize CPU bound sections, avoid doing work at runtime when it can be done at compile time.
 
 2. Cross platform
 
@@ -14,7 +14,7 @@ Always keep the following design goals and principles in mind when evaluating tr
 
 3. Extensible
 
-   Ravel has a small core that can be extended with Lua scripts. The core and UI communicate over a channel so that the core can run headless. The core sends UI events to attached UIs and the UI is responsible for rendering.
+   Jig has a small core that can be extended with Lua scripts. The core and UI communicate over a channel so that the core can run headless. The core sends UI events to attached UIs and the UI is responsible for rendering.
 
 ## Behavior
 

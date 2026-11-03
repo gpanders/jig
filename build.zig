@@ -13,7 +13,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "vaxis", .module = vaxis.module("vaxis") }},
     });
 
-    const exe = b.addExecutable(.{ .name = "rav", .root_module = root_module });
+    const exe = b.addExecutable(.{ .name = "jig", .root_module = root_module });
     b.installArtifact(exe);
 
     const tests = b.addTest(.{ .root_module = root_module, .filters = test_filters });
