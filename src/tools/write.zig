@@ -1,6 +1,7 @@
 const std = @import("std");
 const tools = @import("../tools.zig");
 const schema = @import("schema.zig");
+const view_tool = @import("../view/tool.zig");
 
 pub const definition = .{
     .name = "write",
@@ -9,7 +10,7 @@ pub const definition = .{
     \\overwritten. The result is the number of bytes written.
     ,
     .Args = Args,
-    .run = run,
+    .execute = execute,
 };
 
 pub const Args = struct {
@@ -17,14 +18,25 @@ pub const Args = struct {
     content: schema.String(.{ .description = "Full file content." }),
 };
 
-fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
+pub const Details = struct {
+    path: []const u8,
+    bytes: usize,
+};
+
+pub const Output = struct {
+    /// The text the model sees.
+    text: []const u8,
+    details: Details,
+};
+
+pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
     const cwd = std.Io.Dir.cwd();
     const path = args.path.value;
     if (std.fs.path.dirname(path)) |parent| try cwd.createDirPath(ctx.io, parent);
     try cwd.writeFile(ctx.io, .{ .sub_path = path, .data = args.content.value });
 
     const text = try std.fmt.allocPrint(arena, "wrote {d} bytes to {s}", .{ args.content.value.len, path });
-    return .{ .text = text, .display = text };
+    return .{ .text = text, .details = .{ .path = path, .bytes = args.content.value.len } };
 }
 const testing = std.testing;
 
@@ -41,4 +53,15 @@ test "write creates parent directories and overwrites" {
     const overwritten = dir.call("write", .{ .path = path, .content = "yo" });
     try testing.expect(!overwritten.is_error);
     try testing.expectEqualStrings("yo", try dir.read("a/b/c.txt"));
+}
+
+/// The path being written.
+pub fn renderCall(ctx: view_tool.CallContext) view_tool.Error!?view_tool.Widget {
+    const args = std.json.parseFromSliceLeaky(Args, ctx.arena, ctx.args_json, .{ .ignore_unknown_fields = true }) catch
+        return try view_tool.callLine(ctx, ctx.args_json);
+    return try view_tool.callLine(ctx, args.path.value);
+}
+
+pub fn renderResult(ctx: view_tool.ResultContext) view_tool.Error!?view_tool.Widget {
+    return try view_tool.text(ctx, ctx.text);
 }

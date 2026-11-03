@@ -1,6 +1,7 @@
 const std = @import("std");
 const tools = @import("../tools.zig");
 const schema = @import("schema.zig");
+const view_tool = @import("../view/tool.zig");
 
 pub const definition = .{
     .name = "read",
@@ -14,7 +15,7 @@ pub const definition = .{
     \\<file path="PATH" error="MESSAGE"/> and the other files are still returned.
     ,
     .Args = Args,
-    .run = run,
+    .execute = execute,
 };
 
 pub const FileSpec = struct {
@@ -27,7 +28,18 @@ pub const Args = struct {
     files: schema.Array(FileSpec, .{ .description = "Files to read.", .min_items = 1 }),
 };
 
-fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
+pub const Details = struct {
+    files: usize,
+    lines: usize,
+};
+
+pub const Output = struct {
+    /// The text the model sees.
+    text: []const u8,
+    details: Details,
+};
+
+pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
     const cwd = std.Io.Dir.cwd();
     var out: std.ArrayList(u8) = .empty;
     var lines: usize = 0;
@@ -81,7 +93,7 @@ fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
 
     return .{
         .text = out.items,
-        .display = try std.fmt.allocPrint(arena, "read {d} file(s), {d} lines", .{ files_read, lines }),
+        .details = .{ .files = files_read, .lines = lines },
     };
 }
 
@@ -104,7 +116,7 @@ test "read returns one block with byte offsets" {
         .{path},
     );
     try testing.expectEqualStrings(expected, result.text);
-    try testing.expectEqualStrings("read 1 file(s), 3 lines", result.display);
+    try testing.expectEqualStrings("{\"files\":1,\"lines\":3}", result.details_json);
 }
 
 test "read returns a line range" {
@@ -145,7 +157,7 @@ test "read returns several files in one call" {
         .{ first, second },
     );
     try testing.expectEqualStrings(expected, result.text);
-    try testing.expectEqualStrings("read 2 file(s), 3 lines", result.display);
+    try testing.expectEqualStrings("{\"files\":2,\"lines\":3}", result.details_json);
 }
 
 test "read offsets are byte offsets for multibyte text and a last line without newline" {
@@ -203,7 +215,7 @@ test "read keeps good files when one file is missing" {
     try testing.expectStringStartsWith(result.text, error_block);
     const good_block = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" start=\"1\" end=\"1\">\n1:0| ok\n</file>\n", .{good});
     try testing.expect(std.mem.indexOf(u8, result.text, good_block) != null);
-    try testing.expectEqualStrings("read 1 file(s), 1 lines", result.display);
+    try testing.expectEqualStrings("{\"files\":1,\"lines\":1}", result.details_json);
 }
 
 test "read reports a binary file" {
@@ -214,4 +226,27 @@ test "read reports a binary file" {
     const result = dir.call("read", .{ .files = &.{.{ .path = path }} });
     const block = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" error=\"binary file\"/>\n", .{path});
     try testing.expect(std.mem.startsWith(u8, result.text, block));
+}
+
+/// The paths with their line ranges.
+pub fn renderCall(ctx: view_tool.CallContext) view_tool.Error!?view_tool.Widget {
+    const args = std.json.parseFromSliceLeaky(Args, ctx.arena, ctx.args_json, .{ .ignore_unknown_fields = true }) catch
+        return try view_tool.callLine(ctx, ctx.args_json);
+
+    var out: std.ArrayList(u8) = .empty;
+    for (args.files.items, 0..) |file, index| {
+        if (index > 0) try out.appendSlice(ctx.arena, ", ");
+        try out.appendSlice(ctx.arena, file.path.value);
+        if (file.start) |start| {
+            try out.print(ctx.arena, ":{d}", .{start.value});
+            if (file.end) |end| try out.print(ctx.arena, "-{d}", .{end.value});
+        }
+    }
+    return try view_tool.callLine(ctx, out.items);
+}
+
+/// The file blocks, once the user expands the call.
+pub fn renderResult(ctx: view_tool.ResultContext) view_tool.Error!?view_tool.Widget {
+    if (!ctx.expanded) return null;
+    return try view_tool.text(ctx, ctx.text);
 }

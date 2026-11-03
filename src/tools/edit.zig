@@ -1,6 +1,7 @@
 const std = @import("std");
 const tools = @import("../tools.zig");
 const schema = @import("schema.zig");
+const view_tool = @import("../view/tool.zig");
 
 pub const definition = .{
     .name = "edit",
@@ -12,7 +13,7 @@ pub const definition = .{
     \\nothing is written when any change fails.
     ,
     .Args = Args,
-    .run = run,
+    .execute = execute,
 };
 
 pub const Change = struct {
@@ -30,13 +31,24 @@ pub const Args = struct {
     files: schema.Array(FileEdit, .{ .description = "Files to edit.", .min_items = 1 }),
 };
 
+pub const Details = struct {
+    files: usize,
+    changes: usize,
+};
+
+pub const Output = struct {
+    /// The text the model sees.
+    text: []const u8,
+    details: Details,
+};
+
 const Plan = struct {
     path: []const u8,
     content: []const u8,
     count: usize,
 };
 
-fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
+pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
     const cwd = std.Io.Dir.cwd();
 
     var plans: std.ArrayList(Plan) = .empty;
@@ -89,7 +101,10 @@ fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
     }
 
     if (out.items.len > 0) out.items.len -= 1;
-    return .{ .text = out.items, .display = out.items };
+
+    var changes: usize = 0;
+    for (plans.items) |plan| changes += plan.count;
+    return .{ .text = out.items, .details = .{ .files = plans.items.len, .changes = changes } };
 }
 
 fn fail(ctx: tools.Context, arena: std.mem.Allocator, comptime fmt: []const u8, args: anytype) anyerror {
@@ -223,4 +238,24 @@ test "edit rejects the same file twice in one call" {
     } });
     try testing.expect(result.is_error);
     try testing.expectEqualStrings("abc", try dir.read("d.txt"));
+}
+
+/// The edited paths and how many changes each one takes.
+pub fn renderCall(ctx: view_tool.CallContext) view_tool.Error!?view_tool.Widget {
+    const args = std.json.parseFromSliceLeaky(Args, ctx.arena, ctx.args_json, .{ .ignore_unknown_fields = true }) catch
+        return try view_tool.callLine(ctx, ctx.args_json);
+
+    var out: std.ArrayList(u8) = .empty;
+    var changes: usize = 0;
+    for (args.files.items, 0..) |file, index| {
+        if (index > 0) try out.appendSlice(ctx.arena, ", ");
+        try out.appendSlice(ctx.arena, file.path.value);
+        changes += file.changes.items.len;
+    }
+    if (changes > 0) try out.print(ctx.arena, " ({d} change(s))", .{changes});
+    return try view_tool.callLine(ctx, out.items);
+}
+
+pub fn renderResult(ctx: view_tool.ResultContext) view_tool.Error!?view_tool.Widget {
+    return try view_tool.text(ctx, ctx.text);
 }

@@ -759,7 +759,8 @@ test "an applied agent event is freed exactly once" {
     } }, .instant));
     try testing.expect(tui.agent_mailbox.send(.{ .tool_result = .{
         .call_id = try testing.allocator.dupe(u8, "call-1"),
-        .display = try testing.allocator.dupe(u8, "exit 0, 0.1s"),
+        .text = try testing.allocator.dupe(u8, "exit 0, 0.1s"),
+        .details_json = try testing.allocator.dupe(u8, ""),
         .is_error = false,
     } }, .instant));
     try testing.expect(tui.agent_mailbox.send(.run_start, .instant));
@@ -770,7 +771,7 @@ test "an applied agent event is freed exactly once" {
     try tui.drainEvents();
 
     try testing.expectEqual(@as(usize, 1), tui.transcript.items.items.len);
-    try testing.expectEqualStrings("exit 0, 0.1s", tui.transcript.items.items[0].tool.display);
+    try testing.expectEqualStrings("exit 0, 0.1s", tui.transcript.items.items[0].tool.text);
 }
 
 test "a submitted prompt reaches the agent and the transcript" {

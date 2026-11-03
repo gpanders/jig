@@ -2,6 +2,7 @@ const std = @import("std");
 const tools = @import("../tools.zig");
 const Abort = @import("../abort.zig").Abort;
 const schema = @import("schema.zig");
+const view_tool = @import("../view/tool.zig");
 
 pub const definition = .{
     .name = "bash",
@@ -13,7 +14,7 @@ pub const definition = .{
     \\exit code is a normal result, not an error.
     ,
     .Args = Args,
-    .run = run,
+    .execute = execute,
 };
 
 pub const Args = struct {
@@ -22,7 +23,20 @@ pub const Args = struct {
     cwd: schema.String(.{ .description = "Working directory for the command." }),
 };
 
-const Killed = enum(u8) { none, timed_out, aborted };
+pub const Details = struct {
+    /// Null unless the process exited on its own.
+    exit_code: ?i32,
+    elapsed_ms: u64,
+    killed: Killed,
+};
+
+pub const Output = struct {
+    /// The text the model sees.
+    text: []const u8,
+    details: Details,
+};
+
+pub const Killed = enum(u8) { none, timed_out, aborted };
 
 const Watch = struct {
     pid: std.posix.pid_t,
@@ -57,7 +71,7 @@ fn lastLines(text: []const u8, max: usize) []const u8 {
     return text[end + 1 ..];
 }
 
-fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
+pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
     const script = try std.fmt.allocPrint(arena, "exec 2>&1; {s}", .{args.command.value});
     var child = try std.process.spawn(ctx.io, .{
         .argv = &.{ "bash", "-c", script },
@@ -101,17 +115,15 @@ fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
 
     const elapsed_ns: u64 = @intCast(start.untilNow(ctx.io, .awake).nanoseconds);
     const seconds = @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_s;
+    const code: u32 = switch (term) {
+        .exited => |value| value,
+        .signal => |signal| 128 + @as(u32, @intCast(@backingInt(signal))),
+        else => 1,
+    };
     const status = switch (killed) {
         .aborted => try std.fmt.allocPrint(arena, "[aborted by user, elapsed {d:.2}s]", .{seconds}),
         .timed_out => try std.fmt.allocPrint(arena, "[timed out after {d}s, killed, elapsed {d:.2}s]", .{ args.timeout.value, seconds }),
-        .none => blk: {
-            const code: u32 = switch (term) {
-                .exited => |code| code,
-                .signal => |signal| 128 + @as(u32, @intCast(@backingInt(signal))),
-                else => 1,
-            };
-            break :blk try std.fmt.allocPrint(arena, "[exit code {d}, elapsed {d:.2}s]", .{ code, seconds });
-        },
+        .none => try std.fmt.allocPrint(arena, "[exit code {d}, elapsed {d:.2}s]", .{ code, seconds }),
     };
 
     var data: []const u8 = buffer[0..length];
@@ -119,11 +131,18 @@ fn run(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !tools.Output {
     if (data.len > 0 and data[data.len - 1] == '\n') data = data[0 .. data.len - 1];
     const output = lastLines(data, tools.max_output_lines);
     const text = if (output.len == 0) status else try std.fmt.allocPrint(arena, "{s}\n{s}", .{ output, status });
-    return .{ .text = text, .display = lastLines(text, 15), .elapsed_ns = elapsed_ns };
+    return .{
+        .text = text,
+        .details = .{
+            .exit_code = if (killed == .none) @intCast(code) else null,
+            .elapsed_ms = elapsed_ns / std.time.ns_per_ms,
+            .killed = killed,
+        },
+    };
 }
 const testing = std.testing;
 
-fn bash(dir: *tools.TestDir, command: []const u8, timeout: u32) tools.Output {
+fn bash(dir: *tools.TestDir, command: []const u8, timeout: u32) tools.Result {
     return dir.call("bash", .{ .command = command, .timeout = timeout, .cwd = dir.root });
 }
 
@@ -149,7 +168,10 @@ test "bash reports a zero exit code" {
     try testing.expect(!result.is_error);
     try testing.expect(std.mem.startsWith(u8, result.text, "hi\n[exit code 0, elapsed "));
     _ = try expectStatus(result.text, "[exit code 0, elapsed ");
-    try testing.expectEqualStrings(result.text, result.display);
+
+    const details = try std.json.parseFromSlice(Details, dir.arena(), result.details_json, .{});
+    try testing.expectEqual(Killed.none, details.value.killed);
+    try testing.expectEqual(@as(?i32, 0), details.value.exit_code);
 }
 
 test "bash reports a non-zero exit code as a normal result" {
@@ -294,7 +316,9 @@ test "bash elapsed time is measured" {
     try testing.expect(elapsed >= 0.25);
     try testing.expect(elapsed <= 2.0);
 
-    const measured = @as(f64, @floatFromInt(result.elapsed_ns.?)) / std.time.ns_per_s;
+    const details = try std.json.parseFromSlice(Details, dir.arena(), result.details_json, .{});
+    try testing.expectEqual(Killed.none, details.value.killed);
+    const measured = @as(f64, @floatFromInt(details.value.elapsed_ms)) / std.time.ms_per_s;
     try testing.expectApproxEqAbs(elapsed, measured, 0.05);
 }
 
@@ -328,4 +352,19 @@ test "bash interrupt holds while the output never stops" {
     try testing.expect(!result.is_error);
     _ = try expectStatus(result.text, "[aborted by user, elapsed ");
     try testing.expect(wall < 1.0);
+}
+
+/// The command and its working directory.
+pub fn renderCall(ctx: view_tool.CallContext) view_tool.Error!?view_tool.Widget {
+    const args = std.json.parseFromSliceLeaky(Args, ctx.arena, ctx.args_json, .{ .ignore_unknown_fields = true }) catch
+        return try view_tool.callLine(ctx, ctx.args_json);
+    return try view_tool.callLine(ctx, try std.fmt.allocPrint(ctx.arena, "{s} ({s})", .{ args.command.value, args.cwd.value }));
+}
+
+/// The status line while collapsed, the whole output once expanded.
+pub fn renderResult(ctx: view_tool.ResultContext) view_tool.Error!?view_tool.Widget {
+    if (ctx.expanded) return try view_tool.text(ctx, ctx.text);
+    const body = std.mem.trimEnd(u8, ctx.text, "\n");
+    const start = if (std.mem.lastIndexOfScalar(u8, body, '\n')) |index| index + 1 else 0;
+    return try view_tool.text(ctx, body[start..]);
 }

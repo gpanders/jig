@@ -298,14 +298,15 @@ const Draw = struct {
         self.transcript.items.append(testing.allocator, .{ .thinking = copy }) catch unreachable;
     }
 
-    fn tool(self: *Draw, name: []const u8, args_json: []const u8, state: transcripts.State, display: []const u8, elapsed_ns: ?u64) void {
+    fn tool(self: *Draw, name: []const u8, args_json: []const u8, state: transcripts.State, text: []const u8, expanded: bool) void {
         const item: transcripts.ToolResult = .{
             .id = testing.allocator.dupe(u8, "call") catch unreachable,
             .name = testing.allocator.dupe(u8, name) catch unreachable,
             .args_json = testing.allocator.dupe(u8, args_json) catch unreachable,
             .state = state,
-            .display = testing.allocator.dupe(u8, display) catch unreachable,
-            .elapsed_ns = elapsed_ns,
+            .text = testing.allocator.dupe(u8, text) catch unreachable,
+            .details_json = testing.allocator.dupe(u8, "") catch unreachable,
+            .expanded = expanded,
         };
         self.transcript.items.append(testing.allocator, .{ .tool = item }) catch unreachable;
     }
@@ -363,9 +364,9 @@ test "tool blocks use the state color and a bold name" {
     var draw_state: Draw = undefined;
     try draw_state.init(24, 30);
     defer draw_state.deinit();
-    draw_state.tool("read", "{\"files\":[{\"path\":\"a.txt\"}]}", .running, "", null);
-    draw_state.tool("read", "{\"files\":[{\"path\":\"b.txt\"}]}", .ok, "read 1 file(s), 2 lines", null);
-    draw_state.tool("bash", "{\"command\":\"false\",\"timeout\":10,\"cwd\":\".\"}", .failed, "boom", null);
+    draw_state.tool("read", "{\"files\":[{\"path\":\"a.txt\"}]}", .running, "", false);
+    draw_state.tool("read", "{\"files\":[{\"path\":\"b.txt\"}]}", .ok, "read 1 file(s), 2 lines", false);
+    draw_state.tool("bash", "{\"command\":\"false\",\"timeout\":10,\"cwd\":\".\"}", .failed, "boom", false);
 
     try draw_state.redraw();
 
@@ -376,21 +377,23 @@ test "tool blocks use the state color and a bold name" {
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(1, arena), " read a.txt"));
 }
 
-test "the elapsed time is right aligned on the bash first line" {
+test "a collapsed bash call shows the command and its status line" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(12, 30);
+    try draw_state.init(12, 40);
     defer draw_state.deinit();
-    draw_state.tool("bash", "{\"command\":\"echo hi\",\"timeout\":10,\"cwd\":\".\"}", .ok, "hi", 1_234_000_000);
+    draw_state.tool("bash", "{\"command\":\"echo hi\",\"timeout\":10,\"cwd\":\".\"}", .ok, "hi\n[exit code 0, elapsed 1.23s]", false);
 
     try draw_state.redraw();
 
     const first = try draw_state.fixture.row(1, arena);
     try testing.expect(std.mem.startsWith(u8, first, " bash echo hi (.)"));
-    try testing.expect(std.mem.endsWith(u8, first, "1.23s "));
+    const second = try draw_state.fixture.row(2, arena);
+    try testing.expect(std.mem.startsWith(u8, second, " [exit code 0, elapsed 1.23s]"));
+    try testing.expect(std.mem.indexOf(u8, try draw_state.fixture.row(3, arena), "hi") == null);
 }
 
 test "notices are red for errors and yellow when interrupted" {
@@ -454,29 +457,29 @@ test "the status rows show borders, the spinner and the footer" {
     try testing.expect(std.mem.endsWith(u8, top, "────"));
 }
 
-test "a long tool display is capped at fifteen lines" {
+test "an expanded tool shows every line of its output" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(30, 20);
+    try draw_state.init(20, 20);
     defer draw_state.deinit();
-    var display: std.ArrayList(u8) = .empty;
-    for (0..20) |line| {
-        try display.print(arena, "line {d}\n", .{line});
+    var output: std.ArrayList(u8) = .empty;
+    for (0..5) |line| {
+        try output.print(arena, "line {d}\n", .{line});
     }
-    draw_state.tool("bash", "{\"command\":\"seq 20\",\"timeout\":10,\"cwd\":\".\"}", .ok, display.items, null);
+    draw_state.tool("bash", "{\"command\":\"seq 5\",\"timeout\":10,\"cwd\":\".\"}", .ok, output.items, true);
 
     try draw_state.redraw();
 
     var seen: usize = 0;
     var row: u16 = 0;
-    while (row < 30) : (row += 1) {
+    while (row < 20) : (row += 1) {
         const text = try draw_state.fixture.row(row, arena);
         if (std.mem.indexOf(u8, text, "line ") != null) seen += 1;
     }
-    try testing.expectEqual(@as(usize, 15), seen);
+    try testing.expectEqual(@as(usize, 5), seen);
 }
 
 test "a notice stays on one line and ends in an ellipsis" {

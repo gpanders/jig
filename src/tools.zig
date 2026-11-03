@@ -22,11 +22,12 @@ pub const Context = struct {
     detail: ?*?[]const u8 = null,
 };
 
-pub const Output = struct {
+/// One call's outcome. `text` is what the model sees. `details_json` is the
+/// tool's own details for the UI and never goes to the model.
+pub const Result = struct {
     text: []const u8,
-    display: []const u8,
+    details_json: []const u8 = "",
     is_error: bool = false,
-    elapsed_ns: ?u64 = null,
 };
 
 pub const Definition = struct {
@@ -42,14 +43,14 @@ const tool_list = .{
     bash.definition,
 };
 
-pub fn run(ctx: Context, arena: Allocator, name: []const u8, args_json: []const u8) Output {
+pub fn execute(ctx: Context, arena: Allocator, name: []const u8, args_json: []const u8) Result {
     inline for (tool_list) |tool| {
-        if (std.mem.eql(u8, tool.name, name)) return runTool(tool, ctx, arena, args_json);
+        if (std.mem.eql(u8, tool.name, name)) return executeTool(tool, ctx, arena, args_json);
     }
     return fail(arena, "unknown tool: {s}", .{name});
 }
 
-fn runTool(comptime tool: anytype, ctx: Context, arena: Allocator, args_json: []const u8) Output {
+fn executeTool(comptime tool: anytype, ctx: Context, arena: Allocator, args_json: []const u8) Result {
     var detail: ?[]const u8 = null;
     var inner = ctx;
     inner.detail = &detail;
@@ -58,15 +59,23 @@ fn runTool(comptime tool: anytype, ctx: Context, arena: Allocator, args_json: []
         return fail(arena, "invalid arguments for {s}: {s}", .{ tool.name, @errorName(err) });
     };
 
-    return tool.run(inner, arena, args) catch |err| {
+    const output = tool.execute(inner, arena, args) catch |err| {
         if (detail) |text| return fail(arena, "{s}", .{text});
         return fail(arena, "{s}: {s}", .{ tool.name, @errorName(err) });
     };
+
+    return .{ .text = output.text, .details_json = detailsJson(arena, output) };
 }
 
-pub fn fail(arena: Allocator, comptime fmt: []const u8, args: anytype) Output {
+/// Serializes a tool's details for the UI. A tool without details gets none.
+fn detailsJson(arena: Allocator, output: anytype) []const u8 {
+    if (!@hasField(@TypeOf(output), "details")) return "";
+    return std.json.Stringify.valueAlloc(arena, output.details, .{}) catch "";
+}
+
+pub fn fail(arena: Allocator, comptime fmt: []const u8, args: anytype) Result {
     const text = std.fmt.allocPrint(arena, fmt, args) catch "out of memory";
-    return .{ .text = text, .display = text, .is_error = true };
+    return .{ .text = text, .is_error = true };
 }
 
 /// Temporary directory used by the tool tests. Paths handed to the tools are
@@ -121,14 +130,14 @@ pub const TestDir = struct {
         return self.tmp.dir.readFileAlloc(io, sub, self.arena(), .limited(1 << 22));
     }
 
-    pub fn call(self: *TestDir, name: []const u8, args: anytype) Output {
+    pub fn call(self: *TestDir, name: []const u8, args: anytype) Result {
         const json = std.json.Stringify.valueAlloc(self.arena(), args, .{}) catch unreachable;
         return self.callJson(name, json);
     }
 
-    pub fn callJson(self: *TestDir, name: []const u8, args_json: []const u8) Output {
+    pub fn callJson(self: *TestDir, name: []const u8, args_json: []const u8) Result {
         const ctx: Context = .{ .io = io, .abort = &self.abort };
-        return run(ctx, self.arena(), name, args_json);
+        return execute(ctx, self.arena(), name, args_json);
     }
 };
 

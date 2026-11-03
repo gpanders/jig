@@ -10,8 +10,11 @@ pub const ToolResult = struct {
     name: []const u8,
     args_json: []const u8,
     state: State = .running,
-    display: []const u8 = "",
-    elapsed_ns: ?u64 = null,
+    /// The text the model sees.
+    text: []const u8 = "",
+    /// The tool's details, as JSON. Empty when the tool has none.
+    details_json: []const u8 = "",
+    expanded: bool = false,
 };
 
 pub const Notice = struct {
@@ -45,12 +48,14 @@ pub const Transcript = struct {
                 const item = self.findToolResult(result.call_id);
                 defer self.gpa.free(result.call_id);
                 if (item) |tool| {
-                    self.gpa.free(tool.display);
+                    self.gpa.free(tool.text);
+                    self.gpa.free(tool.details_json);
                     tool.state = if (result.is_error) .failed else .ok;
-                    tool.display = result.display;
-                    tool.elapsed_ns = result.elapsed_ns;
+                    tool.text = result.text;
+                    tool.details_json = result.details_json;
                 } else {
-                    self.gpa.free(result.display);
+                    self.gpa.free(result.text);
+                    self.gpa.free(result.details_json);
                 }
             },
             .notice => |notice| {
@@ -109,7 +114,8 @@ pub const Transcript = struct {
                     gpa.free(tool.id);
                     gpa.free(tool.name);
                     gpa.free(tool.args_json);
-                    gpa.free(tool.display);
+                    gpa.free(tool.text);
+                    gpa.free(tool.details_json);
                 },
                 .notice => |notice| gpa.free(notice.text),
             }
@@ -161,16 +167,17 @@ test "a tool result finds its call and sets the state" {
     transcript.apply(.{ .tool_call = try makeCall(gpa, "call-1", "bash") });
     transcript.apply(.{ .tool_result = .{
         .call_id = try gpa.dupe(u8, "call-1"),
-        .display = try gpa.dupe(u8, "shown"),
+        .text = try gpa.dupe(u8, "shown"),
+        .details_json = try gpa.dupe(u8, "{\"exit\":0}"),
         .is_error = false,
-        .elapsed_ns = 42,
     } });
 
     try testing.expectEqual(@as(usize, 1), transcript.items.items.len);
     const tool = transcript.items.items[0].tool;
     try testing.expectEqual(State.ok, tool.state);
-    try testing.expectEqualStrings("shown", tool.display);
-    try testing.expectEqual(@as(u64, 42), tool.elapsed_ns.?);
+    try testing.expectEqualStrings("shown", tool.text);
+    try testing.expectEqualStrings("{\"exit\":0}", tool.details_json);
+    try testing.expect(!tool.expanded);
 }
 
 test "a failed result marks the tool failed and notices are kept" {
@@ -181,7 +188,8 @@ test "a failed result marks the tool failed and notices are kept" {
     transcript.apply(.{ .tool_call = try makeCall(gpa, "call-1", "read") });
     transcript.apply(.{ .tool_result = .{
         .call_id = try gpa.dupe(u8, "call-1"),
-        .display = try gpa.dupe(u8, "bad"),
+        .text = try gpa.dupe(u8, "bad"),
+        .details_json = try gpa.dupe(u8, ""),
         .is_error = true,
     } });
     transcript.apply(.{ .notice = .{ .level = .interrupted, .text = try gpa.dupe(u8, "interrupted") } });

@@ -54,7 +54,7 @@ pub const Event = union(enum) {
     text_delta: []const u8,
     thinking_delta: []const u8,
     tool_call: ToolCall,
-    tool_result: struct { call_id: []const u8, display: []const u8, is_error: bool, elapsed_ns: ?u64 = null },
+    tool_result: struct { call_id: []const u8, text: []const u8, details_json: []const u8, is_error: bool },
     notice: struct { level: NoticeLevel, text: []const u8 },
     /// A prompt started running. Sent when the agent picks work up, not when
     /// the prompt was submitted, so queued prompts do not flicker the UI.
@@ -69,7 +69,8 @@ pub const Event = union(enum) {
             .tool_call => |call| call.deinit(gpa),
             .tool_result => |result| {
                 gpa.free(result.call_id);
-                gpa.free(result.display);
+                gpa.free(result.text);
+                gpa.free(result.details_json);
             },
             .notice => |notice| gpa.free(notice.text),
             .run_start, .run_end => {},
@@ -283,7 +284,7 @@ pub const Agent = struct {
             if (finish == .length) {
                 for (calls) |call| {
                     const truncated = "the output was truncated; re-issue the call";
-                    try self.recordResult(call.id, truncated, truncated, true, null, sink);
+                    try self.recordResult(call.id, truncated, "", true, sink);
                 }
                 continue;
             }
@@ -295,10 +296,11 @@ pub const Agent = struct {
                     sendNotice(self.gpa, sink, .interrupted, "interrupted");
                     return;
                 }
-                const output = tools.run(.{ .io = self.io, .abort = &self.abort }, arena, call.name, call.args_json);
+                const result = tools.execute(.{ .io = self.io, .abort = &self.abort }, arena, call.name, call.args_json);
                 const interrupted = self.abort.isSet();
-                const text = if (interrupted) "aborted by user" else output.text;
-                try self.recordResult(call.id, text, output.display, output.is_error or interrupted, output.elapsed_ns, sink);
+                const text = if (interrupted) "aborted by user" else result.text;
+                const details = if (interrupted) "" else result.details_json;
+                try self.recordResult(call.id, text, details, result.is_error or interrupted, sink);
                 if (interrupted) {
                     try self.skipRemaining(calls[index + 1 ..], sink);
                     sendNotice(self.gpa, sink, .interrupted, "interrupted");
@@ -321,7 +323,7 @@ pub const Agent = struct {
 
     fn skipRemaining(self: *Agent, calls: []const ToolCall, sink: Sink) !void {
         const skip = "not run: aborted by user";
-        for (calls) |call| try self.recordResult(call.id, skip, skip, true, null, sink);
+        for (calls) |call| try self.recordResult(call.id, skip, "", true, sink);
     }
 
     fn appendToolResult(self: *Agent, call_id: []const u8, text: []const u8) !void {
@@ -332,17 +334,16 @@ pub const Agent = struct {
         self: *Agent,
         call_id: []const u8,
         text: []const u8,
-        display: []const u8,
+        details_json: []const u8,
         is_error: bool,
-        elapsed_ns: ?u64,
         sink: Sink,
     ) !void {
         try self.appendToolResult(call_id, text);
         emit(self.gpa, sink, .{ .tool_result = .{
             .call_id = try self.gpa.dupe(u8, call_id),
-            .display = try self.gpa.dupe(u8, display),
+            .text = try self.gpa.dupe(u8, text),
+            .details_json = try self.gpa.dupe(u8, details_json),
             .is_error = is_error,
-            .elapsed_ns = elapsed_ns,
         } });
     }
 };
