@@ -77,11 +77,12 @@ pub const Transcript = struct {
             const last = &self.items.items[last_index - 1];
             if (std.meta.activeTag(last.*) == tag) {
                 const previous = @field(last.*, @tagName(tag));
-                const joined = std.mem.concat(self.gpa, u8, &.{ previous, text }) catch {
+                // The allocator often grows in place, so streaming does not copy the whole text per delta.
+                const joined = self.gpa.realloc(@constCast(previous), previous.len + text.len) catch {
                     self.gpa.free(text);
                     return;
                 };
-                self.gpa.free(previous);
+                @memcpy(joined[previous.len..], text);
                 self.gpa.free(text);
                 @field(last.*, @tagName(tag)) = joined;
                 return;
