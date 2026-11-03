@@ -175,19 +175,17 @@ fn contentWidget(item: transcripts.Transcript.Item, arena: std.mem.Allocator) st
             // a tool that renders only its success shape cannot hide a failure.
             const renderers = view_tool.lookup(tool.name);
             const result_renderer = if (tool.state == .failed) view_tool.defaults.result else renderers.result;
-            const call = try renderers.call(.{
+            const call = try view_tool.place(arena, try renderers.call(.{
                 .arena = arena,
                 .name = tool.name,
                 .args_json = tool.args_json,
-                .style = style,
-            });
-            const result = if (tool.state == .running) null else try result_renderer(.{
+            }), style);
+            const result = if (tool.state == .running) null else try view_tool.place(arena, try result_renderer(.{
                 .arena = arena,
                 .text = tool.text,
                 .details_json = tool.details_json,
                 .expanded = tool.expanded,
-                .style = style,
-            });
+            }), style);
             if (call == null and result == null) return null;
 
             const widget = try arena.create(ToolCall);

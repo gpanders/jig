@@ -1,7 +1,6 @@
 const std = @import("std");
 const tools = @import("../tools.zig");
 const schema = @import("schema.zig");
-const view_tool = @import("../view/tool.zig");
 
 pub const definition = .{
     .name = "edit",
@@ -233,9 +232,9 @@ test "edit rejects the same file twice in one call" {
 }
 
 /// The edited paths and how many changes each one takes.
-pub fn renderCall(ctx: view_tool.CallContext) view_tool.Error!?view_tool.Widget {
+pub fn renderCall(ctx: tools.CallContext) std.mem.Allocator.Error!tools.Render {
     const args = std.json.parseFromSliceLeaky(Args, ctx.arena, ctx.args_json, .{ .ignore_unknown_fields = true }) catch
-        return try view_tool.callLine(ctx, ctx.args_json);
+        return .{ .content = try tools.content.callLine(ctx.arena, ctx.name, ctx.args_json) };
 
     var out: std.ArrayList(u8) = .empty;
     var changes: usize = 0;
@@ -245,9 +244,10 @@ pub fn renderCall(ctx: view_tool.CallContext) view_tool.Error!?view_tool.Widget 
         changes += file.changes.items.len;
     }
     if (changes > 0) try out.print(ctx.arena, " ({d} change(s))", .{changes});
-    return try view_tool.callLine(ctx, out.items);
+    return .{ .content = try tools.content.callLine(ctx.arena, ctx.name, out.items) };
 }
 
-pub fn renderResult(ctx: view_tool.ResultContext) view_tool.Error!?view_tool.Widget {
-    return view_tool.fullResult(ctx);
+pub fn renderResult(ctx: tools.ResultContext) std.mem.Allocator.Error!tools.Render {
+    if (!ctx.expanded) return .none;
+    return .{ .content = try tools.content.text(ctx.arena, ctx.text) };
 }

@@ -1,7 +1,6 @@
 const std = @import("std");
 const tools = @import("../tools.zig");
 const schema = @import("schema.zig");
-const view_tool = @import("../view/tool.zig");
 
 pub const definition = .{
     .name = "read",
@@ -229,9 +228,9 @@ test "read reports a binary file" {
 }
 
 /// The paths with their line ranges.
-pub fn renderCall(ctx: view_tool.CallContext) view_tool.Error!?view_tool.Widget {
+pub fn renderCall(ctx: tools.CallContext) std.mem.Allocator.Error!tools.Render {
     const args = std.json.parseFromSliceLeaky(Args, ctx.arena, ctx.args_json, .{ .ignore_unknown_fields = true }) catch
-        return try view_tool.callLine(ctx, ctx.args_json);
+        return .{ .content = try tools.content.callLine(ctx.arena, ctx.name, ctx.args_json) };
 
     var out: std.ArrayList(u8) = .empty;
     for (args.files.items, 0..) |file, index| {
@@ -242,12 +241,13 @@ pub fn renderCall(ctx: view_tool.CallContext) view_tool.Error!?view_tool.Widget 
             if (file.end) |end| try out.print(ctx.arena, "-{d}", .{end.value});
         }
     }
-    return try view_tool.callLine(ctx, out.items);
+    return .{ .content = try tools.content.callLine(ctx.arena, ctx.name, out.items) };
 }
 
 /// How much was read, or the file blocks once the user expands the call.
-pub fn renderResult(ctx: view_tool.ResultContext) view_tool.Error!?view_tool.Widget {
-    if (ctx.expanded) return try view_tool.text(ctx, ctx.text);
-    const details = std.json.parseFromSliceLeaky(Details, ctx.arena, ctx.details_json, .{ .ignore_unknown_fields = true }) catch return null;
-    return try view_tool.text(ctx, try std.fmt.allocPrint(ctx.arena, "{d} file(s), {d} lines", .{ details.files, details.lines }));
+pub fn renderResult(ctx: tools.ResultContext) std.mem.Allocator.Error!tools.Render {
+    if (ctx.expanded) return .{ .content = try tools.content.text(ctx.arena, ctx.text) };
+    const details = std.json.parseFromSliceLeaky(Details, ctx.arena, ctx.details_json, .{ .ignore_unknown_fields = true }) catch return .none;
+    const line = try std.fmt.allocPrint(ctx.arena, "{d} file(s), {d} lines", .{ details.files, details.lines });
+    return .{ .content = try tools.content.text(ctx.arena, line) };
 }

@@ -2,7 +2,6 @@ const std = @import("std");
 const tools = @import("../tools.zig");
 const Abort = @import("../abort.zig").Abort;
 const schema = @import("schema.zig");
-const view_tool = @import("../view/tool.zig");
 
 pub const definition = .{
     .name = "bash",
@@ -355,24 +354,25 @@ test "bash interrupt holds while the output never stops" {
 }
 
 /// The command and its working directory.
-pub fn renderCall(ctx: view_tool.CallContext) view_tool.Error!?view_tool.Widget {
+pub fn renderCall(ctx: tools.CallContext) std.mem.Allocator.Error!tools.Render {
     const args = std.json.parseFromSliceLeaky(Args, ctx.arena, ctx.args_json, .{ .ignore_unknown_fields = true }) catch
-        return try view_tool.callLine(ctx, ctx.args_json);
-    return try view_tool.callLine(ctx, try std.fmt.allocPrint(ctx.arena, "{s} ({s})", .{ args.command.value, args.cwd.value }));
+        return .{ .content = try tools.content.callLine(ctx.arena, ctx.name, ctx.args_json) };
+    const params = try std.fmt.allocPrint(ctx.arena, "{s} ({s})", .{ args.command.value, args.cwd.value });
+    return .{ .content = try tools.content.callLine(ctx.arena, ctx.name, params) };
 }
 
 /// The status while collapsed, the whole output once expanded.
-pub fn renderResult(ctx: view_tool.ResultContext) view_tool.Error!?view_tool.Widget {
-    if (ctx.expanded) return try view_tool.text(ctx, ctx.text);
+pub fn renderResult(ctx: tools.ResultContext) std.mem.Allocator.Error!tools.Render {
+    if (ctx.expanded) return .{ .content = try tools.content.text(ctx.arena, ctx.text) };
     const details = std.json.parseFromSliceLeaky(Details, ctx.arena, ctx.details_json, .{ .ignore_unknown_fields = true }) catch
-        return try view_tool.text(ctx, lastLine(ctx.text));
+        return .{ .content = try tools.content.text(ctx.arena, lastLine(ctx.text)) };
     const seconds = @as(f64, @floatFromInt(details.elapsed_ms)) / std.time.ms_per_s;
     const line = switch (details.killed) {
         .aborted => try std.fmt.allocPrint(ctx.arena, "aborted after {d:.2}s", .{seconds}),
         .timed_out => try std.fmt.allocPrint(ctx.arena, "timed out after {d:.2}s", .{seconds}),
         .none => try std.fmt.allocPrint(ctx.arena, "exit {d}, {d:.2}s", .{ details.exit_code orelse 1, seconds }),
     };
-    return try view_tool.text(ctx, line);
+    return .{ .content = try tools.content.text(ctx.arena, line) };
 }
 
 fn lastLine(text: []const u8) []const u8 {

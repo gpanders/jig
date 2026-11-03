@@ -2,6 +2,10 @@ const std = @import("std");
 
 const Allocator = std.mem.Allocator;
 
+const vaxis = @import("vaxis");
+
+const vxfw = vaxis.vxfw;
+
 const Abort = @import("abort.zig").Abort;
 
 pub const read = @import("tools/read.zig");
@@ -9,6 +13,7 @@ pub const write = @import("tools/write.zig");
 pub const edit = @import("tools/edit.zig");
 pub const bash = @import("tools/bash.zig");
 pub const schema = @import("tools/schema.zig");
+pub const content = @import("tools/content.zig");
 
 /// Limits shared by the tools that return large amounts of text.
 pub const max_output_lines = 2000;
@@ -29,6 +34,39 @@ pub const Result = struct {
     details_json: []const u8 = "",
     is_error: bool = false,
 };
+
+/// What a renderer returns.
+pub const Render = union(enum) {
+    /// Nothing to draw.
+    none,
+    /// Styled spans the view lays out on the call's state background.
+    content: content.Content,
+    /// A widget the tool draws itself, so the view only places it.
+    widget: vxfw.Widget,
+};
+
+pub const CallContext = struct {
+    arena: Allocator,
+    /// The tool that was called.
+    name: []const u8,
+    /// The call's arguments, as JSON.
+    args_json: []const u8,
+};
+
+pub const ResultContext = struct {
+    arena: Allocator,
+    /// The text the model sees.
+    text: []const u8,
+    /// The tool's details, as JSON. Empty when the tool has none.
+    details_json: []const u8,
+    /// True when the user expanded this call.
+    expanded: bool,
+};
+
+/// Draws the call, or returns `.none` to leave it out.
+pub const CallRenderer = *const fn (CallContext) Allocator.Error!Render;
+/// Draws the result, or returns `.none` to leave it out.
+pub const ResultRenderer = *const fn (ResultContext) Allocator.Error!Render;
 
 pub const Definition = struct {
     name: []const u8,
