@@ -5,7 +5,7 @@ const agent = @import("agent.zig");
 
 pub const State = enum { running, ok, failed };
 
-pub const Tool = struct {
+pub const ToolResult = struct {
     id: []const u8,
     name: []const u8,
     args_json: []const u8,
@@ -19,15 +19,6 @@ pub const Notice = struct {
     text: []const u8,
 };
 
-pub const Item = union(enum) {
-    user: []const u8,
-    assistant_text: []const u8,
-    thinking: []const u8,
-    tool: Tool,
-    notice: Notice,
-};
-
-/// Takes ownership of every string in an applied event.
 pub const Transcript = struct {
     gpa: std.mem.Allocator,
     items: std.ArrayList(Item) = .empty,
@@ -37,21 +28,22 @@ pub const Transcript = struct {
     }
 
     pub fn deinit(self: *Transcript) void {
-        for (self.items.items) |item| self.freeItem(item);
+        for (self.items.items) |item| item.deinit(self.gpa);
         self.items.deinit(self.gpa);
     }
 
     pub fn apply(self: *Transcript, event: agent.Event) void {
         switch (event) {
-            .text_delta => |text| self.appendText(.assistant_text, text),
+            .text_delta => |text| self.appendText(.assistant, text),
             .thinking_delta => |text| self.appendText(.thinking, text),
             .tool_call => |call| self.items.append(self.gpa, .{ .tool = .{
                 .id = call.id,
                 .name = call.name,
                 .args_json = call.args_json,
-            } }) catch agent.freeToolCall(self.gpa, call),
+            } }) catch call.deinit(self.gpa),
             .tool_result => |result| {
-                const item = self.findTool(result.call_id);
+                const item = self.findToolResult(result.call_id);
+                defer self.gpa.free(result.call_id);
                 if (item) |tool| {
                     self.gpa.free(tool.display);
                     tool.state = if (result.is_error) .failed else .ok;
@@ -60,9 +52,12 @@ pub const Transcript = struct {
                 } else {
                     self.gpa.free(result.display);
                 }
-                self.gpa.free(result.call_id);
             },
-            .notice => |notice| self.items.append(self.gpa, .{ .notice = .{ .level = notice.level, .text = notice.text } }) catch self.gpa.free(notice.text),
+            .notice => |notice| {
+                self.items.append(self.gpa, .{
+                    .notice = .{ .level = notice.level, .text = notice.text },
+                }) catch self.gpa.free(notice.text);
+            },
             .run_start, .run_end => {},
         }
     }
@@ -86,7 +81,7 @@ pub const Transcript = struct {
         self.items.append(self.gpa, @unionInit(Item, @tagName(tag), text)) catch self.gpa.free(text);
     }
 
-    fn findTool(self: *Transcript, call_id: []const u8) ?*Tool {
+    fn findToolResult(self: *Transcript, call_id: []const u8) ?*ToolResult {
         var index = self.items.items.len;
         while (index > 0) {
             index -= 1;
@@ -98,64 +93,75 @@ pub const Transcript = struct {
         return null;
     }
 
-    fn freeItem(self: *Transcript, item: Item) void {
-        switch (item) {
-            .user => |text| self.gpa.free(text),
-            .assistant_text => |text| self.gpa.free(text),
-            .thinking => |text| self.gpa.free(text),
-            .tool => |tool| {
-                self.gpa.free(tool.id);
-                self.gpa.free(tool.name);
-                self.gpa.free(tool.args_json);
-                self.gpa.free(tool.display);
-            },
-            .notice => |notice| self.gpa.free(notice.text),
+    pub const Item = union(enum) {
+        user: []const u8,
+        assistant: []const u8,
+        thinking: []const u8,
+        tool: ToolResult,
+        notice: Notice,
+
+        fn deinit(self: Item, gpa: std.mem.Allocator) void {
+            switch (self) {
+                .user => |text| gpa.free(text),
+                .assistant => |text| gpa.free(text),
+                .thinking => |text| gpa.free(text),
+                .tool => |tool| {
+                    gpa.free(tool.id);
+                    gpa.free(tool.name);
+                    gpa.free(tool.args_json);
+                    gpa.free(tool.display);
+                },
+                .notice => |notice| gpa.free(notice.text),
+            }
         }
-    }
+    };
 };
 
 const testing = std.testing;
 
-fn dupe(gpa: std.mem.Allocator, text: []const u8) []const u8 {
-    return gpa.dupe(u8, text) catch unreachable;
-}
-
-fn makeCall(gpa: std.mem.Allocator, id: []const u8, name: []const u8) agent.ToolCall {
-    return .{ .id = dupe(gpa, id), .name = dupe(gpa, name), .args_json = dupe(gpa, "{}") };
+fn makeCall(gpa: std.mem.Allocator, id: []const u8, name: []const u8) !agent.ToolCall {
+    return .{
+        .id = try gpa.dupe(u8, id),
+        .name = try gpa.dupe(u8, name),
+        .args_json = try gpa.dupe(u8, "{}"),
+    };
 }
 
 test "text deltas join one assistant item" {
-    var transcript = Transcript.init(testing.allocator);
+    const gpa = testing.allocator;
+    var transcript = Transcript.init(gpa);
     defer transcript.deinit();
 
-    transcript.apply(.{ .text_delta = dupe(testing.allocator, "po") });
-    transcript.apply(.{ .text_delta = dupe(testing.allocator, "ng") });
+    transcript.apply(.{ .text_delta = try gpa.dupe(u8, "po") });
+    transcript.apply(.{ .text_delta = try gpa.dupe(u8, "ng") });
 
     try testing.expectEqual(@as(usize, 1), transcript.items.items.len);
-    try testing.expectEqualStrings("pong", transcript.items.items[0].assistant_text);
+    try testing.expectEqualStrings("pong", transcript.items.items[0].assistant);
 }
 
 test "thinking deltas join their own item" {
-    var transcript = Transcript.init(testing.allocator);
+    const gpa = testing.allocator;
+    var transcript = Transcript.init(gpa);
     defer transcript.deinit();
 
-    transcript.apply(.{ .thinking_delta = dupe(testing.allocator, "th") });
-    transcript.apply(.{ .thinking_delta = dupe(testing.allocator, "ink") });
+    transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "th") });
+    transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "ink") });
     try testing.expectEqualStrings("think", transcript.items.items[0].thinking);
 
-    transcript.apply(.{ .text_delta = dupe(testing.allocator, "answer") });
+    transcript.apply(.{ .text_delta = try gpa.dupe(u8, "answer") });
     try testing.expectEqual(@as(usize, 2), transcript.items.items.len);
-    try testing.expectEqualStrings("answer", transcript.items.items[1].assistant_text);
+    try testing.expectEqualStrings("answer", transcript.items.items[1].assistant);
 }
 
 test "a tool result finds its call and sets the state" {
-    var transcript = Transcript.init(testing.allocator);
+    const gpa = testing.allocator;
+    var transcript = Transcript.init(gpa);
     defer transcript.deinit();
 
-    transcript.apply(.{ .tool_call = makeCall(testing.allocator, "call-1", "bash") });
+    transcript.apply(.{ .tool_call = try makeCall(gpa, "call-1", "bash") });
     transcript.apply(.{ .tool_result = .{
-        .call_id = dupe(testing.allocator, "call-1"),
-        .display = dupe(testing.allocator, "shown"),
+        .call_id = try gpa.dupe(u8, "call-1"),
+        .display = try gpa.dupe(u8, "shown"),
         .is_error = false,
         .elapsed_ns = 42,
     } });
@@ -168,16 +174,17 @@ test "a tool result finds its call and sets the state" {
 }
 
 test "a failed result marks the tool failed and notices are kept" {
-    var transcript = Transcript.init(testing.allocator);
+    const gpa = testing.allocator;
+    var transcript = Transcript.init(gpa);
     defer transcript.deinit();
 
-    transcript.apply(.{ .tool_call = makeCall(testing.allocator, "call-1", "read") });
+    transcript.apply(.{ .tool_call = try makeCall(gpa, "call-1", "read") });
     transcript.apply(.{ .tool_result = .{
-        .call_id = dupe(testing.allocator, "call-1"),
-        .display = dupe(testing.allocator, "bad"),
+        .call_id = try gpa.dupe(u8, "call-1"),
+        .display = try gpa.dupe(u8, "bad"),
         .is_error = true,
     } });
-    transcript.apply(.{ .notice = .{ .level = .interrupted, .text = dupe(testing.allocator, "interrupted") } });
+    transcript.apply(.{ .notice = .{ .level = .interrupted, .text = try gpa.dupe(u8, "interrupted") } });
 
     try testing.expectEqual(State.failed, transcript.items.items[0].tool.state);
     try testing.expectEqual(@as(usize, 2), transcript.items.items.len);

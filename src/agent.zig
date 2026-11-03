@@ -9,6 +9,12 @@ pub const ToolCall = struct {
     id: []const u8,
     name: []const u8,
     args_json: []const u8,
+
+    pub fn deinit(self: ToolCall, gpa: std.mem.Allocator) void {
+        gpa.free(self.id);
+        gpa.free(self.name);
+        gpa.free(self.args_json);
+    }
 };
 
 pub const Assistant = struct {
@@ -25,6 +31,21 @@ pub const Message = union(enum) {
     user: []const u8,
     assistant: Assistant,
     tool_result: ToolResult,
+
+    fn deinit(self: Message, gpa: std.mem.Allocator) void {
+        switch (self) {
+            .user => |text| gpa.free(text),
+            .assistant => |assistant| {
+                gpa.free(assistant.text);
+                for (assistant.tool_calls) |call| call.deinit(gpa);
+                gpa.free(assistant.tool_calls);
+            },
+            .tool_result => |result| {
+                gpa.free(result.call_id);
+                gpa.free(result.text);
+            },
+        }
+    }
 };
 
 pub const NoticeLevel = enum { err, interrupted };
@@ -40,6 +61,20 @@ pub const Event = union(enum) {
     run_start,
     /// Nothing is queued any more.
     run_end,
+
+    pub fn deinit(self: Event, gpa: std.mem.Allocator) void {
+        switch (self) {
+            .text_delta => |text| gpa.free(text),
+            .thinking_delta => |text| gpa.free(text),
+            .tool_call => |call| call.deinit(gpa),
+            .tool_result => |result| {
+                gpa.free(result.call_id);
+                gpa.free(result.display);
+            },
+            .notice => |notice| gpa.free(notice.text),
+            .run_start, .run_end => {},
+        }
+    }
 };
 
 /// Messages the agent sends to the UI. A run streams one event per delta, so the
@@ -66,7 +101,7 @@ pub const Agent = struct {
     system_prompt: []const u8,
     history: std.ArrayList(Message) = .empty,
     abort: Abort = .{},
-    prompts: Prompts = undefined,
+    prompts: Prompts,
     /// Guards `work` and `stopping`, which the mailbox wake callback sets.
     mutex: std.Io.Mutex = .init,
     condition: std.Io.Condition = .init,
@@ -128,7 +163,7 @@ pub const Agent = struct {
 
     pub fn deinit(self: *Agent) void {
         self.stop();
-        for (self.history.items) |message| freeMessage(self.gpa, message);
+        for (self.history.items) |message| message.deinit(self.gpa);
         self.history.deinit(self.gpa);
     }
 
@@ -319,7 +354,7 @@ fn sendNotice(gpa: std.mem.Allocator, sink: Sink, level: NoticeLevel, text: []co
 
 /// Hands an event to the UI and frees it when the mailbox refuses it.
 fn emit(gpa: std.mem.Allocator, sink: Sink, event: Event) void {
-    if (!sink.send(event, .forever)) freeEvent(gpa, event);
+    if (!sink.send(event, .forever)) event.deinit(gpa);
 }
 
 /// Collects the streamed answer and forwards every delta to the sink.
@@ -381,27 +416,6 @@ const Stream = struct {
         return self.calls.toOwnedSlice(self.gpa);
     }
 };
-
-fn freeMessage(gpa: std.mem.Allocator, message: Message) void {
-    switch (message) {
-        .user => |text| gpa.free(text),
-        .assistant => |assistant| {
-            gpa.free(assistant.text);
-            for (assistant.tool_calls) |call| freeToolCall(gpa, call);
-            gpa.free(assistant.tool_calls);
-        },
-        .tool_result => |result| {
-            gpa.free(result.call_id);
-            gpa.free(result.text);
-        },
-    }
-}
-
-pub fn freeToolCall(gpa: std.mem.Allocator, call: ToolCall) void {
-    gpa.free(call.id);
-    gpa.free(call.name);
-    gpa.free(call.args_json);
-}
 
 const testing = std.testing;
 
@@ -499,7 +513,7 @@ const Collector = struct {
     fn deinit(self: *Collector) void {
         var it = self.mailbox.drain();
         defer it.deinit();
-        while (it.next()) |event| freeEvent(self.gpa, event);
+        while (it.next()) |event| event.deinit(self.gpa);
         self.kinds.deinit(self.gpa);
     }
 
@@ -522,7 +536,7 @@ const Collector = struct {
                 .run_end => .run_end,
             };
             self.kinds.append(self.gpa, kind) catch {};
-            freeEvent(self.gpa, event);
+            event.deinit(self.gpa);
         }
     }
 
@@ -733,21 +747,6 @@ test "a second prompt after an interrupt works" {
     _ = try testing.expectEqual(@as(usize, 3), agent.history.items.len);
     try testing.expectEqualStrings("second", agent.history.items[1].user);
     try testing.expectEqualStrings("pong", agent.history.items[2].assistant.text);
-}
-
-/// Frees an event that a sink could not deliver.
-pub fn freeEvent(gpa: std.mem.Allocator, event: Event) void {
-    switch (event) {
-        .text_delta => |text| gpa.free(text),
-        .thinking_delta => |text| gpa.free(text),
-        .tool_call => |call| freeToolCall(gpa, call),
-        .tool_result => |result| {
-            gpa.free(result.call_id);
-            gpa.free(result.display);
-        },
-        .notice => |notice| gpa.free(notice.text),
-        .run_start, .run_end => {},
-    }
 }
 
 test "abort ends a running bash call quickly" {

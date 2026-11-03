@@ -23,11 +23,6 @@ pub const Event = union(enum) {
     wake,
 };
 
-const TerminalState = struct {
-    working: bool,
-    has_text: bool,
-};
-
 pub const Action = enum {
     none,
     submit,
@@ -37,6 +32,11 @@ pub const Action = enum {
     page_up,
     page_down,
     insert_newline,
+
+    const TerminalState = struct {
+        working: bool,
+        has_text: bool,
+    };
 
     /// Get the Action for the given key, depending on the current terminal state.
     pub fn forKey(key: vaxis.Key, state: TerminalState) Action {
@@ -119,13 +119,6 @@ const PasteBuffer = struct {
     }
 };
 
-/// Wakes the loop after a thread queues a message. A dropped wake is harmless:
-/// the next message wakes the loop again.
-fn wakeLoop(ctx: *const anyopaque) void {
-    const loop: *vaxis.Loop(Event) = @ptrCast(@alignCast(@constCast(ctx)));
-    _ = loop.tryPostEvent(.wake) catch {};
-}
-
 /// Owns the TUI state: the transcript, the editor, the widgets, the ticker and
 /// the agent. The terminal and the event loop stay in `run`, so a test can build
 /// one of these without a pty.
@@ -151,6 +144,9 @@ pub const Tui = struct {
         gpa: std.mem.Allocator,
         io: std.Io,
         provider: Provider,
+        // TODO: `model` should not be owned by Tui.init, likely not `cwd`
+        // either (these are both state of the core, not the TUI, so these
+        // parameters should be sent to the TUI by the core)
         model: []const u8,
         cwd: []const u8,
         system_prompt: []const u8,
@@ -193,10 +189,17 @@ pub const Tui = struct {
 
     /// Wakes both mailboxes into the loop and starts the agent and ticker threads.
     pub fn start(self: *Tui, loop: *vaxis.Loop(Event)) !void {
-        self.agent_mailbox.wake = .{ .ctx = loop, .notify = wakeLoop };
-        self.tick_mailbox.wake = .{ .ctx = loop, .notify = wakeLoop };
+        self.agent_mailbox.wake = .{ .ctx = loop, .notify = wake };
+        self.tick_mailbox.wake = .{ .ctx = loop, .notify = wake };
         try self.agent_state.start();
         try self.ticker.start();
+    }
+
+    /// Wakes the loop after a thread queues a message. A dropped wake is harmless:
+    /// the next message wakes the loop again.
+    fn wake(ctx: *const anyopaque) void {
+        const loop: *vaxis.Loop(Event) = @ptrCast(@alignCast(@constCast(ctx)));
+        _ = loop.tryPostEvent(.wake) catch {};
     }
 
     /// Stops the threads and frees events that were never applied.
@@ -205,37 +208,32 @@ pub const Tui = struct {
         self.ticker.stop();
         var pending = self.agent_mailbox.drain();
         defer pending.deinit();
-        while (pending.next()) |event| agent.freeEvent(self.gpa, event);
+        while (pending.next()) |event| event.deinit(self.gpa);
     }
 
     pub fn interrupt(self: *Tui) void {
         self.agent_state.interrupt();
     }
 
-    /// Applies one agent event. The transcript takes ownership of the event's
-    /// strings, so nothing is freed here; undelivered events are freed in stop().
-    pub fn applyEvent(self: *Tui, event: agent.Event) void {
-        switch (event) {
+    /// Drain events posted to the TUI's mailboxes.
+    pub fn drainEvents(self: *Tui) !void {
+        var agent_events = self.agent_mailbox.drain();
+        defer agent_events.deinit();
+        while (agent_events.next()) |event| switch (event) {
             // The agent reports when it picks work up and when it runs out, so
             // the spinner follows the run and not the submit.
             .run_start => {
                 if (self.view.setWorking(true)) |tick| self.ticker.arm(tick);
             },
             .run_end => self.ticker.arm(self.view.setWorking(false)),
-            else => self.transcript.apply(event),
-        }
-    }
+            .text_delta,
+            .thinking_delta,
+            .tool_call,
+            .tool_result,
+            .notice,
+            => self.transcript.apply(event),
+        };
 
-    /// Drains the agent mailbox into the transcript.
-    pub fn drainAgentEvents(self: *Tui) void {
-        var pending = self.agent_mailbox.drain();
-        defer pending.deinit();
-        while (pending.next()) |event| self.applyEvent(event);
-    }
-
-    /// Delivers the queued ticks to the widgets that armed them and arms the
-    /// next one from the commands each widget returns.
-    pub fn handleTicks(self: *Tui) !void {
         var ticks = self.tick_mailbox.drain();
         defer ticks.deinit();
         while (ticks.next()) |tick| {
@@ -249,6 +247,7 @@ pub const Tui = struct {
             .tick => |next| self.ticker.arm(next),
             else => {},
         };
+
         self.ctx.cmds.clearRetainingCapacity();
     }
 
@@ -259,11 +258,15 @@ pub const Tui = struct {
         if (self.agent_state.submit(prompt)) {
             // The transcript shows the text the agent receives.
             const user = try self.gpa.dupe(u8, prompt);
+            errdefer self.gpa.free(prompt);
+
             try self.transcript.items.append(self.gpa, .{ .user = user });
             self.view.toBottom();
         } else {
             self.gpa.free(prompt);
             const notice = try self.gpa.dupe(u8, "the agent is busy; the prompt was dropped");
+            errdefer self.gpa.free(notice);
+
             try self.transcript.items.append(self.gpa, .{ .notice = .{ .level = .err, .text = notice } });
         }
     }
@@ -336,10 +339,7 @@ pub fn run(
                 .winsize => |size| try vx.resize(gpa, tty.writer(), size),
                 .paste => |text| try tui.editor.insertPaste(text),
                 .paste_start, .paste_end => {}, // Handled by paste.handle
-                .wake => {
-                    try tui.handleTicks();
-                    tui.drainAgentEvents();
-                },
+                .wake => try tui.drainEvents(),
             }
         }
 
@@ -767,7 +767,7 @@ test "an applied agent event is freed exactly once" {
 
     // The same path the event loop takes. The transcript takes ownership of the
     // event strings, so a free here as well would be a double free.
-    tui.drainAgentEvents();
+    try tui.drainEvents();
 
     try testing.expectEqual(@as(usize, 1), tui.transcript.items.items.len);
     try testing.expectEqualStrings("exit 0, 0.1s", tui.transcript.items.items[0].tool.display);

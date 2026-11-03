@@ -11,7 +11,16 @@ const transcripts = @import("../transcript.zig");
 
 const testing = std.testing;
 
-const user_style: vaxis.Style = .{ .bg = .{ .index = 8 } };
+const Styles = struct {
+    const user: vaxis.Style = .{ .bg = .{ .index = 8 } };
+    const assistant: vaxis.Style = .{};
+    const thinking: vaxis.Style = .{ .italic = true };
+    const err: vaxis.Style = .{ .fg = .{ .index = 1 } };
+    const notice: vaxis.Style = .{ .fg = .{ .index = 3 } };
+    const toolRunning: vaxis.Style = .{ .bg = .{ .index = 8 } };
+    const toolSuccess: vaxis.Style = .{ .bg = .{ .index = 2 } };
+    const toolError: vaxis.Style = .{ .bg = .{ .index = 1 } };
+};
 
 /// Builds one widget per transcript item for a ListView.
 pub const Builder = struct {
@@ -34,7 +43,7 @@ pub const Builder = struct {
 
 /// One item, with the blank row that separates it from the item above.
 const Item = struct {
-    item: transcripts.Item,
+    item: transcripts.Transcript.Item,
     separator: bool,
 
     pub fn widget(self: *const Item) vxfw.Widget {
@@ -70,11 +79,11 @@ const Item = struct {
 
 /// A tool call: the name and parameters with the elapsed time on the right, and
 /// the result below it once the call has finished.
-const Tool = struct {
-    tool: transcripts.Tool,
+const ToolCall = struct {
+    tool: transcripts.ToolResult,
     style: vaxis.Style,
 
-    pub fn widget(self: *const Tool) vxfw.Widget {
+    pub fn widget(self: *const ToolCall) vxfw.Widget {
         return .{
             .userdata = @constCast(self),
             .drawFn = typeErasedDrawFn,
@@ -82,11 +91,11 @@ const Tool = struct {
     }
 
     fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-        const self: *const Tool = @ptrCast(@alignCast(ptr));
+        const self: *const ToolCall = @ptrCast(@alignCast(ptr));
         return self.draw(ctx);
     }
 
-    pub fn draw(self: *const Tool, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+    pub fn draw(self: *const ToolCall, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
         const width = ctx.max.width orelse return vxfw.Surface.empty(self.widget());
 
         const header_widget = try self.header(ctx.arena);
@@ -134,7 +143,7 @@ const Tool = struct {
     }
 
     /// The name in bold, then the parameters, wrapped together at the width.
-    fn header(self: Tool, arena: std.mem.Allocator) std.mem.Allocator.Error!vxfw.Widget {
+    fn header(self: ToolCall, arena: std.mem.Allocator) std.mem.Allocator.Error!vxfw.Widget {
         const spans = try arena.alloc(vaxis.Segment, 3);
         spans[0] = .{ .text = self.tool.name, .style = .{ .bg = self.style.bg, .bold = true } };
         spans[1] = .{ .text = " ", .style = self.style };
@@ -145,27 +154,27 @@ const Tool = struct {
     }
 };
 
-fn contentWidget(item: transcripts.Item, arena: std.mem.Allocator) std.mem.Allocator.Error!vxfw.Widget {
+fn contentWidget(item: transcripts.Transcript.Item, arena: std.mem.Allocator) std.mem.Allocator.Error!vxfw.Widget {
     switch (item) {
         .user => |text| {
             const padded = try arena.create(block.Block);
-            padded.* = .{ .style = user_style, .child = try textWidget(arena, text, user_style, true) };
+            padded.* = .{ .style = Styles.user, .child = try textWidget(arena, text, Styles.user, true) };
             return padded.widget();
         },
-        .assistant_text => |text| return textWidget(arena, text, .{}, true),
-        .thinking => |text| return textWidget(arena, text, .{ .italic = true }, true),
+        .assistant => |text| return textWidget(arena, text, Styles.assistant, true),
+        .thinking => |text| return textWidget(arena, text, Styles.thinking, true),
         .notice => |notice| {
-            const style: vaxis.Style = .{ .fg = .{ .index = if (notice.level == .err) 1 else 3 } };
+            const style: vaxis.Style = if (notice.level == .err) Styles.err else Styles.notice;
             const line = notice.text[0 .. std.mem.indexOfScalar(u8, notice.text, '\n') orelse notice.text.len];
             return textWidget(arena, line, style, false);
         },
         .tool => |tool| {
-            const style: vaxis.Style = .{ .bg = .{ .index = switch (tool.state) {
-                .running => 8,
-                .ok => 2,
-                .failed => 1,
-            } } };
-            const widget = try arena.create(Tool);
+            const style = switch (tool.state) {
+                .running => Styles.toolRunning,
+                .ok => Styles.toolSuccess,
+                .failed => Styles.toolError,
+            };
+            const widget = try arena.create(ToolCall);
             widget.* = .{ .tool = tool, .style = style };
             const padded = try arena.create(block.Block);
             padded.* = .{ .style = style, .child = widget.widget() };
@@ -214,7 +223,7 @@ fn firstLines(text: []const u8, max: usize) []const u8 {
 }
 
 /// Parameters shown on the first line of a tool block.
-fn paramsText(arena: std.mem.Allocator, tool: transcripts.Tool) std.mem.Allocator.Error![]const u8 {
+fn paramsText(arena: std.mem.Allocator, tool: transcripts.ToolResult) std.mem.Allocator.Error![]const u8 {
     const parsed = std.json.parseFromSlice(std.json.Value, arena, tool.args_json, .{}) catch return "";
     const object = switch (parsed.value) {
         .object => |map| map,
@@ -274,8 +283,8 @@ test "items after the first start with a blank separator row" {
 
     var transcript = transcripts.Transcript.init(testing.allocator);
     defer transcript.deinit();
-    try transcript.items.append(testing.allocator, .{ .assistant_text = try testing.allocator.dupe(u8, "one") });
-    try transcript.items.append(testing.allocator, .{ .assistant_text = try testing.allocator.dupe(u8, "two") });
+    try transcript.items.append(testing.allocator, .{ .assistant = try testing.allocator.dupe(u8, "one") });
+    try transcript.items.append(testing.allocator, .{ .assistant = try testing.allocator.dupe(u8, "two") });
 
     const builder: Builder = .{ .transcript = &transcript, .arena = arena };
     const source = builder.source();
@@ -296,7 +305,7 @@ test "a tool block pads its content and keeps the elapsed time on the first line
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    const item: transcripts.Item = .{ .tool = .{
+    const item: transcripts.Transcript.Item = .{ .tool = .{
         .id = "call",
         .name = "bash",
         .args_json = "{\"command\":\"echo hi\",\"cwd\":\".\"}",

@@ -290,7 +290,7 @@ const Draw = struct {
 
     fn assistant(self: *Draw, text: []const u8) void {
         const copy = testing.allocator.dupe(u8, text) catch unreachable;
-        self.transcript.items.append(testing.allocator, .{ .assistant_text = copy }) catch unreachable;
+        self.transcript.items.append(testing.allocator, .{ .assistant = copy }) catch unreachable;
     }
 
     fn thinking(self: *Draw, text: []const u8) void {
@@ -299,7 +299,7 @@ const Draw = struct {
     }
 
     fn tool(self: *Draw, name: []const u8, args_json: []const u8, state: transcripts.State, display: []const u8, elapsed_ns: ?u64) void {
-        const item: transcripts.Tool = .{
+        const item: transcripts.ToolResult = .{
             .id = testing.allocator.dupe(u8, "call") catch unreachable,
             .name = testing.allocator.dupe(u8, name) catch unreachable,
             .args_json = testing.allocator.dupe(u8, args_json) catch unreachable,
