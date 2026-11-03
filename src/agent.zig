@@ -337,10 +337,16 @@ pub const Agent = struct {
         is_error: bool,
         sink: Sink,
     ) !void {
-        try self.appendToolResult(call_id, text);
+        // Tool output can hold any bytes; the request JSON and the terminal need UTF-8.
+        const valid = std.unicode.utf8ValidateSlice(text);
+        const fixed = if (valid) "" else try std.fmt.allocPrint(self.gpa, "{f}", .{std.unicode.fmtUtf8(text)});
+        defer self.gpa.free(fixed);
+        const clean = if (valid) text else fixed;
+
+        try self.appendToolResult(call_id, clean);
         emit(self.gpa, sink, .{ .tool_result = .{
             .call_id = try self.gpa.dupe(u8, call_id),
-            .text = try self.gpa.dupe(u8, text),
+            .text = try self.gpa.dupe(u8, clean),
             .details_json = try self.gpa.dupe(u8, details_json),
             .is_error = is_error,
         } });
@@ -581,6 +587,32 @@ test "calls in one reply run in order and each gets its own result" {
         .{ .tool_result = .{ .call_id = "call-a", .text = try std.fmt.allocPrint(arena, "wrote 5 bytes to {s}", .{path}) } },
         .{ .tool_result = .{ .call_id = "call-b", .text = try std.fmt.allocPrint(arena, "wrote 7 bytes to {s}", .{path}) } },
     }, harness.request(1).messages);
+}
+
+test "invalid UTF-8 in a tool result reaches the model and the UI as U+FFFD" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const path = try dir.write("latin1.txt", "caf\xe9\n");
+    const args = try std.json.Stringify.valueAlloc(arena, .{ .files = &.{.{ .path = path }} }, .{});
+
+    var harness: Harness = undefined;
+    try harness.init(&.{
+        .{ .calls = &.{toolCall("call-1", "read", args)}, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+    });
+    defer harness.deinit();
+
+    try harness.run("go");
+
+    const shown = harness.log.events.items[2].tool_result.text;
+    const sent = harness.request(1).messages[2].tool_result.text;
+    for ([_][]const u8{ shown, sent }) |text| {
+        try testing.expect(std.unicode.utf8ValidateSlice(text));
+        try testing.expect(std.mem.indexOf(u8, text, "1:0| caf\u{fffd}\n") != null);
+    }
 }
 
 test "a failed tool call is a result for the model, not the end of the run" {
