@@ -344,6 +344,10 @@ pub fn run(
     try vx.setMouseMode(tty.writer(), true);
     try vx.setBracketedPaste(tty.writer(), true);
     try vx.queryTerminal(tty.writer(), .fromSeconds(1));
+    // A terminal with in-band resize reports sizes itself; others need SIGWINCH.
+    const signal_resize = !vx.state.in_band_resize;
+    if (signal_resize) try loop.installResizeHandler();
+    defer if (signal_resize) loop.uninstallResizeHandler();
 
     var tui: Tui = undefined;
     tui.init(gpa, io, &loop.queue, provider, model, cwd, system_prompt);
