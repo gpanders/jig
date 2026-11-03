@@ -226,13 +226,6 @@ pub const Agent = struct {
         self.runInner(prompt, sink) catch |err| sendNotice(self.gpa, sink, .err, @errorName(err));
     }
 
-    /// Runs one prompt and reports the start and end of the run.
-    pub fn run(self: *Agent, prompt: []const u8, sink: Sink) void {
-        emit(self.gpa, sink, .run_start);
-        self.runOnce(prompt, sink);
-        emit(self.gpa, sink, .run_end);
-    }
-
     fn runInner(self: *Agent, prompt: []const u8, sink: Sink) !void {
         var arena_state = std.heap.ArenaAllocator.init(self.gpa);
         defer arena_state.deinit();
