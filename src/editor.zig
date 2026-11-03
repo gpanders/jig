@@ -111,10 +111,7 @@ pub const Editor = struct {
             }
         }
         const text = normalized.items;
-        var lines: usize = 1;
-        for (text) |byte| {
-            if (byte == '\n') lines += 1;
-        }
+        const lines = std.mem.countScalar(u8, text, '\n') + @intFromBool(!std.mem.endsWith(u8, text, "\n"));
         if (lines <= max_paste_lines and text.len <= max_paste_chars) {
             try self.insert(text);
             normalized.deinit(self.gpa);
@@ -586,6 +583,14 @@ test "a large paste becomes one marker and expands on submit" {
     defer testing.allocator.free(taken);
     try testing.expectEqualStrings("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl", taken);
     try testing.expectEqual(@as(usize, 0), editor.pasteCount());
+}
+
+test "a trailing newline does not count as a pasted line" {
+    var editor = Editor.init(testing.allocator);
+    defer editor.deinit();
+
+    try editor.insertPaste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\n");
+    try testing.expectEqualStrings("[paste #1 +12 lines]", editor.slice());
 }
 
 test "a small paste is inserted literally with normalized newlines and tabs" {
