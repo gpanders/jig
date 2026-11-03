@@ -60,6 +60,42 @@ fn waitForStop(io: std.Io, abort: *const Abort, timeout: std.Io.Timeout) Killed 
     return if (abort.wait(io, timeout)) .aborted else .timed_out;
 }
 
+/// Removes terminal escape sequences: CSI, OSC and the other ESC sequences.
+fn stripEscapes(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    if (std.mem.indexOfScalar(u8, text, 0x1b) == null) return text;
+    var out: std.ArrayList(u8) = try .initCapacity(arena, text.len);
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] != 0x1b) {
+            out.appendAssumeCapacity(text[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if (i == text.len) break;
+        switch (text[i]) {
+            // Parameters and intermediates, then one final byte.
+            '[' => {
+                i += 1;
+                while (i < text.len and (text[i] < 0x40 or text[i] > 0x7e)) i += 1;
+                i += 1;
+            },
+            // Ends with BEL or with ESC backslash.
+            ']' => {
+                i += 1;
+                while (i < text.len and text[i] != 0x07 and !std.mem.startsWith(u8, text[i..], "\x1b\\")) i += 1;
+                i += if (i < text.len and text[i] == 0x1b) 2 else 1;
+            },
+            // Intermediates, then one final byte.
+            else => {
+                while (i < text.len and text[i] >= 0x20 and text[i] <= 0x2f) i += 1;
+                i += 1;
+            },
+        }
+    }
+    return out.items;
+}
+
 fn lastLines(text: []const u8, max: usize) []const u8 {
     var end = text.len;
     for (0..max) |_| end = std.mem.lastIndexOfScalar(u8, text[0..end], '\n') orelse return text;
@@ -144,6 +180,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
 
     var data: []const u8 = tail.buffer[0..tail.length];
     if (data.len > tools.max_output_bytes) data = data[data.len - tools.max_output_bytes ..];
+    data = try stripEscapes(arena, data);
     if (data.len > 0 and data[data.len - 1] == '\n') data = data[0 .. data.len - 1];
     const output = lastLines(data, tools.max_output_lines);
     const text = if (output.len == 0) status else try std.fmt.allocPrint(arena, "{s}\n{s}", .{ output, status });
@@ -207,6 +244,15 @@ test "bash merges stderr into the output" {
     try testing.expect(!result.is_error);
     try testing.expect(std.mem.indexOf(u8, result.text, "out\n") != null);
     try testing.expect(std.mem.indexOf(u8, result.text, "err\n") != null);
+}
+
+test "bash removes terminal escape sequences from the output" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+
+    const result = bash(&dir, "printf '\\033[1;31mred\\033[0m \\033]0;title\\007\\033]8;;http://x\\033\\\\link\\033]8;;\\033\\\\ \\033(Bdone\\n'", 10);
+    try testing.expect(!result.is_error);
+    try testing.expect(std.mem.startsWith(u8, result.text, "red link done\n[exit code 0, elapsed "));
 }
 
 test "bash keeps the tail of a long output" {
