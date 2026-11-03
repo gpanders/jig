@@ -8,6 +8,8 @@ const Abort = @import("../abort.zig").Abort;
 
 pub const Fake = struct {
     io: std.Io,
+    /// The directory the tool calls work in.
+    cwd: []const u8 = ".",
     /// Delay between characters for the `slow` script.
     slow_delay: std.Io.Duration = .fromSeconds(1),
 
@@ -29,36 +31,28 @@ pub const Fake = struct {
         const prompt = lastUser(request.messages);
 
         if (std.mem.eql(u8, prompt, "ping")) return say(out, "pong");
-        if (std.mem.eql(u8, prompt, "tools")) return toolTour(out);
-        if (std.mem.eql(u8, prompt, "sleep")) return sleepCall(out);
+        if (std.mem.eql(u8, prompt, "tools")) return self.toolTour(out);
+        if (std.mem.eql(u8, prompt, "sleep")) return self.sleepCall(out);
         if (std.mem.eql(u8, prompt, "slow")) return self.slow(out, abort);
 
         out.text_delta(out.ctx, prompt);
         return .stop;
     }
 
-    fn toolTour(out: *provider.StreamSink) provider.StreamError!provider.Finish {
+    /// Writes, reads, edits and prints `fake.txt` in `cwd`.
+    fn toolTour(self: *Fake, out: *provider.StreamSink) provider.StreamError!provider.Finish {
+        var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const path = std.fmt.bufPrint(&path_buffer, "{s}/fake.txt", .{self.cwd}) catch return error.Provider;
+        // The sink copies each call, so the arguments can live on the stack.
+        var buffers: [4][std.fs.max_path_bytes + 256]u8 = undefined;
+        const calls = [_]struct { []const u8, []const u8, []const u8 }{
+            .{ "call-write", "write", std.fmt.bufPrint(&buffers[0], "{f}", .{std.json.fmt(.{ .path = path, .content = "hi" }, .{})}) catch return error.Provider },
+            .{ "call-read", "read", std.fmt.bufPrint(&buffers[1], "{f}", .{std.json.fmt(.{ .files = &.{.{ .path = path }} }, .{})}) catch return error.Provider },
+            .{ "call-edit", "edit", std.fmt.bufPrint(&buffers[2], "{f}", .{std.json.fmt(.{ .files = &.{.{ .path = path, .changes = &.{.{ .pos = 0, .old = "hi", .new = "ho" }} }} }, .{})}) catch return error.Provider },
+            .{ "call-bash", "bash", std.fmt.bufPrint(&buffers[3], "{f}", .{std.json.fmt(.{ .command = "cat fake.txt", .timeout = 10, .cwd = self.cwd }, .{})}) catch return error.Provider },
+        };
         out.text_delta(out.ctx, "running the tools");
-        out.tool_call(out.ctx, .{
-            .id = "call-read",
-            .name = "read",
-            .args_json = "{\"files\":[{\"path\":\"README.md\"}]}",
-        });
-        out.tool_call(out.ctx, .{
-            .id = "call-write",
-            .name = "write",
-            .args_json = "{\"path\":\"fake.txt\",\"content\":\"hi\"}",
-        });
-        out.tool_call(out.ctx, .{
-            .id = "call-edit",
-            .name = "edit",
-            .args_json = "{\"files\":[{\"path\":\"fake.txt\",\"changes\":[{\"pos\":0,\"old\":\"hi\",\"new\":\"ho\"}]}]}",
-        });
-        out.tool_call(out.ctx, .{
-            .id = "call-bash",
-            .name = "bash",
-            .args_json = "{\"command\":\"echo fake\",\"timeout\":10,\"cwd\":\".\"}",
-        });
+        for (calls) |call| out.tool_call(out.ctx, .{ .id = call[0], .name = call[1], .args_json = call[2] });
         return .tool_calls;
     }
 
@@ -77,12 +71,10 @@ pub const Fake = struct {
         return .stop;
     }
 
-    fn sleepCall(out: *provider.StreamSink) provider.Finish {
-        out.tool_call(out.ctx, .{
-            .id = "call-sleep",
-            .name = "bash",
-            .args_json = "{\"command\":\"sleep 60\",\"timeout\":120,\"cwd\":\".\"}",
-        });
+    fn sleepCall(self: *Fake, out: *provider.StreamSink) provider.StreamError!provider.Finish {
+        var buffer: [std.fs.max_path_bytes + 256]u8 = undefined;
+        const args = std.fmt.bufPrint(&buffer, "{f}", .{std.json.fmt(.{ .command = "sleep 60", .timeout = 120, .cwd = self.cwd }, .{})}) catch return error.Provider;
+        out.tool_call(out.ctx, .{ .id = "call-sleep", .name = "bash", .args_json = args });
         return .tool_calls;
     }
 

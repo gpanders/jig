@@ -77,7 +77,7 @@ pub fn main(init: std.process.Init) !void {
             const prompt = try std.fmt.allocPrint(gpa, "{s}Working directory: {s}", .{ system_prompt, cwd });
             defer gpa.free(prompt);
 
-            var fake: providers.fake.Fake = .{ .io = io };
+            var fake: providers.fake.Fake = .{ .io = io, .cwd = cwd };
             try tui.run(gpa, io, init.environ_map, model.name, fake.asProvider(), cwd, prompt);
         },
     }

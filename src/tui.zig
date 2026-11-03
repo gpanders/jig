@@ -763,59 +763,78 @@ test "a tick re-arms the ticker through the command the widget returns" {
     const posted = try queue.next(.fromSeconds(5));
     try testing.expect(posted.widget.eql(armed.widget));
 }
-/// A provider that is never called, so a test can build a Tui without an agent.
-const IdleProvider = struct {
-    fn stream(
-        _: *anyopaque,
-        _: @import("provider.zig").Request,
-        _: *@import("provider.zig").StreamSink,
-        _: *const @import("abort.zig").Abort,
-    ) @import("provider.zig").StreamError!@import("provider.zig").Finish {
-        return error.Provider;
-    }
+const Fixture = @import("view/testing.zig").Fixture;
+const Fake = @import("providers/fake.zig").Fake;
 
-    fn provider() Provider {
-        return .{ .ctx = undefined, .stream = stream };
-    }
-};
-
-test "an applied agent event is freed exactly once" {
-    var tui: Tui = undefined;
-    tui.init(testing.allocator, testing.io, IdleProvider.provider(), "fake", "/tmp", "system");
-    defer tui.deinit();
-
-    try testing.expect(tui.agent_mailbox.send(.{ .tool_call = .{
-        .id = try testing.allocator.dupe(u8, "call-1"),
-        .name = try testing.allocator.dupe(u8, "bash"),
-        .args_json = try testing.allocator.dupe(u8, "{}"),
-    } }, .instant));
-    try testing.expect(tui.agent_mailbox.send(.{ .tool_result = .{
-        .call_id = try testing.allocator.dupe(u8, "call-1"),
-        .text = try testing.allocator.dupe(u8, "exit 0, 0.1s"),
-        .details_json = try testing.allocator.dupe(u8, ""),
-        .is_error = false,
-    } }, .instant));
-    try testing.expect(tui.agent_mailbox.send(.run_start, .instant));
-    try testing.expect(tui.agent_mailbox.send(.run_end, .instant));
-
-    // The same path the event loop takes. The transcript takes ownership of the
-    // event strings, so a free here as well would be a double free.
-    try tui.drainEvents();
-
-    try testing.expectEqual(@as(usize, 1), tui.transcript.items.items.len);
-    try testing.expectEqualStrings("exit 0, 0.1s", tui.transcript.items.items[0].tool.text);
+fn setEvent(ctx: *const anyopaque) void {
+    const event: *std.Io.Event = @ptrCast(@alignCast(@constCast(ctx)));
+    event.set(testing.io);
 }
 
-test "a submitted prompt reaches the agent and the transcript" {
+/// Applies agent events until the agent is idle and the transcript ends with `answer`.
+fn applyUntilAnswer(tui: *Tui, arrived: *std.Io.Event, answer: []const u8) !void {
+    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } };
+    const deadline = timeout.toDeadline(testing.io);
+    while (true) {
+        arrived.reset();
+        try tui.drainEvents();
+        const items = tui.transcript.items.items;
+        const last = if (items.len > 0) items[items.len - 1] else null;
+        const answered = last != null and last.? == .assistant and std.mem.eql(u8, last.?.assistant, answer);
+        if (answered and !tui.view.working) return;
+        arrived.waitTimeout(testing.io, deadline) catch |err| switch (err) {
+            // A spurious wakeup also reports a timeout.
+            error.Timeout => if (@import("abort.zig").expired(testing.io, deadline)) return error.Timeout,
+            error.Canceled => unreachable,
+        };
+    }
+}
+
+test "the tools prompt shows every tool call as done and then the answer" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+
+    var fake: Fake = .{ .io = testing.io, .cwd = dir.root };
     var tui: Tui = undefined;
-    tui.init(testing.allocator, testing.io, IdleProvider.provider(), "fake", "/tmp", "system");
+    tui.init(testing.allocator, testing.io, fake.asProvider(), "fake", dir.root, "system");
     defer tui.deinit();
+    var arrived: std.Io.Event = .unset;
+    tui.agent_mailbox.wake = .{ .ctx = &arrived, .notify = setEvent };
+    try tui.agent_state.start();
 
-    try tui.editor.insert("ping");
+    try tui.editor.insert("tools");
     try tui.submit();
+    try applyUntilAnswer(&tui, &arrived, "done");
+    try testing.expectEqualStrings("ho", try dir.read("fake.txt"));
 
-    try testing.expect(tui.editor.isEmpty());
-    try testing.expectEqual(@as(usize, 1), tui.transcript.items.items.len);
-    try testing.expectEqualStrings("ping", tui.transcript.items.items[0].user);
-    try testing.expectEqual(@as(usize, 1), tui.agent_state.prompts.count());
+    var screen: Fixture = undefined;
+    try screen.init(40, 240);
+    defer screen.deinit();
+    try tui.draw(screen.win);
+
+    const user_bg = 8;
+    const ok_bg = 2;
+    const expected = [_]struct { prefix: []const u8, bg: ?u8 }{
+        .{ .prefix = " tools ", .bg = user_bg },
+        .{ .prefix = "running the tools ", .bg = null },
+        .{ .prefix = " write ", .bg = ok_bg },
+        .{ .prefix = " read ", .bg = ok_bg },
+        .{ .prefix = " 1 file(s), 1 lines ", .bg = ok_bg },
+        .{ .prefix = " edit ", .bg = ok_bg },
+        .{ .prefix = " bash cat fake.txt ", .bg = ok_bg },
+        .{ .prefix = " exit 0, ", .bg = ok_bg },
+        .{ .prefix = "done ", .bg = null },
+    };
+    var found: usize = 0;
+    var line: u16 = 0;
+    while (line < screen.win.height and found < expected.len) : (line += 1) {
+        const want = expected[found];
+        if (!std.mem.startsWith(u8, try screen.row(line, arena), want.prefix)) continue;
+        if (want.bg) |bg| try testing.expectEqual(vaxis.Color{ .index = bg }, screen.style(0, line).bg);
+        found += 1;
+    }
+    try testing.expectEqual(expected.len, found);
 }
