@@ -36,16 +36,12 @@ pub const Definition = struct {
     parameters_json: []const u8,
 };
 
-const tool_list = .{
-    read.definition,
-    write.definition,
-    edit.definition,
-    bash.definition,
-};
+/// The tool modules. Order sets the schema order.
+pub const modules = .{ read, write, edit, bash };
 
 pub fn execute(ctx: Context, arena: Allocator, name: []const u8, args_json: []const u8) Result {
-    inline for (tool_list) |tool| {
-        if (std.mem.eql(u8, tool.name, name)) return executeTool(tool, ctx, arena, args_json);
+    inline for (modules) |module| {
+        if (std.mem.eql(u8, module.definition.name, name)) return executeTool(module.definition, ctx, arena, args_json);
     }
     return fail(arena, "unknown tool: {s}", .{name});
 }
@@ -144,12 +140,12 @@ pub const TestDir = struct {
 const testing = std.testing;
 
 pub const definitions = blk: {
-    var list: [tool_list.len]Definition = undefined;
-    for (tool_list, 0..) |tool, index| {
+    var list: [modules.len]Definition = undefined;
+    for (modules, 0..) |module, index| {
         list[index] = .{
-            .name = tool.name,
-            .description = tool.description,
-            .parameters_json = schema.schemaJson(tool.Args),
+            .name = module.definition.name,
+            .description = module.definition.description,
+            .parameters_json = schema.schemaJson(module.definition.Args),
         };
     }
     break :blk list;

@@ -18,15 +18,9 @@ pub const Args = struct {
     content: schema.String(.{ .description = "Full file content." }),
 };
 
-pub const Details = struct {
-    path: []const u8,
-    bytes: usize,
-};
-
 pub const Output = struct {
     /// The text the model sees.
     text: []const u8,
-    details: Details,
 };
 
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
@@ -36,7 +30,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     try cwd.writeFile(ctx.io, .{ .sub_path = path, .data = args.content.value });
 
     const text = try std.fmt.allocPrint(arena, "wrote {d} bytes to {s}", .{ args.content.value.len, path });
-    return .{ .text = text, .details = .{ .path = path, .bytes = args.content.value.len } };
+    return .{ .text = text };
 }
 const testing = std.testing;
 
@@ -63,5 +57,5 @@ pub fn renderCall(ctx: view_tool.CallContext) view_tool.Error!?view_tool.Widget 
 }
 
 pub fn renderResult(ctx: view_tool.ResultContext) view_tool.Error!?view_tool.Widget {
-    return try view_tool.text(ctx, ctx.text);
+    return view_tool.fullResult(ctx);
 }

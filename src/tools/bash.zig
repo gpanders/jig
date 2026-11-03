@@ -361,10 +361,22 @@ pub fn renderCall(ctx: view_tool.CallContext) view_tool.Error!?view_tool.Widget 
     return try view_tool.callLine(ctx, try std.fmt.allocPrint(ctx.arena, "{s} ({s})", .{ args.command.value, args.cwd.value }));
 }
 
-/// The status line while collapsed, the whole output once expanded.
+/// The status while collapsed, the whole output once expanded.
 pub fn renderResult(ctx: view_tool.ResultContext) view_tool.Error!?view_tool.Widget {
     if (ctx.expanded) return try view_tool.text(ctx, ctx.text);
-    const body = std.mem.trimEnd(u8, ctx.text, "\n");
+    const details = std.json.parseFromSliceLeaky(Details, ctx.arena, ctx.details_json, .{ .ignore_unknown_fields = true }) catch
+        return try view_tool.text(ctx, lastLine(ctx.text));
+    const seconds = @as(f64, @floatFromInt(details.elapsed_ms)) / std.time.ms_per_s;
+    const line = switch (details.killed) {
+        .aborted => try std.fmt.allocPrint(ctx.arena, "aborted after {d:.2}s", .{seconds}),
+        .timed_out => try std.fmt.allocPrint(ctx.arena, "timed out after {d:.2}s", .{seconds}),
+        .none => try std.fmt.allocPrint(ctx.arena, "exit {d}, {d:.2}s", .{ details.exit_code orelse 1, seconds }),
+    };
+    return try view_tool.text(ctx, line);
+}
+
+fn lastLine(text: []const u8) []const u8 {
+    const body = std.mem.trimEnd(u8, text, "\n");
     const start = if (std.mem.lastIndexOfScalar(u8, body, '\n')) |index| index + 1 else 0;
-    return try view_tool.text(ctx, body[start..]);
+    return body[start..];
 }

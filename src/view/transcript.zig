@@ -64,7 +64,9 @@ const Item = struct {
         const self: *Item = @ptrCast(@alignCast(ptr));
         switch (event) {
             .mouse => |mouse| {
-                if (mouse.type != .press) return;
+                // Only a left press toggles, so a release, a drag or a side wheel
+                // does not flip the block twice.
+                if (mouse.type != .press or mouse.button != .left) return;
                 self.transcript.toggleItem(self.index);
                 ctx.consumeAndRedraw();
             },
@@ -161,7 +163,7 @@ fn contentWidget(item: transcripts.Transcript.Item, arena: std.mem.Allocator) st
         .thinking => |text| return try textWidget(arena, text, Styles.thinking, true),
         .notice => |notice| {
             const style: vaxis.Style = if (notice.level == .err) Styles.err else Styles.notice;
-            return try textWidget(arena, view_tool.firstLine(notice.text), style, false);
+            return try textWidget(arena, std.mem.sliceTo(notice.text, '\n'), style, false);
         },
         .tool => |tool| {
             const style = switch (tool.state) {
@@ -169,16 +171,17 @@ fn contentWidget(item: transcripts.Transcript.Item, arena: std.mem.Allocator) st
                 .ok => Styles.toolSuccess,
                 .failed => Styles.toolError,
             };
-            // A failed call is drawn by the default renderers, so an error is
-            // never hidden by a tool that renders only its own success shape.
-            const renderers = if (tool.state == .failed) view_tool.defaults else view_tool.lookup(tool.name);
+            // A failed call keeps its own call line but shows the raw error text, so
+            // a tool that renders only its success shape cannot hide a failure.
+            const renderers = view_tool.lookup(tool.name);
+            const result_renderer = if (tool.state == .failed) view_tool.defaults.result else renderers.result;
             const call = try renderers.call(.{
                 .arena = arena,
                 .name = tool.name,
                 .args_json = tool.args_json,
                 .style = style,
             });
-            const result = if (tool.state == .running) null else try renderers.result(.{
+            const result = if (tool.state == .running) null else try result_renderer(.{
                 .arena = arena,
                 .text = tool.text,
                 .details_json = tool.details_json,

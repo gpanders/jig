@@ -278,7 +278,8 @@ pub const Tui = struct {
 
     /// Hands a click to the widget under the pointer, so a tool block expands.
     fn click(self: *Tui, mouse: vaxis.Mouse) !void {
-        if (mouse.type != .press or mouse.row < 0 or mouse.col < 0) return;
+        if (mouse.type != .press or mouse.button != .left) return;
+        if (mouse.row < 0 or mouse.col < 0) return;
         var hits: std.ArrayList(vxfw.HitResult) = .empty;
         defer hits.deinit(self.gpa);
         try self.view.hitTest(self.gpa, .{ .row = @intCast(mouse.row), .col = @intCast(mouse.col) }, &hits);

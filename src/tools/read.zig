@@ -245,8 +245,9 @@ pub fn renderCall(ctx: view_tool.CallContext) view_tool.Error!?view_tool.Widget 
     return try view_tool.callLine(ctx, out.items);
 }
 
-/// The file blocks, once the user expands the call.
+/// How much was read, or the file blocks once the user expands the call.
 pub fn renderResult(ctx: view_tool.ResultContext) view_tool.Error!?view_tool.Widget {
-    if (!ctx.expanded) return null;
-    return try view_tool.text(ctx, ctx.text);
+    if (ctx.expanded) return try view_tool.text(ctx, ctx.text);
+    const details = std.json.parseFromSliceLeaky(Details, ctx.arena, ctx.details_json, .{ .ignore_unknown_fields = true }) catch return null;
+    return try view_tool.text(ctx, try std.fmt.allocPrint(ctx.arena, "{d} file(s), {d} lines", .{ details.files, details.lines }));
 }

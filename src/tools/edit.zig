@@ -31,15 +31,9 @@ pub const Args = struct {
     files: schema.Array(FileEdit, .{ .description = "Files to edit.", .min_items = 1 }),
 };
 
-pub const Details = struct {
-    files: usize,
-    changes: usize,
-};
-
 pub const Output = struct {
     /// The text the model sees.
     text: []const u8,
-    details: Details,
 };
 
 const Plan = struct {
@@ -102,9 +96,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
 
     if (out.items.len > 0) out.items.len -= 1;
 
-    var changes: usize = 0;
-    for (plans.items) |plan| changes += plan.count;
-    return .{ .text = out.items, .details = .{ .files = plans.items.len, .changes = changes } };
+    return .{ .text = out.items };
 }
 
 fn fail(ctx: tools.Context, arena: std.mem.Allocator, comptime fmt: []const u8, args: anytype) anyerror {
@@ -257,5 +249,5 @@ pub fn renderCall(ctx: view_tool.CallContext) view_tool.Error!?view_tool.Widget 
 }
 
 pub fn renderResult(ctx: view_tool.ResultContext) view_tool.Error!?view_tool.Widget {
-    return try view_tool.text(ctx, ctx.text);
+    return view_tool.fullResult(ctx);
 }
