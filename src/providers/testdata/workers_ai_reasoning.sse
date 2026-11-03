@@ -1,0 +1,24 @@
+data: {"id":"id-1793746375870","created":1793746375,"model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}],"usage":{"prompt_tokens":42,"completion_tokens":0,"total_tokens":42,"prompt_tokens_details":{"cached_tokens":0},"neurons":1.1454546451568604}}
+
+data: {"id":"id-1793746375870","created":1793746375,"model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"reasoning":"We","reasoning_content":"We"},"logprobs":null,"finish_reason":null,"token_ids":null}],"usage":{"prompt_tokens":0,"completion_tokens":1,"total_tokens":1,"prompt_tokens_details":{"cached_tokens":0},"neurons":0.1090909093618393}}
+
+data: {"id":"id-1793746375870","created":1793746375,"model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"reasoning":" need answer only","reasoning_content":" need answer only"},"logprobs":null,"finish_reason":null,"token_ids":null}],"usage":{"prompt_tokens":0,"completion_tokens":3,"total_tokens":3,"prompt_tokens_details":{"cached_tokens":0},"neurons":0.3272727131843567}}
+
+data: {"id":"id-1793746375870","created":1793746375,"model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"reasoning":" number.","reasoning_content":" number."},"logprobs":null,"finish_reason":null,"token_ids":null}],"usage":{"prompt_tokens":0,"completion_tokens":3,"total_tokens":3,"prompt_tokens_details":{"cached_tokens":0},"neurons":0.3272727131843567}}
+
+data: {"id":"id-1793746375870","created":1793746375,"model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"reasoning":" 17*23 = 391","reasoning_content":" 17*23 = 391"},"logprobs":null,"finish_reason":null,"token_ids":null}],"usage":{"prompt_tokens":0,"completion_tokens":6,"total_tokens":6,"prompt_tokens_details":{"cached_tokens":0},"neurons":0.6545454263687134}}
+
+data: {"id":"id-1793746375870","created":1793746375,"model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"reasoning":". Need comply","reasoning_content":". Need comply"},"logprobs":null,"finish_reason":null,"token_ids":null}],"usage":{"prompt_tokens":0,"completion_tokens":3,"total_tokens":3,"prompt_tokens_details":{"cached_tokens":0},"neurons":0.3272727131843567}}
+
+data: {"id":"id-1793746375870","created":1793746375,"model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"reasoning":" \"Answer with the number.","reasoning_content":" \"Answer with the number."},"logprobs":null,"finish_reason":null,"token_ids":null}],"usage":{"prompt_tokens":0,"completion_tokens":6,"total_tokens":6,"prompt_tokens_details":{"cached_tokens":0},"neurons":0.6545454263687134}}
+
+data: {"id":"id-1793746375870","created":1793746375,"model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"reasoning":"\" final just","reasoning_content":"\" final just"},"logprobs":null,"finish_reason":null,"token_ids":null}],"usage":{"prompt_tokens":0,"completion_tokens":2,"total_tokens":2,"prompt_tokens_details":{"cached_tokens":0},"neurons":0.2181818187236786}}
+
+data: {"id":"id-1793746375870","created":1793746375,"model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"391","reasoning":" 391.","reasoning_content":" 391."},"logprobs":null,"finish_reason":"stop","stop_reason":null,"token_ids":null}],"usage":{"prompt_tokens":0,"completion_tokens":6,"total_tokens":6,"prompt_tokens_details":{"cached_tokens":0},"neurons":0.6545454263687134}}
+
+data: {"id":"id-1793746375870","object":"chat.completion.chunk","created":1793746375,"model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0,"prompt_tokens_details":{"cached_tokens":0},"neurons":0}}
+
+data: {"id":"id-1793746375870","object":"chat.completion.chunk","created":1793746375,"model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":42,"completion_tokens":30,"total_tokens":72,"prompt_tokens_details":{"cached_tokens":0},"neurons":4.418181791901588}}
+
+data: [DONE]
+

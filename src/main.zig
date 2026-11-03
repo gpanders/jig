@@ -15,10 +15,10 @@ fn panicHandler(message: []const u8, ret_addr: ?usize) noreturn {
 
 pub const ConfigError = error{ MissingModel, UnknownModel, MissingAccountId, MissingApiToken };
 
-/// Parses the command line and the environment. Returns the model name and the
-/// provider, or an error whose text names the problem.
+/// Parses the command line and the environment. Returns the model and how to
+/// reach it, or an error whose text names the problem.
 pub fn configure(args: []const [:0]const u8, env: std.process.Environ.Map) ConfigError!Model {
-    var name: ?[]const u8 = null;
+    var name: []const u8 = "deepseek-v4.1-flash";
     var index: usize = 1;
     while (index < args.len) : (index += 1) {
         if (std.mem.eql(u8, args[index], "--model")) {
@@ -27,17 +27,21 @@ pub fn configure(args: []const [:0]const u8, env: std.process.Environ.Map) Confi
             index += 1;
         }
     }
-    const model = name orelse return error.MissingModel;
-    if (std.mem.eql(u8, model, "fake")) return .{ .name = model, .kind = .fake };
-    if (!std.mem.eql(u8, model, "deepseek-v4.1-flash")) return error.UnknownModel;
-    if (env.get("CLOUDFLARE_ACCOUNT_ID") == null) return error.MissingAccountId;
-    if (env.get("CLOUDFLARE_API_TOKEN") == null and env.get("CLOUDFLARE_AUTH_TOKEN") == null) return error.MissingApiToken;
-    return .{ .name = model, .kind = .deepseek };
+    if (std.mem.eql(u8, name, "fake")) return .{ .name = name, .kind = .fake };
+    if (!std.mem.eql(u8, name, "deepseek-v4.1-flash")) return error.UnknownModel;
+    return .{ .name = name, .kind = .{ .workers_ai = .{
+        .id = "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
+        .account_id = env.get("CLOUDFLARE_ACCOUNT_ID") orelse return error.MissingAccountId,
+        .token = env.get("CLOUDFLARE_API_TOKEN") orelse env.get("CLOUDFLARE_AUTH_TOKEN") orelse return error.MissingApiToken,
+    } } };
 }
 
 pub const Model = struct {
     name: []const u8,
-    kind: enum { fake, deepseek },
+    kind: union(enum) {
+        fake,
+        workers_ai: struct { id: []const u8, account_id: []const u8, token: []const u8 },
+    },
 };
 
 pub const system_prompt =
@@ -59,7 +63,7 @@ pub fn main(init: std.process.Init) !void {
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
     const model = configure(argv, init.environ_map.*) catch |err| {
         const text = switch (err) {
-            error.MissingModel => "--model NAME is required",
+            error.MissingModel => "--model needs a NAME",
             error.UnknownModel => "unknown model; known models: deepseek-v4.1-flash, fake",
             error.MissingAccountId => "CLOUDFLARE_ACCOUNT_ID is not set",
             error.MissingApiToken => "CLOUDFLARE_API_TOKEN (or CLOUDFLARE_AUTH_TOKEN) is not set",
@@ -68,15 +72,18 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     };
 
+    const prompt = try std.fmt.allocPrint(gpa, "{s}Working directory: {s}", .{ system_prompt, cwd });
+    defer gpa.free(prompt);
+
     switch (model.kind) {
-        .deepseek => {
-            std.debug.print("provider not implemented yet\n", .{});
-            std.process.exit(1);
+        .workers_ai => |workers_ai| {
+            const url = try providers.workers_ai.accountUrl(gpa, workers_ai.account_id);
+            defer gpa.free(url);
+            var client: providers.workers_ai.WorkersAi = .init(gpa, io, .{ .url = url, .token = workers_ai.token, .model = workers_ai.id });
+            defer client.deinit();
+            try tui.run(gpa, io, init.environ_map, model.name, client.asProvider(), cwd, prompt);
         },
         .fake => {
-            const prompt = try std.fmt.allocPrint(gpa, "{s}Working directory: {s}", .{ system_prompt, cwd });
-            defer gpa.free(prompt);
-
             var fake: providers.fake.Fake = .{ .io = io, .cwd = cwd };
             try tui.run(gpa, io, init.environ_map, model.name, fake.asProvider(), cwd, prompt);
         },
@@ -93,6 +100,7 @@ test {
     _ = @import("tools/read.zig");
     _ = @import("tools/schema.zig");
     _ = @import("tools/write.zig");
+    _ = @import("providers/workers_ai.zig");
     _ = @import("transcript.zig");
     _ = @import("tui.zig");
     _ = @import("view/block.zig");
@@ -111,10 +119,20 @@ fn environment(gpa: std.mem.Allocator, entries: []const [2][]const u8) !std.proc
     return map;
 }
 
-test "a missing model is reported" {
+test "a model flag without a name is reported" {
     var map = try environment(testing.allocator, &.{});
     defer map.deinit();
-    try testing.expectError(error.MissingModel, configure(&.{"rav"}, map));
+    try testing.expectError(error.MissingModel, configure(&.{ "rav", "--model" }, map));
+}
+
+test "without a model flag the default model is used" {
+    var map = try environment(testing.allocator, &.{
+        .{ "CLOUDFLARE_ACCOUNT_ID", "1" },
+        .{ "CLOUDFLARE_API_TOKEN", "t" },
+    });
+    defer map.deinit();
+    const model = try configure(&.{"rav"}, map);
+    try testing.expectEqualStrings("deepseek-v4.1-flash", model.name);
 }
 
 test "an unknown model is reported" {
@@ -127,7 +145,8 @@ test "fake needs no credentials" {
     var map = try environment(testing.allocator, &.{});
     defer map.deinit();
     const model = try configure(&.{ "rav", "--model", "fake" }, map);
-    try testing.expectEqual(Model{ .name = "fake", .kind = .fake }, model);
+    try testing.expectEqualStrings("fake", model.name);
+    try testing.expect(model.kind == .fake);
 }
 
 test "a real model needs the account id and a token" {
@@ -146,4 +165,18 @@ test "a real model needs the account id and a token" {
     defer full.deinit();
     const model = try configure(&.{ "rav", "--model", "deepseek-v4.1-flash" }, full);
     try testing.expectEqualStrings("deepseek-v4.1-flash", model.name);
+    const workers_ai = model.kind.workers_ai;
+    try testing.expectEqualStrings("@cf/deepseek-ai/deepseek-v4.1-flash-1017", workers_ai.id);
+    try testing.expectEqualStrings("1", workers_ai.account_id);
+    try testing.expectEqualStrings("t", workers_ai.token);
+}
+
+test "the API token wins over the auth token" {
+    var map = try environment(testing.allocator, &.{
+        .{ "CLOUDFLARE_ACCOUNT_ID", "1" },
+        .{ "CLOUDFLARE_API_TOKEN", "api" },
+        .{ "CLOUDFLARE_AUTH_TOKEN", "auth" },
+    });
+    defer map.deinit();
+    try testing.expectEqualStrings("api", (try configure(&.{"rav"}, map)).kind.workers_ai.token);
 }

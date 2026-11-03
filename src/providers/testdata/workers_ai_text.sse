@@ -1,0 +1,14 @@
+data: {"id":"id-1793746373001","created":1793746373,"model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}],"usage":{"prompt_tokens":10,"completion_tokens":0,"total_tokens":10,"prompt_tokens_details":{"cached_tokens":0},"neurons":0.27272728085517883}}
+
+data: {"id":"id-1793746373001","created":1793746373,"model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Hello"},"logprobs":null,"finish_reason":null,"token_ids":null}],"usage":{"prompt_tokens":0,"completion_tokens":1,"total_tokens":1,"prompt_tokens_details":{"cached_tokens":0},"neurons":0.1090909093618393}}
+
+data: {"id":"id-1793746373001","created":1793746373,"model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":" there"},"logprobs":null,"finish_reason":null,"token_ids":null}],"usage":{"prompt_tokens":0,"completion_tokens":1,"total_tokens":1,"prompt_tokens_details":{"cached_tokens":0},"neurons":0.1090909093618393}}
+
+data: {"id":"id-1793746373001","created":1793746373,"model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":", friend!"},"logprobs":null,"finish_reason":"stop","stop_reason":null,"token_ids":null}],"usage":{"prompt_tokens":0,"completion_tokens":4,"total_tokens":4,"prompt_tokens_details":{"cached_tokens":0},"neurons":0.4363636374473572}}
+
+data: {"id":"id-1793746373001","object":"chat.completion.chunk","created":1793746373,"model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0,"prompt_tokens_details":{"cached_tokens":0},"neurons":0}}
+
+data: {"id":"id-1793746373001","object":"chat.completion.chunk","created":1793746373,"model":"@cf/deepseek-ai/deepseek-v4.1-flash-1017","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":6,"total_tokens":16,"prompt_tokens_details":{"cached_tokens":0},"neurons":0.9272727370262146}}
+
+data: [DONE]
+
