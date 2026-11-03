@@ -100,8 +100,7 @@ const Item = struct {
 };
 
 /// A tool call: the call line, and the result below it once the call has
-/// finished. Both come from the tool's renderers, so the view knows nothing
-/// about what a tool says.
+/// finished.
 const ToolCall = struct {
     style: vaxis.Style,
     call: ?vxfw.Widget,
@@ -171,21 +170,8 @@ fn contentWidget(item: transcripts.Transcript.Item, arena: std.mem.Allocator) st
                 .ok => Styles.toolSuccess,
                 .failed => Styles.toolError,
             };
-            // A failed call keeps its own call line but shows the raw error text, so
-            // a tool that renders only its success shape cannot hide a failure.
-            const renderers = view_tool.lookup(tool.name);
-            const result_renderer = if (tool.state == .failed) view_tool.defaults.result else renderers.result;
-            const call = try view_tool.place(arena, try renderers.call(.{
-                .arena = arena,
-                .name = tool.name,
-                .args_json = tool.args_json,
-            }), style);
-            const result = if (tool.state == .running) null else try view_tool.place(arena, try result_renderer(.{
-                .arena = arena,
-                .text = tool.text,
-                .details_json = tool.details_json,
-                .expanded = tool.expanded,
-            }), style);
+            const call = try view_tool.layout(arena, tool.call, style);
+            const result = try view_tool.layout(arena, if (tool.open) tool.expanded else tool.collapsed, style);
             if (call == null and result == null) return null;
 
             const widget = try arena.create(ToolCall);
@@ -251,10 +237,10 @@ test "a tool block pads its call line and its result" {
     defer owned.deinit();
     try owned.items.append(testing.allocator, .{ .tool = .{
         .id = try testing.allocator.dupe(u8, "call"),
-        .name = try testing.allocator.dupe(u8, "bash"),
-        .args_json = try testing.allocator.dupe(u8, "{\"command\":\"echo hi\",\"cwd\":\".\"}"),
         .state = .ok,
-        .text = try testing.allocator.dupe(u8, "hi\n[exit code 0, elapsed 1.23s]"),
+        .call = try .init(testing.allocator, &.{ .{ .text = "bash", .style = .{ .bold = true } }, .{ .text = " echo hi" } }),
+        .collapsed = try .init(testing.allocator, &.{.{ .text = "exit 0, 1.23s" }}),
+        .expanded = try .init(testing.allocator, &.{.{ .text = "hi\n[exit code 0, elapsed 1.23s]" }}),
     } });
 
     const widget = try arena.create(Item);
@@ -272,7 +258,7 @@ test "a tool block pads its call line and its result" {
     try testing.expectEqualStrings("b", call.readCell(0, 0).char.grapheme);
 
     const result = tool_surface.children[1].surface;
-    try testing.expectEqualStrings("[", result.readCell(0, 0).char.grapheme);
+    try testing.expectEqualStrings("e", result.readCell(0, 0).char.grapheme);
 }
 
 test "a tool with no call and no result draws nothing" {

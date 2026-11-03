@@ -49,13 +49,13 @@ test "write creates parent directories and overwrites" {
 }
 
 /// The path being written.
-pub fn renderCall(ctx: tools.CallContext) std.mem.Allocator.Error!tools.Render {
-    const args = std.json.parseFromSliceLeaky(Args, ctx.arena, ctx.args_json, .{ .ignore_unknown_fields = true }) catch
-        return .{ .content = try tools.content.callLine(ctx.arena, ctx.name, ctx.args_json) };
-    return .{ .content = try tools.content.callLine(ctx.arena, ctx.name, args.path.value) };
+pub fn renderCall(arena: std.mem.Allocator, args: Args) std.mem.Allocator.Error!tools.content.Content {
+    return tools.content.callLine(arena, definition.name, args.path.value);
 }
 
-pub fn renderResult(ctx: tools.ResultContext) std.mem.Allocator.Error!tools.Render {
-    if (!ctx.expanded) return .none;
-    return .{ .content = try tools.content.text(ctx.arena, ctx.text) };
+/// Nothing: the call line says what changed.
+pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!tools.content.Content {
+    _ = arena;
+    _ = output;
+    return &.{};
 }

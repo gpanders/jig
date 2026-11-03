@@ -7,14 +7,12 @@ pub const State = enum { running, ok, failed };
 
 pub const ToolResult = struct {
     id: []const u8,
-    name: []const u8,
-    args_json: []const u8,
     state: State = .running,
-    /// The text the model sees.
-    text: []const u8 = "",
-    /// The tool's details, as JSON. Empty when the tool has none.
-    details_json: []const u8 = "",
-    expanded: bool = false,
+    call: agent.Block,
+    collapsed: agent.Block = .{},
+    expanded: agent.Block = .{},
+    /// Whether the user opened the call to see its expanded result.
+    open: bool = false,
 };
 
 pub const Notice = struct {
@@ -44,23 +42,17 @@ pub const Transcript = struct {
             .thinking_delta => |text| self.appendText(.thinking, text),
             .tool_call => |call| self.items.append(self.gpa, .{ .tool = .{
                 .id = call.id,
-                .name = call.name,
-                .args_json = call.args_json,
-                .expanded = self.expanded_all,
-            } }) catch call.deinit(self.gpa),
+                .call = call.call,
+                .open = self.expanded_all,
+            } }) catch event.deinit(self.gpa),
             .tool_result => |result| {
-                const item = self.findToolResult(result.call_id);
-                defer self.gpa.free(result.call_id);
-                if (item) |tool| {
-                    self.gpa.free(tool.text);
-                    self.gpa.free(tool.details_json);
-                    tool.state = if (result.is_error) .failed else .ok;
-                    tool.text = result.text;
-                    tool.details_json = result.details_json;
-                } else {
-                    self.gpa.free(result.text);
-                    self.gpa.free(result.details_json);
-                }
+                const tool = self.findToolResult(result.call_id) orelse return event.deinit(self.gpa);
+                self.gpa.free(result.call_id);
+                tool.collapsed.deinit(self.gpa);
+                tool.expanded.deinit(self.gpa);
+                tool.state = if (result.is_error) .failed else .ok;
+                tool.collapsed = result.collapsed;
+                tool.expanded = result.expanded;
             },
             .notice => |notice| {
                 self.items.append(self.gpa, .{
@@ -95,7 +87,7 @@ pub const Transcript = struct {
     pub fn toggleExpanded(self: *Transcript) void {
         self.expanded_all = !self.expanded_all;
         for (self.items.items) |*item| switch (item.*) {
-            .tool => |*tool| tool.expanded = self.expanded_all,
+            .tool => |*tool| tool.open = self.expanded_all,
             else => {},
         };
     }
@@ -104,7 +96,7 @@ pub const Transcript = struct {
     pub fn toggleItem(self: *Transcript, index: usize) void {
         if (index >= self.items.items.len) return;
         switch (self.items.items[index]) {
-            .tool => |*tool| tool.expanded = !tool.expanded,
+            .tool => |*tool| tool.open = !tool.open,
             else => {},
         }
     }
@@ -135,10 +127,9 @@ pub const Transcript = struct {
                 .thinking => |text| gpa.free(text),
                 .tool => |tool| {
                     gpa.free(tool.id);
-                    gpa.free(tool.name);
-                    gpa.free(tool.args_json);
-                    gpa.free(tool.text);
-                    gpa.free(tool.details_json);
+                    tool.call.deinit(gpa);
+                    tool.collapsed.deinit(gpa);
+                    tool.expanded.deinit(gpa);
                 },
                 .notice => |notice| gpa.free(notice.text),
             }
@@ -148,12 +139,17 @@ pub const Transcript = struct {
 
 const testing = std.testing;
 
-fn makeCall(gpa: std.mem.Allocator, id: []const u8, name: []const u8) !agent.ToolCall {
-    return .{
-        .id = try gpa.dupe(u8, id),
-        .name = try gpa.dupe(u8, name),
-        .args_json = try gpa.dupe(u8, "{}"),
-    };
+fn makeCall(gpa: std.mem.Allocator, id: []const u8) !agent.Event {
+    return .{ .tool_call = .{ .id = try gpa.dupe(u8, id), .call = try .init(gpa, &.{.{ .text = id }}) } };
+}
+
+fn makeResult(gpa: std.mem.Allocator, id: []const u8, collapsed: []const u8, expanded: []const u8, is_error: bool) !agent.Event {
+    return .{ .tool_result = .{
+        .call_id = try gpa.dupe(u8, id),
+        .is_error = is_error,
+        .collapsed = try .init(gpa, &.{.{ .text = collapsed }}),
+        .expanded = try .init(gpa, &.{.{ .text = expanded }}),
+    } };
 }
 
 test "text deltas join one assistant item" {
@@ -187,20 +183,16 @@ test "a tool result finds its call and sets the state" {
     var transcript = Transcript.init(gpa);
     defer transcript.deinit();
 
-    transcript.apply(.{ .tool_call = try makeCall(gpa, "call-1", "bash") });
-    transcript.apply(.{ .tool_result = .{
-        .call_id = try gpa.dupe(u8, "call-1"),
-        .text = try gpa.dupe(u8, "shown"),
-        .details_json = try gpa.dupe(u8, "{\"exit\":0}"),
-        .is_error = false,
-    } });
+    transcript.apply(try makeCall(gpa, "call-1"));
+    transcript.apply(try makeResult(gpa, "call-1", "exit 0", "output", false));
 
     try testing.expectEqual(@as(usize, 1), transcript.items.items.len);
     const tool = transcript.items.items[0].tool;
     try testing.expectEqual(State.ok, tool.state);
-    try testing.expectEqualStrings("shown", tool.text);
-    try testing.expectEqualStrings("{\"exit\":0}", tool.details_json);
-    try testing.expect(!tool.expanded);
+    try testing.expectEqualStrings("call-1", tool.call.text);
+    try testing.expectEqualStrings("exit 0", tool.collapsed.text);
+    try testing.expectEqualStrings("output", tool.expanded.text);
+    try testing.expect(!tool.open);
 }
 
 test "a failed result marks the tool failed and notices are kept" {
@@ -208,13 +200,8 @@ test "a failed result marks the tool failed and notices are kept" {
     var transcript = Transcript.init(gpa);
     defer transcript.deinit();
 
-    transcript.apply(.{ .tool_call = try makeCall(gpa, "call-1", "read") });
-    transcript.apply(.{ .tool_result = .{
-        .call_id = try gpa.dupe(u8, "call-1"),
-        .text = try gpa.dupe(u8, "bad"),
-        .details_json = try gpa.dupe(u8, ""),
-        .is_error = true,
-    } });
+    transcript.apply(try makeCall(gpa, "call-1"));
+    transcript.apply(try makeResult(gpa, "call-1", "bad", "bad", true));
     transcript.apply(.{ .notice = .{ .level = .interrupted, .text = try gpa.dupe(u8, "interrupted") } });
 
     try testing.expectEqual(State.failed, transcript.items.items[0].tool.state);
@@ -227,21 +214,21 @@ test "toggling every tool call flips each block and later calls follow" {
     var transcript = Transcript.init(gpa);
     defer transcript.deinit();
 
-    transcript.apply(.{ .tool_call = try makeCall(gpa, "call-1", "bash") });
-    transcript.apply(.{ .tool_call = try makeCall(gpa, "call-2", "read") });
-    try testing.expect(!transcript.items.items[0].tool.expanded);
-    try testing.expect(!transcript.items.items[1].tool.expanded);
+    transcript.apply(try makeCall(gpa, "call-1"));
+    transcript.apply(try makeCall(gpa, "call-2"));
+    try testing.expect(!transcript.items.items[0].tool.open);
+    try testing.expect(!transcript.items.items[1].tool.open);
 
     transcript.toggleExpanded();
-    try testing.expect(transcript.items.items[0].tool.expanded);
-    try testing.expect(transcript.items.items[1].tool.expanded);
+    try testing.expect(transcript.items.items[0].tool.open);
+    try testing.expect(transcript.items.items[1].tool.open);
 
-    transcript.apply(.{ .tool_call = try makeCall(gpa, "call-3", "write") });
-    try testing.expect(transcript.items.items[2].tool.expanded);
+    transcript.apply(try makeCall(gpa, "call-3"));
+    try testing.expect(transcript.items.items[2].tool.open);
 
     transcript.toggleExpanded();
-    try testing.expect(!transcript.items.items[0].tool.expanded);
-    try testing.expect(!transcript.items.items[2].tool.expanded);
+    try testing.expect(!transcript.items.items[0].tool.open);
+    try testing.expect(!transcript.items.items[2].tool.open);
 }
 
 test "toggling one item leaves the others alone" {
@@ -249,13 +236,13 @@ test "toggling one item leaves the others alone" {
     var transcript = Transcript.init(gpa);
     defer transcript.deinit();
 
-    transcript.apply(.{ .tool_call = try makeCall(gpa, "call-1", "bash") });
+    transcript.apply(try makeCall(gpa, "call-1"));
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "text") });
-    transcript.apply(.{ .tool_call = try makeCall(gpa, "call-2", "read") });
+    transcript.apply(try makeCall(gpa, "call-2"));
 
     transcript.toggleItem(0);
-    try testing.expect(transcript.items.items[0].tool.expanded);
-    try testing.expect(!transcript.items.items[2].tool.expanded);
+    try testing.expect(transcript.items.items[0].tool.open);
+    try testing.expect(!transcript.items.items[2].tool.open);
 
     transcript.toggleItem(1);
     try testing.expectEqualStrings("text", transcript.items.items[1].assistant);
@@ -267,23 +254,13 @@ test "a result with no call and a repeated result free their strings" {
     var transcript = Transcript.init(gpa);
     defer transcript.deinit();
 
-    transcript.apply(.{ .tool_result = .{
-        .call_id = try gpa.dupe(u8, "gone"),
-        .text = try gpa.dupe(u8, "orphan"),
-        .details_json = try gpa.dupe(u8, "{}"),
-        .is_error = false,
-    } });
+    transcript.apply(try makeResult(gpa, "gone", "orphan", "orphan", false));
 
-    transcript.apply(.{ .tool_call = try makeCall(gpa, "call-1", "bash") });
+    transcript.apply(try makeCall(gpa, "call-1"));
     for ([_][]const u8{ "first", "second" }) |text| {
-        transcript.apply(.{ .tool_result = .{
-            .call_id = try gpa.dupe(u8, "call-1"),
-            .text = try gpa.dupe(u8, text),
-            .details_json = try gpa.dupe(u8, "{}"),
-            .is_error = false,
-        } });
+        transcript.apply(try makeResult(gpa, "call-1", text, text, false));
     }
 
     try testing.expectEqual(@as(usize, 1), transcript.items.items.len);
-    try testing.expectEqualStrings("second", transcript.items.items[0].tool.text);
+    try testing.expectEqualStrings("second", transcript.items.items[0].tool.expanded.text);
 }

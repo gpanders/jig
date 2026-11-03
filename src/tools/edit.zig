@@ -232,22 +232,21 @@ test "edit rejects the same file twice in one call" {
 }
 
 /// The edited paths and how many changes each one takes.
-pub fn renderCall(ctx: tools.CallContext) std.mem.Allocator.Error!tools.Render {
-    const args = std.json.parseFromSliceLeaky(Args, ctx.arena, ctx.args_json, .{ .ignore_unknown_fields = true }) catch
-        return .{ .content = try tools.content.callLine(ctx.arena, ctx.name, ctx.args_json) };
-
+pub fn renderCall(arena: std.mem.Allocator, args: Args) std.mem.Allocator.Error!tools.content.Content {
     var out: std.ArrayList(u8) = .empty;
     var changes: usize = 0;
     for (args.files.items, 0..) |file, index| {
-        if (index > 0) try out.appendSlice(ctx.arena, ", ");
-        try out.appendSlice(ctx.arena, file.path.value);
+        if (index > 0) try out.appendSlice(arena, ", ");
+        try out.appendSlice(arena, file.path.value);
         changes += file.changes.items.len;
     }
-    if (changes > 0) try out.print(ctx.arena, " ({d} change(s))", .{changes});
-    return .{ .content = try tools.content.callLine(ctx.arena, ctx.name, out.items) };
+    if (changes > 0) try out.print(arena, " ({d} change(s))", .{changes});
+    return tools.content.callLine(arena, definition.name, out.items);
 }
 
-pub fn renderResult(ctx: tools.ResultContext) std.mem.Allocator.Error!tools.Render {
-    if (!ctx.expanded) return .none;
-    return .{ .content = try tools.content.text(ctx.arena, ctx.text) };
+/// Nothing: the call line says what changed.
+pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!tools.content.Content {
+    _ = arena;
+    _ = output;
+    return &.{};
 }

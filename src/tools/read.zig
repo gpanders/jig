@@ -151,7 +151,7 @@ test "read returns one block with byte offsets" {
         .{path},
     );
     try testing.expectEqualStrings(expected, result.text);
-    try testing.expectEqualStrings("{\"files\":1,\"lines\":3}", result.details_json);
+    try testing.expectEqualStrings("1 file(s), 3 lines", try tools.content.plain(dir.arena(), result.collapsed));
 }
 
 test "read returns a line range" {
@@ -192,7 +192,7 @@ test "read returns several files in one call" {
         .{ first, second },
     );
     try testing.expectEqualStrings(expected, result.text);
-    try testing.expectEqualStrings("{\"files\":2,\"lines\":3}", result.details_json);
+    try testing.expectEqualStrings("2 file(s), 3 lines", try tools.content.plain(dir.arena(), result.collapsed));
 }
 
 test "read offsets are byte offsets for multibyte text and a last line without newline" {
@@ -319,7 +319,7 @@ test "read reports a start past the end of the file" {
     try testing.expect(!result.is_error);
     const block = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" error=\"start 4 is past the last line 3\"/>\n", .{path});
     try testing.expectEqualStrings(block, result.text);
-    try testing.expectEqualStrings("{\"files\":0,\"lines\":0}", result.details_json);
+    try testing.expectEqualStrings("0 file(s), 0 lines", try tools.content.plain(dir.arena(), result.collapsed));
 }
 
 test "read keeps good files when one file is missing" {
@@ -334,7 +334,7 @@ test "read keeps good files when one file is missing" {
     try testing.expectStringStartsWith(result.text, error_block);
     const good_block = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" start=\"1\" end=\"1\">\n1:0| ok\n</file>\n", .{good});
     try testing.expect(std.mem.indexOf(u8, result.text, good_block) != null);
-    try testing.expectEqualStrings("{\"files\":1,\"lines\":1}", result.details_json);
+    try testing.expectEqualStrings("1 file(s), 1 lines", try tools.content.plain(dir.arena(), result.collapsed));
 }
 
 test "read reports a binary file" {
@@ -348,26 +348,21 @@ test "read reports a binary file" {
 }
 
 /// The paths with their line ranges.
-pub fn renderCall(ctx: tools.CallContext) std.mem.Allocator.Error!tools.Render {
-    const args = std.json.parseFromSliceLeaky(Args, ctx.arena, ctx.args_json, .{ .ignore_unknown_fields = true }) catch
-        return .{ .content = try tools.content.callLine(ctx.arena, ctx.name, ctx.args_json) };
-
+pub fn renderCall(arena: std.mem.Allocator, args: Args) std.mem.Allocator.Error!tools.content.Content {
     var out: std.ArrayList(u8) = .empty;
     for (args.files.items, 0..) |file, index| {
-        if (index > 0) try out.appendSlice(ctx.arena, ", ");
-        try out.appendSlice(ctx.arena, file.path.value);
+        if (index > 0) try out.appendSlice(arena, ", ");
+        try out.appendSlice(arena, file.path.value);
         if (file.start) |start| {
-            try out.print(ctx.arena, ":{d}", .{start.value});
-            if (file.end) |end| try out.print(ctx.arena, "-{d}", .{end.value});
+            try out.print(arena, ":{d}", .{start.value});
+            if (file.end) |end| try out.print(arena, "-{d}", .{end.value});
         }
     }
-    return .{ .content = try tools.content.callLine(ctx.arena, ctx.name, out.items) };
+    return tools.content.callLine(arena, definition.name, out.items);
 }
 
-/// How much was read, or the file blocks once the user expands the call.
-pub fn renderResult(ctx: tools.ResultContext) std.mem.Allocator.Error!tools.Render {
-    if (ctx.expanded) return .{ .content = try tools.content.text(ctx.arena, ctx.text) };
-    const details = std.json.parseFromSliceLeaky(Details, ctx.arena, ctx.details_json, .{ .ignore_unknown_fields = true }) catch return .none;
-    const line = try std.fmt.allocPrint(ctx.arena, "{d} file(s), {d} lines", .{ details.files, details.lines });
-    return .{ .content = try tools.content.text(ctx.arena, line) };
+/// How much was read.
+pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!tools.content.Content {
+    const line = try std.fmt.allocPrint(arena, "{d} file(s), {d} lines", .{ output.details.files, output.details.lines });
+    return tools.content.text(arena, line);
 }

@@ -229,6 +229,7 @@ fn rowContext(ctx: vxfw.DrawContext, width: u16, height: u16) vxfw.DrawContext {
 const bottom_border: chrome.Border = .{};
 
 const Fixture = @import("testing.zig").Fixture;
+const content = @import("../tools/content.zig");
 
 const Draw = struct {
     view: View,
@@ -271,15 +272,17 @@ const Draw = struct {
         self.transcript.items.append(testing.allocator, .{ .thinking = copy }) catch unreachable;
     }
 
-    fn tool(self: *Draw, name: []const u8, args_json: []const u8, state: transcripts.State, text: []const u8, details_json: []const u8, expanded: bool) void {
+    fn tool(self: *Draw, name: []const u8, params: []const u8, state: transcripts.State, collapsed: []const u8, expanded: []const u8, open: bool) void {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const call = content.callLine(arena_state.allocator(), name, params) catch unreachable;
         const item: transcripts.ToolResult = .{
             .id = testing.allocator.dupe(u8, "call") catch unreachable,
-            .name = testing.allocator.dupe(u8, name) catch unreachable,
-            .args_json = testing.allocator.dupe(u8, args_json) catch unreachable,
             .state = state,
-            .text = testing.allocator.dupe(u8, text) catch unreachable,
-            .details_json = testing.allocator.dupe(u8, details_json) catch unreachable,
-            .expanded = expanded,
+            .call = content.Block.init(testing.allocator, call) catch unreachable,
+            .collapsed = content.Block.init(testing.allocator, &.{.{ .text = collapsed }}) catch unreachable,
+            .expanded = content.Block.init(testing.allocator, &.{.{ .text = expanded }}) catch unreachable,
+            .open = open,
         };
         self.transcript.items.append(testing.allocator, .{ .tool = item }) catch unreachable;
     }
@@ -337,9 +340,9 @@ test "tool blocks use the state color and a bold name" {
     var draw_state: Draw = undefined;
     try draw_state.init(24, 30);
     defer draw_state.deinit();
-    draw_state.tool("read", "{\"files\":[{\"path\":\"a.txt\"}]}", .running, "", "", false);
-    draw_state.tool("read", "{\"files\":[{\"path\":\"b.txt\"}]}", .ok, "read 1 file(s), 2 lines", "", false);
-    draw_state.tool("bash", "{\"command\":\"false\",\"timeout\":10,\"cwd\":\".\"}", .failed, "boom", "", false);
+    draw_state.tool("read", "a.txt", .running, "", "", false);
+    draw_state.tool("read", "b.txt", .ok, "1 file(s), 2 lines", "", false);
+    draw_state.tool("bash", "false (.)", .failed, "boom", "boom", false);
 
     try draw_state.redraw();
 
@@ -354,10 +357,10 @@ test "a click on a tool block expands only that block" {
     var draw_state: Draw = undefined;
     try draw_state.init(20, 40);
     defer draw_state.deinit();
-    const args = "{\"command\":\"echo hi\",\"timeout\":10,\"cwd\":\".\"}";
+    const args = "echo hi (.)";
     const output = "hi\n[exit code 0, elapsed 1.20s]";
-    draw_state.tool("bash", args, .ok, output, "", false);
-    draw_state.tool("bash", args, .ok, output, "", false);
+    draw_state.tool("bash", args, .ok, "exit 0, 1.20s", output, false);
+    draw_state.tool("bash", args, .ok, "exit 0, 1.20s", output, false);
 
     // Nothing was drawn yet, so there is nothing to hit.
     var hits: std.ArrayList(vxfw.HitResult) = .empty;
@@ -386,16 +389,16 @@ test "a click on a tool block expands only that block" {
     } });
 
     try testing.expect(ctx.redraw);
-    try testing.expect(draw_state.transcript.items.items[0].tool.expanded);
-    try testing.expect(!draw_state.transcript.items.items[1].tool.expanded);
+    try testing.expect(draw_state.transcript.items.items[0].tool.open);
+    try testing.expect(!draw_state.transcript.items.items[1].tool.open);
 
     // A right press or a release must not toggle.
     try target.widget.handleEvent(&ctx, .{ .mouse = .{ .row = 1, .col = 2, .button = .right, .mods = .{}, .type = .press } });
     try target.widget.handleEvent(&ctx, .{ .mouse = .{ .row = 1, .col = 2, .button = .left, .mods = .{}, .type = .release } });
-    try testing.expect(draw_state.transcript.items.items[0].tool.expanded);
+    try testing.expect(draw_state.transcript.items.items[0].tool.open);
 }
 
-test "a collapsed bash call shows its status from the details" {
+test "a collapsed call shows its collapsed result and hides the output" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -403,87 +406,13 @@ test "a collapsed bash call shows its status from the details" {
     var draw_state: Draw = undefined;
     try draw_state.init(12, 40);
     defer draw_state.deinit();
-    draw_state.tool(
-        "bash",
-        "{\"command\":\"echo hi\",\"timeout\":10,\"cwd\":\".\"}",
-        .ok,
-        "hi\n[exit code 0, elapsed 1.23s]",
-        "{\"exit_code\":0,\"elapsed_ms\":1230,\"killed\":\"none\"}",
-        false,
-    );
+    draw_state.tool("bash", "echo hi (.)", .ok, "exit 0, 1.23s", "hi\n[exit code 0, elapsed 1.23s]", false);
 
     try draw_state.redraw();
 
-    const first = try draw_state.fixture.row(1, arena);
-    try testing.expect(std.mem.startsWith(u8, first, " bash echo hi (.)"));
-    const second = try draw_state.fixture.row(2, arena);
-    try testing.expect(std.mem.startsWith(u8, second, " exit 0, 1.23s"));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(1, arena), " bash echo hi (.)"));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), " exit 0, 1.23s"));
     try testing.expect(std.mem.indexOf(u8, try draw_state.fixture.row(3, arena), "hi") == null);
-}
-
-test "a killed bash call says why in one line" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var draw_state: Draw = undefined;
-    try draw_state.init(12, 40);
-    defer draw_state.deinit();
-    draw_state.tool(
-        "bash",
-        "{\"command\":\"sleep 30\",\"timeout\":1,\"cwd\":\".\"}",
-        .ok,
-        "[timed out after 1s, killed, elapsed 1.00s]",
-        "{\"exit_code\":null,\"elapsed_ms\":1000,\"killed\":\"timed_out\"}",
-        false,
-    );
-
-    try draw_state.redraw();
-
-    const second = try draw_state.fixture.row(2, arena);
-    try testing.expect(std.mem.startsWith(u8, second, " timed out after 1.00s"));
-}
-
-test "a collapsed read call shows how much it read" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var draw_state: Draw = undefined;
-    try draw_state.init(12, 40);
-    defer draw_state.deinit();
-    draw_state.tool(
-        "read",
-        "{\"files\":[{\"path\":\"a.txt\"}]}",
-        .ok,
-        "<file path=\"a.txt\" start=\"1\" end=\"2\">\n1:0| one\n</file>\n",
-        "{\"files\":1,\"lines\":2}",
-        false,
-    );
-
-    try draw_state.redraw();
-
-    const second = try draw_state.fixture.row(2, arena);
-    try testing.expect(std.mem.startsWith(u8, second, " 1 file(s), 2 lines"));
-}
-
-test "a failed call keeps its own call line" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var draw_state: Draw = undefined;
-    try draw_state.init(12, 40);
-    defer draw_state.deinit();
-    draw_state.tool("write", "{\"path\":\"a.txt\",\"content\":\"SECRET\"}", .failed, "a.txt: PermissionDenied", "", false);
-
-    try draw_state.redraw();
-
-    const first = try draw_state.fixture.row(1, arena);
-    try testing.expect(std.mem.startsWith(u8, first, " write a.txt"));
-    try testing.expect(std.mem.indexOf(u8, first, "SECRET") == null);
-    const second = try draw_state.fixture.row(2, arena);
-    try testing.expect(std.mem.startsWith(u8, second, " a.txt: PermissionDenied"));
 }
 
 test "notices are red for errors and yellow when interrupted" {
@@ -559,7 +488,7 @@ test "an expanded tool shows every line of its output" {
     for (0..5) |line| {
         try output.print(arena, "line {d}\n", .{line});
     }
-    draw_state.tool("bash", "{\"command\":\"seq 5\",\"timeout\":10,\"cwd\":\".\"}", .ok, output.items, "", true);
+    draw_state.tool("bash", "seq 5 (.)", .ok, "exit 0, 0.01s", output.items, true);
 
     try draw_state.redraw();
 

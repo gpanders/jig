@@ -57,11 +57,15 @@ pub const Message = union(enum) {
 
 pub const NoticeLevel = enum { err, interrupted };
 
+pub const Block = tools.content.Block;
+
 pub const Event = union(enum) {
     text_delta: []const u8,
     thinking_delta: []const u8,
-    tool_call: ToolCall,
-    tool_result: struct { call_id: []const u8, text: []const u8, details_json: []const u8, is_error: bool },
+    /// A call the model made, as a UI shows it.
+    tool_call: struct { id: []const u8, call: Block },
+    /// A finished call, as a UI shows it while collapsed and once expanded.
+    tool_result: struct { call_id: []const u8, is_error: bool, collapsed: Block, expanded: Block },
     notice: struct { level: NoticeLevel, text: []const u8 },
     /// A prompt started running. Sent when the agent picks work up, not when
     /// the prompt was submitted, so queued prompts do not flicker the UI.
@@ -73,11 +77,14 @@ pub const Event = union(enum) {
         switch (self) {
             .text_delta => |text| gpa.free(text),
             .thinking_delta => |text| gpa.free(text),
-            .tool_call => |call| call.deinit(gpa),
+            .tool_call => |call| {
+                gpa.free(call.id);
+                call.call.deinit(gpa);
+            },
             .tool_result => |result| {
                 gpa.free(result.call_id);
-                gpa.free(result.text);
-                gpa.free(result.details_json);
+                result.collapsed.deinit(gpa);
+                result.expanded.deinit(gpa);
             },
             .notice => |notice| gpa.free(notice.text),
             .run_start, .run_end => {},
@@ -260,10 +267,7 @@ pub const Agent = struct {
             if (calls.len == 0) return;
 
             if (finish == .length) {
-                for (calls) |call| {
-                    const truncated = "the output was truncated; re-issue the call";
-                    try self.recordResult(call.id, truncated, "", true, sink);
-                }
+                for (calls) |call| try self.recordPlain(call.id, "the output was truncated; re-issue the call", sink);
                 continue;
             }
 
@@ -277,15 +281,13 @@ pub const Agent = struct {
                 var arena_state = std.heap.ArenaAllocator.init(self.gpa);
                 defer arena_state.deinit();
                 const result = tools.execute(.{ .io = self.io, .abort = &self.abort }, arena_state.allocator(), call.name, call.args_json);
-                const interrupted = self.abort.isSet();
-                const text = if (interrupted) "aborted by user" else result.text;
-                const details = if (interrupted) "" else result.details_json;
-                try self.recordResult(call.id, text, details, result.is_error or interrupted, sink);
-                if (interrupted) {
+                if (self.abort.isSet()) {
+                    try self.recordPlain(call.id, "aborted by user", sink);
                     try self.skipRemaining(calls[index + 1 ..], sink);
                     sendNotice(self.gpa, sink, .interrupted, "interrupted");
                     return;
                 }
+                try self.recordResult(call.id, result, sink);
             }
         }
     }
@@ -303,34 +305,33 @@ pub const Agent = struct {
 
     fn skipRemaining(self: *Agent, calls: []const ToolCall, sink: Sink) !void {
         const skip = "not run: aborted by user";
-        for (calls) |call| try self.recordResult(call.id, skip, "", true, sink);
+        for (calls) |call| try self.recordPlain(call.id, skip, sink);
     }
 
     fn appendToolResult(self: *Agent, call_id: []const u8, text: []const u8) !void {
         try self.append(.{ .tool_result = .{ .call_id = call_id, .text = text } });
     }
 
-    fn recordResult(
-        self: *Agent,
-        call_id: []const u8,
-        text: []const u8,
-        details_json: []const u8,
-        is_error: bool,
-        sink: Sink,
-    ) !void {
-        // Tool output can hold any bytes; the request JSON and the terminal need UTF-8.
-        const valid = std.unicode.utf8ValidateSlice(text);
-        const fixed = if (valid) "" else try std.fmt.allocPrint(self.gpa, "{f}", .{std.unicode.fmtUtf8(text)});
-        defer self.gpa.free(fixed);
-        const clean = if (valid) text else fixed;
+    /// Records a failed result that the agent wrote itself.
+    fn recordPlain(self: *Agent, call_id: []const u8, text: []const u8, sink: Sink) !void {
+        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena_state.deinit();
+        try self.recordResult(call_id, tools.plainResult(arena_state.allocator(), text, true), sink);
+    }
 
-        try self.appendToolResult(call_id, clean);
-        emit(self.gpa, sink, .{ .tool_result = .{
-            .call_id = try self.gpa.dupe(u8, call_id),
-            .text = try self.gpa.dupe(u8, clean),
-            .details_json = try self.gpa.dupe(u8, details_json),
-            .is_error = is_error,
-        } });
+    fn recordResult(self: *Agent, call_id: []const u8, result: tools.Result, sink: Sink) !void {
+        // Tool output can hold any bytes, and the request JSON needs UTF-8.
+        const valid = std.unicode.utf8ValidateSlice(result.text);
+        const fixed = if (valid) "" else try std.fmt.allocPrint(self.gpa, "{f}", .{std.unicode.fmtUtf8(result.text)});
+        defer self.gpa.free(fixed);
+        try self.appendToolResult(call_id, if (valid) result.text else fixed);
+
+        const id = try self.gpa.dupe(u8, call_id);
+        errdefer self.gpa.free(id);
+        const collapsed: Block = try .init(self.gpa, result.collapsed);
+        errdefer collapsed.deinit(self.gpa);
+        const expanded: Block = try .init(self.gpa, result.expanded);
+        emit(self.gpa, sink, .{ .tool_result = .{ .call_id = id, .is_error = result.is_error, .collapsed = collapsed, .expanded = expanded } });
     }
 };
 
@@ -377,7 +378,16 @@ const Stream = struct {
         const self: *Stream = @ptrCast(@alignCast(ctx));
         const owned = call.dupe(self.gpa) catch return;
         self.calls.append(self.gpa, owned) catch return owned.deinit(self.gpa);
-        emit(self.gpa, self.sink, .{ .tool_call = call.dupe(self.gpa) catch return });
+        self.show(call) catch {};
+    }
+
+    fn show(self: *Stream, call: ToolCall) !void {
+        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena_state.deinit();
+        const shown = try tools.renderCall(arena_state.allocator(), call.name, call.args_json);
+        const id = try self.gpa.dupe(u8, call.id);
+        errdefer self.gpa.free(id);
+        emit(self.gpa, self.sink, .{ .tool_call = .{ .id = id, .call = try .init(self.gpa, shown) } });
     }
 
     /// Hands the streamed text to the history.
@@ -531,7 +541,7 @@ test "a tool call runs and its result goes back to the model" {
     const wrote = try std.fmt.allocPrint(arena, "wrote 2 bytes to {s}", .{path});
     const result = harness.log.events.items[2].tool_result;
     try testing.expectEqualStrings("call-1", result.call_id);
-    try testing.expectEqualStrings(wrote, result.text);
+    try testing.expectEqualStrings(wrote, result.expanded.text);
     try testing.expect(!result.is_error);
 
     try expectMessages(&.{
@@ -587,7 +597,7 @@ test "invalid UTF-8 in a tool result reaches the model and the UI as U+FFFD" {
 
     try harness.run("go");
 
-    const shown = harness.log.events.items[2].tool_result.text;
+    const shown = harness.log.events.items[2].tool_result.expanded.text;
     const sent = harness.request(1).messages[2].tool_result.text;
     for ([_][]const u8{ shown, sent }) |text| {
         try testing.expect(std.unicode.utf8ValidateSlice(text));
@@ -611,7 +621,7 @@ test "a failed tool call is a result for the model, not the end of the run" {
     try testing.expectEqualSlices(Tag, &.{ .run_start, .tool_call, .tool_result, .text_delta, .run_end }, try harness.log.tags(arena));
     const result = harness.log.events.items[2].tool_result;
     try testing.expect(result.is_error);
-    try testing.expectEqualStrings("unknown tool: nope", result.text);
+    try testing.expectEqualStrings("unknown tool: nope", result.expanded.text);
     try expectMessages(&.{
         .{ .user = "go" },
         .{ .assistant = .{ .text = "", .tool_calls = &.{toolCall("call-1", "nope", "{}")} } },
@@ -639,7 +649,7 @@ test "a reply cut off by the length limit answers its calls without running them
     try testing.expectError(error.FileNotFound, dir.read("out.txt"));
     const result = harness.log.events.items[2].tool_result;
     try testing.expect(result.is_error);
-    try testing.expect(std.mem.indexOf(u8, result.text, "truncated") != null);
+    try testing.expect(std.mem.indexOf(u8, result.expanded.text, "truncated") != null);
     const messages = harness.request(1).messages;
     try testing.expectEqual(@as(usize, 3), messages.len);
     try testing.expectEqualStrings("call-1", messages[2].tool_result.call_id);
@@ -758,10 +768,10 @@ test "an interrupt during a tool call stops it and skips the calls after it" {
     try testing.expectEqual(NoticeLevel.interrupted, harness.log.events.items[5].notice.level);
     const first = harness.log.events.items[3].tool_result;
     try testing.expect(first.is_error);
-    try testing.expectEqualStrings("aborted by user", first.text);
+    try testing.expectEqualStrings("aborted by user", first.expanded.text);
     const second = harness.log.events.items[4].tool_result;
     try testing.expect(second.is_error);
-    try testing.expectEqualStrings("not run: aborted by user", second.text);
+    try testing.expectEqualStrings("not run: aborted by user", second.expanded.text);
 
     try harness.run("next");
     try expectMessages(&.{

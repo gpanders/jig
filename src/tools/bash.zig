@@ -221,10 +221,8 @@ test "bash reports a zero exit code" {
     try testing.expect(!result.is_error);
     try testing.expect(std.mem.startsWith(u8, result.text, "hi\n[exit code 0, elapsed "));
     _ = try expectStatus(result.text, "[exit code 0, elapsed ");
-
-    const details = try std.json.parseFromSlice(Details, dir.arena(), result.details_json, .{});
-    try testing.expectEqual(Killed.none, details.value.killed);
-    try testing.expectEqual(@as(?i32, 0), details.value.exit_code);
+    try testing.expectStringStartsWith(try tools.content.plain(dir.arena(), result.collapsed), "exit 0, ");
+    try testing.expectEqualStrings(result.text, try tools.content.plain(dir.arena(), result.expanded));
 }
 
 test "bash reports a non-zero exit code as a normal result" {
@@ -340,8 +338,10 @@ test "bash timeout kills the command and reports it" {
     const wall: f64 = @as(f64, @floatFromInt(started.untilNow(testing.io, .awake).nanoseconds)) / std.time.ns_per_s;
 
     try testing.expect(!result.is_error);
-    _ = try expectStatus(result.text, "[timed out after 1s, killed, elapsed ");
+    const elapsed = try expectStatus(result.text, "[timed out after 1s, killed, elapsed ");
     try testing.expect(wall < 5.0);
+    const status = try std.fmt.allocPrint(dir.arena(), "timed out after {d:.2}s", .{elapsed});
+    try testing.expectEqualStrings(status, try tools.content.plain(dir.arena(), result.collapsed));
 }
 
 test "bash timeout holds while the output never stops" {
@@ -418,10 +418,8 @@ test "bash elapsed time is measured" {
     try testing.expect(elapsed >= 0.25);
     try testing.expect(elapsed <= 5.0);
 
-    const details = try std.json.parseFromSlice(Details, dir.arena(), result.details_json, .{});
-    try testing.expectEqual(Killed.none, details.value.killed);
-    const measured = @as(f64, @floatFromInt(details.value.elapsed_ms)) / std.time.ms_per_s;
-    try testing.expectApproxEqAbs(elapsed, measured, 0.05);
+    const status = try std.fmt.allocPrint(dir.arena(), "exit 0, {d:.2}s", .{elapsed});
+    try testing.expectEqualStrings(status, try tools.content.plain(dir.arena(), result.collapsed));
 }
 
 test "bash interrupt stops the command" {
@@ -436,8 +434,10 @@ test "bash interrupt stops the command" {
     const wall: f64 = @as(f64, @floatFromInt(started.untilNow(testing.io, .awake).nanoseconds)) / std.time.ns_per_s;
 
     try testing.expect(!result.is_error);
-    _ = try expectStatus(result.text, "[aborted by user, elapsed ");
+    const elapsed = try expectStatus(result.text, "[aborted by user, elapsed ");
     try testing.expect(wall < 5.0);
+    const status = try std.fmt.allocPrint(dir.arena(), "aborted after {d:.2}s", .{elapsed});
+    try testing.expectEqualStrings(status, try tools.content.plain(dir.arena(), result.collapsed));
 }
 
 test "bash interrupt holds while the output never stops" {
@@ -457,29 +457,19 @@ test "bash interrupt holds while the output never stops" {
 }
 
 /// The command and its working directory.
-pub fn renderCall(ctx: tools.CallContext) std.mem.Allocator.Error!tools.Render {
-    const args = std.json.parseFromSliceLeaky(Args, ctx.arena, ctx.args_json, .{ .ignore_unknown_fields = true }) catch
-        return .{ .content = try tools.content.callLine(ctx.arena, ctx.name, ctx.args_json) };
-    const params = try std.fmt.allocPrint(ctx.arena, "{s} ({s})", .{ args.command.value, args.cwd.value });
-    return .{ .content = try tools.content.callLine(ctx.arena, ctx.name, params) };
+pub fn renderCall(arena: std.mem.Allocator, args: Args) std.mem.Allocator.Error!tools.content.Content {
+    const params = try std.fmt.allocPrint(arena, "{s} ({s})", .{ args.command.value, args.cwd.value });
+    return tools.content.callLine(arena, definition.name, params);
 }
 
-/// The status while collapsed, the whole output once expanded.
-pub fn renderResult(ctx: tools.ResultContext) std.mem.Allocator.Error!tools.Render {
-    if (ctx.expanded) return .{ .content = try tools.content.text(ctx.arena, ctx.text) };
-    const details = std.json.parseFromSliceLeaky(Details, ctx.arena, ctx.details_json, .{ .ignore_unknown_fields = true }) catch
-        return .{ .content = try tools.content.text(ctx.arena, lastLine(ctx.text)) };
+/// The exit status, or why the command was stopped.
+pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!tools.content.Content {
+    const details = output.details;
     const seconds = @as(f64, @floatFromInt(details.elapsed_ms)) / std.time.ms_per_s;
     const line = switch (details.killed) {
-        .aborted => try std.fmt.allocPrint(ctx.arena, "aborted after {d:.2}s", .{seconds}),
-        .timed_out => try std.fmt.allocPrint(ctx.arena, "timed out after {d:.2}s", .{seconds}),
-        .none => try std.fmt.allocPrint(ctx.arena, "exit {d}, {d:.2}s", .{ details.exit_code orelse 1, seconds }),
+        .aborted => try std.fmt.allocPrint(arena, "aborted after {d:.2}s", .{seconds}),
+        .timed_out => try std.fmt.allocPrint(arena, "timed out after {d:.2}s", .{seconds}),
+        .none => try std.fmt.allocPrint(arena, "exit {d}, {d:.2}s", .{ details.exit_code orelse 1, seconds }),
     };
-    return .{ .content = try tools.content.text(ctx.arena, line) };
-}
-
-fn lastLine(text: []const u8) []const u8 {
-    const body = std.mem.trimEnd(u8, text, "\n");
-    const start = if (std.mem.lastIndexOfScalar(u8, body, '\n')) |index| index + 1 else 0;
-    return body[start..];
+    return tools.content.text(arena, line);
 }

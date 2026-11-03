@@ -2,10 +2,6 @@ const std = @import("std");
 
 const Allocator = std.mem.Allocator;
 
-const vaxis = @import("vaxis");
-
-const vxfw = vaxis.vxfw;
-
 const Abort = @import("abort.zig").Abort;
 
 pub const read = @import("tools/read.zig");
@@ -27,46 +23,15 @@ pub const Context = struct {
     detail: ?*?[]const u8 = null,
 };
 
-/// One call's outcome. `text` is what the model sees. `details_json` is the
-/// tool's own details for the UI and never goes to the model.
+/// One call's outcome. `text` is what the model sees. `collapsed` and
+/// `expanded` are what a UI shows, and never go to the model. A tool renders
+/// its own collapsed form; the expanded form is the whole text.
 pub const Result = struct {
     text: []const u8,
-    details_json: []const u8 = "",
     is_error: bool = false,
+    collapsed: content.Content = &.{},
+    expanded: content.Content = &.{},
 };
-
-/// What a renderer returns.
-pub const Render = union(enum) {
-    /// Nothing to draw.
-    none,
-    /// Styled spans the view lays out on the call's state background.
-    content: content.Content,
-    /// A widget the tool draws itself, so the view only places it.
-    widget: vxfw.Widget,
-};
-
-pub const CallContext = struct {
-    arena: Allocator,
-    /// The tool that was called.
-    name: []const u8,
-    /// The call's arguments, as JSON.
-    args_json: []const u8,
-};
-
-pub const ResultContext = struct {
-    arena: Allocator,
-    /// The text the model sees.
-    text: []const u8,
-    /// The tool's details, as JSON. Empty when the tool has none.
-    details_json: []const u8,
-    /// True when the user expanded this call.
-    expanded: bool,
-};
-
-/// Draws the call, or returns `.none` to leave it out.
-pub const CallRenderer = *const fn (CallContext) Allocator.Error!Render;
-/// Draws the result, or returns `.none` to leave it out.
-pub const ResultRenderer = *const fn (ResultContext) Allocator.Error!Render;
 
 pub const Definition = struct {
     name: []const u8,
@@ -79,12 +44,13 @@ pub const modules = .{ read, write, edit, bash };
 
 pub fn execute(ctx: Context, arena: Allocator, name: []const u8, args_json: []const u8) Result {
     inline for (modules) |module| {
-        if (std.mem.eql(u8, module.definition.name, name)) return executeTool(module.definition, ctx, arena, args_json);
+        if (std.mem.eql(u8, module.definition.name, name)) return executeTool(module, ctx, arena, args_json);
     }
     return fail(arena, "unknown tool: {s}", .{name});
 }
 
-fn executeTool(comptime tool: anytype, ctx: Context, arena: Allocator, args_json: []const u8) Result {
+fn executeTool(comptime module: type, ctx: Context, arena: Allocator, args_json: []const u8) Result {
+    const tool = module.definition;
     var detail: ?[]const u8 = null;
     var inner = ctx;
     inner.detail = &detail;
@@ -98,18 +64,42 @@ fn executeTool(comptime tool: anytype, ctx: Context, arena: Allocator, args_json
         return fail(arena, "{s}: {s}", .{ tool.name, @errorName(err) });
     };
 
-    return .{ .text = output.text, .details_json = detailsJson(arena, output) };
-}
-
-/// Serializes a tool's details for the UI. A tool without details gets none.
-fn detailsJson(arena: Allocator, output: anytype) []const u8 {
-    if (!@hasField(@TypeOf(output), "details")) return "";
-    return std.json.Stringify.valueAlloc(arena, output.details, .{}) catch "";
+    // Content only reaches the UI, so a renderer that runs out of memory shows nothing.
+    return .{
+        .text = output.text,
+        .collapsed = module.renderResult(arena, output) catch &.{},
+        .expanded = content.text(arena, output.text) catch &.{},
+    };
 }
 
 pub fn fail(arena: Allocator, comptime fmt: []const u8, args: anytype) Result {
     const text = std.fmt.allocPrint(arena, fmt, args) catch "out of memory";
-    return .{ .text = text, .is_error = true };
+    return plainResult(arena, text, true);
+}
+
+/// A result that shows its first line while collapsed and the whole text once
+/// expanded. Failed calls use it, so a tool's renderer cannot hide an error.
+pub fn plainResult(arena: Allocator, text: []const u8, is_error: bool) Result {
+    const line = std.mem.sliceTo(text, '\n');
+    return .{
+        .text = text,
+        .is_error = is_error,
+        .collapsed = if (line.len == 0) &.{} else content.text(arena, line) catch &.{},
+        .expanded = content.text(arena, text) catch &.{},
+    };
+}
+
+/// How a UI shows a call: the tool's own renderer, or the name and the raw
+/// arguments when the tool is unknown or the arguments do not parse.
+pub fn renderCall(arena: Allocator, name: []const u8, args_json: []const u8) Allocator.Error!content.Content {
+    inline for (modules) |module| {
+        if (std.mem.eql(u8, module.definition.name, name)) {
+            if (std.json.parseFromSliceLeaky(module.definition.Args, arena, args_json, .{ .ignore_unknown_fields = true })) |args| {
+                return module.renderCall(arena, args);
+            } else |_| {}
+        }
+    }
+    return content.callLine(arena, name, args_json);
 }
 
 /// Temporary directory used by the tool tests. Paths handed to the tools are
@@ -253,15 +243,44 @@ test "read, write and edit accept paths relative to the working directory" {
     try testing.expectEqualStrings("Abc", try dir.read("rel.txt"));
 }
 
-test "a tool without details reports none" {
-    var dir = try TestDir.init();
-    defer dir.deinit();
-    const path = try dir.path("a.txt");
+test "a call with no renderer of its own or bad arguments shows its name and the raw arguments" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
 
-    const wrote = dir.call("write", .{ .path = path, .content = "hi" });
-    try testing.expectEqualStrings("", wrote.details_json);
-    try testing.expect(std.mem.startsWith(u8, wrote.text, "wrote 2 bytes to "));
+    for ([_][2][]const u8{ .{ "grep", "{}" }, .{ "bash", "{bad" } }) |call| {
+        const shown = try renderCall(arena, call[0], call[1]);
+        try testing.expectEqualStrings(call[0], shown[0].text);
+        try testing.expect(shown[0].style.bold);
+        try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{s} {s}", .{ call[0], call[1] }), try content.plain(arena, shown));
+    }
+}
 
-    const edited = dir.call("edit", .{ .files = &.{.{ .path = path, .changes = &.{.{ .pos = @as(u32, 0), .old = "hi", .new = "ho" }} }} });
-    try testing.expectEqualStrings("", edited.details_json);
+test "a failed call shows its first line collapsed and the whole error expanded" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const result = fail(arena, "{s}", .{"first\nsecond"});
+    try testing.expect(result.is_error);
+    try testing.expectEqualStrings("first", try content.plain(arena, result.collapsed));
+    try testing.expectEqualStrings("first\nsecond", try content.plain(arena, result.expanded));
+}
+
+test "each tool's call line names the tool and sums up its arguments" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const calls = [_][3][]const u8{
+        .{ "read", "{\"files\":[{\"path\":\"a.txt\",\"start\":2,\"end\":3},{\"path\":\"b.txt\"}]}", "read a.txt:2-3, b.txt" },
+        .{ "write", "{\"path\":\"a.txt\",\"content\":\"SECRET\"}", "write a.txt" },
+        .{ "edit", "{\"files\":[{\"path\":\"a.txt\",\"changes\":[{\"pos\":0,\"old\":\"a\",\"new\":\"b\"}]}]}", "edit a.txt (1 change(s))" },
+        .{ "bash", "{\"command\":\"echo hi\",\"timeout\":10,\"cwd\":\".\"}", "bash echo hi (.)" },
+    };
+    for (calls) |call| {
+        const shown = try renderCall(arena, call[0], call[1]);
+        try testing.expectEqualStrings(call[2], try content.plain(arena, shown));
+        try testing.expect(shown[0].style.bold);
+    }
 }
