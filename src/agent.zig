@@ -281,13 +281,13 @@ pub const Agent = struct {
                 var arena_state = std.heap.ArenaAllocator.init(self.gpa);
                 defer arena_state.deinit();
                 const result = tools.execute(.{ .io = self.io, .abort = &self.abort }, arena_state.allocator(), call.name, call.args_json);
+                // A tool reports an interrupt in its own result, and work it finished still happened.
+                try self.recordResult(call.id, result, sink);
                 if (self.abort.isSet()) {
-                    try self.recordPlain(call.id, "aborted by user", sink);
                     try self.skipRemaining(calls[index + 1 ..], sink);
                     sendNotice(self.gpa, sink, .interrupted, "interrupted");
                     return;
                 }
-                try self.recordResult(call.id, result, sink);
             }
         }
     }
@@ -739,14 +739,14 @@ test "an interrupt that the provider does not report drops the reply and its cal
     try expectMessages(&.{ .{ .user = "first" }, .{ .user = "second" } }, harness.request(1).messages);
 }
 
-test "an interrupt during a tool call stops it and skips the calls after it" {
+test "an interrupt during a tool call keeps its own result and skips the calls after it" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     try testing.expect(!dir.call("bash", .{ .command = "mkfifo started", .timeout = 10, .cwd = dir.root }).is_error);
-    const slow = try std.json.Stringify.valueAlloc(arena, .{ .command = "echo > started; sleep 30", .timeout = 60, .cwd = dir.root }, .{});
+    const slow = try std.json.Stringify.valueAlloc(arena, .{ .command = "echo partial; echo > started; sleep 30", .timeout = 60, .cwd = dir.root }, .{});
     const fast = try std.json.Stringify.valueAlloc(arena, .{ .command = "echo two", .timeout = 10, .cwd = dir.root }, .{});
     const calls = [_]ToolCall{ toolCall("call-1", "bash", slow), toolCall("call-2", "bash", fast) };
 
@@ -767,20 +767,20 @@ test "an interrupt during a tool call stops it and skips the calls after it" {
     try testing.expectEqualSlices(Tag, &.{ .run_start, .tool_call, .tool_call, .tool_result, .tool_result, .notice, .run_end }, try harness.log.tags(arena));
     try testing.expectEqual(NoticeLevel.interrupted, harness.log.events.items[5].notice.level);
     const first = harness.log.events.items[3].tool_result;
-    try testing.expect(first.is_error);
-    try testing.expectEqualStrings("aborted by user", first.expanded.text);
+    try testing.expect(!first.is_error);
+    try testing.expectStringStartsWith(first.expanded.text, "partial\n[aborted by user, elapsed ");
     const second = harness.log.events.items[4].tool_result;
     try testing.expect(second.is_error);
     try testing.expectEqualStrings("not run: aborted by user", second.expanded.text);
 
     try harness.run("next");
+    const messages = harness.request(1).messages;
+    try testing.expectEqual(5, messages.len);
+    try testing.expectStringStartsWith(messages[2].tool_result.text, "partial\n[aborted by user, elapsed ");
     try expectMessages(&.{
-        .{ .user = "go" },
-        .{ .assistant = .{ .text = "", .tool_calls = &calls } },
-        .{ .tool_result = .{ .call_id = "call-1", .text = "aborted by user" } },
         .{ .tool_result = .{ .call_id = "call-2", .text = "not run: aborted by user" } },
         .{ .user = "next" },
-    }, harness.request(1).messages);
+    }, messages[3..]);
 }
 
 test "thinking is shown but not sent back to the model" {
