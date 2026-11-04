@@ -28,7 +28,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     // Opening the parent follows a symlinked directory.
     var dir = try std.Io.Dir.cwd().createDirPathOpen(ctx.io, std.fs.path.dirname(path) orelse ".", .{});
     defer dir.close(ctx.io);
-    try dir.writeFile(ctx.io, .{ .sub_path = std.fs.path.basename(path), .data = args.content.value });
+    try tools.replaceFile(ctx.io, arena, dir, std.fs.path.basename(path), args.content.value);
 
     const text = try std.fmt.allocPrint(arena, "wrote {d} bytes to {s}", .{ args.content.value.len, path });
     return .{ .text = text };

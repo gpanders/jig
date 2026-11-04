@@ -48,7 +48,7 @@ pub const Fake = struct {
         const calls = [_]struct { []const u8, []const u8, []const u8 }{
             .{ "call-write", "write", std.fmt.bufPrint(&buffers[0], "{f}", .{std.json.fmt(.{ .path = path, .content = "hi" }, .{})}) catch return error.Provider },
             .{ "call-read", "read", std.fmt.bufPrint(&buffers[1], "{f}", .{std.json.fmt(.{ .files = &.{.{ .path = path }} }, .{})}) catch return error.Provider },
-            .{ "call-edit", "edit", std.fmt.bufPrint(&buffers[2], "{f}", .{std.json.fmt(.{ .files = &.{.{ .path = path, .changes = &.{.{ .pos = 0, .old = "hi", .new = "ho" }} }} }, .{})}) catch return error.Provider },
+            .{ "call-edit", "edit", std.fmt.bufPrint(&buffers[2], "{f}", .{std.json.fmt(.{ .path = path, .changes = &.{.{ .pos = 0, .old = "hi", .new = "ho" }} }, .{})}) catch return error.Provider },
             .{ "call-bash", "bash", std.fmt.bufPrint(&buffers[3], "{f}", .{std.json.fmt(.{ .command = "cat fake.txt", .timeout = 10, .cwd = self.cwd }, .{})}) catch return error.Provider },
         };
         out.text_delta(out.ctx, "running the tools");

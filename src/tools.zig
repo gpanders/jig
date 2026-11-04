@@ -89,6 +89,33 @@ pub fn plainResult(arena: Allocator, text: []const u8, is_error: bool) Result {
     };
 }
 
+/// Replaces a file in one step, so a failed write leaves the old file whole.
+/// A symlink to the file stays a symlink, and an existing file keeps its permissions.
+pub fn replaceFile(io: std.Io, arena: Allocator, dir: std.Io.Dir, sub_path: []const u8, data: []const u8) !void {
+    var target = sub_path;
+    var permissions: ?std.Io.File.Permissions = null;
+    if (dir.statFile(io, sub_path, .{ .follow_symlinks = false })) |entry| {
+        if (entry.kind == .sym_link) {
+            // A dangling link, or a system that cannot resolve it, is written through in place.
+            target = dir.realPathFileAlloc(io, sub_path, arena) catch |err| switch (err) {
+                error.FileNotFound => return dir.writeFile(io, .{ .sub_path = sub_path, .data = data }),
+                else => return err,
+            };
+            permissions = (try dir.statFile(io, target, .{})).permissions;
+        } else permissions = entry.permissions;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+    var file = try dir.createFileAtomic(io, target, .{ .replace = true });
+    defer file.deinit(io);
+    try file.file.writeStreamingAll(io, data);
+    // Set after creation because the creation mode is masked by the umask.
+    if (permissions) |value| try file.file.setPermissions(io, value);
+    try file.file.sync(io);
+    try file.replace(io);
+}
+
 /// How a UI shows a call: the tool's own renderer, or the name and the raw
 /// arguments when the tool is unknown or the arguments do not parse.
 pub fn renderCall(arena: Allocator, name: []const u8, args_json: []const u8) Allocator.Error!content.Content {
@@ -189,7 +216,7 @@ test "the schema of each tool matches its expected JSON" {
         definitions[1].parameters_json,
     );
     try testing.expectEqualStrings(
-        "{\"type\":\"object\",\"properties\":{\"files\":{\"type\":\"array\",\"description\":\"Files to edit.\",\"items\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path, relative to the working directory or absolute.\"},\"changes\":{\"type\":\"array\",\"description\":\"Changes to apply, in any order.\",\"items\":{\"type\":\"object\",\"properties\":{\"pos\":{\"type\":\"integer\",\"description\":\"0-based byte offset in the file.\",\"minimum\":0},\"old\":{\"type\":\"string\",\"description\":\"Text expected at pos; empty inserts.\"},\"new\":{\"type\":\"string\",\"description\":\"Replacement text.\"}},\"required\":[\"pos\",\"old\",\"new\"]},\"minItems\":1}},\"required\":[\"path\",\"changes\"]},\"minItems\":1}},\"required\":[\"files\"]}",
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path, relative to the working directory or absolute.\"},\"changes\":{\"type\":\"array\",\"description\":\"Changes to apply, in any order.\",\"items\":{\"type\":\"object\",\"properties\":{\"pos\":{\"type\":\"integer\",\"description\":\"0-based byte offset in the file.\",\"minimum\":0},\"old\":{\"type\":\"string\",\"description\":\"Text expected at pos; empty inserts.\"},\"new\":{\"type\":\"string\",\"description\":\"Replacement text.\"}},\"required\":[\"pos\",\"old\",\"new\"]},\"minItems\":1}},\"required\":[\"path\",\"changes\"]}",
         definitions[2].parameters_json,
     );
     try testing.expectEqualStrings(
@@ -238,9 +265,46 @@ test "read, write and edit accept paths relative to the working directory" {
     try testing.expect(std.mem.indexOf(u8, read_back.text, "1:0| abc") != null);
 
     const changes = &.{.{ .pos = @as(i64, 0), .old = "a", .new = "A" }};
-    const edited = dir.call("edit", .{ .files = &.{.{ .path = relative, .changes = changes }} });
+    const edited = dir.call("edit", .{ .path = relative, .changes = changes });
     try testing.expect(!edited.is_error);
     try testing.expectEqualStrings("Abc", try dir.read("rel.txt"));
+}
+
+test "write and edit replace a file in one step and keep its permissions and a symlink to it" {
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    const io = testing.io;
+    _ = try dir.write("f.txt", "old");
+    try dir.tmp.dir.setFilePermissions(io, "f.txt", .fromMode(0o751), .{});
+    try dir.tmp.dir.symLink(io, "f.txt", "link.txt", .{});
+    const link = try dir.path("link.txt");
+
+    const changes = &.{.{ .pos = @as(i64, 0), .old = "old", .new = "mid" }};
+    const calls = [_][2][]const u8{ .{ "edit", "mid" }, .{ "write", "new" } };
+    for (calls) |entry| {
+        const before = try dir.tmp.dir.openFile(io, "f.txt", .{});
+        defer before.close(io);
+        var old: [8]u8 = undefined;
+        const old_len = try before.readPositional(io, &.{&old}, 0);
+
+        const result = if (std.mem.eql(u8, entry[0], "edit"))
+            dir.call("edit", .{ .path = link, .changes = changes })
+        else
+            dir.call("write", .{ .path = link, .content = "new" });
+        try testing.expect(!result.is_error);
+        try testing.expectEqualStrings(entry[1], try dir.read("f.txt"));
+
+        // A file opened before the call keeps the old contents only if the call replaced the file.
+        var kept: [8]u8 = undefined;
+        try testing.expectEqualStrings(old[0..old_len], kept[0..try before.readPositional(io, &.{&kept}, 0)]);
+        var target: [64]u8 = undefined;
+        try testing.expectEqualStrings("f.txt", target[0..try dir.tmp.dir.readLink(io, "link.txt", &target)]);
+        try testing.expectEqual(0o751, (try dir.tmp.dir.statFile(io, "f.txt", .{})).permissions.toMode() & 0o777);
+    }
+
+    try dir.tmp.dir.symLink(io, "missing.txt", "dangling.txt", .{});
+    try testing.expect(!dir.call("write", .{ .path = try dir.path("dangling.txt"), .content = "x" }).is_error);
+    try testing.expectEqualStrings("x", try dir.read("missing.txt"));
 }
 
 test "a call with no renderer of its own or bad arguments shows its name and the raw arguments" {
@@ -275,7 +339,7 @@ test "each tool's call line names the tool and sums up its arguments" {
     const calls = [_][3][]const u8{
         .{ "read", "{\"files\":[{\"path\":\"a.txt\",\"start\":2,\"end\":3},{\"path\":\"b.txt\"}]}", "read a.txt:2-3, b.txt" },
         .{ "write", "{\"path\":\"a.txt\",\"content\":\"SECRET\"}", "write a.txt" },
-        .{ "edit", "{\"files\":[{\"path\":\"a.txt\",\"changes\":[{\"pos\":0,\"old\":\"a\",\"new\":\"b\"}]}]}", "edit a.txt (1 change(s))" },
+        .{ "edit", "{\"path\":\"a.txt\",\"changes\":[{\"pos\":0,\"old\":\"a\",\"new\":\"b\"}]}", "edit a.txt (1 change(s))" },
         .{ "bash", "{\"command\":\"echo hi\",\"timeout\":10,\"cwd\":\".\"}", "bash echo hi (.)" },
     };
     for (calls) |call| {
