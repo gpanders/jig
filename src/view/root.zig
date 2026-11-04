@@ -36,7 +36,7 @@ pub const View = struct {
 
     /// A scroll large enough to run past the last item, so that a last item
     /// taller than the viewport shows its bottom instead of its top.
-    const follow_rows: i17 = 1 << 14;
+    const follow_rows = std.math.maxInt(i17);
 
     pub fn init(
         gpa: std.mem.Allocator,
@@ -648,6 +648,13 @@ test "the view follows a reply taller than the viewport" {
     draw_state.assistant("last");
     try draw_state.redraw();
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(3, arena), "last"));
+
+    var tall: std.ArrayList(u8) = .empty;
+    for (0..20_000) |_| try tall.appendSlice(arena, "a\n");
+    try tall.appendSlice(arena, "end");
+    draw_state.assistant(tall.items);
+    try draw_state.redraw();
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(3, arena), "end"));
 }
 
 test "scrolling back to the bottom follows new output again" {
