@@ -82,20 +82,14 @@ pub const WorkersAi = struct {
         const authorization = try std.fmt.allocPrint(self.gpa, "Bearer {s}", .{self.options.token});
         defer self.gpa.free(authorization);
 
-        var req = self.client.request(.POST, self.uri, .{
-            .redirect_behavior = .unhandled,
-            // std does not check a pooled connection before reuse, and the server may have closed it.
-            .keep_alive = false,
-            .headers = .{
-                .authorization = .{ .override = authorization },
-                .content_type = .{ .override = "application/json" },
-                .accept_encoding = .{ .override = "identity" },
-            },
-            .extra_headers = &.{.{ .name = "accept", .value = "text/event-stream" }},
-        }) catch |err| return self.httpError(err);
+        var req: std.http.Client.Request = undefined;
+        var response: std.http.Client.Response = undefined;
+        // std does not check a pooled connection before reuse, and the server may have closed it.
+        self.send(&req, &response, body.written(), authorization) catch |err| switch (err) {
+            error.HttpConnectionClosing, error.ConnectionResetByPeer, error.BrokenPipe, error.SocketUnconnected => self.send(&req, &response, body.written(), authorization) catch |again| return self.httpError(again),
+            else => return self.httpError(err),
+        };
         defer req.deinit();
-        req.sendBodyComplete(body.written()) catch |err| return self.httpError(err);
-        var response = req.receiveHead(&.{}) catch |err| return self.httpError(err);
         const status = response.head.status;
         var transfer_buffer: [16 * 1024]u8 = undefined;
         const reader = response.reader(&transfer_buffer);
@@ -126,9 +120,45 @@ pub const WorkersAi = struct {
                 error.ReadFailed => return self.readError(&req, &response),
             };
             const done = parser.line(line.written(), out) catch |err| return self.parserError(&parser, err);
-            if (done or ended) break;
+            if (ended) break;
+            if (done) {
+                // The connection goes back to the pool only once its body is read.
+                // The reply is complete, so a failed read only closes the connection.
+                _ = reader.discardRemaining() catch {};
+                break;
+            }
         }
         return parser.end(out) catch |err| self.parserError(&parser, err);
+    }
+
+    /// Sends the request and reads the response head. On failure, `req` is
+    /// freed and its connection is not reused.
+    fn send(self: *WorkersAi, req: *std.http.Client.Request, response: *std.http.Client.Response, body: []u8, authorization: []const u8) anyerror!void {
+        req.* = try self.client.request(.POST, self.uri, .{
+            .redirect_behavior = .unhandled,
+            .headers = .{
+                .authorization = .{ .override = authorization },
+                .content_type = .{ .override = "application/json" },
+                .accept_encoding = .{ .override = "identity" },
+            },
+            .extra_headers = &.{.{ .name = "accept", .value = "text/event-stream" }},
+        });
+        req.sendBodyComplete(body) catch |err| return drop(req, err);
+        response.* = req.receiveHead(&.{}) catch |err| return drop(req, err);
+    }
+
+    /// Frees a failed request and returns the cause of the failure. A failed
+    /// read or write, a cancel included, keeps its cause on the connection.
+    fn drop(req: *std.http.Client.Request, err: anyerror) anyerror {
+        const connection = req.connection.?;
+        const cause: anyerror = switch (err) {
+            error.ReadFailed => connection.stream_reader.err orelse err,
+            error.WriteFailed => connection.stream_writer.err orelse err,
+            else => err,
+        };
+        connection.closing = true;
+        req.deinit();
+        return cause;
     }
 
     fn parserError(self: *WorkersAi, parser: *const Parser, err: provider.StreamError) provider.StreamError {
@@ -561,6 +591,8 @@ const TestServer = struct {
     response: []const u8,
     /// Keeps the connection open after the response until `deinit`, or for 10 s at most.
     stall: bool,
+    /// Set once the request arrives.
+    abort: ?*Abort = null,
     request: std.ArrayList(u8) = .empty,
     task: std.Io.Future(anyerror!void),
     url_buffer: [64]u8 = undefined,
@@ -591,23 +623,57 @@ const TestServer = struct {
         defer connection.close(testing.io);
         var read_buffer: [4096]u8 = undefined;
         var reader = connection.reader(testing.io, &read_buffer);
-        var length: usize = 0;
-        while (true) {
-            const line = try reader.interface.takeDelimiterInclusive('\n');
-            try self.request.appendSlice(testing.allocator, line);
-            if (std.mem.eql(u8, line, "\r\n")) break;
-            const name = "content-length:";
-            if (std.ascii.startsWithIgnoreCase(line, name)) length = try std.fmt.parseInt(usize, std.mem.trim(u8, line[name.len..], " \r\n"), 10);
-        }
-        try self.request.appendSlice(testing.allocator, try reader.interface.take(length));
-
-        var write_buffer: [4096]u8 = undefined;
-        var writer = connection.writer(testing.io, &write_buffer);
-        try writer.interface.writeAll(self.response);
-        try writer.interface.flush();
+        try readRequest(&reader.interface, &self.request);
+        if (self.abort) |abort| abort.set(testing.io);
+        try reply(connection, self.response);
         if (self.stall) try testing.io.sleep(.fromSeconds(10), .awake);
     }
 };
+
+/// Appends one HTTP request with a content-length body to `out`.
+fn readRequest(reader: *std.Io.Reader, out: *std.ArrayList(u8)) !void {
+    var length: usize = 0;
+    while (true) {
+        const line = try reader.takeDelimiterInclusive('\n');
+        try out.appendSlice(testing.allocator, line);
+        if (std.mem.eql(u8, line, "\r\n")) break;
+        const name = "content-length:";
+        if (std.ascii.startsWithIgnoreCase(line, name)) length = try std.fmt.parseInt(usize, std.mem.trim(u8, line[name.len..], " \r\n"), 10);
+    }
+    try out.appendSlice(testing.allocator, try reader.take(length));
+}
+
+fn reply(connection: std.Io.net.Stream, response: []const u8) !void {
+    var write_buffer: [4096]u8 = undefined;
+    var writer = connection.writer(testing.io, &write_buffer);
+    try writer.interface.writeAll(response);
+    try writer.interface.flush();
+}
+
+/// Answers the first request, then closes the connection when the next request
+/// arrives on it, as a server does with an idle connection. Answers one request
+/// on a second connection. Returns how many requests the first connection got.
+fn serveStale(server: *std.Io.net.Server, response: []const u8) !usize {
+    var request: std.ArrayList(u8) = .empty;
+    defer request.deinit(testing.allocator);
+    var seen: usize = 1;
+    {
+        const connection = try server.accept(testing.io);
+        defer connection.close(testing.io);
+        var read_buffer: [4096]u8 = undefined;
+        var reader = connection.reader(testing.io, &read_buffer);
+        try readRequest(&reader.interface, &request);
+        try reply(connection, response);
+        if (readRequest(&reader.interface, &request)) seen += 1 else |_| {}
+    }
+    const connection = try server.accept(testing.io);
+    defer connection.close(testing.io);
+    var read_buffer: [4096]u8 = undefined;
+    var reader = connection.reader(testing.io, &read_buffer);
+    try readRequest(&reader.interface, &request);
+    try reply(connection, response);
+    return seen;
+}
 
 const stream_head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
 
@@ -682,6 +748,86 @@ test "an abort ends a stream that the server keeps open" {
     try testing.expectError(error.Aborted, ask(&recorder, server.url(), &abort, &last_error));
     try testing.expect(started.untilNow(testing.io, .awake).toSeconds() < 2);
     try testing.expectEqualStrings("a", recorder.text.items);
+}
+
+test "an abort before the response head ends the request without a retry" {
+    var server: TestServer = undefined;
+    var abort: Abort = .{};
+    try server.start("", true);
+    server.abort = &abort;
+    defer server.deinit();
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    var last_error: []const u8 = "";
+    defer testing.allocator.free(last_error);
+
+    const started = std.Io.Clock.awake.now(testing.io);
+    try testing.expectError(error.Aborted, ask(&recorder, server.url(), &abort, &last_error));
+    try testing.expect(started.untilNow(testing.io, .awake).toSeconds() < 2);
+}
+
+test "a second request reuses the connection and retries once when the server closed it" {
+    const events =
+        \\data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    ;
+    const response = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n{x}\r\n", .{events.len}) ++ events ++ "\r\n0\r\n\r\n";
+    var server = try listen();
+    defer server.deinit(testing.io);
+    var task = try testing.io.concurrent(serveStale, .{ &server, response });
+    defer _ = task.cancel(testing.io) catch {};
+    var url_buffer: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
+
+    var workers_ai = try WorkersAi.init(testing.allocator, testing.io, .{ .url = url, .token = "secret", .model = "@cf/model" });
+    defer workers_ai.deinit();
+    const client = workers_ai.asProvider();
+    const messages = [_]agent.Message{.{ .user = "hi" }};
+    var abort: Abort = .{};
+    for (0..2) |_| {
+        var recorder: Recorder = .{ .gpa = testing.allocator };
+        defer recorder.deinit();
+        try testing.expectEqual(provider.Finish.stop, try client.stream(.{ .system = "", .messages = &messages, .tools = &.{} }, recorder.sink(), &abort));
+        try testing.expectEqualStrings("hi", recorder.text.items);
+    }
+    try testing.expectEqual(2, try task.await(testing.io));
+}
+
+/// Answers every connection with a response that has an invalid head.
+fn serveInvalid(server: *std.Io.net.Server, requests: *usize) !void {
+    var request: std.ArrayList(u8) = .empty;
+    defer request.deinit(testing.allocator);
+    while (true) {
+        const connection = try server.accept(testing.io);
+        defer connection.close(testing.io);
+        var read_buffer: [4096]u8 = undefined;
+        var reader = connection.reader(testing.io, &read_buffer);
+        try readRequest(&reader.interface, &request);
+        requests.* += 1;
+        try reply(connection, "nonsense\r\n\r\n");
+    }
+}
+
+test "an invalid response head fails without a retry" {
+    var server = try listen();
+    defer server.deinit(testing.io);
+    var url_buffer: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
+    var requests: usize = 0;
+    var task = try testing.io.concurrent(serveInvalid, .{ &server, &requests });
+    defer task.cancel(testing.io) catch {};
+
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    var abort: Abort = .{};
+    var last_error: []const u8 = "";
+    defer testing.allocator.free(last_error);
+
+    try testing.expectError(error.Http, ask(&recorder, url, &abort, &last_error));
+    try testing.expectEqual(@as(usize, 1), requests);
 }
 
 test "a refused connection is an HTTP error with a detail" {
