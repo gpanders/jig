@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const tools = @import("../tools.zig");
 const Abort = @import("../abort.zig").Abort;
 const schema = @import("schema.zig");
@@ -102,26 +103,87 @@ fn lastLines(text: []const u8, max: usize) []const u8 {
     return text[end + 1 ..];
 }
 
+fn findBash(io: std.Io, arena: std.mem.Allocator, path_env: []const u8) ![:0]const u8 {
+    var dirs = std.mem.tokenizeScalar(u8, path_env, ':');
+    while (dirs.next()) |dir| {
+        // The child runs in its own cwd, where a relative entry names another directory.
+        if (!std.fs.path.isAbsolute(dir)) continue;
+        const path = try std.fmt.allocPrintSentinel(arena, "{s}/bash", .{dir}, 0);
+        std.Io.Dir.cwd().access(io, path, .{ .execute = true }) catch continue;
+        return path;
+    }
+    return error.BashNotFound;
+}
+
+/// Starts `bash -c command` as the leader of a new session, so it has no
+/// controlling terminal and its pid is its process group id.
+// std.process.spawn has no setsid option; replace this with std once it does.
+fn spawnSession(ctx: tools.Context, arena: std.mem.Allocator, command: []const u8, cwd: []const u8, output: std.posix.fd_t) !std.posix.pid_t {
+    const exe = try findBash(ctx.io, arena, ctx.environ.getPosix("PATH") orelse "/usr/bin:/bin");
+    const argv = [_:null]?[*:0]const u8{ "bash", "-c", try arena.dupeSentinel(u8, command, 0) };
+    const envp = ctx.environ.block.slice.ptr;
+    var dir = try std.Io.Dir.cwd().openDir(ctx.io, cwd, .{});
+    defer dir.close(ctx.io);
+    const null_file = try std.Io.Dir.cwd().openFile(ctx.io, "/dev/null", .{});
+    defer null_file.close(ctx.io);
+
+    if (builtin.os.tag.isDarwin()) {
+        const c = std.c;
+        var actions: c.posix_spawn_file_actions_t = undefined;
+        if (c.posix_spawn_file_actions_init(&actions) != 0) return error.SystemResources;
+        defer _ = c.posix_spawn_file_actions_destroy(&actions);
+        var attr: c.posix_spawnattr_t = undefined;
+        if (c.posix_spawnattr_init(&attr) != 0) return error.SystemResources;
+        defer _ = c.posix_spawnattr_destroy(&attr);
+        if (c.posix_spawnattr_setflags(&attr, .{ .SETSID = true }) != 0 or
+            c.posix_spawn_file_actions_addfchdir_np(&actions, dir.handle) != 0 or
+            c.posix_spawn_file_actions_adddup2(&actions, null_file.handle, 0) != 0 or
+            c.posix_spawn_file_actions_adddup2(&actions, output, 1) != 0 or
+            c.posix_spawn_file_actions_adddup2(&actions, output, 2) != 0)
+            return error.SystemResources;
+        var pid: std.posix.pid_t = undefined;
+        const rc = c.posix_spawn(&pid, exe, &actions, &attr, &argv, envp);
+        if (rc != 0) return switch (@as(std.posix.E, @fromBackingInt(@intCast(rc)))) {
+            .AGAIN, .NOMEM => error.SystemResources,
+            .NOENT => error.FileNotFound,
+            .ACCES => error.AccessDenied,
+            else => |err| std.posix.unexpectedErrno(err),
+        };
+        return pid;
+    }
+
+    const system = std.posix.system;
+    const rc = system.fork();
+    switch (std.posix.errno(rc)) {
+        .SUCCESS => {},
+        else => |err| return std.posix.unexpectedErrno(err),
+    }
+    if (rc == 0) {
+        // Only async-signal-safe calls between fork and exec.
+        if (std.posix.errno(system.setsid()) == .SUCCESS and
+            std.posix.errno(system.fchdir(dir.handle)) == .SUCCESS and
+            std.posix.errno(system.dup2(null_file.handle, 0)) == .SUCCESS and
+            std.posix.errno(system.dup2(output, 1)) == .SUCCESS and
+            std.posix.errno(system.dup2(output, 2)) == .SUCCESS)
+            _ = system.execve(exe, &argv, envp);
+        if (builtin.link_libc) std.c._exit(127) else std.os.linux.exit_group(127);
+    }
+    return @intCast(rc);
+}
+
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
     // One pipe for stdout and stderr keeps their order and keeps all child output off the terminal.
     const fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     const stdout: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
     defer stdout.close(ctx.io);
     const write_end: std.Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
-    var child = std.process.spawn(ctx.io, .{
-        .argv = &.{ "bash", "-c", args.command.value },
-        .cwd = .{ .path = args.cwd.value },
-        .pgid = 0,
-        .stdin = .ignore,
-        .stdout = .{ .file = write_end },
-        .stderr = .{ .file = write_end },
-    }) catch |err| {
+    const pid = spawnSession(ctx, arena, args.command.value, args.cwd.value, write_end.handle) catch |err| {
         write_end.close(ctx.io);
         return err;
     };
     write_end.close(ctx.io);
+    var child: std.process.Child = .{ .id = pid, .thread_handle = {}, .stdin = null, .stdout = null, .stderr = null, .request_resource_usage_statistics = false };
     defer if (child.id != null) child.kill(ctx.io);
-    const pid = child.id.?;
 
     const start = std.Io.Clock.awake.now(ctx.io);
     var tail: Tail = .{};
@@ -246,6 +308,17 @@ test "bash merges stderr into the output in order, including a syntax error on t
 
     const syntax = bash(&dir, "if then", 10);
     try testing.expect(std.mem.indexOf(u8, syntax.text, "syntax error") != null);
+}
+
+test "bash runs the command in a session of its own with no terminal" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+
+    const result = bash(&dir, "python3 -c 'import os; print(os.getsid(0))'; echo $$; exec 3</dev/tty || exit 9", 10);
+    try testing.expect(!result.is_error);
+    var lines = std.mem.splitScalar(u8, result.text, '\n');
+    try testing.expectEqualStrings(lines.next().?, lines.next().?);
+    _ = try expectStatus(result.text, "[exit code 9, elapsed ");
 }
 
 test "bash removes terminal escape sequences from the output" {
