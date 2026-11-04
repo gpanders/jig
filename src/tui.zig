@@ -5,6 +5,7 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const agent = @import("agent.zig");
+const protocol = @import("protocol.zig");
 const editors = @import("editor.zig");
 const Provider = @import("provider.zig").Provider;
 const tools = @import("tools.zig");
@@ -18,7 +19,7 @@ pub const Event = union(enum) {
     paste_start,
     paste_end,
     /// An agent event. The TUI frees it.
-    agent: agent.Event,
+    agent: protocol.Event,
     /// The timer of this widget expired.
     tick: vxfw.Widget,
 };
@@ -209,7 +210,7 @@ pub const Tui = struct {
         try self.timers.start();
     }
 
-    fn sendAgentEvent(ctx: *anyopaque, event: agent.Event) bool {
+    fn sendAgentEvent(ctx: *anyopaque, event: protocol.Event) bool {
         const queue: *Queue = @ptrCast(@alignCast(ctx));
         queue.push(.{ .agent = event }) catch |err| {
             // A provider task that is canceled during the push must still stop.

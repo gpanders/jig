@@ -1,22 +1,22 @@
 //! Transcript model owned by the UI thread.
 
 const std = @import("std");
-const agent = @import("agent.zig");
+const protocol = @import("protocol.zig");
 
 pub const State = enum { running, ok, failed };
 
 pub const ToolResult = struct {
     id: []const u8,
     state: State = .running,
-    call: agent.Block,
-    collapsed: agent.Block = .{},
-    expanded: agent.Block = .{},
+    call: protocol.Block,
+    collapsed: protocol.Block = .{},
+    expanded: protocol.Block = .{},
     /// Whether the user opened the call to see its expanded result.
     open: bool = false,
 };
 
 pub const Notice = struct {
-    level: agent.NoticeLevel,
+    level: protocol.NoticeLevel,
     text: []const u8,
 };
 
@@ -36,7 +36,7 @@ pub const Transcript = struct {
         self.items.deinit(self.gpa);
     }
 
-    pub fn apply(self: *Transcript, event: agent.Event) void {
+    pub fn apply(self: *Transcript, event: protocol.Event) void {
         switch (event) {
             .text_delta => |text| self.appendText(.assistant, text),
             .thinking_delta => |text| self.appendText(.thinking, text),
@@ -128,11 +128,11 @@ pub const Transcript = struct {
 
 const testing = std.testing;
 
-fn makeCall(gpa: std.mem.Allocator, id: []const u8) !agent.Event {
+fn makeCall(gpa: std.mem.Allocator, id: []const u8) !protocol.Event {
     return .{ .tool_call = .{ .id = try gpa.dupe(u8, id), .call = try .init(gpa, &.{.{ .text = id }}) } };
 }
 
-fn makeResult(gpa: std.mem.Allocator, id: []const u8, collapsed: []const u8, expanded: []const u8, is_error: bool) !agent.Event {
+fn makeResult(gpa: std.mem.Allocator, id: []const u8, collapsed: []const u8, expanded: []const u8, is_error: bool) !protocol.Event {
     return .{ .tool_result = .{
         .call_id = try gpa.dupe(u8, id),
         .is_error = is_error,
@@ -195,7 +195,7 @@ test "a failed result marks the tool failed and notices are kept" {
 
     try testing.expectEqual(State.failed, transcript.items.items[0].tool.state);
     try testing.expectEqual(@as(usize, 2), transcript.items.items.len);
-    try testing.expectEqual(agent.NoticeLevel.interrupted, transcript.items.items[1].notice.level);
+    try testing.expectEqual(protocol.NoticeLevel.interrupted, transcript.items.items[1].notice.level);
 }
 
 test "toggling every tool call flips each block and later calls follow" {

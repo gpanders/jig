@@ -4,6 +4,7 @@
 const std = @import("std");
 
 const agent = @import("agent.zig");
+const protocol = @import("protocol.zig");
 const provider = @import("provider.zig");
 const Abort = @import("abort.zig").Abort;
 const expired = @import("abort.zig").expired;
@@ -126,11 +127,11 @@ pub const Scripted = struct {
 /// `events`, which `collect` fills. Do not move it after `init`.
 pub const EventLog = struct {
     mutex: std.Io.Mutex = .init,
-    incoming: std.ArrayList(agent.Event) = .empty,
-    events: std.ArrayList(agent.Event) = .empty,
+    incoming: std.ArrayList(protocol.Event) = .empty,
+    events: std.ArrayList(protocol.Event) = .empty,
     arrived: std.Io.Event = .unset,
 
-    pub const Tag = std.meta.Tag(agent.Event);
+    pub const Tag = std.meta.Tag(protocol.Event);
 
     pub fn init(self: *EventLog) void {
         self.* = .{};
@@ -143,7 +144,7 @@ pub const EventLog = struct {
         self.incoming.deinit(std.testing.allocator);
     }
 
-    pub fn sink(self: *EventLog) agent.Sink {
+    pub fn sink(self: *EventLog) protocol.Sink {
         return .{ .ctx = self, .sendFn = send };
     }
 
@@ -196,7 +197,7 @@ pub const EventLog = struct {
         self.incoming.clearRetainingCapacity();
     }
 
-    fn send(ctx: *anyopaque, event: agent.Event) bool {
+    fn send(ctx: *anyopaque, event: protocol.Event) bool {
         const self: *EventLog = @ptrCast(@alignCast(ctx));
         {
             self.mutex.lockUncancelable(io);
