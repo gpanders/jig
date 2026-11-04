@@ -143,6 +143,8 @@ pub const Tui = struct {
     ctx: vxfw.EventContext,
     /// True when an event changed what the next frame shows.
     dirty: bool = true,
+    /// Terminal columns, from the last resize.
+    width: u16 = 0,
     session: ?protocol.core.Session = null,
     /// Where the TUI sends its events. `run` sets it.
     core: protocol.Sink(protocol.ui.Event) = undefined,
@@ -255,26 +257,24 @@ pub const Tui = struct {
             var budget: usize = 512;
             while (next) |event| : (next = if (budget == 0) null else try self.loop.tryEvent()) {
                 budget -= 1;
-                switch (event) {
-                    .winsize => |size| {
-                        try self.vx.resize(self.gpa, self.tty.writer(), size);
-                        self.dirty = true;
-                    },
-                    else => if (!try self.handle(event, self.vx.window().width)) return,
+                if (!try self.handle(event)) {
+                    return;
                 }
             }
 
             // One redraw when the paste ends instead of one per pasted character.
-            if (self.paste.active or !self.dirty) continue;
+            if (self.paste.active or !self.dirty) {
+                continue;
+            }
 
             try self.draw(self.vx.window());
             try self.vx.render(self.tty.writer());
         }
     }
 
-    /// Applies one event. Returns false when the user quits. A resize is the
-    /// caller's, because it needs the terminal.
-    pub fn handle(self: *Tui, event: Event, width: u16) !bool {
+    /// Applies one event. Returns false when the user quits. A resize needs
+    /// the terminal from `open`.
+    pub fn handle(self: *Tui, event: Event) !bool {
         if (event != .mouse) self.dirty = true;
         // vaxis sends a bracketed paste as paste_start, one key per character and
         // paste_end. Collect it so the paste is one insert and never reaches the
@@ -295,7 +295,7 @@ pub const Tui = struct {
                     .toggle_expanded => self.transcript.toggleExpanded(),
                     .page_up => self.view.pageUp(),
                     .page_down => self.view.pageDown(),
-                    .none => try self.editor.handleKey(key, width),
+                    .none => try self.editor.handleKey(key, self.width),
                 }
             },
             .mouse => |mouse| switch (mouse.button) {
@@ -306,7 +306,11 @@ pub const Tui = struct {
                 },
                 else => try self.click(mouse),
             },
-            .winsize, .paste_start, .paste_end => {},
+            .winsize => |size| {
+                try self.vx.resize(self.gpa, self.tty.writer(), size);
+                self.width = size.cols;
+            },
+            .paste_start, .paste_end => {},
             .core => |update| switch (update) {
                 // The core reports when it picks work up and when it runs out, so
                 // the spinner follows the run and not the submit.
@@ -759,6 +763,7 @@ const Harness = struct {
         self.sent = .{};
         self.tui = .init(testing.allocator, testing.io);
         self.tui.core = self.sent.sink();
+        self.tui.width = 80;
     }
 
     fn deinit(self: *Harness) void {
@@ -767,11 +772,11 @@ const Harness = struct {
     }
 
     fn apply(self: *Harness, event: protocol.core.Event) !void {
-        try testing.expect(try self.tui.handle(.{ .core = event }, 80));
+        try testing.expect(try self.tui.handle(.{ .core = event }));
     }
 
     fn key(self: *Harness, codepoint: u21) !void {
-        try testing.expect(try self.tui.handle(.{ .key_press = .{ .codepoint = codepoint } }, 80));
+        try testing.expect(try self.tui.handle(.{ .key_press = .{ .codepoint = codepoint } }));
     }
 
     /// Checks the prompts submitted so far.
@@ -788,7 +793,7 @@ const Harness = struct {
         defer watchdog.stop();
         while (true) {
             const event = try self.tui.loop.queue.pop();
-            _ = try self.tui.handle(event, 80);
+            _ = try self.tui.handle(event);
             if (event == .tick) return;
         }
     }
@@ -811,7 +816,7 @@ test "a tick runs its widget and arms the timer the widget asks for" {
     try harness.tui.timers.start(&harness.tui.loop.queue);
 
     var widget: RearmingWidget = .{};
-    try testing.expect(try harness.tui.handle(.{ .tick = widget.widget() }, 80));
+    try testing.expect(try harness.tui.handle(.{ .tick = widget.widget() }));
     try testing.expectEqual(@as(usize, 1), widget.calls);
     try harness.applyUntilTick();
     try testing.expectEqual(@as(usize, 2), widget.calls);
@@ -983,11 +988,11 @@ test "a click expands the tool block under the pointer and motion needs no redra
     defer screen.deinit();
     try tui.draw(screen.win);
 
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 1, .button = .none, .mods = .{}, .type = .motion } }, 40));
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 1, .button = .none, .mods = .{}, .type = .motion } }));
     try testing.expect(!tui.dirty);
     try testing.expect(!tui.transcript.items.items[0].tool.open);
 
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 1, .button = .left, .mods = .{}, .type = .press } }, 40));
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 1, .button = .left, .mods = .{}, .type = .press } }));
     try testing.expect(tui.dirty);
     try testing.expect(tui.transcript.items.items[0].tool.open);
 }
@@ -1007,12 +1012,12 @@ test "the wheel scrolls the transcript" {
     try tui.draw(screen.win);
     try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "8 "));
 
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 1, .button = .wheel_up, .mods = .{}, .type = .press } }, 40));
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 1, .button = .wheel_up, .mods = .{}, .type = .press } }));
     try testing.expect(tui.dirty);
     try tui.draw(screen.win);
     try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "5 "));
 
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 1, .button = .wheel_down, .mods = .{}, .type = .press } }, 40));
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 1, .button = .wheel_down, .mods = .{}, .type = .press } }));
     try tui.draw(screen.win);
     try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "8 "));
 }

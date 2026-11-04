@@ -97,11 +97,13 @@ fn runAgent(init: std.process.Init, model: []const u8, provider: Provider, cwd: 
 
     var ui: tui.Tui = .init(init.gpa, init.io);
     defer ui.deinit();
+
     try ui.open(init.environ_map);
     defer ui.close();
 
     try core.start(ui.sink());
     defer core.stop();
+
     try ui.run(core.sink());
 }
 
@@ -205,12 +207,12 @@ test "the tools prompt shows every tool call as done and then the answer" {
     ui.core = core.sink();
 
     try ui.editor.insert("tools");
-    try testing.expect(try ui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }, 80));
+    try testing.expect(try ui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
     {
         var watchdog: Watchdog(tui.Queue) = try .start(&ui.loop.queue);
         defer watchdog.stop();
         while (true) {
-            _ = try ui.handle(try ui.loop.queue.pop(), 80);
+            _ = try ui.handle(try ui.loop.queue.pop());
             const items = ui.transcript.items.items;
             const last = if (items.len > 0) items[items.len - 1] else null;
             const answered = last != null and last.? == .assistant and std.mem.eql(u8, last.?.assistant.items, "done");
