@@ -16,6 +16,11 @@ pub fn build(b: *std.Build) void {
     const exe = b.addExecutable(.{ .name = "jig", .root_module = root_module });
     b.installArtifact(exe);
 
+    const run = b.addRunArtifact(exe);
+    run.step.dependOn(b.getInstallStep());
+    run.addPassthruArgs();
+    b.step("run", "Run jig").dependOn(&run.step);
+
     const tests = b.addTest(.{ .root_module = root_module, .filters = test_filters });
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);

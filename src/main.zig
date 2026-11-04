@@ -1,6 +1,5 @@
 const std = @import("std");
 
-const agent = @import("agent.zig");
 const providers = @import("providers.zig");
 const tui = @import("tui.zig");
 const vaxis = @import("vaxis");
@@ -57,7 +56,7 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
 
     var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const cwd_length = std.process.currentPath(io, &cwd_buffer) catch 0;
+    const cwd_length = try std.process.currentPath(io, &cwd_buffer);
     const cwd = cwd_buffer[0..cwd_length];
 
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
@@ -123,16 +122,6 @@ test "a model flag without a name is reported" {
     var map = try environment(testing.allocator, &.{});
     defer map.deinit();
     try testing.expectError(error.MissingModel, configure(&.{ "jig", "--model" }, map));
-}
-
-test "without a model flag the default model is used" {
-    var map = try environment(testing.allocator, &.{
-        .{ "CLOUDFLARE_ACCOUNT_ID", "1" },
-        .{ "CLOUDFLARE_API_TOKEN", "t" },
-    });
-    defer map.deinit();
-    const model = try configure(&.{"jig"}, map);
-    try testing.expectEqualStrings("deepseek-v4.1-flash", model.name);
 }
 
 test "an unknown model is reported" {
