@@ -448,98 +448,6 @@ test "bash accepts a cwd relative to the working directory" {
     try testing.expect(std.mem.startsWith(u8, result.text, dir.root));
 }
 
-test "bash timeout kills a command that closed its output" {
-    var dir = try tools.TestDir.init();
-    defer dir.deinit();
-
-    const started = std.Io.Clock.awake.now(testing.io);
-    const result = bash(&dir, "exec >&- 2>&-; sleep 30", 1);
-    const wall: f64 = @as(f64, @floatFromInt(started.untilNow(testing.io, .awake).nanoseconds)) / std.time.ns_per_s;
-
-    try testing.expect(!result.is_error);
-    _ = try expectStatus(result.text, "[timed out after 1s, killed, elapsed ");
-    try testing.expect(wall < 5.0);
-}
-
-test "bash timeout kills the command and reports it" {
-    var dir = try tools.TestDir.init();
-    defer dir.deinit();
-
-    const started = std.Io.Clock.awake.now(testing.io);
-    const result = bash(&dir, "sleep 30", 1);
-    const wall: f64 = @as(f64, @floatFromInt(started.untilNow(testing.io, .awake).nanoseconds)) / std.time.ns_per_s;
-
-    try testing.expect(!result.is_error);
-    const elapsed = try expectStatus(result.text, "[timed out after 1s, killed, elapsed ");
-    try testing.expect(wall < 5.0);
-    const status = try std.fmt.allocPrint(dir.arena(), "timed out after {d:.2}s", .{elapsed});
-    try testing.expectEqualStrings(status, try tools.content.plain(dir.arena(), result.collapsed));
-}
-
-test "bash timeout holds while the output never stops" {
-    var dir = try tools.TestDir.init();
-    defer dir.deinit();
-
-    const started = std.Io.Clock.awake.now(testing.io);
-    const result = bash(&dir, "yes", 1);
-    const wall: f64 = @as(f64, @floatFromInt(started.untilNow(testing.io, .awake).nanoseconds)) / std.time.ns_per_s;
-
-    try testing.expect(!result.is_error);
-    _ = try expectStatus(result.text, "[timed out after 1s, killed, elapsed ");
-    try testing.expect(wall < 5.0);
-}
-
-test "bash timeout kills a backgrounded child" {
-    var dir = try tools.TestDir.init();
-    defer dir.deinit();
-
-    const result = bash(&dir, "sleep 30 & echo $! > child.pid; wait", 1);
-    _ = try expectStatus(result.text, "[timed out after 1s, killed, elapsed ");
-
-    var gone = false;
-    for (0..40) |_| {
-        const probe = bash(&dir, "kill -0 $(cat child.pid) 2>/dev/null && echo alive || echo gone", 10);
-        if (std.mem.indexOf(u8, probe.text, "gone") != null) {
-            gone = true;
-            break;
-        }
-        std.Io.sleep(testing.io, .fromMilliseconds(50), .awake) catch {};
-    }
-    try testing.expect(gone);
-}
-
-test "bash timeout returns while a detached process keeps the output open" {
-    var dir = try tools.TestDir.init();
-    defer dir.deinit();
-
-    const started = std.Io.Clock.awake.now(testing.io);
-    const result = bash(&dir, "perl -e 'setpgrp(0, 0); open(F, \">holder.pid\"); print F $$; close F; sleep 30' & wait", 1);
-    const wall: f64 = @as(f64, @floatFromInt(started.untilNow(testing.io, .awake).nanoseconds)) / std.time.ns_per_s;
-    if (dir.read("holder.pid")) |text| {
-        if (std.fmt.parseInt(std.posix.pid_t, text, 10)) |pid| std.posix.kill(pid, .KILL) catch {} else |_| {}
-    } else |_| {}
-
-    try testing.expect(!result.is_error);
-    _ = try expectStatus(result.text, "[timed out after 1s, killed, elapsed ");
-    try testing.expect(wall < 5.0);
-}
-
-test "bash interrupt stops a command that closed its output" {
-    var dir = try tools.TestDir.init();
-    defer dir.deinit();
-
-    const thread = try std.Thread.spawn(.{}, setFlagAfter, .{ &dir.abort, 300 });
-    defer thread.join();
-
-    const started = std.Io.Clock.awake.now(testing.io);
-    const result = bash(&dir, "exec >&- 2>&-; sleep 30", 60);
-    const wall: f64 = @as(f64, @floatFromInt(started.untilNow(testing.io, .awake).nanoseconds)) / std.time.ns_per_s;
-
-    try testing.expect(!result.is_error);
-    _ = try expectStatus(result.text, "[aborted by user, elapsed ");
-    try testing.expect(wall < 5.0);
-}
-
 test "bash elapsed time is measured" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
@@ -554,38 +462,70 @@ test "bash elapsed time is measured" {
     try testing.expectEqualStrings(status, try tools.content.plain(dir.arena(), result.collapsed));
 }
 
-test "bash interrupt stops the command" {
-    var dir = try tools.TestDir.init();
-    defer dir.deinit();
+const Stopped = struct {
+    dir: tools.TestDir,
+    result: tools.Result = undefined,
 
-    const thread = try std.Thread.spawn(.{}, setFlagAfter, .{ &dir.abort, 300 });
-    defer thread.join();
+    fn run(self: *Stopped, command: []const u8, timeout: u32) void {
+        self.result = bash(&self.dir, command, timeout);
+    }
+};
 
+test "a timeout or an interrupt stops the command, its children and a held output" {
+    const commands = [_][]const u8{
+        "sleep 30",
+        "exec >&- 2>&-; sleep 30",
+        "yes",
+        "sleep 30 & echo $! > child.pid; wait",
+        "perl -e 'setpgrp(0, 0); open(F, \">holder.pid\"); print F $$; close F; sleep 30' & wait",
+    };
+    var runs: [2 * commands.len]Stopped = undefined;
+    var ready: usize = 0;
+    defer for (runs[0..ready]) |*run| run.dir.deinit();
+    for (&runs) |*run| {
+        run.* = .{ .dir = try tools.TestDir.init() };
+        ready += 1;
+    }
+
+    // Concurrent runs keep the test as long as one timeout.
     const started = std.Io.Clock.awake.now(testing.io);
-    const result = bash(&dir, "sleep 30", 60);
+    var group: std.Io.Group = .init;
+    defer group.cancel(testing.io);
+    for (&runs, 0..) |*run, index| {
+        const interrupt = index >= commands.len;
+        if (interrupt) try group.concurrent(testing.io, setFlagAfter, .{ &run.dir.abort, 300 });
+        try group.concurrent(testing.io, Stopped.run, .{ run, commands[index % commands.len], if (interrupt) 60 else 1 });
+    }
+    try group.await(testing.io);
     const wall: f64 = @as(f64, @floatFromInt(started.untilNow(testing.io, .awake).nanoseconds)) / std.time.ns_per_s;
-
-    try testing.expect(!result.is_error);
-    const elapsed = try expectStatus(result.text, "[aborted by user, elapsed ");
+    defer for (&runs) |*run| {
+        const text = run.dir.read("holder.pid") catch continue;
+        const pid = std.fmt.parseInt(std.posix.pid_t, text, 10) catch continue;
+        std.posix.kill(pid, .KILL) catch {};
+    };
     try testing.expect(wall < 5.0);
-    const status = try std.fmt.allocPrint(dir.arena(), "aborted after {d:.2}s", .{elapsed});
-    try testing.expectEqualStrings(status, try tools.content.plain(dir.arena(), result.collapsed));
-}
 
-test "bash interrupt holds while the output never stops" {
-    var dir = try tools.TestDir.init();
-    defer dir.deinit();
+    for (&runs, 0..) |*run, index| {
+        const interrupt = index >= commands.len;
+        try testing.expect(!run.result.is_error);
+        const elapsed = try expectStatus(run.result.text, if (interrupt) "[aborted by user, elapsed " else "[timed out after 1s, killed, elapsed ");
+        const collapsed = try std.fmt.allocPrint(run.dir.arena(), "{s} {d:.2}s", .{ if (interrupt) "aborted after" else "timed out after", elapsed });
+        try testing.expectEqualStrings(collapsed, try tools.content.plain(run.dir.arena(), run.result.collapsed));
 
-    const thread = try std.Thread.spawn(.{}, setFlagAfter, .{ &dir.abort, 300 });
-    defer thread.join();
-
-    const started = std.Io.Clock.awake.now(testing.io);
-    const result = bash(&dir, "yes", 60);
-    const wall: f64 = @as(f64, @floatFromInt(started.untilNow(testing.io, .awake).nanoseconds)) / std.time.ns_per_s;
-
-    try testing.expect(!result.is_error);
-    _ = try expectStatus(result.text, "[aborted by user, elapsed ");
-    try testing.expect(wall < 5.0);
+        if (index % commands.len != 3) continue;
+        const text = try run.dir.read("child.pid");
+        const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trimEnd(u8, text, "\n"), 10);
+        // An orphan stays a zombie until init reaps it, and signal 0 still finds a zombie.
+        var gone = false;
+        for (0..40) |_| {
+            std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch {
+                gone = true;
+                break;
+            };
+            std.Io.sleep(testing.io, .fromMilliseconds(50), .awake) catch {};
+        }
+        try testing.expect(gone);
+    }
 }
 
 /// The command and its working directory.
