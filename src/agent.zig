@@ -129,21 +129,13 @@ pub const Agent = struct {
         self.event_task = try self.io.concurrent(eventMain, .{self});
     }
 
-    /// Where a UI sends its events. Valid after `start`.
+    /// Where a UI sends its events. Valid after `start`. Refuses an event
+    /// when the queue of unread events is full.
     pub fn sink(self: *Agent) protocol.Sink(UiEvent) {
-        return .{ .ctx = self, .sendFn = sendEvent, .tryPushFn = tryPushEvent };
+        return .{ .ctx = self, .sendFn = sendEvent };
     }
 
     fn sendEvent(ctx: *anyopaque, event: UiEvent) bool {
-        const self: *Agent = @ptrCast(@alignCast(ctx));
-        self.events.putOne(self.io, event) catch |err| {
-            if (err == error.Canceled) self.io.recancel();
-            return false;
-        };
-        return true;
-    }
-
-    fn tryPushEvent(ctx: *anyopaque, event: UiEvent) bool {
         const self: *Agent = @ptrCast(@alignCast(ctx));
         return (self.events.putUncancelable(self.io, &.{event}, 0) catch 0) == 1;
     }
@@ -1053,7 +1045,7 @@ test "submits to an agent whose UI is gone leak nothing" {
     defer script.deinit();
     var agent: Agent = .init(testing.allocator, testing.io, testing.environ, script.asProvider(), "system", "model", "/work");
     defer agent.deinit();
-    try agent.start(.{ .ctx = undefined, .sendFn = refuse, .tryPushFn = refuse });
+    try agent.start(.{ .ctx = undefined, .sendFn = refuse });
 
     for (0..max_queued + 1) |_| {
         const prompt = try testing.allocator.dupe(u8, "go");

@@ -144,7 +144,7 @@ pub fn EventLog(comptime T: type) type {
         }
 
         pub fn sink(self: *Self) protocol.Sink(T) {
-            return .{ .ctx = self, .sendFn = send, .tryPushFn = send };
+            return .{ .ctx = self, .sendFn = send };
         }
 
         /// Waits until `count` events with `tag` have arrived in total.

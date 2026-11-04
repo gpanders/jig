@@ -228,7 +228,7 @@ pub const Tui = struct {
 
     /// Where the core sends its events.
     pub fn sink(self: *Tui) protocol.Sink(protocol.core.Event) {
-        return .{ .ctx = &self.loop.queue, .sendFn = sendCoreEvent, .tryPushFn = tryPushCoreEvent };
+        return .{ .ctx = &self.loop.queue, .sendFn = sendCoreEvent };
     }
 
     fn sendCoreEvent(ctx: *anyopaque, event: protocol.core.Event) bool {
@@ -239,11 +239,6 @@ pub const Tui = struct {
             return false;
         };
         return true;
-    }
-
-    fn tryPushCoreEvent(ctx: *anyopaque, event: protocol.core.Event) bool {
-        const queue: *Queue = @ptrCast(@alignCast(ctx));
-        return queue.tryPush(.{ .core = event }) catch false;
     }
 
     /// Reads input and core events and draws until the user quits. Sends the
@@ -293,7 +288,7 @@ pub const Tui = struct {
                 });
                 switch (action) {
                     .quit => return false,
-                    .interrupt => if (!self.core.tryPush(.interrupt)) try self.notify(busy),
+                    .interrupt => if (!self.core.send(.interrupt)) try self.notify(busy),
                     .clear_prompt => self.editor.clear(),
                     .submit => try self.submit(),
                     .insert_newline => try self.editor.newline(),
@@ -379,7 +374,7 @@ pub const Tui = struct {
     fn submit(self: *Tui) !void {
         if (self.editor.isEmpty()) return;
         const prompt = try self.editor.expand();
-        if (self.core.tryPush(.{ .submit = prompt })) {
+        if (self.core.send(.{ .submit = prompt })) {
             self.editor.clear();
             return;
         }
@@ -807,7 +802,7 @@ fn refuse(_: *anyopaque, _: protocol.ui.Event) bool {
     return false;
 }
 
-const refusing: protocol.Sink(protocol.ui.Event) = .{ .ctx = undefined, .sendFn = refuse, .tryPushFn = refuse };
+const refusing: protocol.Sink(protocol.ui.Event) = .{ .ctx = undefined, .sendFn = refuse };
 
 test "a tick runs its widget and arms the timer the widget asks for" {
     var harness: Harness = undefined;

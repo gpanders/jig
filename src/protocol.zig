@@ -83,22 +83,17 @@ pub const ui = struct {
     };
 };
 
-/// Where events of type `T` go. `send` may block while the receiver catches
-/// up. It takes ownership of the event and returns true, or returns false when
-/// the receiver is gone, and then the sender frees the event.
+/// Where events of type `T` go. `send` takes ownership of the event and
+/// returns true, or returns false when the receiver is gone or refused it, and
+/// then the sender frees the event. The core's sink never blocks, so a UI can
+/// send from its event loop. A UI's sink may block while the UI catches up.
 pub fn Sink(comptime T: type) type {
     return struct {
         ctx: *anyopaque,
         sendFn: *const fn (ctx: *anyopaque, event: T) bool,
-        tryPushFn: *const fn (ctx: *anyopaque, event: T) bool,
 
         pub fn send(self: @This(), event: T) bool {
             return self.sendFn(self.ctx, event);
-        }
-
-        /// Like `send`, but returns false at once when the receiver has no room.
-        pub fn tryPush(self: @This(), event: T) bool {
-            return self.tryPushFn(self.ctx, event);
         }
     };
 }
