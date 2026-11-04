@@ -45,7 +45,7 @@ pub const WorkersAi = struct {
     }
 
     pub fn asProvider(self: *WorkersAi) provider.Provider {
-        return .{ .ctx = self, .stream = stream, .last_error = lastError };
+        return .{ .ctx = self, .streamFn = stream, .last_error = lastError };
     }
 
     fn lastError(ctx: *anyopaque) []const u8 {
@@ -53,7 +53,7 @@ pub const WorkersAi = struct {
         return self.last_error.items;
     }
 
-    fn stream(ctx: *anyopaque, request: provider.Request, out: *provider.StreamSink, abort: *Abort) provider.StreamError!provider.Finish {
+    fn stream(ctx: *anyopaque, request: provider.Request, out: provider.StreamSink, abort: *Abort) provider.StreamError!provider.Finish {
         const self: *WorkersAi = @ptrCast(@alignCast(ctx));
         self.last_error.clearRetainingCapacity();
 
@@ -74,7 +74,7 @@ pub const WorkersAi = struct {
         };
     }
 
-    fn receive(self: *WorkersAi, request: provider.Request, out: *provider.StreamSink) provider.StreamError!provider.Finish {
+    fn receive(self: *WorkersAi, request: provider.Request, out: provider.StreamSink) provider.StreamError!provider.Finish {
         var body: std.Io.Writer.Allocating = .init(self.gpa);
         defer body.deinit();
         writeBody(&body.writer, self.options.model, request) catch return error.OutOfMemory;
@@ -280,7 +280,7 @@ const Parser = struct {
     }
 
     /// Applies one line of the event stream. Returns true when the stream has ended.
-    pub fn line(self: *Parser, text: []const u8, out: *provider.StreamSink) provider.StreamError!bool {
+    pub fn line(self: *Parser, text: []const u8, out: provider.StreamSink) provider.StreamError!bool {
         const trimmed = std.mem.trimEnd(u8, text, "\r");
         if (!std.mem.startsWith(u8, trimmed, "data:")) return false;
         const payload = std.mem.trim(u8, trimmed["data:".len..], " ");
@@ -324,7 +324,7 @@ const Parser = struct {
     }
 
     /// Hands the finished tool calls to the sink and returns how the reply ended.
-    pub fn end(self: *Parser, out: *provider.StreamSink) provider.StreamError!provider.Finish {
+    pub fn end(self: *Parser, out: provider.StreamSink) provider.StreamError!provider.Finish {
         const finish = self.finish orelse return self.fail("the stream ended before the reply finished", .{});
         for (self.calls.items) |call| {
             const args = if (call.args.items.len > 0) call.args.items else "{}";
@@ -394,12 +394,12 @@ const Recorder = struct {
 fn replay(recorder: *Recorder, events: []const u8) provider.StreamError!provider.Finish {
     var parser: Parser = .init(testing.allocator);
     defer parser.deinit();
-    var out = recorder.sink();
+    const out = recorder.sink();
     var lines = std.mem.splitScalar(u8, events, '\n');
     while (lines.next()) |text| {
-        if (try parser.line(text, &out)) break;
+        if (try parser.line(text, out)) break;
     }
-    return parser.end(&out);
+    return parser.end(out);
 }
 
 test "the body holds the model, the system prompt, each message and the tools" {
@@ -541,9 +541,7 @@ test "error events, a skipped tool call index and a chunk that is not JSON are e
         defer parser.deinit();
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
-        var out = recorder.sink();
-
-        try testing.expectError(error.Provider, parser.line(events, &out));
+        try testing.expectError(error.Provider, parser.line(events, recorder.sink()));
         try testing.expect(parser.detail.items.len > 0);
     }
 }
@@ -618,10 +616,9 @@ fn ask(recorder: *Recorder, url: []const u8, abort: *Abort, last_error: *[]const
     var workers_ai: WorkersAi = .init(testing.allocator, testing.io, .{ .url = url, .token = "secret", .model = "@cf/model" });
     defer workers_ai.deinit();
     const client = workers_ai.asProvider();
-    var out = recorder.sink();
     const messages = [_]agent.Message{.{ .user = "hi" }};
     defer last_error.* = testing.allocator.dupe(u8, client.last_error(client.ctx)) catch unreachable;
-    return client.stream(client.ctx, .{ .system = "", .messages = &messages, .tools = &.{} }, &out, abort);
+    return client.stream(.{ .system = "", .messages = &messages, .tools = &.{} }, recorder.sink(), abort);
 }
 
 test "a streamed reply reaches the sink and the request carries the token and the body" {

@@ -50,7 +50,7 @@ pub const Scripted = struct {
     }
 
     pub fn asProvider(self: *Scripted) provider.Provider {
-        return .{ .ctx = self, .stream = stream, .last_error = lastError };
+        return .{ .ctx = self, .streamFn = stream, .last_error = lastError };
     }
 
     /// Lets every step that holds continue.
@@ -61,7 +61,7 @@ pub const Scripted = struct {
     fn stream(
         ctx: *anyopaque,
         request: provider.Request,
-        out: *provider.StreamSink,
+        out: provider.StreamSink,
         abort: *Abort,
     ) provider.StreamError!provider.Finish {
         const self: *Scripted = @ptrCast(@alignCast(ctx));

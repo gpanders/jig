@@ -11,6 +11,10 @@ pub const Request = struct {
 
 pub const Finish = enum { stop, length, tool_calls };
 
+/// Receives a reply while it streams. The slices are valid only during the
+/// call, so a receiver that keeps one must copy it. The callbacks can run on
+/// another thread than the one that called `Provider.stream`, but never two at
+/// once, and none runs after `Provider.stream` returns.
 pub const StreamSink = struct {
     ctx: *anyopaque,
     text_delta: *const fn (ctx: *anyopaque, delta: []const u8) void,
@@ -23,14 +27,16 @@ pub const StreamError = error{ Aborted, Http, Provider, OutOfMemory };
 
 pub const Provider = struct {
     ctx: *anyopaque,
-    stream: *const fn (
-        ctx: *anyopaque,
-        request: Request,
-        out: *StreamSink,
-        abort: *Abort,
-    ) StreamError!Finish,
+    streamFn: *const fn (ctx: *anyopaque, request: Request, out: StreamSink, abort: *Abort) StreamError!Finish,
     /// Detail for the last Http or Provider error, valid until the next call.
     last_error: *const fn (ctx: *anyopaque) []const u8 = noError,
+
+    /// Streams one reply to `out` and returns how it ended. Once `abort` is
+    /// set, it should return `error.Aborted` soon; `out` may already have
+    /// received part of the reply.
+    pub fn stream(self: Provider, request: Request, out: StreamSink, abort: *Abort) StreamError!Finish {
+        return self.streamFn(self.ctx, request, out, abort);
+    }
 
     fn noError(ctx: *anyopaque) []const u8 {
         _ = ctx;

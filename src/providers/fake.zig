@@ -14,13 +14,13 @@ pub const Fake = struct {
     slow_delay: std.Io.Duration = .fromSeconds(1),
 
     pub fn asProvider(self: *Fake) provider.Provider {
-        return .{ .ctx = self, .stream = stream };
+        return .{ .ctx = self, .streamFn = stream };
     }
 
     fn stream(
         ctx: *anyopaque,
         request: provider.Request,
-        out: *provider.StreamSink,
+        out: provider.StreamSink,
         abort: *Abort,
     ) provider.StreamError!provider.Finish {
         const self: *Fake = @ptrCast(@alignCast(ctx));
@@ -40,7 +40,7 @@ pub const Fake = struct {
     }
 
     /// Writes, reads, edits and prints `fake.txt` in `cwd`.
-    fn toolTour(self: *Fake, out: *provider.StreamSink) provider.StreamError!provider.Finish {
+    fn toolTour(self: *Fake, out: provider.StreamSink) provider.StreamError!provider.Finish {
         var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrint(&path_buffer, "{s}/fake.txt", .{self.cwd}) catch return error.Provider;
         // The sink copies each call, so the arguments can live on the stack.
@@ -56,7 +56,7 @@ pub const Fake = struct {
         return .tool_calls;
     }
 
-    fn slow(self: *Fake, out: *provider.StreamSink, abort: *Abort) provider.StreamError!provider.Finish {
+    fn slow(self: *Fake, out: provider.StreamSink, abort: *Abort) provider.StreamError!provider.Finish {
         var index: usize = 0;
         while (index < 60) : (index += 1) {
             out.text_delta(out.ctx, ".");
@@ -66,12 +66,12 @@ pub const Fake = struct {
         return .stop;
     }
 
-    fn say(out: *provider.StreamSink, text: []const u8) provider.Finish {
+    fn say(out: provider.StreamSink, text: []const u8) provider.Finish {
         out.text_delta(out.ctx, text);
         return .stop;
     }
 
-    fn sleepCall(self: *Fake, out: *provider.StreamSink) provider.StreamError!provider.Finish {
+    fn sleepCall(self: *Fake, out: provider.StreamSink) provider.StreamError!provider.Finish {
         var buffer: [std.fs.max_path_bytes + 256]u8 = undefined;
         const args = std.fmt.bufPrint(&buffer, "{f}", .{std.json.fmt(.{ .command = "sleep 60", .timeout = 120, .cwd = self.cwd }, .{})}) catch return error.Provider;
         out.tool_call(out.ctx, .{ .id = "call-sleep", .name = "bash", .args_json = args });

@@ -238,12 +238,9 @@ pub const Agent = struct {
 
             var stream: Stream = .{ .gpa = self.gpa, .sink = sink };
             defer stream.deinit();
-            var stream_sink = stream.make();
-
             const finish = self.provider.stream(
-                self.provider.ctx,
                 .{ .system = self.system_prompt, .messages = self.history.items, .tools = &tools.definitions },
-                &stream_sink,
+                stream.make(),
                 &self.abort,
             ) catch |err| {
                 if (self.abort.isSet()) {
