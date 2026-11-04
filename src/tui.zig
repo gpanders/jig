@@ -152,6 +152,7 @@ pub const Tui = struct {
         self: *Tui,
         gpa: std.mem.Allocator,
         io: std.Io,
+        environ: std.process.Environ,
         queue: *Queue,
         provider: Provider,
         // TODO: `model` should not be owned by Tui.init, likely not `cwd`
@@ -172,7 +173,7 @@ pub const Tui = struct {
         self.paste = PasteBuffer.init(gpa);
         self.queue = queue;
         self.timers = .init(gpa, io, queue);
-        self.agent_state.init(gpa, io, provider, .{ .ctx = queue, .sendFn = sendAgentEvent }, system_prompt);
+        self.agent_state.init(gpa, io, environ, provider, .{ .ctx = queue, .sendFn = sendAgentEvent }, system_prompt);
         self.ctx = .{
             .io = io,
             .alloc = gpa,
@@ -329,6 +330,7 @@ pub const Tui = struct {
 pub fn run(
     gpa: std.mem.Allocator,
     io: std.Io,
+    environ: std.process.Environ,
     env_map: *std.process.Environ.Map,
     model: []const u8,
     provider: Provider,
@@ -356,7 +358,7 @@ pub fn run(
     defer if (signal_resize) loop.uninstallResizeHandler();
 
     var tui: Tui = undefined;
-    tui.init(gpa, io, &loop.queue, provider, model, cwd, system_prompt);
+    tui.init(gpa, io, environ, &loop.queue, provider, model, cwd, system_prompt);
     defer tui.deinit();
     try tui.start();
 
@@ -746,7 +748,7 @@ test "the tools prompt shows every tool call as done and then the answer" {
     var fake: Fake = .{ .io = testing.io, .cwd = dir.root };
     var queue: Queue = .init(testing.io);
     var tui: Tui = undefined;
-    tui.init(testing.allocator, testing.io, &queue, fake.asProvider(), "fake", dir.root, "system");
+    tui.init(testing.allocator, testing.io, testing.environ, &queue, fake.asProvider(), "fake", dir.root, "system");
     defer tui.deinit();
     try tui.start();
 
@@ -788,7 +790,7 @@ test "a tick runs its widget and arms the timer the widget asks for" {
     var fake: Fake = .{ .io = testing.io, .cwd = "." };
     var queue: Queue = .init(testing.io);
     var tui: Tui = undefined;
-    tui.init(testing.allocator, testing.io, &queue, fake.asProvider(), "fake", ".", "system");
+    tui.init(testing.allocator, testing.io, testing.environ, &queue, fake.asProvider(), "fake", ".", "system");
     defer tui.deinit();
     try tui.start();
     var watchdog: Watchdog = try .start(&queue);
@@ -807,7 +809,7 @@ test "closing the TUI while the agent waits for room in the queue frees every ev
     defer script.deinit();
     var queue: Queue = .init(testing.io);
     var tui: Tui = undefined;
-    tui.init(testing.allocator, testing.io, &queue, script.asProvider(), "fake", ".", "system");
+    tui.init(testing.allocator, testing.io, testing.environ, &queue, script.asProvider(), "fake", ".", "system");
     defer tui.deinit();
     try tui.start();
 
@@ -826,7 +828,7 @@ test "run_start arms the spinner timer" {
     defer script.deinit();
     var queue: Queue = .init(testing.io);
     var tui: Tui = undefined;
-    tui.init(testing.allocator, testing.io, &queue, script.asProvider(), "fake", ".", "system");
+    tui.init(testing.allocator, testing.io, testing.environ, &queue, script.asProvider(), "fake", ".", "system");
     defer tui.deinit();
     defer script.release();
     try tui.start();
@@ -857,7 +859,7 @@ test "a click expands the tool block under the pointer and motion needs no redra
     var fake: Fake = .{ .io = testing.io, .cwd = "." };
     var queue: Queue = .init(testing.io);
     var tui: Tui = undefined;
-    tui.init(testing.allocator, testing.io, &queue, fake.asProvider(), "fake", ".", "system");
+    tui.init(testing.allocator, testing.io, testing.environ, &queue, fake.asProvider(), "fake", ".", "system");
     defer tui.deinit();
     try appendTool(&tui);
     var screen: Fixture = undefined;
@@ -881,7 +883,7 @@ test "the wheel scrolls the transcript" {
     var fake: Fake = .{ .io = testing.io, .cwd = "." };
     var queue: Queue = .init(testing.io);
     var tui: Tui = undefined;
-    tui.init(testing.allocator, testing.io, &queue, fake.asProvider(), "fake", ".", "system");
+    tui.init(testing.allocator, testing.io, testing.environ, &queue, fake.asProvider(), "fake", ".", "system");
     defer tui.deinit();
     const lines = "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15";
     try tui.transcript.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, lines)) });

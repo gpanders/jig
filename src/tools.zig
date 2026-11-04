@@ -18,6 +18,8 @@ pub const max_file_bytes = 64 * 1024 * 1024;
 
 pub const Context = struct {
     io: std.Io,
+    /// The environment of child processes.
+    environ: std.process.Environ,
     abort: *const Abort,
     /// Receives the detail of a failed call; the shared layer prefers it over the error name.
     detail: ?*?[]const u8 = null,
@@ -187,7 +189,7 @@ pub const TestDir = struct {
     }
 
     pub fn callJson(self: *TestDir, name: []const u8, args_json: []const u8) Result {
-        const ctx: Context = .{ .io = io, .abort = &self.abort };
+        const ctx: Context = .{ .io = io, .environ = std.testing.environ, .abort = &self.abort };
         return execute(ctx, self.arena(), name, args_json);
     }
 };

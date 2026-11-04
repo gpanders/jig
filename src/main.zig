@@ -81,11 +81,11 @@ pub fn main(init: std.process.Init) !void {
             defer gpa.free(url);
             var client: providers.workers_ai.WorkersAi = .init(gpa, io, .{ .url = url, .token = workers_ai.token, .model = workers_ai.id });
             defer client.deinit();
-            try tui.run(gpa, io, init.environ_map, model.name, client.asProvider(), cwd, prompt);
+            try tui.run(gpa, io, init.minimal.environ, init.environ_map, model.name, client.asProvider(), cwd, prompt);
         },
         .fake => {
             var fake: providers.fake.Fake = .{ .io = io, .cwd = cwd };
-            try tui.run(gpa, io, init.environ_map, model.name, fake.asProvider(), cwd, prompt);
+            try tui.run(gpa, io, init.minimal.environ, init.environ_map, model.name, fake.asProvider(), cwd, prompt);
         },
     }
 }

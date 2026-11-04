@@ -113,6 +113,7 @@ pub const max_queued = 8;
 pub const Agent = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
+    environ: std.process.Environ,
     provider: provider.Provider,
     sink: Sink,
     system_prompt: []const u8,
@@ -131,6 +132,7 @@ pub const Agent = struct {
         self: *Agent,
         gpa: std.mem.Allocator,
         io: std.Io,
+        environ: std.process.Environ,
         streamer: provider.Provider,
         sink: Sink,
         system_prompt: []const u8,
@@ -138,6 +140,7 @@ pub const Agent = struct {
         self.* = .{
             .gpa = gpa,
             .io = io,
+            .environ = environ,
             .provider = streamer,
             .sink = sink,
             .system_prompt = system_prompt,
@@ -280,7 +283,7 @@ pub const Agent = struct {
                 }
                 var arena_state = std.heap.ArenaAllocator.init(self.gpa);
                 defer arena_state.deinit();
-                const result = tools.execute(.{ .io = self.io, .abort = &self.abort }, arena_state.allocator(), call.name, call.args_json);
+                const result = tools.execute(.{ .io = self.io, .environ = self.environ, .abort = &self.abort }, arena_state.allocator(), call.name, call.args_json);
                 // A tool reports an interrupt in its own result, and work it finished still happened.
                 try self.recordResult(call.id, result, sink);
                 if (self.abort.isSet()) {
@@ -417,7 +420,7 @@ const Harness = struct {
     fn init(self: *Harness, steps: []const Scripted.Step) !void {
         self.log.init();
         self.script = .init(steps);
-        self.agent.init(testing.allocator, testing.io, self.script.asProvider(), self.log.sink(), "system");
+        self.agent.init(testing.allocator, testing.io, testing.environ, self.script.asProvider(), self.log.sink(), "system");
         try self.agent.start();
     }
 
@@ -838,7 +841,7 @@ test "a full queue refuses a prompt and stopping frees the queued ones" {
     defer script.deinit();
     // Never started, so nothing takes prompts off the queue.
     var agent: Agent = undefined;
-    agent.init(testing.allocator, testing.io, script.asProvider(), log.sink(), "system");
+    agent.init(testing.allocator, testing.io, testing.environ, script.asProvider(), log.sink(), "system");
     defer agent.deinit();
 
     var queued: usize = 0;
