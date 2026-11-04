@@ -39,38 +39,53 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
         const at: usize = @intCast(change.pos.value);
         if (at > data.len) return fail(ctx, arena, "change {d}: pos {d} is beyond the end of the file (length {d})", .{ index + 1, at, data.len });
         const old = change.old.value;
+        if (old.len == 0 and at < data.len and data[at] & 0xC0 == 0x80) return fail(ctx, arena, "change {d}: pos {d} is inside a UTF-8 character", .{ index + 1, at });
         if (at + old.len > data.len or !std.mem.eql(u8, data[at..][0..old.len], old)) {
             const found = data[at..@min(data.len, at + 200)];
-            return fail(ctx, arena, "change {d} does not match the file contents; found at pos {d}: \"{s}\"", .{ index + 1, at, found });
+            const first = std.mem.indexOf(u8, data, old);
+            const once = if (first) |pos| std.mem.indexOfPos(u8, data, pos + 1, old) == null else false;
+            const hint = if (once) try std.fmt.allocPrint(arena, "; old occurs once, at pos {d}", .{first.?}) else "";
+            return fail(ctx, arena, "change {d} does not match the file contents; found at pos {d}: \"{s}\"{s}", .{ index + 1, at, found, hint });
         }
     }
 
-    for (changes, 0..) |a, i| {
-        for (changes[i + 1 ..], i + 1..) |b, j| {
-            if (a.pos.value == b.pos.value) return fail(ctx, arena, "changes {d} and {d} both start at pos {d}", .{ i + 1, j + 1, a.pos.value });
-            if (a.pos.value < b.pos.value + @as(i64, @intCast(b.old.value.len)) and b.pos.value < a.pos.value + @as(i64, @intCast(a.old.value.len))) {
-                return fail(ctx, arena, "changes {d} and {d} overlap", .{ i + 1, j + 1 });
-            }
+    const order = try arena.alloc(usize, changes.len);
+    for (order, 0..) |*slot, index| slot.* = index;
+    std.mem.sort(usize, order, changes, struct {
+        fn lower(list: []const Change, a: usize, b: usize) bool {
+            return list[a].pos.value < list[b].pos.value;
         }
+    }.lower);
+    var size = data.len;
+    for (order, 0..) |index, rank| {
+        const change = changes[index];
+        if (rank > 0) {
+            const before = order[rank - 1];
+            const previous = changes[before];
+            const first = @min(before, index) + 1;
+            const second = @max(before, index) + 1;
+            if (previous.pos.value == change.pos.value) return fail(ctx, arena, "changes {d} and {d} both start at pos {d}", .{ first, second, change.pos.value });
+            if (previous.pos.value + @as(i64, @intCast(previous.old.value.len)) > change.pos.value) return fail(ctx, arena, "changes {d} and {d} overlap", .{ first, second });
+        }
+        size = size - change.old.value.len + change.new.value.len;
     }
 
-    var content: std.ArrayList(u8) = .empty;
-    try content.appendSlice(arena, data);
-    const sorted = try arena.dupe(Change, changes);
-    std.mem.sort(Change, sorted, {}, struct {
-        fn higher(_: void, a: Change, b: Change) bool {
-            return a.pos.value > b.pos.value;
-        }
-    }.higher);
-    for (sorted) |change| {
-        try content.replaceRange(arena, @intCast(change.pos.value), change.old.value.len, change.new.value);
+    var content: std.ArrayList(u8) = try .initCapacity(arena, size);
+    var cursor: usize = 0;
+    for (order) |index| {
+        const change = changes[index];
+        const at: usize = @intCast(change.pos.value);
+        content.appendSliceAssumeCapacity(data[cursor..at]);
+        content.appendSliceAssumeCapacity(change.new.value);
+        cursor = at + change.old.value.len;
     }
+    content.appendSliceAssumeCapacity(data[cursor..]);
 
     try tools.replaceFile(ctx.io, arena, std.Io.Dir.cwd(), path, content.items);
     return .{ .text = try std.fmt.allocPrint(arena, "edited {s}: {d} change(s)", .{ path, changes.len }) };
 }
 
-fn fail(ctx: tools.Context, arena: std.mem.Allocator, comptime fmt: []const u8, args: anytype) anyerror {
+fn fail(ctx: tools.Context, arena: std.mem.Allocator, comptime fmt: []const u8, args: anytype) error{InvalidChange} {
     if (ctx.detail) |slot| slot.* = std.fmt.allocPrint(arena, fmt, args) catch null;
     return error.InvalidChange;
 }
@@ -118,7 +133,7 @@ test "edit inserts with an empty old at start, middle and end" {
     try testing.expectEqualStrings("0aXbcZ", try dir.read("ins.txt"));
 }
 
-test "edit mismatch reports the found text and writes nothing" {
+test "edit mismatch reports the found text, names the one position of old and writes nothing" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     const path = try dir.write("f.txt", "hello world");
@@ -129,7 +144,25 @@ test "edit mismatch reports the found text and writes nothing" {
     try testing.expect(std.mem.indexOf(u8, result.text, "change 1") != null);
     try testing.expect(std.mem.indexOf(u8, result.text, "does not match") != null);
     try testing.expect(std.mem.indexOf(u8, result.text, "\"world\"") != null);
+    try testing.expect(std.mem.indexOf(u8, result.text, "occurs") == null);
+
+    const moved = &.{.{ .pos = @as(u32, 0), .old = "world", .new = "x" }};
+    const hinted = dir.call("edit", .{ .path = path, .changes = moved });
+    try testing.expect(hinted.is_error);
+    try testing.expectStringEndsWith(hinted.text, "; old occurs once, at pos 6");
     try testing.expectEqualStrings("hello world", try dir.read("f.txt"));
+}
+
+test "edit rejects an insert inside a UTF-8 character" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const path = try dir.write("f.txt", "h\u{e9}llo");
+
+    const changes = &.{.{ .pos = @as(u32, 2), .old = "", .new = "x" }};
+    const result = dir.call("edit", .{ .path = path, .changes = changes });
+    try testing.expect(result.is_error);
+    try testing.expectEqualStrings("change 1: pos 2 is inside a UTF-8 character", result.text);
+    try testing.expectEqualStrings("h\u{e9}llo", try dir.read("f.txt"));
 }
 
 test "edit rejects overlapping changes" {
@@ -138,8 +171,8 @@ test "edit rejects overlapping changes" {
     const path = try dir.write("f.txt", "abcdef");
 
     const changes = &.{
-        .{ .pos = @as(u32, 0), .old = "abc", .new = "x" },
-        .{ .pos = @as(u32, 1), .old = "bcd", .new = "y" },
+        .{ .pos = @as(u32, 0), .old = "abcdef", .new = "" },
+        .{ .pos = @as(u32, 1), .old = "bcdef", .new = "y" },
     };
     const result = dir.call("edit", .{ .path = path, .changes = changes });
     try testing.expect(result.is_error);
