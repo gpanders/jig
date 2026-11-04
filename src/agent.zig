@@ -211,10 +211,12 @@ pub const Agent = struct {
                 running = false;
                 continue;
             }
-            defer self.gpa.free(prompt[0]);
             // Each prompt starts with a clear abort, so an interrupt that lands as
             // one prompt ends does not reach the next.
-            if (!self.startPrompt()) continue;
+            if (!self.startPrompt()) {
+                self.gpa.free(prompt[0]);
+                continue;
+            }
             // The UI allows an interrupt after run_start, so the reset comes first.
             if (!running) {
                 emit(self.gpa, self.sink, .run_start);
@@ -225,8 +227,12 @@ pub const Agent = struct {
         if (running) emit(self.gpa, self.sink, .run_end);
     }
 
+    /// Runs one prompt and takes ownership of it.
     fn runInner(self: *Agent, prompt: []const u8, sink: Sink) !void {
-        try self.append(.{ .user = prompt });
+        self.history.append(self.gpa, .{ .user = prompt }) catch |err| {
+            self.gpa.free(prompt);
+            return err;
+        };
 
         var requests: usize = 0;
         while (true) {
@@ -258,11 +264,16 @@ pub const Agent = struct {
                 sendNotice(self.gpa, sink, .interrupted, "interrupted");
                 return;
             }
+            if (stream.out_of_memory) return error.OutOfMemory;
 
-            const tool_calls = try stream.takeCalls();
-            const answer = try stream.takeText();
-            try self.history.append(self.gpa, .{ .assistant = .{ .text = answer, .tool_calls = tool_calls } });
-            const calls = self.history.items[self.history.items.len - 1].assistant.tool_calls;
+            const calls = calls: {
+                try self.history.ensureUnusedCapacity(self.gpa, 1);
+                const text = try stream.text.toOwnedSlice(self.gpa);
+                errdefer self.gpa.free(text);
+                const calls = try stream.calls.toOwnedSlice(self.gpa);
+                self.history.appendAssumeCapacity(.{ .assistant = .{ .text = text, .tool_calls = calls } });
+                break :calls calls;
+            };
 
             if (calls.len == 0) return;
 
@@ -292,24 +303,9 @@ pub const Agent = struct {
         }
     }
 
-    fn append(self: *Agent, message: Message) !void {
-        try self.history.append(self.gpa, switch (message) {
-            .user => |text| .{ .user = try self.gpa.dupe(u8, text) },
-            .assistant => unreachable,
-            .tool_result => |result| .{ .tool_result = .{
-                .call_id = try self.gpa.dupe(u8, result.call_id),
-                .text = try self.gpa.dupe(u8, result.text),
-            } },
-        });
-    }
-
     fn skipRemaining(self: *Agent, calls: []const ToolCall, sink: Sink) !void {
         const skip = "not run: aborted by user";
         for (calls) |call| try self.recordPlain(call.id, skip, sink);
-    }
-
-    fn appendToolResult(self: *Agent, call_id: []const u8, text: []const u8) !void {
-        try self.append(.{ .tool_result = .{ .call_id = call_id, .text = text } });
     }
 
     /// Records a failed result that the agent wrote itself.
@@ -320,20 +316,28 @@ pub const Agent = struct {
     }
 
     fn recordResult(self: *Agent, call_id: []const u8, result: tools.Result, sink: Sink) !void {
-        // Tool output can hold any bytes, and the request JSON needs UTF-8.
-        const valid = std.unicode.utf8ValidateSlice(result.text);
-        const fixed = if (valid) "" else try std.fmt.allocPrint(self.gpa, "{f}", .{std.unicode.fmtUtf8(result.text)});
-        defer self.gpa.free(fixed);
-        try self.appendToolResult(call_id, if (valid) result.text else fixed);
-
+        try self.history.ensureUnusedCapacity(self.gpa, 1);
         const id = try self.gpa.dupe(u8, call_id);
         errdefer self.gpa.free(id);
-        const collapsed: Block = try .init(self.gpa, result.collapsed);
-        errdefer collapsed.deinit(self.gpa);
-        const expanded: Block = try .init(self.gpa, result.expanded);
-        emit(self.gpa, sink, .{ .tool_result = .{ .call_id = id, .is_error = result.is_error, .collapsed = collapsed, .expanded = expanded } });
+        // Tool output can hold any bytes, and the request JSON needs UTF-8.
+        const text = if (std.unicode.utf8ValidateSlice(result.text))
+            try self.gpa.dupe(u8, result.text)
+        else
+            try std.fmt.allocPrint(self.gpa, "{f}", .{std.unicode.fmtUtf8(result.text)});
+        self.history.appendAssumeCapacity(.{ .tool_result = .{ .call_id = id, .text = text } });
+        // A call without a result breaks every later request, so a failure here only hides the result from the UI.
+        showResult(self.gpa, sink, call_id, result) catch {};
     }
 };
+
+fn showResult(gpa: std.mem.Allocator, sink: Sink, call_id: []const u8, result: tools.Result) !void {
+    const id = try gpa.dupe(u8, call_id);
+    errdefer gpa.free(id);
+    const collapsed: Block = try .init(gpa, result.collapsed);
+    errdefer collapsed.deinit(gpa);
+    const expanded: Block = try .init(gpa, result.expanded);
+    emit(gpa, sink, .{ .tool_result = .{ .call_id = id, .is_error = result.is_error, .collapsed = collapsed, .expanded = expanded } });
+}
 
 fn sendNotice(gpa: std.mem.Allocator, sink: Sink, level: NoticeLevel, text: []const u8) void {
     const copy = gpa.dupe(u8, text) catch return;
@@ -350,6 +354,8 @@ const Stream = struct {
     sink: Sink,
     text: std.ArrayList(u8) = .empty,
     calls: std.ArrayList(ToolCall) = .empty,
+    /// Part of the reply was dropped.
+    out_of_memory: bool = false,
 
     fn deinit(self: *Stream) void {
         self.text.deinit(self.gpa);
@@ -363,7 +369,7 @@ const Stream = struct {
 
     fn onText(ctx: *anyopaque, delta: []const u8) void {
         const self: *Stream = @ptrCast(@alignCast(ctx));
-        self.text.appendSlice(self.gpa, delta) catch return;
+        self.text.appendSlice(self.gpa, delta) catch return self.lose();
         const copy = self.gpa.dupe(u8, delta) catch return;
         emit(self.gpa, self.sink, .{ .text_delta = copy });
     }
@@ -376,9 +382,16 @@ const Stream = struct {
 
     fn onCall(ctx: *anyopaque, call: ToolCall) void {
         const self: *Stream = @ptrCast(@alignCast(ctx));
-        const owned = call.dupe(self.gpa) catch return;
-        self.calls.append(self.gpa, owned) catch return owned.deinit(self.gpa);
+        const owned = call.dupe(self.gpa) catch return self.lose();
+        self.calls.append(self.gpa, owned) catch {
+            owned.deinit(self.gpa);
+            return self.lose();
+        };
         self.show(call) catch {};
+    }
+
+    fn lose(self: *Stream) void {
+        self.out_of_memory = true;
     }
 
     fn show(self: *Stream, call: ToolCall) !void {
@@ -388,16 +401,6 @@ const Stream = struct {
         const id = try self.gpa.dupe(u8, call.id);
         errdefer self.gpa.free(id);
         emit(self.gpa, self.sink, .{ .tool_call = .{ .id = id, .call = try .init(self.gpa, shown) } });
-    }
-
-    /// Hands the streamed text to the history.
-    fn takeText(self: *Stream) ![]const u8 {
-        return try self.text.toOwnedSlice(self.gpa);
-    }
-
-    /// Hands the streamed calls to the history.
-    fn takeCalls(self: *Stream) ![]const ToolCall {
-        return self.calls.toOwnedSlice(self.gpa);
     }
 };
 
@@ -627,6 +630,58 @@ test "a failed tool call is a result for the model, not the end of the run" {
         .{ .assistant = .{ .text = "", .tool_calls = &.{toolCall("call-1", "nope", "{}")} } },
         .{ .tool_result = .{ .call_id = "call-1", .text = "unknown tool: nope" } },
     }, harness.request(1).messages);
+}
+
+/// Fails one allocation, the one with index `fail_index`.
+const OneFailure = struct {
+    fail_index: usize,
+    index: usize = 0,
+
+    fn allocator(self: *OneFailure) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = std.mem.Allocator.noResize, .remap = std.mem.Allocator.noRemap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *OneFailure = @ptrCast(@alignCast(ctx));
+        defer self.index += 1;
+        if (self.index == self.fail_index) return null;
+        return testing.allocator.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        _ = ctx;
+        testing.allocator.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+test "a failed allocation ends the run with the error or keeps the whole reply, and leaks nothing" {
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing: OneFailure = .{ .fail_index = fail_index };
+        const gpa = failing.allocator();
+        var log: EventLog = undefined;
+        log.init();
+        defer log.deinit();
+        var script: Scripted = .init(&.{
+            .{ .text = &.{ "a", "b" }, .calls = &.{toolCall("call-1", "nope", "{}")}, .finish = .tool_calls },
+            .{ .text = &.{"done"} },
+        });
+        defer script.deinit();
+        var agent: Agent = undefined;
+        agent.init(gpa, testing.io, testing.environ, script.asProvider(), log.sink(), "system");
+        defer agent.deinit();
+
+        const prompt = gpa.dupe(u8, "go") catch continue;
+        agent.runInner(prompt, agent.sink) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        const history = agent.history.items;
+        try testing.expectEqual(4, history.len);
+        try expectMessages(&.{.{ .assistant = .{ .text = "ab", .tool_calls = &.{toolCall("call-1", "nope", "{}")} } }}, history[1..2]);
+        try expectMessages(&.{.{ .assistant = .{ .text = "done", .tool_calls = &.{} } }}, history[3..]);
+        if (failing.index <= fail_index) break;
+    }
 }
 
 test "a reply cut off by the length limit answers its calls without running them" {
