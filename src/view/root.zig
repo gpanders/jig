@@ -38,6 +38,8 @@ pub const View = struct {
     /// taller than the viewport shows its bottom instead of its top.
     const follow_rows = std.math.maxInt(i17);
 
+    const frame_retain_bytes = 1 << 20;
+
     pub fn init(
         gpa: std.mem.Allocator,
         io: std.Io,
@@ -154,7 +156,7 @@ pub const View = struct {
     /// Draws one frame into the window.
     pub fn render(self: *View, win: vaxis.Window) !void {
         self.last = null;
-        _ = self.arena.reset(.retain_capacity);
+        _ = self.arena.reset(.{ .retain_with_limit = frame_retain_bytes });
         const arena = self.arena.allocator();
         self.builder.arena = arena;
         self.builder.cache = &self.cache;
