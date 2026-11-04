@@ -127,11 +127,11 @@ pub const Scripted = struct {
 /// `events`, which `collect` fills. Do not move it after `init`.
 pub const EventLog = struct {
     mutex: std.Io.Mutex = .init,
-    incoming: std.ArrayList(protocol.Event) = .empty,
-    events: std.ArrayList(protocol.Event) = .empty,
+    incoming: std.ArrayList(protocol.core.Event) = .empty,
+    events: std.ArrayList(protocol.core.Event) = .empty,
     arrived: std.Io.Event = .unset,
 
-    pub const Tag = std.meta.Tag(protocol.Event);
+    pub const Tag = std.meta.Tag(protocol.core.Event);
 
     pub fn init(self: *EventLog) void {
         self.* = .{};
@@ -144,7 +144,7 @@ pub const EventLog = struct {
         self.incoming.deinit(std.testing.allocator);
     }
 
-    pub fn sink(self: *EventLog) protocol.Sink {
+    pub fn sink(self: *EventLog) protocol.Sink(protocol.core.Event) {
         return .{ .ctx = self, .sendFn = send, .tryPushFn = send };
     }
 
@@ -197,7 +197,7 @@ pub const EventLog = struct {
         self.incoming.clearRetainingCapacity();
     }
 
-    fn send(ctx: *anyopaque, event: protocol.Event) bool {
+    fn send(ctx: *anyopaque, event: protocol.core.Event) bool {
         const self: *EventLog = @ptrCast(@alignCast(ctx));
         {
             self.mutex.lockUncancelable(io);

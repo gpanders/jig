@@ -18,7 +18,7 @@ pub const Event = union(enum) {
     paste_start,
     paste_end,
     /// An agent event. The TUI frees it.
-    agent: protocol.Event,
+    agent: protocol.core.Event,
     /// The timer of this widget expired.
     tick: vxfw.Widget,
 };
@@ -212,7 +212,7 @@ pub const Tui = struct {
         try self.timers.start();
     }
 
-    fn sendAgentEvent(ctx: *anyopaque, event: protocol.Event) bool {
+    fn sendAgentEvent(ctx: *anyopaque, event: protocol.core.Event) bool {
         const queue: *Queue = @ptrCast(@alignCast(ctx));
         queue.push(.{ .agent = event }) catch |err| {
             // A provider task that is canceled during the push must still stop.
@@ -222,7 +222,7 @@ pub const Tui = struct {
         return true;
     }
 
-    fn tryPushAgentEvent(ctx: *anyopaque, event: protocol.Event) bool {
+    fn tryPushAgentEvent(ctx: *anyopaque, event: protocol.core.Event) bool {
         const queue: *Queue = @ptrCast(@alignCast(ctx));
         return queue.tryPush(.{ .agent = event }) catch false;
     }
@@ -892,7 +892,7 @@ test "run_start arms the spinner timer" {
 }
 
 /// Applies queued events up to and including the next agent event with `tag`.
-fn applyUntil(tui: *Tui, tag: std.meta.Tag(protocol.Event)) !void {
+fn applyUntil(tui: *Tui, tag: std.meta.Tag(protocol.core.Event)) !void {
     var watchdog: Watchdog = try .start(tui.queue);
     defer watchdog.stop();
     while (true) {

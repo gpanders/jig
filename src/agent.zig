@@ -4,10 +4,10 @@ const provider = @import("provider.zig");
 const tools = @import("tools.zig");
 const Abort = @import("abort.zig").Abort;
 const protocol = @import("protocol.zig");
-const Block = protocol.Block;
-const Event = protocol.Event;
-const NoticeLevel = protocol.NoticeLevel;
-const Sink = protocol.Sink;
+const Block = protocol.core.Block;
+const Event = protocol.core.Event;
+const NoticeLevel = protocol.core.NoticeLevel;
+const Sink = protocol.Sink(Event);
 
 pub const ToolCall = struct {
     id: []const u8,
