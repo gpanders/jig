@@ -72,7 +72,9 @@ test "the block pads its child with its background on every side" {
     try testing.expectEqual(@as(u16, 6), surface.size.width);
     try testing.expectEqual(@as(u16, 3), surface.size.height);
     for (0..3) |row| for (0..6) |col| {
-        if (row == 1 and col > 0 and col < 5) continue;
+        if (row == 1 and col > 0 and col < 5) {
+            continue;
+        }
         try testing.expectEqual(@as(u8, 8), cellAt(surface, @intCast(col), @intCast(row)).?.style.bg.index);
     };
     try testing.expectEqualStrings(" ", cellAt(surface, 0, 1).?.char.grapheme);

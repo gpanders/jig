@@ -52,12 +52,20 @@ pub fn cellAt(surface: vaxis.vxfw.Surface, col: u16, row: u16) ?vaxis.Cell {
     while (i > 0) {
         i -= 1;
         const child = surface.children[i];
-        if (row < child.origin.row or col < child.origin.col) continue;
+        if (row < child.origin.row or col < child.origin.col) {
+            continue;
+        }
         const r: u16 = @intCast(row - child.origin.row);
         const c: u16 = @intCast(col - child.origin.col);
-        if (r >= child.surface.size.height or c >= child.surface.size.width) continue;
-        if (cellAt(child.surface, c, r)) |cell| return cell;
+        if (r >= child.surface.size.height or c >= child.surface.size.width) {
+            continue;
+        }
+        if (cellAt(child.surface, c, r)) |cell| {
+            return cell;
+        }
     }
-    if (surface.buffer.len == 0) return null;
+    if (surface.buffer.len == 0) {
+        return null;
+    }
     return surface.readCell(col, row);
 }

@@ -109,7 +109,9 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
                         break;
                     }
                     for (0..3) |_| {
-                        if (text[end] & 0xC0 != 0x80) break;
+                        if (text[end] & 0xC0 != 0x80) {
+                            break;
+                        }
                         end -= 1;
                     }
                 }
@@ -145,9 +147,15 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
 
     if (capped) |cap| {
         try out.print(arena, "[output capped in {s}", .{cap.path});
-        if (cap.cut) |cut| try out.print(arena, "; line {d} was cut", .{cut});
-        if (cap.more) try out.print(arena, "; continue with start={d}", .{cap.line});
-        if (unread > 0) try out.print(arena, "; the next {d} file(s) were not read", .{unread});
+        if (cap.cut) |cut| {
+            try out.print(arena, "; line {d} was cut", .{cut});
+        }
+        if (cap.more) {
+            try out.print(arena, "; continue with start={d}", .{cap.line});
+        }
+        if (unread > 0) {
+            try out.print(arena, "; the next {d} file(s) were not read", .{unread});
+        }
         try out.appendSlice(arena, "]\n");
     }
 
@@ -165,7 +173,9 @@ fn reserve(path: []const u8, first: i64, line: i64, offset: usize, files: usize)
 
 /// The path with the characters that end or break an attribute value replaced by XML entities.
 fn escape(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
-    if (std.mem.indexOfAny(u8, path, "&\"<>\n") == null) return path;
+    if (std.mem.indexOfAny(u8, path, "&\"<>\n") == null) {
+        return path;
+    }
     var out: std.ArrayList(u8) = .empty;
     for (path) |byte| try out.appendSlice(arena, switch (byte) {
         '&' => "&amp;",
@@ -186,7 +196,9 @@ const Line = struct {
 
 /// The next line, without consuming it; null at the end of the file.
 fn peekLine(in: *std.Io.Reader) error{ReadFailed}!?Line {
-    if (in.peekDelimiterInclusive('\n')) |line| return .{ .text = line[0 .. line.len - 1], .newline = true } else |err| switch (err) {
+    if (in.peekDelimiterInclusive('\n')) |line| {
+        return .{ .text = line[0 .. line.len - 1], .newline = true };
+    } else |err| switch (err) {
         error.EndOfStream, error.StreamTooLong => {},
         error.ReadFailed => return error.ReadFailed,
     }
@@ -197,7 +209,9 @@ fn peekLine(in: *std.Io.Reader) error{ReadFailed}!?Line {
 /// Consumes a line from `peekLine` and returns its length in the file, newline included.
 fn takeLine(in: *std.Io.Reader, line: Line) error{ReadFailed}!usize {
     in.toss(line.text.len + @intFromBool(line.newline));
-    if (line.newline) return line.text.len + 1;
+    if (line.newline) {
+        return line.text.len + 1;
+    }
     const rest = try in.discardDelimiterExclusive('\n');
     const newline = in.bufferedLen() > 0;
     in.toss(@intFromBool(newline));
@@ -474,11 +488,15 @@ test "read reports a binary file" {
 pub fn renderCall(arena: std.mem.Allocator, args: Args) std.mem.Allocator.Error!tools.content.Content {
     var out: std.ArrayList(u8) = .empty;
     for (args.files.items, 0..) |file, index| {
-        if (index > 0) try out.appendSlice(arena, ", ");
+        if (index > 0) {
+            try out.appendSlice(arena, ", ");
+        }
         try out.appendSlice(arena, file.path.value);
         if (file.start) |start| {
             try out.print(arena, ":{d}", .{start.value});
-            if (file.end) |end| try out.print(arena, "-{d}", .{end.value});
+            if (file.end) |end| {
+                try out.print(arena, "-{d}", .{end.value});
+            }
         }
     }
     return tools.content.callLine(arena, definition.name, out.items);

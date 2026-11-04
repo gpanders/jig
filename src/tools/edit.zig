@@ -37,9 +37,13 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
 
     for (changes, 0..) |change, index| {
         const at: usize = @intCast(change.pos.value);
-        if (at > data.len) return fail(ctx, arena, "change {d}: pos {d} is beyond the end of the file (length {d})", .{ index + 1, at, data.len });
+        if (at > data.len) {
+            return fail(ctx, arena, "change {d}: pos {d} is beyond the end of the file (length {d})", .{ index + 1, at, data.len });
+        }
         const old = change.old.value;
-        if (old.len == 0 and at < data.len and data[at] & 0xC0 == 0x80) return fail(ctx, arena, "change {d}: pos {d} is inside a UTF-8 character", .{ index + 1, at });
+        if (old.len == 0 and at < data.len and data[at] & 0xC0 == 0x80) {
+            return fail(ctx, arena, "change {d}: pos {d} is inside a UTF-8 character", .{ index + 1, at });
+        }
         if (at + old.len > data.len or !std.mem.eql(u8, data[at..][0..old.len], old)) {
             const found = data[at..@min(data.len, at + 200)];
             const first = std.mem.indexOf(u8, data, old);
@@ -64,8 +68,12 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
             const previous = changes[before];
             const first = @min(before, index) + 1;
             const second = @max(before, index) + 1;
-            if (previous.pos.value == change.pos.value) return fail(ctx, arena, "changes {d} and {d} both start at pos {d}", .{ first, second, change.pos.value });
-            if (previous.pos.value + @as(i64, @intCast(previous.old.value.len)) > change.pos.value) return fail(ctx, arena, "changes {d} and {d} overlap", .{ first, second });
+            if (previous.pos.value == change.pos.value) {
+                return fail(ctx, arena, "changes {d} and {d} both start at pos {d}", .{ first, second, change.pos.value });
+            }
+            if (previous.pos.value + @as(i64, @intCast(previous.old.value.len)) > change.pos.value) {
+                return fail(ctx, arena, "changes {d} and {d} overlap", .{ first, second });
+            }
         }
         size = size - change.old.value.len + change.new.value.len;
     }
@@ -86,7 +94,9 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
 }
 
 fn fail(ctx: tools.Context, arena: std.mem.Allocator, comptime fmt: []const u8, args: anytype) error{InvalidChange} {
-    if (ctx.detail) |slot| slot.* = std.fmt.allocPrint(arena, fmt, args) catch null;
+    if (ctx.detail) |slot| {
+        slot.* = std.fmt.allocPrint(arena, fmt, args) catch null;
+    }
     return error.InvalidChange;
 }
 

@@ -84,7 +84,9 @@ pub const Transcript = struct {
 
     /// Expands or collapses one tool call.
     pub fn toggleItem(self: *Transcript, index: usize) void {
-        if (index >= self.items.items.len) return;
+        if (index >= self.items.items.len) {
+            return;
+        }
         switch (self.items.items[index]) {
             .tool => |*tool| tool.open = !tool.open,
             else => {},
@@ -96,7 +98,9 @@ pub const Transcript = struct {
         while (index > 0) {
             index -= 1;
             switch (self.items.items[index]) {
-                .tool => |*tool| if (std.mem.eql(u8, tool.id, call_id)) return tool,
+                .tool => |*tool| if (std.mem.eql(u8, tool.id, call_id)) {
+                    return tool;
+                },
                 else => {},
             }
         }

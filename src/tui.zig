@@ -103,14 +103,18 @@ const PasteBuffer = struct {
                 return true;
             },
             .paste_end => {
-                if (!self.active) return false;
+                if (!self.active) {
+                    return false;
+                }
                 self.active = false;
                 try editor.insertPaste(self.text.items);
                 self.text.clearRetainingCapacity();
                 return true;
             },
             .key_press => |key| {
-                if (!self.active) return false;
+                if (!self.active) {
+                    return false;
+                }
                 if (key.text) |text| {
                     try self.text.appendSlice(self.gpa, text);
                 } else if (key.matches(vaxis.Key.enter, .{}) or key.matches('j', .{ .ctrl = true })) {
@@ -191,7 +195,9 @@ pub const Tui = struct {
         for (self.queued.items) |prompt| self.gpa.free(prompt);
         self.queued.deinit(self.gpa);
         self.transcript.deinit();
-        if (self.session) |session| session.deinit(self.gpa);
+        if (self.session) |session| {
+            session.deinit(self.gpa);
+        }
     }
 
     /// Takes over the terminal and starts reading input and the timers.
@@ -213,8 +219,12 @@ pub const Tui = struct {
         try self.vx.queryTerminal(writer, .fromSeconds(1));
         // A terminal with in-band resize reports sizes itself; others need SIGWINCH.
         self.signal_resize = !self.vx.state.in_band_resize;
-        if (self.signal_resize) try self.loop.installResizeHandler();
-        errdefer if (self.signal_resize) self.loop.uninstallResizeHandler();
+        if (self.signal_resize) {
+            try self.loop.installResizeHandler();
+        }
+        errdefer if (self.signal_resize) {
+            self.loop.uninstallResizeHandler();
+        };
 
         try self.timers.start(&self.loop.queue);
     }
@@ -222,7 +232,9 @@ pub const Tui = struct {
     /// Stops the timers and the input and gives the terminal back.
     pub fn close(self: *Tui) void {
         self.timers.stop();
-        if (self.signal_resize) self.loop.uninstallResizeHandler();
+        if (self.signal_resize) {
+            self.loop.uninstallResizeHandler();
+        }
         self.loop.stop();
         self.vx.deinit(self.gpa, self.tty.writer());
         self.tty.deinit();
@@ -237,7 +249,9 @@ pub const Tui = struct {
         const queue: *Queue = @ptrCast(@alignCast(ctx));
         queue.push(.{ .core = event }) catch |err| {
             // A provider task that is canceled during the push must still stop.
-            if (err == error.Canceled) queue.io.recancel();
+            if (err == error.Canceled) {
+                queue.io.recancel();
+            }
             return false;
         };
         return true;
@@ -275,11 +289,15 @@ pub const Tui = struct {
     /// Applies one event. Returns false when the user quits. A resize needs
     /// the terminal from `open`.
     pub fn handle(self: *Tui, event: Event) !bool {
-        if (event != .mouse) self.dirty = true;
+        if (event != .mouse) {
+            self.dirty = true;
+        }
         // vaxis sends a bracketed paste as paste_start, one key per character and
         // paste_end. Collect it so the paste is one insert and never reaches the
         // key action table, where an Enter inside it would submit the prompt.
-        if (try self.paste.handle(event, &self.editor)) return true;
+        if (try self.paste.handle(event, &self.editor)) {
+            return true;
+        }
         switch (event) {
             .key_press => |key| {
                 const action = Action.forKey(key, .{
@@ -288,7 +306,9 @@ pub const Tui = struct {
                 });
                 switch (action) {
                     .quit => return false,
-                    .interrupt => if (!self.core.send(.interrupt)) try self.notify(busy),
+                    .interrupt => if (!self.core.send(.interrupt)) {
+                        try self.notify(busy);
+                    },
                     .clear_prompt => self.editor.clear(),
                     .submit => try self.submit(),
                     .insert_newline => try self.editor.newline(),
@@ -301,7 +321,11 @@ pub const Tui = struct {
             .mouse => |mouse| switch (mouse.button) {
                 // TODO: make scroll size/rate configurable
                 .wheel_up, .wheel_down => |button| {
-                    if (button == .wheel_up) self.view.scrollUp(3) else self.view.scrollDown(3);
+                    if (button == .wheel_up) {
+                        self.view.scrollUp(3);
+                    } else {
+                        self.view.scrollDown(3);
+                    }
                     self.dirty = true;
                 },
                 else => try self.click(mouse),
@@ -314,10 +338,14 @@ pub const Tui = struct {
             .core => |update| switch (update) {
                 // The core reports when it picks work up and when it runs out, so
                 // the spinner follows the run and not the submit.
-                .run_start => if (self.view.setWorking(true)) |tick| try self.timers.arm(tick),
+                .run_start => if (self.view.setWorking(true)) |tick| {
+                    try self.timers.arm(tick);
+                },
                 .run_end => _ = self.view.setWorking(false),
                 .session => |session| {
-                    if (self.session) |old| old.deinit(self.gpa);
+                    if (self.session) |old| {
+                        old.deinit(self.gpa);
+                    }
                     self.session = session;
                     self.view.model = session.model;
                     self.view.cwd = session.cwd;
@@ -376,7 +404,9 @@ pub const Tui = struct {
     /// Sends the prompt in the editor to the core, or keeps it in the editor
     /// and reports why not.
     fn submit(self: *Tui) !void {
-        if (self.editor.isEmpty()) return;
+        if (self.editor.isEmpty()) {
+            return;
+        }
         const prompt = try self.editor.expand();
         if (self.core.send(.{ .submit = prompt })) {
             self.editor.clear();
@@ -395,7 +425,9 @@ pub const Tui = struct {
     /// Puts returned prompt text before the editor text, a blank line between
     /// the parts, and leaves out parts that are only whitespace.
     fn restore(self: *Tui, text: []const u8) !void {
-        if (std.mem.trim(u8, text, &std.ascii.whitespace).len == 0) return;
+        if (std.mem.trim(u8, text, &std.ascii.whitespace).len == 0) {
+            return;
+        }
         if (std.mem.trim(u8, self.editor.slice(), &std.ascii.whitespace).len == 0) {
             self.editor.clear();
         } else {
@@ -409,8 +441,12 @@ pub const Tui = struct {
 
     /// Hands a click to the widget under the pointer, so a tool block expands.
     fn click(self: *Tui, mouse: vaxis.Mouse) !void {
-        if (mouse.type != .press or mouse.button != .left) return;
-        if (mouse.row < 0 or mouse.col < 0) return;
+        if (mouse.type != .press or mouse.button != .left) {
+            return;
+        }
+        if (mouse.row < 0 or mouse.col < 0) {
+            return;
+        }
         var hits: std.ArrayList(vxfw.HitResult) = .empty;
         defer hits.deinit(self.gpa);
         try self.view.hitTest(self.gpa, .{ .row = @intCast(mouse.row), .col = @intCast(mouse.col) }, &hits);
@@ -419,7 +455,9 @@ pub const Tui = struct {
         self.ctx.redraw = false;
         self.ctx.phase = .at_target;
         try target.widget.handleEvent(&self.ctx, .{ .mouse = mouse });
-        if (self.ctx.redraw) self.dirty = true;
+        if (self.ctx.redraw) {
+            self.dirty = true;
+        }
         try self.runCommands();
     }
 
@@ -457,7 +495,9 @@ const Timers = struct {
     }
 
     fn stop(self: *Timers) void {
-        if (self.task) |*task| task.cancel(self.io) catch {};
+        if (self.task) |*task| {
+            task.cancel(self.io) catch {};
+        }
         self.task = null;
     }
 
@@ -483,7 +523,9 @@ const Timers = struct {
             }
             var first: usize = 0;
             for (self.armed.items, 0..) |armed, index| {
-                if (armed.deadline.nanoseconds < self.armed.items[first].deadline.nanoseconds) first = index;
+                if (armed.deadline.nanoseconds < self.armed.items[first].deadline.nanoseconds) {
+                    first = index;
+                }
             }
             const due = self.armed.items[first];
             if (std.Io.Timestamp.now(self.io, .awake).durationTo(due.deadline).nanoseconds > 0) {
@@ -497,7 +539,9 @@ const Timers = struct {
             _ = self.armed.swapRemove(first);
             self.mutex.unlock(self.io);
             defer self.mutex.lockUncancelable(self.io);
-            self.queue.push(.{ .tick = due.widget }) catch |err| if (err == error.Canceled) return error.Canceled;
+            self.queue.push(.{ .tick = due.widget }) catch |err| if (err == error.Canceled) {
+                return error.Canceled;
+            };
         }
     }
 };
@@ -629,7 +673,9 @@ test "a paste of more than ten lines becomes one marker that expands for the age
     try testing.expect(try paste.handle(.paste_start, &editor));
     var buf: [1]u8 = undefined;
     for ("abcdefghijkl", 0..) |char, index| {
-        if (index > 0) try testing.expect(try paste.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }, &editor));
+        if (index > 0) {
+            try testing.expect(try paste.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }, &editor));
+        }
         buf[0] = char;
         try testing.expect(try paste.handle(.{ .key_press = .{ .codepoint = char, .text = &buf } }, &editor));
     }
@@ -794,7 +840,9 @@ const Harness = struct {
         while (true) {
             const event = try self.tui.loop.queue.pop();
             _ = try self.tui.handle(event);
-            if (event == .tick) return;
+            if (event == .tick) {
+                return;
+            }
         }
     }
 };
@@ -841,7 +889,9 @@ test "a core send that waits for room fails once the queue closes, and deinit fr
 fn sendUntilRefused(sink: protocol.Sink(protocol.core.Event)) void {
     while (true) {
         const text = dupe("x") catch return;
-        if (!sink.send(.{ .text_delta = text })) return testing.allocator.free(text);
+        if (!sink.send(.{ .text_delta = text })) {
+            return testing.allocator.free(text);
+        }
     }
 }
 

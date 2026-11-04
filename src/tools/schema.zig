@@ -52,8 +52,16 @@ pub fn Integer(comptime options: IntegerOptions) type {
         pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, parse_options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!@This() {
             const value = try std.json.innerParse(i64, allocator, source, parse_options);
             // Overflow is the only parse error the JSON layer offers for a number out of range.
-            if (options.min) |min| if (value < min) return error.Overflow;
-            if (options.max) |max| if (value > max) return error.Overflow;
+            if (options.min) |min| {
+                if (value < min) {
+                    return error.Overflow;
+                }
+            }
+            if (options.max) |max| {
+                if (value > max) {
+                    return error.Overflow;
+                }
+            }
             return .{ .value = value };
         }
 
@@ -72,7 +80,11 @@ pub fn Array(comptime Item: type, comptime options: ArrayOptions) type {
 
         pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, parse_options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!@This() {
             const items = try std.json.innerParse([]const Item, allocator, source, parse_options);
-            if (options.min_items) |min| if (items.len < min) return error.LengthMismatch;
+            if (options.min_items) |min| {
+                if (items.len < min) {
+                    return error.LengthMismatch;
+                }
+            }
             return .{ .items = items };
         }
 
@@ -106,7 +118,9 @@ fn writeJson(jw: *Stringify, comptime T: type) WriterError!void {
     switch (@typeInfo(T)) {
         .optional => |info| try writeJson(jw, info.child),
         .@"struct" => |info| {
-            if (@hasDecl(T, "writeSchema")) return T.writeSchema(jw);
+            if (@hasDecl(T, "writeSchema")) {
+                return T.writeSchema(jw);
+            }
 
             try jw.beginObject();
             try jw.objectField("type");
@@ -121,7 +135,9 @@ fn writeJson(jw: *Stringify, comptime T: type) WriterError!void {
             try jw.objectField("required");
             try jw.beginArray();
             inline for (info.field_names, info.field_types, info.field_attrs) |name, FieldType, attrs| {
-                if (attrs.defaultValue(FieldType) != null) continue;
+                if (attrs.defaultValue(FieldType) != null) {
+                    continue;
+                }
                 try jw.write(name);
             }
             try jw.endArray();
@@ -152,7 +168,9 @@ fn writeConstraints(jw: *Stringify, comptime options: anytype) WriterError!void 
 }
 
 fn writeOption(jw: *Stringify, comptime options: anytype, comptime field: []const u8, comptime key: []const u8) WriterError!void {
-    if (!@hasField(@TypeOf(options), field)) return;
+    if (!@hasField(@TypeOf(options), field)) {
+        return;
+    }
     if (@field(options, field)) |value| {
         try jw.objectField(key);
         try jw.write(value);

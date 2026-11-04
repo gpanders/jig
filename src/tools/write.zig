@@ -24,7 +24,9 @@ pub const Output = struct {
 
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
     const path = args.path.value;
-    if (path.len > 0 and std.fs.path.isSep(path[path.len - 1])) return tools.pathError(ctx, arena, path, error.IsDir);
+    if (path.len > 0 and std.fs.path.isSep(path[path.len - 1])) {
+        return tools.pathError(ctx, arena, path, error.IsDir);
+    }
     // Opening the parent follows a symlinked directory.
     var dir = std.Io.Dir.cwd().createDirPathOpen(ctx.io, std.fs.path.dirname(path) orelse ".", .{}) catch |err| return tools.pathError(ctx, arena, path, err);
     defer dir.close(ctx.io);

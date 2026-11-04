@@ -14,7 +14,9 @@ const testing = std.testing;
 /// The block on the given background, or null when the block is empty. A
 /// newline starts a new line, and each line wraps at the width it is given.
 pub fn layout(arena: std.mem.Allocator, block: Block, background: vaxis.Style) std.mem.Allocator.Error!?vxfw.Widget {
-    if (block.runs.len == 0) return null;
+    if (block.runs.len == 0) {
+        return null;
+    }
     const segments = try arena.alloc(vaxis.Segment, block.runs.len);
     for (block.runs, segments) |run, *segment| {
         segment.* = .{
@@ -52,7 +54,9 @@ pub fn text(arena: std.mem.Allocator, segments: []const vaxis.Segment, base: vax
                 // Only a line longer than a whole chunk is cut.
                 var cut = chunk_bytes - line_bytes;
                 while (cut > 0 and rest[cut] & 0xc0 == 0x80) cut -= 1;
-                if (cut == 0 and line_bytes == 0) cut = chunk_bytes;
+                if (cut == 0 and line_bytes == 0) {
+                    cut = chunk_bytes;
+                }
                 try current.append(arena, .{ .text = rest[0..cut], .style = segment.style });
                 rest = rest[cut..];
                 line_bytes = 0;
@@ -67,15 +71,21 @@ pub fn text(arena: std.mem.Allocator, segments: []const vaxis.Segment, base: vax
                 }
                 line_bytes = 0;
                 lines += 1;
-                if (lines < chunk_lines and bytes < chunk_bytes) continue;
+                if (lines < chunk_lines and bytes < chunk_bytes) {
+                    continue;
+                }
             }
             try chunks.append(arena, try richText(arena, try current.toOwnedSlice(arena), base, softwrap));
             lines = 0;
             bytes = 0;
         }
     }
-    if (current.items.len > 0 or chunks.items.len == 0) try chunks.append(arena, try richText(arena, current.items, base, softwrap));
-    if (chunks.items.len == 1) return chunks.items[0];
+    if (current.items.len > 0 or chunks.items.len == 0) {
+        try chunks.append(arena, try richText(arena, current.items, base, softwrap));
+    }
+    if (chunks.items.len == 1) {
+        return chunks.items[0];
+    }
     const column = try arena.create(Column);
     column.* = .{ .children = chunks.items };
     return column.widget();
@@ -110,7 +120,9 @@ pub const Column = struct {
         var children: std.ArrayList(vxfw.SubSurface) = .empty;
         var height: u16 = 0;
         for (self.children) |child| {
-            if (height == limit) break;
+            if (height == limit) {
+                break;
+            }
             const surface = try child.draw(ctx.withConstraints(
                 .{ .width = width, .height = 0 },
                 .{ .width = width, .height = limit - height },
@@ -118,7 +130,9 @@ pub const Column = struct {
             try children.append(ctx.arena, .{ .origin = .{ .row = height, .col = 0 }, .surface = surface });
             height += surface.size.height;
         }
-        if (height == 0) return vxfw.Surface.empty(self.widget());
+        if (height == 0) {
+            return vxfw.Surface.empty(self.widget());
+        }
         return .{
             .size = .{ .width = width, .height = height },
             .widget = self.widget(),

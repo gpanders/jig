@@ -77,7 +77,9 @@ pub const Scripted = struct {
         for (step.thinking) |delta| out.thinking_delta(out.ctx, delta);
         for (step.text) |delta| out.text_delta(out.ctx, delta);
         for (step.calls) |call| out.tool_call(out.ctx, call);
-        if (step.hold) self.released.waitUncancelable(io);
+        if (step.hold) {
+            self.released.waitUncancelable(io);
+        }
         if (step.wait_for_abort) {
             _ = abort.wait(io, .none);
             return error.Aborted;
@@ -154,10 +156,14 @@ pub fn EventLog(comptime T: type) type {
                 // Reset before collecting so an event that arrives after the collect is not missed.
                 self.arrived.reset();
                 self.collect();
-                if (self.count(tag) >= wanted) return;
+                if (self.count(tag) >= wanted) {
+                    return;
+                }
                 self.arrived.waitTimeout(io, deadline) catch |err| switch (err) {
                     // A spurious wakeup also reports a timeout.
-                    error.Timeout => if (expired(io, deadline)) return error.Timeout,
+                    error.Timeout => if (expired(io, deadline)) {
+                        return error.Timeout;
+                    },
                     error.Canceled => unreachable,
                 };
             }

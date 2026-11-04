@@ -23,13 +23,19 @@ pub fn configure(args: []const [:0]const u8, env: std.process.Environ.Map) Confi
     var index: usize = 1;
     while (index < args.len) : (index += 1) {
         if (std.mem.eql(u8, args[index], "--model")) {
-            if (index + 1 >= args.len) return error.MissingModel;
+            if (index + 1 >= args.len) {
+                return error.MissingModel;
+            }
             name = args[index + 1];
             index += 1;
         }
     }
-    if (std.mem.eql(u8, name, "fake")) return .{ .name = name, .kind = .fake };
-    if (!std.mem.eql(u8, name, "deepseek-v4.1-flash")) return error.UnknownModel;
+    if (std.mem.eql(u8, name, "fake")) {
+        return .{ .name = name, .kind = .fake };
+    }
+    if (!std.mem.eql(u8, name, "deepseek-v4.1-flash")) {
+        return error.UnknownModel;
+    }
     return .{ .name = name, .kind = .{ .workers_ai = .{
         .id = "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
         .account_id = env.get("CLOUDFLARE_ACCOUNT_ID") orelse return error.MissingAccountId,
@@ -216,7 +222,9 @@ test "the tools prompt shows every tool call as done and then the answer" {
             const items = ui.transcript.items.items;
             const last = if (items.len > 0) items[items.len - 1] else null;
             const answered = last != null and last.? == .assistant and std.mem.eql(u8, last.?.assistant.items, "done");
-            if (answered and !ui.view.working) break;
+            if (answered and !ui.view.working) {
+                break;
+            }
         }
     }
     try testing.expectEqualStrings("ho", try dir.read("fake.txt"));
@@ -243,8 +251,12 @@ test "the tools prompt shows every tool call as done and then the answer" {
     var line: u16 = 0;
     while (line < screen.win.height and found < expected.len) : (line += 1) {
         const want = expected[found];
-        if (!std.mem.startsWith(u8, try screen.row(line, arena), want.prefix)) continue;
-        if (want.bg) |bg| try testing.expectEqual(vaxis.Color{ .index = bg }, screen.style(0, line).bg);
+        if (!std.mem.startsWith(u8, try screen.row(line, arena), want.prefix)) {
+            continue;
+        }
+        if (want.bg) |bg| {
+            try testing.expectEqual(vaxis.Color{ .index = bg }, screen.style(0, line).bg);
+        }
         found += 1;
     }
     try testing.expectEqual(expected.len, found);

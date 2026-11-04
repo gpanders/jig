@@ -36,7 +36,9 @@ pub const Builder = struct {
 
     fn build(ptr: *const anyopaque, index: usize, _: usize) ?vxfw.Widget {
         const self: *const Builder = @ptrCast(@alignCast(ptr));
-        if (index >= self.transcript.items.items.len) return null;
+        if (index >= self.transcript.items.items.len) {
+            return null;
+        }
         const item = self.arena.create(Item) catch return null;
         item.* = .{ .transcript = self.transcript, .index = index, .separator = index > 0, .cache = self.cache };
         return item.widget();
@@ -111,7 +113,9 @@ pub const Cache = struct {
     fn draw(self: *Cache, item: *const Item, ctx: vxfw.DrawContext, width: u16) std.mem.Allocator.Error!vxfw.Surface {
         const key: Key = .of(item.item(), width, self.width_method);
         const entry = for (self.entries.items) |*entry| {
-            if (entry.index != item.index) continue;
+            if (entry.index != item.index) {
+                continue;
+            }
             if (entry.key != null and std.meta.eql(entry.key.?, key)) {
                 entry.used = true;
                 return entry.surface;
@@ -161,7 +165,9 @@ const Item = struct {
             .mouse => |mouse| {
                 // Only a left press toggles, so a release, a drag or a side wheel
                 // does not flip the block twice.
-                if (mouse.type != .press or mouse.button != .left) return;
+                if (mouse.type != .press or mouse.button != .left) {
+                    return;
+                }
                 self.transcript.toggleItem(self.index);
                 ctx.consumeAndRedraw();
             },
@@ -176,7 +182,9 @@ const Item = struct {
 
     pub fn draw(self: *const Item, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
         const width = ctx.max.width orelse return vxfw.Surface.empty(self.widget());
-        if (self.cache) |cache| return cache.draw(self, ctx, width);
+        if (self.cache) |cache| {
+            return cache.draw(self, ctx, width);
+        }
         return self.layout(ctx, width);
     }
 
@@ -219,9 +227,15 @@ fn contentWidget(item: transcripts.Transcript.Item, arena: std.mem.Allocator) st
                 .failed => styles.tool_error,
             };
             var parts: std.ArrayList(vxfw.Widget) = .empty;
-            if (try view_tool.layout(arena, tool.call, style)) |call| try parts.append(arena, call);
-            if (try view_tool.layout(arena, if (tool.open) tool.expanded else tool.collapsed, style)) |result| try parts.append(arena, result);
-            if (parts.items.len == 0) return null;
+            if (try view_tool.layout(arena, tool.call, style)) |call| {
+                try parts.append(arena, call);
+            }
+            if (try view_tool.layout(arena, if (tool.open) tool.expanded else tool.collapsed, style)) |result| {
+                try parts.append(arena, result);
+            }
+            if (parts.items.len == 0) {
+                return null;
+            }
 
             const column = try arena.create(view_tool.Column);
             column.* = .{ .children = parts.items };
@@ -418,7 +432,11 @@ test "a long line without newlines draws every character" {
         var count: usize = 0;
         for (0..surface.size.height) |row| for (0..300) |col| {
             const grapheme = cellAt(surface, @intCast(col), @intCast(row)).?.char.grapheme;
-            if (std.mem.eql(u8, grapheme, char)) count += 1 else try testing.expectEqualStrings(" ", grapheme);
+            if (std.mem.eql(u8, grapheme, char)) {
+                count += 1;
+            } else {
+                try testing.expectEqualStrings(" ", grapheme);
+            }
         };
         try testing.expectEqual(@as(usize, 100_000), count);
     }

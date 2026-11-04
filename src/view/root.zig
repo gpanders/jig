@@ -74,7 +74,9 @@ pub const View = struct {
         const size = ctx.max.size();
         // The screen is cleared before each frame, so the root needs no buffer; vxfw sizes buffers with u16.
         var surface: vxfw.Surface = .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = &.{} };
-        if (size.height < 4 or size.width < 2) return surface;
+        if (size.height < 4 or size.width < 2) {
+            return surface;
+        }
 
         const prompt_rows: u16 = @intCast(@min(try self.prompt.editor.height(ctx.arena, size.width), size.height - 3));
         self.prompt.rows = prompt_rows;
@@ -158,8 +160,12 @@ pub const View = struct {
     /// True when the last transcript row is on screen, so new output stays visible.
     fn atBottom(self: *View, list: vxfw.Surface, count: usize, top: u32, viewport: u16) bool {
         // A window this short draws no transcript; keep the position it had.
-        if (viewport == 0) return self.follow;
-        if (list.children.len == 0) return true;
+        if (viewport == 0) {
+            return self.follow;
+        }
+        if (list.children.len == 0) {
+            return true;
+        }
         const last = list.children[list.children.len - 1];
         const index = @as(usize, top) + list.children.len - 1;
         return index + 1 == count and
@@ -206,14 +212,18 @@ pub const View = struct {
     /// Appends the widgets under a point from the last frame, innermost last.
     pub fn hitTest(self: *View, gpa: std.mem.Allocator, point: vxfw.Point, hits: *std.ArrayList(vxfw.HitResult)) !void {
         const surface = self.last orelse return;
-        if (point.row >= surface.size.height or point.col >= surface.size.width) return;
+        if (point.row >= surface.size.height or point.col >= surface.size.width) {
+            return;
+        }
         try surface.hitTest(gpa, hits, point);
     }
 
     /// Starts or stops the spinner and returns the tick it wants next, so the
     /// caller can arm its timer with the widget that armed it.
     pub fn setWorking(self: *View, working: bool) ?vxfw.Tick {
-        if (self.working == working) return null;
+        if (self.working == working) {
+            return null;
+        }
         self.working = working;
         if (working) {
             const command = self.spinner.start() orelse return null;
@@ -553,7 +563,9 @@ test "an expanded tool shows every line of its output" {
     var row: u16 = 0;
     while (row < 20) : (row += 1) {
         const text = try draw_state.fixture.row(row, arena);
-        if (std.mem.indexOf(u8, text, "line ") != null) seen += 1;
+        if (std.mem.indexOf(u8, text, "line ") != null) {
+            seen += 1;
+        }
     }
     try testing.expectEqual(@as(usize, 5), seen);
 }
@@ -694,7 +706,9 @@ test "a twenty line prompt draws eight rows and keeps the transcript height" {
     for (0..20) |line| {
         try draw_state.editor.insert("l");
         try draw_state.editor.insert(try std.fmt.allocPrint(arena, "{d}", .{line}));
-        if (line < 19) try draw_state.editor.newline();
+        if (line < 19) {
+            try draw_state.editor.newline();
+        }
     }
 
     try draw_state.redraw();

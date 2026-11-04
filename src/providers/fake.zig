@@ -30,10 +30,18 @@ pub const Fake = struct {
         }
         const prompt = lastUser(request.messages);
 
-        if (std.mem.eql(u8, prompt, "ping")) return say(out, "pong");
-        if (std.mem.eql(u8, prompt, "tools")) return self.toolTour(out);
-        if (std.mem.eql(u8, prompt, "sleep")) return self.sleepCall(out);
-        if (std.mem.eql(u8, prompt, "slow")) return self.slow(out, abort);
+        if (std.mem.eql(u8, prompt, "ping")) {
+            return say(out, "pong");
+        }
+        if (std.mem.eql(u8, prompt, "tools")) {
+            return self.toolTour(out);
+        }
+        if (std.mem.eql(u8, prompt, "sleep")) {
+            return self.sleepCall(out);
+        }
+        if (std.mem.eql(u8, prompt, "slow")) {
+            return self.slow(out, abort);
+        }
 
         out.text_delta(out.ctx, prompt);
         return .stop;
@@ -61,7 +69,9 @@ pub const Fake = struct {
         while (index < 60) : (index += 1) {
             out.text_delta(out.ctx, ".");
             // The wait ends at once when the abort signal is set.
-            if (abort.wait(self.io, .{ .duration = .{ .raw = self.slow_delay, .clock = .awake } })) return error.Aborted;
+            if (abort.wait(self.io, .{ .duration = .{ .raw = self.slow_delay, .clock = .awake } })) {
+                return error.Aborted;
+            }
         }
         return .stop;
     }

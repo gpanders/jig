@@ -68,7 +68,9 @@ fn waitForStop(io: std.Io, abort: *Abort, timeout: std.Io.Timeout) Killed {
 
 /// Removes terminal escape sequences: CSI, OSC and the other ESC sequences.
 fn stripEscapes(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
-    if (std.mem.indexOfScalar(u8, text, 0x1b) == null) return text;
+    if (std.mem.indexOfScalar(u8, text, 0x1b) == null) {
+        return text;
+    }
     var out: std.ArrayList(u8) = try .initCapacity(arena, text.len);
     var i: usize = 0;
     while (i < text.len) {
@@ -78,7 +80,9 @@ fn stripEscapes(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
             continue;
         }
         i += 1;
-        if (i == text.len) break;
+        if (i == text.len) {
+            break;
+        }
         switch (text[i]) {
             // Parameters and intermediates, then one final byte.
             '[' => {
@@ -104,13 +108,17 @@ fn stripEscapes(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
 
 /// Keeps the text after the last carriage return of each line, as a terminal shows it.
 fn dropOverwritten(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
-    if (std.mem.indexOfScalar(u8, text, '\r') == null) return text;
+    if (std.mem.indexOfScalar(u8, text, '\r') == null) {
+        return text;
+    }
     var out: std.ArrayList(u8) = try .initCapacity(arena, text.len);
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
         const shown = std.mem.trimEnd(u8, line, "\r");
         out.appendSliceAssumeCapacity(shown[if (std.mem.lastIndexOfScalar(u8, shown, '\r')) |i| i + 1 else 0..]);
-        if (lines.index != null) out.appendAssumeCapacity('\n');
+        if (lines.index != null) {
+            out.appendAssumeCapacity('\n');
+        }
     }
     return out.items;
 }
@@ -125,7 +133,9 @@ fn findBash(io: std.Io, arena: std.mem.Allocator, path_env: []const u8) ![:0]con
     var dirs = std.mem.tokenizeScalar(u8, path_env, ':');
     while (dirs.next()) |dir| {
         // The child runs in its own cwd, where a relative entry names another directory.
-        if (!std.fs.path.isAbsolute(dir)) continue;
+        if (!std.fs.path.isAbsolute(dir)) {
+            continue;
+        }
         const path = try std.fmt.allocPrintSentinel(arena, "{s}/bash", .{dir}, 0);
         std.Io.Dir.cwd().access(io, path, .{ .execute = true }) catch continue;
         return path;
@@ -148,25 +158,33 @@ fn spawnSession(ctx: tools.Context, arena: std.mem.Allocator, command: []const u
     if (builtin.os.tag.isDarwin()) {
         const c = std.c;
         var actions: c.posix_spawn_file_actions_t = undefined;
-        if (c.posix_spawn_file_actions_init(&actions) != 0) return error.SystemResources;
+        if (c.posix_spawn_file_actions_init(&actions) != 0) {
+            return error.SystemResources;
+        }
         defer _ = c.posix_spawn_file_actions_destroy(&actions);
         var attr: c.posix_spawnattr_t = undefined;
-        if (c.posix_spawnattr_init(&attr) != 0) return error.SystemResources;
+        if (c.posix_spawnattr_init(&attr) != 0) {
+            return error.SystemResources;
+        }
         defer _ = c.posix_spawnattr_destroy(&attr);
         if (c.posix_spawnattr_setflags(&attr, .{ .SETSID = true }) != 0 or
             c.posix_spawn_file_actions_addfchdir_np(&actions, dir.handle) != 0 or
             c.posix_spawn_file_actions_adddup2(&actions, null_file.handle, 0) != 0 or
             c.posix_spawn_file_actions_adddup2(&actions, output, 1) != 0 or
             c.posix_spawn_file_actions_adddup2(&actions, output, 2) != 0)
+        {
             return error.SystemResources;
+        }
         var pid: std.posix.pid_t = undefined;
         const rc = c.posix_spawn(&pid, exe, &actions, &attr, &argv, envp);
-        if (rc != 0) return switch (@as(std.posix.E, @fromBackingInt(@intCast(rc)))) {
-            .AGAIN, .NOMEM => error.SystemResources,
-            .NOENT => error.FileNotFound,
-            .ACCES => error.AccessDenied,
-            else => |err| std.posix.unexpectedErrno(err),
-        };
+        if (rc != 0) {
+            return switch (@as(std.posix.E, @fromBackingInt(@intCast(rc)))) {
+                .AGAIN, .NOMEM => error.SystemResources,
+                .NOENT => error.FileNotFound,
+                .ACCES => error.AccessDenied,
+                else => |err| std.posix.unexpectedErrno(err),
+            };
+        }
         return pid;
     }
 
@@ -183,8 +201,14 @@ fn spawnSession(ctx: tools.Context, arena: std.mem.Allocator, command: []const u
             std.posix.errno(system.dup2(null_file.handle, 0)) == .SUCCESS and
             std.posix.errno(system.dup2(output, 1)) == .SUCCESS and
             std.posix.errno(system.dup2(output, 2)) == .SUCCESS)
+        {
             _ = system.execve(exe, &argv, envp);
-        if (builtin.link_libc) std.c._exit(127) else std.os.linux.exit_group(127);
+        }
+        if (builtin.link_libc) {
+            std.c._exit(127);
+        } else {
+            std.os.linux.exit_group(127);
+        }
     }
     return @intCast(rc);
 }
@@ -201,7 +225,9 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     };
     write_end.close(ctx.io);
     var child: std.process.Child = .{ .id = pid, .thread_handle = {}, .stdin = null, .stdout = null, .stderr = null, .request_resource_usage_statistics = false };
-    defer if (child.id != null) child.kill(ctx.io);
+    defer if (child.id != null) {
+        child.kill(ctx.io);
+    };
 
     const start = std.Io.Clock.awake.now(ctx.io);
     var tail: Tail = .{};
@@ -224,9 +250,13 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     // Canceling a wait loses the child unreaped, so an error kills the group and lets the wait finish.
     errdefer {
         std.posix.kill(-pid, .KILL) catch {};
-        if (waiting and exited == null) while (select.await()) |done| {
-            if (done == .exited) break;
-        } else |_| {};
+        if (waiting and exited == null) {
+            while (select.await()) |done| {
+                if (done == .exited) {
+                    break;
+                }
+            } else |_| {}
+        }
     }
     try select.concurrent(.output, Tail.fill, .{ &tail, ctx.io, stdout });
     try select.concurrent(.stop, waitForStop, .{ ctx.io, ctx.abort, timeout });
@@ -239,7 +269,9 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
         .output => |result| read = result,
         .exited => |result| {
             exited = result;
-            if (read == null) try select.concurrent(.grace, std.Io.sleep, .{ ctx.io, .fromMilliseconds(200), .awake });
+            if (read == null) {
+                try select.concurrent(.grace, std.Io.sleep, .{ ctx.io, .fromMilliseconds(200), .awake });
+            }
         },
         .stop => |why| if (exited == null) {
             killed = why;
@@ -251,7 +283,9 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     };
     select.cancelDiscard();
     const term = try exited.?;
-    if (read) |result| try result;
+    if (read) |result| {
+        try result;
+    }
 
     const elapsed_ns: u64 = @intCast(start.untilNow(ctx.io, .awake).nanoseconds);
     const seconds = @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_s;
@@ -268,17 +302,23 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
 
     var data: []const u8 = tail.buffer[tail.length -| tools.max_output_bytes..tail.length];
     const newline = data.len > 0 and data[data.len - 1] == '\n';
-    if (newline) data = data[0 .. data.len - 1];
+    if (newline) {
+        data = data[0 .. data.len - 1];
+    }
     const kept = lastLines(data, tools.max_output_lines);
     const omitted = tail.total - kept.len - @intFromBool(newline);
     const output = try dropOverwritten(arena, try stripEscapes(arena, kept));
     var text: std.ArrayList(u8) = .empty;
     if (omitted > 0) {
         try text.print(arena, "[{d} earlier bytes omitted", .{omitted});
-        if (kept.len < data.len) try text.print(arena, ", last {d} lines kept", .{tools.max_output_lines});
+        if (kept.len < data.len) {
+            try text.print(arena, ", last {d} lines kept", .{tools.max_output_lines});
+        }
         try text.appendSlice(arena, "]\n");
     }
-    if (output.len > 0) try text.print(arena, "{s}\n", .{output});
+    if (output.len > 0) {
+        try text.print(arena, "{s}\n", .{output});
+    }
     try text.appendSlice(arena, status);
     return .{
         .text = text.items,
@@ -494,7 +534,9 @@ test "a timeout or an interrupt stops the command, its children and a held outpu
     defer group.cancel(testing.io);
     for (&runs, 0..) |*run, index| {
         const interrupt = index >= commands.len;
-        if (interrupt) try group.concurrent(testing.io, setFlagAfter, .{ &run.dir.abort, 300 });
+        if (interrupt) {
+            try group.concurrent(testing.io, setFlagAfter, .{ &run.dir.abort, 300 });
+        }
         try group.concurrent(testing.io, Stopped.run, .{ run, commands[index % commands.len], if (interrupt) 60 else 1 });
     }
     try group.await(testing.io);
@@ -513,7 +555,9 @@ test "a timeout or an interrupt stops the command, its children and a held outpu
         const collapsed = try std.fmt.allocPrint(run.dir.arena(), "{s} {d:.2}s", .{ if (interrupt) "aborted after" else "timed out after", elapsed });
         try testing.expectEqualStrings(collapsed, try tools.content.plain(run.dir.arena(), run.result.collapsed));
 
-        if (index % commands.len != 3) continue;
+        if (index % commands.len != 3) {
+            continue;
+        }
         const text = try run.dir.read("child.pid");
         const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trimEnd(u8, text, "\n"), 10);
         // An orphan stays a zombie until init reaps it, and signal 0 still finds a zombie.

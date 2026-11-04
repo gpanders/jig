@@ -36,7 +36,9 @@ pub fn draw(self: *const Prompt, ctx: vxfw.DrawContext) std.mem.Allocator.Error!
     var row: u16 = 0;
     while (row < self.rows) : (row += 1) {
         const index = self.editor.scroll + row;
-        if (index >= rows.len) break;
+        if (index >= rows.len) {
+            break;
+        }
         const line = text[rows[index].start..rows[index].end];
         var col: u16 = 0;
         var iter = ctx.graphemeIterator(line);
@@ -70,7 +72,9 @@ test "the prompt draws the visible rows and places the cursor" {
     for (0..20) |line| {
         try editor.insert("l");
         try editor.insert(try std.fmt.allocPrint(arena, "{d}", .{line}));
-        if (line < 19) try editor.newline();
+        if (line < 19) {
+            try editor.newline();
+        }
     }
 
     const width: u16 = 20;

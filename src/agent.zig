@@ -143,7 +143,9 @@ pub const Agent = struct {
     /// Stops both tasks and frees the events and prompts they did not take.
     /// The sink given to `start` must not block forever meanwhile.
     pub fn stop(self: *Agent) void {
-        if (self.task == null) return;
+        if (self.task == null) {
+            return;
+        }
         {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
@@ -152,14 +154,18 @@ pub const Agent = struct {
         }
         self.events.close(self.io);
         self.prompts.close(self.io);
-        if (self.event_task) |*task| task.await(self.io);
+        if (self.event_task) |*task| {
+            task.await(self.io);
+        }
         self.task.?.await(self.io);
         self.event_task = null;
         self.task = null;
 
         var prompt: [1][]const u8 = undefined;
         while (self.prompts.getUncancelable(self.io, &prompt, 0)) |got| {
-            if (got == 0) break;
+            if (got == 0) {
+                break;
+            }
             self.gpa.free(prompt[0]);
         } else |_| {}
     }
@@ -206,8 +212,12 @@ pub const Agent = struct {
     fn reserve(self: *Agent) enum { reserved, full, stopping } {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (self.stopping) return .stopping;
-        if (self.waiting == max_queued) return .full;
+        if (self.stopping) {
+            return .stopping;
+        }
+        if (self.waiting == max_queued) {
+            return .full;
+        }
         self.waiting += 1;
         return .reserved;
     }
@@ -223,7 +233,9 @@ pub const Agent = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         self.waiting -= 1;
-        if (self.stopping) return false;
+        if (self.stopping) {
+            return false;
+        }
         self.abort.reset();
         return true;
     }
@@ -236,16 +248,22 @@ pub const Agent = struct {
         {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
-            if (!self.abort.isSet() or self.stopping) return;
+            if (!self.abort.isSet() or self.stopping) {
+                return;
+            }
             count = self.prompts.getUncancelable(self.io, &taken, 0) catch 0;
             self.waiting -= count;
         }
-        if (count == 0) return;
+        if (count == 0) {
+            return;
+        }
         defer for (taken[0..count]) |prompt| self.gpa.free(prompt);
         var parts: [max_queued][]const u8 = undefined;
         var kept: usize = 0;
         for (taken[0..count]) |prompt| {
-            if (std.mem.trim(u8, prompt, &std.ascii.whitespace).len == 0) continue;
+            if (std.mem.trim(u8, prompt, &std.ascii.whitespace).len == 0) {
+                continue;
+            }
             parts[kept] = prompt;
             kept += 1;
         }
@@ -282,7 +300,9 @@ pub const Agent = struct {
             self.runInner(prompt[0], ui) catch |err| sendNotice(self.gpa, ui, .err, @errorName(err));
             self.returnQueued();
         } else |_| {}
-        if (running) emit(self.gpa, ui, .run_end);
+        if (running) {
+            emit(self.gpa, ui, .run_end);
+        }
     }
 
     /// Runs one prompt and takes ownership of it.
@@ -311,7 +331,9 @@ pub const Agent = struct {
                     sendNotice(self.gpa, ui, .interrupted, "interrupted");
                     return;
                 }
-                if (err == error.OutOfMemory) return error.OutOfMemory;
+                if (err == error.OutOfMemory) {
+                    return error.OutOfMemory;
+                }
                 const detail = self.provider.last_error(self.provider.ctx);
                 sendNotice(self.gpa, ui, .err, if (detail.len == 0) "provider error" else detail);
                 return;
@@ -322,7 +344,9 @@ pub const Agent = struct {
                 sendNotice(self.gpa, ui, .interrupted, "interrupted");
                 return;
             }
-            if (stream.out_of_memory) return error.OutOfMemory;
+            if (stream.out_of_memory) {
+                return error.OutOfMemory;
+            }
 
             const calls = calls: {
                 try self.history.ensureUnusedCapacity(self.gpa, 1);
@@ -334,7 +358,9 @@ pub const Agent = struct {
             };
 
             if (calls.len == 0) {
-                if (finish == .length) sendNotice(self.gpa, ui, .err, "the reply reached the token limit");
+                if (finish == .length) {
+                    sendNotice(self.gpa, ui, .err, "the reply reached the token limit");
+                }
                 return;
             }
 
@@ -406,7 +432,9 @@ fn sendNotice(gpa: std.mem.Allocator, sink: Sink, level: NoticeLevel, text: []co
 }
 
 fn emit(gpa: std.mem.Allocator, sink: Sink, event: Event) void {
-    if (!sink.send(event)) event.deinit(gpa);
+    if (!sink.send(event)) {
+        event.deinit(gpa);
+    }
 }
 
 /// Collects the streamed answer and forwards every delta to the sink.
@@ -523,8 +551,12 @@ const Harness = struct {
 
     /// Interrupts the agent and waits until the running prompt sees it.
     fn interrupt(self: *Harness) !void {
-        if (!self.agent.sink().send(.interrupt)) return error.Closed;
-        if (!self.agent.abort.wait(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } })) return error.Timeout;
+        if (!self.agent.sink().send(.interrupt)) {
+            return error.Closed;
+        }
+        if (!self.agent.abort.wait(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } })) {
+            return error.Timeout;
+        }
     }
 
     fn request(self: *Harness, index: usize) Scripted.Request {
@@ -747,7 +779,9 @@ const OneFailure = struct {
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         const self: *OneFailure = @ptrCast(@alignCast(ctx));
         defer self.index += 1;
-        if (self.index == self.fail_index) return null;
+        if (self.index == self.fail_index) {
+            return null;
+        }
         return testing.allocator.rawAlloc(len, alignment, ret_addr);
     }
 
@@ -781,7 +815,9 @@ test "a failed allocation ends the run with the error or keeps the whole reply, 
         try testing.expectEqual(4, history.len);
         try expectMessages(&.{.{ .assistant = .{ .text = "ab", .tool_calls = &.{toolCall("call-1", "nope", "{}")} } }}, history[1..2]);
         try expectMessages(&.{.{ .assistant = .{ .text = "done", .tool_calls = &.{} } }}, history[3..]);
-        if (failing.index <= fail_index) break;
+        if (failing.index <= fail_index) {
+            break;
+        }
     }
 }
 
@@ -1049,7 +1085,9 @@ test "submits to an agent whose UI is gone leak nothing" {
 
     for (0..max_queued + 1) |_| {
         const prompt = try testing.allocator.dupe(u8, "go");
-        if (!agent.sink().send(.{ .submit = prompt })) testing.allocator.free(prompt);
+        if (!agent.sink().send(.{ .submit = prompt })) {
+            testing.allocator.free(prompt);
+        }
     }
     agent.stop();
     try testing.expectEqual(0, script.requests.items.len);

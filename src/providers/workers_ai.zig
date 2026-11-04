@@ -71,7 +71,9 @@ pub const WorkersAi = struct {
         select.concurrent(.reply, receive, .{ self, request, out }) catch |err| return self.fail("{s}", .{@errorName(err)});
         while (true) switch (select.await() catch return error.Aborted) {
             .reply => |result| return result,
-            .stop => |set| if (set) return error.Aborted,
+            .stop => |set| if (set) {
+                return error.Aborted;
+            },
         };
     }
 
@@ -120,7 +122,9 @@ pub const WorkersAi = struct {
                 error.ReadFailed => return self.readError(&req, &response),
             };
             const done = parser.line(line.written(), out) catch |err| return self.parserError(&parser, err);
-            if (ended) break;
+            if (ended) {
+                break;
+            }
             if (done) {
                 // The connection goes back to the pool only once its body is read.
                 // The reply is complete, so a failed read only closes the connection.
@@ -162,7 +166,9 @@ pub const WorkersAi = struct {
     }
 
     fn parserError(self: *WorkersAi, parser: *const Parser, err: provider.StreamError) provider.StreamError {
-        if (err == error.Provider) return self.fail("{s}", .{parser.detail.items});
+        if (err == error.Provider) {
+            return self.fail("{s}", .{parser.detail.items});
+        }
         return err;
     }
 
@@ -179,7 +185,9 @@ pub const WorkersAi = struct {
 
     /// A failed body read keeps its cause on the response or the connection.
     fn readError(self: *WorkersAi, req: *std.http.Client.Request, response: *std.http.Client.Response) provider.StreamError {
-        if (response.bodyErr()) |err| return self.httpError(err);
+        if (response.bodyErr()) |err| {
+            return self.httpError(err);
+        }
         return self.httpError(req.connection.?.getReadError().?);
     }
 
@@ -312,25 +320,39 @@ const Parser = struct {
     /// Applies one line of the event stream. Returns true when the stream has ended.
     pub fn line(self: *Parser, text: []const u8, out: provider.StreamSink) provider.StreamError!bool {
         const trimmed = std.mem.trimEnd(u8, text, "\r");
-        if (!std.mem.startsWith(u8, trimmed, "data:")) return false;
+        if (!std.mem.startsWith(u8, trimmed, "data:")) {
+            return false;
+        }
         const payload = std.mem.trim(u8, trimmed["data:".len..], " ");
-        if (std.mem.eql(u8, payload, "[DONE]")) return true;
+        if (std.mem.eql(u8, payload, "[DONE]")) {
+            return true;
+        }
 
         _ = self.arena.reset(.retain_capacity);
         const arena = self.arena.allocator();
         const chunk = std.json.parseFromSliceLeaky(Chunk, arena, payload, .{ .ignore_unknown_fields = true }) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (err == error.OutOfMemory) {
+                return error.OutOfMemory;
+            }
             return self.fail("bad event from the server: {s}", .{payload[0..@min(payload.len, 200)]});
         };
-        if (chunk.@"error" orelse chunk.errors) |value| return self.fail("{s}", .{try errorMessage(arena, value)});
-        if (chunk.choices.len == 0) return false;
+        if (chunk.@"error" orelse chunk.errors) |value| {
+            return self.fail("{s}", .{try errorMessage(arena, value)});
+        }
+        if (chunk.choices.len == 0) {
+            return false;
+        }
 
         const choice = chunk.choices[0];
         if (choice.delta.reasoning_content) |delta| {
-            if (delta.len > 0) out.thinking_delta(out.ctx, delta);
+            if (delta.len > 0) {
+                out.thinking_delta(out.ctx, delta);
+            }
         }
         if (choice.delta.content) |delta| {
-            if (delta.len > 0) out.text_delta(out.ctx, delta);
+            if (delta.len > 0) {
+                out.text_delta(out.ctx, delta);
+            }
         }
         for (choice.delta.tool_calls orelse &.{}) |delta| try self.addCall(delta);
         if (choice.finish_reason) |reason| {
@@ -345,12 +367,22 @@ const Parser = struct {
     }
 
     fn addCall(self: *Parser, delta: CallDelta) provider.StreamError!void {
-        if (delta.index > self.calls.items.len) return self.fail("tool call {d} arrived before call {d}", .{ delta.index, self.calls.items.len });
-        if (delta.index == self.calls.items.len) try self.calls.append(self.gpa, .{});
+        if (delta.index > self.calls.items.len) {
+            return self.fail("tool call {d} arrived before call {d}", .{ delta.index, self.calls.items.len });
+        }
+        if (delta.index == self.calls.items.len) {
+            try self.calls.append(self.gpa, .{});
+        }
         const call = &self.calls.items[delta.index];
-        if (delta.id) |id| try call.id.appendSlice(self.gpa, id);
-        if (delta.function.name) |name| try call.name.appendSlice(self.gpa, name);
-        if (delta.function.arguments) |fragment| try call.args.appendSlice(self.gpa, fragment);
+        if (delta.id) |id| {
+            try call.id.appendSlice(self.gpa, id);
+        }
+        if (delta.function.name) |name| {
+            try call.name.appendSlice(self.gpa, name);
+        }
+        if (delta.function.arguments) |fragment| {
+            try call.args.appendSlice(self.gpa, fragment);
+        }
     }
 
     /// Hands the finished tool calls to the sink and returns how the reply ended.
@@ -375,8 +407,12 @@ const Parser = struct {
 fn errorMessage(arena: Allocator, value: std.json.Value) Allocator.Error![]const u8 {
     switch (value) {
         .string => |text| return text,
-        .array => |array| if (array.items.len > 0) return errorMessage(arena, array.items[0]),
-        .object => |object| if (object.get("error") orelse object.get("errors") orelse object.get("message")) |inner| return errorMessage(arena, inner),
+        .array => |array| if (array.items.len > 0) {
+            return errorMessage(arena, array.items[0]);
+        },
+        .object => |object| if (object.get("error") orelse object.get("errors") orelse object.get("message")) |inner| {
+            return errorMessage(arena, inner);
+        },
         else => {},
     }
     return std.json.Stringify.valueAlloc(arena, value, .{});
@@ -406,7 +442,9 @@ const Recorder = struct {
     fn onText(ctx: *anyopaque, delta: []const u8) void {
         const self: *Recorder = @ptrCast(@alignCast(ctx));
         self.text.appendSlice(self.gpa, delta) catch unreachable;
-        if (self.abort) |abort| abort.set(testing.io);
+        if (self.abort) |abort| {
+            abort.set(testing.io);
+        }
     }
 
     fn onThinking(ctx: *anyopaque, delta: []const u8) void {
@@ -427,7 +465,9 @@ fn replay(recorder: *Recorder, events: []const u8) provider.StreamError!provider
     const out = recorder.sink();
     var lines = std.mem.splitScalar(u8, events, '\n');
     while (lines.next()) |text| {
-        if (try parser.line(text, out)) break;
+        if (try parser.line(text, out)) {
+            break;
+        }
     }
     return parser.end(out);
 }
@@ -624,9 +664,13 @@ const TestServer = struct {
         var read_buffer: [4096]u8 = undefined;
         var reader = connection.reader(testing.io, &read_buffer);
         try readRequest(&reader.interface, &self.request);
-        if (self.abort) |abort| abort.set(testing.io);
+        if (self.abort) |abort| {
+            abort.set(testing.io);
+        }
         try reply(connection, self.response);
-        if (self.stall) try testing.io.sleep(.fromSeconds(10), .awake);
+        if (self.stall) {
+            try testing.io.sleep(.fromSeconds(10), .awake);
+        }
     }
 };
 
@@ -636,9 +680,13 @@ fn readRequest(reader: *std.Io.Reader, out: *std.ArrayList(u8)) !void {
     while (true) {
         const line = try reader.takeDelimiterInclusive('\n');
         try out.appendSlice(testing.allocator, line);
-        if (std.mem.eql(u8, line, "\r\n")) break;
+        if (std.mem.eql(u8, line, "\r\n")) {
+            break;
+        }
         const name = "content-length:";
-        if (std.ascii.startsWithIgnoreCase(line, name)) length = try std.fmt.parseInt(usize, std.mem.trim(u8, line[name.len..], " \r\n"), 10);
+        if (std.ascii.startsWithIgnoreCase(line, name)) {
+            length = try std.fmt.parseInt(usize, std.mem.trim(u8, line[name.len..], " \r\n"), 10);
+        }
     }
     try out.appendSlice(testing.allocator, try reader.take(length));
 }
@@ -664,7 +712,9 @@ fn serveStale(server: *std.Io.net.Server, response: []const u8) !usize {
         var reader = connection.reader(testing.io, &read_buffer);
         try readRequest(&reader.interface, &request);
         try reply(connection, response);
-        if (readRequest(&reader.interface, &request)) seen += 1 else |_| {}
+        if (readRequest(&reader.interface, &request)) {
+            seen += 1;
+        } else |_| {}
     }
     const connection = try server.accept(testing.io);
     defer connection.close(testing.io);

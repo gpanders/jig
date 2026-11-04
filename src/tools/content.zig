@@ -72,14 +72,18 @@ pub const Block = struct {
             while (read < out.items.len) : (read += 1) {
                 var byte = out.items[read];
                 if (byte == '\r') {
-                    if (read + 1 < out.items.len and out.items[read + 1] == '\n') read += 1;
+                    if (read + 1 < out.items.len and out.items[read + 1] == '\n') {
+                        read += 1;
+                    }
                     byte = '\n';
                 }
                 out.items[write] = byte;
                 write += 1;
             }
             out.shrinkRetainingCapacity(write);
-            if (write > start) runs.appendAssumeCapacity(.{ .start = @intCast(start), .len = @intCast(write - start), .style = span.style });
+            if (write > start) {
+                runs.appendAssumeCapacity(.{ .start = @intCast(start), .len = @intCast(write - start), .style = span.style });
+            }
         }
         const owned = try out.toOwnedSlice(gpa);
         errdefer gpa.free(owned);

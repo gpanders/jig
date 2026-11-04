@@ -107,7 +107,9 @@ pub const Editor = struct {
             switch (raw[index]) {
                 '\r' => {
                     try normalized.append(self.gpa, '\n');
-                    if (index + 1 < raw.len and raw[index + 1] == '\n') index += 1;
+                    if (index + 1 < raw.len and raw[index + 1] == '\n') {
+                        index += 1;
+                    }
                 },
                 '\t' => try normalized.appendSlice(self.gpa, "    "),
                 else => try normalized.append(self.gpa, raw[index]),
@@ -115,7 +117,9 @@ pub const Editor = struct {
         }
         const text = normalized.items;
         const lines = std.mem.countScalar(u8, text, '\n') + @intFromBool(!std.mem.endsWith(u8, text, "\n"));
-        if (lines <= max_paste_lines and text.len <= max_paste_chars) return self.insert(text);
+        if (lines <= max_paste_lines and text.len <= max_paste_chars) {
+            return self.insert(text);
+        }
         const id = self.next_paste_id;
         const label = if (lines > max_paste_lines)
             try std.fmt.allocPrint(self.gpa, "[paste #{d} +{d} lines]", .{ id, lines })
@@ -161,21 +165,27 @@ pub const Editor = struct {
     fn nextPasteOffset(self: *const Editor, offset: usize) usize {
         var next = self.text.items.len;
         for (self.pastes.items) |paste| {
-            if (std.mem.indexOfPos(u8, self.text.items, offset, paste.label)) |index| next = @min(next, index);
+            if (std.mem.indexOfPos(u8, self.text.items, offset, paste.label)) |index| {
+                next = @min(next, index);
+            }
         }
         return next;
     }
 
     fn pasteStartingAt(self: *const Editor, offset: usize) ?Paste {
         for (self.pastes.items) |paste| {
-            if (std.mem.startsWith(u8, self.text.items[offset..], paste.label)) return paste;
+            if (std.mem.startsWith(u8, self.text.items[offset..], paste.label)) {
+                return paste;
+            }
         }
         return null;
     }
 
     fn pasteEndingAt(self: *const Editor, offset: usize) ?Paste {
         for (self.pastes.items) |paste| {
-            if (offset >= paste.label.len and std.mem.endsWith(u8, self.text.items[0..offset], paste.label)) return paste;
+            if (offset >= paste.label.len and std.mem.endsWith(u8, self.text.items[0..offset], paste.label)) {
+                return paste;
+            }
         }
         return null;
     }
@@ -222,7 +232,9 @@ pub const Editor = struct {
     }
 
     pub fn backspace(self: *Editor) void {
-        if (self.cursor == 0) return;
+        if (self.cursor == 0) {
+            return;
+        }
         if (self.pasteEndingAt(self.cursor)) |paste| {
             const start = self.cursor - paste.label.len;
             self.text.replaceRange(self.gpa, start, paste.label.len, &.{}) catch return;
@@ -236,7 +248,9 @@ pub const Editor = struct {
     }
 
     pub fn delete(self: *Editor) void {
-        if (self.cursor >= self.text.items.len) return;
+        if (self.cursor >= self.text.items.len) {
+            return;
+        }
         if (self.pasteStartingAt(self.cursor)) |paste| {
             self.text.replaceRange(self.gpa, self.cursor, paste.label.len, &.{}) catch return;
             self.dropPaste(paste);
@@ -314,10 +328,16 @@ pub const Editor = struct {
         const wrapped = try self.rows(arena, width);
         const rows_count = wrapped.len;
         const cursor_row = rowOf(wrapped, self.cursor);
-        if (cursor_row < self.scroll) self.scroll = cursor_row;
-        if (cursor_row >= self.scroll + max_rows) self.scroll = cursor_row + 1 - max_rows;
+        if (cursor_row < self.scroll) {
+            self.scroll = cursor_row;
+        }
+        if (cursor_row >= self.scroll + max_rows) {
+            self.scroll = cursor_row + 1 - max_rows;
+        }
         const visible = @min(rows_count, max_rows);
-        if (self.scroll > rows_count -| visible) self.scroll = rows_count -| visible;
+        if (self.scroll > rows_count -| visible) {
+            self.scroll = rows_count -| visible;
+        }
         return visible;
     }
 
@@ -326,7 +346,9 @@ pub const Editor = struct {
         const current = rowOf(wrapped, self.cursor);
         const column = vaxis.gwidth.gwidth(self.text.items[wrapped[current].start..self.cursor], self.width_method);
         const target: isize = @as(isize, @intCast(current)) + delta;
-        if (target < 0 or target >= @as(isize, @intCast(wrapped.len))) return;
+        if (target < 0 or target >= @as(isize, @intCast(wrapped.len))) {
+            return;
+        }
         const row = wrapped[@intCast(target)];
         self.cursor = offsetAtColumn(self.text.items[row.start..row.end], column, self.width_method) + row.start;
     }
@@ -359,7 +381,9 @@ pub fn wrap(arena: std.mem.Allocator, text: []const u8, width: usize, method: va
 pub fn rowOf(wrapped: []const Row, cursor: usize) usize {
     var index: usize = 0;
     for (wrapped, 0..) |row, i| {
-        if (cursor >= row.start) index = i;
+        if (cursor >= row.start) {
+            index = i;
+        }
     }
     return index;
 }
@@ -372,7 +396,9 @@ fn offsetAtColumn(text: []const u8, column: usize, method: vaxis.gwidth.Method) 
     while (iter.next()) |grapheme| {
         const bytes = grapheme.bytes(text);
         const width = vaxis.gwidth.gwidth(bytes, method);
-        if (columns + width > column) return offset;
+        if (columns + width > column) {
+            return offset;
+        }
         columns += width;
         offset += bytes.len;
     }
@@ -388,20 +414,26 @@ fn rowEnd(text: []const u8, start: usize, width: usize, method: vaxis.gwidth.Met
     var iter = vaxis.unicode.graphemeIterator(text[start..]);
     while (iter.next()) |grapheme| {
         const bytes = grapheme.bytes(text[start..]);
-        if (std.mem.eql(u8, bytes, "\n")) return offset;
+        if (std.mem.eql(u8, bytes, "\n")) {
+            return offset;
+        }
         const glyph_width = vaxis.gwidth.gwidth(bytes, method);
         if (columns + glyph_width > width) {
             return break_at orelse if (offset == start) offset + bytes.len else offset;
         }
         columns += glyph_width;
         offset += bytes.len;
-        if (std.mem.eql(u8, bytes, " ")) break_at = offset;
+        if (std.mem.eql(u8, bytes, " ")) {
+            break_at = offset;
+        }
     }
     return offset;
 }
 
 fn previousBoundary(text: []const u8, from: usize) usize {
-    if (from == 0) return 0;
+    if (from == 0) {
+        return 0;
+    }
     var last_start: usize = 0;
     var offset: usize = 0;
     var iter = vaxis.unicode.graphemeIterator(text[0..from]);
@@ -413,7 +445,9 @@ fn previousBoundary(text: []const u8, from: usize) usize {
 }
 
 fn nextBoundary(text: []const u8, from: usize) usize {
-    if (from >= text.len) return text.len;
+    if (from >= text.len) {
+        return text.len;
+    }
     var iter = vaxis.unicode.graphemeIterator(text[from..]);
     const grapheme = iter.next() orelse return text.len;
     return from + grapheme.bytes(text[from..]).len;
@@ -567,7 +601,9 @@ test "a twenty line prompt keeps eight visible rows and follows the cursor" {
     for (0..20) |line| {
         try editor.insert("l");
         try editor.insert(try std.fmt.allocPrint(arena, "{d}", .{line}));
-        if (line < 19) try editor.newline();
+        if (line < 19) {
+            try editor.newline();
+        }
     }
 
     try testing.expectEqual(@as(usize, 8), try editor.height(arena, 20));

@@ -26,7 +26,11 @@ pub const Abort = struct {
             self.event.waitTimeout(io, deadline) catch |err| switch (err) {
                 error.Canceled => return self.event.isSet(),
                 // A spurious wakeup also reports a timeout.
-                error.Timeout => if (expired(io, deadline)) return self.event.isSet() else continue,
+                error.Timeout => if (expired(io, deadline)) {
+                    return self.event.isSet();
+                } else {
+                    continue;
+                },
             };
             return true;
         }

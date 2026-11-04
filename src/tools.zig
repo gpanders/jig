@@ -47,7 +47,9 @@ pub const modules = .{ read, write, edit, bash };
 
 pub fn execute(ctx: Context, arena: Allocator, name: []const u8, args_json: []const u8) Result {
     inline for (modules) |module| {
-        if (std.mem.eql(u8, module.definition.name, name)) return executeTool(module, ctx, arena, args_json);
+        if (std.mem.eql(u8, module.definition.name, name)) {
+            return executeTool(module, ctx, arena, args_json);
+        }
     }
     return fail(arena, "unknown tool: {s}", .{name});
 }
@@ -67,7 +69,9 @@ fn executeTool(comptime module: type, ctx: Context, arena: Allocator, args_json:
     };
 
     const output = tool.execute(inner, arena, args) catch |err| {
-        if (detail) |text| return fail(arena, "{s}", .{text});
+        if (detail) |text| {
+            return fail(arena, "{s}", .{text});
+        }
         return fail(arena, "{s}: {s}", .{ tool.name, @errorName(err) });
     };
 
@@ -81,19 +85,31 @@ fn executeTool(comptime module: type, ctx: Context, arena: Allocator, args_json:
 
 /// Names the first argument at `path` that does not match its schema type `T`.
 fn argumentError(comptime T: type, arena: Allocator, value: std.json.Value, path: []const u8) Allocator.Error!?[]const u8 {
-    if (@typeInfo(T) == .optional) return if (value == .null) null else argumentError(@typeInfo(T).optional.child, arena, value, path);
+    if (@typeInfo(T) == .optional) {
+        return if (value == .null) null else argumentError(@typeInfo(T).optional.child, arena, value, path);
+    }
     if (@hasDecl(T, "Element")) {
-        if (value == .array) for (value.array.items, 0..) |item, index| {
-            if (try argumentError(T.Element, arena, item, try std.fmt.allocPrint(arena, "{s}[{d}]", .{ path, index }))) |text| return text;
-        };
+        if (value == .array) {
+            for (value.array.items, 0..) |item, index| {
+                if (try argumentError(T.Element, arena, item, try std.fmt.allocPrint(arena, "{s}[{d}]", .{ path, index }))) |text| {
+                    return text;
+                }
+            }
+        }
     } else if (!@hasDecl(T, "expected")) {
-        if (value != .object) return try std.fmt.allocPrint(arena, "{s} must be an object", .{if (path.len == 0) "the arguments" else path});
+        if (value != .object) {
+            return try std.fmt.allocPrint(arena, "{s} must be an object", .{if (path.len == 0) "the arguments" else path});
+        }
         const info = @typeInfo(T).@"struct";
         inline for (info.field_names, info.field_types, info.field_attrs) |name, FieldType, attrs| {
             const field_path = if (path.len == 0) name else try std.fmt.allocPrint(arena, "{s}.{s}", .{ path, name });
             if (value.object.get(name)) |field| {
-                if (try argumentError(FieldType, arena, field, field_path)) |text| return text;
-            } else if (attrs.defaultValue(FieldType) == null) return try std.fmt.allocPrint(arena, "missing {s}", .{field_path});
+                if (try argumentError(FieldType, arena, field, field_path)) |text| {
+                    return text;
+                }
+            } else if (attrs.defaultValue(FieldType) == null) {
+                return try std.fmt.allocPrint(arena, "missing {s}", .{field_path});
+            }
         }
         return null;
     }
@@ -106,7 +122,9 @@ fn argumentError(comptime T: type, arena: Allocator, value: std.json.Value, path
 
 /// Records `path` as the detail of a failed call and returns `err`.
 pub fn pathError(ctx: Context, arena: Allocator, path: []const u8, err: anytype) @TypeOf(err) {
-    if (ctx.detail) |slot| slot.* = std.fmt.allocPrint(arena, "{s}: {s}", .{ path, @errorName(err) }) catch null;
+    if (ctx.detail) |slot| {
+        slot.* = std.fmt.allocPrint(arena, "{s}: {s}", .{ path, @errorName(err) }) catch null;
+    }
     return err;
 }
 
@@ -140,7 +158,9 @@ pub fn replaceFile(io: std.Io, arena: Allocator, dir: std.Io.Dir, sub_path: []co
                 else => return err,
             };
             permissions = (try dir.statFile(io, target, .{})).permissions;
-        } else permissions = entry.permissions;
+        } else {
+            permissions = entry.permissions;
+        }
     } else |err| switch (err) {
         error.FileNotFound => {},
         else => return err,
@@ -149,7 +169,9 @@ pub fn replaceFile(io: std.Io, arena: Allocator, dir: std.Io.Dir, sub_path: []co
     defer file.deinit(io);
     try file.file.writeStreamingAll(io, data);
     // Set after creation because the creation mode is masked by the umask.
-    if (permissions) |value| try file.file.setPermissions(io, value);
+    if (permissions) |value| {
+        try file.file.setPermissions(io, value);
+    }
     try file.file.sync(io);
     try file.replace(io);
 }
@@ -210,7 +232,9 @@ pub const TestDir = struct {
     }
 
     pub fn write(self: *TestDir, sub: []const u8, data: []const u8) ![]const u8 {
-        if (std.fs.path.dirname(sub)) |parent| try self.tmp.dir.createDirPath(io, parent);
+        if (std.fs.path.dirname(sub)) |parent| {
+            try self.tmp.dir.createDirPath(io, parent);
+        }
         try self.tmp.dir.writeFile(io, .{ .sub_path = sub, .data = data });
         return self.path(sub);
     }
@@ -267,7 +291,9 @@ test "each schema lists the tool's arguments and requires those without a defaul
             try testing.expectEqualStrings(name, key);
             try testing.expect(property.object.get("type") != null);
             try testing.expect(property.object.get("description").?.string.len > 0);
-            if (attrs.defaultValue(FieldType) == null) try required.append(arena, name);
+            if (attrs.defaultValue(FieldType) == null) {
+                try required.append(arena, name);
+            }
         }
         const listed = root.object.get("required").?.array.items;
         try testing.expectEqual(required.items.len, listed.len);
