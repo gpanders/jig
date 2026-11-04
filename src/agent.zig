@@ -125,7 +125,7 @@ pub const Agent = struct {
     /// the reset and the check.
     mutex: std.Io.Mutex = .init,
     stopping: bool = false,
-    thread: ?std.Thread = null,
+    task: ?std.Io.Future(void) = null,
 
     /// Do not move the agent after `init`: the prompt queue points into it.
     pub fn init(
@@ -150,9 +150,9 @@ pub const Agent = struct {
         self.prompts = .init(&self.prompt_buffer);
     }
 
-    /// Starts the thread that runs queued prompts.
+    /// Starts the task that runs queued prompts.
     pub fn start(self: *Agent) !void {
-        self.thread = try std.Thread.spawn(.{}, threadMain, .{self});
+        self.task = try self.io.concurrent(taskMain, .{self});
     }
 
     /// Queues a prompt. Returns false when the queue is full or the agent has
@@ -167,7 +167,7 @@ pub const Agent = struct {
         self.abort.set(self.io);
     }
 
-    /// Stops the thread and frees the prompts that never ran.
+    /// Stops the task and frees the prompts that never ran.
     pub fn stop(self: *Agent) void {
         {
             self.mutex.lockUncancelable(self.io);
@@ -176,8 +176,8 @@ pub const Agent = struct {
             self.abort.set(self.io);
         }
         self.prompts.close(self.io);
-        if (self.thread) |thread| thread.join();
-        self.thread = null;
+        if (self.task) |*task| task.await(self.io);
+        self.task = null;
 
         var prompt: [1][]const u8 = undefined;
         while (self.prompts.getUncancelable(self.io, &prompt, 0)) |got| {
@@ -201,7 +201,7 @@ pub const Agent = struct {
         return true;
     }
 
-    fn threadMain(self: *Agent) void {
+    fn taskMain(self: *Agent) void {
         var running = false;
         var prompt: [1][]const u8 = undefined;
         // Idle only when nothing is queued, so the UI does not flicker between queued prompts.
@@ -428,7 +428,7 @@ const Harness = struct {
     }
 
     fn deinit(self: *Harness) void {
-        // A failed test must not leave the agent thread in a held step.
+        // A failed test must not leave the agent task in a held step.
         self.script.release();
         self.agent.deinit();
         self.script.deinit();

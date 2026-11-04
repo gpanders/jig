@@ -186,9 +186,9 @@ pub const Tui = struct {
         self.dirty = true;
     }
 
-    /// Closes the queue, stops the threads and frees the events nobody read.
+    /// Closes the queue, stops the agent and the timers, and frees the events nobody read.
     pub fn deinit(self: *Tui) void {
-        // The threads wait while the queue is full, so it closes before they are joined.
+        // The agent and the timers wait while the queue is full, so it closes before they stop.
         self.queue.close(error.Closed);
         self.agent_state.deinit();
         self.timers.deinit();
@@ -203,7 +203,7 @@ pub const Tui = struct {
         self.transcript.deinit();
     }
 
-    /// Starts the agent and timer threads.
+    /// Starts the agent and the timers.
     pub fn start(self: *Tui) !void {
         try self.agent_state.start();
         try self.timers.start();
@@ -395,27 +395,20 @@ const Timers = struct {
     armed: std.ArrayList(vxfw.Tick) = .empty,
     mutex: std.Io.Mutex = .init,
     changed: std.Io.Condition = .init,
-    stopping: bool = false,
-    thread: ?std.Thread = null,
+    task: ?std.Io.Future(std.Io.Cancelable!void) = null,
 
     fn init(gpa: std.mem.Allocator, io: std.Io, queue: *Queue) Timers {
         return .{ .gpa = gpa, .io = io, .queue = queue };
     }
 
-    /// Stops the thread. Close the queue first if it can be full.
+    /// Stops the task. Close the queue first if it can be full.
     fn deinit(self: *Timers) void {
-        {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
-            self.stopping = true;
-            self.changed.signal(self.io);
-        }
-        if (self.thread) |thread| thread.join();
+        if (self.task) |*task| task.cancel(self.io) catch {};
         self.armed.deinit(self.gpa);
     }
 
     fn start(self: *Timers) !void {
-        self.thread = try std.Thread.spawn(.{}, threadMain, .{self});
+        self.task = try self.io.concurrent(taskMain, .{self});
     }
 
     fn arm(self: *Timers, tick: vxfw.Tick) !void {
@@ -430,12 +423,12 @@ const Timers = struct {
         self.changed.signal(self.io);
     }
 
-    fn threadMain(self: *Timers) void {
-        self.mutex.lockUncancelable(self.io);
+    fn taskMain(self: *Timers) std.Io.Cancelable!void {
+        try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
-        while (!self.stopping) {
+        while (true) {
             if (self.armed.items.len == 0) {
-                self.changed.waitUncancelable(self.io, &self.mutex);
+                try self.changed.wait(self.io, &self.mutex);
                 continue;
             }
             var first: usize = 0;
@@ -445,13 +438,16 @@ const Timers = struct {
             const due = self.armed.items[first];
             if (std.Io.Timestamp.now(self.io, .awake).durationTo(due.deadline).nanoseconds > 0) {
                 // Wakes early when a timer changes; a spurious wakeup only loops.
-                self.changed.waitTimeout(self.io, &self.mutex, .{ .deadline = .{ .raw = due.deadline, .clock = .awake } }) catch {};
+                self.changed.waitTimeout(self.io, &self.mutex, .{ .deadline = .{ .raw = due.deadline, .clock = .awake } }) catch |err| switch (err) {
+                    error.Canceled => return error.Canceled,
+                    error.Timeout => {},
+                };
                 continue;
             }
             _ = self.armed.swapRemove(first);
             self.mutex.unlock(self.io);
             defer self.mutex.lockUncancelable(self.io);
-            self.queue.push(.{ .tick = due.widget }) catch {};
+            self.queue.push(.{ .tick = due.widget }) catch |err| if (err == error.Canceled) return error.Canceled;
         }
     }
 };
