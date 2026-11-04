@@ -363,15 +363,20 @@ pub fn run(
     try tui.start();
 
     while (true) {
-        // Apply every queued event, then draw once.
+        // Apply the queued events, then draw once. The limit keeps a flood of
+        // events from delaying the frame forever.
         var next: ?Event = try loop.nextEvent();
-        while (next) |event| : (next = try loop.tryEvent()) switch (event) {
-            .winsize => |size| {
-                try vx.resize(gpa, tty.writer(), size);
-                tui.dirty = true;
-            },
-            else => if (!try tui.handle(event, vx.window().width)) return,
-        };
+        var budget: usize = 512;
+        while (next) |event| : (next = if (budget == 0) null else try loop.tryEvent()) {
+            budget -= 1;
+            switch (event) {
+                .winsize => |size| {
+                    try vx.resize(gpa, tty.writer(), size);
+                    tui.dirty = true;
+                },
+                else => if (!try tui.handle(event, vx.window().width)) return,
+            }
+        }
 
         // One redraw when the paste ends instead of one per pasted character.
         if (tui.paste.active or !tui.dirty) continue;
