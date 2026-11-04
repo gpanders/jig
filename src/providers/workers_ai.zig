@@ -32,11 +32,12 @@ pub const WorkersAi = struct {
     gpa: Allocator,
     io: std.Io,
     options: Options,
+    uri: std.Uri,
     client: std.http.Client,
     last_error: std.ArrayList(u8) = .empty,
 
-    pub fn init(gpa: Allocator, io: std.Io, options: Options) WorkersAi {
-        return .{ .gpa = gpa, .io = io, .options = options, .client = .{ .allocator = gpa, .io = io } };
+    pub fn init(gpa: Allocator, io: std.Io, options: Options) std.Uri.ParseError!WorkersAi {
+        return .{ .gpa = gpa, .io = io, .options = options, .uri = try .parse(options.url), .client = .{ .allocator = gpa, .io = io } };
     }
 
     pub fn deinit(self: *WorkersAi) void {
@@ -80,9 +81,8 @@ pub const WorkersAi = struct {
         writeBody(&body.writer, self.options.model, request) catch return error.OutOfMemory;
         const authorization = try std.fmt.allocPrint(self.gpa, "Bearer {s}", .{self.options.token});
         defer self.gpa.free(authorization);
-        const uri = std.Uri.parse(self.options.url) catch return self.fail("bad URL: {s}", .{self.options.url});
 
-        var req = self.client.request(.POST, uri, .{
+        var req = self.client.request(.POST, self.uri, .{
             .redirect_behavior = .unhandled,
             // std does not check a pooled connection before reuse, and the server may have closed it.
             .keep_alive = false,
@@ -613,7 +613,7 @@ const stream_head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconne
 
 /// Streams one request with a user prompt to `url`.
 fn ask(recorder: *Recorder, url: []const u8, abort: *Abort, last_error: *[]const u8) provider.StreamError!provider.Finish {
-    var workers_ai: WorkersAi = .init(testing.allocator, testing.io, .{ .url = url, .token = "secret", .model = "@cf/model" });
+    var workers_ai = WorkersAi.init(testing.allocator, testing.io, .{ .url = url, .token = "secret", .model = "@cf/model" }) catch unreachable;
     defer workers_ai.deinit();
     const client = workers_ai.asProvider();
     const messages = [_]agent.Message{.{ .user = "hi" }};

@@ -78,7 +78,7 @@ pub fn main(init: std.process.Init) !void {
         .workers_ai => |workers_ai| {
             const url = try providers.workers_ai.accountUrl(gpa, workers_ai.account_id);
             defer gpa.free(url);
-            var client: providers.workers_ai.WorkersAi = .init(gpa, io, .{ .url = url, .token = workers_ai.token, .model = workers_ai.id });
+            var client: providers.workers_ai.WorkersAi = try .init(gpa, io, .{ .url = url, .token = workers_ai.token, .model = workers_ai.id });
             defer client.deinit();
             try tui.run(gpa, io, init.minimal.environ, init.environ_map, model.name, client.asProvider(), cwd, prompt);
         },
