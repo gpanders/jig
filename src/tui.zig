@@ -15,7 +15,6 @@ pub const Event = union(enum) {
     key_press: vaxis.Key,
     mouse: vaxis.Mouse,
     winsize: vaxis.Winsize,
-    paste: []const u8,
     paste_start,
     paste_end,
     /// An agent event. The TUI frees it.
@@ -249,7 +248,6 @@ pub const Tui = struct {
                 },
                 else => try self.click(mouse),
             },
-            .paste => |text| try self.editor.insertPaste(text),
             .winsize, .paste_start, .paste_end => {},
             .agent => |update| switch (update) {
                 // The agent reports when it picks work up and when it runs out, so
