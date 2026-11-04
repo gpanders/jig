@@ -5,7 +5,7 @@
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .vaxis = .{
-            .url = "https://github.com/rockorager/libvaxis/archive/refs/heads/main.tar.gz",
+            .url = "https://github.com/rockorager/libvaxis/archive/0620b34e091deaa6f64608922be3814147128dfb.tar.gz",
             .hash = "vaxis-0.6.0-BWNV_LoTDQCQSGhvBbu_-fOf3I2P3TIiGaUzCDniO12E",
         },
     },
