@@ -275,7 +275,10 @@ pub const Agent = struct {
                 break :calls calls;
             };
 
-            if (calls.len == 0) return;
+            if (calls.len == 0) {
+                if (finish == .length) sendNotice(self.gpa, sink, .err, "the reply reached the token limit");
+                return;
+            }
 
             if (finish == .length) {
                 for (calls) |call| try self.recordPlain(call.id, "the output was truncated; re-issue the call", sink);
@@ -708,6 +711,22 @@ test "a reply cut off by the length limit answers its calls without running them
     const messages = harness.request(1).messages;
     try testing.expectEqual(@as(usize, 3), messages.len);
     try testing.expectEqualStrings("call-1", messages[2].tool_result.call_id);
+}
+
+test "a reply cut off by the length limit without calls ends with a notice" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try harness.init(&.{.{ .text = &.{"par"}, .finish = .length }});
+    defer harness.deinit();
+
+    try harness.run("go");
+
+    try testing.expectEqualSlices(Tag, &.{ .run_start, .text_delta, .notice, .run_end }, try harness.log.tags(arena));
+    const notice = harness.log.events.items[2].notice;
+    try testing.expectEqual(NoticeLevel.err, notice.level);
+    try testing.expectEqualStrings("the reply reached the token limit", notice.text);
 }
 
 test "a provider error ends the run with a notice that holds its detail" {
