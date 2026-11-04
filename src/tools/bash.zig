@@ -103,23 +103,25 @@ fn lastLines(text: []const u8, max: usize) []const u8 {
 }
 
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
-    const script = try std.fmt.allocPrint(arena, "exec 2>&1; {s}", .{args.command.value});
-    var child = try std.process.spawn(ctx.io, .{
-        .argv = &.{ "bash", "-c", script },
+    // One pipe for stdout and stderr keeps their order and keeps all child output off the terminal.
+    const fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    const stdout: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
+    defer stdout.close(ctx.io);
+    const write_end: std.Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
+    var child = std.process.spawn(ctx.io, .{
+        .argv = &.{ "bash", "-c", args.command.value },
         .cwd = .{ .path = args.cwd.value },
         .pgid = 0,
         .stdin = .ignore,
-        .stdout = .pipe,
-        .stderr = .inherit,
-    });
+        .stdout = .{ .file = write_end },
+        .stderr = .{ .file = write_end },
+    }) catch |err| {
+        write_end.close(ctx.io);
+        return err;
+    };
+    write_end.close(ctx.io);
     defer if (child.id != null) child.kill(ctx.io);
-
-    // The output is read while the child is waited for, and waiting closes the
-    // child's pipes, so the read end belongs to this function.
-    const stdout = child.stdout.?;
-    child.stdout = null;
     const pid = child.id.?;
-    defer stdout.close(ctx.io);
 
     const start = std.Io.Clock.awake.now(ctx.io);
     var tail: Tail = .{};
@@ -234,14 +236,16 @@ test "bash reports a non-zero exit code as a normal result" {
     _ = try expectStatus(result.text, "[exit code 3, elapsed ");
 }
 
-test "bash merges stderr into the output" {
+test "bash merges stderr into the output in order, including a syntax error on the first line" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
 
-    const result = bash(&dir, "echo out; echo err 1>&2", 10);
-    try testing.expect(!result.is_error);
-    try testing.expect(std.mem.indexOf(u8, result.text, "out\n") != null);
-    try testing.expect(std.mem.indexOf(u8, result.text, "err\n") != null);
+    const merged = bash(&dir, "echo out; echo err 1>&2; echo out2", 10);
+    try testing.expect(!merged.is_error);
+    try testing.expectStringStartsWith(merged.text, "out\nerr\nout2\n[exit code 0, elapsed ");
+
+    const syntax = bash(&dir, "if then", 10);
+    try testing.expect(std.mem.indexOf(u8, syntax.text, "syntax error") != null);
 }
 
 test "bash removes terminal escape sequences from the output" {
