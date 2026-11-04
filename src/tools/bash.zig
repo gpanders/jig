@@ -42,6 +42,8 @@ pub const Killed = enum(u8) { none, timed_out, aborted };
 const Tail = struct {
     buffer: [2 * tools.max_output_bytes]u8 = undefined,
     length: usize = 0,
+    /// Every byte read, including the bytes no longer in the buffer.
+    total: u64 = 0,
 
     fn fill(tail: *Tail, io: std.Io, file: std.Io.File) std.Io.File.Reader.Error!void {
         while (true) {
@@ -50,10 +52,12 @@ const Tail = struct {
                 @memmove(tail.buffer[0..keep.len], keep);
                 tail.length = keep.len;
             }
-            tail.length += file.readStreaming(io, &.{tail.buffer[tail.length..]}) catch |err| switch (err) {
+            const size = file.readStreaming(io, &.{tail.buffer[tail.length..]}) catch |err| switch (err) {
                 error.EndOfStream => return,
                 else => |e| return e,
             };
+            tail.length += size;
+            tail.total += size;
         }
     }
 };
@@ -94,6 +98,19 @@ fn stripEscapes(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
                 i += 1;
             },
         }
+    }
+    return out.items;
+}
+
+/// Keeps the text after the last carriage return of each line, as a terminal shows it.
+fn dropOverwritten(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    if (std.mem.indexOfScalar(u8, text, '\r') == null) return text;
+    var out: std.ArrayList(u8) = try .initCapacity(arena, text.len);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const shown = std.mem.trimEnd(u8, line, "\r");
+        out.appendSliceAssumeCapacity(shown[if (std.mem.lastIndexOfScalar(u8, shown, '\r')) |i| i + 1 else 0..]);
+        if (lines.index != null) out.appendAssumeCapacity('\n');
     }
     return out.items;
 }
@@ -249,14 +266,22 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
         .none => try std.fmt.allocPrint(arena, "[exit code {d}, elapsed {d:.2}s]", .{ code, seconds }),
     };
 
-    var data: []const u8 = tail.buffer[0..tail.length];
-    if (data.len > tools.max_output_bytes) data = data[data.len - tools.max_output_bytes ..];
-    data = try stripEscapes(arena, data);
-    if (data.len > 0 and data[data.len - 1] == '\n') data = data[0 .. data.len - 1];
-    const output = lastLines(data, tools.max_output_lines);
-    const text = if (output.len == 0) status else try std.fmt.allocPrint(arena, "{s}\n{s}", .{ output, status });
+    var data: []const u8 = tail.buffer[tail.length -| tools.max_output_bytes..tail.length];
+    const newline = data.len > 0 and data[data.len - 1] == '\n';
+    if (newline) data = data[0 .. data.len - 1];
+    const kept = lastLines(data, tools.max_output_lines);
+    const omitted = tail.total - kept.len - @intFromBool(newline);
+    const output = try dropOverwritten(arena, try stripEscapes(arena, kept));
+    var text: std.ArrayList(u8) = .empty;
+    if (omitted > 0) {
+        try text.print(arena, "[{d} earlier bytes omitted", .{omitted});
+        if (kept.len < data.len) try text.print(arena, ", last {d} lines kept", .{tools.max_output_lines});
+        try text.appendSlice(arena, "]\n");
+    }
+    if (output.len > 0) try text.print(arena, "{s}\n", .{output});
+    try text.appendSlice(arena, status);
     return .{
-        .text = text,
+        .text = text.items,
         .details = .{
             .exit_code = if (killed == .none) @intCast(code) else null,
             .elapsed_ms = elapsed_ns / std.time.ns_per_ms,
@@ -349,27 +374,38 @@ test "bash removes terminal escape sequences from the output" {
     try testing.expect(std.mem.startsWith(u8, result.text, "red link done\n[exit code 0, elapsed "));
 }
 
-test "bash keeps the tail of a long output" {
+test "bash keeps the last lines of a long output and says how much it dropped" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
 
     const result = bash(&dir, "seq 1 3000", 20);
     try testing.expect(!result.is_error);
     var it = std.mem.splitScalar(u8, result.text, '\n');
+    try testing.expectEqualStrings("[3893 earlier bytes omitted, last 2000 lines kept]", it.next().?);
     try testing.expectEqualStrings("1001", it.next().?);
     try testing.expect(std.mem.indexOf(u8, result.text, "\n3000\n[exit code 0, elapsed ") != null);
 }
 
-test "bash keeps a tail of one long line without newlines" {
+test "bash keeps a tail of one long line without newlines and says how much it dropped" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
 
     const result = bash(&dir, "awk 'BEGIN{for(i=0;i<200000;i++)printf \"x\"}'", 20);
     try testing.expect(!result.is_error);
     _ = try expectStatus(result.text, "[exit code 0, elapsed ");
-    const output = result.text[0..std.mem.lastIndexOfScalar(u8, result.text, '\n').?];
+    const marker = "[148800 earlier bytes omitted]\n";
+    try testing.expectStringStartsWith(result.text, marker);
+    const output = result.text[marker.len..std.mem.lastIndexOfScalar(u8, result.text, '\n').?];
     try testing.expectEqual(tools.max_output_bytes, output.len);
     try testing.expectEqual(output.len, std.mem.countScalar(u8, output, 'x'));
+}
+
+test "bash keeps only the text after the last carriage return of each line" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+
+    const result = bash(&dir, "printf 'a\\rb\\r\\nprogress 10%%\\rprogress 100%%\\nend\\n'", 10);
+    try testing.expectStringStartsWith(result.text, "b\nprogress 100%\nend\n[exit code 0, elapsed ");
 }
 
 test "bash reports a command killed by a signal as 128 plus the signal" {
