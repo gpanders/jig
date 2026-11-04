@@ -35,6 +35,8 @@ pub const Editor = struct {
     cursor: usize = 0,
     /// First visible row when the wrapped text is taller than `max_rows`.
     scroll: usize = 0,
+    /// How the terminal measures the display width of a grapheme.
+    width_method: vaxis.gwidth.Method = .wcwidth,
 
     pub fn init(gpa: std.mem.Allocator) Editor {
         return .{ .gpa = gpa, .arena = std.heap.ArenaAllocator.init(gpa) };
@@ -279,7 +281,7 @@ pub const Editor = struct {
 
     /// Wrapped rows of the buffer at `width` columns.
     pub fn rows(self: *const Editor, arena: std.mem.Allocator, width: usize) ![]Row {
-        return wrap(arena, self.text.items, width);
+        return wrap(arena, self.text.items, width, self.width_method);
     }
 
     /// Visible height, 1 to `max_rows`, keeping the cursor row in view.
@@ -297,21 +299,21 @@ pub const Editor = struct {
     fn moveRow(self: *Editor, arena: std.mem.Allocator, width: usize, delta: i8) !void {
         const wrapped = try self.rows(arena, width);
         const current = rowOf(wrapped, self.cursor);
-        const column = columnsOf(self.text.items[wrapped[current].start..self.cursor]);
+        const column = vaxis.gwidth.gwidth(self.text.items[wrapped[current].start..self.cursor], self.width_method);
         const target: isize = @as(isize, @intCast(current)) + delta;
         if (target < 0 or target >= @as(isize, @intCast(wrapped.len))) return;
         const row = wrapped[@intCast(target)];
-        self.cursor = offsetAtColumn(self.text.items[row.start..row.end], column) + row.start;
+        self.cursor = offsetAtColumn(self.text.items[row.start..row.end], column, self.width_method) + row.start;
     }
 };
 
 /// Wrapped rows of `text` at `width` columns: newlines, spaces, and hard breaks.
-pub fn wrap(arena: std.mem.Allocator, text: []const u8, width: usize) ![]Row {
+pub fn wrap(arena: std.mem.Allocator, text: []const u8, width: usize, method: vaxis.gwidth.Method) ![]Row {
     var list: std.ArrayList(Row) = .empty;
     const columns = @max(width, 1);
     var start: usize = 0;
     while (true) {
-        const limit = rowEnd(text, start, columns);
+        const limit = rowEnd(text, start, columns, method);
         try list.append(arena, .{ .start = start, .end = limit });
         if (limit >= text.len) break;
         start = if (text[limit] == 0x0a) limit + 1 else limit;
@@ -331,21 +333,14 @@ pub fn rowOf(wrapped: []const Row, cursor: usize) usize {
     return index;
 }
 
-fn columnsOf(text: []const u8) usize {
-    var columns: usize = 0;
-    var iter = vaxis.unicode.graphemeIterator(text);
-    while (iter.next()) |grapheme| columns += vaxis.gwidth.gwidth(grapheme.bytes(text), .wcwidth);
-    return columns;
-}
-
 /// Byte offset in `text` whose column is closest to `column` without passing it.
-fn offsetAtColumn(text: []const u8, column: usize) usize {
+fn offsetAtColumn(text: []const u8, column: usize, method: vaxis.gwidth.Method) usize {
     var columns: usize = 0;
     var offset: usize = 0;
     var iter = vaxis.unicode.graphemeIterator(text);
     while (iter.next()) |grapheme| {
         const bytes = grapheme.bytes(text);
-        const width = vaxis.gwidth.gwidth(bytes, .wcwidth);
+        const width = vaxis.gwidth.gwidth(bytes, method);
         if (columns + width > column) return offset;
         columns += width;
         offset += bytes.len;
@@ -355,7 +350,7 @@ fn offsetAtColumn(text: []const u8, column: usize) usize {
 
 /// End of the row that starts at `start`: the next newline, the last space that
 /// fits, or a hard break when a single grapheme is wider than the row.
-fn rowEnd(text: []const u8, start: usize, width: usize) usize {
+fn rowEnd(text: []const u8, start: usize, width: usize, method: vaxis.gwidth.Method) usize {
     var columns: usize = 0;
     var offset = start;
     var break_at: ?usize = null;
@@ -363,7 +358,7 @@ fn rowEnd(text: []const u8, start: usize, width: usize) usize {
     while (iter.next()) |grapheme| {
         const bytes = grapheme.bytes(text[start..]);
         if (std.mem.eql(u8, bytes, "\n")) return offset;
-        const glyph_width = vaxis.gwidth.gwidth(bytes, .wcwidth);
+        const glyph_width = vaxis.gwidth.gwidth(bytes, method);
         if (columns + glyph_width > width) {
             return break_at orelse if (offset == start) offset + bytes.len else offset;
         }

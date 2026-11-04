@@ -163,6 +163,7 @@ pub const View = struct {
 
         const screen = win.screen;
         vxfw.DrawContext.init(screen.width_method);
+        self.prompt.editor.width_method = screen.width_method;
         const surface = try self.widget().draw(.{
             .arena = arena,
             .min = .{},
@@ -662,6 +663,23 @@ test "a twenty line prompt draws eight rows and keeps the transcript height" {
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(10, arena), "l12"));
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(9, arena), "────"));
     try testing.expect(std.mem.indexOf(u8, try draw_state.fixture.row(8, arena), "─") == null);
+}
+
+test "the prompt wraps by the width method of the screen" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var draw_state: Draw = undefined;
+    try draw_state.init(10, 8);
+    defer draw_state.deinit();
+    draw_state.fixture.screen.width_method = .unicode;
+    try draw_state.editor.insert("❤️👩‍🚀👩‍🚀a");
+
+    try draw_state.redraw();
+
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(6, arena), "────"));
+    try testing.expectEqualStrings("a", draw_state.fixture.screen.readCell(6, 7).?.char.grapheme);
 }
 
 test "a screen with more than 65535 cells draws" {
