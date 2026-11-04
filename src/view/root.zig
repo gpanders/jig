@@ -70,7 +70,8 @@ pub const View = struct {
 
     pub fn draw(self: *View, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
         const size = ctx.max.size();
-        var surface = try vxfw.Surface.init(ctx.arena, self.widget(), size);
+        // The screen is cleared before each frame, so the root needs no buffer; vxfw sizes buffers with u16.
+        var surface: vxfw.Surface = .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = &.{} };
         if (size.height < 4 or size.width < 2) return surface;
 
         const prompt_rows: u16 = @intCast(@min(try self.prompt.editor.height(ctx.arena, size.width), size.height - 3));
@@ -171,6 +172,7 @@ pub const View = struct {
                 .height = if (screen.height == 0) 0 else screen.height_pix / screen.height,
             },
         });
+        win.clear();
         win.hideCursor();
         surface.render(win, self.prompt.widget());
         self.last = surface;
@@ -660,4 +662,46 @@ test "a twenty line prompt draws eight rows and keeps the transcript height" {
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(10, arena), "l12"));
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(9, arena), "────"));
     try testing.expect(std.mem.indexOf(u8, try draw_state.fixture.row(8, arena), "─") == null);
+}
+
+test "a screen with more than 65535 cells draws" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var draw_state: Draw = undefined;
+    try draw_state.init(220, 300);
+    defer draw_state.deinit();
+    draw_state.assistant("hello");
+
+    try draw_state.redraw();
+
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "hello"));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(219, arena), "fake · /tmp"));
+}
+
+test "rows that the prompt gives back to the transcript are blank" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var draw_state: Draw = undefined;
+    try draw_state.init(10, 20);
+    defer draw_state.deinit();
+    try draw_state.editor.insert("a");
+    try draw_state.editor.newline();
+    try draw_state.editor.insert("b");
+    try draw_state.editor.newline();
+    try draw_state.editor.insert("c");
+    try draw_state.redraw();
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(5, arena), "a"));
+
+    draw_state.editor.clear();
+    try draw_state.redraw();
+
+    // prompt rows 5-7 shrink to row 7, so rows 4 and 5 are now empty transcript rows
+    const blank: [20]u8 = @splat(' ');
+    for ([_]u16{ 4, 5 }) |line| {
+        try testing.expectEqualStrings(&blank, try draw_state.fixture.row(line, arena));
+    }
 }
