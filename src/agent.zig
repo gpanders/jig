@@ -149,6 +149,7 @@ pub const Agent = struct {
     }
 
     /// Stops both tasks and frees the events and prompts they did not take.
+    /// The sink given to `start` must not block forever meanwhile.
     pub fn stop(self: *Agent) void {
         if (self.task == null) return;
         {
@@ -164,11 +165,6 @@ pub const Agent = struct {
         self.event_task = null;
         self.task = null;
 
-        var event: [1]UiEvent = undefined;
-        while (self.events.getUncancelable(self.io, &event, 0)) |got| {
-            if (got == 0) break;
-            event[0].deinit(self.gpa);
-        } else |_| {}
         var prompt: [1][]const u8 = undefined;
         while (self.prompts.getUncancelable(self.io, &prompt, 0)) |got| {
             if (got == 0) break;
@@ -194,27 +190,34 @@ pub const Agent = struct {
     /// Queues a prompt and takes ownership of it. Sends it back when the
     /// queue has no room.
     fn submit(self: *Agent, prompt: []const u8) void {
-        if (!self.reserve()) return emit(self.gpa, self.ui, .{ .prompt_refused = prompt });
+        switch (self.reserve()) {
+            .reserved => {},
+            .full => return emit(self.gpa, self.ui, .{ .prompt_refused = prompt }),
+            // The UI may not read any more, so a send could block the stop.
+            .stopping => return self.gpa.free(prompt),
+        }
         const copy = self.gpa.dupe(u8, prompt) catch {
             self.unreserve();
             return emit(self.gpa, self.ui, .{ .prompt_refused = prompt });
         };
         // The UI must know the prompt before the task can start it.
-        if (self.ui.send(.{ .prompt_queued = copy })) {
-            // Only a stop makes the put fail: the slot is reserved.
-            if (self.prompts.putOneUncancelable(self.io, prompt)) |_| return else |_| {}
-        } else self.gpa.free(copy);
-        self.unreserve();
-        self.gpa.free(prompt);
+        if (!self.ui.send(.{ .prompt_queued = copy })) {
+            self.gpa.free(copy);
+            self.unreserve();
+            return self.gpa.free(prompt);
+        }
+        // Only a stop makes the put fail: the slot is reserved.
+        self.prompts.putOneUncancelable(self.io, prompt) catch self.gpa.free(prompt);
     }
 
-    /// Takes a slot in the prompt queue, or returns false when none is free.
-    fn reserve(self: *Agent) bool {
+    /// Takes a slot in the prompt queue.
+    fn reserve(self: *Agent) enum { reserved, full, stopping } {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (self.waiting == max_queued) return false;
+        if (self.stopping) return .stopping;
+        if (self.waiting == max_queued) return .full;
         self.waiting += 1;
-        return true;
+        return .reserved;
     }
 
     fn unreserve(self: *Agent) void {
@@ -1043,6 +1046,25 @@ test "an interrupt returns the queued prompts in order and runs none of them" {
     try testing.expectEqual(3, returned.count);
     try testing.expectEqualStrings("second\n\nthird", returned.text);
     try testing.expectEqual(1, harness.script.requests.items.len);
+}
+
+test "submits to an agent whose UI is gone leak nothing" {
+    var script: Scripted = .init(&.{});
+    defer script.deinit();
+    var agent: Agent = .init(testing.allocator, testing.io, testing.environ, script.asProvider(), "system", "model", "/work");
+    defer agent.deinit();
+    try agent.start(.{ .ctx = undefined, .sendFn = refuse, .tryPushFn = refuse });
+
+    for (0..max_queued + 1) |_| {
+        const prompt = try testing.allocator.dupe(u8, "go");
+        if (!agent.sink().send(.{ .submit = prompt })) testing.allocator.free(prompt);
+    }
+    agent.stop();
+    try testing.expectEqual(0, script.requests.items.len);
+}
+
+fn refuse(_: *anyopaque, _: Event) bool {
+    return false;
 }
 
 test "stopping the agent drops the queued prompts" {
