@@ -146,6 +146,8 @@ pub const Tui = struct {
     timers: Timers,
     agent_state: agent.Agent,
     ctx: vxfw.EventContext,
+    /// True when an event changed what the next frame shows.
+    dirty: bool,
 
     pub fn init(
         self: *Tui,
@@ -181,6 +183,7 @@ pub const Tui = struct {
             .redraw = false,
             .quit = false,
         };
+        self.dirty = true;
     }
 
     /// Closes the queue, stops the threads and frees the events nobody read.
@@ -215,6 +218,7 @@ pub const Tui = struct {
     /// Applies one event. Returns false when the user quits. A resize is the
     /// caller's, because it needs the terminal.
     pub fn handle(self: *Tui, event: Event, width: u16) !bool {
+        if (event != .mouse) self.dirty = true;
         // vaxis sends a bracketed paste as paste_start, one key per character and
         // paste_end. Collect it so the paste is one insert and never reaches the
         // key action table, where an Enter inside it would submit the prompt.
@@ -239,8 +243,10 @@ pub const Tui = struct {
             },
             .mouse => |mouse| switch (mouse.button) {
                 // TODO: make scroll size/rate configurable
-                .wheel_up => self.view.scrollUp(3),
-                .wheel_down => self.view.scrollDown(3),
+                .wheel_up, .wheel_down => |button| {
+                    if (button == .wheel_up) self.view.scrollUp(3) else self.view.scrollDown(3);
+                    self.dirty = true;
+                },
                 else => try self.click(mouse),
             },
             .paste => |text| try self.editor.insertPaste(text),
@@ -312,10 +318,12 @@ pub const Tui = struct {
         self.ctx.redraw = false;
         self.ctx.phase = .at_target;
         try target.widget.handleEvent(&self.ctx, .{ .mouse = mouse });
+        if (self.ctx.redraw) self.dirty = true;
         try self.runCommands();
     }
 
     pub fn draw(self: *Tui, win: vaxis.Window) !void {
+        self.dirty = false;
         try self.view.render(win);
     }
 };
@@ -358,12 +366,15 @@ pub fn run(
         // Apply every queued event, then draw once.
         var next: ?Event = try loop.nextEvent();
         while (next) |event| : (next = try loop.tryEvent()) switch (event) {
-            .winsize => |size| try vx.resize(gpa, tty.writer(), size),
+            .winsize => |size| {
+                try vx.resize(gpa, tty.writer(), size);
+                tui.dirty = true;
+            },
             else => if (!try tui.handle(event, vx.window().width)) return,
         };
 
         // One redraw when the paste ends instead of one per pasted character.
-        if (tui.paste.active) continue;
+        if (tui.paste.active or !tui.dirty) continue;
 
         try tui.draw(vx.window());
         try vx.render(tty.writer());
@@ -833,4 +844,63 @@ test "run_start arms the spinner timer" {
         if (event == .tick) break;
     }
     try testing.expect(tui.view.working);
+}
+
+fn appendTool(tui: *Tui) !void {
+    try tui.transcript.items.append(testing.allocator, .{ .tool = .{
+        .id = try testing.allocator.dupe(u8, "call"),
+        .state = .ok,
+        .call = try .init(testing.allocator, &.{.{ .text = "bash" }}),
+        .collapsed = try .init(testing.allocator, &.{.{ .text = "exit 0" }}),
+        .expanded = try .init(testing.allocator, &.{.{ .text = "out" }}),
+    } });
+}
+
+test "a click expands the tool block under the pointer and motion needs no redraw" {
+    var fake: Fake = .{ .io = testing.io, .cwd = "." };
+    var queue: Queue = .init(testing.io);
+    var tui: Tui = undefined;
+    tui.init(testing.allocator, testing.io, &queue, fake.asProvider(), "fake", ".", "system");
+    defer tui.deinit();
+    try appendTool(&tui);
+    var screen: Fixture = undefined;
+    try screen.init(12, 40);
+    defer screen.deinit();
+    try tui.draw(screen.win);
+
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 1, .button = .none, .mods = .{}, .type = .motion } }, 40));
+    try testing.expect(!tui.dirty);
+    try testing.expect(!tui.transcript.items.items[0].tool.open);
+
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 1, .button = .left, .mods = .{}, .type = .press } }, 40));
+    try testing.expect(tui.dirty);
+    try testing.expect(tui.transcript.items.items[0].tool.open);
+}
+
+test "the wheel scrolls the transcript" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fake: Fake = .{ .io = testing.io, .cwd = "." };
+    var queue: Queue = .init(testing.io);
+    var tui: Tui = undefined;
+    tui.init(testing.allocator, testing.io, &queue, fake.asProvider(), "fake", ".", "system");
+    defer tui.deinit();
+    const lines = "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15";
+    try tui.transcript.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, lines)) });
+    var screen: Fixture = undefined;
+    try screen.init(12, 40);
+    defer screen.deinit();
+    // The transcript shows eight rows above the prompt.
+    try tui.draw(screen.win);
+    try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "8 "));
+
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 1, .button = .wheel_up, .mods = .{}, .type = .press } }, 40));
+    try testing.expect(tui.dirty);
+    try tui.draw(screen.win);
+    try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "5 "));
+
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 1, .button = .wheel_down, .mods = .{}, .type = .press } }, 40));
+    try tui.draw(screen.win);
+    try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "8 "));
 }
