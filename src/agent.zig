@@ -8,6 +8,7 @@ const Block = protocol.core.Block;
 const Event = protocol.core.Event;
 const NoticeLevel = protocol.core.NoticeLevel;
 const Sink = protocol.Sink(Event);
+const UiEvent = protocol.ui.Event;
 
 pub const ToolCall = struct {
     id: []const u8,
@@ -74,82 +75,88 @@ pub const Agent = struct {
     system_prompt: []const u8,
     history: std.ArrayList(Message) = .empty,
     abort: Abort = .{},
-    prompts: std.Io.Queue([]const u8),
-    prompt_buffer: [max_queued][]const u8,
-    /// Prompts that `trySubmit` put in and the task has not taken yet.
+    prompts: std.Io.Queue([]const u8) = undefined,
+    prompt_buffer: [max_queued][]const u8 = undefined,
+    /// Prompts that have a slot in the prompt queue and the task has not taken yet.
     waiting: usize = 0,
+    events: std.Io.Queue(UiEvent) = undefined,
+    event_buffer: [16]UiEvent = undefined,
     /// Guards `stopping`, `waiting`, the abort reset and the prompt queue, so
-    /// a stop cannot fall between the reset and the check, and two submitters
-    /// cannot take the same free slot.
+    /// a stop cannot fall between the reset and the check.
     mutex: std.Io.Mutex = .init,
     stopping: bool = false,
-    sink: Sink = undefined,
+    ui: Sink = undefined,
     task: ?std.Io.Future(void) = null,
+    event_task: ?std.Io.Future(void) = null,
 
-    /// Do not move the agent after `init`: the prompt queue points into it.
     pub fn init(
-        self: *Agent,
         gpa: std.mem.Allocator,
         io: std.Io,
         environ: std.process.Environ,
         streamer: provider.Provider,
         system_prompt: []const u8,
-    ) void {
-        self.* = .{
+    ) Agent {
+        return .{
             .gpa = gpa,
             .io = io,
             .environ = environ,
             .provider = streamer,
             .system_prompt = system_prompt,
-            .prompts = undefined,
-            .prompt_buffer = undefined,
         };
+    }
+
+    /// Starts reading the events that arrive through `sink()` and running the
+    /// prompts they submit. Sends its own events to `ui`. Do not move the
+    /// agent after this.
+    pub fn start(self: *Agent, ui: Sink) !void {
+        self.ui = ui;
         self.prompts = .init(&self.prompt_buffer);
-    }
-
-    /// Starts the task that runs queued prompts and sends its events to `sink`.
-    pub fn start(self: *Agent, sink: Sink) !void {
-        self.sink = sink;
+        self.events = .init(&self.event_buffer);
         self.task = try self.io.concurrent(taskMain, .{self});
+        errdefer self.stop();
+        self.event_task = try self.io.concurrent(eventMain, .{self});
     }
 
-    /// Queues a prompt and sends `prompt_queued` without blocking. Call it
-    /// after `start`. Returns false when the prompt queue or the sink has no
-    /// room or the agent has stopped; the caller keeps ownership of the
-    /// string in that case.
-    pub fn trySubmit(self: *Agent, prompt: []const u8) bool {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        if (self.stopping or self.waiting == max_queued) return false;
-        const copy = self.gpa.dupe(u8, prompt) catch return false;
-        if (!self.sink.tryPush(.{ .prompt_queued = copy })) {
-            self.gpa.free(copy);
+    /// Where a UI sends its events. Valid after `start`.
+    pub fn sink(self: *Agent) protocol.Sink(UiEvent) {
+        return .{ .ctx = self, .sendFn = sendEvent, .tryPushFn = tryPushEvent };
+    }
+
+    fn sendEvent(ctx: *anyopaque, event: UiEvent) bool {
+        const self: *Agent = @ptrCast(@alignCast(ctx));
+        self.events.putOne(self.io, event) catch |err| {
+            if (err == error.Canceled) self.io.recancel();
             return false;
-        }
-        // Only the task takes prompts out, so the room checked above is still there.
-        self.prompts.putOneUncancelable(self.io, prompt) catch unreachable;
-        self.waiting += 1;
+        };
         return true;
     }
 
-    /// Asks the running prompt to stop. The prompts queued behind it go back
-    /// to the UI.
-    pub fn interrupt(self: *Agent) void {
-        self.abort.set(self.io);
+    fn tryPushEvent(ctx: *anyopaque, event: UiEvent) bool {
+        const self: *Agent = @ptrCast(@alignCast(ctx));
+        return (self.events.putUncancelable(self.io, &.{event}, 0) catch 0) == 1;
     }
 
-    /// Stops the task and frees the prompts that never ran.
+    /// Stops both tasks and frees the events and prompts they did not take.
     pub fn stop(self: *Agent) void {
+        if (self.task == null) return;
         {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             self.stopping = true;
             self.abort.set(self.io);
         }
+        self.events.close(self.io);
         self.prompts.close(self.io);
-        if (self.task) |*task| task.await(self.io);
+        if (self.event_task) |*task| task.await(self.io);
+        self.task.?.await(self.io);
+        self.event_task = null;
         self.task = null;
 
+        var event: [1]UiEvent = undefined;
+        while (self.events.getUncancelable(self.io, &event, 0)) |got| {
+            if (got == 0) break;
+            event[0].deinit(self.gpa);
+        } else |_| {}
         var prompt: [1][]const u8 = undefined;
         while (self.prompts.getUncancelable(self.io, &prompt, 0)) |got| {
             if (got == 0) break;
@@ -161,6 +168,47 @@ pub const Agent = struct {
         self.stop();
         for (self.history.items) |message| message.deinit(self.gpa);
         self.history.deinit(self.gpa);
+    }
+
+    fn eventMain(self: *Agent) void {
+        var event: [1]UiEvent = undefined;
+        while (self.events.getUncancelable(self.io, &event, 1)) |_| switch (event[0]) {
+            .submit => |prompt| self.submit(prompt),
+            // The prompts queued behind the running one go back to the UI.
+            .interrupt => self.abort.set(self.io),
+        } else |_| {}
+    }
+
+    /// Queues a prompt and takes ownership of it. Sends it back when the
+    /// queue has no room.
+    fn submit(self: *Agent, prompt: []const u8) void {
+        if (!self.reserve()) return emit(self.gpa, self.ui, .{ .prompt_refused = prompt });
+        const copy = self.gpa.dupe(u8, prompt) catch {
+            self.unreserve();
+            return emit(self.gpa, self.ui, .{ .prompt_refused = prompt });
+        };
+        // The UI must know the prompt before the task can start it.
+        if (self.ui.send(.{ .prompt_queued = copy })) {
+            // Only a stop makes the put fail: the slot is reserved.
+            if (self.prompts.putOneUncancelable(self.io, prompt)) |_| return else |_| {}
+        } else self.gpa.free(copy);
+        self.unreserve();
+        self.gpa.free(prompt);
+    }
+
+    /// Takes a slot in the prompt queue, or returns false when none is free.
+    fn reserve(self: *Agent) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.waiting == max_queued) return false;
+        self.waiting += 1;
+        return true;
+    }
+
+    fn unreserve(self: *Agent) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.waiting -= 1;
     }
 
     /// Clears the abort for the next prompt. Returns false once the agent stops.
@@ -195,20 +243,20 @@ pub const Agent = struct {
             kept += 1;
         }
         const text = std.mem.join(self.gpa, "\n\n", parts[0..kept]) catch text: {
-            sendNotice(self.gpa, self.sink, .err, "out of memory; the queued prompts were lost");
+            sendNotice(self.gpa, self.ui, .err, "out of memory; the queued prompts were lost");
             break :text "";
         };
-        emit(self.gpa, self.sink, .{ .prompts_returned = .{ .count = count, .text = text } });
+        emit(self.gpa, self.ui, .{ .prompts_returned = .{ .count = count, .text = text } });
     }
 
     fn taskMain(self: *Agent) void {
-        const sink = self.sink;
+        const ui = self.ui;
         var running = false;
         var prompt: [1][]const u8 = undefined;
         // Idle only when nothing is queued, so the UI does not flicker between queued prompts.
         while (self.prompts.getUncancelable(self.io, &prompt, @intFromBool(!running))) |got| {
             if (got == 0) {
-                emit(self.gpa, sink, .run_end);
+                emit(self.gpa, ui, .run_end);
                 running = false;
                 continue;
             }
@@ -220,18 +268,18 @@ pub const Agent = struct {
             }
             // The UI allows an interrupt after run_start, so the reset comes first.
             if (!running) {
-                emit(self.gpa, sink, .run_start);
+                emit(self.gpa, ui, .run_start);
                 running = true;
             }
-            emit(self.gpa, sink, .prompt_start);
-            self.runInner(prompt[0], sink) catch |err| sendNotice(self.gpa, sink, .err, @errorName(err));
+            emit(self.gpa, ui, .prompt_start);
+            self.runInner(prompt[0], ui) catch |err| sendNotice(self.gpa, ui, .err, @errorName(err));
             self.returnQueued();
         } else |_| {}
-        if (running) emit(self.gpa, sink, .run_end);
+        if (running) emit(self.gpa, ui, .run_end);
     }
 
     /// Runs one prompt and takes ownership of it.
-    fn runInner(self: *Agent, prompt: []const u8, sink: Sink) !void {
+    fn runInner(self: *Agent, prompt: []const u8, ui: Sink) !void {
         self.history.append(self.gpa, .{ .user = prompt }) catch |err| {
             self.gpa.free(prompt);
             return err;
@@ -240,12 +288,12 @@ pub const Agent = struct {
         var requests: usize = 0;
         while (true) {
             if (requests == max_requests) {
-                sendNotice(self.gpa, sink, .err, "request limit reached, the run ended");
+                sendNotice(self.gpa, ui, .err, "request limit reached, the run ended");
                 return;
             }
             requests += 1;
 
-            var stream: Stream = .{ .gpa = self.gpa, .sink = sink };
+            var stream: Stream = .{ .gpa = self.gpa, .sink = ui };
             defer stream.deinit();
             const finish = self.provider.stream(
                 .{ .system = self.system_prompt, .messages = self.history.items, .tools = &tools.definitions },
@@ -253,18 +301,18 @@ pub const Agent = struct {
                 &self.abort,
             ) catch |err| {
                 if (self.abort.isSet()) {
-                    sendNotice(self.gpa, sink, .interrupted, "interrupted");
+                    sendNotice(self.gpa, ui, .interrupted, "interrupted");
                     return;
                 }
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 const detail = self.provider.last_error(self.provider.ctx);
-                sendNotice(self.gpa, sink, .err, if (detail.len == 0) "provider error" else detail);
+                sendNotice(self.gpa, ui, .err, if (detail.len == 0) "provider error" else detail);
                 return;
             };
 
             // A partial answer is not part of the history: it may hold incomplete tool calls.
             if (self.abort.isSet()) {
-                sendNotice(self.gpa, sink, .interrupted, "interrupted");
+                sendNotice(self.gpa, ui, .interrupted, "interrupted");
                 return;
             }
             if (stream.out_of_memory) return error.OutOfMemory;
@@ -279,49 +327,49 @@ pub const Agent = struct {
             };
 
             if (calls.len == 0) {
-                if (finish == .length) sendNotice(self.gpa, sink, .err, "the reply reached the token limit");
+                if (finish == .length) sendNotice(self.gpa, ui, .err, "the reply reached the token limit");
                 return;
             }
 
             if (finish == .length) {
-                for (calls) |call| try self.recordPlain(call.id, "the output was truncated; re-issue the call", sink);
+                for (calls) |call| try self.recordPlain(call.id, "the output was truncated; re-issue the call", ui);
                 continue;
             }
 
             for (calls, 0..) |call, index| {
                 // The flag can be set between two calls, so it is checked before each one.
                 if (self.abort.isSet()) {
-                    try self.skipRemaining(calls[index..], sink);
-                    sendNotice(self.gpa, sink, .interrupted, "interrupted");
+                    try self.skipRemaining(calls[index..], ui);
+                    sendNotice(self.gpa, ui, .interrupted, "interrupted");
                     return;
                 }
                 var arena_state = std.heap.ArenaAllocator.init(self.gpa);
                 defer arena_state.deinit();
                 const result = tools.execute(.{ .io = self.io, .environ = self.environ, .abort = &self.abort }, arena_state.allocator(), call.name, call.args_json);
                 // A tool reports an interrupt in its own result, and work it finished still happened.
-                try self.recordResult(call.id, result, sink);
+                try self.recordResult(call.id, result, ui);
                 if (self.abort.isSet()) {
-                    try self.skipRemaining(calls[index + 1 ..], sink);
-                    sendNotice(self.gpa, sink, .interrupted, "interrupted");
+                    try self.skipRemaining(calls[index + 1 ..], ui);
+                    sendNotice(self.gpa, ui, .interrupted, "interrupted");
                     return;
                 }
             }
         }
     }
 
-    fn skipRemaining(self: *Agent, calls: []const ToolCall, sink: Sink) !void {
+    fn skipRemaining(self: *Agent, calls: []const ToolCall, ui: Sink) !void {
         const skip = "not run: aborted by user";
-        for (calls) |call| try self.recordPlain(call.id, skip, sink);
+        for (calls) |call| try self.recordPlain(call.id, skip, ui);
     }
 
     /// Records a failed result that the agent wrote itself.
-    fn recordPlain(self: *Agent, call_id: []const u8, text: []const u8, sink: Sink) !void {
+    fn recordPlain(self: *Agent, call_id: []const u8, text: []const u8, ui: Sink) !void {
         var arena_state = std.heap.ArenaAllocator.init(self.gpa);
         defer arena_state.deinit();
-        try self.recordResult(call_id, tools.plainResult(arena_state.allocator(), text, true), sink);
+        try self.recordResult(call_id, tools.plainResult(arena_state.allocator(), text, true), ui);
     }
 
-    fn recordResult(self: *Agent, call_id: []const u8, result: tools.Result, sink: Sink) !void {
+    fn recordResult(self: *Agent, call_id: []const u8, result: tools.Result, ui: Sink) !void {
         try self.history.ensureUnusedCapacity(self.gpa, 1);
         const id = try self.gpa.dupe(u8, call_id);
         errdefer self.gpa.free(id);
@@ -332,7 +380,7 @@ pub const Agent = struct {
             try std.fmt.allocPrint(self.gpa, "{f}", .{std.unicode.fmtUtf8(result.text)});
         self.history.appendAssumeCapacity(.{ .tool_result = .{ .call_id = id, .text = text } });
         // A call without a result breaks every later request, so a failure here only hides the result from the UI.
-        showResult(self.gpa, sink, call_id, result) catch {};
+        showResult(self.gpa, ui, call_id, result) catch {};
     }
 };
 
@@ -413,7 +461,7 @@ const Stream = struct {
 const testing = std.testing;
 const helpers = @import("testing.zig");
 const Scripted = helpers.Scripted;
-const EventLog = helpers.EventLog;
+const EventLog = helpers.EventLog(Event);
 const toolCall = helpers.toolCall;
 
 /// A started agent with a scripted provider and an event log. Do not move it
@@ -424,9 +472,9 @@ const Harness = struct {
     agent: Agent,
 
     fn init(self: *Harness, steps: []const Scripted.Step) !void {
-        self.log.init();
+        self.log = .{};
         self.script = .init(steps);
-        self.agent.init(testing.allocator, testing.io, testing.environ, self.script.asProvider(), "system");
+        self.agent = .init(testing.allocator, testing.io, testing.environ, self.script.asProvider(), "system");
         try self.agent.start(self.log.sink());
     }
 
@@ -442,8 +490,30 @@ const Harness = struct {
     fn run(self: *Harness, prompt: []const u8) !void {
         self.log.collect();
         const ends = self.log.count(.run_end);
-        try helpers.submit(&self.agent, prompt);
+        try self.submit(prompt);
         try self.log.waitFor(.run_end, ends + 1);
+    }
+
+    /// Submits a prompt and waits until the agent reports it queued.
+    fn submit(self: *Harness, prompt: []const u8) !void {
+        self.log.collect();
+        const queued = self.log.count(.prompt_queued);
+        try self.send(prompt);
+        try self.log.waitFor(.prompt_queued, queued + 1);
+    }
+
+    fn send(self: *Harness, prompt: []const u8) !void {
+        const copy = try testing.allocator.dupe(u8, prompt);
+        if (!self.agent.sink().send(.{ .submit = copy })) {
+            testing.allocator.free(copy);
+            return error.Closed;
+        }
+    }
+
+    /// Interrupts the agent and waits until the running prompt sees it.
+    fn interrupt(self: *Harness) !void {
+        if (!self.agent.sink().send(.interrupt)) return error.Closed;
+        if (!self.agent.abort.wait(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } })) return error.Timeout;
     }
 
     fn request(self: *Harness, index: usize) Scripted.Request {
@@ -665,16 +735,14 @@ test "a failed allocation ends the run with the error or keeps the whole reply, 
     while (true) : (fail_index += 1) {
         var failing: OneFailure = .{ .fail_index = fail_index };
         const gpa = failing.allocator();
-        var log: EventLog = undefined;
-        log.init();
+        var log: EventLog = .{};
         defer log.deinit();
         var script: Scripted = .init(&.{
             .{ .text = &.{ "a", "b" }, .calls = &.{toolCall("call-1", "nope", "{}")}, .finish = .tool_calls },
             .{ .text = &.{"done"} },
         });
         defer script.deinit();
-        var agent: Agent = undefined;
-        agent.init(gpa, testing.io, testing.environ, script.asProvider(), "system");
+        var agent: Agent = .init(gpa, testing.io, testing.environ, script.asProvider(), "system");
         defer agent.deinit();
 
         const prompt = gpa.dupe(u8, "go") catch continue;
@@ -775,9 +843,9 @@ test "an interrupt while streaming keeps the partial answer out of the history" 
     });
     defer harness.deinit();
 
-    try helpers.submit(&harness.agent, "first");
+    try harness.submit("first");
     try harness.log.waitFor(.text_delta, 1);
-    harness.agent.interrupt();
+    try harness.interrupt();
     try harness.log.waitFor(.run_end, 1);
 
     try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .run_start, .prompt_start, .text_delta, .notice, .run_end }, try harness.log.tags(arena));
@@ -802,9 +870,9 @@ test "an interrupt that the provider does not report drops the reply and its cal
     });
     defer harness.deinit();
 
-    try helpers.submit(&harness.agent, "first");
+    try harness.submit("first");
     try harness.log.waitFor(.tool_call, 1);
-    harness.agent.interrupt();
+    try harness.interrupt();
     harness.script.release();
     try harness.log.waitFor(.run_end, 1);
 
@@ -835,9 +903,9 @@ test "an interrupt during a tool call keeps its own result and skips the calls a
     defer harness.deinit();
 
     const started = std.Io.Timestamp.now(testing.io, .awake);
-    try helpers.submit(&harness.agent, "go");
+    try harness.submit("go");
     try waitForLine(dir.tmp.dir, "started");
-    harness.agent.interrupt();
+    try harness.interrupt();
     try harness.log.waitFor(.run_end, 1);
     try testing.expect(started.untilNow(testing.io, .awake).nanoseconds < 10 * std.time.ns_per_s);
 
@@ -893,9 +961,9 @@ test "a prompt queued during a run is reported and runs next in the same busy pe
     });
     defer harness.deinit();
 
-    try helpers.submit(&harness.agent, "first");
+    try harness.submit("first");
     try harness.log.waitFor(.text_delta, 1);
-    try helpers.submit(&harness.agent, "second");
+    try harness.submit("second");
     harness.script.release();
     try harness.log.waitFor(.run_end, 1);
 
@@ -907,18 +975,42 @@ test "a prompt queued during a run is reported and runs next in the same busy pe
     }, harness.request(1).messages);
 }
 
-test "a full queue refuses a prompt and stopping frees the queued ones" {
+test "a full queue sends a prompt back and stopping frees the queued ones" {
     var harness: Harness = undefined;
     try harness.init(&.{.{ .text = &.{"a"}, .hold = true }});
     defer harness.deinit();
-    try helpers.submit(&harness.agent, "running");
+    try harness.submit("running");
     try harness.log.waitFor(.text_delta, 1);
 
-    var queued: usize = 0;
-    while (helpers.submit(&harness.agent, "queued")) : (queued += 1) {} else |err| try testing.expectEqual(error.QueueFull, err);
-    try testing.expectEqual(max_queued, queued);
-    harness.log.collect();
+    for (0..max_queued) |_| try harness.submit("queued");
+    try harness.send("refused");
+    try harness.log.waitFor(.prompt_refused, 1);
     try testing.expectEqual(max_queued + 1, harness.log.count(.prompt_queued));
+    const events = harness.log.events.items;
+    try testing.expectEqualStrings("refused", events[events.len - 1].prompt_refused);
+}
+
+test "an interrupt returns the queued prompts in order and runs none of them" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try harness.init(&.{.{ .text = &.{"par"}, .wait_for_abort = true }});
+    defer harness.deinit();
+
+    try harness.submit("first");
+    try harness.log.waitFor(.text_delta, 1);
+    try harness.submit("second");
+    try harness.submit("  ");
+    try harness.submit("third");
+    try harness.interrupt();
+    try harness.log.waitFor(.run_end, 1);
+
+    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .run_start, .prompt_start, .text_delta, .prompt_queued, .prompt_queued, .prompt_queued, .notice, .prompts_returned, .run_end }, try harness.log.tags(arena));
+    const returned = harness.log.events.items[8].prompts_returned;
+    try testing.expectEqual(3, returned.count);
+    try testing.expectEqualStrings("second\n\nthird", returned.text);
+    try testing.expectEqual(1, harness.script.requests.items.len);
 }
 
 test "stopping the agent drops the queued prompts" {
@@ -926,8 +1018,8 @@ test "stopping the agent drops the queued prompts" {
     try harness.init(&.{.{ .text = &.{"a"}, .wait_for_abort = true }});
     defer harness.deinit();
 
-    try helpers.submit(&harness.agent, "first");
-    try helpers.submit(&harness.agent, "second");
+    try harness.submit("first");
+    try harness.submit("second");
     try harness.log.waitFor(.text_delta, 1);
     harness.agent.stop();
     try testing.expectEqual(@as(usize, 1), harness.script.requests.items.len);
@@ -938,7 +1030,7 @@ test "stopping the agent during a run ends the run" {
     try harness.init(&.{.{ .text = &.{"par"}, .wait_for_abort = true }});
     defer harness.deinit();
 
-    try helpers.submit(&harness.agent, "go");
+    try harness.submit("go");
     try harness.log.waitFor(.text_delta, 1);
     harness.agent.stop();
     try harness.log.waitFor(.run_end, 1);

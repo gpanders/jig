@@ -92,10 +92,19 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn runAgent(init: std.process.Init, model: []const u8, provider: Provider, cwd: []const u8, system: []const u8) !void {
-    var core: agent.Agent = undefined;
-    core.init(init.gpa, init.io, init.minimal.environ, provider, system);
+    var core: agent.Agent = .init(init.gpa, init.io, init.minimal.environ, provider, system);
     defer core.deinit();
-    try tui.run(init.gpa, init.io, init.environ_map, model, &core, cwd);
+
+    var ui: tui.Tui = .init(init.gpa, init.io);
+    defer ui.deinit();
+    ui.view.model = model;
+    ui.view.cwd = cwd;
+    try ui.open(init.environ_map);
+    defer ui.close();
+
+    try core.start(ui.sink());
+    defer core.stop();
+    try ui.run(core.sink());
 }
 
 test {
@@ -119,6 +128,9 @@ test {
 }
 
 const testing = std.testing;
+const tools = @import("tools.zig");
+const Watchdog = @import("testing.zig").Watchdog;
+const Fixture = @import("view/testing.zig").Fixture;
 
 fn environment(gpa: std.mem.Allocator, entries: []const [2][]const u8) !std.process.Environ.Map {
     var map: std.process.Environ.Map = .init(gpa);
@@ -176,4 +188,64 @@ test "the API token wins over the auth token" {
     });
     defer map.deinit();
     try testing.expectEqualStrings("api", (try configure(&.{"jig"}, map)).kind.workers_ai.token);
+}
+
+test "the tools prompt shows every tool call as done and then the answer" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+
+    var fake: providers.fake.Fake = .{ .io = testing.io, .cwd = dir.root };
+    var core: agent.Agent = .init(testing.allocator, testing.io, testing.environ, fake.asProvider(), "system");
+    defer core.deinit();
+    var ui: tui.Tui = .init(testing.allocator, testing.io);
+    defer ui.deinit();
+    try core.start(ui.sink());
+    defer core.stop();
+    ui.core = core.sink();
+
+    try ui.editor.insert("tools");
+    try testing.expect(try ui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }, 80));
+    {
+        var watchdog: Watchdog(tui.Queue) = try .start(&ui.loop.queue);
+        defer watchdog.stop();
+        while (true) {
+            _ = try ui.handle(try ui.loop.queue.pop(), 80);
+            const items = ui.transcript.items.items;
+            const last = if (items.len > 0) items[items.len - 1] else null;
+            const answered = last != null and last.? == .assistant and std.mem.eql(u8, last.?.assistant.items, "done");
+            if (answered and !ui.view.working) break;
+        }
+    }
+    try testing.expectEqualStrings("ho", try dir.read("fake.txt"));
+
+    var screen: Fixture = undefined;
+    try screen.init(40, 240);
+    defer screen.deinit();
+    try ui.draw(screen.win);
+
+    const user_bg = 8;
+    const ok_bg = 2;
+    const expected = [_]struct { prefix: []const u8, bg: ?u8 }{
+        .{ .prefix = " tools ", .bg = user_bg },
+        .{ .prefix = "running the tools ", .bg = null },
+        .{ .prefix = " write ", .bg = ok_bg },
+        .{ .prefix = " read ", .bg = ok_bg },
+        .{ .prefix = " 1 file(s), 1 lines ", .bg = ok_bg },
+        .{ .prefix = " edit ", .bg = ok_bg },
+        .{ .prefix = " bash cat fake.txt ", .bg = ok_bg },
+        .{ .prefix = " exit 0, ", .bg = ok_bg },
+        .{ .prefix = "done ", .bg = null },
+    };
+    var found: usize = 0;
+    var line: u16 = 0;
+    while (line < screen.win.height and found < expected.len) : (line += 1) {
+        const want = expected[found];
+        if (!std.mem.startsWith(u8, try screen.row(line, arena), want.prefix)) continue;
+        if (want.bg) |bg| try testing.expectEqual(vaxis.Color{ .index = bg }, screen.style(0, line).bg);
+        found += 1;
+    }
+    try testing.expectEqual(expected.len, found);
 }

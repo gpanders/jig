@@ -18,6 +18,8 @@ pub const core = struct {
         notice: struct { level: NoticeLevel, text: []const u8 },
         /// A prompt waits to run, after the prompts queued before it.
         prompt_queued: []const u8,
+        /// The core had no room for a submitted prompt. Holds its text.
+        prompt_refused: []const u8,
         /// The first queued prompt started running.
         prompt_start,
         /// An interrupt took the first `count` queued prompts off the queue. `text`
@@ -43,7 +45,7 @@ pub const core = struct {
                     result.expanded.deinit(gpa);
                 },
                 .notice => |notice| gpa.free(notice.text),
-                .prompt_queued => |text| gpa.free(text),
+                .prompt_queued, .prompt_refused => |text| gpa.free(text),
                 .prompts_returned => |returned| gpa.free(returned.text),
                 .prompt_start, .run_start, .run_end => {},
             }

@@ -1,5 +1,5 @@
-//! Test helpers: a scripted provider that keeps every request, and an event log
-//! that waits for agent events.
+//! Test helpers: a scripted provider that keeps every request, an event log
+//! that waits for events, and a watchdog for queues.
 
 const std = @import("std");
 
@@ -123,102 +123,114 @@ pub const Scripted = struct {
     }
 };
 
-/// Receives agent events and keeps them in arrival order. The test thread reads
-/// `events`, which `collect` fills. Do not move it after `init`.
-pub const EventLog = struct {
-    mutex: std.Io.Mutex = .init,
-    incoming: std.ArrayList(protocol.core.Event) = .empty,
-    events: std.ArrayList(protocol.core.Event) = .empty,
-    arrived: std.Io.Event = .unset,
+/// Receives events and keeps them in arrival order. The test thread reads
+/// `events`, which `collect` fills. Do not move it after the first event.
+pub fn EventLog(comptime T: type) type {
+    return struct {
+        const Self = @This();
 
-    pub const Tag = std.meta.Tag(protocol.core.Event);
+        mutex: std.Io.Mutex = .init,
+        incoming: std.ArrayList(T) = .empty,
+        events: std.ArrayList(T) = .empty,
+        arrived: std.Io.Event = .unset,
 
-    pub fn init(self: *EventLog) void {
-        self.* = .{};
-    }
+        pub const Tag = std.meta.Tag(T);
 
-    pub fn deinit(self: *EventLog) void {
-        self.collect();
-        for (self.events.items) |event| event.deinit(std.testing.allocator);
-        self.events.deinit(std.testing.allocator);
-        self.incoming.deinit(std.testing.allocator);
-    }
-
-    pub fn sink(self: *EventLog) protocol.Sink(protocol.core.Event) {
-        return .{ .ctx = self, .sendFn = send, .tryPushFn = send };
-    }
-
-    /// Waits until `count` events with `tag` have arrived in total.
-    pub fn waitFor(self: *EventLog, tag: Tag, wanted: usize) error{Timeout}!void {
-        const deadline = event_timeout.toDeadline(io);
-        while (true) {
-            // Reset before collecting so an event that arrives after the collect is not missed.
-            self.arrived.reset();
+        pub fn deinit(self: *Self) void {
             self.collect();
-            if (self.count(tag) >= wanted) return;
-            self.arrived.waitTimeout(io, deadline) catch |err| switch (err) {
-                // A spurious wakeup also reports a timeout.
-                error.Timeout => if (expired(io, deadline)) return error.Timeout,
-                error.Canceled => unreachable,
-            };
+            for (self.events.items) |event| event.deinit(std.testing.allocator);
+            self.events.deinit(std.testing.allocator);
+            self.incoming.deinit(std.testing.allocator);
         }
-    }
 
-    pub fn count(self: *const EventLog, tag: Tag) usize {
-        var total: usize = 0;
-        for (self.events.items) |event| total += @intFromBool(event == tag);
-        return total;
-    }
+        pub fn sink(self: *Self) protocol.Sink(T) {
+            return .{ .ctx = self, .sendFn = send, .tryPushFn = send };
+        }
 
-    /// The tags of every event so far, in arrival order.
-    pub fn tags(self: *const EventLog, arena: std.mem.Allocator) error{OutOfMemory}![]const Tag {
-        const out = try arena.alloc(Tag, self.events.items.len);
-        for (self.events.items, out) |event, *tag| tag.* = event;
-        return out;
-    }
+        /// Waits until `count` events with `tag` have arrived in total.
+        pub fn waitFor(self: *Self, tag: Tag, wanted: usize) error{Timeout}!void {
+            const deadline = event_timeout.toDeadline(io);
+            while (true) {
+                // Reset before collecting so an event that arrives after the collect is not missed.
+                self.arrived.reset();
+                self.collect();
+                if (self.count(tag) >= wanted) return;
+                self.arrived.waitTimeout(io, deadline) catch |err| switch (err) {
+                    // A spurious wakeup also reports a timeout.
+                    error.Timeout => if (expired(io, deadline)) return error.Timeout,
+                    error.Canceled => unreachable,
+                };
+            }
+        }
 
-    /// Every text delta so far, joined.
-    pub fn text(self: *const EventLog, arena: std.mem.Allocator) error{OutOfMemory}![]const u8 {
-        var out: std.ArrayList(u8) = .empty;
-        for (self.events.items) |event| switch (event) {
-            .text_delta => |delta| try out.appendSlice(arena, delta),
-            else => {},
-        };
-        return out.items;
-    }
+        pub fn count(self: *const Self, tag: Tag) usize {
+            var total: usize = 0;
+            for (self.events.items) |event| total += @intFromBool(event == tag);
+            return total;
+        }
 
-    /// Takes the events that arrived since the last collect.
-    pub fn collect(self: *EventLog) void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        self.events.appendSlice(std.testing.allocator, self.incoming.items) catch {
-            for (self.incoming.items) |event| event.deinit(std.testing.allocator);
-        };
-        self.incoming.clearRetainingCapacity();
-    }
+        /// The tags of every event so far, in arrival order.
+        pub fn tags(self: *const Self, arena: std.mem.Allocator) error{OutOfMemory}![]const Tag {
+            const out = try arena.alloc(Tag, self.events.items.len);
+            for (self.events.items, out) |event, *tag| tag.* = event;
+            return out;
+        }
 
-    fn send(ctx: *anyopaque, event: protocol.core.Event) bool {
-        const self: *EventLog = @ptrCast(@alignCast(ctx));
-        {
+        /// Every text delta so far, joined.
+        pub fn text(self: *const Self, arena: std.mem.Allocator) error{OutOfMemory}![]const u8 {
+            var out: std.ArrayList(u8) = .empty;
+            for (self.events.items) |event| switch (event) {
+                .text_delta => |delta| try out.appendSlice(arena, delta),
+                else => {},
+            };
+            return out.items;
+        }
+
+        /// Takes the events that arrived since the last collect.
+        pub fn collect(self: *Self) void {
             self.mutex.lockUncancelable(io);
             defer self.mutex.unlock(io);
-            self.incoming.append(std.testing.allocator, event) catch return false;
+            self.events.appendSlice(std.testing.allocator, self.incoming.items) catch {
+                for (self.incoming.items) |event| event.deinit(std.testing.allocator);
+            };
+            self.incoming.clearRetainingCapacity();
         }
-        self.arrived.set(io);
-        return true;
-    }
-};
+
+        fn send(ctx: *anyopaque, event: T) bool {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            {
+                self.mutex.lockUncancelable(io);
+                defer self.mutex.unlock(io);
+                self.incoming.append(std.testing.allocator, event) catch return false;
+            }
+            self.arrived.set(io);
+            return true;
+        }
+    };
+}
+
+/// Closes a queue after a while, so a test that waits for an event fails and
+/// does not hang.
+pub fn Watchdog(comptime Queue: type) type {
+    return struct {
+        future: std.Io.Future(void),
+
+        pub fn start(queue: *Queue) !@This() {
+            return .{ .future = try io.concurrent(closeLater, .{queue}) };
+        }
+
+        pub fn stop(self: *@This()) void {
+            self.future.cancel(io);
+        }
+
+        fn closeLater(queue: *Queue) void {
+            io.sleep(.fromSeconds(10), .awake) catch return;
+            queue.close(error.Timeout);
+        }
+    };
+}
 
 /// A tool call for a scripted step.
 pub fn toolCall(id: []const u8, name: []const u8, args_json: []const u8) agent.ToolCall {
     return .{ .id = id, .name = name, .args_json = args_json };
-}
-
-/// Queues a copy of `text` as a prompt.
-pub fn submit(target: *agent.Agent, text: []const u8) !void {
-    const prompt = try std.testing.allocator.dupe(u8, text);
-    if (!target.trySubmit(prompt)) {
-        std.testing.allocator.free(prompt);
-        return error.QueueFull;
-    }
 }

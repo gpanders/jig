@@ -4,10 +4,8 @@ const testing = std.testing;
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
-const agent = @import("agent.zig");
 const protocol = @import("protocol.zig");
 const editors = @import("editor.zig");
-const tools = @import("tools.zig");
 const transcripts = @import("transcript.zig");
 const View = @import("view/root.zig").View;
 
@@ -17,13 +15,13 @@ pub const Event = union(enum) {
     winsize: vaxis.Winsize,
     paste_start,
     paste_end,
-    /// An agent event. The TUI frees it.
-    agent: protocol.core.Event,
+    /// A core event. The TUI frees it.
+    core: protocol.core.Event,
     /// The timer of this widget expired.
     tick: vxfw.Widget,
 };
 
-/// The one queue the TUI reads: input, agent events and timers all arrive here.
+/// The one queue the TUI reads: input, core events and timers all arrive here.
 pub const Queue = vaxis.Queue(Event, 512);
 
 pub const Action = enum {
@@ -127,74 +125,60 @@ const PasteBuffer = struct {
     }
 };
 
-/// Owns the TUI state: the transcript, the editor, the widgets and the timers,
-/// and drives an agent. The terminal and the event loop stay in `run`, so a test can build
-/// one of these without a pty.
+/// Owns the TUI state: the transcript, the editor, the widgets, the timers and
+/// the terminal. A test can use the state without `open`, and then nothing
+/// touches the terminal.
 ///
-/// Never copy or move a `Tui` after `init`: the view holds pointers into the
-/// transcript and the editor. `init` takes the pointer so that cannot happen by
-/// accident.
+/// Do not move a `Tui` after the first call to a method that takes `*Tui`.
 pub const Tui = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
     transcript: transcripts.Transcript,
     editor: editors.Editor,
     /// Prompts that wait to run, in queue order.
-    queued: std.ArrayList([]const u8),
+    queued: std.ArrayList([]const u8) = .empty,
     view: View,
     paste: PasteBuffer,
-    queue: *Queue,
     timers: Timers,
-    agent: *agent.Agent,
     ctx: vxfw.EventContext,
     /// True when an event changed what the next frame shows.
-    dirty: bool,
+    dirty: bool = true,
+    /// Where the TUI sends its events. `run` sets it.
+    core: protocol.Sink(protocol.ui.Event) = undefined,
+    tty_buffer: [4096]u8 = undefined,
+    tty: vaxis.Tty = undefined,
+    vx: vaxis.Vaxis = undefined,
+    /// Its queue is the one queue the TUI reads, also before `open`.
+    loop: vaxis.Loop(Event),
+    signal_resize: bool = false,
 
-    pub fn init(
-        self: *Tui,
-        gpa: std.mem.Allocator,
-        io: std.Io,
-        queue: *Queue,
-        core: *agent.Agent,
-        // TODO: `model` should not be owned by Tui.init, likely not `cwd`
-        // either (these are both state of the core, not the TUI, so these
-        // parameters should be sent to the TUI by the core)
-        model: []const u8,
-        cwd: []const u8,
-    ) void {
-        self.* = undefined;
-        self.io = io;
-        self.gpa = gpa;
-        self.transcript = .init(gpa);
-        self.editor = .init(gpa);
-        self.queued = .empty;
-        self.view = .init(gpa, io);
-        self.view.model = model;
-        self.view.cwd = cwd;
-        self.paste = PasteBuffer.init(gpa);
-        self.queue = queue;
-        self.timers = .init(gpa, io, queue);
-        self.agent = core;
-        self.ctx = .{
+    pub fn init(gpa: std.mem.Allocator, io: std.Io) Tui {
+        return .{
             .io = io,
-            .alloc = gpa,
-            .phase = .capturing,
-            .cmds = .empty,
-            .consume_event = false,
-            .redraw = false,
-            .quit = false,
+            .gpa = gpa,
+            .transcript = .init(gpa),
+            .editor = .init(gpa),
+            .view = .init(gpa, io),
+            .paste = .init(gpa),
+            .timers = .init(gpa, io),
+            .ctx = .{
+                .io = io,
+                .alloc = gpa,
+                .phase = .capturing,
+                .cmds = .empty,
+                .consume_event = false,
+                .redraw = false,
+                .quit = false,
+            },
+            .loop = .init(io, undefined, undefined),
         };
-        self.dirty = true;
     }
 
-    /// Closes the queue, stops the agent and the timers, and frees the events nobody read.
+    /// Frees the state and the events nobody read.
     pub fn deinit(self: *Tui) void {
-        // The agent and the timers wait while the queue is full, so it closes before they stop.
-        self.queue.close(error.Closed);
-        self.agent.stop();
         self.timers.deinit();
-        while (self.queue.tryPop() catch null) |event| switch (event) {
-            .agent => |unread| unread.deinit(self.gpa),
+        while (self.loop.queue.tryPop() catch null) |event| switch (event) {
+            .core => |unread| unread.deinit(self.gpa),
             else => {},
         };
         self.ctx.cmds.deinit(self.gpa);
@@ -206,15 +190,48 @@ pub const Tui = struct {
         self.transcript.deinit();
     }
 
-    /// Starts the agent and the timers.
-    pub fn start(self: *Tui) !void {
-        try self.agent.start(.{ .ctx = self.queue, .sendFn = sendAgentEvent, .tryPushFn = tryPushAgentEvent });
-        try self.timers.start();
+    /// Takes over the terminal and starts reading input and the timers.
+    pub fn open(self: *Tui, env_map: *std.process.Environ.Map) !void {
+        self.tty = try vaxis.Tty.init(self.io, &self.tty_buffer);
+        errdefer self.tty.deinit();
+        self.vx = try vaxis.init(self.io, self.gpa, env_map, .{});
+        errdefer self.vx.deinit(self.gpa, self.tty.writer());
+
+        self.loop.tty = &self.tty;
+        self.loop.vaxis = &self.vx;
+        try self.loop.start();
+        errdefer self.loop.stop();
+
+        const writer = self.tty.writer();
+        try self.vx.enterAltScreen(writer);
+        try self.vx.setMouseMode(writer, true);
+        try self.vx.setBracketedPaste(writer, true);
+        try self.vx.queryTerminal(writer, .fromSeconds(1));
+        // A terminal with in-band resize reports sizes itself; others need SIGWINCH.
+        self.signal_resize = !self.vx.state.in_band_resize;
+        if (self.signal_resize) try self.loop.installResizeHandler();
+        errdefer if (self.signal_resize) self.loop.uninstallResizeHandler();
+
+        try self.timers.start(&self.loop.queue);
     }
 
-    fn sendAgentEvent(ctx: *anyopaque, event: protocol.core.Event) bool {
+    /// Stops the timers and the input and gives the terminal back.
+    pub fn close(self: *Tui) void {
+        self.timers.stop();
+        if (self.signal_resize) self.loop.uninstallResizeHandler();
+        self.loop.stop();
+        self.vx.deinit(self.gpa, self.tty.writer());
+        self.tty.deinit();
+    }
+
+    /// Where the core sends its events.
+    pub fn sink(self: *Tui) protocol.Sink(protocol.core.Event) {
+        return .{ .ctx = &self.loop.queue, .sendFn = sendCoreEvent, .tryPushFn = tryPushCoreEvent };
+    }
+
+    fn sendCoreEvent(ctx: *anyopaque, event: protocol.core.Event) bool {
         const queue: *Queue = @ptrCast(@alignCast(ctx));
-        queue.push(.{ .agent = event }) catch |err| {
+        queue.push(.{ .core = event }) catch |err| {
             // A provider task that is canceled during the push must still stop.
             if (err == error.Canceled) queue.io.recancel();
             return false;
@@ -222,9 +239,40 @@ pub const Tui = struct {
         return true;
     }
 
-    fn tryPushAgentEvent(ctx: *anyopaque, event: protocol.core.Event) bool {
+    fn tryPushCoreEvent(ctx: *anyopaque, event: protocol.core.Event) bool {
         const queue: *Queue = @ptrCast(@alignCast(ctx));
-        return queue.tryPush(.{ .agent = event }) catch false;
+        return queue.tryPush(.{ .core = event }) catch false;
+    }
+
+    /// Reads input and core events and draws until the user quits. Sends the
+    /// TUI events to `core`. Call it after `open`. When it returns, `sink`
+    /// takes no more events.
+    pub fn run(self: *Tui, core: protocol.Sink(protocol.ui.Event)) !void {
+        self.core = core;
+        // A core that waits for room in the queue could not stop otherwise.
+        defer self.loop.queue.close(error.Closed);
+        while (true) {
+            // Apply the queued events, then draw once. The limit keeps a flood of
+            // events from delaying the frame forever.
+            var next: ?Event = try self.loop.nextEvent();
+            var budget: usize = 512;
+            while (next) |event| : (next = if (budget == 0) null else try self.loop.tryEvent()) {
+                budget -= 1;
+                switch (event) {
+                    .winsize => |size| {
+                        try self.vx.resize(self.gpa, self.tty.writer(), size);
+                        self.dirty = true;
+                    },
+                    else => if (!try self.handle(event, self.vx.window().width)) return,
+                }
+            }
+
+            // One redraw when the paste ends instead of one per pasted character.
+            if (self.paste.active or !self.dirty) continue;
+
+            try self.draw(self.vx.window());
+            try self.vx.render(self.tty.writer());
+        }
     }
 
     /// Applies one event. Returns false when the user quits. A resize is the
@@ -243,7 +291,7 @@ pub const Tui = struct {
                 });
                 switch (action) {
                     .quit => return false,
-                    .interrupt => self.agent.interrupt(),
+                    .interrupt => if (!self.core.tryPush(.interrupt)) try self.notify(busy),
                     .clear_prompt => self.editor.clear(),
                     .submit => try self.submit(),
                     .insert_newline => try self.editor.newline(),
@@ -262,14 +310,19 @@ pub const Tui = struct {
                 else => try self.click(mouse),
             },
             .winsize, .paste_start, .paste_end => {},
-            .agent => |update| switch (update) {
-                // The agent reports when it picks work up and when it runs out, so
+            .core => |update| switch (update) {
+                // The core reports when it picks work up and when it runs out, so
                 // the spinner follows the run and not the submit.
                 .run_start => if (self.view.setWorking(true)) |tick| try self.timers.arm(tick),
                 .run_end => _ = self.view.setWorking(false),
                 .prompt_queued => |prompt| self.queued.append(self.gpa, prompt) catch |err| {
                     self.gpa.free(prompt);
                     return err;
+                },
+                .prompt_refused => |prompt| {
+                    defer self.gpa.free(prompt);
+                    try self.restore(prompt);
+                    try self.notify("too many queued prompts; try again later");
                 },
                 .prompt_start => {
                     const prompt = self.queued.orderedRemove(0);
@@ -311,17 +364,23 @@ pub const Tui = struct {
         };
     }
 
-    /// Sends the prompt in the editor to the agent, or keeps it in the editor
+    const busy = "the agent is busy; try again";
+
+    /// Sends the prompt in the editor to the core, or keeps it in the editor
     /// and reports why not.
-    pub fn submit(self: *Tui) !void {
+    fn submit(self: *Tui) !void {
         if (self.editor.isEmpty()) return;
         const prompt = try self.editor.expand();
-        if (self.agent.trySubmit(prompt)) {
+        if (self.core.tryPush(.{ .submit = prompt })) {
             self.editor.clear();
             return;
         }
         self.gpa.free(prompt);
-        const notice = try self.gpa.dupe(u8, "the agent is busy; try again");
+        try self.notify(busy);
+    }
+
+    fn notify(self: *Tui, text: []const u8) !void {
+        const notice = try self.gpa.dupe(u8, text);
         errdefer self.gpa.free(notice);
         try self.transcript.items.append(self.gpa, .{ .notice = .{ .level = .err, .text = notice } });
     }
@@ -364,86 +423,35 @@ pub const Tui = struct {
     }
 };
 
-pub fn run(
-    gpa: std.mem.Allocator,
-    io: std.Io,
-    env_map: *std.process.Environ.Map,
-    model: []const u8,
-    core: *agent.Agent,
-    cwd: []const u8,
-) !void {
-    var tty_buffer: [4096]u8 = undefined;
-    var tty = try vaxis.Tty.init(io, &tty_buffer);
-    defer tty.deinit();
-
-    var vx = try vaxis.init(io, gpa, env_map, .{});
-    defer vx.deinit(gpa, tty.writer());
-
-    var loop: vaxis.Loop(Event) = .init(io, &tty, &vx);
-    try loop.start();
-    defer loop.stop();
-
-    try vx.enterAltScreen(tty.writer());
-    try vx.setMouseMode(tty.writer(), true);
-    try vx.setBracketedPaste(tty.writer(), true);
-    try vx.queryTerminal(tty.writer(), .fromSeconds(1));
-    // A terminal with in-band resize reports sizes itself; others need SIGWINCH.
-    const signal_resize = !vx.state.in_band_resize;
-    if (signal_resize) try loop.installResizeHandler();
-    defer if (signal_resize) loop.uninstallResizeHandler();
-
-    var tui: Tui = undefined;
-    tui.init(gpa, io, &loop.queue, core, model, cwd);
-    defer tui.deinit();
-    try tui.start();
-
-    while (true) {
-        // Apply the queued events, then draw once. The limit keeps a flood of
-        // events from delaying the frame forever.
-        var next: ?Event = try loop.nextEvent();
-        var budget: usize = 512;
-        while (next) |event| : (next = if (budget == 0) null else try loop.tryEvent()) {
-            budget -= 1;
-            switch (event) {
-                .winsize => |size| {
-                    try vx.resize(gpa, tty.writer(), size);
-                    tui.dirty = true;
-                },
-                else => if (!try tui.handle(event, vx.window().width)) return,
-            }
-        }
-
-        // One redraw when the paste ends instead of one per pasted character.
-        if (tui.paste.active or !tui.dirty) continue;
-
-        try tui.draw(vx.window());
-        try vx.render(tty.writer());
-    }
-}
-
 /// Posts a `.tick` event when the deadline of a widget's timer passes. A
 /// widget has at most one timer: arming it again moves the deadline.
 const Timers = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
-    queue: *Queue,
+    queue: *Queue = undefined,
     armed: std.ArrayList(vxfw.Tick) = .empty,
     mutex: std.Io.Mutex = .init,
     changed: std.Io.Condition = .init,
     task: ?std.Io.Future(std.Io.Cancelable!void) = null,
 
-    fn init(gpa: std.mem.Allocator, io: std.Io, queue: *Queue) Timers {
-        return .{ .gpa = gpa, .io = io, .queue = queue };
+    fn init(gpa: std.mem.Allocator, io: std.Io) Timers {
+        return .{ .gpa = gpa, .io = io };
     }
 
-    /// Stops the task. Close the queue first if it can be full.
     fn deinit(self: *Timers) void {
-        if (self.task) |*task| task.cancel(self.io) catch {};
+        self.stop();
         self.armed.deinit(self.gpa);
     }
 
-    fn start(self: *Timers) !void {
+    /// Starts posting ticks to `queue`.
+    fn start(self: *Timers, queue: *Queue) !void {
+        self.queue = queue;
         self.task = try self.io.concurrent(taskMain, .{self});
+    }
+
+    fn stop(self: *Timers) void {
+        if (self.task) |*task| task.cancel(self.io) catch {};
+        self.task = null;
     }
 
     fn arm(self: *Timers, tick: vxfw.Tick) !void {
@@ -659,24 +667,8 @@ fn tickIn(ms: u32, widget: vxfw.Widget) vxfw.Tick {
     return .{ .deadline = deadline, .widget = widget };
 }
 
-/// Closes a queue after a while, so a test that waits for an event fails and
-/// does not hang.
-const Watchdog = struct {
-    future: std.Io.Future(void),
-
-    fn start(queue: *Queue) !Watchdog {
-        return .{ .future = try testing.io.concurrent(closeLater, .{queue}) };
-    }
-
-    fn stop(self: *Watchdog) void {
-        self.future.cancel(testing.io);
-    }
-
-    fn closeLater(queue: *Queue) void {
-        testing.io.sleep(.fromSeconds(10), .awake) catch return;
-        queue.close(error.Timeout);
-    }
-};
+const helpers = @import("testing.zig");
+const Watchdog = helpers.Watchdog(Queue);
 
 /// Started timers that post into their own queue. Do not move it after `init`.
 const TimerTest = struct {
@@ -686,8 +678,8 @@ const TimerTest = struct {
 
     fn init(self: *TimerTest) !void {
         self.queue = .init(testing.io);
-        self.timers = .init(testing.allocator, testing.io, &self.queue);
-        try self.timers.start();
+        self.timers = .init(testing.allocator, testing.io);
+        try self.timers.start(&self.queue);
         self.watchdog = try .start(&self.queue);
     }
 
@@ -753,180 +745,128 @@ test "arming a widget again replaces its deadline" {
 }
 
 const Fixture = @import("view/testing.zig").Fixture;
-const Fake = @import("providers/fake.zig").Fake;
-const Scripted = @import("testing.zig").Scripted;
+const Sent = helpers.EventLog(protocol.ui.Event);
 
-/// Applies queued events until the agent is idle and the transcript ends with `answer`.
-fn applyUntilAnswer(tui: *Tui, answer: []const u8) !void {
-    var watchdog: Watchdog = try .start(tui.queue);
-    defer watchdog.stop();
-    while (true) {
-        _ = try tui.handle(try tui.queue.pop(), 80);
-        const items = tui.transcript.items.items;
-        const last = if (items.len > 0) items[items.len - 1] else null;
-        const answered = last != null and last.? == .assistant and std.mem.eql(u8, last.?.assistant.items, answer);
-        if (answered and !tui.view.working) return;
+/// A TUI without a terminal. It records the events it sends to the core.
+const Harness = struct {
+    sent: Sent,
+    tui: Tui,
+
+    fn init(self: *Harness) void {
+        self.sent = .{};
+        self.tui = .init(testing.allocator, testing.io);
+        self.tui.core = self.sent.sink();
     }
+
+    fn deinit(self: *Harness) void {
+        self.tui.deinit();
+        self.sent.deinit();
+    }
+
+    fn apply(self: *Harness, event: protocol.core.Event) !void {
+        try testing.expect(try self.tui.handle(.{ .core = event }, 80));
+    }
+
+    fn key(self: *Harness, codepoint: u21) !void {
+        try testing.expect(try self.tui.handle(.{ .key_press = .{ .codepoint = codepoint } }, 80));
+    }
+
+    /// Checks the prompts submitted so far.
+    fn expectSubmitted(self: *Harness, prompts: []const []const u8) !void {
+        self.sent.collect();
+        const events = self.sent.events.items;
+        try testing.expectEqual(prompts.len, events.len);
+        for (prompts, events) |prompt, event| try testing.expectEqualStrings(prompt, event.submit);
+    }
+
+    /// Applies queued events up to and including a tick.
+    fn applyUntilTick(self: *Harness) !void {
+        var watchdog: Watchdog = try .start(&self.tui.loop.queue);
+        defer watchdog.stop();
+        while (true) {
+            const event = try self.tui.loop.queue.pop();
+            _ = try self.tui.handle(event, 80);
+            if (event == .tick) return;
+        }
+    }
+};
+
+fn dupe(text: []const u8) ![]const u8 {
+    return testing.allocator.dupe(u8, text);
 }
 
-test "the tools prompt shows every tool call as done and then the answer" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init();
-    defer dir.deinit();
-
-    var fake: Fake = .{ .io = testing.io, .cwd = dir.root };
-    var queue: Queue = .init(testing.io);
-    var tui: Tui = undefined;
-    var core: agent.Agent = undefined;
-    core.init(testing.allocator, testing.io, testing.environ, fake.asProvider(), "system");
-    defer core.deinit();
-    tui.init(testing.allocator, testing.io, &queue, &core, "fake", dir.root);
-    defer tui.deinit();
-    try tui.start();
-
-    try tui.editor.insert("tools");
-    try tui.submit();
-    try applyUntilAnswer(&tui, "done");
-    try testing.expectEqualStrings("ho", try dir.read("fake.txt"));
-
-    var screen: Fixture = undefined;
-    try screen.init(40, 240);
-    defer screen.deinit();
-    try tui.draw(screen.win);
-
-    const user_bg = 8;
-    const ok_bg = 2;
-    const expected = [_]struct { prefix: []const u8, bg: ?u8 }{
-        .{ .prefix = " tools ", .bg = user_bg },
-        .{ .prefix = "running the tools ", .bg = null },
-        .{ .prefix = " write ", .bg = ok_bg },
-        .{ .prefix = " read ", .bg = ok_bg },
-        .{ .prefix = " 1 file(s), 1 lines ", .bg = ok_bg },
-        .{ .prefix = " edit ", .bg = ok_bg },
-        .{ .prefix = " bash cat fake.txt ", .bg = ok_bg },
-        .{ .prefix = " exit 0, ", .bg = ok_bg },
-        .{ .prefix = "done ", .bg = null },
-    };
-    var found: usize = 0;
-    var line: u16 = 0;
-    while (line < screen.win.height and found < expected.len) : (line += 1) {
-        const want = expected[found];
-        if (!std.mem.startsWith(u8, try screen.row(line, arena), want.prefix)) continue;
-        if (want.bg) |bg| try testing.expectEqual(vaxis.Color{ .index = bg }, screen.style(0, line).bg);
-        found += 1;
-    }
-    try testing.expectEqual(expected.len, found);
+fn refuse(_: *anyopaque, _: protocol.ui.Event) bool {
+    return false;
 }
+
+const refusing: protocol.Sink(protocol.ui.Event) = .{ .ctx = undefined, .sendFn = refuse, .tryPushFn = refuse };
 
 test "a tick runs its widget and arms the timer the widget asks for" {
-    var fake: Fake = .{ .io = testing.io, .cwd = "." };
-    var queue: Queue = .init(testing.io);
-    var tui: Tui = undefined;
-    var core: agent.Agent = undefined;
-    core.init(testing.allocator, testing.io, testing.environ, fake.asProvider(), "system");
-    defer core.deinit();
-    tui.init(testing.allocator, testing.io, &queue, &core, "fake", ".");
-    defer tui.deinit();
-    try tui.start();
-    var watchdog: Watchdog = try .start(&queue);
-    defer watchdog.stop();
+    var harness: Harness = undefined;
+    harness.init();
+    defer harness.deinit();
+    try harness.tui.timers.start(&harness.tui.loop.queue);
 
     var widget: RearmingWidget = .{};
-    try testing.expect(try tui.handle(.{ .tick = widget.widget() }, 80));
+    try testing.expect(try harness.tui.handle(.{ .tick = widget.widget() }, 80));
     try testing.expectEqual(@as(usize, 1), widget.calls);
-    const event = try queue.pop();
-    try testing.expect(event == .tick and event.tick.eql(widget.widget()));
+    try harness.applyUntilTick();
+    try testing.expectEqual(@as(usize, 2), widget.calls);
 }
 
-test "closing the TUI while the agent waits for room in the queue frees every event" {
-    const deltas: [2 * 512][]const u8 = @splat("x");
-    var script: Scripted = .init(&.{.{ .text = &deltas }});
-    defer script.deinit();
-    var queue: Queue = .init(testing.io);
-    var tui: Tui = undefined;
-    var core: agent.Agent = undefined;
-    core.init(testing.allocator, testing.io, testing.environ, script.asProvider(), "system");
-    defer core.deinit();
-    tui.init(testing.allocator, testing.io, &queue, &core, "fake", ".");
-    defer tui.deinit();
-    try tui.start();
+test "a core send that waits for room fails once the queue closes, and deinit frees every event" {
+    var harness: Harness = undefined;
+    harness.init();
+    defer harness.deinit();
+    const queue = &harness.tui.loop.queue;
+    var flood = try testing.io.concurrent(sendUntilRefused, .{harness.tui.sink()});
+    defer flood.await(testing.io);
+    // What `run` does when it returns.
+    defer queue.close(error.Closed);
+    const deadline = std.Io.Timestamp.now(testing.io, .awake).addDuration(.fromSeconds(10));
+    while (!try queue.isFull()) {
+        try testing.expect(deadline.untilNow(testing.io, .awake).nanoseconds < 0);
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+}
 
-    try tui.editor.insert("go");
-    try tui.submit();
-    // A watchdog alive during deinit would close the queue and hide a wrong
-    // shutdown order, so that failure shows as a hang.
-    var watchdog: Watchdog = try .start(&queue);
-    defer watchdog.stop();
-    const queued = try queue.pop();
-    defer queued.agent.deinit(testing.allocator);
-    try testing.expect(queued == .agent and queued.agent == .prompt_queued);
-    const first = try queue.pop();
-    try testing.expect(first == .agent and first.agent == .run_start);
+fn sendUntilRefused(sink: protocol.Sink(protocol.core.Event)) void {
+    while (true) {
+        const text = dupe("x") catch return;
+        if (!sink.send(.{ .text_delta = text })) return testing.allocator.free(text);
+    }
 }
 
 test "run_start arms the spinner timer" {
-    var script: Scripted = .init(&.{.{ .text = &.{"a"}, .hold = true }});
-    defer script.deinit();
-    var queue: Queue = .init(testing.io);
-    var tui: Tui = undefined;
-    var core: agent.Agent = undefined;
-    core.init(testing.allocator, testing.io, testing.environ, script.asProvider(), "system");
-    defer core.deinit();
-    tui.init(testing.allocator, testing.io, &queue, &core, "fake", ".");
-    defer tui.deinit();
-    defer script.release();
-    try tui.start();
+    var harness: Harness = undefined;
+    harness.init();
+    defer harness.deinit();
+    try harness.tui.timers.start(&harness.tui.loop.queue);
 
-    try tui.editor.insert("go");
-    try tui.submit();
-    var watchdog: Watchdog = try .start(&queue);
-    defer watchdog.stop();
-    while (true) {
-        const event = try queue.pop();
-        _ = try tui.handle(event, 80);
-        if (event == .tick) break;
-    }
-    try testing.expect(tui.view.working);
+    try harness.apply(.run_start);
+    try harness.applyUntilTick();
+    try testing.expect(harness.tui.view.working);
 }
-
-/// Applies queued events up to and including the next agent event with `tag`.
-fn applyUntil(tui: *Tui, tag: std.meta.Tag(protocol.core.Event)) !void {
-    var watchdog: Watchdog = try .start(tui.queue);
-    defer watchdog.stop();
-    while (true) {
-        const event = try tui.queue.pop();
-        const found = event == .agent and event.agent == tag;
-        _ = try tui.handle(event, 80);
-        if (found) return;
-    }
-}
-
-const enter: Event = .{ .key_press = .{ .codepoint = vaxis.Key.enter } };
 
 test "a prompt submitted during a run waits dim below the transcript and then runs" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    var script: Scripted = .init(&.{ .{ .text = &.{"one"}, .hold = true }, .{ .text = &.{"two"} } });
-    defer script.deinit();
-    var queue: Queue = .init(testing.io);
-    var tui: Tui = undefined;
-    var core: agent.Agent = undefined;
-    core.init(testing.allocator, testing.io, testing.environ, script.asProvider(), "system");
-    defer core.deinit();
-    tui.init(testing.allocator, testing.io, &queue, &core, "fake", ".");
-    defer tui.deinit();
-    defer script.release();
-    try tui.start();
+    var harness: Harness = undefined;
+    harness.init();
+    defer harness.deinit();
+    const tui = &harness.tui;
 
     try tui.editor.insert("first");
-    _ = try tui.handle(enter, 80);
-    try applyUntil(&tui, .text_delta);
+    try harness.key(vaxis.Key.enter);
+    try harness.apply(.{ .prompt_queued = try dupe("first") });
+    try harness.apply(.run_start);
+    try harness.apply(.prompt_start);
+    try harness.apply(.{ .text_delta = try dupe("one") });
     try tui.editor.insert("second");
-    _ = try tui.handle(enter, 80);
-    try applyUntil(&tui, .prompt_queued);
+    try harness.key(vaxis.Key.enter);
+    try harness.apply(.{ .prompt_queued = try dupe("second") });
 
+    try harness.expectSubmitted(&.{ "first", "second" });
     try testing.expect(tui.editor.isEmpty());
     try testing.expectEqual(@as(usize, 1), tui.queued.items.len);
     try testing.expectEqualStrings("second", tui.queued.items[0]);
@@ -942,75 +882,60 @@ test "a prompt submitted during a run waits dim below the transcript and then ru
     try testing.expect(screen.style(0, line).dim);
     try testing.expectEqualStrings("one", std.mem.trimEnd(u8, try screen.row(line - 1, arena_state.allocator()), " "));
 
-    script.release();
-    try applyUntilAnswer(&tui, "two");
+    try harness.apply(.prompt_start);
+    try harness.apply(.{ .text_delta = try dupe("two") });
+    try harness.apply(.run_end);
     try testing.expectEqual(@as(usize, 0), tui.queued.items.len);
     try testing.expectEqualStrings("second", tui.transcript.items.items[2].user);
 }
 
-test "a prompt that the event queue has no room for stays in the editor" {
-    var script: Scripted = .init(&.{});
-    defer script.deinit();
-    var queue: Queue = .init(testing.io);
-    var tui: Tui = undefined;
-    var core: agent.Agent = undefined;
-    core.init(testing.allocator, testing.io, testing.environ, script.asProvider(), "system");
-    defer core.deinit();
-    tui.init(testing.allocator, testing.io, &queue, &core, "fake", ".");
-    defer tui.deinit();
-    try tui.start();
+test "a prompt that the core has no room for goes back to the editor with a notice" {
+    var harness: Harness = undefined;
+    harness.init();
+    defer harness.deinit();
+    const tui = &harness.tui;
 
-    while (try queue.tryPush(.paste_start)) {}
+    tui.core = refusing;
     try tui.editor.insert("go");
-    try tui.submit();
-
+    try harness.key(vaxis.Key.enter);
     try testing.expectEqualStrings("go", tui.editor.slice());
+    try testing.expectEqualStrings("the agent is busy; try again", tui.transcript.items.items[0].notice.text);
+
+    tui.editor.clear();
+    try tui.editor.insert("draft");
+    try harness.apply(.{ .prompt_refused = try dupe("go") });
+    try testing.expectEqualStrings("go\n\ndraft", tui.editor.slice());
+    try testing.expectEqualStrings("too many queued prompts; try again later", tui.transcript.items.items[1].notice.text);
     try testing.expectEqual(@as(usize, 0), tui.queued.items.len);
-    try testing.expectEqual(@as(usize, 0), core.waiting);
-    const notice = tui.transcript.items.items[0].notice;
-    try testing.expectEqualStrings("the agent is busy; try again", notice.text);
-    try testing.expectEqual(@as(usize, 0), script.requests.items.len);
 }
 
-test "an interrupt returns the queued prompts to the editor in order and runs none of them" {
-    var script: Scripted = .init(&.{.{ .text = &.{"par"}, .wait_for_abort = true }});
-    defer script.deinit();
-    var queue: Queue = .init(testing.io);
-    var tui: Tui = undefined;
-    var core: agent.Agent = undefined;
-    core.init(testing.allocator, testing.io, testing.environ, script.asProvider(), "system");
-    defer core.deinit();
-    tui.init(testing.allocator, testing.io, &queue, &core, "fake", ".");
-    defer tui.deinit();
-    try tui.start();
+test "an interrupt puts the returned prompts before the draft in the editor" {
+    var harness: Harness = undefined;
+    harness.init();
+    defer harness.deinit();
+    const tui = &harness.tui;
 
-    try tui.editor.insert("first");
-    _ = try tui.handle(enter, 80);
-    try applyUntil(&tui, .text_delta);
-    try tui.editor.insert("second");
-    _ = try tui.handle(enter, 80);
-    try tui.editor.insert("  ");
-    _ = try tui.handle(enter, 80);
-    try tui.editor.insert("third");
-    _ = try tui.handle(enter, 80);
+    try harness.apply(.run_start);
+    for ([_][]const u8{ "second", "  ", "third" }) |prompt| try harness.apply(.{ .prompt_queued = try dupe(prompt) });
     try tui.editor.insert("draft");
-    _ = try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.escape } }, 80);
-    try applyUntil(&tui, .run_end);
+    try harness.key(vaxis.Key.escape);
+    harness.sent.collect();
+    try testing.expectEqual(@as(usize, 1), harness.sent.count(.interrupt));
+    try harness.apply(.{ .prompts_returned = .{ .count = 3, .text = try dupe("second\n\nthird") } });
 
     try testing.expectEqualStrings("second\n\nthird\n\ndraft", tui.editor.slice());
     try testing.expectEqual(@as(usize, 0), tui.queued.items.len);
-    try testing.expectEqual(@as(usize, 1), script.requests.items.len);
+
+    tui.core = refusing;
+    try harness.key(vaxis.Key.escape);
+    try testing.expectEqualStrings("the agent is busy; try again", tui.transcript.items.items[0].notice.text);
 }
 
 test "returned prompts replace a draft that is only whitespace" {
-    var fake: Fake = .{ .io = testing.io, .cwd = "." };
-    var queue: Queue = .init(testing.io);
-    var tui: Tui = undefined;
-    var core: agent.Agent = undefined;
-    core.init(testing.allocator, testing.io, testing.environ, fake.asProvider(), "system");
-    defer core.deinit();
-    tui.init(testing.allocator, testing.io, &queue, &core, "fake", ".");
-    defer tui.deinit();
+    var harness: Harness = undefined;
+    harness.init();
+    defer harness.deinit();
+    const tui = &harness.tui;
 
     try tui.editor.insert(" \n");
     try tui.restore("a");
@@ -1030,13 +955,7 @@ fn appendTool(tui: *Tui) !void {
 }
 
 test "a click expands the tool block under the pointer and motion needs no redraw" {
-    var fake: Fake = .{ .io = testing.io, .cwd = "." };
-    var queue: Queue = .init(testing.io);
-    var tui: Tui = undefined;
-    var core: agent.Agent = undefined;
-    core.init(testing.allocator, testing.io, testing.environ, fake.asProvider(), "system");
-    defer core.deinit();
-    tui.init(testing.allocator, testing.io, &queue, &core, "fake", ".");
+    var tui: Tui = .init(testing.allocator, testing.io);
     defer tui.deinit();
     try appendTool(&tui);
     var screen: Fixture = undefined;
@@ -1057,13 +976,7 @@ test "the wheel scrolls the transcript" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var fake: Fake = .{ .io = testing.io, .cwd = "." };
-    var queue: Queue = .init(testing.io);
-    var tui: Tui = undefined;
-    var core: agent.Agent = undefined;
-    core.init(testing.allocator, testing.io, testing.environ, fake.asProvider(), "system");
-    defer core.deinit();
-    tui.init(testing.allocator, testing.io, &queue, &core, "fake", ".");
+    var tui: Tui = .init(testing.allocator, testing.io);
     defer tui.deinit();
     const lines = "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15";
     try tui.transcript.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, lines)) });
