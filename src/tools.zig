@@ -11,9 +11,10 @@ pub const bash = @import("tools/bash.zig");
 pub const schema = @import("tools/schema.zig");
 pub const content = @import("tools/content.zig");
 
-/// Limits shared by the tools that return large amounts of text.
+/// The most lines and bytes of text that one call returns.
 pub const max_output_lines = 2000;
 pub const max_output_bytes = 50 * 1024;
+/// The largest file that edit changes.
 pub const max_file_bytes = 64 * 1024 * 1024;
 
 pub const Context = struct {
@@ -243,23 +244,35 @@ pub const definitions = blk: {
     break :blk list;
 };
 
-test "the schema of each tool matches its expected JSON" {
+test "the read schema matches its expected JSON" {
     try testing.expectEqualStrings(
         "{\"type\":\"object\",\"properties\":{\"files\":{\"type\":\"array\",\"description\":\"Files to read.\",\"items\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path, relative to the working directory or absolute.\"},\"start\":{\"type\":\"integer\",\"description\":\"First line, 1-based and inclusive.\",\"minimum\":1},\"end\":{\"type\":\"integer\",\"description\":\"Last line, 1-based and inclusive.\",\"minimum\":1}},\"required\":[\"path\"]},\"minItems\":1}},\"required\":[\"files\"]}",
         definitions[0].parameters_json,
     );
-    try testing.expectEqualStrings(
-        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path, relative to the working directory or absolute.\"},\"content\":{\"type\":\"string\",\"description\":\"Full file content.\"}},\"required\":[\"path\",\"content\"]}",
-        definitions[1].parameters_json,
-    );
-    try testing.expectEqualStrings(
-        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path, relative to the working directory or absolute.\"},\"changes\":{\"type\":\"array\",\"description\":\"Changes to apply, in any order.\",\"items\":{\"type\":\"object\",\"properties\":{\"pos\":{\"type\":\"integer\",\"description\":\"0-based byte offset in the file.\",\"minimum\":0},\"old\":{\"type\":\"string\",\"description\":\"Text expected at pos; empty inserts.\"},\"new\":{\"type\":\"string\",\"description\":\"Replacement text.\"}},\"required\":[\"pos\",\"old\",\"new\"]},\"minItems\":1}},\"required\":[\"path\",\"changes\"]}",
-        definitions[2].parameters_json,
-    );
-    try testing.expectEqualStrings(
-        "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Command to run with bash.\"},\"timeout\":{\"type\":\"integer\",\"description\":\"Seconds before the process group is killed.\",\"minimum\":1,\"maximum\":1800},\"cwd\":{\"type\":\"string\",\"description\":\"Working directory for the command.\"}},\"required\":[\"command\",\"timeout\",\"cwd\"]}",
-        definitions[3].parameters_json,
-    );
+}
+
+test "each schema lists the tool's arguments and requires those without a default" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    inline for (modules, definitions) |module, definition| {
+        const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, definition.parameters_json, .{});
+        try testing.expectEqualStrings("object", root.object.get("type").?.string);
+        const properties = root.object.get("properties").?.object;
+        var required: std.ArrayList([]const u8) = .empty;
+        const info = @typeInfo(module.definition.Args).@"struct";
+        try testing.expectEqual(info.field_names.len, properties.count());
+        inline for (info.field_names, info.field_types, info.field_attrs, properties.keys(), properties.values()) |name, FieldType, attrs, key, property| {
+            try testing.expectEqualStrings(name, key);
+            try testing.expect(property.object.get("type") != null);
+            try testing.expect(property.object.get("description").?.string.len > 0);
+            if (attrs.defaultValue(FieldType) == null) try required.append(arena, name);
+        }
+        const listed = root.object.get("required").?.array.items;
+        try testing.expectEqual(required.items.len, listed.len);
+        for (required.items, listed) |name, value| try testing.expectEqualStrings(name, value.string);
+    }
 }
 
 test "the definitions name the tools" {

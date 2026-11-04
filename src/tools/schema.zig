@@ -7,8 +7,6 @@ const WriterError = std.Io.Writer.Error;
 
 pub const StringOptions = struct {
     description: []const u8,
-    min_length: ?i64 = null,
-    max_length: ?i64 = null,
 };
 
 pub const IntegerOptions = struct {
@@ -20,7 +18,6 @@ pub const IntegerOptions = struct {
 pub const ArrayOptions = struct {
     description: []const u8,
     min_items: ?i64 = null,
-    max_items: ?i64 = null,
 };
 
 pub fn String(comptime options: StringOptions) type {
@@ -76,7 +73,6 @@ pub fn Array(comptime Item: type, comptime options: ArrayOptions) type {
         pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, parse_options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!@This() {
             const items = try std.json.innerParse([]const Item, allocator, source, parse_options);
             if (options.min_items) |min| if (items.len < min) return error.LengthMismatch;
-            if (options.max_items) |max| if (items.len > max) return error.LengthMismatch;
             return .{ .items = items };
         }
 
@@ -115,10 +111,6 @@ fn writeJson(jw: *Stringify, comptime T: type) WriterError!void {
             try jw.beginObject();
             try jw.objectField("type");
             try jw.write("object");
-            if (@hasDecl(T, "description")) {
-                try jw.objectField("description");
-                try jw.write(T.description);
-            }
             try jw.objectField("properties");
             try jw.beginObject();
             inline for (info.field_names, info.field_types) |name, FieldType| {
@@ -156,10 +148,7 @@ fn writeDescription(jw: *Stringify, comptime options: anytype) WriterError!void 
 fn writeConstraints(jw: *Stringify, comptime options: anytype) WriterError!void {
     try writeOption(jw, options, "min", "minimum");
     try writeOption(jw, options, "max", "maximum");
-    try writeOption(jw, options, "min_length", "minLength");
-    try writeOption(jw, options, "max_length", "maxLength");
     try writeOption(jw, options, "min_items", "minItems");
-    try writeOption(jw, options, "max_items", "maxItems");
 }
 
 fn writeOption(jw: *Stringify, comptime options: anytype, comptime field: []const u8, comptime key: []const u8) WriterError!void {
