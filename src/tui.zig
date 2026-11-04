@@ -211,7 +211,11 @@ pub const Tui = struct {
 
     fn sendAgentEvent(ctx: *anyopaque, event: agent.Event) bool {
         const queue: *Queue = @ptrCast(@alignCast(ctx));
-        queue.push(.{ .agent = event }) catch return false;
+        queue.push(.{ .agent = event }) catch |err| {
+            // A provider task that is canceled during the push must still stop.
+            if (err == error.Canceled) queue.io.recancel();
+            return false;
+        };
         return true;
     }
 
