@@ -62,7 +62,7 @@ const Tail = struct {
     }
 };
 
-fn waitForStop(io: std.Io, abort: *const Abort, timeout: std.Io.Timeout) Killed {
+fn waitForStop(io: std.Io, abort: *Abort, timeout: std.Io.Timeout) Killed {
     return if (abort.wait(io, timeout)) .aborted else .timed_out;
 }
 

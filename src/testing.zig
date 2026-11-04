@@ -62,7 +62,7 @@ pub const Scripted = struct {
         ctx: *anyopaque,
         request: provider.Request,
         out: *provider.StreamSink,
-        abort: *const Abort,
+        abort: *Abort,
     ) provider.StreamError!provider.Finish {
         const self: *Scripted = @ptrCast(@alignCast(ctx));
         const index = self.requests.items.len;

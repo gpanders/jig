@@ -27,7 +27,7 @@ pub const Provider = struct {
         ctx: *anyopaque,
         request: Request,
         out: *StreamSink,
-        abort: *const Abort,
+        abort: *Abort,
     ) StreamError!Finish,
     /// Detail for the last Http or Provider error, valid until the next call.
     last_error: *const fn (ctx: *anyopaque) []const u8 = noError,

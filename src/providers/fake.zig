@@ -21,7 +21,7 @@ pub const Fake = struct {
         ctx: *anyopaque,
         request: provider.Request,
         out: *provider.StreamSink,
-        abort: *const Abort,
+        abort: *Abort,
     ) provider.StreamError!provider.Finish {
         const self: *Fake = @ptrCast(@alignCast(ctx));
         // A message after a tool result is the closing answer of the script.
@@ -56,7 +56,7 @@ pub const Fake = struct {
         return .tool_calls;
     }
 
-    fn slow(self: *Fake, out: *provider.StreamSink, abort: *const Abort) provider.StreamError!provider.Finish {
+    fn slow(self: *Fake, out: *provider.StreamSink, abort: *Abort) provider.StreamError!provider.Finish {
         var index: usize = 0;
         while (index < 60) : (index += 1) {
             out.text_delta(out.ctx, ".");

@@ -21,7 +21,7 @@ pub const Context = struct {
     io: std.Io,
     /// The environment of child processes.
     environ: std.process.Environ,
-    abort: *const Abort,
+    abort: *Abort,
     /// Receives the detail of a failed call; the shared layer prefers it over the error name.
     detail: ?*?[]const u8 = null,
 };

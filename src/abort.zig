@@ -20,14 +20,13 @@ pub const Abort = struct {
 
     /// Returns true when the signal is set, false when the timeout expired or the
     /// wait was canceled first.
-    pub fn wait(self: *const Abort, io: std.Io, timeout: std.Io.Timeout) bool {
-        const event = @constCast(&self.event);
+    pub fn wait(self: *Abort, io: std.Io, timeout: std.Io.Timeout) bool {
         const deadline = timeout.toDeadline(io);
         while (true) {
-            event.waitTimeout(io, deadline) catch |err| switch (err) {
-                error.Canceled => return event.isSet(),
+            self.event.waitTimeout(io, deadline) catch |err| switch (err) {
+                error.Canceled => return self.event.isSet(),
                 // A spurious wakeup also reports a timeout.
-                error.Timeout => if (expired(io, deadline)) return event.isSet() else continue,
+                error.Timeout => if (expired(io, deadline)) return self.event.isSet() else continue,
             };
             return true;
         }

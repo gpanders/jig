@@ -53,7 +53,7 @@ pub const WorkersAi = struct {
         return self.last_error.items;
     }
 
-    fn stream(ctx: *anyopaque, request: provider.Request, out: *provider.StreamSink, abort: *const Abort) provider.StreamError!provider.Finish {
+    fn stream(ctx: *anyopaque, request: provider.Request, out: *provider.StreamSink, abort: *Abort) provider.StreamError!provider.Finish {
         const self: *WorkersAi = @ptrCast(@alignCast(ctx));
         self.last_error.clearRetainingCapacity();
 
@@ -614,7 +614,7 @@ const TestServer = struct {
 const stream_head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
 
 /// Streams one request with a user prompt to `url`.
-fn ask(recorder: *Recorder, url: []const u8, abort: *const Abort, last_error: *[]const u8) provider.StreamError!provider.Finish {
+fn ask(recorder: *Recorder, url: []const u8, abort: *Abort, last_error: *[]const u8) provider.StreamError!provider.Finish {
     var workers_ai: WorkersAi = .init(testing.allocator, testing.io, .{ .url = url, .token = "secret", .model = "@cf/model" });
     defer workers_ai.deinit();
     const client = workers_ai.asProvider();
