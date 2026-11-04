@@ -143,6 +143,7 @@ pub const Tui = struct {
     ctx: vxfw.EventContext,
     /// True when an event changed what the next frame shows.
     dirty: bool = true,
+    session: ?protocol.core.Session = null,
     /// Where the TUI sends its events. `run` sets it.
     core: protocol.Sink(protocol.ui.Event) = undefined,
     tty_buffer: [4096]u8 = undefined,
@@ -188,6 +189,7 @@ pub const Tui = struct {
         for (self.queued.items) |prompt| self.gpa.free(prompt);
         self.queued.deinit(self.gpa);
         self.transcript.deinit();
+        if (self.session) |session| session.deinit(self.gpa);
     }
 
     /// Takes over the terminal and starts reading input and the timers.
@@ -315,6 +317,12 @@ pub const Tui = struct {
                 // the spinner follows the run and not the submit.
                 .run_start => if (self.view.setWorking(true)) |tick| try self.timers.arm(tick),
                 .run_end => _ = self.view.setWorking(false),
+                .session => |session| {
+                    if (self.session) |old| old.deinit(self.gpa);
+                    self.session = session;
+                    self.view.model = session.model;
+                    self.view.cwd = session.cwd;
+                },
                 .prompt_queued => |prompt| self.queued.append(self.gpa, prompt) catch |err| {
                     self.gpa.free(prompt);
                     return err;
@@ -929,6 +937,23 @@ test "an interrupt puts the returned prompts before the draft in the editor" {
     tui.core = refusing;
     try harness.key(vaxis.Key.escape);
     try testing.expectEqualStrings("the agent is busy; try again", tui.transcript.items.items[0].notice.text);
+}
+
+test "the footer shows the model and the working directory of the session" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var harness: Harness = undefined;
+    harness.init();
+    defer harness.deinit();
+
+    try harness.apply(.{ .session = .{ .model = try dupe("old"), .cwd = try dupe("/old") } });
+    try harness.apply(.{ .session = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") } });
+
+    var screen: Fixture = undefined;
+    try screen.init(6, 40);
+    defer screen.deinit();
+    try harness.tui.draw(screen.win);
+    try testing.expectEqualStrings("fake · /tmp", std.mem.trimEnd(u8, try screen.row(5, arena_state.allocator()), " "));
 }
 
 test "returned prompts replace a draft that is only whitespace" {

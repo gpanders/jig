@@ -8,7 +8,19 @@ pub const core = struct {
 
     pub const Block = @import("tools/content.zig").Block;
 
+    pub const Session = struct {
+        model: []const u8,
+        cwd: []const u8,
+
+        pub fn deinit(self: Session, gpa: std.mem.Allocator) void {
+            gpa.free(self.model);
+            gpa.free(self.cwd);
+        }
+    };
+
     pub const Event = union(enum) {
+        /// What the core works with. Sent once, first.
+        session: Session,
         text_delta: []const u8,
         thinking_delta: []const u8,
         /// A call the model made, as a UI shows it.
@@ -33,6 +45,7 @@ pub const core = struct {
 
         pub fn deinit(self: Event, gpa: std.mem.Allocator) void {
             switch (self) {
+                .session => |session| session.deinit(gpa),
                 .text_delta => |text| gpa.free(text),
                 .thinking_delta => |text| gpa.free(text),
                 .tool_call => |call| {

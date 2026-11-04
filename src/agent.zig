@@ -73,6 +73,8 @@ pub const Agent = struct {
     environ: std.process.Environ,
     provider: provider.Provider,
     system_prompt: []const u8,
+    model: []const u8,
+    cwd: []const u8,
     history: std.ArrayList(Message) = .empty,
     abort: Abort = .{},
     prompts: std.Io.Queue([]const u8) = undefined,
@@ -95,6 +97,8 @@ pub const Agent = struct {
         environ: std.process.Environ,
         streamer: provider.Provider,
         system_prompt: []const u8,
+        model: []const u8,
+        cwd: []const u8,
     ) Agent {
         return .{
             .gpa = gpa,
@@ -102,16 +106,24 @@ pub const Agent = struct {
             .environ = environ,
             .provider = streamer,
             .system_prompt = system_prompt,
+            .model = model,
+            .cwd = cwd,
         };
     }
 
-    /// Starts reading the events that arrive through `sink()` and running the
-    /// prompts they submit. Sends its own events to `ui`. Do not move the
-    /// agent after this.
+    /// Sends the session event to `ui`, then starts reading the events that
+    /// arrive through `sink()` and running the prompts they submit. Sends its
+    /// own events to `ui`. Do not move the agent after this.
     pub fn start(self: *Agent, ui: Sink) !void {
         self.ui = ui;
         self.prompts = .init(&self.prompt_buffer);
         self.events = .init(&self.event_buffer);
+        const model = try self.gpa.dupe(u8, self.model);
+        const cwd = self.gpa.dupe(u8, self.cwd) catch |err| {
+            self.gpa.free(model);
+            return err;
+        };
+        emit(self.gpa, ui, .{ .session = .{ .model = model, .cwd = cwd } });
         self.task = try self.io.concurrent(taskMain, .{self});
         errdefer self.stop();
         self.event_task = try self.io.concurrent(eventMain, .{self});
@@ -474,8 +486,12 @@ const Harness = struct {
     fn init(self: *Harness, steps: []const Scripted.Step) !void {
         self.log = .{};
         self.script = .init(steps);
-        self.agent = .init(testing.allocator, testing.io, testing.environ, self.script.asProvider(), "system");
+        self.agent = .init(testing.allocator, testing.io, testing.environ, self.script.asProvider(), "system", "model", "/work");
         try self.agent.start(self.log.sink());
+        // The session event is the first one; its own test checks it.
+        self.log.collect();
+        for (self.log.events.items) |event| event.deinit(testing.allocator);
+        self.log.events.clearRetainingCapacity();
     }
 
     fn deinit(self: *Harness) void {
@@ -580,6 +596,22 @@ test "a text reply streams between run_start and run_end" {
 
     try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .run_start, .prompt_start, .text_delta, .text_delta, .run_end }, try harness.log.tags(arena));
     try testing.expectEqualStrings("pong", try harness.log.text(arena));
+}
+
+test "the agent starts with the model and the working directory" {
+    var log: EventLog = .{};
+    defer log.deinit();
+    var script: Scripted = .init(&.{});
+    defer script.deinit();
+    var agent: Agent = .init(testing.allocator, testing.io, testing.environ, script.asProvider(), "system", "model", "/work");
+    defer agent.deinit();
+
+    try agent.start(log.sink());
+
+    try log.waitFor(.session, 1);
+    const session = log.events.items[0].session;
+    try testing.expectEqualStrings("model", session.model);
+    try testing.expectEqualStrings("/work", session.cwd);
 }
 
 test "the first request holds the system prompt, the prompt and every tool" {
@@ -742,7 +774,7 @@ test "a failed allocation ends the run with the error or keeps the whole reply, 
             .{ .text = &.{"done"} },
         });
         defer script.deinit();
-        var agent: Agent = .init(gpa, testing.io, testing.environ, script.asProvider(), "system");
+        var agent: Agent = .init(gpa, testing.io, testing.environ, script.asProvider(), "system", "model", "/work");
         defer agent.deinit();
 
         const prompt = gpa.dupe(u8, "go") catch continue;
