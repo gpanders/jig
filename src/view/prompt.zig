@@ -120,3 +120,28 @@ test "the prompt wraps emoji by the width method of the screen" {
     try testing.expectEqual(@as(u16, 0), surface.cursor.?.row);
     try testing.expectEqual(@as(u16, 7), surface.cursor.?.col);
 }
+
+test "a row that fills the width at the end of the text moves the cursor to a new row" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var editor = editors.Editor.init(testing.allocator);
+    defer editor.deinit();
+    try editor.insert("abcd");
+
+    const width: u16 = 4;
+    try testing.expectEqual(@as(usize, 2), try editor.height(arena, width));
+    const prompt: Prompt = .{ .editor = &editor, .rows = 2 };
+    const surface = try prompt.widget().draw(.{
+        .arena = arena,
+        .min = .{ .width = width, .height = 2 },
+        .max = .{ .width = width, .height = 2 },
+        .cell_size = .{},
+    });
+
+    try testing.expectEqualStrings("d", surface.readCell(3, 0).char.grapheme);
+    try testing.expectEqual(@as(u16, 1), surface.cursor.?.row);
+    try testing.expectEqual(@as(u16, 0), surface.cursor.?.col);
+}

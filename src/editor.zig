@@ -266,10 +266,11 @@ pub const Editor = struct {
 
     pub fn endOfLine(self: *Editor, arena: std.mem.Allocator, width: usize) !void {
         const wrapped = try self.rows(arena, width);
-        const line = wrapped[rowOf(wrapped, self.cursor)];
-        const text = self.text.items;
+        const row = rowOf(wrapped, self.cursor);
+        const line = wrapped[row];
         // A soft-wrapped row ends where the next row starts, so stop on its last grapheme.
-        self.cursor = if (line.end < text.len and text[line.end] != 0x0a) previousBoundary(text, line.end) else line.end;
+        const soft = row + 1 < wrapped.len and wrapped[row + 1].start == line.end;
+        self.cursor = if (soft) previousBoundary(self.text.items, line.end) else line.end;
         self.leavePaste(true);
     }
 
@@ -334,7 +335,13 @@ pub fn wrap(arena: std.mem.Allocator, text: []const u8, width: usize, method: va
     while (true) {
         const limit = rowEnd(text, start, columns, method);
         try list.append(arena, .{ .start = start, .end = limit });
-        if (limit >= text.len) break;
+        if (limit >= text.len) {
+            // The cursor after a full row would sit past the right edge.
+            if (limit > start and vaxis.gwidth.gwidth(text[start..limit], method) >= columns) {
+                try list.append(arena, .{ .start = text.len, .end = text.len });
+            }
+            break;
+        }
         start = if (text[limit] == 0x0a) limit + 1 else limit;
         if (start >= text.len) {
             try list.append(arena, .{ .start = text.len, .end = text.len });
@@ -537,6 +544,12 @@ test "end stops at the last grapheme of a soft-wrapped row" {
 
     editor.cursor = 2;
     try editor.endOfLine(arena, 7);
+    try testing.expectEqual(@as(usize, 3), editor.cursor);
+
+    editor.clear();
+    try editor.insert("abcd");
+    editor.cursor = 0;
+    try editor.endOfLine(arena, 4);
     try testing.expectEqual(@as(usize, 3), editor.cursor);
 }
 
