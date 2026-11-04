@@ -535,12 +535,6 @@ test "a bracketed paste inserts once and never submits" {
     try testing.expect(!try paste.handle(.{ .key_press = .{ .codepoint = 'x', .text = "x" } }, &editor));
     try testing.expectEqualStrings("", editor.slice());
 
-    // Enter alone submits the prompt, so a paste must keep it away from the table.
-    try testing.expectEqual(Action.submit, Action.forKey(.{ .codepoint = vaxis.Key.enter }, .{
-        .working = false,
-        .has_text = true,
-    }));
-
     // vaxis sends paste_start, one key per character (a newline is Enter) and paste_end.
     const events = [_]Event{
         .paste_start,

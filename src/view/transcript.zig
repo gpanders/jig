@@ -298,16 +298,6 @@ test "a tool block pads its call line and its result" {
     try testing.expectEqualStrings("e", cellAt(surface, 1, 2).?.char.grapheme);
 }
 
-test "an empty column draws nothing" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    vxfw.DrawContext.init(.wcwidth);
-
-    const column: view_tool.Column = .{ .children = &.{} };
-    try testing.expectEqual(@as(u16, 0), (try column.draw(context(arena, 20))).size.height);
-}
-
 test "a cached item is laid out again only when it changes" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

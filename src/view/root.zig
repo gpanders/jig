@@ -559,29 +559,6 @@ test "a notice stays on one line and ends in an ellipsis" {
     try testing.expect(std.mem.indexOf(u8, try draw_state.fixture.row(1, arena), "second") == null);
 }
 
-test "a scrolled up view keeps its rows when new output arrives" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var draw_state: Draw = undefined;
-    try draw_state.init(8, 20);
-    defer draw_state.deinit();
-    draw_state.assistant("one");
-    draw_state.assistant("two");
-    draw_state.assistant("three");
-    try draw_state.redraw();
-
-    draw_state.view.scrollUp(1);
-    try draw_state.redraw();
-    try testing.expect(!draw_state.view.follow);
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "one"));
-
-    draw_state.assistant("four");
-    try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "one"));
-}
-
 test "the wheel and the page keys move the view and it follows the bottom again" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -659,7 +636,7 @@ test "the view follows a reply taller than the viewport" {
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(3, arena), "end"));
 }
 
-test "scrolling back to the bottom follows new output again" {
+test "a scrolled up view keeps its rows and follows again at the bottom" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -675,14 +652,19 @@ test "scrolling back to the bottom follows new output again" {
     draw_state.view.scrollUp(1);
     try draw_state.redraw();
     try testing.expect(!draw_state.view.follow);
-
-    draw_state.view.scrollDown(1);
-    try draw_state.redraw();
-    try testing.expect(draw_state.view.follow);
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "one"));
 
     draw_state.assistant("four");
     try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(3, arena), "four"));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "one"));
+
+    draw_state.view.scrollDown(3);
+    try draw_state.redraw();
+    try testing.expect(draw_state.view.follow);
+
+    draw_state.assistant("five");
+    try draw_state.redraw();
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(3, arena), "five"));
 }
 
 test "a twenty line prompt draws eight rows and keeps the transcript height" {

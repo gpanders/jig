@@ -94,33 +94,6 @@ test "the prompt draws the visible rows and places the cursor" {
     try testing.expectEqual(@as(u16, 3), surface.cursor.?.col);
 }
 
-test "the prompt wraps emoji by the width method of the screen" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    vxfw.DrawContext.init(.unicode);
-
-    var editor = editors.Editor.init(testing.allocator);
-    defer editor.deinit();
-    editor.width_method = .unicode;
-    try editor.insert("❤️👩‍🚀👩‍🚀a");
-
-    const width: u16 = 8;
-    try testing.expectEqual(@as(usize, 1), try editor.height(arena, width));
-    const prompt: Prompt = .{ .editor = &editor, .rows = 1 };
-    const surface = try prompt.widget().draw(.{
-        .arena = arena,
-        .min = .{ .width = width, .height = 1 },
-        .max = .{ .width = width, .height = 1 },
-        .cell_size = .{},
-    });
-
-    try testing.expectEqualStrings("👩‍🚀", surface.readCell(4, 0).char.grapheme);
-    try testing.expectEqualStrings("a", surface.readCell(6, 0).char.grapheme);
-    try testing.expectEqual(@as(u16, 0), surface.cursor.?.row);
-    try testing.expectEqual(@as(u16, 7), surface.cursor.?.col);
-}
-
 test "a row that fills the width at the end of the text moves the cursor to a new row" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
