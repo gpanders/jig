@@ -58,7 +58,11 @@ fn executeTool(comptime module: type, ctx: Context, arena: Allocator, args_json:
     inner.detail = &detail;
 
     const args = std.json.parseFromSliceLeaky(tool.Args, arena, args_json, .{ .ignore_unknown_fields = true }) catch |err| {
-        return fail(arena, "invalid arguments for {s}: {s}", .{ tool.name, @errorName(err) });
+        const value = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |syntax| {
+            return fail(arena, "invalid arguments for {s}: {s}", .{ tool.name, @errorName(syntax) });
+        };
+        const text = (argumentError(tool.Args, arena, value, "") catch null) orelse @errorName(err);
+        return fail(arena, "invalid arguments for {s}: {s}", .{ tool.name, text });
     };
 
     const output = tool.execute(inner, arena, args) catch |err| {
@@ -72,6 +76,37 @@ fn executeTool(comptime module: type, ctx: Context, arena: Allocator, args_json:
         .collapsed = module.renderResult(arena, output) catch &.{},
         .expanded = content.text(arena, output.text) catch &.{},
     };
+}
+
+/// Names the first argument at `path` that does not match its schema type `T`.
+fn argumentError(comptime T: type, arena: Allocator, value: std.json.Value, path: []const u8) Allocator.Error!?[]const u8 {
+    if (@typeInfo(T) == .optional) return if (value == .null) null else argumentError(@typeInfo(T).optional.child, arena, value, path);
+    if (@hasDecl(T, "Element")) {
+        if (value == .array) for (value.array.items, 0..) |item, index| {
+            if (try argumentError(T.Element, arena, item, try std.fmt.allocPrint(arena, "{s}[{d}]", .{ path, index }))) |text| return text;
+        };
+    } else if (!@hasDecl(T, "expected")) {
+        if (value != .object) return try std.fmt.allocPrint(arena, "{s} must be an object", .{if (path.len == 0) "the arguments" else path});
+        const info = @typeInfo(T).@"struct";
+        inline for (info.field_names, info.field_types, info.field_attrs) |name, FieldType, attrs| {
+            const field_path = if (path.len == 0) name else try std.fmt.allocPrint(arena, "{s}.{s}", .{ path, name });
+            if (value.object.get(name)) |field| {
+                if (try argumentError(FieldType, arena, field, field_path)) |text| return text;
+            } else if (attrs.defaultValue(FieldType) == null) return try std.fmt.allocPrint(arena, "missing {s}", .{field_path});
+        }
+        return null;
+    }
+    // The schema types parse only from JSON text.
+    const json = try std.json.Stringify.valueAlloc(arena, value, .{});
+    _ = std.json.parseFromSliceLeaky(T, arena, json, .{ .ignore_unknown_fields = true }) catch
+        return try std.fmt.allocPrint(arena, "{s} must be {s}", .{ path, T.expected });
+    return null;
+}
+
+/// Records `path` as the detail of a failed call and returns `err`.
+pub fn pathError(ctx: Context, arena: Allocator, path: []const u8, err: anytype) @TypeOf(err) {
+    if (ctx.detail) |slot| slot.* = std.fmt.allocPrint(arena, "{s}: {s}", .{ path, @errorName(err) }) catch null;
+    return err;
 }
 
 pub fn fail(arena: Allocator, comptime fmt: []const u8, args: anytype) Result {
@@ -245,13 +280,21 @@ test "bad calls are error results" {
     try testing.expect(std.mem.indexOf(u8, unknown.text, "unknown tool") != null);
 
     try testing.expect(dir.callJson("read", "{").is_error);
-    try testing.expect(dir.callJson("read", "{}").is_error);
-    try testing.expect(dir.callJson("read", "{\"files\":\"x\"}").is_error);
-    try testing.expect(dir.callJson("read", "{\"files\":[]}").is_error);
-    try testing.expect(dir.callJson("write", "{\"path\":\"a.txt\"}").is_error);
-    try testing.expect(dir.callJson("write", "{\"path\":5,\"content\":\"x\"}").is_error);
-    try testing.expect(dir.callJson("bash", "{\"command\":\"true\",\"timeout\":10,\"cwd\":5}").is_error);
-    try testing.expect(dir.callJson("bash", "{\"command\":\"true\",\"timeout\":1801,\"cwd\":\".\"}").is_error);
+    const calls = [_][3][]const u8{
+        .{ "read", "[]", "invalid arguments for read: the arguments must be an object" },
+        .{ "read", "{}", "invalid arguments for read: missing files" },
+        .{ "read", "{\"files\":\"x\"}", "invalid arguments for read: files must be an array of at least 1 item(s)" },
+        .{ "read", "{\"files\":[]}", "invalid arguments for read: files must be an array of at least 1 item(s)" },
+        .{ "read", "{\"files\":[{\"path\":\"a\"},{\"path\":\"b\",\"start\":0}]}", "invalid arguments for read: files[1].start must be an integer of at least 1" },
+        .{ "write", "{\"path\":\"a.txt\"}", "invalid arguments for write: missing content" },
+        .{ "write", "{\"path\":5,\"content\":\"x\"}", "invalid arguments for write: path must be a string" },
+        .{ "bash", "{\"command\":\"true\",\"timeout\":1801,\"cwd\":\".\"}", "invalid arguments for bash: timeout must be an integer from 1 to 1800" },
+    };
+    for (calls) |call| {
+        const result = dir.callJson(call[0], call[1]);
+        try testing.expect(result.is_error);
+        try testing.expectEqualStrings(call[2], result.text);
+    }
 }
 
 test "read, write and edit accept paths relative to the working directory" {

@@ -140,7 +140,7 @@ fn spawnSession(ctx: tools.Context, arena: std.mem.Allocator, command: []const u
     const exe = try findBash(ctx.io, arena, ctx.environ.getPosix("PATH") orelse "/usr/bin:/bin");
     const argv = [_:null]?[*:0]const u8{ "bash", "-c", try arena.dupeSentinel(u8, command, 0) };
     const envp = ctx.environ.block.slice.ptr;
-    var dir = try std.Io.Dir.cwd().openDir(ctx.io, cwd, .{});
+    var dir = std.Io.Dir.cwd().openDir(ctx.io, cwd, .{}) catch |err| return tools.pathError(ctx, arena, cwd, err);
     defer dir.close(ctx.io);
     const null_file = try std.Io.Dir.cwd().openFile(ctx.io, "/dev/null", .{});
     defer null_file.close(ctx.io);
@@ -435,6 +435,7 @@ test "bash reports a missing cwd as an error" {
 
     const result = dir.call("bash", .{ .command = "pwd", .timeout = @as(u32, 10), .cwd = missing });
     try testing.expect(result.is_error);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "{s}: FileNotFound", .{missing}), result.text);
 }
 
 test "bash accepts a cwd relative to the working directory" {

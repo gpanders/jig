@@ -33,7 +33,7 @@ pub const Output = struct {
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
     const path = args.path.value;
     const changes = args.changes.items;
-    const data = try std.Io.Dir.cwd().readFileAlloc(ctx.io, path, arena, .limited(tools.max_file_bytes));
+    const data = std.Io.Dir.cwd().readFileAlloc(ctx.io, path, arena, .limited(tools.max_file_bytes)) catch |err| return tools.pathError(ctx, arena, path, err);
 
     for (changes, 0..) |change, index| {
         const at: usize = @intCast(change.pos.value);
@@ -81,7 +81,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     }
     content.appendSliceAssumeCapacity(data[cursor..]);
 
-    try tools.replaceFile(ctx.io, arena, std.Io.Dir.cwd(), path, content.items);
+    tools.replaceFile(ctx.io, arena, std.Io.Dir.cwd(), path, content.items) catch |err| return tools.pathError(ctx, arena, path, err);
     return .{ .text = try std.fmt.allocPrint(arena, "edited {s}: {d} change(s)", .{ path, changes.len }) };
 }
 
@@ -193,6 +193,21 @@ test "edit rejects two changes at the same position" {
     try testing.expect(result.is_error);
     try testing.expect(std.mem.indexOf(u8, result.text, "pos 2") != null);
     try testing.expectEqualStrings("abc", try dir.read("f.txt"));
+}
+
+test "edit and write name the path they cannot open" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const missing = try dir.path("missing.txt");
+    const under_file = try dir.path("f.txt/a.txt");
+    _ = try dir.write("f.txt", "x");
+
+    const changes = &.{.{ .pos = @as(u32, 0), .old = "", .new = "x" }};
+    const edited = dir.call("edit", .{ .path = missing, .changes = changes });
+    try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "{s}: FileNotFound", .{missing}), edited.text);
+    const written = dir.call("write", .{ .path = under_file, .content = "x" });
+    try testing.expect(written.is_error);
+    try testing.expectStringStartsWith(written.text, try std.fmt.allocPrint(dir.arena(), "{s}: ", .{under_file}));
 }
 
 test "edit rejects a position beyond the end of the file" {

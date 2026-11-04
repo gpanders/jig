@@ -27,6 +27,8 @@ pub fn String(comptime options: StringOptions) type {
     return struct {
         value: []const u8 = "",
 
+        pub const expected = "a string";
+
         pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, parse_options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!@This() {
             return .{ .value = try std.json.innerParse([]const u8, allocator, source, parse_options) };
         }
@@ -40,6 +42,15 @@ pub fn String(comptime options: StringOptions) type {
 pub fn Integer(comptime options: IntegerOptions) type {
     return struct {
         value: i64 = 0,
+
+        pub const expected = "an integer" ++ if (options.min != null and options.max != null)
+            std.fmt.comptimePrint(" from {d} to {d}", .{ options.min.?, options.max.? })
+        else if (options.min) |min|
+            std.fmt.comptimePrint(" of at least {d}", .{min})
+        else if (options.max) |max|
+            std.fmt.comptimePrint(" of at most {d}", .{max})
+        else
+            "";
 
         pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, parse_options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!@This() {
             const value = try std.json.innerParse(i64, allocator, source, parse_options);
@@ -58,6 +69,9 @@ pub fn Integer(comptime options: IntegerOptions) type {
 pub fn Array(comptime Item: type, comptime options: ArrayOptions) type {
     return struct {
         items: []const Item = &.{},
+
+        pub const Element = Item;
+        pub const expected = "an array" ++ if (options.min_items) |min| std.fmt.comptimePrint(" of at least {d} item(s)", .{min}) else "";
 
         pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, parse_options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!@This() {
             const items = try std.json.innerParse([]const Item, allocator, source, parse_options);

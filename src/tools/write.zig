@@ -24,11 +24,11 @@ pub const Output = struct {
 
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
     const path = args.path.value;
-    if (path.len > 0 and std.fs.path.isSep(path[path.len - 1])) return error.IsDir;
+    if (path.len > 0 and std.fs.path.isSep(path[path.len - 1])) return tools.pathError(ctx, arena, path, error.IsDir);
     // Opening the parent follows a symlinked directory.
-    var dir = try std.Io.Dir.cwd().createDirPathOpen(ctx.io, std.fs.path.dirname(path) orelse ".", .{});
+    var dir = std.Io.Dir.cwd().createDirPathOpen(ctx.io, std.fs.path.dirname(path) orelse ".", .{}) catch |err| return tools.pathError(ctx, arena, path, err);
     defer dir.close(ctx.io);
-    try tools.replaceFile(ctx.io, arena, dir, std.fs.path.basename(path), args.content.value);
+    tools.replaceFile(ctx.io, arena, dir, std.fs.path.basename(path), args.content.value) catch |err| return tools.pathError(ctx, arena, path, err);
 
     const text = try std.fmt.allocPrint(arena, "wrote {d} bytes to {s}", .{ args.content.value.len, path });
     return .{ .text = text };
