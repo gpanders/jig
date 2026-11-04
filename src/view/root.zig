@@ -42,18 +42,13 @@ pub const View = struct {
 
     const frame_retain_bytes = 1 << 20;
 
-    pub fn init(
-        gpa: std.mem.Allocator,
-        io: std.Io,
-        transcript: *transcripts.Transcript,
-        editor: *editors.Editor,
-    ) View {
+    pub fn init(gpa: std.mem.Allocator, io: std.Io) View {
         return .{
             .io = io,
             .arena = .init(gpa),
-            .builder = .{ .transcript = transcript, .arena = gpa },
+            .builder = .{ .transcript = undefined, .arena = gpa },
             .cache = .init(gpa),
-            .prompt = .{ .editor = editor, .rows = 1 },
+            .prompt = .{ .editor = undefined, .rows = 1 },
             .spinner = .{ .io = io },
         };
     }
@@ -171,9 +166,12 @@ pub const View = struct {
             last.origin.row + @as(i17, @intCast(last.surface.size.height)) <= viewport;
     }
 
-    /// Draws one frame into the window.
-    pub fn render(self: *View, win: vaxis.Window) !void {
+    /// Draws one frame of `transcript` and `editor` into the window. A click
+    /// on the frame can change the transcript.
+    pub fn render(self: *View, win: vaxis.Window, transcript: *transcripts.Transcript, editor: *editors.Editor) !void {
         self.last = null;
+        self.builder.transcript = transcript;
+        self.prompt.editor = editor;
         _ = self.arena.reset(.{ .retain_with_limit = frame_retain_bytes });
         const arena = self.arena.allocator();
         self.builder.arena = arena;
@@ -269,7 +267,7 @@ const Draw = struct {
     fn init(self: *Draw, rows: u16, cols: u16) !void {
         self.transcript = transcripts.Transcript.init(testing.allocator);
         self.editor = editors.Editor.init(testing.allocator);
-        self.view = .init(testing.allocator, testing.io, &self.transcript, &self.editor);
+        self.view = .init(testing.allocator, testing.io);
         self.view.model = "fake";
         self.view.cwd = "/tmp";
         try self.fixture.init(rows, cols);
@@ -283,7 +281,7 @@ const Draw = struct {
     }
 
     fn redraw(self: *Draw) !void {
-        try self.view.render(self.fixture.win);
+        try self.view.render(self.fixture.win, &self.transcript, &self.editor);
     }
 
     fn user(self: *Draw, text: []const u8) void {

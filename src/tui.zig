@@ -168,7 +168,7 @@ pub const Tui = struct {
         self.transcript = .init(gpa);
         self.editor = .init(gpa);
         self.queued = .empty;
-        self.view = .init(gpa, io, &self.transcript, &self.editor);
+        self.view = .init(gpa, io);
         self.view.model = model;
         self.view.cwd = cwd;
         self.paste = PasteBuffer.init(gpa);
@@ -360,7 +360,7 @@ pub const Tui = struct {
     pub fn draw(self: *Tui, win: vaxis.Window) !void {
         self.dirty = false;
         self.view.queued = self.queued.items;
-        try self.view.render(win);
+        try self.view.render(win, &self.transcript, &self.editor);
     }
 };
 
