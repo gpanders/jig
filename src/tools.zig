@@ -406,3 +406,7 @@ test "each tool's call line names the tool and sums up its arguments" {
         try testing.expect(shown[0].style.bold);
     }
 }
+
+test {
+    @import("std").testing.refAllDecls(@This());
+}

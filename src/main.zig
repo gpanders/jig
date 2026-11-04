@@ -102,19 +102,18 @@ test {
     _ = @import("abort.zig");
     _ = @import("agent.zig");
     _ = @import("editor.zig");
+    _ = @import("protocol.zig");
+    _ = @import("provider.zig");
+    _ = @import("providers.zig");
+    _ = @import("testing.zig");
     _ = @import("tools.zig");
-    _ = @import("tools/bash.zig");
-    _ = @import("tools/edit.zig");
-    _ = @import("tools/read.zig");
-    _ = @import("tools/schema.zig");
-    _ = @import("tools/write.zig");
-    _ = @import("providers/workers_ai.zig");
     _ = @import("transcript.zig");
     _ = @import("tui.zig");
     _ = @import("view/block.zig");
     _ = @import("view/chrome.zig");
     _ = @import("view/prompt.zig");
     _ = @import("view/root.zig");
+    _ = @import("view/testing.zig");
     _ = @import("view/tool.zig");
     _ = @import("view/transcript.zig");
 }
