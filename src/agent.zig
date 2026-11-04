@@ -71,7 +71,6 @@ pub const Agent = struct {
     io: std.Io,
     environ: std.process.Environ,
     provider: provider.Provider,
-    sink: Sink,
     system_prompt: []const u8,
     history: std.ArrayList(Message) = .empty,
     abort: Abort = .{},
@@ -90,7 +89,6 @@ pub const Agent = struct {
         io: std.Io,
         environ: std.process.Environ,
         streamer: provider.Provider,
-        sink: Sink,
         system_prompt: []const u8,
     ) void {
         self.* = .{
@@ -98,7 +96,6 @@ pub const Agent = struct {
             .io = io,
             .environ = environ,
             .provider = streamer,
-            .sink = sink,
             .system_prompt = system_prompt,
             .prompts = undefined,
             .prompt_buffer = undefined,
@@ -106,9 +103,9 @@ pub const Agent = struct {
         self.prompts = .init(&self.prompt_buffer);
     }
 
-    /// Starts the task that runs queued prompts.
-    pub fn start(self: *Agent) !void {
-        self.task = try self.io.concurrent(taskMain, .{self});
+    /// Starts the task that runs queued prompts and sends its events to `sink`.
+    pub fn start(self: *Agent, sink: Sink) !void {
+        self.task = try self.io.concurrent(taskMain, .{ self, sink });
     }
 
     /// Queues a prompt. Returns false when the queue is full or the agent has
@@ -157,13 +154,13 @@ pub const Agent = struct {
         return true;
     }
 
-    fn taskMain(self: *Agent) void {
+    fn taskMain(self: *Agent, sink: Sink) void {
         var running = false;
         var prompt: [1][]const u8 = undefined;
         // Idle only when nothing is queued, so the UI does not flicker between queued prompts.
         while (self.prompts.getUncancelable(self.io, &prompt, @intFromBool(!running))) |got| {
             if (got == 0) {
-                emit(self.gpa, self.sink, .run_end);
+                emit(self.gpa, sink, .run_end);
                 running = false;
                 continue;
             }
@@ -175,12 +172,12 @@ pub const Agent = struct {
             }
             // The UI allows an interrupt after run_start, so the reset comes first.
             if (!running) {
-                emit(self.gpa, self.sink, .run_start);
+                emit(self.gpa, sink, .run_start);
                 running = true;
             }
-            self.runInner(prompt[0], self.sink) catch |err| sendNotice(self.gpa, self.sink, .err, @errorName(err));
+            self.runInner(prompt[0], sink) catch |err| sendNotice(self.gpa, sink, .err, @errorName(err));
         } else |_| {}
-        if (running) emit(self.gpa, self.sink, .run_end);
+        if (running) emit(self.gpa, sink, .run_end);
     }
 
     /// Runs one prompt and takes ownership of it.
@@ -379,8 +376,8 @@ const Harness = struct {
     fn init(self: *Harness, steps: []const Scripted.Step) !void {
         self.log.init();
         self.script = .init(steps);
-        self.agent.init(testing.allocator, testing.io, testing.environ, self.script.asProvider(), self.log.sink(), "system");
-        try self.agent.start();
+        self.agent.init(testing.allocator, testing.io, testing.environ, self.script.asProvider(), "system");
+        try self.agent.start(self.log.sink());
     }
 
     fn deinit(self: *Harness) void {
@@ -627,11 +624,11 @@ test "a failed allocation ends the run with the error or keeps the whole reply, 
         });
         defer script.deinit();
         var agent: Agent = undefined;
-        agent.init(gpa, testing.io, testing.environ, script.asProvider(), log.sink(), "system");
+        agent.init(gpa, testing.io, testing.environ, script.asProvider(), "system");
         defer agent.deinit();
 
         const prompt = gpa.dupe(u8, "go") catch continue;
-        agent.runInner(prompt, agent.sink) catch |err| {
+        agent.runInner(prompt, log.sink()) catch |err| {
             try testing.expectEqual(error.OutOfMemory, err);
             continue;
         };
@@ -861,14 +858,11 @@ test "a prompt queued during a run runs next in the same busy period" {
 }
 
 test "a full queue refuses a prompt and stopping frees the queued ones" {
-    var log: EventLog = undefined;
-    log.init();
-    defer log.deinit();
     var script: Scripted = .init(&.{});
     defer script.deinit();
     // Never started, so nothing takes prompts off the queue.
     var agent: Agent = undefined;
-    agent.init(testing.allocator, testing.io, testing.environ, script.asProvider(), log.sink(), "system");
+    agent.init(testing.allocator, testing.io, testing.environ, script.asProvider(), "system");
     defer agent.deinit();
 
     var queued: usize = 0;

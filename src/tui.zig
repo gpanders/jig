@@ -7,7 +7,6 @@ const vxfw = vaxis.vxfw;
 const agent = @import("agent.zig");
 const protocol = @import("protocol.zig");
 const editors = @import("editor.zig");
-const Provider = @import("provider.zig").Provider;
 const tools = @import("tools.zig");
 const transcripts = @import("transcript.zig");
 const View = @import("view/root.zig").View;
@@ -128,8 +127,8 @@ const PasteBuffer = struct {
     }
 };
 
-/// Owns the TUI state: the transcript, the editor, the widgets, the timers and
-/// the agent. The terminal and the event loop stay in `run`, so a test can build
+/// Owns the TUI state: the transcript, the editor, the widgets and the timers,
+/// and drives an agent. The terminal and the event loop stay in `run`, so a test can build
 /// one of these without a pty.
 ///
 /// Never copy or move a `Tui` after `init`: the view holds pointers into the
@@ -144,7 +143,7 @@ pub const Tui = struct {
     paste: PasteBuffer,
     queue: *Queue,
     timers: Timers,
-    agent_state: agent.Agent,
+    agent: *agent.Agent,
     ctx: vxfw.EventContext,
     /// True when an event changed what the next frame shows.
     dirty: bool,
@@ -153,15 +152,13 @@ pub const Tui = struct {
         self: *Tui,
         gpa: std.mem.Allocator,
         io: std.Io,
-        environ: std.process.Environ,
         queue: *Queue,
-        provider: Provider,
+        core: *agent.Agent,
         // TODO: `model` should not be owned by Tui.init, likely not `cwd`
         // either (these are both state of the core, not the TUI, so these
         // parameters should be sent to the TUI by the core)
         model: []const u8,
         cwd: []const u8,
-        system_prompt: []const u8,
     ) void {
         self.* = undefined;
         self.io = io;
@@ -174,7 +171,7 @@ pub const Tui = struct {
         self.paste = PasteBuffer.init(gpa);
         self.queue = queue;
         self.timers = .init(gpa, io, queue);
-        self.agent_state.init(gpa, io, environ, provider, .{ .ctx = queue, .sendFn = sendAgentEvent }, system_prompt);
+        self.agent = core;
         self.ctx = .{
             .io = io,
             .alloc = gpa,
@@ -191,7 +188,7 @@ pub const Tui = struct {
     pub fn deinit(self: *Tui) void {
         // The agent and the timers wait while the queue is full, so it closes before they stop.
         self.queue.close(error.Closed);
-        self.agent_state.deinit();
+        self.agent.stop();
         self.timers.deinit();
         while (self.queue.tryPop() catch null) |event| switch (event) {
             .agent => |unread| unread.deinit(self.gpa),
@@ -206,7 +203,7 @@ pub const Tui = struct {
 
     /// Starts the agent and the timers.
     pub fn start(self: *Tui) !void {
-        try self.agent_state.start();
+        try self.agent.start(.{ .ctx = self.queue, .sendFn = sendAgentEvent });
         try self.timers.start();
     }
 
@@ -236,7 +233,7 @@ pub const Tui = struct {
                 });
                 switch (action) {
                     .quit => return false,
-                    .interrupt => self.agent_state.interrupt(),
+                    .interrupt => self.agent.interrupt(),
                     .clear_prompt => self.editor.clear(),
                     .submit => try self.submit(),
                     .insert_newline => try self.editor.newline(),
@@ -296,7 +293,7 @@ pub const Tui = struct {
             self.gpa.free(prompt);
             return err;
         };
-        if (self.agent_state.submit(prompt)) {
+        if (self.agent.submit(prompt)) {
             errdefer self.gpa.free(user);
             try self.transcript.items.append(self.gpa, .{ .user = user });
             self.view.toBottom();
@@ -335,12 +332,10 @@ pub const Tui = struct {
 pub fn run(
     gpa: std.mem.Allocator,
     io: std.Io,
-    environ: std.process.Environ,
     env_map: *std.process.Environ.Map,
     model: []const u8,
-    provider: Provider,
+    core: *agent.Agent,
     cwd: []const u8,
-    system_prompt: []const u8,
 ) !void {
     var tty_buffer: [4096]u8 = undefined;
     var tty = try vaxis.Tty.init(io, &tty_buffer);
@@ -363,7 +358,7 @@ pub fn run(
     defer if (signal_resize) loop.uninstallResizeHandler();
 
     var tui: Tui = undefined;
-    tui.init(gpa, io, environ, &loop.queue, provider, model, cwd, system_prompt);
+    tui.init(gpa, io, &loop.queue, core, model, cwd);
     defer tui.deinit();
     try tui.start();
 
@@ -749,7 +744,10 @@ test "the tools prompt shows every tool call as done and then the answer" {
     var fake: Fake = .{ .io = testing.io, .cwd = dir.root };
     var queue: Queue = .init(testing.io);
     var tui: Tui = undefined;
-    tui.init(testing.allocator, testing.io, testing.environ, &queue, fake.asProvider(), "fake", dir.root, "system");
+    var core: agent.Agent = undefined;
+    core.init(testing.allocator, testing.io, testing.environ, fake.asProvider(), "system");
+    defer core.deinit();
+    tui.init(testing.allocator, testing.io, &queue, &core, "fake", dir.root);
     defer tui.deinit();
     try tui.start();
 
@@ -791,7 +789,10 @@ test "a tick runs its widget and arms the timer the widget asks for" {
     var fake: Fake = .{ .io = testing.io, .cwd = "." };
     var queue: Queue = .init(testing.io);
     var tui: Tui = undefined;
-    tui.init(testing.allocator, testing.io, testing.environ, &queue, fake.asProvider(), "fake", ".", "system");
+    var core: agent.Agent = undefined;
+    core.init(testing.allocator, testing.io, testing.environ, fake.asProvider(), "system");
+    defer core.deinit();
+    tui.init(testing.allocator, testing.io, &queue, &core, "fake", ".");
     defer tui.deinit();
     try tui.start();
     var watchdog: Watchdog = try .start(&queue);
@@ -810,7 +811,10 @@ test "closing the TUI while the agent waits for room in the queue frees every ev
     defer script.deinit();
     var queue: Queue = .init(testing.io);
     var tui: Tui = undefined;
-    tui.init(testing.allocator, testing.io, testing.environ, &queue, script.asProvider(), "fake", ".", "system");
+    var core: agent.Agent = undefined;
+    core.init(testing.allocator, testing.io, testing.environ, script.asProvider(), "system");
+    defer core.deinit();
+    tui.init(testing.allocator, testing.io, &queue, &core, "fake", ".");
     defer tui.deinit();
     try tui.start();
 
@@ -829,7 +833,10 @@ test "run_start arms the spinner timer" {
     defer script.deinit();
     var queue: Queue = .init(testing.io);
     var tui: Tui = undefined;
-    tui.init(testing.allocator, testing.io, testing.environ, &queue, script.asProvider(), "fake", ".", "system");
+    var core: agent.Agent = undefined;
+    core.init(testing.allocator, testing.io, testing.environ, script.asProvider(), "system");
+    defer core.deinit();
+    tui.init(testing.allocator, testing.io, &queue, &core, "fake", ".");
     defer tui.deinit();
     defer script.release();
     try tui.start();
@@ -860,7 +867,10 @@ test "a click expands the tool block under the pointer and motion needs no redra
     var fake: Fake = .{ .io = testing.io, .cwd = "." };
     var queue: Queue = .init(testing.io);
     var tui: Tui = undefined;
-    tui.init(testing.allocator, testing.io, testing.environ, &queue, fake.asProvider(), "fake", ".", "system");
+    var core: agent.Agent = undefined;
+    core.init(testing.allocator, testing.io, testing.environ, fake.asProvider(), "system");
+    defer core.deinit();
+    tui.init(testing.allocator, testing.io, &queue, &core, "fake", ".");
     defer tui.deinit();
     try appendTool(&tui);
     var screen: Fixture = undefined;
@@ -884,7 +894,10 @@ test "the wheel scrolls the transcript" {
     var fake: Fake = .{ .io = testing.io, .cwd = "." };
     var queue: Queue = .init(testing.io);
     var tui: Tui = undefined;
-    tui.init(testing.allocator, testing.io, testing.environ, &queue, fake.asProvider(), "fake", ".", "system");
+    var core: agent.Agent = undefined;
+    core.init(testing.allocator, testing.io, testing.environ, fake.asProvider(), "system");
+    defer core.deinit();
+    tui.init(testing.allocator, testing.io, &queue, &core, "fake", ".");
     defer tui.deinit();
     const lines = "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15";
     try tui.transcript.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, lines)) });

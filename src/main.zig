@@ -1,5 +1,7 @@
 const std = @import("std");
 
+const agent = @import("agent.zig");
+const Provider = @import("provider.zig").Provider;
 const providers = @import("providers.zig");
 const tui = @import("tui.zig");
 const vaxis = @import("vaxis");
@@ -80,13 +82,20 @@ pub fn main(init: std.process.Init) !void {
             defer gpa.free(url);
             var client: providers.workers_ai.WorkersAi = try .init(gpa, io, .{ .url = url, .token = workers_ai.token, .model = workers_ai.id });
             defer client.deinit();
-            try tui.run(gpa, io, init.minimal.environ, init.environ_map, model.name, client.asProvider(), cwd, prompt);
+            try runAgent(init, model.name, client.asProvider(), cwd, prompt);
         },
         .fake => {
             var fake: providers.fake.Fake = .{ .io = io, .cwd = cwd };
-            try tui.run(gpa, io, init.minimal.environ, init.environ_map, model.name, fake.asProvider(), cwd, prompt);
+            try runAgent(init, model.name, fake.asProvider(), cwd, prompt);
         },
     }
+}
+
+fn runAgent(init: std.process.Init, model: []const u8, provider: Provider, cwd: []const u8, system: []const u8) !void {
+    var core: agent.Agent = undefined;
+    core.init(init.gpa, init.io, init.minimal.environ, provider, system);
+    defer core.deinit();
+    try tui.run(init.gpa, init.io, init.environ_map, model, &core, cwd);
 }
 
 test {
