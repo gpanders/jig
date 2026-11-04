@@ -723,7 +723,7 @@ fn applyUntilAnswer(tui: *Tui, answer: []const u8) !void {
         _ = try tui.handle(try tui.queue.pop(), 80);
         const items = tui.transcript.items.items;
         const last = if (items.len > 0) items[items.len - 1] else null;
-        const answered = last != null and last.? == .assistant and std.mem.eql(u8, last.?.assistant, answer);
+        const answered = last != null and last.? == .assistant and std.mem.eql(u8, last.?.assistant.items, answer);
         if (answered and !tui.view.working) return;
     }
 }

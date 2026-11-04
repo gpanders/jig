@@ -267,12 +267,12 @@ const Draw = struct {
 
     fn assistant(self: *Draw, text: []const u8) void {
         const copy = testing.allocator.dupe(u8, text) catch unreachable;
-        self.transcript.items.append(testing.allocator, .{ .assistant = copy }) catch unreachable;
+        self.transcript.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(copy) }) catch unreachable;
     }
 
     fn thinking(self: *Draw, text: []const u8) void {
         const copy = testing.allocator.dupe(u8, text) catch unreachable;
-        self.transcript.items.append(testing.allocator, .{ .thinking = copy }) catch unreachable;
+        self.transcript.items.append(testing.allocator, .{ .thinking = .fromOwnedSlice(copy) }) catch unreachable;
     }
 
     fn tool(self: *Draw, name: []const u8, params: []const u8, state: transcripts.State, collapsed: []const u8, expanded: []const u8, open: bool) void {

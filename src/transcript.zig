@@ -64,23 +64,13 @@ pub const Transcript = struct {
     }
 
     fn appendText(self: *Transcript, comptime tag: std.meta.Tag(Item), text: []const u8) void {
-        const last_index = self.items.items.len;
-        if (last_index > 0) {
-            const last = &self.items.items[last_index - 1];
-            if (std.meta.activeTag(last.*) == tag) {
-                const previous = @field(last.*, @tagName(tag));
-                // The allocator often grows in place, so streaming does not copy the whole text per delta.
-                const joined = self.gpa.realloc(@constCast(previous), previous.len + text.len) catch {
-                    self.gpa.free(text);
-                    return;
-                };
-                @memcpy(joined[previous.len..], text);
-                self.gpa.free(text);
-                @field(last.*, @tagName(tag)) = joined;
-                return;
-            }
+        defer self.gpa.free(text);
+        const items = self.items.items;
+        if (items.len == 0 or std.meta.activeTag(items[items.len - 1]) != tag) {
+            self.items.append(self.gpa, @unionInit(Item, @tagName(tag), .empty)) catch return;
         }
-        self.items.append(self.gpa, @unionInit(Item, @tagName(tag), text)) catch self.gpa.free(text);
+        const last = &self.items.items[self.items.items.len - 1];
+        @field(last, @tagName(tag)).appendSlice(self.gpa, text) catch {};
     }
 
     /// Expands or collapses every tool call, and makes later calls follow.
@@ -115,16 +105,15 @@ pub const Transcript = struct {
 
     pub const Item = union(enum) {
         user: []const u8,
-        assistant: []const u8,
-        thinking: []const u8,
+        assistant: std.ArrayList(u8),
+        thinking: std.ArrayList(u8),
         tool: ToolResult,
         notice: Notice,
 
         fn deinit(self: Item, gpa: std.mem.Allocator) void {
             switch (self) {
                 .user => |text| gpa.free(text),
-                .assistant => |text| gpa.free(text),
-                .thinking => |text| gpa.free(text),
+                .assistant, .thinking => |text| gpa.free(text.allocatedSlice()),
                 .tool => |tool| {
                     gpa.free(tool.id);
                     tool.call.deinit(gpa);
@@ -161,7 +150,7 @@ test "text deltas join one assistant item" {
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "ng") });
 
     try testing.expectEqual(@as(usize, 1), transcript.items.items.len);
-    try testing.expectEqualStrings("pong", transcript.items.items[0].assistant);
+    try testing.expectEqualStrings("pong", transcript.items.items[0].assistant.items);
 }
 
 test "thinking deltas join their own item" {
@@ -171,11 +160,11 @@ test "thinking deltas join their own item" {
 
     transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "th") });
     transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "ink") });
-    try testing.expectEqualStrings("think", transcript.items.items[0].thinking);
+    try testing.expectEqualStrings("think", transcript.items.items[0].thinking.items);
 
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "answer") });
     try testing.expectEqual(@as(usize, 2), transcript.items.items.len);
-    try testing.expectEqualStrings("answer", transcript.items.items[1].assistant);
+    try testing.expectEqualStrings("answer", transcript.items.items[1].assistant.items);
 }
 
 test "a tool result finds its call and sets the state" {
@@ -245,7 +234,7 @@ test "toggling one item leaves the others alone" {
     try testing.expect(!transcript.items.items[2].tool.open);
 
     transcript.toggleItem(1);
-    try testing.expectEqualStrings("text", transcript.items.items[1].assistant);
+    try testing.expectEqualStrings("text", transcript.items.items[1].assistant.items);
     transcript.toggleItem(9);
 }
 

@@ -107,8 +107,8 @@ fn contentWidget(item: transcripts.Transcript.Item, arena: std.mem.Allocator) st
             padded.* = .{ .style = Styles.user, .child = try textWidget(arena, text, Styles.user, true) };
             return padded.widget();
         },
-        .assistant => |text| return try textWidget(arena, text, Styles.assistant, true),
-        .thinking => |text| return try textWidget(arena, text, Styles.thinking, true),
+        .assistant => |text| return try textWidget(arena, text.items, Styles.assistant, true),
+        .thinking => |text| return try textWidget(arena, text.items, Styles.thinking, true),
         .notice => |notice| {
             const style: vaxis.Style = if (notice.level == .err) Styles.err else Styles.notice;
             return try textWidget(arena, std.mem.sliceTo(notice.text, '\n'), style, false);
@@ -155,8 +155,8 @@ test "items after the first start with a blank separator row" {
 
     var transcript = transcripts.Transcript.init(testing.allocator);
     defer transcript.deinit();
-    try transcript.items.append(testing.allocator, .{ .assistant = try testing.allocator.dupe(u8, "one") });
-    try transcript.items.append(testing.allocator, .{ .assistant = try testing.allocator.dupe(u8, "two") });
+    try transcript.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, "one")) });
+    try transcript.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, "two")) });
 
     const builder: Builder = .{ .transcript = &transcript, .arena = arena };
     const source = builder.source();
@@ -243,7 +243,7 @@ test "a long reply and an expanded long tool result draw every line" {
 
     var owned = transcripts.Transcript.init(testing.allocator);
     defer owned.deinit();
-    try owned.items.append(testing.allocator, .{ .assistant = try testing.allocator.dupe(u8, text.items) });
+    try owned.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, text.items)) });
     try owned.items.append(testing.allocator, .{ .tool = .{
         .id = try testing.allocator.dupe(u8, "call"),
         .state = .ok,
@@ -279,7 +279,7 @@ test "a long line without newlines draws every character" {
     for ([_][]const u8{ "x", "€" }) |char| {
         var text: std.ArrayList(u8) = .empty;
         for (0..100_000) |_| try text.appendSlice(arena, char);
-        try owned.items.append(testing.allocator, .{ .assistant = try testing.allocator.dupe(u8, text.items) });
+        try owned.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, text.items)) });
     }
 
     for ([_][]const u8{ "x", "€" }, 0..) |char, index| {
@@ -308,7 +308,7 @@ test "lines that cross a chunk boundary stay whole" {
     }
     var owned = transcripts.Transcript.init(testing.allocator);
     defer owned.deinit();
-    try owned.items.append(testing.allocator, .{ .assistant = try testing.allocator.dupe(u8, text.items) });
+    try owned.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, text.items)) });
 
     const reply = try arena.create(Item);
     reply.* = .{ .transcript = &owned, .index = 0, .separator = false };
@@ -325,7 +325,7 @@ test "an item taller than the row limit is cut at the limit" {
     for (0..70_000) |_| try text.appendSlice(arena, "a\n");
     var owned = transcripts.Transcript.init(testing.allocator);
     defer owned.deinit();
-    try owned.items.append(testing.allocator, .{ .assistant = try testing.allocator.dupe(u8, "one") });
+    try owned.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, "one")) });
     try owned.items.append(testing.allocator, .{ .user = try testing.allocator.dupe(u8, text.items) });
 
     const prompt = try arena.create(Item);
