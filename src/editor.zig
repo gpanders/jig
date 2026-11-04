@@ -101,6 +101,7 @@ pub const Editor = struct {
     /// behind a marker that behaves as one unit.
     pub fn insertPaste(self: *Editor, raw: []const u8) !void {
         var normalized: std.ArrayList(u8) = .empty;
+        defer normalized.deinit(self.gpa);
         var index: usize = 0;
         while (index < raw.len) : (index += 1) {
             switch (raw[index]) {
@@ -114,20 +115,20 @@ pub const Editor = struct {
         }
         const text = normalized.items;
         const lines = std.mem.countScalar(u8, text, '\n') + @intFromBool(!std.mem.endsWith(u8, text, "\n"));
-        if (lines <= max_paste_lines and text.len <= max_paste_chars) {
-            try self.insert(text);
-            normalized.deinit(self.gpa);
-            return;
-        }
+        if (lines <= max_paste_lines and text.len <= max_paste_chars) return self.insert(text);
         const id = self.next_paste_id;
-        self.next_paste_id += 1;
         const label = if (lines > max_paste_lines)
             try std.fmt.allocPrint(self.gpa, "[paste #{d} +{d} lines]", .{ id, lines })
         else
             try std.fmt.allocPrint(self.gpa, "[paste #{d} {d} chars]", .{ id, text.len });
+        errdefer self.gpa.free(label);
+        try self.pastes.ensureUnusedCapacity(self.gpa, 1);
+        try self.text.ensureUnusedCapacity(self.gpa, label.len);
         const content = try normalized.toOwnedSlice(self.gpa);
-        try self.pastes.append(self.gpa, .{ .id = id, .label = label, .content = content });
-        try self.insert(label);
+        self.pastes.appendAssumeCapacity(.{ .id = id, .label = label, .content = content });
+        self.text.insertSliceAssumeCapacity(self.cursor, label);
+        self.cursor += label.len;
+        self.next_paste_id += 1;
     }
 
     /// Expanded text with every live marker replaced by its content; the buffer
@@ -714,4 +715,15 @@ test "paste ids count up and restart after submit" {
     testing.allocator.free(display);
     try editor.insertPaste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk");
     try testing.expectEqualStrings("[paste #1 +11 lines]", editor.slice());
+}
+
+fn pasteTwice(gpa: std.mem.Allocator) !void {
+    var editor = Editor.init(gpa);
+    defer editor.deinit();
+    try editor.insertPaste("a\nb");
+    try editor.insertPaste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk");
+}
+
+test "a paste that runs out of memory frees what it allocated" {
+    try testing.checkAllAllocationFailures(testing.allocator, pasteTwice, .{});
 }
