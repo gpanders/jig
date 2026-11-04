@@ -261,6 +261,7 @@ pub const Editor = struct {
         const wrapped = try self.rows(arena, width);
         const row = rowOf(wrapped, self.cursor);
         self.cursor = wrapped[row].start;
+        self.leavePaste(false);
     }
 
     pub fn endOfLine(self: *Editor, arena: std.mem.Allocator, width: usize) !void {
@@ -269,14 +270,32 @@ pub const Editor = struct {
         const text = self.text.items;
         // A soft-wrapped row ends where the next row starts, so stop on its last grapheme.
         self.cursor = if (line.end < text.len and text[line.end] != 0x0a) previousBoundary(text, line.end) else line.end;
+        self.leavePaste(true);
     }
 
     pub fn up(self: *Editor, arena: std.mem.Allocator, width: usize) !void {
         try self.moveRow(arena, width, -1);
+        self.leavePaste(false);
     }
 
     pub fn down(self: *Editor, arena: std.mem.Allocator, width: usize) !void {
         try self.moveRow(arena, width, 1);
+        self.leavePaste(true);
+    }
+
+    /// Moves a cursor inside a live paste label to the label's end, or to its start when not `forward`.
+    fn leavePaste(self: *Editor, forward: bool) void {
+        const text = self.text.items;
+        for (self.pastes.items) |paste| {
+            var start = std.mem.indexOf(u8, text, paste.label);
+            while (start) |index| : (start = std.mem.indexOfPos(u8, text, index + 1, paste.label)) {
+                const end = index + paste.label.len;
+                if (self.cursor > index and self.cursor < end) {
+                    self.cursor = if (forward) end else index;
+                    return;
+                }
+            }
+        }
     }
 
     /// Wrapped rows of the buffer at `width` columns.
@@ -632,6 +651,39 @@ test "the cursor jumps over a marker" {
     editor.right();
     try testing.expectEqualStrings("[paste #1 +11 lines]", editor.slice());
     try testing.expectEqual(@as(usize, 20), editor.cursor);
+}
+
+test "home, end, up and down never stop inside a marker" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var editor = Editor.init(testing.allocator);
+    defer editor.deinit();
+    try editor.insert("ab");
+    try editor.insertPaste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk");
+    // At ten columns the marker wraps over three rows: "ab[paste ", "#1 +11 ", "lines]".
+    const start = 2;
+    const end = editor.slice().len;
+
+    try editor.home(arena, 10);
+    try testing.expectEqual(@as(usize, start), editor.cursor);
+
+    editor.cursor = end;
+    try editor.up(arena, 10);
+    try testing.expectEqual(@as(usize, start), editor.cursor);
+
+    editor.cursor = 0;
+    try editor.endOfLine(arena, 10);
+    try testing.expectEqual(end, editor.cursor);
+
+    editor.cursor = 0;
+    try editor.down(arena, 10);
+    try testing.expectEqual(end, editor.cursor);
+
+    try editor.insert("!");
+    const taken = try editor.take();
+    defer testing.allocator.free(taken);
+    try testing.expectEqualStrings("aba\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk!", taken);
 }
 
 test "paste ids count up and restart after submit" {
