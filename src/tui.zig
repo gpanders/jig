@@ -9,7 +9,7 @@ const editors = @import("editor.zig");
 const Provider = @import("provider.zig").Provider;
 const tools = @import("tools.zig");
 const transcripts = @import("transcript.zig");
-const view = @import("view.zig");
+const View = @import("view/root.zig").View;
 
 pub const Event = union(enum) {
     key_press: vaxis.Key,
@@ -139,7 +139,7 @@ pub const Tui = struct {
     gpa: std.mem.Allocator,
     transcript: transcripts.Transcript,
     editor: editors.Editor,
-    view: view.root.View,
+    view: View,
     paste: PasteBuffer,
     queue: *Queue,
     timers: Timers,

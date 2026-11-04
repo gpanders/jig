@@ -13,15 +13,15 @@ const view_tool = @import("tool.zig");
 const testing = std.testing;
 const cellAt = @import("testing.zig").cellAt;
 
-const Styles = struct {
+const styles = struct {
     const user: vaxis.Style = .{ .bg = .{ .index = 8 } };
     const assistant: vaxis.Style = .{};
     const thinking: vaxis.Style = .{ .italic = true };
     const err: vaxis.Style = .{ .fg = .{ .index = 1 } };
     const notice: vaxis.Style = .{ .fg = .{ .index = 3 } };
-    const toolRunning: vaxis.Style = .{ .bg = .{ .index = 8 } };
-    const toolSuccess: vaxis.Style = .{ .bg = .{ .index = 2 } };
-    const toolError: vaxis.Style = .{ .bg = .{ .index = 1 } };
+    const tool_running: vaxis.Style = .{ .bg = .{ .index = 8 } };
+    const tool_success: vaxis.Style = .{ .bg = .{ .index = 2 } };
+    const tool_error: vaxis.Style = .{ .bg = .{ .index = 1 } };
 };
 
 /// Builds one widget per transcript item for a ListView.
@@ -203,20 +203,20 @@ fn contentWidget(item: transcripts.Transcript.Item, arena: std.mem.Allocator) st
     switch (item) {
         .user => |text| {
             const padded = try arena.create(block.Block);
-            padded.* = .{ .style = Styles.user, .child = try textWidget(arena, text, Styles.user, true) };
+            padded.* = .{ .style = styles.user, .child = try textWidget(arena, text, styles.user, true) };
             return padded.widget();
         },
-        .assistant => |text| return try textWidget(arena, text.items, Styles.assistant, true),
-        .thinking => |text| return try textWidget(arena, text.items, Styles.thinking, true),
+        .assistant => |text| return try textWidget(arena, text.items, styles.assistant, true),
+        .thinking => |text| return try textWidget(arena, text.items, styles.thinking, true),
         .notice => |notice| {
-            const style: vaxis.Style = if (notice.level == .err) Styles.err else Styles.notice;
+            const style: vaxis.Style = if (notice.level == .err) styles.err else styles.notice;
             return try textWidget(arena, std.mem.sliceTo(notice.text, '\n'), style, false);
         },
         .tool => |tool| {
             const style = switch (tool.state) {
-                .running => Styles.toolRunning,
-                .ok => Styles.toolSuccess,
-                .failed => Styles.toolError,
+                .running => styles.tool_running,
+                .ok => styles.tool_success,
+                .failed => styles.tool_error,
             };
             var parts: std.ArrayList(vxfw.Widget) = .empty;
             if (try view_tool.layout(arena, tool.call, style)) |call| try parts.append(arena, call);

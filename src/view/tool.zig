@@ -31,8 +31,8 @@ pub fn layout(arena: std.mem.Allocator, block: Block, background: vaxis.Style) s
 }
 
 /// A vxfw surface holds at most 65535 cells, so long text is drawn as a column
-/// of chunks. A chunk holds at most 32 lines and about 16 KiB, which stays
-/// under the limit up to about 1500 columns.
+/// of chunks. A chunk ends after 32 lines or once it passes 8 KiB, so it holds
+/// at most about 16 KiB, which stays under the limit up to about 1500 columns.
 const chunk_lines = 32;
 const chunk_bytes = 8 * 1024;
 
