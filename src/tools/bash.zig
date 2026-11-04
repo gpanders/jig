@@ -43,16 +43,17 @@ const Tail = struct {
     buffer: [2 * tools.max_output_bytes]u8 = undefined,
     length: usize = 0,
 
-    fn fill(tail: *Tail, reader: *std.Io.Reader) std.Io.Reader.ShortError!void {
+    fn fill(tail: *Tail, io: std.Io, file: std.Io.File) std.Io.File.Reader.Error!void {
         while (true) {
             if (tail.length == tail.buffer.len) {
                 const keep = tail.buffer[tail.buffer.len - tools.max_output_bytes ..];
-                std.mem.copyForwards(u8, tail.buffer[0..keep.len], keep);
+                @memmove(tail.buffer[0..keep.len], keep);
                 tail.length = keep.len;
             }
-            const size = try reader.readSliceShort(tail.buffer[tail.length..]);
-            if (size == 0) return;
-            tail.length += size;
+            tail.length += file.readStreaming(io, &.{tail.buffer[tail.length..]}) catch |err| switch (err) {
+                error.EndOfStream => return,
+                else => |e| return e,
+            };
         }
     }
 };
@@ -187,22 +188,22 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
 
     const start = std.Io.Clock.awake.now(ctx.io);
     var tail: Tail = .{};
-    var read_buffer: [4096]u8 = undefined;
-    var reader = stdout.reader(ctx.io, &read_buffer);
     const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(args.timeout.value), .clock = .awake } };
 
     const Done = union(enum) {
-        output: std.Io.Reader.ShortError!void,
+        output: std.Io.File.Reader.Error!void,
         exited: std.process.Child.WaitError!std.process.Child.Term,
         stop: Killed,
+        grace: std.Io.Cancelable!void,
     };
-    var done_buffer: [3]Done = undefined;
+    var done_buffer: [4]Done = undefined;
     var select: std.Io.Select(Done) = .init(ctx.io, &done_buffer);
     defer select.cancelDiscard();
-    var read: ?std.Io.Reader.ShortError!void = null;
+    var read: ?std.Io.File.Reader.Error!void = null;
     var exited: ?std.process.Child.WaitError!std.process.Child.Term = null;
     var waiting = false;
     var killed: Killed = .none;
+    var graced = false;
     // Canceling a wait loses the child unreaped, so an error kills the group and lets the wait finish.
     errdefer {
         std.posix.kill(-pid, .KILL) catch {};
@@ -210,20 +211,26 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
             if (done == .exited) break;
         } else |_| {};
     }
-    try select.concurrent(.output, Tail.fill, .{ &tail, &reader.interface });
+    try select.concurrent(.output, Tail.fill, .{ &tail, ctx.io, stdout });
     try select.concurrent(.stop, waitForStop, .{ ctx.io, ctx.abort, timeout });
     try select.concurrent(.exited, std.process.Child.wait, .{ &child, ctx.io });
     waiting = true;
 
-    // A process that left the group can hold the pipe open after the command
-    // exits, so a stop also ends the read.
-    while (exited == null or (read == null and killed == .none)) switch (try select.await()) {
+    // A background job can hold the pipe open after the command exits, so the
+    // read ends a short time after the exit, or at a stop.
+    while (exited == null or (read == null and killed == .none and !graced)) switch (try select.await()) {
         .output => |result| read = result,
-        .exited => |result| exited = result,
-        .stop => |why| {
+        .exited => |result| {
+            exited = result;
+            if (read == null) try select.concurrent(.grace, std.Io.sleep, .{ ctx.io, .fromMilliseconds(200), .awake });
+        },
+        .stop => |why| if (exited == null) {
             killed = why;
             std.posix.kill(-pid, .KILL) catch {};
+        } else {
+            graced = true;
         },
+        .grace => graced = true,
     };
     select.cancelDiscard();
     const term = try exited.?;
@@ -287,6 +294,18 @@ test "bash reports a zero exit code" {
     _ = try expectStatus(result.text, "[exit code 0, elapsed ");
     try testing.expectStringStartsWith(try tools.content.plain(dir.arena(), result.collapsed), "exit 0, ");
     try testing.expectEqualStrings(result.text, try tools.content.plain(dir.arena(), result.expanded));
+}
+
+test "bash returns soon after the command exits while a background job keeps the output open" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+
+    const started = std.Io.Clock.awake.now(testing.io);
+    const result = bash(&dir, "sleep 5 & echo started", 10);
+    const wall: f64 = @as(f64, @floatFromInt(started.untilNow(testing.io, .awake).nanoseconds)) / std.time.ns_per_s;
+
+    try testing.expectStringStartsWith(result.text, "started\n[exit code 0, elapsed ");
+    try testing.expect(wall < 2.0);
 }
 
 test "bash reports a non-zero exit code as a normal result" {
