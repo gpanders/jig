@@ -28,6 +28,7 @@ const Styles = struct {
 pub const Builder = struct {
     transcript: *transcripts.Transcript,
     arena: std.mem.Allocator,
+    cache: ?*Cache = null,
 
     pub fn source(self: *const Builder) vxfw.ListView.Source {
         return .{ .builder = .{ .userdata = self, .buildFn = build } };
@@ -37,8 +38,100 @@ pub const Builder = struct {
         const self: *const Builder = @ptrCast(@alignCast(ptr));
         if (index >= self.transcript.items.items.len) return null;
         const item = self.arena.create(Item) catch return null;
-        item.* = .{ .transcript = self.transcript, .index = index, .separator = index > 0 };
+        item.* = .{ .transcript = self.transcript, .index = index, .separator = index > 0, .cache = self.cache };
         return item.widget();
+    }
+};
+
+/// The surfaces of drawn items, kept across frames so that an item that did
+/// not change is not laid out again.
+pub const Cache = struct {
+    gpa: std.mem.Allocator,
+    entries: std.ArrayList(Entry) = .empty,
+    /// The width method of the screen the items are drawn for.
+    width_method: vaxis.gwidth.Method = .wcwidth,
+
+    const Entry = struct {
+        index: usize,
+        /// Null until a layout succeeds.
+        key: ?Key,
+        arena: std.heap.ArenaAllocator,
+        surface: vxfw.Surface,
+        used: bool,
+    };
+
+    /// The text slices identify the content: a change moves or grows them.
+    const Key = struct {
+        width: u16,
+        width_method: vaxis.gwidth.Method,
+        texts: [3][]const u8 = @splat(""),
+        open: bool = false,
+        state: transcripts.State = .ok,
+
+        fn of(item: transcripts.Transcript.Item, width: u16, width_method: vaxis.gwidth.Method) Key {
+            var key: Key = .{ .width = width, .width_method = width_method };
+            switch (item) {
+                .user => |text| key.texts[0] = text,
+                .assistant, .thinking => |text| key.texts[0] = text.items,
+                .notice => |notice| key.texts[0] = notice.text,
+                .tool => |tool| {
+                    key.texts = .{ tool.call.text, tool.collapsed.text, tool.expanded.text };
+                    key.open = tool.open;
+                    key.state = tool.state;
+                },
+            }
+            return key;
+        }
+    };
+
+    pub fn init(gpa: std.mem.Allocator) Cache {
+        return .{ .gpa = gpa };
+    }
+
+    pub fn deinit(self: *Cache) void {
+        for (self.entries.items) |entry| entry.arena.deinit();
+        self.entries.deinit(self.gpa);
+    }
+
+    /// Frees the surfaces of the items that were not drawn since the last sweep.
+    pub fn sweep(self: *Cache) void {
+        var index: usize = 0;
+        while (index < self.entries.items.len) {
+            const entry = &self.entries.items[index];
+            if (entry.used) {
+                entry.used = false;
+                index += 1;
+            } else {
+                entry.arena.deinit();
+                _ = self.entries.swapRemove(index);
+            }
+        }
+    }
+
+    fn draw(self: *Cache, item: *const Item, ctx: vxfw.DrawContext, width: u16) std.mem.Allocator.Error!vxfw.Surface {
+        const key: Key = .of(item.item(), width, self.width_method);
+        const entry = for (self.entries.items) |*entry| {
+            if (entry.index != item.index) continue;
+            if (entry.key != null and std.meta.eql(entry.key.?, key)) {
+                entry.used = true;
+                return entry.surface;
+            }
+            _ = entry.arena.reset(.retain_capacity);
+            break entry;
+        } else blk: {
+            try self.entries.append(self.gpa, .{ .index = item.index, .key = null, .arena = .init(self.gpa), .surface = undefined, .used = false });
+            break :blk &self.entries.items[self.entries.items.len - 1];
+        };
+        entry.key = null;
+        var entry_ctx = ctx;
+        entry_ctx.arena = entry.arena.allocator();
+        // The surface outlives this frame's widgets, so it points at its own copy.
+        const owned = try entry_ctx.arena.create(Item);
+        owned.* = item.*;
+        entry.surface = try owned.layout(entry_ctx, width);
+        entry.key = key;
+        entry.used = true;
+        return entry.surface;
     }
 };
 
@@ -48,6 +141,7 @@ const Item = struct {
     transcript: *transcripts.Transcript,
     index: usize,
     separator: bool,
+    cache: ?*Cache = null,
 
     fn item(self: *const Item) transcripts.Transcript.Item {
         return self.transcript.items.items[self.index];
@@ -82,6 +176,11 @@ const Item = struct {
 
     pub fn draw(self: *const Item, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
         const width = ctx.max.width orelse return vxfw.Surface.empty(self.widget());
+        if (self.cache) |cache| return cache.draw(self, ctx, width);
+        return self.layout(ctx, width);
+    }
+
+    fn layout(self: *const Item, ctx: vxfw.DrawContext, width: u16) std.mem.Allocator.Error!vxfw.Surface {
         const content = try contentWidget(self.item(), ctx.arena) orelse return vxfw.Surface.empty(self.widget());
         const surface = try content.draw(ctx.withConstraints(
             .{ .width = width, .height = 0 },
@@ -207,6 +306,46 @@ test "an empty column draws nothing" {
 
     const column: view_tool.Column = .{ .children = &.{} };
     try testing.expectEqual(@as(u16, 0), (try column.draw(context(arena, 20))).size.height);
+}
+
+test "a cached item is laid out again only when it changes" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var owned = transcripts.Transcript.init(testing.allocator);
+    defer owned.deinit();
+    try owned.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, "one")) });
+    try owned.items.append(testing.allocator, .{ .tool = .{
+        .id = try testing.allocator.dupe(u8, "call"),
+        .state = .ok,
+        .call = try .init(testing.allocator, &.{.{ .text = "bash" }}),
+        .collapsed = try .init(testing.allocator, &.{.{ .text = "exit 0" }}),
+        .expanded = try .init(testing.allocator, &.{.{ .text = "out" }}),
+    } });
+
+    var cache: Cache = .init(testing.allocator);
+    defer cache.deinit();
+    const reply: Item = .{ .transcript = &owned, .index = 0, .separator = false, .cache = &cache };
+    const tool: Item = .{ .transcript = &owned, .index = 1, .separator = true, .cache = &cache };
+
+    const first = try reply.widget().draw(context(arena, 10));
+    try testing.expectEqual(first.children.ptr, (try reply.widget().draw(context(arena, 10))).children.ptr);
+
+    try owned.items.items[0].assistant.appendSlice(testing.allocator, " two");
+    try testing.expectEqualStrings("t", cellAt(try reply.widget().draw(context(arena, 10)), 4, 0).?.char.grapheme);
+    try testing.expectEqualStrings("t", cellAt(try reply.widget().draw(context(arena, 4)), 0, 1).?.char.grapheme);
+
+    // Rows: the separator, padding, the call line, the result and padding.
+    try testing.expectEqualStrings("e", cellAt(try tool.widget().draw(context(arena, 20)), 1, 3).?.char.grapheme);
+    owned.toggleItem(1);
+    try testing.expectEqualStrings("o", cellAt(try tool.widget().draw(context(arena, 20)), 1, 3).?.char.grapheme);
+
+    cache.sweep();
+    try testing.expectEqual(@as(usize, 2), cache.entries.items.len);
+    cache.sweep();
+    try testing.expectEqual(@as(usize, 0), cache.entries.items.len);
 }
 
 test "a notice stays on one line" {

@@ -19,6 +19,7 @@ pub const View = struct {
     arena: std.heap.ArenaAllocator,
     list: vxfw.ListView = .{ .children = .{ .slice = &.{} }, .draw_cursor = false },
     builder: transcript_view.Builder,
+    cache: transcript_view.Cache,
     prompt: prompt_view.Prompt,
     spinner: vxfw.Spinner,
     top_border: chrome.Border = .{},
@@ -47,12 +48,14 @@ pub const View = struct {
             .io = io,
             .arena = .init(gpa),
             .builder = .{ .transcript = transcript, .arena = gpa },
+            .cache = .init(gpa),
             .prompt = .{ .editor = editor, .rows = 1 },
             .spinner = .{ .io = io },
         };
     }
 
     pub fn deinit(self: *View) void {
+        self.cache.deinit();
         self.arena.deinit();
     }
 
@@ -154,6 +157,7 @@ pub const View = struct {
         _ = self.arena.reset(.retain_capacity);
         const arena = self.arena.allocator();
         self.builder.arena = arena;
+        self.builder.cache = &self.cache;
         self.list.item_count = @intCast(self.builder.transcript.items.items.len);
         self.list.children = self.builder.source();
         if (self.follow) {
@@ -164,6 +168,7 @@ pub const View = struct {
         const screen = win.screen;
         vxfw.DrawContext.init(screen.width_method);
         self.prompt.editor.width_method = screen.width_method;
+        self.cache.width_method = screen.width_method;
         const surface = try self.widget().draw(.{
             .arena = arena,
             .min = .{},
@@ -173,6 +178,7 @@ pub const View = struct {
                 .height = if (screen.height == 0) 0 else screen.height_pix / screen.height,
             },
         });
+        self.cache.sweep();
         win.clear();
         win.hideCursor();
         surface.render(win, self.prompt.widget());
@@ -399,6 +405,36 @@ test "a click on a tool block expands only that block" {
     try target.widget.handleEvent(&ctx, .{ .mouse = .{ .row = 1, .col = 2, .button = .right, .mods = .{}, .type = .press } });
     try target.widget.handleEvent(&ctx, .{ .mouse = .{ .row = 1, .col = 2, .button = .left, .mods = .{}, .type = .release } });
     try testing.expect(draw_state.transcript.items.items[0].tool.open);
+}
+
+test "a drawn item shows its changes in the next frame" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var draw_state: Draw = undefined;
+    try draw_state.init(12, 40);
+    defer draw_state.deinit();
+    draw_state.tool("bash", "echo hi (.)", .ok, "exit 0, 1.23s", "hi", false);
+    draw_state.assistant("po");
+    try draw_state.redraw();
+
+    draw_state.transcript.toggleItem(0);
+    try draw_state.transcript.items.items[1].assistant.appendSlice(testing.allocator, "ng");
+    try draw_state.redraw();
+
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), " hi "));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(5, arena), "pong"));
+
+    // A second result for the same call, with text of the same length.
+    draw_state.transcript.apply(.{ .tool_result = .{
+        .call_id = try testing.allocator.dupe(u8, "call"),
+        .is_error = false,
+        .collapsed = try .init(testing.allocator, &.{.{ .text = "exit 0, 4.56s" }}),
+        .expanded = try .init(testing.allocator, &.{.{ .text = "ho" }}),
+    } });
+    try draw_state.redraw();
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), " ho "));
 }
 
 test "a collapsed call shows its collapsed result and hides the output" {
