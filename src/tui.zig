@@ -65,7 +65,7 @@ pub const Action = enum {
         }
 
         if (key.matches(vaxis.Key.enter, .{})) {
-            return if (state.working) .none else .submit;
+            return .submit;
         }
 
         if (key.matches(vaxis.Key.page_up, .{})) {
@@ -139,6 +139,8 @@ pub const Tui = struct {
     gpa: std.mem.Allocator,
     transcript: transcripts.Transcript,
     editor: editors.Editor,
+    /// Prompts that wait to run, in queue order.
+    queued: std.ArrayList([]const u8),
     view: View,
     paste: PasteBuffer,
     queue: *Queue,
@@ -165,6 +167,7 @@ pub const Tui = struct {
         self.gpa = gpa;
         self.transcript = .init(gpa);
         self.editor = .init(gpa);
+        self.queued = .empty;
         self.view = .init(gpa, io, &self.transcript, &self.editor);
         self.view.model = model;
         self.view.cwd = cwd;
@@ -198,12 +201,14 @@ pub const Tui = struct {
         self.paste.deinit();
         self.view.deinit();
         self.editor.deinit();
+        for (self.queued.items) |prompt| self.gpa.free(prompt);
+        self.queued.deinit(self.gpa);
         self.transcript.deinit();
     }
 
     /// Starts the agent and the timers.
     pub fn start(self: *Tui) !void {
-        try self.agent.start(.{ .ctx = self.queue, .sendFn = sendAgentEvent });
+        try self.agent.start(.{ .ctx = self.queue, .sendFn = sendAgentEvent, .tryPushFn = tryPushAgentEvent });
         try self.timers.start();
     }
 
@@ -215,6 +220,11 @@ pub const Tui = struct {
             return false;
         };
         return true;
+    }
+
+    fn tryPushAgentEvent(ctx: *anyopaque, event: protocol.Event) bool {
+        const queue: *Queue = @ptrCast(@alignCast(ctx));
+        return queue.tryPush(.{ .agent = event }) catch false;
     }
 
     /// Applies one event. Returns false when the user quits. A resize is the
@@ -257,6 +267,24 @@ pub const Tui = struct {
                 // the spinner follows the run and not the submit.
                 .run_start => if (self.view.setWorking(true)) |tick| try self.timers.arm(tick),
                 .run_end => _ = self.view.setWorking(false),
+                .prompt_queued => |prompt| self.queued.append(self.gpa, prompt) catch |err| {
+                    self.gpa.free(prompt);
+                    return err;
+                },
+                .prompt_start => {
+                    const prompt = self.queued.orderedRemove(0);
+                    self.transcript.items.append(self.gpa, .{ .user = prompt }) catch |err| {
+                        self.gpa.free(prompt);
+                        return err;
+                    };
+                    self.view.toBottom();
+                },
+                .prompts_returned => |returned| {
+                    defer self.gpa.free(returned.text);
+                    for (self.queued.items[0..returned.count]) |prompt| self.gpa.free(prompt);
+                    self.queued.replaceRangeAssumeCapacity(0, returned.count, &.{});
+                    try self.restore(returned.text);
+                },
                 .text_delta,
                 .thinking_delta,
                 .tool_call,
@@ -283,28 +311,34 @@ pub const Tui = struct {
         };
     }
 
-    /// Sends the prompt in the editor to the agent, or reports why not.
+    /// Sends the prompt in the editor to the agent, or keeps it in the editor
+    /// and reports why not.
     pub fn submit(self: *Tui) !void {
         if (self.editor.isEmpty()) return;
-        const prompt = try self.editor.take();
-        // The transcript shows the text the agent receives. Copy it first: the
-        // agent can run the prompt and free it before `submit` returns.
-        const user = self.gpa.dupe(u8, prompt) catch |err| {
-            self.gpa.free(prompt);
-            return err;
-        };
-        if (self.agent.submit(prompt)) {
-            errdefer self.gpa.free(user);
-            try self.transcript.items.append(self.gpa, .{ .user = user });
-            self.view.toBottom();
-        } else {
-            self.gpa.free(prompt);
-            self.gpa.free(user);
-            const notice = try self.gpa.dupe(u8, "the agent is busy; the prompt was dropped");
-            errdefer self.gpa.free(notice);
-
-            try self.transcript.items.append(self.gpa, .{ .notice = .{ .level = .err, .text = notice } });
+        const prompt = try self.editor.expand();
+        if (self.agent.trySubmit(prompt)) {
+            self.editor.clear();
+            return;
         }
+        self.gpa.free(prompt);
+        const notice = try self.gpa.dupe(u8, "the agent is busy; try again");
+        errdefer self.gpa.free(notice);
+        try self.transcript.items.append(self.gpa, .{ .notice = .{ .level = .err, .text = notice } });
+    }
+
+    /// Puts returned prompt text before the editor text, a blank line between
+    /// the parts, and leaves out parts that are only whitespace.
+    fn restore(self: *Tui, text: []const u8) !void {
+        if (std.mem.trim(u8, text, &std.ascii.whitespace).len == 0) return;
+        if (std.mem.trim(u8, self.editor.slice(), &std.ascii.whitespace).len == 0) {
+            self.editor.clear();
+        } else {
+            self.editor.cursor = 0;
+            try self.editor.insert("\n\n");
+            self.editor.cursor = 0;
+        }
+        try self.editor.insert(text);
+        self.editor.cursor = self.editor.text.items.len;
     }
 
     /// Hands a click to the widget under the pointer, so a tool block expands.
@@ -325,6 +359,7 @@ pub const Tui = struct {
 
     pub fn draw(self: *Tui, win: vaxis.Window) !void {
         self.dirty = false;
+        self.view.queued = self.queued.items;
         try self.view.render(win);
     }
 };
@@ -500,13 +535,13 @@ test "ctrl o toggles the expanded state" {
     }
 }
 
-test "enter submits only while idle and shift enter inserts a newline" {
+test "enter submits and shift enter inserts a newline" {
     try testing.expectEqual(Action.submit, Action.forKey(.{ .codepoint = vaxis.Key.enter }, .{
         .working = false,
         .has_text = false,
     }));
 
-    try testing.expectEqual(Action.none, Action.forKey(.{ .codepoint = vaxis.Key.enter }, .{
+    try testing.expectEqual(Action.submit, Action.forKey(.{ .codepoint = vaxis.Key.enter }, .{
         .working = true,
         .has_text = false,
     }));
@@ -824,6 +859,9 @@ test "closing the TUI while the agent waits for room in the queue frees every ev
     // shutdown order, so that failure shows as a hang.
     var watchdog: Watchdog = try .start(&queue);
     defer watchdog.stop();
+    const queued = try queue.pop();
+    defer queued.agent.deinit(testing.allocator);
+    try testing.expect(queued == .agent and queued.agent == .prompt_queued);
     const first = try queue.pop();
     try testing.expect(first == .agent and first.agent == .run_start);
 }
@@ -851,6 +889,134 @@ test "run_start arms the spinner timer" {
         if (event == .tick) break;
     }
     try testing.expect(tui.view.working);
+}
+
+/// Applies queued events up to and including the next agent event with `tag`.
+fn applyUntil(tui: *Tui, tag: std.meta.Tag(protocol.Event)) !void {
+    var watchdog: Watchdog = try .start(tui.queue);
+    defer watchdog.stop();
+    while (true) {
+        const event = try tui.queue.pop();
+        const found = event == .agent and event.agent == tag;
+        _ = try tui.handle(event, 80);
+        if (found) return;
+    }
+}
+
+const enter: Event = .{ .key_press = .{ .codepoint = vaxis.Key.enter } };
+
+test "a prompt submitted during a run waits dim below the transcript and then runs" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var script: Scripted = .init(&.{ .{ .text = &.{"one"}, .hold = true }, .{ .text = &.{"two"} } });
+    defer script.deinit();
+    var queue: Queue = .init(testing.io);
+    var tui: Tui = undefined;
+    var core: agent.Agent = undefined;
+    core.init(testing.allocator, testing.io, testing.environ, script.asProvider(), "system");
+    defer core.deinit();
+    tui.init(testing.allocator, testing.io, &queue, &core, "fake", ".");
+    defer tui.deinit();
+    defer script.release();
+    try tui.start();
+
+    try tui.editor.insert("first");
+    _ = try tui.handle(enter, 80);
+    try applyUntil(&tui, .text_delta);
+    try tui.editor.insert("second");
+    _ = try tui.handle(enter, 80);
+    try applyUntil(&tui, .prompt_queued);
+
+    try testing.expect(tui.editor.isEmpty());
+    try testing.expectEqual(@as(usize, 1), tui.queued.items.len);
+    try testing.expectEqualStrings("second", tui.queued.items[0]);
+    try testing.expectEqualStrings("first", tui.transcript.items.items[0].user);
+    try testing.expectEqual(@as(usize, 2), tui.transcript.items.items.len);
+
+    var screen: Fixture = undefined;
+    try screen.init(10, 40);
+    defer screen.deinit();
+    try tui.draw(screen.win);
+    var line: u16 = 0;
+    while (!std.mem.startsWith(u8, try screen.row(line, arena_state.allocator()), "second")) line += 1;
+    try testing.expect(screen.style(0, line).dim);
+    try testing.expectEqualStrings("one", std.mem.trimEnd(u8, try screen.row(line - 1, arena_state.allocator()), " "));
+
+    script.release();
+    try applyUntilAnswer(&tui, "two");
+    try testing.expectEqual(@as(usize, 0), tui.queued.items.len);
+    try testing.expectEqualStrings("second", tui.transcript.items.items[2].user);
+}
+
+test "a prompt that the event queue has no room for stays in the editor" {
+    var script: Scripted = .init(&.{});
+    defer script.deinit();
+    var queue: Queue = .init(testing.io);
+    var tui: Tui = undefined;
+    var core: agent.Agent = undefined;
+    core.init(testing.allocator, testing.io, testing.environ, script.asProvider(), "system");
+    defer core.deinit();
+    tui.init(testing.allocator, testing.io, &queue, &core, "fake", ".");
+    defer tui.deinit();
+    try tui.start();
+
+    while (try queue.tryPush(.paste_start)) {}
+    try tui.editor.insert("go");
+    try tui.submit();
+
+    try testing.expectEqualStrings("go", tui.editor.slice());
+    try testing.expectEqual(@as(usize, 0), tui.queued.items.len);
+    try testing.expectEqual(@as(usize, 0), core.waiting);
+    const notice = tui.transcript.items.items[0].notice;
+    try testing.expectEqualStrings("the agent is busy; try again", notice.text);
+    try testing.expectEqual(@as(usize, 0), script.requests.items.len);
+}
+
+test "an interrupt returns the queued prompts to the editor in order and runs none of them" {
+    var script: Scripted = .init(&.{.{ .text = &.{"par"}, .wait_for_abort = true }});
+    defer script.deinit();
+    var queue: Queue = .init(testing.io);
+    var tui: Tui = undefined;
+    var core: agent.Agent = undefined;
+    core.init(testing.allocator, testing.io, testing.environ, script.asProvider(), "system");
+    defer core.deinit();
+    tui.init(testing.allocator, testing.io, &queue, &core, "fake", ".");
+    defer tui.deinit();
+    try tui.start();
+
+    try tui.editor.insert("first");
+    _ = try tui.handle(enter, 80);
+    try applyUntil(&tui, .text_delta);
+    try tui.editor.insert("second");
+    _ = try tui.handle(enter, 80);
+    try tui.editor.insert("  ");
+    _ = try tui.handle(enter, 80);
+    try tui.editor.insert("third");
+    _ = try tui.handle(enter, 80);
+    try tui.editor.insert("draft");
+    _ = try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.escape } }, 80);
+    try applyUntil(&tui, .run_end);
+
+    try testing.expectEqualStrings("second\n\nthird\n\ndraft", tui.editor.slice());
+    try testing.expectEqual(@as(usize, 0), tui.queued.items.len);
+    try testing.expectEqual(@as(usize, 1), script.requests.items.len);
+}
+
+test "returned prompts replace a draft that is only whitespace" {
+    var fake: Fake = .{ .io = testing.io, .cwd = "." };
+    var queue: Queue = .init(testing.io);
+    var tui: Tui = undefined;
+    var core: agent.Agent = undefined;
+    core.init(testing.allocator, testing.io, testing.environ, fake.asProvider(), "system");
+    defer core.deinit();
+    tui.init(testing.allocator, testing.io, &queue, &core, "fake", ".");
+    defer tui.deinit();
+
+    try tui.editor.insert(" \n");
+    try tui.restore("a");
+    try testing.expectEqualStrings("a", tui.editor.slice());
+    try tui.restore("");
+    try testing.expectEqualStrings("a", tui.editor.slice());
 }
 
 fn appendTool(tui: *Tui) !void {

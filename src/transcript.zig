@@ -59,7 +59,7 @@ pub const Transcript = struct {
                     .notice = .{ .level = notice.level, .text = notice.text },
                 }) catch self.gpa.free(notice.text);
             },
-            .run_start, .run_end => {},
+            .prompt_queued, .prompt_start, .prompts_returned, .run_start, .run_end => event.deinit(self.gpa),
         }
     }
 

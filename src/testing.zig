@@ -145,7 +145,7 @@ pub const EventLog = struct {
     }
 
     pub fn sink(self: *EventLog) protocol.Sink {
-        return .{ .ctx = self, .sendFn = send };
+        return .{ .ctx = self, .sendFn = send, .tryPushFn = send };
     }
 
     /// Waits until `count` events with `tag` have arrived in total.
@@ -217,7 +217,7 @@ pub fn toolCall(id: []const u8, name: []const u8, args_json: []const u8) agent.T
 /// Queues a copy of `text` as a prompt.
 pub fn submit(target: *agent.Agent, text: []const u8) !void {
     const prompt = try std.testing.allocator.dupe(u8, text);
-    if (!target.submit(prompt)) {
+    if (!target.trySubmit(prompt)) {
         std.testing.allocator.free(prompt);
         return error.QueueFull;
     }

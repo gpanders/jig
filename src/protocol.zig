@@ -14,8 +14,15 @@ pub const Event = union(enum) {
     /// A finished call, as a UI shows it while collapsed and once expanded.
     tool_result: struct { call_id: []const u8, is_error: bool, collapsed: Block, expanded: Block },
     notice: struct { level: NoticeLevel, text: []const u8 },
-    /// A prompt started running. Sent when the agent picks work up, not when
-    /// the prompt was submitted, so queued prompts do not flicker the UI.
+    /// A prompt waits to run, after the prompts queued before it.
+    prompt_queued: []const u8,
+    /// The first queued prompt started running.
+    prompt_start,
+    /// An interrupt took the first `count` queued prompts off the queue. `text`
+    /// joins them in queue order with blank lines.
+    prompts_returned: struct { count: usize, text: []const u8 },
+    /// The agent picked work up. Sent when a run starts, not when a prompt
+    /// was submitted, so queued prompts do not flicker the UI.
     run_start,
     /// Nothing is queued any more.
     run_end,
@@ -34,7 +41,9 @@ pub const Event = union(enum) {
                 result.expanded.deinit(gpa);
             },
             .notice => |notice| gpa.free(notice.text),
-            .run_start, .run_end => {},
+            .prompt_queued => |text| gpa.free(text),
+            .prompts_returned => |returned| gpa.free(returned.text),
+            .prompt_start, .run_start, .run_end => {},
         }
     }
 };
@@ -45,8 +54,14 @@ pub const Event = union(enum) {
 pub const Sink = struct {
     ctx: *anyopaque,
     sendFn: *const fn (ctx: *anyopaque, event: Event) bool,
+    tryPushFn: *const fn (ctx: *anyopaque, event: Event) bool,
 
     pub fn send(self: Sink, event: Event) bool {
         return self.sendFn(self.ctx, event);
+    }
+
+    /// Like `send`, but returns false at once when the receiver has no room.
+    pub fn tryPush(self: Sink, event: Event) bool {
+        return self.tryPushFn(self.ctx, event);
     }
 };

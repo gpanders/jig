@@ -131,9 +131,15 @@ pub const Editor = struct {
         self.next_paste_id += 1;
     }
 
-    /// Expanded text with every live marker replaced by its content; the buffer
-    /// is cleared and the caller owns the result.
+    /// Like `expand`, then clears the buffer.
     pub fn take(self: *Editor) ![]const u8 {
+        const owned = try self.expand();
+        self.clear();
+        return owned;
+    }
+
+    /// The text with each paste label replaced by its content. The caller owns it.
+    pub fn expand(self: *const Editor) ![]const u8 {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(self.gpa);
         const text = self.text.items;
@@ -148,9 +154,7 @@ pub const Editor = struct {
                 offset = next;
             }
         }
-        const owned = try out.toOwnedSlice(self.gpa);
-        self.clear();
-        return owned;
+        return out.toOwnedSlice(self.gpa);
     }
 
     /// Byte offset of the first live paste label at or after `offset`.

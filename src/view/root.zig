@@ -31,6 +31,8 @@ pub const View = struct {
     /// The surface drawn last frame, for hit testing. Valid until the next
     /// frame resets the arena.
     last: ?vxfw.Surface = null,
+    /// Prompts that wait to run, one dim row each below the transcript.
+    queued: []const []const u8 = &.{},
     model: []const u8 = "",
     cwd: []const u8 = "",
 
@@ -84,17 +86,33 @@ pub const View = struct {
         const bottom_row = size.height - 2;
         const prompt_row = bottom_row - prompt_rows;
         const top_row = prompt_row - 1;
-        self.viewport = top_row;
+        const queued_rows: u16 = @intCast(@min(self.queued.len, top_row));
+        const list_rows = top_row - queued_rows;
+        self.viewport = list_rows;
 
         const list = try self.list.draw(ctx.withConstraints(
-            .{ .width = size.width, .height = top_row },
-            .{ .width = size.width, .height = top_row },
+            .{ .width = size.width, .height = list_rows },
+            .{ .width = size.width, .height = list_rows },
         ));
-        self.follow = self.atBottom(list, self.builder.transcript.items.items.len, self.list.scroll.top, top_row);
+        self.follow = self.atBottom(list, self.builder.transcript.items.items.len, self.list.scroll.top, list_rows);
         self.top_border.spinner = if (self.working) &self.spinner else null;
 
         var children: std.ArrayList(vxfw.SubSurface) = .empty;
         try children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = list });
+        for (self.queued[self.queued.len - queued_rows ..], list_rows..) |prompt, row| {
+            const text: *vxfw.Text = try ctx.arena.create(vxfw.Text);
+            text.* = .{
+                .text = prompt[0 .. std.mem.indexOfScalar(u8, prompt, '\n') orelse prompt.len],
+                .style = .{ .dim = true },
+                .softwrap = false,
+                .overflow = .clip,
+                .width_basis = .parent,
+            };
+            try children.append(ctx.arena, .{
+                .origin = .{ .row = @intCast(row), .col = 0 },
+                .surface = try text.draw(rowContext(ctx, size.width, 1)),
+            });
+        }
         try children.append(ctx.arena, .{
             .origin = .{ .row = top_row, .col = 0 },
             .surface = try self.top_border.draw(rowContext(ctx, size.width, 1)),

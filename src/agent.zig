@@ -76,10 +76,14 @@ pub const Agent = struct {
     abort: Abort = .{},
     prompts: std.Io.Queue([]const u8),
     prompt_buffer: [max_queued][]const u8,
-    /// Guards `stopping` and the abort reset, so a stop cannot fall between
-    /// the reset and the check.
+    /// Prompts that `trySubmit` put in and the task has not taken yet.
+    waiting: usize = 0,
+    /// Guards `stopping`, `waiting`, the abort reset and the prompt queue, so
+    /// a stop cannot fall between the reset and the check, and two submitters
+    /// cannot take the same free slot.
     mutex: std.Io.Mutex = .init,
     stopping: bool = false,
+    sink: Sink = undefined,
     task: ?std.Io.Future(void) = null,
 
     /// Do not move the agent after `init`: the prompt queue points into it.
@@ -105,17 +109,31 @@ pub const Agent = struct {
 
     /// Starts the task that runs queued prompts and sends its events to `sink`.
     pub fn start(self: *Agent, sink: Sink) !void {
-        self.task = try self.io.concurrent(taskMain, .{ self, sink });
+        self.sink = sink;
+        self.task = try self.io.concurrent(taskMain, .{self});
     }
 
-    /// Queues a prompt. Returns false when the queue is full or the agent has
-    /// stopped; the caller keeps ownership of the string in that case.
-    pub fn submit(self: *Agent, prompt: []const u8) bool {
-        const queued = self.prompts.putUncancelable(self.io, &.{prompt}, 0) catch return false;
-        return queued == 1;
+    /// Queues a prompt and sends `prompt_queued` without blocking. Call it
+    /// after `start`. Returns false when the prompt queue or the sink has no
+    /// room or the agent has stopped; the caller keeps ownership of the
+    /// string in that case.
+    pub fn trySubmit(self: *Agent, prompt: []const u8) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.stopping or self.waiting == max_queued) return false;
+        const copy = self.gpa.dupe(u8, prompt) catch return false;
+        if (!self.sink.tryPush(.{ .prompt_queued = copy })) {
+            self.gpa.free(copy);
+            return false;
+        }
+        // Only the task takes prompts out, so the room checked above is still there.
+        self.prompts.putOneUncancelable(self.io, prompt) catch unreachable;
+        self.waiting += 1;
+        return true;
     }
 
-    /// Asks the running prompt to stop.
+    /// Asks the running prompt to stop. The prompts queued behind it go back
+    /// to the UI.
     pub fn interrupt(self: *Agent) void {
         self.abort.set(self.io);
     }
@@ -149,12 +167,42 @@ pub const Agent = struct {
     fn startPrompt(self: *Agent) bool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        self.waiting -= 1;
         if (self.stopping) return false;
         self.abort.reset();
         return true;
     }
 
-    fn taskMain(self: *Agent, sink: Sink) void {
+    /// After an interrupt, takes every queued prompt off the queue and sends
+    /// their text back.
+    fn returnQueued(self: *Agent) void {
+        var taken: [max_queued][]const u8 = undefined;
+        var count: usize = 0;
+        {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (!self.abort.isSet() or self.stopping) return;
+            count = self.prompts.getUncancelable(self.io, &taken, 0) catch 0;
+            self.waiting -= count;
+        }
+        if (count == 0) return;
+        defer for (taken[0..count]) |prompt| self.gpa.free(prompt);
+        var parts: [max_queued][]const u8 = undefined;
+        var kept: usize = 0;
+        for (taken[0..count]) |prompt| {
+            if (std.mem.trim(u8, prompt, &std.ascii.whitespace).len == 0) continue;
+            parts[kept] = prompt;
+            kept += 1;
+        }
+        const text = std.mem.join(self.gpa, "\n\n", parts[0..kept]) catch text: {
+            sendNotice(self.gpa, self.sink, .err, "out of memory; the queued prompts were lost");
+            break :text "";
+        };
+        emit(self.gpa, self.sink, .{ .prompts_returned = .{ .count = count, .text = text } });
+    }
+
+    fn taskMain(self: *Agent) void {
+        const sink = self.sink;
         var running = false;
         var prompt: [1][]const u8 = undefined;
         // Idle only when nothing is queued, so the UI does not flicker between queued prompts.
@@ -175,7 +223,9 @@ pub const Agent = struct {
                 emit(self.gpa, sink, .run_start);
                 running = true;
             }
+            emit(self.gpa, sink, .prompt_start);
             self.runInner(prompt[0], sink) catch |err| sendNotice(self.gpa, sink, .err, @errorName(err));
+            self.returnQueued();
         } else |_| {}
         if (running) emit(self.gpa, sink, .run_end);
     }
@@ -458,7 +508,7 @@ test "a text reply streams between run_start and run_end" {
 
     try harness.run("ping");
 
-    try testing.expectEqualSlices(Tag, &.{ .run_start, .text_delta, .text_delta, .run_end }, try harness.log.tags(arena));
+    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .run_start, .prompt_start, .text_delta, .text_delta, .run_end }, try harness.log.tags(arena));
     try testing.expectEqualStrings("pong", try harness.log.text(arena));
 }
 
@@ -494,11 +544,11 @@ test "a tool call runs and its result goes back to the model" {
 
     try harness.run("go");
 
-    try testing.expectEqualSlices(Tag, &.{ .run_start, .tool_call, .tool_result, .text_delta, .run_end }, try harness.log.tags(arena));
+    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .run_start, .prompt_start, .tool_call, .tool_result, .text_delta, .run_end }, try harness.log.tags(arena));
     try testing.expectEqualStrings("hi", try dir.read("out.txt"));
 
     const wrote = try std.fmt.allocPrint(arena, "wrote 2 bytes to {s}", .{path});
-    const result = harness.log.events.items[2].tool_result;
+    const result = harness.log.events.items[4].tool_result;
     try testing.expectEqualStrings("call-1", result.call_id);
     try testing.expectEqualStrings(wrote, result.expanded.text);
     try testing.expect(!result.is_error);
@@ -556,7 +606,7 @@ test "invalid UTF-8 in a tool result reaches the model and the UI as U+FFFD" {
 
     try harness.run("go");
 
-    const shown = harness.log.events.items[2].tool_result.expanded.text;
+    const shown = harness.log.events.items[4].tool_result.expanded.text;
     const sent = harness.request(1).messages[2].tool_result.text;
     for ([_][]const u8{ shown, sent }) |text| {
         try testing.expect(std.unicode.utf8ValidateSlice(text));
@@ -577,8 +627,8 @@ test "a failed tool call is a result for the model, not the end of the run" {
 
     try harness.run("go");
 
-    try testing.expectEqualSlices(Tag, &.{ .run_start, .tool_call, .tool_result, .text_delta, .run_end }, try harness.log.tags(arena));
-    const result = harness.log.events.items[2].tool_result;
+    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .run_start, .prompt_start, .tool_call, .tool_result, .text_delta, .run_end }, try harness.log.tags(arena));
+    const result = harness.log.events.items[4].tool_result;
     try testing.expect(result.is_error);
     try testing.expectEqualStrings("unknown tool: nope", result.expanded.text);
     try expectMessages(&.{
@@ -658,7 +708,7 @@ test "a reply cut off by the length limit answers its calls without running them
     try harness.run("go");
 
     try testing.expectError(error.FileNotFound, dir.read("out.txt"));
-    const result = harness.log.events.items[2].tool_result;
+    const result = harness.log.events.items[4].tool_result;
     try testing.expect(result.is_error);
     try testing.expect(std.mem.indexOf(u8, result.expanded.text, "truncated") != null);
     const messages = harness.request(1).messages;
@@ -676,8 +726,8 @@ test "a reply cut off by the length limit without calls ends with a notice" {
 
     try harness.run("go");
 
-    try testing.expectEqualSlices(Tag, &.{ .run_start, .text_delta, .notice, .run_end }, try harness.log.tags(arena));
-    const notice = harness.log.events.items[2].notice;
+    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .run_start, .prompt_start, .text_delta, .notice, .run_end }, try harness.log.tags(arena));
+    const notice = harness.log.events.items[4].notice;
     try testing.expectEqual(NoticeLevel.err, notice.level);
     try testing.expectEqualStrings("the reply reached the token limit", notice.text);
 }
@@ -692,8 +742,8 @@ test "a provider error ends the run with a notice that holds its detail" {
 
     try harness.run("go");
 
-    try testing.expectEqualSlices(Tag, &.{ .run_start, .notice, .run_end }, try harness.log.tags(arena));
-    const notice = harness.log.events.items[1].notice;
+    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .run_start, .prompt_start, .notice, .run_end }, try harness.log.tags(arena));
+    const notice = harness.log.events.items[3].notice;
     try testing.expectEqual(NoticeLevel.err, notice.level);
     try testing.expectEqualStrings("503 overloaded", notice.text);
 }
@@ -730,8 +780,8 @@ test "an interrupt while streaming keeps the partial answer out of the history" 
     harness.agent.interrupt();
     try harness.log.waitFor(.run_end, 1);
 
-    try testing.expectEqualSlices(Tag, &.{ .run_start, .text_delta, .notice, .run_end }, try harness.log.tags(arena));
-    try testing.expectEqual(NoticeLevel.interrupted, harness.log.events.items[2].notice.level);
+    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .run_start, .prompt_start, .text_delta, .notice, .run_end }, try harness.log.tags(arena));
+    try testing.expectEqual(NoticeLevel.interrupted, harness.log.events.items[4].notice.level);
 
     try harness.run("second");
     try expectMessages(&.{ .{ .user = "first" }, .{ .user = "second" } }, harness.request(1).messages);
@@ -758,8 +808,8 @@ test "an interrupt that the provider does not report drops the reply and its cal
     harness.script.release();
     try harness.log.waitFor(.run_end, 1);
 
-    try testing.expectEqualSlices(Tag, &.{ .run_start, .text_delta, .tool_call, .notice, .run_end }, try harness.log.tags(arena));
-    try testing.expectEqual(NoticeLevel.interrupted, harness.log.events.items[3].notice.level);
+    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .run_start, .prompt_start, .text_delta, .tool_call, .notice, .run_end }, try harness.log.tags(arena));
+    try testing.expectEqual(NoticeLevel.interrupted, harness.log.events.items[5].notice.level);
     try testing.expectError(error.FileNotFound, dir.read("out.txt"));
 
     try harness.run("second");
@@ -791,12 +841,12 @@ test "an interrupt during a tool call keeps its own result and skips the calls a
     try harness.log.waitFor(.run_end, 1);
     try testing.expect(started.untilNow(testing.io, .awake).nanoseconds < 10 * std.time.ns_per_s);
 
-    try testing.expectEqualSlices(Tag, &.{ .run_start, .tool_call, .tool_call, .tool_result, .tool_result, .notice, .run_end }, try harness.log.tags(arena));
-    try testing.expectEqual(NoticeLevel.interrupted, harness.log.events.items[5].notice.level);
-    const first = harness.log.events.items[3].tool_result;
+    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .run_start, .prompt_start, .tool_call, .tool_call, .tool_result, .tool_result, .notice, .run_end }, try harness.log.tags(arena));
+    try testing.expectEqual(NoticeLevel.interrupted, harness.log.events.items[7].notice.level);
+    const first = harness.log.events.items[5].tool_result;
     try testing.expect(!first.is_error);
     try testing.expectStringStartsWith(first.expanded.text, "partial\n[aborted by user, elapsed ");
-    const second = harness.log.events.items[4].tool_result;
+    const second = harness.log.events.items[6].tool_result;
     try testing.expect(second.is_error);
     try testing.expectEqualStrings("not run: aborted by user", second.expanded.text);
 
@@ -822,7 +872,7 @@ test "thinking is shown but not sent back to the model" {
     defer harness.deinit();
 
     try harness.run("first");
-    try testing.expectEqualSlices(Tag, &.{ .run_start, .thinking_delta, .text_delta, .run_end }, try harness.log.tags(arena));
+    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .run_start, .prompt_start, .thinking_delta, .text_delta, .run_end }, try harness.log.tags(arena));
 
     try harness.run("second");
     try expectMessages(&.{
@@ -832,7 +882,7 @@ test "thinking is shown but not sent back to the model" {
     }, harness.request(1).messages);
 }
 
-test "a prompt queued during a run runs next in the same busy period" {
+test "a prompt queued during a run is reported and runs next in the same busy period" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -849,7 +899,7 @@ test "a prompt queued during a run runs next in the same busy period" {
     harness.script.release();
     try harness.log.waitFor(.run_end, 1);
 
-    try testing.expectEqualSlices(Tag, &.{ .run_start, .text_delta, .text_delta, .run_end }, try harness.log.tags(arena));
+    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .run_start, .prompt_start, .text_delta, .prompt_queued, .prompt_start, .text_delta, .run_end }, try harness.log.tags(arena));
     try expectMessages(&.{
         .{ .user = "first" },
         .{ .assistant = .{ .text = "one", .tool_calls = &.{} } },
@@ -858,16 +908,17 @@ test "a prompt queued during a run runs next in the same busy period" {
 }
 
 test "a full queue refuses a prompt and stopping frees the queued ones" {
-    var script: Scripted = .init(&.{});
-    defer script.deinit();
-    // Never started, so nothing takes prompts off the queue.
-    var agent: Agent = undefined;
-    agent.init(testing.allocator, testing.io, testing.environ, script.asProvider(), "system");
-    defer agent.deinit();
+    var harness: Harness = undefined;
+    try harness.init(&.{.{ .text = &.{"a"}, .hold = true }});
+    defer harness.deinit();
+    try helpers.submit(&harness.agent, "running");
+    try harness.log.waitFor(.text_delta, 1);
 
     var queued: usize = 0;
-    while (helpers.submit(&agent, "queued")) : (queued += 1) {} else |err| try testing.expectEqual(error.QueueFull, err);
+    while (helpers.submit(&harness.agent, "queued")) : (queued += 1) {} else |err| try testing.expectEqual(error.QueueFull, err);
     try testing.expectEqual(max_queued, queued);
+    harness.log.collect();
+    try testing.expectEqual(max_queued + 1, harness.log.count(.prompt_queued));
 }
 
 test "stopping the agent drops the queued prompts" {
@@ -891,5 +942,5 @@ test "stopping the agent during a run ends the run" {
     try harness.log.waitFor(.text_delta, 1);
     harness.agent.stop();
     try harness.log.waitFor(.run_end, 1);
-    try testing.expectEqual(NoticeLevel.interrupted, harness.log.events.items[2].notice.level);
+    try testing.expectEqual(NoticeLevel.interrupted, harness.log.events.items[4].notice.level);
 }
