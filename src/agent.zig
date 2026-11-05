@@ -132,8 +132,9 @@ pub const Agent = struct {
         self.event_task = try self.io.concurrent(eventMain, .{self});
     }
 
-    /// Where a UI sends its events. Valid after `start`. Refuses an event
-    /// when the queue of unread events is full.
+    /// Where a UI sends its events. Valid after `start`. Never blocks, so a UI
+    /// can send from its event loop. Refuses an event when the queue of unread
+    /// events is full.
     pub fn sink(self: *Agent) protocol.Sink(UiEvent) {
         return .{ .ctx = self, .sendFn = sendEvent };
     }

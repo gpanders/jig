@@ -14,6 +14,7 @@ pub const Abort = struct {
         return self.event.isSet();
     }
 
+    /// Clears the signal. Call it only when nothing waits on it.
     pub fn reset(self: *Abort) void {
         self.event.reset();
     }
@@ -47,7 +48,17 @@ pub fn expired(io: std.Io, deadline: std.Io.Timeout) bool {
 
 const testing = std.testing;
 
-test "a waiter wakes as soon as the signal is set" {
+test "a waiter in another task wakes when the signal is set" {
+    var abort: Abort = .{};
+    var waiter = try testing.io.concurrent(Abort.wait, .{ &abort, testing.io, .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } } });
+    defer _ = waiter.cancel(testing.io);
+
+    abort.set(testing.io);
+
+    try testing.expect(waiter.await(testing.io));
+}
+
+test "a wait times out while the signal is unset, and reset clears the signal" {
     var abort: Abort = .{};
     try testing.expect(!abort.isSet());
 

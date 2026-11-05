@@ -85,8 +85,7 @@ pub const ui = struct {
 
 /// Where events of type `T` go. `send` takes ownership of the event and
 /// returns true, or returns false when the receiver is gone or refused it, and
-/// then the sender frees the event. The core's sink never blocks, so a UI can
-/// send from its event loop. A UI's sink may block while the UI catches up.
+/// then the sender frees the event.
 pub fn Sink(comptime T: type) type {
     return struct {
         ctx: *anyopaque,

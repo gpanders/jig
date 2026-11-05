@@ -242,7 +242,8 @@ pub const Tui = struct {
         self.tty.deinit();
     }
 
-    /// Where the core sends its events.
+    /// Where the core sends its events. Blocks while the queue of unread
+    /// events is full. Refuses events after `run` returns.
     pub fn sink(self: *Tui) protocol.Sink(protocol.core.Event) {
         return .{ .ctx = &self.loop.queue, .sendFn = sendCoreEvent };
     }
