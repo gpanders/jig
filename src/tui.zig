@@ -341,10 +341,10 @@ pub const Tui = struct {
             .core => |update| switch (update) {
                 // The core reports when it picks work up and when it runs out, so
                 // the spinner follows the run and not the submit.
-                .run_start => if (self.view.setWorking(true)) |tick| {
+                .agent_start => if (self.view.setWorking(true)) |tick| {
                     try self.timers.arm(tick);
                 },
-                .run_end => _ = self.view.setWorking(false),
+                .agent_end => _ = self.view.setWorking(false),
                 .session => |session| {
                     if (self.session) |old| {
                         old.deinit(self.gpa);
@@ -422,7 +422,7 @@ pub const Tui = struct {
     fn notify(self: *Tui, text: []const u8) !void {
         const notice = try self.gpa.dupe(u8, text);
         errdefer self.gpa.free(notice);
-        try self.transcript.items.append(self.gpa, .{ .notice = .{ .level = .err, .text = notice } });
+        try self.transcript.items.append(self.gpa, .{ .notice = .{ .kind = .err, .text = notice } });
     }
 
     /// Puts returned prompt text before the editor text, a blank line between
@@ -898,13 +898,13 @@ fn sendUntilRefused(sink: protocol.Sink(protocol.core.Event)) void {
     }
 }
 
-test "run_start arms the spinner timer" {
+test "agent_start arms the spinner timer" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
     try harness.tui.timers.start(&harness.tui.loop.queue);
 
-    try harness.apply(.run_start);
+    try harness.apply(.agent_start);
     try harness.applyUntilTick();
     try testing.expect(harness.tui.view.working);
 }
@@ -920,7 +920,7 @@ test "a prompt submitted during a run waits dim below the transcript and then ru
     try tui.editor.insert("first");
     try harness.key(vaxis.Key.enter);
     try harness.apply(.{ .prompt_queued = try dupe("first") });
-    try harness.apply(.run_start);
+    try harness.apply(.agent_start);
     try harness.apply(.prompt_start);
     try harness.apply(.{ .text_delta = try dupe("one") });
     try tui.editor.insert("second");
@@ -945,7 +945,7 @@ test "a prompt submitted during a run waits dim below the transcript and then ru
 
     try harness.apply(.prompt_start);
     try harness.apply(.{ .text_delta = try dupe("two") });
-    try harness.apply(.run_end);
+    try harness.apply(.agent_end);
     try testing.expectEqual(@as(usize, 0), tui.queued.items.len);
     try testing.expectEqualStrings("second", tui.transcript.items.items[2].user);
 }
@@ -976,7 +976,7 @@ test "an interrupt puts the returned prompts before the draft in the editor" {
     defer harness.deinit();
     const tui = harness.tui;
 
-    try harness.apply(.run_start);
+    try harness.apply(.agent_start);
     for ([_][]const u8{ "second", "  ", "third" }) |prompt| try harness.apply(.{ .prompt_queued = try dupe(prompt) });
     try tui.editor.insert("draft");
     try harness.key(vaxis.Key.escape);

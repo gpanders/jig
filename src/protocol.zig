@@ -4,7 +4,12 @@ const std = @import("std");
 
 /// What the core sends to a UI.
 pub const core = struct {
-    pub const NoticeLevel = enum { err, interrupted };
+    pub const Notice = struct {
+        kind: Kind,
+        text: []const u8,
+
+        pub const Kind = enum { err, interrupted };
+    };
 
     pub const Block = @import("content.zig").Block;
 
@@ -27,7 +32,7 @@ pub const core = struct {
         tool_call: struct { id: []const u8, call: Block },
         /// A finished call, as a UI shows it while collapsed and once expanded.
         tool_result: struct { call_id: []const u8, is_error: bool, collapsed: Block, expanded: Block },
-        notice: struct { level: NoticeLevel, text: []const u8 },
+        notice: Notice,
         /// A prompt waits to run, after the prompts queued before it.
         prompt_queued: []const u8,
         /// The core had no room for a submitted prompt. Holds its text.
@@ -39,9 +44,9 @@ pub const core = struct {
         prompts_returned: struct { count: usize, text: []const u8 },
         /// The agent picked work up. Sent when a run starts, not when a prompt
         /// was submitted, so queued prompts do not flicker the UI.
-        run_start,
+        agent_start,
         /// Nothing is queued any more.
-        run_end,
+        agent_end,
 
         pub fn deinit(self: Event, gpa: std.mem.Allocator) void {
             switch (self) {
@@ -60,7 +65,7 @@ pub const core = struct {
                 .notice => |notice| gpa.free(notice.text),
                 .prompt_queued, .prompt_refused => |text| gpa.free(text),
                 .prompts_returned => |returned| gpa.free(returned.text),
-                .prompt_start, .run_start, .run_end => {},
+                .prompt_start, .agent_start, .agent_end => {},
             }
         }
     };

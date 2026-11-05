@@ -324,9 +324,9 @@ const Draw = struct {
         self.transcript.items.append(testing.allocator, .{ .tool = item }) catch unreachable;
     }
 
-    fn notice(self: *Draw, level: @import("../protocol.zig").core.NoticeLevel, text: []const u8) void {
+    fn notice(self: *Draw, kind: @import("../protocol.zig").core.Notice.Kind, text: []const u8) void {
         const copy = testing.allocator.dupe(u8, text) catch unreachable;
-        self.transcript.items.append(testing.allocator, .{ .notice = .{ .level = level, .text = copy } }) catch unreachable;
+        self.transcript.items.append(testing.allocator, .{ .notice = .{ .kind = kind, .text = copy } }) catch unreachable;
     }
 };
 

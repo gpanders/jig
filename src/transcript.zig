@@ -15,11 +15,6 @@ pub const ToolResult = struct {
     open: bool = false,
 };
 
-pub const Notice = struct {
-    level: protocol.core.NoticeLevel,
-    text: []const u8,
-};
-
 pub const Transcript = struct {
     gpa: std.mem.Allocator,
     items: std.ArrayList(Item) = .empty,
@@ -55,11 +50,9 @@ pub const Transcript = struct {
                 tool.expanded = result.expanded;
             },
             .notice => |notice| {
-                self.items.append(self.gpa, .{
-                    .notice = .{ .level = notice.level, .text = notice.text },
-                }) catch self.gpa.free(notice.text);
+                self.items.append(self.gpa, .{ .notice = notice }) catch self.gpa.free(notice.text);
             },
-            .session, .prompt_queued, .prompt_refused, .prompt_start, .prompts_returned, .run_start, .run_end => event.deinit(self.gpa),
+            .session, .prompt_queued, .prompt_refused, .prompt_start, .prompts_returned, .agent_start, .agent_end => event.deinit(self.gpa),
         }
     }
 
@@ -112,7 +105,7 @@ pub const Transcript = struct {
         assistant: std.ArrayList(u8),
         thinking: std.ArrayList(u8),
         tool: ToolResult,
-        notice: Notice,
+        notice: protocol.core.Notice,
 
         fn deinit(self: Item, gpa: std.mem.Allocator) void {
             switch (self) {
@@ -195,11 +188,11 @@ test "a failed result marks the tool failed and notices are kept" {
 
     transcript.apply(try makeCall(gpa, "call-1"));
     transcript.apply(try makeResult(gpa, "call-1", "bad", "bad", true));
-    transcript.apply(.{ .notice = .{ .level = .interrupted, .text = try gpa.dupe(u8, "interrupted") } });
+    transcript.apply(.{ .notice = .{ .kind = .interrupted, .text = try gpa.dupe(u8, "interrupted") } });
 
     try testing.expectEqual(State.failed, transcript.items.items[0].tool.state);
     try testing.expectEqual(@as(usize, 2), transcript.items.items.len);
-    try testing.expectEqual(protocol.core.NoticeLevel.interrupted, transcript.items.items[1].notice.level);
+    try testing.expectEqual(protocol.core.Notice.Kind.interrupted, transcript.items.items[1].notice.kind);
 }
 
 test "toggling every tool call flips each block and later calls follow" {

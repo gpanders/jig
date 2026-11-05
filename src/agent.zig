@@ -6,7 +6,7 @@ const Abort = @import("abort.zig").Abort;
 const protocol = @import("protocol.zig");
 const Block = protocol.core.Block;
 const Event = protocol.core.Event;
-const NoticeLevel = protocol.core.NoticeLevel;
+const Notice = protocol.core.Notice;
 const Sink = protocol.Sink(Event);
 const UiEvent = protocol.ui.Event;
 
@@ -286,7 +286,7 @@ pub const Agent = struct {
         // Idle only when nothing is queued, so the UI does not flicker between queued prompts.
         while (self.prompts.getUncancelable(self.io, &prompt, @intFromBool(!running))) |got| {
             if (got == 0) {
-                emit(self.gpa, ui, .run_end);
+                emit(self.gpa, ui, .agent_end);
                 running = false;
                 continue;
             }
@@ -296,9 +296,9 @@ pub const Agent = struct {
                 self.gpa.free(prompt[0]);
                 continue;
             }
-            // The UI allows an interrupt after run_start, so the reset comes first.
+            // The UI allows an interrupt after agent_start, so the reset comes first.
             if (!running) {
-                emit(self.gpa, ui, .run_start);
+                emit(self.gpa, ui, .agent_start);
                 running = true;
             }
             emit(self.gpa, ui, .prompt_start);
@@ -306,7 +306,7 @@ pub const Agent = struct {
             self.returnQueued();
         } else |_| {}
         if (running) {
-            emit(self.gpa, ui, .run_end);
+            emit(self.gpa, ui, .agent_end);
         }
     }
 
@@ -431,9 +431,9 @@ fn showResult(gpa: std.mem.Allocator, sink: Sink, call_id: []const u8, result: t
     emit(gpa, sink, .{ .tool_result = .{ .call_id = id, .is_error = result.is_error, .collapsed = collapsed, .expanded = expanded } });
 }
 
-fn sendNotice(gpa: std.mem.Allocator, sink: Sink, level: NoticeLevel, text: []const u8) void {
+fn sendNotice(gpa: std.mem.Allocator, sink: Sink, kind: Notice.Kind, text: []const u8) void {
     const copy = gpa.dupe(u8, text) catch return;
-    emit(gpa, sink, .{ .notice = .{ .level = level, .text = copy } });
+    emit(gpa, sink, .{ .notice = .{ .kind = kind, .text = copy } });
 }
 
 fn emit(gpa: std.mem.Allocator, sink: Sink, event: Event) void {
@@ -533,9 +533,9 @@ const Harness = struct {
     /// Submits a prompt and waits until the agent is idle again.
     fn run(self: *Harness, prompt: []const u8) !void {
         self.log.collect();
-        const ends = self.log.count(.run_end);
+        const ends = self.log.count(.agent_end);
         try self.submit(prompt);
-        try self.log.waitFor(.run_end, ends + 1);
+        try self.log.waitFor(.agent_end, ends + 1);
     }
 
     /// Submits a prompt and waits until the agent reports it queued.
@@ -616,7 +616,7 @@ fn expectMessages(expected: []const Message, actual: []const Message) !void {
 
 const Tag = EventLog.Tag;
 
-test "a text reply streams between run_start and run_end" {
+test "a text reply streams between agent_start and agent_end" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -626,7 +626,7 @@ test "a text reply streams between run_start and run_end" {
 
     try harness.run("ping");
 
-    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .run_start, .prompt_start, .text_delta, .text_delta, .run_end }, try harness.log.tags(arena));
+    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .agent_start, .prompt_start, .text_delta, .text_delta, .agent_end }, try harness.log.tags(arena));
     try testing.expectEqualStrings("pong", try harness.log.text(arena));
 }
 
@@ -678,7 +678,7 @@ test "a tool call runs and its result goes back to the model" {
 
     try harness.run("go");
 
-    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .run_start, .prompt_start, .tool_call, .tool_result, .text_delta, .run_end }, try harness.log.tags(arena));
+    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .agent_start, .prompt_start, .tool_call, .tool_result, .text_delta, .agent_end }, try harness.log.tags(arena));
     try testing.expectEqualStrings("hi", try dir.read("out.txt"));
 
     const wrote = try std.fmt.allocPrint(arena, "wrote 2 bytes to {s}", .{path});
@@ -761,7 +761,7 @@ test "a failed tool call is a result for the model, not the end of the run" {
 
     try harness.run("go");
 
-    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .run_start, .prompt_start, .tool_call, .tool_result, .text_delta, .run_end }, try harness.log.tags(arena));
+    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .agent_start, .prompt_start, .tool_call, .tool_result, .text_delta, .agent_end }, try harness.log.tags(arena));
     const result = harness.log.events.items[4].tool_result;
     try testing.expect(result.is_error);
     try testing.expectEqualStrings("unknown tool: nope", result.expanded.text);
@@ -862,9 +862,9 @@ test "a reply cut off by the length limit without calls ends with a notice" {
 
     try harness.run("go");
 
-    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .run_start, .prompt_start, .text_delta, .notice, .run_end }, try harness.log.tags(arena));
+    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .agent_start, .prompt_start, .text_delta, .notice, .agent_end }, try harness.log.tags(arena));
     const notice = harness.log.events.items[4].notice;
-    try testing.expectEqual(NoticeLevel.err, notice.level);
+    try testing.expectEqual(Notice.Kind.err, notice.kind);
     try testing.expectEqualStrings("the reply reached the token limit", notice.text);
 }
 
@@ -878,9 +878,9 @@ test "a provider error ends the run with a notice that holds its detail" {
 
     try harness.run("go");
 
-    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .run_start, .prompt_start, .notice, .run_end }, try harness.log.tags(arena));
+    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .agent_start, .prompt_start, .notice, .agent_end }, try harness.log.tags(arena));
     const notice = harness.log.events.items[3].notice;
-    try testing.expectEqual(NoticeLevel.err, notice.level);
+    try testing.expectEqual(Notice.Kind.err, notice.kind);
     try testing.expectEqualStrings("503 overloaded", notice.text);
 }
 
@@ -896,7 +896,7 @@ test "a run stops after max_requests requests" {
     try testing.expectEqual(@as(usize, max_requests), harness.script.requests.items.len);
     const events = harness.log.events.items;
     const notice = events[events.len - 2].notice;
-    try testing.expectEqual(NoticeLevel.err, notice.level);
+    try testing.expectEqual(Notice.Kind.err, notice.kind);
     try testing.expect(std.mem.indexOf(u8, notice.text, "request limit") != null);
 }
 
@@ -914,10 +914,10 @@ test "an interrupt while streaming keeps the partial answer out of the history" 
     try harness.submit("first");
     try harness.log.waitFor(.text_delta, 1);
     try harness.interrupt();
-    try harness.log.waitFor(.run_end, 1);
+    try harness.log.waitFor(.agent_end, 1);
 
-    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .run_start, .prompt_start, .text_delta, .notice, .run_end }, try harness.log.tags(arena));
-    try testing.expectEqual(NoticeLevel.interrupted, harness.log.events.items[4].notice.level);
+    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .agent_start, .prompt_start, .text_delta, .notice, .agent_end }, try harness.log.tags(arena));
+    try testing.expectEqual(Notice.Kind.interrupted, harness.log.events.items[4].notice.kind);
 
     try harness.run("second");
     try expectMessages(&.{ .{ .user = "first" }, .{ .user = "second" } }, harness.request(1).messages);
@@ -942,10 +942,10 @@ test "an interrupt that the provider does not report drops the reply and its cal
     try harness.log.waitFor(.tool_call, 1);
     try harness.interrupt();
     harness.script.release();
-    try harness.log.waitFor(.run_end, 1);
+    try harness.log.waitFor(.agent_end, 1);
 
-    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .run_start, .prompt_start, .text_delta, .tool_call, .notice, .run_end }, try harness.log.tags(arena));
-    try testing.expectEqual(NoticeLevel.interrupted, harness.log.events.items[5].notice.level);
+    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .agent_start, .prompt_start, .text_delta, .tool_call, .notice, .agent_end }, try harness.log.tags(arena));
+    try testing.expectEqual(Notice.Kind.interrupted, harness.log.events.items[5].notice.kind);
     try testing.expectError(error.FileNotFound, dir.read("out.txt"));
 
     try harness.run("second");
@@ -974,11 +974,11 @@ test "an interrupt during a tool call keeps its own result and skips the calls a
     try harness.submit("go");
     try waitForLine(dir.tmp.dir, "started");
     try harness.interrupt();
-    try harness.log.waitFor(.run_end, 1);
+    try harness.log.waitFor(.agent_end, 1);
     try testing.expect(started.untilNow(testing.io, .awake).nanoseconds < 10 * std.time.ns_per_s);
 
-    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .run_start, .prompt_start, .tool_call, .tool_call, .tool_result, .tool_result, .notice, .run_end }, try harness.log.tags(arena));
-    try testing.expectEqual(NoticeLevel.interrupted, harness.log.events.items[7].notice.level);
+    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .agent_start, .prompt_start, .tool_call, .tool_call, .tool_result, .tool_result, .notice, .agent_end }, try harness.log.tags(arena));
+    try testing.expectEqual(Notice.Kind.interrupted, harness.log.events.items[7].notice.kind);
     const first = harness.log.events.items[5].tool_result;
     try testing.expect(!first.is_error);
     try testing.expectStringStartsWith(first.expanded.text, "partial\n[aborted by user, elapsed ");
@@ -1008,7 +1008,7 @@ test "thinking is shown but not sent back to the model" {
     defer harness.deinit();
 
     try harness.run("first");
-    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .run_start, .prompt_start, .thinking_delta, .text_delta, .run_end }, try harness.log.tags(arena));
+    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .agent_start, .prompt_start, .thinking_delta, .text_delta, .agent_end }, try harness.log.tags(arena));
 
     try harness.run("second");
     try expectMessages(&.{
@@ -1033,9 +1033,9 @@ test "a prompt queued during a run is reported and runs next in the same busy pe
     try harness.log.waitFor(.text_delta, 1);
     try harness.submit("second");
     harness.script.release();
-    try harness.log.waitFor(.run_end, 1);
+    try harness.log.waitFor(.agent_end, 1);
 
-    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .run_start, .prompt_start, .text_delta, .prompt_queued, .prompt_start, .text_delta, .run_end }, try harness.log.tags(arena));
+    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .agent_start, .prompt_start, .text_delta, .prompt_queued, .prompt_start, .text_delta, .agent_end }, try harness.log.tags(arena));
     try expectMessages(&.{
         .{ .user = "first" },
         .{ .assistant = .{ .text = "one", .tool_calls = &.{} } },
@@ -1072,9 +1072,9 @@ test "an interrupt returns the queued prompts in order and runs none of them" {
     try harness.submit("  ");
     try harness.submit("third");
     try harness.interrupt();
-    try harness.log.waitFor(.run_end, 1);
+    try harness.log.waitFor(.agent_end, 1);
 
-    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .run_start, .prompt_start, .text_delta, .prompt_queued, .prompt_queued, .prompt_queued, .notice, .prompts_returned, .run_end }, try harness.log.tags(arena));
+    try testing.expectEqualSlices(Tag, &.{ .prompt_queued, .agent_start, .prompt_start, .text_delta, .prompt_queued, .prompt_queued, .prompt_queued, .notice, .prompts_returned, .agent_end }, try harness.log.tags(arena));
     const returned = harness.log.events.items[8].prompts_returned;
     try testing.expectEqual(3, returned.count);
     try testing.expectEqualStrings("second\n\nthird", returned.text);
@@ -1122,6 +1122,6 @@ test "stopping the agent during a run ends the run" {
     try harness.submit("go");
     try harness.log.waitFor(.text_delta, 1);
     harness.agent.stop();
-    try harness.log.waitFor(.run_end, 1);
-    try testing.expectEqual(NoticeLevel.interrupted, harness.log.events.items[4].notice.level);
+    try harness.log.waitFor(.agent_end, 1);
+    try testing.expectEqual(Notice.Kind.interrupted, harness.log.events.items[4].notice.kind);
 }

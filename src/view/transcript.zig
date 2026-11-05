@@ -217,7 +217,7 @@ fn contentWidget(item: transcripts.Transcript.Item, arena: std.mem.Allocator) st
         .assistant => |text| return try textWidget(arena, text.items, styles.assistant, true),
         .thinking => |text| return try textWidget(arena, text.items, styles.thinking, true),
         .notice => |notice| {
-            const style: vaxis.Style = if (notice.level == .err) styles.err else styles.notice;
+            const style: vaxis.Style = if (notice.kind == .err) styles.err else styles.notice;
             return try textWidget(arena, std.mem.sliceTo(notice.text, '\n'), style, false);
         },
         .tool => |tool| {
@@ -361,7 +361,7 @@ test "a notice stays on one line" {
     var owned = transcripts.Transcript.init(testing.allocator);
     defer owned.deinit();
     try owned.items.append(testing.allocator, .{
-        .notice = .{ .level = .err, .text = try testing.allocator.dupe(u8, "a long message\nsecond line") },
+        .notice = .{ .kind = .err, .text = try testing.allocator.dupe(u8, "a long message\nsecond line") },
     });
 
     const widget = try arena.create(Item);
