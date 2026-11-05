@@ -325,11 +325,11 @@ pub const Agent = struct {
             }
             requests += 1;
 
-            var stream: Stream = .{ .gpa = self.gpa, .sink = ui };
+            var stream: Stream = .{ .gpa = self.gpa, .next = ui };
             defer stream.deinit();
             const finish = self.provider.stream(
                 .{ .system = self.system_prompt, .messages = self.history.items, .tools = &tools.definitions },
-                stream.make(),
+                stream.sink(),
                 &self.abort,
             ) catch |err| {
                 if (self.abort.isSet()) {
@@ -442,10 +442,10 @@ fn emit(gpa: std.mem.Allocator, sink: Sink, event: Event) void {
     }
 }
 
-/// Collects the streamed answer and forwards every delta to the sink.
+/// Collects the streamed answer and forwards every delta to `next`.
 const Stream = struct {
     gpa: std.mem.Allocator,
-    sink: Sink,
+    next: Sink,
     text: std.ArrayList(u8) = .empty,
     calls: std.ArrayList(ToolCall) = .empty,
     /// Part of the reply was dropped.
@@ -457,7 +457,7 @@ const Stream = struct {
         self.calls.deinit(self.gpa);
     }
 
-    fn make(self: *Stream) provider.StreamSink {
+    fn sink(self: *Stream) provider.StreamSink {
         return .{ .ctx = self, .text_delta = onText, .thinking_delta = onThinking, .tool_call = onCall };
     }
 
@@ -465,13 +465,13 @@ const Stream = struct {
         const self: *Stream = @ptrCast(@alignCast(ctx));
         self.text.appendSlice(self.gpa, delta) catch return self.lose();
         const copy = self.gpa.dupe(u8, delta) catch return;
-        emit(self.gpa, self.sink, .{ .text_delta = copy });
+        emit(self.gpa, self.next, .{ .text_delta = copy });
     }
 
     fn onThinking(ctx: *anyopaque, delta: []const u8) void {
         const self: *Stream = @ptrCast(@alignCast(ctx));
         const copy = self.gpa.dupe(u8, delta) catch return;
-        emit(self.gpa, self.sink, .{ .thinking_delta = copy });
+        emit(self.gpa, self.next, .{ .thinking_delta = copy });
     }
 
     fn onCall(ctx: *anyopaque, call: ToolCall) void {
@@ -494,7 +494,7 @@ const Stream = struct {
         const shown = try tools.renderCall(arena_state.allocator(), call.name, call.args_json);
         const id = try self.gpa.dupe(u8, call.id);
         errdefer self.gpa.free(id);
-        emit(self.gpa, self.sink, .{ .tool_call = .{ .id = id, .call = try .init(self.gpa, shown) } });
+        emit(self.gpa, self.next, .{ .tool_call = .{ .id = id, .call = try .init(self.gpa, shown) } });
     }
 };
 
