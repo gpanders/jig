@@ -98,10 +98,10 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn runAgent(init: std.process.Init, model: []const u8, provider: Provider, cwd: []const u8, system: []const u8) !void {
-    var core: agent.Agent = .init(init.gpa, init.io, init.minimal.environ, provider, system, model, cwd);
+    const core = try agent.Agent.init(init.gpa, init.io, init.minimal.environ, provider, system, model, cwd);
     defer core.deinit();
 
-    var ui: tui.Tui = .init(init.gpa, init.io);
+    const ui = try tui.Tui.init(init.gpa, init.io);
     defer ui.deinit();
 
     try ui.open(init.environ_map);
@@ -204,9 +204,9 @@ test "the tools prompt shows every tool call as done and then the answer" {
     defer dir.deinit();
 
     var fake: providers.fake.Fake = .{ .io = testing.io, .cwd = dir.root };
-    var core: agent.Agent = .init(testing.allocator, testing.io, testing.environ, fake.asProvider(), "system", "fake", dir.root);
+    const core = try agent.Agent.init(testing.allocator, testing.io, testing.environ, fake.asProvider(), "system", "fake", dir.root);
     defer core.deinit();
-    var ui: tui.Tui = .init(testing.allocator, testing.io);
+    const ui = try tui.Tui.init(testing.allocator, testing.io);
     defer ui.deinit();
     try core.start(ui.sink());
     defer core.stop();

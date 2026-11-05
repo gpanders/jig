@@ -132,8 +132,6 @@ const PasteBuffer = struct {
 /// Owns the TUI state: the transcript, the editor, the widgets, the timers and
 /// the terminal. A test can use the state without `open`, and then nothing
 /// touches the terminal.
-///
-/// Do not move a `Tui` after the first call to a method that takes `*Tui`.
 pub const Tui = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
@@ -159,8 +157,10 @@ pub const Tui = struct {
     loop: vaxis.Loop(Event),
     signal_resize: bool = false,
 
-    pub fn init(gpa: std.mem.Allocator, io: std.Io) Tui {
-        return .{
+    /// Allocates the TUI with `gpa`. `deinit` frees it.
+    pub fn init(gpa: std.mem.Allocator, io: std.Io) !*Tui {
+        const self = try gpa.create(Tui);
+        self.* = .{
             .io = io,
             .gpa = gpa,
             .transcript = .init(gpa),
@@ -179,9 +179,10 @@ pub const Tui = struct {
             },
             .loop = .init(io, undefined, undefined),
         };
+        return self;
     }
 
-    /// Frees the state and the events nobody read.
+    /// Frees the TUI, its state and the events nobody read.
     pub fn deinit(self: *Tui) void {
         self.timers.deinit();
         while (self.loop.queue.tryPop() catch null) |event| switch (event) {
@@ -198,6 +199,7 @@ pub const Tui = struct {
         if (self.session) |session| {
             session.deinit(self.gpa);
         }
+        self.gpa.destroy(self);
     }
 
     /// Takes over the terminal and starts reading input and the timers.
@@ -439,7 +441,7 @@ pub const Tui = struct {
         self.editor.cursor = self.editor.text.items.len;
     }
 
-    /// Hands a click to the widget under the pointer, so a tool block expands.
+    /// Hands a click to the widget under the pointer.
     fn click(self: *Tui, mouse: vaxis.Mouse) !void {
         if (mouse.type != .press or mouse.button != .left) {
             return;
@@ -803,11 +805,11 @@ const Sent = helpers.EventLog(protocol.ui.Event);
 /// A TUI without a terminal. It records the events it sends to the core.
 const Harness = struct {
     sent: Sent,
-    tui: Tui,
+    tui: *Tui,
 
-    fn init(self: *Harness) void {
+    fn init(self: *Harness) !void {
         self.sent = .{};
-        self.tui = .init(testing.allocator, testing.io);
+        self.tui = try Tui.init(testing.allocator, testing.io);
         self.tui.core = self.sent.sink();
         self.tui.width = 80;
     }
@@ -859,7 +861,7 @@ const refusing: protocol.Sink(protocol.ui.Event) = .{ .ctx = undefined, .sendFn 
 
 test "a tick runs its widget and arms the timer the widget asks for" {
     var harness: Harness = undefined;
-    harness.init();
+    try harness.init();
     defer harness.deinit();
     try harness.tui.timers.start(&harness.tui.loop.queue);
 
@@ -872,7 +874,7 @@ test "a tick runs its widget and arms the timer the widget asks for" {
 
 test "a core send that waits for room fails once the queue closes, and deinit frees every event" {
     var harness: Harness = undefined;
-    harness.init();
+    try harness.init();
     defer harness.deinit();
     const queue = &harness.tui.loop.queue;
     var flood = try testing.io.concurrent(sendUntilRefused, .{harness.tui.sink()});
@@ -897,7 +899,7 @@ fn sendUntilRefused(sink: protocol.Sink(protocol.core.Event)) void {
 
 test "run_start arms the spinner timer" {
     var harness: Harness = undefined;
-    harness.init();
+    try harness.init();
     defer harness.deinit();
     try harness.tui.timers.start(&harness.tui.loop.queue);
 
@@ -910,9 +912,9 @@ test "a prompt submitted during a run waits dim below the transcript and then ru
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var harness: Harness = undefined;
-    harness.init();
+    try harness.init();
     defer harness.deinit();
-    const tui = &harness.tui;
+    const tui = harness.tui;
 
     try tui.editor.insert("first");
     try harness.key(vaxis.Key.enter);
@@ -949,9 +951,9 @@ test "a prompt submitted during a run waits dim below the transcript and then ru
 
 test "a prompt that the core has no room for goes back to the editor with a notice" {
     var harness: Harness = undefined;
-    harness.init();
+    try harness.init();
     defer harness.deinit();
-    const tui = &harness.tui;
+    const tui = harness.tui;
 
     tui.core = refusing;
     try tui.editor.insert("go");
@@ -969,9 +971,9 @@ test "a prompt that the core has no room for goes back to the editor with a noti
 
 test "an interrupt puts the returned prompts before the draft in the editor" {
     var harness: Harness = undefined;
-    harness.init();
+    try harness.init();
     defer harness.deinit();
-    const tui = &harness.tui;
+    const tui = harness.tui;
 
     try harness.apply(.run_start);
     for ([_][]const u8{ "second", "  ", "third" }) |prompt| try harness.apply(.{ .prompt_queued = try dupe(prompt) });
@@ -993,7 +995,7 @@ test "the footer shows the model and the working directory of the session" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var harness: Harness = undefined;
-    harness.init();
+    try harness.init();
     defer harness.deinit();
 
     try harness.apply(.{ .session = .{ .model = try dupe("old"), .cwd = try dupe("/old") } });
@@ -1008,9 +1010,9 @@ test "the footer shows the model and the working directory of the session" {
 
 test "returned prompts replace a draft that is only whitespace" {
     var harness: Harness = undefined;
-    harness.init();
+    try harness.init();
     defer harness.deinit();
-    const tui = &harness.tui;
+    const tui = harness.tui;
 
     try tui.editor.insert(" \n");
     try tui.restore("a");
@@ -1030,9 +1032,9 @@ fn appendTool(tui: *Tui) !void {
 }
 
 test "a click expands the tool block under the pointer and motion needs no redraw" {
-    var tui: Tui = .init(testing.allocator, testing.io);
+    const tui = try Tui.init(testing.allocator, testing.io);
     defer tui.deinit();
-    try appendTool(&tui);
+    try appendTool(tui);
     var screen: Fixture = undefined;
     try screen.init(12, 40);
     defer screen.deinit();
@@ -1051,7 +1053,7 @@ test "the wheel scrolls the transcript" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tui: Tui = .init(testing.allocator, testing.io);
+    const tui = try Tui.init(testing.allocator, testing.io);
     defer tui.deinit();
     const lines = "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15";
     try tui.transcript.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, lines)) });

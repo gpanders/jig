@@ -77,11 +77,11 @@ pub const Agent = struct {
     cwd: []const u8,
     history: std.ArrayList(Message) = .empty,
     abort: Abort = .{},
-    prompts: std.Io.Queue([]const u8) = undefined,
+    prompts: std.Io.Queue([]const u8),
     prompt_buffer: [max_queued][]const u8 = undefined,
     /// Prompts that have a slot in the prompt queue and the task has not taken yet.
     waiting: usize = 0,
-    events: std.Io.Queue(UiEvent) = undefined,
+    events: std.Io.Queue(UiEvent),
     event_buffer: [16]UiEvent = undefined,
     /// Guards `stopping`, `waiting`, the abort reset and the prompt queue, so
     /// a stop cannot fall between the reset and the check.
@@ -91,6 +91,7 @@ pub const Agent = struct {
     task: ?std.Io.Future(void) = null,
     event_task: ?std.Io.Future(void) = null,
 
+    /// Allocates the agent with `gpa`. `deinit` frees it.
     pub fn init(
         gpa: std.mem.Allocator,
         io: std.Io,
@@ -99,8 +100,9 @@ pub const Agent = struct {
         system_prompt: []const u8,
         model: []const u8,
         cwd: []const u8,
-    ) Agent {
-        return .{
+    ) !*Agent {
+        const self = try gpa.create(Agent);
+        self.* = .{
             .gpa = gpa,
             .io = io,
             .environ = environ,
@@ -108,16 +110,17 @@ pub const Agent = struct {
             .system_prompt = system_prompt,
             .model = model,
             .cwd = cwd,
+            .prompts = .init(&self.prompt_buffer),
+            .events = .init(&self.event_buffer),
         };
+        return self;
     }
 
     /// Sends the session event to `ui`, then starts reading the events that
     /// arrive through `sink()` and running the prompts they submit. Sends its
-    /// own events to `ui`. Do not move the agent after this.
+    /// own events to `ui`.
     pub fn start(self: *Agent, ui: Sink) !void {
         self.ui = ui;
-        self.prompts = .init(&self.prompt_buffer);
-        self.events = .init(&self.event_buffer);
         const model = try self.gpa.dupe(u8, self.model);
         const cwd = self.gpa.dupe(u8, self.cwd) catch |err| {
             self.gpa.free(model);
@@ -174,6 +177,7 @@ pub const Agent = struct {
         self.stop();
         for (self.history.items) |message| message.deinit(self.gpa);
         self.history.deinit(self.gpa);
+        self.gpa.destroy(self);
     }
 
     fn eventMain(self: *Agent) void {
@@ -504,12 +508,12 @@ const toolCall = helpers.toolCall;
 const Harness = struct {
     log: EventLog,
     script: Scripted,
-    agent: Agent,
+    agent: *Agent,
 
     fn init(self: *Harness, steps: []const Scripted.Step) !void {
         self.log = .{};
         self.script = .init(steps);
-        self.agent = .init(testing.allocator, testing.io, testing.environ, self.script.asProvider(), "system", "model", "/work");
+        self.agent = try Agent.init(testing.allocator, testing.io, testing.environ, self.script.asProvider(), "system", "model", "/work");
         try self.agent.start(self.log.sink());
         // The session event is the first one; its own test checks it.
         self.log.collect();
@@ -630,7 +634,7 @@ test "the agent starts with the model and the working directory" {
     defer log.deinit();
     var script: Scripted = .init(&.{});
     defer script.deinit();
-    var agent: Agent = .init(testing.allocator, testing.io, testing.environ, script.asProvider(), "system", "model", "/work");
+    const agent = try Agent.init(testing.allocator, testing.io, testing.environ, script.asProvider(), "system", "model", "/work");
     defer agent.deinit();
 
     try agent.start(log.sink());
@@ -803,7 +807,7 @@ test "a failed allocation ends the run with the error or keeps the whole reply, 
             .{ .text = &.{"done"} },
         });
         defer script.deinit();
-        var agent: Agent = .init(gpa, testing.io, testing.environ, script.asProvider(), "system", "model", "/work");
+        const agent = Agent.init(gpa, testing.io, testing.environ, script.asProvider(), "system", "model", "/work") catch continue;
         defer agent.deinit();
 
         const prompt = gpa.dupe(u8, "go") catch continue;
@@ -1079,7 +1083,7 @@ test "an interrupt returns the queued prompts in order and runs none of them" {
 test "submits to an agent whose UI is gone leak nothing" {
     var script: Scripted = .init(&.{});
     defer script.deinit();
-    var agent: Agent = .init(testing.allocator, testing.io, testing.environ, script.asProvider(), "system", "model", "/work");
+    const agent = try Agent.init(testing.allocator, testing.io, testing.environ, script.asProvider(), "system", "model", "/work");
     defer agent.deinit();
     try agent.start(.{ .ctx = undefined, .sendFn = refuse });
 
