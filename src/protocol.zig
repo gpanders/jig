@@ -6,7 +6,7 @@ const std = @import("std");
 pub const core = struct {
     pub const NoticeLevel = enum { err, interrupted };
 
-    pub const Block = @import("tools/content.zig").Block;
+    pub const Block = @import("content.zig").Block;
 
     pub const Session = struct {
         model: []const u8,

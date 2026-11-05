@@ -7,7 +7,7 @@ const vaxis = @import("vaxis");
 
 const vxfw = vaxis.vxfw;
 
-const Block = @import("../tools/content.zig").Block;
+const Block = @import("../content.zig").Block;
 
 const testing = std.testing;
 

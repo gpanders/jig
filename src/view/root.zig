@@ -266,7 +266,7 @@ fn rowContext(ctx: vxfw.DrawContext, width: u16, height: u16) vxfw.DrawContext {
 const bottom_border: chrome.Border = .{};
 
 const Fixture = @import("testing.zig").Fixture;
-const content = @import("../tools/content.zig");
+const content = @import("../content.zig");
 
 const Draw = struct {
     view: View,

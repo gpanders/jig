@@ -9,7 +9,7 @@ pub const write = @import("tools/write.zig");
 pub const edit = @import("tools/edit.zig");
 pub const bash = @import("tools/bash.zig");
 pub const schema = @import("tools/schema.zig");
-pub const content = @import("tools/content.zig");
+pub const content = @import("content.zig");
 
 /// The most lines and bytes of text that one call returns.
 pub const max_output_lines = 2000;

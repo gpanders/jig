@@ -116,6 +116,7 @@ fn runAgent(init: std.process.Init, model: []const u8, provider: Provider, cwd: 
 test {
     _ = @import("abort.zig");
     _ = @import("agent.zig");
+    _ = @import("content.zig");
     _ = @import("editor.zig");
     _ = @import("protocol.zig");
     _ = @import("provider.zig");
