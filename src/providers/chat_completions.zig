@@ -27,6 +27,8 @@ pub const Options = struct {
     url: []const u8,
     token: []const u8,
     model: []const u8,
+    /// How long the server may send nothing before the request fails.
+    idle_timeout: std.Io.Duration = .fromSeconds(5 * 60),
 };
 
 /// Streams replies over HTTP. The options must outlive the provider.
@@ -52,26 +54,35 @@ pub const ChatCompletions = struct {
     fn stream(ctx: *anyopaque, request: provider.Request, out: provider.StreamSink, abort: *Abort, diagnostics: *Diagnostics) provider.StreamError!provider.Finish {
         const self: *ChatCompletions = @ptrCast(@alignCast(ctx));
 
-        // A blocked socket read does not see the abort, so the reply runs in
-        // its own task and the abort cancels it.
+        // A blocked socket read sees neither the abort nor the idle timeout, so
+        // the reply runs in its own task and either one cancels it.
         const Done = union(enum) {
             reply: provider.StreamError!provider.Finish,
             stop: bool,
+            idle: std.Io.Cancelable!void,
         };
-        var done_buffer: [2]Done = undefined;
+        var progress: Progress = .init(self.io);
+        var done_buffer: [3]Done = undefined;
         var select: std.Io.Select(Done) = .init(self.io, &done_buffer);
         defer select.cancelDiscard();
         select.concurrent(.stop, Abort.wait, .{ abort, self.io, .none }) catch |err| return diagnostics.fail("{s}", .{@errorName(err)});
-        select.concurrent(.reply, receive, .{ self, request, out, diagnostics }) catch |err| return diagnostics.fail("{s}", .{@errorName(err)});
+        select.concurrent(.idle, Progress.waitIdle, .{ &progress, self.io, self.options.idle_timeout }) catch |err| return diagnostics.fail("{s}", .{@errorName(err)});
+        select.concurrent(.reply, receive, .{ self, request, out, diagnostics, &progress }) catch |err| return diagnostics.fail("{s}", .{@errorName(err)});
         while (true) switch (select.await() catch return error.Aborted) {
             .reply => |result| return result,
             .stop => |set| if (set) {
                 return error.Aborted;
             },
+            .idle => {
+                // The reply task may also write the diagnostics until it ends.
+                select.cancelDiscard();
+                diagnostics.print("the server sent nothing for {f}", .{self.options.idle_timeout});
+                return error.Http;
+            },
         };
     }
 
-    fn receive(self: *ChatCompletions, request: provider.Request, out: provider.StreamSink, diagnostics: *Diagnostics) provider.StreamError!provider.Finish {
+    fn receive(self: *ChatCompletions, request: provider.Request, out: provider.StreamSink, diagnostics: *Diagnostics, progress: *Progress) provider.StreamError!provider.Finish {
         var body: std.Io.Writer.Allocating = .init(self.gpa);
         defer body.deinit();
         writeBody(&body.writer, self.options.model, request) catch return error.OutOfMemory;
@@ -92,6 +103,7 @@ pub const ChatCompletions = struct {
             else => return diagnostics.httpError(err),
         };
         defer req.deinit();
+        progress.mark(self.io);
         const status = response.head.status;
         var transfer_buffer: [16 * 1024]u8 = undefined;
         const reader = response.reader(&transfer_buffer);
@@ -121,6 +133,7 @@ pub const ChatCompletions = struct {
                 error.EndOfStream => true,
                 error.ReadFailed => return diagnostics.httpError(bodyError(&req, &response)),
             };
+            progress.mark(self.io);
             const done = try parser.line(line.written(), out);
             if (ended) {
                 break;
@@ -163,6 +176,35 @@ pub const ChatCompletions = struct {
         connection.closing = true;
         req.deinit();
         return cause;
+    }
+};
+
+/// When the reply last made progress, shared between the reply and the idle watch.
+const Progress = struct {
+    /// Nanoseconds on the awake clock.
+    last: std.atomic.Value(i64),
+
+    fn init(io: std.Io) Progress {
+        return .{ .last = .init(now(io)) };
+    }
+
+    fn mark(self: *Progress, io: std.Io) void {
+        self.last.store(now(io), .monotonic);
+    }
+
+    /// Returns once no progress was made for `timeout`.
+    fn waitIdle(self: *Progress, io: std.Io, timeout: std.Io.Duration) std.Io.Cancelable!void {
+        while (true) {
+            const idle = now(io) - self.last.load(.monotonic);
+            if (idle >= timeout.nanoseconds) {
+                return;
+            }
+            try io.sleep(.fromNanoseconds(timeout.nanoseconds - idle), .awake);
+        }
+    }
+
+    fn now(io: std.Io) i64 {
+        return @intCast(std.Io.Clock.awake.now(io).nanoseconds);
     }
 };
 
@@ -704,7 +746,11 @@ const stream_head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconne
 
 /// Streams one request with a user prompt to `url`.
 fn ask(recorder: *Recorder, url: []const u8, abort: *Abort, diagnostics: *Diagnostics) provider.StreamError!provider.Finish {
-    var chat = ChatCompletions.init(testing.allocator, testing.io, .{ .url = url, .token = "secret", .model = "@cf/model" }) catch unreachable;
+    return askWithin(recorder, .{ .url = url, .token = "secret", .model = "@cf/model" }, abort, diagnostics);
+}
+
+fn askWithin(recorder: *Recorder, options: Options, abort: *Abort, diagnostics: *Diagnostics) provider.StreamError!provider.Finish {
+    var chat = ChatCompletions.init(testing.allocator, testing.io, options) catch unreachable;
     defer chat.deinit();
     const client = chat.asProvider();
     const messages = [_]provider.Message{.{ .user = "hi" }};
@@ -769,6 +815,58 @@ test "an abort ends a stream that the server keeps open" {
     try testing.expectError(error.Aborted, ask(&recorder, server.url(), &abort, &diagnostics));
     try testing.expect(started.untilNow(testing.io, .awake).toSeconds() < 2);
     try testing.expectEqualStrings("a", recorder.text.items);
+}
+
+test "a stream that sends nothing for the idle timeout fails with an HTTP error" {
+    var server: TestServer = undefined;
+    try server.start(stream_head ++
+        \\data: {"choices":[{"delta":{"content":"a"}}]}
+        \\
+        \\
+    , true);
+    defer server.deinit();
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    var abort: Abort = .{};
+    var diagnostics: Diagnostics = .{};
+
+    const options: Options = .{ .url = server.url(), .token = "secret", .model = "@cf/model", .idle_timeout = .fromMilliseconds(100) };
+    try testing.expectError(error.Http, askWithin(&recorder, options, &abort, &diagnostics));
+    try testing.expectEqualStrings("the server sent nothing for 100ms", diagnostics.message());
+}
+
+/// Sends the response head, then an event after each `gap`, then the end of the reply.
+fn servePaced(server: *std.Io.net.Server, events: usize, gap: std.Io.Duration) !void {
+    const connection = try server.accept(testing.io);
+    defer connection.close(testing.io);
+    var read_buffer: [4096]u8 = undefined;
+    var reader = connection.reader(testing.io, &read_buffer);
+    var request: std.ArrayList(u8) = .empty;
+    defer request.deinit(testing.allocator);
+    try readRequest(&reader.interface, &request);
+    try reply(connection, stream_head);
+    for (0..events) |_| {
+        try testing.io.sleep(gap, .awake);
+        try reply(connection, "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n");
+    }
+    try reply(connection, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+}
+
+test "a stream that keeps sending runs longer than the idle timeout" {
+    var server = try listen();
+    defer server.deinit(testing.io);
+    var url_buffer: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
+    var task = try testing.io.concurrent(servePaced, .{ &server, 6, std.Io.Duration.fromMilliseconds(100) });
+    defer task.cancel(testing.io) catch {};
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    var abort: Abort = .{};
+    var diagnostics: Diagnostics = .{};
+
+    const options: Options = .{ .url = url, .token = "secret", .model = "@cf/model", .idle_timeout = .fromMilliseconds(450) };
+    try testing.expectEqual(provider.Finish.stop, try askWithin(&recorder, options, &abort, &diagnostics));
+    try testing.expectEqualStrings("aaaaaa", recorder.text.items);
 }
 
 test "an abort before the response head ends the request without a retry" {
