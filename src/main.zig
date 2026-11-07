@@ -84,9 +84,9 @@ pub fn main(init: std.process.Init) !void {
 
     switch (model.kind) {
         .workers_ai => |workers_ai| {
-            const url = try providers.workers_ai.accountUrl(gpa, workers_ai.account_id);
+            const url = try std.fmt.allocPrint(gpa, "https://api.cloudflare.com/client/v4/accounts/{s}/ai/v1/chat/completions", .{workers_ai.account_id});
             defer gpa.free(url);
-            var client: providers.workers_ai.WorkersAi = try .init(gpa, io, .{ .url = url, .token = workers_ai.token, .model = workers_ai.id });
+            var client: providers.chat_completions.ChatCompletions = try .init(gpa, io, .{ .url = url, .token = workers_ai.token, .model = workers_ai.id });
             defer client.deinit();
             try runAgent(init, model.name, client.asProvider(), cwd, prompt);
         },

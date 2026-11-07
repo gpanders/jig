@@ -1,4 +1,4 @@
-//! Cloudflare Workers AI through its OpenAI-compatible chat completions API.
+//! A client for the OpenAI chat completions API, which many providers offer.
 
 const std = @import("std");
 const provider = @import("../provider.zig");
@@ -29,33 +29,28 @@ pub const Options = struct {
     model: []const u8,
 };
 
-/// The chat completions endpoint of a Cloudflare account.
-pub fn accountUrl(gpa: Allocator, account_id: []const u8) Allocator.Error![]u8 {
-    return std.fmt.allocPrint(gpa, "https://api.cloudflare.com/client/v4/accounts/{s}/ai/v1/chat/completions", .{account_id});
-}
-
 /// Streams replies over HTTP. The options must outlive the provider.
-pub const WorkersAi = struct {
+pub const ChatCompletions = struct {
     gpa: Allocator,
     io: std.Io,
     options: Options,
     uri: std.Uri,
     client: std.http.Client,
 
-    pub fn init(gpa: Allocator, io: std.Io, options: Options) std.Uri.ParseError!WorkersAi {
+    pub fn init(gpa: Allocator, io: std.Io, options: Options) std.Uri.ParseError!ChatCompletions {
         return .{ .gpa = gpa, .io = io, .options = options, .uri = try .parse(options.url), .client = .{ .allocator = gpa, .io = io } };
     }
 
-    pub fn deinit(self: *WorkersAi) void {
+    pub fn deinit(self: *ChatCompletions) void {
         self.client.deinit();
     }
 
-    pub fn asProvider(self: *WorkersAi) provider.Provider {
+    pub fn asProvider(self: *ChatCompletions) provider.Provider {
         return .{ .ctx = self, .streamFn = stream };
     }
 
     fn stream(ctx: *anyopaque, request: provider.Request, out: provider.StreamSink, abort: *Abort, diagnostics: *Diagnostics) provider.StreamError!provider.Finish {
-        const self: *WorkersAi = @ptrCast(@alignCast(ctx));
+        const self: *ChatCompletions = @ptrCast(@alignCast(ctx));
 
         // A blocked socket read does not see the abort, so the reply runs in
         // its own task and the abort cancels it.
@@ -76,7 +71,7 @@ pub const WorkersAi = struct {
         };
     }
 
-    fn receive(self: *WorkersAi, request: provider.Request, out: provider.StreamSink, diagnostics: *Diagnostics) provider.StreamError!provider.Finish {
+    fn receive(self: *ChatCompletions, request: provider.Request, out: provider.StreamSink, diagnostics: *Diagnostics) provider.StreamError!provider.Finish {
         var body: std.Io.Writer.Allocating = .init(self.gpa);
         defer body.deinit();
         writeBody(&body.writer, self.options.model, request) catch return error.OutOfMemory;
@@ -142,7 +137,7 @@ pub const WorkersAi = struct {
 
     /// Sends the request and reads the response head. On failure, `req` is
     /// freed and its connection is not reused.
-    fn send(self: *WorkersAi, req: *std.http.Client.Request, response: *std.http.Client.Response, body: []u8, authorization: []const u8) anyerror!void {
+    fn send(self: *ChatCompletions, req: *std.http.Client.Request, response: *std.http.Client.Response, body: []u8, authorization: []const u8) anyerror!void {
         req.* = try self.client.request(.POST, self.uri, .{
             .redirect_behavior = .unhandled,
             .headers = .{
@@ -709,9 +704,9 @@ const stream_head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconne
 
 /// Streams one request with a user prompt to `url`.
 fn ask(recorder: *Recorder, url: []const u8, abort: *Abort, diagnostics: *Diagnostics) provider.StreamError!provider.Finish {
-    var workers_ai = WorkersAi.init(testing.allocator, testing.io, .{ .url = url, .token = "secret", .model = "@cf/model" }) catch unreachable;
-    defer workers_ai.deinit();
-    const client = workers_ai.asProvider();
+    var chat = ChatCompletions.init(testing.allocator, testing.io, .{ .url = url, .token = "secret", .model = "@cf/model" }) catch unreachable;
+    defer chat.deinit();
+    const client = chat.asProvider();
     const messages = [_]provider.Message{.{ .user = "hi" }};
     return client.stream(.{ .system = "", .messages = &messages, .tools = &.{} }, recorder.sink(), abort, diagnostics);
 }
@@ -807,9 +802,9 @@ test "a second request reuses the connection and retries once when the server cl
     var url_buffer: [64]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
 
-    var workers_ai = try WorkersAi.init(testing.allocator, testing.io, .{ .url = url, .token = "secret", .model = "@cf/model" });
-    defer workers_ai.deinit();
-    const client = workers_ai.asProvider();
+    var chat = try ChatCompletions.init(testing.allocator, testing.io, .{ .url = url, .token = "secret", .model = "@cf/model" });
+    defer chat.deinit();
+    const client = chat.asProvider();
     const messages = [_]provider.Message{.{ .user = "hi" }};
     var abort: Abort = .{};
     var diagnostics: Diagnostics = .{};
