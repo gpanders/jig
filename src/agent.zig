@@ -67,6 +67,12 @@ pub const max_requests = 50;
 pub const max_queued = 8;
 
 pub const Agent = struct {
+    // Three tasks run the agent, and none of them holds a lock. The owner holds
+    // the attached UI and the queued prompts, and only it sends to the UI. The
+    // runner runs one prompt at a time and sends through the owner. The
+    // forwarder moves requests from the inbox to the owner, so the runner's
+    // messages cannot take the room that requests need. The UI never waits on
+    // the agent, so the waits cannot form a cycle.
     gpa: std.mem.Allocator,
     io: std.Io,
     environ: std.process.Environ,
@@ -74,24 +80,32 @@ pub const Agent = struct {
     system_prompt: []const u8,
     model: []const u8,
     cwd: []const u8,
+    /// Only the runner uses it.
     history: std.ArrayList(Message) = .empty,
+    /// Ends the running prompt. The owner clears it only before it gives the
+    /// runner a prompt, when nothing waits on it.
     abort: Abort = .{},
-    prompts: std.Io.Queue([]const u8),
-    prompt_buffer: [max_queued][]const u8 = undefined,
-    /// Prompts that have a slot in the prompt queue and the task has not taken yet.
-    waiting: usize = 0,
+    /// Where the runner sends its messages for the UI.
+    out: UiSink,
     inbox: std.Io.Queue(Request),
     inbox_buffer: [protocol.inbox_capacity]Request = undefined,
-    /// Guards `stopping`, `waiting`, the abort reset and the prompt queue, so
-    /// a stop cannot fall between the reset and the check.
-    mutex: std.Io.Mutex = .init,
-    stopping: bool = false,
-    /// The attached UI.
-    ui: ?UiSink = null,
-    /// Held during each send to `ui`, so nothing reaches a UI after its detach response.
-    ui_mutex: std.Io.Mutex = .init,
-    task: ?std.Io.Future(void) = null,
-    inbox_task: ?std.Io.Future(void) = null,
+    /// Everything the owner handles. Never closed.
+    events: std.Io.Queue(Event),
+    events_buffer: [64]Event = undefined,
+    /// Gives the runner its next prompt.
+    prompts: std.Io.Queue([]const u8),
+    prompt_buffer: [1][]const u8 = undefined,
+    runner_task: ?std.Io.Future(void) = null,
+    owner_task: ?std.Io.Future(void) = null,
+    forwarder_task: ?std.Io.Future(void) = null,
+
+    const Event = union(enum) {
+        request: Request,
+        message: protocol.core.Message,
+        /// The runner finished its prompt.
+        done,
+        stop,
+    };
 
     pub const Options = struct {
         /// The environment of child processes.
@@ -115,8 +129,10 @@ pub const Agent = struct {
             .system_prompt = options.system_prompt,
             .model = options.model,
             .cwd = options.cwd,
-            .prompts = .init(&self.prompt_buffer),
+            .out = .{ .ctx = self, .sendFn = post },
             .inbox = .init(&self.inbox_buffer),
+            .events = .init(&self.events_buffer),
+            .prompts = .init(&self.prompt_buffer),
         };
         return self;
     }
@@ -124,9 +140,10 @@ pub const Agent = struct {
     /// Starts reading the requests that arrive through `sink()` and running
     /// the prompts they submit. No UI is attached yet.
     pub fn start(self: *Agent) !void {
-        self.task = try self.io.concurrent(taskMain, .{self});
         errdefer self.stop();
-        self.inbox_task = try self.io.concurrent(inboxMain, .{self});
+        self.runner_task = try self.io.concurrent(runnerMain, .{self});
+        self.owner_task = try self.io.concurrent(Owner.main, .{self});
+        self.forwarder_task = try self.io.concurrent(forwarderMain, .{self});
     }
 
     /// Where a UI sends its requests. Valid after `start`. Never blocks, so a
@@ -141,34 +158,25 @@ pub const Agent = struct {
         return (self.inbox.putUncancelable(self.io, &.{request}, 0) catch 0) == 1;
     }
 
-    /// Stops both tasks and frees the requests and prompts they did not take.
-    /// An attached UI must not block forever meanwhile.
+    /// Ends the running prompt, stops the tasks and frees the prompts that
+    /// wait. An attached UI must not block forever meanwhile.
     pub fn stop(self: *Agent) void {
-        if (self.task == null) {
-            return;
-        }
-        {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
-            self.stopping = true;
-            self.abort.set(self.io);
-        }
         self.inbox.close(self.io);
-        self.prompts.close(self.io);
-        if (self.inbox_task) |*task| {
+        if (self.forwarder_task) |*task| {
             task.await(self.io);
+            self.forwarder_task = null;
         }
-        self.task.?.await(self.io);
-        self.inbox_task = null;
-        self.task = null;
-
-        var prompt: [1][]const u8 = undefined;
-        while (self.prompts.getUncancelable(self.io, &prompt, 0)) |got| {
-            if (got == 0) {
-                break;
-            }
-            self.gpa.free(prompt[0]);
-        } else |_| {}
+        // After the last request, so the owner handles none after the stop.
+        if (self.owner_task) |*task| {
+            self.events.putOneUncancelable(self.io, .stop) catch unreachable;
+            task.await(self.io);
+            self.owner_task = null;
+        }
+        self.prompts.close(self.io);
+        if (self.runner_task) |*task| {
+            task.await(self.io);
+            self.runner_task = null;
+        }
     }
 
     pub fn deinit(self: *Agent) void {
@@ -178,91 +186,27 @@ pub const Agent = struct {
         self.gpa.destroy(self);
     }
 
-    fn inboxMain(self: *Agent) void {
-        var request: [1]Request = undefined;
-        while (self.inbox.getUncancelable(self.io, &request, 1)) |_| {
-            const id = request[0].id;
-            switch (request[0].method) {
-                .attach => |ui| self.attach(id, ui),
-                .detach => |ui| self.detach(id, ui),
-                .submit => |prompt| self.submit(id, prompt),
-                .interrupt => {
-                    // Answered first, so the answer comes before what the interrupt causes.
-                    self.respond(id, .ok);
-                    // The prompts queued behind the running one go back to the UI.
-                    self.abort.set(self.io);
-                },
-            }
+    fn forwarderMain(self: *Agent) void {
+        while (self.inbox.getOneUncancelable(self.io)) |request| {
+            self.events.putOneUncancelable(self.io, .{ .request = request }) catch unreachable;
         } else |_| {}
     }
 
-    fn attach(self: *Agent, id: protocol.RequestId, ui: UiSink) void {
-        self.ui_mutex.lockUncancelable(self.io);
-        defer self.ui_mutex.unlock(self.io);
-        if (self.ui != null) {
-            _ = ui.send(.{ .response = .{ .id = id, .result = .already_attached } });
-            return;
-        }
-        self.ui = ui;
-        const message: protocol.core.Message = .{ .response = .{ .id = id, .result = .{ .attached = self.session() } } };
-        if (!ui.send(message)) {
-            message.deinit(self.gpa);
-            self.ui = null;
-        }
+    fn runnerMain(self: *Agent) void {
+        while (self.prompts.getOneUncancelable(self.io)) |prompt| {
+            self.runInner(prompt) catch |err| self.sendNotice(.err, @errorName(err));
+            self.events.putOneUncancelable(self.io, .done) catch unreachable;
+        } else |_| {}
     }
 
-    /// A copy of the session for a UI. Empty when memory runs out, because
-    /// the attach must still get its answer.
-    fn session(self: *Agent) protocol.core.Session {
-        const model = self.gpa.dupe(u8, self.model) catch return .{ .model = "", .cwd = "" };
-        const cwd = self.gpa.dupe(u8, self.cwd) catch {
-            self.gpa.free(model);
-            return .{ .model = "", .cwd = "" };
-        };
-        return .{ .model = model, .cwd = cwd };
+    fn post(ctx: *anyopaque, message: protocol.core.Message) bool {
+        const self: *Agent = @ptrCast(@alignCast(ctx));
+        self.events.putOneUncancelable(self.io, .{ .message = message }) catch unreachable;
+        return true;
     }
 
-    fn detach(self: *Agent, id: protocol.RequestId, ui: UiSink) void {
-        self.ui_mutex.lockUncancelable(self.io);
-        defer self.ui_mutex.unlock(self.io);
-        if (self.ui) |attached| {
-            if (attached.eql(ui)) {
-                self.ui = null;
-            }
-        }
-        _ = ui.send(.{ .response = .{ .id = id, .result = .ok } });
-    }
-
-    /// Queues a prompt and takes ownership of it.
-    fn submit(self: *Agent, id: protocol.RequestId, prompt: []const u8) void {
-        switch (self.reserve()) {
-            .reserved => {},
-            .full => {
-                self.gpa.free(prompt);
-                return self.respond(id, .refused);
-            },
-            // The UI may not read any more, so a send could block the stop.
-            .stopping => return self.gpa.free(prompt),
-        }
-        // The UI must know the prompt is queued before the task can start it.
-        self.respond(id, .queued);
-        // Only a stop makes the put fail: the slot is reserved.
-        self.prompts.putOneUncancelable(self.io, prompt) catch self.gpa.free(prompt);
-    }
-
-    fn respond(self: *Agent, id: protocol.RequestId, result: protocol.core.Response.Result) void {
-        self.send(.{ .response = .{ .id = id, .result = result } });
-    }
-
-    /// Sends a message to the attached UI, or drops it when none is attached.
     fn send(self: *Agent, message: protocol.core.Message) void {
-        const sent = sent: {
-            self.ui_mutex.lockUncancelable(self.io);
-            defer self.ui_mutex.unlock(self.io);
-            const ui = self.ui orelse break :sent false;
-            break :sent ui.send(message);
-        };
-        if (!sent) {
+        if (!self.out.send(message)) {
             message.deinit(self.gpa);
         }
     }
@@ -270,96 +214,6 @@ pub const Agent = struct {
     fn sendNotice(self: *Agent, kind: Notice.Kind, text: []const u8) void {
         const copy = self.gpa.dupe(u8, text) catch return;
         self.send(.{ .notice = .{ .kind = kind, .text = copy } });
-    }
-
-    /// Takes a slot in the prompt queue.
-    fn reserve(self: *Agent) enum { reserved, full, stopping } {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        if (self.stopping) {
-            return .stopping;
-        }
-        if (self.waiting == max_queued) {
-            return .full;
-        }
-        self.waiting += 1;
-        return .reserved;
-    }
-
-    /// Clears the abort for the next prompt. Returns false once the agent stops.
-    fn startPrompt(self: *Agent) bool {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        self.waiting -= 1;
-        if (self.stopping) {
-            return false;
-        }
-        self.abort.reset();
-        return true;
-    }
-
-    /// After an interrupt, takes every queued prompt off the queue and sends
-    /// their text back.
-    fn returnQueued(self: *Agent) void {
-        var taken: [max_queued][]const u8 = undefined;
-        var count: usize = 0;
-        {
-            self.mutex.lockUncancelable(self.io);
-            defer self.mutex.unlock(self.io);
-            if (!self.abort.isSet() or self.stopping) {
-                return;
-            }
-            count = self.prompts.getUncancelable(self.io, &taken, 0) catch 0;
-            self.waiting -= count;
-        }
-        if (count == 0) {
-            return;
-        }
-        defer for (taken[0..count]) |prompt| self.gpa.free(prompt);
-        var parts: [max_queued][]const u8 = undefined;
-        var kept: usize = 0;
-        for (taken[0..count]) |prompt| {
-            if (std.mem.trim(u8, prompt, &std.ascii.whitespace).len == 0) {
-                continue;
-            }
-            parts[kept] = prompt;
-            kept += 1;
-        }
-        const text = std.mem.join(self.gpa, "\n\n", parts[0..kept]) catch text: {
-            self.sendNotice(.err, "out of memory; the queued prompts were lost");
-            break :text "";
-        };
-        self.send(.{ .prompts_returned = .{ .count = count, .text = text } });
-    }
-
-    fn taskMain(self: *Agent) void {
-        var running = false;
-        var prompt: [1][]const u8 = undefined;
-        // Idle only when nothing is queued, so the UI does not flicker between queued prompts.
-        while (self.prompts.getUncancelable(self.io, &prompt, @intFromBool(!running))) |got| {
-            if (got == 0) {
-                self.send(.agent_end);
-                running = false;
-                continue;
-            }
-            // Each prompt starts with a clear abort, so an interrupt that lands as
-            // one prompt ends does not reach the next.
-            if (!self.startPrompt()) {
-                self.gpa.free(prompt[0]);
-                continue;
-            }
-            // The UI allows an interrupt after agent_start, so the reset comes first.
-            if (!running) {
-                self.send(.agent_start);
-                running = true;
-            }
-            self.send(.prompt_start);
-            self.runInner(prompt[0]) catch |err| self.sendNotice(.err, @errorName(err));
-            self.returnQueued();
-        } else |_| {}
-        if (running) {
-            self.send(.agent_end);
-        }
     }
 
     /// Runs one prompt and takes ownership of it.
@@ -380,7 +234,11 @@ pub const Agent = struct {
             var stream: Stream = .{ .agent = self };
             defer stream.deinit();
             const finish = self.provider.stream(
-                .{ .system = self.system_prompt, .messages = self.history.items, .tools = &tools.definitions },
+                .{
+                    .system = self.system_prompt,
+                    .messages = self.history.items,
+                    .tools = &tools.definitions,
+                },
                 stream.sink(),
                 &self.abort,
             ) catch |err| {
@@ -435,7 +293,12 @@ pub const Agent = struct {
                 }
                 var arena_state = std.heap.ArenaAllocator.init(self.gpa);
                 defer arena_state.deinit();
-                const result = tools.execute(.{ .io = self.io, .environ = self.environ, .abort = &self.abort }, arena_state.allocator(), call.name, call.args_json);
+                const result = tools.execute(
+                    .{ .io = self.io, .environ = self.environ, .abort = &self.abort },
+                    arena_state.allocator(),
+                    call.name,
+                    call.args_json,
+                );
                 // A tool reports an interrupt in its own result, and work it finished still happened.
                 try self.recordResult(call.id, result);
                 if (self.abort.isSet()) {
@@ -479,11 +342,182 @@ pub const Agent = struct {
         const collapsed: Block = try .init(self.gpa, result.collapsed);
         errdefer collapsed.deinit(self.gpa);
         const expanded: Block = try .init(self.gpa, result.expanded);
-        self.send(.{ .tool_result = .{ .call_id = id, .is_error = result.is_error, .collapsed = collapsed, .expanded = expanded } });
+        self.send(.{
+            .tool_result = .{
+                .call_id = id,
+                .is_error = result.is_error,
+                .collapsed = collapsed,
+                .expanded = expanded,
+            },
+        });
     }
 };
 
-/// Collects the streamed answer and forwards every delta to the attached UI.
+/// The state of the owner task. No other task can reach it.
+const Owner = struct {
+    agent: *Agent,
+    ui: ?UiSink = null,
+    /// The prompts that wait for the runner.
+    queued: std.ArrayList([]const u8),
+    /// The runner has a prompt.
+    running: bool = false,
+    stopping: bool = false,
+
+    fn main(agent: *Agent) void {
+        var buffer: [max_queued][]const u8 = undefined;
+        var self: Owner = .{ .agent = agent, .queued = .initBuffer(&buffer) };
+        while (!self.stopping or self.running) {
+            switch (agent.events.getOneUncancelable(agent.io) catch unreachable) {
+                .request => |request| self.handle(request),
+                .message => |message| self.send(message),
+                .done => self.finish(),
+                .stop => self.stop(),
+            }
+        }
+    }
+
+    fn handle(self: *Owner, request: Request) void {
+        const id = request.id;
+        switch (request.method) {
+            .attach => |ui| self.attach(id, ui),
+            .detach => |ui| self.detach(id, ui),
+            .submit => |prompt| self.submit(id, prompt),
+            .interrupt => {
+                self.respond(id, .ok);
+                if (self.running) {
+                    self.agent.abort.set(self.agent.io);
+                }
+            },
+        }
+    }
+
+    fn attach(self: *Owner, id: protocol.RequestId, ui: UiSink) void {
+        if (self.ui != null) {
+            _ = ui.send(.{ .response = .{ .id = id, .result = .already_attached } });
+            return;
+        }
+        const message: protocol.core.Message = .{
+            .response = .{
+                .id = id,
+                .result = .{ .attached = self.session() },
+            },
+        };
+        if (!ui.send(message)) {
+            message.deinit(self.agent.gpa);
+            return;
+        }
+        self.ui = ui;
+    }
+
+    /// A copy of the session for a UI. Empty when memory runs out, because
+    /// the attach must still get its answer.
+    fn session(self: *Owner) protocol.core.Session {
+        const gpa = self.agent.gpa;
+        const model = gpa.dupe(u8, self.agent.model) catch return .{ .model = "", .cwd = "" };
+        const cwd = gpa.dupe(u8, self.agent.cwd) catch {
+            gpa.free(model);
+            return .{ .model = "", .cwd = "" };
+        };
+        return .{ .model = model, .cwd = cwd };
+    }
+
+    fn detach(self: *Owner, id: protocol.RequestId, ui: UiSink) void {
+        if (self.ui) |attached| {
+            if (attached.eql(ui)) {
+                self.ui = null;
+            }
+        }
+        _ = ui.send(.{ .response = .{ .id = id, .result = .ok } });
+    }
+
+    /// Runs or queues a prompt and takes ownership of it.
+    fn submit(self: *Owner, id: protocol.RequestId, prompt: []const u8) void {
+        if (!self.running) {
+            self.respond(id, .queued);
+            self.send(.agent_start);
+            return self.startPrompt(prompt);
+        }
+        self.queued.appendBounded(prompt) catch {
+            self.agent.gpa.free(prompt);
+            return self.respond(id, .refused);
+        };
+        self.respond(id, .queued);
+    }
+
+    fn startPrompt(self: *Owner, prompt: []const u8) void {
+        self.send(.prompt_start);
+        self.agent.abort.reset();
+        // The queue is empty while no prompt runs, and it closes only after the owner returns.
+        self.agent.prompts.putOneUncancelable(self.agent.io, prompt) catch unreachable;
+        self.running = true;
+    }
+
+    fn finish(self: *Owner) void {
+        self.running = false;
+        if (self.agent.abort.isSet()) {
+            self.returnQueued();
+        }
+        if (self.queued.items.len > 0) {
+            return self.startPrompt(self.queued.orderedRemove(0));
+        }
+        self.send(.agent_end);
+    }
+
+    fn stop(self: *Owner) void {
+        self.stopping = true;
+        for (self.queued.items) |prompt| self.agent.gpa.free(prompt);
+        self.queued.clearRetainingCapacity();
+        self.agent.abort.set(self.agent.io);
+    }
+
+    /// Sends the text of every queued prompt back and takes them off the queue.
+    fn returnQueued(self: *Owner) void {
+        const gpa = self.agent.gpa;
+        const taken = self.queued.items;
+        if (taken.len == 0) {
+            return;
+        }
+        defer {
+            for (taken) |prompt| gpa.free(prompt);
+            self.queued.clearRetainingCapacity();
+        }
+        var parts: [max_queued][]const u8 = undefined;
+        var kept: usize = 0;
+        for (taken) |prompt| {
+            if (std.mem.trim(u8, prompt, &std.ascii.whitespace).len == 0) {
+                continue;
+            }
+            parts[kept] = prompt;
+            kept += 1;
+        }
+        const text = std.mem.join(gpa, "\n\n", parts[0..kept]) catch text: {
+            self.sendNotice(.err, "out of memory; the queued prompts were lost");
+            break :text "";
+        };
+        self.send(.{ .prompts_returned = .{ .count = taken.len, .text = text } });
+    }
+
+    fn respond(self: *Owner, id: protocol.RequestId, result: protocol.core.Response.Result) void {
+        self.send(.{ .response = .{ .id = id, .result = result } });
+    }
+
+    /// Sends a message to the attached UI, or drops it when none is attached.
+    fn send(self: *Owner, message: protocol.core.Message) void {
+        if (self.ui) |ui| {
+            if (ui.send(message)) {
+                return;
+            }
+        }
+        message.deinit(self.agent.gpa);
+    }
+
+    fn sendNotice(self: *Owner, kind: Notice.Kind, text: []const u8) void {
+        const copy = self.agent.gpa.dupe(u8, text) catch return;
+        self.send(.{ .notice = .{ .kind = kind, .text = copy } });
+    }
+};
+
+/// Collects the streamed answer and forwards every delta toward the UI.
 const Stream = struct {
     agent: *Agent,
     text: std.ArrayList(u8) = .empty,
@@ -923,7 +957,7 @@ test "a failed allocation ends the run with the error or keeps the whole reply, 
         const agent = Agent.init(gpa, testing.io, testOptions(script.asProvider())) catch continue;
         defer agent.deinit();
 
-        agent.ui = log.sink();
+        agent.out = log.sink();
         const prompt = gpa.dupe(u8, "go") catch continue;
         agent.runInner(prompt) catch |err| {
             try testing.expectEqual(error.OutOfMemory, err);
