@@ -87,21 +87,63 @@ pub const StreamSink = struct {
 
 pub const StreamError = error{ Aborted, Http, Provider, OutOfMemory };
 
+/// Explains why a stream failed. Text beyond the buffer is cut off.
+pub const Diagnostics = struct {
+    buffer: [1024]u8 = undefined,
+    len: usize = 0,
+
+    pub fn message(self: *const Diagnostics) []const u8 {
+        return self.buffer[0..self.len];
+    }
+
+    /// Replaces the message.
+    pub fn print(self: *Diagnostics, comptime fmt: []const u8, args: anytype) void {
+        var writer: std.Io.Writer = .fixed(&self.buffer);
+        writer.print(fmt, args) catch {};
+        self.len = writer.end;
+    }
+
+    /// Replaces the message and returns `error.Provider`.
+    pub fn fail(self: *Diagnostics, comptime fmt: []const u8, args: anytype) StreamError {
+        self.print(fmt, args);
+        return error.Provider;
+    }
+
+    /// Maps a transport error to a stream error. An error other than
+    /// cancellation or out of memory becomes `error.Http`, and its name
+    /// replaces the message.
+    pub fn httpError(self: *Diagnostics, err: anyerror) StreamError {
+        return switch (err) {
+            error.Canceled => error.Aborted,
+            error.OutOfMemory => error.OutOfMemory,
+            else => {
+                self.print("{s}", .{@errorName(err)});
+                return error.Http;
+            },
+        };
+    }
+};
+
 pub const Provider = struct {
     ctx: *anyopaque,
-    streamFn: *const fn (ctx: *anyopaque, request: Request, out: StreamSink, abort: *Abort) StreamError!Finish,
-    /// Detail for the last Http or Provider error, valid until the next call.
-    last_error: *const fn (ctx: *anyopaque) []const u8 = noError,
+    streamFn: *const fn (ctx: *anyopaque, request: Request, out: StreamSink, abort: *Abort, diagnostics: *Diagnostics) StreamError!Finish,
 
     /// Streams one reply to `out` and returns how it ended. Once `abort` is
     /// set, it should return `error.Aborted` soon; `out` may already have
-    /// received part of the reply.
-    pub fn stream(self: Provider, request: Request, out: StreamSink, abort: *Abort) StreamError!Finish {
-        return self.streamFn(self.ctx, request, out, abort);
-    }
-
-    fn noError(ctx: *anyopaque) []const u8 {
-        _ = ctx;
-        return "";
+    /// received part of the reply. After `error.Http` or `error.Provider`,
+    /// `diagnostics` may explain the failure.
+    pub fn stream(self: Provider, request: Request, out: StreamSink, abort: *Abort, diagnostics: *Diagnostics) StreamError!Finish {
+        return self.streamFn(self.ctx, request, out, abort, diagnostics);
     }
 };
+
+test "a diagnostic replaces the last one and is cut off at the buffer size" {
+    var diagnostics: Diagnostics = .{};
+    diagnostics.print("first {d}", .{1});
+    diagnostics.print("{s}", .{"second"});
+    try std.testing.expectEqualStrings("second", diagnostics.message());
+
+    const long: [2000]u8 = @splat('x');
+    diagnostics.print("{s}", .{&long});
+    try std.testing.expectEqualStrings(long[0..diagnostics.buffer.len], diagnostics.message());
+}

@@ -21,7 +21,9 @@ pub const Fake = struct {
         request: provider.Request,
         out: provider.StreamSink,
         abort: *Abort,
+        diagnostics: *provider.Diagnostics,
     ) provider.StreamError!provider.Finish {
+        _ = diagnostics;
         const self: *Fake = @ptrCast(@alignCast(ctx));
         // A message after a tool result is the closing answer of the script.
         if (request.messages.len > 0 and request.messages[request.messages.len - 1] == .tool_result) {

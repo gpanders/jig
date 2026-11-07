@@ -6,6 +6,7 @@ const tools = @import("../tools.zig");
 const Abort = @import("../abort.zig").Abort;
 
 const Allocator = std.mem.Allocator;
+const Diagnostics = provider.Diagnostics;
 
 /// The longest event line the stream may send.
 const max_event_bytes = 16 * 1024 * 1024;
@@ -33,7 +34,6 @@ pub const WorkersAi = struct {
     options: Options,
     uri: std.Uri,
     client: std.http.Client,
-    last_error: std.ArrayList(u8) = .empty,
 
     pub fn init(gpa: Allocator, io: std.Io, options: Options) std.Uri.ParseError!WorkersAi {
         return .{ .gpa = gpa, .io = io, .options = options, .uri = try .parse(options.url), .client = .{ .allocator = gpa, .io = io } };
@@ -41,21 +41,14 @@ pub const WorkersAi = struct {
 
     pub fn deinit(self: *WorkersAi) void {
         self.client.deinit();
-        self.last_error.deinit(self.gpa);
     }
 
     pub fn asProvider(self: *WorkersAi) provider.Provider {
-        return .{ .ctx = self, .streamFn = stream, .last_error = lastError };
+        return .{ .ctx = self, .streamFn = stream };
     }
 
-    fn lastError(ctx: *anyopaque) []const u8 {
+    fn stream(ctx: *anyopaque, request: provider.Request, out: provider.StreamSink, abort: *Abort, diagnostics: *Diagnostics) provider.StreamError!provider.Finish {
         const self: *WorkersAi = @ptrCast(@alignCast(ctx));
-        return self.last_error.items;
-    }
-
-    fn stream(ctx: *anyopaque, request: provider.Request, out: provider.StreamSink, abort: *Abort) provider.StreamError!provider.Finish {
-        const self: *WorkersAi = @ptrCast(@alignCast(ctx));
-        self.last_error.clearRetainingCapacity();
 
         // A blocked socket read does not see the abort, so the reply runs in
         // its own task and the abort cancels it.
@@ -66,8 +59,8 @@ pub const WorkersAi = struct {
         var done_buffer: [2]Done = undefined;
         var select: std.Io.Select(Done) = .init(self.io, &done_buffer);
         defer select.cancelDiscard();
-        select.concurrent(.stop, Abort.wait, .{ abort, self.io, .none }) catch |err| return self.fail("{s}", .{@errorName(err)});
-        select.concurrent(.reply, receive, .{ self, request, out }) catch |err| return self.fail("{s}", .{@errorName(err)});
+        select.concurrent(.stop, Abort.wait, .{ abort, self.io, .none }) catch |err| return diagnostics.fail("{s}", .{@errorName(err)});
+        select.concurrent(.reply, receive, .{ self, request, out, diagnostics }) catch |err| return diagnostics.fail("{s}", .{@errorName(err)});
         while (true) switch (select.await() catch return error.Aborted) {
             .reply => |result| return result,
             .stop => |set| if (set) {
@@ -76,7 +69,7 @@ pub const WorkersAi = struct {
         };
     }
 
-    fn receive(self: *WorkersAi, request: provider.Request, out: provider.StreamSink) provider.StreamError!provider.Finish {
+    fn receive(self: *WorkersAi, request: provider.Request, out: provider.StreamSink, diagnostics: *Diagnostics) provider.StreamError!provider.Finish {
         var body: std.Io.Writer.Allocating = .init(self.gpa);
         defer body.deinit();
         writeBody(&body.writer, self.options.model, request) catch return error.OutOfMemory;
@@ -92,9 +85,9 @@ pub const WorkersAi = struct {
             error.BrokenPipe,
             error.SocketUnconnected,
             => {
-                self.send(&req, &response, body.written(), authorization) catch |again| return self.httpError(again);
+                self.send(&req, &response, body.written(), authorization) catch |again| return diagnostics.httpError(again);
             },
-            else => return self.httpError(err),
+            else => return diagnostics.httpError(err),
         };
         defer req.deinit();
         const status = response.head.status;
@@ -106,27 +99,27 @@ pub const WorkersAi = struct {
             defer arena_state.deinit();
             const arena = arena_state.allocator();
             var error_buffer: [max_error_bytes]u8 = undefined;
-            const raw = error_buffer[0 .. reader.readSliceShort(&error_buffer) catch return self.readError(&req, &response)];
+            const raw = error_buffer[0 .. reader.readSliceShort(&error_buffer) catch return diagnostics.httpError(bodyError(&req, &response))];
             const message = if (std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{})) |value| try errorMessage(arena, value) else |_| raw;
-            return self.fail("HTTP {d}: {s}", .{ @backingInt(status), message });
+            return diagnostics.fail("HTTP {d}: {s}", .{ @backingInt(status), message });
         }
 
-        var parser: Parser = .init(self.gpa);
+        var parser: Parser = .init(self.gpa, diagnostics);
         defer parser.deinit();
         var line: std.Io.Writer.Allocating = .init(self.gpa);
         defer line.deinit();
         while (true) {
             line.clearRetainingCapacity();
             _ = reader.streamDelimiterLimit(&line.writer, '\n', .limited(max_event_bytes)) catch |err| switch (err) {
-                error.ReadFailed => return self.readError(&req, &response),
+                error.ReadFailed => return diagnostics.httpError(bodyError(&req, &response)),
                 error.WriteFailed => return error.OutOfMemory,
-                error.StreamTooLong => return self.fail("an event is longer than {d} bytes", .{max_event_bytes}),
+                error.StreamTooLong => return diagnostics.fail("an event is longer than {d} bytes", .{max_event_bytes}),
             };
             const ended = if (reader.takeByte()) |_| false else |err| switch (err) {
                 error.EndOfStream => true,
-                error.ReadFailed => return self.readError(&req, &response),
+                error.ReadFailed => return diagnostics.httpError(bodyError(&req, &response)),
             };
-            const done = parser.line(line.written(), out) catch |err| return self.parserError(&parser, err);
+            const done = try parser.line(line.written(), out);
             if (ended) {
                 break;
             }
@@ -137,7 +130,7 @@ pub const WorkersAi = struct {
                 break;
             }
         }
-        return parser.end(out) catch |err| self.parserError(&parser, err);
+        return parser.end(out);
     }
 
     /// Sends the request and reads the response head. On failure, `req` is
@@ -169,43 +162,12 @@ pub const WorkersAi = struct {
         req.deinit();
         return cause;
     }
-
-    fn parserError(self: *WorkersAi, parser: *const Parser, err: provider.StreamError) provider.StreamError {
-        if (err == error.Provider) {
-            return self.fail("{s}", .{parser.detail.items});
-        }
-        return err;
-    }
-
-    fn httpError(self: *WorkersAi, err: anyerror) provider.StreamError {
-        return switch (err) {
-            error.Canceled => error.Aborted,
-            error.OutOfMemory => error.OutOfMemory,
-            else => {
-                self.detail("{s}", .{@errorName(err)});
-                return error.Http;
-            },
-        };
-    }
-
-    /// A failed body read keeps its cause on the response or the connection.
-    fn readError(self: *WorkersAi, req: *std.http.Client.Request, response: *std.http.Client.Response) provider.StreamError {
-        if (response.bodyErr()) |err| {
-            return self.httpError(err);
-        }
-        return self.httpError(req.connection.?.getReadError().?);
-    }
-
-    fn fail(self: *WorkersAi, comptime fmt: []const u8, args: anytype) provider.StreamError {
-        self.detail(fmt, args);
-        return error.Provider;
-    }
-
-    fn detail(self: *WorkersAi, comptime fmt: []const u8, args: anytype) void {
-        self.last_error.clearRetainingCapacity();
-        self.last_error.print(self.gpa, fmt, args) catch {};
-    }
 };
+
+/// A failed body read keeps its cause on the response or the connection.
+fn bodyError(req: *std.http.Client.Request, response: *std.http.Client.Response) anyerror {
+    return response.bodyErr() orelse req.connection.?.getReadError().?;
+}
 
 /// Writes the JSON body of a streaming chat completions request.
 fn writeBody(writer: *std.Io.Writer, model: []const u8, request: provider.Request) std.Io.Writer.Error!void {
@@ -298,8 +260,7 @@ const Parser = struct {
     arena: std.heap.ArenaAllocator,
     calls: std.ArrayList(Call) = .empty,
     finish: ?provider.Finish = null,
-    /// Text that explains the last error.
-    detail: std.ArrayList(u8) = .empty,
+    diagnostics: *Diagnostics,
 
     const Call = struct {
         id: std.ArrayList(u8) = .empty,
@@ -307,8 +268,8 @@ const Parser = struct {
         args: std.ArrayList(u8) = .empty,
     };
 
-    pub fn init(gpa: Allocator) Parser {
-        return .{ .gpa = gpa, .arena = .init(gpa) };
+    pub fn init(gpa: Allocator, diagnostics: *Diagnostics) Parser {
+        return .{ .gpa = gpa, .arena = .init(gpa), .diagnostics = diagnostics };
     }
 
     pub fn deinit(self: *Parser) void {
@@ -318,7 +279,6 @@ const Parser = struct {
             call.args.deinit(self.gpa);
         }
         self.calls.deinit(self.gpa);
-        self.detail.deinit(self.gpa);
         self.arena.deinit();
     }
 
@@ -339,10 +299,10 @@ const Parser = struct {
             if (err == error.OutOfMemory) {
                 return error.OutOfMemory;
             }
-            return self.fail("bad event from the server: {s}", .{payload[0..@min(payload.len, 200)]});
+            return self.diagnostics.fail("bad event from the server: {s}", .{payload[0..@min(payload.len, 200)]});
         };
         if (chunk.@"error" orelse chunk.errors) |value| {
-            return self.fail("{s}", .{try errorMessage(arena, value)});
+            return self.diagnostics.fail("{s}", .{try errorMessage(arena, value)});
         }
         if (chunk.choices.len == 0) {
             return false;
@@ -373,7 +333,7 @@ const Parser = struct {
 
     fn addCall(self: *Parser, delta: CallDelta) provider.StreamError!void {
         if (delta.index > self.calls.items.len) {
-            return self.fail("tool call {d} arrived before call {d}", .{ delta.index, self.calls.items.len });
+            return self.diagnostics.fail("tool call {d} arrived before call {d}", .{ delta.index, self.calls.items.len });
         }
         if (delta.index == self.calls.items.len) {
             try self.calls.append(self.gpa, .{});
@@ -392,18 +352,12 @@ const Parser = struct {
 
     /// Hands the finished tool calls to the sink and returns how the reply ended.
     pub fn end(self: *Parser, out: provider.StreamSink) provider.StreamError!provider.Finish {
-        const finish = self.finish orelse return self.fail("the stream ended before the reply finished", .{});
+        const finish = self.finish orelse return self.diagnostics.fail("the stream ended before the reply finished", .{});
         for (self.calls.items) |call| {
             const args = if (call.args.items.len > 0) call.args.items else "{}";
             out.toolCall(.{ .id = call.id.items, .name = call.name.items, .args_json = args });
         }
         return finish;
-    }
-
-    fn fail(self: *Parser, comptime fmt: []const u8, args: anytype) provider.StreamError {
-        self.detail.clearRetainingCapacity();
-        try self.detail.print(self.gpa, fmt, args);
-        return error.Provider;
     }
 };
 
@@ -465,7 +419,8 @@ const Recorder = struct {
 
 /// Feeds `events` line by line and returns how the reply ended.
 fn replay(recorder: *Recorder, events: []const u8) provider.StreamError!provider.Finish {
-    var parser: Parser = .init(testing.allocator);
+    var diagnostics: Diagnostics = .{};
+    var parser: Parser = .init(testing.allocator, &diagnostics);
     defer parser.deinit();
     const out = recorder.sink();
     var lines = std.mem.splitScalar(u8, events, '\n');
@@ -612,12 +567,13 @@ test "error events, a skipped tool call index and a chunk that is not JSON are e
         ,
         \\data: {not json
     }) |events| {
-        var parser: Parser = .init(testing.allocator);
+        var diagnostics: Diagnostics = .{};
+        var parser: Parser = .init(testing.allocator, &diagnostics);
         defer parser.deinit();
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
         try testing.expectError(error.Provider, parser.line(events, recorder.sink()));
-        try testing.expect(parser.detail.items.len > 0);
+        try testing.expect(diagnostics.message().len > 0);
     }
 }
 
@@ -733,13 +689,12 @@ fn serveStale(server: *std.Io.net.Server, response: []const u8) !usize {
 const stream_head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
 
 /// Streams one request with a user prompt to `url`.
-fn ask(recorder: *Recorder, url: []const u8, abort: *Abort, last_error: *[]const u8) provider.StreamError!provider.Finish {
+fn ask(recorder: *Recorder, url: []const u8, abort: *Abort, diagnostics: *Diagnostics) provider.StreamError!provider.Finish {
     var workers_ai = WorkersAi.init(testing.allocator, testing.io, .{ .url = url, .token = "secret", .model = "@cf/model" }) catch unreachable;
     defer workers_ai.deinit();
     const client = workers_ai.asProvider();
     const messages = [_]provider.Message{.{ .user = "hi" }};
-    defer last_error.* = testing.allocator.dupe(u8, client.last_error(client.ctx)) catch unreachable;
-    return client.stream(.{ .system = "", .messages = &messages, .tools = &.{} }, recorder.sink(), abort);
+    return client.stream(.{ .system = "", .messages = &messages, .tools = &.{} }, recorder.sink(), abort, diagnostics);
 }
 
 test "a streamed reply reaches the sink and the request carries the token and the body" {
@@ -757,10 +712,9 @@ test "a streamed reply reaches the sink and the request carries the token and th
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
     var abort: Abort = .{};
-    var last_error: []const u8 = "";
-    defer testing.allocator.free(last_error);
+    var diagnostics: Diagnostics = .{};
 
-    try testing.expectEqual(provider.Finish.tool_calls, try ask(&recorder, server.url(), &abort, &last_error));
+    try testing.expectEqual(provider.Finish.tool_calls, try ask(&recorder, server.url(), &abort, &diagnostics));
     try testing.expectEqualStrings("hi", recorder.text.items);
     try testing.expectEqualStrings("bash", recorder.calls.items[0].name);
 
@@ -778,11 +732,10 @@ test "an error status gives the message from the error body" {
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
     var abort: Abort = .{};
-    var last_error: []const u8 = "";
-    defer testing.allocator.free(last_error);
+    var diagnostics: Diagnostics = .{};
 
-    try testing.expectError(error.Provider, ask(&recorder, server.url(), &abort, &last_error));
-    try testing.expect(std.mem.startsWith(u8, last_error, "HTTP 400: AiError: No such model: No such model @cf/nope/nope"));
+    try testing.expectError(error.Provider, ask(&recorder, server.url(), &abort, &diagnostics));
+    try testing.expect(std.mem.startsWith(u8, diagnostics.message(), "HTTP 400: AiError: No such model: No such model @cf/nope/nope"));
 }
 
 test "an abort ends a stream that the server keeps open" {
@@ -796,11 +749,10 @@ test "an abort ends a stream that the server keeps open" {
     var abort: Abort = .{};
     var recorder: Recorder = .{ .gpa = testing.allocator, .abort = &abort };
     defer recorder.deinit();
-    var last_error: []const u8 = "";
-    defer testing.allocator.free(last_error);
+    var diagnostics: Diagnostics = .{};
 
     const started = std.Io.Clock.awake.now(testing.io);
-    try testing.expectError(error.Aborted, ask(&recorder, server.url(), &abort, &last_error));
+    try testing.expectError(error.Aborted, ask(&recorder, server.url(), &abort, &diagnostics));
     try testing.expect(started.untilNow(testing.io, .awake).toSeconds() < 2);
     try testing.expectEqualStrings("a", recorder.text.items);
 }
@@ -813,11 +765,10 @@ test "an abort before the response head ends the request without a retry" {
     defer server.deinit();
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
-    var last_error: []const u8 = "";
-    defer testing.allocator.free(last_error);
+    var diagnostics: Diagnostics = .{};
 
     const started = std.Io.Clock.awake.now(testing.io);
-    try testing.expectError(error.Aborted, ask(&recorder, server.url(), &abort, &last_error));
+    try testing.expectError(error.Aborted, ask(&recorder, server.url(), &abort, &diagnostics));
     try testing.expect(started.untilNow(testing.io, .awake).toSeconds() < 2);
 }
 
@@ -842,10 +793,11 @@ test "a second request reuses the connection and retries once when the server cl
     const client = workers_ai.asProvider();
     const messages = [_]provider.Message{.{ .user = "hi" }};
     var abort: Abort = .{};
+    var diagnostics: Diagnostics = .{};
     for (0..2) |_| {
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
-        try testing.expectEqual(provider.Finish.stop, try client.stream(.{ .system = "", .messages = &messages, .tools = &.{} }, recorder.sink(), &abort));
+        try testing.expectEqual(provider.Finish.stop, try client.stream(.{ .system = "", .messages = &messages, .tools = &.{} }, recorder.sink(), &abort, &diagnostics));
         try testing.expectEqualStrings("hi", recorder.text.items);
     }
     try testing.expectEqual(2, try task.await(testing.io));
@@ -878,10 +830,9 @@ test "an invalid response head fails without a retry" {
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
     var abort: Abort = .{};
-    var last_error: []const u8 = "";
-    defer testing.allocator.free(last_error);
+    var diagnostics: Diagnostics = .{};
 
-    try testing.expectError(error.Http, ask(&recorder, url, &abort, &last_error));
+    try testing.expectError(error.Http, ask(&recorder, url, &abort, &diagnostics));
     try testing.expectEqual(@as(usize, 1), requests);
 }
 
@@ -894,9 +845,8 @@ test "a refused connection is an HTTP error with a detail" {
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
     var abort: Abort = .{};
-    var last_error: []const u8 = "";
-    defer testing.allocator.free(last_error);
+    var diagnostics: Diagnostics = .{};
 
-    try testing.expectError(error.Http, ask(&recorder, url, &abort, &last_error));
-    try testing.expect(last_error.len > 0);
+    try testing.expectError(error.Http, ask(&recorder, url, &abort, &diagnostics));
+    try testing.expect(diagnostics.message().len > 0);
 }

@@ -19,7 +19,6 @@ pub const Scripted = struct {
     steps: []const Step,
     requests: std.ArrayList(Request) = .empty,
     released: std.Io.Event = .unset,
-    detail: []const u8 = "",
 
     pub const Step = struct {
         thinking: []const []const u8 = &.{},
@@ -50,7 +49,7 @@ pub const Scripted = struct {
     }
 
     pub fn asProvider(self: *Scripted) provider.Provider {
-        return .{ .ctx = self, .streamFn = stream, .last_error = lastError };
+        return .{ .ctx = self, .streamFn = stream };
     }
 
     /// Lets every step that holds continue.
@@ -63,13 +62,13 @@ pub const Scripted = struct {
         request: provider.Request,
         out: provider.StreamSink,
         abort: *Abort,
+        diagnostics: *provider.Diagnostics,
     ) provider.StreamError!provider.Finish {
         const self: *Scripted = @ptrCast(@alignCast(ctx));
         const index = self.requests.items.len;
         try self.record(request);
         if (index >= self.steps.len) {
-            self.detail = "the script has no step for this request";
-            return error.Provider;
+            return diagnostics.fail("the script has no step for this request", .{});
         }
 
         const step = self.steps[index];
@@ -84,15 +83,10 @@ pub const Scripted = struct {
             return error.Aborted;
         }
         if (step.fail) |failure| {
-            self.detail = step.detail;
+            diagnostics.print("{s}", .{step.detail});
             return failure;
         }
         return step.finish;
-    }
-
-    fn lastError(ctx: *anyopaque) []const u8 {
-        const self: *Scripted = @ptrCast(@alignCast(ctx));
-        return self.detail;
     }
 
     fn record(self: *Scripted, request: provider.Request) error{OutOfMemory}!void {

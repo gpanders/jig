@@ -166,7 +166,8 @@ pub const Agent = struct {
     }
 
     fn sendNotice(self: *Agent, kind: Notice.Kind, text: []const u8) void {
-        const copy = self.gpa.dupe(u8, text) catch return;
+        // A provider detail can hold server text that is not UTF-8, or end inside a code point.
+        const copy = std.fmt.allocPrint(self.gpa, "{f}", .{std.unicode.fmtUtf8(text)}) catch return;
         self.send(.{ .notice = .{ .kind = kind, .text = copy } });
     }
 
@@ -187,6 +188,7 @@ pub const Agent = struct {
 
             var stream: Stream = .{ .agent = self };
             defer stream.deinit();
+            var diagnostics: provider.Diagnostics = .{};
             const finish = self.provider.stream(
                 .{
                     .system = self.system_prompt,
@@ -195,6 +197,7 @@ pub const Agent = struct {
                 },
                 stream.sink(),
                 &self.abort,
+                &diagnostics,
             ) catch |err| {
                 if (self.abort.isSet()) {
                     self.sendNotice(.interrupted, "interrupted");
@@ -203,7 +206,7 @@ pub const Agent = struct {
                 if (err == error.OutOfMemory) {
                     return error.OutOfMemory;
                 }
-                const detail = self.provider.last_error(self.provider.ctx);
+                const detail = diagnostics.message();
                 self.sendNotice(.err, if (detail.len == 0) "provider error" else detail);
                 return;
             };
@@ -969,12 +972,12 @@ test "a reply cut off by the length limit without calls ends with a notice" {
     try testing.expectEqualStrings("the reply reached the token limit", notice.text);
 }
 
-test "a provider error ends the run with a notice that holds its detail" {
+test "a provider error ends the run with a notice that holds its detail as valid UTF-8" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
-    try harness.init(&.{.{ .fail = error.Http, .detail = "503 overloaded" }});
+    try harness.init(&.{.{ .fail = error.Http, .detail = "503 overloaded \xff" }});
     defer harness.deinit();
 
     try harness.run("go");
@@ -982,7 +985,7 @@ test "a provider error ends the run with a notice that holds its detail" {
     try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .notice, .agent_end }, try harness.log.tags(arena));
     const notice = harness.log.events.items[3].notice;
     try testing.expectEqual(Notice.Kind.err, notice.kind);
-    try testing.expectEqualStrings("503 overloaded", notice.text);
+    try testing.expectEqualStrings("503 overloaded \u{FFFD}", notice.text);
 }
 
 test "a run stops after max_requests requests" {
