@@ -512,6 +512,21 @@ const Stopped = struct {
     }
 };
 
+/// Whether `pid` is a live process. A killed orphan stays a zombie until
+/// PID 1 reaps it, and a container's PID 1 may never do so.
+fn running(pid: std.posix.pid_t) bool {
+    std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch return false;
+    if (builtin.os.tag != .linux) {
+        return true;
+    }
+    var path_buffer: [32]u8 = undefined;
+    var stat_buffer: [512]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buffer, "/proc/{d}/stat", .{pid}) catch unreachable;
+    const stat = std.Io.Dir.cwd().readFile(testing.io, path, &stat_buffer) catch return false;
+    const state = std.mem.lastIndexOfScalar(u8, stat, ')') orelse return true;
+    return state + 2 >= stat.len or stat[state + 2] != 'Z';
+}
+
 test "a timeout or an interrupt stops the command, its children and a held output" {
     const commands = [_][]const u8{
         "sleep 30",
@@ -560,13 +575,12 @@ test "a timeout or an interrupt stops the command, its children and a held outpu
         }
         const text = try run.dir.read("child.pid");
         const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trimEnd(u8, text, "\n"), 10);
-        // An orphan stays a zombie until init reaps it, and signal 0 still finds a zombie.
         var gone = false;
         for (0..40) |_| {
-            std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch {
+            if (!running(pid)) {
                 gone = true;
                 break;
-            };
+            }
             std.Io.sleep(testing.io, .fromMilliseconds(50), .awake) catch {};
         }
         try testing.expect(gone);
