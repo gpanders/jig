@@ -349,7 +349,7 @@ fn expectStatus(text: []const u8, prefix: []const u8) !f64 {
     return std.fmt.parseFloat(f64, last[prefix.len .. last.len - 2]);
 }
 
-test "bash reports a zero exit code" {
+test "bash reports a zero exit code and shows the whole output when expanded" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
 
@@ -580,7 +580,7 @@ pub fn renderCall(arena: std.mem.Allocator, args: Args) std.mem.Allocator.Error!
 }
 
 /// The exit status, or why the command was stopped.
-pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!tools.content.Content {
+pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!tools.Rendered {
     const details = output.details;
     const seconds = @as(f64, @floatFromInt(details.elapsed_ms)) / std.time.ms_per_s;
     const line = switch (details.killed) {
@@ -588,5 +588,5 @@ pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.
         .timed_out => try std.fmt.allocPrint(arena, "timed out after {d:.2}s", .{seconds}),
         .none => try std.fmt.allocPrint(arena, "exit {d}, {d:.2}s", .{ details.exit_code orelse 1, seconds }),
     };
-    return tools.content.text(arena, line);
+    return .{ .collapsed = try tools.content.text(arena, line), .expanded = try tools.content.text(arena, output.text) };
 }

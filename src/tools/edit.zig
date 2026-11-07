@@ -28,6 +28,15 @@ pub const Args = struct {
 pub const Output = struct {
     /// The text the model sees.
     text: []const u8,
+    /// The changes in file order.
+    hunks: []const Hunk,
+};
+
+pub const Hunk = struct {
+    /// 1-based line of the change in the file before the edit.
+    line: usize,
+    old: []const u8,
+    new: []const u8,
 };
 
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
@@ -79,10 +88,16 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     }
 
     var content: std.ArrayList(u8) = try .initCapacity(arena, size);
+    const hunks = try arena.alloc(Hunk, changes.len);
     var cursor: usize = 0;
-    for (order) |index| {
+    var line: usize = 1;
+    var counted: usize = 0;
+    for (order, hunks) |index, *hunk| {
         const change = changes[index];
         const at: usize = @intCast(change.pos.value);
+        line += std.mem.countScalar(u8, data[counted..at], '\n');
+        counted = at;
+        hunk.* = .{ .line = line, .old = change.old.value, .new = change.new.value };
         content.appendSliceAssumeCapacity(data[cursor..at]);
         content.appendSliceAssumeCapacity(change.new.value);
         cursor = at + change.old.value.len;
@@ -90,7 +105,10 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     content.appendSliceAssumeCapacity(data[cursor..]);
 
     tools.replaceFile(ctx.io, arena, std.Io.Dir.cwd(), path, content.items) catch |err| return tools.pathError(ctx, arena, path, err);
-    return .{ .text = try std.fmt.allocPrint(arena, "edited {s}: {d} change(s)", .{ path, changes.len }) };
+    return .{
+        .text = try std.fmt.allocPrint(arena, "edited {s}: {d} change(s)", .{ path, changes.len }),
+        .hunks = hunks,
+    };
 }
 
 fn fail(ctx: tools.Context, arena: std.mem.Allocator, comptime fmt: []const u8, args: anytype) error{InvalidChange} {
@@ -112,6 +130,24 @@ test "edit replaces bytes at a position" {
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "edited {s}: 1 change(s)", .{path}), result.text);
     try testing.expectEqualStrings("hello there", try dir.read("f.txt"));
+}
+
+test "the expanded edit result shows each change by line number as removed and added lines" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const path = try dir.write("f.txt", "one\ntwo\r\nthree\n");
+
+    const changes = &.{
+        .{ .pos = @as(u32, 9), .old = "three\n", .new = "3" },
+        .{ .pos = @as(u32, 4), .old = "two\r\n", .new = "2\r\n2b\r\n" },
+        .{ .pos = @as(u32, 15), .old = "", .new = "four" },
+    };
+    const result = dir.call("edit", .{ .path = path, .changes = changes });
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings(
+        "line 2\n-two\n+2\n+2b\nline 3\n-three\n+3\nline 4\n+four",
+        try tools.content.plain(dir.arena(), result.expanded),
+    );
 }
 
 test "edit applies several changes from the original positions" {
@@ -238,9 +274,29 @@ pub fn renderCall(arena: std.mem.Allocator, args: Args) std.mem.Allocator.Error!
     return tools.content.callLine(arena, definition.name, line);
 }
 
-/// Nothing: the call line says what changed.
-pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!tools.content.Content {
-    _ = arena;
-    _ = output;
-    return &.{};
+const red = 1;
+const green = 2;
+
+/// Once expanded, each change as its line number, the removed lines and the added lines.
+pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!tools.Rendered {
+    var spans: std.ArrayList(tools.content.Span) = .empty;
+    for (output.hunks) |hunk| {
+        const separator = if (spans.items.len == 0) "" else "\n";
+        const header = try std.fmt.allocPrint(arena, "{s}line {d}", .{ separator, hunk.line });
+        try spans.append(arena, .{ .text = header, .style = .{ .bold = true } });
+        try appendLines(arena, &spans, "\n-", hunk.old, red);
+        try appendLines(arena, &spans, "\n+", hunk.new, green);
+    }
+    return .{ .expanded = spans.items };
+}
+
+fn appendLines(arena: std.mem.Allocator, spans: *std.ArrayList(tools.content.Span), prefix: []const u8, text: []const u8, color: u8) std.mem.Allocator.Error!void {
+    if (text.len == 0) {
+        return;
+    }
+    var lines = std.mem.splitScalar(u8, std.mem.cutSuffix(u8, text, "\n") orelse text, '\n');
+    while (lines.next()) |line| {
+        const shown = try std.mem.concat(arena, u8, &.{ prefix, std.mem.trimEnd(u8, line, "\r") });
+        try spans.append(arena, .{ .text = shown, .style = .{ .color = color } });
+    }
 }

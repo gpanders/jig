@@ -37,7 +37,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
 }
 const testing = std.testing;
 
-test "write creates parent directories, follows a symlinked parent, overwrites and rejects a directory path" {
+test "write creates parent directories, follows a symlinked parent, overwrites, rejects a directory path and shows its text when expanded" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     const path = try dir.path("a/b/c.txt");
@@ -45,6 +45,7 @@ test "write creates parent directories, follows a symlinked parent, overwrites a
     const created = dir.call("write", .{ .path = path, .content = "hi" });
     try testing.expect(!created.is_error);
     try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "wrote 2 bytes to {s}", .{path}), created.text);
+    try testing.expectEqualStrings(created.text, try tools.content.plain(dir.arena(), created.expanded));
     try testing.expectEqualStrings("hi", try dir.read("a/b/c.txt"));
 
     const overwritten = dir.call("write", .{ .path = path, .content = "yo" });
@@ -64,9 +65,7 @@ pub fn renderCall(arena: std.mem.Allocator, args: Args) std.mem.Allocator.Error!
     return tools.content.callLine(arena, definition.name, args.path.value);
 }
 
-/// Nothing: the call line says what changed.
-pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!tools.content.Content {
-    _ = arena;
-    _ = output;
-    return &.{};
+/// The text the model sees, once expanded.
+pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!tools.Rendered {
+    return .{ .expanded = try tools.content.text(arena, output.text) };
 }

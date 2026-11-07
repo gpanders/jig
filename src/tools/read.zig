@@ -240,6 +240,23 @@ test "read returns one block with byte offsets" {
     try testing.expectEqualStrings("1 file(s), 3 lines", try tools.content.plain(dir.arena(), result.collapsed));
 }
 
+test "the expanded read result shows line numbers without byte offsets" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const path = try dir.write("hello.txt", "one\n12:3| two\n");
+
+    const result = dir.call("read", .{ .files = &.{.{ .path = path }} });
+    const expected = try std.fmt.allocPrint(
+        dir.arena(),
+        "<file path=\"{s}\" start=\"1\" end=\"2\">\n" ++
+            "1| one\n" ++
+            "2| 12:3| two\n" ++
+            "</file>\n",
+        .{path},
+    );
+    try testing.expectEqualStrings(expected, try tools.content.plain(dir.arena(), result.expanded));
+}
+
 test "read returns a line range" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
@@ -503,7 +520,35 @@ pub fn renderCall(arena: std.mem.Allocator, args: Args) std.mem.Allocator.Error!
 }
 
 /// How much was read.
-pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!tools.content.Content {
+pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!tools.Rendered {
     const line = try std.fmt.allocPrint(arena, "{d} file(s), {d} lines", .{ output.details.files, output.details.lines });
-    return tools.content.text(arena, line);
+    return .{
+        .collapsed = try tools.content.text(arena, line),
+        .expanded = try tools.content.text(arena, try withoutOffsets(arena, output.text)),
+    };
+}
+
+/// The text with the byte offset left out of each `LINE:OFFSET|` prefix.
+fn withoutOffsets(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = try .initCapacity(arena, text.len);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var first = true;
+    while (lines.next()) |line| : (first = false) {
+        if (!first) {
+            out.appendAssumeCapacity('\n');
+        }
+        const bar = std.mem.indexOfScalar(u8, line, '|') orelse line.len;
+        const colon = std.mem.indexOfScalar(u8, line[0..bar], ':') orelse bar;
+        if (bar < line.len and isNumber(line[0..colon]) and isNumber(line[@min(colon + 1, bar)..bar])) {
+            out.appendSliceAssumeCapacity(line[0..colon]);
+            out.appendSliceAssumeCapacity(line[bar..]);
+        } else {
+            out.appendSliceAssumeCapacity(line);
+        }
+    }
+    return out.items;
+}
+
+fn isNumber(text: []const u8) bool {
+    return text.len > 0 and std.mem.indexOfNone(u8, text, "0123456789") == null;
 }
