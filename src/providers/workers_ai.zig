@@ -15,6 +15,13 @@ const max_error_bytes = 16 * 1024;
 /// The server default can be too small for a tool call that writes a file.
 const max_reply_tokens = 16 * 1024;
 
+const finish_reasons: std.StaticStringMap(provider.Finish) = .initComptime(.{
+    .{ "stop", .stop },
+    .{ "length", .length },
+    .{ "tool_calls", .tool_calls },
+    .{ "content_filter", .filtered },
+});
+
 pub const Options = struct {
     /// The chat completions endpoint.
     url: []const u8,
@@ -321,12 +328,10 @@ const Parser = struct {
         }
         for (choice.delta.tool_calls orelse &.{}) |delta| try self.addCall(delta);
         if (choice.finish_reason) |reason| {
-            self.finish = if (std.mem.eql(u8, reason, "length"))
-                .length
-            else if (std.mem.eql(u8, reason, "tool_calls"))
-                .tool_calls
-            else
-                .stop;
+            self.finish = finish_reasons.get(reason) orelse other: {
+                self.diagnostics.print("finish reason: {s}", .{reason});
+                break :other .other;
+            };
         }
         return false;
     }
@@ -518,15 +523,29 @@ test "recorded reasoning reaches the thinking sink once" {
     try testing.expectEqualStrings("391", recorder.text.items);
 }
 
-test "a reply cut off by the token limit ends with length" {
-    var recorder: Recorder = .{ .gpa = testing.allocator };
-    defer recorder.deinit();
+test "each finish reason maps to how the reply ended, and an unknown one is named" {
+    const cases = [_]struct { []const u8, provider.Finish }{
+        .{ "stop", .stop },
+        .{ "length", .length },
+        .{ "tool_calls", .tool_calls },
+        .{ "content_filter", .filtered },
+        .{ "insufficient_system_resource", .other },
+    };
+    for (cases) |case| {
+        var diagnostics: Diagnostics = .{};
+        var parser: Parser = .init(testing.allocator, &diagnostics);
+        defer parser.deinit();
+        var recorder: Recorder = .{ .gpa = testing.allocator };
+        defer recorder.deinit();
+        var buffer: [128]u8 = undefined;
+        const event = try std.fmt.bufPrint(&buffer, "data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"{s}\"}}]}}", .{case[0]});
 
-    const finish = try replay(&recorder,
-        \\data: {"choices":[{"delta":{"content":"par"},"finish_reason":"length"}]}
-        \\data: [DONE]
-    );
-    try testing.expectEqual(provider.Finish.length, finish);
+        _ = try parser.line(event, recorder.sink());
+        try testing.expectEqual(case[1], try parser.end(recorder.sink()));
+        if (case[1] == .other) {
+            try testing.expectEqualStrings("finish reason: insufficient_system_resource", diagnostics.message());
+        }
+    }
 }
 
 test "comments, other fields, blank lines and usage chunks are skipped" {

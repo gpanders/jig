@@ -229,6 +229,20 @@ pub const Agent = struct {
                 break :calls calls;
             };
 
+            if (finish == .filtered or finish == .other) {
+                for (calls) |call| try self.recordPlain(call.id, "not run: the reply ended early");
+                if (finish == .filtered) {
+                    self.sendNotice(.err, "the provider's content filter stopped the reply");
+                } else if (diagnostics.message().len == 0) {
+                    self.sendNotice(.err, "the reply ended early");
+                } else {
+                    const prefix = "the reply ended early: ";
+                    var buffer: [prefix.len + diagnostics.buffer.len]u8 = undefined;
+                    self.sendNotice(.err, std.fmt.bufPrint(&buffer, prefix ++ "{s}", .{diagnostics.message()}) catch unreachable);
+                }
+                return;
+            }
+
             if (calls.len == 0) {
                 if (finish == .length) {
                     self.sendNotice(.err, "the reply reached the token limit");
@@ -970,6 +984,57 @@ test "a reply cut off by the length limit without calls ends with a notice" {
     const notice = harness.log.events.items[4].notice;
     try testing.expectEqual(Notice.Kind.err, notice.kind);
     try testing.expectEqualStrings("the reply reached the token limit", notice.text);
+}
+
+test "a reply stopped by the content filter ends with a notice and answers its calls without running them" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const args = try std.json.Stringify.valueAlloc(arena, .{ .path = try dir.path("out.txt"), .content = "hi" }, .{});
+
+    var harness: Harness = undefined;
+    try harness.init(&.{
+        .{ .text = &.{"par"}, .calls = &.{toolCall("call-1", "write", args)}, .finish = .filtered },
+        .{ .text = &.{"next"} },
+    });
+    defer harness.deinit();
+
+    try harness.run("go");
+
+    try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .text_delta, .tool_call, .tool_result, .notice, .agent_end }, try harness.log.tags(arena));
+    try testing.expectError(error.FileNotFound, dir.read("out.txt"));
+    const result = harness.log.events.items[5].tool_result;
+    try testing.expect(result.is_error);
+    try testing.expectEqualStrings("not run: the reply ended early", result.expanded.text);
+    const notice = harness.log.events.items[6].notice;
+    try testing.expectEqual(Notice.Kind.err, notice.kind);
+    try testing.expectEqualStrings("the provider's content filter stopped the reply", notice.text);
+
+    try harness.run("again");
+    try expectMessages(&.{
+        .{ .user = "go" },
+        .{ .assistant = .{ .text = "par", .tool_calls = &.{toolCall("call-1", "write", args)} } },
+        .{ .tool_result = .{ .call_id = "call-1", .text = "not run: the reply ended early" } },
+        .{ .user = "again" },
+    }, harness.request(1).messages);
+}
+
+test "a reply that ends for an unknown reason ends with a notice that names the reason" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try harness.init(&.{.{ .text = &.{"par"}, .finish = .other, .detail = "finish reason: overloaded" }});
+    defer harness.deinit();
+
+    try harness.run("go");
+
+    try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .text_delta, .notice, .agent_end }, try harness.log.tags(arena));
+    const notice = harness.log.events.items[4].notice;
+    try testing.expectEqual(Notice.Kind.err, notice.kind);
+    try testing.expectEqualStrings("the reply ended early: finish reason: overloaded", notice.text);
 }
 
 test "a provider error ends the run with a notice that holds its detail as valid UTF-8" {

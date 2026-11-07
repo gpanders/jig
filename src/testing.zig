@@ -29,7 +29,7 @@ pub const Scripted = struct {
         /// After the deltas, wait for the abort signal and fail with `error.Aborted`.
         wait_for_abort: bool = false,
         fail: ?provider.StreamError = null,
-        /// The detail the provider reports for `fail`.
+        /// The detail the provider reports.
         detail: []const u8 = "",
         finish: provider.Finish = .stop,
     };
@@ -82,8 +82,8 @@ pub const Scripted = struct {
             _ = abort.wait(io, .none);
             return error.Aborted;
         }
+        diagnostics.print("{s}", .{step.detail});
         if (step.fail) |failure| {
-            diagnostics.print("{s}", .{step.detail});
             return failure;
         }
         return step.finish;

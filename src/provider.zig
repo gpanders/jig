@@ -59,7 +59,16 @@ pub const Request = struct {
     tools: []const tools.Definition,
 };
 
-pub const Finish = enum { stop, length, tool_calls };
+pub const Finish = enum {
+    stop,
+    /// The reply reached the output token limit.
+    length,
+    tool_calls,
+    /// A content filter of the provider stopped the reply.
+    filtered,
+    /// Another reason, which the diagnostics may name.
+    other,
+};
 
 /// Receives a reply while it streams. The slices are valid only during the
 /// call, so a receiver that keeps one must copy it. The callbacks can run on
@@ -87,7 +96,7 @@ pub const StreamSink = struct {
 
 pub const StreamError = error{ Aborted, Http, Provider, OutOfMemory };
 
-/// Explains why a stream failed. Text beyond the buffer is cut off.
+/// Explains why a stream failed or ended early. Text beyond the buffer is cut off.
 pub const Diagnostics = struct {
     buffer: [1024]u8 = undefined,
     len: usize = 0,
@@ -130,8 +139,8 @@ pub const Provider = struct {
 
     /// Streams one reply to `out` and returns how it ended. Once `abort` is
     /// set, it should return `error.Aborted` soon; `out` may already have
-    /// received part of the reply. After `error.Http` or `error.Provider`,
-    /// `diagnostics` may explain the failure.
+    /// received part of the reply. After `error.Http`, `error.Provider` or an
+    /// `other` finish, `diagnostics` may explain why.
     pub fn stream(self: Provider, request: Request, out: StreamSink, abort: *Abort, diagnostics: *Diagnostics) StreamError!Finish {
         return self.streamFn(self.ctx, request, out, abort, diagnostics);
     }
