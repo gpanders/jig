@@ -50,6 +50,8 @@ pub const Definition = struct {
 /// The tool modules. Order sets the schema order.
 pub const modules = .{ read, write, edit, bash };
 
+/// Runs the tool `name`. Every allocation goes to `arena`, and the result
+/// points into it, so the caller frees the arena after it uses the result.
 pub fn execute(ctx: Context, arena: Allocator, name: []const u8, args_json: []const u8) Result {
     inline for (modules) |module| {
         if (std.mem.eql(u8, module.definition.name, name)) {
