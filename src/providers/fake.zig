@@ -1,7 +1,6 @@
 //! A scripted provider for offline UI and loop work.
 
 const std = @import("std");
-const agent = @import("../agent.zig");
 const provider = @import("../provider.zig");
 const tools = @import("../tools.zig");
 const Abort = @import("../abort.zig").Abort;
@@ -88,7 +87,7 @@ pub const Fake = struct {
         return .tool_calls;
     }
 
-    fn lastUser(messages: []const agent.Message) []const u8 {
+    fn lastUser(messages: []const provider.Message) []const u8 {
         var index = messages.len;
         while (index > 0) {
             index -= 1;

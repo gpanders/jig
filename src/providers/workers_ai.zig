@@ -1,7 +1,6 @@
 //! Cloudflare Workers AI through its OpenAI-compatible chat completions API.
 
 const std = @import("std");
-const agent = @import("../agent.zig");
 const provider = @import("../provider.zig");
 const tools = @import("../tools.zig");
 const Abort = @import("../abort.zig").Abort;
@@ -430,7 +429,7 @@ const Recorder = struct {
     gpa: Allocator,
     text: std.ArrayList(u8) = .empty,
     thinking: std.ArrayList(u8) = .empty,
-    calls: std.ArrayList(agent.ToolCall) = .empty,
+    calls: std.ArrayList(provider.ToolCall) = .empty,
     /// Set when the first text arrives.
     abort: ?*Abort = null,
 
@@ -458,7 +457,7 @@ const Recorder = struct {
         self.thinking.appendSlice(self.gpa, delta) catch unreachable;
     }
 
-    fn onCall(ctx: *anyopaque, call: agent.ToolCall) void {
+    fn onCall(ctx: *anyopaque, call: provider.ToolCall) void {
         const self: *Recorder = @ptrCast(@alignCast(ctx));
         self.calls.append(self.gpa, call.dupe(self.gpa) catch unreachable) catch unreachable;
     }
@@ -483,8 +482,8 @@ test "the body holds the model, the system prompt, each message and the tools" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const calls = [_]agent.ToolCall{.{ .id = "call-1", .name = "bash", .args_json = "{\"command\":\"ls\"}" }};
-    const messages = [_]agent.Message{
+    const calls = [_]provider.ToolCall{.{ .id = "call-1", .name = "bash", .args_json = "{\"command\":\"ls\"}" }};
+    const messages = [_]provider.Message{
         .{ .user = "list" },
         .{ .assistant = .{ .text = "", .tool_calls = &calls } },
         .{ .tool_result = .{ .call_id = "call-1", .text = "a.txt" } },
@@ -738,7 +737,7 @@ fn ask(recorder: *Recorder, url: []const u8, abort: *Abort, last_error: *[]const
     var workers_ai = WorkersAi.init(testing.allocator, testing.io, .{ .url = url, .token = "secret", .model = "@cf/model" }) catch unreachable;
     defer workers_ai.deinit();
     const client = workers_ai.asProvider();
-    const messages = [_]agent.Message{.{ .user = "hi" }};
+    const messages = [_]provider.Message{.{ .user = "hi" }};
     defer last_error.* = testing.allocator.dupe(u8, client.last_error(client.ctx)) catch unreachable;
     return client.stream(.{ .system = "", .messages = &messages, .tools = &.{} }, recorder.sink(), abort);
 }
@@ -841,7 +840,7 @@ test "a second request reuses the connection and retries once when the server cl
     var workers_ai = try WorkersAi.init(testing.allocator, testing.io, .{ .url = url, .token = "secret", .model = "@cf/model" });
     defer workers_ai.deinit();
     const client = workers_ai.asProvider();
-    const messages = [_]agent.Message{.{ .user = "hi" }};
+    const messages = [_]provider.Message{.{ .user = "hi" }};
     var abort: Abort = .{};
     for (0..2) |_| {
         var recorder: Recorder = .{ .gpa = testing.allocator };

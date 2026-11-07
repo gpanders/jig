@@ -9,56 +9,8 @@ const Notice = protocol.core.Notice;
 const Request = protocol.ui.Request;
 const UiSink = protocol.Sink(protocol.core.Message);
 
-pub const ToolCall = struct {
-    id: []const u8,
-    name: []const u8,
-    args_json: []const u8,
-
-    pub fn dupe(self: ToolCall, gpa: std.mem.Allocator) error{OutOfMemory}!ToolCall {
-        const id = try gpa.dupe(u8, self.id);
-        errdefer gpa.free(id);
-        const name = try gpa.dupe(u8, self.name);
-        errdefer gpa.free(name);
-        return .{ .id = id, .name = name, .args_json = try gpa.dupe(u8, self.args_json) };
-    }
-
-    pub fn deinit(self: ToolCall, gpa: std.mem.Allocator) void {
-        gpa.free(self.id);
-        gpa.free(self.name);
-        gpa.free(self.args_json);
-    }
-};
-
-pub const Assistant = struct {
-    text: []const u8,
-    tool_calls: []const ToolCall,
-};
-
-pub const ToolResult = struct {
-    call_id: []const u8,
-    text: []const u8,
-};
-
-pub const Message = union(enum) {
-    user: []const u8,
-    assistant: Assistant,
-    tool_result: ToolResult,
-
-    fn deinit(self: Message, gpa: std.mem.Allocator) void {
-        switch (self) {
-            .user => |text| gpa.free(text),
-            .assistant => |assistant| {
-                gpa.free(assistant.text);
-                for (assistant.tool_calls) |call| call.deinit(gpa);
-                gpa.free(assistant.tool_calls);
-            },
-            .tool_result => |result| {
-                gpa.free(result.call_id);
-                gpa.free(result.text);
-            },
-        }
-    }
-};
+const Message = provider.Message;
+const ToolCall = provider.ToolCall;
 
 /// Safety cap for one user prompt.
 pub const max_requests = 50;

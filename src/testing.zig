@@ -3,7 +3,6 @@
 
 const std = @import("std");
 
-const agent = @import("agent.zig");
 const protocol = @import("protocol.zig");
 const provider = @import("provider.zig");
 const Abort = @import("abort.zig").Abort;
@@ -25,7 +24,7 @@ pub const Scripted = struct {
     pub const Step = struct {
         thinking: []const []const u8 = &.{},
         text: []const []const u8 = &.{},
-        calls: []const agent.ToolCall = &.{},
+        calls: []const provider.ToolCall = &.{},
         /// After the deltas, wait for `release`.
         hold: bool = false,
         /// After the deltas, wait for the abort signal and fail with `error.Aborted`.
@@ -38,7 +37,7 @@ pub const Scripted = struct {
 
     pub const Request = struct {
         system: []const u8,
-        messages: []const agent.Message,
+        messages: []const provider.Message,
         tools: []const []const u8,
     };
 
@@ -98,7 +97,7 @@ pub const Scripted = struct {
 
     fn record(self: *Scripted, request: provider.Request) error{OutOfMemory}!void {
         const arena = self.arena_state.allocator();
-        const messages = try arena.alloc(agent.Message, request.messages.len);
+        const messages = try arena.alloc(provider.Message, request.messages.len);
         for (request.messages, messages) |message, *copy| copy.* = try copyMessage(arena, message);
         const names = try arena.alloc([]const u8, request.tools.len);
         for (request.tools, names) |definition, *name| name.* = try arena.dupe(u8, definition.name);
@@ -109,11 +108,11 @@ pub const Scripted = struct {
         });
     }
 
-    fn copyMessage(arena: std.mem.Allocator, message: agent.Message) error{OutOfMemory}!agent.Message {
+    fn copyMessage(arena: std.mem.Allocator, message: provider.Message) error{OutOfMemory}!provider.Message {
         return switch (message) {
             .user => |text| .{ .user = try arena.dupe(u8, text) },
             .assistant => |assistant| blk: {
-                const calls = try arena.alloc(agent.ToolCall, assistant.tool_calls.len);
+                const calls = try arena.alloc(provider.ToolCall, assistant.tool_calls.len);
                 for (assistant.tool_calls, calls) |call, *copy| copy.* = try call.dupe(arena);
                 break :blk .{ .assistant = .{ .text = try arena.dupe(u8, assistant.text), .tool_calls = calls } };
             },
@@ -237,6 +236,6 @@ pub fn Watchdog(comptime Queue: type) type {
 }
 
 /// A tool call for a scripted step.
-pub fn toolCall(id: []const u8, name: []const u8, args_json: []const u8) agent.ToolCall {
+pub fn toolCall(id: []const u8, name: []const u8, args_json: []const u8) provider.ToolCall {
     return .{ .id = id, .name = name, .args_json = args_json };
 }
