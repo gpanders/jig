@@ -93,25 +93,28 @@ pub const Agent = struct {
     task: ?std.Io.Future(void) = null,
     inbox_task: ?std.Io.Future(void) = null,
 
-    /// Allocates the agent with `gpa`. `deinit` frees it.
-    pub fn init(
-        gpa: std.mem.Allocator,
-        io: std.Io,
+    pub const Options = struct {
+        /// The environment of child processes.
         environ: std.process.Environ,
-        streamer: provider.Provider,
+        provider: provider.Provider,
         system_prompt: []const u8,
+        /// The model name that a UI shows.
         model: []const u8,
         cwd: []const u8,
-    ) !*Agent {
+    };
+
+    /// Allocates the agent with `gpa`. `deinit` frees it. The strings in
+    /// `options` must outlive the agent.
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, options: Options) !*Agent {
         const self = try gpa.create(Agent);
         self.* = .{
             .gpa = gpa,
             .io = io,
-            .environ = environ,
-            .provider = streamer,
-            .system_prompt = system_prompt,
-            .model = model,
-            .cwd = cwd,
+            .environ = options.environ,
+            .provider = options.provider,
+            .system_prompt = options.system_prompt,
+            .model = options.model,
+            .cwd = options.cwd,
             .prompts = .init(&self.prompt_buffer),
             .inbox = .init(&self.inbox_buffer),
         };
@@ -545,6 +548,10 @@ const Scripted = helpers.Scripted;
 const EventLog = helpers.EventLog(protocol.core.Message);
 const toolCall = helpers.toolCall;
 
+fn testOptions(streamer: provider.Provider) Agent.Options {
+    return .{ .environ = testing.environ, .provider = streamer, .system_prompt = "system", .model = "model", .cwd = "/work" };
+}
+
 /// A started agent with a scripted provider and an attached message log. Do
 /// not move it after `init`.
 const Harness = struct {
@@ -557,7 +564,7 @@ const Harness = struct {
         self.log = .{};
         self.script = .init(steps);
         self.next_id = 0;
-        self.agent = try Agent.init(testing.allocator, testing.io, testing.environ, self.script.asProvider(), "system", "model", "/work");
+        self.agent = try Agent.init(testing.allocator, testing.io, testOptions(self.script.asProvider()));
         try self.agent.start();
         try self.send(.{ .attach = self.log.sink() });
         // The attach response is the first message; its own test checks it.
@@ -680,7 +687,7 @@ test "attach answers with the model and the working directory" {
     defer log.deinit();
     var script: Scripted = .init(&.{});
     defer script.deinit();
-    const agent = try Agent.init(testing.allocator, testing.io, testing.environ, script.asProvider(), "system", "model", "/work");
+    const agent = try Agent.init(testing.allocator, testing.io, testOptions(script.asProvider()));
     defer agent.deinit();
     try agent.start();
 
@@ -913,7 +920,7 @@ test "a failed allocation ends the run with the error or keeps the whole reply, 
             .{ .text = &.{"done"} },
         });
         defer script.deinit();
-        const agent = Agent.init(gpa, testing.io, testing.environ, script.asProvider(), "system", "model", "/work") catch continue;
+        const agent = Agent.init(gpa, testing.io, testOptions(script.asProvider())) catch continue;
         defer agent.deinit();
 
         agent.ui = log.sink();
