@@ -21,6 +21,18 @@ pub const StreamSink = struct {
     thinking_delta: *const fn (ctx: *anyopaque, delta: []const u8) void,
     /// Called once the arguments of a call are complete.
     tool_call: *const fn (ctx: *anyopaque, call: agent.ToolCall) void,
+
+    pub fn textDelta(self: StreamSink, delta: []const u8) void {
+        self.text_delta(self.ctx, delta);
+    }
+
+    pub fn thinkingDelta(self: StreamSink, delta: []const u8) void {
+        self.thinking_delta(self.ctx, delta);
+    }
+
+    pub fn toolCall(self: StreamSink, call: agent.ToolCall) void {
+        self.tool_call(self.ctx, call);
+    }
 };
 
 pub const StreamError = error{ Aborted, Http, Provider, OutOfMemory };

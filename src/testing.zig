@@ -74,9 +74,9 @@ pub const Scripted = struct {
         }
 
         const step = self.steps[index];
-        for (step.thinking) |delta| out.thinking_delta(out.ctx, delta);
-        for (step.text) |delta| out.text_delta(out.ctx, delta);
-        for (step.calls) |call| out.tool_call(out.ctx, call);
+        for (step.thinking) |delta| out.thinkingDelta(delta);
+        for (step.text) |delta| out.textDelta(delta);
+        for (step.calls) |call| out.toolCall(call);
         if (step.hold) {
             self.released.waitUncancelable(io);
         }

@@ -88,7 +88,13 @@ pub const WorkersAi = struct {
         var response: std.http.Client.Response = undefined;
         // std does not check a pooled connection before reuse, and the server may have closed it.
         self.send(&req, &response, body.written(), authorization) catch |err| switch (err) {
-            error.HttpConnectionClosing, error.ConnectionResetByPeer, error.BrokenPipe, error.SocketUnconnected => self.send(&req, &response, body.written(), authorization) catch |again| return self.httpError(again),
+            error.HttpConnectionClosing,
+            error.ConnectionResetByPeer,
+            error.BrokenPipe,
+            error.SocketUnconnected,
+            => {
+                self.send(&req, &response, body.written(), authorization) catch |again| return self.httpError(again);
+            },
             else => return self.httpError(err),
         };
         defer req.deinit();
@@ -346,12 +352,12 @@ const Parser = struct {
         const choice = chunk.choices[0];
         if (choice.delta.reasoning_content) |delta| {
             if (delta.len > 0) {
-                out.thinking_delta(out.ctx, delta);
+                out.thinkingDelta(delta);
             }
         }
         if (choice.delta.content) |delta| {
             if (delta.len > 0) {
-                out.text_delta(out.ctx, delta);
+                out.textDelta(delta);
             }
         }
         for (choice.delta.tool_calls orelse &.{}) |delta| try self.addCall(delta);
@@ -390,7 +396,7 @@ const Parser = struct {
         const finish = self.finish orelse return self.fail("the stream ended before the reply finished", .{});
         for (self.calls.items) |call| {
             const args = if (call.args.items.len > 0) call.args.items else "{}";
-            out.tool_call(out.ctx, .{ .id = call.id.items, .name = call.name.items, .args_json = args });
+            out.toolCall(.{ .id = call.id.items, .name = call.name.items, .args_json = args });
         }
         return finish;
     }

@@ -43,7 +43,7 @@ pub const Fake = struct {
             return self.slow(out, abort);
         }
 
-        out.text_delta(out.ctx, prompt);
+        out.textDelta(prompt);
         return .stop;
     }
 
@@ -59,15 +59,15 @@ pub const Fake = struct {
             .{ "call-edit", "edit", std.fmt.bufPrint(&buffers[2], "{f}", .{std.json.fmt(.{ .path = path, .changes = &.{.{ .pos = 0, .old = "hi", .new = "ho" }} }, .{})}) catch return error.Provider },
             .{ "call-bash", "bash", std.fmt.bufPrint(&buffers[3], "{f}", .{std.json.fmt(.{ .command = "cat fake.txt", .timeout = 10, .cwd = self.cwd }, .{})}) catch return error.Provider },
         };
-        out.text_delta(out.ctx, "running the tools");
-        for (calls) |call| out.tool_call(out.ctx, .{ .id = call[0], .name = call[1], .args_json = call[2] });
+        out.textDelta("running the tools");
+        for (calls) |call| out.toolCall(.{ .id = call[0], .name = call[1], .args_json = call[2] });
         return .tool_calls;
     }
 
     fn slow(self: *Fake, out: provider.StreamSink, abort: *Abort) provider.StreamError!provider.Finish {
         var index: usize = 0;
         while (index < 60) : (index += 1) {
-            out.text_delta(out.ctx, ".");
+            out.textDelta(".");
             // The wait ends at once when the abort signal is set.
             if (abort.wait(self.io, .{ .duration = .{ .raw = self.slow_delay, .clock = .awake } })) {
                 return error.Aborted;
@@ -77,14 +77,14 @@ pub const Fake = struct {
     }
 
     fn say(out: provider.StreamSink, text: []const u8) provider.Finish {
-        out.text_delta(out.ctx, text);
+        out.textDelta(text);
         return .stop;
     }
 
     fn sleepCall(self: *Fake, out: provider.StreamSink) provider.StreamError!provider.Finish {
         var buffer: [std.fs.max_path_bytes + 256]u8 = undefined;
         const args = std.fmt.bufPrint(&buffer, "{f}", .{std.json.fmt(.{ .command = "sleep 60", .timeout = 120, .cwd = self.cwd }, .{})}) catch return error.Provider;
-        out.tool_call(out.ctx, .{ .id = "call-sleep", .name = "bash", .args_json = args });
+        out.toolCall(.{ .id = "call-sleep", .name = "bash", .args_json = args });
         return .tool_calls;
     }
 
