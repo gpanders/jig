@@ -1,8 +1,0 @@
-steps:
-  - label: Test
-    branches: master
-    cache: .cache
-    commands:
-      - export XDG_CACHE_HOME="$$PWD/.cache"
-      - source .buildkite/install-zig.sh
-      - zig build test --summary line

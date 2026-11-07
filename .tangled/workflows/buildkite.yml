@@ -1,4 +1,0 @@
-engine: buildkite
-when:
-  - event: [push, manual]
-    branch: master

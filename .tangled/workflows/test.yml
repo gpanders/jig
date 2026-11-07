@@ -1,0 +1,18 @@
+engine: cloudflare
+when:
+  - event: [push, manual]
+    branch: master
+dependencies:
+  - ca-certificates
+  - curl
+  - xz-utils
+  - python3-minimal
+steps:
+  - name: Install Zig
+    command: sh .tangled/install-zig.sh
+  - name: Test
+    command: zig build test --summary line
+treadle:
+  cloudflare:
+    instance: standard-2
+    timeout: 20m
