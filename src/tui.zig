@@ -15,13 +15,13 @@ pub const Event = union(enum) {
     winsize: vaxis.Winsize,
     paste_start,
     paste_end,
-    /// A core event. The TUI frees it.
-    core: protocol.core.Event,
+    /// A message from the core. The TUI frees it.
+    core: protocol.core.Message,
     /// The timer of this widget expired.
     tick: vxfw.Widget,
 };
 
-/// The one queue the TUI reads: input, core events and timers all arrive here.
+/// The one queue the TUI reads: input, core messages and timers all arrive here.
 pub const Queue = vaxis.Queue(Event, 512);
 
 pub const Action = enum {
@@ -148,8 +148,13 @@ pub const Tui = struct {
     /// Terminal columns, from the last resize.
     width: u16 = 0,
     session: ?protocol.core.Session = null,
-    /// Where the TUI sends its events. `run` sets it.
-    core: protocol.Sink(protocol.ui.Event) = undefined,
+    /// Where the TUI sends its requests. `attach` sets it.
+    core: protocol.Sink(protocol.ui.Request) = undefined,
+    attached: bool = false,
+    next_id: protocol.RequestId = 0,
+    /// Requests without a response, in the order the core answers them.
+    pending: std.ArrayList(Pending),
+    pending_buffer: [protocol.inbox_capacity]Pending = undefined,
     tty_buffer: [4096]u8 = undefined,
     tty: vaxis.Tty = undefined,
     vx: vaxis.Vaxis = undefined,
@@ -178,9 +183,16 @@ pub const Tui = struct {
                 .quit = false,
             },
             .loop = .init(io, undefined, undefined),
+            .pending = .initBuffer(&self.pending_buffer),
         };
         return self;
     }
+
+    const Pending = struct {
+        id: protocol.RequestId,
+        /// The text of a submit, kept until the core answers.
+        prompt: ?[]const u8 = null,
+    };
 
     /// Frees the TUI, its state and the events nobody read.
     pub fn deinit(self: *Tui) void {
@@ -195,6 +207,7 @@ pub const Tui = struct {
         self.editor.deinit();
         for (self.queued.items) |prompt| self.gpa.free(prompt);
         self.queued.deinit(self.gpa);
+        self.clearPending();
         self.transcript.deinit();
         if (self.session) |session| {
             session.deinit(self.gpa);
@@ -242,15 +255,15 @@ pub const Tui = struct {
         self.tty.deinit();
     }
 
-    /// Where the core sends its events. Blocks while the queue of unread
-    /// events is full. Refuses events after `run` returns.
-    pub fn sink(self: *Tui) protocol.Sink(protocol.core.Event) {
-        return .{ .ctx = &self.loop.queue, .sendFn = sendCoreEvent };
+    /// Where the core sends its messages. Blocks while the queue of unread
+    /// events is full. Refuses messages after `run` returns.
+    pub fn sink(self: *Tui) protocol.Sink(protocol.core.Message) {
+        return .{ .ctx = &self.loop.queue, .sendFn = sendCoreMessage };
     }
 
-    fn sendCoreEvent(ctx: *anyopaque, event: protocol.core.Event) bool {
+    fn sendCoreMessage(ctx: *anyopaque, message: protocol.core.Message) bool {
         const queue: *Queue = @ptrCast(@alignCast(ctx));
-        queue.push(.{ .core = event }) catch |err| {
+        queue.push(.{ .core = message }) catch |err| {
             // A provider task that is canceled during the push must still stop.
             if (err == error.Canceled) {
                 queue.io.recancel();
@@ -260,13 +273,14 @@ pub const Tui = struct {
         return true;
     }
 
-    /// Reads input and core events and draws until the user quits. Sends the
-    /// TUI events to `core`. Call it after `open`. When it returns, `sink`
-    /// takes no more events.
-    pub fn run(self: *Tui, core: protocol.Sink(protocol.ui.Event)) !void {
-        self.core = core;
+    /// Attaches to `core`, then reads input and core messages and draws until
+    /// the user quits, and detaches. Call it after `open`. When it returns,
+    /// `sink` takes no more messages.
+    pub fn run(self: *Tui, core: protocol.Sink(protocol.ui.Request)) !void {
         // A core that waits for room in the queue could not stop otherwise.
         defer self.loop.queue.close(error.Closed);
+        try self.attach(core);
+        defer self.detach();
         while (true) {
             // Apply the queued events, then draw once. The limit keeps a flood of
             // events from delaying the frame forever.
@@ -309,7 +323,7 @@ pub const Tui = struct {
                 });
                 switch (action) {
                     .quit => return false,
-                    .interrupt => if (!self.core.send(.interrupt)) {
+                    .interrupt => if (!self.canRequest() or !self.request(.interrupt, null)) {
                         try self.notify(busy);
                     },
                     .clear_prompt => self.editor.clear(),
@@ -339,29 +353,13 @@ pub const Tui = struct {
             },
             .paste_start, .paste_end => {},
             .core => |update| switch (update) {
+                .response => |response| try self.receive(response),
                 // The core reports when it picks work up and when it runs out, so
                 // the spinner follows the run and not the submit.
                 .agent_start => if (self.view.setWorking(true)) |tick| {
                     try self.timers.arm(tick);
                 },
                 .agent_end => _ = self.view.setWorking(false),
-                .session => |session| {
-                    if (self.session) |old| {
-                        old.deinit(self.gpa);
-                    }
-                    self.session = session;
-                    self.view.model = session.model;
-                    self.view.cwd = session.cwd;
-                },
-                .prompt_queued => |prompt| self.queued.append(self.gpa, prompt) catch |err| {
-                    self.gpa.free(prompt);
-                    return err;
-                },
-                .prompt_refused => |prompt| {
-                    defer self.gpa.free(prompt);
-                    try self.restore(prompt);
-                    try self.notify("too many queued prompts; try again later");
-                },
                 .prompt_start => {
                     const prompt = self.queued.orderedRemove(0);
                     self.transcript.items.append(self.gpa, .{ .user = prompt }) catch |err| {
@@ -394,6 +392,90 @@ pub const Tui = struct {
         return true;
     }
 
+    fn receive(self: *Tui, response: protocol.core.Response) !void {
+        const sent = self.pending.orderedRemove(0);
+        std.debug.assert(sent.id == response.id);
+        switch (response.result) {
+            .attached => |session| {
+                if (self.session) |old| {
+                    old.deinit(self.gpa);
+                }
+                self.session = session;
+                self.view.model = session.model;
+                self.view.cwd = session.cwd;
+            },
+            .already_attached => return error.AlreadyAttached,
+            .queued => self.queued.append(self.gpa, sent.prompt.?) catch |err| {
+                self.gpa.free(sent.prompt.?);
+                return err;
+            },
+            .refused => {
+                defer self.gpa.free(sent.prompt.?);
+                try self.restore(sent.prompt.?);
+                try self.notify("too many queued prompts; try again later");
+            },
+            .ok => {},
+        }
+    }
+
+    /// Asks `core` to send its messages to `sink()`.
+    pub fn attach(self: *Tui, core: protocol.Sink(protocol.ui.Request)) !void {
+        self.core = core;
+        if (!self.request(.{ .attach = self.sink() }, null)) {
+            return error.CoreStopped;
+        }
+        self.attached = true;
+    }
+
+    /// Detaches from the core and frees the core messages that arrive until
+    /// the core answers. Other events in the queue are dropped too.
+    pub fn detach(self: *Tui) void {
+        if (!self.attached) {
+            return;
+        }
+        self.attached = false;
+        defer self.clearPending();
+        const id = self.next_id;
+        if (!self.request(.{ .detach = self.sink() }, null)) {
+            return;
+        }
+        while (self.loop.queue.pop()) |event| switch (event) {
+            .core => |message| {
+                defer message.deinit(self.gpa);
+                if (message == .response and message.response.id == id) {
+                    return;
+                }
+            },
+            else => {},
+        } else |_| {}
+    }
+
+    /// Forgets the requests without a response. A detached core does not answer them.
+    fn clearPending(self: *Tui) void {
+        for (self.pending.items) |sent| {
+            if (sent.prompt) |prompt| {
+                self.gpa.free(prompt);
+            }
+        }
+        self.pending.clearRetainingCapacity();
+    }
+
+    /// Whether a request other than `detach` keeps a slot free for `detach`.
+    fn canRequest(self: *const Tui) bool {
+        return self.pending.items.len < protocol.inbox_capacity - 1;
+    }
+
+    /// Sends a request and keeps it, with the text of a submit, until the
+    /// response. Returns false when the core refused it.
+    fn request(self: *Tui, method: protocol.ui.Request.Method, prompt: ?[]const u8) bool {
+        if (!self.core.send(.{ .id = self.next_id, .method = method })) {
+            return false;
+        }
+        self.pending.appendAssumeCapacity(.{ .id = self.next_id, .prompt = prompt });
+        self.next_id +%= 1;
+        return true;
+    }
+
     fn runCommands(self: *Tui) !void {
         defer self.ctx.cmds.clearRetainingCapacity();
         for (self.ctx.cmds.items) |command| switch (command) {
@@ -410,11 +492,19 @@ pub const Tui = struct {
         if (self.editor.isEmpty()) {
             return;
         }
+        if (!self.canRequest()) {
+            return self.notify(busy);
+        }
         const prompt = try self.editor.expand();
-        if (self.core.send(.{ .submit = prompt })) {
+        const copy = self.gpa.dupe(u8, prompt) catch |err| {
+            self.gpa.free(prompt);
+            return err;
+        };
+        if (self.request(.{ .submit = copy }, prompt)) {
             self.editor.clear();
             return;
         }
+        self.gpa.free(copy);
         self.gpa.free(prompt);
         try self.notify(busy);
     }
@@ -801,18 +891,47 @@ test "arming a widget again replaces its deadline" {
 }
 
 const Fixture = @import("view/testing.zig").Fixture;
-const Sent = helpers.EventLog(protocol.ui.Event);
+/// Keeps the requests that a TUI sends.
+const Sent = struct {
+    requests: std.ArrayList(protocol.ui.Request) = .empty,
 
-/// A TUI without a terminal. It records the events it sends to the core.
+    fn deinit(self: *Sent) void {
+        for (self.requests.items) |request| request.deinit(testing.allocator);
+        self.requests.deinit(testing.allocator);
+    }
+
+    fn sink(self: *Sent) protocol.Sink(protocol.ui.Request) {
+        return .{ .ctx = self, .sendFn = send };
+    }
+
+    fn send(ctx: *anyopaque, request: protocol.ui.Request) bool {
+        const self: *Sent = @ptrCast(@alignCast(ctx));
+        self.requests.append(testing.allocator, request) catch return false;
+        return true;
+    }
+
+    fn count(self: *const Sent, tag: std.meta.Tag(protocol.ui.Request.Method)) usize {
+        var total: usize = 0;
+        for (self.requests.items) |request| total += @intFromBool(request.method == tag);
+        return total;
+    }
+};
+
+/// A TUI without a terminal, attached to a core that it records the requests
+/// to. Do not move it after `init`.
 const Harness = struct {
     sent: Sent,
     tui: *Tui,
+    /// How many of the sent requests have a response.
+    answered: usize,
 
     fn init(self: *Harness) !void {
         self.sent = .{};
+        self.answered = 0;
         self.tui = try Tui.init(testing.allocator, testing.io);
-        self.tui.core = self.sent.sink();
         self.tui.width = 80;
+        try self.tui.attach(self.sent.sink());
+        try self.respond(.{ .attached = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") } });
     }
 
     fn deinit(self: *Harness) void {
@@ -820,8 +939,15 @@ const Harness = struct {
         self.sent.deinit();
     }
 
-    fn apply(self: *Harness, event: protocol.core.Event) !void {
-        try testing.expect(try self.tui.handle(.{ .core = event }));
+    fn apply(self: *Harness, message: protocol.core.Message) !void {
+        try testing.expect(try self.tui.handle(.{ .core = message }));
+    }
+
+    /// Answers the oldest request without a response.
+    fn respond(self: *Harness, result: protocol.core.Response.Result) !void {
+        const id = self.sent.requests.items[self.answered].id;
+        self.answered += 1;
+        try self.apply(.{ .response = .{ .id = id, .result = result } });
     }
 
     fn key(self: *Harness, codepoint: u21) !void {
@@ -830,10 +956,15 @@ const Harness = struct {
 
     /// Checks the prompts submitted so far.
     fn expectSubmitted(self: *Harness, prompts: []const []const u8) !void {
-        self.sent.collect();
-        const events = self.sent.events.items;
-        try testing.expectEqual(prompts.len, events.len);
-        for (prompts, events) |prompt, event| try testing.expectEqualStrings(prompt, event.submit);
+        try testing.expectEqual(prompts.len, self.sent.count(.submit));
+        var index: usize = 0;
+        for (self.sent.requests.items) |request| switch (request.method) {
+            .submit => |text| {
+                try testing.expectEqualStrings(prompts[index], text);
+                index += 1;
+            },
+            else => {},
+        };
     }
 
     /// Applies queued events up to and including a tick.
@@ -854,11 +985,11 @@ fn dupe(text: []const u8) ![]const u8 {
     return testing.allocator.dupe(u8, text);
 }
 
-fn refuse(_: *anyopaque, _: protocol.ui.Event) bool {
+fn refuse(_: *anyopaque, _: protocol.ui.Request) bool {
     return false;
 }
 
-const refusing: protocol.Sink(protocol.ui.Event) = .{ .ctx = undefined, .sendFn = refuse };
+const refusing: protocol.Sink(protocol.ui.Request) = .{ .ctx = undefined, .sendFn = refuse };
 
 test "a tick runs its widget and arms the timer the widget asks for" {
     var harness: Harness = undefined;
@@ -889,7 +1020,7 @@ test "a core send that waits for room fails once the queue closes, and deinit fr
     }
 }
 
-fn sendUntilRefused(sink: protocol.Sink(protocol.core.Event)) void {
+fn sendUntilRefused(sink: protocol.Sink(protocol.core.Message)) void {
     while (true) {
         const text = dupe("x") catch return;
         if (!sink.send(.{ .text_delta = text })) {
@@ -919,13 +1050,14 @@ test "a prompt submitted during a run waits dim below the transcript and then ru
 
     try tui.editor.insert("first");
     try harness.key(vaxis.Key.enter);
-    try harness.apply(.{ .prompt_queued = try dupe("first") });
+    try harness.respond(.queued);
     try harness.apply(.agent_start);
     try harness.apply(.prompt_start);
     try harness.apply(.{ .text_delta = try dupe("one") });
     try tui.editor.insert("second");
     try harness.key(vaxis.Key.enter);
-    try harness.apply(.{ .prompt_queued = try dupe("second") });
+    try testing.expectEqual(@as(usize, 0), tui.queued.items.len);
+    try harness.respond(.queued);
 
     try harness.expectSubmitted(&.{ "first", "second" });
     try testing.expect(tui.editor.isEmpty());
@@ -962,9 +1094,11 @@ test "a prompt that the core has no room for goes back to the editor with a noti
     try testing.expectEqualStrings("go", tui.editor.slice());
     try testing.expectEqualStrings("the agent is busy; try again", tui.transcript.items.items[0].notice.text);
 
-    tui.editor.clear();
+    tui.core = harness.sent.sink();
+    try harness.key(vaxis.Key.enter);
+    try testing.expect(tui.editor.isEmpty());
     try tui.editor.insert("draft");
-    try harness.apply(.{ .prompt_refused = try dupe("go") });
+    try harness.respond(.refused);
     try testing.expectEqualStrings("go\n\ndraft", tui.editor.slice());
     try testing.expectEqualStrings("too many queued prompts; try again later", tui.transcript.items.items[1].notice.text);
     try testing.expectEqual(@as(usize, 0), tui.queued.items.len);
@@ -977,11 +1111,15 @@ test "an interrupt puts the returned prompts before the draft in the editor" {
     const tui = harness.tui;
 
     try harness.apply(.agent_start);
-    for ([_][]const u8{ "second", "  ", "third" }) |prompt| try harness.apply(.{ .prompt_queued = try dupe(prompt) });
+    for ([_][]const u8{ "second", "  ", "third" }) |prompt| {
+        try tui.editor.insert(prompt);
+        try harness.key(vaxis.Key.enter);
+        try harness.respond(.queued);
+    }
     try tui.editor.insert("draft");
     try harness.key(vaxis.Key.escape);
-    harness.sent.collect();
     try testing.expectEqual(@as(usize, 1), harness.sent.count(.interrupt));
+    try harness.respond(.ok);
     try harness.apply(.{ .prompts_returned = .{ .count = 3, .text = try dupe("second\n\nthird") } });
 
     try testing.expectEqualStrings("second\n\nthird\n\ndraft", tui.editor.slice());
@@ -992,21 +1130,74 @@ test "an interrupt puts the returned prompts before the draft in the editor" {
     try testing.expectEqualStrings("the agent is busy; try again", tui.transcript.items.items[0].notice.text);
 }
 
-test "the footer shows the model and the working directory of the session" {
+test "the footer shows the model and the working directory from the attach response" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
 
-    try harness.apply(.{ .session = .{ .model = try dupe("old"), .cwd = try dupe("/old") } });
-    try harness.apply(.{ .session = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") } });
-
     var screen: Fixture = undefined;
     try screen.init(6, 40);
     defer screen.deinit();
     try harness.tui.draw(screen.win);
     try testing.expectEqualStrings("fake · /tmp", std.mem.trimEnd(u8, try screen.row(5, arena_state.allocator()), " "));
+}
+
+test "an attach that finds another UI attached ends the TUI" {
+    var sent: Sent = .{};
+    defer sent.deinit();
+    const tui = try Tui.init(testing.allocator, testing.io);
+    defer tui.deinit();
+
+    try tui.attach(sent.sink());
+
+    const id = sent.requests.items[0].id;
+    try testing.expectError(error.AlreadyAttached, tui.handle(.{ .core = .{ .response = .{ .id = id, .result = .already_attached } } }));
+}
+
+test "a TUI with inbox_capacity - 1 unanswered requests keeps the prompt and refuses an interrupt, and detach still fits" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.apply(.agent_start);
+
+    for (0..protocol.inbox_capacity - 1) |_| {
+        try tui.editor.insert("p");
+        try harness.key(vaxis.Key.enter);
+    }
+    try tui.editor.insert("last");
+    try harness.key(vaxis.Key.enter);
+    try harness.key(vaxis.Key.escape);
+
+    try testing.expectEqualStrings("last", tui.editor.slice());
+    try testing.expectEqual(protocol.inbox_capacity - 1, harness.sent.count(.submit));
+    try testing.expectEqual(0, harness.sent.count(.interrupt));
+    try testing.expectEqualStrings("the agent is busy; try again", tui.transcript.items.items[0].notice.text);
+    try testing.expectEqualStrings("the agent is busy; try again", tui.transcript.items.items[1].notice.text);
+
+    try tui.loop.queue.push(.{ .core = .{ .response = .{ .id = tui.next_id, .result = .ok } } });
+    tui.detach();
+    try testing.expectEqual(1, harness.sent.count(.detach));
+}
+
+test "detach frees the core messages that arrive before its response" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    try tui.loop.queue.push(.{ .core = .{ .text_delta = try dupe("late") } });
+    try tui.loop.queue.push(.{ .core = .{ .response = .{ .id = tui.next_id, .result = .ok } } });
+    try tui.loop.queue.push(.{ .core = .{ .text_delta = try dupe("after") } });
+    tui.detach();
+
+    try testing.expectEqual(1, harness.sent.count(.detach));
+    try testing.expectEqual(@as(usize, 0), tui.transcript.items.items.len);
+    const left = try tui.loop.queue.pop();
+    try testing.expectEqualStrings("after", left.core.text_delta);
+    left.core.deinit(testing.allocator);
 }
 
 test "returned prompts replace a draft that is only whitespace" {

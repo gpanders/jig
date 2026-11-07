@@ -31,7 +31,7 @@ pub const Transcript = struct {
         self.items.deinit(self.gpa);
     }
 
-    pub fn apply(self: *Transcript, event: protocol.core.Event) void {
+    pub fn apply(self: *Transcript, event: protocol.core.Message) void {
         switch (event) {
             .text_delta => |text| self.appendText(.assistant, text),
             .thinking_delta => |text| self.appendText(.thinking, text),
@@ -52,7 +52,7 @@ pub const Transcript = struct {
             .notice => |notice| {
                 self.items.append(self.gpa, .{ .notice = notice }) catch self.gpa.free(notice.text);
             },
-            .session, .prompt_queued, .prompt_refused, .prompt_start, .prompts_returned, .agent_start, .agent_end => event.deinit(self.gpa),
+            .response, .prompt_start, .prompts_returned, .agent_start, .agent_end => event.deinit(self.gpa),
         }
     }
 
@@ -125,11 +125,11 @@ pub const Transcript = struct {
 
 const testing = std.testing;
 
-fn makeCall(gpa: std.mem.Allocator, id: []const u8) !protocol.core.Event {
+fn makeCall(gpa: std.mem.Allocator, id: []const u8) !protocol.core.Message {
     return .{ .tool_call = .{ .id = try gpa.dupe(u8, id), .call = try .init(gpa, &.{.{ .text = id }}) } };
 }
 
-fn makeResult(gpa: std.mem.Allocator, id: []const u8, collapsed: []const u8, expanded: []const u8, is_error: bool) !protocol.core.Event {
+fn makeResult(gpa: std.mem.Allocator, id: []const u8, collapsed: []const u8, expanded: []const u8, is_error: bool) !protocol.core.Message {
     return .{ .tool_result = .{
         .call_id = try gpa.dupe(u8, id),
         .is_error = is_error,

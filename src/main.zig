@@ -107,7 +107,7 @@ fn runAgent(init: std.process.Init, model: []const u8, provider: Provider, cwd: 
     try ui.open(init.environ_map);
     defer ui.close();
 
-    try core.start(ui.sink());
+    try core.start();
     defer core.stop();
 
     try ui.run(core.sink());
@@ -209,9 +209,10 @@ test "the tools prompt shows every tool call as done and then the answer" {
     defer core.deinit();
     const ui = try tui.Tui.init(testing.allocator, testing.io);
     defer ui.deinit();
-    try core.start(ui.sink());
+    try core.start();
     defer core.stop();
-    ui.core = core.sink();
+    try ui.attach(core.sink());
+    defer ui.detach();
 
     try ui.editor.insert("tools");
     try testing.expect(try ui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));

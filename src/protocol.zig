@@ -1,6 +1,15 @@
-//! The events that the core and a UI send each other.
+//! The messages that the core and a UI send each other: requests from a UI,
+//! and responses and notifications from the core.
 
 const std = @import("std");
+
+/// Picked by the UI. The response to a request carries the same id.
+pub const RequestId = u32;
+
+/// How many requests the core holds before it reads them. A UI keeps at most
+/// `inbox_capacity - 1` requests without a response, so a request is never
+/// refused for room and `detach` always fits.
+pub const inbox_capacity = 16;
 
 /// What the core sends to a UI.
 pub const core = struct {
@@ -23,9 +32,29 @@ pub const core = struct {
         }
     };
 
-    pub const Event = union(enum) {
-        /// What the core works with. Sent once, first.
-        session: Session,
+    /// The answer to one request. The core answers each request once, in the
+    /// order it received them.
+    pub const Response = struct {
+        id: RequestId,
+        result: Result,
+
+        pub const Result = union(enum) {
+            /// To `attach`: what the core works with.
+            attached: Session,
+            /// To `attach`: another UI is attached.
+            already_attached,
+            /// To `submit`: the prompt waits to run, after the prompts queued
+            /// before it.
+            queued,
+            /// To `submit`: the core had no room for the prompt.
+            refused,
+            /// To `detach` and `interrupt`.
+            ok,
+        };
+    };
+
+    pub const Message = union(enum) {
+        response: Response,
         text_delta: []const u8,
         thinking_delta: []const u8,
         /// A call the model made, as a UI shows it.
@@ -33,10 +62,6 @@ pub const core = struct {
         /// A finished call, as a UI shows it while collapsed and once expanded.
         tool_result: struct { call_id: []const u8, is_error: bool, collapsed: Block, expanded: Block },
         notice: Notice,
-        /// A prompt waits to run, after the prompts queued before it.
-        prompt_queued: []const u8,
-        /// The core had no room for a submitted prompt. Holds its text.
-        prompt_refused: []const u8,
         /// The first queued prompt started running.
         prompt_start,
         /// An interrupt took the first `count` queued prompts off the queue. `text`
@@ -48,9 +73,12 @@ pub const core = struct {
         /// Nothing is queued any more.
         agent_end,
 
-        pub fn deinit(self: Event, gpa: std.mem.Allocator) void {
+        pub fn deinit(self: Message, gpa: std.mem.Allocator) void {
             switch (self) {
-                .session => |session| session.deinit(gpa),
+                .response => |response| switch (response.result) {
+                    .attached => |session| session.deinit(gpa),
+                    .already_attached, .queued, .refused, .ok => {},
+                },
                 .text_delta => |text| gpa.free(text),
                 .thinking_delta => |text| gpa.free(text),
                 .tool_call => |call| {
@@ -63,7 +91,6 @@ pub const core = struct {
                     result.expanded.deinit(gpa);
                 },
                 .notice => |notice| gpa.free(notice.text),
-                .prompt_queued, .prompt_refused => |text| gpa.free(text),
                 .prompts_returned => |returned| gpa.free(returned.text),
                 .prompt_start, .agent_start, .agent_end => {},
             }
@@ -73,31 +100,45 @@ pub const core = struct {
 
 /// What a UI sends to the core.
 pub const ui = struct {
-    pub const Event = union(enum) {
-        /// The user submitted a prompt.
-        submit: []const u8,
-        /// The user wants the running prompt to stop.
-        interrupt,
+    pub const Request = struct {
+        id: RequestId,
+        method: Method,
 
-        pub fn deinit(self: Event, gpa: std.mem.Allocator) void {
-            switch (self) {
+        pub const Method = union(enum) {
+            /// The core sends its messages to this sink from now on.
+            attach: Sink(core.Message),
+            /// Answered on this sink. When it is the attached sink, the response is
+            /// the last message the core sends to it.
+            detach: Sink(core.Message),
+            /// The user submitted a prompt.
+            submit: []const u8,
+            /// The user wants the running prompt to stop and the queued prompts back.
+            interrupt,
+        };
+
+        pub fn deinit(self: Request, gpa: std.mem.Allocator) void {
+            switch (self.method) {
                 .submit => |text| gpa.free(text),
-                .interrupt => {},
+                .attach, .detach, .interrupt => {},
             }
         }
     };
 };
 
-/// Where events of type `T` go. `send` takes ownership of the event and
+/// Where messages of type `T` go. `send` takes ownership of the message and
 /// returns true, or returns false when the receiver is gone or refused it, and
-/// then the sender frees the event.
+/// then the sender frees the message.
 pub fn Sink(comptime T: type) type {
     return struct {
         ctx: *anyopaque,
-        sendFn: *const fn (ctx: *anyopaque, event: T) bool,
+        sendFn: *const fn (ctx: *anyopaque, message: T) bool,
 
-        pub fn send(self: @This(), event: T) bool {
-            return self.sendFn(self.ctx, event);
+        pub fn send(self: @This(), message: T) bool {
+            return self.sendFn(self.ctx, message);
+        }
+
+        pub fn eql(self: @This(), other: @This()) bool {
+            return self.ctx == other.ctx and self.sendFn == other.sendFn;
         }
     };
 }
