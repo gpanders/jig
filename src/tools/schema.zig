@@ -7,6 +7,8 @@ const WriterError = std.Io.Writer.Error;
 
 pub const StringOptions = struct {
     description: []const u8,
+    min_length: ?i64 = null,
+    max_length: ?i64 = null,
 };
 
 pub const IntegerOptions = struct {
@@ -24,10 +26,25 @@ pub fn String(comptime options: StringOptions) type {
     return struct {
         value: []const u8 = "",
 
-        pub const expected = "a string";
+        pub const expected = "a string" ++ if (options.min_length != null and options.max_length != null)
+            std.fmt.comptimePrint(" of {d} to {d} character(s)", .{ options.min_length.?, options.max_length.? })
+        else if (options.min_length) |min|
+            std.fmt.comptimePrint(" of at least {d} character(s)", .{min})
+        else if (options.max_length) |max|
+            std.fmt.comptimePrint(" of at most {d} character(s)", .{max})
+        else
+            "";
 
         pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, parse_options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!@This() {
-            return .{ .value = try std.json.innerParse([]const u8, allocator, source, parse_options) };
+            const value = try std.json.innerParse([]const u8, allocator, source, parse_options);
+            if (options.min_length != null or options.max_length != null) {
+                // The JSON scanner rejects invalid UTF-8 and unpaired surrogates.
+                const length = std.unicode.utf8CountCodepoints(value) catch unreachable;
+                if (length < options.min_length orelse 0 or length > options.max_length orelse std.math.maxInt(i64)) {
+                    return error.LengthMismatch;
+                }
+            }
+            return .{ .value = value };
         }
 
         pub fn writeSchema(jw: *Stringify) WriterError!void {
@@ -165,6 +182,8 @@ fn writeConstraints(jw: *Stringify, comptime options: anytype) WriterError!void 
     try writeOption(jw, options, "min", "minimum");
     try writeOption(jw, options, "max", "maximum");
     try writeOption(jw, options, "min_items", "minItems");
+    try writeOption(jw, options, "min_length", "minLength");
+    try writeOption(jw, options, "max_length", "maxLength");
 }
 
 fn writeOption(jw: *Stringify, comptime options: anytype, comptime field: []const u8, comptime key: []const u8) WriterError!void {
@@ -174,6 +193,32 @@ fn writeOption(jw: *Stringify, comptime options: anytype, comptime field: []cons
     if (@field(options, field)) |value| {
         try jw.objectField(key);
         try jw.write(value);
+    }
+}
+
+const Limited = struct {
+    value: String(.{ .description = "d", .min_length = 2, .max_length = 3 }),
+};
+
+test "string length limits appear in the schema and the expected text" {
+    try std.testing.expectEqualStrings(
+        "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\",\"description\":\"d\",\"minLength\":2,\"maxLength\":3}},\"required\":[\"value\"]}",
+        schemaJson(Limited),
+    );
+    try std.testing.expectEqualStrings("a string of 2 to 3 character(s)", @FieldType(Limited, "value").expected);
+}
+
+test "string length limits count characters, not bytes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{ "\u{e9}\u{e9}", "\u{e9}\u{e9}\u{e9}" }) |value| {
+        const json = try std.fmt.allocPrint(arena, "{{\"value\":\"{s}\"}}", .{value});
+        try std.testing.expectEqualStrings(value, (try std.json.parseFromSliceLeaky(Limited, arena, json, .{})).value.value);
+    }
+    for ([_][]const u8{ "\u{e9}", "abcd" }) |value| {
+        const json = try std.fmt.allocPrint(arena, "{{\"value\":\"{s}\"}}", .{value});
+        try std.testing.expectError(error.LengthMismatch, std.json.parseFromSliceLeaky(Limited, arena, json, .{}));
     }
 }
 

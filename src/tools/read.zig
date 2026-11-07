@@ -6,9 +6,8 @@ pub const definition = .{
     .name = "read",
     .description =
     \\Read files. Each file is returned as a block: a <file path="PATH" start="A"
-    \\end="B"> line, then one line per source line formatted LINE:OFFSET| text, then
-    \\</file>. OFFSET is the 0-based byte offset of the first byte of that line;
-    \\pass it to edit as pos. start and end are 1-based inclusive line numbers.
+    \\end="B"> line, then one line per source line formatted LINE| text, then
+    \\</file>. start and end are 1-based inclusive line numbers.
     \\Output is capped at 2000 lines or 50 KB per call and then names the line to
     \\continue from and how many of the next files were not read. A line that
     \\cannot fit in one call is cut. A missing, unreadable or binary file gives
@@ -87,7 +86,6 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
         var file_lines: usize = 0;
         var last_emitted: i64 = first;
         var line: i64 = 1;
-        var offset: usize = 0;
         var ended = false;
         while (line <= last) : (line += 1) {
             const next = (peekLine(in) catch break) orelse {
@@ -96,7 +94,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
             };
             if (line >= first) {
                 const text = next.text;
-                const room = reserve(path, first, line, offset, args.files.items.len);
+                const room = reserve(path, first, line, args.files.items.len);
                 const used = out.items.len + body.items.len + room;
                 const full = lines == tools.max_output_lines or used + text.len > tools.max_output_bytes;
                 var end = text.len;
@@ -115,18 +113,18 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
                         end -= 1;
                     }
                 }
-                try body.print(arena, "{d}:{d}| {s}\n", .{ line, offset, text[0..end] });
+                try body.print(arena, "{d}| {s}\n", .{ line, text[0..end] });
                 lines += 1;
                 file_lines += 1;
                 last_emitted = line;
                 if (full) {
-                    _ = takeLine(in, next) catch 0;
+                    takeLine(in, next) catch {};
                     const more = line < last and if (in.peekByte()) |_| true else |_| false;
                     capped = .{ .path = path, .line = line + 1, .cut = line, .more = more };
                     break;
                 }
             }
-            offset += takeLine(in, next) catch break;
+            takeLine(in, next) catch break;
         }
         if (reader.err) |err| {
             try out.print(arena, "<file path=\"{s}\" error=\"{s}\"/>\n", .{ path, @errorName(err) });
@@ -166,9 +164,9 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
 }
 
 /// Room for one line prefix, the file tags and the cap hint.
-fn reserve(path: []const u8, first: i64, line: i64, offset: usize, files: usize) usize {
-    return std.fmt.count("{d}:{d}| \n<file path=\"{s}\" start=\"{d}\" end=\"{d}\">\n</file>\n" ++
-        "[output capped in {s}; line {d} was cut; continue with start={d}; the next {d} file(s) were not read]\n", .{ line, offset, path, first, line, path, line, line + 1, files });
+fn reserve(path: []const u8, first: i64, line: i64, files: usize) usize {
+    return std.fmt.count("{d}| \n<file path=\"{s}\" start=\"{d}\" end=\"{d}\">\n</file>\n" ++
+        "[output capped in {s}; line {d} was cut; continue with start={d}; the next {d} file(s) were not read]\n", .{ line, path, first, line, path, line, line + 1, files });
 }
 
 /// The path with the characters that end or break an attribute value replaced by XML entities.
@@ -206,21 +204,19 @@ fn peekLine(in: *std.Io.Reader) error{ReadFailed}!?Line {
     return if (rest.len == 0) null else .{ .text = rest, .newline = false };
 }
 
-/// Consumes a line from `peekLine` and returns its length in the file, newline included.
-fn takeLine(in: *std.Io.Reader, line: Line) error{ReadFailed}!usize {
+/// Consumes a line from `peekLine`, newline included.
+fn takeLine(in: *std.Io.Reader, line: Line) error{ReadFailed}!void {
     in.toss(line.text.len + @intFromBool(line.newline));
     if (line.newline) {
-        return line.text.len + 1;
+        return;
     }
-    const rest = try in.discardDelimiterExclusive('\n');
-    const newline = in.bufferedLen() > 0;
-    in.toss(@intFromBool(newline));
-    return line.text.len + rest + @intFromBool(newline);
+    _ = try in.discardDelimiterExclusive('\n');
+    in.toss(@intFromBool(in.bufferedLen() > 0));
 }
 
 const testing = std.testing;
 
-test "read returns one block with byte offsets" {
+test "read returns one block with line numbers and shows it expanded" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     const path = try dir.write("hello.txt", "one\ntwo\nthree\n");
@@ -230,31 +226,15 @@ test "read returns one block with byte offsets" {
     const expected = try std.fmt.allocPrint(
         dir.arena(),
         "<file path=\"{s}\" start=\"1\" end=\"3\">\n" ++
-            "1:0| one\n" ++
-            "2:4| two\n" ++
-            "3:8| three\n" ++
+            "1| one\n" ++
+            "2| two\n" ++
+            "3| three\n" ++
             "</file>\n",
         .{path},
     );
     try testing.expectEqualStrings(expected, result.text);
-    try testing.expectEqualStrings("1 file(s), 3 lines", try tools.content.plain(dir.arena(), result.collapsed));
-}
-
-test "the expanded read result shows line numbers without byte offsets" {
-    var dir = try tools.TestDir.init();
-    defer dir.deinit();
-    const path = try dir.write("hello.txt", "one\n12:3| two\n");
-
-    const result = dir.call("read", .{ .files = &.{.{ .path = path }} });
-    const expected = try std.fmt.allocPrint(
-        dir.arena(),
-        "<file path=\"{s}\" start=\"1\" end=\"2\">\n" ++
-            "1| one\n" ++
-            "2| 12:3| two\n" ++
-            "</file>\n",
-        .{path},
-    );
     try testing.expectEqualStrings(expected, try tools.content.plain(dir.arena(), result.expanded));
+    try testing.expectEqualStrings("1 file(s), 3 lines", try tools.content.plain(dir.arena(), result.collapsed));
 }
 
 test "read returns a line range" {
@@ -267,8 +247,8 @@ test "read returns a line range" {
     const expected = try std.fmt.allocPrint(
         dir.arena(),
         "<file path=\"{s}\" start=\"2\" end=\"3\">\n" ++
-            "2:2| bb\n" ++
-            "3:5| ccc\n" ++
+            "2| bb\n" ++
+            "3| ccc\n" ++
             "</file>\n",
         .{path},
     );
@@ -286,11 +266,11 @@ test "read returns several files in one call" {
     const expected = try std.fmt.allocPrint(
         dir.arena(),
         "<file path=\"{s}\" start=\"1\" end=\"2\">\n" ++
-            "1:0| alpha\n" ++
-            "2:6| beta\n" ++
+            "1| alpha\n" ++
+            "2| beta\n" ++
             "</file>\n" ++
             "<file path=\"{s}\" start=\"1\" end=\"1\">\n" ++
-            "1:0| gamma\n" ++
+            "1| gamma\n" ++
             "</file>\n",
         .{ first, second },
     );
@@ -298,18 +278,18 @@ test "read returns several files in one call" {
     try testing.expectEqualStrings("2 file(s), 3 lines", try tools.content.plain(dir.arena(), result.collapsed));
 }
 
-test "read offsets are byte offsets for multibyte text and a last line without newline" {
+test "read returns a last line without a newline" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
-    const path = try dir.write("u.txt", "h\u{e9}llo\nw\u{f6}rld");
+    const path = try dir.write("f.txt", "hello\nworld");
 
     const result = dir.call("read", .{ .files = &.{.{ .path = path }} });
     try testing.expect(!result.is_error);
     const expected = try std.fmt.allocPrint(
         dir.arena(),
         "<file path=\"{s}\" start=\"1\" end=\"2\">\n" ++
-            "1:0| h\u{e9}llo\n" ++
-            "2:7| w\u{f6}rld\n" ++
+            "1| hello\n" ++
+            "2| world\n" ++
             "</file>\n",
         .{path},
     );
@@ -328,7 +308,7 @@ test "read cap names the line to continue from" {
 
     const capped = dir.call("read", .{ .files = &.{.{ .path = path }} });
     try testing.expect(!capped.is_error);
-    const header = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" start=\"1\" end=\"2000\">\n1:0| L1\n", .{path});
+    const header = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" start=\"1\" end=\"2000\">\n1| L1\n", .{path});
     try testing.expect(std.mem.startsWith(u8, capped.text, header));
     const hint = try std.fmt.allocPrint(dir.arena(), "[output capped in {s}; continue with start=2001]\n", .{path});
     try testing.expect(std.mem.endsWith(u8, capped.text, hint));
@@ -353,7 +333,7 @@ test "read cuts a line longer than the output cap at a character boundary" {
     const result = dir.call("read", .{ .files = &.{.{ .path = path, .start = @as(u32, 2) }} });
     try testing.expect(!result.is_error);
     try testing.expect(result.text.len <= tools.max_output_bytes);
-    const header = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" start=\"2\" end=\"2\">\n2:2| x", .{path});
+    const header = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" start=\"2\" end=\"2\">\n2| x", .{path});
     try testing.expectStringStartsWith(result.text, header);
     const cut_line = result.text[header.len..std.mem.indexOf(u8, result.text, "\n</file>").?];
     try testing.expect(std.unicode.utf8ValidateSlice(cut_line));
@@ -445,7 +425,7 @@ test "read returns lines past the end of a file larger than the edit limit" {
     const path = try dir.path("big.txt");
 
     const result = dir.call("read", .{ .files = &.{.{ .path = path, .start = @as(u32, rows) }} });
-    const expected = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" start=\"{d}\" end=\"{d}\">\n{d}:{d}| {s}\n</file>\n", .{ path, rows, rows, rows, (rows - 1) * 1024, &row });
+    const expected = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" start=\"{d}\" end=\"{d}\">\n{d}| {s}\n</file>\n", .{ path, rows, rows, rows, &row });
     try testing.expectEqualStrings(expected, result.text);
 }
 
@@ -486,7 +466,7 @@ test "read keeps good files when one file is missing" {
     try testing.expect(!result.is_error);
     const error_block = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" error=\"FileNotFound\"/>\n", .{missing});
     try testing.expectStringStartsWith(result.text, error_block);
-    const good_block = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" start=\"1\" end=\"1\">\n1:0| ok\n</file>\n", .{good});
+    const good_block = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" start=\"1\" end=\"1\">\n1| ok\n</file>\n", .{good});
     try testing.expect(std.mem.indexOf(u8, result.text, good_block) != null);
     try testing.expectEqualStrings("1 file(s), 1 lines", try tools.content.plain(dir.arena(), result.collapsed));
 }
@@ -524,31 +504,6 @@ pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.
     const line = try std.fmt.allocPrint(arena, "{d} file(s), {d} lines", .{ output.details.files, output.details.lines });
     return .{
         .collapsed = try tools.content.text(arena, line),
-        .expanded = try tools.content.text(arena, try withoutOffsets(arena, output.text)),
+        .expanded = try tools.content.text(arena, output.text),
     };
-}
-
-/// The text with the byte offset left out of each `LINE:OFFSET|` prefix.
-fn withoutOffsets(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
-    var out: std.ArrayList(u8) = try .initCapacity(arena, text.len);
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    var first = true;
-    while (lines.next()) |line| : (first = false) {
-        if (!first) {
-            out.appendAssumeCapacity('\n');
-        }
-        const bar = std.mem.indexOfScalar(u8, line, '|') orelse line.len;
-        const colon = std.mem.indexOfScalar(u8, line[0..bar], ':') orelse bar;
-        if (bar < line.len and isNumber(line[0..colon]) and isNumber(line[@min(colon + 1, bar)..bar])) {
-            out.appendSliceAssumeCapacity(line[0..colon]);
-            out.appendSliceAssumeCapacity(line[bar..]);
-        } else {
-            out.appendSliceAssumeCapacity(line);
-        }
-    }
-    return out.items;
-}
-
-fn isNumber(text: []const u8) bool {
-    return text.len > 0 and std.mem.indexOfNone(u8, text, "0123456789") == null;
 }

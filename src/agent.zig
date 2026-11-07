@@ -744,7 +744,7 @@ test "invalid UTF-8 in a tool result reaches the model and the UI as U+FFFD" {
     try testing.expect(std.unicode.utf8ValidateSlice(shown));
     try testing.expect(std.mem.indexOf(u8, shown, "1| caf\u{fffd}\n") != null);
     try testing.expect(std.unicode.utf8ValidateSlice(sent));
-    try testing.expect(std.mem.indexOf(u8, sent, "1:0| caf\u{fffd}\n") != null);
+    try testing.expect(std.mem.indexOf(u8, sent, "1| caf\u{fffd}\n") != null);
 }
 
 test "a failed tool call is a result for the model, not the end of the run" {

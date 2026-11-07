@@ -329,6 +329,7 @@ test "bad calls are error results" {
         .{ "read", "{\"files\":[{\"path\":\"a\"},{\"path\":\"b\",\"start\":0}]}", "invalid arguments for read: files[1].start must be an integer of at least 1" },
         .{ "write", "{\"path\":\"a.txt\"}", "invalid arguments for write: missing content" },
         .{ "write", "{\"path\":5,\"content\":\"x\"}", "invalid arguments for write: path must be a string" },
+        .{ "edit", "{\"path\":\"a\",\"edits\":[{\"old\":\"\",\"new\":\"x\"}]}", "invalid arguments for edit: edits[0].old must be a string of at least 1 character(s)" },
         .{ "bash", "{\"command\":\"true\",\"timeout\":1801,\"cwd\":\".\"}", "invalid arguments for bash: timeout must be an integer from 1 to 1800" },
     };
     for (calls) |call| {
@@ -348,10 +349,10 @@ test "read, write and edit accept paths relative to the working directory" {
 
     const read_back = dir.call("read", .{ .files = &.{.{ .path = relative }} });
     try testing.expect(!read_back.is_error);
-    try testing.expect(std.mem.indexOf(u8, read_back.text, "1:0| abc") != null);
+    try testing.expect(std.mem.indexOf(u8, read_back.text, "1| abc") != null);
 
-    const changes = &.{.{ .pos = @as(i64, 0), .old = "a", .new = "A" }};
-    const edited = dir.call("edit", .{ .path = relative, .changes = changes });
+    const edits = &.{.{ .old = "a", .new = "A" }};
+    const edited = dir.call("edit", .{ .path = relative, .edits = edits });
     try testing.expect(!edited.is_error);
     try testing.expectEqualStrings("Abc", try dir.read("rel.txt"));
 }
@@ -365,7 +366,7 @@ test "write and edit replace a file in one step and keep its permissions and a s
     try dir.tmp.dir.symLink(io, "f.txt", "link.txt", .{});
     const link = try dir.path("link.txt");
 
-    const changes = &.{.{ .pos = @as(i64, 0), .old = "old", .new = "mid" }};
+    const edits = &.{.{ .old = "old", .new = "mid" }};
     const calls = [_][2][]const u8{ .{ "edit", "mid" }, .{ "write", "new" } };
     for (calls) |entry| {
         const before = try dir.tmp.dir.openFile(io, "f.txt", .{});
@@ -374,7 +375,7 @@ test "write and edit replace a file in one step and keep its permissions and a s
         const old_len = try before.readPositional(io, &.{&old}, 0);
 
         const result = if (std.mem.eql(u8, entry[0], "edit"))
-            dir.call("edit", .{ .path = link, .changes = changes })
+            dir.call("edit", .{ .path = link, .edits = edits })
         else
             dir.call("write", .{ .path = link, .content = "new" });
         try testing.expect(!result.is_error);
@@ -425,7 +426,7 @@ test "each tool's call line names the tool and sums up its arguments" {
     const calls = [_][3][]const u8{
         .{ "read", "{\"files\":[{\"path\":\"a.txt\",\"start\":2,\"end\":3},{\"path\":\"b.txt\"}]}", "read a.txt:2-3, b.txt" },
         .{ "write", "{\"path\":\"a.txt\",\"content\":\"SECRET\"}", "write a.txt" },
-        .{ "edit", "{\"path\":\"a.txt\",\"changes\":[{\"pos\":0,\"old\":\"a\",\"new\":\"b\"}]}", "edit a.txt (1 change(s))" },
+        .{ "edit", "{\"path\":\"a.txt\",\"edits\":[{\"old\":\"a\",\"new\":\"b\"}]}", "edit a.txt (1 edit(s))" },
         .{ "bash", "{\"command\":\"echo hi\",\"timeout\":10,\"cwd\":\".\"}", "bash echo hi (.)" },
     };
     for (calls) |call| {
