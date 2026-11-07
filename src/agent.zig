@@ -194,7 +194,9 @@ pub const Agent = struct {
 
     fn runnerMain(self: *Agent) void {
         while (self.prompts.getOneUncancelable(self.io)) |prompt| {
-            self.runInner(prompt) catch |err| self.sendNotice(.err, @errorName(err));
+            self.runInner(prompt) catch |err| switch (err) {
+                error.OutOfMemory => self.sendNotice(.err, "out of memory"),
+            };
             self.events.putOneUncancelable(self.io, .done) catch unreachable;
         } else |_| {}
     }
