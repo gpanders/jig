@@ -64,24 +64,57 @@ pub const Editor = struct {
             return self.backspace();
         }
 
-        if (key.matches(vaxis.Key.delete, .{})) {
+        if (key.matches(vaxis.Key.delete, .{}) or key.matches('d', .{ .ctrl = true })) {
             return self.delete();
         }
 
-        if (key.matches(vaxis.Key.left, .{})) {
+        if (key.matches(vaxis.Key.left, .{}) or key.matches('b', .{ .ctrl = true })) {
             return self.left();
         }
 
-        if (key.matches(vaxis.Key.right, .{})) {
+        if (key.matches(vaxis.Key.right, .{}) or key.matches('f', .{ .ctrl = true })) {
             return self.right();
         }
 
-        if (key.matches(vaxis.Key.home, .{})) {
+        if (key.matches(vaxis.Key.home, .{}) or key.matches('a', .{ .ctrl = true })) {
             return self.home(arena, width);
         }
 
-        if (key.matches(vaxis.Key.end, .{})) {
+        if (key.matches(vaxis.Key.end, .{}) or key.matches('e', .{ .ctrl = true })) {
             return self.endOfLine(arena, width);
+        }
+
+        if (key.matches('b', .{ .alt = true }) or key.matches(vaxis.Key.left, .{ .alt = true })) {
+            self.cursor = wordStart(self.text.items, self.cursor);
+            return self.leavePaste(false);
+        }
+
+        if (key.matches('f', .{ .alt = true }) or key.matches(vaxis.Key.right, .{ .alt = true })) {
+            self.cursor = wordEnd(self.text.items, self.cursor);
+            return self.leavePaste(true);
+        }
+
+        if (key.matches(vaxis.Key.backspace, .{ .alt = true })) {
+            return self.deleteRange(wordStart(self.text.items, self.cursor), self.cursor);
+        }
+
+        if (key.matches('w', .{ .ctrl = true })) {
+            return self.deleteRange(spacedWordStart(self.text.items, self.cursor), self.cursor);
+        }
+
+        if (key.matches('d', .{ .alt = true })) {
+            return self.deleteRange(self.cursor, wordEnd(self.text.items, self.cursor));
+        }
+
+        if (key.matches('u', .{ .ctrl = true })) {
+            const start = lineStart(self.text.items, self.cursor);
+            return self.deleteRange(if (start == self.cursor) self.cursor -| 1 else start, self.cursor);
+        }
+
+        if (key.matches('k', .{ .ctrl = true })) {
+            const end = lineEnd(self.text.items, self.cursor);
+            const joined = end == self.cursor and end < self.text.items.len;
+            return self.deleteRange(self.cursor, if (joined) end + 1 else end);
         }
 
         if (key.matches(vaxis.Key.up, .{})) {
@@ -181,22 +214,21 @@ pub const Editor = struct {
         return null;
     }
 
-    fn pasteEndingAt(self: *const Editor, offset: usize) ?Paste {
-        for (self.pastes.items) |paste| {
-            if (offset >= paste.label.len and std.mem.endsWith(u8, self.text.items[0..offset], paste.label)) {
-                return paste;
-            }
-        }
-        return null;
-    }
-
-    fn dropPaste(self: *Editor, paste: Paste) void {
-        for (self.pastes.items, 0..) |item, index| {
-            if (item.id == paste.id) {
-                self.gpa.free(item.label);
-                self.gpa.free(item.content);
+    /// Deletes the bytes from `start` to `end`, widened to whole markers, and moves
+    /// the cursor to the start. Drops each paste whose marker is gone.
+    fn deleteRange(self: *Editor, start: usize, end: usize) void {
+        const from = if (self.markerAround(start)) |marker| marker.start else start;
+        const to = if (self.markerAround(end)) |marker| marker.end else end;
+        self.text.replaceRangeAssumeCapacity(from, to - from, &.{});
+        self.cursor = from;
+        var index = self.pastes.items.len;
+        while (index > 0) {
+            index -= 1;
+            const paste = self.pastes.items[index];
+            if (std.mem.indexOf(u8, self.text.items, paste.label) == null) {
+                self.gpa.free(paste.label);
+                self.gpa.free(paste.content);
                 _ = self.pastes.orderedRemove(index);
-                return;
             }
         }
     }
@@ -232,48 +264,21 @@ pub const Editor = struct {
     }
 
     pub fn backspace(self: *Editor) void {
-        if (self.cursor == 0) {
-            return;
-        }
-        if (self.pasteEndingAt(self.cursor)) |paste| {
-            const start = self.cursor - paste.label.len;
-            self.text.replaceRange(self.gpa, start, paste.label.len, &.{}) catch return;
-            self.dropPaste(paste);
-            self.cursor = start;
-            return;
-        }
-        const start = previousBoundary(self.text.items, self.cursor);
-        self.text.replaceRange(self.gpa, start, self.cursor - start, &.{}) catch return;
-        self.cursor = start;
+        self.deleteRange(previousBoundary(self.text.items, self.cursor), self.cursor);
     }
 
     pub fn delete(self: *Editor) void {
-        if (self.cursor >= self.text.items.len) {
-            return;
-        }
-        if (self.pasteStartingAt(self.cursor)) |paste| {
-            self.text.replaceRange(self.gpa, self.cursor, paste.label.len, &.{}) catch return;
-            self.dropPaste(paste);
-            return;
-        }
-        const limit = nextBoundary(self.text.items, self.cursor);
-        self.text.replaceRange(self.gpa, self.cursor, limit - self.cursor, &.{}) catch return;
+        self.deleteRange(self.cursor, nextBoundary(self.text.items, self.cursor));
     }
 
     pub fn left(self: *Editor) void {
-        if (self.pasteEndingAt(self.cursor)) |paste| {
-            self.cursor -= paste.label.len;
-            return;
-        }
         self.cursor = previousBoundary(self.text.items, self.cursor);
+        self.leavePaste(false);
     }
 
     pub fn right(self: *Editor) void {
-        if (self.pasteStartingAt(self.cursor)) |paste| {
-            self.cursor += paste.label.len;
-            return;
-        }
         self.cursor = nextBoundary(self.text.items, self.cursor);
+        self.leavePaste(true);
     }
 
     pub fn home(self: *Editor, arena: std.mem.Allocator, width: usize) !void {
@@ -305,17 +310,25 @@ pub const Editor = struct {
 
     /// Moves a cursor inside a live paste label to the label's end, or to its start when not `forward`.
     fn leavePaste(self: *Editor, forward: bool) void {
+        const marker = self.markerAround(self.cursor) orelse return;
+        self.cursor = if (forward) marker.end else marker.start;
+    }
+
+    const Range = struct { start: usize, end: usize };
+
+    /// The live paste label that has `offset` strictly inside it.
+    fn markerAround(self: *const Editor, offset: usize) ?Range {
         const text = self.text.items;
         for (self.pastes.items) |paste| {
             var start = std.mem.indexOf(u8, text, paste.label);
             while (start) |index| : (start = std.mem.indexOfPos(u8, text, index + 1, paste.label)) {
                 const end = index + paste.label.len;
-                if (self.cursor > index and self.cursor < end) {
-                    self.cursor = if (forward) end else index;
-                    return;
+                if (offset > index and offset < end) {
+                    return .{ .start = index, .end = end };
                 }
             }
         }
+        return null;
     }
 
     /// Wrapped rows of the buffer at `width` columns.
@@ -430,6 +443,56 @@ fn rowEnd(text: []const u8, start: usize, width: usize, method: vaxis.gwidth.Met
     return offset;
 }
 
+/// Readline word characters. Every non-ASCII byte counts as part of a word.
+fn isWordByte(byte: u8) bool {
+    return byte == '_' or byte >= 0x80 or std.ascii.isAlphanumeric(byte);
+}
+
+/// Start of the word before `from`, as readline's backward-word finds it.
+fn wordStart(text: []const u8, from: usize) usize {
+    var index = from;
+    while (index > 0 and !isWordByte(text[index - 1])) : (index -= 1) {}
+    while (index > 0 and isWordByte(text[index - 1])) : (index -= 1) {}
+    return alignToGrapheme(text, index, false);
+}
+
+/// End of the word after `from`, as readline's forward-word finds it.
+fn wordEnd(text: []const u8, from: usize) usize {
+    var index = from;
+    while (index < text.len and !isWordByte(text[index])) : (index += 1) {}
+    while (index < text.len and isWordByte(text[index])) : (index += 1) {}
+    return alignToGrapheme(text, index, true);
+}
+
+/// Start of the whitespace-delimited word before `from`, as readline's unix-word-rubout finds it.
+fn spacedWordStart(text: []const u8, from: usize) usize {
+    var index = from;
+    while (index > 0 and std.ascii.isWhitespace(text[index - 1])) : (index -= 1) {}
+    while (index > 0 and !std.ascii.isWhitespace(text[index - 1])) : (index -= 1) {}
+    return alignToGrapheme(text, index, false);
+}
+
+/// Moves `offset` to the start of the grapheme that contains it, or to its end when `forward`.
+fn alignToGrapheme(text: []const u8, offset: usize, forward: bool) usize {
+    var iter = vaxis.unicode.graphemeIterator(text);
+    while (iter.next()) |grapheme| {
+        const end = grapheme.start + grapheme.len;
+        if (offset < end) {
+            return if (forward and offset > grapheme.start) end else grapheme.start;
+        }
+    }
+    return text.len;
+}
+
+fn lineStart(text: []const u8, from: usize) usize {
+    const newline = std.mem.lastIndexOfScalar(u8, text[0..from], '\n') orelse return 0;
+    return newline + 1;
+}
+
+fn lineEnd(text: []const u8, from: usize) usize {
+    return std.mem.indexOfScalarPos(u8, text, from, '\n') orelse text.len;
+}
+
 fn previousBoundary(text: []const u8, from: usize) usize {
     if (from == 0) {
         return 0;
@@ -499,6 +562,160 @@ test "arrow keys move by grapheme" {
     editor.left();
     editor.left();
     try testing.expectEqual(@as(usize, 0), editor.cursor);
+}
+
+fn press(editor: *Editor, codepoint: u21, mods: vaxis.Key.Modifiers) !void {
+    try editor.handleKey(.{ .codepoint = codepoint, .mods = mods }, 80);
+}
+
+test "alt+b and alt+f move by word, as do alt+left and alt+right" {
+    var editor = Editor.init(testing.allocator);
+    defer editor.deinit();
+    try editor.insert("foo bar_baz, qux");
+
+    try press(&editor, 'b', .{ .alt = true });
+    try testing.expectEqual(@as(usize, 13), editor.cursor);
+    try press(&editor, vaxis.Key.left, .{ .alt = true });
+    try testing.expectEqual(@as(usize, 4), editor.cursor);
+    try press(&editor, 'f', .{ .alt = true });
+    try testing.expectEqual(@as(usize, 11), editor.cursor);
+    try press(&editor, vaxis.Key.right, .{ .alt = true });
+    try testing.expectEqual(@as(usize, 16), editor.cursor);
+}
+
+test "word keys never split a grapheme" {
+    var editor = Editor.init(testing.allocator);
+    defer editor.deinit();
+    try editor.insert("a #\u{fe0f}\u{20e3}");
+
+    try press(&editor, 'b', .{ .alt = true });
+    try testing.expectEqual(@as(usize, 2), editor.cursor);
+    try press(&editor, 'd', .{ .alt = true });
+    try testing.expectEqualStrings("a ", editor.slice());
+
+    try editor.insert("#\u{fe0f}\u{20e3}");
+    try press(&editor, vaxis.Key.backspace, .{ .alt = true });
+    try testing.expectEqualStrings("a ", editor.slice());
+}
+
+test "word and line keys change nothing at the buffer edges" {
+    var editor = Editor.init(testing.allocator);
+    defer editor.deinit();
+    try editor.insert("ab");
+
+    try press(&editor, 'f', .{ .alt = true });
+    try press(&editor, 'd', .{ .alt = true });
+    try press(&editor, 'k', .{ .ctrl = true });
+    try testing.expectEqualStrings("ab", editor.slice());
+    try testing.expectEqual(@as(usize, 2), editor.cursor);
+
+    editor.cursor = 0;
+    try press(&editor, 'b', .{ .alt = true });
+    try press(&editor, 'u', .{ .ctrl = true });
+    try press(&editor, 'w', .{ .ctrl = true });
+    try testing.expectEqualStrings("ab", editor.slice());
+    try testing.expectEqual(@as(usize, 0), editor.cursor);
+}
+
+test "ctrl+a, ctrl+e, ctrl+b, ctrl+f and ctrl+d act as home, end, left, right and delete" {
+    var editor = Editor.init(testing.allocator);
+    defer editor.deinit();
+    try editor.insert("abc");
+
+    try press(&editor, 'a', .{ .ctrl = true });
+    try testing.expectEqual(@as(usize, 0), editor.cursor);
+    try press(&editor, 'f', .{ .ctrl = true });
+    try testing.expectEqual(@as(usize, 1), editor.cursor);
+    try press(&editor, 'd', .{ .ctrl = true });
+    try testing.expectEqualStrings("ac", editor.slice());
+    try press(&editor, 'e', .{ .ctrl = true });
+    try testing.expectEqual(@as(usize, 2), editor.cursor);
+    try press(&editor, 'b', .{ .ctrl = true });
+    try testing.expectEqual(@as(usize, 1), editor.cursor);
+}
+
+test "ctrl+w deletes back to a space, alt+backspace and alt+d delete a word" {
+    var editor = Editor.init(testing.allocator);
+    defer editor.deinit();
+
+    try editor.insert("foo bar.baz ");
+    try press(&editor, 'w', .{ .ctrl = true });
+    try testing.expectEqualStrings("foo ", editor.slice());
+
+    try editor.insert("bar.baz");
+    try press(&editor, vaxis.Key.backspace, .{ .alt = true });
+    try testing.expectEqualStrings("foo bar.", editor.slice());
+    try testing.expectEqual(@as(usize, 8), editor.cursor);
+
+    editor.cursor = 3;
+    try press(&editor, 'd', .{ .alt = true });
+    try testing.expectEqualStrings("foo.", editor.slice());
+    try testing.expectEqual(@as(usize, 3), editor.cursor);
+}
+
+test "ctrl+k and ctrl+u delete to the line edge, and join lines at the edge" {
+    var editor = Editor.init(testing.allocator);
+    defer editor.deinit();
+    try editor.insert("one\ntwo three\nfour");
+
+    editor.cursor = 8;
+    try press(&editor, 'k', .{ .ctrl = true });
+    try testing.expectEqualStrings("one\ntwo \nfour", editor.slice());
+    try press(&editor, 'k', .{ .ctrl = true });
+    try testing.expectEqualStrings("one\ntwo four", editor.slice());
+    try testing.expectEqual(@as(usize, 8), editor.cursor);
+
+    try press(&editor, 'u', .{ .ctrl = true });
+    try testing.expectEqualStrings("one\nfour", editor.slice());
+    try testing.expectEqual(@as(usize, 4), editor.cursor);
+    try press(&editor, 'u', .{ .ctrl = true });
+    try testing.expectEqualStrings("onefour", editor.slice());
+    try testing.expectEqual(@as(usize, 3), editor.cursor);
+}
+
+test "word and line keys treat a marker as one word" {
+    var editor = Editor.init(testing.allocator);
+    defer editor.deinit();
+    try editor.insert("ab ");
+    try editor.insertPaste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk");
+    try editor.insert(" cd");
+    const marker_end = editor.slice().len - 3;
+
+    try press(&editor, 'b', .{ .alt = true });
+    try press(&editor, 'b', .{ .alt = true });
+    try testing.expectEqual(@as(usize, 3), editor.cursor);
+    try press(&editor, 'f', .{ .alt = true });
+    try testing.expectEqual(marker_end, editor.cursor);
+
+    try press(&editor, 'w', .{ .ctrl = true });
+    try testing.expectEqualStrings("ab  cd", editor.slice());
+    try testing.expectEqual(@as(usize, 0), editor.pasteCount());
+
+    try editor.insertPaste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk");
+    editor.cursor = 3;
+    try press(&editor, 'd', .{ .alt = true });
+    try testing.expectEqualStrings("ab  cd", editor.slice());
+    try testing.expectEqual(@as(usize, 0), editor.pasteCount());
+
+    try editor.insertPaste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk");
+    try press(&editor, 'u', .{ .ctrl = true });
+    try testing.expectEqualStrings(" cd", editor.slice());
+    try testing.expectEqual(@as(usize, 0), editor.pasteCount());
+}
+
+test "a deletion next to a marker keeps its paste" {
+    var editor = Editor.init(testing.allocator);
+    defer editor.deinit();
+    try editor.insertPaste("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk");
+    try editor.insert(" cd");
+
+    try press(&editor, 'w', .{ .ctrl = true });
+    editor.backspace();
+    try testing.expectEqual(@as(usize, 1), editor.pasteCount());
+
+    const taken = try editor.take();
+    defer testing.allocator.free(taken);
+    try testing.expectEqualStrings("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk", taken);
 }
 
 test "home and end move within the wrapped row" {
