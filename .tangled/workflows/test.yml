@@ -1,6 +1,8 @@
 engine: cloudflare
 when:
-  - event: [push, manual]
+  - event:
+      - push
+      - manual
     branch: master
 dependencies:
   - ca-certificates
@@ -12,7 +14,8 @@ steps:
     command: sh .tangled/install-zig.sh
   - name: Test
     command: zig build test --summary line
+runs_on: standard-2
+cache: true
 treadle:
   cloudflare:
-    instance: standard-2
     timeout: 20m
