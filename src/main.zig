@@ -1,6 +1,7 @@
 const std = @import("std");
 
 const agent = @import("agent.zig");
+const models = @import("models.zig");
 const Provider = @import("provider.zig").Provider;
 const providers = @import("providers.zig");
 const tui = @import("tui.zig");
@@ -18,7 +19,7 @@ pub const ConfigError = error{ MissingModel, UnknownModel, MissingAccountId, Mis
 
 /// Parses the command line and the environment. Returns the model and how to
 /// reach it, or an error whose text names the problem.
-pub fn configure(args: []const [:0]const u8, env: std.process.Environ.Map) ConfigError!Model {
+pub fn configure(args: []const [:0]const u8, env: std.process.Environ.Map) ConfigError!Config {
     var name: []const u8 = "deepseek-v4.1-flash";
     var index: usize = 1;
     while (index < args.len) : (index += 1) {
@@ -30,24 +31,22 @@ pub fn configure(args: []const [:0]const u8, env: std.process.Environ.Map) Confi
             index += 1;
         }
     }
-    if (std.mem.eql(u8, name, "fake")) {
-        return .{ .name = name, .kind = .fake };
-    }
-    if (!std.mem.eql(u8, name, "deepseek-v4.1-flash")) {
-        return error.UnknownModel;
-    }
-    return .{ .name = name, .kind = .{ .workers_ai = .{
-        .id = "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
-        .account_id = env.get("CLOUDFLARE_ACCOUNT_ID") orelse return error.MissingAccountId,
-        .token = env.get("CLOUDFLARE_API_TOKEN") orelse env.get("CLOUDFLARE_AUTH_TOKEN") orelse return error.MissingApiToken,
-    } } };
+    const model = models.find(name) orelse return error.UnknownModel;
+    return .{ .model = model, .access = switch (model.provider) {
+        .fake => .fake,
+        .workers_ai => .{ .workers_ai = .{
+            .account_id = env.get("CLOUDFLARE_ACCOUNT_ID") orelse return error.MissingAccountId,
+            .token = env.get("CLOUDFLARE_API_TOKEN") orelse env.get("CLOUDFLARE_AUTH_TOKEN") orelse return error.MissingApiToken,
+        } },
+    } };
 }
 
-pub const Model = struct {
-    name: []const u8,
-    kind: union(enum) {
+pub const Config = struct {
+    model: *const models.Entry,
+    /// What the provider of the model needs.
+    access: union(models.Provider) {
+        workers_ai: struct { account_id: []const u8, token: []const u8 },
         fake,
-        workers_ai: struct { id: []const u8, account_id: []const u8, token: []const u8 },
     },
 };
 
@@ -68,10 +67,10 @@ pub fn main(init: std.process.Init) !void {
     const cwd = cwd_buffer[0..cwd_length];
 
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
-    const model = configure(argv, init.environ_map.*) catch |err| {
+    const config = configure(argv, init.environ_map.*) catch |err| {
         const text = switch (err) {
             error.MissingModel => "--model needs a NAME",
-            error.UnknownModel => "unknown model; known models: deepseek-v4.1-flash, fake",
+            error.UnknownModel => "unknown model; known models: " ++ models.names,
             error.MissingAccountId => "CLOUDFLARE_ACCOUNT_ID is not set",
             error.MissingApiToken => "CLOUDFLARE_API_TOKEN (or CLOUDFLARE_AUTH_TOKEN) is not set",
         };
@@ -82,22 +81,22 @@ pub fn main(init: std.process.Init) !void {
     const prompt = try std.fmt.allocPrint(gpa, "{s}Working directory: {s}", .{ system_prompt, cwd });
     defer gpa.free(prompt);
 
-    switch (model.kind) {
+    switch (config.access) {
         .workers_ai => |workers_ai| {
             const url = try std.fmt.allocPrint(gpa, "https://api.cloudflare.com/client/v4/accounts/{s}/ai/v1/chat/completions", .{workers_ai.account_id});
             defer gpa.free(url);
-            var client: providers.chat_completions.ChatCompletions = try .init(gpa, io, .{ .url = url, .token = workers_ai.token, .model = workers_ai.id });
+            var client: providers.chat_completions.ChatCompletions = try .init(gpa, io, .{ .url = url, .token = workers_ai.token, .model = config.model.id });
             defer client.deinit();
-            try runAgent(init, model.name, client.asProvider(), cwd, prompt);
+            try runAgent(init, config.model, client.asProvider(), cwd, prompt);
         },
         .fake => {
             var fake: providers.fake.Fake = .{ .io = io, .cwd = cwd };
-            try runAgent(init, model.name, fake.asProvider(), cwd, prompt);
+            try runAgent(init, config.model, fake.asProvider(), cwd, prompt);
         },
     }
 }
 
-fn runAgent(init: std.process.Init, model: []const u8, provider: Provider, cwd: []const u8, system: []const u8) !void {
+fn runAgent(init: std.process.Init, model: *const models.Entry, provider: Provider, cwd: []const u8, system: []const u8) !void {
     const core = try agent.Agent.init(init.gpa, init.io, .{
         .environ = init.minimal.environ,
         .provider = provider,
@@ -124,6 +123,7 @@ test {
     _ = @import("agent.zig");
     _ = @import("content.zig");
     _ = @import("editor.zig");
+    _ = @import("models.zig");
     _ = @import("protocol.zig");
     _ = @import("provider.zig");
     _ = @import("providers.zig");
@@ -166,9 +166,9 @@ test "an unknown model is reported" {
 test "fake needs no credentials" {
     var map = try environment(testing.allocator, &.{});
     defer map.deinit();
-    const model = try configure(&.{ "jig", "--model", "fake" }, map);
-    try testing.expectEqualStrings("fake", model.name);
-    try testing.expect(model.kind == .fake);
+    const config = try configure(&.{ "jig", "--model", "fake" }, map);
+    try testing.expectEqualStrings("fake", config.model.name);
+    try testing.expect(config.access == .fake);
 }
 
 test "a real model needs the account id and a token" {
@@ -185,10 +185,10 @@ test "a real model needs the account id and a token" {
         .{ "CLOUDFLARE_AUTH_TOKEN", "t" },
     });
     defer full.deinit();
-    const model = try configure(&.{ "jig", "--model", "deepseek-v4.1-flash" }, full);
-    try testing.expectEqualStrings("deepseek-v4.1-flash", model.name);
-    const workers_ai = model.kind.workers_ai;
-    try testing.expectEqualStrings("@cf/deepseek-ai/deepseek-v4.1-flash-1017", workers_ai.id);
+    const config = try configure(&.{ "jig", "--model", "deepseek-v4.1-flash" }, full);
+    try testing.expectEqualStrings("deepseek-v4.1-flash", config.model.name);
+    try testing.expectEqualStrings("@cf/deepseek-ai/deepseek-v4.1-flash-1017", config.model.id);
+    const workers_ai = config.access.workers_ai;
     try testing.expectEqualStrings("1", workers_ai.account_id);
     try testing.expectEqualStrings("t", workers_ai.token);
 }
@@ -200,7 +200,7 @@ test "the API token wins over the auth token" {
         .{ "CLOUDFLARE_AUTH_TOKEN", "auth" },
     });
     defer map.deinit();
-    try testing.expectEqualStrings("api", (try configure(&.{"jig"}, map)).kind.workers_ai.token);
+    try testing.expectEqualStrings("api", (try configure(&.{"jig"}, map)).access.workers_ai.token);
 }
 
 test "the tools prompt shows every tool call as done and then the answer" {
@@ -215,7 +215,7 @@ test "the tools prompt shows every tool call as done and then the answer" {
         .environ = testing.environ,
         .provider = fake.asProvider(),
         .system_prompt = "system",
-        .model = "fake",
+        .model = models.find("fake").?,
         .cwd = dir.root,
     });
     defer core.deinit();

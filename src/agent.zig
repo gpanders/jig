@@ -1,6 +1,7 @@
 const std = @import("std");
 
 const provider = @import("provider.zig");
+const models = @import("models.zig");
 const tools = @import("tools.zig");
 const Abort = @import("abort.zig").Abort;
 const protocol = @import("protocol.zig");
@@ -30,7 +31,7 @@ pub const Agent = struct {
     environ: std.process.Environ,
     provider: provider.Provider,
     system_prompt: []const u8,
-    model: []const u8,
+    model: *const models.Entry,
     cwd: []const u8,
     /// Only the runner uses it.
     history: std.ArrayList(Message) = .empty,
@@ -64,8 +65,7 @@ pub const Agent = struct {
         environ: std.process.Environ,
         provider: provider.Provider,
         system_prompt: []const u8,
-        /// The model name that a UI shows.
-        model: []const u8,
+        model: *const models.Entry,
         cwd: []const u8,
     };
 
@@ -384,7 +384,7 @@ const Owner = struct {
     /// the attach must still get its answer.
     fn session(self: *Owner) protocol.core.Session {
         const gpa = self.agent.gpa;
-        const model = gpa.dupe(u8, self.agent.model) catch return .{ .model = "", .cwd = "" };
+        const model = gpa.dupe(u8, self.agent.model.name) catch return .{ .model = "", .cwd = "" };
         const cwd = gpa.dupe(u8, self.agent.cwd) catch {
             gpa.free(model);
             return .{ .model = "", .cwd = "" };
@@ -553,8 +553,10 @@ const Scripted = helpers.Scripted;
 const EventLog = helpers.EventLog(protocol.core.Message);
 const toolCall = helpers.toolCall;
 
+const test_model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = .fake, .max_output = 0 };
+
 fn testOptions(streamer: provider.Provider) Agent.Options {
-    return .{ .environ = testing.environ, .provider = streamer, .system_prompt = "system", .model = "model", .cwd = "/work" };
+    return .{ .environ = testing.environ, .provider = streamer, .system_prompt = "system", .model = &test_model, .cwd = "/work" };
 }
 
 /// A started agent with a scripted provider and an attached message log. Do
