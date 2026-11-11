@@ -8,7 +8,9 @@ const vxfw = vaxis.vxfw;
 
 const chrome = @import("chrome.zig");
 const editors = @import("../editor.zig");
+const footer_view = @import("footer.zig");
 const prompt_view = @import("prompt.zig");
+const protocol = @import("../protocol.zig");
 const transcript_view = @import("transcript.zig");
 const transcripts = @import("../transcript.zig");
 
@@ -35,6 +37,8 @@ pub const View = struct {
     queued: []const []const u8 = &.{},
     model: []const u8 = "",
     cwd: []const u8 = "",
+    /// The last usage report. Null until a request reported usage.
+    usage: ?protocol.core.UsageReport = null,
 
     /// A scroll large enough to run past the last item, so that a last item
     /// taller than the viewport shows its bottom instead of its top.
@@ -131,30 +135,55 @@ pub const View = struct {
         return surface;
     }
 
-    /// `MODEL · CWD` on the left, the interrupt hint on the right.
+    /// `MODEL · CWD` on the left. On the right the session usage, how full
+    /// the context is, and the interrupt hint.
     fn footer(self: *View, ctx: vxfw.DrawContext, width: u16) std.mem.Allocator.Error!vxfw.Surface {
-        const left: *vxfw.Text = try ctx.arena.create(vxfw.Text);
-        left.* = .{
-            .text = try std.fmt.allocPrint(ctx.arena, "{s} · {s}", .{ self.model, self.cwd }),
-            .softwrap = false,
-            .overflow = .clip,
-            .width_basis = .parent,
-        };
-        const hint = "esc to interrupt";
-        const right: *vxfw.Text = try ctx.arena.create(vxfw.Text);
-        right.* = .{
-            // A hint that would take the whole row is left out, like the prompt
-            // text it would hide.
-            .text = if (self.working and ctx.stringWidth(hint) < width) hint else "",
-            .softwrap = false,
-            .width_basis = .longest_line,
-        };
-        const items = try ctx.arena.alloc(vxfw.FlexItem, 2);
+        const gap = "  ";
+        var totals: []const u8 = "";
+        var context: footer_view.Context = .{ .text = "", .style = .{} };
+        if (self.usage) |report| {
+            totals = try footer_view.totals(ctx.arena, report);
+            if (try footer_view.context(ctx.arena, report)) |shown| {
+                context = shown;
+            }
+            if (totals.len > 0 and context.text.len > 0) {
+                totals = try std.mem.concat(ctx.arena, u8, &.{ totals, " " });
+            }
+            if (totals.len > 0 or context.text.len > 0) {
+                totals = try std.mem.concat(ctx.arena, u8, &.{ gap, totals });
+            }
+        }
+        var hint: []const u8 = if (self.working) "esc to interrupt" else "";
+        // What does not fit is left out, the usage first. A hint that would
+        // take the whole row would hide the text left of it.
+        if (ctx.stringWidth(totals) + ctx.stringWidth(context.text) + gap.len + ctx.stringWidth(hint) >= width) {
+            totals = "";
+            context.text = "";
+        }
+        if (ctx.stringWidth(hint) >= width) {
+            hint = "";
+        }
+        if (hint.len > 0 and (totals.len > 0 or context.text.len > 0)) {
+            hint = try std.mem.concat(ctx.arena, u8, &.{ gap, hint });
+        }
+
+        const left = try footerText(ctx, try std.fmt.allocPrint(ctx.arena, "{s} · {s}", .{ self.model, self.cwd }), .{});
+        left.overflow = .clip;
+        left.width_basis = .parent;
+        const items = try ctx.arena.alloc(vxfw.FlexItem, 4);
         items[0] = .{ .widget = left.widget(), .flex = 1 };
-        items[1] = .{ .widget = right.widget(), .flex = 0 };
+        items[1] = .{ .widget = (try footerText(ctx, totals, .{})).widget(), .flex = 0 };
+        items[2] = .{ .widget = (try footerText(ctx, context.text, context.style)).widget(), .flex = 0 };
+        items[3] = .{ .widget = (try footerText(ctx, hint, .{})).widget(), .flex = 0 };
         const row: *vxfw.FlexRow = try ctx.arena.create(vxfw.FlexRow);
         row.* = .{ .children = items };
         return row.draw(rowContext(ctx, width, 1));
+    }
+
+    fn footerText(ctx: vxfw.DrawContext, text: []const u8, style: vaxis.Style) std.mem.Allocator.Error!*vxfw.Text {
+        const label: *vxfw.Text = try ctx.arena.create(vxfw.Text);
+        label.* = .{ .text = text, .style = style, .softwrap = false, .width_basis = .longest_line };
+        return label;
     }
 
     /// True when the last transcript row is on screen, so new output stays visible.
@@ -541,6 +570,70 @@ test "the status rows show borders, the spinner and the footer" {
     const top = try draw_state.fixture.row(6, arena);
     try testing.expect(std.mem.startsWith(u8, top, "─ ⣶ Working"));
     try testing.expect(std.mem.endsWith(u8, top, "────"));
+}
+
+const usage_report: protocol.core.UsageReport = .{
+    .request = .{},
+    .request_cost = null,
+    .session = .{ .input = 12_000, .output = 1_200, .cache_read = 8_300 },
+    .session_cost = 0.0123,
+    .context_tokens = 45_000,
+    .context_window = 1_048_576,
+};
+
+test "the footer shows the session usage, left of the interrupt hint" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var draw_state: Draw = undefined;
+    try draw_state.init(10, 80);
+    defer draw_state.deinit();
+
+    try draw_state.redraw();
+    try testing.expectEqualStrings("fake · /tmp", std.mem.trimEnd(u8, try draw_state.fixture.row(9, arena), " "));
+
+    draw_state.view.usage = usage_report;
+    try draw_state.redraw();
+    const idle = try draw_state.fixture.row(9, arena);
+    try testing.expect(std.mem.startsWith(u8, idle, "fake · /tmp  "));
+    try testing.expect(std.mem.endsWith(u8, idle, "  ↑12k ↓1.2k R8.3k $0.012 4.3%/1M"));
+
+    _ = draw_state.view.setWorking(true);
+    try draw_state.redraw();
+    try testing.expect(std.mem.endsWith(u8, try draw_state.fixture.row(9, arena), "  ↑12k ↓1.2k R8.3k $0.012 4.3%/1M  esc to interrupt"));
+}
+
+test "the footer colors a context that is nearly full" {
+    var draw_state: Draw = undefined;
+    try draw_state.init(10, 80);
+    defer draw_state.deinit();
+    draw_state.view.usage = usage_report;
+    draw_state.view.usage.?.context_tokens = 1_000_000;
+
+    try draw_state.redraw();
+
+    // The percent ends the row. The cost before it keeps the default color.
+    try testing.expectEqual(vaxis.Color{ .index = 1 }, draw_state.fixture.style(79, 9).fg);
+    try testing.expectEqual(vaxis.Color.default, draw_state.fixture.style(79 - "95.3%/1M ".len, 9).fg);
+}
+
+test "a footer too narrow for the usage leaves it out and keeps the hint" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var draw_state: Draw = undefined;
+    try draw_state.init(10, 30);
+    defer draw_state.deinit();
+    draw_state.view.usage = usage_report;
+    _ = draw_state.view.setWorking(true);
+
+    try draw_state.redraw();
+
+    const row = try draw_state.fixture.row(9, arena);
+    try testing.expect(std.mem.indexOf(u8, row, "↑") == null);
+    try testing.expect(std.mem.endsWith(u8, row, "esc to interrupt"));
 }
 
 test "an expanded tool shows every line of its output" {

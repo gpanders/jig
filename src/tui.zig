@@ -374,7 +374,7 @@ pub const Tui = struct {
                     self.queued.replaceRangeAssumeCapacity(0, returned.count, &.{});
                     try self.restore(returned.text);
                 },
-                .usage => {},
+                .usage => |report| self.view.usage = report,
                 .text_delta,
                 .thinking_delta,
                 .tool_call,
@@ -1039,6 +1039,28 @@ test "agent_start arms the spinner timer" {
     try harness.apply(.agent_start);
     try harness.applyUntilTick();
     try testing.expect(harness.tui.view.working);
+}
+
+test "a usage report reaches the footer and the next one replaces it" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try testing.expectEqual(null, tui.view.usage);
+
+    var report: protocol.core.UsageReport = .{
+        .request = .{ .input = 5 },
+        .request_cost = null,
+        .session = .{ .input = 5 },
+        .session_cost = null,
+        .context_tokens = 5,
+        .context_window = 0,
+    };
+    try harness.apply(.{ .usage = report });
+    try testing.expectEqual(@as(u64, 5), tui.view.usage.?.session.input);
+    report.session.input = 9;
+    try harness.apply(.{ .usage = report });
+    try testing.expectEqual(@as(u64, 9), tui.view.usage.?.session.input);
 }
 
 test "a prompt submitted during a run waits dim below the transcript and then runs" {

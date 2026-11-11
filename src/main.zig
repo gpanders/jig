@@ -133,6 +133,7 @@ test {
     _ = @import("tui.zig");
     _ = @import("view/block.zig");
     _ = @import("view/chrome.zig");
+    _ = @import("view/footer.zig");
     _ = @import("view/prompt.zig");
     _ = @import("view/root.zig");
     _ = @import("view/testing.zig");
