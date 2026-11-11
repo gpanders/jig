@@ -1,6 +1,7 @@
 //! The models jig knows, as plain data.
 
 const std = @import("std");
+const Usage = @import("provider.zig").Usage;
 
 /// How much the model reasons before it answers.
 pub const Level = enum { off, low, medium, high, max };
@@ -66,6 +67,15 @@ pub fn find(name: []const u8) ?*const Entry {
     return null;
 }
 
+/// What `usage` costs at these prices, in USD.
+pub fn cost(prices: Cost, usage: Usage) f64 {
+    const per_million = 1_000_000.0;
+    return (prices.input * @as(f64, @floatFromInt(usage.input)) +
+        prices.output * @as(f64, @floatFromInt(usage.output)) +
+        prices.cache_read * @as(f64, @floatFromInt(usage.cache_read)) +
+        prices.cache_write * @as(f64, @floatFromInt(usage.cache_write))) / per_million;
+}
+
 const testing = std.testing;
 
 test "a model is found by its short name" {
@@ -88,4 +98,12 @@ test "every name is listed once" {
             try testing.expect(!std.mem.eql(u8, entry.name, other.name));
         }
     }
+}
+
+test "the cost is each token count at its price per million" {
+    const prices: Cost = .{ .input = 2, .output = 10, .cache_read = 1, .cache_write = 4 };
+    try testing.expectEqual(@as(f64, 0), cost(prices, .{}));
+    try testing.expectApproxEqAbs(@as(f64, 2), cost(prices, .{ .input = 1_000_000 }), 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 3.7), cost(prices, .{ .input = 1_000_000, .output = 100_000, .cache_read = 500_000, .cache_write = 50_000 }), 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0.000012), cost(prices, .{ .cache_read = 12 }), 1e-12);
 }

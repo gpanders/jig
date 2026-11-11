@@ -24,6 +24,7 @@ pub const Scripted = struct {
         thinking: []const []const u8 = &.{},
         text: []const []const u8 = &.{},
         calls: []const provider.ToolCall = &.{},
+        usage: ?provider.Usage = null,
         /// After the deltas, wait for `release`.
         hold: bool = false,
         /// After the deltas, wait for the abort signal and fail with `error.Aborted`.
@@ -75,6 +76,7 @@ pub const Scripted = struct {
         for (step.thinking) |delta| out.thinkingDelta(delta);
         for (step.text) |delta| out.textDelta(delta);
         for (step.calls) |call| out.toolCall(call);
+        if (step.usage) |usage| out.reportUsage(usage);
         if (step.hold) {
             self.released.waitUncancelable(io);
         }

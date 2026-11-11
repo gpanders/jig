@@ -35,6 +35,10 @@ pub const Agent = struct {
     cwd: []const u8,
     /// Only the runner uses it.
     history: std.ArrayList(Message) = .empty,
+    /// What every request so far used. Only the runner uses it.
+    session: provider.Usage = .{},
+    /// Null once a request used a model without a price.
+    session_cost: ?f64 = 0,
     /// Ends the running prompt. The owner clears it only before it gives the
     /// runner a prompt, when nothing waits on it.
     abort: Abort = .{},
@@ -189,7 +193,7 @@ pub const Agent = struct {
             var stream: Stream = .{ .agent = self };
             defer stream.deinit();
             var diagnostics: provider.Diagnostics = .{};
-            const finish = self.provider.stream(
+            const reply = self.provider.stream(
                 .{
                     .system = self.system_prompt,
                     .messages = self.history.items,
@@ -198,7 +202,12 @@ pub const Agent = struct {
                 stream.sink(),
                 &self.abort,
                 &diagnostics,
-            ) catch |err| {
+            );
+            // A request that failed or was interrupted was billed too.
+            if (stream.usage) |usage| {
+                self.recordUsage(usage);
+            }
+            const finish = reply catch |err| {
                 if (self.abort.isSet()) {
                     self.sendNotice(.interrupted, "interrupted");
                     return;
@@ -279,6 +288,21 @@ pub const Agent = struct {
                 }
             }
         }
+    }
+
+    /// Adds the usage of one request to the session and tells the UI.
+    fn recordUsage(self: *Agent, usage: provider.Usage) void {
+        const request_cost: ?f64 = if (self.model.cost) |prices| models.cost(prices, usage) else null;
+        self.session.add(usage);
+        self.session_cost = if (self.session_cost != null and request_cost != null) self.session_cost.? + request_cost.? else null;
+        self.send(.{ .usage = .{
+            .request = usage,
+            .request_cost = request_cost,
+            .session = self.session,
+            .session_cost = self.session_cost,
+            .context_tokens = usage.total(),
+            .context_window = self.model.context_window,
+        } });
     }
 
     fn skipRemaining(self: *Agent, calls: []const ToolCall) !void {
@@ -574,10 +598,16 @@ const Harness = struct {
     next_id: protocol.RequestId,
 
     fn init(self: *Harness, steps: []const Scripted.Step) !void {
+        return self.initWith(steps, &test_model);
+    }
+
+    fn initWith(self: *Harness, steps: []const Scripted.Step, model: *const models.Entry) !void {
         self.log = .{};
         self.script = .init(steps);
         self.next_id = 0;
-        self.agent = try Agent.init(testing.allocator, testing.io, testOptions(self.script.asProvider()));
+        var options = testOptions(self.script.asProvider());
+        options.model = model;
+        self.agent = try Agent.init(testing.allocator, testing.io, options);
         try self.agent.start();
         try self.send(.{ .attach = self.log.sink() });
         // The attach response is the first message; its own test checks it.
@@ -630,6 +660,16 @@ const Harness = struct {
 
     fn request(self: *Harness, index: usize) Scripted.Request {
         return self.script.requests.items[index];
+    }
+
+    /// The usage reports so far, in arrival order.
+    fn usage(self: *Harness, arena: std.mem.Allocator) ![]const protocol.core.UsageReport {
+        var reports: std.ArrayList(protocol.core.UsageReport) = .empty;
+        for (self.log.events.items) |event| switch (event) {
+            .usage => |report| try reports.append(arena, report),
+            else => {},
+        };
+        return reports.items;
     }
 };
 
@@ -1194,6 +1234,111 @@ test "thinking is shown but not sent back to the model" {
         .{ .assistant = .{ .text = "answer", .tool_calls = &.{} } },
         .{ .user = "second" },
     }, harness.request(1).messages);
+}
+
+const priced_model: models.Entry = .{
+    .name = "priced",
+    .id = "provider/priced",
+    .provider = .fake,
+    .context_window = 2000,
+    .max_output = 0,
+    .cost = .{ .input = 2, .output = 10, .cache_read = 1 },
+};
+
+test "each request reports its usage and the session totals" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try harness.initWith(&.{
+        .{ .calls = &.{toolCall("call-1", "nope", "{}")}, .usage = .{ .input = 1000, .output = 100, .cache_read = 0 }, .finish = .tool_calls },
+        .{ .text = &.{"done"}, .usage = .{ .input = 200, .output = 50, .cache_read = 1000 } },
+        .{ .text = &.{"again"}, .usage = .{ .input = 10, .output = 5, .cache_read = 1250 } },
+    }, &priced_model);
+    defer harness.deinit();
+
+    try harness.run("go");
+    try harness.run("more");
+
+    const reports = try harness.usage(arena);
+    try testing.expectEqual(@as(usize, 3), reports.len);
+
+    try testing.expectEqual(provider.Usage{ .input = 1000, .output = 100 }, reports[0].request);
+    try testing.expectEqual(reports[0].request, reports[0].session);
+    try testing.expectApproxEqAbs(@as(f64, 0.003), reports[0].request_cost.?, 1e-12);
+    try testing.expectApproxEqAbs(@as(f64, 0.003), reports[0].session_cost.?, 1e-12);
+    try testing.expectEqual(@as(u64, 1100), reports[0].context_tokens);
+    try testing.expectEqual(@as(u32, 2000), reports[0].context_window);
+
+    try testing.expectEqual(provider.Usage{ .input = 200, .output = 50, .cache_read = 1000 }, reports[1].request);
+    try testing.expectEqual(provider.Usage{ .input = 1200, .output = 150, .cache_read = 1000 }, reports[1].session);
+    try testing.expectApproxEqAbs(@as(f64, 0.0019), reports[1].request_cost.?, 1e-12);
+    try testing.expectApproxEqAbs(@as(f64, 0.0049), reports[1].session_cost.?, 1e-12);
+    try testing.expectEqual(@as(u64, 1250), reports[1].context_tokens);
+
+    try testing.expectEqual(provider.Usage{ .input = 1210, .output = 155, .cache_read = 2250 }, reports[2].session);
+    try testing.expectEqual(@as(u64, 1265), reports[2].context_tokens);
+}
+
+test "usage arrives after the reply it belongs to and before the tool results" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try harness.init(&.{
+        .{ .text = &.{"a"}, .calls = &.{toolCall("call-1", "nope", "{}")}, .usage = .{ .input = 1 }, .finish = .tool_calls },
+        .{ .text = &.{"b"} },
+    });
+    defer harness.deinit();
+
+    try harness.run("go");
+
+    try testing.expectEqualSlices(
+        Tag,
+        &.{ .response, .agent_start, .prompt_start, .text_delta, .tool_call, .usage, .tool_result, .text_delta, .agent_end },
+        try harness.log.tags(arena),
+    );
+}
+
+test "a model without a price reports usage without a cost" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try harness.init(&.{.{ .text = &.{"hi"}, .usage = .{ .input = 7, .output = 2 } }});
+    defer harness.deinit();
+
+    try harness.run("go");
+
+    const reports = try harness.usage(arena);
+    try testing.expectEqual(@as(usize, 1), reports.len);
+    try testing.expectEqual(provider.Usage{ .input = 7, .output = 2 }, reports[0].session);
+    try testing.expectEqual(null, reports[0].request_cost);
+    try testing.expectEqual(null, reports[0].session_cost);
+    try testing.expectEqual(@as(u32, 0), reports[0].context_window);
+}
+
+test "an interrupted request and a failed request still report their usage" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try harness.initWith(&.{
+        .{ .text = &.{"par"}, .usage = .{ .input = 30, .output = 3 }, .wait_for_abort = true },
+        .{ .usage = .{ .input = 40, .output = 4 }, .fail = error.Provider },
+    }, &priced_model);
+    defer harness.deinit();
+
+    try harness.submit("first");
+    try harness.log.waitFor(.text_delta, 1);
+    try harness.interrupt();
+    try harness.log.waitFor(.agent_end, 1);
+    try harness.run("second");
+
+    const reports = try harness.usage(arena);
+    try testing.expectEqual(@as(usize, 2), reports.len);
+    try testing.expectEqual(provider.Usage{ .input = 30, .output = 3 }, reports[0].request);
+    try testing.expectEqual(provider.Usage{ .input = 70, .output = 7 }, reports[1].session);
 }
 
 test "a prompt queued during a run is answered and runs next in the same busy period" {

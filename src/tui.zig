@@ -374,6 +374,7 @@ pub const Tui = struct {
                     self.queued.replaceRangeAssumeCapacity(0, returned.count, &.{});
                     try self.restore(returned.text);
                 },
+                .usage => {},
                 .text_delta,
                 .thinking_delta,
                 .tool_call,

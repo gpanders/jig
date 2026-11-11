@@ -21,6 +21,21 @@ pub const core = struct {
     };
 
     pub const Block = @import("content.zig").Block;
+    pub const Usage = @import("provider.zig").Usage;
+
+    /// What one provider request used, and the totals since the core started.
+    pub const UsageReport = struct {
+        request: Usage,
+        /// In USD. Null when the price of the model is unknown.
+        request_cost: ?f64,
+        session: Usage,
+        /// In USD. Null when the price of any request is unknown.
+        session_cost: ?f64,
+        /// How many tokens the conversation holds after this request.
+        context_tokens: u64,
+        /// How many tokens the model can hold. Zero when unknown.
+        context_window: u32,
+    };
 
     pub const Session = struct {
         model: []const u8,
@@ -62,6 +77,9 @@ pub const core = struct {
         /// A finished call, as a UI shows it while collapsed and once expanded.
         tool_result: struct { call_id: []const u8, is_error: bool, collapsed: Block, expanded: Block },
         notice: Notice,
+        /// A provider request ended and reported what it used. A request that
+        /// failed or was interrupted can report usage too.
+        usage: UsageReport,
         /// The first queued prompt started running.
         prompt_start,
         /// An interrupt took the first `count` queued prompts off the queue. `text`
@@ -92,7 +110,7 @@ pub const core = struct {
                 },
                 .notice => |notice| gpa.free(notice.text),
                 .prompts_returned => |returned| gpa.free(returned.text),
-                .prompt_start, .agent_start, .agent_end => {},
+                .usage, .prompt_start, .agent_start, .agent_end => {},
             }
         }
     };
