@@ -27,6 +27,9 @@ pub const Options = struct {
     url: []const u8,
     token: []const u8,
     model: []const u8,
+    /// Asks the server to send usage with the stream. Some servers send it
+    /// without being asked.
+    include_usage: bool = false,
     /// How long the server may send nothing before the request fails.
     idle_timeout: std.Io.Duration = .fromSeconds(5 * 60),
 };
@@ -85,7 +88,7 @@ pub const ChatCompletions = struct {
     fn receive(self: *ChatCompletions, request: provider.Request, out: provider.StreamSink, diagnostics: *Diagnostics, progress: *Progress) provider.StreamError!provider.Finish {
         var body: std.Io.Writer.Allocating = .init(self.gpa);
         defer body.deinit();
-        writeBody(&body.writer, self.options.model, request) catch return error.OutOfMemory;
+        writeBody(&body.writer, self.options, request) catch return error.OutOfMemory;
         const authorization = try std.fmt.allocPrint(self.gpa, "Bearer {s}", .{self.options.token});
         defer self.gpa.free(authorization);
 
@@ -120,6 +123,8 @@ pub const ChatCompletions = struct {
 
         var parser: Parser = .init(self.gpa, diagnostics);
         defer parser.deinit();
+        // A reply that fails or is aborted part way was billed too.
+        defer parser.reportUsage(out);
         var line: std.Io.Writer.Allocating = .init(self.gpa);
         defer line.deinit();
         while (true) {
@@ -214,13 +219,17 @@ fn bodyError(req: *std.http.Client.Request, response: *std.http.Client.Response)
 }
 
 /// Writes the JSON body of a streaming chat completions request.
-fn writeBody(writer: *std.Io.Writer, model: []const u8, request: provider.Request) std.Io.Writer.Error!void {
+fn writeBody(writer: *std.Io.Writer, options: Options, request: provider.Request) std.Io.Writer.Error!void {
     var json: std.json.Stringify = .{ .writer = writer };
     try json.beginObject();
     try json.objectField("model");
-    try json.write(model);
+    try json.write(options.model);
     try json.objectField("stream");
     try json.write(true);
+    if (options.include_usage) {
+        try json.objectField("stream_options");
+        try json.write(.{ .include_usage = true });
+    }
     try json.objectField("reasoning_effort");
     try json.write("none");
     try json.objectField("max_completion_tokens");
@@ -283,6 +292,12 @@ const Chunk = struct {
         } = .{},
         finish_reason: ?[]const u8 = null,
     } = &.{},
+    usage: ?struct {
+        /// Includes the cached tokens.
+        prompt_tokens: u64 = 0,
+        completion_tokens: u64 = 0,
+        prompt_tokens_details: ?struct { cached_tokens: u64 = 0 } = null,
+    } = null,
     @"error": ?std.json.Value = null,
     errors: ?std.json.Value = null,
 };
@@ -304,6 +319,10 @@ const Parser = struct {
     arena: std.heap.ArenaAllocator,
     calls: std.ArrayList(Call) = .empty,
     finish: ?provider.Finish = null,
+    /// The largest usage a chunk carried. A server can send running totals,
+    /// and a chunk of zeros before the last totals.
+    usage: provider.Usage = .{},
+    usage_reported: bool = false,
     diagnostics: *Diagnostics,
 
     const Call = struct {
@@ -347,6 +366,17 @@ const Parser = struct {
         };
         if (chunk.@"error" orelse chunk.errors) |value| {
             return self.diagnostics.fail("{s}", .{try errorMessage(arena, value)});
+        }
+        if (chunk.usage) |usage| {
+            const cached = if (usage.prompt_tokens_details) |details| @min(details.cached_tokens, usage.prompt_tokens) else 0;
+            const seen: provider.Usage = .{
+                .input = usage.prompt_tokens - cached,
+                .output = usage.completion_tokens,
+                .cache_read = cached,
+            };
+            if (seen.total() > self.usage.total()) {
+                self.usage = seen;
+            }
         }
         if (chunk.choices.len == 0) {
             return false;
@@ -392,8 +422,21 @@ const Parser = struct {
         }
     }
 
-    /// Hands the finished tool calls to the sink and returns how the reply ended.
+    /// Hands the usage to the sink, the first time it is called and only
+    /// when the server reported some.
+    pub fn reportUsage(self: *Parser, out: provider.StreamSink) void {
+        if (self.usage_reported or self.usage.total() == 0) {
+            return;
+        }
+        self.usage_reported = true;
+        out.reportUsage(self.usage);
+    }
+
+    /// Hands the usage and the finished tool calls to the sink and returns
+    /// how the reply ended.
     pub fn end(self: *Parser, out: provider.StreamSink) provider.StreamError!provider.Finish {
+        // A reply that ended badly was billed too.
+        self.reportUsage(out);
         const finish = self.finish orelse return self.diagnostics.fail("the stream ended before the reply finished", .{});
         for (self.calls.items) |call| {
             const args = if (call.args.items.len > 0) call.args.items else "{}";
@@ -426,6 +469,8 @@ const Recorder = struct {
     text: std.ArrayList(u8) = .empty,
     thinking: std.ArrayList(u8) = .empty,
     calls: std.ArrayList(provider.ToolCall) = .empty,
+    usage: ?provider.Usage = null,
+    usage_reports: usize = 0,
     /// Set when the first text arrives.
     abort: ?*Abort = null,
 
@@ -437,7 +482,13 @@ const Recorder = struct {
     }
 
     fn sink(self: *Recorder) provider.StreamSink {
-        return .{ .ctx = self, .text_delta = onText, .thinking_delta = onThinking, .tool_call = onCall };
+        return .{ .ctx = self, .text_delta = onText, .thinking_delta = onThinking, .tool_call = onCall, .usage = onUsage };
+    }
+
+    fn onUsage(ctx: *anyopaque, usage: provider.Usage) void {
+        const self: *Recorder = @ptrCast(@alignCast(ctx));
+        self.usage = usage;
+        self.usage_reports += 1;
     }
 
     fn onText(ctx: *anyopaque, delta: []const u8) void {
@@ -487,7 +538,7 @@ test "the body holds the model, the system prompt, each message and the tools" {
         .{ .assistant = .{ .text = "one file", .tool_calls = &.{} } },
     };
     var body: std.Io.Writer.Allocating = .init(arena);
-    try writeBody(&body.writer, "@cf/model", .{ .system = "be brief", .messages = &messages, .tools = &tools.definitions });
+    try writeBody(&body.writer, .{ .url = "", .token = "", .model = "@cf/model" }, .{ .system = "be brief", .messages = &messages, .tools = &tools.definitions });
 
     const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, body.written(), .{});
     const object = root.object;
@@ -585,7 +636,7 @@ test "each finish reason maps to how the reply ended, and an unknown one is name
     }
 }
 
-test "comments, other fields, blank lines and usage chunks are skipped" {
+test "comments, other fields and blank lines are skipped" {
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
 
@@ -601,6 +652,92 @@ test "comments, other fields, blank lines and usage chunks are skipped" {
     );
     try testing.expectEqual(provider.Finish.stop, finish);
     try testing.expectEqualStrings("ab", recorder.text.items);
+}
+
+test "the body asks for usage only when the provider needs to be asked" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const request: provider.Request = .{ .system = "", .messages = &.{}, .tools = &.{} };
+
+    var quiet: std.Io.Writer.Allocating = .init(arena);
+    try writeBody(&quiet.writer, .{ .url = "", .token = "", .model = "m" }, request);
+    try testing.expect(std.mem.indexOf(u8, quiet.written(), "stream_options") == null);
+
+    var asked: std.Io.Writer.Allocating = .init(arena);
+    try writeBody(&asked.writer, .{ .url = "", .token = "", .model = "m", .include_usage = true }, request);
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, asked.written(), .{});
+    try testing.expect(root.object.get("stream_options").?.object.get("include_usage").?.bool);
+}
+
+test "each recorded reply reports its usage once" {
+    const cases = [_]struct { events: []const u8, input: u64, output: u64 }{
+        .{ .events = @embedFile("testdata/workers_ai_text.sse"), .input = 10, .output = 6 },
+        .{ .events = @embedFile("testdata/workers_ai_reasoning.sse"), .input = 42, .output = 30 },
+        .{ .events = @embedFile("testdata/workers_ai_tools.sse"), .input = 291, .output = 66 },
+    };
+    for (cases) |case| {
+        var recorder: Recorder = .{ .gpa = testing.allocator };
+        defer recorder.deinit();
+        _ = try replay(&recorder, case.events);
+        try testing.expectEqual(@as(usize, 1), recorder.usage_reports);
+        try testing.expectEqual(provider.Usage{ .input = case.input, .output = case.output }, recorder.usage.?);
+    }
+}
+
+test "a chunk with smaller totals does not replace the usage" {
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    _ = try replay(&recorder,
+        \\data: {"choices":[{"delta":{"content":"a"}}],"usage":{"prompt_tokens":7,"completion_tokens":3}}
+        \\data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":0}}
+        \\data: [DONE]
+    );
+    try testing.expectEqual(provider.Usage{ .input = 7, .output = 3 }, recorder.usage.?);
+}
+
+test "usage that arrives in a last chunk without choices is reported" {
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    const finish = try replay(&recorder,
+        \\data: {"choices":[{"delta":{"content":"a"}}],"usage":null}
+        \\data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":null}
+        \\data: {"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":2,"prompt_tokens_details":null}}
+        \\data: [DONE]
+    );
+    try testing.expectEqual(provider.Finish.stop, finish);
+    try testing.expectEqual(provider.Usage{ .input = 9, .output = 2 }, recorder.usage.?);
+}
+
+test "cached prompt tokens are reported apart from the other input" {
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    _ = try replay(&recorder,
+        \\data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":40}}}
+        \\data: [DONE]
+    );
+    try testing.expectEqual(provider.Usage{ .input = 60, .output = 5, .cache_read = 40 }, recorder.usage.?);
+}
+
+test "a stream without usage reports none" {
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    _ = try replay(&recorder,
+        \\data: {"choices":[{"delta":{"content":"a"},"finish_reason":"stop"}]}
+        \\data: {"choices":[],"usage":{"prompt_tokens":0,"completion_tokens":0}}
+        \\data: [DONE]
+    );
+    try testing.expectEqual(@as(usize, 0), recorder.usage_reports);
+}
+
+test "a stream that ends before the reply finished still reports its usage" {
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    try testing.expectError(error.Provider, replay(&recorder,
+        \\data: {"choices":[{"delta":{"content":"a"}}],"usage":{"prompt_tokens":4,"completion_tokens":1}}
+    ));
+    try testing.expectEqual(@as(usize, 1), recorder.usage_reports);
+    try testing.expectEqual(provider.Usage{ .input = 4, .output = 1 }, recorder.usage.?);
 }
 
 test "a stream that ends before the reply finished is an error" {
@@ -815,6 +952,24 @@ test "an abort ends a stream that the server keeps open" {
     try testing.expectError(error.Aborted, ask(&recorder, server.url(), &abort, &diagnostics));
     try testing.expect(started.untilNow(testing.io, .awake).toSeconds() < 2);
     try testing.expectEqualStrings("a", recorder.text.items);
+}
+
+test "an aborted stream reports the usage it received" {
+    var server: TestServer = undefined;
+    try server.start(stream_head ++
+        \\data: {"choices":[{"delta":{"content":"a"}}],"usage":{"prompt_tokens":12,"completion_tokens":1}}
+        \\
+        \\
+    , true);
+    defer server.deinit();
+    var abort: Abort = .{};
+    var recorder: Recorder = .{ .gpa = testing.allocator, .abort = &abort };
+    defer recorder.deinit();
+    var diagnostics: Diagnostics = .{};
+
+    try testing.expectError(error.Aborted, ask(&recorder, server.url(), &abort, &diagnostics));
+    try testing.expectEqual(@as(usize, 1), recorder.usage_reports);
+    try testing.expectEqual(provider.Usage{ .input = 12, .output = 1 }, recorder.usage.?);
 }
 
 test "a stream that sends nothing for the idle timeout fails with an HTTP error" {

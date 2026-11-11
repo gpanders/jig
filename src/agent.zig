@@ -493,6 +493,7 @@ const Stream = struct {
     agent: *Agent,
     text: std.ArrayList(u8) = .empty,
     calls: std.ArrayList(ToolCall) = .empty,
+    usage: ?provider.Usage = null,
     /// Part of the reply was dropped.
     out_of_memory: bool = false,
 
@@ -504,7 +505,12 @@ const Stream = struct {
     }
 
     fn sink(self: *Stream) provider.StreamSink {
-        return .{ .ctx = self, .text_delta = onText, .thinking_delta = onThinking, .tool_call = onCall };
+        return .{ .ctx = self, .text_delta = onText, .thinking_delta = onThinking, .tool_call = onCall, .usage = onUsage };
+    }
+
+    fn onUsage(ctx: *anyopaque, usage: provider.Usage) void {
+        const self: *Stream = @ptrCast(@alignCast(ctx));
+        self.usage = usage;
     }
 
     fn onText(ctx: *anyopaque, delta: []const u8) void {

@@ -59,6 +59,29 @@ pub const Request = struct {
     tools: []const tools.Definition,
 };
 
+/// The tokens one reply was billed for, or the sum over several replies.
+pub const Usage = struct {
+    /// Prompt tokens that were not read from a cache.
+    input: u64 = 0,
+    /// Includes reasoning tokens.
+    output: u64 = 0,
+    /// Prompt tokens read from a cache.
+    cache_read: u64 = 0,
+    /// Prompt tokens written to a cache.
+    cache_write: u64 = 0,
+
+    pub fn total(self: Usage) u64 {
+        return self.input + self.output + self.cache_read + self.cache_write;
+    }
+
+    pub fn add(self: *Usage, other: Usage) void {
+        self.input += other.input;
+        self.output += other.output;
+        self.cache_read += other.cache_read;
+        self.cache_write += other.cache_write;
+    }
+};
+
 pub const Finish = enum {
     stop,
     /// The reply reached the output token limit.
@@ -80,6 +103,9 @@ pub const StreamSink = struct {
     thinking_delta: *const fn (ctx: *anyopaque, delta: []const u8) void,
     /// Called once the arguments of a call are complete.
     tool_call: *const fn (ctx: *anyopaque, call: ToolCall) void,
+    /// Called at most once, and only when the provider reported usage. A
+    /// reply that failed or was aborted can still report it.
+    usage: *const fn (ctx: *anyopaque, usage: Usage) void,
 
     pub fn textDelta(self: StreamSink, delta: []const u8) void {
         self.text_delta(self.ctx, delta);
@@ -91,6 +117,10 @@ pub const StreamSink = struct {
 
     pub fn toolCall(self: StreamSink, call: ToolCall) void {
         self.tool_call(self.ctx, call);
+    }
+
+    pub fn reportUsage(self: StreamSink, usage: Usage) void {
+        self.usage(self.ctx, usage);
     }
 };
 
