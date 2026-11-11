@@ -1,6 +1,7 @@
 //! A client for the OpenAI chat completions API, which many providers offer.
 
 const std = @import("std");
+const models = @import("../models.zig");
 const provider = @import("../provider.zig");
 const tools = @import("../tools.zig");
 const Abort = @import("../abort.zig").Abort;
@@ -12,8 +13,6 @@ const Diagnostics = provider.Diagnostics;
 const max_event_bytes = 16 * 1024 * 1024;
 /// How much of an error body is kept.
 const max_error_bytes = 16 * 1024;
-/// The server default can be too small for a tool call that writes a file.
-const max_reply_tokens = 16 * 1024;
 
 const finish_reasons: std.StaticStringMap(provider.Finish) = .initComptime(.{
     .{ "stop", .stop },
@@ -26,7 +25,6 @@ pub const Options = struct {
     /// The chat completions endpoint.
     url: []const u8,
     token: []const u8,
-    model: []const u8,
     /// Asks the server to send usage with the stream. Some servers send it
     /// without being asked.
     include_usage: bool = false,
@@ -231,17 +229,21 @@ fn writeBody(writer: *std.Io.Writer, options: Options, request: provider.Request
     var json: std.json.Stringify = .{ .writer = writer };
     try json.beginObject();
     try json.objectField("model");
-    try json.write(options.model);
+    try json.write(request.model.id);
     try json.objectField("stream");
     try json.write(true);
     if (options.include_usage) {
         try json.objectField("stream_options");
         try json.write(.{ .include_usage = true });
     }
-    try json.objectField("reasoning_effort");
-    try json.write("none");
-    try json.objectField("max_completion_tokens");
-    try json.write(max_reply_tokens);
+    if (request.model.levels.get(request.level)) |effort| {
+        try json.objectField("reasoning_effort");
+        try json.write(effort);
+    }
+    if (request.model.max_output > 0) {
+        try json.objectField("max_completion_tokens");
+        try json.write(request.model.max_output);
+    }
 
     try json.objectField("messages");
     try json.beginArray();
@@ -255,6 +257,10 @@ fn writeBody(writer: *std.Io.Writer, options: Options, request: provider.Request
             try json.write("assistant");
             try json.objectField("content");
             try json.write(assistant.text);
+            if (assistant.thinking.len > 0) {
+                try json.objectField("reasoning_content");
+                try json.write(assistant.thinking);
+            }
             if (assistant.tool_calls.len > 0) {
                 try json.objectField("tool_calls");
                 try json.beginArray();
@@ -472,6 +478,14 @@ fn errorMessage(arena: Allocator, value: std.json.Value) Allocator.Error![]const
 
 const testing = std.testing;
 
+const test_model: models.Entry = .{
+    .name = "model",
+    .id = "@cf/model",
+    .provider = .fake,
+    .levels = .init(.{ .off = "none", .low = "low", .medium = null, .high = "high", .max = "max" }),
+    .max_output = 4096,
+};
+
 const Recorder = struct {
     gpa: Allocator,
     text: std.ArrayList(u8) = .empty,
@@ -541,19 +555,19 @@ test "the body holds the model, the system prompt, each message and the tools" {
     const calls = [_]provider.ToolCall{.{ .id = "call-1", .name = "bash", .args_json = "{\"command\":\"ls\"}" }};
     const messages = [_]provider.Message{
         .{ .user = "list" },
-        .{ .assistant = .{ .text = "", .tool_calls = &calls } },
+        .{ .assistant = .{ .text = "", .thinking = "list them", .tool_calls = &calls } },
         .{ .tool_result = .{ .call_id = "call-1", .text = "a.txt" } },
         .{ .assistant = .{ .text = "one file", .tool_calls = &.{} } },
     };
     var body: std.Io.Writer.Allocating = .init(arena);
-    try writeBody(&body.writer, .{ .url = "", .token = "", .model = "@cf/model" }, .{ .system = "be brief", .messages = &messages, .tools = &tools.definitions });
+    try writeBody(&body.writer, .{ .url = "", .token = "" }, .{ .system = "be brief", .messages = &messages, .tools = &tools.definitions, .model = &test_model });
 
     const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, body.written(), .{});
     const object = root.object;
     try testing.expectEqualStrings("@cf/model", object.get("model").?.string);
     try testing.expect(object.get("stream").?.bool);
     try testing.expectEqualStrings("none", object.get("reasoning_effort").?.string);
-    try testing.expectEqual(@as(i64, max_reply_tokens), object.get("max_completion_tokens").?.integer);
+    try testing.expectEqual(@as(i64, 4096), object.get("max_completion_tokens").?.integer);
 
     const sent = object.get("messages").?.array.items;
     try testing.expectEqual(@as(usize, 5), sent.len);
@@ -563,6 +577,7 @@ test "the body holds the model, the system prompt, each message and the tools" {
     try testing.expectEqualStrings("list", sent[1].object.get("content").?.string);
 
     try testing.expectEqualStrings("assistant", sent[2].object.get("role").?.string);
+    try testing.expectEqualStrings("list them", sent[2].object.get("reasoning_content").?.string);
     const call = sent[2].object.get("tool_calls").?.array.items[0].object;
     try testing.expectEqualStrings("call-1", call.get("id").?.string);
     try testing.expectEqualStrings("function", call.get("type").?.string);
@@ -575,6 +590,7 @@ test "the body holds the model, the system prompt, each message and the tools" {
 
     try testing.expectEqualStrings("one file", sent[4].object.get("content").?.string);
     try testing.expect(sent[4].object.get("tool_calls") == null);
+    try testing.expect(sent[4].object.get("reasoning_content") == null);
 
     const sent_tools = object.get("tools").?.array.items;
     try testing.expectEqual(tools.definitions.len, sent_tools.len);
@@ -717,18 +733,50 @@ test "comments, other fields and blank lines are skipped" {
     try testing.expectEqualStrings("ab", recorder.text.items);
 }
 
+fn bodyOf(arena: Allocator, model: *const models.Entry, level: models.Level) !std.json.ObjectMap {
+    var body: std.Io.Writer.Allocating = .init(arena);
+    try writeBody(&body.writer, .{ .url = "", .token = "" }, .{ .system = "", .messages = &.{}, .tools = &.{}, .model = model, .level = level });
+    return (try std.json.parseFromSliceLeaky(std.json.Value, arena, body.written(), .{})).object;
+}
+
+test "the body names each level as the model's provider calls it" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    for (&models.entries) |*entry| {
+        for (std.enums.values(models.Level)) |level| {
+            const wire = entry.levels.get(level) orelse continue;
+            try testing.expectEqualStrings(wire, (try bodyOf(arena, entry, level)).get("reasoning_effort").?.string);
+        }
+    }
+    try testing.expectEqualStrings("max", (try bodyOf(arena, &test_model, .max)).get("reasoning_effort").?.string);
+}
+
+test "the body of a model without reasoning or without an output limit leaves the fields out" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const plain: models.Entry = .{ .name = "plain", .id = "plain", .provider = .fake, .max_output = 0 };
+    const body = try bodyOf(arena, &plain, .off);
+    try testing.expectEqualStrings("plain", body.get("model").?.string);
+    try testing.expect(body.get("reasoning_effort") == null);
+    try testing.expect(body.get("max_completion_tokens") == null);
+}
+
 test "the body asks for usage only when the provider needs to be asked" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const request: provider.Request = .{ .system = "", .messages = &.{}, .tools = &.{} };
+    const request: provider.Request = .{ .system = "", .messages = &.{}, .tools = &.{}, .model = &test_model };
 
     var quiet: std.Io.Writer.Allocating = .init(arena);
-    try writeBody(&quiet.writer, .{ .url = "", .token = "", .model = "m" }, request);
+    try writeBody(&quiet.writer, .{ .url = "", .token = "" }, request);
     try testing.expect(std.mem.indexOf(u8, quiet.written(), "stream_options") == null);
 
     var asked: std.Io.Writer.Allocating = .init(arena);
-    try writeBody(&asked.writer, .{ .url = "", .token = "", .model = "m", .include_usage = true }, request);
+    try writeBody(&asked.writer, .{ .url = "", .token = "", .include_usage = true }, request);
     const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, asked.written(), .{});
     try testing.expect(root.object.get("stream_options").?.object.get("include_usage").?.bool);
 }
@@ -946,7 +994,7 @@ const stream_head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconne
 
 /// Streams one request with a user prompt to `url`.
 fn ask(recorder: *Recorder, url: []const u8, abort: *Abort, diagnostics: *Diagnostics) provider.StreamError!provider.Finish {
-    return askWithin(recorder, .{ .url = url, .token = "secret", .model = "@cf/model" }, abort, diagnostics);
+    return askWithin(recorder, .{ .url = url, .token = "secret" }, abort, diagnostics);
 }
 
 fn askWithin(recorder: *Recorder, options: Options, abort: *Abort, diagnostics: *Diagnostics) provider.StreamError!provider.Finish {
@@ -954,7 +1002,7 @@ fn askWithin(recorder: *Recorder, options: Options, abort: *Abort, diagnostics: 
     defer chat.deinit();
     const client = chat.asProvider();
     const messages = [_]provider.Message{.{ .user = "hi" }};
-    return client.stream(.{ .system = "", .messages = &messages, .tools = &.{} }, recorder.sink(), abort, diagnostics);
+    return client.stream(.{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model }, recorder.sink(), abort, diagnostics);
 }
 
 test "a streamed reply reaches the sink and the request carries the token and the body" {
@@ -981,7 +1029,7 @@ test "a streamed reply reaches the sink and the request carries the token and th
     const request = try server.received();
     try testing.expect(std.mem.startsWith(u8, request, "POST /chat HTTP/1.1\r\n"));
     try testing.expect(std.mem.indexOf(u8, request, "\r\nauthorization: Bearer secret\r\n") != null);
-    try testing.expect(std.mem.endsWith(u8, request, "\"reasoning_effort\":\"none\",\"max_completion_tokens\":16384,\"messages\":[{\"role\":\"system\",\"content\":\"\"},{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[]}"));
+    try testing.expect(std.mem.endsWith(u8, request, "\"reasoning_effort\":\"none\",\"max_completion_tokens\":4096,\"messages\":[{\"role\":\"system\",\"content\":\"\"},{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[]}"));
 }
 
 test "the request carries the extra headers" {
@@ -1001,7 +1049,6 @@ test "the request carries the extra headers" {
     const options: Options = .{
         .url = server.url(),
         .token = "secret",
-        .model = "@cf/model",
         .headers = &.{ .{ .name = "x-one", .value = "1" }, .{ .name = "x-two", .value = "2" } },
     };
 
@@ -1077,7 +1124,7 @@ test "a stream that sends nothing for the idle timeout fails with an HTTP error"
     var abort: Abort = .{};
     var diagnostics: Diagnostics = .{};
 
-    const options: Options = .{ .url = server.url(), .token = "secret", .model = "@cf/model", .idle_timeout = .fromMilliseconds(100) };
+    const options: Options = .{ .url = server.url(), .token = "secret", .idle_timeout = .fromMilliseconds(100) };
     try testing.expectError(error.Http, askWithin(&recorder, options, &abort, &diagnostics));
     try testing.expectEqualStrings("the server sent nothing for 100ms", diagnostics.message());
 }
@@ -1111,7 +1158,7 @@ test "a stream that keeps sending runs longer than the idle timeout" {
     var abort: Abort = .{};
     var diagnostics: Diagnostics = .{};
 
-    const options: Options = .{ .url = url, .token = "secret", .model = "@cf/model", .idle_timeout = .fromMilliseconds(450) };
+    const options: Options = .{ .url = url, .token = "secret", .idle_timeout = .fromMilliseconds(450) };
     try testing.expectEqual(provider.Finish.stop, try askWithin(&recorder, options, &abort, &diagnostics));
     try testing.expectEqualStrings("aaaaaa", recorder.text.items);
 }
@@ -1147,7 +1194,7 @@ test "a second request reuses the connection and retries once when the server cl
     var url_buffer: [64]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
 
-    var chat = try ChatCompletions.init(testing.allocator, testing.io, .{ .url = url, .token = "secret", .model = "@cf/model" });
+    var chat = try ChatCompletions.init(testing.allocator, testing.io, .{ .url = url, .token = "secret" });
     defer chat.deinit();
     const client = chat.asProvider();
     const messages = [_]provider.Message{.{ .user = "hi" }};
@@ -1156,7 +1203,7 @@ test "a second request reuses the connection and retries once when the server cl
     for (0..2) |_| {
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
-        try testing.expectEqual(provider.Finish.stop, try client.stream(.{ .system = "", .messages = &messages, .tools = &.{} }, recorder.sink(), &abort, &diagnostics));
+        try testing.expectEqual(provider.Finish.stop, try client.stream(.{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model }, recorder.sink(), &abort, &diagnostics));
         try testing.expectEqualStrings("hi", recorder.text.items);
     }
     try testing.expectEqual(2, try task.await(testing.io));

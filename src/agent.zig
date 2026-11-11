@@ -32,6 +32,7 @@ pub const Agent = struct {
     provider: provider.Provider,
     system_prompt: []const u8,
     model: *const models.Entry,
+    level: models.Level,
     cwd: []const u8,
     /// Only the runner uses it.
     history: std.ArrayList(Message) = .empty,
@@ -70,6 +71,9 @@ pub const Agent = struct {
         provider: provider.Provider,
         system_prompt: []const u8,
         model: *const models.Entry,
+        /// The reasoning level to start with. The agent uses the nearest
+        /// level that the model supports.
+        level: models.Level = models.default_level,
         cwd: []const u8,
     };
 
@@ -84,6 +88,7 @@ pub const Agent = struct {
             .provider = options.provider,
             .system_prompt = options.system_prompt,
             .model = options.model,
+            .level = models.clamp(options.model, options.level),
             .cwd = options.cwd,
             .out = .{ .ctx = self, .sendFn = post },
             .inbox = .init(&self.inbox_buffer),
@@ -198,6 +203,8 @@ pub const Agent = struct {
                     .system = self.system_prompt,
                     .messages = self.history.items,
                     .tools = &tools.definitions,
+                    .model = self.model,
+                    .level = self.level,
                 },
                 stream.sink(),
                 &self.abort,
@@ -233,8 +240,10 @@ pub const Agent = struct {
                 try self.history.ensureUnusedCapacity(self.gpa, 1);
                 const text = try stream.text.toOwnedSlice(self.gpa);
                 errdefer self.gpa.free(text);
+                const thinking = try stream.thinking.toOwnedSlice(self.gpa);
+                errdefer self.gpa.free(thinking);
                 const calls = try stream.calls.toOwnedSlice(self.gpa);
-                self.history.appendAssumeCapacity(.{ .assistant = .{ .text = text, .tool_calls = calls } });
+                self.history.appendAssumeCapacity(.{ .assistant = .{ .text = text, .thinking = thinking, .tool_calls = calls } });
                 break :calls calls;
             };
 
@@ -516,6 +525,7 @@ const Owner = struct {
 const Stream = struct {
     agent: *Agent,
     text: std.ArrayList(u8) = .empty,
+    thinking: std.ArrayList(u8) = .empty,
     calls: std.ArrayList(ToolCall) = .empty,
     usage: ?provider.Usage = null,
     /// Part of the reply was dropped.
@@ -524,6 +534,7 @@ const Stream = struct {
     fn deinit(self: *Stream) void {
         const gpa = self.agent.gpa;
         self.text.deinit(gpa);
+        self.thinking.deinit(gpa);
         for (self.calls.items) |call| call.deinit(gpa);
         self.calls.deinit(gpa);
     }
@@ -547,7 +558,9 @@ const Stream = struct {
 
     fn onThinking(ctx: *anyopaque, delta: []const u8) void {
         const self: *Stream = @ptrCast(@alignCast(ctx));
-        const copy = self.agent.gpa.dupe(u8, delta) catch return;
+        const gpa = self.agent.gpa;
+        self.thinking.appendSlice(gpa, delta) catch return self.lose();
+        const copy = gpa.dupe(u8, delta) catch return;
         self.agent.send(.{ .thinking_delta = copy });
     }
 
@@ -703,6 +716,7 @@ fn expectMessages(expected: []const Message, actual: []const Message) !void {
             .user => |text| try testing.expectEqualStrings(text, got.user),
             .assistant => |assistant| {
                 try testing.expectEqualStrings(assistant.text, got.assistant.text);
+                try testing.expectEqualStrings(assistant.thinking, got.assistant.thinking);
                 try testing.expectEqual(assistant.tool_calls.len, got.assistant.tool_calls.len);
                 for (assistant.tool_calls, got.assistant.tool_calls) |want_call, got_call| {
                     try testing.expectEqualStrings(want_call.id, got_call.id);
@@ -1214,26 +1228,48 @@ test "an interrupt during a tool call keeps its own result and skips the calls a
     }, messages[3..]);
 }
 
-test "thinking is shown but not sent back to the model" {
+test "thinking is shown and goes back to the model with its reply" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
     try harness.init(&.{
-        .{ .thinking = &.{"hm"}, .text = &.{"answer"} },
+        .{ .thinking = &.{ "h", "m" }, .calls = &.{toolCall("call-1", "nope", "{}")}, .finish = .tool_calls },
+        .{ .text = &.{"answer"} },
         .{ .text = &.{"two"} },
     });
     defer harness.deinit();
 
     try harness.run("first");
-    try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .thinking_delta, .text_delta, .agent_end }, try harness.log.tags(arena));
+    try testing.expectEqualSlices(
+        Tag,
+        &.{ .response, .agent_start, .prompt_start, .thinking_delta, .thinking_delta, .tool_call, .tool_result, .text_delta, .agent_end },
+        try harness.log.tags(arena),
+    );
+    const sent = harness.request(1).messages;
+    try testing.expectEqualStrings("hm", sent[1].assistant.thinking);
 
     try harness.run("second");
-    try expectMessages(&.{
-        .{ .user = "first" },
-        .{ .assistant = .{ .text = "answer", .tool_calls = &.{} } },
-        .{ .user = "second" },
-    }, harness.request(1).messages);
+    try testing.expectEqualStrings("hm", harness.request(2).messages[1].assistant.thinking);
+    try testing.expectEqualStrings("", harness.request(2).messages[3].assistant.thinking);
+}
+
+test "each request names the model and a reasoning level that the model supports" {
+    const leveled: models.Entry = .{
+        .name = "leveled",
+        .id = "provider/leveled",
+        .provider = .fake,
+        .levels = .init(.{ .off = null, .low = "l", .medium = null, .high = "h", .max = null }),
+        .max_output = 0,
+    };
+    var harness: Harness = undefined;
+    try harness.initWith(&.{.{ .text = &.{"a"} }}, &leveled);
+    defer harness.deinit();
+
+    try harness.run("go");
+
+    try testing.expectEqualStrings("leveled", harness.request(0).model);
+    try testing.expectEqual(models.Level.high, harness.request(0).level);
 }
 
 const priced_model: models.Entry = .{

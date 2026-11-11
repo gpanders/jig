@@ -6,6 +6,9 @@ const Usage = @import("provider.zig").Usage;
 /// How much the model reasons before it answers.
 pub const Level = enum { off, low, medium, high, max };
 
+/// The level a session starts with when the user picks none.
+pub const default_level: Level = .medium;
+
 /// Prices in USD per million tokens.
 pub const Cost = struct {
     input: f64 = 0,
@@ -67,6 +70,27 @@ pub fn find(name: []const u8) ?*const Entry {
     return null;
 }
 
+/// The level nearest to `level` that the model supports: `level` itself, else
+/// the next higher one, else the next lower one. `off` for a model without
+/// reasoning.
+pub fn clamp(entry: *const Entry, level: Level) Level {
+    const all = std.enums.values(Level);
+    const start = @backingInt(level);
+    for (all[start..]) |candidate| {
+        if (entry.levels.get(candidate) != null) {
+            return candidate;
+        }
+    }
+    var index: usize = start;
+    while (index > 0) {
+        index -= 1;
+        if (entry.levels.get(all[index]) != null) {
+            return all[index];
+        }
+    }
+    return .off;
+}
+
 /// What `usage` costs at these prices, in USD.
 pub fn cost(prices: Cost, usage: Usage) f64 {
     const per_million = 1_000_000.0;
@@ -106,4 +130,31 @@ test "the cost is each token count at its price per million" {
     try testing.expectApproxEqAbs(@as(f64, 2), cost(prices, .{ .input = 1_000_000 }), 1e-9);
     try testing.expectApproxEqAbs(@as(f64, 3.7), cost(prices, .{ .input = 1_000_000, .output = 100_000, .cache_read = 500_000, .cache_write = 50_000 }), 1e-9);
     try testing.expectApproxEqAbs(@as(f64, 0.000012), cost(prices, .{ .cache_read = 12 }), 1e-12);
+}
+
+test "a level the model lacks becomes the next higher one, else the next lower one" {
+    const entry: Entry = .{
+        .name = "m",
+        .id = "m",
+        .provider = .fake,
+        .levels = .init(.{ .off = "none", .low = null, .medium = "mid", .high = null, .max = null }),
+        .max_output = 0,
+    };
+    try testing.expectEqual(Level.off, clamp(&entry, .off));
+    try testing.expectEqual(Level.medium, clamp(&entry, .low));
+    try testing.expectEqual(Level.medium, clamp(&entry, .medium));
+    try testing.expectEqual(Level.medium, clamp(&entry, .high));
+    try testing.expectEqual(Level.medium, clamp(&entry, .max));
+}
+
+test "a model without reasoning is always off" {
+    const entry: Entry = .{ .name = "m", .id = "m", .provider = .fake, .max_output = 0 };
+    for (std.enums.values(Level)) |level| {
+        try testing.expectEqual(Level.off, clamp(&entry, level));
+    }
+}
+
+test "the default level of each model is one it supports" {
+    try testing.expectEqual(Level.high, clamp(find("deepseek-v4.1-flash").?, default_level));
+    try testing.expectEqual(Level.off, clamp(find("fake").?, default_level));
 }

@@ -92,7 +92,6 @@ pub fn main(init: std.process.Init) !void {
             var client: providers.chat_completions.ChatCompletions = try .init(gpa, io, .{
                 .url = url,
                 .token = workers_ai.token,
-                .model = config.model.id,
                 .headers = &.{.{ .name = "x-session-affinity", .value = &session_id }},
             });
             defer client.deinit();

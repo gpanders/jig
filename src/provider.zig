@@ -1,4 +1,5 @@
 const std = @import("std");
+const models = @import("models.zig");
 const tools = @import("tools.zig");
 const Abort = @import("abort.zig").Abort;
 
@@ -24,6 +25,9 @@ pub const ToolCall = struct {
 
 pub const Assistant = struct {
     text: []const u8,
+    /// What the model reasoned before this reply. Some models need it back
+    /// while they continue the same turn.
+    thinking: []const u8 = "",
     tool_calls: []const ToolCall,
 };
 
@@ -42,6 +46,7 @@ pub const Message = union(enum) {
             .user => |text| gpa.free(text),
             .assistant => |assistant| {
                 gpa.free(assistant.text);
+                gpa.free(assistant.thinking);
                 for (assistant.tool_calls) |call| call.deinit(gpa);
                 gpa.free(assistant.tool_calls);
             },
@@ -57,6 +62,9 @@ pub const Request = struct {
     system: []const u8,
     messages: []const Message,
     tools: []const tools.Definition,
+    model: *const models.Entry,
+    /// A level that the model supports, or `off` for a model without reasoning.
+    level: models.Level = .off,
 };
 
 /// The tokens one reply was billed for, or the sum over several replies.

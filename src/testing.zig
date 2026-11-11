@@ -39,6 +39,8 @@ pub const Scripted = struct {
         system: []const u8,
         messages: []const provider.Message,
         tools: []const []const u8,
+        model: []const u8,
+        level: @import("models.zig").Level,
     };
 
     pub fn init(steps: []const Step) Scripted {
@@ -101,6 +103,8 @@ pub const Scripted = struct {
             .system = try arena.dupe(u8, request.system),
             .messages = messages,
             .tools = names,
+            .model = try arena.dupe(u8, request.model.name),
+            .level = request.level,
         });
     }
 
@@ -110,7 +114,11 @@ pub const Scripted = struct {
             .assistant => |assistant| blk: {
                 const calls = try arena.alloc(provider.ToolCall, assistant.tool_calls.len);
                 for (assistant.tool_calls, calls) |call, *copy| copy.* = try call.dupe(arena);
-                break :blk .{ .assistant = .{ .text = try arena.dupe(u8, assistant.text), .tool_calls = calls } };
+                break :blk .{ .assistant = .{
+                    .text = try arena.dupe(u8, assistant.text),
+                    .thinking = try arena.dupe(u8, assistant.thinking),
+                    .tool_calls = calls,
+                } };
             },
             .tool_result => |result| .{ .tool_result = .{
                 .call_id = try arena.dupe(u8, result.call_id),
