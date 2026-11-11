@@ -30,6 +30,8 @@ pub const Options = struct {
     /// Asks the server to send usage with the stream. Some servers send it
     /// without being asked.
     include_usage: bool = false,
+    /// Sent with every request, after the headers the client sets itself.
+    headers: []const std.http.Header = &.{},
     /// How long the server may send nothing before the request fails.
     idle_timeout: std.Io.Duration = .fromSeconds(5 * 60),
 };
@@ -40,14 +42,20 @@ pub const ChatCompletions = struct {
     io: std.Io,
     options: Options,
     uri: std.Uri,
+    /// The headers of every request that the client does not set by itself.
+    headers: []const std.http.Header,
     client: std.http.Client,
 
-    pub fn init(gpa: Allocator, io: std.Io, options: Options) std.Uri.ParseError!ChatCompletions {
-        return .{ .gpa = gpa, .io = io, .options = options, .uri = try .parse(options.url), .client = .{ .allocator = gpa, .io = io } };
+    pub fn init(gpa: Allocator, io: std.Io, options: Options) (std.Uri.ParseError || Allocator.Error)!ChatCompletions {
+        const uri: std.Uri = try .parse(options.url);
+        const accept: std.http.Header = .{ .name = "accept", .value = "text/event-stream" };
+        const headers = try std.mem.concat(gpa, std.http.Header, &.{ &.{accept}, options.headers });
+        return .{ .gpa = gpa, .io = io, .options = options, .uri = uri, .headers = headers, .client = .{ .allocator = gpa, .io = io } };
     }
 
     pub fn deinit(self: *ChatCompletions) void {
         self.client.deinit();
+        self.gpa.free(self.headers);
     }
 
     pub fn asProvider(self: *ChatCompletions) provider.Provider {
@@ -163,7 +171,7 @@ pub const ChatCompletions = struct {
                 .content_type = .{ .override = "application/json" },
                 .accept_encoding = .{ .override = "identity" },
             },
-            .extra_headers = &.{.{ .name = "accept", .value = "text/event-stream" }},
+            .extra_headers = self.headers,
         });
         req.sendBodyComplete(body) catch |err| return drop(req, err);
         response.* = req.receiveHead(&.{}) catch |err| return drop(req, err);
@@ -919,6 +927,35 @@ test "a streamed reply reaches the sink and the request carries the token and th
     try testing.expect(std.mem.startsWith(u8, request, "POST /chat HTTP/1.1\r\n"));
     try testing.expect(std.mem.indexOf(u8, request, "\r\nauthorization: Bearer secret\r\n") != null);
     try testing.expect(std.mem.endsWith(u8, request, "\"reasoning_effort\":\"none\",\"max_completion_tokens\":16384,\"messages\":[{\"role\":\"system\",\"content\":\"\"},{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[]}"));
+}
+
+test "the request carries the extra headers" {
+    var server: TestServer = undefined;
+    try server.start(stream_head ++
+        \\data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    , false);
+    defer server.deinit();
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    var abort: Abort = .{};
+    var diagnostics: Diagnostics = .{};
+    const options: Options = .{
+        .url = server.url(),
+        .token = "secret",
+        .model = "@cf/model",
+        .headers = &.{ .{ .name = "x-one", .value = "1" }, .{ .name = "x-two", .value = "2" } },
+    };
+
+    _ = try askWithin(&recorder, options, &abort, &diagnostics);
+
+    const request = try server.received();
+    try testing.expect(std.mem.indexOf(u8, request, "\r\nx-one: 1\r\n") != null);
+    try testing.expect(std.mem.indexOf(u8, request, "\r\nx-two: 2\r\n") != null);
+    try testing.expect(std.mem.indexOf(u8, request, "\r\naccept: text/event-stream\r\n") != null);
 }
 
 test "an error status gives the message from the error body" {
