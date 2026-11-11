@@ -48,6 +48,25 @@ pub const entries = [_]Entry{
         .max_output = 16 * 1024,
         .cost = .{ .input = 0.30, .output = 1.20, .cache_read = 0.006 },
     },
+    .{
+        .name = "kimi-k2.6",
+        .id = "@cf/moonshotai/kimi-k2.6",
+        .provider = .workers_ai,
+        .levels = .init(.{ .off = "none", .low = null, .medium = null, .high = "high", .max = null }),
+        .context_window = 262_144,
+        .max_output = 16 * 1024,
+        .cost = .{ .input = 0.95, .output = 4.00, .cache_read = 0.16 },
+    },
+    .{
+        .name = "gpt-oss-120b",
+        .id = "@cf/openai/gpt-oss-120b",
+        .provider = .workers_ai,
+        .levels = .init(.{ .off = null, .low = "low", .medium = "medium", .high = "high", .max = null }),
+        .context_window = 128_000,
+        .max_output = 16 * 1024,
+        // The provider lists no price for cached input.
+        .cost = .{ .input = 0.35, .output = 0.75, .cache_read = 0.35 },
+    },
     .{ .name = "fake", .id = "fake", .provider = .fake, .max_output = 0 },
 };
 
@@ -144,7 +163,7 @@ test "an unknown name and a provider id find nothing" {
 }
 
 test "every name is listed once" {
-    try testing.expectEqualStrings("deepseek-v4.1-flash, fake", names);
+    try testing.expectEqualStrings("deepseek-v4.1-flash, kimi-k2.6, gpt-oss-120b, fake", names);
     for (entries, 0..) |entry, index| {
         for (entries[index + 1 ..]) |other| {
             try testing.expect(!std.mem.eql(u8, entry.name, other.name));
@@ -184,6 +203,10 @@ test "a model without reasoning is always off" {
 
 test "the default level of each model is one it supports" {
     try testing.expectEqual(Level.high, clamp(find("deepseek-v4.1-flash").?, default_level));
+    try testing.expectEqual(Level.high, clamp(find("kimi-k2.6").?, default_level));
+    try testing.expectEqual(Level.medium, clamp(find("gpt-oss-120b").?, default_level));
+    // This model cannot turn reasoning off.
+    try testing.expectEqual(Level.low, clamp(find("gpt-oss-120b").?, .off));
     try testing.expectEqual(Level.off, clamp(find("fake").?, default_level));
 }
 
