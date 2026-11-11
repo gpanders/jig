@@ -37,8 +37,19 @@ pub const core = struct {
         context_window: u32,
     };
 
+    pub const Level = @import("models.zig").Level;
+
+    /// The model that answers the next request.
+    pub const Selection = struct {
+        model: []const u8,
+        /// How much the model reasons. Null for a model without reasoning.
+        level: ?Level,
+    };
+
     pub const Session = struct {
         model: []const u8,
+        /// How much the model reasons. Null for a model without reasoning.
+        level: ?Level = null,
         cwd: []const u8,
 
         pub fn deinit(self: Session, gpa: std.mem.Allocator) void {
@@ -63,7 +74,9 @@ pub const core = struct {
             queued,
             /// To `submit`: the core had no room for the prompt.
             refused,
-            /// To `detach` and `interrupt`.
+            /// To `select_model`: no model with this name can be selected.
+            unknown_model,
+            /// To `detach`, `interrupt` and a change of the selection.
             ok,
         };
     };
@@ -77,6 +90,10 @@ pub const core = struct {
         /// A finished call, as a UI shows it while collapsed and once expanded.
         tool_result: struct { call_id: []const u8, is_error: bool, collapsed: Block, expanded: Block },
         notice: Notice,
+        /// The model or the reasoning level changed. Requests that already
+        /// run keep the selection they started with. Arrives before the
+        /// response to the request that changed it.
+        selection: Selection,
         /// A provider request ended and reported what it used. A request that
         /// failed or was interrupted can report usage too.
         usage: UsageReport,
@@ -95,7 +112,7 @@ pub const core = struct {
             switch (self) {
                 .response => |response| switch (response.result) {
                     .attached => |session| session.deinit(gpa),
-                    .already_attached, .queued, .refused, .ok => {},
+                    .already_attached, .queued, .refused, .unknown_model, .ok => {},
                 },
                 .text_delta => |text| gpa.free(text),
                 .thinking_delta => |text| gpa.free(text),
@@ -109,6 +126,7 @@ pub const core = struct {
                     result.expanded.deinit(gpa);
                 },
                 .notice => |notice| gpa.free(notice.text),
+                .selection => |selection| gpa.free(selection.model),
                 .prompts_returned => |returned| gpa.free(returned.text),
                 .usage, .prompt_start, .agent_start, .agent_end => {},
             }
@@ -132,12 +150,21 @@ pub const ui = struct {
             submit: []const u8,
             /// The user wants the running prompt to stop and the queued prompts back.
             interrupt,
+            /// Selects the model with this name and the nearest reasoning level
+            /// that it supports.
+            select_model: []const u8,
+            /// Selects the next model that can be selected, and the first one
+            /// after the last.
+            cycle_model,
+            /// Selects the next reasoning level that the model supports, and
+            /// the first one after the last.
+            cycle_level,
         };
 
         pub fn deinit(self: Request, gpa: std.mem.Allocator) void {
             switch (self.method) {
-                .submit => |text| gpa.free(text),
-                .attach, .detach, .interrupt => {},
+                .submit, .select_model => |text| gpa.free(text),
+                .attach, .detach, .interrupt, .cycle_model, .cycle_level => {},
             }
         }
     };

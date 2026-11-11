@@ -29,10 +29,14 @@ pub const Agent = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     environ: std.process.Environ,
-    provider: provider.Provider,
+    providers: Providers,
     system_prompt: []const u8,
-    model: *const models.Entry,
-    level: models.Level,
+    models: []const models.Entry,
+    /// The level the user asked for. Only the owner uses it after the start.
+    wanted_level: models.Level,
+    /// The model and the level of the next request. The owner writes it and
+    /// the runner reads it.
+    selection: std.atomic.Value(u32),
     cwd: []const u8,
     /// Only the runner uses it.
     history: std.ArrayList(Message) = .empty,
@@ -68,13 +72,34 @@ pub const Agent = struct {
     pub const Options = struct {
         /// The environment of child processes.
         environ: std.process.Environ,
-        provider: provider.Provider,
+        /// A model can be selected only when its provider is set here.
+        providers: Providers,
         system_prompt: []const u8,
-        model: *const models.Entry,
+        /// The models a UI can select. Must outlive the agent.
+        models: []const models.Entry = &models.entries,
+        /// The index in `models` of the model to start with. Its provider
+        /// must be set.
+        model: usize,
         /// The reasoning level to start with. The agent uses the nearest
         /// level that the model supports.
         level: models.Level = models.default_level,
         cwd: []const u8,
+    };
+
+    pub const Providers = std.EnumArray(models.Provider, ?provider.Provider);
+
+    const Selection = struct {
+        /// An index in `models`.
+        model: u16,
+        level: models.Level,
+
+        fn pack(self: Selection) u32 {
+            return @as(u32, self.model) << 8 | @backingInt(self.level);
+        }
+
+        fn unpack(bits: u32) Selection {
+            return .{ .model = @intCast(bits >> 8), .level = @fromBackingInt(@intCast(@as(std.meta.Tag(models.Level), @truncate(bits)))) };
+        }
     };
 
     /// Allocates the agent with `gpa`. `deinit` frees it. The strings in
@@ -85,10 +110,14 @@ pub const Agent = struct {
             .gpa = gpa,
             .io = io,
             .environ = options.environ,
-            .provider = options.provider,
+            .providers = options.providers,
             .system_prompt = options.system_prompt,
-            .model = options.model,
-            .level = models.clamp(options.model, options.level),
+            .models = options.models,
+            .wanted_level = options.level,
+            .selection = .init(Selection.pack(.{
+                .model = @intCast(options.model),
+                .level = models.clamp(&options.models[options.model], options.level),
+            })),
             .cwd = options.cwd,
             .out = .{ .ctx = self, .sendFn = post },
             .inbox = .init(&self.inbox_buffer),
@@ -195,16 +224,19 @@ pub const Agent = struct {
             }
             requests += 1;
 
+            // A change of the selection applies from the next request.
+            const selection: Selection = .unpack(self.selection.load(.acquire));
+            const model = &self.models[selection.model];
             var stream: Stream = .{ .agent = self };
             defer stream.deinit();
             var diagnostics: provider.Diagnostics = .{};
-            const reply = self.provider.stream(
+            const reply = self.providers.get(model.provider).?.stream(
                 .{
                     .system = self.system_prompt,
                     .messages = self.history.items,
                     .tools = &tools.definitions,
-                    .model = self.model,
-                    .level = self.level,
+                    .model = model,
+                    .level = selection.level,
                 },
                 stream.sink(),
                 &self.abort,
@@ -212,7 +244,7 @@ pub const Agent = struct {
             );
             // A request that failed or was interrupted was billed too.
             if (stream.usage) |usage| {
-                self.recordUsage(usage);
+                self.recordUsage(model, usage);
             }
             const finish = reply catch |err| {
                 if (self.abort.isSet()) {
@@ -300,8 +332,8 @@ pub const Agent = struct {
     }
 
     /// Adds the usage of one request to the session and tells the UI.
-    fn recordUsage(self: *Agent, usage: provider.Usage) void {
-        const request_cost: ?f64 = if (self.model.cost) |prices| models.cost(prices, usage) else null;
+    fn recordUsage(self: *Agent, model: *const models.Entry, usage: provider.Usage) void {
+        const request_cost: ?f64 = if (model.cost) |prices| models.cost(prices, usage) else null;
         self.session.add(usage);
         self.session_cost = if (self.session_cost != null and request_cost != null) self.session_cost.? + request_cost.? else null;
         self.send(.{ .usage = .{
@@ -310,7 +342,7 @@ pub const Agent = struct {
             .session = self.session,
             .session_cost = self.session_cost,
             .context_tokens = usage.total(),
-            .context_window = self.model.context_window,
+            .context_window = model.context_window,
         } });
     }
 
@@ -392,7 +424,62 @@ const Owner = struct {
                     self.agent.abort.set(self.agent.io);
                 }
             },
+            .select_model => |name| {
+                defer self.agent.gpa.free(name);
+                const index = models.indexOf(self.agent.models, name) orelse return self.respond(id, .unknown_model);
+                if (!self.selectable(index)) {
+                    return self.respond(id, .unknown_model);
+                }
+                self.selectModel(id, index);
+            },
+            .cycle_model => {
+                const count = self.agent.models.len;
+                var index: usize = self.selection().model;
+                // The selected model can be selected, so the search ends there at the latest.
+                for (0..count) |_| {
+                    index = (index + 1) % count;
+                    if (self.selectable(index)) {
+                        break;
+                    }
+                }
+                self.selectModel(id, index);
+            },
+            .cycle_level => {
+                const current = self.selection();
+                const level = models.nextLevel(&self.agent.models[current.model], current.level);
+                // A model with one level keeps what the user asked for, for the next model.
+                if (level != current.level) {
+                    self.agent.wanted_level = level;
+                }
+                self.select(id, .{ .model = current.model, .level = level });
+            },
         }
+    }
+
+    fn selection(self: *Owner) Agent.Selection {
+        return .unpack(self.agent.selection.load(.acquire));
+    }
+
+    fn selectable(self: *Owner, index: usize) bool {
+        return self.agent.providers.get(self.agent.models[index].provider) != null;
+    }
+
+    /// Selects a model, at the level nearest to the one the user asked for.
+    fn selectModel(self: *Owner, id: protocol.RequestId, index: usize) void {
+        self.select(id, .{
+            .model = @intCast(index),
+            .level = models.clamp(&self.agent.models[index], self.agent.wanted_level),
+        });
+    }
+
+    /// Makes `selected` the selection of the next request, tells the UI and
+    /// then answers the request that asked for it.
+    fn select(self: *Owner, id: protocol.RequestId, selected: Agent.Selection) void {
+        self.agent.selection.store(selected.pack(), .release);
+        defer self.respond(id, .ok);
+        const entry = &self.agent.models[selected.model];
+        const model = self.agent.gpa.dupe(u8, entry.name) catch return;
+        self.send(.{ .selection = .{ .model = model, .level = if (models.reasons(entry)) selected.level else null } });
     }
 
     fn attach(self: *Owner, id: protocol.RequestId, ui: UiSink) void {
@@ -417,12 +504,14 @@ const Owner = struct {
     /// the attach must still get its answer.
     fn session(self: *Owner) protocol.core.Session {
         const gpa = self.agent.gpa;
-        const model = gpa.dupe(u8, self.agent.model.name) catch return .{ .model = "", .cwd = "" };
+        const selected = self.selection();
+        const entry = &self.agent.models[selected.model];
+        const model = gpa.dupe(u8, entry.name) catch return .{ .model = "", .cwd = "" };
         const cwd = gpa.dupe(u8, self.agent.cwd) catch {
             gpa.free(model);
             return .{ .model = "", .cwd = "" };
         };
-        return .{ .model = model, .cwd = cwd };
+        return .{ .model = model, .level = if (models.reasons(entry)) selected.level else null, .cwd = cwd };
     }
 
     fn detach(self: *Owner, id: protocol.RequestId, ui: UiSink) void {
@@ -599,7 +688,9 @@ const toolCall = helpers.toolCall;
 const test_model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = .fake, .max_output = 0 };
 
 fn testOptions(streamer: provider.Provider) Agent.Options {
-    return .{ .environ = testing.environ, .provider = streamer, .system_prompt = "system", .model = &test_model, .cwd = "/work" };
+    var providers: Agent.Providers = .initFill(null);
+    providers.set(.fake, streamer);
+    return .{ .environ = testing.environ, .providers = providers, .system_prompt = "system", .models = (&test_model)[0..1], .model = 0, .cwd = "/work" };
 }
 
 /// A started agent with a scripted provider and an attached message log. Do
@@ -615,11 +706,17 @@ const Harness = struct {
     }
 
     fn initWith(self: *Harness, steps: []const Scripted.Step, model: *const models.Entry) !void {
+        return self.initModels(steps, model[0..1], models.default_level);
+    }
+
+    /// Starts with the first of `entries`.
+    fn initModels(self: *Harness, steps: []const Scripted.Step, entries: []const models.Entry, level: models.Level) !void {
         self.log = .{};
         self.script = .init(steps);
         self.next_id = 0;
         var options = testOptions(self.script.asProvider());
-        options.model = model;
+        options.models = entries;
+        options.level = level;
         self.agent = try Agent.init(testing.allocator, testing.io, options);
         try self.agent.start();
         try self.send(.{ .attach = self.log.sink() });
@@ -651,6 +748,39 @@ const Harness = struct {
         const answered = self.log.count(.response);
         try self.send(.{ .submit = try testing.allocator.dupe(u8, prompt) });
         try self.log.waitFor(.response, answered + 1);
+    }
+
+    /// Sends a request and returns the answer to it.
+    fn ask(self: *Harness, method: protocol.ui.Request.Method) !protocol.core.Response.Result {
+        self.log.collect();
+        const answered = self.log.count(.response);
+        const id = self.next_id;
+        try self.send(method);
+        try self.log.waitFor(.response, answered + 1);
+        var index = self.log.events.items.len;
+        while (index > 0) {
+            index -= 1;
+            switch (self.log.events.items[index]) {
+                .response => |response| if (response.id == id) {
+                    return response.result;
+                },
+                else => {},
+            }
+        }
+        return error.NoResponse;
+    }
+
+    /// The last selection that the agent reported.
+    fn selection(self: *Harness) ?protocol.core.Selection {
+        var index = self.log.events.items.len;
+        while (index > 0) {
+            index -= 1;
+            switch (self.log.events.items[index]) {
+                .selection => |selected| return selected,
+                else => {},
+            }
+        }
+        return null;
     }
 
     /// Sends a request and takes ownership of its method.
@@ -764,6 +894,7 @@ test "attach answers with the model and the working directory" {
     const response = log.events.items[0].response;
     try testing.expectEqual(7, response.id);
     try testing.expectEqualStrings("model", response.result.attached.model);
+    try testing.expectEqual(null, response.result.attached.level);
     try testing.expectEqualStrings("/work", response.result.attached.cwd);
 }
 
@@ -1270,6 +1401,128 @@ test "each request names the model and a reasoning level that the model supports
 
     try testing.expectEqualStrings("leveled", harness.request(0).model);
     try testing.expectEqual(models.Level.high, harness.request(0).level);
+}
+
+const choices = [_]models.Entry{
+    .{
+        .name = "wide",
+        .id = "provider/wide",
+        .provider = .fake,
+        .levels = .init(.{ .off = "none", .low = "low", .medium = null, .high = "high", .max = null }),
+        .max_output = 0,
+    },
+    // Its provider is not set.
+    .{ .name = "away", .id = "provider/away", .provider = .workers_ai, .max_output = 0 },
+    .{ .name = "plain", .id = "provider/plain", .provider = .fake, .max_output = 0 },
+    .{
+        .name = "narrow",
+        .id = "provider/narrow",
+        .provider = .fake,
+        .levels = .init(.{ .off = null, .low = "low", .medium = "medium", .high = null, .max = null }),
+        .max_output = 0,
+    },
+};
+
+fn expectSelection(harness: *Harness, model: []const u8, level: ?models.Level) !void {
+    const selected = harness.selection().?;
+    try testing.expectEqualStrings(model, selected.model);
+    try testing.expectEqual(level, selected.level);
+}
+
+test "attach answers with the reasoning level of a model that reasons" {
+    var harness: Harness = undefined;
+    try harness.initModels(&.{}, &choices, .medium);
+    defer harness.deinit();
+    var log: EventLog = .{};
+    defer log.deinit();
+
+    try harness.send(.{ .detach = harness.log.sink() });
+    try harness.log.waitFor(.response, 1);
+    try harness.send(.{ .attach = log.sink() });
+    try log.waitFor(.response, 1);
+
+    const session = log.events.items[0].response.result.attached;
+    try testing.expectEqualStrings("wide", session.model);
+    try testing.expectEqual(models.Level.high, session.level.?);
+}
+
+test "cycling the level steps through the levels of the model and wraps around" {
+    var harness: Harness = undefined;
+    try harness.initModels(&.{}, &choices, .high);
+    defer harness.deinit();
+
+    try testing.expectEqual(.ok, try harness.ask(.cycle_level));
+    try expectSelection(&harness, "wide", .off);
+    _ = try harness.ask(.cycle_level);
+    try expectSelection(&harness, "wide", .low);
+    _ = try harness.ask(.cycle_level);
+    try expectSelection(&harness, "wide", .high);
+}
+
+test "cycling the model skips a model without a provider and wraps around" {
+    var harness: Harness = undefined;
+    try harness.initModels(&.{.{ .text = &.{"a"} }}, &choices, .high);
+    defer harness.deinit();
+
+    try testing.expectEqual(.ok, try harness.ask(.cycle_model));
+    try expectSelection(&harness, "plain", null);
+    _ = try harness.ask(.cycle_model);
+    try expectSelection(&harness, "narrow", .medium);
+
+    try harness.run("go");
+    try testing.expectEqualStrings("narrow", harness.request(0).model);
+    try testing.expectEqual(models.Level.medium, harness.request(0).level);
+
+    _ = try harness.ask(.cycle_model);
+    try expectSelection(&harness, "wide", .high);
+}
+
+test "a model without reasoning stays off, and the level the user chose comes back with the next model" {
+    var harness: Harness = undefined;
+    try harness.initModels(&.{}, &choices, .low);
+    defer harness.deinit();
+
+    _ = try harness.ask(.cycle_model);
+    _ = try harness.ask(.cycle_level);
+    try expectSelection(&harness, "plain", null);
+    _ = try harness.ask(.cycle_model);
+    try expectSelection(&harness, "narrow", .low);
+}
+
+test "a model is selected by name, and an unknown name or a missing provider is refused" {
+    var harness: Harness = undefined;
+    try harness.initModels(&.{}, &choices, .high);
+    defer harness.deinit();
+
+    try testing.expectEqual(.ok, try harness.ask(.{ .select_model = try testing.allocator.dupe(u8, "narrow") }));
+    try expectSelection(&harness, "narrow", .medium);
+
+    try testing.expectEqual(.unknown_model, try harness.ask(.{ .select_model = try testing.allocator.dupe(u8, "nope") }));
+    try testing.expectEqual(.unknown_model, try harness.ask(.{ .select_model = try testing.allocator.dupe(u8, "away") }));
+    try testing.expectEqual(@as(usize, 1), harness.log.count(.selection));
+    try expectSelection(&harness, "narrow", .medium);
+}
+
+test "a change during a request applies from the next request of the same prompt" {
+    var harness: Harness = undefined;
+    try harness.initModels(&.{
+        .{ .text = &.{"a"}, .calls = &.{toolCall("call-1", "nope", "{}")}, .hold = true, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+    }, &choices, .high);
+    defer harness.deinit();
+
+    try harness.submit("go");
+    try harness.log.waitFor(.text_delta, 1);
+    _ = try harness.ask(.cycle_level);
+    _ = try harness.ask(.cycle_model);
+    _ = try harness.ask(.cycle_model);
+    harness.script.release();
+    try harness.log.waitFor(.agent_end, 1);
+
+    try testing.expectEqualStrings("wide", harness.request(0).model);
+    try testing.expectEqual(models.Level.high, harness.request(0).level);
+    try testing.expectEqualStrings("narrow", harness.request(1).model);
+    try testing.expectEqual(models.Level.low, harness.request(1).level);
 }
 
 const priced_model: models.Entry = .{

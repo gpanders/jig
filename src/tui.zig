@@ -375,6 +375,7 @@ pub const Tui = struct {
                     try self.restore(returned.text);
                 },
                 .usage => |report| self.view.usage = report,
+                .selection => update.deinit(self.gpa),
                 .text_delta,
                 .thinking_delta,
                 .tool_call,
@@ -406,6 +407,7 @@ pub const Tui = struct {
                 self.view.cwd = session.cwd;
             },
             .already_attached => return error.AlreadyAttached,
+            .unknown_model => {},
             .queued => self.queued.append(self.gpa, sent.prompt.?) catch |err| {
                 self.gpa.free(sent.prompt.?);
                 return err;

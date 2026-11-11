@@ -15,12 +15,13 @@ fn panicHandler(message: []const u8, ret_addr: ?usize) noreturn {
     std.debug.defaultPanic(message, ret_addr);
 }
 
-pub const ConfigError = error{ MissingModel, UnknownModel, MissingAccountId, MissingApiToken };
+pub const ConfigError = error{ MissingModel, UnknownModel, MissingLevel, UnknownLevel, MissingAccountId, MissingApiToken };
 
 /// Parses the command line and the environment. Returns the model and how to
 /// reach it, or an error whose text names the problem.
 pub fn configure(args: []const [:0]const u8, env: std.process.Environ.Map) ConfigError!Config {
     var name: []const u8 = "deepseek-v4.1-flash";
+    var level = models.default_level;
     var index: usize = 1;
     while (index < args.len) : (index += 1) {
         if (std.mem.eql(u8, args[index], "--model")) {
@@ -29,10 +30,16 @@ pub fn configure(args: []const [:0]const u8, env: std.process.Environ.Map) Confi
             }
             name = args[index + 1];
             index += 1;
+        } else if (std.mem.eql(u8, args[index], "--thinking")) {
+            if (index + 1 >= args.len) {
+                return error.MissingLevel;
+            }
+            level = std.meta.stringToEnum(models.Level, args[index + 1]) orelse return error.UnknownLevel;
+            index += 1;
         }
     }
     const model = models.find(name) orelse return error.UnknownModel;
-    return .{ .model = model, .access = switch (model.provider) {
+    return .{ .model = model, .level = level, .access = switch (model.provider) {
         .fake => .fake,
         .workers_ai => .{ .workers_ai = .{
             .account_id = env.get("CLOUDFLARE_ACCOUNT_ID") orelse return error.MissingAccountId,
@@ -43,6 +50,8 @@ pub fn configure(args: []const [:0]const u8, env: std.process.Environ.Map) Confi
 
 pub const Config = struct {
     model: *const models.Entry,
+    /// The reasoning level the user asked for. The model may not support it.
+    level: models.Level,
     /// What the provider of the model needs.
     access: union(models.Provider) {
         workers_ai: struct { account_id: []const u8, token: []const u8 },
@@ -71,6 +80,8 @@ pub fn main(init: std.process.Init) !void {
         const text = switch (err) {
             error.MissingModel => "--model needs a NAME",
             error.UnknownModel => "unknown model; known models: " ++ models.names,
+            error.MissingLevel => "--thinking needs a LEVEL",
+            error.UnknownLevel => "unknown thinking level; known levels: off, low, medium, high, max",
             error.MissingAccountId => "CLOUDFLARE_ACCOUNT_ID is not set",
             error.MissingApiToken => "CLOUDFLARE_API_TOKEN (or CLOUDFLARE_AUTH_TOKEN) is not set",
         };
@@ -95,21 +106,25 @@ pub fn main(init: std.process.Init) !void {
                 .headers = &.{.{ .name = "x-session-affinity", .value = &session_id }},
             });
             defer client.deinit();
-            try runAgent(init, config.model, client.asProvider(), cwd, prompt);
+            try runAgent(init, config, .workers_ai, client.asProvider(), cwd, prompt);
         },
         .fake => {
             var fake: providers.fake.Fake = .{ .io = io, .cwd = cwd };
-            try runAgent(init, config.model, fake.asProvider(), cwd, prompt);
+            try runAgent(init, config, .fake, fake.asProvider(), cwd, prompt);
         },
     }
 }
 
-fn runAgent(init: std.process.Init, model: *const models.Entry, provider: Provider, cwd: []const u8, system: []const u8) !void {
+fn runAgent(init: std.process.Init, config: Config, name: models.Provider, provider: Provider, cwd: []const u8, system: []const u8) !void {
+    // Only the models of this provider can be selected.
+    var table: agent.Agent.Providers = .initFill(null);
+    table.set(name, provider);
     const core = try agent.Agent.init(init.gpa, init.io, .{
         .environ = init.minimal.environ,
-        .provider = provider,
+        .providers = table,
         .system_prompt = system,
-        .model = model,
+        .model = models.indexOf(&models.entries, config.model.name).?,
+        .level = config.level,
         .cwd = cwd,
     });
     defer core.deinit();
@@ -172,6 +187,21 @@ test "an unknown model is reported" {
     try testing.expectError(error.UnknownModel, configure(&.{ "jig", "--model", "gpt" }, map));
 }
 
+test "the thinking flag sets the level, and medium is the default" {
+    var map = try environment(testing.allocator, &.{});
+    defer map.deinit();
+    try testing.expectEqual(models.Level.medium, (try configure(&.{ "jig", "--model", "fake" }, map)).level);
+    try testing.expectEqual(models.Level.max, (try configure(&.{ "jig", "--thinking", "max", "--model", "fake" }, map)).level);
+    try testing.expectEqual(models.Level.off, (try configure(&.{ "jig", "--model", "fake", "--thinking", "off" }, map)).level);
+}
+
+test "a thinking flag without a level or with an unknown level is reported" {
+    var map = try environment(testing.allocator, &.{});
+    defer map.deinit();
+    try testing.expectError(error.MissingLevel, configure(&.{ "jig", "--model", "fake", "--thinking" }, map));
+    try testing.expectError(error.UnknownLevel, configure(&.{ "jig", "--model", "fake", "--thinking", "extreme" }, map));
+}
+
 test "fake needs no credentials" {
     var map = try environment(testing.allocator, &.{});
     defer map.deinit();
@@ -220,11 +250,13 @@ test "the tools prompt shows every tool call as done and then the answer" {
     defer dir.deinit();
 
     var fake: providers.fake.Fake = .{ .io = testing.io, .cwd = dir.root };
+    var table: agent.Agent.Providers = .initFill(null);
+    table.set(.fake, fake.asProvider());
     const core = try agent.Agent.init(testing.allocator, testing.io, .{
         .environ = testing.environ,
-        .provider = fake.asProvider(),
+        .providers = table,
         .system_prompt = "system",
-        .model = models.find("fake").?,
+        .model = models.indexOf(&models.entries, "fake").?,
         .cwd = dir.root,
     });
     defer core.deinit();

@@ -52,7 +52,7 @@ pub const Transcript = struct {
             .notice => |notice| {
                 self.items.append(self.gpa, .{ .notice = notice }) catch self.gpa.free(notice.text);
             },
-            .response, .usage, .prompt_start, .prompts_returned, .agent_start, .agent_end => event.deinit(self.gpa),
+            .response, .selection, .usage, .prompt_start, .prompts_returned, .agent_start, .agent_end => event.deinit(self.gpa),
         }
     }
 

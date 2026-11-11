@@ -62,9 +62,14 @@ pub const names = blk: {
 
 /// The entry with this short name.
 pub fn find(name: []const u8) ?*const Entry {
-    for (&entries) |*entry| {
+    return &entries[indexOf(&entries, name) orelse return null];
+}
+
+/// Where in `list` the entry with this short name is.
+pub fn indexOf(list: []const Entry, name: []const u8) ?usize {
+    for (list, 0..) |entry, at| {
         if (std.mem.eql(u8, entry.name, name)) {
-            return entry;
+            return at;
         }
     }
     return null;
@@ -89,6 +94,29 @@ pub fn clamp(entry: *const Entry, level: Level) Level {
         }
     }
     return .off;
+}
+
+/// Whether the model can reason at all.
+pub fn reasons(entry: *const Entry) bool {
+    for (std.enums.values(Level)) |level| {
+        if (level != .off and entry.levels.get(level) != null) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The next level after `level` that the model supports, and the first one
+/// after the last. `level` itself when the model supports no other.
+pub fn nextLevel(entry: *const Entry, level: Level) Level {
+    const all = std.enums.values(Level);
+    for (1..all.len) |step| {
+        const candidate = all[(@backingInt(level) + step) % all.len];
+        if (entry.levels.get(candidate) != null) {
+            return candidate;
+        }
+    }
+    return level;
 }
 
 /// What `usage` costs at these prices, in USD.
@@ -157,4 +185,25 @@ test "a model without reasoning is always off" {
 test "the default level of each model is one it supports" {
     try testing.expectEqual(Level.high, clamp(find("deepseek-v4.1-flash").?, default_level));
     try testing.expectEqual(Level.off, clamp(find("fake").?, default_level));
+}
+
+test "the next level skips what the model lacks and wraps around" {
+    const entry: Entry = .{
+        .name = "m",
+        .id = "m",
+        .provider = .fake,
+        .levels = .init(.{ .off = "none", .low = null, .medium = "mid", .high = null, .max = "max" }),
+        .max_output = 0,
+    };
+    try testing.expectEqual(Level.medium, nextLevel(&entry, .off));
+    try testing.expectEqual(Level.max, nextLevel(&entry, .medium));
+    try testing.expectEqual(Level.off, nextLevel(&entry, .max));
+    try testing.expect(reasons(&entry));
+
+    const plain: Entry = .{ .name = "p", .id = "p", .provider = .fake, .max_output = 0 };
+    try testing.expectEqual(Level.off, nextLevel(&plain, .off));
+    try testing.expect(!reasons(&plain));
+
+    const only_off: Entry = .{ .name = "o", .id = "o", .provider = .fake, .levels = .init(.{ .off = "none", .low = null, .medium = null, .high = null, .max = null }), .max_output = 0 };
+    try testing.expect(!reasons(&only_off));
 }
