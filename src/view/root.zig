@@ -37,6 +37,8 @@ pub const View = struct {
     queued: []const []const u8 = &.{},
     model: []const u8 = "",
     cwd: []const u8 = "",
+    /// How much the model reasons. Null for a model without reasoning.
+    level: ?protocol.core.Level = null,
     /// The last usage report. Null until a request reported usage.
     usage: ?protocol.core.UsageReport = null,
 
@@ -135,7 +137,7 @@ pub const View = struct {
         return surface;
     }
 
-    /// `MODEL · CWD` on the left. On the right the session usage, how full
+    /// `MODEL • LEVEL · CWD` on the left. On the right the session usage, how full
     /// the context is, and the interrupt hint.
     fn footer(self: *View, ctx: vxfw.DrawContext, width: u16) std.mem.Allocator.Error!vxfw.Surface {
         const gap = "  ";
@@ -167,7 +169,10 @@ pub const View = struct {
             hint = try std.mem.concat(ctx.arena, u8, &.{ gap, hint });
         }
 
-        const left = try footerText(ctx, try std.fmt.allocPrint(ctx.arena, "{s} · {s}", .{ self.model, self.cwd }), .{});
+        const left = try footerText(ctx, if (self.level) |level|
+            try std.fmt.allocPrint(ctx.arena, "{s} • {t} · {s}", .{ self.model, level, self.cwd })
+        else
+            try std.fmt.allocPrint(ctx.arena, "{s} · {s}", .{ self.model, self.cwd }), .{});
         left.overflow = .clip;
         left.width_basis = .parent;
         const items = try ctx.arena.alloc(vxfw.FlexItem, 4);
@@ -602,6 +607,24 @@ test "the footer shows the session usage, left of the interrupt hint" {
     _ = draw_state.view.setWorking(true);
     try draw_state.redraw();
     try testing.expect(std.mem.endsWith(u8, try draw_state.fixture.row(9, arena), "  ↑12k ↓1.2k R8.3k $0.012 4.3%/1M  esc to interrupt"));
+}
+
+test "the footer shows the reasoning level after the model, and none for a model without reasoning" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var draw_state: Draw = undefined;
+    try draw_state.init(10, 60);
+    defer draw_state.deinit();
+
+    draw_state.view.level = .high;
+    try draw_state.redraw();
+    try testing.expectEqualStrings("fake • high · /tmp", std.mem.trimEnd(u8, try draw_state.fixture.row(9, arena), " "));
+
+    draw_state.view.level = null;
+    try draw_state.redraw();
+    try testing.expectEqualStrings("fake · /tmp", std.mem.trimEnd(u8, try draw_state.fixture.row(9, arena), " "));
 }
 
 test "the footer colors a context that is nearly full" {

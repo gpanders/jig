@@ -17,7 +17,7 @@ pub const core = struct {
         kind: Kind,
         text: []const u8,
 
-        pub const Kind = enum { err, interrupted };
+        pub const Kind = enum { err, interrupted, info };
     };
 
     pub const Block = @import("content.zig").Block;

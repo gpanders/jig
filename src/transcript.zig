@@ -21,6 +21,8 @@ pub const Transcript = struct {
     /// Whether tool calls start expanded. Toggling every call flips this, so
     /// later calls follow the same choice.
     expanded_all: bool = false,
+    /// Whether a view shows thinking in full or as one short label.
+    show_thinking: bool = true,
 
     pub fn init(gpa: std.mem.Allocator) Transcript {
         return .{ .gpa = gpa };
@@ -64,6 +66,10 @@ pub const Transcript = struct {
         }
         const last = &self.items.items[self.items.items.len - 1];
         @field(last, @tagName(tag)).appendSlice(self.gpa, text) catch {};
+    }
+
+    pub fn toggleThinking(self: *Transcript) void {
+        self.show_thinking = !self.show_thinking;
     }
 
     /// Expands or collapses every tool call, and makes later calls follow.

@@ -34,6 +34,9 @@ pub const Action = enum {
     page_down,
     insert_newline,
     toggle_expanded,
+    toggle_thinking,
+    cycle_level,
+    cycle_model,
 
     const TerminalState = struct {
         working: bool,
@@ -52,6 +55,18 @@ pub const Action = enum {
 
         if (key.matches('o', .{ .ctrl = true })) {
             return .toggle_expanded;
+        }
+
+        if (key.matches('t', .{ .ctrl = true })) {
+            return .cycle_level;
+        }
+
+        if (key.matches('p', .{ .ctrl = true })) {
+            return .cycle_model;
+        }
+
+        if (key.matches(vaxis.Key.tab, .{ .shift = true })) {
+            return .toggle_thinking;
         }
 
         if (key.matches(vaxis.Key.escape, .{})) {
@@ -330,6 +345,13 @@ pub const Tui = struct {
                     .submit => try self.submit(),
                     .insert_newline => try self.editor.newline(),
                     .toggle_expanded => self.transcript.toggleExpanded(),
+                    .toggle_thinking => self.transcript.toggleThinking(),
+                    .cycle_level => if (!self.canRequest() or !self.request(.cycle_level, null)) {
+                        try self.notify(busy);
+                    },
+                    .cycle_model => if (!self.canRequest() or !self.request(.cycle_model, null)) {
+                        try self.notify(busy);
+                    },
                     .page_up => self.view.pageUp(),
                     .page_down => self.view.pageDown(),
                     .none => try self.editor.handleKey(key, self.width),
@@ -375,7 +397,7 @@ pub const Tui = struct {
                     try self.restore(returned.text);
                 },
                 .usage => |report| self.view.usage = report,
-                .selection => update.deinit(self.gpa),
+                .selection => |selection| try self.select(selection),
                 .text_delta,
                 .thinking_delta,
                 .tool_call,
@@ -404,6 +426,7 @@ pub const Tui = struct {
                 }
                 self.session = session;
                 self.view.model = session.model;
+                self.view.level = session.level;
                 self.view.cwd = session.cwd;
             },
             .already_attached => return error.AlreadyAttached,
@@ -510,6 +533,27 @@ pub const Tui = struct {
         self.gpa.free(copy);
         self.gpa.free(prompt);
         try self.notify(busy);
+    }
+
+    /// Shows a new selection in the footer and in the transcript. Takes
+    /// ownership of the model name.
+    fn select(self: *Tui, selection: protocol.core.Selection) !void {
+        const session = if (self.session) |*session| session else {
+            self.gpa.free(selection.model);
+            return;
+        };
+        self.gpa.free(session.model);
+        session.model = selection.model;
+        session.level = selection.level;
+        self.view.model = selection.model;
+        self.view.level = selection.level;
+
+        const text = if (selection.level) |level|
+            try std.fmt.allocPrint(self.gpa, "{s} • {t}", .{ selection.model, level })
+        else
+            try self.gpa.dupe(u8, selection.model);
+        errdefer self.gpa.free(text);
+        try self.transcript.items.append(self.gpa, .{ .notice = .{ .kind = .info, .text = text } });
     }
 
     fn notify(self: *Tui, text: []const u8) !void {
@@ -676,6 +720,15 @@ test "the key table maps the interrupt and quit keys" {
         .working = false,
         .has_text = false,
     }));
+}
+
+test "ctrl t, ctrl p and shift tab work while the agent is idle or working" {
+    for ([_]bool{ false, true }) |working| {
+        const state: Action.TerminalState = .{ .working = working, .has_text = working };
+        try testing.expectEqual(Action.cycle_level, Action.forKey(.{ .codepoint = 't', .mods = .{ .ctrl = true } }, state));
+        try testing.expectEqual(Action.cycle_model, Action.forKey(.{ .codepoint = 'p', .mods = .{ .ctrl = true } }, state));
+        try testing.expectEqual(Action.toggle_thinking, Action.forKey(.{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } }, state));
+    }
 }
 
 test "ctrl o toggles the expanded state" {
@@ -1041,6 +1094,56 @@ test "agent_start arms the spinner timer" {
     try harness.apply(.agent_start);
     try harness.applyUntilTick();
     try testing.expect(harness.tui.view.working);
+}
+
+test "ctrl t and ctrl p ask the core for the next level and the next model" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+
+    try testing.expect(try harness.tui.handle(.{ .key_press = .{ .codepoint = 't', .mods = .{ .ctrl = true } } }));
+    try testing.expectEqual(@as(usize, 1), harness.sent.count(.cycle_level));
+    try harness.respond(.ok);
+    try testing.expect(try harness.tui.handle(.{ .key_press = .{ .codepoint = 'p', .mods = .{ .ctrl = true } } }));
+    try testing.expectEqual(@as(usize, 1), harness.sent.count(.cycle_model));
+    try harness.respond(.ok);
+    try testing.expectEqual(@as(usize, 0), harness.tui.transcript.items.items.len);
+}
+
+test "a new selection shows in the footer and as a notice" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try testing.expectEqualStrings("fake", tui.view.model);
+    try testing.expectEqual(null, tui.view.level);
+
+    try harness.apply(.{ .selection = .{ .model = try dupe("kimi"), .level = .high } });
+    try testing.expectEqualStrings("kimi", tui.view.model);
+    try testing.expectEqual(protocol.core.Level.high, tui.view.level.?);
+    const first = tui.transcript.items.items[0].notice;
+    try testing.expectEqual(protocol.core.Notice.Kind.info, first.kind);
+    try testing.expectEqualStrings("kimi • high", first.text);
+
+    try harness.apply(.{ .selection = .{ .model = try dupe("plain"), .level = null } });
+    try testing.expectEqualStrings("plain", tui.view.model);
+    try testing.expectEqual(null, tui.view.level);
+    try testing.expectEqualStrings("plain", tui.transcript.items.items[1].notice.text);
+}
+
+test "shift tab hides and shows thinking" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    const shift_tab: Event = .{ .key_press = .{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } } };
+
+    try testing.expect(tui.transcript.show_thinking);
+    try testing.expect(try tui.handle(shift_tab));
+    try testing.expect(!tui.transcript.show_thinking);
+    try testing.expect(try tui.handle(shift_tab));
+    try testing.expect(tui.transcript.show_thinking);
+    try testing.expect(tui.editor.isEmpty());
 }
 
 test "a usage report reaches the footer and the next one replaces it" {

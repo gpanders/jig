@@ -19,6 +19,7 @@ const styles = struct {
     const thinking: vaxis.Style = .{ .italic = true };
     const err: vaxis.Style = .{ .fg = .{ .index = 1 } };
     const notice: vaxis.Style = .{ .fg = .{ .index = 3 } };
+    const info: vaxis.Style = .{ .dim = true };
     const tool_running: vaxis.Style = .{ .bg = .{ .index = 8 } };
     const tool_success: vaxis.Style = .{ .bg = .{ .index = 2 } };
     const tool_error: vaxis.Style = .{ .bg = .{ .index = 1 } };
@@ -70,11 +71,15 @@ pub const Cache = struct {
         open: bool = false,
         state: transcripts.State = .ok,
 
-        fn of(item: transcripts.Transcript.Item, width: u16, width_method: vaxis.gwidth.Method) Key {
+        fn of(item: transcripts.Transcript.Item, show_thinking: bool, width: u16, width_method: vaxis.gwidth.Method) Key {
             var key: Key = .{ .width = width, .width_method = width_method };
             switch (item) {
                 .user => |text| key.texts[0] = text,
-                .assistant, .thinking => |text| key.texts[0] = text.items,
+                .assistant => |text| key.texts[0] = text.items,
+                .thinking => |text| {
+                    key.texts[0] = text.items;
+                    key.open = show_thinking;
+                },
                 .notice => |notice| key.texts[0] = notice.text,
                 .tool => |tool| {
                     key.texts = .{ tool.call.text, tool.collapsed.text, tool.expanded.text };
@@ -111,7 +116,7 @@ pub const Cache = struct {
     }
 
     fn draw(self: *Cache, item: *const Item, ctx: vxfw.DrawContext, width: u16) std.mem.Allocator.Error!vxfw.Surface {
-        const key: Key = .of(item.item(), width, self.width_method);
+        const key: Key = .of(item.item(), item.transcript.show_thinking, width, self.width_method);
         const entry = for (self.entries.items) |*entry| {
             if (entry.index != item.index) {
                 continue;
@@ -189,7 +194,7 @@ const Item = struct {
     }
 
     fn layout(self: *const Item, ctx: vxfw.DrawContext, width: u16) std.mem.Allocator.Error!vxfw.Surface {
-        const content = try contentWidget(self.item(), ctx.arena) orelse return vxfw.Surface.empty(self.widget());
+        const content = try contentWidget(self.item(), self.transcript.show_thinking, ctx.arena) orelse return vxfw.Surface.empty(self.widget());
         const surface = try content.draw(ctx.withConstraints(
             .{ .width = width, .height = 0 },
             .{ .width = width, .height = null },
@@ -207,7 +212,7 @@ const Item = struct {
     }
 };
 
-fn contentWidget(item: transcripts.Transcript.Item, arena: std.mem.Allocator) std.mem.Allocator.Error!?vxfw.Widget {
+fn contentWidget(item: transcripts.Transcript.Item, show_thinking: bool, arena: std.mem.Allocator) std.mem.Allocator.Error!?vxfw.Widget {
     switch (item) {
         .user => |text| {
             const padded = try arena.create(block.Block);
@@ -215,9 +220,13 @@ fn contentWidget(item: transcripts.Transcript.Item, arena: std.mem.Allocator) st
             return padded.widget();
         },
         .assistant => |text| return try textWidget(arena, text.items, styles.assistant, true),
-        .thinking => |text| return try textWidget(arena, text.items, styles.thinking, true),
+        .thinking => |text| return try textWidget(arena, if (show_thinking) text.items else "Thinking...", styles.thinking, true),
         .notice => |notice| {
-            const style: vaxis.Style = if (notice.kind == .err) styles.err else styles.notice;
+            const style: vaxis.Style = switch (notice.kind) {
+                .err => styles.err,
+                .interrupted => styles.notice,
+                .info => styles.info,
+            };
             return try textWidget(arena, std.mem.sliceTo(notice.text, '\n'), style, false);
         },
         .tool => |tool| {
@@ -350,6 +359,55 @@ test "a cached item is laid out again only when it changes" {
     try testing.expectEqual(@as(usize, 2), cache.entries.items.len);
     cache.sweep();
     try testing.expectEqual(@as(usize, 0), cache.entries.items.len);
+}
+
+test "hidden thinking is one italic label, and comes back when shown" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var owned = transcripts.Transcript.init(testing.allocator);
+    defer owned.deinit();
+    owned.apply(.{ .thinking_delta = try testing.allocator.dupe(u8, "first line\nsecond line") });
+    var cache: Cache = .init(testing.allocator);
+    defer cache.deinit();
+    const item: Item = .{ .transcript = &owned, .index = 0, .separator = false, .cache = &cache };
+
+    try testing.expectEqual(@as(u16, 2), (try item.widget().draw(context(arena, 20))).size.height);
+
+    owned.toggleThinking();
+    const hidden = try item.widget().draw(context(arena, 20));
+    try testing.expectEqual(@as(u16, 1), hidden.size.height);
+    var label: std.ArrayList(u8) = .empty;
+    for (0.."Thinking...".len) |col| {
+        const cell = cellAt(hidden, @intCast(col), 0).?;
+        try testing.expect(cell.style.italic);
+        try label.appendSlice(arena, cell.char.grapheme);
+    }
+    try testing.expectEqualStrings("Thinking...", label.items);
+
+    owned.toggleThinking();
+    const shown = try item.widget().draw(context(arena, 20));
+    try testing.expectEqual(@as(u16, 2), shown.size.height);
+    try testing.expectEqualStrings("f", cellAt(shown, 0, 0).?.char.grapheme);
+}
+
+test "a notice that only informs is dim" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var owned = transcripts.Transcript.init(testing.allocator);
+    defer owned.deinit();
+    try owned.items.append(testing.allocator, .{
+        .notice = .{ .kind = .info, .text = try testing.allocator.dupe(u8, "kimi") },
+    });
+    const item: Item = .{ .transcript = &owned, .index = 0, .separator = false };
+    const cell = cellAt(try item.widget().draw(context(arena, 10)), 0, 0).?;
+    try testing.expect(cell.style.dim);
+    try testing.expectEqual(vaxis.Color.default, cell.style.fg);
 }
 
 test "a notice stays on one line" {
