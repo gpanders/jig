@@ -619,6 +619,61 @@ test "recorded reasoning reaches the thinking sink once" {
     try testing.expectEqualStrings("391", recorder.text.items);
 }
 
+test "recorded replies of the other Workers AI models give the same text, calls, thinking and usage" {
+    const Case = struct {
+        events: []const u8,
+        text: []const u8 = "",
+        thinking: []const u8 = "",
+        calls: []const []const u8 = &.{},
+        finish: provider.Finish = .stop,
+        usage: provider.Usage,
+    };
+    const cases = [_]Case{
+        .{ .events = @embedFile("testdata/kimi_text.sse"), .text = "pong", .usage = .{ .input = 20, .output = 3 } },
+        .{
+            .events = @embedFile("testdata/kimi_tools.sse"),
+            .calls = &.{ "functions.read:0 read {\"path\": \"a.txt\"}", "functions.read:1 read {\"path\": \"b.txt\"}" },
+            .finish = .tool_calls,
+            .usage = .{ .input = 80, .output = 31 },
+        },
+        .{
+            .events = @embedFile("testdata/kimi_reasoning.sse"),
+            .text = "391",
+            .thinking = "The user wants the product of 17 and 23.",
+            .usage = .{ .input = 31, .output = 118 },
+        },
+        // This model sends each thinking delta in two fields. It must arrive once.
+        .{ .events = @embedFile("testdata/gpt_oss_text.sse"), .text = "Pong!", .thinking = "Need to respond \"pong\".", .usage = .{ .input = 74, .output = 19 } },
+        .{
+            .events = @embedFile("testdata/gpt_oss_tools.sse"),
+            .thinking = "We need to call read twice.",
+            .calls = &.{"chatcmpl-tool-a214dc2132783e0d read {\n  \"path\": \"a.txt\"\n}"},
+            .finish = .tool_calls,
+            .usage = .{ .input = 147, .output = 35 },
+        },
+        .{
+            .events = @embedFile("testdata/gpt_oss_reasoning.sse"),
+            .text = "391",
+            .thinking = "The user asks: \"What is 17 * 23? Answer with the number.\"",
+            .usage = .{ .input = 86, .output = 80 },
+        },
+    };
+    for (cases) |case| {
+        var recorder: Recorder = .{ .gpa = testing.allocator };
+        defer recorder.deinit();
+        try testing.expectEqual(case.finish, try replay(&recorder, case.events));
+        try testing.expectEqualStrings(case.text, recorder.text.items);
+        try testing.expect(std.mem.startsWith(u8, recorder.thinking.items, case.thinking));
+        try testing.expectEqual(case.thinking.len == 0, recorder.thinking.items.len == 0);
+        try testing.expectEqual(case.calls.len, recorder.calls.items.len);
+        for (case.calls, recorder.calls.items) |want, got| {
+            var buffer: [256]u8 = undefined;
+            try testing.expectEqualStrings(want, try std.fmt.bufPrint(&buffer, "{s} {s} {s}", .{ got.id, got.name, got.args_json }));
+        }
+        try testing.expectEqual(case.usage, recorder.usage.?);
+    }
+}
+
 test "each finish reason maps to how the reply ended, and an unknown one is named" {
     const cases = [_]struct { []const u8, provider.Finish }{
         .{ "stop", .stop },
