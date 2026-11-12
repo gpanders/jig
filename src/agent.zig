@@ -3,6 +3,7 @@ const std = @import("std");
 const provider = @import("provider.zig");
 const models = @import("models.zig");
 const tools = @import("tools.zig");
+const Registry = @import("registry.zig").Registry;
 const Abort = @import("abort.zig").Abort;
 const protocol = @import("protocol.zig");
 const sessions = @import("session.zig");
@@ -32,6 +33,7 @@ pub const Agent = struct {
     environ: std.process.Environ,
     providers: []const NamedProvider,
     system_prompt: []const u8,
+    registry: *const Registry,
     notices: []const []const u8,
     models: []const models.Entry,
     /// The level the user asked for. Only the owner uses it after the start.
@@ -88,6 +90,8 @@ pub const Agent = struct {
         /// must outlive the agent.
         providers: []const NamedProvider,
         system_prompt: []const u8,
+        /// The tools and the hooks. Must outlive the agent.
+        registry: *const Registry = &Registry.builtin,
         /// The models a UI can select. Must outlive the agent.
         models: []const models.Entry,
         /// The index in `models` of the model to start with. Its provider
@@ -178,6 +182,7 @@ pub const Agent = struct {
             .providers = providers,
             .notices = options.notices,
             .system_prompt = options.system_prompt,
+            .registry = options.registry,
             .models = options.models,
             .wanted_level = options.level,
             .selection = .init(Selection.pack(.{
@@ -262,6 +267,7 @@ pub const Agent = struct {
             self.runInner(prompt) catch |err| switch (err) {
                 error.OutOfMemory => self.sendNotice(.err, "out of memory"),
             };
+            self.registry.runEnd(self.notify());
             self.events.putOneUncancelable(self.io, .done) catch unreachable;
         } else |_| {}
     }
@@ -282,6 +288,16 @@ pub const Agent = struct {
         // A provider detail can hold server text that is not UTF-8, or end inside a code point.
         const copy = std.fmt.allocPrint(self.gpa, "{f}", .{std.unicode.fmtUtf8(text)}) catch return;
         self.send(.{ .notice = .{ .kind = kind, .text = copy } });
+    }
+
+    /// Where a hook or a tool sends a line for the user.
+    fn notify(self: *Agent) tools.Notify {
+        return .{ .ctx = self, .send = noteError };
+    }
+
+    fn noteError(ctx: *anyopaque, text: []const u8) void {
+        const self: *Agent = @ptrCast(@alignCast(ctx));
+        self.sendNotice(.err, text);
     }
 
     /// Takes the result of a write to the journal. After a write failed, the
@@ -320,11 +336,15 @@ pub const Agent = struct {
             var stream: Stream = .{ .agent = self };
             defer stream.deinit();
             var diagnostics: provider.Diagnostics = .{};
+            // What a hook puts in the prompt lives until the request ends.
+            var prompt_arena = std.heap.ArenaAllocator.init(self.gpa);
+            defer prompt_arena.deinit();
+            const shown = self.registry.beforeRequest(prompt_arena.allocator(), .{ .system = self.system_prompt, .messages = self.history.items }, self.notify());
             const reply = self.providerOf(model).?.stream(
                 .{
-                    .system = self.system_prompt,
-                    .messages = self.history.items,
-                    .tools = &tools.definitions,
+                    .system = shown.system,
+                    .messages = shown.messages,
+                    .tools = self.registry.definitions,
                     .model = model,
                     .level = selection.level,
                 },
@@ -406,8 +426,8 @@ pub const Agent = struct {
                 }
                 var arena_state = std.heap.ArenaAllocator.init(self.gpa);
                 defer arena_state.deinit();
-                const result = tools.execute(
-                    .{ .io = self.io, .environ = self.environ, .abort = &self.abort },
+                const result = self.registry.call(
+                    .{ .io = self.io, .environ = self.environ, .abort = &self.abort, .notify = self.notify() },
                     arena_state.allocator(),
                     call.name,
                     call.args_json,
@@ -626,7 +646,7 @@ const Owner = struct {
                     self.send(.{ .text_delta = try gpa.dupe(u8, assistant.text) });
                 }
                 for (assistant.calls) |call| {
-                    const shown = try tools.renderCall(arena, call.name, call.args);
+                    const shown = try self.agent.registry.renderCall(arena, call.name, call.args);
                     const call_id = try gpa.dupe(u8, call.id);
                     errdefer gpa.free(call_id);
                     self.send(.{ .tool_call = .{ .id = call_id, .call = try .init(gpa, shown) } });
@@ -858,7 +878,7 @@ const Stream = struct {
         const gpa = self.agent.gpa;
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
-        const shown = try tools.renderCall(arena_state.allocator(), call.name, call.args_json);
+        const shown = try self.agent.registry.renderCall(arena_state.allocator(), call.name, call.args_json);
         const id = try gpa.dupe(u8, call.id);
         errdefer gpa.free(id);
         self.agent.send(.{ .tool_call = .{ .id = id, .call = try .init(gpa, shown) } });
@@ -1489,6 +1509,110 @@ test "a tool call runs and its result goes back to the model" {
         .{ .assistant = .{ .text = "", .tool_calls = &.{toolCall("call-1", "write", args)} } },
         .{ .tool_result = .{ .call_id = "call-1", .text = wrote } },
     }, harness.request(1).messages);
+}
+
+fn echoTool(tool: *const tools.Tool, _: tools.Context, arena: std.mem.Allocator, args_json: []const u8) tools.Result {
+    return tools.plainResult(arena, std.fmt.allocPrint(arena, "{s} got {s}", .{ tool.name, args_json }) catch "", false);
+}
+
+test "a registered tool is in the request, runs, and its result reaches the UI and the model" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{ .name = "echo", .description = "Echoes.", .parameters_json = "{\"type\":\"object\"}", .execute = echoTool });
+    const registry = builder.registry();
+
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{toolCall("call-1", "echo", "{\"a\":1}")}, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+
+    try harness.run("go");
+
+    const listed = harness.request(0).tools;
+    try testing.expectEqual(5, listed.len);
+    try testing.expectEqualStrings("echo", listed[4]);
+    try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .tool_call, .tool_result, .text_delta, .agent_end }, try harness.log.tags(arena));
+    try testing.expect(!harness.log.events.items[4].tool_result.is_error);
+    try expectMessages(&.{
+        .{ .user = "go" },
+        .{ .assistant = .{ .text = "", .tool_calls = &.{toolCall("call-1", "echo", "{\"a\":1}")} } },
+        .{ .tool_result = .{ .call_id = "call-1", .text = "echo got {\"a\":1}" } },
+    }, harness.request(1).messages);
+}
+
+const RunHook = struct {
+    ended: usize = 0,
+
+    fn hook(self: *RunHook) @import("registry.zig").Hook {
+        return .{ .name = "run", .ctx = self, .before_request = before, .tool_call = check, .run_end = end };
+    }
+
+    fn before(_: ?*anyopaque, arena: std.mem.Allocator, prompt: *@import("registry.zig").Prompt) anyerror!void {
+        prompt.system = "changed";
+        const messages = try arena.alloc(Message, prompt.messages.len + 1);
+        @memcpy(messages[0..prompt.messages.len], prompt.messages);
+        messages[prompt.messages.len] = .{ .user = "added by the hook" };
+        prompt.messages = messages;
+    }
+
+    fn check(_: ?*anyopaque, _: std.mem.Allocator, call: @import("registry.zig").Call) anyerror!?[]const u8 {
+        return if (std.mem.eql(u8, call.name, "bash")) "no bash today" else null;
+    }
+
+    fn end(ctx: ?*anyopaque) anyerror!void {
+        const self: *RunHook = @ptrCast(@alignCast(ctx.?));
+        self.ended += 1;
+        return error.Tired;
+    }
+};
+
+test "in a run, a hook changes each request and not the conversation, blocks a call with its reason, and a hook that fails gives a notice" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var state: RunHook = .{};
+    var builder: Registry.Builder = try .init(arena);
+    try builder.hook(state.hook());
+    const registry = builder.registry();
+
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    const call = toolCall("call-1", "bash", "{\"command\":\"true\",\"cwd\":\".\",\"timeout\":5}");
+    try harness.initOptions(&.{
+        .{ .calls = &.{call}, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+
+    try harness.run("go");
+
+    try testing.expectEqualStrings("changed", harness.request(0).system);
+    try expectMessages(&.{ .{ .user = "go" }, .{ .user = "added by the hook" } }, harness.request(0).messages);
+    // The second request has the added message once, at its end: the first one did not stay.
+    try expectMessages(&.{
+        .{ .user = "go" },
+        .{ .assistant = .{ .text = "", .tool_calls = &.{call} } },
+        .{ .tool_result = .{ .call_id = "call-1", .text = "no bash today" } },
+        .{ .user = "added by the hook" },
+    }, harness.request(1).messages);
+
+    const events = harness.log.events.items;
+    try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .tool_call, .tool_result, .text_delta, .notice, .agent_end }, try harness.log.tags(arena));
+    try testing.expect(events[4].tool_result.is_error);
+    try testing.expectEqualStrings("the hook run failed in run_end: Tired", events[6].notice.text);
+    try testing.expectEqual(1, state.ended);
+
+    // The run after a hook failed is a run like any other.
+    harness.script.steps = &.{ .{ .calls = &.{call}, .finish = .tool_calls }, .{ .text = &.{"done"} }, .{ .text = &.{"again"} } };
+    try harness.run("more");
+    try testing.expectEqual(2, state.ended);
 }
 
 test "calls in one reply run in order and each gets its own result" {

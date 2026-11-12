@@ -484,6 +484,7 @@ test {
     _ = @import("models.zig");
     _ = @import("protocol.zig");
     _ = @import("provider.zig");
+    _ = @import("registry.zig");
     _ = @import("remote.zig");
     _ = @import("session.zig");
     _ = @import("providers.zig");

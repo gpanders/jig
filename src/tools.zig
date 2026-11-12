@@ -10,6 +10,7 @@ pub const edit = @import("tools/edit.zig");
 pub const bash = @import("tools/bash.zig");
 pub const schema = @import("tools/schema.zig");
 pub const content = @import("content.zig");
+const Registry = @import("registry.zig").Registry;
 
 /// The most lines and bytes of text that one call returns.
 pub const max_output_lines = 2000;
@@ -24,6 +25,14 @@ pub const Context = struct {
     abort: *Abort,
     /// Receives the detail of a failed call; the shared layer prefers it over the error name.
     detail: ?*?[]const u8 = null,
+    /// Tells the user something about the call.
+    notify: ?Notify = null,
+};
+
+/// Takes one line of text for the user. It copies what it keeps.
+pub const Notify = struct {
+    ctx: *anyopaque,
+    send: *const fn (ctx: *anyopaque, text: []const u8) void,
 };
 
 /// One call's outcome. `text` is what the model sees. `collapsed` and
@@ -47,19 +56,62 @@ pub const Definition = struct {
     parameters_json: []const u8,
 };
 
+/// Something a model can call.
+pub const Tool = struct {
+    name: []const u8,
+    description: []const u8,
+    /// The JSON schema of the arguments.
+    parameters_json: []const u8,
+    ctx: ?*anyopaque = null,
+    /// Runs the call. `tool` is this tool. Every allocation goes to `arena`,
+    /// and the result points into it.
+    execute: *const fn (tool: *const Tool, ctx: Context, arena: Allocator, args_json: []const u8) Result,
+    /// How a UI shows a call. Null shows the name and the raw arguments.
+    render_call: ?*const fn (tool: *const Tool, arena: Allocator, args_json: []const u8) Allocator.Error!content.Content = null,
+    /// The tool that this one took the place of. A registry sets it.
+    previous: ?*const Tool = null,
+};
+
 /// The tool modules. Order sets the schema order.
 pub const modules = .{ read, write, edit, bash };
 
-/// Runs the tool `name`. Every allocation goes to `arena`, and the result
-/// points into it, so the caller frees the arena after it uses the result.
-pub fn execute(ctx: Context, arena: Allocator, name: []const u8, args_json: []const u8) Result {
-    inline for (modules) |module| {
-        if (std.mem.eql(u8, module.definition.name, name)) {
+fn Builtin(comptime module: type) type {
+    return struct {
+        const tool: Tool = .{
+            .name = module.definition.name,
+            .description = module.definition.description,
+            .parameters_json = schema.schemaJson(module.definition.Args),
+            .execute = run,
+            .render_call = show,
+        };
+
+        fn run(_: *const Tool, ctx: Context, arena: Allocator, args_json: []const u8) Result {
             return executeTool(module, ctx, arena, args_json);
         }
-    }
-    return fail(arena, "unknown tool: {s}", .{name});
+
+        fn show(_: *const Tool, arena: Allocator, args_json: []const u8) Allocator.Error!content.Content {
+            if (std.json.parseFromSliceLeaky(module.definition.Args, arena, args_json, .{ .ignore_unknown_fields = true })) |args| {
+                return module.renderCall(arena, args);
+            } else |_| {}
+            return content.callLine(arena, module.definition.name, args_json);
+        }
+    };
 }
+
+/// The tools that jig has without an extension.
+pub const builtin = blk: {
+    var list: [modules.len]*const Tool = undefined;
+    for (modules, 0..) |module, index| list[index] = &Builtin(module).tool;
+    break :blk list;
+};
+
+pub const definitions = blk: {
+    var list: [builtin.len]Definition = undefined;
+    for (builtin, 0..) |tool, index| {
+        list[index] = .{ .name = tool.name, .description = tool.description, .parameters_json = tool.parameters_json };
+    }
+    break :blk list;
+};
 
 fn executeTool(comptime module: type, ctx: Context, arena: Allocator, args_json: []const u8) Result {
     const tool = module.definition;
@@ -180,19 +232,6 @@ pub fn replaceFile(io: std.Io, arena: Allocator, dir: std.Io.Dir, sub_path: []co
     try file.replace(io);
 }
 
-/// How a UI shows a call: the tool's own renderer, or the name and the raw
-/// arguments when the tool is unknown or the arguments do not parse.
-pub fn renderCall(arena: Allocator, name: []const u8, args_json: []const u8) Allocator.Error!content.Content {
-    inline for (modules) |module| {
-        if (std.mem.eql(u8, module.definition.name, name)) {
-            if (std.json.parseFromSliceLeaky(module.definition.Args, arena, args_json, .{ .ignore_unknown_fields = true })) |args| {
-                return module.renderCall(arena, args);
-            } else |_| {}
-        }
-    }
-    return content.callLine(arena, name, args_json);
-}
-
 /// Temporary directory used by the tool tests. Paths handed to the tools are
 /// absolute, so the process working directory does not have to change.
 pub const TestDir = struct {
@@ -253,24 +292,15 @@ pub const TestDir = struct {
     }
 
     pub fn callJson(self: *TestDir, name: []const u8, args_json: []const u8) Result {
-        const ctx: Context = .{ .io = io, .environ = std.testing.environ, .abort = &self.abort };
-        return execute(ctx, self.arena(), name, args_json);
+        return Registry.builtin.call(self.context(), self.arena(), name, args_json);
+    }
+
+    pub fn context(self: *TestDir) Context {
+        return .{ .io = io, .environ = std.testing.environ, .abort = &self.abort };
     }
 };
 
 const testing = std.testing;
-
-pub const definitions = blk: {
-    var list: [modules.len]Definition = undefined;
-    for (modules, 0..) |module, index| {
-        list[index] = .{
-            .name = module.definition.name,
-            .description = module.definition.description,
-            .parameters_json = schema.schemaJson(module.definition.Args),
-        };
-    }
-    break :blk list;
-};
 
 test "the read schema matches its expected JSON" {
     try testing.expectEqualStrings(
@@ -402,7 +432,7 @@ test "a call with no renderer of its own or bad arguments shows its name and the
     const arena = arena_state.allocator();
 
     for ([_][2][]const u8{ .{ "grep", "{}" }, .{ "bash", "{bad" } }) |call| {
-        const shown = try renderCall(arena, call[0], call[1]);
+        const shown = try Registry.builtin.renderCall(arena, call[0], call[1]);
         try testing.expectEqualStrings(call[0], shown[0].text);
         try testing.expect(shown[0].style.bold);
         try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{s} {s}", .{ call[0], call[1] }), try content.plain(arena, shown));
@@ -432,7 +462,7 @@ test "each tool's call line names the tool and sums up its arguments" {
         .{ "bash", "{\"command\":\"echo hi\",\"timeout\":10,\"cwd\":\".\"}", "bash echo hi (.)" },
     };
     for (calls) |call| {
-        const shown = try renderCall(arena, call[0], call[1]);
+        const shown = try Registry.builtin.renderCall(arena, call[0], call[1]);
         try testing.expectEqualStrings(call[2], try content.plain(arena, shown));
         try testing.expect(shown[0].style.bold);
     }

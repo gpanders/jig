@@ -1,0 +1,385 @@
+//! The tools and the hooks of a core. A `Builder` takes them while the core
+//! starts, and the `Registry` it gives does not change after that.
+
+const std = @import("std");
+const provider = @import("provider.zig");
+const tools = @import("tools.zig");
+
+const Allocator = std.mem.Allocator;
+const Tool = tools.Tool;
+
+/// A call that a model or other code makes.
+pub const Call = struct { name: []const u8, args_json: []const u8 };
+
+/// What one request tells the model, apart from the tools.
+pub const Prompt = struct { system: []const u8, messages: []const provider.Message };
+
+/// Code that watches or changes what a run does. Each function is optional.
+/// A function that returns an error gives a notice, and the run goes on as
+/// if the hook did not have that function.
+pub const Hook = struct {
+    /// Names the hook in a notice.
+    name: []const u8,
+    ctx: ?*anyopaque = null,
+    /// Can change `prompt` for one request. What it puts there must live in
+    /// `arena` or longer. The conversation itself does not change.
+    before_request: ?*const fn (ctx: ?*anyopaque, arena: Allocator, prompt: *Prompt) anyerror!void = null,
+    /// Returns why the call must not run, or null to let it run. The caller
+    /// gets the reason as a failed result.
+    tool_call: ?*const fn (ctx: ?*anyopaque, arena: Allocator, call: Call) anyerror!?[]const u8 = null,
+    /// Can change the result of a call that ran.
+    tool_result: ?*const fn (ctx: ?*anyopaque, arena: Allocator, call: Call, result: *tools.Result) anyerror!void = null,
+    /// A prompt ended, for any reason.
+    run_end: ?*const fn (ctx: ?*anyopaque) anyerror!void = null,
+};
+
+pub const Registry = struct {
+    /// In the order that a request lists them.
+    tools: []const *const Tool,
+    /// One for each tool, in the same order.
+    definitions: []const tools.Definition,
+    /// In the order they run.
+    hooks: []const Hook = &.{},
+
+    /// The built-in tools and no hook.
+    pub const builtin: Registry = .{ .tools = &tools.builtin, .definitions = &tools.definitions };
+
+    pub fn find(self: *const Registry, name: []const u8) ?*const Tool {
+        for (self.tools) |tool| {
+            if (std.mem.eql(u8, tool.name, name)) {
+                return tool;
+            }
+        }
+        return null;
+    }
+
+    /// Runs the tool `name` for any caller, through the hooks. Every
+    /// allocation goes to `arena`, and the result points into it.
+    pub fn call(self: *const Registry, ctx: tools.Context, arena: Allocator, name: []const u8, args_json: []const u8) tools.Result {
+        const made: Call = .{ .name = name, .args_json = args_json };
+        for (self.hooks) |hook| {
+            const check = hook.tool_call orelse continue;
+            const reason = check(hook.ctx, arena, made) catch |err| {
+                failed(ctx.notify, hook, "tool_call", err);
+                continue;
+            };
+            if (reason) |text| {
+                return tools.plainResult(arena, text, true);
+            }
+        }
+        var result = if (self.find(name)) |tool|
+            tool.execute(tool, ctx, arena, args_json)
+        else
+            tools.fail(arena, "unknown tool: {s}", .{name});
+        for (self.hooks) |hook| {
+            const change = hook.tool_result orelse continue;
+            var changed = result;
+            if (change(hook.ctx, arena, made, &changed)) {
+                result = changed;
+            } else |err| {
+                failed(ctx.notify, hook, "tool_result", err);
+            }
+        }
+        return result;
+    }
+
+    /// How a UI shows a call: the tool's own form, or the name and the raw
+    /// arguments when the tool is unknown.
+    pub fn renderCall(self: *const Registry, arena: Allocator, name: []const u8, args_json: []const u8) Allocator.Error!tools.content.Content {
+        if (self.find(name)) |tool| if (tool.render_call) |render| {
+            return render(tool, arena, args_json);
+        };
+        return tools.content.callLine(arena, name, args_json);
+    }
+
+    /// What the next request tells the model, after each hook saw `prompt`.
+    pub fn beforeRequest(self: *const Registry, arena: Allocator, prompt: Prompt, notify: ?tools.Notify) Prompt {
+        var current = prompt;
+        for (self.hooks) |hook| {
+            const change = hook.before_request orelse continue;
+            var changed = current;
+            if (change(hook.ctx, arena, &changed)) {
+                current = changed;
+            } else |err| {
+                failed(notify, hook, "before_request", err);
+            }
+        }
+        return current;
+    }
+
+    pub fn runEnd(self: *const Registry, notify: ?tools.Notify) void {
+        for (self.hooks) |hook| {
+            const tell = hook.run_end orelse continue;
+            tell(hook.ctx) catch |err| failed(notify, hook, "run_end", err);
+        }
+    }
+
+    fn failed(notify: ?tools.Notify, hook: Hook, comptime function: []const u8, err: anyerror) void {
+        const sink = notify orelse return;
+        var buffer: [256]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buffer);
+        writer.print("the hook {s} failed in " ++ function ++ ": {t}", .{ hook.name, err }) catch {};
+        sink.send(sink.ctx, writer.buffered());
+    }
+
+    /// Collects tools and hooks. Starts with the built-in tools. All it
+    /// allocates goes to `arena`, and what is registered must live as long
+    /// as the registry that `registry` gives.
+    pub const Builder = struct {
+        arena: Allocator,
+        tools: std.ArrayList(*const Tool) = .empty,
+        definitions: std.ArrayList(tools.Definition) = .empty,
+        hooks: std.ArrayList(Hook) = .empty,
+
+        pub fn init(arena: Allocator) Allocator.Error!Builder {
+            var self: Builder = .{ .arena = arena };
+            try self.tools.appendSlice(arena, builtin.tools);
+            try self.definitions.appendSlice(arena, builtin.definitions);
+            return self;
+        }
+
+        /// Adds a tool. A tool with the name of an earlier one takes its
+        /// place, and has the earlier one as its `previous`.
+        pub fn register(self: *Builder, tool: Tool) Allocator.Error!void {
+            const kept = try self.arena.create(Tool);
+            kept.* = tool;
+            kept.previous = null;
+            const definition: tools.Definition = .{ .name = tool.name, .description = tool.description, .parameters_json = tool.parameters_json };
+            for (self.tools.items, self.definitions.items) |*slot, *described| {
+                if (std.mem.eql(u8, slot.*.name, tool.name)) {
+                    kept.previous = slot.*;
+                    slot.* = kept;
+                    described.* = definition;
+                    return;
+                }
+            }
+            try self.tools.append(self.arena, kept);
+            try self.definitions.append(self.arena, definition);
+        }
+
+        pub fn hook(self: *Builder, added: Hook) Allocator.Error!void {
+            try self.hooks.append(self.arena, added);
+        }
+
+        /// Valid until the next registration.
+        pub fn registry(self: *const Builder) Registry {
+            return .{ .tools = self.tools.items, .definitions = self.definitions.items, .hooks = self.hooks.items };
+        }
+    };
+};
+
+const testing = std.testing;
+
+/// Collects the notices of failed hooks.
+const Notices = struct {
+    texts: std.ArrayList([]const u8) = .empty,
+
+    fn notify(self: *Notices) tools.Notify {
+        return .{ .ctx = self, .send = send };
+    }
+
+    fn send(ctx: *anyopaque, text: []const u8) void {
+        const self: *Notices = @ptrCast(@alignCast(ctx));
+        self.texts.append(testing.allocator, testing.allocator.dupe(u8, text) catch return) catch return;
+    }
+
+    fn deinit(self: *Notices) void {
+        for (self.texts.items) |text| testing.allocator.free(text);
+        self.texts.deinit(testing.allocator);
+    }
+};
+
+fn shout(tool: *const Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
+    _ = ctx;
+    return tools.plainResult(arena, std.fmt.allocPrint(arena, "{s}!{s}", .{ tool.name, args_json }) catch "", false);
+}
+
+test "the built-in registry has the four tools and runs them" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const path = try dir.write("a.txt", "hello\n");
+
+    try testing.expectEqual(4, Registry.builtin.tools.len);
+    try testing.expectEqualStrings("read", Registry.builtin.definitions[0].name);
+    try testing.expectEqual(null, Registry.builtin.find("nope"));
+    const result = Registry.builtin.call(dir.context(), dir.arena(), "read", try std.fmt.allocPrint(dir.arena(), "{{\"files\":[{{\"path\":\"{s}\"}}]}}", .{path}));
+    try testing.expect(!result.is_error);
+    try testing.expect(std.mem.indexOf(u8, result.text, "hello") != null);
+    try testing.expect(Registry.builtin.call(dir.context(), dir.arena(), "nope", "{}").is_error);
+}
+
+test "a registered tool is listed after the built-in ones and runs" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    var builder: Registry.Builder = try .init(dir.arena());
+    try builder.register(.{ .name = "shout", .description = "Shouts.", .parameters_json = "{\"type\":\"object\"}", .execute = shout });
+    const registry = builder.registry();
+
+    try testing.expectEqual(5, registry.definitions.len);
+    try testing.expectEqualStrings("shout", registry.definitions[4].name);
+    try testing.expectEqualStrings("Shouts.", registry.definitions[4].description);
+    try testing.expectEqualStrings("shout!{}", registry.call(dir.context(), dir.arena(), "shout", "{}").text);
+    // A tool without a form of its own shows as its name and arguments.
+    const shown = try registry.renderCall(dir.arena(), "shout", "{\"a\":1}");
+    const plain = try registry.renderCall(dir.arena(), "nope", "{\"a\":1}");
+    try testing.expectEqualStrings("shout", shown[0].text);
+    try testing.expectEqualStrings("nope", plain[0].text);
+    try testing.expectEqual(plain.len, shown.len);
+    // The constant registry does not change.
+    try testing.expectEqual(4, Registry.builtin.tools.len);
+}
+
+fn countingRead(tool: *const Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
+    const count: *usize = @ptrCast(@alignCast(tool.ctx.?));
+    count.* += 1;
+    var result = tool.previous.?.execute(tool.previous.?, ctx, arena, args_json);
+    result.text = std.fmt.allocPrint(arena, "[{d}] {s}", .{ count.*, result.text }) catch result.text;
+    return result;
+}
+
+test "a tool that replaces read keeps its place, runs in its stead and can run the tool it replaced" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const path = try dir.write("a.txt", "hello\n");
+    const args = try std.fmt.allocPrint(dir.arena(), "{{\"files\":[{{\"path\":\"{s}\"}}]}}", .{path});
+    var count: usize = 0;
+
+    var builder: Registry.Builder = try .init(dir.arena());
+    try builder.register(.{ .name = "read", .description = "Reads and counts.", .parameters_json = "{}", .ctx = &count, .execute = countingRead });
+    try builder.register(.{ .name = "read", .description = "Reads and counts twice.", .parameters_json = "{}", .ctx = &count, .execute = countingRead });
+    const registry = builder.registry();
+
+    try testing.expectEqual(4, registry.tools.len);
+    try testing.expectEqualStrings("read", registry.definitions[0].name);
+    try testing.expectEqualStrings("Reads and counts twice.", registry.definitions[0].description);
+    const result = registry.call(dir.context(), dir.arena(), "read", args);
+    try testing.expect(!result.is_error);
+    try testing.expectEqual(2, count);
+    // Each of the two replacements ran once and added its mark.
+    try testing.expect(std.mem.startsWith(u8, result.text, "[2] [2] "));
+    try testing.expect(std.mem.indexOf(u8, result.text, "hello") != null);
+    // The replacement has no form of its own, and the first read still has one.
+    try testing.expect(registry.find("read").?.previous.?.previous.?.render_call != null);
+}
+
+const TestHook = struct {
+    blocked: usize = 0,
+    ended: usize = 0,
+
+    fn hook(self: *TestHook) Hook {
+        return .{ .name = "test", .ctx = self, .before_request = before, .tool_call = check, .tool_result = change, .run_end = end };
+    }
+
+    fn before(_: ?*anyopaque, arena: Allocator, prompt: *Prompt) anyerror!void {
+        prompt.system = try std.fmt.allocPrint(arena, "{s} Be kind.", .{prompt.system});
+        prompt.messages = prompt.messages[prompt.messages.len - 1 ..];
+    }
+
+    fn check(ctx: ?*anyopaque, _: Allocator, call: Call) anyerror!?[]const u8 {
+        const self: *TestHook = @ptrCast(@alignCast(ctx.?));
+        if (std.mem.eql(u8, call.name, "bash")) {
+            self.blocked += 1;
+            return "bash is not allowed here";
+        }
+        return null;
+    }
+
+    fn change(_: ?*anyopaque, arena: Allocator, call: Call, result: *tools.Result) anyerror!void {
+        result.text = try std.fmt.allocPrint(arena, "{s} said: {s}", .{ call.name, result.text });
+    }
+
+    fn end(ctx: ?*anyopaque) anyerror!void {
+        const self: *TestHook = @ptrCast(@alignCast(ctx.?));
+        self.ended += 1;
+    }
+};
+
+const BrokenHook = struct {
+    fn before(_: ?*anyopaque, _: Allocator, prompt: *Prompt) anyerror!void {
+        prompt.system = "half done";
+        return error.Broken;
+    }
+
+    fn check(_: ?*anyopaque, _: Allocator, _: Call) anyerror!?[]const u8 {
+        return error.Broken;
+    }
+
+    fn change(_: ?*anyopaque, _: Allocator, _: Call, result: *tools.Result) anyerror!void {
+        result.text = "half done";
+        return error.Broken;
+    }
+
+    fn end(_: ?*anyopaque) anyerror!void {
+        return error.Broken;
+    }
+
+    const hook: Hook = .{ .name = "broken", .before_request = before, .tool_call = check, .tool_result = change, .run_end = end };
+};
+
+test "a hook changes the prompt of a request, blocks a call, changes a result and hears that a run ended" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    var state: TestHook = .{};
+    var builder: Registry.Builder = try .init(dir.arena());
+    try builder.register(.{ .name = "shout", .description = "", .parameters_json = "{}", .execute = shout });
+    try builder.hook(state.hook());
+    const registry = builder.registry();
+
+    const messages = [_]provider.Message{ .{ .user = "one" }, .{ .user = "two" } };
+    const prompt = registry.beforeRequest(dir.arena(), .{ .system = "system.", .messages = &messages }, null);
+    try testing.expectEqualStrings("system. Be kind.", prompt.system);
+    try testing.expectEqual(1, prompt.messages.len);
+    try testing.expectEqualStrings("two", prompt.messages[0].user);
+
+    const blocked = registry.call(dir.context(), dir.arena(), "bash", "{\"command\":\"touch made\",\"cwd\":\".\",\"timeout\":5}");
+    try testing.expect(blocked.is_error);
+    // The reason is all that the caller gets: no hook changes it, and the tool did not run.
+    try testing.expectEqualStrings("bash is not allowed here", blocked.text);
+    try testing.expectEqual(1, state.blocked);
+
+    try testing.expectEqualStrings("shout said: shout!{}", registry.call(dir.context(), dir.arena(), "shout", "{}").text);
+
+    registry.runEnd(null);
+    try testing.expectEqual(1, state.ended);
+}
+
+test "hooks run in the order they were added, and a hook that fails gives a notice and changes nothing" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    var notices: Notices = .{};
+    defer notices.deinit();
+    var first: TestHook = .{};
+    var last: TestHook = .{};
+    var builder: Registry.Builder = try .init(dir.arena());
+    try builder.register(.{ .name = "shout", .description = "", .parameters_json = "{}", .execute = shout });
+    try builder.hook(first.hook());
+    try builder.hook(BrokenHook.hook);
+    try builder.hook(last.hook());
+    const registry = builder.registry();
+    var ctx = dir.context();
+    ctx.notify = notices.notify();
+
+    const messages = [_]provider.Message{.{ .user = "one" }};
+    const prompt = registry.beforeRequest(dir.arena(), .{ .system = "system.", .messages = &messages }, notices.notify());
+    try testing.expectEqualStrings("system. Be kind. Be kind.", prompt.system);
+
+    try testing.expectEqualStrings("shout said: shout said: shout!{}", registry.call(ctx, dir.arena(), "shout", "{}").text);
+
+    // The first hook that blocks ends the search.
+    try testing.expect(registry.call(ctx, dir.arena(), "bash", "{}").is_error);
+    try testing.expectEqual(1, first.blocked);
+    try testing.expectEqual(0, last.blocked);
+
+    registry.runEnd(notices.notify());
+    try testing.expectEqual(1, first.ended);
+    try testing.expectEqual(1, last.ended);
+
+    const want = [_][]const u8{
+        "the hook broken failed in before_request: Broken",
+        "the hook broken failed in tool_call: Broken",
+        "the hook broken failed in tool_result: Broken",
+        "the hook broken failed in run_end: Broken",
+    };
+    try testing.expectEqual(want.len, notices.texts.items.len);
+    for (want, notices.texts.items) |expected, text| try testing.expectEqualStrings(expected, text);
+}
