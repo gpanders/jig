@@ -33,6 +33,12 @@ pub const Transcript = struct {
         self.items.deinit(self.gpa);
     }
 
+    /// Removes every item.
+    pub fn clear(self: *Transcript) void {
+        for (self.items.items) |item| item.deinit(self.gpa);
+        self.items.clearRetainingCapacity();
+    }
+
     pub fn apply(self: *Transcript, event: protocol.core.Message) void {
         switch (event) {
             .text_delta => |text| self.appendText(.assistant, text),
@@ -54,7 +60,7 @@ pub const Transcript = struct {
             .notice => |notice| {
                 self.items.append(self.gpa, .{ .notice = notice }) catch self.gpa.free(notice.text);
             },
-            .response, .selection, .usage, .prompt_start, .prompts_returned, .agent_start, .agent_end => event.deinit(self.gpa),
+            .response, .selection, .usage, .replay_start, .replay_end, .user_message, .prompt_start, .prompts_returned, .agent_start, .agent_end => event.deinit(self.gpa),
         }
     }
 

@@ -33,13 +33,13 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
     switch (request.method) {
         .attach => |attach| {
             try json.objectField("params");
-            try json.write(.{ .version = attach.version });
+            try json.write(.{ .version = attach.version, .replay = attach.replay });
         },
         .submit, .select_model => |text| {
             try json.objectField("params");
             try json.write(text);
         },
-        .detach, .interrupt, .cycle_model, .cycle_level => {},
+        .detach, .interrupt, .cycle_model, .cycle_level, .restart => {},
     }
     try json.endObject();
     try writer.writeByte('\n');
@@ -56,16 +56,17 @@ pub fn readRequest(gpa: Allocator, line: []const u8, channel: protocol.Sink(Mess
     const id = envelope.id orelse return error.Invalid;
     const tag = std.meta.stringToEnum(std.meta.Tag(Request.Method), envelope.method orelse return error.Invalid) orelse return error.Invalid;
     const method: Request.Method = switch (tag) {
-        .attach => .{ .attach = .{
-            .sink = channel,
-            .version = (try fromValue(struct { version: u32 }, arena, envelope.params)).version,
-        } },
+        .attach => attach: {
+            const params = try fromValue(struct { version: u32, replay: bool = false }, arena, envelope.params);
+            break :attach .{ .attach = .{ .sink = channel, .version = params.version, .replay = params.replay } };
+        },
         .detach => .{ .detach = channel },
         .submit => .{ .submit = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)) },
         .select_model => .{ .select_model = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)) },
         .interrupt => .interrupt,
         .cycle_model => .cycle_model,
         .cycle_level => .cycle_level,
+        .restart => .restart,
     };
     return .{ .id = id, .method = method };
 }
@@ -260,6 +261,11 @@ test "every message is one line and reads back as the same message" {
         .{ .response = .{ .id = 2, .result = .queued } },
         .{ .response = .{ .id = 3, .result = .refused } },
         .{ .response = .{ .id = 4, .result = .unknown_model } },
+        .{ .response = .{ .id = 5, .result = .busy } },
+        .{ .response = .{ .id = 6, .result = .restart_failed } },
+        .replay_start,
+        .{ .user_message = tricky },
+        .replay_end,
         .{ .response = .{ .id = std.math.maxInt(protocol.RequestId), .result = .ok } },
         .{ .text_delta = tricky },
         .{ .text_delta = "" },
@@ -301,7 +307,8 @@ test "every request is one line and reads back as the same request, with the cha
     // Another sink than the channel: the wire must not carry it.
     const other: protocol.Sink(Message) = .{ .ctx = @ptrFromInt(8), .sendFn = discard };
     const requests = [_]Request{
-        .{ .id = 0, .method = .{ .attach = .{ .sink = other, .version = 41 } } },
+        .{ .id = 0, .method = .{ .attach = .{ .sink = other, .version = 41, .replay = true } } },
+        .{ .id = 9, .method = .restart },
         .{ .id = 1, .method = .{ .detach = other } },
         .{ .id = 2, .method = .{ .submit = tricky } },
         .{ .id = 3, .method = .{ .submit = "" } },
@@ -320,11 +327,12 @@ test "every request is one line and reads back as the same request, with the cha
             .attach => |attach| {
                 try testing.expect(attach.sink.eql(test_channel));
                 try testing.expectEqual(@as(u32, 41), attach.version);
+                try testing.expect(attach.replay);
             },
             .detach => |sink| try testing.expect(sink.eql(test_channel)),
             .submit => |text| try testing.expectEqualStrings(request.method.submit, text),
             .select_model => |name| try testing.expectEqualStrings(request.method.select_model, name),
-            .interrupt, .cycle_model, .cycle_level => {},
+            .interrupt, .cycle_model, .cycle_level, .restart => {},
         }
     }
 }
@@ -380,6 +388,7 @@ test "a field that the reader does not know is ignored" {
         test_channel,
     );
     try testing.expectEqual(@as(u32, 1), request.method.attach.version);
+    try testing.expect(!request.method.attach.replay);
 }
 
 test "a line that is not a message is invalid and leaks nothing" {

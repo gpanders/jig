@@ -84,13 +84,26 @@ pub const core = struct {
             refused,
             /// To `select_model`: no model with this name can be selected.
             unknown_model,
-            /// To `detach`, `interrupt` and a change of the selection.
+            /// To `restart`: a prompt runs or waits.
+            busy,
+            /// To `restart`: the core could not restart and goes on. A notice
+            /// before the response tells why.
+            restart_failed,
+            /// To `detach`, `interrupt`, a change of the selection, and to
+            /// `restart` from the core that took the place of the old one.
             ok,
         };
     };
 
     pub const Message = union(enum) {
         response: Response,
+        /// A replay follows: the conversation of the session so far, as the
+        /// notifications that showed it the first time. A UI clears what it
+        /// shows of the conversation.
+        replay_start,
+        replay_end,
+        /// A prompt of the user, in a replay.
+        user_message: []const u8,
         text_delta: []const u8,
         thinking_delta: []const u8,
         /// A call the model made, as a UI shows it.
@@ -120,8 +133,9 @@ pub const core = struct {
             switch (self) {
                 .response => |response| switch (response.result) {
                     .attached => |session| session.deinit(gpa),
-                    .already_attached, .incompatible, .queued, .refused, .unknown_model, .ok => {},
+                    .already_attached, .incompatible, .queued, .refused, .unknown_model, .busy, .restart_failed, .ok => {},
                 },
+                .user_message => |text| gpa.free(text),
                 .text_delta => |text| gpa.free(text),
                 .thinking_delta => |text| gpa.free(text),
                 .tool_call => |call| {
@@ -136,7 +150,7 @@ pub const core = struct {
                 .notice => |notice| gpa.free(notice.text),
                 .selection => |selection| gpa.free(selection.model),
                 .prompts_returned => |returned| gpa.free(returned.text),
-                .usage, .prompt_start, .agent_start, .agent_end => {},
+                .usage, .replay_start, .replay_end, .prompt_start, .agent_start, .agent_end => {},
             }
         }
     };
@@ -150,8 +164,9 @@ pub const ui = struct {
 
         pub const Method = union(enum) {
             /// The core sends its messages to `sink` from now on. `version`
-            /// is the protocol version of the UI.
-            attach: struct { sink: Sink(core.Message), version: u32 = version },
+            /// is the protocol version of the UI. With `replay`, the core
+            /// sends the conversation of its session after the response.
+            attach: struct { sink: Sink(core.Message), version: u32 = version, replay: bool = false },
             /// Answered on this sink. When it is the attached sink, the response is
             /// the last message the core sends to it.
             detach: Sink(core.Message),
@@ -168,12 +183,16 @@ pub const ui = struct {
             /// Selects the next reasoning level that the model supports, and
             /// the first one after the last.
             cycle_level,
+            /// The core's program takes the place of the core, as it is on
+            /// disk now, and goes on with the session. The UI sends nothing
+            /// until the response. After `ok` no UI is attached.
+            restart,
         };
 
         pub fn deinit(self: Request, gpa: std.mem.Allocator) void {
             switch (self.method) {
                 .submit, .select_model => |text| gpa.free(text),
-                .attach, .detach, .interrupt, .cycle_model, .cycle_level => {},
+                .attach, .detach, .interrupt, .cycle_model, .cycle_level, .restart => {},
             }
         }
     };

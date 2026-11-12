@@ -36,7 +36,7 @@ const Header = struct {
     time: i64,
 };
 
-const User = struct {
+pub const User = struct {
     type: []const u8 = "user",
     id: u32,
     parent: ?u32,
@@ -44,7 +44,7 @@ const User = struct {
     text: []const u8,
 };
 
-const Assistant = struct {
+pub const Assistant = struct {
     type: []const u8 = "assistant",
     id: u32,
     parent: ?u32,
@@ -55,10 +55,10 @@ const Assistant = struct {
     thinking: []const u8 = "",
     calls: []const Call = &.{},
 
-    const Call = struct { id: []const u8, name: []const u8, args: []const u8 };
+    pub const Call = struct { id: []const u8, name: []const u8, args: []const u8 };
 };
 
-const ToolResult = struct {
+pub const ToolResult = struct {
     type: []const u8 = "tool_result",
     id: u32,
     parent: ?u32,
@@ -72,7 +72,7 @@ const ToolResult = struct {
     expanded: content.Block,
 };
 
-const Selection = struct {
+pub const Selection = struct {
     type: []const u8 = "selection",
     id: u32,
     parent: ?u32,
@@ -82,7 +82,7 @@ const Selection = struct {
     level: models.Level,
 };
 
-const Usage = struct {
+pub const Usage = struct {
     type: []const u8 = "usage",
     id: u32,
     parent: ?u32,
@@ -130,24 +130,38 @@ pub const Loaded = struct {
     }
 };
 
-const Node = struct {
-    parent: ?u32,
-    body: union(enum) {
-        user: User,
-        assistant: Assistant,
-        tool_result: ToolResult,
-        selection: Selection,
-        usage: Usage,
-    },
+pub const Record = union(enum) {
+    user: User,
+    assistant: Assistant,
+    tool_result: ToolResult,
+    selection: Selection,
+    usage: Usage,
 };
 
-/// Reads the text of a session file. Drops a last line that has no line
-/// break, because it was cut. Prices come from `entries`.
-pub fn parse(gpa: Allocator, text: []const u8, entries: []const models.Entry) ParseError!Loaded {
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
+/// A session file as its records.
+pub const File = struct {
+    id: []const u8,
+    /// The records of the conversation, oldest first.
+    path: []const Record,
+    /// What every request of the file used, also on a branch that the
+    /// conversation left.
+    usage: provider.Usage,
+    /// In USD. Null when the price of a request is unknown.
+    cost: ?f64,
+    /// The usage record that the file got last.
+    last_request: ?Usage,
+    /// The id of the last record. Null when the file has no record.
+    leaf: ?u32,
+    /// How many bytes of the text are whole lines.
+    valid_len: usize,
+};
 
+const Node = struct { parent: ?u32, record: Record };
+
+/// Reads the text of a session file. `arena` owns the result. Drops a last
+/// line that has no line break, because it was cut. Prices come from
+/// `entries`.
+pub fn read(arena: Allocator, text: []const u8, entries: []const models.Entry) ParseError!File {
     var nodes: std.ArrayList(Node) = .empty;
     var header: ?Header = null;
     var valid_len: usize = 0;
@@ -165,18 +179,17 @@ pub fn parse(gpa: Allocator, text: []const u8, entries: []const models.Entry) Pa
             continue;
         }
         const kind = (try parseLine(struct { type: []const u8 }, arena, line)).type;
-        const Body = @FieldType(Node, "body");
-        const tag = std.meta.stringToEnum(std.meta.Tag(Body), kind) orelse return error.Invalid;
+        const tag = std.meta.stringToEnum(std.meta.Tag(Record), kind) orelse return error.Invalid;
         const node: Node = switch (tag) {
             inline else => |known| node: {
-                const record = try parseLine(@FieldType(Body, @tagName(known)), arena, line);
+                const record = try parseLine(@FieldType(Record, @tagName(known)), arena, line);
                 if (record.id != nodes.items.len) {
                     return error.Invalid;
                 }
                 if (record.parent) |parent| if (parent >= record.id) {
                     return error.Invalid;
                 };
-                break :node .{ .parent = record.parent, .body = @unionInit(Body, @tagName(known), record) };
+                break :node .{ .parent = record.parent, .record = @unionInit(Record, @tagName(known), record) };
             },
         };
         try nodes.append(arena, node);
@@ -185,22 +198,48 @@ pub fn parse(gpa: Allocator, text: []const u8, entries: []const models.Entry) Pa
 
     var usage: provider.Usage = .{};
     var cost: ?f64 = 0;
-    for (nodes.items) |node| switch (node.body) {
+    var last_request: ?Usage = null;
+    for (nodes.items) |node| switch (node.record) {
         .usage => |record| {
-            const used: provider.Usage = .{ .input = record.input, .output = record.output, .cache_read = record.cache_read, .cache_write = record.cache_write };
+            const used = tokens(record);
             usage.add(used);
             const prices = if (models.indexOf(entries, record.model)) |index| entries[index].cost else null;
             cost = if (cost != null and prices != null) cost.? + models.cost(prices.?, used) else null;
+            last_request = record;
         },
         else => {},
     };
 
-    var path: std.ArrayList(u32) = .empty;
+    var path: std.ArrayList(Record) = .empty;
     var next: ?u32 = if (nodes.items.len == 0) null else @intCast(nodes.items.len - 1);
     while (next) |index| : (next = nodes.items[index].parent) {
-        try path.append(arena, index);
+        try path.append(arena, nodes.items[index].record);
     }
-    std.mem.reverse(u32, path.items);
+    std.mem.reverse(Record, path.items);
+
+    return .{
+        .id = head.id,
+        .path = path.items,
+        .usage = usage,
+        .cost = cost,
+        .last_request = last_request,
+        .leaf = if (nodes.items.len == 0) null else @intCast(nodes.items.len - 1),
+        .valid_len = valid_len,
+    };
+}
+
+/// The token counts of a usage record.
+pub fn tokens(record: Usage) provider.Usage {
+    return .{ .input = record.input, .output = record.output, .cache_read = record.cache_read, .cache_write = record.cache_write };
+}
+
+/// Reads the text of a session file into what a core needs to go on with
+/// it. The caller owns the result.
+pub fn parse(gpa: Allocator, text: []const u8, entries: []const models.Entry) ParseError!Loaded {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const file = try read(arena, text, entries);
 
     var history: std.ArrayList(Message) = .empty;
     errdefer {
@@ -208,7 +247,7 @@ pub fn parse(gpa: Allocator, text: []const u8, entries: []const models.Entry) Pa
         history.deinit(gpa);
     }
     var selection: ?Selection = null;
-    for (path.items) |index| switch (nodes.items[index].body) {
+    for (file.path) |entry| switch (entry) {
         .user => |record| try appendOwned(gpa, &history, .{ .user = record.text }),
         .assistant => |record| {
             const calls = try arena.alloc(provider.ToolCall, record.calls.len);
@@ -223,7 +262,7 @@ pub fn parse(gpa: Allocator, text: []const u8, entries: []const models.Entry) Pa
     const complete = history.items.len;
     try addMissingResults(gpa, &history);
 
-    const id = try gpa.dupe(u8, head.id);
+    const id = try gpa.dupe(u8, file.id);
     errdefer gpa.free(id);
     const model = if (selection) |selected| try gpa.dupe(u8, selected.model) else null;
     errdefer if (model) |name| gpa.free(name);
@@ -233,10 +272,10 @@ pub fn parse(gpa: Allocator, text: []const u8, entries: []const models.Entry) Pa
         .history = try history.toOwnedSlice(gpa),
         .added = added,
         .selection = if (selection) |selected| .{ .model = model.?, .level = selected.level } else null,
-        .usage = usage,
-        .cost = cost,
-        .leaf = if (nodes.items.len == 0) null else @intCast(nodes.items.len - 1),
-        .valid_len = valid_len,
+        .usage = file.usage,
+        .cost = file.cost,
+        .leaf = file.leaf,
+        .valid_len = file.valid_len,
     };
 }
 
@@ -322,7 +361,7 @@ pub const Journal = struct {
     /// the journal after this.
     pub fn create(self: *Journal, io: Io, dir: Io.Dir, id: []const u8, cwd: []const u8) !void {
         var name_buffer: [id_len + extension.len]u8 = undefined;
-        const file = try dir.createFile(io, try fileName(&name_buffer, id), .{ .exclusive = true });
+        const file = try dir.createFile(io, try fileName(&name_buffer, id), .{ .exclusive = true, .read = true });
         errdefer file.close(io);
         self.start(io, file, 0, null);
         try self.write(Header{ .version = version, .id = id, .cwd = cwd, .time = self.now() });
@@ -361,6 +400,15 @@ pub const Journal = struct {
         };
         self.writer = file.writer(io, &self.buffer);
         self.writer.pos = offset;
+    }
+
+    /// The text of the file as it is now. The caller owns it. Another task
+    /// can call this while the task of the journal writes; the text then
+    /// ends with the last record that was written whole, or inside the next.
+    pub fn snapshot(self: *const Journal, gpa: Allocator) ![]u8 {
+        var buffer: [4096]u8 = undefined;
+        var reader = self.file.reader(self.io, &buffer);
+        return reader.interface.allocRemaining(gpa, .limited(1 << 30));
     }
 
     pub fn close(self: *Journal) void {
@@ -809,4 +857,35 @@ test "two paths to one directory give the same session directory, and another di
 
     const name = dirName(project);
     try testing.expectEqualStrings(project, try tmp.dir.readFileAlloc(io, try std.fs.path.join(arena, &.{ "state", &name, "path" }), arena, .limited(4096)));
+}
+
+test "a snapshot of the journal holds what was written, and reads as records with what a UI showed" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var journal: Journal = undefined;
+    try journal.create(testing.io, tmp.dir, test_id, "/work");
+    defer journal.close();
+    try journal.user("go");
+    try journal.usage("fake", .{ .input = 3 });
+    try journal.assistant("fake", .{ .text = "", .tool_calls = &.{helpers.toolCall("call-1", "read", "{}")} });
+    try journal.toolResult("call-1", true, "no", .{ .text = "short" }, .{ .text = "long" });
+    try journal.usage("fake", .{ .input = 9, .output = 1 });
+
+    const file = try read(arena, try journal.snapshot(arena), &models.entries);
+    try testing.expectEqual(5, file.path.len);
+    try testing.expectEqualStrings("go", file.path[0].user.text);
+    try testing.expectEqualStrings("read", file.path[2].assistant.calls[0].name);
+    try testing.expect(file.path[3].tool_result.is_error);
+    try testing.expectEqualStrings("short", file.path[3].tool_result.collapsed.text);
+    try testing.expectEqualStrings("long", file.path[3].tool_result.expanded.text);
+    try testing.expectEqual(provider.Usage{ .input = 9, .output = 1 }, tokens(file.last_request.?));
+
+    // The journal still writes at its end after a snapshot.
+    try journal.user("more");
+    const again = try read(arena, try journal.snapshot(arena), &models.entries);
+    try testing.expectEqual(6, again.path.len);
 }

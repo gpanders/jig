@@ -40,6 +40,7 @@ pub const Action = enum {
     toggle_thinking,
     cycle_level,
     cycle_model,
+    restart,
 
     const TerminalState = struct {
         working: bool,
@@ -66,6 +67,10 @@ pub const Action = enum {
 
         if (key.matches('p', .{ .ctrl = true })) {
             return .cycle_model;
+        }
+
+        if (key.matches('r', .{ .ctrl = true, .shift = true })) {
+            return .restart;
         }
 
         if (key.matches(vaxis.Key.tab, .{ .shift = true })) {
@@ -171,6 +176,9 @@ pub const Tui = struct {
     attached: bool = false,
     /// Whether the core of the last `attach` answered it.
     core_answered: bool = false,
+    /// The `restart` request without a response. The TUI sends no other
+    /// request meanwhile, because the core that reads it may be gone.
+    restart_id: ?protocol.RequestId = null,
     /// Why `handle` last returned false.
     outcome: Outcome = .quit,
     next_id: protocol.RequestId = 0,
@@ -395,6 +403,14 @@ pub const Tui = struct {
                     .cycle_model => if (!self.canRequest() or !self.request(.cycle_model, null)) {
                         try self.notify(busy);
                     },
+                    .restart => {
+                        const id = self.next_id;
+                        if (self.canRequest() and self.request(.restart, null)) {
+                            self.restart_id = id;
+                        } else {
+                            try self.notify(busy);
+                        }
+                    },
                     .page_up => self.view.pageUp(),
                     .page_down => self.view.pageDown(),
                     .none => try self.editor.handleKey(key, self.width),
@@ -439,6 +455,12 @@ pub const Tui = struct {
                     self.queued.replaceRangeAssumeCapacity(0, returned.count, &.{});
                     try self.restore(returned.text);
                 },
+                .replay_start => self.transcript.clear(),
+                .replay_end => self.view.toBottom(),
+                .user_message => |prompt| self.transcript.items.append(self.gpa, .{ .user = prompt }) catch |err| {
+                    self.gpa.free(prompt);
+                    return err;
+                },
                 .usage => |report| self.view.usage = report,
                 .selection => |selection| try self.select(selection),
                 .text_delta,
@@ -468,6 +490,10 @@ pub const Tui = struct {
     fn receive(self: *Tui, response: protocol.core.Response) !void {
         const sent = self.pending.orderedRemove(0);
         std.debug.assert(sent.id == response.id);
+        const restarted = self.restart_id != null and self.restart_id.? == sent.id;
+        if (restarted) {
+            self.restart_id = null;
+        }
         switch (response.result) {
             .attached => |session| {
                 self.core_answered = true;
@@ -482,6 +508,9 @@ pub const Tui = struct {
             .already_attached => return error.AlreadyAttached,
             .incompatible => return error.IncompatibleCore,
             .unknown_model => {},
+            .busy => try self.notify("the agent is busy; restart when it is idle"),
+            // The core sent a notice with the reason.
+            .restart_failed => {},
             .queued => self.queued.append(self.gpa, sent.prompt.?) catch |err| {
                 self.gpa.free(sent.prompt.?);
                 return err;
@@ -491,7 +520,11 @@ pub const Tui = struct {
                 try self.restore(sent.prompt.?);
                 try self.notify("too many queued prompts; try again later");
             },
-            .ok => {},
+            .ok => if (restarted) {
+                try self.note(.info, "restarted");
+                // The new core has no UI yet. The TUI shows the conversation already.
+                try self.attach(self.core);
+            },
         }
     }
 
@@ -499,7 +532,8 @@ pub const Tui = struct {
     pub fn attach(self: *Tui, core: protocol.Sink(protocol.ui.Request)) !void {
         self.core = core;
         self.core_answered = false;
-        if (!self.request(.{ .attach = .{ .sink = self.sink() } }, null)) {
+        // A TUI that shows nothing yet asks for the conversation of the session.
+        if (!self.request(.{ .attach = .{ .sink = self.sink(), .replay = self.session == null } }, null)) {
             return error.CoreStopped;
         }
         self.attached = true;
@@ -522,6 +556,7 @@ pub const Tui = struct {
         for (self.queued.items) |prompt| self.gpa.free(prompt);
         self.queued.clearRetainingCapacity();
         self.clearPending();
+        self.restart_id = null;
         try self.restore(waiting.items);
 
         const shown = std.mem.trim(u8, output, &std.ascii.whitespace);
@@ -572,7 +607,7 @@ pub const Tui = struct {
 
     /// Whether a request other than `detach` keeps a slot free for `detach`.
     fn canRequest(self: *const Tui) bool {
-        return self.pending.items.len < protocol.inbox_capacity - 1;
+        return self.restart_id == null and self.pending.items.len < protocol.inbox_capacity - 1;
     }
 
     /// Sends a request and keeps it, with the text of a submit, until the
@@ -641,9 +676,13 @@ pub const Tui = struct {
     }
 
     fn notify(self: *Tui, text: []const u8) !void {
+        return self.note(.err, text);
+    }
+
+    fn note(self: *Tui, kind: protocol.core.Notice.Kind, text: []const u8) !void {
         const notice = try self.gpa.dupe(u8, text);
         errdefer self.gpa.free(notice);
-        try self.transcript.items.append(self.gpa, .{ .notice = .{ .kind = .err, .text = notice } });
+        try self.transcript.items.append(self.gpa, .{ .notice = .{ .kind = kind, .text = notice } });
     }
 
     /// Puts returned prompt text before the editor text, a blank line between
@@ -1456,6 +1495,87 @@ test "detach stops waiting when the core ends" {
     harness.tui.detach();
 
     try testing.expectEqual(1, harness.sent.count(.detach));
+}
+
+const restart_key: Event = .{ .key_press = .{ .codepoint = 'r', .mods = .{ .ctrl = true, .shift = true } } };
+
+test "ctrl r without shift does not restart" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+
+    try testing.expect(try harness.tui.handle(.{ .key_press = .{ .codepoint = 'r', .mods = .{ .ctrl = true } } }));
+
+    try testing.expectEqual(0, harness.sent.count(.restart));
+}
+
+test "ctrl shift r asks the core to restart, holds other requests until the answer and then attaches again without a replay" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    try testing.expect(try tui.handle(restart_key));
+    try testing.expectEqual(1, harness.sent.count(.restart));
+    try tui.editor.insert("p");
+    try harness.key(vaxis.Key.enter);
+    try testing.expect(try tui.handle(restart_key));
+    try testing.expectEqual(0, harness.sent.count(.submit));
+    try testing.expectEqual(1, harness.sent.count(.restart));
+    try testing.expectEqualStrings("p", tui.editor.slice());
+
+    try harness.respond(.ok);
+    const items = tui.transcript.items.items;
+    try testing.expectEqual(.info, items[items.len - 1].notice.kind);
+    try testing.expectEqualStrings("restarted", items[items.len - 1].notice.text);
+    const requests = harness.sent.requests.items;
+    try testing.expect(requests[0].method.attach.replay);
+    try testing.expect(!requests[requests.len - 1].method.attach.replay);
+    try harness.respond(.{ .attached = .{ .model = try dupe("next"), .cwd = try dupe("/tmp") } });
+    try testing.expectEqualStrings("next", tui.view.model);
+
+    try harness.key(vaxis.Key.enter);
+    try harness.expectSubmitted(&.{"p"});
+}
+
+test "a restart that the core refuses shows why, and requests go on" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    try testing.expect(try tui.handle(restart_key));
+    try harness.respond(.busy);
+    try testing.expectEqualStrings("the agent is busy; restart when it is idle", tui.transcript.items.items[0].notice.text);
+    try testing.expect(try tui.handle(restart_key));
+    try harness.respond(.restart_failed);
+
+    try testing.expectEqual(2, harness.sent.count(.restart));
+    try testing.expectEqual(1, harness.sent.count(.attach));
+    try tui.editor.insert("p");
+    try harness.key(vaxis.Key.enter);
+    try harness.expectSubmitted(&.{"p"});
+}
+
+test "a replay takes the place of the transcript and shows each prompt" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.apply(.{ .text_delta = try dupe("old") });
+
+    try harness.apply(.replay_start);
+    try testing.expectEqual(0, tui.transcript.items.items.len);
+    try harness.apply(.{ .user_message = try dupe("go") });
+    try harness.apply(.{ .text_delta = try dupe("done") });
+    try harness.apply(.{ .user_message = try dupe("more") });
+    try harness.apply(.replay_end);
+
+    const items = tui.transcript.items.items;
+    try testing.expectEqual(3, items.len);
+    try testing.expectEqualStrings("go", items[0].user);
+    try testing.expectEqualStrings("done", items[1].assistant.items);
+    try testing.expectEqualStrings("more", items[2].user);
 }
 
 test "detach frees the core messages that arrive before its response" {

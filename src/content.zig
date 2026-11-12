@@ -90,6 +90,13 @@ pub const Block = struct {
         return .{ .text = owned, .runs = try runs.toOwnedSlice(gpa) };
     }
 
+    /// A copy that `gpa` owns.
+    pub fn dupe(self: Block, gpa: std.mem.Allocator) std.mem.Allocator.Error!Block {
+        const copy = try gpa.dupe(u8, self.text);
+        errdefer gpa.free(copy);
+        return .{ .text = copy, .runs = try gpa.dupe(Run, self.runs) };
+    }
+
     pub fn deinit(self: Block, gpa: std.mem.Allocator) void {
         gpa.free(self.text);
         gpa.free(self.runs);

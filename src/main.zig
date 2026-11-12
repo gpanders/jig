@@ -4,6 +4,7 @@ const agent = @import("agent.zig");
 const Child = @import("child.zig").Child;
 const models = @import("models.zig");
 const Provider = @import("provider.zig").Provider;
+const protocol = @import("protocol.zig");
 const providers = @import("providers.zig");
 const remote = @import("remote.zig");
 const sessions = @import("session.zig");
@@ -31,6 +32,9 @@ pub const Flags = struct {
     model: ?[]const u8 = null,
     level: ?models.Level = null,
     session: Session = .new,
+    /// The id of the `restart` request that started this core. The core
+    /// answers it.
+    restarted: ?protocol.RequestId = null,
 
     pub const Session = union(enum) {
         /// Start a session with a new file.
@@ -65,6 +69,10 @@ pub fn parseFlags(args: []const []const u8) FlagError!Flags {
             flags.session = .none;
         } else if (std.mem.eql(u8, arg, "--embed")) {
             flags.embed = true;
+        } else if (std.mem.eql(u8, arg, "--restarted")) {
+            // Only a core gives this flag to the core after it, so a bad value is ignored.
+            flags.restarted = std.fmt.parseInt(protocol.RequestId, value orelse "", 10) catch null;
+            index += 1;
         }
     }
     return flags;
@@ -106,16 +114,23 @@ fn fail(comptime format: []const u8, args: anytype) noreturn {
     std.process.exit(1);
 }
 
-/// The arguments of a core that takes the place of one that ended. The new
-/// core goes on with the session `id`, and the session knows the model and
-/// the level, so the flags for these are left out. With an empty `id` the
-/// arguments are the ones of the first core.
+/// The arguments of a core, from the arguments of the UI or of the core
+/// before it. With an `id`, the new core goes on with that session, and the
+/// session knows the model and the level, so the flags for these are left
+/// out. With an empty `id` the model and session flags stay.
 pub fn coreArgs(arena: std.mem.Allocator, exe: []const u8, args: []const []const u8, id: []const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     try out.appendSlice(arena, &.{ exe, "--embed" });
     var index: usize = 1;
     while (index < args.len) : (index += 1) {
         const arg = args[index];
+        if (std.mem.eql(u8, arg, "--embed")) {
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--restarted")) {
+            index += 1;
+            continue;
+        }
         if (id.len > 0) {
             if (std.mem.eql(u8, arg, "--model") or std.mem.eql(u8, arg, "--thinking") or std.mem.eql(u8, arg, "--session")) {
                 index += 1;
@@ -233,7 +248,13 @@ pub fn main(init: std.process.Init) !void {
     const prompt = try std.fmt.allocPrint(gpa, "{s}Working directory: {s}", .{ system_prompt, cwd });
     defer gpa.free(prompt);
 
+    var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const exe = exe_buffer[0..try std.process.executablePath(io, &exe_buffer)];
+    var replacer: Replacer = .{ .io = io, .args = try coreArgs(arena, exe, args, session_id) };
+
     const core: Core = .{
+        .restart = replacer.hook(),
+        .restarted = flags.restarted,
         .config = config,
         .cwd = cwd,
         .system = prompt,
@@ -267,8 +288,36 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
+/// Puts the program at the path of this executable in the place of this
+/// process. The standard streams stay open, so the new core reads what the
+/// UI sends next.
+const Replacer = struct {
+    io: std.Io,
+    /// The arguments of the new core, without the id of the request.
+    args: []const []const u8,
+
+    fn hook(self: *Replacer) agent.Agent.Restart {
+        return .{ .ctx = self, .run = run };
+    }
+
+    fn run(ctx: *anyopaque, id: protocol.RequestId) anyerror {
+        const self: *Replacer = @ptrCast(@alignCast(ctx));
+        var argv_buffer: [64][]const u8 = undefined;
+        if (self.args.len + 2 > argv_buffer.len) {
+            return error.TooManyArguments;
+        }
+        var id_buffer: [16]u8 = undefined;
+        @memcpy(argv_buffer[0..self.args.len], self.args);
+        argv_buffer[self.args.len] = "--restarted";
+        argv_buffer[self.args.len + 1] = std.fmt.bufPrint(&id_buffer, "{d}", .{id}) catch unreachable;
+        return std.process.replace(self.io, .{ .argv = argv_buffer[0 .. self.args.len + 2] });
+    }
+};
+
 /// What a core starts with.
 const Core = struct {
+    restart: agent.Agent.Restart,
+    restarted: ?protocol.RequestId,
     config: Config,
     cwd: []const u8,
     system: []const u8,
@@ -297,6 +346,7 @@ fn runCore(init: std.process.Init, options: Core, provider: Provider) !void {
         .history = options.history,
         .usage = options.usage,
         .cost = options.cost,
+        .restart = options.restart,
     });
     defer core.deinit();
 
@@ -311,6 +361,10 @@ fn runCore(init: std.process.Init, options: Core, provider: Provider) !void {
     try core.start();
     defer core.stop();
 
+    // The UI waits for this before it sends its next request.
+    if (options.restarted) |id| {
+        _ = end.sink().send(.{ .response = .{ .id = id, .result = .ok } });
+    }
     try end.serve(&in.interface, core.sink());
 }
 
@@ -337,7 +391,11 @@ fn runUi(init: std.process.Init, args: []const []const u8) !?[]const u8 {
         const started = std.Io.Timestamp.now(io, .awake);
         const child = try Child.start(gpa, io, core_args, null, ui.sink(), ui.endSink());
         defer child.stop();
-        switch (try ui.run(child.sink())) {
+        const outcome = ui.run(child.sink()) catch |err| switch (err) {
+            error.IncompatibleCore => return "the core has another protocol version than this UI; start jig again",
+            else => |other| return other,
+        };
+        switch (outcome) {
             .quit => return null,
             // A core that ends this soon would end again, without end.
             .core_ended => {
@@ -447,6 +505,15 @@ test "the first core gets the flags of the UI, and the next core goes on with th
     try testing.expectEqualStrings("--embed", first[1]);
     try testing.expectEqualStrings("--model", first[2]);
     try testing.expectEqualStrings("--other", first[first.len - 1]);
+
+    // A core makes the arguments of the core after it from its own.
+    const from_core = try coreArgs(arena, "/bin/jig", &.{ "/bin/jig", "--embed", "--restarted", "7", "--session", "old", "--other" }, "new");
+    try testing.expectEqual(5, from_core.len);
+    try testing.expectEqualStrings("--embed", from_core[1]);
+    try testing.expectEqualStrings("--other", from_core[2]);
+    try testing.expectEqualStrings("new", from_core[4]);
+    try testing.expectEqual(7, (try parseFlags(&.{ "jig", "--restarted", "7" })).restarted.?);
+    try testing.expectEqual(null, (try parseFlags(&.{ "jig", "--restarted" })).restarted);
 
     const next = try coreArgs(arena, "/bin/jig", &args, "new");
     try testing.expectEqual(5, next.len);
@@ -568,4 +635,87 @@ test "the tools prompt shows every tool call as done and then the answer" {
         found += 1;
     }
     try testing.expectEqual(expected.len, found);
+}
+
+/// The rows that a TUI shows above its prompt after `prompt` ran, or after
+/// the replay of a session when `prompt` is null.
+fn shownRows(arena: std.mem.Allocator, core: *agent.Agent, prompt: ?[]const u8) ![]const []const u8 {
+    const ui = try tui.Tui.init(testing.allocator, testing.io);
+    defer ui.deinit();
+    try ui.attach(core.sink());
+    defer ui.detach();
+    if (prompt) |text| {
+        try ui.editor.insert(text);
+        try testing.expect(try ui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
+    }
+    {
+        var watchdog: Watchdog(tui.Queue) = try .start(&ui.loop.queue);
+        defer watchdog.stop();
+        while (true) {
+            const event = try ui.loop.queue.pop();
+            const last = event == .core and if (prompt == null) event.core == .replay_end else event.core == .agent_end;
+            _ = try ui.handle(event);
+            if (last) {
+                break;
+            }
+        }
+    }
+    var screen: Fixture = undefined;
+    try screen.init(40, 120);
+    defer screen.deinit();
+    try ui.draw(screen.win);
+    // The last rows hold the prompt and the footer.
+    const rows = try arena.alloc([]const u8, screen.win.height - 4);
+    for (rows, 0..) |*row, line| row.* = try screen.row(@intCast(line), arena);
+    return rows;
+}
+
+test "a TUI that attaches to a core with an earlier session shows the same rows as the TUI that ran it" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    var state = testing.tmpDir(.{});
+    defer state.cleanup();
+    const id = "20260102T030405-0123abcd";
+
+    var fake: providers.fake.Fake = .{ .io = testing.io, .cwd = dir.root };
+    var table: agent.Agent.Providers = .initFill(null);
+    table.set(.fake, fake.asProvider());
+    var options: agent.Agent.Options = .{
+        .environ = testing.environ,
+        .providers = table,
+        .system_prompt = "system",
+        .model = models.indexOf(&models.entries, "fake").?,
+        .cwd = dir.root,
+    };
+
+    var journal: sessions.Journal = undefined;
+    try journal.create(testing.io, state.dir, id, dir.root);
+    options.journal = &journal;
+    const before = before: {
+        defer journal.close();
+        const core = try agent.Agent.init(testing.allocator, testing.io, options);
+        defer core.deinit();
+        try core.start();
+        break :before try shownRows(arena, core, "tools");
+    };
+
+    const loaded = try journal.open(testing.allocator, testing.io, state.dir, id, &models.entries);
+    defer journal.close();
+    testing.allocator.free(loaded.id);
+    testing.allocator.free(loaded.selection.?.model);
+    options.history = loaded.history;
+    const core = try agent.Agent.init(testing.allocator, testing.io, options);
+    defer core.deinit();
+    try core.start();
+    const after = try shownRows(arena, core, null);
+
+    var filled: usize = 0;
+    for (before, after) |want, got| {
+        try testing.expectEqualStrings(want, got);
+        filled += @intFromBool(std.mem.trim(u8, want, " ").len > 0);
+    }
+    try testing.expect(filled >= 9);
 }

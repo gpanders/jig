@@ -357,3 +357,49 @@ test "a new core goes on with the session file of an earlier core" {
     try testing.expectEqualStrings("ping", loaded.history[2].user);
     try testing.expectEqualStrings("pong", loaded.history[3].assistant.text);
 }
+
+test "the built jig restarts into a new core that goes on with the session and shows it again" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    const exe = try builtJig();
+    defer testing.allocator.free(exe);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var environ = try testing.environ.createMap(arena);
+    try environ.put("XDG_STATE_HOME", buffer[0..try tmp.dir.realPath(io, &buffer)]);
+
+    var messages: Messages = .{};
+    defer messages.deinit();
+    var ending: Ending = .{};
+    defer ending.deinit();
+    const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--model", "fake" }, &environ, messages.sink(), ending.sink());
+    defer child.stop();
+    const core = child.sink();
+
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
+    try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
+    try messages.waitFor(.agent_end, 1);
+    const first = messages.events.items[0].response.result.attached;
+
+    try testing.expect(core.send(.{ .id = 2, .method = .restart }));
+    try messages.waitFor(.response, 3);
+    messages.collect();
+    const before = messages.events.items.len;
+    try testing.expectEqual(protocol.core.Response{ .id = 2, .result = .ok }, messages.events.items[before - 1].response);
+
+    try testing.expect(core.send(.{ .id = 3, .method = .{ .attach = .{ .sink = messages.sink(), .replay = true } } }));
+    try messages.waitFor(.replay_end, 1);
+    const after = messages.events.items[before..];
+    try testing.expectEqualStrings(first.id, after[0].response.result.attached.id);
+    try testing.expectEqualStrings("fake", after[0].response.result.attached.model);
+    try testing.expectEqual(.replay_start, std.meta.activeTag(after[1]));
+    try testing.expectEqualStrings("ping", after[2].user_message);
+    try testing.expectEqualStrings("pong", after[3].text_delta);
+
+    try testing.expect(core.send(.{ .id = 4, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
+    try messages.waitFor(.agent_end, 2);
+}

@@ -43,6 +43,9 @@ pub const Agent = struct {
     /// Where the runner records the conversation. Null without a session
     /// file, and after a write to it failed.
     journal: ?*sessions.Journal,
+    /// The session file, for the owner to read. Never changes.
+    session_file: ?*const sessions.Journal,
+    restart: ?Restart,
     /// The model and the wanted level of the last selection record that this
     /// agent wrote.
     journaled: ?[2]u16 = null,
@@ -104,6 +107,16 @@ pub const Agent = struct {
         usage: provider.Usage = .{},
         /// What it cost in USD. Null when a price was unknown.
         cost: ?f64 = 0,
+        /// Makes `restart` possible.
+        restart: ?Restart = null,
+    };
+
+    /// How the program of the core takes the place of the core. `run` gets
+    /// the id of the `restart` request, which the new core must answer with
+    /// `ok`. It returns only when it failed, with the reason.
+    pub const Restart = struct {
+        ctx: *anyopaque,
+        run: *const fn (ctx: *anyopaque, id: protocol.RequestId) anyerror,
     };
 
     pub const Providers = std.EnumArray(models.Provider, ?provider.Provider);
@@ -157,6 +170,8 @@ pub const Agent = struct {
             .cwd = options.cwd,
             .session_id = options.session_id,
             .journal = options.journal,
+            .session_file = options.journal,
+            .restart = options.restart,
             .history = .fromOwnedSlice(options.history),
             .session = options.usage,
             .session_cost = options.cost,
@@ -479,7 +494,26 @@ const Owner = struct {
     fn handle(self: *Owner, request: Request) void {
         const id = request.id;
         switch (request.method) {
-            .attach => |ui| self.attach(id, ui.sink, ui.version),
+            .attach => |ui| {
+                if (self.attach(id, ui.sink, ui.version) and ui.replay) {
+                    self.replay() catch |err| {
+                        var buffer: [128]u8 = undefined;
+                        self.sendNotice(.err, std.fmt.bufPrint(&buffer, "cannot show the earlier conversation: {t}", .{err}) catch unreachable);
+                    };
+                }
+            },
+            .restart => {
+                // A new core cannot go on with a prompt that runs.
+                if (self.running or self.queued.items.len > 0) {
+                    return self.respond(id, .busy);
+                }
+                if (self.agent.restart) |restart| {
+                    const err = restart.run(restart.ctx, id);
+                    var buffer: [128]u8 = undefined;
+                    self.sendNotice(.err, std.fmt.bufPrint(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
+                }
+                self.respond(id, .restart_failed);
+            },
             .detach => |ui| self.detach(id, ui),
             .submit => |prompt| self.submit(id, prompt),
             .interrupt => {
@@ -547,14 +581,71 @@ const Owner = struct {
         self.send(.{ .selection = .{ .model = model, .level = if (models.reasons(entry)) selected.level else null } });
     }
 
-    fn attach(self: *Owner, id: protocol.RequestId, ui: UiSink, version: u32) void {
+    /// Sends the conversation of the session file to the attached UI.
+    fn replay(self: *Owner) !void {
+        const journal = self.agent.session_file orelse return;
+        const gpa = self.agent.gpa;
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const file = try sessions.read(arena, try journal.snapshot(arena), self.agent.models);
+
+        self.send(.replay_start);
+        defer self.send(.replay_end);
+        for (file.path) |record| switch (record) {
+            .user => |user| self.send(.{ .user_message = try gpa.dupe(u8, user.text) }),
+            .assistant => |assistant| {
+                if (assistant.thinking.len > 0) {
+                    self.send(.{ .thinking_delta = try gpa.dupe(u8, assistant.thinking) });
+                }
+                if (assistant.text.len > 0) {
+                    self.send(.{ .text_delta = try gpa.dupe(u8, assistant.text) });
+                }
+                for (assistant.calls) |call| {
+                    const shown = try tools.renderCall(arena, call.name, call.args);
+                    const call_id = try gpa.dupe(u8, call.id);
+                    errdefer gpa.free(call_id);
+                    self.send(.{ .tool_call = .{ .id = call_id, .call = try .init(gpa, shown) } });
+                }
+            },
+            .tool_result => |result| {
+                const call_id = try gpa.dupe(u8, result.call_id);
+                errdefer gpa.free(call_id);
+                const collapsed = try result.collapsed.dupe(gpa);
+                errdefer collapsed.deinit(gpa);
+                self.send(.{ .tool_result = .{
+                    .call_id = call_id,
+                    .is_error = result.is_error,
+                    .collapsed = collapsed,
+                    .expanded = try result.expanded.dupe(gpa),
+                } });
+            },
+            .selection, .usage => {},
+        };
+        if (file.last_request) |last| {
+            const used = sessions.tokens(last);
+            const entry = if (models.indexOf(self.agent.models, last.model)) |index| &self.agent.models[index] else null;
+            const prices = if (entry) |known| known.cost else null;
+            self.send(.{ .usage = .{
+                .request = used,
+                .request_cost = if (prices) |known| models.cost(known, used) else null,
+                .session = file.usage,
+                .session_cost = file.cost,
+                .context_tokens = used.total(),
+                .context_window = if (entry) |known| known.context_window else 0,
+            } });
+        }
+    }
+
+    /// Returns whether the UI is attached now.
+    fn attach(self: *Owner, id: protocol.RequestId, ui: UiSink, version: u32) bool {
         if (version != protocol.version) {
             _ = ui.send(.{ .response = .{ .id = id, .result = .incompatible } });
-            return;
+            return false;
         }
         if (self.ui != null) {
             _ = ui.send(.{ .response = .{ .id = id, .result = .already_attached } });
-            return;
+            return false;
         }
         const message: protocol.core.Message = .{
             .response = .{
@@ -564,9 +655,10 @@ const Owner = struct {
         };
         if (!ui.send(message)) {
             message.deinit(self.agent.gpa);
-            return;
+            return false;
         }
         self.ui = ui;
+        return true;
     }
 
     /// A copy of the session for a UI. Empty when memory runs out, because
@@ -1105,6 +1197,129 @@ test "the attach response carries the id of the session" {
     try testing.expect(agent.sink().send(.{ .id = 7, .method = .{ .attach = .{ .sink = log.sink() } } }));
     try log.waitFor(.response, 1);
     try testing.expectEqualStrings(session_id, log.events.items[0].response.result.attached.id);
+}
+
+test "an attach that asks for a replay gets the conversation of the session again, in order" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var journal: sessions.Journal = undefined;
+    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    defer journal.close();
+
+    var options = testOptions(undefined);
+    options.journal = &journal;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .thinking = &.{"hm"}, .calls = &.{toolCall("call-1", "nope", "{}")}, .usage = .{ .input = 10, .output = 2 }, .finish = .tool_calls },
+        .{ .text = &.{ "do", "ne" }, .usage = .{ .input = 20, .cache_read = 10 } },
+    }, options);
+    defer harness.deinit();
+    try harness.run("go");
+    harness.log.collect();
+    try testing.expectEqual(0, harness.log.count(.replay_start));
+    const live = harness.log.events.items;
+    var shown: ?usize = null;
+    for (live, 0..) |event, index| if (event == .tool_result) {
+        shown = index;
+    };
+
+    try harness.send(.{ .detach = harness.log.sink() });
+    var second: EventLog = .{};
+    defer second.deinit();
+    try harness.send(.{ .attach = .{ .sink = second.sink(), .replay = true } });
+    try second.waitFor(.replay_end, 1);
+
+    try testing.expectEqualSlices(Tag, &.{
+        .response, .replay_start, .user_message, .thinking_delta, .tool_call, .tool_result, .text_delta, .usage, .replay_end,
+    }, try second.tags(arena));
+    const again = second.events.items;
+    try testing.expectEqualStrings("go", again[2].user_message);
+    try testing.expectEqualStrings("hm", again[3].thinking_delta);
+    try testing.expectEqualStrings("call-1", again[4].tool_call.id);
+    try testing.expectEqualDeep(live[shown.?].tool_result, again[5].tool_result);
+    try testing.expectEqualStrings("done", again[6].text_delta);
+    try testing.expectEqual(provider.Usage{ .input = 30, .output = 2, .cache_read = 10 }, again[7].usage.session);
+    try testing.expectEqual(provider.Usage{ .input = 20, .cache_read = 10 }, again[7].usage.request);
+    try testing.expectEqual(30, again[7].usage.context_tokens);
+}
+
+test "an attach that asks for a replay from a core without a session file gets none" {
+    var harness: Harness = undefined;
+    try harness.init(&.{.{ .text = &.{"pong"} }});
+    defer harness.deinit();
+    try harness.run("ping");
+    try harness.send(.{ .detach = harness.log.sink() });
+    var second: EventLog = .{};
+    defer second.deinit();
+
+    try harness.send(.{ .attach = .{ .sink = second.sink(), .replay = true } });
+    try second.waitFor(.response, 1);
+    try harness.send(.{ .detach = second.sink() });
+    try second.waitFor(.response, 2);
+
+    try testing.expectEqual(2, second.events.items.len);
+}
+
+/// A restart hook that records the call and fails.
+const FailingRestart = struct {
+    asked: ?protocol.RequestId = null,
+
+    fn hook(self: *FailingRestart) Agent.Restart {
+        return .{ .ctx = self, .run = run };
+    }
+
+    fn run(ctx: *anyopaque, id: protocol.RequestId) anyerror {
+        const self: *FailingRestart = @ptrCast(@alignCast(ctx));
+        self.asked = id;
+        return error.FileNotFound;
+    }
+};
+
+test "restart while a prompt runs is busy, and the prompt goes on" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var restart: FailingRestart = .{};
+    var options = testOptions(undefined);
+    options.restart = restart.hook();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{.{ .text = &.{"pong"}, .hold = true }}, options);
+    defer harness.deinit();
+
+    try harness.submit("ping");
+    try harness.log.waitFor(.text_delta, 1);
+    try testing.expectEqual(.busy, std.meta.activeTag(try harness.ask(.restart)));
+    harness.script.release();
+    try harness.log.waitFor(.agent_end, 1);
+
+    try testing.expectEqual(null, restart.asked);
+    try testing.expectEqualStrings("pong", try harness.log.text(arena_state.allocator()));
+}
+
+test "restart of an idle core runs the hook with the id of the request, and a hook that fails gives a notice" {
+    var restart: FailingRestart = .{};
+    var options = testOptions(undefined);
+    options.restart = restart.hook();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{}, options);
+    defer harness.deinit();
+
+    const id = harness.next_id;
+    try testing.expectEqual(.restart_failed, std.meta.activeTag(try harness.ask(.restart)));
+
+    try testing.expectEqual(id, restart.asked.?);
+    harness.log.collect();
+    const events = harness.log.events.items;
+    try testing.expectEqualStrings("cannot restart: FileNotFound", events[events.len - 2].notice.text);
+}
+
+test "restart of a core that cannot restart fails" {
+    var harness: Harness = undefined;
+    try harness.init(&.{});
+    defer harness.deinit();
+    try testing.expectEqual(.restart_failed, std.meta.activeTag(try harness.ask(.restart)));
 }
 
 test "a second attach is answered on its own sink and leaves the first UI attached" {
