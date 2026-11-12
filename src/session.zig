@@ -380,7 +380,10 @@ pub const Journal = struct {
         const file = try dir.openFile(io, name, .{ .mode = .read_write });
         errdefer file.close(io);
         // A line that was cut must not become the start of the next record.
-        try file.setLength(io, loaded.valid_len);
+        // A whole file stays as it is, so that reading it is not a use of it.
+        if (loaded.valid_len != text.len) {
+            try file.setLength(io, loaded.valid_len);
+        }
         self.start(io, file, loaded.valid_len, loaded.leaf);
         for (loaded.history[loaded.history.len - loaded.added ..]) |message| {
             const plain: content.Block = .{ .text = not_run };
@@ -549,17 +552,22 @@ pub fn openDir(io: Io, root_path: []const u8, cwd: []const u8) !Io.Dir {
     return dir;
 }
 
-/// The id of the newest session in `dir`, or null when it has none.
-pub fn newest(io: Io, dir: Io.Dir) !?[id_len]u8 {
+/// The id of the session in `dir` that was written to last, or null when
+/// `dir` has none.
+pub fn lastUsed(io: Io, dir: Io.Dir) !?[id_len]u8 {
     var best: ?[id_len]u8 = null;
+    var best_time: i96 = undefined;
     var entries = dir.iterate();
     while (try entries.next(io)) |entry| {
         if (entry.name.len != id_len + extension.len or !std.mem.endsWith(u8, entry.name, extension)) {
             continue;
         }
         const id = entry.name[0..id_len];
-        if (best == null or std.mem.order(u8, id, &best.?) == .gt) {
+        const time = (try dir.statFile(io, entry.name, .{})).mtime.nanoseconds;
+        // Of two sessions with the same time, the one that started later.
+        if (best == null or time > best_time or (time == best_time and std.mem.order(u8, id, &best.?) == .gt)) {
             best = id.*;
+            best_time = time;
         }
     }
     return best;
@@ -836,7 +844,7 @@ test "two paths to one directory give the same session directory, and another di
     {
         const dir = try openDir(io, sessions, project);
         defer dir.close(io);
-        try testing.expectEqual(null, try newest(io, dir));
+        try testing.expectEqual(null, try lastUsed(io, dir));
         try journal.create(io, dir, "20260102T030405-0123abcd", project);
         journal.close();
         try journal.create(io, dir, "20260102T030406-00000000", project);
@@ -847,12 +855,19 @@ test "two paths to one directory give the same session directory, and another di
     {
         const dir = try openDir(io, sessions, try std.fs.path.join(arena, &.{ base, "link" }));
         defer dir.close(io);
-        try testing.expectEqualStrings("20260102T030406-00000000", &(try newest(io, dir)).?);
+        try testing.expectEqualStrings("20260101T235959-ffffffff", &(try lastUsed(io, dir)).?);
+
+        // A session that was started earlier and used later is the one to go on with.
+        const loaded = try journal.open(testing.allocator, io, dir, "20260102T030405-0123abcd", &models.entries);
+        loaded.deinit(testing.allocator);
+        try journal.user("more");
+        journal.close();
+        try testing.expectEqualStrings("20260102T030405-0123abcd", &(try lastUsed(io, dir)).?);
     }
     {
         const dir = try openDir(io, sessions, try std.fs.path.join(arena, &.{ base, "other" }));
         defer dir.close(io);
-        try testing.expectEqual(null, try newest(io, dir));
+        try testing.expectEqual(null, try lastUsed(io, dir));
     }
 
     const name = dirName(project);

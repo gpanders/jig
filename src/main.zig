@@ -19,7 +19,7 @@ fn panicHandler(message: []const u8, ret_addr: ?usize) noreturn {
     std.debug.defaultPanic(message, ret_addr);
 }
 
-pub const FlagError = error{ MissingModel, MissingLevel, UnknownLevel, MissingSession };
+pub const FlagError = error{ MissingModel, MissingLevel, UnknownLevel, MissingSession, UnknownArgument };
 pub const ConfigError = FlagError || error{ UnknownModel, MissingAccountId, MissingApiToken };
 
 pub const default_model = "deepseek-v4.1-flash";
@@ -41,14 +41,20 @@ pub const Flags = struct {
         new,
         /// Keep no session file.
         none,
-        /// Go on with the newest session of the working directory.
-        newest,
+        /// Go on with the session of the working directory that was used last.
+        last_used,
         /// Go on with the session that has this id.
         id: []const u8,
     };
 };
 
 pub fn parseFlags(args: []const []const u8) FlagError!Flags {
+    var unknown: []const u8 = undefined;
+    return parseFlagsNaming(args, &unknown);
+}
+
+/// With `error.UnknownArgument`, `unknown` is the argument.
+pub fn parseFlagsNaming(args: []const []const u8, unknown: *[]const u8) FlagError!Flags {
     var flags: Flags = .{};
     var index: usize = 1;
     while (index < args.len) : (index += 1) {
@@ -63,8 +69,8 @@ pub fn parseFlags(args: []const []const u8) FlagError!Flags {
         } else if (std.mem.eql(u8, arg, "--session")) {
             flags.session = .{ .id = value orelse return error.MissingSession };
             index += 1;
-        } else if (std.mem.eql(u8, arg, "--continue")) {
-            flags.session = .newest;
+        } else if (std.mem.eql(u8, arg, "--continue") or std.mem.eql(u8, arg, "-c")) {
+            flags.session = .last_used;
         } else if (std.mem.eql(u8, arg, "--no-session")) {
             flags.session = .none;
         } else if (std.mem.eql(u8, arg, "--embed")) {
@@ -73,6 +79,9 @@ pub fn parseFlags(args: []const []const u8) FlagError!Flags {
             // Only a core gives this flag to the core after it, so a bad value is ignored.
             flags.restarted = std.fmt.parseInt(protocol.RequestId, value orelse "", 10) catch null;
             index += 1;
+        } else {
+            unknown.* = arg;
+            return error.UnknownArgument;
         }
     }
     return flags;
@@ -104,6 +113,7 @@ fn explain(err: ConfigError) []const u8 {
         error.MissingLevel => "--thinking needs a LEVEL",
         error.UnknownLevel => "unknown thinking level; known levels: off, low, medium, high, max",
         error.MissingSession => "--session needs an ID",
+        error.UnknownArgument => "unknown argument",
         error.MissingAccountId => "CLOUDFLARE_ACCOUNT_ID is not set",
         error.MissingApiToken => "CLOUDFLARE_API_TOKEN (or CLOUDFLARE_AUTH_TOKEN) is not set",
     };
@@ -136,7 +146,7 @@ pub fn coreArgs(arena: std.mem.Allocator, exe: []const u8, args: []const []const
                 index += 1;
                 continue;
             }
-            if (std.mem.eql(u8, arg, "--continue")) {
+            if (std.mem.eql(u8, arg, "--continue") or std.mem.eql(u8, arg, "-c")) {
                 continue;
             }
         }
@@ -179,7 +189,11 @@ pub fn main(init: std.process.Init) !void {
     const argv = try init.minimal.args.toSlice(arena);
     const args = try arena.alloc([]const u8, argv.len);
     for (args, argv) |*arg, given| arg.* = given;
-    const flags = parseFlags(args) catch |err| fail("{s}", .{explain(err)});
+    var unknown: []const u8 = undefined;
+    const flags = parseFlagsNaming(args, &unknown) catch |err| switch (err) {
+        error.UnknownArgument => fail("unknown argument: {s}", .{unknown}),
+        else => fail("{s}", .{explain(err)}),
+    };
 
     if (!flags.embed) {
         // An error shows here, before the screen changes. The model of an
@@ -205,9 +219,9 @@ pub fn main(init: std.process.Init) !void {
             .none => unreachable,
             .new => null,
             .id => |id| id,
-            .newest => id: {
-                const newest = sessions.newest(io, dir) catch |err| fail("cannot read the sessions of this directory: {t}", .{err});
-                new_id = newest orelse fail("this directory has no session to continue", .{});
+            .last_used => id: {
+                const last = sessions.lastUsed(io, dir) catch |err| fail("cannot read the sessions of this directory: {t}", .{err});
+                new_id = last orelse fail("this directory has no session to continue", .{});
                 break :id &new_id;
             },
         };
@@ -483,14 +497,30 @@ test "the embed flag asks for a core, anywhere among the flags" {
     try testing.expect((try parseFlags(&.{ "jig", "--model", "fake", "--embed" })).embed);
 }
 
-test "the session flags pick a new session, none, the newest or one by its id" {
+test "the session flags pick a new session, none, the one used last or one by its id" {
     try testing.expectEqual(Flags.Session.new, (try parseFlags(&.{"jig"})).session);
     try testing.expectEqual(Flags.Session.none, (try parseFlags(&.{ "jig", "--no-session" })).session);
-    try testing.expectEqual(Flags.Session.newest, (try parseFlags(&.{ "jig", "--continue" })).session);
+    try testing.expectEqual(Flags.Session.last_used, (try parseFlags(&.{ "jig", "--continue" })).session);
     try testing.expectEqualStrings("abc", (try parseFlags(&.{ "jig", "--session", "abc" })).session.id);
     try testing.expectError(error.MissingSession, parseFlags(&.{ "jig", "--session" }));
     try testing.expectEqual(null, (try parseFlags(&.{"jig"})).model);
     try testing.expectEqual(null, (try parseFlags(&.{"jig"})).level);
+}
+
+test "-c is a short form of --continue" {
+    try testing.expectEqual(Flags.Session.last_used, (try parseFlags(&.{ "jig", "-c" })).session);
+}
+
+test "an argument that jig does not know is an error that names it" {
+    var unknown: []const u8 = "";
+    try testing.expectError(error.UnknownArgument, parseFlagsNaming(&.{ "jig", "--model", "fake", "-x", "--continue" }, &unknown));
+    try testing.expectEqualStrings("-x", unknown);
+    try testing.expectError(error.UnknownArgument, parseFlagsNaming(&.{ "jig", "--contineu" }, &unknown));
+    try testing.expectEqualStrings("--contineu", unknown);
+    try testing.expectError(error.UnknownArgument, parseFlagsNaming(&.{ "jig", "prompt" }, &unknown));
+    try testing.expectEqualStrings("prompt", unknown);
+    // The value of a flag is not an argument of its own.
+    try testing.expectEqualStrings("-x", (try parseFlags(&.{ "jig", "--session", "-x" })).session.id);
 }
 
 test "the first core gets the flags of the UI, and the next core goes on with the session and leaves its model to it" {
