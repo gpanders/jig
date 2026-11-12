@@ -6,6 +6,7 @@ const models = @import("models.zig");
 const Provider = @import("provider.zig").Provider;
 const providers = @import("providers.zig");
 const remote = @import("remote.zig");
+const sessions = @import("session.zig");
 const tui = @import("tui.zig");
 const vaxis = @import("vaxis");
 
@@ -17,34 +18,62 @@ fn panicHandler(message: []const u8, ret_addr: ?usize) noreturn {
     std.debug.defaultPanic(message, ret_addr);
 }
 
-pub const ConfigError = error{ MissingModel, UnknownModel, MissingLevel, UnknownLevel, MissingAccountId, MissingApiToken };
+pub const FlagError = error{ MissingModel, MissingLevel, UnknownLevel, MissingSession };
+pub const ConfigError = FlagError || error{ UnknownModel, MissingAccountId, MissingApiToken };
 
-/// Parses the command line and the environment. Returns the model and how to
-/// reach it, or an error whose text names the problem.
-pub fn configure(args: []const [:0]const u8, env: std.process.Environ.Map) ConfigError!Config {
-    var name: []const u8 = "deepseek-v4.1-flash";
-    var level = models.default_level;
-    var embed = false;
+pub const default_model = "deepseek-v4.1-flash";
+
+/// What the command line asks for.
+pub const Flags = struct {
+    /// Be a core for the UI that started this process: requests arrive on
+    /// the standard input and messages leave on the standard output.
+    embed: bool = false,
+    model: ?[]const u8 = null,
+    level: ?models.Level = null,
+    session: Session = .new,
+
+    pub const Session = union(enum) {
+        /// Start a session with a new file.
+        new,
+        /// Keep no session file.
+        none,
+        /// Go on with the newest session of the working directory.
+        newest,
+        /// Go on with the session that has this id.
+        id: []const u8,
+    };
+};
+
+pub fn parseFlags(args: []const []const u8) FlagError!Flags {
+    var flags: Flags = .{};
     var index: usize = 1;
     while (index < args.len) : (index += 1) {
-        if (std.mem.eql(u8, args[index], "--model")) {
-            if (index + 1 >= args.len) {
-                return error.MissingModel;
-            }
-            name = args[index + 1];
+        const arg = args[index];
+        const value: ?[]const u8 = if (index + 1 < args.len) args[index + 1] else null;
+        if (std.mem.eql(u8, arg, "--model")) {
+            flags.model = value orelse return error.MissingModel;
             index += 1;
-        } else if (std.mem.eql(u8, args[index], "--thinking")) {
-            if (index + 1 >= args.len) {
-                return error.MissingLevel;
-            }
-            level = std.meta.stringToEnum(models.Level, args[index + 1]) orelse return error.UnknownLevel;
+        } else if (std.mem.eql(u8, arg, "--thinking")) {
+            flags.level = std.meta.stringToEnum(models.Level, value orelse return error.MissingLevel) orelse return error.UnknownLevel;
             index += 1;
-        } else if (std.mem.eql(u8, args[index], "--embed")) {
-            embed = true;
+        } else if (std.mem.eql(u8, arg, "--session")) {
+            flags.session = .{ .id = value orelse return error.MissingSession };
+            index += 1;
+        } else if (std.mem.eql(u8, arg, "--continue")) {
+            flags.session = .newest;
+        } else if (std.mem.eql(u8, arg, "--no-session")) {
+            flags.session = .none;
+        } else if (std.mem.eql(u8, arg, "--embed")) {
+            flags.embed = true;
         }
     }
+    return flags;
+}
+
+/// The model with this name and how to reach it, from the environment.
+pub fn resolve(name: []const u8, level: models.Level, env: std.process.Environ.Map) ConfigError!Config {
     const model = models.find(name) orelse return error.UnknownModel;
-    return .{ .model = model, .level = level, .embed = embed, .access = switch (model.provider) {
+    return .{ .model = model, .level = level, .access = switch (model.provider) {
         .fake => .fake,
         .workers_ai => .{ .workers_ai = .{
             .account_id = env.get("CLOUDFLARE_ACCOUNT_ID") orelse return error.MissingAccountId,
@@ -53,10 +82,58 @@ pub fn configure(args: []const [:0]const u8, env: std.process.Environ.Map) Confi
     } };
 }
 
+/// The model that the command line asks for and how to reach it, for a
+/// session that starts new.
+pub fn configure(args: []const []const u8, env: std.process.Environ.Map) ConfigError!Config {
+    const flags = try parseFlags(args);
+    return resolve(flags.model orelse default_model, flags.level orelse models.default_level, env);
+}
+
+fn explain(err: ConfigError) []const u8 {
+    return switch (err) {
+        error.MissingModel => "--model needs a NAME",
+        error.UnknownModel => "unknown model; known models: " ++ models.names,
+        error.MissingLevel => "--thinking needs a LEVEL",
+        error.UnknownLevel => "unknown thinking level; known levels: off, low, medium, high, max",
+        error.MissingSession => "--session needs an ID",
+        error.MissingAccountId => "CLOUDFLARE_ACCOUNT_ID is not set",
+        error.MissingApiToken => "CLOUDFLARE_API_TOKEN (or CLOUDFLARE_AUTH_TOKEN) is not set",
+    };
+}
+
+fn fail(comptime format: []const u8, args: anytype) noreturn {
+    std.debug.print(format ++ "\n", args);
+    std.process.exit(1);
+}
+
+/// The arguments of a core that takes the place of one that ended. The new
+/// core goes on with the session `id`, and the session knows the model and
+/// the level, so the flags for these are left out. With an empty `id` the
+/// arguments are the ones of the first core.
+pub fn coreArgs(arena: std.mem.Allocator, exe: []const u8, args: []const []const u8, id: []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    try out.appendSlice(arena, &.{ exe, "--embed" });
+    var index: usize = 1;
+    while (index < args.len) : (index += 1) {
+        const arg = args[index];
+        if (id.len > 0) {
+            if (std.mem.eql(u8, arg, "--model") or std.mem.eql(u8, arg, "--thinking") or std.mem.eql(u8, arg, "--session")) {
+                index += 1;
+                continue;
+            }
+            if (std.mem.eql(u8, arg, "--continue")) {
+                continue;
+            }
+        }
+        try out.append(arena, arg);
+    }
+    if (id.len > 0) {
+        try out.appendSlice(arena, &.{ "--session", id });
+    }
+    return out.items;
+}
+
 pub const Config = struct {
-    /// Be a core for the UI that started this process: requests arrive on
-    /// the standard input and messages leave on the standard output.
-    embed: bool,
     model: *const models.Entry,
     /// The reasoning level the user asked for. The model may not support it.
     level: models.Level,
@@ -83,68 +160,143 @@ pub fn main(init: std.process.Init) !void {
     const cwd_length = try std.process.currentPath(io, &cwd_buffer);
     const cwd = cwd_buffer[0..cwd_length];
 
-    const argv = try init.minimal.args.toSlice(init.arena.allocator());
-    const config = configure(argv, init.environ_map.*) catch |err| {
-        const text = switch (err) {
-            error.MissingModel => "--model needs a NAME",
-            error.UnknownModel => "unknown model; known models: " ++ models.names,
-            error.MissingLevel => "--thinking needs a LEVEL",
-            error.UnknownLevel => "unknown thinking level; known levels: off, low, medium, high, max",
-            error.MissingAccountId => "CLOUDFLARE_ACCOUNT_ID is not set",
-            error.MissingApiToken => "CLOUDFLARE_API_TOKEN (or CLOUDFLARE_AUTH_TOKEN) is not set",
-        };
-        std.debug.print("{s}\n", .{text});
-        std.process.exit(1);
-    };
+    const arena = init.arena.allocator();
+    const argv = try init.minimal.args.toSlice(arena);
+    const args = try arena.alloc([]const u8, argv.len);
+    for (args, argv) |*arg, given| arg.* = given;
+    const flags = parseFlags(args) catch |err| fail("{s}", .{explain(err)});
 
-    if (!config.embed) {
-        // The flags and the environment are good, so the core can start with them.
-        if (try runUi(init, argv)) |failure| {
-            std.debug.print("the core did not start{s}{s}\n", .{ if (failure.len == 0) "" else ": ", failure });
-            std.process.exit(1);
+    if (!flags.embed) {
+        // An error shows here, before the screen changes. The model of an
+        // earlier session is known only to the core.
+        if (flags.session == .new or flags.session == .none) {
+            _ = configure(args, init.environ_map.*) catch |err| fail("{s}", .{explain(err)});
+        }
+        if (try runUi(init, args)) |failure| {
+            fail("the core did not start{s}{s}", .{ if (failure.len == 0) "" else ": ", failure });
         }
         return;
     }
 
+    var journal: sessions.Journal = undefined;
+    var earlier: ?sessions.Loaded = null;
+    var new_id: [sessions.id_len]u8 = undefined;
+    var session_id: []const u8 = "";
+    if (flags.session != .none) {
+        const root = sessions.root(arena, init.environ_map) catch |err| fail("cannot find the directory for sessions: {t}", .{err});
+        const dir = sessions.openDir(io, root, cwd) catch |err| fail("cannot open the directory for sessions below {s}: {t}", .{ root, err });
+        defer dir.close(io);
+        const wanted: ?[]const u8 = switch (flags.session) {
+            .none => unreachable,
+            .new => null,
+            .id => |id| id,
+            .newest => id: {
+                const newest = sessions.newest(io, dir) catch |err| fail("cannot read the sessions of this directory: {t}", .{err});
+                new_id = newest orelse fail("this directory has no session to continue", .{});
+                break :id &new_id;
+            },
+        };
+        if (wanted) |id| {
+            earlier = journal.open(gpa, io, dir, id, &models.entries) catch |err| fail("cannot continue session {s}: {t}", .{ id, err });
+            session_id = try arena.dupe(u8, id);
+        } else {
+            new_id = sessions.newId(io);
+            journal.create(io, dir, &new_id, cwd) catch |err| fail("cannot start a session file: {t}", .{err});
+            session_id = &new_id;
+        }
+    }
+    defer if (flags.session != .none) journal.close();
+
+    // A flag wins over the session, and the session wins over the default.
+    var name: []const u8 = default_model;
+    var level = models.default_level;
+    if (earlier) |loaded| {
+        if (loaded.selection) |selection| {
+            level = selection.level;
+            if (models.find(selection.model)) |entry| {
+                name = entry.name;
+            } else {
+                std.debug.print("the model {s} of the session is not known; using {s}\n", .{ selection.model, default_model });
+            }
+            gpa.free(selection.model);
+        }
+        gpa.free(loaded.id);
+    }
+    const config = resolve(flags.model orelse name, flags.level orelse level, init.environ_map.*) catch |err| {
+        if (earlier) |loaded| {
+            for (loaded.history) |message| message.deinit(gpa);
+            gpa.free(loaded.history);
+        }
+        fail("{s}", .{explain(err)});
+    };
+
     const prompt = try std.fmt.allocPrint(gpa, "{s}Working directory: {s}", .{ system_prompt, cwd });
     defer gpa.free(prompt);
 
+    const core: Core = .{
+        .config = config,
+        .cwd = cwd,
+        .system = prompt,
+        .session_id = session_id,
+        .journal = if (flags.session != .none) &journal else null,
+        .history = if (earlier) |loaded| loaded.history else &.{},
+        .usage = if (earlier) |loaded| loaded.usage else .{},
+        .cost = if (earlier) |loaded| loaded.cost else 0,
+    };
     switch (config.access) {
         .workers_ai => |workers_ai| {
             const url = try std.fmt.allocPrint(gpa, "https://api.cloudflare.com/client/v4/accounts/{s}/ai/v1/chat/completions", .{workers_ai.account_id});
             defer gpa.free(url);
-            // Requests with the same id reach the instance that holds the prompt cache.
-            var session_bytes: [16]u8 = undefined;
-            io.random(&session_bytes);
-            const session_id = std.fmt.bytesToHex(session_bytes, .lower);
+            // Requests with the same id reach the instance that holds the
+            // prompt cache, also after a core went on with the session.
+            var random_bytes: [16]u8 = undefined;
+            io.random(&random_bytes);
+            const random_id = std.fmt.bytesToHex(random_bytes, .lower);
             var client: providers.chat_completions.ChatCompletions = try .init(gpa, io, .{
                 .url = url,
                 .token = workers_ai.token,
-                .headers = &.{.{ .name = "x-session-affinity", .value = &session_id }},
+                .headers = &.{.{ .name = "x-session-affinity", .value = if (session_id.len > 0) session_id else &random_id }},
             });
             defer client.deinit();
-            try runCore(init, config, .workers_ai, client.asProvider(), cwd, prompt);
+            try runCore(init, core, client.asProvider());
         },
         .fake => {
             var fake: providers.fake.Fake = .{ .io = io, .cwd = cwd };
-            try runCore(init, config, .fake, fake.asProvider(), cwd, prompt);
+            try runCore(init, core, fake.asProvider());
         },
     }
 }
 
+/// What a core starts with.
+const Core = struct {
+    config: Config,
+    cwd: []const u8,
+    system: []const u8,
+    session_id: []const u8,
+    journal: ?*sessions.Journal,
+    history: []@import("provider.zig").Message,
+    usage: @import("provider.zig").Usage,
+    cost: ?f64,
+};
+
 /// Serves the UI on the other side of the standard streams until the input ends.
-fn runCore(init: std.process.Init, config: Config, name: models.Provider, provider: Provider, cwd: []const u8, system: []const u8) !void {
+fn runCore(init: std.process.Init, options: Core, provider: Provider) !void {
     const io = init.io;
     // Only the models of this provider can be selected.
     var table: agent.Agent.Providers = .initFill(null);
-    table.set(name, provider);
+    table.set(options.config.model.provider, provider);
     const core = try agent.Agent.init(init.gpa, io, .{
         .environ = init.minimal.environ,
         .providers = table,
-        .system_prompt = system,
-        .model = models.indexOf(&models.entries, config.model.name).?,
-        .level = config.level,
-        .cwd = cwd,
+        .system_prompt = options.system,
+        .model = models.indexOf(&models.entries, options.config.model.name).?,
+        .level = options.config.level,
+        .cwd = options.cwd,
+        .session_id = options.session_id,
+        .journal = options.journal,
+        .history = options.history,
+        .usage = options.usage,
+        .cost = options.cost,
     });
     defer core.deinit();
 
@@ -166,16 +318,14 @@ fn runCore(init: std.process.Init, config: Config, name: models.Provider, provid
 /// starts a new core when one ends. Returns null when the user quit, or what
 /// a core that could not start last wrote. The terminal is free again when
 /// it returns.
-fn runUi(init: std.process.Init, argv: []const [:0]const u8) !?[]const u8 {
+fn runUi(init: std.process.Init, args: []const []const u8) !?[]const u8 {
     const gpa = init.gpa;
     const io = init.io;
     const arena = init.arena.allocator();
 
     var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const exe = exe_buffer[0..try std.process.executablePath(io, &exe_buffer)];
-    var core_argv: std.ArrayList([]const u8) = .empty;
-    try core_argv.appendSlice(arena, &.{ exe, "--embed" });
-    for (argv[1..]) |arg| try core_argv.append(arena, arg);
+    var core_args = try coreArgs(arena, exe, args, "");
 
     const ui = try tui.Tui.init(gpa, io);
     defer ui.deinit();
@@ -185,13 +335,19 @@ fn runUi(init: std.process.Init, argv: []const [:0]const u8) !?[]const u8 {
 
     while (true) {
         const started = std.Io.Timestamp.now(io, .awake);
-        const child = try Child.start(gpa, io, core_argv.items, ui.sink(), ui.endSink());
+        const child = try Child.start(gpa, io, core_args, null, ui.sink(), ui.endSink());
         defer child.stop();
         switch (try ui.run(child.sink())) {
             .quit => return null,
             // A core that ends this soon would end again, without end.
-            .core_ended => if (started.untilNow(io, .awake).nanoseconds < 2 * std.time.ns_per_s) {
-                return try arena.dupe(u8, child.lastOutput());
+            .core_ended => {
+                if (started.untilNow(io, .awake).nanoseconds < 2 * std.time.ns_per_s) {
+                    return try arena.dupe(u8, child.lastOutput());
+                }
+                // The new core goes on with the session of the one that ended.
+                if (ui.session) |session| {
+                    core_args = try coreArgs(arena, exe, args, session.id);
+                }
             },
             .core_failed => return try arena.dupe(u8, child.lastOutput()),
         }
@@ -208,6 +364,7 @@ test {
     _ = @import("protocol.zig");
     _ = @import("provider.zig");
     _ = @import("remote.zig");
+    _ = @import("session.zig");
     _ = @import("providers.zig");
     _ = @import("testing.zig");
     _ = @import("tools.zig");
@@ -263,11 +420,39 @@ test "a thinking flag without a level or with an unknown level is reported" {
 }
 
 test "the embed flag asks for a core, anywhere among the flags" {
-    var map = try environment(testing.allocator, &.{});
-    defer map.deinit();
-    try testing.expect(!(try configure(&.{ "jig", "--model", "fake" }, map)).embed);
-    try testing.expect((try configure(&.{ "jig", "--embed", "--model", "fake" }, map)).embed);
-    try testing.expect((try configure(&.{ "jig", "--model", "fake", "--embed" }, map)).embed);
+    try testing.expect(!(try parseFlags(&.{ "jig", "--model", "fake" })).embed);
+    try testing.expect((try parseFlags(&.{ "jig", "--embed", "--model", "fake" })).embed);
+    try testing.expect((try parseFlags(&.{ "jig", "--model", "fake", "--embed" })).embed);
+}
+
+test "the session flags pick a new session, none, the newest or one by its id" {
+    try testing.expectEqual(Flags.Session.new, (try parseFlags(&.{"jig"})).session);
+    try testing.expectEqual(Flags.Session.none, (try parseFlags(&.{ "jig", "--no-session" })).session);
+    try testing.expectEqual(Flags.Session.newest, (try parseFlags(&.{ "jig", "--continue" })).session);
+    try testing.expectEqualStrings("abc", (try parseFlags(&.{ "jig", "--session", "abc" })).session.id);
+    try testing.expectError(error.MissingSession, parseFlags(&.{ "jig", "--session" }));
+    try testing.expectEqual(null, (try parseFlags(&.{"jig"})).model);
+    try testing.expectEqual(null, (try parseFlags(&.{"jig"})).level);
+}
+
+test "the first core gets the flags of the UI, and the next core goes on with the session and leaves its model to it" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const args = [_][]const u8{ "jig", "--model", "fake", "--continue", "--thinking", "high", "--session", "old", "--other" };
+
+    const first = try coreArgs(arena, "/bin/jig", &args, "");
+    try testing.expectEqual(args.len + 1, first.len);
+    try testing.expectEqualStrings("/bin/jig", first[0]);
+    try testing.expectEqualStrings("--embed", first[1]);
+    try testing.expectEqualStrings("--model", first[2]);
+    try testing.expectEqualStrings("--other", first[first.len - 1]);
+
+    const next = try coreArgs(arena, "/bin/jig", &args, "new");
+    try testing.expectEqual(5, next.len);
+    try testing.expectEqualStrings("--other", next[2]);
+    try testing.expectEqualStrings("--session", next[3]);
+    try testing.expectEqualStrings("new", next[4]);
 }
 
 test "fake needs no credentials" {

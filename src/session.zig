@@ -1,0 +1,812 @@
+//! Session files. A session file holds one conversation as JSON lines and
+//! only grows.
+//!
+//! The first line is the header. Every other line is a record with an `id`
+//! that counts up from 0 and a `parent`, the id of the record before it in
+//! the conversation. The records form a tree, and the conversation is the
+//! path from the last record of the file back to the first.
+
+const std = @import("std");
+
+const content = @import("content.zig");
+const models = @import("models.zig");
+const provider = @import("provider.zig");
+const Message = provider.Message;
+
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+
+pub const version = 1;
+
+/// The length of a session id.
+pub const id_len = "20260102T030405-0123abcd".len;
+
+const extension = ".jsonl";
+
+/// The text of the result that a call gets when the core stopped before the
+/// call had one.
+pub const not_run = "not run: the core stopped";
+
+const Header = struct {
+    type: []const u8 = "session",
+    version: u32,
+    id: []const u8,
+    cwd: []const u8,
+    /// Unix milliseconds.
+    time: i64,
+};
+
+const User = struct {
+    type: []const u8 = "user",
+    id: u32,
+    parent: ?u32,
+    time: i64,
+    text: []const u8,
+};
+
+const Assistant = struct {
+    type: []const u8 = "assistant",
+    id: u32,
+    parent: ?u32,
+    time: i64,
+    /// The short name of the model that wrote the reply.
+    model: []const u8,
+    text: []const u8,
+    thinking: []const u8 = "",
+    calls: []const Call = &.{},
+
+    const Call = struct { id: []const u8, name: []const u8, args: []const u8 };
+};
+
+const ToolResult = struct {
+    type: []const u8 = "tool_result",
+    id: u32,
+    parent: ?u32,
+    time: i64,
+    call_id: []const u8,
+    is_error: bool,
+    /// What the model saw.
+    text: []const u8,
+    /// What a UI showed.
+    collapsed: content.Block,
+    expanded: content.Block,
+};
+
+const Selection = struct {
+    type: []const u8 = "selection",
+    id: u32,
+    parent: ?u32,
+    time: i64,
+    model: []const u8,
+    /// The level the user asked for.
+    level: models.Level,
+};
+
+const Usage = struct {
+    type: []const u8 = "usage",
+    id: u32,
+    parent: ?u32,
+    time: i64,
+    model: []const u8,
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+};
+
+pub const ParseError = error{
+    /// The text is not a session file.
+    Invalid,
+    /// A newer jig wrote the file.
+    UnsupportedVersion,
+    OutOfMemory,
+};
+
+/// What a session file holds.
+pub const Loaded = struct {
+    id: []const u8,
+    /// The conversation, oldest message first.
+    history: []Message,
+    /// How many messages at the end of `history` are results that the file
+    /// does not hold: one for each call that had no result.
+    added: usize,
+    /// The last selection of the conversation. Null when the file has none.
+    selection: ?struct { model: []const u8, level: models.Level },
+    /// What every request of the file used, also on a branch that the
+    /// conversation left.
+    usage: provider.Usage,
+    /// In USD. Null when the price of a request is unknown.
+    cost: ?f64,
+    /// The id of the last record. Null when the file has no record.
+    leaf: ?u32,
+    /// How many bytes of the text are whole lines.
+    valid_len: usize,
+
+    pub fn deinit(self: Loaded, gpa: Allocator) void {
+        gpa.free(self.id);
+        for (self.history) |message| message.deinit(gpa);
+        gpa.free(self.history);
+        if (self.selection) |selection| gpa.free(selection.model);
+    }
+};
+
+const Node = struct {
+    parent: ?u32,
+    body: union(enum) {
+        user: User,
+        assistant: Assistant,
+        tool_result: ToolResult,
+        selection: Selection,
+        usage: Usage,
+    },
+};
+
+/// Reads the text of a session file. Drops a last line that has no line
+/// break, because it was cut. Prices come from `entries`.
+pub fn parse(gpa: Allocator, text: []const u8, entries: []const models.Entry) ParseError!Loaded {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var nodes: std.ArrayList(Node) = .empty;
+    var header: ?Header = null;
+    var valid_len: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, text, valid_len, '\n')) |end| {
+        const line = text[valid_len..end];
+        valid_len = end + 1;
+        if (header == null) {
+            header = try parseLine(Header, arena, line);
+            if (!std.mem.eql(u8, header.?.type, "session")) {
+                return error.Invalid;
+            }
+            if (header.?.version != version) {
+                return error.UnsupportedVersion;
+            }
+            continue;
+        }
+        const kind = (try parseLine(struct { type: []const u8 }, arena, line)).type;
+        const Body = @FieldType(Node, "body");
+        const tag = std.meta.stringToEnum(std.meta.Tag(Body), kind) orelse return error.Invalid;
+        const node: Node = switch (tag) {
+            inline else => |known| node: {
+                const record = try parseLine(@FieldType(Body, @tagName(known)), arena, line);
+                if (record.id != nodes.items.len) {
+                    return error.Invalid;
+                }
+                if (record.parent) |parent| if (parent >= record.id) {
+                    return error.Invalid;
+                };
+                break :node .{ .parent = record.parent, .body = @unionInit(Body, @tagName(known), record) };
+            },
+        };
+        try nodes.append(arena, node);
+    }
+    const head = header orelse return error.Invalid;
+
+    var usage: provider.Usage = .{};
+    var cost: ?f64 = 0;
+    for (nodes.items) |node| switch (node.body) {
+        .usage => |record| {
+            const used: provider.Usage = .{ .input = record.input, .output = record.output, .cache_read = record.cache_read, .cache_write = record.cache_write };
+            usage.add(used);
+            const prices = if (models.indexOf(entries, record.model)) |index| entries[index].cost else null;
+            cost = if (cost != null and prices != null) cost.? + models.cost(prices.?, used) else null;
+        },
+        else => {},
+    };
+
+    var path: std.ArrayList(u32) = .empty;
+    var next: ?u32 = if (nodes.items.len == 0) null else @intCast(nodes.items.len - 1);
+    while (next) |index| : (next = nodes.items[index].parent) {
+        try path.append(arena, index);
+    }
+    std.mem.reverse(u32, path.items);
+
+    var history: std.ArrayList(Message) = .empty;
+    errdefer {
+        for (history.items) |message| message.deinit(gpa);
+        history.deinit(gpa);
+    }
+    var selection: ?Selection = null;
+    for (path.items) |index| switch (nodes.items[index].body) {
+        .user => |record| try appendOwned(gpa, &history, .{ .user = record.text }),
+        .assistant => |record| {
+            const calls = try arena.alloc(provider.ToolCall, record.calls.len);
+            for (calls, record.calls) |*call, saved| call.* = .{ .id = saved.id, .name = saved.name, .args_json = saved.args };
+            try appendOwned(gpa, &history, .{ .assistant = .{ .text = record.text, .thinking = record.thinking, .tool_calls = calls } });
+        },
+        .tool_result => |record| try appendOwned(gpa, &history, .{ .tool_result = .{ .call_id = record.call_id, .text = record.text } }),
+        .selection => |record| selection = record,
+        .usage => {},
+    };
+
+    const complete = history.items.len;
+    try addMissingResults(gpa, &history);
+
+    const id = try gpa.dupe(u8, head.id);
+    errdefer gpa.free(id);
+    const model = if (selection) |selected| try gpa.dupe(u8, selected.model) else null;
+    errdefer if (model) |name| gpa.free(name);
+    const added = history.items.len - complete;
+    return .{
+        .id = id,
+        .history = try history.toOwnedSlice(gpa),
+        .added = added,
+        .selection = if (selection) |selected| .{ .model = model.?, .level = selected.level } else null,
+        .usage = usage,
+        .cost = cost,
+        .leaf = if (nodes.items.len == 0) null else @intCast(nodes.items.len - 1),
+        .valid_len = valid_len,
+    };
+}
+
+fn parseLine(comptime T: type, arena: Allocator, line: []const u8) ParseError!T {
+    return std.json.parseFromSliceLeaky(T, arena, line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.Invalid,
+    };
+}
+
+/// Appends a copy of `message` that `gpa` owns.
+fn appendOwned(gpa: Allocator, history: *std.ArrayList(Message), message: Message) Allocator.Error!void {
+    try history.ensureUnusedCapacity(gpa, 1);
+    history.appendAssumeCapacity(switch (message) {
+        .user => |text| .{ .user = try gpa.dupe(u8, text) },
+        .assistant => |assistant| copy: {
+            const text = try gpa.dupe(u8, assistant.text);
+            errdefer gpa.free(text);
+            const thinking = try gpa.dupe(u8, assistant.thinking);
+            errdefer gpa.free(thinking);
+            const calls = try gpa.alloc(provider.ToolCall, assistant.tool_calls.len);
+            var done: usize = 0;
+            errdefer {
+                for (calls[0..done]) |call| call.deinit(gpa);
+                gpa.free(calls);
+            }
+            while (done < calls.len) : (done += 1) {
+                calls[done] = try assistant.tool_calls[done].dupe(gpa);
+            }
+            break :copy .{ .assistant = .{ .text = text, .thinking = thinking, .tool_calls = calls } };
+        },
+        .tool_result => |result| copy: {
+            const call_id = try gpa.dupe(u8, result.call_id);
+            errdefer gpa.free(call_id);
+            break :copy .{ .tool_result = .{ .call_id = call_id, .text = try gpa.dupe(u8, result.text) } };
+        },
+    });
+}
+
+/// A request with a call that has no result fails. When the conversation ends
+/// with calls and not all of their results, gives the other calls a result.
+fn addMissingResults(gpa: Allocator, history: *std.ArrayList(Message)) Allocator.Error!void {
+    var last = history.items.len;
+    while (last > 0 and history.items[last - 1] == .tool_result) last -= 1;
+    if (last == 0 or history.items[last - 1] != .assistant) {
+        return;
+    }
+    const calls = history.items[last - 1].assistant.tool_calls;
+    const results = history.items.len - last;
+    if (results >= calls.len) {
+        return;
+    }
+    for (calls[results..]) |call| {
+        try appendOwned(gpa, history, .{ .tool_result = .{ .call_id = call.id, .text = not_run } });
+    }
+}
+
+/// Writes calls in the form of `Assistant.Call`, without a copy.
+const Calls = struct {
+    made: []const provider.ToolCall,
+
+    pub fn jsonStringify(self: Calls, json: anytype) !void {
+        try json.beginArray();
+        for (self.made) |call| {
+            try json.write(Assistant.Call{ .id = call.id, .name = call.name, .args = call.args_json });
+        }
+        try json.endArray();
+    }
+};
+
+/// Writes the records of one session file. Only one task uses it.
+pub const Journal = struct {
+    io: Io,
+    file: Io.File,
+    writer: Io.File.Writer,
+    buffer: [4096]u8,
+    next_id: u32,
+    leaf: ?u32,
+
+    pub const Error = error{WriteFailed};
+
+    /// Makes the file of a new session with this id in `dir`. Do not move
+    /// the journal after this.
+    pub fn create(self: *Journal, io: Io, dir: Io.Dir, id: []const u8, cwd: []const u8) !void {
+        var name_buffer: [id_len + extension.len]u8 = undefined;
+        const file = try dir.createFile(io, try fileName(&name_buffer, id), .{ .exclusive = true });
+        errdefer file.close(io);
+        self.start(io, file, 0, null);
+        try self.write(Header{ .version = version, .id = id, .cwd = cwd, .time = self.now() });
+    }
+
+    /// Reads the session with this id in `dir` and goes on at its end. The
+    /// caller owns the result. Do not move the journal after this.
+    pub fn open(self: *Journal, gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8, entries: []const models.Entry) !Loaded {
+        var name_buffer: [id_len + extension.len]u8 = undefined;
+        const name = try fileName(&name_buffer, id);
+        const text = try dir.readFileAlloc(io, name, gpa, .limited(1 << 30));
+        defer gpa.free(text);
+        const loaded = try parse(gpa, text, entries);
+        errdefer loaded.deinit(gpa);
+
+        const file = try dir.openFile(io, name, .{ .mode = .read_write });
+        errdefer file.close(io);
+        // A line that was cut must not become the start of the next record.
+        try file.setLength(io, loaded.valid_len);
+        self.start(io, file, loaded.valid_len, loaded.leaf);
+        for (loaded.history[loaded.history.len - loaded.added ..]) |message| {
+            const plain: content.Block = .{ .text = not_run };
+            try self.toolResult(message.tool_result.call_id, true, not_run, plain, plain);
+        }
+        return loaded;
+    }
+
+    fn start(self: *Journal, io: Io, file: Io.File, offset: u64, leaf: ?u32) void {
+        self.* = .{
+            .io = io,
+            .file = file,
+            .writer = undefined,
+            .buffer = undefined,
+            .next_id = if (leaf) |id| id + 1 else 0,
+            .leaf = leaf,
+        };
+        self.writer = file.writer(io, &self.buffer);
+        self.writer.pos = offset;
+    }
+
+    pub fn close(self: *Journal) void {
+        self.file.close(self.io);
+    }
+
+    pub fn user(self: *Journal, text: []const u8) Error!void {
+        return self.record(User{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .text = text });
+    }
+
+    /// `model` is the short name of the model that wrote the reply.
+    pub fn assistant(self: *Journal, model: []const u8, reply: provider.Assistant) Error!void {
+        return self.record(.{
+            .type = "assistant",
+            .id = self.next_id,
+            .parent = self.leaf,
+            .time = self.now(),
+            .model = model,
+            .text = reply.text,
+            .thinking = reply.thinking,
+            .calls = Calls{ .made = reply.tool_calls },
+        });
+    }
+
+    pub fn toolResult(self: *Journal, call_id: []const u8, is_error: bool, text: []const u8, collapsed: content.Block, expanded: content.Block) Error!void {
+        return self.record(ToolResult{
+            .id = self.next_id,
+            .parent = self.leaf,
+            .time = self.now(),
+            .call_id = call_id,
+            .is_error = is_error,
+            .text = text,
+            .collapsed = collapsed,
+            .expanded = expanded,
+        });
+    }
+
+    /// `level` is the level the user asked for.
+    pub fn selection(self: *Journal, model: []const u8, level: models.Level) Error!void {
+        return self.record(Selection{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .model = model, .level = level });
+    }
+
+    pub fn usage(self: *Journal, model: []const u8, used: provider.Usage) Error!void {
+        return self.record(Usage{
+            .id = self.next_id,
+            .parent = self.leaf,
+            .time = self.now(),
+            .model = model,
+            .input = used.input,
+            .output = used.output,
+            .cache_read = used.cache_read,
+            .cache_write = used.cache_write,
+        });
+    }
+
+    fn record(self: *Journal, value: anytype) Error!void {
+        try self.write(value);
+        self.leaf = self.next_id;
+        self.next_id += 1;
+    }
+
+    fn write(self: *Journal, value: anytype) Error!void {
+        const out = &self.writer.interface;
+        std.json.Stringify.value(value, .{}, out) catch return error.WriteFailed;
+        out.writeByte('\n') catch return error.WriteFailed;
+        out.flush() catch return error.WriteFailed;
+    }
+
+    fn now(self: *const Journal) i64 {
+        return Io.Timestamp.now(self.io, .real).toMilliseconds();
+    }
+};
+
+fn fileName(buffer: *[id_len + extension.len]u8, id: []const u8) error{InvalidSessionId}![]const u8 {
+    if (id.len != id_len) {
+        return error.InvalidSessionId;
+    }
+    for (id) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '-') {
+        return error.InvalidSessionId;
+    };
+    return std.fmt.bufPrint(buffer, "{s}" ++ extension, .{id}) catch unreachable;
+}
+
+/// A new session id for a session that starts now. Ids sort by their time.
+pub fn newId(io: Io) [id_len]u8 {
+    var random: [4]u8 = undefined;
+    io.random(&random);
+    return idAt(Io.Timestamp.now(io, .real).toSeconds(), random);
+}
+
+fn idAt(unix_seconds: i64, random: [4]u8) [id_len]u8 {
+    const seconds: std.time.epoch.EpochSeconds = .{ .secs = @intCast(@max(unix_seconds, 0)) };
+    const year_day = seconds.getEpochDay().calculateYearDay();
+    const month_day = year_day.calculateMonthDay();
+    const day_seconds = seconds.getDaySeconds();
+    var id: [id_len]u8 = undefined;
+    _ = std.fmt.bufPrint(&id, "{d:0>4}{d:0>2}{d:0>2}T{d:0>2}{d:0>2}{d:0>2}-{x}", .{
+        year_day.year,
+        month_day.month.numeric(),
+        @as(u8, month_day.day_index) + 1,
+        day_seconds.getHoursIntoDay(),
+        day_seconds.getMinutesIntoHour(),
+        day_seconds.getSecondsIntoMinute(),
+        &random,
+    }) catch unreachable;
+    return id;
+}
+
+/// The directory that holds the session directories of all projects.
+pub fn root(arena: Allocator, env: *const std.process.Environ.Map) error{ OutOfMemory, NoHome }![]const u8 {
+    if (env.get("XDG_STATE_HOME")) |state| if (state.len > 0) {
+        return std.fs.path.join(arena, &.{ state, "jig", "sessions" });
+    };
+    const home = env.get("HOME") orelse return error.NoHome;
+    return std.fs.path.join(arena, &.{ home, ".local", "state", "jig", "sessions" });
+}
+
+/// The name of the session directory of the project at this real path.
+pub fn dirName(real_path: []const u8) [16]u8 {
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(real_path, &digest, .{});
+    return std.fmt.bytesToHex(digest[0..8].*, .lower);
+}
+
+/// Opens the session directory of the project at `cwd` below `root_path`,
+/// and makes it when it does not exist. Two paths to one directory give the
+/// same session directory. The caller closes it.
+pub fn openDir(io: Io, root_path: []const u8, cwd: []const u8) !Io.Dir {
+    var real_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const real = real_buffer[0..try Io.Dir.cwd().realPathFile(io, cwd, &real_buffer)];
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, "{s}{c}{s}", .{ root_path, std.fs.path.sep, dirName(real) });
+    try Io.Dir.cwd().createDirPath(io, path);
+    const dir = try Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+    errdefer dir.close(io);
+    // So that a person can find the directory of a project.
+    try dir.writeFile(io, .{ .sub_path = "path", .data = real });
+    return dir;
+}
+
+/// The id of the newest session in `dir`, or null when it has none.
+pub fn newest(io: Io, dir: Io.Dir) !?[id_len]u8 {
+    var best: ?[id_len]u8 = null;
+    var entries = dir.iterate();
+    while (try entries.next(io)) |entry| {
+        if (entry.name.len != id_len + extension.len or !std.mem.endsWith(u8, entry.name, extension)) {
+            continue;
+        }
+        const id = entry.name[0..id_len];
+        if (best == null or std.mem.order(u8, id, &best.?) == .gt) {
+            best = id.*;
+        }
+    }
+    return best;
+}
+
+const testing = std.testing;
+const helpers = @import("testing.zig");
+
+const test_id = "20260102T030405-0123abcd";
+
+fn expectHistory(expected: []const Message, actual: []const Message) !void {
+    try testing.expectEqualDeep(expected, actual);
+}
+
+fn readSession(dir: Io.Dir, gpa: Allocator) ![]u8 {
+    return dir.readFileAlloc(testing.io, test_id ++ extension, gpa, .limited(1 << 20));
+}
+
+test "a session that was written loads with the same history, selection and totals" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const call = helpers.toolCall("call-1", "read", "{\"path\":\"a\"}");
+
+    var journal: Journal = undefined;
+    try journal.create(testing.io, tmp.dir, test_id, "/work");
+    try journal.selection("kimi-k2.6", .high);
+    try journal.user("read \"a\"\nplease");
+    try journal.usage("kimi-k2.6", .{ .input = 1_000_000, .output = 10, .cache_read = 5 });
+    try journal.assistant("kimi-k2.6", .{ .text = "ok", .thinking = "hm", .tool_calls = &.{call} });
+    try journal.toolResult("call-1", false, "content", .{ .text = "1 line" }, .{ .text = "content", .runs = &.{.{ .start = 0, .len = 7, .style = .{ .bold = true } }} });
+    try journal.selection("gpt-oss-120b", .low);
+    try journal.usage("gpt-oss-120b", .{ .input = 2_000_000 });
+    try journal.assistant("gpt-oss-120b", .{ .text = "done", .tool_calls = &.{} });
+    journal.close();
+
+    var reopened: Journal = undefined;
+    const loaded = try reopened.open(testing.allocator, testing.io, tmp.dir, test_id, &models.entries);
+    defer loaded.deinit(testing.allocator);
+    defer reopened.close();
+
+    try testing.expectEqualStrings(test_id, loaded.id);
+    try expectHistory(&.{
+        .{ .user = "read \"a\"\nplease" },
+        .{ .assistant = .{ .text = "ok", .thinking = "hm", .tool_calls = &.{call} } },
+        .{ .tool_result = .{ .call_id = "call-1", .text = "content" } },
+        .{ .assistant = .{ .text = "done", .tool_calls = &.{} } },
+    }, loaded.history);
+    try testing.expectEqual(0, loaded.added);
+    try testing.expectEqualStrings("gpt-oss-120b", loaded.selection.?.model);
+    try testing.expectEqual(models.Level.low, loaded.selection.?.level);
+    try testing.expectEqual(provider.Usage{ .input = 3_000_000, .output = 10, .cache_read = 5 }, loaded.usage);
+    // kimi: 0.95 + 10 * 4.00 / 1M + 5 * 0.16 / 1M. gpt-oss: 2 * 0.35.
+    try testing.expectApproxEqAbs(@as(f64, 0.95 + 0.00004 + 0.0000008 + 0.70), loaded.cost.?, 1e-9);
+}
+
+test "a session goes on after it was opened again, and its records keep one chain" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var journal: Journal = undefined;
+    try journal.create(testing.io, tmp.dir, test_id, "/work");
+    try journal.user("one");
+    try journal.assistant("fake", .{ .text = "first", .tool_calls = &.{} });
+    journal.close();
+
+    {
+        var again: Journal = undefined;
+        const loaded = try again.open(testing.allocator, testing.io, tmp.dir, test_id, &models.entries);
+        defer loaded.deinit(testing.allocator);
+        defer again.close();
+        try again.user("two");
+    }
+
+    const text = try readSession(tmp.dir, testing.allocator);
+    defer testing.allocator.free(text);
+    const loaded = try parse(testing.allocator, text, &models.entries);
+    defer loaded.deinit(testing.allocator);
+    try expectHistory(&.{
+        .{ .user = "one" },
+        .{ .assistant = .{ .text = "first", .tool_calls = &.{} } },
+        .{ .user = "two" },
+    }, loaded.history);
+    try testing.expectEqual(2, loaded.leaf.?);
+    try testing.expect(std.mem.indexOf(u8, text, "\"id\":2,\"parent\":1,") != null);
+    try testing.expectEqual(null, loaded.selection);
+}
+
+test "a file that ends inside a line loads without that line, and the next record starts a new line" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var journal: Journal = undefined;
+    try journal.create(testing.io, tmp.dir, test_id, "/work");
+    try journal.user("one");
+    try journal.writer.interface.writeAll("{\"type\":\"user\",\"id\":1,\"parent\":0,\"time\":5,\"text\":\"cu");
+    try journal.writer.interface.flush();
+    journal.close();
+
+    {
+        var again: Journal = undefined;
+        const loaded = try again.open(testing.allocator, testing.io, tmp.dir, test_id, &models.entries);
+        defer loaded.deinit(testing.allocator);
+        defer again.close();
+        try expectHistory(&.{.{ .user = "one" }}, loaded.history);
+        try again.user("two");
+    }
+
+    const text = try readSession(tmp.dir, testing.allocator);
+    defer testing.allocator.free(text);
+    const loaded = try parse(testing.allocator, text, &models.entries);
+    defer loaded.deinit(testing.allocator);
+    try expectHistory(&.{ .{ .user = "one" }, .{ .user = "two" } }, loaded.history);
+    try testing.expectEqual(text.len, loaded.valid_len);
+}
+
+test "a file that ends after tool calls gives each call without a result one, and opening it writes them" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const calls = [_]provider.ToolCall{
+        helpers.toolCall("call-1", "read", "{}"),
+        helpers.toolCall("call-2", "bash", "{}"),
+        helpers.toolCall("call-3", "bash", "{}"),
+    };
+    const expected = [_]Message{
+        .{ .user = "go" },
+        .{ .assistant = .{ .text = "", .tool_calls = &calls } },
+        .{ .tool_result = .{ .call_id = "call-1", .text = "content" } },
+        .{ .tool_result = .{ .call_id = "call-2", .text = not_run } },
+        .{ .tool_result = .{ .call_id = "call-3", .text = not_run } },
+    };
+
+    var journal: Journal = undefined;
+    try journal.create(testing.io, tmp.dir, test_id, "/work");
+    try journal.user("go");
+    try journal.assistant("fake", .{ .text = "", .tool_calls = &calls });
+    try journal.toolResult("call-1", false, "content", .{}, .{});
+    journal.close();
+
+    {
+        var again: Journal = undefined;
+        const loaded = try again.open(testing.allocator, testing.io, tmp.dir, test_id, &models.entries);
+        defer loaded.deinit(testing.allocator);
+        defer again.close();
+        try expectHistory(&expected, loaded.history);
+        try testing.expectEqual(2, loaded.added);
+    }
+
+    const text = try readSession(tmp.dir, testing.allocator);
+    defer testing.allocator.free(text);
+    const loaded = try parse(testing.allocator, text, &models.entries);
+    defer loaded.deinit(testing.allocator);
+    try expectHistory(&expected, loaded.history);
+    try testing.expectEqual(0, loaded.added);
+}
+
+test "the conversation is the path from the last record, and the usage counts every branch" {
+    const text =
+        \\{"type":"session","version":1,"id":"20260102T030405-0123abcd","cwd":"/work","time":1}
+        \\{"type":"user","id":0,"parent":null,"time":2,"text":"root"}
+        \\{"type":"selection","id":1,"parent":0,"time":2,"model":"fake","level":"off"}
+        \\{"type":"usage","id":2,"parent":1,"time":2,"model":"fake","input":5,"output":1,"cache_read":0,"cache_write":0}
+        \\{"type":"assistant","id":3,"parent":2,"time":3,"model":"fake","text":"left","later_field":true}
+        \\{"type":"user","id":4,"parent":0,"time":4,"text":"branch"}
+        \\{"type":"usage","id":5,"parent":4,"time":4,"model":"fake","input":7,"output":2,"cache_read":0,"cache_write":0}
+        \\{"type":"assistant","id":6,"parent":5,"time":5,"model":"fake","text":"right"}
+        \\
+    ;
+    const loaded = try parse(testing.allocator, text, &models.entries);
+    defer loaded.deinit(testing.allocator);
+
+    try expectHistory(&.{
+        .{ .user = "root" },
+        .{ .user = "branch" },
+        .{ .assistant = .{ .text = "right", .tool_calls = &.{} } },
+    }, loaded.history);
+    try testing.expectEqual(null, loaded.selection);
+    try testing.expectEqual(provider.Usage{ .input = 12, .output = 3 }, loaded.usage);
+    try testing.expectEqual(6, loaded.leaf.?);
+}
+
+test "a file with only a header is an empty session" {
+    const text = "{\"type\":\"session\",\"version\":1,\"id\":\"" ++ test_id ++ "\",\"cwd\":\"/work\",\"time\":1}\n";
+    const loaded = try parse(testing.allocator, text, &models.entries);
+    defer loaded.deinit(testing.allocator);
+    try testing.expectEqual(0, loaded.history.len);
+    try testing.expectEqual(null, loaded.leaf);
+    try testing.expectEqual(@as(?f64, 0), loaded.cost);
+}
+
+test "text that is not a session file of this version is refused" {
+    const header = "{\"type\":\"session\",\"version\":1,\"id\":\"" ++ test_id ++ "\",\"cwd\":\"/work\",\"time\":1}\n";
+    const cases = [_]struct { ParseError, []const u8 }{
+        .{ error.Invalid, "" },
+        .{ error.Invalid, header[0 .. header.len - 1] },
+        .{ error.Invalid, "{\"type\":\"user\",\"id\":0,\"parent\":null,\"time\":2,\"text\":\"root\"}\n" },
+        .{ error.UnsupportedVersion, "{\"type\":\"session\",\"version\":2,\"id\":\"x\",\"cwd\":\"/\",\"time\":1}\n" },
+        .{ error.Invalid, header ++ "not json\n" },
+        .{ error.Invalid, header ++ "\n" },
+        .{ error.Invalid, header ++ "{\"type\":\"summary\",\"id\":0,\"parent\":null,\"time\":2}\n" },
+        .{ error.Invalid, header ++ "{\"type\":\"user\",\"id\":1,\"parent\":null,\"time\":2,\"text\":\"skipped an id\"}\n" },
+        .{ error.Invalid, header ++ "{\"type\":\"user\",\"id\":0,\"parent\":0,\"time\":2,\"text\":\"own parent\"}\n" },
+        .{ error.Invalid, header ++ "{\"type\":\"user\",\"id\":0,\"parent\":null,\"time\":2}\n" },
+    };
+    for (cases) |case| {
+        try testing.expectError(case[0], parse(testing.allocator, case[1], &models.entries));
+    }
+}
+
+fn parseAndFree(gpa: Allocator, text: []const u8) !void {
+    const loaded = try parse(gpa, text, &models.entries);
+    loaded.deinit(gpa);
+}
+
+test "a failed allocation while a session loads leaks nothing" {
+    const text =
+        \\{"type":"session","version":1,"id":"20260102T030405-0123abcd","cwd":"/work","time":1}
+        \\{"type":"selection","id":0,"parent":null,"time":2,"model":"fake","level":"off"}
+        \\{"type":"user","id":1,"parent":0,"time":2,"text":"root"}
+        \\{"type":"assistant","id":2,"parent":1,"time":3,"model":"fake","text":"a","thinking":"t","calls":[{"id":"c1","name":"read","args":"{}"},{"id":"c2","name":"read","args":"{}"}]}
+        \\{"type":"tool_result","id":3,"parent":2,"time":3,"call_id":"c1","is_error":false,"text":"r","collapsed":{"text":"r","runs":[]},"expanded":{"text":"r","runs":[]}}
+        \\
+    ;
+    try testing.checkAllAllocationFailures(testing.allocator, parseAndFree, .{text});
+}
+
+test "a session id holds its time and ids sort by time" {
+    try testing.expectEqualStrings("20260102T030405-0123abcd", &idAt(1767323045, .{ 0x01, 0x23, 0xab, 0xcd }));
+    try testing.expectEqualStrings("19700101T000000-ffffffff", &idAt(0, .{ 0xff, 0xff, 0xff, 0xff }));
+    const early = idAt(1767323045, .{ 0xff, 0xff, 0xff, 0xff });
+    const late = idAt(1767323046, .{ 0, 0, 0, 0 });
+    try testing.expectEqual(.lt, std.mem.order(u8, &early, &late));
+}
+
+test "a session id that could name another file is refused" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var journal: Journal = undefined;
+    try testing.expectError(error.InvalidSessionId, journal.create(testing.io, tmp.dir, "../../../../etc/passwd-0123", "/work"));
+    try testing.expectError(error.InvalidSessionId, journal.create(testing.io, tmp.dir, "short", "/work"));
+}
+
+test "the sessions are below XDG_STATE_HOME, or below the home directory" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try testing.expectError(error.NoHome, root(arena, &env));
+    try env.put("HOME", "/home/me");
+    try testing.expectEqualStrings("/home/me/.local/state/jig/sessions", try root(arena, &env));
+    try env.put("XDG_STATE_HOME", "");
+    try testing.expectEqualStrings("/home/me/.local/state/jig/sessions", try root(arena, &env));
+    try env.put("XDG_STATE_HOME", "/state");
+    try testing.expectEqualStrings("/state/jig/sessions", try root(arena, &env));
+}
+
+test "two paths to one directory give the same session directory, and another directory gives another" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buffer[0..try tmp.dir.realPath(io, &buffer)];
+    try tmp.dir.createDirPath(io, "project");
+    try tmp.dir.createDirPath(io, "other");
+    try tmp.dir.symLink(io, "project", "link", .{});
+    const sessions = try std.fs.path.join(arena, &.{ base, "state" });
+    const project = try std.fs.path.join(arena, &.{ base, "project" });
+
+    var journal: Journal = undefined;
+    {
+        const dir = try openDir(io, sessions, project);
+        defer dir.close(io);
+        try testing.expectEqual(null, try newest(io, dir));
+        try journal.create(io, dir, "20260102T030405-0123abcd", project);
+        journal.close();
+        try journal.create(io, dir, "20260102T030406-00000000", project);
+        journal.close();
+        try journal.create(io, dir, "20260101T235959-ffffffff", project);
+        journal.close();
+    }
+    {
+        const dir = try openDir(io, sessions, try std.fs.path.join(arena, &.{ base, "link" }));
+        defer dir.close(io);
+        try testing.expectEqualStrings("20260102T030406-00000000", &(try newest(io, dir)).?);
+    }
+    {
+        const dir = try openDir(io, sessions, try std.fs.path.join(arena, &.{ base, "other" }));
+        defer dir.close(io);
+        try testing.expectEqual(null, try newest(io, dir));
+    }
+
+    const name = dirName(project);
+    try testing.expectEqualStrings(project, try tmp.dir.readFileAlloc(io, try std.fs.path.join(arena, &.{ "state", &name, "path" }), arena, .limited(4096)));
+}

@@ -5,6 +5,7 @@ const models = @import("models.zig");
 const tools = @import("tools.zig");
 const Abort = @import("abort.zig").Abort;
 const protocol = @import("protocol.zig");
+const sessions = @import("session.zig");
 const Block = protocol.core.Block;
 const Notice = protocol.core.Notice;
 const Request = protocol.ui.Request;
@@ -38,6 +39,13 @@ pub const Agent = struct {
     /// the runner reads it.
     selection: std.atomic.Value(u32),
     cwd: []const u8,
+    session_id: []const u8,
+    /// Where the runner records the conversation. Null without a session
+    /// file, and after a write to it failed.
+    journal: ?*sessions.Journal,
+    /// The model and the wanted level of the last selection record that this
+    /// agent wrote.
+    journaled: ?[2]u16 = null,
     /// Only the runner uses it.
     history: std.ArrayList(Message) = .empty,
     /// What every request so far used. Only the runner uses it.
@@ -84,6 +92,18 @@ pub const Agent = struct {
         /// level that the model supports.
         level: models.Level = models.default_level,
         cwd: []const u8,
+        /// The id of the session, for a UI. Must outlive the agent.
+        session_id: []const u8 = "",
+        /// Gets a record of each message, of the usage of each request and
+        /// of each selection that a request used. Must outlive the agent.
+        journal: ?*sessions.Journal = null,
+        /// An earlier conversation to go on with. `init` takes ownership of
+        /// the slice and its messages; the agent's allocator must own them.
+        history: []Message = &.{},
+        /// What the earlier conversation used.
+        usage: provider.Usage = .{},
+        /// What it cost in USD. Null when a price was unknown.
+        cost: ?f64 = 0,
     };
 
     pub const Providers = std.EnumArray(models.Provider, ?provider.Provider);
@@ -91,21 +111,36 @@ pub const Agent = struct {
     const Selection = struct {
         /// An index in `models`.
         model: u16,
+        /// A level that the model supports.
         level: models.Level,
+        /// The level the user asked for.
+        wanted: models.Level,
 
         fn pack(self: Selection) u32 {
-            return @as(u32, self.model) << 8 | @backingInt(self.level);
+            return @as(u32, self.model) << 16 | @as(u32, @backingInt(self.wanted)) << 8 | @backingInt(self.level);
         }
 
         fn unpack(bits: u32) Selection {
-            return .{ .model = @intCast(bits >> 8), .level = @fromBackingInt(@intCast(@as(std.meta.Tag(models.Level), @truncate(bits)))) };
+            return .{
+                .model = @intCast(bits >> 16),
+                .level = toLevel(@truncate(bits)),
+                .wanted = toLevel(@truncate(bits >> 8)),
+            };
+        }
+
+        fn toLevel(bits: u8) models.Level {
+            return @fromBackingInt(@intCast(bits));
         }
     };
 
     /// Allocates the agent with `gpa`. `deinit` frees it. The strings in
     /// `options` must outlive the agent.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, options: Options) !*Agent {
-        const self = try gpa.create(Agent);
+        const self = gpa.create(Agent) catch |err| {
+            for (options.history) |message| message.deinit(gpa);
+            gpa.free(options.history);
+            return err;
+        };
         self.* = .{
             .gpa = gpa,
             .io = io,
@@ -117,8 +152,14 @@ pub const Agent = struct {
             .selection = .init(Selection.pack(.{
                 .model = @intCast(options.model),
                 .level = models.clamp(&options.models[options.model], options.level),
+                .wanted = options.level,
             })),
             .cwd = options.cwd,
+            .session_id = options.session_id,
+            .journal = options.journal,
+            .history = .fromOwnedSlice(options.history),
+            .session = options.usage,
+            .session_cost = options.cost,
             .out = .{ .ctx = self, .sendFn = post },
             .inbox = .init(&self.inbox_buffer),
             .events = .init(&self.events_buffer),
@@ -209,12 +250,22 @@ pub const Agent = struct {
         self.send(.{ .notice = .{ .kind = kind, .text = copy } });
     }
 
+    /// Takes the result of a write to the journal. After a write failed, the
+    /// file would have a hole, so the agent stops writing to it.
+    fn keep(self: *Agent, written: sessions.Journal.Error!void) void {
+        written catch {
+            self.journal = null;
+            self.sendNotice(.err, "cannot write the session file; the session is not recorded from here on");
+        };
+    }
+
     /// Runs one prompt and takes ownership of it.
     fn runInner(self: *Agent, prompt: []const u8) !void {
         self.history.append(self.gpa, .{ .user = prompt }) catch |err| {
             self.gpa.free(prompt);
             return err;
         };
+        if (self.journal) |journal| self.keep(journal.user(prompt));
 
         var requests: usize = 0;
         while (true) {
@@ -227,6 +278,11 @@ pub const Agent = struct {
             // A change of the selection applies from the next request.
             const selection: Selection = .unpack(self.selection.load(.acquire));
             const model = &self.models[selection.model];
+            const used = [2]u16{ selection.model, @backingInt(selection.wanted) };
+            if (self.journal) |journal| if (self.journaled == null or !std.mem.eql(u16, &used, &self.journaled.?)) {
+                self.journaled = used;
+                self.keep(journal.selection(model.name, selection.wanted));
+            };
             var stream: Stream = .{ .agent = self };
             defer stream.deinit();
             var diagnostics: provider.Diagnostics = .{};
@@ -275,7 +331,9 @@ pub const Agent = struct {
                 const thinking = try stream.thinking.toOwnedSlice(self.gpa);
                 errdefer self.gpa.free(thinking);
                 const calls = try stream.calls.toOwnedSlice(self.gpa);
-                self.history.appendAssumeCapacity(.{ .assistant = .{ .text = text, .thinking = thinking, .tool_calls = calls } });
+                const answer: provider.Assistant = .{ .text = text, .thinking = thinking, .tool_calls = calls };
+                self.history.appendAssumeCapacity(.{ .assistant = answer });
+                if (self.journal) |journal| self.keep(journal.assistant(model.name, answer));
                 break :calls calls;
             };
 
@@ -334,6 +392,7 @@ pub const Agent = struct {
     /// Adds the usage of one request to the session and tells the UI.
     fn recordUsage(self: *Agent, model: *const models.Entry, usage: provider.Usage) void {
         const request_cost: ?f64 = if (model.cost) |prices| models.cost(prices, usage) else null;
+        if (self.journal) |journal| self.keep(journal.usage(model.name, usage));
         self.session.add(usage);
         self.session_cost = if (self.session_cost != null and request_cost != null) self.session_cost.? + request_cost.? else null;
         self.send(.{ .usage = .{
@@ -369,15 +428,20 @@ pub const Agent = struct {
             try std.fmt.allocPrint(self.gpa, "{f}", .{std.unicode.fmtUtf8(result.text)});
         self.history.appendAssumeCapacity(.{ .tool_result = .{ .call_id = id, .text = text } });
         // A call without a result breaks every later request, so a failure here only hides the result from the UI.
-        self.showResult(call_id, result) catch {};
+        self.showResult(call_id, text, result) catch {
+            const plain: Block = .{ .text = text };
+            if (self.journal) |journal| self.keep(journal.toolResult(call_id, result.is_error, text, plain, plain));
+        };
     }
 
-    fn showResult(self: *Agent, call_id: []const u8, result: tools.Result) !void {
+    /// Records the result and sends it to the UI. `text` is what the model sees.
+    fn showResult(self: *Agent, call_id: []const u8, text: []const u8, result: tools.Result) !void {
         const id = try self.gpa.dupe(u8, call_id);
         errdefer self.gpa.free(id);
         const collapsed: Block = try .init(self.gpa, result.collapsed);
         errdefer collapsed.deinit(self.gpa);
         const expanded: Block = try .init(self.gpa, result.expanded);
+        if (self.journal) |journal| self.keep(journal.toolResult(call_id, result.is_error, text, collapsed, expanded));
         self.send(.{
             .tool_result = .{
                 .call_id = id,
@@ -451,7 +515,7 @@ const Owner = struct {
                 if (level != current.level) {
                     self.agent.wanted_level = level;
                 }
-                self.select(id, .{ .model = current.model, .level = level });
+                self.select(id, .{ .model = current.model, .level = level, .wanted = self.agent.wanted_level });
             },
         }
     }
@@ -469,6 +533,7 @@ const Owner = struct {
         self.select(id, .{
             .model = @intCast(index),
             .level = models.clamp(&self.agent.models[index], self.agent.wanted_level),
+            .wanted = self.agent.wanted_level,
         });
     }
 
@@ -515,7 +580,8 @@ const Owner = struct {
             gpa.free(model);
             return .{ .model = "", .cwd = "" };
         };
-        return .{ .model = model, .level = if (models.reasons(entry)) selected.level else null, .cwd = cwd };
+        const id = gpa.dupe(u8, self.agent.session_id) catch "";
+        return .{ .id = id, .model = model, .level = if (models.reasons(entry)) selected.level else null, .cwd = cwd };
     }
 
     fn detach(self: *Owner, id: protocol.RequestId, ui: UiSink) void {
@@ -715,12 +781,19 @@ const Harness = struct {
 
     /// Starts with the first of `entries`.
     fn initModels(self: *Harness, steps: []const Scripted.Step, entries: []const models.Entry, level: models.Level) !void {
+        var options = testOptions(undefined);
+        options.models = entries;
+        options.level = level;
+        return self.initOptions(steps, options);
+    }
+
+    /// Starts with `options` and the scripted provider.
+    fn initOptions(self: *Harness, steps: []const Scripted.Step, base: Agent.Options) !void {
         self.log = .{};
         self.script = .init(steps);
         self.next_id = 0;
-        var options = testOptions(self.script.asProvider());
-        options.models = entries;
-        options.level = level;
+        var options = base;
+        options.providers.set(.fake, self.script.asProvider());
         self.agent = try Agent.init(testing.allocator, testing.io, options);
         try self.agent.start();
         try self.send(.{ .attach = .{ .sink = self.log.sink() } });
@@ -918,6 +991,120 @@ test "an attach with another protocol version is answered incompatible and does 
     try testing.expect(agent.sink().send(.{ .id = 4, .method = .{ .attach = .{ .sink = log.sink() } } }));
     try log.waitFor(.response, 2);
     try testing.expectEqualStrings("model", log.events.items[1].response.result.attached.model);
+}
+
+const session_id = "20260102T030405-0123abcd";
+
+fn loadSession(dir: std.Io.Dir) !sessions.Loaded {
+    const text = try dir.readFileAlloc(testing.io, session_id ++ ".jsonl", testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(text);
+    return sessions.parse(testing.allocator, text, &.{});
+}
+
+test "the agent records the conversation, the usage and the selection in its journal" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var journal: sessions.Journal = undefined;
+    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    defer journal.close();
+
+    var options = testOptions(undefined);
+    options.journal = &journal;
+    options.level = .high;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .thinking = &.{"hm"}, .calls = &.{toolCall("call-1", "nope", "{}")}, .usage = .{ .input = 10, .output = 2 }, .finish = .tool_calls },
+        .{ .text = &.{"done"}, .usage = .{ .input = 20, .cache_read = 10 } },
+    }, options);
+    defer harness.deinit();
+
+    try harness.run("go");
+    harness.agent.stop();
+
+    const loaded = try loadSession(tmp.dir);
+    defer loaded.deinit(testing.allocator);
+    try testing.expectEqual(4, loaded.history.len);
+    try testing.expectEqualDeep(harness.agent.history.items, loaded.history);
+    try testing.expectEqualStrings("hm", loaded.history[1].assistant.thinking);
+    try testing.expectEqual(0, loaded.added);
+    try testing.expectEqualStrings("model", loaded.selection.?.model);
+    try testing.expectEqual(models.Level.high, loaded.selection.?.level);
+    try testing.expectEqual(provider.Usage{ .input = 30, .output = 2, .cache_read = 10 }, loaded.usage);
+
+    const text = try tmp.dir.readFileAlloc(testing.io, session_id ++ ".jsonl", testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(text);
+    try testing.expectEqual(1, std.mem.count(u8, text, "\"type\":\"selection\""));
+    try testing.expectEqual(1, std.mem.count(u8, text, "\"type\":\"tool_result\""));
+    try testing.expect(std.mem.indexOf(u8, text, "\"collapsed\":{\"text\":\"") != null);
+}
+
+test "a prompt that was interrupted is recorded without the partial answer" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var journal: sessions.Journal = undefined;
+    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    defer journal.close();
+
+    var options = testOptions(undefined);
+    options.journal = &journal;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{.{ .text = &.{"partial"}, .wait_for_abort = true }}, options);
+    defer harness.deinit();
+
+    try harness.submit("go");
+    try harness.log.waitFor(.text_delta, 1);
+    try harness.send(.interrupt);
+    try harness.log.waitFor(.agent_end, 1);
+    harness.agent.stop();
+
+    const loaded = try loadSession(tmp.dir);
+    defer loaded.deinit(testing.allocator);
+    try testing.expectEqualDeep(@as([]const Message, &.{.{ .user = "go" }}), loaded.history);
+}
+
+test "an agent that starts with an earlier conversation sends it with the next request and goes on with its totals" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const gpa = testing.allocator;
+
+    const history = try gpa.alloc(Message, 2);
+    history[0] = .{ .user = try gpa.dupe(u8, "one") };
+    history[1] = .{ .assistant = .{ .text = try gpa.dupe(u8, "first"), .thinking = try gpa.dupe(u8, ""), .tool_calls = try gpa.alloc(ToolCall, 0) } };
+    var options = testOptions(undefined);
+    options.history = history;
+    options.usage = .{ .input = 100, .output = 5 };
+    options.cost = null;
+    options.session_id = session_id;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{.{ .text = &.{"second"}, .usage = .{ .input = 7 } }}, options);
+    defer harness.deinit();
+
+    try harness.run("two");
+
+    try expectMessages(&.{
+        .{ .user = "one" },
+        .{ .assistant = .{ .text = "first", .tool_calls = &.{} } },
+        .{ .user = "two" },
+    }, harness.request(0).messages);
+    const report = (try harness.usage(arena_state.allocator()))[0];
+    try testing.expectEqual(provider.Usage{ .input = 107, .output = 5 }, report.session);
+    try testing.expectEqual(null, report.session_cost);
+}
+
+test "the attach response carries the id of the session" {
+    var log: EventLog = .{};
+    defer log.deinit();
+    var script: Scripted = .init(&.{});
+    defer script.deinit();
+    var options = testOptions(script.asProvider());
+    options.session_id = session_id;
+    const agent = try Agent.init(testing.allocator, testing.io, options);
+    defer agent.deinit();
+    try agent.start();
+
+    try testing.expect(agent.sink().send(.{ .id = 7, .method = .{ .attach = .{ .sink = log.sink() } } }));
+    try log.waitFor(.response, 1);
+    try testing.expectEqualStrings(session_id, log.events.items[0].response.result.attached.id);
 }
 
 test "a second attach is answered on its own sink and leaves the first UI attached" {

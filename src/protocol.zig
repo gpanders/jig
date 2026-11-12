@@ -50,12 +50,15 @@ pub const core = struct {
     };
 
     pub const Session = struct {
+        /// The id of the session file. Empty when the core keeps none.
+        id: []const u8 = "",
         model: []const u8,
         /// How much the model reasons. Null for a model without reasoning.
         level: ?Level = null,
         cwd: []const u8,
 
         pub fn deinit(self: Session, gpa: std.mem.Allocator) void {
+            gpa.free(self.id);
             gpa.free(self.model);
             gpa.free(self.cwd);
         }

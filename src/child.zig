@@ -32,7 +32,8 @@ pub const Child = struct {
     /// How long a child may take to end after its input closed.
     const patience: Io.Duration = .fromSeconds(3);
 
-    /// Starts `argv` as a core. The messages of the core go to `ui`. When the
+    /// Starts `argv` as a core, with the environment `environ` or else the one
+    /// of this process. The messages of the core go to `ui`. When the
     /// core's output ends, `ended` gets the last lines that the core wrote to
     /// its error output; `ended` owns that text. Nothing goes to `ui` after
     /// that. `stop` frees the child.
@@ -40,6 +41,7 @@ pub const Child = struct {
         gpa: Allocator,
         io: Io,
         argv: []const []const u8,
+        environ: ?*const std.process.Environ.Map,
         ui: protocol.Sink(Message),
         ended: protocol.Sink([]const u8),
     ) !*Child {
@@ -48,6 +50,7 @@ pub const Child = struct {
 
         var process = try std.process.spawn(io, .{
             .argv = argv,
+            .environ_map = environ,
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .pipe,
@@ -266,7 +269,7 @@ test "the built jig with --embed is a core that answers a prompt and ends with i
     var ending: Ending = .{};
     defer ending.deinit();
 
-    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--embed", "--model", "fake" }, messages.sink(), ending.sink());
+    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--embed", "--no-session", "--model", "fake" }, null, messages.sink(), ending.sink());
     var stopped = false;
     defer if (!stopped) child.stop();
 
@@ -292,8 +295,65 @@ test "a core that cannot start reports why" {
     var ending: Ending = .{};
     defer ending.deinit();
 
-    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--embed", "--model", "nope" }, messages.sink(), ending.sink());
+    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--embed", "--no-session", "--model", "nope" }, null, messages.sink(), ending.sink());
     defer child.stop();
 
     try testing.expect(std.mem.startsWith(u8, try ending.wait(), "unknown model"));
+}
+
+test "a new core goes on with the session file of an earlier core" {
+    const sessions = @import("session.zig");
+    const models = @import("models.zig");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    const exe = try builtJig();
+    defer testing.allocator.free(exe);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const state = buffer[0..try tmp.dir.realPath(io, &buffer)];
+    var environ = try testing.environ.createMap(arena);
+    try environ.put("XDG_STATE_HOME", state);
+
+    var id: []const u8 = "";
+    for ([_][]const []const u8{
+        &.{ exe, "--embed", "--model", "fake" },
+        &.{ exe, "--embed", "--continue" },
+    }) |argv| {
+        var messages: Messages = .{};
+        defer messages.deinit();
+        var ending: Ending = .{};
+        defer ending.deinit();
+        const child = try Child.start(testing.allocator, io, argv, &environ, messages.sink(), ending.sink());
+        defer child.stop();
+
+        const core = child.sink();
+        try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
+        try messages.waitFor(.response, 1);
+        const session = messages.events.items[0].response.result.attached;
+        try testing.expectEqual(sessions.id_len, session.id.len);
+        // The second core has no model flag: the session names the model.
+        try testing.expectEqualStrings("fake", session.model);
+        if (id.len > 0) {
+            try testing.expectEqualStrings(id, session.id);
+        }
+        id = try arena.dupe(u8, session.id);
+
+        try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
+        try messages.waitFor(.agent_end, 1);
+    }
+
+    var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = cwd_buffer[0..try std.process.currentPath(io, &cwd_buffer)];
+    const dir = try sessions.openDir(io, try std.fs.path.join(arena, &.{ state, "jig", "sessions" }), cwd);
+    defer dir.close(io);
+    const text = try dir.readFileAlloc(io, try std.fmt.allocPrint(arena, "{s}.jsonl", .{id}), arena, .limited(1 << 20));
+    const loaded = try sessions.parse(testing.allocator, text, &models.entries);
+    defer loaded.deinit(testing.allocator);
+    try testing.expectEqual(4, loaded.history.len);
+    try testing.expectEqualStrings("ping", loaded.history[2].user);
+    try testing.expectEqualStrings("pong", loaded.history[3].assistant.text);
 }
