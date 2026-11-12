@@ -17,6 +17,9 @@ pub const Event = union(enum) {
     paste_end,
     /// A message from the core. The TUI frees it.
     core: protocol.core.Message,
+    /// The core is gone. The text is the last that it wrote about its
+    /// problems. The TUI frees it.
+    core_ended: []const u8,
     /// The timer of this widget expired.
     tick: vxfw.Widget,
 };
@@ -166,6 +169,10 @@ pub const Tui = struct {
     /// Where the TUI sends its requests. `attach` sets it.
     core: protocol.Sink(protocol.ui.Request) = undefined,
     attached: bool = false,
+    /// Whether the core of the last `attach` answered it.
+    core_answered: bool = false,
+    /// Why `handle` last returned false.
+    outcome: Outcome = .quit,
     next_id: protocol.RequestId = 0,
     /// Requests without a response, in the order the core answers them.
     pending: std.ArrayList(Pending),
@@ -203,6 +210,15 @@ pub const Tui = struct {
         return self;
     }
 
+    pub const Outcome = enum {
+        /// The user quit.
+        quit,
+        /// The core ended after it attached. A new core can take its place.
+        core_ended,
+        /// The core ended before it answered the attach.
+        core_failed,
+    };
+
     const Pending = struct {
         id: protocol.RequestId,
         /// The text of a submit, kept until the core answers.
@@ -214,6 +230,7 @@ pub const Tui = struct {
         self.timers.deinit();
         while (self.loop.queue.tryPop() catch null) |event| switch (event) {
             .core => |unread| unread.deinit(self.gpa),
+            .core_ended => |output| self.gpa.free(output),
             else => {},
         };
         self.ctx.cmds.deinit(self.gpa);
@@ -288,14 +305,33 @@ pub const Tui = struct {
         return true;
     }
 
+    /// Where the owner of the core's process reports that the core is gone,
+    /// with the last text that the core wrote about its problems. It must be
+    /// the last that arrives from that core.
+    pub fn endSink(self: *Tui) protocol.Sink([]const u8) {
+        return .{ .ctx = &self.loop.queue, .sendFn = sendCoreEnded };
+    }
+
+    fn sendCoreEnded(ctx: *anyopaque, output: []const u8) bool {
+        const queue: *Queue = @ptrCast(@alignCast(ctx));
+        queue.push(.{ .core_ended = output }) catch |err| {
+            if (err == error.Canceled) {
+                queue.io.recancel();
+            }
+            return false;
+        };
+        return true;
+    }
+
     /// Attaches to `core`, then reads input and core messages and draws until
-    /// the user quits, and detaches. Call it after `open`. When it returns,
-    /// `sink` takes no more messages.
-    pub fn run(self: *Tui, core: protocol.Sink(protocol.ui.Request)) !void {
+    /// the user quits or the core ends. Call it after `open`. After `quit` it
+    /// has detached and `sink` takes no more messages. After `core_ended`,
+    /// call it again with a new core.
+    pub fn run(self: *Tui, core: protocol.Sink(protocol.ui.Request)) !Outcome {
         // A core that waits for room in the queue could not stop otherwise.
-        defer self.loop.queue.close(error.Closed);
+        errdefer self.loop.queue.close(error.Closed);
         try self.attach(core);
-        defer self.detach();
+        errdefer self.detach();
         while (true) {
             // Apply the queued events, then draw once. The limit keeps a flood of
             // events from delaying the frame forever.
@@ -304,7 +340,11 @@ pub const Tui = struct {
             while (next) |event| : (next = if (budget == 0) null else try self.loop.tryEvent()) {
                 budget -= 1;
                 if (!try self.handle(event)) {
-                    return;
+                    if (self.outcome == .quit) {
+                        self.detach();
+                        self.loop.queue.close(error.Closed);
+                    }
+                    return self.outcome;
                 }
             }
 
@@ -318,8 +358,8 @@ pub const Tui = struct {
         }
     }
 
-    /// Applies one event. Returns false when the user quits. A resize needs
-    /// the terminal from `open`.
+    /// Applies one event. Returns false when the user quits or the core ended;
+    /// `outcome` tells which. A resize needs the terminal from `open`.
     pub fn handle(self: *Tui, event: Event) !bool {
         if (event != .mouse) {
             self.dirty = true;
@@ -337,7 +377,10 @@ pub const Tui = struct {
                     .has_text = !self.editor.isEmpty(),
                 });
                 switch (action) {
-                    .quit => return false,
+                    .quit => {
+                        self.outcome = .quit;
+                        return false;
+                    },
                     .interrupt => if (!self.canRequest() or !self.request(.interrupt, null)) {
                         try self.notify(busy);
                     },
@@ -405,6 +448,12 @@ pub const Tui = struct {
                 .notice,
                 => self.transcript.apply(update),
             },
+            .core_ended => |output| {
+                defer self.gpa.free(output);
+                self.outcome = if (self.core_answered) .core_ended else .core_failed;
+                try self.coreEnded(output);
+                return false;
+            },
             .tick => |widget| {
                 self.ctx.consume_event = false;
                 self.ctx.redraw = true;
@@ -421,6 +470,7 @@ pub const Tui = struct {
         std.debug.assert(sent.id == response.id);
         switch (response.result) {
             .attached => |session| {
+                self.core_answered = true;
                 if (self.session) |old| {
                     old.deinit(self.gpa);
                 }
@@ -448,10 +498,39 @@ pub const Tui = struct {
     /// Asks `core` to send its messages to `sink()`.
     pub fn attach(self: *Tui, core: protocol.Sink(protocol.ui.Request)) !void {
         self.core = core;
+        self.core_answered = false;
         if (!self.request(.{ .attach = .{ .sink = self.sink() } }, null)) {
             return error.CoreStopped;
         }
         self.attached = true;
+    }
+
+    /// Forgets the core. Puts the prompts that did not run back in the
+    /// editor, oldest first, and tells the user what the core last wrote.
+    fn coreEnded(self: *Tui, output: []const u8) !void {
+        self.attached = false;
+        _ = self.view.setWorking(false);
+
+        var waiting: std.ArrayList(u8) = .empty;
+        defer waiting.deinit(self.gpa);
+        for (self.queued.items) |prompt| {
+            try waiting.print(self.gpa, "{s}{s}", .{ if (waiting.items.len == 0) "" else "\n\n", prompt });
+        }
+        for (self.pending.items) |sent| if (sent.prompt) |prompt| {
+            try waiting.print(self.gpa, "{s}{s}", .{ if (waiting.items.len == 0) "" else "\n\n", prompt });
+        };
+        for (self.queued.items) |prompt| self.gpa.free(prompt);
+        self.queued.clearRetainingCapacity();
+        self.clearPending();
+        try self.restore(waiting.items);
+
+        const shown = std.mem.trim(u8, output, &std.ascii.whitespace);
+        const text = if (shown.len == 0)
+            try self.gpa.dupe(u8, "the core stopped")
+        else
+            try std.fmt.allocPrint(self.gpa, "the core stopped: {s}", .{shown});
+        errdefer self.gpa.free(text);
+        try self.transcript.items.append(self.gpa, .{ .notice = .{ .kind = .err, .text = text } });
     }
 
     /// Detaches from the core and frees the core messages that arrive until
@@ -472,6 +551,10 @@ pub const Tui = struct {
                 if (message == .response and message.response.id == id) {
                     return;
                 }
+            },
+            .core_ended => |output| {
+                self.gpa.free(output);
+                return;
             },
             else => {},
         } else |_| {}
@@ -1308,6 +1391,70 @@ test "a TUI with inbox_capacity - 1 unanswered requests keeps the prompt and ref
 
     try tui.loop.queue.push(.{ .core = .{ .response = .{ .id = tui.next_id, .result = .ok } } });
     tui.detach();
+    try testing.expectEqual(1, harness.sent.count(.detach));
+}
+
+test "when the core ends, a notice shows its last output, the waiting prompts go back to the editor and the spinner stops" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.apply(.agent_start);
+    try tui.editor.insert("one");
+    try harness.key(vaxis.Key.enter);
+    try harness.respond(.queued);
+    try tui.editor.insert("two");
+    try harness.key(vaxis.Key.enter);
+    try tui.editor.insert("draft");
+
+    try testing.expect(!try tui.handle(.{ .core_ended = try dupe("warning: low\nerror: boom\n") }));
+
+    try testing.expectEqual(Tui.Outcome.core_ended, tui.outcome);
+    try testing.expectEqualStrings("one\n\ntwo\n\ndraft", tui.editor.slice());
+    try testing.expect(!tui.view.working);
+    const notice = tui.transcript.items.items[tui.transcript.items.items.len - 1].notice;
+    try testing.expectEqual(.err, notice.kind);
+    try testing.expectEqualStrings("the core stopped: warning: low\nerror: boom", notice.text);
+
+    var next: Sent = .{};
+    defer next.deinit();
+    try tui.attach(next.sink());
+    try testing.expectEqual(1, next.count(.attach));
+    const session: protocol.core.Session = .{ .model = try dupe("next"), .cwd = try dupe("/tmp") };
+    try testing.expect(try tui.handle(.{ .core = .{ .response = .{ .id = next.requests.items[0].id, .result = .{ .attached = session } } } }));
+    try testing.expectEqualStrings("next", tui.view.model);
+}
+
+test "a core that ends without output is reported without a colon" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+
+    try testing.expect(!try harness.tui.handle(.{ .core_ended = try dupe(" \n") }));
+
+    try testing.expectEqualStrings("the core stopped", harness.tui.transcript.items.items[0].notice.text);
+}
+
+test "a core that ends before it answers the attach has failed" {
+    var sent: Sent = .{};
+    defer sent.deinit();
+    const tui = try Tui.init(testing.allocator, testing.io);
+    defer tui.deinit();
+    try tui.attach(sent.sink());
+
+    try testing.expect(!try tui.handle(.{ .core_ended = try dupe("") }));
+
+    try testing.expectEqual(Tui.Outcome.core_failed, tui.outcome);
+}
+
+test "detach stops waiting when the core ends" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+
+    try testing.expect(harness.tui.endSink().send(try dupe("gone")));
+    harness.tui.detach();
+
     try testing.expectEqual(1, harness.sent.count(.detach));
 }
 

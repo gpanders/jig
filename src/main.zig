@@ -1,9 +1,11 @@
 const std = @import("std");
 
 const agent = @import("agent.zig");
+const Child = @import("child.zig").Child;
 const models = @import("models.zig");
 const Provider = @import("provider.zig").Provider;
 const providers = @import("providers.zig");
+const remote = @import("remote.zig");
 const tui = @import("tui.zig");
 const vaxis = @import("vaxis");
 
@@ -22,6 +24,7 @@ pub const ConfigError = error{ MissingModel, UnknownModel, MissingLevel, Unknown
 pub fn configure(args: []const [:0]const u8, env: std.process.Environ.Map) ConfigError!Config {
     var name: []const u8 = "deepseek-v4.1-flash";
     var level = models.default_level;
+    var embed = false;
     var index: usize = 1;
     while (index < args.len) : (index += 1) {
         if (std.mem.eql(u8, args[index], "--model")) {
@@ -36,10 +39,12 @@ pub fn configure(args: []const [:0]const u8, env: std.process.Environ.Map) Confi
             }
             level = std.meta.stringToEnum(models.Level, args[index + 1]) orelse return error.UnknownLevel;
             index += 1;
+        } else if (std.mem.eql(u8, args[index], "--embed")) {
+            embed = true;
         }
     }
     const model = models.find(name) orelse return error.UnknownModel;
-    return .{ .model = model, .level = level, .access = switch (model.provider) {
+    return .{ .model = model, .level = level, .embed = embed, .access = switch (model.provider) {
         .fake => .fake,
         .workers_ai => .{ .workers_ai = .{
             .account_id = env.get("CLOUDFLARE_ACCOUNT_ID") orelse return error.MissingAccountId,
@@ -49,6 +54,9 @@ pub fn configure(args: []const [:0]const u8, env: std.process.Environ.Map) Confi
 }
 
 pub const Config = struct {
+    /// Be a core for the UI that started this process: requests arrive on
+    /// the standard input and messages leave on the standard output.
+    embed: bool,
     model: *const models.Entry,
     /// The reasoning level the user asked for. The model may not support it.
     level: models.Level,
@@ -89,6 +97,15 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     };
 
+    if (!config.embed) {
+        // The flags and the environment are good, so the core can start with them.
+        if (try runUi(init, argv)) |failure| {
+            std.debug.print("the core did not start{s}{s}\n", .{ if (failure.len == 0) "" else ": ", failure });
+            std.process.exit(1);
+        }
+        return;
+    }
+
     const prompt = try std.fmt.allocPrint(gpa, "{s}Working directory: {s}", .{ system_prompt, cwd });
     defer gpa.free(prompt);
 
@@ -106,20 +123,22 @@ pub fn main(init: std.process.Init) !void {
                 .headers = &.{.{ .name = "x-session-affinity", .value = &session_id }},
             });
             defer client.deinit();
-            try runAgent(init, config, .workers_ai, client.asProvider(), cwd, prompt);
+            try runCore(init, config, .workers_ai, client.asProvider(), cwd, prompt);
         },
         .fake => {
             var fake: providers.fake.Fake = .{ .io = io, .cwd = cwd };
-            try runAgent(init, config, .fake, fake.asProvider(), cwd, prompt);
+            try runCore(init, config, .fake, fake.asProvider(), cwd, prompt);
         },
     }
 }
 
-fn runAgent(init: std.process.Init, config: Config, name: models.Provider, provider: Provider, cwd: []const u8, system: []const u8) !void {
+/// Serves the UI on the other side of the standard streams until the input ends.
+fn runCore(init: std.process.Init, config: Config, name: models.Provider, provider: Provider, cwd: []const u8, system: []const u8) !void {
+    const io = init.io;
     // Only the models of this provider can be selected.
     var table: agent.Agent.Providers = .initFill(null);
     table.set(name, provider);
-    const core = try agent.Agent.init(init.gpa, init.io, .{
+    const core = try agent.Agent.init(init.gpa, io, .{
         .environ = init.minimal.environ,
         .providers = table,
         .system_prompt = system,
@@ -129,26 +148,66 @@ fn runAgent(init: std.process.Init, config: Config, name: models.Provider, provi
     });
     defer core.deinit();
 
-    const ui = try tui.Tui.init(init.gpa, init.io);
+    var in_buffer: [4096]u8 = undefined;
+    var out_buffer: [4096]u8 = undefined;
+    var log_buffer: [256]u8 = undefined;
+    var in = std.Io.File.stdin().readerStreaming(io, &in_buffer);
+    var out = std.Io.File.stdout().writerStreaming(io, &out_buffer);
+    var log = std.Io.File.stderr().writerStreaming(io, &log_buffer);
+    var end: remote.CoreEnd = .{ .gpa = init.gpa, .out = &out.interface, .log = &log.interface };
+
+    try core.start();
+    defer core.stop();
+
+    try end.serve(&in.interface, core.sink());
+}
+
+/// Runs the TUI with this executable as its core in a child process, and
+/// starts a new core when one ends. Returns null when the user quit, or what
+/// a core that could not start last wrote. The terminal is free again when
+/// it returns.
+fn runUi(init: std.process.Init, argv: []const [:0]const u8) !?[]const u8 {
+    const gpa = init.gpa;
+    const io = init.io;
+    const arena = init.arena.allocator();
+
+    var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const exe = exe_buffer[0..try std.process.executablePath(io, &exe_buffer)];
+    var core_argv: std.ArrayList([]const u8) = .empty;
+    try core_argv.appendSlice(arena, &.{ exe, "--embed" });
+    for (argv[1..]) |arg| try core_argv.append(arena, arg);
+
+    const ui = try tui.Tui.init(gpa, io);
     defer ui.deinit();
 
     try ui.open(init.environ_map);
     defer ui.close();
 
-    try core.start();
-    defer core.stop();
-
-    try ui.run(core.sink());
+    while (true) {
+        const started = std.Io.Timestamp.now(io, .awake);
+        const child = try Child.start(gpa, io, core_argv.items, ui.sink(), ui.endSink());
+        defer child.stop();
+        switch (try ui.run(child.sink())) {
+            .quit => return null,
+            // A core that ends this soon would end again, without end.
+            .core_ended => if (started.untilNow(io, .awake).nanoseconds < 2 * std.time.ns_per_s) {
+                return try arena.dupe(u8, child.lastOutput());
+            },
+            .core_failed => return try arena.dupe(u8, child.lastOutput()),
+        }
+    }
 }
 
 test {
     _ = @import("abort.zig");
     _ = @import("agent.zig");
+    _ = @import("child.zig");
     _ = @import("content.zig");
     _ = @import("editor.zig");
     _ = @import("models.zig");
     _ = @import("protocol.zig");
     _ = @import("provider.zig");
+    _ = @import("remote.zig");
     _ = @import("providers.zig");
     _ = @import("testing.zig");
     _ = @import("tools.zig");
@@ -201,6 +260,14 @@ test "a thinking flag without a level or with an unknown level is reported" {
     defer map.deinit();
     try testing.expectError(error.MissingLevel, configure(&.{ "jig", "--model", "fake", "--thinking" }, map));
     try testing.expectError(error.UnknownLevel, configure(&.{ "jig", "--model", "fake", "--thinking", "extreme" }, map));
+}
+
+test "the embed flag asks for a core, anywhere among the flags" {
+    var map = try environment(testing.allocator, &.{});
+    defer map.deinit();
+    try testing.expect(!(try configure(&.{ "jig", "--model", "fake" }, map)).embed);
+    try testing.expect((try configure(&.{ "jig", "--embed", "--model", "fake" }, map)).embed);
+    try testing.expect((try configure(&.{ "jig", "--model", "fake", "--embed" }, map)).embed);
 }
 
 test "fake needs no credentials" {

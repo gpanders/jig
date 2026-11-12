@@ -23,5 +23,10 @@ pub fn build(b: *std.Build) void {
 
     const tests = b.addTest(.{ .root_module = root_module, .filters = test_filters });
     const test_step = b.step("test", "Run tests");
-    test_step.dependOn(&b.addRunArtifact(tests).step);
+    const run_tests = b.addRunArtifact(tests);
+    // Some tests start the installed jig as a child process.
+    run_tests.step.dependOn(b.getInstallStep());
+    run_tests.setCwd(b.path("."));
+    run_tests.setEnvironmentVariable("JIG_EXE", "zig-out/bin/jig");
+    test_step.dependOn(&run_tests.step);
 }
