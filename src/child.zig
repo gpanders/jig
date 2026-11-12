@@ -303,7 +303,6 @@ test "a core that cannot start reports why" {
 
 test "a new core goes on with the session file of an earlier core" {
     const sessions = @import("session.zig");
-    const models = @import("models.zig");
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -351,7 +350,7 @@ test "a new core goes on with the session file of an earlier core" {
     const dir = try sessions.openDir(io, try std.fs.path.join(arena, &.{ state, "jig", "sessions" }), cwd);
     defer dir.close(io);
     const text = try dir.readFileAlloc(io, try std.fmt.allocPrint(arena, "{s}.jsonl", .{id}), arena, .limited(1 << 20));
-    const loaded = try sessions.parse(testing.allocator, text, &models.entries);
+    const loaded = try sessions.parse(testing.allocator, text, &.{});
     defer loaded.deinit(testing.allocator);
     try testing.expectEqual(4, loaded.history.len);
     try testing.expectEqualStrings("ping", loaded.history[2].user);
@@ -402,4 +401,72 @@ test "the built jig restarts into a new core that goes on with the session and s
 
     try testing.expect(core.send(.{ .id = 4, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
     try messages.waitFor(.agent_end, 2);
+}
+
+test "the built jig tells a UI which provider cannot be used, and works with another" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const exe = try builtJig();
+    defer testing.allocator.free(exe);
+    var environ = try testing.environ.createMap(arena);
+    _ = environ.swapRemove("CLOUDFLARE_ACCOUNT_ID");
+
+    var messages: Messages = .{};
+    defer messages.deinit();
+    var ending: Ending = .{};
+    defer ending.deinit();
+    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--embed", "--no-session", "--model", "fake" }, &environ, messages.sink(), ending.sink());
+    defer child.stop();
+    const core = child.sink();
+
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
+    try messages.waitFor(.notice, 1);
+    try testing.expectEqualStrings("fake", messages.events.items[0].response.result.attached.model);
+    try testing.expectEqualStrings("the provider workers_ai is not available: CLOUDFLARE_ACCOUNT_ID is not set", messages.events.items[1].notice.text);
+    try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
+    try messages.waitFor(.agent_end, 1);
+    try testing.expectEqualStrings("pong", try messages.text(arena));
+}
+
+test "a core that restarts before the first prompt keeps the model that it started with" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    const exe = try builtJig();
+    defer testing.allocator.free(exe);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var environ = try testing.environ.createMap(arena);
+    try environ.put("XDG_STATE_HOME", buffer[0..try tmp.dir.realPath(io, &buffer)]);
+
+    for ([_][]const []const u8{
+        &.{ exe, "--embed", "--model", "fake", "--thinking", "low" },
+        &.{ exe, "--embed", "--model", "fake", "--no-session" },
+    }) |argv| {
+        var messages: Messages = .{};
+        defer messages.deinit();
+        var ending: Ending = .{};
+        defer ending.deinit();
+        const child = try Child.start(testing.allocator, io, argv, &environ, messages.sink(), ending.sink());
+        defer child.stop();
+        const core = child.sink();
+
+        try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
+        try testing.expect(core.send(.{ .id = 1, .method = .restart }));
+        try messages.waitFor(.response, 2);
+        messages.collect();
+        const before = messages.events.items.len;
+        try testing.expectEqual(protocol.core.Response{ .id = 1, .result = .ok }, messages.events.items[before - 1].response);
+
+        try testing.expect(core.send(.{ .id = 2, .method = .{ .attach = .{ .sink = messages.sink() } } }));
+        try messages.waitFor(.response, 3);
+        messages.collect();
+        try testing.expectEqualStrings("fake", messages.events.items[before].response.result.attached.model);
+        try testing.expect(core.send(.{ .id = 3, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
+        try messages.waitFor(.agent_end, 1);
+    }
 }

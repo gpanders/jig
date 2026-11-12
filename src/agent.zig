@@ -30,8 +30,9 @@ pub const Agent = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     environ: std.process.Environ,
-    providers: Providers,
+    providers: []const NamedProvider,
     system_prompt: []const u8,
+    notices: []const []const u8,
     models: []const models.Entry,
     /// The level the user asked for. Only the owner uses it after the start.
     wanted_level: models.Level,
@@ -83,11 +84,12 @@ pub const Agent = struct {
     pub const Options = struct {
         /// The environment of child processes.
         environ: std.process.Environ,
-        /// A model can be selected only when its provider is set here.
-        providers: Providers,
+        /// A model can be selected only when its provider is here. The names
+        /// must outlive the agent.
+        providers: []const NamedProvider,
         system_prompt: []const u8,
         /// The models a UI can select. Must outlive the agent.
-        models: []const models.Entry = &models.entries,
+        models: []const models.Entry,
         /// The index in `models` of the model to start with. Its provider
         /// must be set.
         model: usize,
@@ -109,17 +111,30 @@ pub const Agent = struct {
         cost: ?f64 = 0,
         /// Makes `restart` possible.
         restart: ?Restart = null,
+        /// What each UI that attaches must be told. Must outlive the agent.
+        notices: []const []const u8 = &.{},
     };
 
     /// How the program of the core takes the place of the core. `run` gets
     /// the id of the `restart` request, which the new core must answer with
-    /// `ok`. It returns only when it failed, with the reason.
+    /// `ok`, and the model and the level that the user selected, which the
+    /// new core must start with. It returns only when it failed, with the
+    /// reason.
     pub const Restart = struct {
         ctx: *anyopaque,
-        run: *const fn (ctx: *anyopaque, id: protocol.RequestId) anyerror,
+        run: *const fn (ctx: *anyopaque, id: protocol.RequestId, model: []const u8, level: models.Level) anyerror,
     };
 
-    pub const Providers = std.EnumArray(models.Provider, ?provider.Provider);
+    pub const NamedProvider = struct { name: []const u8, provider: provider.Provider };
+
+    fn providerOf(self: *const Agent, model: *const models.Entry) ?provider.Provider {
+        for (self.providers) |candidate| {
+            if (std.mem.eql(u8, candidate.name, model.provider)) {
+                return candidate.provider;
+            }
+        }
+        return null;
+    }
 
     const Selection = struct {
         /// An index in `models`.
@@ -149,16 +164,19 @@ pub const Agent = struct {
     /// Allocates the agent with `gpa`. `deinit` frees it. The strings in
     /// `options` must outlive the agent.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, options: Options) !*Agent {
-        const self = gpa.create(Agent) catch |err| {
+        errdefer {
             for (options.history) |message| message.deinit(gpa);
             gpa.free(options.history);
-            return err;
-        };
+        }
+        const providers = try gpa.dupe(NamedProvider, options.providers);
+        errdefer gpa.free(providers);
+        const self = try gpa.create(Agent);
         self.* = .{
             .gpa = gpa,
             .io = io,
             .environ = options.environ,
-            .providers = options.providers,
+            .providers = providers,
+            .notices = options.notices,
             .system_prompt = options.system_prompt,
             .models = options.models,
             .wanted_level = options.level,
@@ -229,6 +247,7 @@ pub const Agent = struct {
         self.stop();
         for (self.history.items) |message| message.deinit(self.gpa);
         self.history.deinit(self.gpa);
+        self.gpa.free(self.providers);
         self.gpa.destroy(self);
     }
 
@@ -301,7 +320,7 @@ pub const Agent = struct {
             var stream: Stream = .{ .agent = self };
             defer stream.deinit();
             var diagnostics: provider.Diagnostics = .{};
-            const reply = self.providers.get(model.provider).?.stream(
+            const reply = self.providerOf(model).?.stream(
                 .{
                     .system = self.system_prompt,
                     .messages = self.history.items,
@@ -495,12 +514,16 @@ const Owner = struct {
         const id = request.id;
         switch (request.method) {
             .attach => |ui| {
-                if (self.attach(id, ui.sink, ui.version) and ui.replay) {
+                if (!self.attach(id, ui.sink, ui.version)) {
+                    return;
+                }
+                if (ui.replay) {
                     self.replay() catch |err| {
                         var buffer: [128]u8 = undefined;
                         self.sendNotice(.err, std.fmt.bufPrint(&buffer, "cannot show the earlier conversation: {t}", .{err}) catch unreachable);
                     };
                 }
+                for (self.agent.notices) |text| self.sendNotice(.err, text);
             },
             .restart => {
                 // A new core cannot go on with a prompt that runs.
@@ -508,7 +531,8 @@ const Owner = struct {
                     return self.respond(id, .busy);
                 }
                 if (self.agent.restart) |restart| {
-                    const err = restart.run(restart.ctx, id);
+                    const current = self.selection();
+                    const err = restart.run(restart.ctx, id, self.agent.models[current.model].name, current.wanted);
                     var buffer: [128]u8 = undefined;
                     self.sendNotice(.err, std.fmt.bufPrint(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
                 }
@@ -559,7 +583,7 @@ const Owner = struct {
     }
 
     fn selectable(self: *Owner, index: usize) bool {
-        return self.agent.providers.get(self.agent.models[index].provider) != null;
+        return self.agent.providerOf(&self.agent.models[index]) != null;
     }
 
     /// Selects a model, at the level nearest to the one the user asked for.
@@ -847,11 +871,13 @@ const Scripted = helpers.Scripted;
 const EventLog = helpers.EventLog(protocol.core.Message);
 const toolCall = helpers.toolCall;
 
-const test_model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = .fake, .max_output = 0 };
+const test_model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = "fake", .max_output = 0 };
 
-fn testOptions(streamer: provider.Provider) Agent.Options {
-    var providers: Agent.Providers = .initFill(null);
-    providers.set(.fake, streamer);
+fn named(streamer: provider.Provider) Agent.NamedProvider {
+    return .{ .name = "fake", .provider = streamer };
+}
+
+fn testOptions(providers: []const Agent.NamedProvider) Agent.Options {
     return .{ .environ = testing.environ, .providers = providers, .system_prompt = "system", .models = (&test_model)[0..1], .model = 0, .cwd = "/work" };
 }
 
@@ -873,7 +899,7 @@ const Harness = struct {
 
     /// Starts with the first of `entries`.
     fn initModels(self: *Harness, steps: []const Scripted.Step, entries: []const models.Entry, level: models.Level) !void {
-        var options = testOptions(undefined);
+        var options = testOptions(&.{});
         options.models = entries;
         options.level = level;
         return self.initOptions(steps, options);
@@ -885,7 +911,7 @@ const Harness = struct {
         self.script = .init(steps);
         self.next_id = 0;
         var options = base;
-        options.providers.set(.fake, self.script.asProvider());
+        options.providers = &.{named(self.script.asProvider())};
         self.agent = try Agent.init(testing.allocator, testing.io, options);
         try self.agent.start();
         try self.send(.{ .attach = .{ .sink = self.log.sink() } });
@@ -1053,7 +1079,7 @@ test "attach answers with the model and the working directory" {
     defer log.deinit();
     var script: Scripted = .init(&.{});
     defer script.deinit();
-    const agent = try Agent.init(testing.allocator, testing.io, testOptions(script.asProvider()));
+    const agent = try Agent.init(testing.allocator, testing.io, testOptions(&.{named(script.asProvider())}));
     defer agent.deinit();
     try agent.start();
 
@@ -1072,7 +1098,7 @@ test "an attach with another protocol version is answered incompatible and does 
     defer log.deinit();
     var script: Scripted = .init(&.{});
     defer script.deinit();
-    const agent = try Agent.init(testing.allocator, testing.io, testOptions(script.asProvider()));
+    const agent = try Agent.init(testing.allocator, testing.io, testOptions(&.{named(script.asProvider())}));
     defer agent.deinit();
     try agent.start();
 
@@ -1100,7 +1126,7 @@ test "the agent records the conversation, the usage and the selection in its jou
     try journal.create(testing.io, tmp.dir, session_id, "/work");
     defer journal.close();
 
-    var options = testOptions(undefined);
+    var options = testOptions(&.{});
     options.journal = &journal;
     options.level = .high;
     var harness: Harness = undefined;
@@ -1137,7 +1163,7 @@ test "a prompt that was interrupted is recorded without the partial answer" {
     try journal.create(testing.io, tmp.dir, session_id, "/work");
     defer journal.close();
 
-    var options = testOptions(undefined);
+    var options = testOptions(&.{});
     options.journal = &journal;
     var harness: Harness = undefined;
     try harness.initOptions(&.{.{ .text = &.{"partial"}, .wait_for_abort = true }}, options);
@@ -1162,7 +1188,7 @@ test "an agent that starts with an earlier conversation sends it with the next r
     const history = try gpa.alloc(Message, 2);
     history[0] = .{ .user = try gpa.dupe(u8, "one") };
     history[1] = .{ .assistant = .{ .text = try gpa.dupe(u8, "first"), .thinking = try gpa.dupe(u8, ""), .tool_calls = try gpa.alloc(ToolCall, 0) } };
-    var options = testOptions(undefined);
+    var options = testOptions(&.{});
     options.history = history;
     options.usage = .{ .input = 100, .output = 5 };
     options.cost = null;
@@ -1183,12 +1209,38 @@ test "an agent that starts with an earlier conversation sends it with the next r
     try testing.expectEqual(null, report.session_cost);
 }
 
+test "each UI that attaches gets the notices of the core after the response" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var script: Scripted = .init(&.{});
+    defer script.deinit();
+    var options = testOptions(&.{named(script.asProvider())});
+    options.notices = &.{ "first", "second" };
+    const agent = try Agent.init(testing.allocator, testing.io, options);
+    defer agent.deinit();
+    try agent.start();
+
+    for (0..2) |count| {
+        const round: protocol.RequestId = @intCast(count);
+        var log: EventLog = .{};
+        defer log.deinit();
+        try testing.expect(agent.sink().send(.{ .id = round * 2, .method = .{ .attach = .{ .sink = log.sink() } } }));
+        try log.waitFor(.notice, 2);
+        try testing.expectEqualSlices(Tag, &.{ .response, .notice, .notice }, try log.tags(arena_state.allocator()));
+        try testing.expectEqualStrings("first", log.events.items[1].notice.text);
+        try testing.expectEqualStrings("second", log.events.items[2].notice.text);
+        try testing.expectEqual(Notice.Kind.err, log.events.items[1].notice.kind);
+        try testing.expect(agent.sink().send(.{ .id = round * 2 + 1, .method = .{ .detach = log.sink() } }));
+        try log.waitFor(.response, 2);
+    }
+}
+
 test "the attach response carries the id of the session" {
     var log: EventLog = .{};
     defer log.deinit();
     var script: Scripted = .init(&.{});
     defer script.deinit();
-    var options = testOptions(script.asProvider());
+    var options = testOptions(&.{named(script.asProvider())});
     options.session_id = session_id;
     const agent = try Agent.init(testing.allocator, testing.io, options);
     defer agent.deinit();
@@ -1209,7 +1261,7 @@ test "an attach that asks for a replay gets the conversation of the session agai
     try journal.create(testing.io, tmp.dir, session_id, "/work");
     defer journal.close();
 
-    var options = testOptions(undefined);
+    var options = testOptions(&.{});
     options.journal = &journal;
     var harness: Harness = undefined;
     try harness.initOptions(&.{
@@ -1266,14 +1318,18 @@ test "an attach that asks for a replay from a core without a session file gets n
 /// A restart hook that records the call and fails.
 const FailingRestart = struct {
     asked: ?protocol.RequestId = null,
+    model: []const u8 = "",
+    level: ?models.Level = null,
 
     fn hook(self: *FailingRestart) Agent.Restart {
         return .{ .ctx = self, .run = run };
     }
 
-    fn run(ctx: *anyopaque, id: protocol.RequestId) anyerror {
+    fn run(ctx: *anyopaque, id: protocol.RequestId, model: []const u8, level: models.Level) anyerror {
         const self: *FailingRestart = @ptrCast(@alignCast(ctx));
         self.asked = id;
+        self.model = model;
+        self.level = level;
         return error.FileNotFound;
     }
 };
@@ -1282,7 +1338,7 @@ test "restart while a prompt runs is busy, and the prompt goes on" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var restart: FailingRestart = .{};
-    var options = testOptions(undefined);
+    var options = testOptions(&.{});
     options.restart = restart.hook();
     var harness: Harness = undefined;
     try harness.initOptions(&.{.{ .text = &.{"pong"}, .hold = true }}, options);
@@ -1298,18 +1354,24 @@ test "restart while a prompt runs is busy, and the prompt goes on" {
     try testing.expectEqualStrings("pong", try harness.log.text(arena_state.allocator()));
 }
 
-test "restart of an idle core runs the hook with the id of the request, and a hook that fails gives a notice" {
+test "restart of an idle core runs the hook with the id of the request and the selection, and a hook that fails gives a notice" {
     var restart: FailingRestart = .{};
-    var options = testOptions(undefined);
+    var options = testOptions(&.{});
     options.restart = restart.hook();
+    options.models = &choices;
     var harness: Harness = undefined;
     try harness.initOptions(&.{}, options);
     defer harness.deinit();
 
+    // The model that was selected last and the level that the user asked
+    // for, also when no prompt used them.
+    _ = try harness.ask(.{ .select_model = try testing.allocator.dupe(u8, "plain") });
     const id = harness.next_id;
     try testing.expectEqual(.restart_failed, std.meta.activeTag(try harness.ask(.restart)));
 
     try testing.expectEqual(id, restart.asked.?);
+    try testing.expectEqualStrings("plain", restart.model);
+    try testing.expectEqual(models.default_level, restart.level.?);
     harness.log.collect();
     const events = harness.log.events.items;
     try testing.expectEqualStrings("cannot restart: FileNotFound", events[events.len - 2].notice.text);
@@ -1542,7 +1604,7 @@ test "a failed allocation ends the run with the error or keeps the whole reply, 
             .{ .text = &.{"done"} },
         });
         defer script.deinit();
-        const agent = Agent.init(gpa, testing.io, testOptions(script.asProvider())) catch continue;
+        const agent = Agent.init(gpa, testing.io, testOptions(&.{named(script.asProvider())})) catch continue;
         defer agent.deinit();
 
         agent.out = log.sink();
@@ -1813,7 +1875,7 @@ test "each request names the model and a reasoning level that the model supports
     const leveled: models.Entry = .{
         .name = "leveled",
         .id = "provider/leveled",
-        .provider = .fake,
+        .provider = "fake",
         .levels = .init(.{ .off = null, .low = "l", .medium = null, .high = "h", .max = null }),
         .max_output = 0,
     };
@@ -1831,17 +1893,17 @@ const choices = [_]models.Entry{
     .{
         .name = "wide",
         .id = "provider/wide",
-        .provider = .fake,
+        .provider = "fake",
         .levels = .init(.{ .off = "none", .low = "low", .medium = null, .high = "high", .max = null }),
         .max_output = 0,
     },
     // Its provider is not set.
-    .{ .name = "away", .id = "provider/away", .provider = .workers_ai, .max_output = 0 },
-    .{ .name = "plain", .id = "provider/plain", .provider = .fake, .max_output = 0 },
+    .{ .name = "away", .id = "provider/away", .provider = "away", .max_output = 0 },
+    .{ .name = "plain", .id = "provider/plain", .provider = "fake", .max_output = 0 },
     .{
         .name = "narrow",
         .id = "provider/narrow",
-        .provider = .fake,
+        .provider = "fake",
         .levels = .init(.{ .off = null, .low = "low", .medium = "medium", .high = null, .max = null }),
         .max_output = 0,
     },
@@ -1952,7 +2014,7 @@ test "a change during a request applies from the next request of the same prompt
 const priced_model: models.Entry = .{
     .name = "priced",
     .id = "provider/priced",
-    .provider = .fake,
+    .provider = "fake",
     .context_window = 2000,
     .max_output = 0,
     .cost = .{ .input = 2, .output = 10, .cache_read = 1 },

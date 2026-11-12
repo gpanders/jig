@@ -325,16 +325,14 @@ pub const TestLink = struct {
     // Small, so that most lines are longer than a buffer.
     buffers: [4][64]u8,
 
-    const test_model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = .fake, .max_output = 0 };
+    const test_model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = "fake", .max_output = 0 };
 
     pub fn init(self: *TestLink, steps: []const helpers.Scripted.Step) !void {
         const io = testing.io;
         self.script = .init(steps);
-        var providers: Agent.Providers = .initFill(null);
-        providers.set(.fake, self.script.asProvider());
         self.agent = try Agent.init(testing.allocator, io, .{
             .environ = testing.environ,
-            .providers = providers,
+            .providers = &.{.{ .name = "fake", .provider = self.script.asProvider() }},
             .system_prompt = "system",
             .models = (&test_model)[0..1],
             .model = 0,

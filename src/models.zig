@@ -17,15 +17,13 @@ pub const Cost = struct {
     cache_write: f64 = 0,
 };
 
-/// Who serves a model.
-pub const Provider = enum { workers_ai, fake };
-
 pub const Entry = struct {
     /// The short name that a user types and a UI shows.
     name: []const u8,
     /// The name the provider knows the model by.
     id: []const u8,
-    provider: Provider,
+    /// The name of the provider that serves the model.
+    provider: []const u8,
     /// What the provider calls each level. Null for a level the model does
     /// not support.
     levels: std.EnumArray(Level, ?[]const u8) = .initFill(null),
@@ -36,53 +34,6 @@ pub const Entry = struct {
     /// Null when the price is unknown.
     cost: ?Cost = null,
 };
-
-pub const entries = [_]Entry{
-    .{
-        .name = "deepseek-v4.1-flash",
-        .id = "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
-        .provider = .workers_ai,
-        .levels = .init(.{ .off = "none", .low = "low", .medium = null, .high = "high", .max = "max" }),
-        .context_window = 1_048_576,
-        // The server default can be too small for a tool call that writes a file.
-        .max_output = 16 * 1024,
-        .cost = .{ .input = 0.30, .output = 1.20, .cache_read = 0.006 },
-    },
-    .{
-        .name = "kimi-k2.6",
-        .id = "@cf/moonshotai/kimi-k2.6",
-        .provider = .workers_ai,
-        .levels = .init(.{ .off = "none", .low = null, .medium = null, .high = "high", .max = null }),
-        .context_window = 262_144,
-        .max_output = 16 * 1024,
-        .cost = .{ .input = 0.95, .output = 4.00, .cache_read = 0.16 },
-    },
-    .{
-        .name = "gpt-oss-120b",
-        .id = "@cf/openai/gpt-oss-120b",
-        .provider = .workers_ai,
-        .levels = .init(.{ .off = null, .low = "low", .medium = "medium", .high = "high", .max = null }),
-        .context_window = 128_000,
-        .max_output = 16 * 1024,
-        // The provider lists no price for cached input.
-        .cost = .{ .input = 0.35, .output = 0.75, .cache_read = 0.35 },
-    },
-    .{ .name = "fake", .id = "fake", .provider = .fake, .max_output = 0 },
-};
-
-/// The names of all entries, joined with ", ".
-pub const names = blk: {
-    var text: []const u8 = "";
-    for (entries, 0..) |entry, index| {
-        text = text ++ (if (index == 0) "" else ", ") ++ entry.name;
-    }
-    break :blk text;
-};
-
-/// The entry with this short name.
-pub fn find(name: []const u8) ?*const Entry {
-    return &entries[indexOf(&entries, name) orelse return null];
-}
 
 /// Where in `list` the entry with this short name is.
 pub fn indexOf(list: []const Entry, name: []const u8) ?usize {
@@ -149,26 +100,14 @@ pub fn cost(prices: Cost, usage: Usage) f64 {
 
 const testing = std.testing;
 
-test "a model is found by its short name" {
-    const entry = find("deepseek-v4.1-flash").?;
-    try testing.expectEqualStrings("@cf/deepseek-ai/deepseek-v4.1-flash-1017", entry.id);
-    try testing.expectEqual(Provider.workers_ai, entry.provider);
-    try testing.expectEqual(Provider.fake, find("fake").?.provider);
-}
-
-test "an unknown name and a provider id find nothing" {
-    try testing.expectEqual(null, find("gpt"));
-    try testing.expectEqual(null, find("@cf/deepseek-ai/deepseek-v4.1-flash-1017"));
-    try testing.expectEqual(null, find(""));
-}
-
-test "every name is listed once" {
-    try testing.expectEqualStrings("deepseek-v4.1-flash, kimi-k2.6, gpt-oss-120b, fake", names);
-    for (entries, 0..) |entry, index| {
-        for (entries[index + 1 ..]) |other| {
-            try testing.expect(!std.mem.eql(u8, entry.name, other.name));
-        }
-    }
+test "a model is found by its short name, not by its provider id" {
+    const list = [_]Entry{
+        .{ .name = "a", .id = "provider/a", .provider = "p", .max_output = 0 },
+        .{ .name = "b", .id = "provider/b", .provider = "p", .max_output = 0 },
+    };
+    try testing.expectEqual(1, indexOf(&list, "b").?);
+    try testing.expectEqual(null, indexOf(&list, "provider/b"));
+    try testing.expectEqual(null, indexOf(&list, ""));
 }
 
 test "the cost is each token count at its price per million" {
@@ -183,7 +122,7 @@ test "a level the model lacks becomes the next higher one, else the next lower o
     const entry: Entry = .{
         .name = "m",
         .id = "m",
-        .provider = .fake,
+        .provider = "fake",
         .levels = .init(.{ .off = "none", .low = null, .medium = "mid", .high = null, .max = null }),
         .max_output = 0,
     };
@@ -195,26 +134,17 @@ test "a level the model lacks becomes the next higher one, else the next lower o
 }
 
 test "a model without reasoning is always off" {
-    const entry: Entry = .{ .name = "m", .id = "m", .provider = .fake, .max_output = 0 };
+    const entry: Entry = .{ .name = "m", .id = "m", .provider = "fake", .max_output = 0 };
     for (std.enums.values(Level)) |level| {
         try testing.expectEqual(Level.off, clamp(&entry, level));
     }
-}
-
-test "the default level of each model is one it supports" {
-    try testing.expectEqual(Level.high, clamp(find("deepseek-v4.1-flash").?, default_level));
-    try testing.expectEqual(Level.high, clamp(find("kimi-k2.6").?, default_level));
-    try testing.expectEqual(Level.medium, clamp(find("gpt-oss-120b").?, default_level));
-    // This model cannot turn reasoning off.
-    try testing.expectEqual(Level.low, clamp(find("gpt-oss-120b").?, .off));
-    try testing.expectEqual(Level.off, clamp(find("fake").?, default_level));
 }
 
 test "the next level skips what the model lacks and wraps around" {
     const entry: Entry = .{
         .name = "m",
         .id = "m",
-        .provider = .fake,
+        .provider = "fake",
         .levels = .init(.{ .off = "none", .low = null, .medium = "mid", .high = null, .max = "max" }),
         .max_output = 0,
     };
@@ -223,10 +153,10 @@ test "the next level skips what the model lacks and wraps around" {
     try testing.expectEqual(Level.off, nextLevel(&entry, .max));
     try testing.expect(reasons(&entry));
 
-    const plain: Entry = .{ .name = "p", .id = "p", .provider = .fake, .max_output = 0 };
+    const plain: Entry = .{ .name = "p", .id = "p", .provider = "fake", .max_output = 0 };
     try testing.expectEqual(Level.off, nextLevel(&plain, .off));
     try testing.expect(!reasons(&plain));
 
-    const only_off: Entry = .{ .name = "o", .id = "o", .provider = .fake, .levels = .init(.{ .off = "none", .low = null, .medium = null, .high = null, .max = null }), .max_output = 0 };
+    const only_off: Entry = .{ .name = "o", .id = "o", .provider = "fake", .levels = .init(.{ .off = "none", .low = null, .medium = null, .high = null, .max = null }), .max_output = 0 };
     try testing.expect(!reasons(&only_off));
 }

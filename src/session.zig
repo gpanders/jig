@@ -576,6 +576,10 @@ pub fn lastUsed(io: Io, dir: Io.Dir) !?[id_len]u8 {
 const testing = std.testing;
 const helpers = @import("testing.zig");
 
+const test_entries = [_]models.Entry{
+    .{ .name = "kimi-k2.6", .id = "k", .provider = "p", .max_output = 0, .cost = .{ .input = 0.95, .output = 4.00, .cache_read = 0.16 } },
+    .{ .name = "gpt-oss-120b", .id = "g", .provider = "p", .max_output = 0, .cost = .{ .input = 0.35, .output = 0.75, .cache_read = 0.35 } },
+};
 const test_id = "20260102T030405-0123abcd";
 
 fn expectHistory(expected: []const Message, actual: []const Message) !void {
@@ -604,7 +608,7 @@ test "a session that was written loads with the same history, selection and tota
     journal.close();
 
     var reopened: Journal = undefined;
-    const loaded = try reopened.open(testing.allocator, testing.io, tmp.dir, test_id, &models.entries);
+    const loaded = try reopened.open(testing.allocator, testing.io, tmp.dir, test_id, &test_entries);
     defer loaded.deinit(testing.allocator);
     defer reopened.close();
 
@@ -635,7 +639,7 @@ test "a session goes on after it was opened again, and its records keep one chai
 
     {
         var again: Journal = undefined;
-        const loaded = try again.open(testing.allocator, testing.io, tmp.dir, test_id, &models.entries);
+        const loaded = try again.open(testing.allocator, testing.io, tmp.dir, test_id, &test_entries);
         defer loaded.deinit(testing.allocator);
         defer again.close();
         try again.user("two");
@@ -643,7 +647,7 @@ test "a session goes on after it was opened again, and its records keep one chai
 
     const text = try readSession(tmp.dir, testing.allocator);
     defer testing.allocator.free(text);
-    const loaded = try parse(testing.allocator, text, &models.entries);
+    const loaded = try parse(testing.allocator, text, &test_entries);
     defer loaded.deinit(testing.allocator);
     try expectHistory(&.{
         .{ .user = "one" },
@@ -668,7 +672,7 @@ test "a file that ends inside a line loads without that line, and the next recor
 
     {
         var again: Journal = undefined;
-        const loaded = try again.open(testing.allocator, testing.io, tmp.dir, test_id, &models.entries);
+        const loaded = try again.open(testing.allocator, testing.io, tmp.dir, test_id, &test_entries);
         defer loaded.deinit(testing.allocator);
         defer again.close();
         try expectHistory(&.{.{ .user = "one" }}, loaded.history);
@@ -677,7 +681,7 @@ test "a file that ends inside a line loads without that line, and the next recor
 
     const text = try readSession(tmp.dir, testing.allocator);
     defer testing.allocator.free(text);
-    const loaded = try parse(testing.allocator, text, &models.entries);
+    const loaded = try parse(testing.allocator, text, &test_entries);
     defer loaded.deinit(testing.allocator);
     try expectHistory(&.{ .{ .user = "one" }, .{ .user = "two" } }, loaded.history);
     try testing.expectEqual(text.len, loaded.valid_len);
@@ -708,7 +712,7 @@ test "a file that ends after tool calls gives each call without a result one, an
 
     {
         var again: Journal = undefined;
-        const loaded = try again.open(testing.allocator, testing.io, tmp.dir, test_id, &models.entries);
+        const loaded = try again.open(testing.allocator, testing.io, tmp.dir, test_id, &test_entries);
         defer loaded.deinit(testing.allocator);
         defer again.close();
         try expectHistory(&expected, loaded.history);
@@ -717,7 +721,7 @@ test "a file that ends after tool calls gives each call without a result one, an
 
     const text = try readSession(tmp.dir, testing.allocator);
     defer testing.allocator.free(text);
-    const loaded = try parse(testing.allocator, text, &models.entries);
+    const loaded = try parse(testing.allocator, text, &test_entries);
     defer loaded.deinit(testing.allocator);
     try expectHistory(&expected, loaded.history);
     try testing.expectEqual(0, loaded.added);
@@ -735,7 +739,7 @@ test "the conversation is the path from the last record, and the usage counts ev
         \\{"type":"assistant","id":6,"parent":5,"time":5,"model":"fake","text":"right"}
         \\
     ;
-    const loaded = try parse(testing.allocator, text, &models.entries);
+    const loaded = try parse(testing.allocator, text, &test_entries);
     defer loaded.deinit(testing.allocator);
 
     try expectHistory(&.{
@@ -750,7 +754,7 @@ test "the conversation is the path from the last record, and the usage counts ev
 
 test "a file with only a header is an empty session" {
     const text = "{\"type\":\"session\",\"version\":1,\"id\":\"" ++ test_id ++ "\",\"cwd\":\"/work\",\"time\":1}\n";
-    const loaded = try parse(testing.allocator, text, &models.entries);
+    const loaded = try parse(testing.allocator, text, &test_entries);
     defer loaded.deinit(testing.allocator);
     try testing.expectEqual(0, loaded.history.len);
     try testing.expectEqual(null, loaded.leaf);
@@ -772,12 +776,12 @@ test "text that is not a session file of this version is refused" {
         .{ error.Invalid, header ++ "{\"type\":\"user\",\"id\":0,\"parent\":null,\"time\":2}\n" },
     };
     for (cases) |case| {
-        try testing.expectError(case[0], parse(testing.allocator, case[1], &models.entries));
+        try testing.expectError(case[0], parse(testing.allocator, case[1], &test_entries));
     }
 }
 
 fn parseAndFree(gpa: Allocator, text: []const u8) !void {
-    const loaded = try parse(gpa, text, &models.entries);
+    const loaded = try parse(gpa, text, &test_entries);
     loaded.deinit(gpa);
 }
 
@@ -858,7 +862,7 @@ test "two paths to one directory give the same session directory, and another di
         try testing.expectEqualStrings("20260101T235959-ffffffff", &(try lastUsed(io, dir)).?);
 
         // A session that was started earlier and used later is the one to go on with.
-        const loaded = try journal.open(testing.allocator, io, dir, "20260102T030405-0123abcd", &models.entries);
+        const loaded = try journal.open(testing.allocator, io, dir, "20260102T030405-0123abcd", &test_entries);
         loaded.deinit(testing.allocator);
         try journal.user("more");
         journal.close();
@@ -890,7 +894,7 @@ test "a snapshot of the journal holds what was written, and reads as records wit
     try journal.toolResult("call-1", true, "no", .{ .text = "short" }, .{ .text = "long" });
     try journal.usage("fake", .{ .input = 9, .output = 1 });
 
-    const file = try read(arena, try journal.snapshot(arena), &models.entries);
+    const file = try read(arena, try journal.snapshot(arena), &test_entries);
     try testing.expectEqual(5, file.path.len);
     try testing.expectEqualStrings("go", file.path[0].user.text);
     try testing.expectEqualStrings("read", file.path[2].assistant.calls[0].name);
@@ -901,6 +905,6 @@ test "a snapshot of the journal holds what was written, and reads as records wit
 
     // The journal still writes at its end after a snapshot.
     try journal.user("more");
-    const again = try read(arena, try journal.snapshot(arena), &models.entries);
+    const again = try read(arena, try journal.snapshot(arena), &test_entries);
     try testing.expectEqual(6, again.path.len);
 }

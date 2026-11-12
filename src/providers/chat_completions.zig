@@ -24,7 +24,8 @@ const finish_reasons: std.StaticStringMap(provider.Finish) = .initComptime(.{
 pub const Options = struct {
     /// The chat completions endpoint.
     url: []const u8,
-    token: []const u8,
+    /// Null for a server that takes none.
+    token: ?[]const u8,
     /// Asks the server to send usage with the stream. Some servers send it
     /// without being asked.
     include_usage: bool = false,
@@ -95,8 +96,8 @@ pub const ChatCompletions = struct {
         var body: std.Io.Writer.Allocating = .init(self.gpa);
         defer body.deinit();
         writeBody(&body.writer, self.options, request) catch return error.OutOfMemory;
-        const authorization = try std.fmt.allocPrint(self.gpa, "Bearer {s}", .{self.options.token});
-        defer self.gpa.free(authorization);
+        const authorization: ?[]const u8 = if (self.options.token) |token| try std.fmt.allocPrint(self.gpa, "Bearer {s}", .{token}) else null;
+        defer if (authorization) |value| self.gpa.free(value);
 
         var req: std.http.Client.Request = undefined;
         var response: std.http.Client.Response = undefined;
@@ -161,11 +162,11 @@ pub const ChatCompletions = struct {
 
     /// Sends the request and reads the response head. On failure, `req` is
     /// freed and its connection is not reused.
-    fn send(self: *ChatCompletions, req: *std.http.Client.Request, response: *std.http.Client.Response, body: []u8, authorization: []const u8) anyerror!void {
+    fn send(self: *ChatCompletions, req: *std.http.Client.Request, response: *std.http.Client.Response, body: []u8, authorization: ?[]const u8) anyerror!void {
         req.* = try self.client.request(.POST, self.uri, .{
             .redirect_behavior = .unhandled,
             .headers = .{
-                .authorization = .{ .override = authorization },
+                .authorization = if (authorization) |value| .{ .override = value } else .omit,
                 .content_type = .{ .override = "application/json" },
                 .accept_encoding = .{ .override = "identity" },
             },
@@ -481,7 +482,7 @@ const testing = std.testing;
 const test_model: models.Entry = .{
     .name = "model",
     .id = "@cf/model",
-    .provider = .fake,
+    .provider = "fake",
     .levels = .init(.{ .off = "none", .low = "low", .medium = null, .high = "high", .max = "max" }),
     .max_output = 4096,
 };
@@ -744,11 +745,16 @@ test "the body names each level as the model's provider calls it" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    for (&models.entries) |*entry| {
-        for (std.enums.values(models.Level)) |level| {
-            const wire = entry.levels.get(level) orelse continue;
-            try testing.expectEqualStrings(wire, (try bodyOf(arena, entry, level)).get("reasoning_effort").?.string);
-        }
+    const entry: models.Entry = .{
+        .name = "m",
+        .id = "m",
+        .provider = "fake",
+        .levels = .init(.{ .off = "none", .low = "minimal", .medium = null, .high = "high", .max = "xhigh" }),
+        .max_output = 0,
+    };
+    for (std.enums.values(models.Level)) |level| {
+        const wire = entry.levels.get(level) orelse continue;
+        try testing.expectEqualStrings(wire, (try bodyOf(arena, &entry, level)).get("reasoning_effort").?.string);
     }
     try testing.expectEqualStrings("max", (try bodyOf(arena, &test_model, .max)).get("reasoning_effort").?.string);
 }
@@ -758,7 +764,7 @@ test "the body of a model without reasoning or without an output limit leaves th
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const plain: models.Entry = .{ .name = "plain", .id = "plain", .provider = .fake, .max_output = 0 };
+    const plain: models.Entry = .{ .name = "plain", .id = "plain", .provider = "fake", .max_output = 0 };
     const body = try bodyOf(arena, &plain, .off);
     try testing.expectEqualStrings("plain", body.get("model").?.string);
     try testing.expect(body.get("reasoning_effort") == null);
@@ -1030,6 +1036,24 @@ test "a streamed reply reaches the sink and the request carries the token and th
     try testing.expect(std.mem.startsWith(u8, request, "POST /chat HTTP/1.1\r\n"));
     try testing.expect(std.mem.indexOf(u8, request, "\r\nauthorization: Bearer secret\r\n") != null);
     try testing.expect(std.mem.endsWith(u8, request, "\"reasoning_effort\":\"none\",\"max_completion_tokens\":4096,\"messages\":[{\"role\":\"system\",\"content\":\"\"},{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[]}"));
+}
+
+test "a request without a token carries no authorization header" {
+    var server: TestServer = undefined;
+    try server.start(stream_head ++
+        \\data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}
+        \\
+        \\
+    , false);
+    defer server.deinit();
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    var abort: Abort = .{};
+    var diagnostics: Diagnostics = .{};
+
+    _ = try askWithin(&recorder, .{ .url = server.url(), .token = null }, &abort, &diagnostics);
+    try testing.expectEqualStrings("hi", recorder.text.items);
+    try testing.expectEqual(null, std.mem.indexOf(u8, try server.received(), "uthorization"));
 }
 
 test "the request carries the extra headers" {
