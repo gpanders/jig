@@ -34,7 +34,7 @@ pub const Agent = struct {
     providers: []const NamedProvider,
     system_prompt: []const u8,
     registry: *const Registry,
-    notices: []const []const u8,
+    notices: []const Notice,
     models: []const models.Entry,
     /// The level the user asked for. Only the owner uses it after the start.
     wanted_level: models.Level,
@@ -116,7 +116,7 @@ pub const Agent = struct {
         /// Makes `restart` possible.
         restart: ?Restart = null,
         /// What each UI that attaches must be told. Must outlive the agent.
-        notices: []const []const u8 = &.{},
+        notices: []const Notice = &.{},
     };
 
     /// How the program of the core takes the place of the core. `run` gets
@@ -267,7 +267,7 @@ pub const Agent = struct {
             self.runInner(prompt) catch |err| switch (err) {
                 error.OutOfMemory => self.sendNotice(.err, "out of memory"),
             };
-            self.registry.runEnd(self.notify());
+            self.registry.runEnd(self.notifier());
             self.events.putOneUncancelable(self.io, .done) catch unreachable;
         } else |_| {}
     }
@@ -290,14 +290,17 @@ pub const Agent = struct {
         self.send(.{ .notice = .{ .kind = kind, .text = copy } });
     }
 
-    /// Where a hook or a tool sends a line for the user.
-    fn notify(self: *Agent) tools.Notify {
+    /// Takes a line for the user from a hook, a tool or an extension, on any task.
+    pub fn notifier(self: *Agent) tools.Notify {
         return .{ .ctx = self, .send = noteError };
     }
 
-    fn noteError(ctx: *anyopaque, text: []const u8) void {
+    fn noteError(ctx: *anyopaque, level: tools.Notify.Level, text: []const u8) void {
         const self: *Agent = @ptrCast(@alignCast(ctx));
-        self.sendNotice(.err, text);
+        self.sendNotice(switch (level) {
+            .info => .info,
+            .err => .err,
+        }, text);
     }
 
     /// Takes the result of a write to the journal. After a write failed, the
@@ -339,7 +342,7 @@ pub const Agent = struct {
             // What a hook puts in the prompt lives until the request ends.
             var prompt_arena = std.heap.ArenaAllocator.init(self.gpa);
             defer prompt_arena.deinit();
-            const shown = self.registry.beforeRequest(prompt_arena.allocator(), .{ .system = self.system_prompt, .messages = self.history.items }, self.notify());
+            const shown = self.registry.beforeRequest(prompt_arena.allocator(), .{ .system = self.system_prompt, .messages = self.history.items }, self.notifier());
             const reply = self.providerOf(model).?.stream(
                 .{
                     .system = shown.system,
@@ -427,7 +430,7 @@ pub const Agent = struct {
                 var arena_state = std.heap.ArenaAllocator.init(self.gpa);
                 defer arena_state.deinit();
                 const result = self.registry.call(
-                    .{ .io = self.io, .environ = self.environ, .abort = &self.abort, .notify = self.notify() },
+                    .{ .io = self.io, .environ = self.environ, .abort = &self.abort, .notify = self.notifier() },
                     arena_state.allocator(),
                     call.name,
                     call.args_json,
@@ -543,7 +546,7 @@ const Owner = struct {
                         self.sendNotice(.err, std.fmt.bufPrint(&buffer, "cannot show the earlier conversation: {t}", .{err}) catch unreachable);
                     };
                 }
-                for (self.agent.notices) |text| self.sendNotice(.err, text);
+                for (self.agent.notices) |notice| self.sendNotice(notice.kind, notice.text);
             },
             .restart => {
                 // A new core cannot go on with a prompt that runs.
@@ -1235,7 +1238,7 @@ test "each UI that attaches gets the notices of the core after the response" {
     var script: Scripted = .init(&.{});
     defer script.deinit();
     var options = testOptions(&.{named(script.asProvider())});
-    options.notices = &.{ "first", "second" };
+    options.notices = &.{ .{ .kind = .err, .text = "first" }, .{ .kind = .info, .text = "second" } };
     const agent = try Agent.init(testing.allocator, testing.io, options);
     defer agent.deinit();
     try agent.start();
@@ -1250,6 +1253,7 @@ test "each UI that attaches gets the notices of the core after the response" {
         try testing.expectEqualStrings("first", log.events.items[1].notice.text);
         try testing.expectEqualStrings("second", log.events.items[2].notice.text);
         try testing.expectEqual(Notice.Kind.err, log.events.items[1].notice.kind);
+        try testing.expectEqual(Notice.Kind.info, log.events.items[2].notice.kind);
         try testing.expect(agent.sink().send(.{ .id = round * 2 + 1, .method = .{ .detach = log.sink() } }));
         try log.waitFor(.response, 2);
     }

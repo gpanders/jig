@@ -32,7 +32,9 @@ pub const Context = struct {
 /// Takes one line of text for the user. It copies what it keeps.
 pub const Notify = struct {
     ctx: *anyopaque,
-    send: *const fn (ctx: *anyopaque, text: []const u8) void,
+    send: *const fn (ctx: *anyopaque, level: Level, text: []const u8) void,
+
+    pub const Level = enum { info, err };
 };
 
 /// One call's outcome. `text` is what the model sees. `collapsed` and

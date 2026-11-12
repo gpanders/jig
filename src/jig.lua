@@ -1,0 +1,129 @@
+---@meta
+-- The `jig` table that init.lua uses. `jig --write-types` writes this file.
+
+---@class jig
+jig = {}
+
+---@class jig.ToolContext
+---@field previous? { execute: fun(args: table): string } The tool that this one took the place of. `execute` raises an error when that tool fails.
+
+---@class jig.Tool
+---@field name string A tool with the name of an earlier one takes its place.
+---@field description? string What the model reads about the tool.
+---@field parameters? table The JSON schema of the arguments.
+---@field execute fun(args: table, ctx: jig.ToolContext): string? Returns the text for the model. An error becomes a failed result.
+---@field render_call? fun(args: table): string How a UI shows the arguments of a call, on one line.
+---@field render_result? fun(text: string): string, string? How a UI shows a result while collapsed, and once expanded.
+
+---Adds a tool that the model can call.
+---@param tool jig.Tool
+function jig.tool(tool) end
+
+---@class jig.ToolCall
+---@field id string
+---@field name string
+---@field args_json string
+
+---@class jig.Message
+---@field role "user"|"assistant"|"tool_result"
+---@field text string
+---@field thinking? string Only for an assistant.
+---@field tool_calls? jig.ToolCall[] Only for an assistant.
+---@field call_id? string Only for a tool result.
+
+---@class jig.Prompt
+---@field system string
+---@field messages jig.Message[]
+
+---@class jig.Call
+---@field name string
+---@field args? table
+
+---@class jig.Result
+---@field text string
+---@field is_error boolean
+
+---Adds a hook. Hooks run in the order they were added.
+---
+---`before_request` can return a table with a new `system` or new `messages` for one request. The conversation does not change.
+---`tool_call` can return a reason, and then the call does not run.
+---`tool_result` can return a new text, or a table with `text` and `is_error`.
+---`run_end` runs when a prompt ended.
+---@overload fun(event: "before_request", hook: fun(prompt: jig.Prompt): { system?: string, messages?: jig.Message[] }?)
+---@overload fun(event: "tool_call", hook: fun(call: jig.Call): string?)
+---@overload fun(event: "tool_result", hook: fun(call: jig.Call, result: jig.Result): (string|{ text?: string, is_error?: boolean })?)
+---@overload fun(event: "run_end", hook: fun())
+---@param event "before_request"|"tool_call"|"tool_result"|"run_end"
+---@param hook function
+function jig.on(event, hook) end
+
+---Shows one line to the user.
+---@param text string
+---@param level? "info"|"error" The default is "info".
+function jig.notify(text, level) end
+
+---@class jig.Levels What the provider calls each reasoning level. A level that is left out is not supported.
+---@field off? string
+---@field low? string
+---@field medium? string
+---@field high? string
+---@field max? string
+
+---@class jig.Cost In USD per million tokens.
+---@field input? number
+---@field output? number
+---@field cache_read? number
+---@field cache_write? number
+
+---@class jig.Model
+---@field name string The short name that `--model` takes.
+---@field id string The name the provider knows the model by.
+---@field levels? jig.Levels
+---@field context_window? integer In tokens.
+---@field max_output? integer The most tokens one reply may hold.
+---@field cost? jig.Cost
+
+---@class jig.Provider
+---@field name string A provider with the name of an earlier one changes the fields that it gives.
+---@field shape? "chat_completions"
+---@field url? string `${NAME}` stands for the environment variable NAME.
+---@field token? string `${NAME}` stands for the environment variable NAME.
+---@field session_header? string The header that carries the id of the session.
+---@field headers? table<string, string> `${NAME}` in a value stands for the environment variable NAME.
+---@field models? jig.Model[]
+
+---Adds a provider, or changes one.
+---@param provider jig.Provider
+function jig.provider(provider) end
+
+---@class jig.ProviderModel: jig.Model
+---@field provider string The name of the provider that serves the model.
+
+---Adds a model to a provider. A model with the name of an earlier one takes its place.
+---@param model jig.ProviderModel
+function jig.model(model) end
+
+---Sets what a new session starts with.
+---@param defaults { model?: string, thinking?: "off"|"low"|"medium"|"high"|"max" }
+function jig.defaults(defaults) end
+
+jig.json = {}
+
+---JSON null in an array.
+---@type lightuserdata
+jig.json.null = nil
+
+---The JSON text of a value. An empty table is `{}`, unless `jig.json.array` marked it.
+---@param value any
+---@return string
+function jig.json.encode(value) end
+
+---The value of a JSON text. A null in an object is a missing field, and a null in an array is `jig.json.null`.
+---@param text string
+---@return any
+function jig.json.decode(text) end
+
+---Marks a table as an array, so that an empty one becomes `[]`. Without a table, makes a new one.
+---@param table? table
+---@return table
+function jig.json.array(table) end

@@ -113,6 +113,15 @@ pub const Config = struct {
     }
 };
 
+/// The directory of the user's config.
+pub fn dir(arena: Allocator, env: *const Environ.Map) error{ OutOfMemory, NoHome }![]const u8 {
+    if (env.get("XDG_CONFIG_HOME")) |home| if (home.len > 0) {
+        return std.fs.path.join(arena, &.{ home, "jig" });
+    };
+    const home = env.get("HOME") orelse return error.NoHome;
+    return std.fs.path.join(arena, &.{ home, ".config", "jig" });
+}
+
 /// The config from the built-in file and then from each of `more`, in
 /// order. A later provider with the name of an earlier one changes the
 /// fields that it gives, and a later model with the name of an earlier one
@@ -444,4 +453,19 @@ test "a variable is replaced wherever it is named, and text without one stays as
     try testing.expectEqualStrings("$A {A}", try expand(arena, "$A {A}", &fixture.env, &missing));
     try testing.expectError(error.NotSet, expand(arena, "${A}${B}", &fixture.env, &missing));
     try testing.expectEqualStrings("B", missing);
+}
+
+test "the config is in the XDG config directory, or below the home directory" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{.{ "HOME", "/home/u" }});
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try testing.expectEqualStrings("/home/u/.config/jig", try dir(arena, &fixture.env));
+    try fixture.env.put("XDG_CONFIG_HOME", "");
+    try testing.expectEqualStrings("/home/u/.config/jig", try dir(arena, &fixture.env));
+    try fixture.env.put("XDG_CONFIG_HOME", "/cfg");
+    try testing.expectEqualStrings("/cfg/jig", try dir(arena, &fixture.env));
+    _ = fixture.env.swapRemove("HOME");
+    _ = fixture.env.swapRemove("XDG_CONFIG_HOME");
+    try testing.expectError(error.NoHome, dir(arena, &fixture.env));
 }

@@ -31,6 +31,9 @@ pub const Hook = struct {
     tool_result: ?*const fn (ctx: ?*anyopaque, arena: Allocator, call: Call, result: *tools.Result) anyerror!void = null,
     /// A prompt ended, for any reason.
     run_end: ?*const fn (ctx: ?*anyopaque) anyerror!void = null,
+    /// Why the last function failed, for the notice. Without it, or when
+    /// it gives no text, the notice has the name of the error.
+    detail: ?*const fn (ctx: ?*anyopaque) []const u8 = null,
 };
 
 pub const Registry = struct {
@@ -118,8 +121,9 @@ pub const Registry = struct {
         const sink = notify orelse return;
         var buffer: [256]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&buffer);
-        writer.print("the hook {s} failed in " ++ function ++ ": {t}", .{ hook.name, err }) catch {};
-        sink.send(sink.ctx, writer.buffered());
+        const detail = if (hook.detail) |why| why(hook.ctx) else "";
+        writer.print("the hook {s} failed in " ++ function ++ ": {s}", .{ hook.name, if (detail.len > 0) detail else @errorName(err) }) catch {};
+        sink.send(sink.ctx, .err, writer.buffered());
     }
 
     /// Collects tools and hooks. Starts with the built-in tools. All it
@@ -178,7 +182,7 @@ const Notices = struct {
         return .{ .ctx = self, .send = send };
     }
 
-    fn send(ctx: *anyopaque, text: []const u8) void {
+    fn send(ctx: *anyopaque, _: tools.Notify.Level, text: []const u8) void {
         const self: *Notices = @ptrCast(@alignCast(ctx));
         self.texts.append(testing.allocator, testing.allocator.dupe(u8, text) catch return) catch return;
     }

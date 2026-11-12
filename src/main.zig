@@ -3,8 +3,10 @@ const std = @import("std");
 const agent = @import("agent.zig");
 const Child = @import("child.zig").Child;
 const config = @import("config.zig");
+const extension = @import("extension.zig");
 const models = @import("models.zig");
 const protocol = @import("protocol.zig");
+const Registry = @import("registry.zig").Registry;
 const providers = @import("providers.zig");
 const remote = @import("remote.zig");
 const sessions = @import("session.zig");
@@ -37,6 +39,11 @@ pub const Flags = struct {
     /// The id of the `restart` request that started this core. The core
     /// answers it.
     restarted: ?protocol.RequestId = null,
+    /// Do not run `init.lua`.
+    no_init: bool = false,
+    /// Write the definitions of the `jig` table for the Lua language
+    /// server to the config directory, and do nothing else.
+    write_types: bool = false,
 
     pub const Session = union(enum) {
         /// Start a session with a new file.
@@ -77,6 +84,10 @@ pub fn parseFlagsNaming(args: []const []const u8, unknown: *[]const u8) FlagErro
             flags.session = .none;
         } else if (std.mem.eql(u8, arg, "--embed")) {
             flags.embed = true;
+        } else if (std.mem.eql(u8, arg, "--no-init")) {
+            flags.no_init = true;
+        } else if (std.mem.eql(u8, arg, "--write-types")) {
+            flags.write_types = true;
         } else if (std.mem.eql(u8, arg, "--restarted")) {
             // Only a core gives this flag to the core after it, so a bad value is ignored.
             flags.restarted = std.fmt.parseInt(protocol.RequestId, value orelse "", 10) catch null;
@@ -216,12 +227,33 @@ pub fn main(init: std.process.Init) !void {
         else => fail("{s}", .{explain(err)}),
     };
 
-    var loaded = try config.build(arena, &.{}, init.environ_map);
+    const config_dir: ?[]const u8 = config.dir(arena, init.environ_map) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NoHome => null,
+    };
+    if (flags.write_types) {
+        const dir = config_dir orelse fail("cannot find the config directory: HOME is not set", .{});
+        const path = try std.fs.path.join(arena, &.{ dir, types_path });
+        writeTypes(io, path) catch |err| fail("cannot write {s}: {t}", .{ path, err });
+        var buffer: [256]u8 = undefined;
+        var out = std.Io.File.stdout().writerStreaming(io, &buffer);
+        try out.interface.print("{s}\n", .{path});
+        try out.interface.flush();
+        return;
+    }
+    const init_path: ?[]const u8 = if (config_dir != null and !flags.no_init) try std.fs.path.join(arena, &.{ config_dir.?, "init.lua" }) else null;
+    const init_source: ?[]const u8 = if (init_path) |path| std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(16 * 1024 * 1024)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FileNotFound => null,
+        else => fail("cannot read {s}: {t}", .{ path, err }),
+    } else null;
 
     if (!flags.embed) {
         // An error shows here, before the screen changes. The model of an
-        // earlier session is known only to the core.
-        if (flags.session == .new or flags.session == .none) {
+        // earlier session is known only to the core, and so is what
+        // `init.lua` adds, because only the core runs it.
+        if (init_source == null and (flags.session == .new or flags.session == .none)) {
+            var loaded = try config.build(arena, &.{}, init.environ_map);
             const name = flags.model orelse loaded.model;
             const entries = try entriesFor(arena, &loaded, name);
             _ = startModel(&loaded, entries, name) catch |err| fail("{s}", .{try explainStart(arena, &loaded, entries, name, err)});
@@ -232,8 +264,27 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    var notices: std.ArrayList([]const u8) = .empty;
-    try notices.appendSlice(arena, loaded.notices);
+    // The VM starts only for a user who has an `init.lua`.
+    var builder: Registry.Builder = try .init(arena);
+    var host: ?*extension.Host = null;
+    defer if (host) |lua_host| lua_host.destroy();
+    if (init_source) |source| {
+        const lua_host = try extension.Host.create(gpa, io, &builder, .{});
+        host = lua_host;
+        try lua_host.setModuleDir(config_dir.?);
+        try lua_host.loadSource(source, "@init.lua");
+    }
+    const registry = builder.registry();
+
+    var loaded = try config.build(arena, if (host) |lua_host| lua_host.files.items else &.{}, init.environ_map);
+    var notices: std.ArrayList(protocol.core.Notice) = .empty;
+    if (host) |lua_host| for (lua_host.notices.items) |notice| {
+        try notices.append(arena, .{ .kind = switch (notice.level) {
+            .info => .info,
+            .err => .err,
+        }, .text = notice.text });
+    };
+    for (loaded.notices) |text| try notices.append(arena, .{ .kind = .err, .text = text });
 
     var journal: sessions.Journal = undefined;
     var earlier: ?sessions.Loaded = null;
@@ -273,7 +324,7 @@ pub fn main(init: std.process.Init) !void {
             if (models.indexOf(loaded.models, selection.model) != null or std.mem.eql(u8, selection.model, fake_model.name)) {
                 name = try arena.dupe(u8, selection.model);
             } else {
-                try notices.append(arena, try std.fmt.allocPrint(arena, "the model {s} of the session is not known; using {s}", .{ selection.model, name }));
+                try notices.append(arena, .{ .kind = .err, .text = try std.fmt.allocPrint(arena, "the model {s} of the session is not known; using {s}", .{ selection.model, name }) });
             }
             gpa.free(selection.model);
         }
@@ -334,6 +385,8 @@ pub fn main(init: std.process.Init) !void {
         .model = model,
         .level = level,
         .providers = table.items,
+        .registry = &registry,
+        .host = host,
         .notices = notices.items,
         .cwd = cwd,
         .system = prompt,
@@ -343,6 +396,15 @@ pub fn main(init: std.process.Init) !void {
         .usage = if (earlier) |earlier_session| earlier_session.usage else .{},
         .cost = if (earlier) |earlier_session| earlier_session.cost else 0,
     });
+}
+
+/// Where the definitions for the Lua language server go, below the config
+/// directory. The server reads every file of the directory that it works in.
+const types_path = "types/jig.lua";
+
+fn writeTypes(io: std.Io, path: []const u8) !void {
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(path).?);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = extension.types });
 }
 
 /// Puts the program at the path of this executable in the place of this
@@ -377,7 +439,10 @@ const Core = struct {
     model: usize,
     level: models.Level,
     providers: []const agent.Agent.NamedProvider,
-    notices: []const []const u8,
+    registry: *const Registry,
+    /// The Lua of the user, when there is an `init.lua`.
+    host: ?*extension.Host,
+    notices: []const protocol.core.Notice,
     cwd: []const u8,
     system: []const u8,
     session_id: []const u8,
@@ -394,6 +459,7 @@ fn runCore(init: std.process.Init, options: Core) !void {
         .environ = init.minimal.environ,
         .providers = options.providers,
         .system_prompt = options.system,
+        .registry = options.registry,
         .models = options.models,
         .model = options.model,
         .level = options.level,
@@ -407,6 +473,10 @@ fn runCore(init: std.process.Init, options: Core) !void {
         .notices = options.notices,
     });
     defer core.deinit();
+    if (options.host) |host| {
+        host.sink = core.notifier();
+        host.abort = &core.abort;
+    }
 
     var in_buffer: [4096]u8 = undefined;
     var out_buffer: [4096]u8 = undefined;
@@ -481,6 +551,8 @@ test {
     _ = @import("config.zig");
     _ = @import("content.zig");
     _ = @import("editor.zig");
+    _ = @import("extension.zig");
+    _ = @import("lua.zig");
     _ = @import("models.zig");
     _ = @import("protocol.zig");
     _ = @import("provider.zig");
@@ -537,6 +609,12 @@ test "the session flags pick a new session, none, the one used last or one by it
     try testing.expectError(error.MissingSession, parseFlags(&.{ "jig", "--session" }));
     try testing.expectEqual(null, (try parseFlags(&.{"jig"})).model);
     try testing.expectEqual(null, (try parseFlags(&.{"jig"})).level);
+}
+
+test "the flags for init.lua and for the type definitions are known" {
+    try testing.expect(!(try parseFlags(&.{"jig"})).no_init);
+    try testing.expect((try parseFlags(&.{ "jig", "--no-init" })).no_init);
+    try testing.expect((try parseFlags(&.{ "jig", "--write-types" })).write_types);
 }
 
 test "-c is a short form of --continue" {

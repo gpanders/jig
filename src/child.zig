@@ -470,3 +470,75 @@ test "a core that restarts before the first prompt keeps the model that it start
         try messages.waitFor(.agent_end, 1);
     }
 }
+
+test "the built jig runs init.lua: its defaults, its notices and its hooks work, and --no-init skips it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    const exe = try builtJig();
+    defer testing.allocator.free(exe);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "jig/lua");
+    try tmp.dir.writeFile(io, .{ .sub_path = "jig/lua/words.lua", .data = "return { ended = 'the run ended' }" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
+        \\local words = require("words")
+        \\jig.defaults { model = "fake" }
+        \\jig.notify("loaded")
+        \\jig.on("run_end", function() jig.notify(words.ended) end)
+        \\jig.on("tool_call", function(call) return "no " .. call.name end)
+        \\error("the rest is skipped")
+    });
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var environ = try testing.environ.createMap(arena);
+    try environ.put("XDG_CONFIG_HOME", buffer[0..try tmp.dir.realPath(io, &buffer)]);
+    try environ.put("CLOUDFLARE_ACCOUNT_ID", "a");
+    try environ.put("CLOUDFLARE_API_TOKEN", "t");
+
+    {
+        var messages: Messages = .{};
+        defer messages.deinit();
+        var ending: Ending = .{};
+        defer ending.deinit();
+        const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session" }, &environ, messages.sink(), ending.sink());
+        defer child.stop();
+        const core = child.sink();
+
+        try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
+        try messages.waitFor(.notice, 2);
+        try testing.expectEqualStrings("fake", messages.events.items[0].response.result.attached.model);
+        try testing.expectEqualStrings("loaded", messages.events.items[1].notice.text);
+        try testing.expectEqual(.info, messages.events.items[1].notice.kind);
+        try testing.expectEqualStrings("init.lua:6: the rest is skipped", messages.events.items[2].notice.text);
+
+        try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "tools") } }));
+        try messages.waitFor(.agent_end, 1);
+        messages.collect();
+        // The hook blocks every call, so the script of the fake model writes no file here.
+        var blocked: usize = 0;
+        var ended = false;
+        for (messages.events.items) |event| switch (event) {
+            .tool_result => |result| {
+                try testing.expect(result.is_error);
+                blocked += 1;
+            },
+            .notice => |notice| ended = ended or std.mem.eql(u8, notice.text, "the run ended"),
+            else => {},
+        };
+        try testing.expect(blocked >= 1);
+        try testing.expect(ended);
+    }
+
+    var messages: Messages = .{};
+    defer messages.deinit();
+    var ending: Ending = .{};
+    defer ending.deinit();
+    const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session", "--no-init", "--model", "fake" }, &environ, messages.sink(), ending.sink());
+    defer child.stop();
+    try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
+    try testing.expect(child.sink().send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
+    try messages.waitFor(.agent_end, 1);
+    try testing.expectEqual(0, messages.count(.notice));
+}
