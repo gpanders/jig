@@ -430,6 +430,7 @@ pub const Tui = struct {
                 self.view.cwd = session.cwd;
             },
             .already_attached => return error.AlreadyAttached,
+            .incompatible => return error.IncompatibleCore,
             .unknown_model => {},
             .queued => self.queued.append(self.gpa, sent.prompt.?) catch |err| {
                 self.gpa.free(sent.prompt.?);
@@ -447,7 +448,7 @@ pub const Tui = struct {
     /// Asks `core` to send its messages to `sink()`.
     pub fn attach(self: *Tui, core: protocol.Sink(protocol.ui.Request)) !void {
         self.core = core;
-        if (!self.request(.{ .attach = self.sink() }, null)) {
+        if (!self.request(.{ .attach = .{ .sink = self.sink() } }, null)) {
             return error.CoreStopped;
         }
         self.attached = true;

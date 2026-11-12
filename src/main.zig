@@ -162,6 +162,7 @@ test {
     _ = @import("view/testing.zig");
     _ = @import("view/tool.zig");
     _ = @import("view/transcript.zig");
+    _ = @import("wire.zig");
 }
 
 const testing = std.testing;

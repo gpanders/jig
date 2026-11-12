@@ -6,6 +6,9 @@ const std = @import("std");
 /// Picked by the UI. The response to a request carries the same id.
 pub const RequestId = u32;
 
+/// The version of this protocol. A core and a UI must have the same one.
+pub const version: u32 = 1;
+
 /// How many requests the core holds before it reads them. A UI keeps at most
 /// `inbox_capacity - 1` requests without a response, so a request is never
 /// refused for room and `detach` always fits.
@@ -69,6 +72,8 @@ pub const core = struct {
             attached: Session,
             /// To `attach`: another UI is attached.
             already_attached,
+            /// To `attach`: the UI has another protocol version than the core.
+            incompatible,
             /// To `submit`: the prompt waits to run, after the prompts queued
             /// before it.
             queued,
@@ -112,7 +117,7 @@ pub const core = struct {
             switch (self) {
                 .response => |response| switch (response.result) {
                     .attached => |session| session.deinit(gpa),
-                    .already_attached, .queued, .refused, .unknown_model, .ok => {},
+                    .already_attached, .incompatible, .queued, .refused, .unknown_model, .ok => {},
                 },
                 .text_delta => |text| gpa.free(text),
                 .thinking_delta => |text| gpa.free(text),
@@ -141,8 +146,9 @@ pub const ui = struct {
         method: Method,
 
         pub const Method = union(enum) {
-            /// The core sends its messages to this sink from now on.
-            attach: Sink(core.Message),
+            /// The core sends its messages to `sink` from now on. `version`
+            /// is the protocol version of the UI.
+            attach: struct { sink: Sink(core.Message), version: u32 = version },
             /// Answered on this sink. When it is the attached sink, the response is
             /// the last message the core sends to it.
             detach: Sink(core.Message),

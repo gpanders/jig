@@ -415,7 +415,7 @@ const Owner = struct {
     fn handle(self: *Owner, request: Request) void {
         const id = request.id;
         switch (request.method) {
-            .attach => |ui| self.attach(id, ui),
+            .attach => |ui| self.attach(id, ui.sink, ui.version),
             .detach => |ui| self.detach(id, ui),
             .submit => |prompt| self.submit(id, prompt),
             .interrupt => {
@@ -482,7 +482,11 @@ const Owner = struct {
         self.send(.{ .selection = .{ .model = model, .level = if (models.reasons(entry)) selected.level else null } });
     }
 
-    fn attach(self: *Owner, id: protocol.RequestId, ui: UiSink) void {
+    fn attach(self: *Owner, id: protocol.RequestId, ui: UiSink, version: u32) void {
+        if (version != protocol.version) {
+            _ = ui.send(.{ .response = .{ .id = id, .result = .incompatible } });
+            return;
+        }
         if (self.ui != null) {
             _ = ui.send(.{ .response = .{ .id = id, .result = .already_attached } });
             return;
@@ -719,7 +723,7 @@ const Harness = struct {
         options.level = level;
         self.agent = try Agent.init(testing.allocator, testing.io, options);
         try self.agent.start();
-        try self.send(.{ .attach = self.log.sink() });
+        try self.send(.{ .attach = .{ .sink = self.log.sink() } });
         // The attach response is the first message; its own test checks it.
         try self.log.waitFor(.response, 1);
         for (self.log.events.items) |event| event.deinit(testing.allocator);
@@ -888,7 +892,7 @@ test "attach answers with the model and the working directory" {
     defer agent.deinit();
     try agent.start();
 
-    try testing.expect(agent.sink().send(.{ .id = 7, .method = .{ .attach = log.sink() } }));
+    try testing.expect(agent.sink().send(.{ .id = 7, .method = .{ .attach = .{ .sink = log.sink() } } }));
 
     try log.waitFor(.response, 1);
     const response = log.events.items[0].response;
@@ -896,6 +900,24 @@ test "attach answers with the model and the working directory" {
     try testing.expectEqualStrings("model", response.result.attached.model);
     try testing.expectEqual(null, response.result.attached.level);
     try testing.expectEqualStrings("/work", response.result.attached.cwd);
+}
+
+test "an attach with another protocol version is answered incompatible and does not attach" {
+    var log: EventLog = .{};
+    defer log.deinit();
+    var script: Scripted = .init(&.{});
+    defer script.deinit();
+    const agent = try Agent.init(testing.allocator, testing.io, testOptions(script.asProvider()));
+    defer agent.deinit();
+    try agent.start();
+
+    try testing.expect(agent.sink().send(.{ .id = 3, .method = .{ .attach = .{ .sink = log.sink(), .version = protocol.version + 1 } } }));
+    try log.waitFor(.response, 1);
+    try testing.expectEqual(protocol.core.Response{ .id = 3, .result = .incompatible }, log.events.items[0].response);
+
+    try testing.expect(agent.sink().send(.{ .id = 4, .method = .{ .attach = .{ .sink = log.sink() } } }));
+    try log.waitFor(.response, 2);
+    try testing.expectEqualStrings("model", log.events.items[1].response.result.attached.model);
 }
 
 test "a second attach is answered on its own sink and leaves the first UI attached" {
@@ -907,7 +929,7 @@ test "a second attach is answered on its own sink and leaves the first UI attach
     var second: EventLog = .{};
     defer second.deinit();
 
-    try harness.send(.{ .attach = second.sink() });
+    try harness.send(.{ .attach = .{ .sink = second.sink() } });
     try second.waitFor(.response, 1);
     try harness.run("ping");
 
@@ -931,7 +953,7 @@ test "the detach response is the last message to the sink, and the running promp
     try harness.log.waitFor(.response, 2);
     var next: EventLog = .{};
     defer next.deinit();
-    try harness.send(.{ .attach = next.sink() });
+    try harness.send(.{ .attach = .{ .sink = next.sink() } });
     try next.waitFor(.response, 1);
     harness.script.release();
     try next.waitFor(.agent_end, 1);
@@ -1438,7 +1460,7 @@ test "attach answers with the reasoning level of a model that reasons" {
 
     try harness.send(.{ .detach = harness.log.sink() });
     try harness.log.waitFor(.response, 1);
-    try harness.send(.{ .attach = log.sink() });
+    try harness.send(.{ .attach = .{ .sink = log.sink() } });
     try log.waitFor(.response, 1);
 
     const session = log.events.items[0].response.result.attached;
