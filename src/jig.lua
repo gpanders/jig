@@ -12,6 +12,7 @@ jig = {}
 ---@class jig.Tool
 ---@field name string A tool with the name of an earlier one takes its place.
 ---@field description? string What the model reads about the tool.
+---@field prompt? string Guidelines for the model, in Markdown, that the system prompt holds while the tool is registered.
 ---@field parameters? table The JSON schema of the arguments.
 ---@field execute fun(args: table, ctx: jig.ToolContext): string? Returns the text for the model. An error becomes a failed result.
 ---@field render_call? fun(args: table, ctx: { cwd: string }): string How a UI shows the arguments of a call, after the name of the tool. `ctx.cwd` is the working directory of the session.
@@ -58,6 +59,11 @@ function jig.tool(tool) end
 ---@param event "before_request"|"tool_call"|"tool_result"|"run_end"
 ---@param hook function
 function jig.on(event, hook) end
+
+---Adds a section to the system prompt, after the guidelines of the tools.
+---Sections keep the order of the calls.
+---@param text string Markdown.
+function jig.prompt(text) end
 
 ---Shows one line to the user.
 ---@param text string

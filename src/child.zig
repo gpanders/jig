@@ -646,7 +646,7 @@ test "zig build installs the Lua type definitions below the prefix of jig" {
     try testing.expectEqualStrings(@import("extension.zig").types, installed);
 }
 
-test "the built jig has no sandbox unless init.lua turns it on" {
+test "the built jig has no sandbox unless init.lua turns it on, and its prompt holds the guidelines and sections" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -659,8 +659,16 @@ test "the built jig has no sandbox unless init.lua turns it on" {
     try tmp.dir.createDirPath(io, "jig");
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
         \\jig.defaults { model = "fake" }
+        \\jig.prompt("Rules of the project.")
         \\jig.on("before_request", function(prompt)
         \\  jig.notify(prompt.system:find("sandbox", 1, true) and "sandbox" or "none")
+        \\  local parts = { "\n# Tools\n", "\n## bash\n", "Rules of the project.", "\nWorking directory: " }
+        \\  local last = 0
+        \\  for _, part in ipairs(parts) do
+        \\    local at = prompt.system:find(part, 1, true)
+        \\    if not at or at < last then jig.notify("missing or out of order: " .. part) end
+        \\    last = at or last
+        \\  end
         \\end)
     });
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -684,6 +692,7 @@ test "the built jig has no sandbox unless init.lua turns it on" {
     for (messages.events.items) |event| switch (event) {
         .notice => |notice| {
             if (std.mem.eql(u8, notice.text, "sandbox") or std.mem.eql(u8, notice.text, "none")) told = notice.text;
+            try testing.expect(!std.mem.startsWith(u8, notice.text, "missing or out of order"));
             try testing.expect(std.mem.indexOf(u8, notice.text, "no sandbox for commands") == null);
         },
         else => {},

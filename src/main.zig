@@ -11,6 +11,7 @@ const providers = @import("providers.zig");
 const remote = @import("remote.zig");
 const sessions = @import("session.zig");
 const sandbox = @import("sandbox.zig");
+const system_prompt = @import("prompt.zig");
 const tui = @import("tui.zig");
 const vaxis = @import("vaxis");
 
@@ -197,14 +198,6 @@ pub fn coreArgs(arena: std.mem.Allocator, exe: []const u8, args: []const []const
     return out.items;
 }
 
-pub const system_prompt =
-    \\You are a coding assistant running in a terminal harness. Use the tools to
-    \\read, write and edit files and to run commands. Read a file before you edit
-    \\it. Paths are relative to the working directory. bash needs cwd and timeout.
-    \\Be concise.
-    \\
-;
-
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
@@ -346,9 +339,12 @@ pub fn main(init: std.process.Init) !void {
         .environ = init.environ_map,
         .specs = if (host) |lua_host| lua_host.sandbox.items else &.{},
     }, &notices);
-    const limits_text = if (limits) |found| try found.policy.describe(arena) else "";
-    const prompt = try std.fmt.allocPrint(gpa, "{s}Working directory: {s}\n\n{s}", .{ system_prompt, cwd, limits_text });
-    defer gpa.free(prompt);
+    const prompt = try system_prompt.build(arena, .{
+        .tools = registry.tools,
+        .sections = if (host) |lua_host| lua_host.prompt_sections.items else &.{},
+        .sandbox = if (limits) |found| try found.policy.describe(arena) else "",
+        .cwd = cwd,
+    });
     var replacer: Replacer = .{ .io = io, .arena = arena, .exe = exe, .args = args, .session_id = session_id };
 
     // Requests with the same id reach the instance that holds the prompt
@@ -599,6 +595,7 @@ test {
     _ = @import("tools.zig");
     _ = @import("transcript.zig");
     _ = @import("markdown.zig");
+    _ = @import("prompt.zig");
     _ = @import("view/markdown.zig");
     _ = @import("tui.zig");
     _ = @import("view/block.zig");

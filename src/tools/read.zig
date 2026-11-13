@@ -13,6 +13,11 @@ pub const definition = .{
     \\cannot fit in one call is cut. A missing, unreadable or binary file gives
     \\<file path="PATH" error="MESSAGE"/> and the other files are still returned.
     ,
+    .prompt =
+    \\- Read a file before you change it, so that you know what is there.
+    \\- Read the files you need together in one call.
+    \\- For a large file, read the lines you need with start and end.
+    ,
     .Args = Args,
     .execute = execute,
 };

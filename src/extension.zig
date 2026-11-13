@@ -28,6 +28,7 @@ pub const functions = .{
     .{ "model", addModel },
     .{ "defaults", setDefaults },
     .{ "sandbox", addSandbox },
+    .{ "prompt", addPrompt },
 };
 
 /// The functions of the `jig.json` table.
@@ -58,6 +59,8 @@ pub const Host = struct {
     /// The providers, the models and the defaults that Lua code gave, in
     /// the order of the calls.
     files: std.ArrayList(config.File) = .empty,
+    /// The sections that Lua code added to the system prompt, in order.
+    prompt_sections: std.ArrayList([]const u8) = .empty,
     /// What Lua code added to the sandbox policy, in the order of the calls.
     sandbox: std.ArrayList(sandbox.Spec) = .empty,
     /// What Lua code and failed loads told the user before `sink` was set.
@@ -250,6 +253,7 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
 
     const name = stringField(state, arena, 1, who, "name", true).?;
     const description = stringField(state, arena, 1, who, "description", false) orelse "";
+    const guidelines = stringField(state, arena, 1, who, "prompt", false) orelse "";
     const parameters = parameters: {
         const kind = c.lua_getfield(state, 1, "parameters");
         defer c.lua_settop(state, -2);
@@ -272,6 +276,7 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         .name = name,
         .description = description,
         .parameters_json = parameters,
+        .prompt = guidelines,
         .ctx = kept,
         .execute = runTool,
         .render_call = if (kept.render_call != null) showCall else null,
@@ -816,6 +821,17 @@ fn setDefaults(state_or_null: ?State) callconv(.c) c_int {
     return 0;
 }
 
+fn addPrompt(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    if (c.lua_type(state, 1) != c.LUA_TSTRING) {
+        lua.raise(state, "jig.prompt: the section must be a string", .{});
+    }
+    const text = host.kept.allocator().dupe(u8, lua.string(state, 1).?) catch outOfMemory(state);
+    host.prompt_sections.append(host.kept.allocator(), text) catch outOfMemory(state);
+    return 0;
+}
+
 fn addSandbox(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
@@ -1356,6 +1372,24 @@ test "jig.sandbox gives the policy its rules, and each call adds to them" {
     try t.load("jig.sandbox { writes = {} }");
     try testing.expectEqualStrings("init.lua:1: jig.sandbox: unknown field writes", t.lastNotice());
     try testing.expectEqual(2, t.host.sandbox.items.len);
+}
+
+test "jig.prompt adds sections to the system prompt in order, and a Lua tool can have guidelines" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.loadClean(
+        \\jig.prompt("# Project\n\nKeep it small.")
+        \\jig.tool { name = "lookup", prompt = "Look a word up before you use it.", execute = function() return "" end }
+        \\jig.prompt("Answer in English.")
+    );
+    try testing.expectEqual(2, t.host.prompt_sections.items.len);
+    try testing.expectEqualStrings("# Project\n\nKeep it small.", t.host.prompt_sections.items[0]);
+    try testing.expectEqualStrings("Answer in English.", t.host.prompt_sections.items[1]);
+    try testing.expectEqualStrings("Look a word up before you use it.", t.builder.registry().find("lookup").?.prompt);
+
+    try t.load("jig.prompt(5)");
+    try testing.expect(std.mem.indexOf(u8, t.lastNotice(), "jig.prompt") != null);
 }
 
 test "init.lua loads from a file and requires a module from the lua directory beside it" {

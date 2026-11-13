@@ -14,6 +14,12 @@ pub const definition = .{
     \\output, then a status line with the exit code and elapsed time. A non-zero
     \\exit code is a normal result, not an error.
     ,
+    .prompt =
+    \\- Use bash for commands: build, test, search, git. Give the directory in cwd.
+    \\- Give a timeout that fits the command; a long build needs more than a quick search.
+    \\- Only the end of a long output comes back, so filter it, for example with grep or tail.
+    \\- A non-zero exit code is a result to read, not a failure of the call.
+    ,
     .Args = Args,
     .execute = execute,
 };
