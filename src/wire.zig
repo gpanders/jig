@@ -237,7 +237,9 @@ fn discard(_: *anyopaque, _: Message) bool {
     return false;
 }
 
-const test_channel: protocol.Sink(Message) = .{ .ctx = undefined, .sendFn = discard };
+var channel_target: u8 = 0;
+// A real address, because the tests compare sinks by their context.
+const test_channel: protocol.Sink(Message) = .{ .ctx = &channel_target, .sendFn = discard };
 
 const tricky = "say \"hi\"\n\ttab \\ back, \u{597d} and \u{1F600}";
 
