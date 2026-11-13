@@ -1,7 +1,9 @@
 -- A sandbox to start from. Jig has no sandbox until init.lua calls
--- jig.sandbox, and adds no rule of its own: every rule is here.
+-- jig.sandbox. Then it adds only what commands cannot work without: writes
+-- to /dev/null, and the variables PATH, HOME and TMPDIR. Every other rule
+-- is here.
 
-local writable = { ".", "/tmp", "/private/tmp", "/var/tmp", "/dev" }
+local writable = { ".", "/tmp", "/private/tmp", "/var/tmp" }
 local tmpdir = os.getenv("TMPDIR")
 if tmpdir then writable[#writable + 1] = tmpdir end
 
@@ -19,6 +21,18 @@ jig.sandbox {
   -- also stops a rename of each directory above it.
   write = { allow = writable, deny = closed },
   read = { deny = { "~/.ssh", "~/.aws" } },
-  -- Commands do not see the keys that jig uses to reach the model.
-  env = { hide = { "CLOUDFLARE_API_TOKEN", "*_SECRET*" } },
+  -- A command gets only these variables, so a key in your environment,
+  -- such as the one jig uses to reach the model, stays out of it.
+  env = {
+    allow = {
+      "COLORTERM", "COMMAND_MODE", "CPATH", "EDITOR", "LANG",
+      "LD_LIBRARY_PATH", "LIBRARY_PATH", "LOGNAME", "MANPATH", "NODE_PATH",
+      "NO_COLOR", "PKG_CONFIG_PATH", "SHELL", "TERM", "TERMINFO",
+      "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "USER", "VIRTUAL_ENV",
+      "VISUAL", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_DIRS",
+      "XDG_DATA_HOME", "XDG_STATE_HOME",
+      "LC_ALL", "LC_COLLATE", "LC_CTYPE", "LC_MESSAGES", "LC_MONETARY",
+      "LC_NUMERIC", "LC_TIME",
+    },
+  },
 }

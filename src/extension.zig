@@ -1391,7 +1391,7 @@ test "jig.sandbox gives the policy its rules, and each call adds to them" {
     defer t.deinit();
     try t.loadClean(
         \\jig.sandbox { write = { allow = { "~/.cache/zig", "out" }, deny = { ".git/hooks" } }, network = "none" }
-        \\jig.sandbox { read = { deny = { "~/.ssh" } }, env = { hide = { "AWS_*" }, show = { "AWS_REGION" } },  }
+        \\jig.sandbox { read = { deny = { "~/.ssh" } }, env = { allow = { "PATH", "AWS_*" } } }
     );
     const specs = t.host.sandbox.items;
     try testing.expectEqual(2, specs.len);
@@ -1401,8 +1401,8 @@ test "jig.sandbox gives the policy its rules, and each call adds to them" {
     try testing.expectEqual(.none, specs[0].network.?);
     try testing.expectEqual(null, specs[1].network);
     try testing.expectEqualStrings("~/.ssh", specs[1].read.deny[0]);
-    try testing.expectEqualStrings("AWS_*", specs[1].env.hide[0]);
-    try testing.expectEqualStrings("AWS_REGION", specs[1].env.show[0]);
+    try testing.expectEqualStrings("PATH", specs[1].env.allow[0]);
+    try testing.expectEqualStrings("AWS_*", specs[1].env.allow[1]);
 
     try t.load("jig.sandbox { network = 'maybe' }");
     try testing.expectEqualStrings("init.lua:1: jig.sandbox: a field has a value of the wrong type (InvalidEnumTag)", t.lastNotice());

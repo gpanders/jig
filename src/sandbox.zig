@@ -30,8 +30,8 @@ pub const Spec = struct {
     };
 
     pub const Env = struct {
-        hide: []const []const u8 = &.{},
-        show: []const []const u8 = &.{},
+        /// The names of the variables that a command gets, with `*`.
+        allow: []const []const u8 = &.{},
     };
 };
 
@@ -46,8 +46,8 @@ pub const Policy = struct {
     read: []const Rule = &.{},
     write: []const Rule = &.{},
     network: Network = .open,
-    hide: []const []const u8 = &.{},
-    show: []const []const u8 = &.{},
+    /// The names of the variables that a command gets, with `*`.
+    env: []const []const u8 = &.{},
 
     /// Whether the policy allows `access` to the resolved path `path`.
     pub fn allows(self: *const Policy, access: Access, path: []const u8) bool {
@@ -60,17 +60,10 @@ pub const Policy = struct {
         return allowed;
     }
 
-    /// Whether a command does not get the environment variable `name`.
-    pub fn hides(self: *const Policy, name: []const u8) bool {
-        for (self.show) |pattern| {
-            if (glob(pattern, name)) {
-                return false;
-            }
-        }
-        for (self.hide) |pattern| {
-            if (glob(pattern, name)) {
-                return true;
-            }
+    /// Whether a command gets the environment variable `name`.
+    pub fn passes(self: *const Policy, name: []const u8) bool {
+        for (self.env) |pattern| {
+            if (glob(pattern, name)) return true;
         }
         return false;
     }
@@ -175,11 +168,11 @@ pub fn enter(profile: [:0]const u8, detail: *[]const u8) error{ Unsupported, Ref
     }
 }
 
-/// The environment of a command: `env` without the variables that the policy hides.
+/// The environment of a command: the variables of `env` that the policy lets through.
 pub fn environ(arena: Allocator, env: *const std.process.Environ.Map, policy: *const Policy) Allocator.Error!std.process.Environ {
     var shown: std.process.Environ.Map = .init(arena);
     for (env.keys(), env.values()) |name, value| {
-        if (!policy.hides(name)) {
+        if (policy.passes(name)) {
             try shown.put(name, value);
         }
     }
@@ -215,8 +208,15 @@ fn readProfile(io: Io, arena: Allocator) ![:0]const u8 {
     return arena.dupeSentinel(u8, text, 0);
 }
 
-/// Makes the policy from `specs`, in order. A pattern that jig cannot use
-/// adds a line to `problems` and is left out.
+/// What every sandbox has, before the specs of the user: what a shell and
+/// most programs cannot work without. A rule of the user can still close it.
+pub const essential: Spec = .{
+    .write = .{ .allow = &.{"/dev/null"} },
+    .env = .{ .allow = &.{ "PATH", "HOME", "TMPDIR" } },
+};
+
+/// Makes the policy from `essential` and then `specs`, in order. A pattern
+/// that jig cannot use adds a line to `problems` and is left out.
 pub fn build(
     io: Io,
     arena: Allocator,
@@ -226,21 +226,19 @@ pub fn build(
 ) Allocator.Error!Policy {
     var read: std.ArrayList(Rule) = .empty;
     var write: std.ArrayList(Rule) = .empty;
-    var hide: std.ArrayList([]const u8) = .empty;
-    var show: std.ArrayList([]const u8) = .empty;
+    var env: std.ArrayList([]const u8) = .empty;
     var network: Network = .open;
-    for (specs) |spec| {
+    for ([_][]const Spec{ &.{essential}, specs }) |list| for (list) |spec| {
         try addRules(io, arena, &read, spec.read.allow, .allow, places, problems);
         try addRules(io, arena, &read, spec.read.deny, .deny, places, problems);
         try addRules(io, arena, &write, spec.write.allow, .allow, places, problems);
         try addRules(io, arena, &write, spec.write.deny, .deny, places, problems);
-        try hide.appendSlice(arena, spec.env.hide);
-        try show.appendSlice(arena, spec.env.show);
+        try env.appendSlice(arena, spec.env.allow);
         network = spec.network orelse network;
-    }
+    };
     std.mem.sort(Rule, read.items, {}, weaker);
     std.mem.sort(Rule, write.items, {}, weaker);
-    return .{ .read = read.items, .write = write.items, .network = network, .hide = hide.items, .show = show.items };
+    return .{ .read = read.items, .write = write.items, .network = network, .env = env.items };
 }
 
 fn addRules(
@@ -606,7 +604,8 @@ test "a pattern that cannot be used is reported and left out" {
     defer fixture.deinit();
 
     const policy = try build(testing.io, fixture.arena(), &.{.{ .write = .{ .allow = &.{ "", "a\"b", "~/x", "ok" } } }}, .{ .cwd = fixture.root }, &fixture.problems);
-    try testing.expectEqual(1, policy.write.len);
+    // The rule of `essential`, and "ok".
+    try testing.expectEqual(2, policy.write.len);
     try testing.expectEqual(3, fixture.problems.items.len);
     try testing.expectEqualStrings("the sandbox pattern  is not used: it is empty", fixture.problems.items[0]);
     try testing.expectEqualStrings("the sandbox pattern a\"b is not used: it has a quote or a control character", fixture.problems.items[1]);
@@ -623,12 +622,35 @@ test "the last network setting wins and the default is open" {
     try testing.expectEqual(.open, (try fixture.policy(&.{ .{ .network = .none }, .{ .network = .open } })).network);
 }
 
-test "a hidden variable is not shown unless a show pattern names it" {
-    const policy: Policy = .{ .hide = &.{ "AWS_*", "TOKEN" }, .show = &.{"AWS_REGION"} };
-    try testing.expect(policy.hides("AWS_SECRET_ACCESS_KEY"));
-    try testing.expect(policy.hides("TOKEN"));
-    try testing.expect(!policy.hides("AWS_REGION"));
-    try testing.expect(!policy.hides("PATH"));
+test "a command gets only the variables that the allow-list names, and calls add to the list" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const policy = try fixture.policy(&.{ .{ .env = .{ .allow = &.{ "PATH", "XDG_*" } } }, .{ .env = .{ .allow = &.{"HOME"} } } });
+    try testing.expect(policy.passes("PATH"));
+    try testing.expect(policy.passes("XDG_CONFIG_HOME"));
+    try testing.expect(policy.passes("HOME"));
+    try testing.expect(!policy.passes("CLOUDFLARE_API_TOKEN"));
+    try testing.expect(!policy.passes("MY_PATH"));
+
+    const empty = try fixture.policy(&.{.{}});
+    try testing.expect(!empty.passes("LANG"));
+}
+
+test "a sandbox always lets the variables and the writes through that commands cannot work without" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+
+    const policy = try fixture.policy(&.{.{}});
+    for ([_][]const u8{ "PATH", "HOME", "TMPDIR" }) |name| try testing.expect(policy.passes(name));
+    try testing.expect(policy.allows(.write, "/dev/null"));
+    try testing.expect(!policy.allows(.write, "/dev/tty"));
+
+    // A rule of the user can still close it.
+    const closed = try fixture.policy(&.{.{ .write = .{ .deny = &.{"/dev/null"} } }});
+    try testing.expect(!closed.allows(.write, "/dev/null"));
 }
 
 test "resolve follows links, also for a path that ends in nothing or in a link to nothing" {
@@ -711,14 +733,14 @@ test "the text for the model names where it can write, what is closed, and the n
     try testing.expect(std.mem.indexOf(u8, text, "But reads") == null);
 }
 
-test "the environment of a command lacks the hidden variables" {
+test "the environment of a command has only the allowed variables" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var env: std.process.Environ.Map = .init(arena_state.allocator());
     try env.put("PATH", "/bin");
     try env.put("API_TOKEN", "secret");
     try env.put("API_URL", "http://x");
-    const policy: Policy = .{ .hide = &.{"API_*"}, .show = &.{"API_URL"} };
+    const policy: Policy = .{ .env = &.{ "PATH", "API_URL" } };
     const made = try environ(arena_state.allocator(), &env, &policy);
     try testing.expectEqualStrings("/bin", made.getPosix("PATH").?);
     try testing.expectEqualStrings("http://x", made.getPosix("API_URL").?);
