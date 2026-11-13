@@ -1,5 +1,7 @@
 ---@meta
--- The `jig` table that init.lua uses. `jig --write-types` writes this file.
+-- The `jig` table that init.lua uses. `zig build` installs this file as
+-- share/jig/types/jig.lua below the prefix; add that directory to the
+-- `workspace.library` of the Lua language server.
 
 ---@class jig
 jig = {}

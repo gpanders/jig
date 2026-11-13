@@ -42,9 +42,6 @@ pub const Flags = struct {
     restarted: ?protocol.RequestId = null,
     /// Do not run `init.lua`.
     no_init: bool = false,
-    /// Write the definitions of the `jig` table for the Lua language
-    /// server to the config directory, and do nothing else.
-    write_types: bool = false,
 
     pub const Session = union(enum) {
         /// Start a session with a new file.
@@ -87,8 +84,6 @@ pub fn parseFlagsNaming(args: []const []const u8, unknown: *[]const u8) FlagErro
             flags.embed = true;
         } else if (std.mem.eql(u8, arg, "--no-init")) {
             flags.no_init = true;
-        } else if (std.mem.eql(u8, arg, "--write-types")) {
-            flags.write_types = true;
         } else if (std.mem.eql(u8, arg, "--restarted")) {
             // Only a core gives this flag to the core after it, so a bad value is ignored.
             flags.restarted = std.fmt.parseInt(protocol.RequestId, value orelse "", 10) catch null;
@@ -241,16 +236,6 @@ pub fn main(init: std.process.Init) !void {
         error.OutOfMemory => return error.OutOfMemory,
         error.NoHome => null,
     };
-    if (flags.write_types) {
-        const dir = config_dir orelse fail("cannot find the config directory: HOME is not set", .{});
-        const path = try std.fs.path.join(arena, &.{ dir, types_path });
-        writeTypes(io, path) catch |err| fail("cannot write {s}: {t}", .{ path, err });
-        var buffer: [256]u8 = undefined;
-        var out = std.Io.File.stdout().writerStreaming(io, &buffer);
-        try out.interface.print("{s}\n", .{path});
-        try out.interface.flush();
-        return;
-    }
     const init_path: ?[]const u8 = if (config_dir != null and !flags.no_init) try std.fs.path.join(arena, &.{ config_dir.?, "init.lua" }) else null;
     const init_source: ?[]const u8 = if (init_path) |path| std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(16 * 1024 * 1024)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -462,15 +447,6 @@ fn sandboxFor(io: std.Io, arena: std.mem.Allocator, inputs: SandboxInputs, notic
     return .{ .policy = policy, .cwd = inputs.cwd, .launcher = try arena.dupeSentinel(u8, inputs.exe, 0), .profile = try policy.profile(arena) };
 }
 
-/// Where the definitions for the Lua language server go, below the config
-/// directory. The server reads every file of the directory that it works in.
-const types_path = "types/jig.lua";
-
-fn writeTypes(io: std.Io, path: []const u8) !void {
-    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(path).?);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = extension.types });
-}
-
 /// Puts the program at the path of this executable in the place of this
 /// process. The standard streams stay open, so the new core reads what the
 /// UI sends next.
@@ -680,10 +656,9 @@ test "the session flags pick a new session, none, the one used last or one by it
     try testing.expectEqual(null, (try parseFlags(&.{"jig"})).level);
 }
 
-test "the flags for init.lua and for the type definitions are known" {
+test "--no-init skips init.lua" {
     try testing.expect(!(try parseFlags(&.{"jig"})).no_init);
     try testing.expect((try parseFlags(&.{ "jig", "--no-init" })).no_init);
-    try testing.expect((try parseFlags(&.{ "jig", "--write-types" })).write_types);
 }
 
 test "-c is a short form of --continue" {

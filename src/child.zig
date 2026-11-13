@@ -632,3 +632,16 @@ test "jig named jig-sandbox runs a program in the sandbox of the profile on fd 3
     try testing.expectEqual(std.process.Child.Term{ .exited = 126 }, bad.term);
     try testing.expect(std.mem.startsWith(u8, bad.stderr, "jig: cannot apply the sandbox"));
 }
+
+test "zig build installs the Lua type definitions below the prefix of jig" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const exe = try builtJig();
+    defer testing.allocator.free(exe);
+    const prefix = std.fs.path.dirname(std.fs.path.dirname(exe).?) orelse ".";
+    const path = try std.fs.path.join(arena, &.{ prefix, "share", "jig", "types", "jig.lua" });
+    const installed = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20));
+    try testing.expectEqualStrings(@import("extension.zig").types, installed);
+}

@@ -34,6 +34,8 @@ pub fn build(b: *std.Build) void {
 
     const exe = b.addExecutable(.{ .name = "jig", .root_module = root_module });
     b.installArtifact(exe);
+    // For the Lua language server, which reads init.lua with these definitions.
+    b.installFile("src/jig.lua", "share/jig/types/jig.lua");
 
     const run = b.addRunArtifact(exe);
     run.step.dependOn(b.getInstallStep());
