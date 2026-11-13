@@ -673,10 +673,10 @@ test "bash runs its command inside the sandbox" {
 
     var problems: std.ArrayList([]const u8) = .empty;
     const policy = try sandbox.build(io, arena, &.{.{
-        .write = .{ .allow = &.{ "open", "/dev" } },
+        .write = .{ .allow = &.{ "open", "/dev" }, .deny = &.{"open/fixed"} },
         .read = .{ .deny = &.{"secret"} },
         .network = .none,
-    }}, .{ .cwd = dir.root }, .{ .config = try dir.path("open/fixed") }, &problems);
+    }}, .{ .cwd = dir.root }, &problems);
     const limits: sandbox.Sandbox = .{ .cwd = dir.root, .policy = policy, .launcher = exe, .profile = try policy.profile(arena) };
     dir.sandbox = &limits;
 

@@ -117,8 +117,47 @@ pub const Host = struct {
         lua.pushNull(state);
         c.lua_setfield(state, -2, "null");
         c.lua_setfield(state, -2, "json");
+        c.lua_createtable(state, 0, 0);
+        c.lua_setfield(state, -2, "paths");
         c.lua_setglobal(state, "jig");
     }
+
+    /// Where jig keeps things, for `jig.paths`. A place that is null is nil.
+    pub const Paths = struct {
+        /// The config directory, with `init.lua`.
+        config: ?[]const u8 = null,
+        /// The directory of the session files.
+        sessions: ?[]const u8 = null,
+        /// The jig program.
+        program: ?[]const u8 = null,
+    };
+
+    /// Sets `jig.paths`, so that Lua code can name the places of jig.
+    pub fn setPaths(self: *Host, paths: Paths) error{OutOfMemory}!void {
+        var request: PathsRequest = .{ .paths = paths };
+        self.vm.protect(PathsRequest, PathsRequest.body, &request) catch {
+            c.lua_settop(self.vm.state, 0);
+            return error.OutOfMemory;
+        };
+    }
+
+    const PathsRequest = struct {
+        paths: Paths,
+
+        fn body(vm: *lua.Vm, self: *PathsRequest) void {
+            const state = vm.state;
+            _ = c.lua_getglobal(state, "jig");
+            c.lua_createtable(state, 0, 3);
+            inline for (comptime std.meta.fieldNames(Paths)) |name| {
+                if (@field(self.paths, name)) |path| {
+                    lua.pushString(state, path);
+                    c.lua_setfield(state, -2, name);
+                }
+            }
+            c.lua_setfield(state, -2, "paths");
+            c.lua_settop(state, 0);
+        }
+    };
 
     /// Makes `require` look for modules in the `lua` directory below `dir`.
     pub fn setModuleDir(self: *Host, dir: []const u8) error{OutOfMemory}!void {
@@ -1352,7 +1391,7 @@ test "jig.sandbox gives the policy its rules, and each call adds to them" {
     defer t.deinit();
     try t.loadClean(
         \\jig.sandbox { write = { allow = { "~/.cache/zig", "out" }, deny = { ".git/hooks" } }, network = "none" }
-        \\jig.sandbox { read = { deny = { "~/.ssh" } }, env = { hide = { "AWS_*" }, show = { "AWS_REGION" } }, protect = { "sessions", "program" } }
+        \\jig.sandbox { read = { deny = { "~/.ssh" } }, env = { hide = { "AWS_*" }, show = { "AWS_REGION" } },  }
     );
     const specs = t.host.sandbox.items;
     try testing.expectEqual(2, specs.len);
@@ -1364,14 +1403,35 @@ test "jig.sandbox gives the policy its rules, and each call adds to them" {
     try testing.expectEqualStrings("~/.ssh", specs[1].read.deny[0]);
     try testing.expectEqualStrings("AWS_*", specs[1].env.hide[0]);
     try testing.expectEqualStrings("AWS_REGION", specs[1].env.show[0]);
-    try testing.expectEqual(null, specs[0].protect);
-    try testing.expectEqualSlices(sandbox.Protected, &.{ .sessions, .program }, specs[1].protect.?);
 
     try t.load("jig.sandbox { network = 'maybe' }");
     try testing.expectEqualStrings("init.lua:1: jig.sandbox: a field has a value of the wrong type (InvalidEnumTag)", t.lastNotice());
     try t.load("jig.sandbox { writes = {} }");
     try testing.expectEqualStrings("init.lua:1: jig.sandbox: unknown field writes", t.lastNotice());
     try testing.expectEqual(2, t.host.sandbox.items.len);
+}
+
+test "jig.paths holds the places of jig, for rules that keep the agent out of them" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.host.setPaths(.{ .config = "/home/me/.config/jig", .sessions = "/home/me/.local/state/jig/sessions", .program = "/usr/bin/jig" });
+    try t.loadClean(
+        \\jig.sandbox { write = { deny = { jig.paths.config, jig.paths.sessions, jig.paths.program } } }
+        \\assert(jig.paths.missing == nil)
+    );
+    const denied = t.host.sandbox.items[0].write.deny;
+    try testing.expectEqualStrings("/home/me/.config/jig", denied[0]);
+    try testing.expectEqualStrings("/home/me/.local/state/jig/sessions", denied[1]);
+    try testing.expectEqualStrings("/usr/bin/jig", denied[2]);
+
+    // A place that jig cannot find is nil, and the table is there before the core sets it.
+    var fresh: TestHost = undefined;
+    try fresh.init(.{});
+    defer fresh.deinit();
+    try fresh.loadClean("assert(jig.paths and jig.paths.config == nil)");
+    try t.host.setPaths(.{ .program = "/usr/bin/jig" });
+    try t.loadClean("assert(jig.paths.config == nil and jig.paths.program == '/usr/bin/jig')");
 }
 
 test "jig.prompt adds sections to the system prompt in order, and a Lua tool can have guidelines" {
@@ -1429,7 +1489,6 @@ test "the examples load, and their tools and hooks do what they show" {
 
     // A sandbox that the user turns on.
     try testing.expectEqual(1, t.host.sandbox.items.len);
-    try testing.expectEqual(3, t.host.sandbox.items[0].protect.?.len);
 
     // A tool with no arguments.
     try testing.expect(std.mem.indexOf(u8, t.call("now", "{}").text, "T") != null);
@@ -1478,8 +1537,9 @@ test "the type definitions have an entry for every function of jig" {
         try testing.expect(std.mem.indexOf(u8, types, "\nfunction jig.json." ++ entry[0] ++ "(") != null);
     }
     try testing.expect(std.mem.indexOf(u8, types, "\njig.json.null") != null);
+    try testing.expect(std.mem.indexOf(u8, types, "\njig.paths = ") != null);
 
-    // And the table has nothing that the lists above do not have.
+    // And the table has nothing else: the functions, `json` and `paths`.
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -1490,7 +1550,7 @@ test "the type definitions have an entry for every function of jig" {
         \\count = 0
         \\for _ in pairs(jig.json) do count = count + 1 end
         \\assert(count == {d}, count)
-    , .{ functions.len + 1, json_functions.len + 1 }));
+    , .{ functions.len + 2, json_functions.len + 1 }));
 }
 
 test "in a run, a Lua tool is in the request, its result reaches the model, and a Lua hook changes the request" {

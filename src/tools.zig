@@ -455,7 +455,7 @@ test "read, write and edit refuse a path that the sandbox closes, also through a
         .policy = try sandbox.build(io_for_tests, dir.arena(), &.{.{
             .write = .{ .allow = &.{"open"} },
             .read = .{ .deny = &.{"secret"} },
-        }}, .{ .cwd = dir.root }, .{}, &problems),
+        }}, .{ .cwd = dir.root }, &problems),
     };
     dir.sandbox = &limits;
     const edits = &.{.{ .old = "a", .new = "A" }};

@@ -252,6 +252,9 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const exe = exe_buffer[0..try std.process.executablePath(io, &exe_buffer)];
+
     // The VM starts only for a user who has an `init.lua`.
     var builder: Registry.Builder = try .init(arena);
     var host: ?*extension.Host = null;
@@ -260,6 +263,14 @@ pub fn main(init: std.process.Init) !void {
         const lua_host = try extension.Host.create(gpa, io, &builder, .{});
         host = lua_host;
         try lua_host.setModuleDir(config_dir.?);
+        try lua_host.setPaths(.{
+            .config = config_dir,
+            .sessions = sessions.root(arena, init.environ_map) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.NoHome => null,
+            },
+            .program = exe,
+        });
         try lua_host.loadSource(source, "@init.lua");
     }
     const registry = builder.registry();
@@ -329,13 +340,9 @@ pub fn main(init: std.process.Init) !void {
         fail("{s}", .{try explainStart(arena, &loaded, entries, name, err)});
     };
 
-    var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const exe = exe_buffer[0..try std.process.executablePath(io, &exe_buffer)];
-
     const limits = try sandboxFor(io, arena, .{
         .cwd = cwd,
         .exe = exe,
-        .config_dir = config_dir,
         .environ = init.environ_map,
         .specs = if (host) |lua_host| lua_host.sandbox.items else &.{},
     }, &notices);
@@ -401,9 +408,8 @@ pub fn main(init: std.process.Init) !void {
 
 const SandboxInputs = struct {
     cwd: []const u8,
-    /// The path of this program.
+    /// The path of this program, which runs the commands in the sandbox.
     exe: []const u8,
-    config_dir: ?[]const u8,
     environ: *const std.process.Environ.Map,
     /// What `init.lua` asked for. None means no sandbox.
     specs: []const sandbox.Spec,
@@ -415,16 +421,8 @@ fn sandboxFor(io: std.Io, arena: std.mem.Allocator, inputs: SandboxInputs, notic
     if (inputs.specs.len == 0) {
         return null;
     }
-    var jig: sandbox.Jig = .{ .config = inputs.config_dir, .program = inputs.exe };
-    if (sessions.root(arena, inputs.environ)) |root| {
-        jig.sessions = std.fs.path.dirname(root).?;
-    } else |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {},
-    }
-
     var problems: std.ArrayList([]const u8) = .empty;
-    const policy = try sandbox.build(io, arena, inputs.specs, .{ .cwd = inputs.cwd, .home = inputs.environ.get("HOME") }, jig, &problems);
+    const policy = try sandbox.build(io, arena, inputs.specs, .{ .cwd = inputs.cwd, .home = inputs.environ.get("HOME") }, &problems);
     for (problems.items) |text| try notices.append(arena, .{ .kind = .err, .text = text });
     if (!sandbox.supported) {
         try notices.append(arena, .{ .kind = .info, .text = "this system has no sandbox for commands yet; the limits hold only for read, write and edit" });

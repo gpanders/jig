@@ -129,13 +129,21 @@ function jig.defaults(defaults) end
 ---@field write? jig.SandboxPaths
 ---@field network? "open"|"none"
 ---@field env? { hide?: string[], show?: string[] } Names of environment variables, with `*`, that commands do not get, and names that they get although a `hide` pattern matches.
----@field protect? ("config"|"sessions"|"program")[] The places of jig that stay closed to writes after every rule: the config directory, the session files and the jig program. All three unless a call sets it; the last call that sets it wins. Leave out "config" to let the agent edit init.lua.
 
 ---Turns the sandbox on, and adds to what the agent may touch. Without a call
 ---there is no sandbox. With one and no rule, a read is allowed and a write
----is not, and the places in `protect` stay closed to writes.
+---is not. A write deny also stops a rename of each directory above it.
 ---@param policy jig.Sandbox
 function jig.sandbox(policy) end
+
+---@class jig.Paths Where jig keeps things. A place that jig cannot find is nil.
+---@field config? string The config directory, with init.lua.
+---@field sessions? string The directory of the session files.
+---@field program? string The jig program.
+
+---The places of jig, for sandbox rules that keep the agent out of them.
+---@type jig.Paths
+jig.paths = {}
 
 jig.json = {}
 

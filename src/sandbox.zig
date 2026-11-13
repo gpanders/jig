@@ -23,9 +23,6 @@ pub const Spec = struct {
     write: Lists = .{},
     network: ?Network = null,
     env: Env = .{},
-    /// The places of jig that stay closed to writes. Null keeps what an
-    /// earlier spec set, and all of them when none set it.
-    protect: ?[]const Protected = null,
 
     pub const Lists = struct {
         allow: []const []const u8 = &.{},
@@ -38,19 +35,6 @@ pub const Spec = struct {
     };
 };
 
-/// A place where jig keeps what runs as the user's code or records what happened.
-pub const Protected = enum { config, sessions, program };
-
-/// The places of jig, where they exist.
-pub const Jig = struct {
-    /// The config directory, with `init.lua`.
-    config: ?[]const u8 = null,
-    /// The directory of the session files.
-    sessions: ?[]const u8 = null,
-    /// The jig program.
-    program: ?[]const u8 = null,
-};
-
 /// Where the relative and the `~` patterns start.
 pub const Places = struct {
     cwd: []const u8,
@@ -61,21 +45,12 @@ pub const Policy = struct {
     /// Sorted so that the last rule that matches a path decides.
     read: []const Rule = &.{},
     write: []const Rule = &.{},
-    /// Resolved paths that no rule makes writable.
-    fixed: []const []const u8 = &.{},
     network: Network = .open,
     hide: []const []const u8 = &.{},
     show: []const []const u8 = &.{},
 
     /// Whether the policy allows `access` to the resolved path `path`.
     pub fn allows(self: *const Policy, access: Access, path: []const u8) bool {
-        if (access == .write) {
-            for (self.fixed) |fixed| {
-                if (below(fixed, path)) {
-                    return false;
-                }
-            }
-        }
         var allowed = access == .read;
         for (if (access == .read) self.read else self.write) |rule| {
             if (matches(rule.pattern, path)) {
@@ -106,20 +81,28 @@ pub const Policy = struct {
         try out.appendSlice(arena, "(version 1)\n(allow default)\n(deny file-write*)\n");
         for (self.write) |rule| try profileRule(arena, &out, rule, "file-write*");
         for (self.read) |rule| try profileRule(arena, &out, rule, "file-read*");
-        for (self.fixed) |path| {
-            try out.appendSlice(arena, "(deny file-write* (subpath ");
-            try quote(arena, &out, path);
-            try out.appendSlice(arena, "))\n");
-            // A rename of a directory above the path moves the path out of the rule.
-            var parent = std.fs.path.dirname(path);
+        // A rename of a directory above a write deny would move what it
+        // closes out of its reach, so each such directory stays in place.
+        var above: std.ArrayList([]const u8) = .empty;
+        for (self.write) |rule| {
+            if (rule.effect != .deny) continue;
+            const fixed = rule.pattern[0..fixedLength(rule.pattern)];
+            // A pattern with a wildcard closes paths inside the directory of its fixed part.
+            var parent: ?[]const u8 = if (fixed.len < rule.pattern.len)
+                fixed[0 .. std.mem.lastIndexOfScalar(u8, fixed, '/') orelse 0]
+            else
+                std.fs.path.dirname(fixed);
             while (parent) |dir| : (parent = std.fs.path.dirname(dir)) {
-                if (dir.len <= 1) {
-                    break;
-                }
-                try out.appendSlice(arena, "(deny file-write-unlink (literal ");
-                try quote(arena, &out, dir);
-                try out.appendSlice(arena, "))\n");
+                if (dir.len <= 1) break;
+                for (above.items) |known| {
+                    if (std.mem.eql(u8, known, dir)) break;
+                } else try above.append(arena, dir);
             }
+        }
+        for (above.items) |dir| {
+            try out.appendSlice(arena, "(deny file-write-unlink (literal ");
+            try quote(arena, &out, dir);
+            try out.appendSlice(arena, "))\n");
         }
         if (self.network == .none) {
             try out.appendSlice(arena, "(deny network*)\n");
@@ -131,16 +114,16 @@ pub const Policy = struct {
     pub fn describe(self: *const Policy, arena: Allocator) Allocator.Error![]const u8 {
         var out: std.ArrayList(u8) = .empty;
         try out.appendSlice(arena, "A sandbox limits the tools and the commands.\n");
-        try list(arena, &out, "- Writes are allowed only below: ", self.write, .allow, &.{});
-        try list(arena, &out, "- Writes are not allowed below: ", self.write, .deny, self.fixed);
-        try list(arena, &out, "- Reads are not allowed below: ", self.read, .deny, &.{});
-        try list(arena, &out, "- But reads are allowed below: ", self.read, .allow, &.{});
+        try list(arena, &out, "- Writes are allowed only below: ", self.write, .allow);
+        try list(arena, &out, "- Writes are not allowed below: ", self.write, .deny);
+        try list(arena, &out, "- Reads are not allowed below: ", self.read, .deny);
+        try list(arena, &out, "- But reads are allowed below: ", self.read, .allow);
         try out.print(arena, "- Network: {s}.\n", .{if (self.network == .open) "allowed" else "not allowed"});
         try out.appendSlice(arena, "- \"Operation not permitted\" from a command is the sandbox. Do not try to go around it; tell the user what you need.\n");
         return out.items;
     }
 
-    fn list(arena: Allocator, out: *std.ArrayList(u8), title: []const u8, rules: []const Rule, effect: Effect, more: []const []const u8) Allocator.Error!void {
+    fn list(arena: Allocator, out: *std.ArrayList(u8), title: []const u8, rules: []const Rule, effect: Effect) Allocator.Error!void {
         var count: usize = 0;
         for (rules) |rule| {
             if (rule.effect == effect) {
@@ -148,11 +131,6 @@ pub const Policy = struct {
                 try out.appendSlice(arena, rule.pattern);
                 count += 1;
             }
-        }
-        for (more) |path| {
-            try out.appendSlice(arena, if (count == 0) title else ", ");
-            try out.appendSlice(arena, path);
-            count += 1;
         }
         if (count > 0) {
             try out.append(arena, '\n');
@@ -237,18 +215,15 @@ fn readProfile(io: Io, arena: Allocator) ![:0]const u8 {
     return arena.dupeSentinel(u8, text, 0);
 }
 
-/// Makes the policy from `specs`, in order. The places of `jig` that the
-/// specs protect stay closed to writes after every rule. A pattern that jig
-/// cannot use adds a line to `problems` and is left out.
+/// Makes the policy from `specs`, in order. A pattern that jig cannot use
+/// adds a line to `problems` and is left out.
 pub fn build(
     io: Io,
     arena: Allocator,
     specs: []const Spec,
     places: Places,
-    jig: Jig,
     problems: *std.ArrayList([]const u8),
 ) Allocator.Error!Policy {
-    var protect: []const Protected = std.enums.values(Protected);
     var read: std.ArrayList(Rule) = .empty;
     var write: std.ArrayList(Rule) = .empty;
     var hide: std.ArrayList([]const u8) = .empty;
@@ -262,25 +237,10 @@ pub fn build(
         try hide.appendSlice(arena, spec.env.hide);
         try show.appendSlice(arena, spec.env.show);
         network = spec.network orelse network;
-        protect = spec.protect orelse protect;
     }
     std.mem.sort(Rule, read.items, {}, weaker);
     std.mem.sort(Rule, write.items, {}, weaker);
-
-    var closed: std.ArrayList([]const u8) = .empty;
-    for (protect) |which| {
-        const path = switch (which) {
-            .config => jig.config,
-            .sessions => jig.sessions,
-            .program => jig.program,
-        } orelse continue;
-        // A path that cannot be resolved stays closed as it was given.
-        try closed.append(arena, resolve(io, arena, places.cwd, path) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => path,
-        });
-    }
-    return .{ .read = read.items, .write = write.items, .fixed = closed.items, .network = network, .hide = hide.items, .show = show.items };
+    return .{ .read = read.items, .write = write.items, .network = network, .hide = hide.items, .show = show.items };
 }
 
 fn addRules(
@@ -543,8 +503,8 @@ const Fixture = struct {
         return std.fs.path.join(self.arena(), &.{ self.root, sub });
     }
 
-    fn policy(self: *Fixture, specs: []const Spec, jig: Jig) !Policy {
-        return build(testing.io, self.arena(), specs, .{ .cwd = self.root, .home = try self.path("home") }, jig, &self.problems);
+    fn policy(self: *Fixture, specs: []const Spec) !Policy {
+        return build(testing.io, self.arena(), specs, .{ .cwd = self.root, .home = try self.path("home") }, &self.problems);
     }
 };
 
@@ -598,7 +558,7 @@ test "the rule with the longer fixed part wins, and a deny wins over an allow of
     } }};
     const backward = [_]Spec{ .{ .write = .{ .deny = &.{ "**/.env", "same", "keep" } } }, .{ .write = .{ .allow = &.{ "same", "keep/hole", "." } } } };
     for ([_][]const Spec{ &forward, &backward }) |specs| {
-        const policy = try fixture.policy(specs, .{});
+        const policy = try fixture.policy(specs);
         const cases = [_]struct { []const u8, bool }{
             .{ "a.txt", true },
             .{ "keep/a.txt", false },
@@ -621,37 +581,10 @@ test "a read rule denies a path and a narrower rule opens a part of it" {
     try fixture.init();
     defer fixture.deinit();
 
-    const policy = try fixture.policy(&.{.{ .read = .{ .deny = &.{"~/.ssh"}, .allow = &.{"~/.ssh/known_hosts"} } }}, .{});
+    const policy = try fixture.policy(&.{.{ .read = .{ .deny = &.{"~/.ssh"}, .allow = &.{"~/.ssh/known_hosts"} } }});
     try testing.expect(!policy.allows(.read, try fixture.path("home/.ssh/id_ed25519")));
     try testing.expect(policy.allows(.read, try fixture.path("home/.ssh/known_hosts")));
     try testing.expect(policy.allows(.read, try fixture.path("home/notes")));
-}
-
-test "no rule opens a protected place of jig to writes, and protect names the places that stay closed" {
-    var fixture: Fixture = undefined;
-    try fixture.init();
-    defer fixture.deinit();
-
-    const jig: Jig = .{ .config = try fixture.path("config"), .sessions = try fixture.path("state"), .program = try fixture.path("bin/jig") };
-    const open: Spec = .{ .write = .{ .allow = &.{"/"} } };
-    const all = try fixture.policy(&.{ open, .{ .write = .{ .allow = &.{ "config", "config/init.lua" } } } }, jig);
-    try testing.expect(all.allows(.write, try fixture.path("other.txt")));
-    for ([_][]const u8{ "config/init.lua", "config", "state/s.jsonl", "bin/jig" }) |sub| {
-        errdefer std.debug.print("{s}\n", .{sub});
-        try testing.expect(!all.allows(.write, try fixture.path(sub)));
-    }
-    // Reads follow the read rules alone.
-    try testing.expect(all.allows(.read, try fixture.path("config/init.lua")));
-    try testing.expect(all.allows(.read, try fixture.path("state/s.jsonl")));
-
-    // The last call that sets it wins.
-    const some = try fixture.policy(&.{ open, .{ .protect = &.{.config} }, .{ .protect = &.{ .sessions, .program } } }, jig);
-    try testing.expect(some.allows(.write, try fixture.path("config/init.lua")));
-    try testing.expect(!some.allows(.write, try fixture.path("state/s.jsonl")));
-    try testing.expect(!some.allows(.write, try fixture.path("bin/jig")));
-
-    const none = try fixture.policy(&.{ open, .{ .protect = &.{} } }, jig);
-    try testing.expect(none.allows(.write, try fixture.path("bin/jig")));
 }
 
 test "a pattern through a symbolic link names the real place" {
@@ -661,7 +594,7 @@ test "a pattern through a symbolic link names the real place" {
     try fixture.tmp.dir.createDirPath(testing.io, "real/inner");
     try fixture.tmp.dir.symLink(testing.io, "real", "link", .{ .is_directory = true });
 
-    const policy = try fixture.policy(&.{.{ .write = .{ .allow = &.{ "link/inner", "link/*.txt" } } }}, .{});
+    const policy = try fixture.policy(&.{.{ .write = .{ .allow = &.{ "link/inner", "link/*.txt" } } }});
     try testing.expect(policy.allows(.write, try fixture.path("real/inner/a")));
     try testing.expect(policy.allows(.write, try fixture.path("real/a.txt")));
     try testing.expect(!policy.allows(.write, try fixture.path("real/a.md")));
@@ -672,7 +605,7 @@ test "a pattern that cannot be used is reported and left out" {
     try fixture.init();
     defer fixture.deinit();
 
-    const policy = try build(testing.io, fixture.arena(), &.{.{ .write = .{ .allow = &.{ "", "a\"b", "~/x", "ok" } } }}, .{ .cwd = fixture.root }, .{}, &fixture.problems);
+    const policy = try build(testing.io, fixture.arena(), &.{.{ .write = .{ .allow = &.{ "", "a\"b", "~/x", "ok" } } }}, .{ .cwd = fixture.root }, &fixture.problems);
     try testing.expectEqual(1, policy.write.len);
     try testing.expectEqual(3, fixture.problems.items.len);
     try testing.expectEqualStrings("the sandbox pattern  is not used: it is empty", fixture.problems.items[0]);
@@ -685,9 +618,9 @@ test "the last network setting wins and the default is open" {
     try fixture.init();
     defer fixture.deinit();
 
-    try testing.expectEqual(.open, (try fixture.policy(&.{.{}}, .{})).network);
-    try testing.expectEqual(.none, (try fixture.policy(&.{ .{ .network = .none }, .{} }, .{})).network);
-    try testing.expectEqual(.open, (try fixture.policy(&.{ .{ .network = .none }, .{ .network = .open } }, .{})).network);
+    try testing.expectEqual(.open, (try fixture.policy(&.{.{}})).network);
+    try testing.expectEqual(.none, (try fixture.policy(&.{ .{ .network = .none }, .{} })).network);
+    try testing.expectEqual(.open, (try fixture.policy(&.{ .{ .network = .none }, .{ .network = .open } })).network);
 }
 
 test "a hidden variable is not shown unless a show pattern names it" {
@@ -727,11 +660,14 @@ test "resolve follows links, also for a path that ends in nothing or in a link t
     try testing.expect(std.meta.isError(resolve(io, arena, fixture.root, "loop-a/x")));
 }
 
-test "the profile lists the rules in their order, then the fixed paths and the network" {
+test "the profile lists the rules in their order, stops a rename above a write deny, and sets the network" {
     const policy: Policy = .{
-        .write = &.{ .{ .pattern = "/work", .effect = .allow }, .{ .pattern = "/work/**/.env", .effect = .deny } },
+        .write = &.{
+            .{ .pattern = "/work", .effect = .allow },
+            .{ .pattern = "/work/**/.env", .effect = .deny },
+            .{ .pattern = "/home/me/.config/jig", .effect = .deny },
+        },
         .read = &.{.{ .pattern = "/home/me/a \\b", .effect = .deny }},
-        .fixed = &.{"/home/me/.config/jig"},
         .network = .none,
     };
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -742,8 +678,9 @@ test "the profile lists the rules in their order, then the fixed paths and the n
         \\(deny file-write*)
         \\(allow file-write* (subpath "/work"))
         \\(deny file-write* (regex #"^/work/(.*/)?\.env(/.*)?$"))
-        \\(deny file-read* (subpath "/home/me/a \\b"))
         \\(deny file-write* (subpath "/home/me/.config/jig"))
+        \\(deny file-read* (subpath "/home/me/a \\b"))
+        \\(deny file-write-unlink (literal "/work"))
         \\(deny file-write-unlink (literal "/home/me/.config"))
         \\(deny file-write-unlink (literal "/home/me"))
         \\(deny file-write-unlink (literal "/home"))
@@ -756,7 +693,6 @@ test "the text for the model names where it can write, what is closed, and the n
     const policy: Policy = .{
         .write = &.{ .{ .pattern = "/work", .effect = .allow }, .{ .pattern = "/work/keep", .effect = .deny } },
         .read = &.{.{ .pattern = "/home/me/.ssh", .effect = .deny }},
-        .fixed = &.{"/home/me/.config/jig"},
         .network = .none,
     };
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -764,7 +700,7 @@ test "the text for the model names where it can write, what is closed, and the n
     const text = try policy.describe(arena_state.allocator());
     for ([_][]const u8{
         "- Writes are allowed only below: /work\n",
-        "- Writes are not allowed below: /work/keep, /home/me/.config/jig\n",
+        "- Writes are not allowed below: /work/keep\n",
         "- Reads are not allowed below: /home/me/.ssh\n",
         "- Network: not allowed.\n",
         "Operation not permitted",
