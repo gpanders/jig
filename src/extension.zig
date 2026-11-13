@@ -1603,8 +1603,8 @@ test "in a run, a Lua tool is in the request, its result reaches the model, and 
     try testing.expectEqualStrings("5", second.messages[2].tool_result.text);
 
     const Tag = helpers.EventLog(protocol.core.Message).Tag;
-    try testing.expectEqualSlices(Tag, &.{ .response, .response, .agent_start, .prompt_start, .tool_call, .notice, .tool_result, .text_delta, .agent_end }, try log.tags(arena));
-    try testing.expectEqualStrings("adding", log.events.items[5].notice.text);
-    try testing.expectEqual(protocol.core.Notice.Kind.info, log.events.items[5].notice.kind);
-    try testing.expect(!log.events.items[6].tool_result.is_error);
+    try testing.expectEqualSlices(Tag, &.{ .response, .response, .agent_start, .prompt_start, .tool_call, .tool_start, .notice, .tool_result, .text_delta, .agent_end }, try log.tags(arena));
+    try testing.expectEqualStrings("adding", log.events.items[6].notice.text);
+    try testing.expectEqual(protocol.core.Notice.Kind.info, log.events.items[6].notice.kind);
+    try testing.expect(!log.events.items[7].tool_result.is_error);
 }

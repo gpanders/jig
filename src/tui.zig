@@ -466,6 +466,7 @@ pub const Tui = struct {
                 .text_delta,
                 .thinking_delta,
                 .tool_call,
+                .tool_start,
                 .tool_result,
                 .notice,
                 => self.transcript.apply(update),

@@ -42,10 +42,11 @@ pub fn layout(arena: std.mem.Allocator, block: Block, theme: *const Theme) std.m
 
 /// A tool call: one row while it is collapsed, and the call in full and its
 /// result behind a gutter once it is open. A failed call that is collapsed
-/// also shows the first line of its error.
-pub fn widget(arena: std.mem.Allocator, tool: *const transcripts.ToolResult, theme: *const Theme) std.mem.Allocator.Error!vxfw.Widget {
+/// also shows the first line of its error. A running call shows how long it
+/// has run at `now_ms`, in Unix milliseconds.
+pub fn widget(arena: std.mem.Allocator, tool: *const transcripts.ToolResult, theme: *const Theme, now_ms: i64) std.mem.Allocator.Error!vxfw.Widget {
     const header = try arena.create(Header);
-    header.* = .{ .tool = tool, .theme = theme };
+    header.* = .{ .tool = tool, .theme = theme, .now_ms = now_ms };
     var body: std.ArrayList(vxfw.Widget) = .empty;
     if (tool.open) {
         // The row shows only the first line of a long call.
@@ -77,6 +78,7 @@ pub fn widget(arena: std.mem.Allocator, tool: *const transcripts.ToolResult, the
 const Header = struct {
     tool: *const transcripts.ToolResult,
     theme: *const Theme,
+    now_ms: i64,
 
     fn widget(self: *const Header) vxfw.Widget {
         return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn };
@@ -102,7 +104,10 @@ const Header = struct {
         var used: usize = 0;
         for (segments.items) |segment| used += ctx.stringWidth(segment.text);
 
-        const summary = try segmentsOf(arena, try oneLine(arena, tool.summary), theme);
+        const summary = if (tool.state == .running and tool.started_ms != null)
+            try arena.dupe(vaxis.Segment, &.{.{ .text = try elapsed(arena, self.now_ms - tool.started_ms.?), .style = theme.role(.muted) }})
+        else
+            try segmentsOf(arena, try oneLine(arena, tool.summary), theme);
         var summary_width: usize = 0;
         for (summary) |segment| summary_width += ctx.stringWidth(segment.text);
         const room = @as(usize, width) -| used -| if (summary_width > 0) summary_width + 2 else 0;
@@ -146,6 +151,14 @@ const Header = struct {
         return rich.widget().draw(ctx.withConstraints(.{ .width = width, .height = 1 }, .{ .width = width, .height = 1 }));
     }
 };
+
+/// A duration for a person: "3s", "1m 05s", "2h 01m".
+fn elapsed(arena: std.mem.Allocator, ms: i64) std.mem.Allocator.Error![]const u8 {
+    const seconds: u64 = @intCast(@max(ms, 0) / std.time.ms_per_s);
+    if (seconds < 60) return std.fmt.allocPrint(arena, "{d}s", .{seconds});
+    if (seconds < 3600) return std.fmt.allocPrint(arena, "{d}m {d:0>2}s", .{ seconds / 60, seconds % 60 });
+    return std.fmt.allocPrint(arena, "{d}h {d:0>2}m", .{ seconds / 3600, seconds % 3600 / 60 });
+}
 
 /// The first line of the block.
 fn oneLine(arena: std.mem.Allocator, block: Block) std.mem.Allocator.Error!Block {
@@ -369,6 +382,7 @@ test "a block takes the style of each run's role from the theme" {
 /// A tool call that the model's transcript owns, for a test.
 const TestTool = struct {
     tool: transcripts.ToolResult,
+    now_ms: i64 = 0,
 
     fn init(arena: std.mem.Allocator, state: transcripts.State, call: []const u8, summary: []const content.Span, expanded: []const u8, open: bool) !TestTool {
         return .{ .tool = .{
@@ -385,7 +399,7 @@ const TestTool = struct {
     fn draw(self: *const TestTool, arena: std.mem.Allocator, width: u16) !vxfw.Surface {
         var ctx = context(arena);
         ctx.max.width = width;
-        return (try widget(arena, &self.tool, default_theme)).draw(ctx);
+        return (try widget(arena, &self.tool, default_theme, self.now_ms)).draw(ctx);
     }
 };
 
@@ -421,6 +435,32 @@ test "a collapsed call is one row: the mark of its state, the name, the call and
 
     const running = try TestTool.init(arena, .running, "sleep 9", &.{}, "", false);
     try testing.expectEqualStrings("\u{2022} bash  sleep 9", try rowText(arena, try running.draw(arena, 30), 0));
+}
+
+test "a running call shows how long it has run, in place of the summary" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var running = try TestTool.init(arena, .running, "sleep 9", &.{}, "", false);
+    // Not started yet: the model is still writing the call, or an earlier one runs.
+    try testing.expectEqualStrings("\u{2022} bash  sleep 9", try rowText(arena, try running.draw(arena, 30), 0));
+
+    running.tool.started_ms = 10_000;
+    const cases = [_]struct { i64, []const u8 }{
+        .{ 13_900, "3s" },
+        .{ 75_000, "1m 05s" },
+        .{ 10_000 + 2 * std.time.ms_per_hour + 61_000, "2h 01m" },
+    };
+    for (cases) |case| {
+        running.now_ms = case[0];
+        const row = try rowText(arena, try running.draw(arena, 30), 0);
+        errdefer std.debug.print("{s}\n", .{row});
+        try testing.expect(std.mem.endsWith(u8, row, case[1]));
+    }
+    const surface = try running.draw(arena, 30);
+    try testing.expect(cellAt(surface, 29, 0).?.style.dim);
 }
 
 test "a call too long for its row ends in an ellipsis and keeps the summary" {

@@ -274,6 +274,8 @@ test "every message is one line and reads back as the same message" {
         .{ .thinking_delta = "hm" },
         .{ .tool_call = .{ .id = "call-1", .name = "bash", .call = block } },
         .{ .tool_call = .{ .id = "", .name = "", .call = .{} } },
+        .{ .tool_start = .{ .call_id = "call-1", .started_ms = 1_794_000_000_123, .actions = &.{ .{ .name = "stop", .label = "Stop" }, .{ .name = "background", .label = "Run in background" } } } },
+        .{ .tool_start = .{ .call_id = "call-2", .started_ms = 0, .actions = &.{} } },
         .{ .tool_result = .{ .call_id = "call-1", .is_error = true, .summary = .{ .text = "short" }, .expanded = block } },
         .{ .notice = .{ .kind = .err, .text = tricky } },
         .{ .notice = .{ .kind = .interrupted, .text = "interrupted" } },

@@ -41,6 +41,7 @@ pub const core = struct {
     };
 
     pub const Level = @import("models.zig").Level;
+    pub const Action = @import("tools.zig").Action;
 
     /// The model that answers the next request.
     pub const Selection = struct {
@@ -109,6 +110,9 @@ pub const core = struct {
         /// A call the model made: the name of the tool, and its arguments as
         /// a UI shows them.
         tool_call: struct { id: []const u8, name: []const u8, call: Block },
+        /// A call started to run. `started_ms` is the wall-clock time, in
+        /// Unix milliseconds. `actions` are what a `tool_action` can ask of it.
+        tool_start: struct { call_id: []const u8, started_ms: i64, actions: []const Action },
         /// A finished call. `summary` is one short line that a UI shows
         /// beside the call; `expanded` is what it shows once the call is open.
         tool_result: struct { call_id: []const u8, is_error: bool, summary: Block, expanded: Block },
@@ -144,6 +148,14 @@ pub const core = struct {
                     gpa.free(call.id);
                     gpa.free(call.name);
                     call.call.deinit(gpa);
+                },
+                .tool_start => |start| {
+                    gpa.free(start.call_id);
+                    for (start.actions) |action| {
+                        gpa.free(action.name);
+                        gpa.free(action.label);
+                    }
+                    gpa.free(start.actions);
                 },
                 .tool_result => |result| {
                     gpa.free(result.call_id);

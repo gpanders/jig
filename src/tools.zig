@@ -77,6 +77,14 @@ pub const Definition = struct {
     parameters_json: []const u8,
 };
 
+/// Something the user can ask a call to do while it runs, such as stop.
+pub const Action = struct {
+    /// What the UI sends back.
+    name: []const u8,
+    /// What the UI shows.
+    label: []const u8,
+};
+
 /// Something a model can call.
 pub const Tool = struct {
     name: []const u8,
@@ -93,6 +101,8 @@ pub const Tool = struct {
     /// How a UI shows the arguments of a call, after the name of the tool.
     /// Null shows the raw arguments.
     render_call: ?*const fn (tool: *const Tool, render: Render, arena: Allocator, args_json: []const u8) Allocator.Error!content.Content = null,
+    /// What the user can ask a running call of this tool to do.
+    actions: []const Action = &.{},
     /// The tool that this one took the place of. A registry sets it.
     previous: ?*const Tool = null,
 };

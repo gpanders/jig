@@ -13,6 +13,10 @@ pub const ToolResult = struct {
     /// The arguments, as the tool shows them.
     call: protocol.core.Block,
     summary: protocol.core.Block = .{},
+    /// When the call started to run, in Unix milliseconds. Null until it starts.
+    started_ms: ?i64 = null,
+    /// What the user can ask the call to do while it runs. Empty once it ended.
+    actions: []const protocol.core.Action = &.{},
     expanded: protocol.core.Block = .{},
     /// Whether the user opened the call to see its expanded result.
     open: bool = false,
@@ -52,8 +56,17 @@ pub const Transcript = struct {
                 .call = call.call,
                 .open = self.expanded_all,
             } }) catch event.deinit(self.gpa),
+            .tool_start => |start| {
+                const tool = self.findToolResult(start.call_id) orelse return event.deinit(self.gpa);
+                self.gpa.free(start.call_id);
+                freeActions(self.gpa, tool.actions);
+                tool.started_ms = start.started_ms;
+                tool.actions = start.actions;
+            },
             .tool_result => |result| {
                 const tool = self.findToolResult(result.call_id) orelse return event.deinit(self.gpa);
+                freeActions(self.gpa, tool.actions);
+                tool.actions = &.{};
                 self.gpa.free(result.call_id);
                 tool.summary.deinit(self.gpa);
                 tool.expanded.deinit(self.gpa);
@@ -130,6 +143,7 @@ pub const Transcript = struct {
                 .tool => |tool| {
                     gpa.free(tool.id);
                     gpa.free(tool.name);
+                    freeActions(gpa, tool.actions);
                     tool.call.deinit(gpa);
                     tool.summary.deinit(gpa);
                     tool.expanded.deinit(gpa);
@@ -139,6 +153,14 @@ pub const Transcript = struct {
         }
     };
 };
+
+fn freeActions(gpa: std.mem.Allocator, actions: []const protocol.core.Action) void {
+    for (actions) |action| {
+        gpa.free(action.name);
+        gpa.free(action.label);
+    }
+    gpa.free(actions);
+}
 
 const testing = std.testing;
 
@@ -197,6 +219,26 @@ test "a tool result finds its call and sets the state" {
     try testing.expectEqualStrings("exit 0", tool.summary.text);
     try testing.expectEqualStrings("output", tool.expanded.text);
     try testing.expect(!tool.open);
+}
+
+test "a started call keeps its start time and its actions until its result, and a start with no call frees its strings" {
+    const gpa = testing.allocator;
+    var transcript = Transcript.init(gpa);
+    defer transcript.deinit();
+
+    transcript.apply(try makeCall(gpa, "call-1"));
+    try testing.expectEqual(null, transcript.items.items[0].tool.started_ms);
+    const actions = try gpa.alloc(protocol.core.Action, 1);
+    actions[0] = .{ .name = try gpa.dupe(u8, "stop"), .label = try gpa.dupe(u8, "Stop") };
+    transcript.apply(.{ .tool_start = .{ .call_id = try gpa.dupe(u8, "call-1"), .started_ms = 1000, .actions = actions } });
+    const tool = transcript.items.items[0].tool;
+    try testing.expectEqual(@as(?i64, 1000), tool.started_ms);
+    try testing.expectEqualStrings("stop", tool.actions[0].name);
+
+    transcript.apply(try makeResult(gpa, "call-1", "done", "out", false));
+    try testing.expectEqual(0, transcript.items.items[0].tool.actions.len);
+
+    transcript.apply(.{ .tool_start = .{ .call_id = try gpa.dupe(u8, "gone"), .started_ms = 1, .actions = try gpa.alloc(protocol.core.Action, 0) } });
 }
 
 test "a failed result marks the tool failed and notices are kept" {

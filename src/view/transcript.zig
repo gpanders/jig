@@ -22,6 +22,8 @@ pub const Builder = struct {
     transcript: *transcripts.Transcript,
     arena: std.mem.Allocator,
     cache: ?*Cache = null,
+    /// The time of the frame, in Unix milliseconds, for running calls.
+    now_ms: i64 = 0,
 
     pub fn source(self: *const Builder) vxfw.ListView.Source {
         return .{ .builder = .{ .userdata = self, .buildFn = build } };
@@ -36,7 +38,7 @@ pub const Builder = struct {
         const items = self.transcript.items.items;
         // Tool calls in a row stay together.
         const both_tools = index > 0 and items[index] == .tool and items[index - 1] == .tool;
-        item.* = .{ .transcript = self.transcript, .index = index, .separator = index > 0 and !both_tools, .cache = self.cache };
+        item.* = .{ .transcript = self.transcript, .index = index, .separator = index > 0 and !both_tools, .cache = self.cache, .now_ms = self.now_ms };
         return item.widget();
     }
 };
@@ -67,8 +69,10 @@ pub const Cache = struct {
         texts: [3][]const u8 = @splat(""),
         open: bool = false,
         state: transcripts.State = .ok,
+        /// How many whole seconds a running call has run.
+        seconds: ?i64 = null,
 
-        fn of(item: transcripts.Transcript.Item, show_thinking: bool, width: u16, width_method: vaxis.gwidth.Method) Key {
+        fn of(item: transcripts.Transcript.Item, show_thinking: bool, width: u16, width_method: vaxis.gwidth.Method, now_ms: i64) Key {
             var key: Key = .{ .width = width, .width_method = width_method };
             switch (item) {
                 .user => |text| key.texts[0] = text,
@@ -82,6 +86,9 @@ pub const Cache = struct {
                     key.texts = .{ tool.call.text, tool.summary.text, tool.expanded.text };
                     key.open = tool.open;
                     key.state = tool.state;
+                    if (tool.state == .running) {
+                        if (tool.started_ms) |started| key.seconds = @divFloor(now_ms - started, std.time.ms_per_s);
+                    }
                 },
             }
             return key;
@@ -117,7 +124,7 @@ pub const Cache = struct {
     }
 
     fn draw(self: *Cache, item: *const Item, ctx: vxfw.DrawContext, width: u16) std.mem.Allocator.Error!vxfw.Surface {
-        const key: Key = .of(item.item(), item.transcript.show_thinking, width, self.width_method);
+        const key: Key = .of(item.item(), item.transcript.show_thinking, width, self.width_method, item.now_ms);
         const entry = for (self.entries.items) |*entry| {
             if (entry.index != item.index) {
                 continue;
@@ -155,6 +162,8 @@ const Item = struct {
     cache: ?*Cache = null,
     /// Keeps the Markdown of a growing item between frames.
     parse: ?*view_markdown.Parse = null,
+    /// The time of the frame, in Unix milliseconds.
+    now_ms: i64 = 0,
 
     fn item(self: *const Item) transcripts.Transcript.Item {
         return self.transcript.items.items[self.index];
@@ -198,7 +207,7 @@ const Item = struct {
     }
 
     fn layout(self: *const Item, ctx: vxfw.DrawContext, width: u16) std.mem.Allocator.Error!vxfw.Surface {
-        const content = try contentWidget(&self.transcript.items.items[self.index], self.transcript.show_thinking, ctx.arena, self.parse) orelse return vxfw.Surface.empty(self.widget());
+        const content = try contentWidget(&self.transcript.items.items[self.index], self.transcript.show_thinking, ctx.arena, self.parse, self.now_ms) orelse return vxfw.Surface.empty(self.widget());
         const surface = try content.draw(ctx.withConstraints(
             .{ .width = width, .height = 0 },
             .{ .width = width, .height = null },
@@ -218,7 +227,7 @@ const Item = struct {
 
 /// The widget of an item. It points into the item, so it is drawn while
 /// the transcript does not change.
-fn contentWidget(item: *const transcripts.Transcript.Item, show_thinking: bool, arena: std.mem.Allocator, parse: ?*view_markdown.Parse) std.mem.Allocator.Error!?vxfw.Widget {
+fn contentWidget(item: *const transcripts.Transcript.Item, show_thinking: bool, arena: std.mem.Allocator, parse: ?*view_markdown.Parse, now_ms: i64) std.mem.Allocator.Error!?vxfw.Widget {
     switch (item.*) {
         .user => |text| {
             const padded = try arena.create(block.Block);
@@ -238,7 +247,7 @@ fn contentWidget(item: *const transcripts.Transcript.Item, show_thinking: bool, 
             };
             return try textWidget(arena, std.mem.sliceTo(notice.text, '\n'), style, false);
         },
-        .tool => |*tool| return try view_tool.widget(arena, tool, theme),
+        .tool => |*tool| return try view_tool.widget(arena, tool, theme, now_ms),
     }
 }
 
@@ -350,6 +359,33 @@ test "a cached item is laid out again only when it changes" {
     try testing.expectEqual(@as(usize, 2), cache.entries.items.len);
     cache.sweep();
     try testing.expectEqual(@as(usize, 0), cache.entries.items.len);
+}
+
+test "a running call is laid out again each second, and not between" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var owned = transcripts.Transcript.init(testing.allocator);
+    defer owned.deinit();
+    try owned.items.append(testing.allocator, .{ .tool = .{
+        .id = try testing.allocator.dupe(u8, "call"),
+        .name = try testing.allocator.dupe(u8, "bash"),
+        .state = .running,
+        .started_ms = 0,
+        .call = try .init(testing.allocator, &.{.{ .text = "sleep 9" }}),
+    } });
+    var cache: Cache = .init(testing.allocator);
+    defer cache.deinit();
+    var item: Item = .{ .transcript = &owned, .index = 0, .separator = false, .cache = &cache, .now_ms = 10_000 };
+
+    const first = try item.widget().draw(context(arena, 30));
+    item.now_ms = 10_900;
+    try testing.expectEqual(first.children.ptr, (try item.widget().draw(context(arena, 30))).children.ptr);
+    item.now_ms = 11_000;
+    const later = try item.widget().draw(context(arena, 30));
+    try testing.expectEqualStrings("1", cellAt(later, 28, 0).?.char.grapheme);
 }
 
 test "hidden thinking is one italic label, and comes back when shown" {

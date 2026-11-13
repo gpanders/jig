@@ -216,6 +216,7 @@ pub const View = struct {
         const arena = self.arena.allocator();
         self.builder.arena = arena;
         self.builder.cache = &self.cache;
+        self.builder.now_ms = @intCast(@divTrunc(std.Io.Clock.real.now(self.io).nanoseconds, std.time.ns_per_ms));
         self.list.item_count = @intCast(self.builder.transcript.items.items.len);
         self.list.children = self.builder.source();
         if (self.follow) {
