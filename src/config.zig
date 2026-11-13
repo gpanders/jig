@@ -240,6 +240,29 @@ fn resolve(arena: Allocator, entry: ProviderEntry, env: *const Environ.Map, miss
     };
 }
 
+/// The names of the environment variables that the tokens and the headers
+/// of the built-in providers and of `more` take their values from.
+pub fn secretNames(arena: Allocator, more: []const File) Allocator.Error![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    for ([_][]const File{ &.{builtin}, more }) |files| for (files) |file| for (file.providers) |entry| {
+        if (entry.token) |text| try addNames(arena, &names, text);
+        for (entry.headers orelse &.{}) |header| try addNames(arena, &names, header.value);
+    };
+    return names.items;
+}
+
+fn addNames(arena: Allocator, names: *std.ArrayList([]const u8), text: []const u8) Allocator.Error!void {
+    var rest = text;
+    while (std.mem.indexOf(u8, rest, "${")) |start| {
+        const end = std.mem.indexOfScalarPos(u8, rest, start, '}') orelse break;
+        const name = rest[start + 2 .. end];
+        rest = rest[end + 1 ..];
+        for (names.items) |known| {
+            if (std.mem.eql(u8, known, name)) break;
+        } else try names.append(arena, name);
+    }
+}
+
 /// `text` with the value of the environment variable NAME in the place of
 /// each `${NAME}`. With `error.NotSet`, `missing` is the name of the variable.
 pub fn expand(arena: Allocator, text: []const u8, env: *const Environ.Map, missing: *[]const u8) error{ OutOfMemory, NotSet }![]const u8 {
@@ -468,4 +491,18 @@ test "the config is in the XDG config directory, or below the home directory" {
     _ = fixture.env.swapRemove("HOME");
     _ = fixture.env.swapRemove("XDG_CONFIG_HOME");
     try testing.expectError(error.NoHome, dir(arena, &fixture.env));
+}
+
+test "the secret names are the variables of every token and header, each one time" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const more = [_]File{.{ .providers = &.{
+        .{ .name = "local", .url = "http://${HOST}/v1", .token = "${LOCAL_TOKEN}", .headers = &.{.{ .name = "x-key", .value = "a ${KEY} b ${LOCAL_TOKEN} ${open" }} },
+        .{ .name = "plain", .url = "http://x/v1" },
+    } }};
+    const names = try secretNames(arena_state.allocator(), &more);
+    try testing.expectEqual(3, names.len);
+    try testing.expectEqualStrings("CLOUDFLARE_API_TOKEN", names[0]);
+    try testing.expectEqualStrings("LOCAL_TOKEN", names[1]);
+    try testing.expectEqualStrings("KEY", names[2]);
 }

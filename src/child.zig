@@ -542,3 +542,93 @@ test "the built jig runs init.lua: its defaults, its notices and its hooks work,
     try messages.waitFor(.agent_end, 1);
     try testing.expectEqual(0, messages.count(.notice));
 }
+
+test "the built jig holds the tools to the sandbox policy of init.lua and tells the model about it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    const exe = try builtJig();
+    defer testing.allocator.free(exe);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "jig");
+    try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
+        \\jig.defaults { model = "fake" }
+        \\jig.sandbox { write = { deny = { ".", "" } } }
+        \\jig.on("before_request", function(prompt)
+        \\  if prompt.system:find("- Writes are not allowed below: ", 1, true) then jig.notify("the prompt has the policy") end
+        \\end)
+    });
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var environ = try testing.environ.createMap(arena);
+    try environ.put("XDG_CONFIG_HOME", buffer[0..try tmp.dir.realPath(io, &buffer)]);
+    try environ.put("CLOUDFLARE_ACCOUNT_ID", "a");
+    try environ.put("CLOUDFLARE_API_TOKEN", "t");
+
+    var messages: Messages = .{};
+    defer messages.deinit();
+    var ending: Ending = .{};
+    defer ending.deinit();
+    const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session" }, &environ, messages.sink(), ending.sink());
+    defer child.stop();
+    const core = child.sink();
+
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
+    try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "tools") } }));
+    try messages.waitFor(.agent_end, 1);
+    messages.collect();
+
+    var refused: usize = 0;
+    var told = false;
+    var problem = false;
+    for (messages.events.items) |event| switch (event) {
+        .tool_result => |result| if (std.mem.endsWith(u8, result.expanded.text, "fake.txt: the sandbox does not allow a write here")) {
+            try testing.expect(result.is_error);
+            refused += 1;
+        },
+        .notice => |notice| {
+            told = told or std.mem.eql(u8, notice.text, "the prompt has the policy");
+            problem = problem or std.mem.eql(u8, notice.text, "the sandbox pattern  is not used: it is empty");
+        },
+        else => {},
+    };
+    // The write and the edit of the script.
+    try testing.expectEqual(2, refused);
+    try testing.expect(told);
+    try testing.expect(problem);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, "fake.txt", .{}));
+}
+
+test "jig named jig-sandbox runs a program in the sandbox of the profile on fd 3" {
+    if (!@import("sandbox.zig").supported) {
+        return error.SkipZigTest;
+    }
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const exe = try builtJig();
+    defer testing.allocator.free(exe);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buffer[0..try tmp.dir.realPath(io, &buffer)];
+    const blocked = try std.fs.path.join(arena, &.{ root, "blocked" });
+    const jig = try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena);
+    const profile = "(version 1)(allow default)(deny file-write*)(allow file-write* (literal \"/dev/null\"))";
+
+    const script = try std.fmt.allocPrint(arena, "exec 3>&- ; printf '%s' '{s}' > profile; exec 3<profile; exec -a jig-sandbox {s} /bin/sh -c 'touch {s} 2>&1; echo \"fd3: $(ls /dev/fd/3 2>&1 | head -c 2)\"'", .{ profile, jig, blocked });
+    const sandboxed = try std.process.run(arena, io, .{ .argv = &.{ "/bin/bash", "-c", script }, .cwd = .{ .path = root } });
+    errdefer std.debug.print("{s}{s}\n", .{ sandboxed.stdout, sandboxed.stderr });
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, sandboxed.term);
+    try testing.expect(std.mem.indexOf(u8, sandboxed.stdout, "Operation not permitted") != null);
+    // The program does not get the profile's descriptor.
+    try testing.expect(std.mem.indexOf(u8, sandboxed.stdout, "fd3: ls") != null);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "blocked", .{}));
+
+    const bad = try std.process.run(arena, io, .{ .argv = &.{ "/bin/bash", "-c", try std.fmt.allocPrint(arena, "exec -a jig-sandbox {s} /bin/true 3</dev/null", .{jig}) } });
+    try testing.expectEqual(std.process.Child.Term{ .exited = 126 }, bad.term);
+    try testing.expect(std.mem.startsWith(u8, bad.stderr, "jig: cannot apply the sandbox"));
+}

@@ -27,6 +27,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     if (path.len > 0 and std.fs.path.isSep(path[path.len - 1])) {
         return tools.pathError(ctx, arena, path, error.IsDir);
     }
+    try tools.permit(ctx, arena, .write, path);
     // Opening the parent follows a symlinked directory.
     var dir = std.Io.Dir.cwd().createDirPathOpen(ctx.io, std.fs.path.dirname(path) orelse ".", .{}) catch |err| return tools.pathError(ctx, arena, path, err);
     defer dir.close(ctx.io);

@@ -5,6 +5,7 @@ const models = @import("models.zig");
 const tools = @import("tools.zig");
 const Registry = @import("registry.zig").Registry;
 const Abort = @import("abort.zig").Abort;
+const Sandbox = @import("sandbox.zig").Sandbox;
 const protocol = @import("protocol.zig");
 const sessions = @import("session.zig");
 const Block = protocol.core.Block;
@@ -31,6 +32,7 @@ pub const Agent = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     environ: std.process.Environ,
+    sandbox: ?*const Sandbox,
     providers: []const NamedProvider,
     system_prompt: []const u8,
     registry: *const Registry,
@@ -86,6 +88,8 @@ pub const Agent = struct {
     pub const Options = struct {
         /// The environment of child processes.
         environ: std.process.Environ,
+        /// What the tools may touch. It must outlive the agent. Null sets no limit.
+        sandbox: ?*const Sandbox = null,
         /// A model can be selected only when its provider is here. The names
         /// must outlive the agent.
         providers: []const NamedProvider,
@@ -179,6 +183,7 @@ pub const Agent = struct {
             .gpa = gpa,
             .io = io,
             .environ = options.environ,
+            .sandbox = options.sandbox,
             .providers = providers,
             .notices = options.notices,
             .system_prompt = options.system_prompt,
@@ -430,7 +435,7 @@ pub const Agent = struct {
                 var arena_state = std.heap.ArenaAllocator.init(self.gpa);
                 defer arena_state.deinit();
                 const result = self.registry.call(
-                    .{ .io = self.io, .environ = self.environ, .abort = &self.abort, .notify = self.notifier() },
+                    .{ .io = self.io, .environ = self.environ, .abort = &self.abort, .notify = self.notifier(), .sandbox = self.sandbox },
                     arena_state.allocator(),
                     call.name,
                     call.args_json,

@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const tools = @import("../tools.zig");
 const Abort = @import("../abort.zig").Abort;
 const schema = @import("schema.zig");
+const sandbox = @import("../sandbox.zig");
 
 pub const definition = .{
     .name = "bash",
@@ -147,8 +148,19 @@ fn findBash(io: std.Io, arena: std.mem.Allocator, path_env: []const u8) ![:0]con
 /// controlling terminal and its pid is its process group id.
 // std.process.spawn has no setsid option; replace this with std once it does.
 fn spawnSession(ctx: tools.Context, arena: std.mem.Allocator, command: []const u8, cwd: []const u8, output: std.posix.fd_t) !std.posix.pid_t {
-    const exe = try findBash(ctx.io, arena, ctx.environ.getPosix("PATH") orelse "/usr/bin:/bin");
-    const argv = [_:null]?[*:0]const u8{ "bash", "-c", try arena.dupeSentinel(u8, command, 0) };
+    const shell = try findBash(ctx.io, arena, ctx.environ.getPosix("PATH") orelse "/usr/bin:/bin");
+    const script = try arena.dupeSentinel(u8, command, 0);
+    var exe = shell;
+    var argv_buffer: [4:null]?[*:0]const u8 = @splat(null);
+    const launcher = if (ctx.sandbox) |limits| limits.launcher else null;
+    if (launcher) |jig| {
+        // Only the process that asks for a sandbox gets one, so jig asks and then becomes bash.
+        exe = jig;
+        argv_buffer = .{ sandbox.launcher_name, shell, "-c", script };
+    } else {
+        argv_buffer[0..3].* = .{ "bash", "-c", script };
+    }
+    const argv = &argv_buffer;
     const envp = ctx.environ.block.slice.ptr;
     var dir = std.Io.Dir.cwd().openDir(ctx.io, cwd, .{}) catch |err| return tools.pathError(ctx, arena, cwd, err);
     defer dir.close(ctx.io);
@@ -175,8 +187,19 @@ fn spawnSession(ctx: tools.Context, arena: std.mem.Allocator, command: []const u
         {
             return error.SystemResources;
         }
+        // The profile goes through a pipe, so it is not on the command line.
+        var profile: ?[2]std.Io.File = null;
+        defer if (profile) |ends| for (ends) |end| if (end.handle != -1) end.close(ctx.io);
+        if (launcher != null) {
+            const fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+            profile = .{ .{ .handle = fds[0], .flags = .{ .nonblocking = false } }, .{ .handle = fds[1], .flags = .{ .nonblocking = false } } };
+            // Set last, because the descriptor that it replaces can be one of the others.
+            if (c.posix_spawn_file_actions_adddup2(&actions, fds[0], sandbox.profile_fd) != 0) {
+                return error.SystemResources;
+            }
+        }
         var pid: std.posix.pid_t = undefined;
-        const rc = c.posix_spawn(&pid, exe, &actions, &attr, &argv, envp);
+        const rc = c.posix_spawn(&pid, exe, &actions, &attr, argv, envp);
         if (rc != 0) {
             return switch (@as(std.posix.E, @fromBackingInt(@intCast(rc)))) {
                 .AGAIN, .NOMEM => error.SystemResources,
@@ -185,9 +208,17 @@ fn spawnSession(ctx: tools.Context, arena: std.mem.Allocator, command: []const u
                 else => |err| std.posix.unexpectedErrno(err),
             };
         }
+        if (profile) |*ends| {
+            ends[0].close(ctx.io);
+            ends[0].handle = -1;
+            // A launcher that fails early closes its end, and says why in the output.
+            ends[1].writeStreamingAll(ctx.io, ctx.sandbox.?.profile) catch {};
+        }
         return pid;
     }
 
+    // The launcher exists only on systems that take the branch above.
+    std.debug.assert(launcher == null);
     const system = std.posix.system;
     const rc = system.fork();
     switch (std.posix.errno(rc)) {
@@ -202,7 +233,7 @@ fn spawnSession(ctx: tools.Context, arena: std.mem.Allocator, command: []const u
             std.posix.errno(system.dup2(output, 1)) == .SUCCESS and
             std.posix.errno(system.dup2(output, 2)) == .SUCCESS)
         {
-            _ = system.execve(exe, &argv, envp);
+            _ = system.execve(exe, argv, envp);
         }
         if (builtin.link_libc) {
             std.c._exit(127);
@@ -603,4 +634,67 @@ pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.
         .none => try std.fmt.allocPrint(arena, "exit {d}, {d:.2}s", .{ details.exit_code orelse 1, seconds }),
     };
     return .{ .collapsed = try tools.content.text(arena, line), .expanded = try tools.content.text(arena, output.text) };
+}
+
+test "bash runs its command inside the sandbox" {
+    if (!sandbox.supported) {
+        return error.SkipZigTest;
+    }
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const arena = dir.arena();
+    const io = testing.io;
+    const built = testing.environ.getAlloc(arena, "JIG_EXE") catch return error.SkipZigTest;
+    const exe = try std.Io.Dir.cwd().realPathFileAlloc(io, built, arena);
+    _ = try dir.write("open/fixed/keep.txt", "kept");
+    _ = try dir.write("closed/keep.txt", "kept");
+    _ = try dir.write("secret/s.txt", "TOPSECRET");
+
+    var problems: std.ArrayList([]const u8) = .empty;
+    const policy = try sandbox.build(io, arena, &.{.{
+        .write = .{ .allow = &.{ "open", "/dev" } },
+        .read = .{ .deny = &.{"secret"} },
+        .network = .none,
+    }}, .{ .cwd = dir.root }, &.{try dir.path("open/fixed")}, &problems);
+    const limits: sandbox.Sandbox = .{ .cwd = dir.root, .policy = policy, .launcher = exe, .profile = try policy.profile(arena) };
+    dir.sandbox = &limits;
+
+    const result = bash(&dir,
+        \\echo a > open/a.txt
+        \\echo b > closed/b.txt
+        \\echo c > open/fixed/c.txt
+        \\cat secret/s.txt
+        \\mv open moved
+        \\echo end > /dev/null && echo "args: $0 $#"
+    , 20);
+    try testing.expect(!result.is_error);
+    errdefer std.debug.print("{s}\n", .{result.text});
+    try testing.expectEqualStrings("a\n", try dir.read("open/a.txt"));
+    try testing.expectError(error.FileNotFound, dir.tmp.dir.statFile(io, "closed/b.txt", .{}));
+    try testing.expectError(error.FileNotFound, dir.tmp.dir.statFile(io, "open/fixed/c.txt", .{}));
+    try testing.expect(std.mem.indexOf(u8, result.text, "TOPSECRET") == null);
+    try testing.expectEqual(4, std.mem.count(u8, result.text, "Operation not permitted"));
+    // The command line of the command holds the shell and the script, and no profile.
+    try testing.expect(std.mem.indexOf(u8, result.text, "args: /") != null);
+    try testing.expect(std.mem.indexOf(u8, result.text, "bash 0\n") != null);
+    try testing.expect(std.mem.indexOf(u8, result.text, "version 1") == null);
+    _ = try expectStatus(result.text, "[exit code 0, elapsed ");
+}
+
+test "bash says why a command did not start when the sandbox profile is bad" {
+    if (!sandbox.supported) {
+        return error.SkipZigTest;
+    }
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const arena = dir.arena();
+    const built = testing.environ.getAlloc(arena, "JIG_EXE") catch return error.SkipZigTest;
+    const exe = try std.Io.Dir.cwd().realPathFileAlloc(testing.io, built, arena);
+    const limits: sandbox.Sandbox = .{ .cwd = dir.root, .policy = .{}, .launcher = exe, .profile = "(version 1)(nonsense)" };
+    dir.sandbox = &limits;
+
+    const result = bash(&dir, "echo ran", 20);
+    try testing.expect(std.mem.indexOf(u8, result.text, "ran") == null);
+    try testing.expect(std.mem.indexOf(u8, result.text, "jig: cannot apply the sandbox") != null);
+    _ = try expectStatus(result.text, "[exit code 126, elapsed ");
 }

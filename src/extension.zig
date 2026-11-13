@@ -7,6 +7,7 @@ const lua = @import("lua.zig");
 const models = @import("models.zig");
 const provider = @import("provider.zig");
 const registry = @import("registry.zig");
+const sandbox = @import("sandbox.zig");
 const tools = @import("tools.zig");
 const Abort = @import("abort.zig").Abort;
 
@@ -26,6 +27,7 @@ pub const functions = .{
     .{ "provider", addProvider },
     .{ "model", addModel },
     .{ "defaults", setDefaults },
+    .{ "sandbox", addSandbox },
 };
 
 /// The functions of the `jig.json` table.
@@ -56,6 +58,8 @@ pub const Host = struct {
     /// The providers, the models and the defaults that Lua code gave, in
     /// the order of the calls.
     files: std.ArrayList(config.File) = .empty,
+    /// What Lua code added to the sandbox policy, in the order of the calls.
+    sandbox: std.ArrayList(sandbox.Spec) = .empty,
     /// What Lua code and failed loads told the user before `sink` was set.
     notices: std.ArrayList(Notice) = .empty,
     /// Where `jig.notify` sends a line once the core runs.
@@ -811,6 +815,15 @@ fn setDefaults(state_or_null: ?State) callconv(.c) c_int {
     return 0;
 }
 
+fn addSandbox(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    const arena = host.kept.allocator();
+    const spec = readTable(state, arena, sandbox.Spec, "jig.sandbox");
+    host.sandbox.append(arena, spec) catch outOfMemory(state);
+    return 0;
+}
+
 fn jsonEncode(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     c.luaL_checkany(state, 1);
@@ -1309,6 +1322,32 @@ test "jig.provider, jig.model and jig.defaults give the config its providers, mo
     try testing.expectEqualStrings("x-key", local.headers[0].name);
     try testing.expectEqualStrings("key t", local.headers[0].value);
     try testing.expectEqualStrings("o", built.provider("workers_ai").?.token.?);
+}
+
+test "jig.sandbox gives the policy its rules, and each call adds to them" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.loadClean(
+        \\jig.sandbox { write = { allow = { "~/.cache/zig", "out" }, deny = { ".git/hooks" } }, network = "none" }
+        \\jig.sandbox { read = { deny = { "~/.ssh" } }, env = { hide = { "AWS_*" }, show = { "AWS_REGION" } } }
+    );
+    const specs = t.host.sandbox.items;
+    try testing.expectEqual(2, specs.len);
+    try testing.expectEqual(2, specs[0].write.allow.len);
+    try testing.expectEqualStrings("out", specs[0].write.allow[1]);
+    try testing.expectEqualStrings(".git/hooks", specs[0].write.deny[0]);
+    try testing.expectEqual(.none, specs[0].network.?);
+    try testing.expectEqual(null, specs[1].network);
+    try testing.expectEqualStrings("~/.ssh", specs[1].read.deny[0]);
+    try testing.expectEqualStrings("AWS_*", specs[1].env.hide[0]);
+    try testing.expectEqualStrings("AWS_REGION", specs[1].env.show[0]);
+
+    try t.load("jig.sandbox { network = 'maybe' }");
+    try testing.expectEqualStrings("init.lua:1: jig.sandbox: a field has a value of the wrong type (InvalidEnumTag)", t.lastNotice());
+    try t.load("jig.sandbox { writes = {} }");
+    try testing.expectEqualStrings("init.lua:1: jig.sandbox: unknown field writes", t.lastNotice());
+    try testing.expectEqual(2, t.host.sandbox.items.len);
 }
 
 test "init.lua loads from a file and requires a module from the lua directory beside it" {

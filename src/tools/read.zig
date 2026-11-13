@@ -60,6 +60,10 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
             try out.print(arena, "<file path=\"{s}\" error=\"start {d} is after end {d}\"/>\n", .{ path, first, last });
             continue;
         }
+        if (try tools.refusal(ctx, arena, .read, spec.path.value)) |reason| {
+            try out.print(arena, "<file path=\"{s}\" error=\"{s}\"/>\n", .{ path, reason });
+            continue;
+        }
         // Opening a FIFO for reading blocks until it has a writer.
         const stat = cwd.statFile(ctx.io, spec.path.value, .{}) catch |err| {
             try out.print(arena, "<file path=\"{s}\" error=\"{s}\"/>\n", .{ path, @errorName(err) });

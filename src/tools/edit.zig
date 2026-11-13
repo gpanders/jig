@@ -42,6 +42,8 @@ pub const Hunk = struct {
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
     const path = args.path.value;
     const edits = args.edits.items;
+    try tools.permit(ctx, arena, .read, path);
+    try tools.permit(ctx, arena, .write, path);
     const data = std.Io.Dir.cwd().readFileAlloc(ctx.io, path, arena, .limited(tools.max_file_bytes)) catch |err| return tools.pathError(ctx, arena, path, err);
 
     const starts = try arena.alloc(usize, edits.len);

@@ -10,6 +10,7 @@ const Registry = @import("registry.zig").Registry;
 const providers = @import("providers.zig");
 const remote = @import("remote.zig");
 const sessions = @import("session.zig");
+const sandbox = @import("sandbox.zig");
 const tui = @import("tui.zig");
 const vaxis = @import("vaxis");
 
@@ -221,6 +222,15 @@ pub fn main(init: std.process.Init) !void {
     const argv = try init.minimal.args.toSlice(arena);
     const args = try arena.alloc([]const u8, argv.len);
     for (args, argv) |*arg, given| arg.* = given;
+    if (std.mem.eql(u8, std.fs.path.basename(args[0]), sandbox.launcher_name)) {
+        var detail: []const u8 = "";
+        const failure = sandbox.launch(io, arena, args[1..], &detail);
+        switch (failure.stage) {
+            .sandbox => std.debug.print("jig: cannot apply the sandbox: {s}{s}{t}\n", .{ detail, if (detail.len == 0) "" else ": ", failure.err }),
+            .start => std.debug.print("jig: cannot start {s}: {t}\n", .{ args[1], failure.err }),
+        }
+        std.process.exit(126);
+    }
     var unknown: []const u8 = undefined;
     const flags = parseFlagsNaming(args, &unknown) catch |err| switch (err) {
         error.UnknownArgument => fail("unknown argument: {s}", .{unknown}),
@@ -341,11 +351,19 @@ pub fn main(init: std.process.Init) !void {
         fail("{s}", .{try explainStart(arena, &loaded, entries, name, err)});
     };
 
-    const prompt = try std.fmt.allocPrint(gpa, "{s}Working directory: {s}", .{ system_prompt, cwd });
-    defer gpa.free(prompt);
-
     var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const exe = exe_buffer[0..try std.process.executablePath(io, &exe_buffer)];
+
+    const limits = try sandboxFor(io, arena, .{
+        .cwd = cwd,
+        .exe = exe,
+        .config_dir = config_dir,
+        .environ = init.environ_map,
+        .secrets = try config.secretNames(arena, if (host) |lua_host| lua_host.files.items else &.{}),
+        .specs = if (host) |lua_host| lua_host.sandbox.items else &.{},
+    }, &notices);
+    const prompt = try std.fmt.allocPrint(gpa, "{s}Working directory: {s}\n\n{s}", .{ system_prompt, cwd, try limits.policy.describe(arena) });
+    defer gpa.free(prompt);
     var replacer: Replacer = .{ .io = io, .arena = arena, .exe = exe, .args = args, .session_id = session_id };
 
     // Requests with the same id reach the instance that holds the prompt
@@ -389,6 +407,8 @@ pub fn main(init: std.process.Init) !void {
         .host = host,
         .notices = notices.items,
         .cwd = cwd,
+        .sandbox = &limits,
+        .environ = try sandbox.environ(arena, init.environ_map, &limits.policy),
         .system = prompt,
         .session_id = session_id,
         .journal = if (flags.session != .none) &journal else null,
@@ -396,6 +416,50 @@ pub fn main(init: std.process.Init) !void {
         .usage = if (earlier) |earlier_session| earlier_session.usage else .{},
         .cost = if (earlier) |earlier_session| earlier_session.cost else 0,
     });
+}
+
+const SandboxInputs = struct {
+    cwd: []const u8,
+    /// The path of this program.
+    exe: []const u8,
+    config_dir: ?[]const u8,
+    environ: *const std.process.Environ.Map,
+    /// The variables that hold the keys of the providers.
+    secrets: []const []const u8,
+    /// What `init.lua` added.
+    specs: []const sandbox.Spec,
+};
+
+/// The limits of the agent: the defaults of jig, then what the user added,
+/// then the places that stay closed to writes. Problems go to `notices`.
+fn sandboxFor(io: std.Io, arena: std.mem.Allocator, inputs: SandboxInputs, notices: *std.ArrayList(protocol.core.Notice)) !sandbox.Sandbox {
+    var open: std.ArrayList([]const u8) = .empty;
+    try open.appendSlice(arena, &.{ inputs.cwd, "/tmp", "/var/tmp", "/dev" });
+    if (inputs.environ.get("TMPDIR")) |dir| if (std.fs.path.isAbsolute(dir)) {
+        try open.append(arena, dir);
+    };
+    var specs: std.ArrayList(sandbox.Spec) = .empty;
+    try specs.append(arena, .{ .write = .{ .allow = open.items }, .env = .{ .hide = inputs.secrets } });
+    try specs.appendSlice(arena, inputs.specs);
+
+    var closed: std.ArrayList([]const u8) = .empty;
+    try closed.append(arena, inputs.exe);
+    if (inputs.config_dir) |dir| try closed.append(arena, dir);
+    if (sessions.root(arena, inputs.environ)) |root| {
+        try closed.append(arena, std.fs.path.dirname(root).?);
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {},
+    }
+
+    var problems: std.ArrayList([]const u8) = .empty;
+    const policy = try sandbox.build(io, arena, specs.items, .{ .cwd = inputs.cwd, .home = inputs.environ.get("HOME") }, closed.items, &problems);
+    for (problems.items) |text| try notices.append(arena, .{ .kind = .err, .text = text });
+    if (!sandbox.supported) {
+        try notices.append(arena, .{ .kind = .info, .text = "this system has no sandbox for commands yet; the limits hold only for read, write and edit" });
+        return .{ .policy = policy, .cwd = inputs.cwd };
+    }
+    return .{ .policy = policy, .cwd = inputs.cwd, .launcher = try arena.dupeSentinel(u8, inputs.exe, 0), .profile = try policy.profile(arena) };
 }
 
 /// Where the definitions for the Lua language server go, below the config
@@ -444,6 +508,9 @@ const Core = struct {
     host: ?*extension.Host,
     notices: []const protocol.core.Notice,
     cwd: []const u8,
+    sandbox: ?*const sandbox.Sandbox = null,
+    /// The environment of the commands.
+    environ: std.process.Environ,
     system: []const u8,
     session_id: []const u8,
     journal: ?*sessions.Journal,
@@ -456,7 +523,8 @@ const Core = struct {
 fn runCore(init: std.process.Init, options: Core) !void {
     const io = init.io;
     const core = try agent.Agent.init(init.gpa, io, .{
-        .environ = init.minimal.environ,
+        .environ = options.environ,
+        .sandbox = options.sandbox,
         .providers = options.providers,
         .system_prompt = options.system,
         .registry = options.registry,
@@ -558,6 +626,7 @@ test {
     _ = @import("provider.zig");
     _ = @import("registry.zig");
     _ = @import("remote.zig");
+    _ = @import("sandbox.zig");
     _ = @import("session.zig");
     _ = @import("providers.zig");
     _ = @import("testing.zig");

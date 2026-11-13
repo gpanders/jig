@@ -11,6 +11,7 @@ pub const bash = @import("tools/bash.zig");
 pub const schema = @import("tools/schema.zig");
 pub const content = @import("content.zig");
 const Registry = @import("registry.zig").Registry;
+const sandbox = @import("sandbox.zig");
 
 /// The most lines and bytes of text that one call returns.
 pub const max_output_lines = 2000;
@@ -27,6 +28,8 @@ pub const Context = struct {
     detail: ?*?[]const u8 = null,
     /// Tells the user something about the call.
     notify: ?Notify = null,
+    /// What the call may touch. Null sets no limit.
+    sandbox: ?*const sandbox.Sandbox = null,
 };
 
 /// Takes one line of text for the user. It copies what it keeps.
@@ -186,6 +189,32 @@ pub fn pathError(ctx: Context, arena: Allocator, path: []const u8, err: anytype)
     return err;
 }
 
+/// Why the sandbox refuses `access` to `path`, or null when it allows it.
+pub fn refusal(ctx: Context, arena: Allocator, access: sandbox.Access, path: []const u8) Allocator.Error!?[]const u8 {
+    const limits = ctx.sandbox orelse return null;
+    const allowed = limits.permits(ctx.io, arena, access, path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // A path that cannot be resolved cannot be checked.
+        else => return @errorName(err),
+    };
+    if (allowed) {
+        return null;
+    }
+    return switch (access) {
+        .read => "the sandbox does not allow a read here",
+        .write => "the sandbox does not allow a write here",
+    };
+}
+
+/// Fails, with the reason as the detail of the call, when the sandbox refuses `access` to `path`.
+pub fn permit(ctx: Context, arena: Allocator, access: sandbox.Access, path: []const u8) error{ OutOfMemory, SandboxDenied }!void {
+    const reason = try refusal(ctx, arena, access, path) orelse return;
+    if (ctx.detail) |slot| {
+        slot.* = try std.fmt.allocPrint(arena, "{s}: {s}", .{ path, reason });
+    }
+    return error.SandboxDenied;
+}
+
 pub fn fail(arena: Allocator, comptime fmt: []const u8, args: anytype) Result {
     const text = std.fmt.allocPrint(arena, fmt, args) catch "out of memory";
     return plainResult(arena, text, true);
@@ -241,6 +270,7 @@ pub const TestDir = struct {
     arena_state: std.heap.ArenaAllocator,
     root: []const u8,
     abort: Abort = .{},
+    sandbox: ?*const sandbox.Sandbox = null,
 
     const io = std.testing.io;
 
@@ -298,7 +328,7 @@ pub const TestDir = struct {
     }
 
     pub fn context(self: *TestDir) Context {
-        return .{ .io = io, .environ = std.testing.environ, .abort = &self.abort };
+        return .{ .io = io, .environ = std.testing.environ, .abort = &self.abort, .sandbox = self.sandbox };
     }
 };
 
@@ -390,6 +420,56 @@ test "read, write and edit accept paths relative to the working directory" {
     try testing.expect(!edited.is_error);
     try testing.expectEqualStrings("Abc", try dir.read("rel.txt"));
 }
+
+test "read, write and edit refuse a path that the sandbox closes, also through a link" {
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    _ = try dir.write("open/a.txt", "abc");
+    _ = try dir.write("closed/b.txt", "abc");
+    _ = try dir.write("secret/c.txt", "abc");
+    try dir.tmp.dir.symLink(io_for_tests, "../closed", "open/link", .{ .is_directory = true });
+    try dir.tmp.dir.symLink(io_for_tests, "../closed/new.txt", "open/dangling", .{});
+
+    var problems: std.ArrayList([]const u8) = .empty;
+    const limits: sandbox.Sandbox = .{
+        .cwd = dir.root,
+        .policy = try sandbox.build(io_for_tests, dir.arena(), &.{.{
+            .write = .{ .allow = &.{"open"} },
+            .read = .{ .deny = &.{"secret"} },
+        }}, .{ .cwd = dir.root }, &.{}, &problems),
+    };
+    dir.sandbox = &limits;
+    const edits = &.{.{ .old = "a", .new = "A" }};
+
+    try testing.expect(!dir.call("write", .{ .path = try dir.path("open/new.txt"), .content = "x" }).is_error);
+    try testing.expect(!dir.call("edit", .{ .path = try dir.path("open/a.txt"), .edits = edits }).is_error);
+    try testing.expect(!dir.call("read", .{ .files = &.{.{ .path = try dir.path("closed/b.txt") }} }).is_error);
+
+    for ([_][]const u8{ "closed/new.txt", "open/link/new.txt", "open/dangling", "open/../closed/new.txt" }) |sub| {
+        const path = try dir.path(sub);
+        const wrote = dir.call("write", .{ .path = path, .content = "x" });
+        try testing.expect(wrote.is_error);
+        try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "{s}: the sandbox does not allow a write here", .{path}), wrote.text);
+    }
+    try testing.expectError(error.FileNotFound, dir.tmp.dir.statFile(io_for_tests, "closed/new.txt", .{}));
+
+    const edited = dir.call("edit", .{ .path = try dir.path("open/link/b.txt"), .edits = edits });
+    try testing.expect(edited.is_error);
+    try testing.expectEqualStrings("abc", try dir.read("closed/b.txt"));
+    // A file that edit cannot read is not edited, although its place is open to writes.
+    const secret = try dir.path("secret/c.txt");
+    try testing.expectEqualStrings(
+        try std.fmt.allocPrint(dir.arena(), "{s}: the sandbox does not allow a read here", .{secret}),
+        dir.call("edit", .{ .path = secret, .edits = edits }).text,
+    );
+
+    const shown = dir.call("read", .{ .files = &.{ .{ .path = secret }, .{ .path = try dir.path("open/a.txt") } } });
+    try testing.expect(std.mem.indexOf(u8, shown.text, "error=\"the sandbox does not allow a read here\"") != null);
+    try testing.expect(std.mem.indexOf(u8, shown.text, "abc") == null);
+    try testing.expect(std.mem.indexOf(u8, shown.text, "1| Abc") != null);
+}
+
+const io_for_tests = std.testing.io;
 
 test "write and edit replace a file in one step and keep its permissions and a symlink to it" {
     var dir = try TestDir.init();

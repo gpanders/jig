@@ -107,6 +107,28 @@ function jig.model(model) end
 ---@param defaults { model?: string, thinking?: "off"|"low"|"medium"|"high"|"max" }
 function jig.defaults(defaults) end
 
+---@class jig.SandboxPaths
+---@field allow? string[] Path patterns to open.
+---@field deny? string[] Path patterns to close.
+
+---@class jig.Sandbox
+---A pattern is a path: absolute, from `~`, or from the working directory.
+---`*` and `?` match inside one part of the path and `**` matches across
+---parts. A pattern also covers everything below what it matches. The rule
+---with the longer text before its first wildcard wins, and of two equal
+---rules the deny wins. With no rule, a read is allowed and a write is not.
+---@field read? jig.SandboxPaths
+---@field write? jig.SandboxPaths
+---@field network? "open"|"none"
+---@field env? { hide?: string[], show?: string[] } Names of environment variables, with `*`, that commands do not get, and names that they get although a `hide` pattern matches.
+
+---Adds to what the agent may touch. Jig starts with: read everything, write
+---below the working directory and the temporary directories, open network.
+---The config directory, the session files and the jig program stay closed
+---to writes.
+---@param policy jig.Sandbox
+function jig.sandbox(policy) end
+
 jig.json = {}
 
 ---JSON null in an array.
