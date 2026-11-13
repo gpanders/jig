@@ -168,8 +168,8 @@ fn atxHeading(line: []const u8) ?Atx {
     const rest = line[indent..];
     const level = std.mem.indexOfNone(u8, rest, "#") orelse rest.len;
     if (level == 0 or level > 6) return null;
-    if (level < rest.len and rest[level] != ' ') return null;
-    var text = std.mem.trim(u8, rest[level..], " ");
+    if (level < rest.len and rest[level] != ' ' and rest[level] != '\t') return null;
+    var text = std.mem.trim(u8, rest[level..], " \t");
     // A closing run of # needs a space before it, or is all there is.
     const kept = std.mem.trimEnd(u8, text, "#");
     if (kept.len == 0) {
@@ -351,7 +351,7 @@ fn parseBlocks(arena: Allocator, lines: []const []const u8) Allocator.Error!Pars
             if (at > 0) try text.append(arena, '\n');
             try text.appendSlice(arena, std.mem.trimStart(u8, paragraph_line, " "));
         }
-        const content = try parseInlines(arena, std.mem.trimEnd(u8, text.items, " "));
+        const content = try parseInlines(arena, std.mem.trimEnd(u8, text.items, " \t"));
         if (level) |found| {
             try blocks.append(arena, .{ .heading = .{ .level = found, .content = content } });
             index = end + 1;
@@ -401,20 +401,24 @@ fn parseList(arena: Allocator, lines: []const []const u8, begin: usize, first: M
         if (parsed.gap) tight = false;
         try items.append(arena, parsed.blocks);
 
-        const after = end;
+        // The blank lines after the list belong to the block that holds it,
+        // where they make a list item loose.
+        const blank_start = end - trailing;
+        var after = end;
+        while (after < lines.len and isBlank(lines[after])) after += 1;
         if (after >= lines.len) {
-            index = after;
+            index = blank_start;
             break;
         }
         const next_marker = listMarker(lines[after]) orelse {
-            index = after;
+            index = blank_start;
             break;
         };
         if (next_marker.ordered != first.ordered or next_marker.char != first.char or isRule(lines[after])) {
-            index = after;
+            index = blank_start;
             break;
         }
-        if (trailing > 0) tight = false;
+        if (after > blank_start) tight = false;
         marker = next_marker;
         index = after;
     }
@@ -556,6 +560,42 @@ fn isPunctuation(char: u8) bool {
     };
 }
 
+const Class = enum { space, punctuation, other };
+
+/// The class of the character that starts at `index`; the end of the text is space.
+fn classAt(text: []const u8, index: usize) Class {
+    if (index >= text.len) return .space;
+    const length = std.unicode.utf8ByteSequenceLength(text[index]) catch return .other;
+    if (index + length > text.len) return .other;
+    const code = std.unicode.utf8Decode(text[index..][0..length]) catch return .other;
+    return classOf(code);
+}
+
+/// The class of the character that ends before `index`; the start of the text is space.
+fn classBefore(text: []const u8, index: usize) Class {
+    if (index == 0) return .space;
+    var start = index - 1;
+    while (start > 0 and index - start < 4 and text[start] & 0xc0 == 0x80) start -= 1;
+    return classAt(text, start);
+}
+
+/// Unicode white space, and punctuation and symbols, as CommonMark counts
+/// them for emphasis. Outside ASCII it knows the common blocks only.
+fn classOf(code: u21) Class {
+    if (code < 0x80) {
+        const char: u8 = @intCast(code);
+        return if (isSpace(char)) .space else if (isPunctuation(char)) .punctuation else .other;
+    }
+    return switch (code) {
+        0xa0, 0x1680, 0x2000...0x200a, 0x202f, 0x205f, 0x3000 => .space,
+        0xa1...0xa9, 0xab, 0xac, 0xae...0xb1, 0xb4, 0xb6...0xb8, 0xbb, 0xbf, 0xd7, 0xf7 => .punctuation,
+        0x2010...0x2027, 0x2030...0x205e, 0x20a0...0x20c0, 0x2190...0x245f, 0x2500...0x2775, 0x2794...0x2bff, 0x2e00...0x2e7f => .punctuation,
+        0x3001...0x3003, 0x3008...0x3011, 0x3014...0x301f, 0xff01...0xff0f, 0xff1a...0xff20, 0xff3b...0xff40, 0xff5b...0xff65 => .punctuation,
+        0x1f000...0x1faff => .punctuation,
+        else => .other,
+    };
+}
+
 fn isSpace(char: u8) bool {
     return char == ' ' or char == '\t' or char == '\n' or char == '\r' or char == 0x0b or char == 0x0c;
 }
@@ -600,12 +640,14 @@ pub fn parseInlines(arena: Allocator, text: []const u8) Allocator.Error![]const 
             '*', '_', '~' => {
                 const run = std.mem.indexOfNone(u8, text[index..], &.{char}) orelse text.len - index;
                 try flush(arena, &tokens, text[plain_start..index]);
-                const before: u8 = if (index == 0) ' ' else text[index - 1];
-                const after: u8 = if (index + run >= text.len) ' ' else text[index + run];
-                const left = !isSpace(after) and (!isPunctuation(after) or isSpace(before) or isPunctuation(before));
-                const right = !isSpace(before) and (!isPunctuation(before) or isSpace(after) or isPunctuation(after));
+                const before = classBefore(text, index);
+                const after = classAt(text, index + run);
+                const left = after != .space and (after != .punctuation or before != .other);
+                const right = before != .space and (before != .punctuation or after != .other);
+                const before_punctuation = before == .punctuation;
+                const after_punctuation = after == .punctuation;
                 const delimiter: Delimiter = switch (char) {
-                    '_' => .{ .char = char, .len = run, .original = run, .can_open = left and (!right or isPunctuation(before)), .can_close = right and (!left or isPunctuation(after)) },
+                    '_' => .{ .char = char, .len = run, .original = run, .can_open = left and (!right or before_punctuation), .can_close = right and (!left or after_punctuation) },
                     '~' => .{ .char = char, .len = run, .original = run, .can_open = left and run <= 2, .can_close = right and run <= 2 },
                     else => .{ .char = char, .len = run, .original = run, .can_open = left, .can_close = right },
                 };
@@ -631,7 +673,7 @@ pub fn parseInlines(arena: Allocator, text: []const u8) Allocator.Error![]const 
                 if (autolink(text[index..])) |link| {
                     try flush(arena, &tokens, text[plain_start..index]);
                     const label = text[index + 1 .. index + link.len - 1];
-                    const url = if (link.email) try std.mem.concat(arena, u8, &.{ "mailto:", label }) else label;
+                    const url = try encodeUrl(arena, if (link.email) try std.mem.concat(arena, u8, &.{ "mailto:", label }) else label);
                     const content = try arena.dupe(Inline, &.{.{ .text = label }});
                     try tokens.append(arena, .{ .node = .{ .link = .{ .url = url, .content = content } } });
                     index += link.len;
@@ -703,6 +745,8 @@ fn autolink(text: []const u8) ?Autolink {
     }
     const at = std.mem.indexOfScalar(u8, inside, '@') orelse return null;
     if (at == 0 or at + 1 == inside.len or std.mem.indexOfScalar(u8, inside[at + 1 ..], '.') == null) return null;
+    for (inside[0..at]) |char| if (!std.ascii.isAlphanumeric(char) and std.mem.indexOfScalar(u8, ".!#$%&'*+/=?^_`{|}~-", char) == null) return null;
+    for (inside[at + 1 ..]) |char| if (!std.ascii.isAlphanumeric(char) and char != '.' and char != '-') return null;
     return .{ .len = close + 1, .email = true };
 }
 
@@ -778,8 +822,12 @@ fn linkDestination(arena: Allocator, text: []const u8, start: usize) Allocator.E
     index = skipSpace(text, index);
     var url: []const u8 = "";
     if (index < text.len and text[index] == '<') {
-        const close = std.mem.indexOfAnyPos(u8, text, index + 1, ">\n") orelse return null;
-        if (text[close] != '>') return null;
+        var close = index + 1;
+        while (close < text.len and text[close] != '>') : (close += 1) {
+            if (text[close] == '\n' or text[close] == '<') return null;
+            if (text[close] == '\\') close += 1;
+        }
+        if (close >= text.len) return null;
         url = text[index + 1 .. close];
         index = close + 1;
     } else {
@@ -813,7 +861,23 @@ fn linkDestination(arena: Allocator, text: []const u8, start: usize) Allocator.E
         index = skipSpace(text, end + 1);
     }
     if (index >= text.len or text[index] != ')') return null;
-    return .{ .url = try unescape(arena, url), .title = try unescape(arena, title), .end = index + 1 };
+    return .{ .url = try encodeUrl(arena, try unescape(arena, url)), .title = try unescape(arena, title), .end = index + 1 };
+}
+
+/// `url` with each byte that may not stand in a URL written as %XX, so that
+/// a terminal and a browser read it the same way. A %XX already there stays.
+fn encodeUrl(arena: Allocator, url: []const u8) Allocator.Error![]const u8 {
+    const safe = ";/?:@&=+$,-_.!~*'()#";
+    var out: std.ArrayList(u8) = .empty;
+    for (url, 0..) |char, index| {
+        const escaped = char == '%' and index + 2 < url.len + 0 and std.ascii.isHex(url[index + 1]) and std.ascii.isHex(url[index + 2]);
+        if (std.ascii.isAlphanumeric(char) or std.mem.indexOfScalar(u8, safe, char) != null or escaped) {
+            try out.append(arena, char);
+        } else {
+            try out.print(arena, "%{X:0>2}", .{char});
+        }
+    }
+    return out.items;
 }
 
 fn skipSpace(text: []const u8, from: usize) usize {
@@ -1194,7 +1258,7 @@ const conformance = [_]Case{
     .{ "[link](/uri \"title\")", "<p><a href=\"/uri\" title=\"title\">link</a></p>\n" },
     .{ "[link](/uri)", "<p><a href=\"/uri\">link</a></p>\n" },
     .{ "[link]()", "<p><a href=\"\">link</a></p>\n" },
-    .{ "[link](<my uri>)", "<p><a href=\"my uri\">link</a></p>\n" },
+    .{ "[link](<my uri>)", "<p><a href=\"my%20uri\">link</a></p>\n" },
     .{ "[link](foo(and(bar)))", "<p><a href=\"foo(and(bar))\">link</a></p>\n" },
     .{ "[link *foo **bar** `#`*](/uri)", "<p><a href=\"/uri\">link <em>foo <strong>bar</strong> <code>#</code></em></a></p>\n" },
     .{ "[foo [bar](/uri)](/uri)", "<p>[foo <a href=\"/uri\">bar</a>](/uri)</p>\n" },
@@ -1298,4 +1362,88 @@ test "a part that the stable end leaves out parses to the same blocks as all of 
     try testing.expectEqual(3, stableEnd("a\n\nb"));
     try testing.expectEqual(0, stableEnd("a\n\n"));
     try testing.expectEqual(0, stableEnd("- a\n\n  b\n"));
+}
+
+/// Why an example of the CommonMark spec does not pass.
+const Missing = enum {
+    /// `[text][label]` and `[label]: url`.
+    reference_link,
+    /// HTML written inline or as a block shows as text.
+    raw_html,
+    /// Only common named entities are known; the full list has over 2000.
+    entity,
+    image,
+    /// A tab right after the marker of a list item or a quote.
+    tab_after_marker,
+    /// A lazy line in a quote that looks like the underline of a heading.
+    lazy_setext_line,
+};
+
+/// Sections of the spec for constructs that the parser does not have.
+const missing_sections = [_]struct { []const u8, Missing }{
+    .{ "HTML blocks", .raw_html },
+    .{ "Raw HTML", .raw_html },
+    .{ "Link reference definitions", .reference_link },
+    .{ "Images", .image },
+};
+
+/// Examples in the other sections that need one of those constructs.
+const missing_examples = [_]struct { why: Missing, examples: []const u32 }{
+    .{ .why = .reference_link, .examples = &.{
+        23,  33,  317, 527, 528, 529, 530, 531, 532, 533, 534, 535, 536, 537, 538, 539, 540, 541,
+        542, 543, 544, 545, 549, 550, 553, 554, 555, 556, 557, 558, 559, 560, 561, 562, 563, 564,
+        565, 566, 567, 568, 569, 570, 571,
+    } },
+    .{ .why = .raw_html, .examples = &.{
+        21, 308, 309, 344, 475, 476, 477, 491, 494, 524, 642, 643,
+    } },
+    .{ .why = .entity, .examples = &.{
+        25, 31, 32, 34, 503,
+    } },
+    .{ .why = .image, .examples = &.{
+        517, 520,
+    } },
+    .{ .why = .tab_after_marker, .examples = &.{
+        6, 7,
+    } },
+    .{ .why = .lazy_setext_line, .examples = &.{
+        93,
+    } },
+};
+
+fn missing(example: u32) ?Missing {
+    for (missing_examples) |group| {
+        if (std.mem.indexOfScalar(u32, group.examples, example) != null) return group.why;
+    }
+    return null;
+}
+
+test "the parse matches every example of the CommonMark spec that needs only what it has" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Example = struct { markdown: []const u8, html: []const u8, example: u32, section: []const u8 };
+    const examples = try std.json.parseFromSliceLeaky([]const Example, arena, @embedFile("testdata/commonmark/spec.json"), .{ .ignore_unknown_fields = true });
+
+    var passed: usize = 0;
+    var wrong: usize = 0;
+    next: for (examples) |example| {
+        for (missing_sections) |section| {
+            if (std.mem.eql(u8, section[0], example.section)) continue :next;
+        }
+        const html = try toHtml(arena, try parse(arena, example.markdown));
+        const matches = std.mem.eql(u8, html, example.html);
+        const why = missing(example.example);
+        if (matches and why != null) {
+            // The list says what does not pass, and nothing else.
+            std.debug.print("example {d} passes, but is listed as needing {t}\n", .{ example.example, why.? });
+            wrong += 1;
+        } else if (!matches and why == null) {
+            std.debug.print("example {d} ({s})\n{s}\n--- expected:\n{s}--- got:\n{s}\n", .{ example.example, example.section, example.markdown, example.html, html });
+            wrong += 1;
+        } else if (matches) passed += 1;
+    }
+    try testing.expectEqual(0, wrong);
+    // Of 652 examples, 113 are in the missing sections and 65 are listed.
+    try testing.expectEqual(474, passed);
 }
