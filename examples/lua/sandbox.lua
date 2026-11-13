@@ -1,7 +1,7 @@
 -- A sandbox to start from. Jig has no sandbox until init.lua calls
 -- jig.sandbox. Then it adds only what commands cannot work without: writes
--- to /dev/null, and the variables PATH, HOME and TMPDIR. Every other rule
--- is here.
+-- to /dev/null, the variables PATH, HOME and TMPDIR, and the locale (LANG
+-- and the LC_ variables). Every other rule is here.
 
 local writable = { ".", "/tmp", "/private/tmp", "/var/tmp" }
 local tmpdir = os.getenv("TMPDIR")
@@ -25,14 +25,12 @@ jig.sandbox {
   -- such as the one jig uses to reach the model, stays out of it.
   env = {
     allow = {
-      "COLORTERM", "COMMAND_MODE", "CPATH", "EDITOR", "LANG",
+      "COLORTERM", "COMMAND_MODE", "CPATH", "EDITOR",
       "LD_LIBRARY_PATH", "LIBRARY_PATH", "LOGNAME", "MANPATH", "NODE_PATH",
       "NO_COLOR", "PKG_CONFIG_PATH", "SHELL", "TERM", "TERMINFO",
       "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "USER", "VIRTUAL_ENV",
       "VISUAL", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_DIRS",
       "XDG_DATA_HOME", "XDG_STATE_HOME",
-      "LC_ALL", "LC_COLLATE", "LC_CTYPE", "LC_MESSAGES", "LC_MONETARY",
-      "LC_NUMERIC", "LC_TIME",
     },
   },
 }

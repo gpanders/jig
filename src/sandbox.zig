@@ -209,10 +209,14 @@ fn readProfile(io: Io, arena: Allocator) ![:0]const u8 {
 }
 
 /// What every sandbox has, before the specs of the user: what a shell and
-/// most programs cannot work without. A rule of the user can still close it.
+/// most programs cannot work without, and the locale, which no program
+/// should miss. A rule of the user can still close a path.
 pub const essential: Spec = .{
     .write = .{ .allow = &.{"/dev/null"} },
-    .env = .{ .allow = &.{ "PATH", "HOME", "TMPDIR" } },
+    .env = .{ .allow = &.{
+        "PATH",     "HOME",        "TMPDIR",      "LANG",       "LC_ALL",  "LC_COLLATE",
+        "LC_CTYPE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME",
+    } },
 };
 
 /// Makes the policy from `essential` and then `specs`, in order. A pattern
@@ -635,7 +639,7 @@ test "a command gets only the variables that the allow-list names, and calls add
     try testing.expect(!policy.passes("MY_PATH"));
 
     const empty = try fixture.policy(&.{.{}});
-    try testing.expect(!empty.passes("LANG"));
+    try testing.expect(!empty.passes("EDITOR"));
 }
 
 test "a sandbox always lets the variables and the writes through that commands cannot work without" {
@@ -644,7 +648,9 @@ test "a sandbox always lets the variables and the writes through that commands c
     defer fixture.deinit();
 
     const policy = try fixture.policy(&.{.{}});
-    for ([_][]const u8{ "PATH", "HOME", "TMPDIR" }) |name| try testing.expect(policy.passes(name));
+    for ([_][]const u8{ "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "LC_TIME" }) |name| try testing.expect(policy.passes(name));
+    // Only the real locale settings.
+    try testing.expect(!policy.passes("LC_SECRET"));
     try testing.expect(policy.allows(.write, "/dev/null"));
     try testing.expect(!policy.allows(.write, "/dev/tty"));
 

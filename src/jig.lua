@@ -128,7 +128,7 @@ function jig.defaults(defaults) end
 ---@field read? jig.SandboxPaths
 ---@field write? jig.SandboxPaths
 ---@field network? "open"|"none"
----@field env? { allow?: string[] } With the sandbox on, the names of the only variables that commands get, with `*`, besides PATH, HOME and TMPDIR, which they always get. Each call adds to the list.
+---@field env? { allow?: string[] } With the sandbox on, the names of the only variables that commands get, with `*`, besides PATH, HOME, TMPDIR and the locale (LANG and the POSIX LC_ variables), which they always get. Each call adds to the list.
 
 ---Turns the sandbox on, and adds to what the agent may touch. Without a call
 ---there is no sandbox. With one and no rule, a read is allowed and a write
