@@ -120,7 +120,7 @@ test "edit replaces text that occurs once" {
     try testing.expectEqualStrings("hello there", try dir.read("f.txt"));
 }
 
-test "the expanded edit result shows each edit by line number as removed and added lines" {
+test "the edit result counts the edits and shows each one as numbered removed and added lines" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     const path = try dir.write("f.txt", "one\ntwo\r\nthree\n");
@@ -131,10 +131,14 @@ test "the expanded edit result shows each edit by line number as removed and add
     };
     const result = dir.call("edit", .{ .path = path, .edits = edits });
     try testing.expect(!result.is_error);
+    try testing.expectEqualStrings("2 edits", try tools.content.plain(dir.arena(), result.summary));
     try testing.expectEqualStrings(
-        "line 2\n-two\n+2\n+2b\nline 3\n-three\n+3",
+        "2 - two\n2 + 2\n3 + 2b\n\n3 - three\n3 + 3",
         try tools.content.plain(dir.arena(), result.expanded),
     );
+    var roles: std.ArrayList(tools.content.Role) = .empty;
+    for (result.expanded) |span| if (span.style.role != .muted and span.style.role != .normal) try roles.append(dir.arena(), span.style.role);
+    try testing.expectEqualSlices(tools.content.Role, &.{ .removed, .added, .added, .removed, .added }, roles.items);
 }
 
 test "edits match the original file, so two edits can swap text" {
@@ -200,34 +204,38 @@ test "edit and write name the path they cannot open" {
 }
 
 /// The edited path and how many edits it makes.
-pub fn renderCall(arena: std.mem.Allocator, args: Args) std.mem.Allocator.Error!tools.content.Content {
-    const line = try std.fmt.allocPrint(arena, "{s} ({d} edit(s))", .{ args.path.value, args.edits.items.len });
-    return tools.content.callLine(arena, definition.name, line);
+/// The path of the file.
+pub fn renderCall(arena: std.mem.Allocator, _: tools.Render, args: Args) std.mem.Allocator.Error!tools.content.Content {
+    return tools.content.text(arena, args.path.value);
 }
 
-const red = 1;
-const green = 2;
-
-/// Once expanded, each edit as its line number, the removed lines and the added lines.
+/// How many edits, and once expanded each edit as numbered removed and added lines.
 pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!tools.Rendered {
     var spans: std.ArrayList(tools.content.Span) = .empty;
     for (output.hunks) |hunk| {
-        const separator = if (spans.items.len == 0) "" else "\n";
-        const header = try std.fmt.allocPrint(arena, "{s}line {d}", .{ separator, hunk.line });
-        try spans.append(arena, .{ .text = header, .style = .{ .bold = true } });
-        try appendLines(arena, &spans, "\n-", hunk.old, red);
-        try appendLines(arena, &spans, "\n+", hunk.new, green);
+        if (spans.items.len > 0) {
+            try spans.append(arena, .{ .text = "\n\n" });
+        }
+        try appendLines(arena, &spans, hunk.line, "-", hunk.old, .removed);
+        try appendLines(arena, &spans, hunk.line, "+", hunk.new, .added);
     }
-    return .{ .expanded = spans.items };
+    const count = output.hunks.len;
+    return .{
+        .summary = try tools.content.role(arena, try std.fmt.allocPrint(arena, "{d} edit{s}", .{ count, if (count == 1) "" else "s" }), .muted),
+        .expanded = spans.items,
+    };
 }
 
-fn appendLines(arena: std.mem.Allocator, spans: *std.ArrayList(tools.content.Span), prefix: []const u8, text: []const u8, color: u8) std.mem.Allocator.Error!void {
+/// Each line of `text` as its number from `first`, the sign and the line.
+fn appendLines(arena: std.mem.Allocator, spans: *std.ArrayList(tools.content.Span), first: usize, sign: []const u8, text: []const u8, role: tools.content.Role) std.mem.Allocator.Error!void {
     if (text.len == 0) {
         return;
     }
+    var number = first;
     var lines = std.mem.splitScalar(u8, std.mem.cutSuffix(u8, text, "\n") orelse text, '\n');
-    while (lines.next()) |line| {
-        const shown = try std.mem.concat(arena, u8, &.{ prefix, std.mem.trimEnd(u8, line, "\r") });
-        try spans.append(arena, .{ .text = shown, .style = .{ .color = color } });
+    while (lines.next()) |line| : (number += 1) {
+        const lead = if (spans.items.len == 0 or std.mem.endsWith(u8, spans.items[spans.items.len - 1].text, "\n")) "" else "\n";
+        try spans.append(arena, .{ .text = try std.fmt.allocPrint(arena, "{s}{d} ", .{ lead, number }), .style = .{ .role = .muted } });
+        try spans.append(arena, .{ .text = try std.mem.concat(arena, u8, &.{ sign, " ", std.mem.trimEnd(u8, line, "\r") }), .style = .{ .role = role } });
     }
 }

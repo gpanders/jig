@@ -7,9 +7,12 @@ pub const State = enum { running, ok, failed };
 
 pub const ToolResult = struct {
     id: []const u8,
+    /// The name of the tool.
+    name: []const u8,
     state: State = .running,
+    /// The arguments, as the tool shows them.
     call: protocol.core.Block,
-    collapsed: protocol.core.Block = .{},
+    summary: protocol.core.Block = .{},
     expanded: protocol.core.Block = .{},
     /// Whether the user opened the call to see its expanded result.
     open: bool = false,
@@ -45,16 +48,17 @@ pub const Transcript = struct {
             .thinking_delta => |text| self.appendText(.thinking, text),
             .tool_call => |call| self.items.append(self.gpa, .{ .tool = .{
                 .id = call.id,
+                .name = call.name,
                 .call = call.call,
                 .open = self.expanded_all,
             } }) catch event.deinit(self.gpa),
             .tool_result => |result| {
                 const tool = self.findToolResult(result.call_id) orelse return event.deinit(self.gpa);
                 self.gpa.free(result.call_id);
-                tool.collapsed.deinit(self.gpa);
+                tool.summary.deinit(self.gpa);
                 tool.expanded.deinit(self.gpa);
                 tool.state = if (result.is_error) .failed else .ok;
-                tool.collapsed = result.collapsed;
+                tool.summary = result.summary;
                 tool.expanded = result.expanded;
             },
             .notice => |notice| {
@@ -125,8 +129,9 @@ pub const Transcript = struct {
                 .assistant, .thinking => |text| gpa.free(text.allocatedSlice()),
                 .tool => |tool| {
                     gpa.free(tool.id);
+                    gpa.free(tool.name);
                     tool.call.deinit(gpa);
-                    tool.collapsed.deinit(gpa);
+                    tool.summary.deinit(gpa);
                     tool.expanded.deinit(gpa);
                 },
                 .notice => |notice| gpa.free(notice.text),
@@ -138,14 +143,14 @@ pub const Transcript = struct {
 const testing = std.testing;
 
 fn makeCall(gpa: std.mem.Allocator, id: []const u8) !protocol.core.Message {
-    return .{ .tool_call = .{ .id = try gpa.dupe(u8, id), .call = try .init(gpa, &.{.{ .text = id }}) } };
+    return .{ .tool_call = .{ .id = try gpa.dupe(u8, id), .name = try gpa.dupe(u8, "bash"), .call = try .init(gpa, &.{.{ .text = id }}) } };
 }
 
-fn makeResult(gpa: std.mem.Allocator, id: []const u8, collapsed: []const u8, expanded: []const u8, is_error: bool) !protocol.core.Message {
+fn makeResult(gpa: std.mem.Allocator, id: []const u8, summary: []const u8, expanded: []const u8, is_error: bool) !protocol.core.Message {
     return .{ .tool_result = .{
         .call_id = try gpa.dupe(u8, id),
         .is_error = is_error,
-        .collapsed = try .init(gpa, &.{.{ .text = collapsed }}),
+        .summary = try .init(gpa, &.{.{ .text = summary }}),
         .expanded = try .init(gpa, &.{.{ .text = expanded }}),
     } };
 }
@@ -188,7 +193,8 @@ test "a tool result finds its call and sets the state" {
     const tool = transcript.items.items[0].tool;
     try testing.expectEqual(State.ok, tool.state);
     try testing.expectEqualStrings("call-1", tool.call.text);
-    try testing.expectEqualStrings("exit 0", tool.collapsed.text);
+    try testing.expectEqualStrings("bash", tool.name);
+    try testing.expectEqualStrings("exit 0", tool.summary.text);
     try testing.expectEqualStrings("output", tool.expanded.text);
     try testing.expect(!tool.open);
 }

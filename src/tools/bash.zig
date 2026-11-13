@@ -388,7 +388,8 @@ test "bash reports a zero exit code and shows the whole output when expanded" {
     try testing.expect(!result.is_error);
     try testing.expect(std.mem.startsWith(u8, result.text, "hi\n[exit code 0, elapsed "));
     _ = try expectStatus(result.text, "[exit code 0, elapsed ");
-    try testing.expectStringStartsWith(try tools.content.plain(dir.arena(), result.collapsed), "exit 0, ");
+    try testing.expectStringEndsWith(try tools.content.plain(dir.arena(), result.summary), "s");
+    try testing.expectEqual(tools.content.Role.muted, result.summary[0].style.role);
     try testing.expectEqualStrings(result.text, try tools.content.plain(dir.arena(), result.expanded));
 }
 
@@ -410,7 +411,9 @@ test "bash reports a non-zero exit code as a normal result" {
 
     const result = bash(&dir, "exit 3", 10);
     try testing.expect(!result.is_error);
-    _ = try expectStatus(result.text, "[exit code 3, elapsed ");
+    const elapsed = try expectStatus(result.text, "[exit code 3, elapsed ");
+    try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "exit 3, {d:.2}s", .{elapsed}), try tools.content.plain(dir.arena(), result.summary));
+    try testing.expectEqual(tools.content.Role.err, result.summary[0].style.role);
 }
 
 test "bash merges stderr into the output in order, including a syntax error on the first line" {
@@ -530,8 +533,8 @@ test "bash elapsed time is measured" {
     try testing.expect(elapsed >= 0.25);
     try testing.expect(elapsed <= 5.0);
 
-    const status = try std.fmt.allocPrint(dir.arena(), "exit 0, {d:.2}s", .{elapsed});
-    try testing.expectEqualStrings(status, try tools.content.plain(dir.arena(), result.collapsed));
+    const status = try std.fmt.allocPrint(dir.arena(), "{d:.2}s", .{elapsed});
+    try testing.expectEqualStrings(status, try tools.content.plain(dir.arena(), result.summary));
 }
 
 const Stopped = struct {
@@ -598,8 +601,9 @@ test "a timeout or an interrupt stops the command, its children and a held outpu
         const interrupt = index >= commands.len;
         try testing.expect(!run.result.is_error);
         const elapsed = try expectStatus(run.result.text, if (interrupt) "[aborted by user, elapsed " else "[timed out after 1s, killed, elapsed ");
-        const collapsed = try std.fmt.allocPrint(run.dir.arena(), "{s} {d:.2}s", .{ if (interrupt) "aborted after" else "timed out after", elapsed });
-        try testing.expectEqualStrings(collapsed, try tools.content.plain(run.dir.arena(), run.result.collapsed));
+        const summary = try std.fmt.allocPrint(run.dir.arena(), "{s} {d:.2}s", .{ if (interrupt) "aborted after" else "timed out after", elapsed });
+        try testing.expectEqualStrings(summary, try tools.content.plain(run.dir.arena(), run.result.summary));
+        try testing.expectEqual(tools.content.Role.warning, run.result.summary[0].style.role);
 
         if (index % commands.len != 3) {
             continue;
@@ -619,21 +623,32 @@ test "a timeout or an interrupt stops the command, its children and a held outpu
 }
 
 /// The command and its working directory.
-pub fn renderCall(arena: std.mem.Allocator, args: Args) std.mem.Allocator.Error!tools.content.Content {
-    const params = try std.fmt.allocPrint(arena, "{s} ({s})", .{ args.command.value, args.cwd.value });
-    return tools.content.callLine(arena, definition.name, params);
+/// The command, and the directory when it is not the one of the session.
+pub fn renderCall(arena: std.mem.Allocator, render: tools.Render, args: Args) std.mem.Allocator.Error!tools.content.Content {
+    const cwd = std.mem.trimEnd(u8, args.cwd.value, "/");
+    const here = cwd.len == 0 or std.mem.eql(u8, cwd, ".") or std.mem.eql(u8, cwd, std.mem.trimEnd(u8, render.cwd, "/"));
+    if (here) {
+        return tools.content.text(arena, args.command.value);
+    }
+    return tools.content.spans(arena, &.{
+        .{ .text = args.command.value },
+        .{ .text = try std.fmt.allocPrint(arena, "  in {s}", .{args.cwd.value}), .style = .{ .role = .muted } },
+    });
 }
 
-/// The exit status, or why the command was stopped.
+/// The time it took, the exit status when it is not 0, or why the command was stopped.
 pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!tools.Rendered {
     const details = output.details;
     const seconds = @as(f64, @floatFromInt(details.elapsed_ms)) / std.time.ms_per_s;
-    const line = switch (details.killed) {
-        .aborted => try std.fmt.allocPrint(arena, "aborted after {d:.2}s", .{seconds}),
-        .timed_out => try std.fmt.allocPrint(arena, "timed out after {d:.2}s", .{seconds}),
-        .none => try std.fmt.allocPrint(arena, "exit {d}, {d:.2}s", .{ details.exit_code orelse 1, seconds }),
+    const summary = switch (details.killed) {
+        .aborted => try tools.content.role(arena, try std.fmt.allocPrint(arena, "aborted after {d:.2}s", .{seconds}), .warning),
+        .timed_out => try tools.content.role(arena, try std.fmt.allocPrint(arena, "timed out after {d:.2}s", .{seconds}), .warning),
+        .none => if (details.exit_code == 0)
+            try tools.content.role(arena, try std.fmt.allocPrint(arena, "{d:.2}s", .{seconds}), .muted)
+        else
+            try tools.content.role(arena, try std.fmt.allocPrint(arena, "exit {d}, {d:.2}s", .{ details.exit_code orelse 1, seconds }), .err),
     };
-    return .{ .collapsed = try tools.content.text(arena, line), .expanded = try tools.content.text(arena, output.text) };
+    return .{ .summary = summary, .expanded = try tools.content.text(arena, output.text) };
 }
 
 test "bash runs its command inside the sandbox" {

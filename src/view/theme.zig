@@ -1,0 +1,74 @@
+//! How the view looks: one style for each role of content and for each part
+//! of the transcript.
+
+const std = @import("std");
+const vaxis = @import("vaxis");
+
+const Role = @import("../content.zig").Role;
+
+pub const Theme = struct {
+    /// The style of each role that content can have.
+    roles: std.EnumArray(Role, vaxis.Style),
+    /// A prompt of the user. Its background sets it apart from the rest.
+    user: vaxis.Style,
+    /// Text that the model wrote while it reasoned.
+    thinking: vaxis.Style,
+    heading: vaxis.Style,
+    /// Code inside a line of text.
+    code: vaxis.Style,
+    /// The lines of a fenced or indented code block.
+    code_block: vaxis.Style,
+    link: vaxis.Style,
+    emphasis: vaxis.Style,
+    strong: vaxis.Style,
+    strike: vaxis.Style,
+    /// Marks at the left that are not text: a gutter, a bullet, a rule.
+    decoration: vaxis.Style,
+    /// The mark of a tool call that runs, ended well, or failed.
+    running: vaxis.Style,
+    done: vaxis.Style,
+    failed: vaxis.Style,
+    tool_name: vaxis.Style,
+    notice_error: vaxis.Style,
+    notice_interrupted: vaxis.Style,
+    notice_info: vaxis.Style,
+
+    pub fn role(self: *const Theme, which: Role) vaxis.Style {
+        return self.roles.get(which);
+    }
+};
+
+fn color(index: u8) vaxis.Color {
+    return .{ .index = index };
+}
+
+/// Uses only the first 16 colors of the terminal's palette, so it follows the
+/// terminal's own color scheme.
+pub const default: Theme = .{
+    .roles = .init(.{
+        .normal = .{},
+        .muted = .{ .dim = true },
+        .accent = .{ .fg = color(4) },
+        .added = .{ .fg = color(2) },
+        .removed = .{ .fg = color(1) },
+        .warning = .{ .fg = color(3) },
+        .err = .{ .fg = color(1) },
+    }),
+    .user = .{ .bg = color(8) },
+    .thinking = .{ .dim = true, .italic = true },
+    .heading = .{ .bold = true, .fg = color(4) },
+    .code = .{ .fg = color(6) },
+    .code_block = .{},
+    .link = .{ .fg = color(4), .ul_style = .single },
+    .emphasis = .{ .italic = true },
+    .strong = .{ .bold = true },
+    .strike = .{ .strikethrough = true },
+    .decoration = .{ .dim = true },
+    .running = .{ .fg = color(4) },
+    .done = .{ .fg = color(2) },
+    .failed = .{ .fg = color(1) },
+    .tool_name = .{ .bold = true },
+    .notice_error = .{ .fg = color(1) },
+    .notice_interrupted = .{ .fg = color(3) },
+    .notice_info = .{ .dim = true },
+};

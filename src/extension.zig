@@ -324,10 +324,10 @@ const ToolRun = struct {
         lua.pushString(state, self.text);
         // A result that cannot show itself shows as plain text.
         vm.call(1, 2) catch return c.lua_settop(state, 0);
-        const collapsed = lua.string(state, -2) orelse return;
-        const expanded = lua.string(state, -1) orelse collapsed;
+        const summary = lua.string(state, -2) orelse return;
+        const expanded = lua.string(state, -1) orelse self.text;
         self.shown = .{
-            .collapsed = tools.content.text(arena, arena.dupe(u8, collapsed) catch return) catch return,
+            .summary = tools.content.role(arena, arena.dupe(u8, summary) catch return, .muted) catch return,
             .expanded = tools.content.text(arena, arena.dupe(u8, expanded) catch return) catch return,
         };
     }
@@ -357,7 +357,7 @@ fn runTool(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_j
     }
     var result = tools.plainResult(arena, run.text, false);
     if (run.shown) |shown| {
-        result.collapsed = shown.collapsed;
+        result.summary = shown.summary;
         result.expanded = shown.expanded;
     }
     return result;
@@ -384,6 +384,7 @@ fn runPrevious(state_or_null: ?State) callconv(.c) c_int {
 
 const CallShow = struct {
     lua_tool: *const LuaTool,
+    render: tools.Render,
     arena: Allocator,
     args_json: []const u8,
     text: ?[]const u8 = null,
@@ -393,16 +394,19 @@ const CallShow = struct {
         const args = std.json.parseFromSliceLeaky(std.json.Value, self.arena, self.args_json, .{}) catch return;
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.lua_tool.render_call.?);
         lua.pushJson(state, args);
-        c.lua_callk(state, 1, 1, 0, null);
+        c.lua_createtable(state, 0, 1);
+        lua.pushString(state, self.render.cwd);
+        c.lua_setfield(state, -2, "cwd");
+        c.lua_callk(state, 2, 1, 0, null);
         const text = lua.string(state, -1) orelse return;
         self.text = self.arena.dupe(u8, text) catch null;
     }
 };
 
-fn showCall(self: *const tools.Tool, arena: Allocator, args_json: []const u8) Allocator.Error!tools.content.Content {
+fn showCall(self: *const tools.Tool, render: tools.Render, arena: Allocator, args_json: []const u8) Allocator.Error!tools.content.Content {
     const lua_tool: *const LuaTool = @ptrCast(@alignCast(self.ctx.?));
     const host = lua_tool.host;
-    var show: CallShow = .{ .lua_tool = lua_tool, .arena = arena, .args_json = args_json };
+    var show: CallShow = .{ .lua_tool = lua_tool, .render = render, .arena = arena, .args_json = args_json };
     // A call shows from more than one task, and none of them waits for a tool that runs.
     if (host.lock.tryLock()) {
         defer host.lock.unlock(host.io);
@@ -411,10 +415,7 @@ fn showCall(self: *const tools.Tool, arena: Allocator, args_json: []const u8) Al
         host.vm.protect(CallShow, CallShow.body, &show) catch {};
         c.lua_settop(host.vm.state, 0);
     }
-    if (show.text) |text| {
-        return tools.content.callLine(arena, self.name, text);
-    }
-    return tools.content.callLine(arena, self.name, args_json);
+    return tools.content.text(arena, show.text orelse args_json);
 }
 
 const events = [_][:0]const u8{ "before_request", "tool_call", "tool_result", "run_end" };
@@ -956,8 +957,8 @@ test "an error in execute is a failed result with a traceback, and the next call
     const failed = t.call("flaky", "{\"fail\":true}");
     try testing.expect(failed.is_error);
     try testing.expect(std.mem.startsWith(u8, failed.text, "init.lua:4: it broke\nstack traceback:"));
-    // A UI shows the first line while the result is collapsed.
-    try testing.expectEqualStrings("init.lua:4: it broke", failed.collapsed[0].text);
+    // A UI shows the whole error once the call is open.
+    try testing.expectEqualStrings(failed.text, failed.expanded[0].text);
     try testing.expectEqualStrings("call 2", t.call("flaky", "{}").text);
     try testing.expect(t.call("flaky", "not json").is_error);
     try testing.expectEqualStrings("call 3", t.call("flaky", "{}").text);
@@ -1109,7 +1110,7 @@ test "a Lua tool that replaces read runs in its stead and can run the tool it re
     try testing.expectEqual(0, c.lua_gettop(t.host.vm.state));
 }
 
-test "render_call and render_result set what a UI shows, and a tool without them shows plain text" {
+test "render_call and render_result set what a UI shows, and a tool without them shows its raw arguments and text" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -1117,33 +1118,38 @@ test "render_call and render_result set what a UI shows, and a tool without them
         \\jig.tool {
         \\  name = "fetch",
         \\  execute = function(args) return "line 1\nline 2" end,
-        \\  render_call = function(args) jig.notify("not shown") return args.url end,
+        \\  render_call = function(args, ctx) jig.notify("not shown") return args.url .. " from " .. ctx.cwd end,
         \\  render_result = function(text) return "2 lines", "all: " .. text end,
         \\}
         \\jig.tool { name = "plain", execute = function() return "a\nb" end }
+        \\jig.tool { name = "short", execute = function() return "x" end, render_result = function(text) return "1 line" end }
         \\jig.tool { name = "broken", execute = function() return "ok" end, render_call = function() error("no") end, render_result = function() error("no") end }
     );
     const made = t.builder.registry();
     const arena = t.dir.arena();
-    const shown = try made.renderCall(arena, "fetch", "{\"url\":\"https://example.com\"}");
+    const shown = try made.renderCall(arena, .{ .cwd = "/work" }, "fetch", "{\"url\":\"https://example.com\"}");
     try testing.expectEqual(0, t.host.notices.items.len);
-    try testing.expectEqualStrings("fetch", shown[0].text);
-    try testing.expectEqualStrings("https://example.com", shown[2].text);
-    try testing.expectEqualStrings("{}", (try made.renderCall(arena, "plain", "{}"))[2].text);
-    try testing.expectEqualStrings("{\"a\":1}", (try made.renderCall(arena, "broken", "{\"a\":1}"))[2].text);
+    try testing.expectEqualStrings("https://example.com from /work", shown[0].text);
+    try testing.expectEqualStrings("{}", (try made.renderCall(arena, .{}, "plain", "{}"))[0].text);
+    try testing.expectEqualStrings("{\"a\":1}", (try made.renderCall(arena, .{}, "broken", "{\"a\":1}"))[0].text);
 
     const result = t.call("fetch", "{}");
     try testing.expectEqualStrings("line 1\nline 2", result.text);
-    try testing.expectEqualStrings("2 lines", result.collapsed[0].text);
+    try testing.expectEqualStrings("2 lines", result.summary[0].text);
+    try testing.expectEqual(tools.content.Role.muted, result.summary[0].style.role);
     try testing.expectEqualStrings("all: line 1\nline 2", result.expanded[0].text);
-    try testing.expectEqualStrings("a", t.call("plain", "{}").collapsed[0].text);
+    const plain = t.call("plain", "{}");
+    try testing.expectEqual(0, plain.summary.len);
+    try testing.expectEqualStrings("a\nb", plain.expanded[0].text);
+    // Without a second value, the result shows its own text once open.
+    try testing.expectEqualStrings("x", t.call("short", "{}").expanded[0].text);
     const broken = t.call("broken", "{}");
     try testing.expect(!broken.is_error);
     try testing.expectEqualStrings("ok", broken.expanded[0].text);
 
     // While a tool runs, a call shows without a wait, as its name and arguments.
     t.host.lock.lockUncancelable(testing.io);
-    try testing.expectEqualStrings("{\"url\":\"u\"}", (try made.renderCall(arena, "fetch", "{\"url\":\"u\"}"))[2].text);
+    try testing.expectEqualStrings("{\"url\":\"u\"}", (try made.renderCall(arena, .{}, "fetch", "{\"url\":\"u\"}"))[0].text);
     t.host.lock.unlock(testing.io);
 }
 

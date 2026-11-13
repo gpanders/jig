@@ -1613,8 +1613,9 @@ fn appendTool(tui: *Tui) !void {
     try tui.transcript.items.append(testing.allocator, .{ .tool = .{
         .id = try testing.allocator.dupe(u8, "call"),
         .state = .ok,
-        .call = try .init(testing.allocator, &.{.{ .text = "bash" }}),
-        .collapsed = try .init(testing.allocator, &.{.{ .text = "exit 0" }}),
+        .name = try testing.allocator.dupe(u8, "bash"),
+        .call = try .init(testing.allocator, &.{.{ .text = "ls" }}),
+        .summary = try .init(testing.allocator, &.{.{ .text = "0.01s" }}),
         .expanded = try .init(testing.allocator, &.{.{ .text = "out" }}),
     } });
 }
@@ -1628,11 +1629,11 @@ test "a click expands the tool block under the pointer and motion needs no redra
     defer screen.deinit();
     try tui.draw(screen.win);
 
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 1, .button = .none, .mods = .{}, .type = .motion } }));
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .none, .mods = .{}, .type = .motion } }));
     try testing.expect(!tui.dirty);
     try testing.expect(!tui.transcript.items.items[0].tool.open);
 
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 1, .button = .left, .mods = .{}, .type = .press } }));
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .left, .mods = .{}, .type = .press } }));
     try testing.expect(tui.dirty);
     try testing.expect(tui.transcript.items.items[0].tool.open);
 }

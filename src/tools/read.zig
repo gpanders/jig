@@ -238,7 +238,8 @@ test "read returns one block with line numbers and shows it expanded" {
     );
     try testing.expectEqualStrings(expected, result.text);
     try testing.expectEqualStrings(expected, try tools.content.plain(dir.arena(), result.expanded));
-    try testing.expectEqualStrings("1 file(s), 3 lines", try tools.content.plain(dir.arena(), result.collapsed));
+    try testing.expectEqualStrings("3 lines", try tools.content.plain(dir.arena(), result.summary));
+    try testing.expectEqual(tools.content.Role.muted, result.summary[0].style.role);
 }
 
 test "read returns a line range" {
@@ -279,7 +280,7 @@ test "read returns several files in one call" {
         .{ first, second },
     );
     try testing.expectEqualStrings(expected, result.text);
-    try testing.expectEqualStrings("2 file(s), 3 lines", try tools.content.plain(dir.arena(), result.collapsed));
+    try testing.expectEqualStrings("2 files, 3 lines", try tools.content.plain(dir.arena(), result.summary));
 }
 
 test "read returns a last line without a newline" {
@@ -457,7 +458,7 @@ test "read reports a start past the end of the file" {
     try testing.expect(!result.is_error);
     const block = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" error=\"start 4 is past the last line 3\"/>\n", .{path});
     try testing.expectEqualStrings(block, result.text);
-    try testing.expectEqualStrings("0 file(s), 0 lines", try tools.content.plain(dir.arena(), result.collapsed));
+    try testing.expectEqualStrings("0 lines", try tools.content.plain(dir.arena(), result.summary));
 }
 
 test "read keeps good files when one file is missing" {
@@ -472,7 +473,7 @@ test "read keeps good files when one file is missing" {
     try testing.expectStringStartsWith(result.text, error_block);
     const good_block = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" start=\"1\" end=\"1\">\n1| ok\n</file>\n", .{good});
     try testing.expect(std.mem.indexOf(u8, result.text, good_block) != null);
-    try testing.expectEqualStrings("1 file(s), 1 lines", try tools.content.plain(dir.arena(), result.collapsed));
+    try testing.expectEqualStrings("1 line", try tools.content.plain(dir.arena(), result.summary));
 }
 
 test "read reports a binary file" {
@@ -486,7 +487,7 @@ test "read reports a binary file" {
 }
 
 /// The paths with their line ranges.
-pub fn renderCall(arena: std.mem.Allocator, args: Args) std.mem.Allocator.Error!tools.content.Content {
+pub fn renderCall(arena: std.mem.Allocator, _: tools.Render, args: Args) std.mem.Allocator.Error!tools.content.Content {
     var out: std.ArrayList(u8) = .empty;
     for (args.files.items, 0..) |file, index| {
         if (index > 0) {
@@ -500,14 +501,16 @@ pub fn renderCall(arena: std.mem.Allocator, args: Args) std.mem.Allocator.Error!
             }
         }
     }
-    return tools.content.callLine(arena, definition.name, out.items);
+    return tools.content.text(arena, out.items);
 }
 
 /// How much was read.
 pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!tools.Rendered {
-    const line = try std.fmt.allocPrint(arena, "{d} file(s), {d} lines", .{ output.details.files, output.details.lines });
+    const details = output.details;
+    const lines = try std.fmt.allocPrint(arena, "{d} line{s}", .{ details.lines, if (details.lines == 1) "" else "s" });
+    const line = if (details.files > 1) try std.fmt.allocPrint(arena, "{d} files, {s}", .{ details.files, lines }) else lines;
     return .{
-        .collapsed = try tools.content.text(arena, line),
+        .summary = try tools.content.role(arena, line, .muted),
         .expanded = try tools.content.text(arena, output.text),
     };
 }

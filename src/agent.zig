@@ -491,8 +491,7 @@ pub const Agent = struct {
         self.history.appendAssumeCapacity(.{ .tool_result = .{ .call_id = id, .text = text } });
         // A call without a result breaks every later request, so a failure here only hides the result from the UI.
         self.showResult(call_id, text, result) catch {
-            const plain: Block = .{ .text = text };
-            if (self.journal) |journal| self.keep(journal.toolResult(call_id, result.is_error, text, plain, plain));
+            if (self.journal) |journal| self.keep(journal.toolResult(call_id, result.is_error, text, .{}, .{ .text = text }));
         };
     }
 
@@ -500,15 +499,15 @@ pub const Agent = struct {
     fn showResult(self: *Agent, call_id: []const u8, text: []const u8, result: tools.Result) !void {
         const id = try self.gpa.dupe(u8, call_id);
         errdefer self.gpa.free(id);
-        const collapsed: Block = try .init(self.gpa, result.collapsed);
-        errdefer collapsed.deinit(self.gpa);
+        const summary: Block = try .init(self.gpa, result.summary);
+        errdefer summary.deinit(self.gpa);
         const expanded: Block = try .init(self.gpa, result.expanded);
-        if (self.journal) |journal| self.keep(journal.toolResult(call_id, result.is_error, text, collapsed, expanded));
+        if (self.journal) |journal| self.keep(journal.toolResult(call_id, result.is_error, text, summary, expanded));
         self.send(.{
             .tool_result = .{
                 .call_id = id,
                 .is_error = result.is_error,
-                .collapsed = collapsed,
+                .summary = summary,
                 .expanded = expanded,
             },
         });
@@ -654,21 +653,23 @@ const Owner = struct {
                     self.send(.{ .text_delta = try gpa.dupe(u8, assistant.text) });
                 }
                 for (assistant.calls) |call| {
-                    const shown = try self.agent.registry.renderCall(arena, call.name, call.args);
+                    const shown = try self.agent.registry.renderCall(arena, .{ .cwd = self.agent.cwd }, call.name, call.args);
                     const call_id = try gpa.dupe(u8, call.id);
                     errdefer gpa.free(call_id);
-                    self.send(.{ .tool_call = .{ .id = call_id, .call = try .init(gpa, shown) } });
+                    const name = try gpa.dupe(u8, call.name);
+                    errdefer gpa.free(name);
+                    self.send(.{ .tool_call = .{ .id = call_id, .name = name, .call = try .init(gpa, shown) } });
                 }
             },
             .tool_result => |result| {
                 const call_id = try gpa.dupe(u8, result.call_id);
                 errdefer gpa.free(call_id);
-                const collapsed = try result.collapsed.dupe(gpa);
-                errdefer collapsed.deinit(gpa);
+                const summary = try result.summary.dupe(gpa);
+                errdefer summary.deinit(gpa);
                 self.send(.{ .tool_result = .{
                     .call_id = call_id,
                     .is_error = result.is_error,
-                    .collapsed = collapsed,
+                    .summary = summary,
                     .expanded = try result.expanded.dupe(gpa),
                 } });
             },
@@ -886,10 +887,12 @@ const Stream = struct {
         const gpa = self.agent.gpa;
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
-        const shown = try self.agent.registry.renderCall(arena_state.allocator(), call.name, call.args_json);
+        const shown = try self.agent.registry.renderCall(arena_state.allocator(), .{ .cwd = self.agent.cwd }, call.name, call.args_json);
         const id = try gpa.dupe(u8, call.id);
         errdefer gpa.free(id);
-        self.agent.send(.{ .tool_call = .{ .id = id, .call = try .init(gpa, shown) } });
+        const name = try gpa.dupe(u8, call.name);
+        errdefer gpa.free(name);
+        self.agent.send(.{ .tool_call = .{ .id = id, .name = name, .call = try .init(gpa, shown) } });
     }
 };
 
@@ -1181,7 +1184,7 @@ test "the agent records the conversation, the usage and the selection in its jou
     defer testing.allocator.free(text);
     try testing.expectEqual(1, std.mem.count(u8, text, "\"type\":\"selection\""));
     try testing.expectEqual(1, std.mem.count(u8, text, "\"type\":\"tool_result\""));
-    try testing.expect(std.mem.indexOf(u8, text, "\"collapsed\":{\"text\":\"") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "\"summary\":{\"text\":\"") != null);
 }
 
 test "a prompt that was interrupted is recorded without the partial answer" {

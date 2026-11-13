@@ -7,30 +7,223 @@ const vaxis = @import("vaxis");
 
 const vxfw = vaxis.vxfw;
 
-const Block = @import("../content.zig").Block;
+const content = @import("../content.zig");
+const Block = content.Block;
+const Theme = @import("theme.zig").Theme;
+const transcripts = @import("../transcript.zig");
 
 const testing = std.testing;
+const cellAt = @import("testing.zig").cellAt;
 
-/// The block on the given background, or null when the block is empty. A
-/// newline starts a new line, and each line wraps at the width it is given.
-pub fn layout(arena: std.mem.Allocator, block: Block, background: vaxis.Style) std.mem.Allocator.Error!?vxfw.Widget {
+/// The look of a styled span in a theme.
+pub fn styleOf(theme: *const Theme, style: content.Style) vaxis.Style {
+    var out = theme.role(style.role);
+    out.bold = out.bold or style.bold;
+    out.italic = out.italic or style.italic;
+    return out;
+}
+
+fn segmentsOf(arena: std.mem.Allocator, block: Block, theme: *const Theme) std.mem.Allocator.Error![]vaxis.Segment {
+    const segments = try arena.alloc(vaxis.Segment, block.runs.len);
+    for (block.runs, segments) |run, *segment| {
+        segment.* = .{ .text = block.slice(run), .style = styleOf(theme, run.style) };
+    }
+    return segments;
+}
+
+/// The block, or null when it is empty. A newline starts a new line, and
+/// each line wraps at the width it is given.
+pub fn layout(arena: std.mem.Allocator, block: Block, theme: *const Theme) std.mem.Allocator.Error!?vxfw.Widget {
     if (block.runs.len == 0) {
         return null;
     }
-    const segments = try arena.alloc(vaxis.Segment, block.runs.len);
-    for (block.runs, segments) |run, *segment| {
-        segment.* = .{
-            .text = block.slice(run),
-            .style = .{
-                .fg = if (run.style.color) |color| .{ .index = color } else .default,
-                .bg = background.bg,
-                .bold = run.style.bold,
-                .italic = run.style.italic,
-            },
-        };
-    }
-    return try text(arena, segments, background, true);
+    return try text(arena, try segmentsOf(arena, block, theme), .{}, true);
 }
+
+/// A tool call: one row while it is collapsed, and the call in full and its
+/// result behind a gutter once it is open. A failed call that is collapsed
+/// also shows the first line of its error.
+pub fn widget(arena: std.mem.Allocator, tool: *const transcripts.ToolResult, theme: *const Theme) std.mem.Allocator.Error!vxfw.Widget {
+    const header = try arena.create(Header);
+    header.* = .{ .tool = tool, .theme = theme };
+    var body: std.ArrayList(vxfw.Widget) = .empty;
+    if (tool.open) {
+        // The row shows only the first line of a long call.
+        if (std.mem.indexOfScalar(u8, tool.call.text, '\n') != null or tool.call.text.len > 60) {
+            if (try layout(arena, tool.call, theme)) |call| try body.append(arena, call);
+        }
+        if (try layout(arena, tool.expanded, theme)) |expanded| try body.append(arena, expanded);
+    } else if (tool.state == .failed) {
+        const first = std.mem.sliceTo(tool.expanded.text, '\n');
+        if (first.len > 0) {
+            const segments = try arena.dupe(vaxis.Segment, &.{.{ .text = first, .style = theme.role(.err) }});
+            try body.append(arena, try text(arena, segments, .{}, true));
+        }
+    }
+    if (body.items.len == 0) {
+        return header.widget();
+    }
+    const column = try arena.create(Column);
+    column.* = .{ .children = body.items };
+    const gutter = try arena.create(Prefixed);
+    gutter.* = .{ .prefix = "  \u{2502} ", .style = theme.decoration, .child = column.widget() };
+    const whole = try arena.create(Column);
+    whole.* = .{ .children = try arena.dupe(vxfw.Widget, &.{ header.widget(), gutter.widget() }) };
+    return whole.widget();
+}
+
+/// The row of a tool call: a mark for its state, its name, the first line of
+/// the call cut to fit, and the summary at the right.
+const Header = struct {
+    tool: *const transcripts.ToolResult,
+    theme: *const Theme,
+
+    fn widget(self: *const Header) vxfw.Widget {
+        return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn };
+    }
+
+    fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+        const self: *const Header = @ptrCast(@alignCast(ptr));
+        return self.draw(ctx);
+    }
+
+    fn draw(self: *const Header, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+        const width = ctx.max.width orelse return vxfw.Surface.empty(self.widget());
+        const arena = ctx.arena;
+        const tool = self.tool;
+        const theme = self.theme;
+        var segments: std.ArrayList(vaxis.Segment) = .empty;
+        const mark: vaxis.Segment = switch (tool.state) {
+            .running => .{ .text = "\u{2022}", .style = theme.running },
+            .ok => .{ .text = "\u{2713}", .style = theme.done },
+            .failed => .{ .text = "\u{2717}", .style = theme.failed },
+        };
+        try segments.appendSlice(arena, &.{ mark, .{ .text = " " }, .{ .text = tool.name, .style = theme.tool_name }, .{ .text = "  " } });
+        var used: usize = 0;
+        for (segments.items) |segment| used += ctx.stringWidth(segment.text);
+
+        const summary = try segmentsOf(arena, try oneLine(arena, tool.summary), theme);
+        var summary_width: usize = 0;
+        for (summary) |segment| summary_width += ctx.stringWidth(segment.text);
+        const room = @as(usize, width) -| used -| if (summary_width > 0) summary_width + 2 else 0;
+
+        var call_width: usize = 0;
+        const call = try oneLine(arena, tool.call);
+        const call_start = segments.items.len;
+        for (try segmentsOf(arena, call, theme)) |segment| {
+            const fitted = fit(ctx, segment.text, room -| call_width);
+            if (fitted.len == 0) break;
+            try segments.append(arena, .{ .text = fitted, .style = segment.style });
+            call_width += ctx.stringWidth(fitted);
+        }
+        const cut = call.text.len < tool.call.text.len or call_width < ctx.stringWidth(call.text);
+        if (cut and room > 0) {
+            // The ellipsis takes the last column of the room.
+            while (call_width + 1 > room and segments.items.len > call_start) {
+                const last = &segments.items[segments.items.len - 1];
+                const last_width = ctx.stringWidth(last.text);
+                const over = call_width + 1 - room;
+                if (last_width <= over) {
+                    call_width -= last_width;
+                    _ = segments.pop();
+                } else {
+                    last.text = fit(ctx, last.text, last_width - over);
+                    call_width -= last_width - ctx.stringWidth(last.text);
+                }
+            }
+            try segments.append(arena, .{ .text = "\u{2026}", .style = theme.decoration });
+            call_width += 1;
+        }
+        if (summary_width > 0 and used + call_width + 2 + summary_width <= width) {
+            const gap = width - used - call_width - summary_width;
+            const spaces = try arena.alloc(u8, gap);
+            @memset(spaces, ' ');
+            try segments.append(arena, .{ .text = spaces });
+            try segments.appendSlice(arena, summary);
+        }
+        const rich = try arena.create(vxfw.RichText);
+        rich.* = .{ .text = segments.items, .softwrap = false, .width_basis = .parent };
+        return rich.widget().draw(ctx.withConstraints(.{ .width = width, .height = 1 }, .{ .width = width, .height = 1 }));
+    }
+};
+
+/// The first line of the block.
+fn oneLine(arena: std.mem.Allocator, block: Block) std.mem.Allocator.Error!Block {
+    const end = std.mem.indexOfScalar(u8, block.text, '\n') orelse return block;
+    var runs: std.ArrayList(Block.Run) = .empty;
+    for (block.runs) |run| {
+        if (run.start >= end) break;
+        try runs.append(arena, .{ .start = run.start, .len = @min(run.len, @as(u32, @intCast(end)) - run.start), .style = run.style });
+    }
+    return .{ .text = block.text[0..end], .runs = runs.items };
+}
+
+/// The longest start of `text` that is at most `columns` wide.
+fn fit(ctx: vxfw.DrawContext, text_in: []const u8, columns: usize) []const u8 {
+    if (ctx.stringWidth(text_in) <= columns) {
+        return text_in;
+    }
+    var iterator = ctx.graphemeIterator(text_in);
+    var width: usize = 0;
+    var end: usize = 0;
+    while (iterator.next()) |grapheme| {
+        const bytes = grapheme.bytes(text_in);
+        const next = width + ctx.stringWidth(bytes);
+        if (next > columns) break;
+        width = next;
+        end = grapheme.start + grapheme.len;
+    }
+    return text_in[0..end];
+}
+
+/// A child drawn right of a prefix that repeats on each of its rows.
+pub const Prefixed = struct {
+    prefix: []const u8,
+    style: vaxis.Style = .{},
+    /// The prefix of every row after the first. Null repeats `prefix`.
+    rest: ?[]const u8 = null,
+    child: vxfw.Widget,
+
+    pub fn widget(self: *const Prefixed) vxfw.Widget {
+        return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn };
+    }
+
+    fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+        const self: *const Prefixed = @ptrCast(@alignCast(ptr));
+        return self.draw(ctx);
+    }
+
+    pub fn draw(self: *const Prefixed, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+        const width = ctx.max.width orelse return vxfw.Surface.empty(self.widget());
+        const columns: u16 = @intCast(@min(ctx.stringWidth(self.prefix), width));
+        const child = try self.child.draw(ctx.withConstraints(
+            .{ .width = width - columns, .height = 0 },
+            .{ .width = width - columns, .height = ctx.max.height },
+        ));
+        const height = child.size.height;
+        if (height == 0) {
+            return vxfw.Surface.empty(self.widget());
+        }
+        const gutter = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = @max(columns, 1), .height = height });
+        for (0..height) |row| {
+            const prefix = if (row == 0) self.prefix else self.rest orelse self.prefix;
+            var col: u16 = 0;
+            var iterator = ctx.graphemeIterator(prefix);
+            while (iterator.next()) |grapheme| {
+                if (col >= columns) break;
+                const bytes = grapheme.bytes(prefix);
+                const cell_width: u8 = @intCast(@max(ctx.stringWidth(bytes), 1));
+                gutter.writeCell(col, @intCast(row), .{ .char = .{ .grapheme = bytes, .width = cell_width }, .style = self.style });
+                col += cell_width;
+            }
+        }
+        const children = try ctx.arena.dupe(vxfw.SubSurface, &.{
+            .{ .origin = .{ .row = 0, .col = 0 }, .surface = gutter },
+            .{ .origin = .{ .row = 0, .col = columns }, .surface = child },
+        });
+        return .{ .size = .{ .width = width, .height = height }, .widget = self.widget(), .buffer = &.{}, .children = children };
+    }
+};
 
 /// A vxfw surface holds at most 65535 cells, so long text is drawn as a column
 /// of chunks. A chunk ends after 32 lines or once it passes 8 KiB, so it holds
@@ -151,41 +344,132 @@ fn context(arena: std.mem.Allocator) vxfw.DrawContext {
     };
 }
 
-test "a block is laid out on the background the view gives it" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    vxfw.DrawContext.init(.wcwidth);
+const default_theme = &@import("theme.zig").default;
 
-    const block: Block = try .init(arena, &.{.{ .text = "one\ntwo" }});
-    const surface = try (try layout(arena, block, .{ .bg = .{ .index = 2 } })).?.draw(context(arena));
-
-    try testing.expectEqual(@as(u16, 2), surface.size.height);
-    try testing.expectEqual(@as(u8, 2), surface.readCell(0, 0).style.bg.index);
-    try testing.expectEqualStrings("o", surface.readCell(0, 0).char.grapheme);
-    try testing.expectEqualStrings("t", surface.readCell(0, 1).char.grapheme);
-}
-
-test "a run keeps its own styling and takes the view's background" {
+test "a block takes the style of each run's role from the theme" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
     const block: Block = try .init(arena, &.{
-        .{ .text = "bold", .style = .{ .bold = true, .italic = true, .color = 3 } },
-        .{ .text = " plain" },
+        .{ .text = "gone", .style = .{ .bold = true, .role = .removed } },
+        .{ .text = "\nkept" },
     });
-    const surface = try (try layout(arena, block, .{ .bg = .{ .index = 2 } })).?.draw(context(arena));
+    const surface = try (try layout(arena, block, default_theme)).?.draw(context(arena));
 
-    const bold = surface.readCell(0, 0).style;
-    try testing.expect(bold.bold);
-    try testing.expect(bold.italic);
-    try testing.expectEqual(@as(u8, 3), bold.fg.index);
-    try testing.expectEqual(@as(u8, 2), bold.bg.index);
-    const plain = surface.readCell(4, 0).style;
-    try testing.expect(!plain.bold);
-    try testing.expectEqual(@as(u8, 2), plain.bg.index);
+    try testing.expectEqual(@as(u16, 2), surface.size.height);
+    const removed = surface.readCell(0, 0).style;
+    try testing.expect(removed.bold);
+    try testing.expectEqual(default_theme.role(.removed).fg, removed.fg);
+    try testing.expectEqual(vaxis.Color.default, surface.readCell(0, 1).style.fg);
+    try testing.expectEqualStrings("k", surface.readCell(0, 1).char.grapheme);
+}
+
+/// A tool call that the model's transcript owns, for a test.
+const TestTool = struct {
+    tool: transcripts.ToolResult,
+
+    fn init(arena: std.mem.Allocator, state: transcripts.State, call: []const u8, summary: []const content.Span, expanded: []const u8, open: bool) !TestTool {
+        return .{ .tool = .{
+            .id = "call",
+            .name = "bash",
+            .state = state,
+            .call = try .init(arena, &.{.{ .text = call }}),
+            .summary = try .init(arena, summary),
+            .expanded = try .init(arena, &.{.{ .text = expanded }}),
+            .open = open,
+        } };
+    }
+
+    fn draw(self: *const TestTool, arena: std.mem.Allocator, width: u16) !vxfw.Surface {
+        var ctx = context(arena);
+        ctx.max.width = width;
+        return (try widget(arena, &self.tool, default_theme)).draw(ctx);
+    }
+};
+
+fn rowText(arena: std.mem.Allocator, surface: vxfw.Surface, row: u16) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var col: u16 = 0;
+    while (col < surface.size.width) {
+        const cell = cellAt(surface, col, row) orelse {
+            try out.append(arena, ' ');
+            col += 1;
+            continue;
+        };
+        try out.appendSlice(arena, cell.char.grapheme);
+        col += @max(cell.char.width, 1);
+    }
+    return std.mem.trimEnd(u8, out.items, " ");
+}
+
+test "a collapsed call is one row: the mark of its state, the name, the call and the summary at the right" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    const done = try TestTool.init(arena, .ok, "echo hi", &.{.{ .text = "1.23s", .style = .{ .role = .muted } }}, "hi", false);
+    const surface = try done.draw(arena, 30);
+    try testing.expectEqual(@as(u16, 1), surface.size.height);
+    try testing.expectEqualStrings("\u{2713} bash  echo hi          1.23s", try rowText(arena, surface, 0));
+    try testing.expectEqual(default_theme.done.fg, cellAt(surface, 0, 0).?.style.fg);
+    try testing.expect(cellAt(surface, 2, 0).?.style.bold);
+    try testing.expect(!cellAt(surface, 8, 0).?.style.bold);
+    try testing.expect(cellAt(surface, 25, 0).?.style.dim);
+
+    const running = try TestTool.init(arena, .running, "sleep 9", &.{}, "", false);
+    try testing.expectEqualStrings("\u{2022} bash  sleep 9", try rowText(arena, try running.draw(arena, 30), 0));
+}
+
+test "a call too long for its row ends in an ellipsis and keeps the summary" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    const long = try TestTool.init(arena, .ok, "grep -rn needle src docs build.zig", &.{.{ .text = "2s" }}, "", false);
+    try testing.expectEqualStrings("\u{2713} bash  grep -rn nee\u{2026}  2s", try rowText(arena, try long.draw(arena, 25), 0));
+
+    // A call of more lines shows its first line and an ellipsis.
+    const lines = try TestTool.init(arena, .ok, "cd src\nls", &.{}, "", false);
+    try testing.expectEqualStrings("\u{2713} bash  cd src\u{2026}", try rowText(arena, try lines.draw(arena, 25), 0));
+}
+
+test "an open call shows its whole call and its result behind a gutter" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    const short = try TestTool.init(arena, .ok, "seq 2", &.{}, "1\n2", true);
+    const surface = try short.draw(arena, 20);
+    try testing.expectEqual(@as(u16, 3), surface.size.height);
+    try testing.expectEqualStrings("  \u{2502} 1", try rowText(arena, surface, 1));
+    try testing.expectEqualStrings("  \u{2502} 2", try rowText(arena, surface, 2));
+    try testing.expect(cellAt(surface, 2, 1).?.style.dim);
+
+    const lines = try TestTool.init(arena, .ok, "cd src\nls", &.{}, "a.zig", true);
+    const both = try lines.draw(arena, 20);
+    try testing.expectEqualStrings("  \u{2502} cd src", try rowText(arena, both, 1));
+    try testing.expectEqualStrings("  \u{2502} ls", try rowText(arena, both, 2));
+    try testing.expectEqualStrings("  \u{2502} a.zig", try rowText(arena, both, 3));
+}
+
+test "a failed call shows the first line of its error while collapsed" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    const failed = try TestTool.init(arena, .failed, "cat x", &.{}, "x: FileNotFound\ntrace", false);
+    const surface = try failed.draw(arena, 30);
+    try testing.expectEqual(@as(u16, 2), surface.size.height);
+    try testing.expectEqualStrings("\u{2717} bash  cat x", try rowText(arena, surface, 0));
+    try testing.expectEqual(default_theme.failed.fg, cellAt(surface, 0, 0).?.style.fg);
+    try testing.expectEqualStrings("  \u{2502} x: FileNotFound", try rowText(arena, surface, 1));
+    try testing.expectEqual(default_theme.role(.err).fg, cellAt(surface, 4, 1).?.style.fg);
 }
 
 test "an empty block draws nothing" {
@@ -193,7 +477,7 @@ test "an empty block draws nothing" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    try testing.expect(try layout(arena, .{}, .{}) == null);
+    try testing.expect(try layout(arena, .{}, default_theme) == null);
 }
 
 test "an empty column draws nothing" {

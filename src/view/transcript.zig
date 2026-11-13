@@ -9,21 +9,11 @@ const vxfw = vaxis.vxfw;
 const block = @import("block.zig");
 const transcripts = @import("../transcript.zig");
 const view_tool = @import("tool.zig");
+const Theme = @import("theme.zig").Theme;
+const theme: *const Theme = &@import("theme.zig").default;
 
 const testing = std.testing;
 const cellAt = @import("testing.zig").cellAt;
-
-const styles = struct {
-    const user: vaxis.Style = .{ .bg = .{ .index = 8 } };
-    const assistant: vaxis.Style = .{};
-    const thinking: vaxis.Style = .{ .italic = true };
-    const err: vaxis.Style = .{ .fg = .{ .index = 1 } };
-    const notice: vaxis.Style = .{ .fg = .{ .index = 3 } };
-    const info: vaxis.Style = .{ .dim = true };
-    const tool_running: vaxis.Style = .{ .bg = .{ .index = 8 } };
-    const tool_success: vaxis.Style = .{ .bg = .{ .index = 2 } };
-    const tool_error: vaxis.Style = .{ .bg = .{ .index = 1 } };
-};
 
 /// Builds one widget per transcript item for a ListView.
 pub const Builder = struct {
@@ -41,7 +31,10 @@ pub const Builder = struct {
             return null;
         }
         const item = self.arena.create(Item) catch return null;
-        item.* = .{ .transcript = self.transcript, .index = index, .separator = index > 0, .cache = self.cache };
+        const items = self.transcript.items.items;
+        // Tool calls in a row stay together.
+        const both_tools = index > 0 and items[index] == .tool and items[index - 1] == .tool;
+        item.* = .{ .transcript = self.transcript, .index = index, .separator = index > 0 and !both_tools, .cache = self.cache };
         return item.widget();
     }
 };
@@ -82,7 +75,7 @@ pub const Cache = struct {
                 },
                 .notice => |notice| key.texts[0] = notice.text,
                 .tool => |tool| {
-                    key.texts = .{ tool.call.text, tool.collapsed.text, tool.expanded.text };
+                    key.texts = .{ tool.call.text, tool.summary.text, tool.expanded.text };
                     key.open = tool.open;
                     key.state = tool.state;
                 },
@@ -194,7 +187,7 @@ const Item = struct {
     }
 
     fn layout(self: *const Item, ctx: vxfw.DrawContext, width: u16) std.mem.Allocator.Error!vxfw.Surface {
-        const content = try contentWidget(self.item(), self.transcript.show_thinking, ctx.arena) orelse return vxfw.Surface.empty(self.widget());
+        const content = try contentWidget(&self.transcript.items.items[self.index], self.transcript.show_thinking, ctx.arena) orelse return vxfw.Surface.empty(self.widget());
         const surface = try content.draw(ctx.withConstraints(
             .{ .width = width, .height = 0 },
             .{ .width = width, .height = null },
@@ -212,46 +205,26 @@ const Item = struct {
     }
 };
 
-fn contentWidget(item: transcripts.Transcript.Item, show_thinking: bool, arena: std.mem.Allocator) std.mem.Allocator.Error!?vxfw.Widget {
-    switch (item) {
+/// The widget of an item. It points into the item, so it is drawn while
+/// the transcript does not change.
+fn contentWidget(item: *const transcripts.Transcript.Item, show_thinking: bool, arena: std.mem.Allocator) std.mem.Allocator.Error!?vxfw.Widget {
+    switch (item.*) {
         .user => |text| {
             const padded = try arena.create(block.Block);
-            padded.* = .{ .style = styles.user, .child = try textWidget(arena, text, styles.user, true) };
+            padded.* = .{ .style = theme.user, .child = try textWidget(arena, text, theme.user, true) };
             return padded.widget();
         },
-        .assistant => |text| return try textWidget(arena, text.items, styles.assistant, true),
-        .thinking => |text| return try textWidget(arena, if (show_thinking) text.items else "Thinking...", styles.thinking, true),
+        .assistant => |text| return try textWidget(arena, text.items, .{}, true),
+        .thinking => |text| return try textWidget(arena, if (show_thinking) text.items else "Thinking...", theme.thinking, true),
         .notice => |notice| {
             const style: vaxis.Style = switch (notice.kind) {
-                .err => styles.err,
-                .interrupted => styles.notice,
-                .info => styles.info,
+                .err => theme.notice_error,
+                .interrupted => theme.notice_interrupted,
+                .info => theme.notice_info,
             };
             return try textWidget(arena, std.mem.sliceTo(notice.text, '\n'), style, false);
         },
-        .tool => |tool| {
-            const style = switch (tool.state) {
-                .running => styles.tool_running,
-                .ok => styles.tool_success,
-                .failed => styles.tool_error,
-            };
-            var parts: std.ArrayList(vxfw.Widget) = .empty;
-            if (try view_tool.layout(arena, tool.call, style)) |call| {
-                try parts.append(arena, call);
-            }
-            if (try view_tool.layout(arena, if (tool.open) tool.expanded else tool.collapsed, style)) |result| {
-                try parts.append(arena, result);
-            }
-            if (parts.items.len == 0) {
-                return null;
-            }
-
-            const column = try arena.create(view_tool.Column);
-            column.* = .{ .children = parts.items };
-            const padded = try arena.create(block.Block);
-            padded.* = .{ .style = style, .child = column.widget() };
-            return padded.widget();
-        },
+        .tool => |*tool| return try view_tool.widget(arena, tool, theme),
     }
 }
 
@@ -293,32 +266,30 @@ test "items after the first start with a blank separator row" {
     try testing.expectEqual(@as(i17, 1), second_surface.children[0].origin.row);
 }
 
-test "a tool block pads its call line and its result" {
+test "tool calls in a row have no blank row between them" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    var owned = transcripts.Transcript.init(testing.allocator);
-    defer owned.deinit();
-    try owned.items.append(testing.allocator, .{ .tool = .{
+    var transcript = transcripts.Transcript.init(testing.allocator);
+    defer transcript.deinit();
+    try transcript.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, "one")) });
+    for (0..2) |_| try transcript.items.append(testing.allocator, .{ .tool = .{
         .id = try testing.allocator.dupe(u8, "call"),
+        .name = try testing.allocator.dupe(u8, "bash"),
         .state = .ok,
-        .call = try .init(testing.allocator, &.{ .{ .text = "bash", .style = .{ .bold = true } }, .{ .text = " echo hi" } }),
-        .collapsed = try .init(testing.allocator, &.{.{ .text = "exit 0, 1.23s" }}),
-        .expanded = try .init(testing.allocator, &.{.{ .text = "hi\n[exit code 0, elapsed 1.23s]" }}),
+        .call = try .init(testing.allocator, &.{.{ .text = "ls" }}),
     } });
+    try transcript.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, "two")) });
 
-    const widget = try arena.create(Item);
-    widget.* = .{ .transcript = &owned, .index = 0, .separator = false };
-    const surface = try widget.widget().draw(context(arena, 40));
-
-    // One padding row, the call line, the collapsed result and one padding row.
-    try testing.expectEqual(@as(u16, 4), surface.size.height);
-    try testing.expectEqual(@as(u8, 2), cellAt(surface, 0, 0).?.style.bg.index);
-    try testing.expect(cellAt(surface, 1, 1).?.style.bold);
-    try testing.expectEqualStrings("b", cellAt(surface, 1, 1).?.char.grapheme);
-    try testing.expectEqualStrings("e", cellAt(surface, 1, 2).?.char.grapheme);
+    const builder: Builder = .{ .transcript = &transcript, .arena = arena };
+    const source = builder.source();
+    var heights: [4]u16 = undefined;
+    for (&heights, 0..) |*height, index| {
+        height.* = (try source.builder.buildFn(source.builder.userdata, index, 0).?.draw(context(arena, 20))).size.height;
+    }
+    try testing.expectEqualSlices(u16, &.{ 1, 2, 1, 2 }, &heights);
 }
 
 test "a cached item is laid out again only when it changes" {
@@ -332,9 +303,10 @@ test "a cached item is laid out again only when it changes" {
     try owned.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, "one")) });
     try owned.items.append(testing.allocator, .{ .tool = .{
         .id = try testing.allocator.dupe(u8, "call"),
+        .name = try testing.allocator.dupe(u8, "bash"),
         .state = .ok,
-        .call = try .init(testing.allocator, &.{.{ .text = "bash" }}),
-        .collapsed = try .init(testing.allocator, &.{.{ .text = "exit 0" }}),
+        .call = try .init(testing.allocator, &.{.{ .text = "ls" }}),
+        .summary = try .init(testing.allocator, &.{.{ .text = "exit 0" }}),
         .expanded = try .init(testing.allocator, &.{.{ .text = "out" }}),
     } });
 
@@ -350,10 +322,10 @@ test "a cached item is laid out again only when it changes" {
     try testing.expectEqualStrings("t", cellAt(try reply.widget().draw(context(arena, 10)), 4, 0).?.char.grapheme);
     try testing.expectEqualStrings("t", cellAt(try reply.widget().draw(context(arena, 4)), 0, 1).?.char.grapheme);
 
-    // Rows: the separator, padding, the call line, the result and padding.
-    try testing.expectEqualStrings("e", cellAt(try tool.widget().draw(context(arena, 20)), 1, 3).?.char.grapheme);
+    // Rows: the separator and the call, then the output once open.
+    try testing.expectEqual(@as(u16, 2), (try tool.widget().draw(context(arena, 20))).size.height);
     owned.toggleItem(1);
-    try testing.expectEqualStrings("o", cellAt(try tool.widget().draw(context(arena, 20)), 1, 3).?.char.grapheme);
+    try testing.expectEqualStrings("o", cellAt(try tool.widget().draw(context(arena, 20)), 4, 2).?.char.grapheme);
 
     cache.sweep();
     try testing.expectEqual(@as(usize, 2), cache.entries.items.len);
@@ -447,10 +419,10 @@ test "a long reply and an expanded long tool result draw every line" {
     try owned.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, text.items)) });
     try owned.items.append(testing.allocator, .{ .tool = .{
         .id = try testing.allocator.dupe(u8, "call"),
+        .name = try testing.allocator.dupe(u8, "bash"),
         .state = .ok,
         .open = true,
-        .call = try .init(testing.allocator, &.{.{ .text = "bash" }}),
-        .collapsed = try .init(testing.allocator, &.{.{ .text = "exit 0" }}),
+        .call = try .init(testing.allocator, &.{.{ .text = "ls" }}),
         .expanded = try .init(testing.allocator, &.{ .{ .text = text.items[0..1000] }, .{ .text = text.items[1000..] } }),
     } });
 
@@ -463,10 +435,9 @@ test "a long reply and an expanded long tool result draw every line" {
     const tool = try arena.create(Item);
     tool.* = .{ .transcript = &owned, .index = 1, .separator = false };
     const tool_surface = try tool.widget().draw(context(arena, 300));
-    // One padding row, the call line, the result and one padding row.
-    try testing.expectEqual(@as(u16, 1003), tool_surface.size.height);
-    try testing.expectEqualStrings("z", cellAt(tool_surface, 1, 1001).?.char.grapheme);
-    try testing.expectEqual(@as(u8, 2), cellAt(tool_surface, 299, 1001).?.style.bg.index);
+    // The call row, then the result behind the gutter.
+    try testing.expectEqual(@as(u16, 1001), tool_surface.size.height);
+    try testing.expectEqualStrings("z", cellAt(tool_surface, 4, 1000).?.char.grapheme);
 }
 
 test "a long line without newlines draws every character" {

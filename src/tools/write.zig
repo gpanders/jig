@@ -20,6 +20,7 @@ pub const Args = struct {
 pub const Output = struct {
     /// The text the model sees.
     text: []const u8,
+    bytes: usize,
 };
 
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
@@ -34,7 +35,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     tools.replaceFile(ctx.io, arena, dir, std.fs.path.basename(path), args.content.value) catch |err| return tools.pathError(ctx, arena, path, err);
 
     const text = try std.fmt.allocPrint(arena, "wrote {d} bytes to {s}", .{ args.content.value.len, path });
-    return .{ .text = text };
+    return .{ .text = text, .bytes = args.content.value.len };
 }
 const testing = std.testing;
 
@@ -47,6 +48,7 @@ test "write creates parent directories, follows a symlinked parent, overwrites, 
     try testing.expect(!created.is_error);
     try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "wrote 2 bytes to {s}", .{path}), created.text);
     try testing.expectEqualStrings(created.text, try tools.content.plain(dir.arena(), created.expanded));
+    try testing.expectEqualStrings("2 bytes", try tools.content.plain(dir.arena(), created.summary));
     try testing.expectEqualStrings("hi", try dir.read("a/b/c.txt"));
 
     const overwritten = dir.call("write", .{ .path = path, .content = "yo" });
@@ -62,11 +64,14 @@ test "write creates parent directories, follows a symlinked parent, overwrites, 
 }
 
 /// The path being written.
-pub fn renderCall(arena: std.mem.Allocator, args: Args) std.mem.Allocator.Error!tools.content.Content {
-    return tools.content.callLine(arena, definition.name, args.path.value);
+pub fn renderCall(arena: std.mem.Allocator, _: tools.Render, args: Args) std.mem.Allocator.Error!tools.content.Content {
+    return tools.content.text(arena, args.path.value);
 }
 
-/// The text the model sees, once expanded.
+/// How many bytes were written, and the text the model sees once expanded.
 pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!tools.Rendered {
-    return .{ .expanded = try tools.content.text(arena, output.text) };
+    return .{
+        .summary = try tools.content.role(arena, try std.fmt.allocPrint(arena, "{d} byte{s}", .{ output.bytes, if (output.bytes == 1) "" else "s" }), .muted),
+        .expanded = try tools.content.text(arena, output.text),
+    };
 }

@@ -10,13 +10,16 @@ pub const Span = struct {
     style: Style = .{},
 };
 
-/// Styling a tool may set on its own words. The UI owns the background, the
-/// width, the wrapping and the placement.
+/// What a span is. A UI's theme gives each role its look, so content never
+/// names a color.
+pub const Role = enum { normal, muted, accent, added, removed, warning, err };
+
+/// Styling a tool may set on its own words. The UI owns the colors, the
+/// background, the width, the wrapping and the placement.
 pub const Style = struct {
     bold: bool = false,
     italic: bool = false,
-    /// Palette index for the text, or null for the terminal default.
-    color: ?u8 = null,
+    role: Role = .normal,
 };
 
 /// One plain span.
@@ -24,13 +27,9 @@ pub fn text(arena: std.mem.Allocator, value: []const u8) std.mem.Allocator.Error
     return spans(arena, &.{.{ .text = value }});
 }
 
-/// A call line: the tool name in bold, then its parameters.
-pub fn callLine(arena: std.mem.Allocator, name: []const u8, params: []const u8) std.mem.Allocator.Error!Content {
-    return spans(arena, &.{
-        .{ .text = name, .style = .{ .bold = true } },
-        .{ .text = " " },
-        .{ .text = params },
-    });
+/// One span in a role.
+pub fn role(arena: std.mem.Allocator, value: []const u8, which: Role) std.mem.Allocator.Error!Content {
+    return spans(arena, &.{.{ .text = value, .style = .{ .role = which } }});
 }
 
 pub fn spans(arena: std.mem.Allocator, items: []const Span) std.mem.Allocator.Error!Content {
@@ -113,7 +112,7 @@ test "a block keeps each span's text and style in order and drops empty spans" {
     const block: Block = try .init(testing.allocator, &.{
         .{ .text = "bash", .style = .{ .bold = true } },
         .{ .text = "" },
-        .{ .text = " ls", .style = .{ .color = 3 } },
+        .{ .text = " ls", .style = .{ .role = .accent } },
     });
     defer block.deinit(testing.allocator);
 
@@ -122,7 +121,7 @@ test "a block keeps each span's text and style in order and drops empty spans" {
     try testing.expectEqualStrings("bash", block.slice(block.runs[0]));
     try testing.expect(block.runs[0].style.bold);
     try testing.expectEqualStrings(" ls", block.slice(block.runs[1]));
-    try testing.expectEqual(@as(?u8, 3), block.runs[1].style.color);
+    try testing.expectEqual(Role.accent, block.runs[1].style.role);
 }
 
 test "a block breaks lines at a CR or a CRLF and replaces invalid UTF-8" {

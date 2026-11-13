@@ -86,13 +86,13 @@ pub const Registry = struct {
         return result;
     }
 
-    /// How a UI shows a call: the tool's own form, or the name and the raw
-    /// arguments when the tool is unknown.
-    pub fn renderCall(self: *const Registry, arena: Allocator, name: []const u8, args_json: []const u8) Allocator.Error!tools.content.Content {
-        if (self.find(name)) |tool| if (tool.render_call) |render| {
-            return render(tool, arena, args_json);
+    /// How a UI shows the arguments of a call: the tool's own form, or the
+    /// raw arguments when the tool is unknown or has none.
+    pub fn renderCall(self: *const Registry, arena: Allocator, render: tools.Render, name: []const u8, args_json: []const u8) Allocator.Error!tools.content.Content {
+        if (self.find(name)) |tool| if (tool.render_call) |show| {
+            return show(tool, render, arena, args_json);
         };
-        return tools.content.callLine(arena, name, args_json);
+        return tools.content.text(arena, args_json);
     }
 
     /// What the next request tells the model, after each hook saw `prompt`.
@@ -223,12 +223,11 @@ test "a registered tool is listed after the built-in ones and runs" {
     try testing.expectEqualStrings("shout", registry.definitions[4].name);
     try testing.expectEqualStrings("Shouts.", registry.definitions[4].description);
     try testing.expectEqualStrings("shout!{}", registry.call(dir.context(), dir.arena(), "shout", "{}").text);
-    // A tool without a form of its own shows as its name and arguments.
-    const shown = try registry.renderCall(dir.arena(), "shout", "{\"a\":1}");
-    const plain = try registry.renderCall(dir.arena(), "nope", "{\"a\":1}");
-    try testing.expectEqualStrings("shout", shown[0].text);
-    try testing.expectEqualStrings("nope", plain[0].text);
-    try testing.expectEqual(plain.len, shown.len);
+    // A tool without a form of its own, and an unknown tool, show the raw arguments.
+    const shown = try registry.renderCall(dir.arena(), .{}, "shout", "{\"a\":1}");
+    const plain = try registry.renderCall(dir.arena(), .{}, "nope", "{\"a\":1}");
+    try testing.expectEqualStrings("{\"a\":1}", shown[0].text);
+    try testing.expectEqualStrings("{\"a\":1}", plain[0].text);
     // The constant registry does not change.
     try testing.expectEqual(4, Registry.builtin.tools.len);
 }

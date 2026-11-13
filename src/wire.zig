@@ -252,7 +252,7 @@ test "every message is one line and reads back as the same message" {
         .text = "bash ls\nsecond",
         .runs = &.{
             .{ .start = 0, .len = 4, .style = .{ .bold = true } },
-            .{ .start = 4, .len = 10, .style = .{ .italic = true, .color = 3 } },
+            .{ .start = 4, .len = 10, .style = .{ .italic = true, .role = .removed } },
         },
     };
     const messages = [_]Message{
@@ -272,9 +272,9 @@ test "every message is one line and reads back as the same message" {
         .{ .text_delta = tricky },
         .{ .text_delta = "" },
         .{ .thinking_delta = "hm" },
-        .{ .tool_call = .{ .id = "call-1", .call = block } },
-        .{ .tool_call = .{ .id = "", .call = .{} } },
-        .{ .tool_result = .{ .call_id = "call-1", .is_error = true, .collapsed = .{ .text = "short" }, .expanded = block } },
+        .{ .tool_call = .{ .id = "call-1", .name = "bash", .call = block } },
+        .{ .tool_call = .{ .id = "", .name = "", .call = .{} } },
+        .{ .tool_result = .{ .call_id = "call-1", .is_error = true, .summary = .{ .text = "short" }, .expanded = block } },
         .{ .notice = .{ .kind = .err, .text = tricky } },
         .{ .notice = .{ .kind = .interrupted, .text = "interrupted" } },
         .{ .notice = .{ .kind = .info, .text = "kimi" } },
@@ -443,7 +443,7 @@ test "a failed allocation while a message is read leaks nothing" {
 
     const block: protocol.core.Block = .{ .text = "ab", .runs = &.{.{ .start = 0, .len = 2, .style = .{} }} };
     const messages = [_]Message{
-        .{ .tool_result = .{ .call_id = "call-1", .is_error = false, .collapsed = block, .expanded = block } },
+        .{ .tool_result = .{ .call_id = "call-1", .is_error = false, .summary = block, .expanded = block } },
         .{ .response = .{ .id = 1, .result = .{ .attached = .{ .model = "m", .level = .low, .cwd = "/w" } } } },
     };
     for (messages) |message| {

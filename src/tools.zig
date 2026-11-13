@@ -40,19 +40,26 @@ pub const Notify = struct {
     pub const Level = enum { info, err };
 };
 
-/// One call's outcome. `text` is what the model sees. `collapsed` and
+/// One call's outcome. `text` is what the model sees. `summary` and
 /// `expanded` are what a UI shows, and never go to the model.
 pub const Result = struct {
     text: []const u8,
     is_error: bool = false,
-    collapsed: content.Content = &.{},
+    summary: content.Content = &.{},
     expanded: content.Content = &.{},
 };
 
-/// How a UI shows a result: a short form, and the form a user opens.
+/// How a UI shows a result: one short line beside the call, and what the
+/// user sees once the call is open.
 pub const Rendered = struct {
-    collapsed: content.Content = &.{},
+    summary: content.Content = &.{},
     expanded: content.Content = &.{},
+};
+
+/// What a renderer knows besides the arguments of the call.
+pub const Render = struct {
+    /// The working directory of the session.
+    cwd: []const u8 = "",
 };
 
 pub const Definition = struct {
@@ -71,8 +78,9 @@ pub const Tool = struct {
     /// Runs the call. `tool` is this tool. Every allocation goes to `arena`,
     /// and the result points into it.
     execute: *const fn (tool: *const Tool, ctx: Context, arena: Allocator, args_json: []const u8) Result,
-    /// How a UI shows a call. Null shows the name and the raw arguments.
-    render_call: ?*const fn (tool: *const Tool, arena: Allocator, args_json: []const u8) Allocator.Error!content.Content = null,
+    /// How a UI shows the arguments of a call, after the name of the tool.
+    /// Null shows the raw arguments.
+    render_call: ?*const fn (tool: *const Tool, render: Render, arena: Allocator, args_json: []const u8) Allocator.Error!content.Content = null,
     /// The tool that this one took the place of. A registry sets it.
     previous: ?*const Tool = null,
 };
@@ -94,11 +102,11 @@ fn Builtin(comptime module: type) type {
             return executeTool(module, ctx, arena, args_json);
         }
 
-        fn show(_: *const Tool, arena: Allocator, args_json: []const u8) Allocator.Error!content.Content {
+        fn show(_: *const Tool, render: Render, arena: Allocator, args_json: []const u8) Allocator.Error!content.Content {
             if (std.json.parseFromSliceLeaky(module.definition.Args, arena, args_json, .{ .ignore_unknown_fields = true })) |args| {
-                return module.renderCall(arena, args);
+                return module.renderCall(arena, render, args);
             } else |_| {}
-            return content.callLine(arena, module.definition.name, args_json);
+            return content.text(arena, args_json);
         }
     };
 }
@@ -141,7 +149,7 @@ fn executeTool(comptime module: type, ctx: Context, arena: Allocator, args_json:
 
     // Content only reaches the UI, so a renderer that runs out of memory shows nothing.
     const shown: Rendered = module.renderResult(arena, output) catch .{};
-    return .{ .text = output.text, .collapsed = shown.collapsed, .expanded = shown.expanded };
+    return .{ .text = output.text, .summary = shown.summary, .expanded = shown.expanded };
 }
 
 /// Names the first argument at `path` that does not match its schema type `T`.
@@ -220,14 +228,12 @@ pub fn fail(arena: Allocator, comptime fmt: []const u8, args: anytype) Result {
     return plainResult(arena, text, true);
 }
 
-/// A result that shows its first line while collapsed and the whole text once
-/// expanded. Failed calls use it, so a tool's renderer cannot hide an error.
+/// A result with no summary that shows the whole text once expanded. Failed
+/// calls use it, so a tool's renderer cannot hide an error.
 pub fn plainResult(arena: Allocator, text: []const u8, is_error: bool) Result {
-    const line = std.mem.sliceTo(text, '\n');
     return .{
         .text = text,
         .is_error = is_error,
-        .collapsed = if (line.len == 0) &.{} else content.text(arena, line) catch &.{},
         .expanded = content.text(arena, text) catch &.{},
     };
 }
@@ -508,45 +514,50 @@ test "write and edit replace a file in one step and keep its permissions and a s
     try testing.expectEqualStrings("x", try dir.read("missing.txt"));
 }
 
-test "a call with no renderer of its own or bad arguments shows its name and the raw arguments" {
+test "a call with no renderer of its own or bad arguments shows the raw arguments" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     for ([_][2][]const u8{ .{ "grep", "{}" }, .{ "bash", "{bad" } }) |call| {
-        const shown = try Registry.builtin.renderCall(arena, call[0], call[1]);
-        try testing.expectEqualStrings(call[0], shown[0].text);
-        try testing.expect(shown[0].style.bold);
-        try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{s} {s}", .{ call[0], call[1] }), try content.plain(arena, shown));
+        const shown = try Registry.builtin.renderCall(arena, .{}, call[0], call[1]);
+        try testing.expectEqualStrings(call[1], try content.plain(arena, shown));
     }
 }
 
-test "a failed call shows its first line collapsed and the whole error expanded" {
+test "a failed call has no summary and shows the whole error expanded" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     const result = fail(arena, "{s}", .{"first\nsecond"});
     try testing.expect(result.is_error);
-    try testing.expectEqualStrings("first", try content.plain(arena, result.collapsed));
+    try testing.expectEqual(0, result.summary.len);
     try testing.expectEqualStrings("first\nsecond", try content.plain(arena, result.expanded));
 }
 
-test "each tool's call line names the tool and sums up its arguments" {
+test "each tool's call line sums up its arguments" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     const calls = [_][3][]const u8{
-        .{ "read", "{\"files\":[{\"path\":\"a.txt\",\"start\":2,\"end\":3},{\"path\":\"b.txt\"}]}", "read a.txt:2-3, b.txt" },
-        .{ "write", "{\"path\":\"a.txt\",\"content\":\"SECRET\"}", "write a.txt" },
-        .{ "edit", "{\"path\":\"a.txt\",\"edits\":[{\"old\":\"a\",\"new\":\"b\"}]}", "edit a.txt (1 edit(s))" },
-        .{ "bash", "{\"command\":\"echo hi\",\"timeout\":10,\"cwd\":\".\"}", "bash echo hi (.)" },
+        .{ "read", "{\"files\":[{\"path\":\"a.txt\",\"start\":2,\"end\":3},{\"path\":\"b.txt\"}]}", "a.txt:2-3, b.txt" },
+        .{ "write", "{\"path\":\"a.txt\",\"content\":\"SECRET\"}", "a.txt" },
+        .{ "edit", "{\"path\":\"a.txt\",\"edits\":[{\"old\":\"a\",\"new\":\"b\"}]}", "a.txt" },
+        .{ "bash", "{\"command\":\"echo hi\",\"timeout\":10,\"cwd\":\".\"}", "echo hi" },
+        .{ "bash", "{\"command\":\"echo hi\",\"timeout\":10,\"cwd\":\"/work\"}", "echo hi" },
+        .{ "bash", "{\"command\":\"echo hi\",\"timeout\":10,\"cwd\":\"/work/\"}", "echo hi" },
+        .{ "bash", "{\"command\":\"echo hi\",\"timeout\":10,\"cwd\":\"sub\"}", "echo hi  in sub" },
+        .{ "bash", "{\"command\":\"echo hi\",\"timeout\":10,\"cwd\":\"/tmp\"}", "echo hi  in /tmp" },
     };
     for (calls) |call| {
-        const shown = try Registry.builtin.renderCall(arena, call[0], call[1]);
+        const shown = try Registry.builtin.renderCall(arena, .{ .cwd = "/work" }, call[0], call[1]);
         try testing.expectEqualStrings(call[2], try content.plain(arena, shown));
-        try testing.expect(shown[0].style.bold);
+        // Only the directory stands back from the command.
+        if (shown.len > 1) {
+            try testing.expectEqual(content.Role.muted, shown[1].style.role);
+        }
     }
 }
 

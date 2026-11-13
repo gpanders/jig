@@ -106,10 +106,12 @@ pub const core = struct {
         user_message: []const u8,
         text_delta: []const u8,
         thinking_delta: []const u8,
-        /// A call the model made, as a UI shows it.
-        tool_call: struct { id: []const u8, call: Block },
-        /// A finished call, as a UI shows it while collapsed and once expanded.
-        tool_result: struct { call_id: []const u8, is_error: bool, collapsed: Block, expanded: Block },
+        /// A call the model made: the name of the tool, and its arguments as
+        /// a UI shows them.
+        tool_call: struct { id: []const u8, name: []const u8, call: Block },
+        /// A finished call. `summary` is one short line that a UI shows
+        /// beside the call; `expanded` is what it shows once the call is open.
+        tool_result: struct { call_id: []const u8, is_error: bool, summary: Block, expanded: Block },
         notice: Notice,
         /// The model or the reasoning level changed. Requests that already
         /// run keep the selection they started with. Arrives before the
@@ -140,11 +142,12 @@ pub const core = struct {
                 .thinking_delta => |text| gpa.free(text),
                 .tool_call => |call| {
                     gpa.free(call.id);
+                    gpa.free(call.name);
                     call.call.deinit(gpa);
                 },
                 .tool_result => |result| {
                     gpa.free(result.call_id);
-                    result.collapsed.deinit(gpa);
+                    result.summary.deinit(gpa);
                     result.expanded.deinit(gpa);
                 },
                 .notice => |notice| gpa.free(notice.text),

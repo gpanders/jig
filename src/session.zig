@@ -68,7 +68,7 @@ pub const ToolResult = struct {
     /// What the model saw.
     text: []const u8,
     /// What a UI showed.
-    collapsed: content.Block,
+    summary: content.Block = .{},
     expanded: content.Block,
 };
 
@@ -436,7 +436,7 @@ pub const Journal = struct {
         });
     }
 
-    pub fn toolResult(self: *Journal, call_id: []const u8, is_error: bool, text: []const u8, collapsed: content.Block, expanded: content.Block) Error!void {
+    pub fn toolResult(self: *Journal, call_id: []const u8, is_error: bool, text: []const u8, summary: content.Block, expanded: content.Block) Error!void {
         return self.record(ToolResult{
             .id = self.next_id,
             .parent = self.leaf,
@@ -444,7 +444,7 @@ pub const Journal = struct {
             .call_id = call_id,
             .is_error = is_error,
             .text = text,
-            .collapsed = collapsed,
+            .summary = summary,
             .expanded = expanded,
         });
     }
@@ -791,7 +791,7 @@ test "a failed allocation while a session loads leaks nothing" {
         \\{"type":"selection","id":0,"parent":null,"time":2,"model":"fake","level":"off"}
         \\{"type":"user","id":1,"parent":0,"time":2,"text":"root"}
         \\{"type":"assistant","id":2,"parent":1,"time":3,"model":"fake","text":"a","thinking":"t","calls":[{"id":"c1","name":"read","args":"{}"},{"id":"c2","name":"read","args":"{}"}]}
-        \\{"type":"tool_result","id":3,"parent":2,"time":3,"call_id":"c1","is_error":false,"text":"r","collapsed":{"text":"r","runs":[]},"expanded":{"text":"r","runs":[]}}
+        \\{"type":"tool_result","id":3,"parent":2,"time":3,"call_id":"c1","is_error":false,"text":"r","summary":{"text":"r","runs":[]},"expanded":{"text":"r","runs":[]}}
         \\
     ;
     try testing.checkAllAllocationFailures(testing.allocator, parseAndFree, .{text});
@@ -899,7 +899,7 @@ test "a snapshot of the journal holds what was written, and reads as records wit
     try testing.expectEqualStrings("go", file.path[0].user.text);
     try testing.expectEqualStrings("read", file.path[2].assistant.calls[0].name);
     try testing.expect(file.path[3].tool_result.is_error);
-    try testing.expectEqualStrings("short", file.path[3].tool_result.collapsed.text);
+    try testing.expectEqualStrings("short", file.path[3].tool_result.summary.text);
     try testing.expectEqualStrings("long", file.path[3].tool_result.expanded.text);
     try testing.expectEqual(provider.Usage{ .input = 9, .output = 1 }, tokens(file.last_request.?));
 

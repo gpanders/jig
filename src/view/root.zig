@@ -343,15 +343,13 @@ const Draw = struct {
         self.transcript.items.append(testing.allocator, .{ .thinking = .fromOwnedSlice(copy) }) catch unreachable;
     }
 
-    fn tool(self: *Draw, name: []const u8, params: []const u8, state: transcripts.State, collapsed: []const u8, expanded: []const u8, open: bool) void {
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-        defer arena_state.deinit();
-        const call = content.callLine(arena_state.allocator(), name, params) catch unreachable;
+    fn tool(self: *Draw, name: []const u8, params: []const u8, state: transcripts.State, summary: []const u8, expanded: []const u8, open: bool) void {
         const item: transcripts.ToolResult = .{
             .id = testing.allocator.dupe(u8, "call") catch unreachable,
+            .name = testing.allocator.dupe(u8, name) catch unreachable,
             .state = state,
-            .call = content.Block.init(testing.allocator, call) catch unreachable,
-            .collapsed = content.Block.init(testing.allocator, &.{.{ .text = collapsed }}) catch unreachable,
+            .call = content.Block.init(testing.allocator, &.{.{ .text = params }}) catch unreachable,
+            .summary = content.Block.init(testing.allocator, &.{.{ .text = summary }}) catch unreachable,
             .expanded = content.Block.init(testing.allocator, &.{.{ .text = expanded }}) catch unreachable,
             .open = open,
         };
@@ -403,7 +401,7 @@ test "assistant text is plain and thinking is italic" {
     try testing.expect(draw_state.fixture.style(0, 2).italic);
 }
 
-test "tool blocks use the state color and a bold name" {
+test "tool calls in a row take one row each, with a mark in the color of the state and a bold name" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -412,35 +410,37 @@ test "tool blocks use the state color and a bold name" {
     try draw_state.init(24, 30);
     defer draw_state.deinit();
     draw_state.tool("read", "a.txt", .running, "", "", false);
-    draw_state.tool("read", "b.txt", .ok, "1 file(s), 2 lines", "", false);
-    draw_state.tool("bash", "false (.)", .failed, "boom", "boom", false);
+    draw_state.tool("read", "b.txt", .ok, "2 lines", "", false);
+    draw_state.tool("bash", "false", .failed, "", "boom", false);
 
     try draw_state.redraw();
 
-    try testing.expectEqual(@as(u8, 8), draw_state.fixture.style(0, 1).bg.index);
-    try testing.expectEqual(@as(u8, 2), draw_state.fixture.style(0, 5).bg.index);
-    try testing.expectEqual(@as(u8, 1), draw_state.fixture.style(0, 9).bg.index);
-    try testing.expect(draw_state.fixture.style(1, 1).bold);
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(1, arena), " read a.txt"));
+    const theme = @import("theme.zig").default;
+    try testing.expectEqual(theme.running.fg, draw_state.fixture.style(0, 0).fg);
+    try testing.expectEqual(theme.done.fg, draw_state.fixture.style(0, 1).fg);
+    try testing.expectEqual(theme.failed.fg, draw_state.fixture.style(0, 2).fg);
+    try testing.expect(draw_state.fixture.style(2, 1).bold);
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(1, arena), "\u{2713} read  b.txt"));
+    try testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, try draw_state.fixture.row(1, arena), " "), "2 lines"));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(3, arena), "  \u{2502} boom"));
 }
 
 test "a click on a tool block expands only that block" {
     var draw_state: Draw = undefined;
     try draw_state.init(20, 40);
     defer draw_state.deinit();
-    const args = "echo hi (.)";
     const output = "hi\n[exit code 0, elapsed 1.20s]";
-    draw_state.tool("bash", args, .ok, "exit 0, 1.20s", output, false);
-    draw_state.tool("bash", args, .ok, "exit 0, 1.20s", output, false);
+    draw_state.tool("bash", "echo hi", .ok, "1.20s", output, false);
+    draw_state.tool("bash", "echo hi", .ok, "1.20s", output, false);
 
     // Nothing was drawn yet, so there is nothing to hit.
     var hits: std.ArrayList(vxfw.HitResult) = .empty;
     defer hits.deinit(testing.allocator);
-    try draw_state.view.hitTest(testing.allocator, .{ .row = 1, .col = 2 }, &hits);
+    try draw_state.view.hitTest(testing.allocator, .{ .row = 0, .col = 2 }, &hits);
     try testing.expectEqual(@as(usize, 0), hits.items.len);
 
     try draw_state.redraw();
-    try draw_state.view.hitTest(testing.allocator, .{ .row = 1, .col = 2 }, &hits);
+    try draw_state.view.hitTest(testing.allocator, .{ .row = 0, .col = 2 }, &hits);
     try testing.expect(hits.items.len > 0);
     const target = hits.items[hits.items.len - 1];
 
@@ -452,7 +452,7 @@ test "a click on a tool block expands only that block" {
     };
     defer ctx.cmds.deinit(testing.allocator);
     try target.widget.handleEvent(&ctx, .{ .mouse = .{
-        .row = 1,
+        .row = 0,
         .col = 2,
         .button = .left,
         .mods = .{},
@@ -464,8 +464,8 @@ test "a click on a tool block expands only that block" {
     try testing.expect(!draw_state.transcript.items.items[1].tool.open);
 
     // A right press or a release must not toggle.
-    try target.widget.handleEvent(&ctx, .{ .mouse = .{ .row = 1, .col = 2, .button = .right, .mods = .{}, .type = .press } });
-    try target.widget.handleEvent(&ctx, .{ .mouse = .{ .row = 1, .col = 2, .button = .left, .mods = .{}, .type = .release } });
+    try target.widget.handleEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 2, .button = .right, .mods = .{}, .type = .press } });
+    try target.widget.handleEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 2, .button = .left, .mods = .{}, .type = .release } });
     try testing.expect(draw_state.transcript.items.items[0].tool.open);
 }
 
@@ -477,7 +477,7 @@ test "a drawn item shows its changes in the next frame" {
     var draw_state: Draw = undefined;
     try draw_state.init(12, 40);
     defer draw_state.deinit();
-    draw_state.tool("bash", "echo hi (.)", .ok, "exit 0, 1.23s", "hi", false);
+    draw_state.tool("bash", "echo hi", .ok, "1.23s", "hi", false);
     draw_state.assistant("po");
     try draw_state.redraw();
 
@@ -485,21 +485,21 @@ test "a drawn item shows its changes in the next frame" {
     try draw_state.transcript.items.items[1].assistant.appendSlice(testing.allocator, "ng");
     try draw_state.redraw();
 
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), " hi "));
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(5, arena), "pong"));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(1, arena), "  \u{2502} hi "));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(3, arena), "pong"));
 
     // A second result for the same call, with text of the same length.
     draw_state.transcript.apply(.{ .tool_result = .{
         .call_id = try testing.allocator.dupe(u8, "call"),
         .is_error = false,
-        .collapsed = try .init(testing.allocator, &.{.{ .text = "exit 0, 4.56s" }}),
+        .summary = try .init(testing.allocator, &.{.{ .text = "4.56s" }}),
         .expanded = try .init(testing.allocator, &.{.{ .text = "ho" }}),
     } });
     try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), " ho "));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(1, arena), "  \u{2502} ho "));
 }
 
-test "a collapsed call shows its collapsed result and hides the output" {
+test "a collapsed call shows its summary and hides the output" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -507,13 +507,14 @@ test "a collapsed call shows its collapsed result and hides the output" {
     var draw_state: Draw = undefined;
     try draw_state.init(12, 40);
     defer draw_state.deinit();
-    draw_state.tool("bash", "echo hi (.)", .ok, "exit 0, 1.23s", "hi\n[exit code 0, elapsed 1.23s]", false);
+    draw_state.tool("bash", "echo hi", .ok, "1.23s", "hi\n[exit code 0, elapsed 1.23s]", false);
 
     try draw_state.redraw();
 
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(1, arena), " bash echo hi (.)"));
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), " exit 0, 1.23s"));
-    try testing.expect(std.mem.indexOf(u8, try draw_state.fixture.row(3, arena), "hi") == null);
+    const row = try draw_state.fixture.row(0, arena);
+    try testing.expect(std.mem.startsWith(u8, row, "\u{2713} bash  echo hi"));
+    try testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, row, " "), "1.23s"));
+    try testing.expect(std.mem.indexOf(u8, try draw_state.fixture.row(1, arena), "hi") == null);
 }
 
 test "notices are red for errors and yellow when interrupted" {
@@ -671,7 +672,7 @@ test "an expanded tool shows every line of its output" {
     for (0..5) |line| {
         try output.print(arena, "line {d}\n", .{line});
     }
-    draw_state.tool("bash", "seq 5 (.)", .ok, "exit 0, 0.01s", output.items, true);
+    draw_state.tool("bash", "seq 5", .ok, "0.01s", output.items, true);
 
     try draw_state.redraw();
 

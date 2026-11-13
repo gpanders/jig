@@ -808,28 +808,26 @@ test "the tools prompt shows every tool call as done and then the answer" {
     defer screen.deinit();
     try ui.draw(screen.win);
 
-    const user_bg = 8;
-    const ok_bg = 2;
-    const expected = [_]struct { prefix: []const u8, bg: ?u8 }{
-        .{ .prefix = " tools ", .bg = user_bg },
-        .{ .prefix = "running the tools ", .bg = null },
-        .{ .prefix = " write ", .bg = ok_bg },
-        .{ .prefix = " read ", .bg = ok_bg },
-        .{ .prefix = " 1 file(s), 1 lines ", .bg = ok_bg },
-        .{ .prefix = " edit ", .bg = ok_bg },
-        .{ .prefix = " bash cat fake.txt ", .bg = ok_bg },
-        .{ .prefix = " exit 0, ", .bg = ok_bg },
-        .{ .prefix = "done ", .bg = null },
+    const expected = [_]struct { prefix: []const u8, suffix: []const u8 = "", user: bool = false }{
+        .{ .prefix = " tools ", .user = true },
+        .{ .prefix = "running the tools " },
+        .{ .prefix = "\u{2713} write  ", .suffix = "2 bytes" },
+        .{ .prefix = "\u{2713} read  ", .suffix = "1 line" },
+        .{ .prefix = "\u{2713} edit  ", .suffix = "1 edit" },
+        .{ .prefix = "\u{2713} bash  cat fake.txt ", .suffix = "s" },
+        .{ .prefix = "done " },
     };
     var found: usize = 0;
     var line: u16 = 0;
     while (line < screen.win.height and found < expected.len) : (line += 1) {
         const want = expected[found];
-        if (!std.mem.startsWith(u8, try screen.row(line, arena), want.prefix)) {
+        const row = try screen.row(line, arena);
+        if (!std.mem.startsWith(u8, row, want.prefix)) {
             continue;
         }
-        if (want.bg) |bg| {
-            try testing.expectEqual(vaxis.Color{ .index = bg }, screen.style(0, line).bg);
+        try testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, row, " "), want.suffix));
+        if (want.user) {
+            try testing.expectEqual(vaxis.Color{ .index = 8 }, screen.style(0, line).bg);
         }
         found += 1;
     }
@@ -915,5 +913,5 @@ test "a TUI that attaches to a core with an earlier session shows the same rows 
         try testing.expectEqualStrings(want, got);
         filled += @intFromBool(std.mem.trim(u8, want, " ").len > 0);
     }
-    try testing.expect(filled >= 9);
+    try testing.expect(filled >= 7);
 }
