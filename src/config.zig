@@ -63,7 +63,15 @@ pub const File = struct {
     providers: []const ProviderEntry = &.{},
 };
 
-pub const builtin: File = @import("defaults.zon");
+/// The providers and models that jig has without an `init.lua`.
+pub const builtin_providers: []const ProviderEntry = @import("providers.zon");
+
+/// What jig starts with, before the config of the user.
+pub const builtin: File = .{
+    .model = "deepseek-v4.1-flash",
+    .thinking = .medium,
+    .providers = builtin_providers,
+};
 
 /// The name that jig keeps for its scripted provider.
 pub const fake_provider = "fake";
