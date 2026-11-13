@@ -482,6 +482,7 @@ pub const Tui = struct {
                 .tool_start,
                 .tool_result,
                 .notice,
+                .event,
                 => self.transcript.apply(update),
             },
             .core_ended => |output| {

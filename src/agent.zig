@@ -6,6 +6,7 @@ const tools = @import("tools.zig");
 const Registry = @import("registry.zig").Registry;
 const Abort = @import("abort.zig").Abort;
 const Sandbox = @import("sandbox.zig").Sandbox;
+const Jobs = tools.Jobs;
 const protocol = @import("protocol.zig");
 const sessions = @import("session.zig");
 const Block = protocol.core.Block;
@@ -33,6 +34,7 @@ pub const Agent = struct {
     io: std.Io,
     environ: std.process.Environ,
     sandbox: ?*const Sandbox,
+    jobs: ?*Jobs,
     providers: []const NamedProvider,
     system_prompt: []const u8,
     registry: *const Registry,
@@ -70,9 +72,13 @@ pub const Agent = struct {
     /// Everything the owner handles. Never closed.
     events: std.Io.Queue(Event),
     events_buffer: [64]Event = undefined,
-    /// Gives the runner its next prompt.
-    prompts: std.Io.Queue([]const u8),
-    prompt_buffer: [1][]const u8 = undefined,
+    /// Gives the runner its next run.
+    prompts: std.Io.Queue(Input),
+    prompt_buffer: [1]Input = undefined,
+    /// Events that came while a run goes on, for the runner to take in
+    /// before its next request.
+    wakes: std.Io.Queue(provider.Event),
+    wakes_buffer: [8]provider.Event = undefined,
     /// The actions that the owner passes to the running call.
     actions: tools.Actions,
     actions_buffer: [4]u8 = undefined,
@@ -86,6 +92,8 @@ pub const Agent = struct {
         /// The runner finished its prompt.
         done,
         stop,
+        /// Something happened that the model should hear. The owner owns it.
+        wake: provider.Event,
     };
 
     pub const Options = struct {
@@ -93,6 +101,9 @@ pub const Agent = struct {
         environ: std.process.Environ,
         /// What the tools may touch. It must outlive the agent. Null sets no limit.
         sandbox: ?*const Sandbox = null,
+        /// Where commands go on in the background. It must outlive the agent,
+        /// and the agent hears when a job ends. Null when they cannot.
+        jobs: ?*Jobs = null,
         /// A model can be selected only when its provider is here. The names
         /// must outlive the agent.
         providers: []const NamedProvider,
@@ -187,6 +198,7 @@ pub const Agent = struct {
             .io = io,
             .environ = options.environ,
             .sandbox = options.sandbox,
+            .jobs = options.jobs,
             .providers = providers,
             .notices = options.notices,
             .system_prompt = options.system_prompt,
@@ -210,6 +222,7 @@ pub const Agent = struct {
             .inbox = .init(&self.inbox_buffer),
             .events = .init(&self.events_buffer),
             .prompts = .init(&self.prompt_buffer),
+            .wakes = .init(&self.wakes_buffer),
             .actions = .init(&self.actions_buffer),
         };
         return self;
@@ -219,9 +232,31 @@ pub const Agent = struct {
     /// the prompts they submit. No UI is attached yet.
     pub fn start(self: *Agent) !void {
         errdefer self.stop();
+        if (self.jobs) |jobs| jobs.listen(.{ .ctx = self, .send = jobEnded });
         self.runner_task = try self.io.concurrent(runnerMain, .{self});
         self.owner_task = try self.io.concurrent(Owner.main, .{self});
         self.forwarder_task = try self.io.concurrent(forwarderMain, .{self});
+    }
+
+    /// What the runner runs: a prompt of the user, events, or both.
+    const Input = struct {
+        prompt: ?[]const u8,
+        /// Before the prompt. The runner owns them and the slice.
+        events: []const provider.Event = &.{},
+    };
+
+    /// Tells the agent that something happened, from any task. The model
+    /// hears it as an event: at once when the agent is idle, before its next
+    /// request when a run goes on, and with the next prompt after the user
+    /// interrupted. Copies `source` and `text`.
+    pub fn raise(self: *Agent, source: []const u8, text: []const u8) void {
+        const event = (provider.Event{ .source = source, .text = text }).dupe(self.gpa) catch return;
+        self.events.putOneUncancelable(self.io, .{ .wake = event }) catch event.deinit(self.gpa);
+    }
+
+    fn jobEnded(ctx: *anyopaque, _: u32, text: []const u8) void {
+        const self: *Agent = @ptrCast(@alignCast(ctx));
+        self.raise("bash", text);
     }
 
     /// Where a UI sends its requests. Valid after `start`. Never blocks, so a
@@ -258,7 +293,15 @@ pub const Agent = struct {
     }
 
     pub fn deinit(self: *Agent) void {
+        // Before the owner stops, so a report on its way can still reach it.
+        if (self.jobs) |jobs| jobs.listen(null);
         self.stop();
+        var buffer: [8]provider.Event = undefined;
+        while (true) {
+            const got = self.wakes.getUncancelable(self.io, &buffer, 0) catch 0;
+            if (got == 0) break;
+            for (buffer[0..got]) |event| event.deinit(self.gpa);
+        }
         for (self.history.items) |message| message.deinit(self.gpa);
         self.history.deinit(self.gpa);
         self.gpa.free(self.providers);
@@ -272,8 +315,8 @@ pub const Agent = struct {
     }
 
     fn runnerMain(self: *Agent) void {
-        while (self.prompts.getOneUncancelable(self.io)) |prompt| {
-            self.runInner(prompt) catch |err| switch (err) {
+        while (self.prompts.getOneUncancelable(self.io)) |input| {
+            self.runInner(input) catch |err| switch (err) {
                 error.OutOfMemory => self.sendNotice(.err, "out of memory"),
             };
             self.registry.runEnd(self.notifier());
@@ -322,12 +365,48 @@ pub const Agent = struct {
     }
 
     /// Runs one prompt and takes ownership of it.
-    fn runInner(self: *Agent, prompt: []const u8) !void {
-        self.history.append(self.gpa, .{ .user = prompt }) catch |err| {
-            self.gpa.free(prompt);
+    /// Adds an event to the history. Frees it when it cannot.
+    fn hear(self: *Agent, event: provider.Event) !void {
+        self.history.append(self.gpa, .{ .event = event }) catch |err| {
+            event.deinit(self.gpa);
             return err;
         };
-        if (self.journal) |journal| self.keep(journal.user(prompt));
+        if (self.journal) |journal| self.keep(journal.event(event.source, event.text));
+    }
+
+    /// Takes in the events that came during the run. Returns how many.
+    fn takeWakes(self: *Agent) !usize {
+        var count: usize = 0;
+        var buffer: [8]provider.Event = undefined;
+        while (true) {
+            const got = self.wakes.getUncancelable(self.io, &buffer, 0) catch 0;
+            if (got == 0) return count;
+            for (buffer[0..got], 0..) |event, index| {
+                self.hear(event) catch |err| {
+                    for (buffer[index + 1 .. got]) |rest| rest.deinit(self.gpa);
+                    return err;
+                };
+            }
+            count += got;
+        }
+    }
+
+    fn runInner(self: *Agent, input: Input) !void {
+        defer self.gpa.free(input.events);
+        for (input.events, 0..) |event, index| {
+            self.hear(event) catch |err| {
+                for (input.events[index + 1 ..]) |rest| rest.deinit(self.gpa);
+                if (input.prompt) |prompt| self.gpa.free(prompt);
+                return err;
+            };
+        }
+        if (input.prompt) |prompt| {
+            self.history.append(self.gpa, .{ .user = prompt }) catch |err| {
+                self.gpa.free(prompt);
+                return err;
+            };
+            if (self.journal) |journal| self.keep(journal.user(prompt));
+        }
 
         var requests: usize = 0;
         while (true) {
@@ -337,6 +416,7 @@ pub const Agent = struct {
             }
             requests += 1;
 
+            _ = try self.takeWakes();
             // A change of the selection applies from the next request.
             const selection: Selection = .unpack(self.selection.load(.acquire));
             const model = &self.models[selection.model];
@@ -421,6 +501,8 @@ pub const Agent = struct {
                 if (finish == .length) {
                     self.sendNotice(.err, "the reply reached the token limit");
                 }
+                // An event that came during the last reply gets an answer of its own.
+                if (try self.takeWakes() > 0) continue;
                 return;
             }
 
@@ -443,7 +525,7 @@ pub const Agent = struct {
                 var arena_state = std.heap.ArenaAllocator.init(self.gpa);
                 defer arena_state.deinit();
                 const result = self.registry.call(
-                    .{ .io = self.io, .environ = self.environ, .abort = &self.abort, .notify = self.notifier(), .sandbox = self.sandbox, .actions = &self.actions },
+                    .{ .io = self.io, .environ = self.environ, .abort = &self.abort, .notify = self.notifier(), .sandbox = self.sandbox, .actions = &self.actions, .jobs = self.jobs },
                     arena_state.allocator(),
                     call.name,
                     call.args_json,
@@ -557,6 +639,10 @@ const Owner = struct {
     stopping: bool = false,
     /// The call that runs, as the UI was told, and the names of its actions.
     call: ?RunningCall = null,
+    /// The user interrupted the last run, so events wait for their next prompt.
+    waiting_for_user: bool = false,
+    /// The events that wait for the next prompt of the user.
+    held: std.ArrayList(provider.Event) = .empty,
 
     const RunningCall = struct {
         id: []const u8,
@@ -584,9 +670,12 @@ const Owner = struct {
                     self.finish();
                 },
                 .stop => self.stop(),
+                .wake => |event| self.wake(event),
             }
         }
         self.forgetCall();
+        for (self.held.items) |event| event.deinit(agent.gpa);
+        self.held.deinit(agent.gpa);
     }
 
     /// Follows which call runs from what the runner tells the UI, so that an
@@ -636,8 +725,9 @@ const Owner = struct {
                 for (self.agent.notices) |notice| self.sendNotice(notice.kind, notice.text);
             },
             .restart => {
-                // A new core cannot go on with a prompt that runs.
-                if (self.running or self.queued.items.len > 0) {
+                // A new core cannot go on with a prompt that runs, nor with a job.
+                const jobs_run = if (self.agent.jobs) |jobs| jobs.running() > 0 else false;
+                if (self.running or self.queued.items.len > 0 or jobs_run) {
                     return self.respond(id, .busy);
                 }
                 if (self.agent.restart) |restart| {
@@ -769,6 +859,10 @@ const Owner = struct {
                     .expanded = try result.expanded.dupe(gpa),
                 } });
             },
+            .event => |event| {
+                const shown = try (provider.Event{ .source = event.source, .text = event.text }).dupe(gpa);
+                self.send(.{ .event = .{ .source = shown.source, .text = shown.text } });
+            },
             .selection, .usage => {},
         };
         if (file.last_request) |last| {
@@ -835,7 +929,40 @@ const Owner = struct {
     }
 
     /// Runs or queues a prompt and takes ownership of it.
+    /// Shows an event to the user, and lets the model hear it as `raise` says.
+    fn wake(self: *Owner, event: provider.Event) void {
+        const gpa = self.agent.gpa;
+        if (event.dupe(gpa)) |shown| {
+            self.send(.{ .event = .{ .source = shown.source, .text = shown.text } });
+        } else |_| {}
+        if (self.stopping) return event.deinit(gpa);
+        if (self.running) {
+            const put = self.agent.wakes.putUncancelable(self.agent.io, &.{event}, 0) catch 0;
+            if (put == 1) return;
+        }
+        self.held.append(gpa, event) catch return event.deinit(gpa);
+        if (!self.running and !self.waiting_for_user) {
+            self.send(.agent_start);
+            self.startRun(null);
+        }
+    }
+
+    /// Gives the runner `prompt` with the events that wait.
+    fn startRun(self: *Owner, prompt: ?[]const u8) void {
+        const gpa = self.agent.gpa;
+        const events = self.held.toOwnedSlice(gpa) catch blk: {
+            for (self.held.items) |event| event.deinit(gpa);
+            self.held.clearRetainingCapacity();
+            break :blk &.{};
+        };
+        self.agent.abort.reset();
+        // The queue is empty while no prompt runs, and it closes only after the owner returns.
+        self.agent.prompts.putOneUncancelable(self.agent.io, .{ .prompt = prompt, .events = events }) catch unreachable;
+        self.running = true;
+    }
+
     fn submit(self: *Owner, id: protocol.RequestId, prompt: []const u8) void {
+        self.waiting_for_user = false;
         if (!self.running) {
             self.respond(id, .queued);
             self.send(.agent_start);
@@ -850,19 +977,27 @@ const Owner = struct {
 
     fn startPrompt(self: *Owner, prompt: []const u8) void {
         self.send(.prompt_start);
-        self.agent.abort.reset();
-        // The queue is empty while no prompt runs, and it closes only after the owner returns.
-        self.agent.prompts.putOneUncancelable(self.agent.io, prompt) catch unreachable;
-        self.running = true;
+        self.startRun(prompt);
     }
 
     fn finish(self: *Owner) void {
         self.running = false;
         if (self.agent.abort.isSet()) {
             self.returnQueued();
+            self.waiting_for_user = true;
+        }
+        // Events that came after the runner last looked.
+        var buffer: [8]provider.Event = undefined;
+        while (true) {
+            const got = self.agent.wakes.getUncancelable(self.agent.io, &buffer, 0) catch 0;
+            if (got == 0) break;
+            for (buffer[0..got]) |event| self.held.append(self.agent.gpa, event) catch event.deinit(self.agent.gpa);
         }
         if (self.queued.items.len > 0) {
             return self.startPrompt(self.queued.orderedRemove(0));
+        }
+        if (self.held.items.len > 0 and !self.waiting_for_user and !self.stopping) {
+            return self.startRun(null);
         }
         self.send(.agent_end);
     }
@@ -1166,6 +1301,10 @@ fn expectMessages(expected: []const Message, actual: []const Message) !void {
         try testing.expectEqual(std.meta.activeTag(want), std.meta.activeTag(got));
         switch (want) {
             .user => |text| try testing.expectEqualStrings(text, got.user),
+            .event => |event| {
+                try testing.expectEqualStrings(event.source, got.event.source);
+                try testing.expectEqualStrings(event.text, got.event.text);
+            },
             .assistant => |assistant| {
                 try testing.expectEqualStrings(assistant.text, got.assistant.text);
                 try testing.expectEqualStrings(assistant.thinking, got.assistant.thinking);
@@ -1891,7 +2030,7 @@ test "a failed allocation ends the run with the error or keeps the whole reply, 
 
         agent.out = log.sink();
         const prompt = gpa.dupe(u8, "go") catch continue;
-        agent.runInner(prompt) catch |err| {
+        agent.runInner(.{ .prompt = prompt }) catch |err| {
             try testing.expectEqual(error.OutOfMemory, err);
             continue;
         };
@@ -2486,4 +2625,131 @@ test "stopping the agent during a run ends the run" {
     harness.agent.stop();
     try harness.log.waitFor(.agent_end, 1);
     try testing.expectEqual(Notice.Kind.interrupted, harness.log.events.items[4].notice.kind);
+}
+
+fn eventTag(message: Message) ?[]const u8 {
+    return switch (message) {
+        .event => |event| event.text,
+        else => null,
+    };
+}
+
+test "an event wakes an idle agent, which hears it as an event and not as a prompt" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try harness.init(&.{.{ .text = &.{"seen"} }});
+    defer harness.deinit();
+
+    harness.agent.raise("bash", "job 1 ended");
+    try harness.log.waitFor(.agent_end, 1);
+    try testing.expectEqualSlices(Tag, &.{ .event, .agent_start, .text_delta, .agent_end }, try harness.log.tags(arena));
+    try testing.expectEqualStrings("bash", harness.log.events.items[0].event.source);
+    try testing.expectEqualStrings("job 1 ended", harness.log.events.items[0].event.text);
+    const sent = harness.request(0).messages;
+    try testing.expectEqual(1, sent.len);
+    try testing.expectEqualStrings("bash", sent[0].event.source);
+    try testing.expectEqualStrings("job 1 ended", sent[0].event.text);
+}
+
+const Raiser = struct {
+    agent: *Agent = undefined,
+    /// Raises an event when a run ends, once.
+    at_end: bool = false,
+
+    fn execute(tool: *const tools.Tool, _: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
+        const self: *Raiser = @ptrCast(@alignCast(tool.ctx.?));
+        self.agent.raise("test", "it happened");
+        return tools.plainResult(arena, "raised", false);
+    }
+
+    fn hook(self: *Raiser) @import("registry.zig").Hook {
+        return .{ .name = "raiser", .ctx = self, .run_end = end };
+    }
+
+    fn end(ctx: ?*anyopaque) anyerror!void {
+        const self: *Raiser = @ptrCast(@alignCast(ctx.?));
+        if (!self.at_end) return;
+        self.at_end = false;
+        self.agent.raise("test", "after the end");
+    }
+};
+
+test "an event during a run reaches the model in the same run, after the result of the call that raised it" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var raiser: Raiser = .{};
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{ .name = "raise", .description = "Raises.", .parameters_json = "{\"type\":\"object\"}", .ctx = &raiser, .execute = Raiser.execute });
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    // The event reaches the owner while the runner goes on, so it joins the
+    // next request, or, when it comes after that, one more.
+    try harness.initOptions(&.{
+        .{ .calls = &.{toolCall("call-1", "raise", "{}")}, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+        .{ .text = &.{"heard"} },
+    }, options);
+    defer harness.deinit();
+    raiser.agent = harness.agent;
+
+    try harness.run("go");
+    const requests = harness.script.requests.items.len;
+    try testing.expect(requests == 2 or requests == 3);
+    const sent = harness.request(requests - 1).messages;
+    try testing.expectEqualStrings("raised", sent[2].tool_result.text);
+    // The last message is the event: it came after the result, and the model answers it.
+    try testing.expectEqualStrings("it happened", eventTag(sent[sent.len - 1]).?);
+    try testing.expectEqual(1, harness.log.count(.agent_end));
+}
+
+test "an event that comes as a run ends starts another request" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var raiser: Raiser = .{ .at_end = true };
+    var builder: Registry.Builder = try .init(arena);
+    try builder.hook(raiser.hook());
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{ .{ .text = &.{"first"} }, .{ .text = &.{"woke"} } }, options);
+    defer harness.deinit();
+    raiser.agent = harness.agent;
+
+    try harness.submit("go");
+    try harness.log.waitFor(.text_delta, 2);
+    try harness.log.waitFor(.agent_end, 1);
+    const sent = harness.request(1).messages;
+    try testing.expectEqualStrings("after the end", eventTag(sent[sent.len - 1]).?);
+}
+
+test "after an interrupt, an event waits for the next prompt and comes before it" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try harness.init(&.{ .{ .text = &.{"slow"}, .wait_for_abort = true }, .{ .text = &.{"next"} } });
+    defer harness.deinit();
+
+    try harness.submit("go");
+    try harness.log.waitFor(.text_delta, 1);
+    try harness.interrupt();
+    try harness.log.waitFor(.agent_end, 1);
+    harness.agent.raise("bash", "job 1 ended");
+    try harness.log.waitFor(.event, 1);
+    // No run starts for it.
+    std.Io.sleep(testing.io, .fromMilliseconds(100), .awake) catch {};
+    try testing.expectEqual(1, harness.log.count(.agent_start));
+
+    try harness.run("next");
+    const sent = harness.request(1).messages;
+    try testing.expectEqualStrings("job 1 ended", eventTag(sent[sent.len - 2]).?);
+    try testing.expectEqualStrings("next", sent[sent.len - 1].user);
+    _ = arena;
 }

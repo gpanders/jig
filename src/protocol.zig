@@ -122,6 +122,8 @@ pub const core = struct {
         /// beside the call; `expanded` is what it shows once the call is open.
         tool_result: struct { call_id: []const u8, is_error: bool, summary: Block, expanded: Block },
         notice: Notice,
+        /// Something happened that the model hears as an event, not as a prompt.
+        event: struct { source: []const u8, text: []const u8 },
         /// The model or the reasoning level changed. Requests that already
         /// run keep the selection they started with. Arrives before the
         /// response to the request that changed it.
@@ -168,6 +170,10 @@ pub const core = struct {
                     result.expanded.deinit(gpa);
                 },
                 .notice => |notice| gpa.free(notice.text),
+                .event => |event| {
+                    gpa.free(event.source);
+                    gpa.free(event.text);
+                },
                 .selection => |selection| gpa.free(selection.model),
                 .prompts_returned => |returned| gpa.free(returned.text),
                 .usage, .replay_start, .replay_end, .prompt_start, .agent_start, .agent_end => {},

@@ -36,10 +36,30 @@ pub const ToolResult = struct {
     text: []const u8,
 };
 
+/// Something that happened that the model should hear, from a tool, an
+/// extension or jig. It is not a prompt of the user.
+pub const Event = struct {
+    /// What raised it, such as the name of a tool.
+    source: []const u8,
+    text: []const u8,
+
+    pub fn dupe(self: Event, gpa: std.mem.Allocator) error{OutOfMemory}!Event {
+        const source = try gpa.dupe(u8, self.source);
+        errdefer gpa.free(source);
+        return .{ .source = source, .text = try gpa.dupe(u8, self.text) };
+    }
+
+    pub fn deinit(self: Event, gpa: std.mem.Allocator) void {
+        gpa.free(self.source);
+        gpa.free(self.text);
+    }
+};
+
 pub const Message = union(enum) {
     user: []const u8,
     assistant: Assistant,
     tool_result: ToolResult,
+    event: Event,
 
     pub fn deinit(self: Message, gpa: std.mem.Allocator) void {
         switch (self) {
@@ -54,6 +74,7 @@ pub const Message = union(enum) {
                 gpa.free(result.call_id);
                 gpa.free(result.text);
             },
+            .event => |event| event.deinit(gpa),
         }
     }
 };

@@ -591,6 +591,11 @@ const HookRun = struct {
                 setString(state, "call_id", result.call_id);
                 setString(state, "text", result.text);
             },
+            .event => |event| {
+                setString(state, "role", "event");
+                setString(state, "source", event.source);
+                setString(state, "text", event.text);
+            },
         }
     }
 
@@ -608,6 +613,12 @@ const HookRun = struct {
         if (std.mem.eql(u8, role, "tool_result")) {
             return .{ .tool_result = .{
                 .call_id = stringField(state, self.arena, message, who, "call_id", true).?,
+                .text = stringField(state, self.arena, message, who, "text", true).?,
+            } };
+        }
+        if (std.mem.eql(u8, role, "event")) {
+            return .{ .event = .{
+                .source = stringField(state, self.arena, message, who, "source", true).?,
                 .text = stringField(state, self.arena, message, who, "text", true).?,
             } };
         }

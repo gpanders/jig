@@ -74,6 +74,7 @@ pub const Transcript = struct {
                 tool.summary = result.summary;
                 tool.expanded = result.expanded;
             },
+            .event => |happened| self.items.append(self.gpa, .{ .event = .{ .source = happened.source, .text = happened.text } }) catch event.deinit(self.gpa),
             .notice => |notice| {
                 self.items.append(self.gpa, .{ .notice = notice }) catch self.gpa.free(notice.text);
             },
@@ -135,6 +136,8 @@ pub const Transcript = struct {
         thinking: std.ArrayList(u8),
         tool: ToolResult,
         notice: protocol.core.Notice,
+        /// Something that happened, which the model hears as an event.
+        event: struct { source: []const u8, text: []const u8 },
 
         fn deinit(self: Item, gpa: std.mem.Allocator) void {
             switch (self) {
@@ -149,6 +152,10 @@ pub const Transcript = struct {
                     tool.expanded.deinit(gpa);
                 },
                 .notice => |notice| gpa.free(notice.text),
+                .event => |event| {
+                    gpa.free(event.source);
+                    gpa.free(event.text);
+                },
             }
         }
     };
@@ -239,6 +246,18 @@ test "a started call keeps its start time and its actions until its result, and 
     try testing.expectEqual(0, transcript.items.items[0].tool.actions.len);
 
     transcript.apply(.{ .tool_start = .{ .call_id = try gpa.dupe(u8, "gone"), .started_ms = 1, .actions = try gpa.alloc(protocol.core.Action, 0) } });
+}
+
+test "an event is an item of its own, with where it came from" {
+    const gpa = testing.allocator;
+    var transcript = Transcript.init(gpa);
+    defer transcript.deinit();
+
+    transcript.apply(.{ .text_delta = try gpa.dupe(u8, "working") });
+    transcript.apply(.{ .event = .{ .source = try gpa.dupe(u8, "bash"), .text = try gpa.dupe(u8, "job 1 ended") } });
+    try testing.expectEqual(2, transcript.items.items.len);
+    try testing.expectEqualStrings("bash", transcript.items.items[1].event.source);
+    try testing.expectEqualStrings("job 1 ended", transcript.items.items[1].event.text);
 }
 
 test "a failed result marks the tool failed and notices are kept" {

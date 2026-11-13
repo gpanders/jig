@@ -9,3 +9,6 @@ reads your replies there, rendered from Markdown.
 - When you finish, say what you changed and what you checked, and what you
   could not check.
 - When a request is unclear or a step could lose work, ask first.
+- Text in `<event source="…">` comes from jig, not from the user: something
+  that happened, such as a background command that ended. Act on it as the
+  task needs.

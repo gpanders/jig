@@ -130,8 +130,19 @@ pub const Loaded = struct {
     }
 };
 
+pub const Event = struct {
+    type: []const u8 = "event",
+    id: u32,
+    parent: ?u32,
+    time: i64,
+    /// What raised it, such as the name of a tool.
+    source: []const u8,
+    text: []const u8,
+};
+
 pub const Record = union(enum) {
     user: User,
+    event: Event,
     assistant: Assistant,
     tool_result: ToolResult,
     selection: Selection,
@@ -255,6 +266,7 @@ pub fn parse(gpa: Allocator, text: []const u8, entries: []const models.Entry) Pa
             try appendOwned(gpa, &history, .{ .assistant = .{ .text = record.text, .thinking = record.thinking, .tool_calls = calls } });
         },
         .tool_result => |record| try appendOwned(gpa, &history, .{ .tool_result = .{ .call_id = record.call_id, .text = record.text } }),
+        .event => |record| try appendOwned(gpa, &history, .{ .event = .{ .source = record.source, .text = record.text } }),
         .selection => |record| selection = record,
         .usage => {},
     };
@@ -312,6 +324,7 @@ fn appendOwned(gpa: Allocator, history: *std.ArrayList(Message), message: Messag
             errdefer gpa.free(call_id);
             break :copy .{ .tool_result = .{ .call_id = call_id, .text = try gpa.dupe(u8, result.text) } };
         },
+        .event => |event| .{ .event = try event.dupe(gpa) },
     });
 }
 
@@ -416,6 +429,10 @@ pub const Journal = struct {
 
     pub fn close(self: *Journal) void {
         self.file.close(self.io);
+    }
+
+    pub fn event(self: *Journal, source: []const u8, text: []const u8) Error!void {
+        return self.record(Event{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .source = source, .text = text });
     }
 
     pub fn user(self: *Journal, text: []const u8) Error!void {
@@ -605,6 +622,7 @@ test "a session that was written loads with the same history, selection and tota
     try journal.selection("gpt-oss-120b", .low);
     try journal.usage("gpt-oss-120b", .{ .input = 2_000_000 });
     try journal.assistant("gpt-oss-120b", .{ .text = "done", .tool_calls = &.{} });
+    try journal.event("bash", "job 1 ended");
     journal.close();
 
     var reopened: Journal = undefined;
@@ -618,6 +636,7 @@ test "a session that was written loads with the same history, selection and tota
         .{ .assistant = .{ .text = "ok", .thinking = "hm", .tool_calls = &.{call} } },
         .{ .tool_result = .{ .call_id = "call-1", .text = "content" } },
         .{ .assistant = .{ .text = "done", .tool_calls = &.{} } },
+        .{ .event = .{ .source = "bash", .text = "job 1 ended" } },
     }, loaded.history);
     try testing.expectEqual(0, loaded.added);
     try testing.expectEqualStrings("gpt-oss-120b", loaded.selection.?.model);

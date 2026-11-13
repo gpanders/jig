@@ -251,6 +251,21 @@ fn writeBody(writer: *std.Io.Writer, options: Options, request: provider.Request
     try json.write(.{ .role = "system", .content = request.system });
     for (request.messages) |message| switch (message) {
         .user => |text| try json.write(.{ .role = "user", .content = text }),
+        // The format has no role for an event, so it goes as a marked user message.
+        .event => |event| {
+            try json.beginObject();
+            try json.objectField("role");
+            try json.write("user");
+            try json.objectField("content");
+            try json.beginWriteRaw();
+            try writer.writeByte('"');
+            for ([_][]const u8{ "<event source=\"", event.source, "\">", event.text, "</event>" }) |part| {
+                try std.json.Stringify.encodeJsonStringChars(part, .{}, writer);
+            }
+            try writer.writeByte('"');
+            json.endWriteRaw();
+            try json.endObject();
+        },
         .tool_result => |result| try json.write(.{ .role = "tool", .tool_call_id = result.call_id, .content = result.text }),
         .assistant => |assistant| {
             try json.beginObject();
@@ -559,6 +574,7 @@ test "the body holds the model, the system prompt, each message and the tools" {
         .{ .assistant = .{ .text = "", .thinking = "list them", .tool_calls = &calls } },
         .{ .tool_result = .{ .call_id = "call-1", .text = "a.txt" } },
         .{ .assistant = .{ .text = "one file", .tool_calls = &.{} } },
+        .{ .event = .{ .source = "bash", .text = "job 1 \"x\" ended" } },
     };
     var body: std.Io.Writer.Allocating = .init(arena);
     try writeBody(&body.writer, .{ .url = "", .token = "" }, .{ .system = "be brief", .messages = &messages, .tools = &tools.definitions, .model = &test_model });
@@ -571,7 +587,10 @@ test "the body holds the model, the system prompt, each message and the tools" {
     try testing.expectEqual(@as(i64, 4096), object.get("max_completion_tokens").?.integer);
 
     const sent = object.get("messages").?.array.items;
-    try testing.expectEqual(@as(usize, 5), sent.len);
+    try testing.expectEqual(@as(usize, 6), sent.len);
+    // An event goes as a user message that says where it came from.
+    try testing.expectEqualStrings("user", sent[5].object.get("role").?.string);
+    try testing.expectEqualStrings("<event source=\"bash\">job 1 \"x\" ended</event>", sent[5].object.get("content").?.string);
     try testing.expectEqualStrings("system", sent[0].object.get("role").?.string);
     try testing.expectEqualStrings("be brief", sent[0].object.get("content").?.string);
     try testing.expectEqualStrings("user", sent[1].object.get("role").?.string);

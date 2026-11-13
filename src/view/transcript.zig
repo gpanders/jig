@@ -82,6 +82,7 @@ pub const Cache = struct {
                     key.open = show_thinking;
                 },
                 .notice => |notice| key.texts[0] = notice.text,
+                .event => |event| key.texts = .{ event.source, event.text, "" },
                 .tool => |tool| {
                     key.texts = .{ tool.call.text, tool.summary.text, tool.expanded.text };
                     key.open = tool.open;
@@ -248,6 +249,15 @@ fn contentWidget(item: *const transcripts.Transcript.Item, show_thinking: bool, 
             return try textWidget(arena, std.mem.sliceTo(notice.text, '\n'), style, false);
         },
         .tool => |*tool| return try view_tool.widget(arena, tool, theme, now_ms),
+        .event => |event| {
+            const segments = try arena.dupe(vaxis.Segment, &.{
+                .{ .text = "\u{25c6} ", .style = theme.event },
+                .{ .text = event.source, .style = theme.tool_name },
+                .{ .text = "  " },
+                .{ .text = event.text, .style = theme.role(.muted) },
+            });
+            return try view_tool.text(arena, segments, .{}, true);
+        },
     }
 }
 
@@ -386,6 +396,25 @@ test "a running call is laid out again each second, and not between" {
     item.now_ms = 11_000;
     const later = try item.widget().draw(context(arena, 30));
     try testing.expectEqualStrings("1", cellAt(later, 28, 0).?.char.grapheme);
+}
+
+test "an event is a row with its mark, its source and its text" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var owned = transcripts.Transcript.init(testing.allocator);
+    defer owned.deinit();
+    try owned.items.append(testing.allocator, .{ .event = .{ .source = try testing.allocator.dupe(u8, "bash"), .text = try testing.allocator.dupe(u8, "job 1 ended") } });
+    const item: Item = .{ .transcript = &owned, .index = 0, .separator = false };
+    const surface = try item.widget().draw(context(arena, 30));
+    var row: std.ArrayList(u8) = .empty;
+    var col: u16 = 0;
+    while (col < 30) : (col += 1) try row.appendSlice(arena, cellAt(surface, col, 0).?.char.grapheme);
+    try testing.expectEqualStrings("\u{25c6} bash  job 1 ended", std.mem.trimEnd(u8, row.items, " "));
+    try testing.expectEqual(theme.event.fg, cellAt(surface, 0, 0).?.style.fg);
+    try testing.expect(cellAt(surface, 2, 0).?.style.bold);
 }
 
 test "hidden thinking is one italic label, and comes back when shown" {

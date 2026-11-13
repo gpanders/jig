@@ -118,6 +118,56 @@ pub fn Array(comptime Item: type, comptime options: ArrayOptions) type {
     };
 }
 
+pub const Options = struct {
+    description: []const u8,
+};
+
+/// One of the tags of `E`, as a string.
+pub fn Enum(comptime E: type, comptime options: Options) type {
+    const names = std.meta.fieldNames(E);
+    return struct {
+        value: E = @fromBackingInt(@intCast(0)),
+
+        pub const expected = "one of " ++ blk: {
+            var text: []const u8 = "";
+            for (names, 0..) |name, index| text = text ++ (if (index > 0) ", " else "") ++ name;
+            break :blk text;
+        };
+
+        pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, parse_options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!@This() {
+            return .{ .value = try std.json.innerParse(E, allocator, source, parse_options) };
+        }
+
+        pub fn writeSchema(jw: *Stringify) WriterError!void {
+            try jw.beginObject();
+            try jw.objectField("type");
+            try jw.write("string");
+            try writeDescription(jw, options);
+            try jw.objectField("enum");
+            try jw.beginArray();
+            inline for (names) |name| try jw.write(name);
+            try jw.endArray();
+            try jw.endObject();
+        }
+    };
+}
+
+pub fn Boolean(comptime options: Options) type {
+    return struct {
+        value: bool = false,
+
+        pub const expected = "true or false";
+
+        pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, parse_options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!@This() {
+            return .{ .value = try std.json.innerParse(bool, allocator, source, parse_options) };
+        }
+
+        pub fn writeSchema(jw: *Stringify) WriterError!void {
+            try writeScalar(jw, "boolean", options);
+        }
+    };
+}
+
 /// JSON schema for a type, built at comptime.
 pub fn schemaJson(comptime T: type) []const u8 {
     return comptime blk: {
@@ -230,4 +280,26 @@ test "schema descriptions are JSON escaped" {
         "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\",\"description\":\"a \\\"quoted\\\"\\nline\"}},\"required\":[\"value\"]}",
         schemaJson(Escaped),
     );
+}
+
+test "an enum lists its values in the schema, parses one of them, and refuses another" {
+    const Mode = enum { run, output, stop };
+    const Args = struct {
+        action: ?Enum(Mode, .{ .description = "What to do." }) = null,
+        quiet: ?Boolean(.{ .description = "Say less." }) = null,
+    };
+    try std.testing.expectEqualStrings(
+        "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"description\":\"What to do.\",\"enum\":[\"run\",\"output\",\"stop\"]},\"quiet\":{\"type\":\"boolean\",\"description\":\"Say less.\"}},\"required\":[]}",
+        schemaJson(Args),
+    );
+    try std.testing.expectEqualStrings("one of run, output, stop", @typeInfo(@FieldType(Args, "action")).optional.child.expected);
+    try std.testing.expectEqualStrings("true or false", @typeInfo(@FieldType(Args, "quiet")).optional.child.expected);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parsed = try std.json.parseFromSliceLeaky(Args, arena, "{\"action\":\"output\",\"quiet\":true}", .{});
+    try std.testing.expectEqual(Mode.output, parsed.action.?.value);
+    try std.testing.expect(parsed.quiet.?.value);
+    try std.testing.expectError(error.InvalidEnumTag, std.json.parseFromSliceLeaky(Args, arena, "{\"action\":\"fly\"}", .{}));
 }

@@ -29,6 +29,8 @@ pub const Theme = struct {
     done: vaxis.Style,
     failed: vaxis.Style,
     tool_name: vaxis.Style,
+    /// The mark of an event: something that happened, which the model hears.
+    event: vaxis.Style,
     notice_error: vaxis.Style,
     notice_interrupted: vaxis.Style,
     notice_info: vaxis.Style,
@@ -68,6 +70,7 @@ pub const default: Theme = .{
     .done = .{ .fg = color(2) },
     .failed = .{ .fg = color(1) },
     .tool_name = .{ .bold = true },
+    .event = .{ .fg = color(5) },
     .notice_error = .{ .fg = color(1) },
     .notice_interrupted = .{ .fg = color(3) },
     .notice_info = .{ .dim = true },

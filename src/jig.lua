@@ -28,11 +28,12 @@ function jig.tool(tool) end
 ---@field args_json string
 
 ---@class jig.Message
----@field role "user"|"assistant"|"tool_result"
+---@field role "user"|"assistant"|"tool_result"|"event"
 ---@field text string
 ---@field thinking? string Only for an assistant.
 ---@field tool_calls? jig.ToolCall[] Only for an assistant.
 ---@field call_id? string Only for a tool result.
+---@field source? string Only for an event: what raised it.
 
 ---@class jig.Prompt
 ---@field system string

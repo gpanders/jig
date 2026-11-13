@@ -4,31 +4,44 @@ const tools = @import("../tools.zig");
 const Abort = @import("../abort.zig").Abort;
 const schema = @import("schema.zig");
 const sandbox = @import("../sandbox.zig");
+const Jobs = @import("bash/jobs.zig").Jobs;
+const Registry = @import("../registry.zig").Registry;
 
 pub const definition = .{
     .name = "bash",
     .description =
-    \\Run a command with bash in cwd. Stdin is empty and stdout and stderr are
-    \\merged. timeout is whole seconds; the process group is killed on
+    \\Run a command with bash in cwd, or work with a background job.
+    \\action run (the default) runs command. Stdin is empty and stdout and stderr
+    \\are merged. timeout is whole seconds; the process group is killed on
     \\timeout or on user interrupt. The result is the last 2000 lines or 50 KB of
     \\output, then a status line with the exit code and elapsed time. A non-zero
-    \\exit code is a normal result, not an error.
+    \\exit code is a normal result, not an error. With background true the
+    \\command starts as a job and the call returns at once with its number; it
+    \\needs no timeout.
+    \\action output gives what job wrote since the last output, and how it stands.
+    \\action stop ends job.
     ,
     .prompt =
     \\- Use bash for commands: build, test, search, git. Give the directory in cwd.
     \\- Give a timeout that fits the command; a long build needs more than a quick search.
     \\- Only the end of a long output comes back, so filter it, for example with grep or tail.
     \\- A non-zero exit code is a result to read, not a failure of the call.
+    \\- Run a long command, such as a server or a slow build, with background true, and check on it with action output. You hear when a job ends.
     ,
     .Args = Args,
     .execute = execute,
-    .actions = &[_]tools.Action{.{ .name = "stop", .label = "Stop" }},
+    .actions = &[_]tools.Action{ .{ .name = "stop", .label = "Stop" }, .{ .name = "background", .label = "Run in background" } },
 };
 
+pub const Mode = enum { run, output, stop };
+
 pub const Args = struct {
-    command: schema.String(.{ .description = "Command to run with bash." }),
-    timeout: schema.Integer(.{ .description = "Seconds before the process group is killed.", .min = 1, .max = 1800 }),
-    cwd: schema.String(.{ .description = "Working directory for the command." }),
+    action: ?schema.Enum(Mode, .{ .description = "run (the default) runs command; output reads a background job; stop ends one." }) = null,
+    command: ?schema.String(.{ .description = "For run: the command to run with bash." }) = null,
+    timeout: ?schema.Integer(.{ .description = "For run: seconds before the process group is killed. Not needed with background.", .min = 1, .max = 1800 }) = null,
+    cwd: ?schema.String(.{ .description = "For run: the working directory of the command." }) = null,
+    background: ?schema.Boolean(.{ .description = "For run: start the command as a background job and return at once." }) = null,
+    job: ?schema.Integer(.{ .description = "For output and stop: the number of the job.", .min = 1, .max = std.math.maxInt(u32) }) = null,
 };
 
 pub const Details = struct {
@@ -41,7 +54,18 @@ pub const Details = struct {
 pub const Output = struct {
     /// The text the model sees.
     text: []const u8,
-    details: Details,
+    details: Details = .{ .exit_code = null, .elapsed_ms = 0, .killed = .none },
+    /// The job that the call started, read or stopped.
+    job: ?JobView = null,
+};
+
+pub const JobView = struct {
+    id: u32,
+    state: union(enum) {
+        started,
+        running,
+        ended: Jobs.Status,
+    },
 };
 
 pub const Killed = enum(u8) { none, timed_out, aborted, stopped };
@@ -255,25 +279,122 @@ fn spawnSession(ctx: tools.Context, arena: std.mem.Allocator, command: []const u
     return @intCast(rc);
 }
 
+/// Fails the call with `text` as the reason.
+fn invalid(ctx: tools.Context, text: []const u8) error{InvalidArguments} {
+    if (ctx.detail) |slot| slot.* = text;
+    return error.InvalidArguments;
+}
+
+/// The text for the model: the last lines of `data`, the end of `total`
+/// bytes of output, with terminal escapes removed, then `status`.
+fn shape(arena: std.mem.Allocator, available: []const u8, total: u64, status: []const u8) ![]const u8 {
+    var data = available;
+    const newline = data.len > 0 and data[data.len - 1] == '\n';
+    if (newline) {
+        data = data[0 .. data.len - 1];
+    }
+    const kept = lastLines(data, tools.max_output_lines);
+    const omitted = total - kept.len - @intFromBool(newline);
+    const output = try dropOverwritten(arena, try stripEscapes(arena, kept));
+    var text: std.ArrayList(u8) = .empty;
+    if (omitted > 0) {
+        try text.print(arena, "[{d} earlier bytes omitted", .{omitted});
+        if (kept.len < data.len) {
+            try text.print(arena, ", last {d} lines kept", .{tools.max_output_lines});
+        }
+        try text.appendSlice(arena, "]\n");
+    }
+    if (output.len > 0) {
+        try text.print(arena, "{s}\n", .{output});
+    }
+    try text.appendSlice(arena, status);
+    return text.items;
+}
+
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
-    // One pipe for stdout and stderr keeps their order and keeps all child output off the terminal.
+    const mode = if (args.action) |action| action.value else .run;
+    if (mode == .run) {
+        const command = (args.command orelse return invalid(ctx, "run needs command")).value;
+        const cwd = (args.cwd orelse return invalid(ctx, "run needs cwd")).value;
+        if (args.background != null and args.background.?.value) {
+            const jobs = ctx.jobs orelse return invalid(ctx, "background jobs are not available here");
+            return startJob(ctx, arena, jobs, command, cwd);
+        }
+        const timeout = (args.timeout orelse return invalid(ctx, "run needs timeout, unless it runs in the background")).value;
+        return runCommand(ctx, arena, command, cwd, timeout);
+    }
+    const id: u32 = @intCast((args.job orelse return invalid(ctx, if (mode == .output) "output needs job" else "stop needs job")).value);
+    const jobs = ctx.jobs orelse return invalid(ctx, "background jobs are not available here");
+    if (mode == .stop) {
+        if (jobs.stop(id)) {
+            return .{ .text = try std.fmt.allocPrint(arena, "stopped job {d}", .{id}), .job = .{ .id = id, .state = .{ .ended = .stopped } } };
+        }
+        if (!jobs.exists(id)) return invalid(ctx, try std.fmt.allocPrint(arena, "there is no job {d}", .{id}));
+        return invalid(ctx, try std.fmt.allocPrint(arena, "job {d} is not running", .{id}));
+    }
+    const report = try jobs.read(arena, id) orelse return invalid(ctx, try std.fmt.allocPrint(arena, "there is no job {d}", .{id}));
+    const seconds = @as(f64, @floatFromInt(report.elapsed_ms)) / std.time.ms_per_s;
+    var line_buffer: [256]u8 = undefined;
+    const status = if (report.status) |ended|
+        try std.fmt.allocPrint(arena, "[{s}]", .{statusLine(&line_buffer, id, ended, seconds)})
+    else
+        try std.fmt.allocPrint(arena, "[job {d} is running, elapsed {d:.2}s]", .{ id, seconds });
+    return .{
+        .text = try shape(arena, report.text, report.text.len + report.omitted, status),
+        .job = .{ .id = id, .state = if (report.status) |ended| .{ .ended = ended } else .running },
+    };
+}
+
+fn statusLine(buffer: []u8, id: u32, status: Jobs.Status, seconds: f64) []const u8 {
+    return switch (status) {
+        .exited => |code| std.fmt.bufPrint(buffer, "job {d} ended with exit code {d}, elapsed {d:.2}s", .{ id, code, seconds }),
+        .signal => |signal| std.fmt.bufPrint(buffer, "job {d} was killed by signal {d}, elapsed {d:.2}s", .{ id, signal, seconds }),
+        .stopped => std.fmt.bufPrint(buffer, "job {d} was stopped after {d:.2}s", .{ id, seconds }),
+    } catch buffer[0..0];
+}
+
+/// A pipe for the output of a command: one for stdout and stderr keeps their
+/// order and keeps all child output off the terminal.
+const Spawned = struct { pid: std.posix.pid_t, output: std.Io.File };
+
+fn spawn(ctx: tools.Context, arena: std.mem.Allocator, command: []const u8, cwd: []const u8) !Spawned {
     const fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
-    const stdout: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
-    defer stdout.close(ctx.io);
+    const output: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
+    errdefer output.close(ctx.io);
     const write_end: std.Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
-    const pid = spawnSession(ctx, arena, args.command.value, args.cwd.value, write_end.handle) catch |err| {
-        write_end.close(ctx.io);
+    defer write_end.close(ctx.io);
+    const pid = try spawnSession(ctx, arena, command, cwd, write_end.handle);
+    return .{ .pid = pid, .output = output };
+}
+
+fn startJob(ctx: tools.Context, arena: std.mem.Allocator, jobs: *Jobs, command: []const u8, cwd: []const u8) !Output {
+    const spawned = try spawn(ctx, arena, command, cwd);
+    const id = jobs.adopt(command, spawned.pid, spawned.output, "", std.Io.Clock.awake.now(ctx.io)) catch |err| {
+        std.posix.kill(-spawned.pid, .KILL) catch {};
+        spawned.output.close(ctx.io);
         return err;
     };
-    write_end.close(ctx.io);
+    return .{
+        .text = try std.fmt.allocPrint(arena, "[started job {d} in the background; read its output with action output and job {d}, end it with action stop]", .{ id, id }),
+        .job = .{ .id = id, .state = .started },
+    };
+}
+
+fn runCommand(ctx: tools.Context, arena: std.mem.Allocator, command: []const u8, cwd: []const u8, timeout_seconds: i64) !Output {
+    const spawned = try spawn(ctx, arena, command, cwd);
+    const pid = spawned.pid;
+    const stdout = spawned.output;
+    // Both go to the jobs when the command moves to the background.
+    var handed = false;
+    defer if (!handed) stdout.close(ctx.io);
     var child: std.process.Child = .{ .id = pid, .thread_handle = {}, .stdin = null, .stdout = null, .stderr = null, .request_resource_usage_statistics = false };
-    defer if (child.id != null) {
+    defer if (!handed and child.id != null) {
         child.kill(ctx.io);
     };
 
     const start = std.Io.Clock.awake.now(ctx.io);
     var tail: Tail = .{};
-    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(args.timeout.value), .clock = .awake } };
+    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(timeout_seconds), .clock = .awake } };
 
     const Done = union(enum) {
         output: std.Io.File.Reader.Error!void,
@@ -330,6 +451,16 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
             if (std.mem.eql(u8, name, "stop") and exited == null) {
                 killed = .stopped;
                 std.posix.kill(-pid, .KILL) catch {};
+            } else if (std.mem.eql(u8, name, "background") and exited == null and ctx.jobs != null) {
+                // The tasks end without a kill, and the jobs wait on the command from here.
+                select.cancelDiscard();
+                waiting = false;
+                const seen = tail.buffer[tail.length -| tools.max_output_bytes..tail.length];
+                const id = try ctx.jobs.?.adopt(command, pid, stdout, seen, start);
+                handed = true;
+                const seconds = @as(f64, @floatFromInt(start.untilNow(ctx.io, .awake).nanoseconds)) / std.time.ns_per_s;
+                const status = try std.fmt.allocPrint(arena, "[moved to the background as job {d} after {d:.2}s; read more with action output and job {d}]", .{ id, seconds, id });
+                return .{ .text = try shape(arena, seen, tail.total, status), .job = .{ .id = id, .state = .started } };
             } else {
                 try select.concurrent(.action, nextAction, .{ ctx.actions.?, ctx.io });
             }
@@ -351,32 +482,11 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     const status = switch (killed) {
         .aborted => try std.fmt.allocPrint(arena, "[aborted by user, elapsed {d:.2}s]", .{seconds}),
         .stopped => try std.fmt.allocPrint(arena, "[stopped by user, elapsed {d:.2}s]", .{seconds}),
-        .timed_out => try std.fmt.allocPrint(arena, "[timed out after {d}s, killed, elapsed {d:.2}s]", .{ args.timeout.value, seconds }),
+        .timed_out => try std.fmt.allocPrint(arena, "[timed out after {d}s, killed, elapsed {d:.2}s]", .{ timeout_seconds, seconds }),
         .none => try std.fmt.allocPrint(arena, "[exit code {d}, elapsed {d:.2}s]", .{ code, seconds }),
     };
-
-    var data: []const u8 = tail.buffer[tail.length -| tools.max_output_bytes..tail.length];
-    const newline = data.len > 0 and data[data.len - 1] == '\n';
-    if (newline) {
-        data = data[0 .. data.len - 1];
-    }
-    const kept = lastLines(data, tools.max_output_lines);
-    const omitted = tail.total - kept.len - @intFromBool(newline);
-    const output = try dropOverwritten(arena, try stripEscapes(arena, kept));
-    var text: std.ArrayList(u8) = .empty;
-    if (omitted > 0) {
-        try text.print(arena, "[{d} earlier bytes omitted", .{omitted});
-        if (kept.len < data.len) {
-            try text.print(arena, ", last {d} lines kept", .{tools.max_output_lines});
-        }
-        try text.appendSlice(arena, "]\n");
-    }
-    if (output.len > 0) {
-        try text.print(arena, "{s}\n", .{output});
-    }
-    try text.appendSlice(arena, status);
     return .{
-        .text = text.items,
+        .text = try shape(arena, tail.buffer[tail.length -| tools.max_output_bytes..tail.length], tail.total, status),
         .details = .{
             .exit_code = if (killed == .none) @intCast(code) else null,
             .elapsed_ms = elapsed_ns / std.time.ns_per_ms,
@@ -627,9 +737,9 @@ test "a timeout or an interrupt stops the command, its children and a held outpu
     };
     var runs: [2 * commands.len]Stopped = undefined;
     var ready: usize = 0;
-    defer for (runs[0..ready]) |*run| run.dir.deinit();
-    for (&runs) |*run| {
-        run.* = .{ .dir = try tools.TestDir.init() };
+    defer for (runs[0..ready]) |*each| each.dir.deinit();
+    for (&runs) |*each| {
+        each.* = .{ .dir = try tools.TestDir.init() };
         ready += 1;
     }
 
@@ -681,19 +791,40 @@ test "a timeout or an interrupt stops the command, its children and a held outpu
 /// The command and its working directory.
 /// The command, and the directory when it is not the one of the session.
 pub fn renderCall(arena: std.mem.Allocator, render: tools.Render, args: Args) std.mem.Allocator.Error!tools.content.Content {
-    const cwd = std.mem.trimEnd(u8, args.cwd.value, "/");
-    const here = cwd.len == 0 or std.mem.eql(u8, cwd, ".") or std.mem.eql(u8, cwd, std.mem.trimEnd(u8, render.cwd, "/"));
-    if (here) {
-        return tools.content.text(arena, args.command.value);
+    const mode = if (args.action) |action| action.value else .run;
+    if (mode != .run) {
+        const verb = if (mode == .output) "output of job" else "stop job";
+        const job = if (args.job) |given| given.value else 0;
+        return tools.content.text(arena, try std.fmt.allocPrint(arena, "{s} {d}", .{ verb, job }));
     }
-    return tools.content.spans(arena, &.{
-        .{ .text = args.command.value },
-        .{ .text = try std.fmt.allocPrint(arena, "  in {s}", .{args.cwd.value}), .style = .{ .role = .muted } },
-    });
+    const command = if (args.command) |given| given.value else "";
+    var spans: std.ArrayList(tools.content.Span) = .empty;
+    try spans.append(arena, .{ .text = command });
+    if (args.cwd) |given| {
+        const cwd = std.mem.trimEnd(u8, given.value, "/");
+        const here = cwd.len == 0 or std.mem.eql(u8, cwd, ".") or std.mem.eql(u8, cwd, std.mem.trimEnd(u8, render.cwd, "/"));
+        if (!here) try spans.append(arena, .{ .text = try std.fmt.allocPrint(arena, "  in {s}", .{given.value}), .style = .{ .role = .muted } });
+    }
+    if (args.background != null and args.background.?.value) {
+        try spans.append(arena, .{ .text = "  in the background", .style = .{ .role = .muted } });
+    }
+    return spans.items;
 }
 
 /// The time it took, the exit status when it is not 0, or why the command was stopped.
 pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!tools.Rendered {
+    if (output.job) |job| {
+        const summary = switch (job.state) {
+            .started => try tools.content.role(arena, try std.fmt.allocPrint(arena, "job {d}", .{job.id}), .accent),
+            .running => try tools.content.role(arena, "running", .muted),
+            .ended => |status| switch (status) {
+                .exited => |code| try tools.content.role(arena, try std.fmt.allocPrint(arena, "exit {d}", .{code}), if (code == 0) .muted else .err),
+                .signal => |signal| try tools.content.role(arena, try std.fmt.allocPrint(arena, "signal {d}", .{signal}), .warning),
+                .stopped => try tools.content.role(arena, "stopped", .warning),
+            },
+        };
+        return .{ .summary = summary, .expanded = try tools.content.text(arena, output.text) };
+    }
     const details = output.details;
     const seconds = @as(f64, @floatFromInt(details.elapsed_ms)) / std.time.ms_per_s;
     const summary = switch (details.killed) {
@@ -769,4 +900,128 @@ test "bash says why a command did not start when the sandbox profile is bad" {
     try testing.expect(std.mem.indexOf(u8, result.text, "ran") == null);
     try testing.expect(std.mem.indexOf(u8, result.text, "jig: cannot apply the sandbox") != null);
     _ = try expectStatus(result.text, "[exit code 126, elapsed ");
+}
+
+fn sleepMs(ms: u64) void {
+    std.Io.sleep(testing.io, .fromMilliseconds(@intCast(ms)), .awake) catch {};
+}
+
+test "a command started in the background returns at once with its job, and output gives what it wrote since the last read" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    dir.jobs = &jobs;
+
+    const start = std.Io.Clock.awake.now(testing.io);
+    const started = dir.call("bash", .{ .command = "echo one; sleep 0.5; echo two", .cwd = dir.root, .background = true });
+    try testing.expect(start.untilNow(testing.io, .awake).nanoseconds < 400 * std.time.ns_per_ms);
+    try testing.expect(!started.is_error);
+    try testing.expect(std.mem.indexOf(u8, started.text, "job 1") != null);
+    try testing.expectEqualStrings("job 1", try tools.content.plain(dir.arena(), started.summary));
+
+    sleepMs(1200);
+    const first = dir.call("bash", .{ .action = "output", .job = 1 });
+    try testing.expect(!first.is_error);
+    try testing.expect(std.mem.startsWith(u8, first.text, "one\ntwo\n"));
+    try testing.expect(std.mem.indexOf(u8, first.text, "[job 1 ended with exit code 0") != null);
+    const again = dir.call("bash", .{ .action = "output", .job = 1 });
+    try testing.expect(std.mem.startsWith(u8, again.text, "[job 1 ended with exit code 0"));
+    try testing.expectEqualStrings("output of job 1", try tools.content.plain(dir.arena(), try Registry.builtin.renderCall(dir.arena(), .{}, "bash", "{\"action\":\"output\",\"job\":1}")));
+}
+
+test "stop ends a job, and its output says it was stopped" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    dir.jobs = &jobs;
+
+    _ = dir.call("bash", .{ .command = "sleep 30", .cwd = dir.root, .background = true });
+    const stopped = dir.call("bash", .{ .action = "stop", .job = 1 });
+    try testing.expect(!stopped.is_error);
+    try testing.expectEqualStrings("stopped job 1", stopped.text);
+    sleepMs(300);
+    const out = dir.call("bash", .{ .action = "output", .job = 1 });
+    try testing.expect(std.mem.indexOf(u8, out.text, "[job 1 was stopped after") != null);
+    try testing.expectEqualStrings("job 1 is not running", dir.call("bash", .{ .action = "stop", .job = 1 }).text);
+}
+
+test "the background action moves a running command into a job, with the output so far" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    dir.jobs = &jobs;
+    var buffer: [4]u8 = undefined;
+    var actions: tools.Actions = .init(&buffer);
+    dir.actions = &actions;
+
+    var mover = try testing.io.concurrent(actionAfter, .{ &actions, actionIndex("background"), 300 });
+    defer mover.await(testing.io);
+    const start = std.Io.Clock.awake.now(testing.io);
+    const moved = bash(&dir, "echo a; sleep 1; echo b", 30);
+    try testing.expect(start.untilNow(testing.io, .awake).nanoseconds < 900 * std.time.ns_per_ms);
+    try testing.expect(!moved.is_error);
+    try testing.expect(std.mem.startsWith(u8, moved.text, "a\n[moved to the background as job 1"));
+
+    sleepMs(1500);
+    const out = dir.call("bash", .{ .action = "output", .job = 1 });
+    try testing.expect(std.mem.startsWith(u8, out.text, "b\n[job 1 ended with exit code 0"));
+}
+
+test "each mode checks its own arguments" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "{\"cwd\":\".\",\"timeout\":5}", "run needs command" },
+        .{ "{\"command\":\"true\",\"timeout\":5}", "run needs cwd" },
+        .{ "{\"command\":\"true\",\"cwd\":\".\"}", "run needs timeout, unless it runs in the background" },
+        .{ "{\"action\":\"output\"}", "output needs job" },
+        .{ "{\"action\":\"stop\"}", "stop needs job" },
+        .{ "{\"command\":\"true\",\"cwd\":\".\",\"background\":true}", "background jobs are not available here" },
+        .{ "{\"action\":\"output\",\"job\":1}", "background jobs are not available here" },
+    };
+    for (cases) |case| {
+        const result = dir.callJson("bash", case[0]);
+        errdefer std.debug.print("{s}: {s}\n", .{ case[0], result.text });
+        try testing.expect(result.is_error);
+        try testing.expectEqualStrings(case[1], result.text);
+    }
+
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    dir.jobs = &jobs;
+    try testing.expectEqualStrings("there is no job 9", dir.call("bash", .{ .action = "output", .job = 9 }).text);
+}
+
+test "ending the jobs ends the commands that still run, and each job that ends is reported once" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const Heard = struct {
+        lines: std.ArrayList([]const u8) = .empty,
+        fn send(ctx: *anyopaque, id: u32, text: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            _ = id;
+            self.lines.append(testing.allocator, testing.allocator.dupe(u8, text) catch return) catch {};
+        }
+    };
+    var heard: Heard = .{};
+    defer {
+        for (heard.lines.items) |line| testing.allocator.free(line);
+        heard.lines.deinit(testing.allocator);
+    }
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    jobs.listen(.{ .ctx = &heard, .send = Heard.send });
+    dir.jobs = &jobs;
+
+    _ = dir.call("bash", .{ .command = "true", .cwd = dir.root, .background = true });
+    _ = dir.call("bash", .{ .command = "echo $$ > pid; exec sleep 30", .cwd = dir.root, .background = true });
+    sleepMs(300);
+    try testing.expectEqual(1, jobs.running());
+    jobs.deinit();
+    try testing.expectEqual(2, heard.lines.items.len);
+    try testing.expect(std.mem.startsWith(u8, heard.lines.items[0], "job 1 (`true`) ended with exit code 0"));
+    const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, try dir.read("pid"), "\n"), 10);
+    try testing.expectError(error.ProcessNotFound, std.posix.kill(pid, @fromBackingInt(@intCast(0))));
 }

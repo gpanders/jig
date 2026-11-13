@@ -12,6 +12,7 @@ pub const schema = @import("tools/schema.zig");
 pub const content = @import("content.zig");
 const Registry = @import("registry.zig").Registry;
 const sandbox = @import("sandbox.zig");
+pub const Jobs = @import("tools/bash/jobs.zig").Jobs;
 
 /// The most lines and bytes of text that one call returns.
 pub const max_output_lines = 2000;
@@ -32,6 +33,8 @@ pub const Context = struct {
     sandbox: ?*const sandbox.Sandbox = null,
     /// What the user asks of this call while it runs. Null when nothing can ask.
     actions: ?*Actions = null,
+    /// Where commands go on in the background. Null when they cannot.
+    jobs: ?*Jobs = null,
 };
 
 /// What the user asks of the running call, each as its index in the
@@ -308,6 +311,7 @@ pub const TestDir = struct {
     abort: Abort = .{},
     sandbox: ?*const sandbox.Sandbox = null,
     actions: ?*Actions = null,
+    jobs: ?*Jobs = null,
 
     const io = std.testing.io;
 
@@ -365,7 +369,7 @@ pub const TestDir = struct {
     }
 
     pub fn context(self: *TestDir) Context {
-        return .{ .io = io, .environ = std.testing.environ, .abort = &self.abort, .sandbox = self.sandbox, .actions = self.actions };
+        return .{ .io = io, .environ = std.testing.environ, .abort = &self.abort, .sandbox = self.sandbox, .actions = self.actions, .jobs = self.jobs };
     }
 };
 

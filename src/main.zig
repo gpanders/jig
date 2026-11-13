@@ -482,9 +482,13 @@ const Core = struct {
 /// Serves the UI on the other side of the standard streams until the input ends.
 fn runCore(init: std.process.Init, options: Core) !void {
     const io = init.io;
+    // Ends the jobs that still run when the core ends, after the agent stops hearing them.
+    var jobs: tools.Jobs = .init(init.gpa, io);
+    defer jobs.deinit();
     const core = try agent.Agent.init(init.gpa, io, .{
         .environ = options.environ,
         .sandbox = options.sandbox,
+        .jobs = &jobs,
         .providers = options.providers,
         .system_prompt = options.system,
         .registry = options.registry,
