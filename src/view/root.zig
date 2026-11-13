@@ -761,7 +761,8 @@ test "the view follows a reply taller than the viewport" {
     try draw_state.init(8, 20);
     defer draw_state.deinit();
     draw_state.assistant("one");
-    draw_state.assistant("a\nb\nc\nd\ne\nf");
+    // Two spaces end a line in Markdown.
+    draw_state.assistant("a  \nb  \nc  \nd  \ne  \nf");
 
     try draw_state.redraw();
 
@@ -774,7 +775,7 @@ test "the view follows a reply taller than the viewport" {
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(3, arena), "last"));
 
     var tall: std.ArrayList(u8) = .empty;
-    for (0..20_000) |_| try tall.appendSlice(arena, "a\n");
+    for (0..20_000) |_| try tall.appendSlice(arena, "a  \n");
     try tall.appendSlice(arena, "end");
     draw_state.assistant(tall.items);
     try draw_state.redraw();

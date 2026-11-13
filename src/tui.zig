@@ -1644,7 +1644,8 @@ test "the wheel scrolls the transcript" {
     const arena = arena_state.allocator();
     const tui = try Tui.init(testing.allocator, testing.io);
     defer tui.deinit();
-    const lines = "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15";
+    // Two spaces end a line in Markdown.
+    const lines = "0  \n1  \n2  \n3  \n4  \n5  \n6  \n7  \n8  \n9  \n10  \n11  \n12  \n13  \n14  \n15";
     try tui.transcript.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, lines)) });
     var screen: Fixture = undefined;
     try screen.init(12, 40);

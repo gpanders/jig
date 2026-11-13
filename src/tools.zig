@@ -60,6 +60,15 @@ pub const Rendered = struct {
 pub const Render = struct {
     /// The working directory of the session.
     cwd: []const u8 = "",
+
+    /// `path` from the working directory when it is below it, else as given.
+    pub fn path(self: Render, given: []const u8) []const u8 {
+        const cwd = std.mem.trimEnd(u8, self.cwd, "/");
+        if (cwd.len == 0 or !std.mem.startsWith(u8, given, cwd)) return given;
+        const rest = given[cwd.len..];
+        if (rest.len < 2 or rest[0] != '/') return given;
+        return rest[1..];
+    }
 };
 
 pub const Definition = struct {
@@ -545,6 +554,9 @@ test "each tool's call line sums up its arguments" {
         .{ "read", "{\"files\":[{\"path\":\"a.txt\",\"start\":2,\"end\":3},{\"path\":\"b.txt\"}]}", "a.txt:2-3, b.txt" },
         .{ "write", "{\"path\":\"a.txt\",\"content\":\"SECRET\"}", "a.txt" },
         .{ "edit", "{\"path\":\"a.txt\",\"edits\":[{\"old\":\"a\",\"new\":\"b\"}]}", "a.txt" },
+        .{ "read", "{\"files\":[{\"path\":\"/work/src/a.txt\"},{\"path\":\"/workshop/b.txt\"}]}", "src/a.txt, /workshop/b.txt" },
+        .{ "write", "{\"path\":\"/work/a.txt\",\"content\":\"x\"}", "a.txt" },
+        .{ "edit", "{\"path\":\"/work/a.txt\",\"edits\":[{\"old\":\"a\",\"new\":\"b\"}]}", "a.txt" },
         .{ "bash", "{\"command\":\"echo hi\",\"timeout\":10,\"cwd\":\".\"}", "echo hi" },
         .{ "bash", "{\"command\":\"echo hi\",\"timeout\":10,\"cwd\":\"/work\"}", "echo hi" },
         .{ "bash", "{\"command\":\"echo hi\",\"timeout\":10,\"cwd\":\"/work/\"}", "echo hi" },

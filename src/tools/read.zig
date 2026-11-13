@@ -487,13 +487,13 @@ test "read reports a binary file" {
 }
 
 /// The paths with their line ranges.
-pub fn renderCall(arena: std.mem.Allocator, _: tools.Render, args: Args) std.mem.Allocator.Error!tools.content.Content {
+pub fn renderCall(arena: std.mem.Allocator, render: tools.Render, args: Args) std.mem.Allocator.Error!tools.content.Content {
     var out: std.ArrayList(u8) = .empty;
     for (args.files.items, 0..) |file, index| {
         if (index > 0) {
             try out.appendSlice(arena, ", ");
         }
-        try out.appendSlice(arena, file.path.value);
+        try out.appendSlice(arena, render.path(file.path.value));
         if (file.start) |start| {
             try out.print(arena, ":{d}", .{start.value});
             if (file.end) |end| {

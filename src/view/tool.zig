@@ -113,7 +113,7 @@ const Header = struct {
         for (try segmentsOf(arena, call, theme)) |segment| {
             const fitted = fit(ctx, segment.text, room -| call_width);
             if (fitted.len == 0) break;
-            try segments.append(arena, .{ .text = fitted, .style = segment.style });
+            try segments.append(arena, .{ .text = fitted, .style = segment.style, .link = segment.link });
             call_width += ctx.stringWidth(fitted);
         }
         const cut = call.text.len < tool.call.text.len or call_width < ctx.stringWidth(call.text);
@@ -250,12 +250,12 @@ pub fn text(arena: std.mem.Allocator, segments: []const vaxis.Segment, base: vax
                 if (cut == 0 and line_bytes == 0) {
                     cut = chunk_bytes;
                 }
-                try current.append(arena, .{ .text = rest[0..cut], .style = segment.style });
+                try current.append(arena, .{ .text = rest[0..cut], .style = segment.style, .link = segment.link });
                 rest = rest[cut..];
                 line_bytes = 0;
             } else {
                 const newline = rest[end - 1] == '\n';
-                try current.append(arena, .{ .text = rest[0..end], .style = segment.style });
+                try current.append(arena, .{ .text = rest[0..end], .style = segment.style, .link = segment.link });
                 bytes += end;
                 rest = rest[end..];
                 if (!newline) {

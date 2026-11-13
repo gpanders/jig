@@ -608,6 +608,8 @@ test {
     _ = @import("testing.zig");
     _ = @import("tools.zig");
     _ = @import("transcript.zig");
+    _ = @import("markdown.zig");
+    _ = @import("view/markdown.zig");
     _ = @import("tui.zig");
     _ = @import("view/block.zig");
     _ = @import("view/chrome.zig");

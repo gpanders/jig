@@ -9,6 +9,8 @@ const vxfw = vaxis.vxfw;
 const block = @import("block.zig");
 const transcripts = @import("../transcript.zig");
 const view_tool = @import("tool.zig");
+const view_markdown = @import("markdown.zig");
+const markdown = @import("../markdown.zig");
 const Theme = @import("theme.zig").Theme;
 const theme: *const Theme = &@import("theme.zig").default;
 
@@ -54,6 +56,8 @@ pub const Cache = struct {
         arena: std.heap.ArenaAllocator,
         surface: vxfw.Surface,
         used: bool,
+        /// The Markdown of the item, kept while the item grows.
+        parse: view_markdown.Parse,
     };
 
     /// The text slices identify the content: a change moves or grows them.
@@ -89,7 +93,10 @@ pub const Cache = struct {
     }
 
     pub fn deinit(self: *Cache) void {
-        for (self.entries.items) |entry| entry.arena.deinit();
+        for (self.entries.items) |*entry| {
+            entry.arena.deinit();
+            entry.parse.deinit();
+        }
         self.entries.deinit(self.gpa);
     }
 
@@ -103,6 +110,7 @@ pub const Cache = struct {
                 index += 1;
             } else {
                 entry.arena.deinit();
+                entry.parse.deinit();
                 _ = self.entries.swapRemove(index);
             }
         }
@@ -121,7 +129,7 @@ pub const Cache = struct {
             _ = entry.arena.reset(.retain_capacity);
             break entry;
         } else blk: {
-            try self.entries.append(self.gpa, .{ .index = item.index, .key = null, .arena = .init(self.gpa), .surface = undefined, .used = false });
+            try self.entries.append(self.gpa, .{ .index = item.index, .key = null, .arena = .init(self.gpa), .surface = undefined, .used = false, .parse = .init(self.gpa) });
             break :blk &self.entries.items[self.entries.items.len - 1];
         };
         entry.key = null;
@@ -130,6 +138,7 @@ pub const Cache = struct {
         // The surface outlives this frame's widgets, so it points at its own copy.
         const owned = try entry_ctx.arena.create(Item);
         owned.* = item.*;
+        owned.parse = &entry.parse;
         entry.surface = try owned.layout(entry_ctx, width);
         entry.key = key;
         entry.used = true;
@@ -144,6 +153,8 @@ const Item = struct {
     index: usize,
     separator: bool,
     cache: ?*Cache = null,
+    /// Keeps the Markdown of a growing item between frames.
+    parse: ?*view_markdown.Parse = null,
 
     fn item(self: *const Item) transcripts.Transcript.Item {
         return self.transcript.items.items[self.index];
@@ -187,7 +198,7 @@ const Item = struct {
     }
 
     fn layout(self: *const Item, ctx: vxfw.DrawContext, width: u16) std.mem.Allocator.Error!vxfw.Surface {
-        const content = try contentWidget(&self.transcript.items.items[self.index], self.transcript.show_thinking, ctx.arena) orelse return vxfw.Surface.empty(self.widget());
+        const content = try contentWidget(&self.transcript.items.items[self.index], self.transcript.show_thinking, ctx.arena, self.parse) orelse return vxfw.Surface.empty(self.widget());
         const surface = try content.draw(ctx.withConstraints(
             .{ .width = width, .height = 0 },
             .{ .width = width, .height = null },
@@ -207,15 +218,18 @@ const Item = struct {
 
 /// The widget of an item. It points into the item, so it is drawn while
 /// the transcript does not change.
-fn contentWidget(item: *const transcripts.Transcript.Item, show_thinking: bool, arena: std.mem.Allocator) std.mem.Allocator.Error!?vxfw.Widget {
+fn contentWidget(item: *const transcripts.Transcript.Item, show_thinking: bool, arena: std.mem.Allocator, parse: ?*view_markdown.Parse) std.mem.Allocator.Error!?vxfw.Widget {
     switch (item.*) {
         .user => |text| {
             const padded = try arena.create(block.Block);
             padded.* = .{ .style = theme.user, .child = try textWidget(arena, text, theme.user, true) };
             return padded.widget();
         },
-        .assistant => |text| return try textWidget(arena, text.items, .{}, true),
-        .thinking => |text| return try textWidget(arena, if (show_thinking) text.items else "Thinking...", theme.thinking, true),
+        .assistant => |text| return try markdownWidget(arena, text.items, parse, .{}),
+        .thinking => |text| {
+            if (!show_thinking) return try textWidget(arena, "Thinking...", theme.thinking, true);
+            return try markdownWidget(arena, text.items, parse, theme.thinking);
+        },
         .notice => |notice| {
             const style: vaxis.Style = switch (notice.kind) {
                 .err => theme.notice_error,
@@ -226,6 +240,11 @@ fn contentWidget(item: *const transcripts.Transcript.Item, show_thinking: bool, 
         },
         .tool => |*tool| return try view_tool.widget(arena, tool, theme),
     }
+}
+
+fn markdownWidget(arena: std.mem.Allocator, text: []const u8, parse: ?*view_markdown.Parse, base: vaxis.Style) std.mem.Allocator.Error!vxfw.Widget {
+    const blocks = if (parse) |kept| try kept.blocks(arena, text) else try markdown.parse(arena, text);
+    return view_markdown.widget(arena, blocks, theme, base);
 }
 
 fn textWidget(arena: std.mem.Allocator, text: []const u8, style: vaxis.Style, softwrap: bool) std.mem.Allocator.Error!vxfw.Widget {
@@ -410,8 +429,9 @@ test "a long reply and an expanded long tool result draw every line" {
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
+    // Two spaces end a line in Markdown.
     var text: std.ArrayList(u8) = .empty;
-    for (0..999) |_| try text.appendSlice(arena, "a\n");
+    for (0..999) |_| try text.appendSlice(arena, "a  \n");
     try text.appendSlice(arena, "z");
 
     var owned = transcripts.Transcript.init(testing.allocator);
@@ -480,7 +500,7 @@ test "lines that cross a chunk boundary stay whole" {
     var text: std.ArrayList(u8) = .empty;
     for (0..100) |_| {
         try text.appendNTimes(arena, 'x', 299);
-        try text.append(arena, '\n');
+        try text.appendSlice(arena, "  \n");
     }
     var owned = transcripts.Transcript.init(testing.allocator);
     defer owned.deinit();
