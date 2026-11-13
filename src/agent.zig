@@ -73,6 +73,9 @@ pub const Agent = struct {
     /// Gives the runner its next prompt.
     prompts: std.Io.Queue([]const u8),
     prompt_buffer: [1][]const u8 = undefined,
+    /// The actions that the owner passes to the running call.
+    actions: tools.Actions,
+    actions_buffer: [4]u8 = undefined,
     runner_task: ?std.Io.Future(void) = null,
     owner_task: ?std.Io.Future(void) = null,
     forwarder_task: ?std.Io.Future(void) = null,
@@ -207,6 +210,7 @@ pub const Agent = struct {
             .inbox = .init(&self.inbox_buffer),
             .events = .init(&self.events_buffer),
             .prompts = .init(&self.prompt_buffer),
+            .actions = .init(&self.actions_buffer),
         };
         return self;
     }
@@ -432,11 +436,14 @@ pub const Agent = struct {
                     self.sendNotice(.interrupted, "interrupted");
                     return;
                 }
+                // An action that came after its call ended is not for this one.
+                var stale: [4]u8 = undefined;
+                _ = self.actions.getUncancelable(self.io, &stale, 0) catch 0;
                 self.sendStart(call) catch {};
                 var arena_state = std.heap.ArenaAllocator.init(self.gpa);
                 defer arena_state.deinit();
                 const result = self.registry.call(
-                    .{ .io = self.io, .environ = self.environ, .abort = &self.abort, .notify = self.notifier(), .sandbox = self.sandbox },
+                    .{ .io = self.io, .environ = self.environ, .abort = &self.abort, .notify = self.notifier(), .sandbox = self.sandbox, .actions = &self.actions },
                     arena_state.allocator(),
                     call.name,
                     call.args_json,
@@ -548,6 +555,19 @@ const Owner = struct {
     /// The runner has a prompt.
     running: bool = false,
     stopping: bool = false,
+    /// The call that runs, as the UI was told, and the names of its actions.
+    call: ?RunningCall = null,
+
+    const RunningCall = struct {
+        id: []const u8,
+        actions: []const []const u8,
+
+        fn deinit(self: RunningCall, gpa: std.mem.Allocator) void {
+            gpa.free(self.id);
+            for (self.actions) |name| gpa.free(name);
+            gpa.free(self.actions);
+        }
+    };
 
     fn main(agent: *Agent) void {
         var buffer: [max_queued][]const u8 = undefined;
@@ -555,11 +575,49 @@ const Owner = struct {
         while (!self.stopping or self.running) {
             switch (agent.events.getOneUncancelable(agent.io) catch unreachable) {
                 .request => |request| self.handle(request),
-                .message => |message| self.send(message),
-                .done => self.finish(),
+                .message => |message| {
+                    self.observe(message);
+                    self.send(message);
+                },
+                .done => {
+                    self.forgetCall();
+                    self.finish();
+                },
                 .stop => self.stop(),
             }
         }
+        self.forgetCall();
+    }
+
+    /// Follows which call runs from what the runner tells the UI, so that an
+    /// action can go to it without a lock.
+    fn observe(self: *Owner, message: protocol.core.Message) void {
+        switch (message) {
+            .tool_start => |start| {
+                self.forgetCall();
+                const gpa = self.agent.gpa;
+                const id = gpa.dupe(u8, start.call_id) catch return;
+                const names = gpa.alloc([]const u8, start.actions.len) catch return gpa.free(id);
+                for (start.actions, names, 0..) |action, *name, done| {
+                    name.* = gpa.dupe(u8, action.name) catch {
+                        for (names[0..done]) |kept| gpa.free(kept);
+                        gpa.free(names);
+                        gpa.free(id);
+                        return;
+                    };
+                }
+                self.call = .{ .id = id, .actions = names };
+            },
+            .tool_result => |result| if (self.call) |call| {
+                if (std.mem.eql(u8, call.id, result.call_id)) self.forgetCall();
+            },
+            else => {},
+        }
+    }
+
+    fn forgetCall(self: *Owner) void {
+        if (self.call) |call| call.deinit(self.agent.gpa);
+        self.call = null;
     }
 
     fn handle(self: *Owner, request: Request) void {
@@ -591,6 +649,19 @@ const Owner = struct {
                 self.respond(id, .restart_failed);
             },
             .detach => |ui| self.detach(id, ui),
+            .tool_action => |asked| {
+                defer request.deinit(self.agent.gpa);
+                const call = self.call orelse return self.respond(id, .not_running);
+                if (!std.mem.eql(u8, call.id, asked.call_id)) {
+                    return self.respond(id, .not_running);
+                }
+                for (call.actions, 0..) |name, index| {
+                    if (!std.mem.eql(u8, name, asked.action)) continue;
+                    const put = self.agent.actions.putUncancelable(self.agent.io, &.{@intCast(index)}, 0) catch 0;
+                    return self.respond(id, if (put == 1) .ok else .busy);
+                }
+                self.respond(id, .unknown_action);
+            },
             .submit => |prompt| self.submit(id, prompt),
             .interrupt => {
                 self.respond(id, .ok);
@@ -1587,6 +1658,50 @@ test "a registered tool is in the request, runs, and its result reaches the UI a
         .{ .assistant = .{ .text = "", .tool_calls = &.{toolCall("call-1", "echo", "{\"a\":1}")} } },
         .{ .tool_result = .{ .call_id = "call-1", .text = "echo got {\"a\":1}" } },
     }, harness.request(1).messages);
+}
+
+fn waitForAction(tool: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
+    const index = ctx.actions.?.getOneUncancelable(ctx.io) catch return tools.fail(arena, "no action", .{});
+    return tools.plainResult(arena, std.fmt.allocPrint(arena, "got {s}", .{tool.actions[index].name}) catch "", false);
+}
+
+test "an action reaches the running call, and one for no running call or one the tool lacks is refused" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{
+        .name = "waiter",
+        .description = "Waits.",
+        .parameters_json = "{\"type\":\"object\"}",
+        .execute = waitForAction,
+        .actions = &.{ .{ .name = "stop", .label = "Stop" }, .{ .name = "background", .label = "Run in background" } },
+    });
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{toolCall("call-1", "waiter", "{}")}, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+
+    const action = struct {
+        fn of(call_id: []const u8, name: []const u8) !protocol.ui.Request.Method {
+            return .{ .tool_action = .{ .call_id = try testing.allocator.dupe(u8, call_id), .action = try testing.allocator.dupe(u8, name) } };
+        }
+    };
+    try testing.expectEqual(.not_running, try harness.ask(try action.of("call-1", "stop")));
+    try harness.submit("go");
+    try harness.log.waitFor(.tool_start, 1);
+    try testing.expectEqual(.unknown_action, try harness.ask(try action.of("call-1", "fly")));
+    try testing.expectEqual(.not_running, try harness.ask(try action.of("call-2", "stop")));
+    try testing.expectEqual(.ok, try harness.ask(try action.of("call-1", "background")));
+    try harness.log.waitFor(.agent_end, 1);
+    try testing.expectEqualStrings("got background", harness.request(1).messages[2].tool_result.text);
+    // Once the call ended, it takes no more actions.
+    try testing.expectEqual(.not_running, try harness.ask(try action.of("call-1", "stop")));
 }
 
 const RunHook = struct {

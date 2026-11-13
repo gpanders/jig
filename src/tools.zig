@@ -30,7 +30,13 @@ pub const Context = struct {
     notify: ?Notify = null,
     /// What the call may touch. Null sets no limit.
     sandbox: ?*const sandbox.Sandbox = null,
+    /// What the user asks of this call while it runs. Null when nothing can ask.
+    actions: ?*Actions = null,
 };
+
+/// What the user asks of the running call, each as its index in the
+/// `actions` of the tool. A tool waits on it next to its other events.
+pub const Actions = std.Io.Queue(u8);
 
 /// Takes one line of text for the user. It copies what it keeps.
 pub const Notify = struct {
@@ -117,6 +123,7 @@ fn Builtin(comptime module: type) type {
             .description = module.definition.description,
             .parameters_json = schema.schemaJson(module.definition.Args),
             .prompt = module.definition.prompt,
+            .actions = if (@hasField(@TypeOf(module.definition), "actions")) module.definition.actions else &.{},
             .execute = run,
             .render_call = show,
         };
@@ -300,6 +307,7 @@ pub const TestDir = struct {
     root: []const u8,
     abort: Abort = .{},
     sandbox: ?*const sandbox.Sandbox = null,
+    actions: ?*Actions = null,
 
     const io = std.testing.io;
 
@@ -357,7 +365,7 @@ pub const TestDir = struct {
     }
 
     pub fn context(self: *TestDir) Context {
-        return .{ .io = io, .environ = std.testing.environ, .abort = &self.abort, .sandbox = self.sandbox };
+        return .{ .io = io, .environ = std.testing.environ, .abort = &self.abort, .sandbox = self.sandbox, .actions = self.actions };
     }
 };
 

@@ -35,6 +35,8 @@ pub const View = struct {
     last: ?vxfw.Surface = null,
     /// Prompts that wait to run, one dim row each below the transcript.
     queued: []const []const u8 = &.{},
+    /// The keys of the actions that the running call offers, for the status row.
+    action_hint: []const u8 = "",
     model: []const u8 = "",
     cwd: []const u8 = "",
     /// How much the model reasons. Null for a model without reasoning.
@@ -155,7 +157,10 @@ pub const View = struct {
                 totals = try std.mem.concat(ctx.arena, u8, &.{ gap, totals });
             }
         }
-        var hint: []const u8 = if (self.working) "esc to interrupt" else "";
+        var hint: []const u8 = if (!self.working) "" else if (self.action_hint.len > 0)
+            try std.mem.concat(ctx.arena, u8, &.{ self.action_hint, " \u{b7} esc to interrupt" })
+        else
+            "esc to interrupt";
         // What does not fit is left out, the usage first. A hint that would
         // take the whole row would hide the text left of it.
         if (ctx.stringWidth(totals) + ctx.stringWidth(context.text) + gap.len + ctx.stringWidth(hint) >= width) {

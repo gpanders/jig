@@ -22,6 +22,7 @@ pub const definition = .{
     ,
     .Args = Args,
     .execute = execute,
+    .actions = &[_]tools.Action{.{ .name = "stop", .label = "Stop" }},
 };
 
 pub const Args = struct {
@@ -43,7 +44,11 @@ pub const Output = struct {
     details: Details,
 };
 
-pub const Killed = enum(u8) { none, timed_out, aborted };
+pub const Killed = enum(u8) { none, timed_out, aborted, stopped };
+
+fn nextAction(actions: *tools.Actions, io: std.Io) (error{Closed} || std.Io.Cancelable)!u8 {
+    return actions.getOne(io);
+}
 
 /// The end of the command output: at least the last `max_output_bytes`.
 const Tail = struct {
@@ -275,8 +280,9 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
         exited: std.process.Child.WaitError!std.process.Child.Term,
         stop: Killed,
         grace: std.Io.Cancelable!void,
+        action: (error{Closed} || std.Io.Cancelable)!u8,
     };
-    var done_buffer: [4]Done = undefined;
+    var done_buffer: [5]Done = undefined;
     var select: std.Io.Select(Done) = .init(ctx.io, &done_buffer);
     defer select.cancelDiscard();
     var read: ?std.Io.File.Reader.Error!void = null;
@@ -299,6 +305,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     try select.concurrent(.stop, waitForStop, .{ ctx.io, ctx.abort, timeout });
     try select.concurrent(.exited, std.process.Child.wait, .{ &child, ctx.io });
     waiting = true;
+    if (ctx.actions) |actions| try select.concurrent(.action, nextAction, .{ actions, ctx.io });
 
     // A background job can hold the pipe open after the command exits, so the
     // read ends a short time after the exit, or at a stop.
@@ -317,6 +324,16 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
             graced = true;
         },
         .grace => graced = true,
+        .action => |got| {
+            const index = got catch continue;
+            const name = if (index < definition.actions.len) definition.actions[index].name else "";
+            if (std.mem.eql(u8, name, "stop") and exited == null) {
+                killed = .stopped;
+                std.posix.kill(-pid, .KILL) catch {};
+            } else {
+                try select.concurrent(.action, nextAction, .{ ctx.actions.?, ctx.io });
+            }
+        },
     };
     select.cancelDiscard();
     const term = try exited.?;
@@ -333,6 +350,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     };
     const status = switch (killed) {
         .aborted => try std.fmt.allocPrint(arena, "[aborted by user, elapsed {d:.2}s]", .{seconds}),
+        .stopped => try std.fmt.allocPrint(arena, "[stopped by user, elapsed {d:.2}s]", .{seconds}),
         .timed_out => try std.fmt.allocPrint(arena, "[timed out after {d}s, killed, elapsed {d:.2}s]", .{ args.timeout.value, seconds }),
         .none => try std.fmt.allocPrint(arena, "[exit code {d}, elapsed {d:.2}s]", .{ code, seconds }),
     };
@@ -375,6 +393,38 @@ fn bash(dir: *tools.TestDir, command: []const u8, timeout: u32) tools.Result {
 fn setFlagAfter(flag: *Abort, ms: u64) void {
     std.Io.sleep(std.testing.io, .fromMilliseconds(@intCast(ms)), .awake) catch {};
     flag.set(std.testing.io);
+}
+
+fn actionAfter(actions: *tools.Actions, index: u8, ms: u64) void {
+    std.Io.sleep(std.testing.io, .fromMilliseconds(@intCast(ms)), .awake) catch {};
+    actions.putOneUncancelable(std.testing.io, index) catch {};
+}
+
+fn actionIndex(name: []const u8) u8 {
+    for (definition.actions, 0..) |action, index| {
+        if (std.mem.eql(u8, action.name, name)) return @intCast(index);
+    }
+    unreachable;
+}
+
+test "the stop action ends the command and its process group, and the result says so" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    var buffer: [4]u8 = undefined;
+    var actions: tools.Actions = .init(&buffer);
+    dir.actions = &actions;
+
+    const start = std.Io.Clock.awake.now(testing.io);
+    var stopper = try testing.io.concurrent(actionAfter, .{ &actions, actionIndex("stop"), 300 });
+    defer stopper.await(testing.io);
+    const result = bash(&dir, "echo before; sleep 30 & wait", 60);
+    try testing.expect(start.untilNow(testing.io, .awake).nanoseconds < 10 * std.time.ns_per_s);
+
+    try testing.expect(!result.is_error);
+    try testing.expect(std.mem.startsWith(u8, result.text, "before\n"));
+    const elapsed = try expectStatus(result.text, "[stopped by user, elapsed ");
+    try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "stopped after {d:.2}s", .{elapsed}), try tools.content.plain(dir.arena(), result.summary));
+    try testing.expectEqual(tools.content.Role.warning, result.summary[0].style.role);
 }
 
 /// Checks the bash status line shape `PREFIX<seconds>s]` and returns the seconds.
@@ -648,6 +698,7 @@ pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.
     const seconds = @as(f64, @floatFromInt(details.elapsed_ms)) / std.time.ms_per_s;
     const summary = switch (details.killed) {
         .aborted => try tools.content.role(arena, try std.fmt.allocPrint(arena, "aborted after {d:.2}s", .{seconds}), .warning),
+        .stopped => try tools.content.role(arena, try std.fmt.allocPrint(arena, "stopped after {d:.2}s", .{seconds}), .warning),
         .timed_out => try tools.content.role(arena, try std.fmt.allocPrint(arena, "timed out after {d:.2}s", .{seconds}), .warning),
         .none => if (details.exit_code == 0)
             try tools.content.role(arena, try std.fmt.allocPrint(arena, "{d:.2}s", .{seconds}), .muted)

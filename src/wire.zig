@@ -39,6 +39,10 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
             try json.objectField("params");
             try json.write(text);
         },
+        .tool_action => |action| {
+            try json.objectField("params");
+            try json.write(action);
+        },
         .detach, .interrupt, .cycle_model, .cycle_level, .restart => {},
     }
     try json.endObject();
@@ -63,6 +67,12 @@ pub fn readRequest(gpa: Allocator, line: []const u8, channel: protocol.Sink(Mess
         .detach => .{ .detach = channel },
         .submit => .{ .submit = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)) },
         .select_model => .{ .select_model = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)) },
+        .tool_action => tool_action: {
+            const params = try fromValue(struct { call_id: []const u8, action: []const u8 }, arena, envelope.params);
+            const call_id = try gpa.dupe(u8, params.call_id);
+            errdefer gpa.free(call_id);
+            break :tool_action .{ .tool_action = .{ .call_id = call_id, .action = try gpa.dupe(u8, params.action) } };
+        },
         .interrupt => .interrupt,
         .cycle_model => .cycle_model,
         .cycle_level => .cycle_level,
@@ -265,6 +275,8 @@ test "every message is one line and reads back as the same message" {
         .{ .response = .{ .id = 4, .result = .unknown_model } },
         .{ .response = .{ .id = 5, .result = .busy } },
         .{ .response = .{ .id = 6, .result = .restart_failed } },
+        .{ .response = .{ .id = 10, .result = .unknown_action } },
+        .{ .response = .{ .id = 11, .result = .not_running } },
         .replay_start,
         .{ .user_message = tricky },
         .replay_end,
@@ -319,6 +331,7 @@ test "every request is one line and reads back as the same request, with the cha
         .{ .id = 4, .method = .interrupt },
         .{ .id = 5, .method = .{ .select_model = "kimi-k2.6" } },
         .{ .id = 6, .method = .cycle_model },
+        .{ .id = 7, .method = .{ .tool_action = .{ .call_id = "call-1", .action = "stop" } } },
         .{ .id = std.math.maxInt(protocol.RequestId), .method = .cycle_level },
     };
     for (requests) |request| {
@@ -336,6 +349,10 @@ test "every request is one line and reads back as the same request, with the cha
             .detach => |sink| try testing.expect(sink.eql(test_channel)),
             .submit => |text| try testing.expectEqualStrings(request.method.submit, text),
             .select_model => |name| try testing.expectEqualStrings(request.method.select_model, name),
+            .tool_action => |action| {
+                try testing.expectEqualStrings("call-1", action.call_id);
+                try testing.expectEqualStrings("stop", action.action);
+            },
             .interrupt, .cycle_model, .cycle_level, .restart => {},
         }
     }

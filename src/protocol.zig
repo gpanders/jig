@@ -90,8 +90,13 @@ pub const core = struct {
             /// To `restart`: the core could not restart and goes on. A notice
             /// before the response tells why.
             restart_failed,
-            /// To `detach`, `interrupt`, a change of the selection, and to
-            /// `restart` from the core that took the place of the old one.
+            /// To `tool_action`: the call does not offer this action.
+            unknown_action,
+            /// To `tool_action`: the call is not running.
+            not_running,
+            /// To `detach`, `interrupt`, a change of the selection, to
+            /// `restart` from the core that took the place of the old one,
+            /// and to `tool_action` once the running call has the action.
             ok,
         };
     };
@@ -139,7 +144,7 @@ pub const core = struct {
             switch (self) {
                 .response => |response| switch (response.result) {
                     .attached => |session| session.deinit(gpa),
-                    .already_attached, .incompatible, .queued, .refused, .unknown_model, .busy, .restart_failed, .ok => {},
+                    .already_attached, .incompatible, .queued, .refused, .unknown_model, .busy, .restart_failed, .unknown_action, .not_running, .ok => {},
                 },
                 .user_message => |text| gpa.free(text),
                 .text_delta => |text| gpa.free(text),
@@ -198,6 +203,9 @@ pub const ui = struct {
             /// Selects the next reasoning level that the model supports, and
             /// the first one after the last.
             cycle_level,
+            /// Asks the running call `call_id` to do one of the actions that
+            /// its `tool_start` listed.
+            tool_action: struct { call_id: []const u8, action: []const u8 },
             /// The core's program takes the place of the core, as it is on
             /// disk now, and goes on with the session. The UI sends nothing
             /// until the response. After `ok` no UI is attached.
@@ -207,6 +215,10 @@ pub const ui = struct {
         pub fn deinit(self: Request, gpa: std.mem.Allocator) void {
             switch (self.method) {
                 .submit, .select_model => |text| gpa.free(text),
+                .tool_action => |action| {
+                    gpa.free(action.call_id);
+                    gpa.free(action.action);
+                },
                 .attach, .detach, .interrupt, .cycle_model, .cycle_level, .restart => {},
             }
         }

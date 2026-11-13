@@ -101,6 +101,14 @@ pub const Action = enum {
     }
 };
 
+/// The key of each action that a running call can offer, with Alt. Such a
+/// key does its action only while the running call offers it, so Alt+B
+/// moves the cursor a word at other times.
+const action_keys = [_]struct { name: []const u8, codepoint: u21 }{
+    .{ .name = "stop", .codepoint = 'x' },
+    .{ .name = "background", .codepoint = 'b' },
+};
+
 /// Collects the per-character key events that vaxis delivers between paste_start
 /// and paste_end, so that a bracketed paste becomes one editor insert.
 const PasteBuffer = struct {
@@ -179,6 +187,8 @@ pub const Tui = struct {
     /// The `restart` request without a response. The TUI sends no other
     /// request meanwhile, because the core that reads it may be gone.
     restart_id: ?protocol.RequestId = null,
+    /// Holds the keys of the running call's actions for the status row.
+    hint_buffer: [160]u8 = undefined,
     /// Why `handle` last returned false.
     outcome: Outcome = .quit,
     next_id: protocol.RequestId = 0,
@@ -380,6 +390,9 @@ pub const Tui = struct {
         }
         switch (event) {
             .key_press => |key| {
+                if (try self.callAction(key)) {
+                    return true;
+                }
                 const action = Action.forKey(key, .{
                     .working = self.view.working,
                     .has_text = !self.editor.isEmpty(),
@@ -509,6 +522,9 @@ pub const Tui = struct {
             .already_attached => return error.AlreadyAttached,
             .incompatible => return error.IncompatibleCore,
             .unknown_model => {},
+            .unknown_action => try self.notify("the running call cannot do that"),
+            // The call ended before the action reached it.
+            .not_running => {},
             .busy => try self.notify("the agent is busy; restart when it is idle"),
             // The core sent a notice with the reason.
             .restart_failed => {},
@@ -725,9 +741,61 @@ pub const Tui = struct {
         try self.runCommands();
     }
 
+    /// The call that runs now, once it started.
+    fn runningCall(self: *Tui) ?*const transcripts.ToolResult {
+        var index = self.transcript.items.items.len;
+        while (index > 0) {
+            index -= 1;
+            switch (self.transcript.items.items[index]) {
+                .tool => |*tool| if (tool.state == .running and tool.started_ms != null) return tool,
+                else => {},
+            }
+        }
+        return null;
+    }
+
+    /// Asks the core for the action of `key` when the running call offers it.
+    /// Returns whether the key was such a key.
+    fn callAction(self: *Tui, key: vaxis.Key) !bool {
+        const call = self.runningCall() orelse return false;
+        for (action_keys) |entry| {
+            if (!key.matches(entry.codepoint, .{ .alt = true })) continue;
+            for (call.actions) |offered| {
+                if (!std.mem.eql(u8, offered.name, entry.name)) continue;
+                const call_id = try self.gpa.dupe(u8, call.id);
+                const name = self.gpa.dupe(u8, offered.name) catch |err| {
+                    self.gpa.free(call_id);
+                    return err;
+                };
+                const method: protocol.ui.Request.Method = .{ .tool_action = .{ .call_id = call_id, .action = name } };
+                if (!self.canRequest() or !self.request(method, null)) {
+                    self.gpa.free(call_id);
+                    self.gpa.free(name);
+                    try self.notify(busy);
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// The keys of the actions of the running call, for the status row.
+    fn actionHint(self: *Tui) []const u8 {
+        const call = self.runningCall() orelse return "";
+        var writer: std.Io.Writer = .fixed(&self.hint_buffer);
+        for (action_keys) |entry| for (call.actions) |offered| {
+            if (!std.mem.eql(u8, offered.name, entry.name)) continue;
+            if (writer.end > 0) writer.writeAll(" \u{b7} ") catch {};
+            writer.print("alt+{u} ", .{entry.codepoint}) catch {};
+            for (offered.label) |char| writer.writeByte(std.ascii.toLower(char)) catch {};
+        };
+        return writer.buffered();
+    }
+
     pub fn draw(self: *Tui, win: vaxis.Window) !void {
         self.dirty = false;
         self.view.queued = self.queued.items;
+        self.view.action_hint = self.actionHint();
         try self.view.render(win, &self.transcript, &self.editor);
     }
 };
@@ -1663,4 +1731,54 @@ test "the wheel scrolls the transcript" {
     try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 1, .button = .wheel_down, .mods = .{}, .type = .press } }));
     try tui.draw(screen.win);
     try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "8 "));
+}
+
+fn startCall(harness: *Harness, id: []const u8, actions: []const protocol.core.Action) !void {
+    try harness.apply(.{ .tool_call = .{ .id = try dupe(id), .name = try dupe("bash"), .call = try .init(testing.allocator, &.{.{ .text = "sleep 9" }}) } });
+    const owned = try testing.allocator.alloc(protocol.core.Action, actions.len);
+    for (actions, owned) |action, *copy| copy.* = .{ .name = try dupe(action.name), .label = try dupe(action.label) };
+    try harness.apply(.{ .tool_start = .{ .call_id = try dupe(id), .started_ms = 0, .actions = owned } });
+}
+
+test "while a call that offers an action runs, its key asks the core for that action, and otherwise the key does what it did" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const stop_key: Event = .{ .key_press = .{ .codepoint = 'x', .mods = .{ .alt = true } } };
+    const background_key: Event = .{ .key_press = .{ .codepoint = 'b', .mods = .{ .alt = true } } };
+
+    // No call runs: Alt+B moves the cursor a word, and Alt+X sends nothing.
+    try harness.tui.editor.insert("one two");
+    try testing.expect(try harness.tui.handle(background_key));
+    try harness.tui.editor.insert("X");
+    try testing.expectEqualStrings("one Xtwo", harness.tui.editor.slice());
+    const before = harness.sent.requests.items.len;
+    try testing.expect(try harness.tui.handle(stop_key));
+    try testing.expectEqual(before, harness.sent.requests.items.len);
+
+    try harness.apply(.agent_start);
+    try startCall(&harness, "call-1", &.{ .{ .name = "stop", .label = "Stop" }, .{ .name = "background", .label = "Run in background" } });
+    try testing.expect(try harness.tui.handle(background_key));
+    const asked = harness.sent.requests.items[harness.sent.requests.items.len - 1].method.tool_action;
+    try testing.expectEqualStrings("call-1", asked.call_id);
+    try testing.expectEqualStrings("background", asked.action);
+    try harness.respond(.ok);
+    try testing.expectEqualStrings("one Xtwo", harness.tui.editor.slice());
+    try testing.expect(try harness.tui.handle(stop_key));
+    try testing.expectEqualStrings("stop", harness.sent.requests.items[harness.sent.requests.items.len - 1].method.tool_action.action);
+    try harness.respond(.not_running);
+
+    // The status row names the keys of the running call.
+    var screen: Fixture = undefined;
+    try screen.init(12, 80);
+    defer screen.deinit();
+    try harness.tui.draw(screen.win);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var found = false;
+    for (0..12) |row| {
+        const text = try screen.row(@intCast(row), arena_state.allocator());
+        found = found or std.mem.indexOf(u8, text, "alt+x stop") != null;
+    }
+    try testing.expect(found);
 }
