@@ -1379,6 +1379,57 @@ test "init.lua loads from a file and requires a module from the lua directory be
     try testing.expect(std.mem.startsWith(u8, t.lastNotice(), "bad.lua:1: module 'no_such' not found"));
 }
 
+test "the examples load, and their tools and hooks do what they show" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    // The tests run in the root of the repository.
+    try t.host.setModuleDir("examples");
+    try t.host.loadFile("examples/init.lua");
+    for (t.host.notices.items) |notice| std.debug.print("{s}\n", .{notice.text});
+    try testing.expectEqual(0, t.host.notices.items.len);
+    const made = t.builder.registry();
+    const arena = t.dir.arena();
+
+    // A tool with no arguments.
+    try testing.expect(std.mem.indexOf(u8, t.call("now", "{}").text, "T") != null);
+
+    // A tool that keeps state between calls and shows itself in short.
+    try testing.expectEqualStrings("added 1: write the docs", t.call("todo", "{\"action\":\"add\",\"text\":\"write the docs\"}").text);
+    _ = t.call("todo", "{\"action\":\"add\",\"text\":\"ship it\"}");
+    _ = t.call("todo", "{\"action\":\"done\",\"id\":1}");
+    const listed = t.call("todo", "{\"action\":\"list\"}");
+    try testing.expectEqualStrings("[x] 1 write the docs\n[ ] 2 ship it", listed.text);
+    try testing.expectEqualStrings("1 open", listed.summary[0].text);
+    try testing.expectEqualStrings("add: ship it", (try made.renderCall(arena, .{}, "todo", "{\"action\":\"add\",\"text\":\"ship it\"}"))[0].text);
+    try testing.expect(t.call("todo", "{\"action\":\"done\",\"id\":9}").is_error);
+
+    // A tool that takes the place of bash and runs the built-in one.
+    try testing.expect(made.find("bash").?.previous != null);
+    const failed_pipe = t.call("bash", try std.fmt.allocPrint(arena, "{{\"command\":\"false | true\",\"timeout\":10,\"cwd\":\"{s}\"}}", .{t.dir.root}));
+    try testing.expect(std.mem.indexOf(u8, failed_pipe.text, "[exit code 1,") != null);
+
+    // A hook that refuses a call and says why.
+    const pushed = t.call("bash", try std.fmt.allocPrint(arena, "{{\"command\":\"git push --force\",\"timeout\":10,\"cwd\":\"{s}\"}}", .{t.dir.root}));
+    try testing.expect(pushed.is_error);
+    try testing.expect(std.mem.indexOf(u8, pushed.text, "push") != null);
+
+    // A hook that hides secrets from the model.
+    const leaked = t.call("bash", try std.fmt.allocPrint(arena, "{{\"command\":\"echo token=sk-abcdefghijklmnopqrstuvwxyz\",\"timeout\":10,\"cwd\":\"{s}\"}}", .{t.dir.root}));
+    try testing.expect(std.mem.indexOf(u8, leaked.text, "sk-abc") == null);
+    try testing.expect(std.mem.indexOf(u8, leaked.text, "[redacted]") != null);
+
+    // A hook that adds to the system prompt of each request.
+    const messages = [_]provider.Message{.{ .user = "hi" }};
+    const prompt = made.beforeRequest(arena, .{ .system = "system.", .messages = &messages }, null);
+    try testing.expect(std.mem.startsWith(u8, prompt.system, "system."));
+    try testing.expect(prompt.system.len > "system.".len);
+
+    // A hook that tells the user how long a prompt took.
+    made.runEnd(t.host.sink);
+    try testing.expect(std.mem.startsWith(u8, t.lastNotice(), "the prompt took "));
+}
+
 test "the type definitions have an entry for every function of jig" {
     inline for (functions) |entry| {
         try testing.expect(std.mem.indexOf(u8, types, "\nfunction jig." ++ entry[0] ++ "(") != null);

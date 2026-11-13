@@ -1,0 +1,60 @@
+-- A tool with arguments, state that lives as long as the core, and its own
+-- look in the transcript.
+
+-- The list lives in this module, so every call of the tool sees it. A restart
+-- of the core starts with an empty list.
+local items = {}
+
+local function list()
+  local lines = {}
+  for id, item in ipairs(items) do
+    lines[#lines + 1] = string.format("[%s] %d %s", item.done and "x" or " ", id, item.text)
+  end
+  return #lines > 0 and table.concat(lines, "\n") or "the list is empty"
+end
+
+jig.tool {
+  name = "todo",
+  description = "Keep a list of steps for the current task. Add a step, mark one done, or list them.",
+  -- The JSON schema of the arguments, as the model sees it.
+  parameters = {
+    type = "object",
+    properties = {
+      action = { type = "string", enum = { "add", "done", "list" } },
+      text = { type = "string", description = "The step to add." },
+      id = { type = "integer", description = "The number of the step that is done." },
+    },
+    required = { "action" },
+  },
+
+  execute = function(args)
+    if args.action == "add" then
+      items[#items + 1] = { text = args.text or "", done = false }
+      return string.format("added %d: %s", #items, args.text or "")
+    elseif args.action == "done" then
+      local item = items[args.id or 0]
+      -- An error is a failed result, and the model reads the message.
+      if not item then error("no step " .. tostring(args.id), 0) end
+      item.done = true
+      return string.format("done %d: %s", args.id, item.text)
+    end
+    return list()
+  end,
+
+  -- What the UI shows after the name of the tool, instead of the raw JSON.
+  render_call = function(args)
+    if args.action == "add" then return "add: " .. (args.text or "") end
+    if args.action == "done" then return "done: " .. tostring(args.id) end
+    return "list"
+  end,
+
+  -- The short summary beside the call. The UI shows the whole text once the
+  -- user opens the call, because no second value is returned.
+  render_result = function()
+    local open = 0
+    for _, item in ipairs(items) do
+      if not item.done then open = open + 1 end
+    end
+    return string.format("%d open", open)
+  end,
+}

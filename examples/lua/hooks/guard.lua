@@ -1,0 +1,22 @@
+-- A tool_call hook that refuses some commands before they run.
+--
+-- A reason that the hook returns becomes a failed result, so the model reads
+-- why and can ask the user instead. The sandbox limits what a command can
+-- touch; a hook like this one limits what the model may try at all.
+
+local refused = {
+  { pattern = "git%s+push", why = "pushing is for the user to do; say what to push" },
+  { pattern = "git%s+reset%s+%-%-hard", why = "a hard reset loses work; ask the user first" },
+  { pattern = "rm%s+%-[a-z]*r[a-z]*f?%s+/%s*$", why = "this removes the root directory" },
+}
+
+jig.on("tool_call", function(call)
+  if call.name ~= "bash" or not call.args then return nil end
+  local command = call.args.command or ""
+  for _, rule in ipairs(refused) do
+    if command:find(rule.pattern) then
+      return "refused by a hook: " .. rule.why
+    end
+  end
+  return nil
+end)
