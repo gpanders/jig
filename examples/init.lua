@@ -1,6 +1,8 @@
 -- An init.lua that loads every example. Copy the `lua` directory next to your
 -- own init.lua ($XDG_CONFIG_HOME/jig) and require the ones you want.
 
+require("sandbox")
+
 require("tools.now")
 require("tools.todo")
 require("tools.strict_bash")

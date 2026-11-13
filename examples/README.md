@@ -11,6 +11,7 @@ tree) to the `workspace.library` of the Lua language server.
 
 | File | Shows |
 | --- | --- |
+| [sandbox.lua](lua/sandbox.lua) | Turning the sandbox on, with a policy to start from. |
 | [tools/now.lua](lua/tools/now.lua) | The smallest tool. |
 | [tools/todo.lua](lua/tools/todo.lua) | Arguments, state kept between calls, `render_call` and `render_result`. |
 | [tools/strict_bash.lua](lua/tools/strict_bash.lua) | Replacing a built-in tool and running it through `ctx.previous`. |

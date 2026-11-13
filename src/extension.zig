@@ -1336,7 +1336,7 @@ test "jig.sandbox gives the policy its rules, and each call adds to them" {
     defer t.deinit();
     try t.loadClean(
         \\jig.sandbox { write = { allow = { "~/.cache/zig", "out" }, deny = { ".git/hooks" } }, network = "none" }
-        \\jig.sandbox { read = { deny = { "~/.ssh" } }, env = { hide = { "AWS_*" }, show = { "AWS_REGION" } } }
+        \\jig.sandbox { read = { deny = { "~/.ssh" } }, env = { hide = { "AWS_*" }, show = { "AWS_REGION" } }, protect = { "sessions", "program" } }
     );
     const specs = t.host.sandbox.items;
     try testing.expectEqual(2, specs.len);
@@ -1348,6 +1348,8 @@ test "jig.sandbox gives the policy its rules, and each call adds to them" {
     try testing.expectEqualStrings("~/.ssh", specs[1].read.deny[0]);
     try testing.expectEqualStrings("AWS_*", specs[1].env.hide[0]);
     try testing.expectEqualStrings("AWS_REGION", specs[1].env.show[0]);
+    try testing.expectEqual(null, specs[0].protect);
+    try testing.expectEqualSlices(sandbox.Protected, &.{ .sessions, .program }, specs[1].protect.?);
 
     try t.load("jig.sandbox { network = 'maybe' }");
     try testing.expectEqualStrings("init.lua:1: jig.sandbox: a field has a value of the wrong type (InvalidEnumTag)", t.lastNotice());
@@ -1390,6 +1392,10 @@ test "the examples load, and their tools and hooks do what they show" {
     try testing.expectEqual(0, t.host.notices.items.len);
     const made = t.builder.registry();
     const arena = t.dir.arena();
+
+    // A sandbox that the user turns on.
+    try testing.expectEqual(1, t.host.sandbox.items.len);
+    try testing.expectEqual(3, t.host.sandbox.items[0].protect.?.len);
 
     // A tool with no arguments.
     try testing.expect(std.mem.indexOf(u8, t.call("now", "{}").text, "T") != null);

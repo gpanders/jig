@@ -344,10 +344,10 @@ pub fn main(init: std.process.Init) !void {
         .exe = exe,
         .config_dir = config_dir,
         .environ = init.environ_map,
-        .secrets = try config.secretNames(arena, if (host) |lua_host| lua_host.files.items else &.{}),
         .specs = if (host) |lua_host| lua_host.sandbox.items else &.{},
     }, &notices);
-    const prompt = try std.fmt.allocPrint(gpa, "{s}Working directory: {s}\n\n{s}", .{ system_prompt, cwd, try limits.policy.describe(arena) });
+    const limits_text = if (limits) |found| try found.policy.describe(arena) else "";
+    const prompt = try std.fmt.allocPrint(gpa, "{s}Working directory: {s}\n\n{s}", .{ system_prompt, cwd, limits_text });
     defer gpa.free(prompt);
     var replacer: Replacer = .{ .io = io, .arena = arena, .exe = exe, .args = args, .session_id = session_id };
 
@@ -392,8 +392,8 @@ pub fn main(init: std.process.Init) !void {
         .host = host,
         .notices = notices.items,
         .cwd = cwd,
-        .sandbox = &limits,
-        .environ = try sandbox.environ(arena, init.environ_map, &limits.policy),
+        .sandbox = if (limits) |*found| found else null,
+        .environ = if (limits) |*found| try sandbox.environ(arena, init.environ_map, &found.policy) else init.minimal.environ,
         .system = prompt,
         .session_id = session_id,
         .journal = if (flags.session != .none) &journal else null,
@@ -409,36 +409,26 @@ const SandboxInputs = struct {
     exe: []const u8,
     config_dir: ?[]const u8,
     environ: *const std.process.Environ.Map,
-    /// The variables that hold the keys of the providers.
-    secrets: []const []const u8,
-    /// What `init.lua` added.
+    /// What `init.lua` asked for. None means no sandbox.
     specs: []const sandbox.Spec,
 };
 
-/// The limits of the agent: the defaults of jig, then what the user added,
-/// then the places that stay closed to writes. Problems go to `notices`.
-fn sandboxFor(io: std.Io, arena: std.mem.Allocator, inputs: SandboxInputs, notices: *std.ArrayList(protocol.core.Notice)) !sandbox.Sandbox {
-    var open: std.ArrayList([]const u8) = .empty;
-    try open.appendSlice(arena, &.{ inputs.cwd, "/tmp", "/var/tmp", "/dev" });
-    if (inputs.environ.get("TMPDIR")) |dir| if (std.fs.path.isAbsolute(dir)) {
-        try open.append(arena, dir);
-    };
-    var specs: std.ArrayList(sandbox.Spec) = .empty;
-    try specs.append(arena, .{ .write = .{ .allow = open.items }, .env = .{ .hide = inputs.secrets } });
-    try specs.appendSlice(arena, inputs.specs);
-
-    var closed: std.ArrayList([]const u8) = .empty;
-    try closed.append(arena, inputs.exe);
-    if (inputs.config_dir) |dir| try closed.append(arena, dir);
+/// The limits of the agent, from `init.lua` alone, or null when it set none.
+/// Problems go to `notices`.
+fn sandboxFor(io: std.Io, arena: std.mem.Allocator, inputs: SandboxInputs, notices: *std.ArrayList(protocol.core.Notice)) !?sandbox.Sandbox {
+    if (inputs.specs.len == 0) {
+        return null;
+    }
+    var jig: sandbox.Jig = .{ .config = inputs.config_dir, .program = inputs.exe };
     if (sessions.root(arena, inputs.environ)) |root| {
-        try closed.append(arena, std.fs.path.dirname(root).?);
+        jig.sessions = std.fs.path.dirname(root).?;
     } else |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {},
     }
 
     var problems: std.ArrayList([]const u8) = .empty;
-    const policy = try sandbox.build(io, arena, specs.items, .{ .cwd = inputs.cwd, .home = inputs.environ.get("HOME") }, closed.items, &problems);
+    const policy = try sandbox.build(io, arena, inputs.specs, .{ .cwd = inputs.cwd, .home = inputs.environ.get("HOME") }, jig, &problems);
     for (problems.items) |text| try notices.append(arena, .{ .kind = .err, .text = text });
     if (!sandbox.supported) {
         try notices.append(arena, .{ .kind = .info, .text = "this system has no sandbox for commands yet; the limits hold only for read, write and edit" });

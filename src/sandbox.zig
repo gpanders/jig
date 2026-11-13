@@ -23,6 +23,9 @@ pub const Spec = struct {
     write: Lists = .{},
     network: ?Network = null,
     env: Env = .{},
+    /// The places of jig that stay closed to writes. Null keeps what an
+    /// earlier spec set, and all of them when none set it.
+    protect: ?[]const Protected = null,
 
     pub const Lists = struct {
         allow: []const []const u8 = &.{},
@@ -33,6 +36,19 @@ pub const Spec = struct {
         hide: []const []const u8 = &.{},
         show: []const []const u8 = &.{},
     };
+};
+
+/// A place where jig keeps what runs as the user's code or records what happened.
+pub const Protected = enum { config, sessions, program };
+
+/// The places of jig, where they exist.
+pub const Jig = struct {
+    /// The config directory, with `init.lua`.
+    config: ?[]const u8 = null,
+    /// The directory of the session files.
+    sessions: ?[]const u8 = null,
+    /// The jig program.
+    program: ?[]const u8 = null,
 };
 
 /// Where the relative and the `~` patterns start.
@@ -221,17 +237,18 @@ fn readProfile(io: Io, arena: Allocator) ![:0]const u8 {
     return arena.dupeSentinel(u8, text, 0);
 }
 
-/// Makes the policy from `specs`, in order, and from `fixed`: the paths that
-/// stay closed to writes. A pattern that jig cannot use adds a line to
-/// `problems` and is left out.
+/// Makes the policy from `specs`, in order. The places of `jig` that the
+/// specs protect stay closed to writes after every rule. A pattern that jig
+/// cannot use adds a line to `problems` and is left out.
 pub fn build(
     io: Io,
     arena: Allocator,
     specs: []const Spec,
     places: Places,
-    fixed: []const []const u8,
+    jig: Jig,
     problems: *std.ArrayList([]const u8),
 ) Allocator.Error!Policy {
+    var protect: []const Protected = std.enums.values(Protected);
     var read: std.ArrayList(Rule) = .empty;
     var write: std.ArrayList(Rule) = .empty;
     var hide: std.ArrayList([]const u8) = .empty;
@@ -245,12 +262,18 @@ pub fn build(
         try hide.appendSlice(arena, spec.env.hide);
         try show.appendSlice(arena, spec.env.show);
         network = spec.network orelse network;
+        protect = spec.protect orelse protect;
     }
     std.mem.sort(Rule, read.items, {}, weaker);
     std.mem.sort(Rule, write.items, {}, weaker);
 
     var closed: std.ArrayList([]const u8) = .empty;
-    for (fixed) |path| {
+    for (protect) |which| {
+        const path = switch (which) {
+            .config => jig.config,
+            .sessions => jig.sessions,
+            .program => jig.program,
+        } orelse continue;
         // A path that cannot be resolved stays closed as it was given.
         try closed.append(arena, resolve(io, arena, places.cwd, path) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -520,8 +543,8 @@ const Fixture = struct {
         return std.fs.path.join(self.arena(), &.{ self.root, sub });
     }
 
-    fn policy(self: *Fixture, specs: []const Spec, fixed: []const []const u8) !Policy {
-        return build(testing.io, self.arena(), specs, .{ .cwd = self.root, .home = try self.path("home") }, fixed, &self.problems);
+    fn policy(self: *Fixture, specs: []const Spec, jig: Jig) !Policy {
+        return build(testing.io, self.arena(), specs, .{ .cwd = self.root, .home = try self.path("home") }, jig, &self.problems);
     }
 };
 
@@ -575,7 +598,7 @@ test "the rule with the longer fixed part wins, and a deny wins over an allow of
     } }};
     const backward = [_]Spec{ .{ .write = .{ .deny = &.{ "**/.env", "same", "keep" } } }, .{ .write = .{ .allow = &.{ "same", "keep/hole", "." } } } };
     for ([_][]const Spec{ &forward, &backward }) |specs| {
-        const policy = try fixture.policy(specs, &.{});
+        const policy = try fixture.policy(specs, .{});
         const cases = [_]struct { []const u8, bool }{
             .{ "a.txt", true },
             .{ "keep/a.txt", false },
@@ -598,23 +621,37 @@ test "a read rule denies a path and a narrower rule opens a part of it" {
     try fixture.init();
     defer fixture.deinit();
 
-    const policy = try fixture.policy(&.{.{ .read = .{ .deny = &.{"~/.ssh"}, .allow = &.{"~/.ssh/known_hosts"} } }}, &.{});
+    const policy = try fixture.policy(&.{.{ .read = .{ .deny = &.{"~/.ssh"}, .allow = &.{"~/.ssh/known_hosts"} } }}, .{});
     try testing.expect(!policy.allows(.read, try fixture.path("home/.ssh/id_ed25519")));
     try testing.expect(policy.allows(.read, try fixture.path("home/.ssh/known_hosts")));
     try testing.expect(policy.allows(.read, try fixture.path("home/notes")));
 }
 
-test "no rule opens a fixed path to writes" {
+test "no rule opens a protected place of jig to writes, and protect names the places that stay closed" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
 
-    const config = try fixture.path("config");
-    const policy = try fixture.policy(&.{.{ .write = .{ .allow = &.{ "/", "config", "config/init.lua" } } }}, &.{config});
-    try testing.expect(policy.allows(.write, try fixture.path("other.txt")));
-    try testing.expect(!policy.allows(.write, try fixture.path("config/init.lua")));
-    try testing.expect(!policy.allows(.write, config));
-    try testing.expect(policy.allows(.read, try fixture.path("config/init.lua")));
+    const jig: Jig = .{ .config = try fixture.path("config"), .sessions = try fixture.path("state"), .program = try fixture.path("bin/jig") };
+    const open: Spec = .{ .write = .{ .allow = &.{"/"} } };
+    const all = try fixture.policy(&.{ open, .{ .write = .{ .allow = &.{ "config", "config/init.lua" } } } }, jig);
+    try testing.expect(all.allows(.write, try fixture.path("other.txt")));
+    for ([_][]const u8{ "config/init.lua", "config", "state/s.jsonl", "bin/jig" }) |sub| {
+        errdefer std.debug.print("{s}\n", .{sub});
+        try testing.expect(!all.allows(.write, try fixture.path(sub)));
+    }
+    // Reads follow the read rules alone.
+    try testing.expect(all.allows(.read, try fixture.path("config/init.lua")));
+    try testing.expect(all.allows(.read, try fixture.path("state/s.jsonl")));
+
+    // The last call that sets it wins.
+    const some = try fixture.policy(&.{ open, .{ .protect = &.{.config} }, .{ .protect = &.{ .sessions, .program } } }, jig);
+    try testing.expect(some.allows(.write, try fixture.path("config/init.lua")));
+    try testing.expect(!some.allows(.write, try fixture.path("state/s.jsonl")));
+    try testing.expect(!some.allows(.write, try fixture.path("bin/jig")));
+
+    const none = try fixture.policy(&.{ open, .{ .protect = &.{} } }, jig);
+    try testing.expect(none.allows(.write, try fixture.path("bin/jig")));
 }
 
 test "a pattern through a symbolic link names the real place" {
@@ -624,7 +661,7 @@ test "a pattern through a symbolic link names the real place" {
     try fixture.tmp.dir.createDirPath(testing.io, "real/inner");
     try fixture.tmp.dir.symLink(testing.io, "real", "link", .{ .is_directory = true });
 
-    const policy = try fixture.policy(&.{.{ .write = .{ .allow = &.{ "link/inner", "link/*.txt" } } }}, &.{});
+    const policy = try fixture.policy(&.{.{ .write = .{ .allow = &.{ "link/inner", "link/*.txt" } } }}, .{});
     try testing.expect(policy.allows(.write, try fixture.path("real/inner/a")));
     try testing.expect(policy.allows(.write, try fixture.path("real/a.txt")));
     try testing.expect(!policy.allows(.write, try fixture.path("real/a.md")));
@@ -635,7 +672,7 @@ test "a pattern that cannot be used is reported and left out" {
     try fixture.init();
     defer fixture.deinit();
 
-    const policy = try build(testing.io, fixture.arena(), &.{.{ .write = .{ .allow = &.{ "", "a\"b", "~/x", "ok" } } }}, .{ .cwd = fixture.root }, &.{}, &fixture.problems);
+    const policy = try build(testing.io, fixture.arena(), &.{.{ .write = .{ .allow = &.{ "", "a\"b", "~/x", "ok" } } }}, .{ .cwd = fixture.root }, .{}, &fixture.problems);
     try testing.expectEqual(1, policy.write.len);
     try testing.expectEqual(3, fixture.problems.items.len);
     try testing.expectEqualStrings("the sandbox pattern  is not used: it is empty", fixture.problems.items[0]);
@@ -648,9 +685,9 @@ test "the last network setting wins and the default is open" {
     try fixture.init();
     defer fixture.deinit();
 
-    try testing.expectEqual(.open, (try fixture.policy(&.{.{}}, &.{})).network);
-    try testing.expectEqual(.none, (try fixture.policy(&.{ .{ .network = .none }, .{} }, &.{})).network);
-    try testing.expectEqual(.open, (try fixture.policy(&.{ .{ .network = .none }, .{ .network = .open } }, &.{})).network);
+    try testing.expectEqual(.open, (try fixture.policy(&.{.{}}, .{})).network);
+    try testing.expectEqual(.none, (try fixture.policy(&.{ .{ .network = .none }, .{} }, .{})).network);
+    try testing.expectEqual(.open, (try fixture.policy(&.{ .{ .network = .none }, .{ .network = .open } }, .{})).network);
 }
 
 test "a hidden variable is not shown unless a show pattern names it" {

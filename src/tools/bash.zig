@@ -670,7 +670,7 @@ test "bash runs its command inside the sandbox" {
         .write = .{ .allow = &.{ "open", "/dev" } },
         .read = .{ .deny = &.{"secret"} },
         .network = .none,
-    }}, .{ .cwd = dir.root }, &.{try dir.path("open/fixed")}, &problems);
+    }}, .{ .cwd = dir.root }, .{ .config = try dir.path("open/fixed") }, &problems);
     const limits: sandbox.Sandbox = .{ .cwd = dir.root, .policy = policy, .launcher = exe, .profile = try policy.profile(arena) };
     dir.sandbox = &limits;
 

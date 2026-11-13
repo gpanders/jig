@@ -645,3 +645,48 @@ test "zig build installs the Lua type definitions below the prefix of jig" {
     const installed = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20));
     try testing.expectEqualStrings(@import("extension.zig").types, installed);
 }
+
+test "the built jig has no sandbox unless init.lua turns it on" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    const exe = try builtJig();
+    defer testing.allocator.free(exe);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "jig");
+    try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
+        \\jig.defaults { model = "fake" }
+        \\jig.on("before_request", function(prompt)
+        \\  jig.notify(prompt.system:find("sandbox", 1, true) and "sandbox" or "none")
+        \\end)
+    });
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var environ = try testing.environ.createMap(arena);
+    try environ.put("XDG_CONFIG_HOME", buffer[0..try tmp.dir.realPath(io, &buffer)]);
+    try environ.put("CLOUDFLARE_ACCOUNT_ID", "a");
+    try environ.put("CLOUDFLARE_API_TOKEN", "t");
+
+    var messages: Messages = .{};
+    defer messages.deinit();
+    var ending: Ending = .{};
+    defer ending.deinit();
+    const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session" }, &environ, messages.sink(), ending.sink());
+    defer child.stop();
+    try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
+    try testing.expect(child.sink().send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
+    try messages.waitFor(.agent_end, 1);
+    messages.collect();
+
+    var told: ?[]const u8 = null;
+    for (messages.events.items) |event| switch (event) {
+        .notice => |notice| {
+            if (std.mem.eql(u8, notice.text, "sandbox") or std.mem.eql(u8, notice.text, "none")) told = notice.text;
+            try testing.expect(std.mem.indexOf(u8, notice.text, "no sandbox for commands") == null);
+        },
+        else => {},
+    };
+    try testing.expectEqualStrings("none", told.?);
+}
