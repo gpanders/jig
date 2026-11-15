@@ -10,20 +10,20 @@ const Registry = @import("../registry.zig").Registry;
 pub const definition = .{
     .name = "bash",
     .description =
-    \\Run a command with bash in cwd, or work with a background job.
-    \\action run (the default) runs command. Stdin is empty and stdout and stderr
-    \\are merged. timeout is whole seconds; the process group is killed on
-    \\timeout or on user interrupt. The result is the last 2000 lines or 50 KB of
-    \\output, then a status line with the exit code and elapsed time. A non-zero
-    \\exit code is a normal result, not an error. With background true the
-    \\command starts as a job and the call returns at once with its number; it
-    \\needs no timeout.
+    \\Run a command with bash, or work with a background job.
+    \\action run (the default) runs command, the only argument it needs: cwd
+    \\defaults to the working directory and timeout to 120 seconds. Stdin is
+    \\empty and stdout and stderr are merged. The process group is killed on
+    \\timeout or on user interrupt. The result is the last 2000 lines or 50 KB
+    \\of output, then a status line with the exit code and elapsed time. A
+    \\non-zero exit code is a normal result, not an error. With background true
+    \\the command starts as a job and the call returns at once with its number.
     \\action output gives what job wrote since the last output, and how it stands.
     \\action stop ends job.
     ,
     .prompt =
-    \\- Use bash for commands: build, test, search, git. Give the directory in cwd.
-    \\- Give a timeout that fits the command; a long build needs more than a quick search.
+    \\- Use bash for commands: build, test, search, git. They run in the working directory unless cwd says otherwise.
+    \\- A command is killed after 120 seconds; give a longer timeout for a slow build.
     \\- Only the end of a long output comes back, so filter it, for example with grep or tail.
     \\- A non-zero exit code is a result to read, not a failure of the call.
     \\- Run a long command, such as a server or a slow build, with background true, and check on it with action output. You hear when a job ends.
@@ -35,11 +35,14 @@ pub const definition = .{
 
 pub const Mode = enum { run, output, stop };
 
+/// Seconds that a command runs when the call gives no timeout.
+const default_timeout = 120;
+
 pub const Args = struct {
     action: ?schema.Enum(Mode, .{ .description = "run (the default) runs command; output reads a background job; stop ends one." }) = null,
     command: ?schema.String(.{ .description = "For run: the command to run with bash." }) = null,
-    timeout: ?schema.Integer(.{ .description = "For run: seconds before the process group is killed. Not needed with background.", .min = 1, .max = 1800 }) = null,
-    cwd: ?schema.String(.{ .description = "For run: the working directory of the command." }) = null,
+    timeout: ?schema.Integer(.{ .description = "For run: seconds before the process group is killed. Default: 120. A background job has none.", .min = 1, .max = 1800 }) = null,
+    cwd: ?schema.String(.{ .description = "For run: the working directory of the command. Default: the working directory of the session." }) = null,
     background: ?schema.Boolean(.{ .description = "For run: start the command as a background job and return at once." }) = null,
     job: ?schema.Integer(.{ .description = "For output and stop: the number of the job.", .min = 1, .max = std.math.maxInt(u32) }) = null,
 };
@@ -315,12 +318,13 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     const mode = if (args.action) |action| action.value else .run;
     if (mode == .run) {
         const command = (args.command orelse return invalid(ctx, "run needs command")).value;
-        const cwd = (args.cwd orelse return invalid(ctx, "run needs cwd")).value;
+        // The core runs in the working directory of the session.
+        const cwd = if (args.cwd) |given| given.value else ".";
         if (args.background != null and args.background.?.value) {
             const jobs = ctx.jobs orelse return invalid(ctx, "background jobs are not available here");
             return startJob(ctx, arena, jobs, command, cwd);
         }
-        const timeout = (args.timeout orelse return invalid(ctx, "run needs timeout, unless it runs in the background")).value;
+        const timeout = if (args.timeout) |given| given.value else default_timeout;
         return runCommand(ctx, arena, command, cwd, timeout);
     }
     const id: u32 = @intCast((args.job orelse return invalid(ctx, if (mode == .output) "output needs job" else "stop needs job")).value);
@@ -970,13 +974,23 @@ test "the background action moves a running command into a job, with the output 
     try testing.expect(std.mem.startsWith(u8, out.text, "b\n[job 1 ended with exit code 0"));
 }
 
+test "run needs only command, and runs it in the working directory" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+
+    const result = dir.callJson("bash", "{\"command\":\"pwd\"}");
+    try testing.expect(!result.is_error);
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const here = buffer[0..try std.process.currentPath(testing.io, &buffer)];
+    try testing.expect(std.mem.startsWith(u8, result.text, here));
+    _ = try expectStatus(result.text, "[exit code 0, elapsed ");
+}
+
 test "each mode checks its own arguments" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     const cases = [_]struct { []const u8, []const u8 }{
         .{ "{\"cwd\":\".\",\"timeout\":5}", "run needs command" },
-        .{ "{\"command\":\"true\",\"timeout\":5}", "run needs cwd" },
-        .{ "{\"command\":\"true\",\"cwd\":\".\"}", "run needs timeout, unless it runs in the background" },
         .{ "{\"action\":\"output\"}", "output needs job" },
         .{ "{\"action\":\"stop\"}", "stop needs job" },
         .{ "{\"command\":\"true\",\"cwd\":\".\",\"background\":true}", "background jobs are not available here" },
