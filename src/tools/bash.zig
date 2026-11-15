@@ -11,22 +11,21 @@ pub const definition = .{
     .name = "bash",
     .description =
     \\Run a command with bash, or work with a background job.
-    \\action run (the default) runs command, the only argument it needs: cwd
+    \\action=run (the default) runs command, the only argument it needs: cwd
     \\defaults to the working directory and timeout to 120 seconds. Stdin is
     \\empty and stdout and stderr are merged. The process group is killed on
     \\timeout or on user interrupt. The result is the last 2000 lines or 50 KB
     \\of output, then a status line with the exit code and elapsed time. A
     \\non-zero exit code is a normal result, not an error. With background true
     \\the command starts as a job and the call returns at once with its number.
-    \\action output gives what job wrote since the last output, and how it stands.
-    \\action stop ends job.
+    \\action=output gives what job wrote since the last output and its current status.
+    \\action=stop ends job.
     ,
     .prompt =
-    \\- Use bash for commands: build, test, search, git. They run in the working directory unless cwd says otherwise.
-    \\- A command is killed after 120 seconds; give a longer timeout for a slow build.
-    \\- Only the end of a long output comes back, so filter it, for example with grep or tail.
-    \\- A non-zero exit code is a result to read, not a failure of the call.
-    \\- Run a long command, such as a server or a slow build, with background true, and check on it with action output. You hear when a job ends.
+    \\- Use bash for commands. Commands run in cwd (default: session working directory).
+    \\- Commands are killed when their timeout expires (default: 120 seconds).
+    \\- Filter command output with tools like grep, head, tail, or sed to only keep relevant output in context.
+    \\- Run long commands with background=true, and check on it with action=output. An event arrives when a job ends.
     ,
     .Args = Args,
     .execute = execute,
