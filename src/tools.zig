@@ -454,7 +454,7 @@ test "read, write and edit accept paths relative to the working directory" {
 
     const read_back = dir.call("read", .{ .files = &.{.{ .path = relative }} });
     try testing.expect(!read_back.is_error);
-    try testing.expect(std.mem.indexOf(u8, read_back.text, "1| abc") != null);
+    try testing.expect(std.mem.indexOf(u8, read_back.text, "1│ abc") != null);
 
     const edits = &.{.{ .old = "a", .new = "A" }};
     const edited = dir.call("edit", .{ .path = relative, .edits = edits });
@@ -507,7 +507,7 @@ test "read, write and edit refuse a path that the sandbox closes, also through a
     const shown = dir.call("read", .{ .files = &.{ .{ .path = secret }, .{ .path = try dir.path("open/a.txt") } } });
     try testing.expect(std.mem.indexOf(u8, shown.text, "error=\"the sandbox does not allow a read here\"") != null);
     try testing.expect(std.mem.indexOf(u8, shown.text, "abc") == null);
-    try testing.expect(std.mem.indexOf(u8, shown.text, "1| Abc") != null);
+    try testing.expect(std.mem.indexOf(u8, shown.text, "1│ Abc") != null);
 }
 
 const io_for_tests = std.testing.io;

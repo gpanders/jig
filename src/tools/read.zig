@@ -6,7 +6,7 @@ pub const definition = .{
     .name = "read",
     .description =
     \\Read files. Each file is returned as a block: a <file path="PATH" start="A"
-    \\end="B"> line, then one line per source line formatted LINE| text, then
+    \\end="B"> line, then one line per source line formatted LINE│ text, then
     \\</file>. start and end are 1-based inclusive line numbers.
     \\Output is capped at 2000 lines or 50 KB per call and then names the line to
     \\continue from and how many of the next files were not read. A line that
@@ -122,7 +122,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
                         end -= 1;
                     }
                 }
-                try body.print(arena, "{d}| {s}\n", .{ line, text[0..end] });
+                try body.print(arena, "{d}│ {s}\n", .{ line, text[0..end] });
                 lines += 1;
                 file_lines += 1;
                 last_emitted = line;
@@ -174,7 +174,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
 
 /// Room for one line prefix, the file tags and the cap hint.
 fn reserve(path: []const u8, first: i64, line: i64, files: usize) usize {
-    return std.fmt.count("{d}| \n<file path=\"{s}\" start=\"{d}\" end=\"{d}\">\n</file>\n" ++
+    return std.fmt.count("{d}│ \n<file path=\"{s}\" start=\"{d}\" end=\"{d}\">\n</file>\n" ++
         "[output capped in {s}; line {d} was cut; continue with start={d}; the next {d} file(s) were not read]\n", .{ line, path, first, line, path, line, line + 1, files });
 }
 
@@ -235,9 +235,9 @@ test "read returns one block with line numbers and shows it expanded" {
     const expected = try std.fmt.allocPrint(
         dir.arena(),
         "<file path=\"{s}\" start=\"1\" end=\"3\">\n" ++
-            "1| one\n" ++
-            "2| two\n" ++
-            "3| three\n" ++
+            "1│ one\n" ++
+            "2│ two\n" ++
+            "3│ three\n" ++
             "</file>\n",
         .{path},
     );
@@ -257,8 +257,8 @@ test "read returns a line range" {
     const expected = try std.fmt.allocPrint(
         dir.arena(),
         "<file path=\"{s}\" start=\"2\" end=\"3\">\n" ++
-            "2| bb\n" ++
-            "3| ccc\n" ++
+            "2│ bb\n" ++
+            "3│ ccc\n" ++
             "</file>\n",
         .{path},
     );
@@ -276,11 +276,11 @@ test "read returns several files in one call" {
     const expected = try std.fmt.allocPrint(
         dir.arena(),
         "<file path=\"{s}\" start=\"1\" end=\"2\">\n" ++
-            "1| alpha\n" ++
-            "2| beta\n" ++
+            "1│ alpha\n" ++
+            "2│ beta\n" ++
             "</file>\n" ++
             "<file path=\"{s}\" start=\"1\" end=\"1\">\n" ++
-            "1| gamma\n" ++
+            "1│ gamma\n" ++
             "</file>\n",
         .{ first, second },
     );
@@ -298,8 +298,8 @@ test "read returns a last line without a newline" {
     const expected = try std.fmt.allocPrint(
         dir.arena(),
         "<file path=\"{s}\" start=\"1\" end=\"2\">\n" ++
-            "1| hello\n" ++
-            "2| world\n" ++
+            "1│ hello\n" ++
+            "2│ world\n" ++
             "</file>\n",
         .{path},
     );
@@ -318,7 +318,7 @@ test "read cap names the line to continue from" {
 
     const capped = dir.call("read", .{ .files = &.{.{ .path = path }} });
     try testing.expect(!capped.is_error);
-    const header = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" start=\"1\" end=\"2000\">\n1| L1\n", .{path});
+    const header = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" start=\"1\" end=\"2000\">\n1│ L1\n", .{path});
     try testing.expect(std.mem.startsWith(u8, capped.text, header));
     const hint = try std.fmt.allocPrint(dir.arena(), "[output capped in {s}; continue with start=2001]\n", .{path});
     try testing.expect(std.mem.endsWith(u8, capped.text, hint));
@@ -343,7 +343,7 @@ test "read cuts a line longer than the output cap at a character boundary" {
     const result = dir.call("read", .{ .files = &.{.{ .path = path, .start = @as(u32, 2) }} });
     try testing.expect(!result.is_error);
     try testing.expect(result.text.len <= tools.max_output_bytes);
-    const header = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" start=\"2\" end=\"2\">\n2| x", .{path});
+    const header = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" start=\"2\" end=\"2\">\n2│ x", .{path});
     try testing.expectStringStartsWith(result.text, header);
     const cut_line = result.text[header.len..std.mem.indexOf(u8, result.text, "\n</file>").?];
     try testing.expect(std.unicode.utf8ValidateSlice(cut_line));
@@ -435,7 +435,7 @@ test "read returns lines past the end of a file larger than the edit limit" {
     const path = try dir.path("big.txt");
 
     const result = dir.call("read", .{ .files = &.{.{ .path = path, .start = @as(u32, rows) }} });
-    const expected = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" start=\"{d}\" end=\"{d}\">\n{d}| {s}\n</file>\n", .{ path, rows, rows, rows, &row });
+    const expected = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" start=\"{d}\" end=\"{d}\">\n{d}│ {s}\n</file>\n", .{ path, rows, rows, rows, &row });
     try testing.expectEqualStrings(expected, result.text);
 }
 
@@ -476,7 +476,7 @@ test "read keeps good files when one file is missing" {
     try testing.expect(!result.is_error);
     const error_block = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" error=\"FileNotFound\"/>\n", .{missing});
     try testing.expectStringStartsWith(result.text, error_block);
-    const good_block = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" start=\"1\" end=\"1\">\n1| ok\n</file>\n", .{good});
+    const good_block = try std.fmt.allocPrint(dir.arena(), "<file path=\"{s}\" start=\"1\" end=\"1\">\n1│ ok\n</file>\n", .{good});
     try testing.expect(std.mem.indexOf(u8, result.text, good_block) != null);
     try testing.expectEqualStrings("1 line", try tools.content.plain(dir.arena(), result.summary));
 }
