@@ -12,6 +12,7 @@ const registry = @import("registry.zig");
 const sandbox = @import("sandbox.zig");
 const tools = @import("tools.zig");
 const widgets = @import("ui/widgets.zig");
+const overlays = @import("ui/overlay.zig");
 const actions = @import("ui/actions.zig");
 const keys = @import("ui/keys.zig");
 const Abort = @import("abort.zig").Abort;
@@ -40,7 +41,19 @@ pub const ui_functions = .{
     .{ "footer", uiFooter },
     .{ "editor", uiEditor },
     .{ "spinner", uiSpinner },
+    .{ "open", uiOpen },
+    .{ "list", widgetOf("list") },
+    .{ "field", widgetOf("field") },
+    .{ "column", widgetOf("column") },
+    .{ "row", widgetOf("row") },
+    .{ "box", widgetOf("box") },
+    .{ "select", uiSelect },
+    .{ "confirm", uiConfirm },
+    .{ "ask", uiAsk },
 };
+
+/// The name of the metatable of the handle of an overlay.
+const overlay_meta = "jig.overlay";
 
 /// The names of the metatables of a span and of a segment that `..` made.
 const span_meta = "jig.span";
@@ -83,6 +96,15 @@ pub const Host = struct {
     bindings: ?*actions.Bindings = null,
     /// What `jig.actions` lists and runs once the core runs. Callable from any task.
     actor: ?Actor = null,
+    /// Where `jig.ui.open` opens overlays once the core runs. Callable from any task.
+    overlayer: ?Overlayer = null,
+    /// The open overlays of Lua code, by id: their tree, their `on` and their handle.
+    open_overlays: c_int = c.LUA_NOREF,
+    /// The overlay whose `on` runs now.
+    delivering: ?u32 = null,
+    /// The answers that waiting hooks get, by the id of the overlay.
+    waits: std.AutoHashMapUnmanaged(u32, Wait) = .empty,
+    waits_lock: Io.Mutex = .init,
     /// `jig.model` and `jig.thinking` until the core runs.
     start_model: []const u8 = "",
     start_thinking: models.Level = models.default_level,
@@ -130,6 +152,20 @@ pub const Host = struct {
         trigger: *const fn (ctx: *anyopaque, name: []const u8) bool,
     };
 
+    /// Opens, changes and closes overlays.
+    pub const Overlayer = struct {
+        ctx: *anyopaque,
+        open: *const fn (ctx: *anyopaque, overlay: overlays.Overlay, handler: overlays.Handler) Allocator.Error!u32,
+        update: *const fn (ctx: *anyopaque, id: u32, overlay: overlays.Overlay) Allocator.Error!void,
+        close: *const fn (ctx: *anyopaque, id: u32) void,
+    };
+
+    const Wait = struct {
+        done: bool = false,
+        /// What the hook answers. The gpa owns it.
+        reason: ?[]const u8 = null,
+    };
+
     /// What the session used so far.
     pub const Reporter = struct {
         ctx: *anyopaque,
@@ -149,6 +185,9 @@ pub const Host = struct {
     }
 
     pub fn destroy(self: *Host) void {
+        var waits = self.waits.valueIterator();
+        while (waits.next()) |wait| if (wait.reason) |reason| self.gpa.free(reason);
+        self.waits.deinit(self.gpa);
         self.vm.destroy();
         self.kept.deinit();
         self.scratch.deinit();
@@ -179,6 +218,17 @@ pub const Host = struct {
             c.lua_setfield(state, -2, entry[0]);
         }
         c.lua_setfield(state, -2, "ui");
+        _ = c.luaL_newmetatable(state, overlay_meta);
+        c.lua_createtable(state, 0, 2);
+        inline for (.{ .{ "update", overlayUpdate }, .{ "close", overlayClose } }) |entry| {
+            c.lua_pushlightuserdata(state, self);
+            c.lua_pushcclosure(state, entry[1], 1);
+            c.lua_setfield(state, -2, entry[0]);
+        }
+        c.lua_setfield(state, -2, "__index");
+        c.lua_settop(state, -2);
+        c.lua_createtable(state, 0, 0);
+        self.open_overlays = c.luaL_ref(state, c.LUA_REGISTRYINDEX);
         inline for (.{ span_meta, segment_meta }) |name| {
             _ = c.luaL_newmetatable(state, name);
             c.lua_pushcclosure(state, concat, 0);
@@ -600,6 +650,70 @@ pub const Host = struct {
             self.tell(.err, self.vm.takeMessage());
         };
         c.lua_settop(self.vm.state, 0);
+    }
+
+    /// Hears what the user did in the overlays of Lua code.
+    pub fn overlayHandler(self: *Host) overlays.Handler {
+        return .{ .ctx = self, .deliver = deliverEvent };
+    }
+
+    fn deliverEvent(ctx: *anyopaque, event: overlays.Event) void {
+        const self: *Host = @ptrCast(@alignCast(ctx));
+        var run: DeliverRun = .{ .host = self, .event = event };
+        self.enter(self.abort);
+        defer self.leave();
+        self.delivering = event.id;
+        defer self.delivering = null;
+        self.vm.protect(DeliverRun, DeliverRun.body, &run) catch {
+            self.tell(.err, self.vm.takeMessage());
+            // An overlay whose `on` failed while it closed still answers.
+            if (event.kind == .cancel) self.finishOverlay(self.vm.state, event.id, null);
+        };
+        c.lua_settop(self.vm.state, 0);
+    }
+
+    /// Forgets the open overlay `id` and gives a hook that waits for it its
+    /// answer. In the VM.
+    fn finishOverlay(self: *Host, state: State, id: u32, reason: ?[]const u8) void {
+        _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.open_overlays);
+        c.lua_pushnil(state);
+        c.lua_rawseti(state, -2, id);
+        c.lua_settop(state, -2);
+        self.waits_lock.lockUncancelable(self.io);
+        defer self.waits_lock.unlock(self.io);
+        const wait = self.waits.getPtr(id) orelse return;
+        wait.done = true;
+        wait.reason = if (reason) |text| self.gpa.dupe(u8, text) catch null else null;
+    }
+
+    /// Waits outside the VM for the answer of the overlay `id`, which a hook
+    /// returned, and returns it in `arena`. An abort ends the wait and
+    /// closes the overlay.
+    fn awaitOverlay(self: *Host, arena: Allocator, id: u32) ?[]const u8 {
+        while (true) {
+            {
+                self.waits_lock.lockUncancelable(self.io);
+                defer self.waits_lock.unlock(self.io);
+                const wait = self.waits.getPtr(id).?;
+                if (wait.done) {
+                    const reason = wait.reason;
+                    _ = self.waits.remove(id);
+                    defer if (reason) |text| self.gpa.free(text);
+                    return if (reason) |text| arena.dupe(u8, text) catch "out of memory" else null;
+                }
+            }
+            if (self.abort) |abort| if (abort.isSet()) {
+                if (self.overlayer) |overlayer| overlayer.close(overlayer.ctx, id);
+                self.enter(null);
+                defer self.leave();
+                self.finishOverlay(self.vm.state, id, null);
+                self.waits_lock.lockUncancelable(self.io);
+                defer self.waits_lock.unlock(self.io);
+                _ = self.waits.remove(id);
+                return "interrupted by the user";
+            };
+            Io.sleep(self.io, .fromMilliseconds(10), .awake) catch {};
+        }
     }
 
     /// A source of widgets that this host makes.
@@ -1273,6 +1387,466 @@ fn triggerAction(state_or_null: ?State) callconv(.c) c_int {
     return 1;
 }
 
+/// `jig.ui.list` and the others: a copy of the table with its `kind`.
+fn widgetOf(comptime kind: [:0]const u8) lua.Function {
+    return struct {
+        fn make(state_or_null: ?State) callconv(.c) c_int {
+            const state = state_or_null.?;
+            c.luaL_checktype(state, 1, c.LUA_TTABLE);
+            c.lua_createtable(state, 0, 4);
+            c.lua_pushnil(state);
+            while (c.lua_next(state, 1) != 0) {
+                c.lua_pushvalue(state, -2);
+                c.lua_rotate(state, -2, 1);
+                c.lua_rawset(state, -4);
+            }
+            lua.pushString(state, kind);
+            c.lua_setfield(state, -2, "kind");
+            return 1;
+        }
+    }.make;
+}
+
+const kinds = std.meta.fieldNames(overlays.Kind);
+
+/// Reads the widget tree at `index` into nodes in preorder.
+const TreeReader = struct {
+    arena: Allocator,
+    who: []const u8,
+    nodes: std.ArrayList(overlays.Node) = .empty,
+
+    fn read(self: *TreeReader, state: State, index: c_int) void {
+        const at = c.lua_absindex(state, index);
+        const position = self.nodes.items.len;
+        self.nodes.append(self.arena, .{ .kind = .text }) catch outOfMemory(state);
+        const kind_name: []const u8 = if (c.lua_type(state, at) == c.LUA_TTABLE) kind: {
+            const kind_type = c.lua_getfield(state, at, "kind");
+            defer c.lua_settop(state, -2);
+            if (kind_type == c.LUA_TNIL) break :kind "text";
+            if (kind_type != c.LUA_TSTRING) lua.raise(state, "{s}: kind must be a string", .{self.who});
+            break :kind self.arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state);
+        } else "text";
+        const kind = std.meta.stringToEnum(overlays.Kind, kind_name) orelse
+            lua.raise(state, "{s}: unknown kind of widget {s}", .{ self.who, kind_name });
+        var node: overlays.Node = .{ .kind = kind };
+        switch (kind) {
+            .text => node.text = tools.content.Block.init(self.arena, self.segment(state, at)) catch outOfMemory(state),
+            .list => {
+                if (c.lua_getfield(state, at, "items") != c.LUA_TTABLE) lua.raise(state, "{s}: a list needs items", .{self.who});
+                const items = self.arena.alloc(overlays.Item, c.lua_rawlen(state, -1)) catch outOfMemory(state);
+                for (items, 1..) |*item, number| {
+                    switch (c.lua_rawgeti(state, -1, @intCast(number))) {
+                        c.LUA_TSTRING, c.LUA_TNUMBER => item.* = .{ .label = self.text(state, -1) },
+                        c.LUA_TTABLE => item.* = .{
+                            .label = stringField(state, self.arena, -1, "jig.ui: an item", "label", true).?,
+                            .detail = stringField(state, self.arena, -1, "jig.ui: an item", "detail", false) orelse "",
+                        },
+                        else => lua.raise(state, "{s}: item {d} must be a string or a table with label", .{ self.who, number }),
+                    }
+                    c.lua_settop(state, -2);
+                }
+                c.lua_settop(state, -2);
+                node.items = items;
+                _ = c.lua_getfield(state, at, "filter");
+                node.filter = c.lua_toboolean(state, -1) != 0;
+                c.lua_settop(state, -2);
+                if (c.lua_getfield(state, at, "selected") != c.LUA_TNIL) {
+                    const selected = c.lua_tointegerx(state, -1, null);
+                    node.selected = @intCast(std.math.clamp(selected - 1, 0, @max(@as(i64, @intCast(items.len)) - 1, 0)));
+                }
+                c.lua_settop(state, -2);
+            },
+            .field => {
+                node.value = stringField(state, self.arena, at, "jig.ui: a field", "value", false) orelse "";
+                node.placeholder = stringField(state, self.arena, at, "jig.ui: a field", "placeholder", false) orelse "";
+            },
+            .box, .column, .row => {
+                if (kind == .box) node.title = stringField(state, self.arena, at, "jig.ui: a box", "title", false) orelse "";
+                const count = c.lua_rawlen(state, at);
+                if (kind == .box and count != 1) lua.raise(state, "{s}: a box holds one widget", .{self.who});
+                node.children = @intCast(count);
+                for (1..count + 1) |number| {
+                    _ = c.lua_rawgeti(state, at, @intCast(number));
+                    self.read(state, -1);
+                    c.lua_settop(state, -2);
+                }
+            },
+        }
+        self.nodes.items[position] = node;
+    }
+
+    fn text(self: *TreeReader, state: State, index: c_int) []const u8 {
+        return self.arena.dupe(u8, lua.string(state, index).?) catch outOfMemory(state);
+    }
+
+    /// A string, a span or a list of spans.
+    fn segment(self: *TreeReader, state: State, at: c_int) tools.content.Content {
+        if (isSpan(state, at)) return self.arena.dupe(tools.content.Span, &.{self.span(state, at)}) catch outOfMemory(state);
+        if (c.lua_type(state, at) != c.LUA_TTABLE) lua.raise(state, "{s}: a text must be a string, a span or a list of spans", .{self.who});
+        const spans = self.arena.alloc(tools.content.Span, c.lua_rawlen(state, at)) catch outOfMemory(state);
+        for (spans, 1..) |*piece, number| {
+            _ = c.lua_rawgeti(state, at, @intCast(number));
+            piece.* = self.span(state, -1);
+            c.lua_settop(state, -2);
+        }
+        return spans;
+    }
+
+    fn span(self: *TreeReader, state: State, index: c_int) tools.content.Span {
+        const at = c.lua_absindex(state, index);
+        switch (c.lua_type(state, at)) {
+            c.LUA_TSTRING, c.LUA_TNUMBER => return .{ .text = self.text(state, at) },
+            c.LUA_TTABLE => {},
+            else => lua.raise(state, "{s}: a text must be a string, a span or a list of spans", .{self.who}),
+        }
+        if (c.lua_rawgeti(state, at, 1) != c.LUA_TSTRING) lua.raise(state, "{s}: a span has no text", .{self.who});
+        var result: tools.content.Span = .{ .text = self.text(state, -1) };
+        c.lua_settop(state, -2);
+        if (c.lua_rawgeti(state, at, 2) == c.LUA_TTABLE) {
+            var run: WidgetRun = .{ .arena = self.arena, .status = .{ .model = "", .cwd = "" }, .kind = .footer };
+            result.style = run.readAttrs(state, "a text", 1);
+        }
+        c.lua_settop(state, -2);
+        return result;
+    }
+};
+
+/// Pushes the widget at preorder `target` of the tree at `index`, or nothing
+/// when there is none. Returns the next preorder index.
+fn pushWidgetAt(state: State, index: c_int, start: u32, target: u32, found: *bool) u32 {
+    const at = c.lua_absindex(state, index);
+    if (start == target) {
+        c.lua_pushvalue(state, at);
+        found.* = true;
+        return start + 1;
+    }
+    var next = start + 1;
+    if (c.lua_type(state, at) != c.LUA_TTABLE) return next;
+    if (c.lua_getfield(state, at, "kind") != c.LUA_TSTRING) {
+        c.lua_settop(state, -2);
+        return next;
+    }
+    const kind = std.meta.stringToEnum(overlays.Kind, lua.string(state, -1).?) orelse .text;
+    c.lua_settop(state, -2);
+    if (kind != .box and kind != .column and kind != .row) return next;
+    const count = c.lua_rawlen(state, at);
+    for (1..count + 1) |number| {
+        _ = c.lua_rawgeti(state, at, @intCast(number));
+        next = pushWidgetAt(state, -1, next, target, found);
+        if (found.*) {
+            c.lua_rotate(state, -2, 1);
+            c.lua_settop(state, -2);
+            return next;
+        }
+        c.lua_settop(state, -2);
+    }
+    return next;
+}
+
+fn readOverlay(state: State, arena: Allocator, tree: c_int, options: c_int, who: []const u8) overlays.Overlay {
+    var reader: TreeReader = .{ .arena = arena, .who = who };
+    reader.read(state, tree);
+    var overlay: overlays.Overlay = .{ .id = 0, .nodes = reader.nodes.items };
+    if (c.lua_type(state, options) != c.LUA_TTABLE) return overlay;
+    if (stringField(state, arena, options, "jig.ui.open: opts", "place", false)) |name| {
+        overlay.place = std.meta.stringToEnum(overlays.Place, name) orelse lua.raise(state, "{s}: unknown place {s}", .{ who, name });
+    }
+    inline for (.{ "width", "height" }) |name| {
+        switch (c.lua_getfield(state, options, name)) {
+            c.LUA_TNIL => {},
+            c.LUA_TNUMBER => @field(overlay, name) = .{ .cells = @intCast(std.math.clamp(c.lua_tointegerx(state, -1, null), 1, std.math.maxInt(u16))) },
+            c.LUA_TSTRING => {
+                const text = lua.string(state, -1).?;
+                const number = if (std.mem.endsWith(u8, text, "%")) std.fmt.parseInt(u8, text[0 .. text.len - 1], 10) catch null else null;
+                @field(overlay, name) = .{ .percent = number orelse lua.raise(state, "{s}: " ++ name ++ " must be a number of cells or a percent such as \"60%\"", .{who}) };
+            },
+            else => lua.raise(state, "{s}: " ++ name ++ " must be a number of cells or a percent such as \"60%\"", .{who}),
+        }
+        c.lua_settop(state, -2);
+    }
+    return overlay;
+}
+
+/// `jig.ui.open`.
+fn uiOpen(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    const arena = host.scratch.allocator();
+    c.luaL_checkany(state, 1);
+    const has_options = c.lua_type(state, 2) == c.LUA_TTABLE;
+    if (!has_options and c.lua_type(state, 2) > c.LUA_TNIL) lua.raise(state, "jig.ui.open: opts must be a table", .{});
+    const overlay = readOverlay(state, arena, 1, 2, "jig.ui.open");
+    if (has_options) {
+        const kind = c.lua_getfield(state, 2, "on");
+        if (kind != c.LUA_TNIL and kind != c.LUA_TFUNCTION) lua.raise(state, "jig.ui.open: on must be a function", .{});
+        c.lua_settop(state, -2);
+    }
+    const id: u32 = if (host.overlayer) |overlayer|
+        overlayer.open(overlayer.ctx, overlay, host.overlayHandler()) catch outOfMemory(state)
+    else
+        0;
+
+    // The handle.
+    c.lua_createtable(state, 0, 1);
+    c.lua_pushinteger(state, id);
+    c.lua_setfield(state, -2, "id");
+    _ = c.luaL_getmetatable(state, overlay_meta);
+    _ = c.lua_setmetatable(state, -2);
+    const handle = c.lua_gettop(state);
+
+    if (id == 0) {
+        // No UI before the core runs, so it is cancelled at once.
+        if (has_options and c.lua_getfield(state, 2, "on") == c.LUA_TFUNCTION) {
+            pushEvent(state, .{ .id = 0, .kind = .cancel }, handle, null);
+            c.lua_callk(state, 1, 0, 0, null);
+        } else if (has_options) c.lua_settop(state, -2);
+        c.lua_settop(state, handle);
+        return 1;
+    }
+    _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, host.open_overlays);
+    c.lua_createtable(state, 0, 3);
+    c.lua_pushvalue(state, 1);
+    c.lua_setfield(state, -2, "tree");
+    if (has_options) {
+        _ = c.lua_getfield(state, 2, "on");
+        c.lua_setfield(state, -2, "on");
+    }
+    c.lua_pushvalue(state, handle);
+    c.lua_setfield(state, -2, "handle");
+    c.lua_rawseti(state, -2, id);
+    c.lua_settop(state, handle);
+    return 1;
+}
+
+/// The id of the handle at `index`.
+fn handleId(state: State, index: c_int) u32 {
+    if (c.lua_type(state, index) != c.LUA_TTABLE or c.lua_getfield(state, index, "id") != c.LUA_TNUMBER) {
+        lua.raise(state, "the handle of an overlay is needed, as in overlay:close()", .{});
+    }
+    defer c.lua_settop(state, -2);
+    return @intCast(c.lua_tointegerx(state, -1, null));
+}
+
+/// `overlay:update(tree)`.
+fn overlayUpdate(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    const id = handleId(state, 1);
+    const overlay = readOverlay(state, host.scratch.allocator(), 2, 3, "overlay:update");
+    _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, host.open_overlays);
+    if (c.lua_rawgeti(state, -1, id) != c.LUA_TTABLE) return 0;
+    c.lua_pushvalue(state, 2);
+    c.lua_setfield(state, -2, "tree");
+    if (host.overlayer) |overlayer| overlayer.update(overlayer.ctx, id, overlay) catch outOfMemory(state);
+    return 0;
+}
+
+/// `overlay:close()`.
+fn overlayClose(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    const id = handleId(state, 1);
+    _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, host.open_overlays);
+    if (c.lua_rawgeti(state, -1, id) != c.LUA_TTABLE) return 0;
+    if (host.overlayer) |overlayer| overlayer.close(overlayer.ctx, id);
+    if (host.delivering == id) {
+        // Its `on` runs, and the answer is what it returns.
+        c.lua_pushboolean(state, 1);
+        c.lua_setfield(state, -2, "closed");
+    } else {
+        host.finishOverlay(state, id, null);
+    }
+    return 0;
+}
+
+/// Pushes the table that `on` gets. `entry` is the index of the entry of
+/// the overlay, for its tree, or null.
+fn pushEvent(state: State, event: overlays.Event, handle: c_int, entry: ?c_int) void {
+    c.lua_createtable(state, 0, 4);
+    setString(state, "kind", @tagName(event.kind));
+    c.lua_pushvalue(state, handle);
+    c.lua_setfield(state, -2, "overlay");
+    if (event.kind != .submit) return;
+    const tree = entry orelse return;
+    _ = c.lua_getfield(state, tree, "tree");
+    var found = false;
+    _ = pushWidgetAt(state, -1, 0, event.widget, &found);
+    if (!found) {
+        c.lua_settop(state, -2);
+        return;
+    }
+    // The widget, and what it submitted: the text of a field, or the value of an item.
+    c.lua_pushvalue(state, -1);
+    c.lua_setfield(state, -4, "widget");
+    if (event.index) |index| {
+        if (c.lua_getfield(state, -1, "items") == c.LUA_TTABLE) {
+            switch (c.lua_rawgeti(state, -1, @intCast(index + 1))) {
+                c.LUA_TTABLE => {
+                    if (c.lua_getfield(state, -1, "value") == c.LUA_TNIL) {
+                        c.lua_settop(state, -2);
+                        _ = c.lua_getfield(state, -1, "label");
+                    }
+                    c.lua_rotate(state, -2, 1);
+                    c.lua_settop(state, -2);
+                },
+                else => {},
+            }
+            c.lua_setfield(state, -5, "value");
+        }
+        c.lua_settop(state, -2);
+    } else {
+        lua.pushString(state, event.text);
+        c.lua_setfield(state, -4, "value");
+    }
+    c.lua_settop(state, -3);
+}
+
+const DeliverRun = struct {
+    host: *Host,
+    event: overlays.Event,
+
+    fn body(vm: *lua.Vm, self: *DeliverRun) void {
+        const state = vm.state;
+        _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.host.open_overlays);
+        if (c.lua_rawgeti(state, -1, self.event.id) != c.LUA_TTABLE) return;
+        const entry = c.lua_gettop(state);
+        _ = c.lua_getfield(state, entry, "handle");
+        const handle = c.lua_gettop(state);
+        var reason: ?[]const u8 = null;
+        if (c.lua_getfield(state, entry, "on") == c.LUA_TFUNCTION) {
+            pushEvent(state, self.event, handle, entry);
+            c.lua_callk(state, 1, 1, 0, null);
+            if (c.lua_type(state, -1) == c.LUA_TSTRING) reason = lua.string(state, -1).?;
+        }
+        _ = c.lua_getfield(state, entry, "closed");
+        const closed = c.lua_toboolean(state, -1) != 0;
+        c.lua_settop(state, -2);
+        if (closed or self.event.kind == .cancel) self.host.finishOverlay(state, self.event.id, reason);
+    }
+};
+
+/// The functions of the dialogs, which call `fn` of the user with the answer.
+const Dialog = enum { select, confirm, ask };
+
+fn dialogOn(comptime dialog: Dialog) lua.Function {
+    return struct {
+        fn on(state_or_null: ?State) callconv(.c) c_int {
+            const state = state_or_null.?;
+            _ = c.lua_getfield(state, 1, "kind");
+            const submitted = std.mem.eql(u8, lua.string(state, -1) orelse "", "submit");
+            c.lua_settop(state, -2);
+            if (submitted) {
+                _ = c.lua_getfield(state, 1, "overlay");
+                _ = c.lua_getfield(state, -1, "close");
+                c.lua_rotate(state, -2, 1);
+                c.lua_callk(state, 1, 0, 0, null);
+            }
+            c.lua_pushvalue(state, c.lua_upvalueindex(2));
+            if (c.lua_type(state, -1) != c.LUA_TFUNCTION) return 0;
+            switch (dialog) {
+                .select, .ask => if (submitted) {
+                    _ = c.lua_getfield(state, 1, "value");
+                } else c.lua_pushnil(state),
+                .confirm => {
+                    _ = c.lua_getfield(state, 1, "value");
+                    const yes = submitted and std.mem.eql(u8, lua.string(state, -1) orelse "", "Yes");
+                    c.lua_settop(state, -2);
+                    c.lua_pushboolean(state, @intFromBool(yes));
+                },
+            }
+            c.lua_callk(state, 1, 1, 0, null);
+            return 1;
+        }
+    }.on;
+}
+
+/// Opens the tree on top of the stack as dialog `dialog` with the function at `function`.
+fn openDialog(state: State, comptime dialog: Dialog, function: c_int) c_int {
+    const tree = c.lua_gettop(state);
+    if (c.lua_type(state, function) != c.LUA_TFUNCTION and c.lua_type(state, function) > c.LUA_TNIL) {
+        lua.raise(state, "jig.ui." ++ @tagName(dialog) ++ ": the last argument must be a function", .{});
+    }
+    _ = c.lua_getglobal(state, "jig");
+    _ = c.lua_getfield(state, -1, "ui");
+    _ = c.lua_getfield(state, -1, "open");
+    c.lua_pushvalue(state, tree);
+    c.lua_createtable(state, 0, 1);
+    c.lua_pushlightuserdata(state, Host.of(state));
+    c.lua_pushvalue(state, function);
+    c.lua_pushcclosure(state, dialogOn(dialog), 2);
+    c.lua_setfield(state, -2, "on");
+    c.lua_callk(state, 2, 1, 0, null);
+    return 1;
+}
+
+fn pushWidget(state: State, comptime kind: []const u8) void {
+    lua.pushString(state, kind);
+    c.lua_setfield(state, -2, "kind");
+}
+
+/// `jig.ui.select(items, opts, fn)`.
+fn uiSelect(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    c.luaL_checktype(state, 1, c.LUA_TTABLE);
+    const opts: c_int = if (c.lua_type(state, 2) == c.LUA_TTABLE) 2 else 0;
+    c.lua_createtable(state, 1, 2);
+    pushWidget(state, "box");
+    if (opts != 0 and c.lua_getfield(state, opts, "title") == c.LUA_TSTRING) c.lua_setfield(state, -2, "title") else if (opts != 0) c.lua_settop(state, -2);
+    c.lua_createtable(state, 0, 4);
+    pushWidget(state, "list");
+    c.lua_pushvalue(state, 1);
+    c.lua_setfield(state, -2, "items");
+    c.lua_pushboolean(state, 1);
+    c.lua_setfield(state, -2, "filter");
+    if (opts != 0 and c.lua_getfield(state, opts, "selected") != c.LUA_TNIL) c.lua_setfield(state, -2, "selected") else if (opts != 0) c.lua_settop(state, -2);
+    c.lua_rawseti(state, -2, 1);
+    return openDialog(state, .select, if (opts != 0) 3 else 2);
+}
+
+/// `jig.ui.confirm(text, fn)`.
+fn uiConfirm(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    c.luaL_checkany(state, 1);
+    c.lua_createtable(state, 1, 1);
+    pushWidget(state, "box");
+    c.lua_createtable(state, 2, 1);
+    pushWidget(state, "column");
+    c.lua_pushvalue(state, 1);
+    c.lua_rawseti(state, -2, 1);
+    c.lua_createtable(state, 0, 3);
+    pushWidget(state, "list");
+    c.lua_createtable(state, 2, 0);
+    lua.pushString(state, "Yes");
+    c.lua_rawseti(state, -2, 1);
+    lua.pushString(state, "No");
+    c.lua_rawseti(state, -2, 2);
+    c.lua_setfield(state, -2, "items");
+    c.lua_pushinteger(state, 2);
+    c.lua_setfield(state, -2, "selected");
+    c.lua_rawseti(state, -2, 2);
+    c.lua_rawseti(state, -2, 1);
+    return openDialog(state, .confirm, 2);
+}
+
+/// `jig.ui.ask(prompt, opts, fn)`.
+fn uiAsk(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    var len: usize = 0;
+    _ = c.luaL_checklstring(state, 1, &len);
+    const opts: c_int = if (c.lua_type(state, 2) == c.LUA_TTABLE) 2 else 0;
+    c.lua_createtable(state, 1, 2);
+    pushWidget(state, "box");
+    c.lua_pushvalue(state, 1);
+    c.lua_setfield(state, -2, "title");
+    c.lua_createtable(state, 0, 3);
+    pushWidget(state, "field");
+    if (opts != 0) inline for (.{ "value", "placeholder" }) |name| {
+        if (c.lua_getfield(state, opts, name) != c.LUA_TNIL) c.lua_setfield(state, -2, name) else c.lua_settop(state, -2);
+    };
+    c.lua_rawseti(state, -2, 1);
+    return openDialog(state, .ask, if (opts != 0) 3 else 2);
+}
+
 const WidgetRun = struct {
     arena: Allocator,
     status: widgets.Status,
@@ -1472,6 +2046,8 @@ const HookRun = struct {
     call: ?registry.Call = null,
     result: ?*tools.Result = null,
     reason: ?[]const u8 = null,
+    /// The overlay whose answer the hook waits for.
+    wait: ?u32 = null,
 
     fn dupe(self: *HookRun, state: State, text: []const u8) []const u8 {
         return self.arena.dupe(u8, text) catch outOfMemory(state);
@@ -1608,7 +2184,26 @@ const HookRun = struct {
         c.lua_callk(state, 1, 1, 0, null);
         if (c.lua_type(state, -1) == c.LUA_TSTRING) {
             self.reason = self.dupe(state, lua.string(state, -1).?);
+        } else if (c.lua_type(state, -1) == c.LUA_TTABLE and c.lua_getmetatable(state, -1) != 0) {
+            _ = c.luaL_getmetatable(state, overlay_meta);
+            const overlay = c.lua_rawequal(state, -1, -2) != 0;
+            c.lua_settop(state, -3);
+            if (overlay) self.awaitAnswer(state, handleId(state, -1));
         }
+    }
+
+    /// Lets the hook wait for the answer of the overlay `id`, once it leaves the VM.
+    fn awaitAnswer(self: *HookRun, state: State, id: u32) void {
+        const host = self.hook.host;
+        _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, host.open_overlays);
+        const open = c.lua_rawgeti(state, -1, id) == c.LUA_TTABLE;
+        c.lua_settop(state, -3);
+        // An overlay that already ended gave no answer.
+        if (!open) return;
+        host.waits_lock.lockUncancelable(host.io);
+        defer host.waits_lock.unlock(host.io);
+        host.waits.put(host.gpa, id, .{}) catch outOfMemory(state);
+        self.wait = id;
     }
 
     fn change(vm: *lua.Vm, self: *HookRun) void {
@@ -1666,6 +2261,7 @@ fn beforeRequest(ctx: ?*anyopaque, arena: Allocator, prompt: *registry.Prompt) a
 fn checkCall(ctx: ?*anyopaque, arena: Allocator, call: registry.Call) anyerror!?[]const u8 {
     var run: HookRun = .{ .hook = @ptrCast(@alignCast(ctx.?)), .arena = arena, .call = call };
     try run.run(HookRun.check);
+    if (run.wait) |id| return run.hook.host.awaitOverlay(arena, id);
     return run.reason;
 }
 
@@ -3028,6 +3624,281 @@ test "jig.actions lists the actions that can run now at their names, and trigger
     try t.loadClean("local stale = jig.actions.mine.go; jig.ended = stale");
     fake.hints = fake.hints[0..2];
     try t.loadClean("assert(jig.ended.trigger() == false)");
+}
+
+/// Records the overlays that a host opens, changes and closes.
+const FakeOverlayer = struct {
+    arena: std.heap.ArenaAllocator = .init(testing.allocator),
+    next: u32 = 1,
+    opened: std.ArrayList(overlays.Overlay) = .empty,
+    updated: std.ArrayList(overlays.Overlay) = .empty,
+    closed: std.ArrayList(u32) = .empty,
+
+    fn overlayer(self: *FakeOverlayer) Host.Overlayer {
+        return .{ .ctx = self, .open = open, .update = update, .close = close };
+    }
+
+    fn open(ctx: *anyopaque, overlay: overlays.Overlay, _: overlays.Handler) Allocator.Error!u32 {
+        const self: *FakeOverlayer = @ptrCast(@alignCast(ctx));
+        var copy = try overlay.dupe(self.arena.allocator());
+        copy.id = self.next;
+        self.next += 1;
+        try self.opened.append(self.arena.allocator(), copy);
+        return copy.id;
+    }
+
+    fn update(ctx: *anyopaque, id: u32, overlay: overlays.Overlay) Allocator.Error!void {
+        const self: *FakeOverlayer = @ptrCast(@alignCast(ctx));
+        var copy = try overlay.dupe(self.arena.allocator());
+        copy.id = id;
+        try self.updated.append(self.arena.allocator(), copy);
+    }
+
+    fn close(ctx: *anyopaque, id: u32) void {
+        const self: *FakeOverlayer = @ptrCast(@alignCast(ctx));
+        self.closed.append(self.arena.allocator(), id) catch {};
+    }
+
+    fn deinit(self: *FakeOverlayer) void {
+        self.arena.deinit();
+    }
+
+    fn last(self: *FakeOverlayer) overlays.Overlay {
+        return self.opened.items[self.opened.items.len - 1];
+    }
+};
+
+fn deliver(t: *TestHost, event: overlays.Event) void {
+    const handler = t.host.overlayHandler();
+    handler.deliver(handler.ctx, event);
+}
+
+test "jig.ui.open opens a tree of widgets, on hears what the user did, and the handle changes and closes the overlay" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    var fake: FakeOverlayer = .{};
+    defer fake.deinit();
+    t.host.overlayer = fake.overlayer();
+
+    try t.loadClean(
+        \\local list = jig.ui.list{ items = { "plain", { label = "rich", detail = "more", value = 42 } }, filter = true, selected = 2 }
+        \\local field = jig.ui.field{ value = "start", placeholder = "type" }
+        \\assert(list.kind == "list" and field.kind == "field")
+        \\heard = {}
+        \\overlay = jig.ui.open(jig.ui.box{ title = "Pick", jig.ui.column{ "Some text", { "styled", { role = "accent" } }, jig.ui.row{ list, field } } }, {
+        \\  place = "top", width = 30, height = "50%",
+        \\  on = function(event) heard[#heard + 1] = event end,
+        \\})
+        \\assert(overlay.id == 1)
+    );
+    const shown = fake.last();
+    try testing.expectEqual(overlays.Place.top, shown.place);
+    try testing.expectEqual(@as(u16, 30), shown.width.cells);
+    try testing.expectEqual(@as(u8, 50), shown.height.percent);
+    const kinds_shown = [_]overlays.Kind{ .box, .column, .text, .text, .row, .list, .field };
+    try testing.expectEqual(kinds_shown.len, shown.nodes.len);
+    for (kinds_shown, shown.nodes) |kind, node| try testing.expectEqual(kind, node.kind);
+    try testing.expectEqualStrings("Pick", shown.nodes[0].title);
+    try testing.expectEqual(@as(u32, 3), shown.nodes[1].children);
+    try testing.expectEqualStrings("Some text", shown.nodes[2].text.text);
+    try testing.expectEqual(tools.content.Role.accent, shown.nodes[3].text.runs[0].style.role);
+    try testing.expectEqualStrings("more", shown.nodes[5].items[1].detail);
+    try testing.expectEqual(@as(u32, 1), shown.nodes[5].selected);
+    try testing.expect(shown.nodes[5].filter);
+    try testing.expectEqualStrings("type", shown.nodes[6].placeholder);
+
+    // An item gives its value, or its label; a field gives its text.
+    deliver(&t, .{ .id = 1, .kind = .submit, .widget = 5, .index = 1 });
+    deliver(&t, .{ .id = 1, .kind = .submit, .widget = 5, .index = 0 });
+    deliver(&t, .{ .id = 1, .kind = .submit, .widget = 6, .text = "typed" });
+    try t.loadClean(
+        \\assert(#heard == 3)
+        \\assert(heard[1].kind == "submit" and heard[1].value == 42 and heard[1].widget.kind == "list")
+        \\assert(heard[2].value == "plain")
+        \\assert(heard[3].value == "typed" and heard[3].overlay == overlay)
+        \\overlay:update(jig.ui.list{ items = { "only" } })
+    );
+    try testing.expectEqual(@as(usize, 1), fake.updated.items[0].nodes.len);
+    deliver(&t, .{ .id = 1, .kind = .submit, .widget = 0, .index = 0 });
+    try t.loadClean("assert(heard[4].value == 'only')");
+
+    deliver(&t, .{ .id = 1, .kind = .cancel });
+    try t.loadClean("assert(heard[5].kind == 'cancel')");
+    // A cancel ended it.
+    deliver(&t, .{ .id = 1, .kind = .submit, .widget = 0, .index = 0 });
+    try t.loadClean("assert(#heard == 5); overlay:close()");
+    try testing.expectEqual(@as(usize, 0), fake.closed.items.len);
+
+    try t.loadClean("local second = jig.ui.open('note'); second:close(); second:close()");
+    try testing.expectEqualDeep(@as([]const u32, &.{2}), fake.closed.items);
+}
+
+test "a widget tree that jig cannot read is an error that says why" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    var fake: FakeOverlayer = .{};
+    defer fake.deinit();
+    t.host.overlayer = fake.overlayer();
+    const wrong = [_]struct { []const u8, []const u8 }{
+        .{ "jig.ui.open({ kind = 'slider' })", "jig.ui.open: unknown kind of widget slider" },
+        .{ "jig.ui.open(jig.ui.box{ 'a', 'b' })", "jig.ui.open: a box holds one widget" },
+        .{ "jig.ui.open(jig.ui.list{})", "jig.ui.open: a list needs items" },
+        .{ "jig.ui.open(jig.ui.list{ items = { true } })", "jig.ui.open: item 1 must be a string or a table with label" },
+        .{ "jig.ui.open('a', { width = 'wide' })", "jig.ui.open: width must be a number of cells or a percent such as \"60%\"" },
+        .{ "jig.ui.open('a', { place = 'left' })", "jig.ui.open: unknown place left" },
+        .{ "jig.ui.open('a', { on = 1 })", "jig.ui.open: on must be a function" },
+        .{ "jig.ui.open(true)", "jig.ui.open: a text must be a string, a span or a list of spans" },
+    };
+    for (wrong) |case| {
+        try t.load(case[0]);
+        if (!std.mem.endsWith(u8, t.lastNotice(), case[1])) {
+            std.debug.print("got: {s}\n", .{t.lastNotice()});
+            return error.TestUnexpectedResult;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), fake.opened.items.len);
+}
+
+test "the dialogs answer through their function and close once the user submitted" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    var fake: FakeOverlayer = .{};
+    defer fake.deinit();
+    t.host.overlayer = fake.overlayer();
+
+    try t.loadClean(
+        \\answers = {}
+        \\jig.ui.select({ "a", { label = "b", value = "bee" } }, { title = "Letter" }, function(value) answers.select = value end)
+        \\jig.ui.confirm("Sure?", function(yes) answers.confirm = yes end)
+        \\jig.ui.ask("Name", { value = "x" }, function(text) answers.ask = text end)
+        \\jig.ui.select({ "c" }, function(value) answers.cancelled = value == nil end)
+    );
+    deliver(&t, .{ .id = 1, .kind = .submit, .widget = 1, .index = 1 });
+    deliver(&t, .{ .id = 2, .kind = .submit, .widget = 3, .index = 0 });
+    deliver(&t, .{ .id = 3, .kind = .submit, .widget = 1, .text = "Ann" });
+    deliver(&t, .{ .id = 4, .kind = .cancel });
+    try t.loadClean("assert(answers.select == 'bee' and answers.confirm == true and answers.ask == 'Ann' and answers.cancelled)");
+    try testing.expectEqualDeep(@as([]const u32, &.{ 1, 2, 3 }), fake.closed.items);
+}
+
+test "without a core, an overlay and a dialog are cancelled at once" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.loadClean(
+        \\local heard
+        \\jig.ui.open("a", { on = function(event) heard = event.kind end })
+        \\assert(heard == "cancel")
+        \\local answer = "none"
+        \\jig.ui.confirm("Sure?", function(yes) answer = yes end)
+        \\assert(answer == false)
+    );
+}
+
+test "the dialogs of jig are made of jig.ui.open and the widgets" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    var fake: FakeOverlayer = .{};
+    defer fake.deinit();
+    t.host.overlayer = fake.overlayer();
+
+    try t.loadClean(
+        \\local ui = jig.ui
+        \\local function select(items, opts, fn)
+        \\  return ui.open(ui.box{ title = opts.title, ui.list{ items = items, filter = true, selected = opts.selected } }, {
+        \\    on = function(event)
+        \\      if event.kind == "submit" then event.overlay:close(); return fn(event.value) end
+        \\      return fn(nil)
+        \\    end,
+        \\  })
+        \\end
+        \\local function confirm(text, fn)
+        \\  return ui.open(ui.box{ ui.column{ text, ui.list{ items = { "Yes", "No" }, selected = 2 } } }, {
+        \\    on = function(event)
+        \\      if event.kind == "submit" then event.overlay:close() end
+        \\      return fn(event.kind == "submit" and event.value == "Yes")
+        \\    end,
+        \\  })
+        \\end
+        \\local function ask(prompt, opts, fn)
+        \\  return ui.open(ui.box{ title = prompt, ui.field{ value = opts.value, placeholder = opts.placeholder } }, {
+        \\    on = function(event)
+        \\      if event.kind == "submit" then event.overlay:close(); return fn(event.value) end
+        \\      return fn(nil)
+        \\    end,
+        \\  })
+        \\end
+        \\local yes = function() end
+        \\ui.select({ "a", "b" }, { title = "T", selected = 2 }, yes)
+        \\select({ "a", "b" }, { title = "T", selected = 2 }, yes)
+        \\ui.confirm({ "Really ", { "now", { bold = true } } }, yes)
+        \\confirm({ "Really ", { "now", { bold = true } } }, yes)
+        \\ui.ask("Name", { value = "v", placeholder = "p" }, yes)
+        \\ask("Name", { value = "v", placeholder = "p" }, yes)
+    );
+    const opened = fake.opened.items;
+    try testing.expectEqual(@as(usize, 6), opened.len);
+    var index: usize = 0;
+    while (index < opened.len) : (index += 2) {
+        var mine = opened[index + 1];
+        mine.id = opened[index].id;
+        try testing.expectEqualDeep(opened[index], mine);
+    }
+    // And the trees are those that the core makes for its own dialogs.
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqualDeep(try overlays.selectNodes(arena, "T", &.{ .{ .label = "a" }, .{ .label = "b" } }, 1), opened[0].nodes);
+    try testing.expectEqualDeep(try overlays.confirmNodes(arena, &.{ .{ .text = "Really " }, .{ .text = "now", .style = .{ .bold = true } } }), opened[2].nodes);
+    var ask = try overlays.askNodes(arena, "Name", "v");
+    @constCast(&ask[1]).placeholder = "p";
+    try testing.expectEqualDeep(ask, opened[4].nodes);
+}
+
+test "a tool_call hook that returns a dialog waits for its answer, and what the function returns is the answer" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    var fake: FakeOverlayer = .{};
+    defer fake.deinit();
+    t.host.overlayer = fake.overlayer();
+    try t.loadClean(
+        \\jig.on("tool_call", function(call)
+        \\  return jig.ui.confirm("Run " .. call.name .. "?", function(yes)
+        \\    if not yes then return "the user said no" end
+        \\  end)
+        \\end)
+    );
+    const Check = struct {
+        fn run(host: *TestHost, out: *tools.Result) void {
+            out.* = host.call("nope", "{}");
+        }
+    };
+    var answer: tools.Result = .{ .text = "unset", .is_error = false };
+    var waiting = try testing.io.concurrent(Check.run, .{ &t, &answer });
+    // The hook gave up the VM while it waits, so a deliver can enter it.
+    for (0..2000) |_| {
+        if (fake.opened.items.len > 0) break;
+        try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+    }
+    deliver(&t, .{ .id = 1, .kind = .cancel });
+    waiting.await(testing.io);
+    try testing.expectEqualStrings("the user said no", answer.text);
+    try testing.expect(answer.is_error);
+
+    var second = try testing.io.concurrent(Check.run, .{ &t, &answer });
+    for (0..2000) |_| {
+        if (fake.opened.items.len > 1) break;
+        try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+    }
+    deliver(&t, .{ .id = 2, .kind = .submit, .widget = 3, .index = 0 });
+    second.await(testing.io);
+    // The hook let the call run, and the tool is unknown.
+    try testing.expectEqualStrings("unknown tool: nope", answer.text);
 }
 
 test "the type definitions have an entry for every function of jig" {

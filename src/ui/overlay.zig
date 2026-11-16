@@ -130,6 +130,13 @@ pub const Overlay = struct {
     }
 };
 
+/// Hears what the user did in an overlay. A cancel means that the overlay
+/// is closed.
+pub const Handler = struct {
+    ctx: *anyopaque,
+    deliver: *const fn (ctx: *anyopaque, event: Event) void,
+};
+
 /// What the user did in an overlay.
 pub const Event = struct {
     id: u32,

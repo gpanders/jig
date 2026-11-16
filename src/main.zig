@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 const agent = @import("agent.zig");
 const actions = @import("ui/actions.zig");
 const widgets = @import("ui/widgets.zig");
+const overlays = @import("ui/overlay.zig");
 const Child = @import("child.zig").Child;
 const auth = @import("auth.zig");
 const config = @import("config.zig");
@@ -106,6 +107,21 @@ fn currentOf(ctx: *anyopaque) extension.Host.Selector.Current {
     const core: *agent.Agent = @ptrCast(@alignCast(ctx));
     const selected = core.current();
     return .{ .model = selected.model, .level = selected.level };
+}
+
+fn openOverlayOf(ctx: *anyopaque, overlay: overlays.Overlay, handler: overlays.Handler) std.mem.Allocator.Error!u32 {
+    const core: *agent.Agent = @ptrCast(@alignCast(ctx));
+    return core.openOverlay(overlay, handler);
+}
+
+fn updateOverlayOf(ctx: *anyopaque, id: u32, overlay: overlays.Overlay) std.mem.Allocator.Error!void {
+    const core: *agent.Agent = @ptrCast(@alignCast(ctx));
+    return core.updateOverlay(id, overlay);
+}
+
+fn closeOverlayOf(ctx: *anyopaque, id: u32) void {
+    const core: *agent.Agent = @ptrCast(@alignCast(ctx));
+    core.closeOverlay(id);
 }
 
 fn actionsOf(ctx: *anyopaque, arena: std.mem.Allocator) std.mem.Allocator.Error![]const widgets.Hint {
@@ -664,6 +680,7 @@ fn runCore(init: std.process.Init, options: Core) !void {
         host.selector = .{ .ctx = core, .get = currentOf, .set = chooseFor };
         host.reporter = .{ .ctx = core, .get = usageOf };
         host.actor = .{ .ctx = core, .list = actionsOf, .trigger = triggerFor };
+        host.overlayer = .{ .ctx = core, .open = openOverlayOf, .update = updateOverlayOf, .close = closeOverlayOf };
     }
 
     var in_buffer: [4096]u8 = undefined;

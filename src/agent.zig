@@ -138,12 +138,7 @@ pub const Agent = struct {
         overlay_close: u32,
     };
 
-    /// Hears what the user did in an overlay. A cancel means that the
-    /// overlay is closed.
-    pub const OverlayHandler = struct {
-        ctx: *anyopaque,
-        deliver: *const fn (ctx: *anyopaque, event: overlays.Event) void,
-    };
+    pub const OverlayHandler = overlays.Handler;
 
     const Chore = union(enum) {
         paint,

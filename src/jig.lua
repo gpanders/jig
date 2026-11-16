@@ -50,7 +50,9 @@ function jig.tool(tool) end
 ---Adds a hook. Hooks run in the order they were added.
 ---
 ---`before_request` can return a table with a new `system` or new `messages` for one request. The conversation does not change.
----`tool_call` can return a reason, and then the call does not run.
+---`tool_call` can return a reason, and then the call does not run; or the
+---handle of a dialog, and then the call waits for it and what its function
+---returns is the answer.
 ---`tool_result` can return a new text, or a table with `text` and `is_error`.
 ---`run_end` runs when a prompt ended.
 ---@overload fun(event: "before_request", hook: fun(prompt: jig.Prompt): { system?: string, messages?: jig.Message[] }?)
@@ -221,6 +223,88 @@ function jig.ui.footer(ctx) end
 ---@param ctx jig.UiContext
 ---@return jig.Borders
 function jig.ui.editor(ctx) end
+
+---@class jig.Item An item of a list: a string, or a table.
+---@field label string
+---@field detail? string Shown after the label, muted.
+---@field value? any What the list submits. The default is the label.
+
+---@class jig.Widget A widget. Any other child of a widget, a string, a span or a segment, is text that wraps.
+---@field kind "list"|"field"|"column"|"row"|"box"
+
+---@class jig.Event What the user did in an overlay.
+---@field kind "submit"|"cancel" A cancel (esc) closes the overlay.
+---@field overlay jig.Overlay
+---@field widget? jig.Widget The widget that submitted.
+---@field value? any The value of the item that a list submitted, or the text of a field.
+
+---@class jig.Overlay The handle of an open overlay.
+---@field id integer
+---@field update fun(self: jig.Overlay, tree: jig.Widget|jig.Segment) Gives it new widgets. A widget of the same kind at the same place keeps what the user did in it.
+---@field close fun(self: jig.Overlay) Closes it.
+
+---@class jig.OverlayOptions
+---@field place? "center"|"top"|"bottom" The default is "center".
+---@field width? integer|string Cells, or a part of the screen such as "60%", the default.
+---@field height? integer|string Cells or a part of the screen. The default fits the widgets.
+---@field on? fun(event: jig.Event): string? Hears each event. What it returns when the overlay closes is the answer to a hook that waits for it.
+
+---Opens an overlay above the others, with the focus. Typing and moving in its
+---widgets happen in the UI; `on` hears when the user submits or cancels.
+---Without a UI the overlay is cancelled at once. A `tool_call` hook can
+---return the handle, and the call waits for the answer.
+---@param tree jig.Widget|jig.Segment
+---@param opts? jig.OverlayOptions
+---@return jig.Overlay
+function jig.ui.open(tree, opts) end
+
+---Items to move through with the arrow keys and pick with enter.
+---@param list { items: (string|jig.Item)[], filter?: boolean, selected?: integer } `filter`: typing narrows the items. `selected`: the item that starts selected, from 1.
+---@return jig.Widget
+function jig.ui.list(list) end
+
+---One line to type in.
+---@param field { value?: string, placeholder?: string }
+---@return jig.Widget
+function jig.ui.field(field) end
+
+---Its children from top to bottom.
+---@param column (jig.Widget|jig.Segment)[]
+---@return jig.Widget
+function jig.ui.column(column) end
+
+---Its children side by side, with equal room.
+---@param row (jig.Widget|jig.Segment)[]
+---@return jig.Widget
+function jig.ui.row(row) end
+
+---A border with a title around one child.
+---@param box { title?: string, [1]: jig.Widget|jig.Segment }
+---@return jig.Widget
+function jig.ui.box(box) end
+
+---A dialog that picks one of `items`, which typing filters. `fn` gets the
+---value of the item, or nil when the user cancelled.
+---@param items (string|jig.Item)[]
+---@param opts? { title?: string, selected?: integer }
+---@param fn fun(value: any): string?
+---@return jig.Overlay
+function jig.ui.select(items, opts, fn) end
+
+---A dialog that asks yes or no, with no selected. `fn` gets true for yes,
+---and false for no or a cancel.
+---@param text jig.Segment
+---@param fn fun(yes: boolean): string?
+---@return jig.Overlay
+function jig.ui.confirm(text, fn) end
+
+---A dialog that asks for a line of text. `fn` gets the text, or nil when
+---the user cancelled.
+---@param prompt string
+---@param opts? { value?: string, placeholder?: string }
+---@param fn fun(text: string?): string?
+---@return jig.Overlay
+function jig.ui.ask(prompt, opts, fn) end
 
 ---A span that the UI animates. `..` joins it with text or spans into a
 ---segment, and a segment that `..` made joins on.
