@@ -5,6 +5,8 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const protocol = @import("protocol.zig");
+const actions = @import("actions.zig");
+const keys = @import("keys.zig");
 const widgets = @import("widgets.zig");
 const editors = @import("editor.zig");
 const transcripts = @import("transcript.zig");
@@ -28,86 +30,56 @@ pub const Event = union(enum) {
 /// The one queue the TUI reads: input, core messages and timers all arrive here.
 pub const Queue = vaxis.Queue(Event, 512);
 
-pub const Action = enum {
-    none,
-    submit,
-    interrupt,
-    clear_prompt,
-    quit,
-    page_up,
-    page_down,
-    insert_newline,
-    toggle_expanded,
-    toggle_thinking,
-    cycle_level,
-    cycle_model,
-    restart,
+/// A key binding as the TUI matches it.
+const Bound = struct {
+    id: u32,
+    codepoint: u21,
+    mods: vaxis.Key.Modifiers,
+    /// Empty for a function of an extension.
+    action: []const u8,
 
-    const TerminalState = struct {
-        working: bool,
-        has_text: bool,
-    };
+    fn of(binding: protocol.core.Binding) ?Bound {
+        const key = keys.parse(binding.key) catch return null;
+        return .{
+            .id = binding.id,
+            .codepoint = switch (key.base) {
+                .char => |char| char,
+                .named => |named| codepointOf(named),
+            },
+            .mods = .{ .ctrl = key.mods.ctrl, .alt = key.mods.alt, .shift = key.mods.shift, .super = key.mods.super },
+            .action = binding.action,
+        };
+    }
 
-    /// Get the Action for the given key, depending on the current terminal state.
-    pub fn forKey(key: vaxis.Key, state: TerminalState) Action {
-        if (key.matches('c', .{ .ctrl = true })) {
-            if (state.working) {
-                return .interrupt;
-            }
-
-            return if (state.has_text) .clear_prompt else .quit;
-        }
-
-        if (key.matches('o', .{ .ctrl = true })) {
-            return .toggle_expanded;
-        }
-
-        if (key.matches('t', .{ .ctrl = true })) {
-            return .cycle_level;
-        }
-
-        if (key.matches('p', .{ .ctrl = true })) {
-            return .cycle_model;
-        }
-
-        if (key.matches('r', .{ .ctrl = true, .shift = true })) {
-            return .restart;
-        }
-
-        if (key.matches(vaxis.Key.tab, .{ .shift = true })) {
-            return .toggle_thinking;
-        }
-
-        if (key.matches(vaxis.Key.escape, .{})) {
-            return if (state.working) .interrupt else .none;
-        }
-
-        if (key.matches(vaxis.Key.enter, .{ .shift = true }) or key.matches(vaxis.Key.enter, .{ .alt = true })) {
-            return .insert_newline;
-        }
-
-        if (key.matches(vaxis.Key.enter, .{})) {
-            return .submit;
-        }
-
-        if (key.matches(vaxis.Key.page_up, .{})) {
-            return .page_up;
-        }
-
-        if (key.matches(vaxis.Key.page_down, .{})) {
-            return .page_down;
-        }
-
-        return .none;
+    fn codepointOf(named: keys.Named) u21 {
+        const Key = vaxis.Key;
+        return switch (named) {
+            .esc => Key.escape,
+            .enter => Key.enter,
+            .tab => Key.tab,
+            .space => Key.space,
+            .backspace => Key.backspace,
+            .delete => Key.delete,
+            .insert => Key.insert,
+            .left => Key.left,
+            .right => Key.right,
+            .up => Key.up,
+            .down => Key.down,
+            .home => Key.home,
+            .end => Key.end,
+            .pageup => Key.page_up,
+            .pagedown => Key.page_down,
+            inline .f1, .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => |f| @field(Key, @tagName(f)),
+        };
     }
 };
 
-/// The key of each action that a running call can offer, with Alt. Such a
-/// key does its action only while the running call offers it, so Alt+B
-/// moves the cursor a word at other times.
-const action_keys = [_]struct { name: []const u8, codepoint: u21 }{
-    .{ .name = "stop", .codepoint = 'x' },
-    .{ .name = "background", .codepoint = 'b' },
+/// What an action of the UI did with its key.
+const KeyResult = enum {
+    /// The action cannot run now, so an older binding of the key gets it.
+    passed,
+    handled,
+    quit,
 };
 
 /// Collects the per-character key events that vaxis delivers between paste_start
@@ -190,8 +162,12 @@ pub const Tui = struct {
     /// The `restart` request without a response. The TUI sends no other
     /// request meanwhile, because the core that reads it may be gone.
     restart_id: ?protocol.RequestId = null,
-    /// Holds the keys of the running call's actions for the status row.
-    hint_buffer: [160]u8 = undefined,
+    /// The key bindings that the core sent last, oldest first.
+    bindings: std.ArrayList(Bound) = .empty,
+    /// Owns the strings of `bindings`.
+    bindings_message: ?protocol.core.Message = null,
+    /// The actions of the core that can run now, as the core sent them last.
+    available: ?protocol.core.Message = null,
     /// Why `handle` last returned false.
     outcome: Outcome = .quit,
     next_id: protocol.RequestId = 0,
@@ -266,6 +242,9 @@ pub const Tui = struct {
             session.deinit(self.gpa);
         }
         if (self.footer) |footer| footer.deinit(self.gpa);
+        if (self.bindings_message) |message| message.deinit(self.gpa);
+        if (self.available) |message| message.deinit(self.gpa);
+        self.bindings.deinit(self.gpa);
         self.gpa.destroy(self);
     }
 
@@ -393,45 +372,9 @@ pub const Tui = struct {
             return true;
         }
         switch (event) {
-            .key_press => |key| {
-                if (try self.callAction(key)) {
-                    return true;
-                }
-                const action = Action.forKey(key, .{
-                    .working = self.view.working,
-                    .has_text = !self.editor.isEmpty(),
-                });
-                switch (action) {
-                    .quit => {
-                        self.outcome = .quit;
-                        return false;
-                    },
-                    .interrupt => if (!self.canRequest() or !self.request(.interrupt, null)) {
-                        try self.notify(busy);
-                    },
-                    .clear_prompt => self.editor.clear(),
-                    .submit => try self.submit(),
-                    .insert_newline => try self.editor.newline(),
-                    .toggle_expanded => self.transcript.toggleExpanded(),
-                    .toggle_thinking => self.transcript.toggleThinking(),
-                    .cycle_level => if (!self.canRequest() or !self.request(.cycle_level, null)) {
-                        try self.notify(busy);
-                    },
-                    .cycle_model => if (!self.canRequest() or !self.request(.cycle_model, null)) {
-                        try self.notify(busy);
-                    },
-                    .restart => {
-                        const id = self.next_id;
-                        if (self.canRequest() and self.request(.restart, null)) {
-                            self.restart_id = id;
-                        } else {
-                            try self.notify(busy);
-                        }
-                    },
-                    .page_up => self.view.pageUp(),
-                    .page_down => self.view.pageDown(),
-                    .none => try self.editor.handleKey(key, self.width),
-                }
+            .key_press => |key| if (try self.pressKey(key) == .quit) {
+                self.outcome = .quit;
+                return false;
             },
             .mouse => |mouse| switch (mouse.button) {
                 // TODO: make scroll size/rate configurable
@@ -481,6 +424,11 @@ pub const Tui = struct {
                 // The footer tells what the session used.
                 .usage => {},
                 .widget => |widget| self.setWidget(widget),
+                .bindings => |list| try self.setBindings(update, list),
+                .actions => {
+                    if (self.available) |old| old.deinit(self.gpa);
+                    self.available = update;
+                },
                 .selection => |selection| try self.select(selection),
                 .text_delta,
                 .thinking_delta,
@@ -526,9 +474,8 @@ pub const Tui = struct {
             .already_attached => return error.AlreadyAttached,
             .incompatible => return error.IncompatibleCore,
             .unknown_model => {},
-            .unknown_action => try self.notify("the running call cannot do that"),
-            // The call ended before the action reached it.
-            .not_running => {},
+            // The action ended before the key reached the core.
+            .unknown_action => {},
             .busy => try self.notify("the agent is busy; restart when it is idle"),
             // The core sent a notice with the reason.
             .restart_failed => {},
@@ -767,48 +714,94 @@ pub const Tui = struct {
         return null;
     }
 
-    /// Asks the core for the action of `key` when the running call offers it.
-    /// Returns whether the key was such a key.
-    fn callAction(self: *Tui, key: vaxis.Key) !bool {
-        const call = self.runningCall() orelse return false;
-        for (action_keys) |entry| {
-            if (!key.matches(entry.codepoint, .{ .alt = true })) continue;
-            for (call.actions) |offered| {
-                if (!std.mem.eql(u8, offered.name, entry.name)) continue;
-                const call_id = try self.gpa.dupe(u8, call.id);
-                const name = self.gpa.dupe(u8, offered.name) catch |err| {
-                    self.gpa.free(call_id);
-                    return err;
-                };
-                const method: protocol.ui.Request.Method = .{ .tool_action = .{ .call_id = call_id, .action = name } };
-                if (!self.canRequest() or !self.request(method, null)) {
-                    self.gpa.free(call_id);
-                    self.gpa.free(name);
-                    try self.notify(busy);
-                }
-                return true;
-            }
+    /// Handles the events that come until the core sent its bindings, so
+    /// that keys do what they do. For a test that drives the TUI.
+    pub fn awaitBindings(self: *Tui) !void {
+        while (self.bindings_message == null) {
+            if (!try self.handle(try self.loop.queue.pop())) return error.Ended;
+        }
+    }
+
+    /// Takes the bindings that the core sent, and the message that owns them.
+    fn setBindings(self: *Tui, message: protocol.core.Message, list: []const protocol.core.Binding) !void {
+        self.bindings.clearRetainingCapacity();
+        try self.bindings.ensureTotalCapacity(self.gpa, list.len);
+        for (list) |binding| if (Bound.of(binding)) |bound| self.bindings.appendAssumeCapacity(bound);
+        if (self.bindings_message) |old| old.deinit(self.gpa);
+        self.bindings_message = message;
+    }
+
+    /// Whether the core said that the action `name` can run now.
+    fn canRun(self: *const Tui, name: []const u8) bool {
+        const message = self.available orelse return false;
+        for (message.actions) |action| {
+            if (std.mem.eql(u8, action.name, name)) return true;
         }
         return false;
     }
 
-    /// The keys of the actions of the running call, for the status row.
-    fn actionHint(self: *Tui) []const u8 {
-        const call = self.runningCall() orelse return "";
-        var writer: std.Io.Writer = .fixed(&self.hint_buffer);
-        for (action_keys) |entry| for (call.actions) |offered| {
-            if (!std.mem.eql(u8, offered.name, entry.name)) continue;
-            if (writer.end > 0) writer.writeAll(" \u{b7} ") catch {};
-            writer.print("alt+{u} ", .{entry.codepoint}) catch {};
-            for (offered.label) |char| writer.writeByte(std.ascii.toLower(char)) catch {};
-        };
-        return writer.buffered();
+    /// Gives `key` to the newest binding of it whose action can run now, and
+    /// to the editor when there is none.
+    fn pressKey(self: *Tui, key: vaxis.Key) !KeyResult {
+        // Before the core sent its bindings, a way out.
+        if (self.bindings_message == null and key.matches('c', .{ .ctrl = true })) return .quit;
+        var index = self.bindings.items.len;
+        while (index > 0) {
+            index -= 1;
+            const bound = self.bindings.items[index];
+            if (!key.matches(bound.codepoint, bound.mods)) continue;
+            if (bound.action.len > 0 and actions.isUiAction(bound.action)) {
+                const result = try self.runUiAction(bound.action);
+                if (result == .passed) continue;
+                return result;
+            }
+            if (bound.action.len > 0 and !self.canRun(bound.action)) continue;
+            try self.ask(.{ .press = bound.id });
+            return .handled;
+        }
+        try self.editor.handleKey(key, self.width);
+        return .handled;
+    }
+
+    /// Sends a request that needs no more than its response, or tells the
+    /// user that the core is busy.
+    fn ask(self: *Tui, method: protocol.ui.Request.Method) !void {
+        if (!self.canRequest() or !self.request(method, null)) {
+            try self.notify(busy);
+        }
+    }
+
+    fn runUiAction(self: *Tui, name: []const u8) !KeyResult {
+        const Name = enum { submit, newline, clear_prompt, quit, page_up, page_down, toggle_expanded, toggle_thinking, cycle_model, cycle_level, restart };
+        switch (std.meta.stringToEnum(Name, name) orelse return .passed) {
+            .quit => return .quit,
+            .clear_prompt => {
+                if (self.editor.isEmpty()) return .passed;
+                self.editor.clear();
+            },
+            .submit => try self.submit(),
+            .newline => try self.editor.newline(),
+            .toggle_expanded => self.transcript.toggleExpanded(),
+            .toggle_thinking => self.transcript.toggleThinking(),
+            .cycle_level => try self.ask(.cycle_level),
+            .cycle_model => try self.ask(.cycle_model),
+            .restart => {
+                const id = self.next_id;
+                if (self.canRequest() and self.request(.restart, null)) {
+                    self.restart_id = id;
+                } else {
+                    try self.notify(busy);
+                }
+            },
+            .page_up => self.view.pageUp(),
+            .page_down => self.view.pageDown(),
+        }
+        return .handled;
     }
 
     pub fn draw(self: *Tui, win: vaxis.Window) !void {
         self.dirty = false;
         self.view.queued = self.queued.items;
-        self.view.action_hint = self.actionHint();
         try self.view.render(win, &self.transcript, &self.editor);
     }
 };
@@ -890,85 +883,6 @@ const Timers = struct {
         }
     }
 };
-
-test "the key table maps the interrupt and quit keys" {
-    try testing.expectEqual(Action.interrupt, Action.forKey(.{
-        .codepoint = 'c',
-        .mods = .{ .ctrl = true },
-    }, .{
-        .working = true,
-        .has_text = false,
-    }));
-
-    try testing.expectEqual(Action.quit, Action.forKey(.{
-        .codepoint = 'c',
-        .mods = .{ .ctrl = true },
-    }, .{
-        .working = false,
-        .has_text = false,
-    }));
-
-    try testing.expectEqual(Action.clear_prompt, Action.forKey(.{
-        .codepoint = 'c',
-        .mods = .{ .ctrl = true },
-    }, .{
-        .working = false,
-        .has_text = true,
-    }));
-
-    try testing.expectEqual(Action.interrupt, Action.forKey(.{ .codepoint = vaxis.Key.escape }, .{
-        .working = true,
-        .has_text = false,
-    }));
-
-    try testing.expectEqual(Action.none, Action.forKey(.{ .codepoint = vaxis.Key.escape }, .{
-        .working = false,
-        .has_text = false,
-    }));
-}
-
-test "ctrl t, ctrl p and shift tab work while the agent is idle or working" {
-    for ([_]bool{ false, true }) |working| {
-        const state: Action.TerminalState = .{ .working = working, .has_text = working };
-        try testing.expectEqual(Action.cycle_level, Action.forKey(.{ .codepoint = 't', .mods = .{ .ctrl = true } }, state));
-        try testing.expectEqual(Action.cycle_model, Action.forKey(.{ .codepoint = 'p', .mods = .{ .ctrl = true } }, state));
-        try testing.expectEqual(Action.toggle_thinking, Action.forKey(.{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } }, state));
-    }
-}
-
-test "ctrl o toggles the expanded state" {
-    for ([_]bool{ false, true }) |working| {
-        try testing.expectEqual(Action.toggle_expanded, Action.forKey(.{
-            .codepoint = 'o',
-            .mods = .{ .ctrl = true },
-        }, .{
-            .working = working,
-            .has_text = true,
-        }));
-    }
-}
-
-test "enter submits and shift enter inserts a newline" {
-    try testing.expectEqual(Action.submit, Action.forKey(.{ .codepoint = vaxis.Key.enter }, .{
-        .working = false,
-        .has_text = false,
-    }));
-
-    try testing.expectEqual(Action.submit, Action.forKey(.{ .codepoint = vaxis.Key.enter }, .{
-        .working = true,
-        .has_text = false,
-    }));
-
-    try testing.expectEqual(Action.insert_newline, Action.forKey(.{ .codepoint = vaxis.Key.enter, .mods = .{ .shift = true } }, .{
-        .working = false,
-        .has_text = false,
-    }));
-
-    try testing.expectEqual(Action.page_up, Action.forKey(.{ .codepoint = vaxis.Key.page_up }, .{
-        .working = false,
-        .has_text = false,
-    }));
-}
 
 test "a bracketed paste inserts once and never submits" {
     var paste = PasteBuffer.init(testing.allocator);
@@ -1193,6 +1107,26 @@ const Harness = struct {
         self.tui.width = 80;
         try self.tui.attach(self.sent.sink());
         try self.respond(.{ .attached = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") } });
+        try self.apply(try defaultBindings());
+    }
+
+    /// Tells the TUI that the actions `names` of the core can run now.
+    fn allow(self: *Harness, names: []const []const u8) !void {
+        const list = try testing.allocator.alloc(protocol.core.Available, names.len);
+        for (names, list) |name, *action| action.* = .{ .name = try dupe(name), .label = try dupe(name) };
+        try self.apply(.{ .actions = list });
+    }
+
+    /// The actions of the bindings that the TUI pressed, in order.
+    fn pressed(self: *Harness, arena: std.mem.Allocator) ![]const []const u8 {
+        var names: std.ArrayList([]const u8) = .empty;
+        for (self.sent.requests.items) |request| switch (request.method) {
+            .press => |id| try names.append(arena, for (self.tui.bindings.items) |bound| {
+                if (bound.id == id) break bound.action;
+            } else "gone"),
+            else => {},
+        };
+        return names.items;
     }
 
     fn deinit(self: *Harness) void {
@@ -1244,6 +1178,113 @@ const Harness = struct {
 
 fn dupe(text: []const u8) ![]const u8 {
     return testing.allocator.dupe(u8, text);
+}
+
+/// The bindings of jig as the core sends them, with ids from 1.
+fn defaultBindings() !protocol.core.Message {
+    const list = try testing.allocator.alloc(protocol.core.Binding, actions.defaults.len);
+    for (actions.defaults, list, 1..) |entry, *binding, id| {
+        binding.* = .{ .id = @intCast(id), .key = try dupe(entry[0]), .action = try dupe(entry[1]) };
+    }
+    return .{ .bindings = list };
+}
+
+fn ctrl(codepoint: u21) Event {
+    return .{ .key_press = .{ .codepoint = codepoint, .mods = .{ .ctrl = true } } };
+}
+
+test "ctrl c interrupts a run, else clears the prompt, else quits" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    try harness.apply(.agent_start);
+    try harness.allow(&.{"interrupt"});
+    try tui.editor.insert("draft");
+    try testing.expect(try tui.handle(ctrl('c')));
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"interrupt"}), try harness.pressed(arena_state.allocator()));
+    try harness.respond(.ok);
+    try testing.expectEqualStrings("draft", tui.editor.slice());
+
+    try harness.allow(&.{});
+    try testing.expect(try tui.handle(ctrl('c')));
+    try testing.expect(tui.editor.isEmpty());
+    try testing.expect(!try tui.handle(ctrl('c')));
+    try testing.expectEqual(Tui.Outcome.quit, tui.outcome);
+}
+
+test "esc interrupts while the core can interrupt, and goes to the editor otherwise" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+
+    try harness.key(vaxis.Key.escape);
+    try testing.expectEqual(@as(usize, 0), harness.sent.count(.press));
+    try harness.allow(&.{"interrupt"});
+    try harness.key(vaxis.Key.escape);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"interrupt"}), try harness.pressed(arena_state.allocator()));
+}
+
+test "enter submits, shift enter and alt enter start a new line, and page keys and ctrl o reach the view" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    try tui.editor.insert("a");
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter, .mods = .{ .shift = true } } }));
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter, .mods = .{ .alt = true } } }));
+    try tui.editor.insert("b");
+    try testing.expectEqualStrings("a\n\nb", tui.editor.slice());
+    try harness.key(vaxis.Key.enter);
+    try harness.expectSubmitted(&.{"a\n\nb"});
+
+    const expanded = tui.transcript.expanded_all;
+    try testing.expect(try tui.handle(ctrl('o')));
+    try testing.expectEqual(!expanded, tui.transcript.expanded_all);
+}
+
+test "bindings from the core take the place of the ones before, a newer binding of a key comes first, and a function binding is always pressed" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    const list = try testing.allocator.alloc(protocol.core.Binding, 4);
+    list[0] = .{ .id = 50, .key = try dupe("ctrl+g"), .action = try dupe("cycle_model") };
+    list[1] = .{ .id = 51, .key = try dupe("ctrl+g"), .action = try dupe("mine.go") };
+    list[2] = .{ .id = 52, .key = try dupe("f5"), .action = try dupe("") };
+    list[3] = .{ .id = 53, .key = try dupe("ctrl+k"), .action = try dupe("mine.go") };
+    try harness.apply(.{ .bindings = list });
+
+    // ctrl+c is bound no more, so it goes to the editor.
+    try tui.editor.insert("x");
+    try testing.expect(try tui.handle(ctrl('c')));
+    try testing.expectEqualStrings("x", tui.editor.slice());
+
+    try testing.expect(try tui.handle(ctrl('g')));
+    try testing.expectEqual(@as(usize, 1), harness.sent.count(.cycle_model));
+    try harness.respond(.ok);
+    try harness.allow(&.{"mine.go"});
+    try testing.expect(try tui.handle(ctrl('g')));
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.f5 } }));
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "mine.go", "" }), try harness.pressed(arena));
+    try testing.expectEqual(@as(u32, 52), harness.sent.requests.items[harness.sent.requests.items.len - 1].method.press);
+}
+
+test "before the core sent its bindings, ctrl c quits" {
+    const tui = try Tui.init(testing.allocator, testing.io);
+    defer tui.deinit();
+    try testing.expect(!try tui.handle(ctrl('c')));
+    try testing.expectEqual(Tui.Outcome.quit, tui.outcome);
 }
 
 fn refuse(_: *anyopaque, _: protocol.ui.Request) bool {
@@ -1422,6 +1463,7 @@ test "an interrupt puts the returned prompts before the draft in the editor" {
     const tui = harness.tui;
 
     try harness.apply(.agent_start);
+    try harness.allow(&.{"interrupt"});
     for ([_][]const u8{ "second", "  ", "third" }) |prompt| {
         try tui.editor.insert(prompt);
         try harness.key(vaxis.Key.enter);
@@ -1429,7 +1471,7 @@ test "an interrupt puts the returned prompts before the draft in the editor" {
     }
     try tui.editor.insert("draft");
     try harness.key(vaxis.Key.escape);
-    try testing.expectEqual(@as(usize, 1), harness.sent.count(.interrupt));
+    try testing.expectEqual(@as(usize, 1), harness.sent.count(.press));
     try harness.respond(.ok);
     try harness.apply(.{ .prompts_returned = .{ .count = 3, .text = try dupe("second\n\nthird") } });
 
@@ -1485,6 +1527,7 @@ test "a TUI with inbox_capacity - 1 unanswered requests keeps the prompt and ref
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.agent_start);
+    try harness.allow(&.{"interrupt"});
 
     for (0..protocol.inbox_capacity - 1) |_| {
         try tui.editor.insert("p");
@@ -1496,7 +1539,7 @@ test "a TUI with inbox_capacity - 1 unanswered requests keeps the prompt and ref
 
     try testing.expectEqualStrings("last", tui.editor.slice());
     try testing.expectEqual(protocol.inbox_capacity - 1, harness.sent.count(.submit));
-    try testing.expectEqual(0, harness.sent.count(.interrupt));
+    try testing.expectEqual(0, harness.sent.count(.press));
     try testing.expectEqualStrings("the agent is busy; try again", tui.transcript.items.items[0].notice.text);
     try testing.expectEqualStrings("the agent is busy; try again", tui.transcript.items.items[1].notice.text);
 
@@ -1736,14 +1779,9 @@ test "the wheel scrolls the transcript" {
     try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "8 "));
 }
 
-fn startCall(harness: *Harness, id: []const u8, actions: []const protocol.core.Action) !void {
-    try harness.apply(.{ .tool_call = .{ .id = try dupe(id), .name = try dupe("bash"), .call = try .init(testing.allocator, &.{.{ .text = "sleep 9" }}) } });
-    const owned = try testing.allocator.alloc(protocol.core.Action, actions.len);
-    for (actions, owned) |action, *copy| copy.* = .{ .name = try dupe(action.name), .label = try dupe(action.label) };
-    try harness.apply(.{ .tool_start = .{ .call_id = try dupe(id), .started_ms = 0, .actions = owned } });
-}
-
-test "while a call that offers an action runs, its key asks the core for that action, and otherwise the key does what it did" {
+test "while a call offers an action, its key presses it, and otherwise the key goes to the editor" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
@@ -1755,33 +1793,15 @@ test "while a call that offers an action runs, its key asks the core for that ac
     try testing.expect(try harness.tui.handle(background_key));
     try harness.tui.editor.insert("X");
     try testing.expectEqualStrings("one Xtwo", harness.tui.editor.slice());
-    const before = harness.sent.requests.items.len;
     try testing.expect(try harness.tui.handle(stop_key));
-    try testing.expectEqual(before, harness.sent.requests.items.len);
+    try testing.expectEqual(@as(usize, 0), harness.sent.count(.press));
 
-    try harness.apply(.agent_start);
-    try startCall(&harness, "call-1", &.{ .{ .name = "stop", .label = "Stop" }, .{ .name = "background", .label = "Run in background" } });
+    try harness.allow(&.{ "bash.stop", "bash.background", "interrupt" });
     try testing.expect(try harness.tui.handle(background_key));
-    const asked = harness.sent.requests.items[harness.sent.requests.items.len - 1].method.tool_action;
-    try testing.expectEqualStrings("call-1", asked.call_id);
-    try testing.expectEqualStrings("background", asked.action);
     try harness.respond(.ok);
-    try testing.expectEqualStrings("one Xtwo", harness.tui.editor.slice());
     try testing.expect(try harness.tui.handle(stop_key));
-    try testing.expectEqualStrings("stop", harness.sent.requests.items[harness.sent.requests.items.len - 1].method.tool_action.action);
-    try harness.respond(.not_running);
-
-    // The status row names the keys of the running call.
-    var screen: Fixture = undefined;
-    try screen.init(12, 80);
-    defer screen.deinit();
-    try harness.tui.draw(screen.win);
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    var found = false;
-    for (0..12) |row| {
-        const text = try screen.row(@intCast(row), arena_state.allocator());
-        found = found or std.mem.indexOf(u8, text, "alt+x stop") != null;
-    }
-    try testing.expect(found);
+    try harness.respond(.unknown_action);
+    try testing.expectEqualStrings("one Xtwo", harness.tui.editor.slice());
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "bash.background", "bash.stop" }), try harness.pressed(arena_state.allocator()));
+    try testing.expectEqual(@as(usize, 0), harness.tui.transcript.items.items.len);
 }

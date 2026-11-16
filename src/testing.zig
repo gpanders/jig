@@ -134,6 +134,21 @@ pub fn isWidget(message: protocol.core.Message) bool {
     return message == .widget;
 }
 
+/// True for the bindings and the actions, which the core sends to each UI
+/// that attaches.
+pub fn isWidgetless(message: protocol.core.Message) bool {
+    return message == .bindings or message == .actions;
+}
+
+/// True for what the core tells a UI about the state of the UI: the
+/// widgets, the bindings and the actions that can run now.
+pub fn isState(message: protocol.core.Message) bool {
+    return switch (message) {
+        .widget, .bindings, .actions => true,
+        else => false,
+    };
+}
+
 /// Receives events and keeps them in arrival order. The test thread reads
 /// `events`, which `collect` fills. Do not move it after the first event.
 pub fn EventLog(comptime T: type) type {

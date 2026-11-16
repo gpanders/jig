@@ -9,6 +9,8 @@ const Sandbox = @import("sandbox.zig").Sandbox;
 const Jobs = tools.Jobs;
 const protocol = @import("protocol.zig");
 const widgets = @import("widgets.zig");
+const actions = @import("actions.zig");
+const keys = @import("keys.zig");
 const sessions = @import("session.zig");
 const Block = protocol.core.Block;
 const Notice = protocol.core.Notice;
@@ -91,11 +93,23 @@ pub const Agent = struct {
     status_lock: std.Io.Mutex = .init,
     /// The last usage report. Null until a request reported usage. The owner writes it.
     reported: ?protocol.core.UsageReport = null,
-    /// Wakes the painter. One entry is enough: the painter reads the
-    /// status after it took the entry.
-    paints: std.Io.Queue(u8),
-    paints_buffer: [1]u8 = undefined,
-    painter_task: ?std.Io.Future(void) = null,
+    /// The actions of the core that can run now. The owner writes it.
+    /// Guarded by `status_lock`.
+    available: []actions.Available = &.{},
+    /// The key bindings. Must outlive the agent.
+    bindings: *actions.Bindings,
+    /// The bindings that the agent made itself, when none were given.
+    own_bindings: ?*actions.Bindings = null,
+    /// Runs the functions that keys are bound to.
+    caller: ?actions.Caller,
+    /// What the helper does: make the footer, or run the function of a key.
+    /// The helper is a task of its own, because both can wait long.
+    chores: std.Io.Queue(Chore),
+    chores_buffer: [16]Chore = undefined,
+    /// A paint waits in `chores`. The helper reads the status after it took
+    /// the paint, so one is enough.
+    paint_queued: std.atomic.Value(bool) = .init(false),
+    helper_task: ?std.Io.Future(void) = null,
     runner_task: ?std.Io.Future(void) = null,
     owner_task: ?std.Io.Future(void) = null,
     forwarder_task: ?std.Io.Future(void) = null,
@@ -110,6 +124,16 @@ pub const Agent = struct {
         wake: provider.Event,
         /// `choose` changed the selection.
         chosen,
+        /// The key bindings changed.
+        rebound,
+        /// `trigger` asks for an action by name. The owner owns the name.
+        trigger: []const u8,
+    };
+
+    const Chore = union(enum) {
+        paint,
+        /// The helper owns `args_json`.
+        call: struct { function: i32, args_json: []const u8 },
     };
 
     pub const Options = struct {
@@ -153,6 +177,11 @@ pub const Agent = struct {
         notices: []const Notice = &.{},
         /// Makes the content of the widgets. What it points to must outlive the agent.
         widgets: widgets.Source = .builtin,
+        /// The key bindings, which must outlive the agent. Null gives the
+        /// bindings of jig.
+        bindings: ?*actions.Bindings = null,
+        /// Runs the functions that keys are bound to.
+        caller: ?actions.Caller = null,
     };
 
     /// How the program of the core takes the place of the core. `run` gets
@@ -221,6 +250,13 @@ pub const Agent = struct {
             made += 1;
         }
         const self = try gpa.create(Agent);
+        errdefer gpa.destroy(self);
+        const own_bindings: ?*actions.Bindings = if (options.bindings == null) own: {
+            const created = try gpa.create(actions.Bindings);
+            errdefer gpa.destroy(created);
+            created.* = try .init(gpa, io);
+            break :own created;
+        } else null;
         self.* = .{
             .gpa = gpa,
             .io = io,
@@ -254,8 +290,12 @@ pub const Agent = struct {
             .wakes = .init(&self.wakes_buffer),
             .actions = .init(&self.actions_buffer),
             .widgets = options.widgets,
-            .paints = .init(&self.paints_buffer),
+            .bindings = options.bindings orelse own_bindings.?,
+            .own_bindings = own_bindings,
+            .caller = options.caller,
+            .chores = .init(&self.chores_buffer),
         };
+        self.bindings.changed = .{ .ctx = self, .notify = rebound };
         return self;
     }
 
@@ -264,7 +304,7 @@ pub const Agent = struct {
     pub fn start(self: *Agent) !void {
         errdefer self.stop();
         if (self.jobs) |jobs| jobs.listen(.{ .ctx = self, .send = jobEnded });
-        self.painter_task = try self.io.concurrent(painterMain, .{self});
+        self.helper_task = try self.io.concurrent(helperMain, .{self});
         self.runner_task = try self.io.concurrent(runnerMain, .{self});
         self.owner_task = try self.io.concurrent(Owner.main, .{self});
         self.forwarder_task = try self.io.concurrent(forwarderMain, .{self});
@@ -338,7 +378,7 @@ pub const Agent = struct {
     /// wait. An attached UI must not block forever meanwhile.
     pub fn stop(self: *Agent) void {
         self.inbox.close(self.io);
-        self.paints.close(self.io);
+        self.chores.close(self.io);
         if (self.forwarder_task) |*task| {
             task.await(self.io);
             self.forwarder_task = null;
@@ -355,9 +395,9 @@ pub const Agent = struct {
             self.runner_task = null;
         }
         // Last, because a footer can wait for Lua code that only the end of the run stops.
-        if (self.painter_task) |*task| {
+        if (self.helper_task) |*task| {
             task.await(self.io);
-            self.painter_task = null;
+            self.helper_task = null;
         }
     }
 
@@ -371,8 +411,24 @@ pub const Agent = struct {
             .message => |message| message.deinit(self.gpa),
             .request => |request| request.deinit(self.gpa),
             .wake => |event| event.deinit(self.gpa),
-            .done, .stop, .chosen => {},
+            .trigger => |name| self.gpa.free(name),
+            .done, .stop, .chosen, .rebound => {},
         };
+        var chores: [1]Chore = undefined;
+        while ((self.chores.getUncancelable(self.io, &chores, 0) catch 0) == 1) switch (chores[0]) {
+            .call => |call| self.gpa.free(call.args_json),
+            .paint => {},
+        };
+        self.bindings.changed = null;
+        if (self.own_bindings) |own| {
+            own.deinit();
+            self.gpa.destroy(own);
+        }
+        for (self.available) |action| {
+            self.gpa.free(action.name);
+            self.gpa.free(action.label);
+        }
+        self.gpa.free(self.available);
         var buffer: [8]provider.Event = undefined;
         while (true) {
             const got = self.wakes.getUncancelable(self.io, &buffer, 0) catch 0;
@@ -397,27 +453,83 @@ pub const Agent = struct {
 
     /// Has the footer made again, soon. Never waits.
     fn repaint(self: *Agent) void {
-        _ = self.paints.putUncancelable(self.io, &.{0}, 0) catch 0;
+        if (self.paint_queued.swap(true, .acq_rel)) return;
+        const put = self.chores.putUncancelable(self.io, &.{.paint}, 0) catch 0;
+        if (put == 0) self.paint_queued.store(false, .release);
     }
 
-    /// Makes the footer whenever something that it shows changed. A task of
-    /// its own, because the source can wait long and the owner must not.
-    fn painterMain(self: *Agent) void {
+    fn rebound(ctx: *anyopaque) void {
+        const self: *Agent = @ptrCast(@alignCast(ctx));
+        self.events.putOneUncancelable(self.io, .rebound) catch {};
+    }
+
+    /// The actions of the core that can run now, each with the key bound to
+    /// it, in `arena`. From any task.
+    pub fn actionList(self: *Agent, arena: std.mem.Allocator) std.mem.Allocator.Error![]const widgets.Hint {
+        const hints = hints: {
+            self.status_lock.lockUncancelable(self.io);
+            defer self.status_lock.unlock(self.io);
+            const hints = try arena.alloc(widgets.Hint, self.available.len);
+            for (self.available, hints) |action, *hint| {
+                hint.* = .{ .name = try arena.dupe(u8, action.name), .label = try arena.dupe(u8, action.label) };
+            }
+            break :hints hints;
+        };
+        for (hints) |*hint| hint.key = try self.bindings.keyOf(arena, hint.name);
+        return hints;
+    }
+
+    /// Runs the action `name` of the core soon, from any task. Returns false
+    /// when it cannot run now.
+    pub fn trigger(self: *Agent, name: []const u8) bool {
+        {
+            self.status_lock.lockUncancelable(self.io);
+            defer self.status_lock.unlock(self.io);
+            for (self.available) |action| {
+                if (std.mem.eql(u8, action.name, name)) break;
+            } else return false;
+        }
+        const copy = self.gpa.dupe(u8, name) catch return false;
+        self.events.putOneUncancelable(self.io, .{ .trigger = copy }) catch {
+            self.gpa.free(copy);
+            return false;
+        };
+        return true;
+    }
+
+    /// Makes the footer whenever something that it shows changed, and runs
+    /// the functions of keys. A task of its own, because both can wait long
+    /// and the owner must not.
+    fn helperMain(self: *Agent) void {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
-        while (self.paints.getOneUncancelable(self.io)) |_| {
+        while (self.chores.getOneUncancelable(self.io)) |chore| {
             _ = arena_state.reset(.retain_capacity);
-            const selected: Selection = .unpack(self.selection.load(.acquire));
-            const status: widgets.Status = .init(
-                self.full_names[selected.model],
-                if (models.reasons(&self.models[selected.model])) selected.level else null,
-                self.cwd,
-                self.lastUsage(),
-            );
-            const rows = self.widgets.footer(arena_state.allocator(), status) orelse continue;
-            const widget = protocol.core.Widget.init(self.gpa, widgets.footer, rows) catch continue;
-            self.events.putOneUncancelable(self.io, .{ .message = .{ .widget = widget } }) catch widget.deinit(self.gpa);
+            switch (chore) {
+                .paint => {
+                    self.paint_queued.store(false, .release);
+                    self.paint(arena_state.allocator()) catch {};
+                },
+                .call => |call| {
+                    defer self.gpa.free(call.args_json);
+                    if (self.caller) |caller| caller.call(caller.ctx, call.function, call.args_json);
+                },
+            }
         } else |_| {}
+    }
+
+    fn paint(self: *Agent, arena: std.mem.Allocator) std.mem.Allocator.Error!void {
+        const selected: Selection = .unpack(self.selection.load(.acquire));
+        var status: widgets.Status = .init(
+            self.full_names[selected.model],
+            if (models.reasons(&self.models[selected.model])) selected.level else null,
+            self.cwd,
+            self.lastUsage(),
+        );
+        status.actions = try self.actionList(arena);
+        const rows = self.widgets.footer(arena, status) orelse return;
+        const widget = try protocol.core.Widget.init(self.gpa, widgets.footer, rows);
+        self.events.putOneUncancelable(self.io, .{ .message = .{ .widget = widget } }) catch widget.deinit(self.gpa);
     }
 
     fn forwarderMain(self: *Agent) void {
@@ -657,24 +769,18 @@ pub const Agent = struct {
     fn sendStart(self: *Agent, call: ToolCall) !void {
         const gpa = self.gpa;
         const declared: []const tools.Action = if (self.registry.find(call.name)) |tool| tool.actions else &.{};
-        const actions = try gpa.alloc(tools.Action, declared.len);
+        const offered = try gpa.alloc(tools.Action, declared.len);
         var done: usize = 0;
-        errdefer {
-            for (actions[0..done]) |action| {
-                gpa.free(action.name);
-                gpa.free(action.label);
-            }
-            gpa.free(actions);
-        }
-        for (declared, actions) |source, *action| {
-            const name = try gpa.dupe(u8, source.name);
+        errdefer freeActions(gpa, offered[0..done]);
+        for (declared, offered) |source, *action| {
+            const name = try std.fmt.allocPrint(gpa, "{s}.{s}", .{ call.name, source.name });
             errdefer gpa.free(name);
             action.* = .{ .name = name, .label = try gpa.dupe(u8, source.label) };
             done += 1;
         }
         const id = try gpa.dupe(u8, call.id);
         const now = std.Io.Clock.real.now(self.io);
-        self.send(.{ .tool_start = .{ .call_id = id, .started_ms = @intCast(@divTrunc(now.nanoseconds, std.time.ns_per_ms)), .actions = actions } });
+        self.send(.{ .tool_start = .{ .call_id = id, .started_ms = @intCast(@divTrunc(now.nanoseconds, std.time.ns_per_ms)), .actions = offered } });
     }
 
     /// Adds the usage of one request to the session and tells the UI.
@@ -741,6 +847,35 @@ pub const Agent = struct {
     }
 };
 
+fn sameActions(a: []const actions.Available, b: []const actions.Available) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (!std.mem.eql(u8, x.name, y.name) or !std.mem.eql(u8, x.label, y.label)) return false;
+    }
+    return true;
+}
+
+fn copyActions(gpa: std.mem.Allocator, list: []const actions.Available) std.mem.Allocator.Error![]actions.Available {
+    const copy = try gpa.alloc(actions.Available, list.len);
+    var made: usize = 0;
+    errdefer freeActions(gpa, copy[0..made]);
+    for (list, copy) |action, *out| {
+        const name = try gpa.dupe(u8, action.name);
+        errdefer gpa.free(name);
+        out.* = .{ .name = name, .label = try gpa.dupe(u8, action.label) };
+        made += 1;
+    }
+    return copy;
+}
+
+fn freeActions(gpa: std.mem.Allocator, list: []const actions.Available) void {
+    for (list) |action| {
+        gpa.free(action.name);
+        gpa.free(action.label);
+    }
+    gpa.free(list);
+}
+
 /// The state of the owner task. No other task can reach it.
 const Owner = struct {
     agent: *Agent,
@@ -761,12 +896,12 @@ const Owner = struct {
 
     const RunningCall = struct {
         id: []const u8,
-        actions: []const []const u8,
+        /// Named `tool.action`.
+        actions: []const actions.Available,
 
         fn deinit(self: RunningCall, gpa: std.mem.Allocator) void {
             gpa.free(self.id);
-            for (self.actions) |name| gpa.free(name);
-            gpa.free(self.actions);
+            freeActions(gpa, self.actions);
         }
     };
 
@@ -793,6 +928,14 @@ const Owner = struct {
                     self.agent.wanted_level = selected.wanted;
                     self.announce(selected);
                 },
+                .rebound => {
+                    self.sendBindings();
+                    agent.repaint();
+                },
+                .trigger => |name| {
+                    defer agent.gpa.free(name);
+                    _ = self.runAction(name);
+                },
             }
         }
         self.forgetCall();
@@ -808,19 +951,15 @@ const Owner = struct {
                 self.forgetCall();
                 const gpa = self.agent.gpa;
                 const id = gpa.dupe(u8, start.call_id) catch return;
-                const names = gpa.alloc([]const u8, start.actions.len) catch return gpa.free(id);
-                for (start.actions, names, 0..) |action, *name, done| {
-                    name.* = gpa.dupe(u8, action.name) catch {
-                        for (names[0..done]) |kept| gpa.free(kept);
-                        gpa.free(names);
-                        gpa.free(id);
-                        return;
-                    };
-                }
-                self.call = .{ .id = id, .actions = names };
+                const copy = copyActions(gpa, start.actions) catch return gpa.free(id);
+                self.call = .{ .id = id, .actions = copy };
+                self.publish();
             },
             .tool_result => |result| if (self.call) |call| {
-                if (std.mem.eql(u8, call.id, result.call_id)) self.forgetCall();
+                if (std.mem.eql(u8, call.id, result.call_id)) {
+                    self.forgetCall();
+                    self.publish();
+                }
             },
             .usage => |used| self.report(used),
             .widget => |widget| if (std.mem.eql(u8, widget.name, widgets.footer)) {
@@ -837,6 +976,111 @@ const Owner = struct {
         self.call = null;
     }
 
+    /// The actions of the core that can run now: those of the running call,
+    /// then `interrupt` while a run goes on.
+    fn availableNow(self: *Owner, buffer: []actions.Available) []const actions.Available {
+        var count: usize = 0;
+        if (self.call) |call| for (call.actions) |action| {
+            if (count == buffer.len - 1) break;
+            buffer[count] = action;
+            count += 1;
+        };
+        if (self.running) {
+            buffer[count] = actions.interrupt;
+            count += 1;
+        }
+        return buffer[0..count];
+    }
+
+    /// Tells the agent, the UI and the footer which actions can run now, when
+    /// that changed.
+    fn publish(self: *Owner) void {
+        const agent = self.agent;
+        var buffer: [16]actions.Available = undefined;
+        const now = self.availableNow(&buffer);
+        if (sameActions(now, agent.available)) return;
+        const copy = copyActions(agent.gpa, now) catch return;
+        {
+            agent.status_lock.lockUncancelable(agent.io);
+            defer agent.status_lock.unlock(agent.io);
+            freeActions(agent.gpa, agent.available);
+            agent.available = copy;
+        }
+        self.sendActions();
+        agent.repaint();
+    }
+
+    fn sendActions(self: *Owner) void {
+        const copy = copyActions(self.agent.gpa, self.agent.available) catch return;
+        self.send(.{ .actions = copy });
+    }
+
+    fn sendBindings(self: *Owner) void {
+        const gpa = self.agent.gpa;
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const all = self.agent.bindings.snapshot(arena) catch return;
+        const list = gpa.alloc(protocol.core.Binding, all.len) catch return;
+        var made: usize = 0;
+        for (all, list) |binding, *out| {
+            const key = actions.spell(gpa, binding.key) catch break;
+            const name = gpa.dupe(u8, switch (binding.action) {
+                .name => |name| name,
+                .function => "",
+            }) catch {
+                gpa.free(key);
+                break;
+            };
+            out.* = .{ .id = binding.id, .key = key, .action = name };
+            made += 1;
+        }
+        if (made < list.len) {
+            (protocol.core.Message{ .bindings = list[0..made] }).deinit(gpa);
+            return;
+        }
+        self.send(.{ .bindings = list });
+    }
+
+    /// Runs the action `name` of the core. Returns false when it cannot run now.
+    fn runAction(self: *Owner, name: []const u8) bool {
+        const agent = self.agent;
+        if (std.mem.eql(u8, name, actions.interrupt.name)) {
+            if (!self.running) return false;
+            agent.abort.set(agent.io);
+            return true;
+        }
+        const call = self.call orelse return false;
+        for (call.actions, 0..) |action, index| {
+            if (!std.mem.eql(u8, action.name, name)) continue;
+            const put = agent.actions.putUncancelable(agent.io, &.{@intCast(index)}, 0) catch 0;
+            return put == 1;
+        }
+        return false;
+    }
+
+    /// Runs what the binding `binding_id` does.
+    fn press(self: *Owner, id: protocol.RequestId, binding_id: u32) void {
+        const agent = self.agent;
+        var arena_state: std.heap.ArenaAllocator = .init(agent.gpa);
+        defer arena_state.deinit();
+        const binding = (agent.bindings.get(arena_state.allocator(), binding_id) catch null) orelse
+            return self.respond(id, .unknown_action);
+        switch (binding.action) {
+            .function => |function| {
+                if (agent.caller == null) return self.respond(id, .unknown_action);
+                const args = agent.gpa.dupe(u8, binding.args_json) catch return self.respond(id, .busy);
+                const put = agent.chores.putUncancelable(agent.io, &.{.{ .call = .{ .function = function, .args_json = args } }}, 0) catch 0;
+                if (put == 0) {
+                    agent.gpa.free(args);
+                    return self.respond(id, .busy);
+                }
+                self.respond(id, .ok);
+            },
+            .name => |name| self.respond(id, if (!actions.isUiAction(name) and self.runAction(name)) .ok else .unknown_action),
+        }
+    }
+
     fn handle(self: *Owner, request: Request) void {
         const id = request.id;
         switch (request.method) {
@@ -851,6 +1095,8 @@ const Owner = struct {
                     };
                 }
                 for (self.agent.notices) |notice| self.sendNotice(notice.kind, notice.text);
+                self.sendBindings();
+                self.sendActions();
             },
             .restart => {
                 // A new core cannot go on with a prompt that runs, nor with a job.
@@ -867,19 +1113,7 @@ const Owner = struct {
                 self.respond(id, .restart_failed);
             },
             .detach => |ui| self.detach(id, ui),
-            .tool_action => |asked| {
-                defer request.deinit(self.agent.gpa);
-                const call = self.call orelse return self.respond(id, .not_running);
-                if (!std.mem.eql(u8, call.id, asked.call_id)) {
-                    return self.respond(id, .not_running);
-                }
-                for (call.actions, 0..) |name, index| {
-                    if (!std.mem.eql(u8, name, asked.action)) continue;
-                    const put = self.agent.actions.putUncancelable(self.agent.io, &.{@intCast(index)}, 0) catch 0;
-                    return self.respond(id, if (put == 1) .ok else .busy);
-                }
-                self.respond(id, .unknown_action);
-            },
+            .press => |binding| self.press(id, binding),
             .submit => |prompt| self.submit(id, prompt),
             .interrupt => {
                 self.respond(id, .ok);
@@ -1120,6 +1354,7 @@ const Owner = struct {
         // The queue is empty while no prompt runs, and it closes only after the owner returns.
         self.agent.prompts.putOneUncancelable(self.agent.io, .{ .prompt = prompt, .events = events }) catch unreachable;
         self.running = true;
+        self.publish();
     }
 
     fn submit(self: *Owner, id: protocol.RequestId, prompt: []const u8) void {
@@ -1143,6 +1378,7 @@ const Owner = struct {
 
     fn finish(self: *Owner) void {
         self.running = false;
+        defer self.publish();
         if (self.agent.abort.isSet()) {
             self.returnQueued();
             self.waiting_for_user = true;
@@ -1358,6 +1594,7 @@ test "the footer tells the session to a UI, again when the usage or the selectio
     var harness: Harness = undefined;
     try harness.initOptions(&.{.{ .text = &.{"hi"}, .usage = .{ .input = 7, .output = 2 } }}, options);
     defer harness.deinit();
+    harness.log.skip = null;
 
     try harness.run("go");
     try expectFooter(&harness.log, "fake/wide high /work 7");
@@ -1370,7 +1607,7 @@ test "the footer tells the session to a UI, again when the usage or the selectio
 
     try harness.send(.{ .detach = harness.log.sink() });
     try harness.log.waitFor(.response, harness.log.count(.response) + 1);
-    var next: EventLog = .{};
+    var next: EventLog = .{ .skip = helpers.isWidgetless };
     defer next.deinit();
     try harness.send(.{ .attach = .{ .sink = next.sink() } });
     try next.waitFor(.response, 1);
@@ -1403,7 +1640,7 @@ const Harness = struct {
 
     /// Starts with `options` and the scripted provider.
     fn initOptions(self: *Harness, steps: []const Scripted.Step, base: Agent.Options) !void {
-        self.log = .{};
+        self.log = .{ .skip = helpers.isState };
         self.script = .init(steps);
         self.next_id = 0;
         var options = base;
@@ -1575,7 +1812,7 @@ test "a text reply streams between agent_start and agent_end" {
 }
 
 test "attach answers with the model and the working directory" {
-    var log: EventLog = .{};
+    var log: EventLog = .{ .skip = helpers.isState };
     defer log.deinit();
     var script: Scripted = .init(&.{});
     defer script.deinit();
@@ -1594,7 +1831,7 @@ test "attach answers with the model and the working directory" {
 }
 
 test "an attach with another protocol version is answered incompatible and does not attach" {
-    var log: EventLog = .{};
+    var log: EventLog = .{ .skip = helpers.isState };
     defer log.deinit();
     var script: Scripted = .init(&.{});
     defer script.deinit();
@@ -1722,7 +1959,7 @@ test "each UI that attaches gets the notices of the core after the response" {
 
     for (0..2) |count| {
         const round: protocol.RequestId = @intCast(count);
-        var log: EventLog = .{};
+        var log: EventLog = .{ .skip = helpers.isState };
         defer log.deinit();
         try testing.expect(agent.sink().send(.{ .id = round * 2, .method = .{ .attach = .{ .sink = log.sink() } } }));
         try log.waitFor(.notice, 2);
@@ -1737,7 +1974,7 @@ test "each UI that attaches gets the notices of the core after the response" {
 }
 
 test "the attach response carries the id of the session" {
-    var log: EventLog = .{};
+    var log: EventLog = .{ .skip = helpers.isState };
     defer log.deinit();
     var script: Scripted = .init(&.{});
     defer script.deinit();
@@ -1780,7 +2017,7 @@ test "an attach that asks for a replay gets the conversation of the session agai
     };
 
     try harness.send(.{ .detach = harness.log.sink() });
-    var second: EventLog = .{};
+    var second: EventLog = .{ .skip = helpers.isState };
     defer second.deinit();
     try harness.send(.{ .attach = .{ .sink = second.sink(), .replay = true } });
     try second.waitFor(.replay_end, 1);
@@ -1805,7 +2042,7 @@ test "an attach that asks for a replay from a core without a session file gets n
     defer harness.deinit();
     try harness.run("ping");
     try harness.send(.{ .detach = harness.log.sink() });
-    var second: EventLog = .{};
+    var second: EventLog = .{ .skip = helpers.isState };
     defer second.deinit();
 
     try harness.send(.{ .attach = .{ .sink = second.sink(), .replay = true } });
@@ -1891,7 +2128,7 @@ test "a second attach is answered on its own sink and leaves the first UI attach
     var harness: Harness = undefined;
     try harness.init(&.{.{ .text = &.{"pong"} }});
     defer harness.deinit();
-    var second: EventLog = .{};
+    var second: EventLog = .{ .skip = helpers.isState };
     defer second.deinit();
 
     try harness.send(.{ .attach = .{ .sink = second.sink() } });
@@ -1916,7 +2153,7 @@ test "the detach response is the last message to the sink, and the running promp
     try harness.log.waitFor(.text_delta, 1);
     try harness.send(.{ .detach = harness.log.sink() });
     try harness.log.waitFor(.response, 2);
-    var next: EventLog = .{};
+    var next: EventLog = .{ .skip = helpers.isState };
     defer next.deinit();
     try harness.send(.{ .attach = .{ .sink = next.sink() } });
     try next.waitFor(.response, 1);
@@ -1934,7 +2171,7 @@ test "a detach from a UI that is not attached is answered and leaves the attache
     var harness: Harness = undefined;
     try harness.init(&.{.{ .text = &.{"pong"} }});
     defer harness.deinit();
-    var other: EventLog = .{};
+    var other: EventLog = .{ .skip = helpers.isState };
     defer other.deinit();
 
     try harness.send(.{ .detach = other.sink() });
@@ -2023,7 +2260,7 @@ test "a registered tool is in the request, runs, and its result reaches the UI a
     const started = harness.log.events.items[4].tool_start;
     try testing.expectEqualStrings("call-1", started.call_id);
     try testing.expect(started.started_ms > 1_700_000_000_000);
-    try testing.expectEqualStrings("stop", started.actions[0].name);
+    try testing.expectEqualStrings("echo.stop", started.actions[0].name);
     try testing.expectEqualStrings("Stop", started.actions[0].label);
     try testing.expect(!harness.log.events.items[5].tool_result.is_error);
     try expectMessages(&.{
@@ -2038,7 +2275,37 @@ fn waitForAction(tool: *const tools.Tool, ctx: tools.Context, arena: std.mem.All
     return tools.plainResult(arena, std.fmt.allocPrint(arena, "got {s}", .{tool.actions[index].name}) catch "", false);
 }
 
-test "an action reaches the running call, and one for no running call or one the tool lacks is refused" {
+/// Waits until the actions of the core that can run now are `names`.
+fn expectActions(harness: *Harness, names: []const []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    for (0..2000) |_| {
+        _ = arena_state.reset(.retain_capacity);
+        const list = try harness.agent.actionList(arena_state.allocator());
+        if (list.len == names.len) {
+            for (list, names) |hint, name| {
+                if (!std.mem.eql(u8, hint.name, name)) break;
+            } else return;
+        }
+        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+    }
+    return error.Timeout;
+}
+
+/// The id of the newest binding to `name`.
+fn bindingOf(harness: *Harness, name: []const u8) !u32 {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const all = try harness.agent.bindings.snapshot(arena_state.allocator());
+    var index = all.len;
+    while (index > 0) {
+        index -= 1;
+        if (all[index].action == .name and std.mem.eql(u8, all[index].action.name, name)) return all[index].id;
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "while a call runs, its actions and interrupt can run, named after the tool, and a key or trigger runs one" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2048,7 +2315,7 @@ test "an action reaches the running call, and one for no running call or one the
         .description = "Waits.",
         .parameters_json = "{\"type\":\"object\"}",
         .execute = waitForAction,
-        .actions = &.{ .{ .name = "stop", .label = "Stop" }, .{ .name = "background", .label = "Run in background" } },
+        .actions = &.{ .{ .name = "stop", .label = "stop" }, .{ .name = "background", .label = "run in background" } },
     });
     const registry = builder.registry();
     var options = testOptions(&.{});
@@ -2056,25 +2323,122 @@ test "an action reaches the running call, and one for no running call or one the
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{ .calls = &.{toolCall("call-1", "waiter", "{}")}, .finish = .tool_calls },
+        .{ .calls = &.{toolCall("call-2", "waiter", "{}")}, .finish = .tool_calls },
         .{ .text = &.{"done"} },
     }, options);
     defer harness.deinit();
+    try harness.agent.bindings.bind(keys.parse("alt+s") catch unreachable, .{ .name = "waiter.stop" }, "");
+    const stop = try bindingOf(&harness, "waiter.stop");
 
-    const action = struct {
-        fn of(call_id: []const u8, name: []const u8) !protocol.ui.Request.Method {
-            return .{ .tool_action = .{ .call_id = try testing.allocator.dupe(u8, call_id), .action = try testing.allocator.dupe(u8, name) } };
-        }
-    };
-    try testing.expectEqual(.not_running, try harness.ask(try action.of("call-1", "stop")));
+    try expectActions(&harness, &.{});
+    try testing.expectEqual(.unknown_action, try harness.ask(.{ .press = stop }));
+    try testing.expect(!harness.agent.trigger("waiter.stop"));
+
     try harness.submit("go");
     try harness.log.waitFor(.tool_start, 1);
-    try testing.expectEqual(.unknown_action, try harness.ask(try action.of("call-1", "fly")));
-    try testing.expectEqual(.not_running, try harness.ask(try action.of("call-2", "stop")));
-    try testing.expectEqual(.ok, try harness.ask(try action.of("call-1", "background")));
+    try expectActions(&harness, &.{ "waiter.stop", "waiter.background", "interrupt" });
+    const list = try harness.agent.actionList(arena);
+    try testing.expectEqualStrings("alt+s", list[0].key.?);
+    try testing.expectEqualStrings("run in background", list[1].label);
+    try testing.expectEqual(null, list[1].key);
+    try testing.expectEqualStrings("esc", list[2].key.?);
+
+    // A key of the UI and a name the call lacks are no actions of the core.
+    try testing.expectEqual(.unknown_action, try harness.ask(.{ .press = try bindingOf(&harness, "quit") }));
+    try testing.expectEqual(.unknown_action, try harness.ask(.{ .press = 999 }));
+    try testing.expect(!harness.agent.trigger("waiter.fly"));
+
+    try testing.expect(harness.agent.trigger("waiter.background"));
+    try harness.log.waitFor(.tool_start, 2);
+    try testing.expectEqual(.ok, try harness.ask(.{ .press = stop }));
     try harness.log.waitFor(.agent_end, 1);
     try testing.expectEqualStrings("got background", harness.request(1).messages[2].tool_result.text);
-    // Once the call ended, it takes no more actions.
-    try testing.expectEqual(.not_running, try harness.ask(try action.of("call-1", "stop")));
+    try testing.expectEqualStrings("got stop", harness.request(2).messages[4].tool_result.text);
+    try expectActions(&harness, &.{});
+}
+
+test "interrupt can run while a run goes on, and its trigger interrupts it" {
+    var harness: Harness = undefined;
+    try harness.init(&.{.{ .text = &.{"partial"}, .wait_for_abort = true }});
+    defer harness.deinit();
+
+    try expectActions(&harness, &.{});
+    try harness.submit("go");
+    try expectActions(&harness, &.{"interrupt"});
+    try testing.expect(harness.agent.trigger("interrupt"));
+    try harness.log.waitFor(.agent_end, 1);
+    try expectActions(&harness, &.{});
+    try testing.expect(!harness.agent.trigger("interrupt"));
+}
+
+test "a UI that attaches gets the bindings and the actions, and again when they change" {
+    var log: EventLog = .{};
+    defer log.deinit();
+    var harness: Harness = undefined;
+    try harness.init(&.{});
+    defer harness.deinit();
+    try harness.send(.{ .detach = harness.log.sink() });
+    try harness.log.waitFor(.response, 1);
+    try harness.send(.{ .attach = .{ .sink = log.sink() } });
+    try log.waitFor(.actions, 1);
+
+    const first = for (log.events.items) |event| switch (event) {
+        .bindings => |list| break list,
+        else => {},
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqual(actions.defaults.len, first.len);
+    try testing.expectEqualStrings("ctrl+c", first[0].key);
+    try testing.expectEqualStrings("quit", first[0].action);
+
+    try harness.agent.bindings.bind(keys.parse("F5") catch unreachable, .{ .function = 3 }, "");
+    try log.waitFor(.bindings, 2);
+    const second = log.events.items[log.events.items.len - 1].bindings;
+    try testing.expectEqualStrings("f5", second[second.len - 1].key);
+    try testing.expectEqualStrings("", second[second.len - 1].action);
+}
+
+const Calls = struct {
+    mutex: std.Io.Mutex = .init,
+    seen: std.ArrayList(u8) = .empty,
+
+    fn caller(self: *Calls) actions.Caller {
+        return .{ .ctx = self, .call = call };
+    }
+
+    fn call(ctx: *anyopaque, function: i32, args_json: []const u8) void {
+        const self: *Calls = @ptrCast(@alignCast(ctx));
+        self.mutex.lockUncancelable(testing.io);
+        defer self.mutex.unlock(testing.io);
+        self.seen.print(testing.allocator, "{d}:{s};", .{ function, args_json }) catch {};
+    }
+};
+
+test "a key bound to a function runs it with the arguments of the binding" {
+    var calls: Calls = .{};
+    defer calls.seen.deinit(testing.allocator);
+    var options = testOptions(&.{});
+    options.caller = calls.caller();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{}, options);
+    defer harness.deinit();
+    try harness.agent.bindings.bind(keys.parse("f5") catch unreachable, .{ .function = 9 }, "{\"n\":1}");
+    const all = try harness.agent.bindings.snapshot(testing.allocator);
+    defer testing.allocator.free(all);
+    const id = all[all.len - 1].id;
+    defer for (all) |binding| {
+        testing.allocator.free(binding.args_json);
+        if (binding.action == .name) testing.allocator.free(binding.action.name);
+    };
+
+    try testing.expectEqual(.ok, try harness.ask(.{ .press = id }));
+    for (0..2000) |_| {
+        calls.mutex.lockUncancelable(testing.io);
+        const done = calls.seen.items.len > 0;
+        calls.mutex.unlock(testing.io);
+        if (done) break;
+        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+    }
+    try testing.expectEqualStrings("9:{\"n\":1};", calls.seen.items);
 }
 
 const RunHook = struct {
@@ -2252,7 +2616,7 @@ test "a failed allocation ends the run with the error or keeps the whole reply, 
     while (true) : (fail_index += 1) {
         var failing: OneFailure = .{ .fail_index = fail_index };
         const gpa = failing.allocator();
-        var log: EventLog = .{};
+        var log: EventLog = .{ .skip = helpers.isState };
         defer log.deinit();
         var script: Scripted = .init(&.{
             .{ .text = &.{ "a", "b" }, .calls = &.{toolCall("call-1", "nope", "{}")}, .finish = .tool_calls },
@@ -2575,7 +2939,7 @@ test "attach answers with the reasoning level of a model that reasons" {
     var harness: Harness = undefined;
     try harness.initModels(&.{}, &choices, .medium);
     defer harness.deinit();
-    var log: EventLog = .{};
+    var log: EventLog = .{ .skip = helpers.isState };
     defer log.deinit();
 
     try harness.send(.{ .detach = harness.log.sink() });

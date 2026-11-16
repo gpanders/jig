@@ -190,16 +190,56 @@ function jig.usage() end
 ---@field thinking? "off"|"low"|"medium"|"high"|"max" The reasoning level. Nil for a model without reasoning.
 ---@field cwd string The working directory.
 ---@field usage jig.Usage What `jig.usage` gives.
+---@field actions jig.Action[] The actions that can run now, as `jig.actions` has them, in the order to show them: those of the running call, then `interrupt`.
 
 ---The footer of a UI: its rows, and in each row the segments. The UI lays
 ---the segments out; a terminal spreads them evenly over the row, so two
----segments sit at the left and the right edge. jig calls it whenever a field
----of `ctx` changes, so it must depend on nothing else and change nothing.
----It starts as the footer of jig, which returns every segment as a list of
----spans. Assign a function to replace it, and call the old one to add to it.
+---segments sit at the left and the right edge, and an empty segment keeps
+---its place. jig calls it whenever a field of `ctx` changes, so it must
+---depend on nothing else and change nothing. It starts as the footer of jig:
+---the working directory with the keys of the actions at the right, then the
+---usage with the model at the right. That one returns every segment as a
+---list of spans. Assign a function to replace it, and call the old one to
+---add to it.
 ---@param ctx jig.FooterContext
 ---@return jig.Segment[][]
 function jig.footer(ctx) end
+
+---@class jig.Action An action that can run now.
+---@field name string Such as "interrupt", or "bash.background" for an action of a tool.
+---@field label string What a person reads, in lower case.
+---@field key? string The newest key bound to it, such as "esc". Nil when none is.
+---@field trigger? fun(): boolean Runs it. Returns false when it cannot run any more. Only in `jig.actions`.
+
+---The actions of the core that can run now, at their names: `interrupt`
+---while a run goes on, and the actions of the running call under the name of
+---its tool, such as `jig.actions.bash.background`. Read only.
+---@type table<string, jig.Action|table<string, jig.Action>>
+jig.actions = {}
+
+---Binds a key, as in Rex: modifiers and one key joined by "+", such as
+---"ctrl+shift+r", "alt+b" or "esc", in any case and order. A key can have
+---many bindings: the newest one whose action can run now handles it, and a
+---key that none handles goes to the editor.
+---
+---The action is the name of an action of the UI ("submit", "newline",
+---"clear_prompt", "quit", "page_up", "page_down", "toggle_expanded",
+---"toggle_thinking", "cycle_model", "cycle_level", "restart"), of the core
+---("interrupt"), or of a tool ("bash.stop", "bash.background"); or a
+---function, which gets `args` and always handles its key.
+---@param key string
+---@param action string|fun(args: table?)
+---@param args? table
+function jig.bind(key, action, args) end
+
+---Removes the bindings of a key, or only those to the action `action`.
+---@param key string
+---@param action? string
+function jig.unbind(key, action) end
+
+---Every binding, the defaults of jig first, the newest last.
+---@return { key: string, action: string|fun(args: table?), args?: table }[]
+function jig.bindings() end
 
 ---@class jig.Paths Where jig keeps things. A place that jig cannot find is nil.
 ---@field config? string The config directory, with init.lua.

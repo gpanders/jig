@@ -36,8 +36,6 @@ pub const View = struct {
     last: ?vxfw.Surface = null,
     /// Prompts that wait to run, one dim row each below the transcript.
     queued: []const []const u8 = &.{},
-    /// The keys of the actions that the running call offers, for the status row.
-    action_hint: []const u8 = "",
     /// The rows of the footer as the core set them, and in each row its
     /// segments. The footer has one row until the core sets more.
     footer_rows: []const []const protocol.core.Block = &.{},
@@ -133,20 +131,12 @@ pub const View = struct {
             const segments = if (index < self.footer_rows.len) self.footer_rows[index] else &.{};
             try children.append(ctx.arena, .{
                 .origin = .{ .row = @intCast(bottom_row + 1 + index), .col = 0 },
-                .surface = try footer_view.row(ctx, self.widget(), theme, size.width, segments, if (index == 0) try self.hint(ctx.arena) else ""),
+                .surface = try footer_view.row(ctx, self.widget(), theme, size.width, segments),
             });
         }
 
         surface.children = children.items;
         return surface;
-    }
-
-    /// What the view tells about the run, for the right edge of the footer:
-    /// how to interrupt it, and the keys of the running call.
-    fn hint(self: *View, arena: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
-        if (!self.working) return "";
-        if (self.action_hint.len == 0) return "esc to interrupt";
-        return std.mem.concat(arena, u8, &.{ self.action_hint, " \u{b7} esc to interrupt" });
     }
 
     /// True when the last transcript row is on screen, so new output stays visible.
@@ -543,7 +533,6 @@ test "the status rows show borders, the spinner and the footer" {
 
     // footer, prompt bottom border, prompt row, prompt top border
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(9, arena), "fake · /tmp"));
-    try testing.expect(std.mem.endsWith(u8, try draw_state.fixture.row(9, arena), "esc to interrupt"));
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(8, arena), "────"));
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(7, arena), "hi"));
     const top = try draw_state.fixture.row(6, arena);
@@ -551,7 +540,7 @@ test "the status rows show borders, the spinner and the footer" {
     try testing.expect(std.mem.endsWith(u8, top, "────"));
 }
 
-test "a footer without content is one empty row, which holds the interrupt hint during a run" {
+test "a footer without content is one empty row" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -564,10 +553,6 @@ test "a footer without content is one empty row, which holds the interrupt hint 
     try draw_state.redraw();
     try testing.expectEqualStrings("", std.mem.trimEnd(u8, try draw_state.fixture.row(9, arena), " "));
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(8, arena), "────"));
-
-    _ = draw_state.view.setWorking(true);
-    try draw_state.redraw();
-    try testing.expectEqualStrings("esc to interrupt", std.mem.trim(u8, try draw_state.fixture.row(9, arena), " "));
 }
 
 test "the footer spreads the segments of a row evenly: one at the left, two at the edges, three with equal room between" {
@@ -587,8 +572,11 @@ test "the footer spreads the segments of a row evenly: one at the left, two at t
     try draw_state.redraw();
     try testing.expectEqualStrings("left           right", try draw_state.fixture.row(9, arena));
 
-    // An empty segment takes no place.
-    draw_state.view.footer_rows = try footerRows(arena, &.{&.{ "ab", "", "cd", "ef" }});
+    // An empty segment keeps its place.
+    draw_state.view.footer_rows = try footerRows(arena, &.{&.{ "", "right" }});
+    try draw_state.redraw();
+    try testing.expectEqualStrings("               right", try draw_state.fixture.row(9, arena));
+    draw_state.view.footer_rows = try footerRows(arena, &.{&.{ "ab", "cd", "ef" }});
     try draw_state.redraw();
     try testing.expectEqualStrings("ab       cd       ef", try draw_state.fixture.row(9, arena));
 
@@ -598,7 +586,7 @@ test "the footer spreads the segments of a row evenly: one at the left, two at t
     try testing.expectEqualStrings("abc       cd      ef", try draw_state.fixture.row(9, arena));
 }
 
-test "each row of the footer is a row of the screen below the prompt, and the hint is on the first" {
+test "each row of the footer is a row of the screen below the prompt" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -608,13 +596,12 @@ test "each row of the footer is a row of the screen below the prompt, and the hi
     defer draw_state.deinit();
     draw_state.editor.insert("hi") catch unreachable;
     draw_state.view.footer_rows = try footerRows(arena, &.{ &.{ "one", "two" }, &.{"second"}, &.{} });
-    _ = draw_state.view.setWorking(true);
 
     try draw_state.redraw();
 
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(5, arena), "hi"));
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(6, arena), "────"));
-    try testing.expectEqualStrings("one      two  esc to interrupt", std.mem.trimEnd(u8, try draw_state.fixture.row(7, arena), " "));
+    try testing.expectEqualStrings("one                        two", try draw_state.fixture.row(7, arena));
     try testing.expectEqualStrings("second", std.mem.trimEnd(u8, try draw_state.fixture.row(8, arena), " "));
     try testing.expectEqualStrings("", std.mem.trimEnd(u8, try draw_state.fixture.row(9, arena), " "));
 }
@@ -658,7 +645,7 @@ test "a span of the footer has the look of its role, and a segment shows its fir
     try testing.expectEqual(vaxis.Color.default, draw_state.fixture.style(15, 9).fg);
 }
 
-test "a footer too narrow for its segments leaves out the last ones, cuts the first and keeps the hint" {
+test "a footer too narrow for its segments leaves out the last ones and cuts the first" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -671,13 +658,9 @@ test "a footer too narrow for its segments leaves out the last ones, cuts the fi
     try draw_state.redraw();
     try testing.expectEqualStrings("fake · /tmp         ↑12k ↓1.2k", try draw_state.fixture.row(9, arena));
 
-    _ = draw_state.view.setWorking(true);
+    draw_state.view.footer_rows = try footerRows(arena, &.{&.{ "a model with a long name · /tmp/and/more", "4.3%/1M" }});
     try draw_state.redraw();
-    try testing.expectEqualStrings("fake · /tmp   esc to interrupt", try draw_state.fixture.row(9, arena));
-
-    draw_state.view.footer_rows = try footerRows(arena, &.{&.{ "a model with a long name · /tmp", "4.3%/1M" }});
-    try draw_state.redraw();
-    try testing.expectEqualStrings("a model with  esc to interrupt", try draw_state.fixture.row(9, arena));
+    try testing.expectEqualStrings("a model with a long name · /tm", try draw_state.fixture.row(9, arena));
 }
 
 test "an expanded tool shows every line of its output" {

@@ -39,9 +39,9 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
             try json.objectField("params");
             try json.write(text);
         },
-        .tool_action => |action| {
+        .press => |id| {
             try json.objectField("params");
-            try json.write(action);
+            try json.write(id);
         },
         .detach, .interrupt, .cycle_model, .cycle_level, .restart => {},
     }
@@ -67,12 +67,7 @@ pub fn readRequest(gpa: Allocator, line: []const u8, channel: protocol.Sink(Mess
         .detach => .{ .detach = channel },
         .submit => .{ .submit = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)) },
         .select_model => .{ .select_model = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)) },
-        .tool_action => tool_action: {
-            const params = try fromValue(struct { call_id: []const u8, action: []const u8 }, arena, envelope.params);
-            const call_id = try gpa.dupe(u8, params.call_id);
-            errdefer gpa.free(call_id);
-            break :tool_action .{ .tool_action = .{ .call_id = call_id, .action = try gpa.dupe(u8, params.action) } };
-        },
+        .press => .{ .press = try fromValue(u32, arena, envelope.params) },
         .interrupt => .interrupt,
         .cycle_model => .cycle_model,
         .cycle_level => .cycle_level,
@@ -276,7 +271,6 @@ test "every message is one line and reads back as the same message" {
         .{ .response = .{ .id = 5, .result = .busy } },
         .{ .response = .{ .id = 6, .result = .restart_failed } },
         .{ .response = .{ .id = 10, .result = .unknown_action } },
-        .{ .response = .{ .id = 11, .result = .not_running } },
         .replay_start,
         .{ .user_message = tricky },
         .replay_end,
@@ -286,7 +280,7 @@ test "every message is one line and reads back as the same message" {
         .{ .thinking_delta = "hm" },
         .{ .tool_call = .{ .id = "call-1", .name = "bash", .call = block } },
         .{ .tool_call = .{ .id = "", .name = "", .call = .{} } },
-        .{ .tool_start = .{ .call_id = "call-1", .started_ms = 1_794_000_000_123, .actions = &.{ .{ .name = "stop", .label = "Stop" }, .{ .name = "background", .label = "Run in background" } } } },
+        .{ .tool_start = .{ .call_id = "call-1", .started_ms = 1_794_000_000_123, .actions = &.{ .{ .name = "bash.stop", .label = "stop" }, .{ .name = "bash.background", .label = "run in background" } } } },
         .{ .tool_start = .{ .call_id = "call-2", .started_ms = 0, .actions = &.{} } },
         .{ .tool_result = .{ .call_id = "call-1", .is_error = true, .summary = .{ .text = "short" }, .expanded = block } },
         .{ .notice = .{ .kind = .err, .text = tricky } },
@@ -302,6 +296,11 @@ test "every message is one line and reads back as the same message" {
             .context_tokens = 10,
             .context_window = 1_048_576,
         } },
+        .{ .bindings = &.{ .{ .id = 1, .key = "ctrl+c", .action = "quit" }, .{ .id = 4_000_000_000, .key = "f5", .action = "" } } },
+        .{ .bindings = &.{} },
+        .{ .actions = &.{ .{ .name = "bash.stop", .label = "stop" }, .{ .name = "interrupt", .label = "interrupt" } } },
+        .{ .actions = &.{} },
+        .{ .widget = .{ .name = "footer", .rows = &.{ &.{ block, .{} }, &.{} } } },
         .prompt_start,
         .{ .prompts_returned = .{ .count = 2, .text = "one\n\ntwo" } },
         .agent_start,
@@ -331,7 +330,7 @@ test "every request is one line and reads back as the same request, with the cha
         .{ .id = 4, .method = .interrupt },
         .{ .id = 5, .method = .{ .select_model = "kimi-k2.6" } },
         .{ .id = 6, .method = .cycle_model },
-        .{ .id = 7, .method = .{ .tool_action = .{ .call_id = "call-1", .action = "stop" } } },
+        .{ .id = 7, .method = .{ .press = 4_000_000_000 } },
         .{ .id = std.math.maxInt(protocol.RequestId), .method = .cycle_level },
     };
     for (requests) |request| {
@@ -349,10 +348,7 @@ test "every request is one line and reads back as the same request, with the cha
             .detach => |sink| try testing.expect(sink.eql(test_channel)),
             .submit => |text| try testing.expectEqualStrings(request.method.submit, text),
             .select_model => |name| try testing.expectEqualStrings(request.method.select_model, name),
-            .tool_action => |action| {
-                try testing.expectEqualStrings("call-1", action.call_id);
-                try testing.expectEqualStrings("stop", action.action);
-            },
+            .press => |id| try testing.expectEqual(@as(u32, 4_000_000_000), id),
             .interrupt, .cycle_model, .cycle_level, .restart => {},
         }
     }

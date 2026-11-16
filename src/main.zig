@@ -2,6 +2,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 const agent = @import("agent.zig");
+const actions = @import("actions.zig");
+const widgets = @import("widgets.zig");
 const Child = @import("child.zig").Child;
 const auth = @import("auth.zig");
 const config = @import("config.zig");
@@ -104,6 +106,16 @@ fn currentOf(ctx: *anyopaque) extension.Host.Selector.Current {
     const core: *agent.Agent = @ptrCast(@alignCast(ctx));
     const selected = core.current();
     return .{ .model = selected.model, .level = selected.level };
+}
+
+fn actionsOf(ctx: *anyopaque, arena: std.mem.Allocator) std.mem.Allocator.Error![]const widgets.Hint {
+    const core: *agent.Agent = @ptrCast(@alignCast(ctx));
+    return core.actionList(arena);
+}
+
+fn triggerFor(ctx: *anyopaque, name: []const u8) bool {
+    const core: *agent.Agent = @ptrCast(@alignCast(ctx));
+    return core.trigger(name);
 }
 
 fn usageOf(ctx: *anyopaque) ?protocol.core.UsageReport {
@@ -371,11 +383,14 @@ pub fn main(init: std.process.Init) !void {
 
     // The VM starts only for a user who has an `init.lua`.
     var builder: Registry.Builder = try .init(arena);
+    var bindings: actions.Bindings = try .init(gpa, io);
+    defer bindings.deinit();
     var host: ?*extension.Host = null;
     defer if (host) |lua_host| lua_host.destroy();
     if (init_source) |source| {
         const lua_host = try extension.Host.create(gpa, io, &builder, .{});
         host = lua_host;
+        lua_host.bindings = &bindings;
         try lua_host.setModuleDir(config_dir.?);
         try lua_host.setPaths(.{
             .config = config_dir,
@@ -522,6 +537,7 @@ pub fn main(init: std.process.Init) !void {
         .providers = table.items,
         .registry = &registry,
         .host = host,
+        .bindings = &bindings,
         .notices = notices.items,
         .cwd = cwd,
         .sandbox = if (limits) |*found| found else null,
@@ -599,6 +615,7 @@ const Core = struct {
     registry: *const Registry,
     /// The Lua of the user, when there is an `init.lua`.
     host: ?*extension.Host,
+    bindings: *actions.Bindings,
     notices: []const protocol.core.Notice,
     cwd: []const u8,
     sandbox: ?*const sandbox.Sandbox = null,
@@ -637,6 +654,8 @@ fn runCore(init: std.process.Init, options: Core) !void {
         .restart = options.restart,
         .notices = options.notices,
         .widgets = if (options.host) |host| host.widgetSource() else .builtin,
+        .bindings = options.bindings,
+        .caller = if (options.host) |host| host.caller() else null,
     });
     defer core.deinit();
     if (options.host) |host| {
@@ -644,6 +663,7 @@ fn runCore(init: std.process.Init, options: Core) !void {
         host.abort = &core.abort;
         host.selector = .{ .ctx = core, .get = currentOf, .set = chooseFor };
         host.reporter = .{ .ctx = core, .get = usageOf };
+        host.actor = .{ .ctx = core, .list = actionsOf, .trigger = triggerFor };
     }
 
     var in_buffer: [4096]u8 = undefined;
@@ -715,6 +735,8 @@ fn runUi(init: std.process.Init, args: []const []const u8) !?[]const u8 {
 test {
     _ = @import("abort.zig");
     _ = @import("widgets.zig");
+    _ = @import("keys.zig");
+    _ = @import("actions.zig");
     _ = @import("agent.zig");
     _ = @import("child.zig");
     _ = @import("config.zig");
@@ -928,6 +950,7 @@ test "the tools prompt shows every tool call as done and then the answer" {
     defer core.stop();
     try ui.attach(core.sink());
     defer ui.detach();
+    try ui.awaitBindings();
 
     try ui.editor.insert("tools");
     try testing.expect(try ui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
@@ -985,19 +1008,19 @@ fn shownRows(arena: std.mem.Allocator, core: *agent.Agent, prompt: ?[]const u8) 
     try ui.attach(core.sink());
     defer ui.detach();
     if (prompt) |text| {
+        try ui.awaitBindings();
         try ui.editor.insert(text);
         try testing.expect(try ui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
     }
     {
         var watchdog: Watchdog(tui.Queue) = try .start(&ui.loop.queue);
         defer watchdog.stop();
-        while (true) {
+        var ended = false;
+        // The footer sets how many rows are left for the transcript.
+        while (!ended or ui.footer == null) {
             const event = try ui.loop.queue.pop();
-            const last = event == .core and if (prompt == null) event.core == .replay_end else event.core == .agent_end;
+            ended = ended or event == .core and if (prompt == null) event.core == .replay_end else event.core == .agent_end;
             _ = try ui.handle(event);
-            if (last) {
-                break;
-            }
         }
     }
     var screen: Fixture = undefined;
@@ -1005,7 +1028,7 @@ fn shownRows(arena: std.mem.Allocator, core: *agent.Agent, prompt: ?[]const u8) 
     defer screen.deinit();
     try ui.draw(screen.win);
     // The last rows hold the prompt and the footer.
-    const rows = try arena.alloc([]const u8, screen.win.height - 4);
+    const rows = try arena.alloc([]const u8, screen.win.height - 3 - ui.view.footer_rows.len);
     for (rows, 0..) |*row, line| row.* = try screen.row(@intCast(line), arena);
     return rows;
 }

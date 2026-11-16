@@ -12,6 +12,8 @@ const registry = @import("registry.zig");
 const sandbox = @import("sandbox.zig");
 const tools = @import("tools.zig");
 const widgets = @import("widgets.zig");
+const actions = @import("actions.zig");
+const keys = @import("keys.zig");
 const Abort = @import("abort.zig").Abort;
 
 const Allocator = std.mem.Allocator;
@@ -29,6 +31,9 @@ pub const functions = .{
     .{ "notify", notify },
     .{ "footer", defaultFooter },
     .{ "usage", usage },
+    .{ "bind", bind },
+    .{ "unbind", unbind },
+    .{ "bindings", bindingList },
 };
 
 /// The functions of the `jig.json` table.
@@ -64,6 +69,10 @@ pub const Host = struct {
     selector: ?Selector = null,
     /// What `jig.usage` reads once the core runs. Callable from any task.
     reporter: ?Reporter = null,
+    /// The key bindings that `jig.bind` changes. Must outlive the host.
+    bindings: ?*actions.Bindings = null,
+    /// What `jig.actions` lists and runs once the core runs. Callable from any task.
+    actor: ?Actor = null,
     /// `jig.model` and `jig.thinking` until the core runs.
     start_model: []const u8 = "",
     start_thinking: models.Level = models.default_level,
@@ -101,6 +110,14 @@ pub const Host = struct {
         };
 
         pub const Error = error{ UnknownModel, AmbiguousModel, ProviderUnavailable };
+    };
+
+    /// The actions of the core that can run now.
+    pub const Actor = struct {
+        ctx: *anyopaque,
+        list: *const fn (ctx: *anyopaque, arena: Allocator) Allocator.Error![]const widgets.Hint,
+        /// Returns false when the action cannot run now.
+        trigger: *const fn (ctx: *anyopaque, name: []const u8) bool,
     };
 
     /// What the session used so far.
@@ -533,6 +550,23 @@ pub const Host = struct {
         return run.rows;
     }
 
+    /// Runs the functions that `jig.bind` bound to keys.
+    pub fn caller(self: *Host) actions.Caller {
+        return .{ .ctx = self, .call = callBound };
+    }
+
+    fn callBound(ctx: *anyopaque, function: i32, args_json: []const u8) void {
+        const self: *Host = @ptrCast(@alignCast(ctx));
+        var run: BoundRun = .{ .function = function, .args_json = args_json, .arena = undefined };
+        self.enter(self.abort);
+        defer self.leave();
+        run.arena = self.scratch.allocator();
+        self.vm.protect(BoundRun, BoundRun.body, &run) catch {
+            self.tell(.err, self.vm.takeMessage());
+        };
+        c.lua_settop(self.vm.state, 0);
+    }
+
     /// A source of widgets that this host makes.
     pub fn widgetSource(self: *Host) widgets.Source {
         return .{ .ctx = self, .footerFn = footerOf };
@@ -897,6 +931,24 @@ fn defaultFooter(state_or_null: ?State) callconv(.c) c_int {
         else => lua.raise(state, who ++ ".usage must be a table", .{}),
     }
     c.lua_settop(state, -2);
+    switch (c.lua_getfield(state, 1, "actions")) {
+        c.LUA_TNIL => {},
+        c.LUA_TTABLE => {
+            const hints = arena.alloc(widgets.Hint, c.lua_rawlen(state, -1)) catch outOfMemory(state);
+            for (hints, 1..) |*hint, index| {
+                if (c.lua_rawgeti(state, -1, @intCast(index)) != c.LUA_TTABLE) lua.raise(state, who ++ ".actions must be a list of tables", .{});
+                hint.* = .{
+                    .name = stringField(state, arena, -1, who ++ ".actions", "name", true).?,
+                    .label = stringField(state, arena, -1, who ++ ".actions", "label", true).?,
+                    .key = stringField(state, arena, -1, who ++ ".actions", "key", false),
+                };
+                c.lua_settop(state, -2);
+            }
+            status.actions = hints;
+        },
+        else => lua.raise(state, who ++ ".actions must be a list", .{}),
+    }
+    c.lua_settop(state, -2);
 
     const rows = widgets.defaultFooter(arena, status) catch outOfMemory(state);
     c.lua_createtable(state, @intCast(rows.len), 0);
@@ -933,6 +985,147 @@ fn pushSpan(state: State, span: tools.content.Span) void {
     c.lua_rawseti(state, -2, 2);
 }
 
+const BoundRun = struct {
+    function: i32,
+    args_json: []const u8,
+    arena: Allocator,
+
+    fn body(vm: *lua.Vm, self: *BoundRun) void {
+        const state = vm.state;
+        _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
+        if (self.args_json.len == 0) {
+            c.lua_pushnil(state);
+        } else {
+            const args = std.json.parseFromSliceLeaky(std.json.Value, self.arena, self.args_json, .{}) catch outOfMemory(state);
+            lua.pushJson(state, args);
+        }
+        c.lua_callk(state, 1, 0, 0, null);
+    }
+};
+
+/// `jig.bind`.
+fn bind(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    const bindings = host.bindings orelse lua.raise(state, "jig.bind: keys cannot be bound here", .{});
+    var len: usize = 0;
+    const text = c.luaL_checklstring(state, 1, &len)[0..len];
+    const key = keys.parse(text) catch lua.raise(state, "jig.bind: cannot read the key {s}", .{text});
+    const args_json = switch (c.lua_type(state, 3)) {
+        c.LUA_TNONE, c.LUA_TNIL => "",
+        c.LUA_TTABLE => encode(state, host.scratch.allocator(), 3, "jig.bind: args"),
+        else => lua.raise(state, "jig.bind: args must be a table", .{}),
+    };
+    const action: actions.Action = switch (c.lua_type(state, 2)) {
+        c.LUA_TSTRING => .{ .name = lua.string(state, 2).? },
+        c.LUA_TFUNCTION => function: {
+            c.lua_pushvalue(state, 2);
+            break :function .{ .function = c.luaL_ref(state, c.LUA_REGISTRYINDEX) };
+        },
+        else => lua.raise(state, "jig.bind: the action must be the name of an action or a function", .{}),
+    };
+    bindings.bind(key, action, args_json) catch outOfMemory(state);
+    return 0;
+}
+
+/// `jig.unbind`.
+fn unbind(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    const bindings = host.bindings orelse lua.raise(state, "jig.unbind: keys cannot be bound here", .{});
+    var len: usize = 0;
+    const text = c.luaL_checklstring(state, 1, &len)[0..len];
+    const key = keys.parse(text) catch lua.raise(state, "jig.unbind: cannot read the key {s}", .{text});
+    const name: ?[]const u8 = switch (c.lua_type(state, 2)) {
+        c.LUA_TNONE, c.LUA_TNIL => null,
+        c.LUA_TSTRING => lua.string(state, 2).?,
+        else => lua.raise(state, "jig.unbind: the action must be the name of an action", .{}),
+    };
+    _ = bindings.unbind(key, name);
+    return 0;
+}
+
+/// `jig.bindings`.
+fn bindingList(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    const arena = host.scratch.allocator();
+    const all = if (host.bindings) |bindings| bindings.snapshot(arena) catch outOfMemory(state) else &.{};
+    c.lua_createtable(state, @intCast(all.len), 0);
+    for (all, 1..) |binding, index| {
+        c.lua_createtable(state, 0, 3);
+        setString(state, "key", actions.spell(arena, binding.key) catch outOfMemory(state));
+        switch (binding.action) {
+            .name => |name| lua.pushString(state, name),
+            .function => |function| _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, function),
+        }
+        c.lua_setfield(state, -2, "action");
+        if (binding.args_json.len > 0) {
+            const args = std.json.parseFromSliceLeaky(std.json.Value, arena, binding.args_json, .{}) catch outOfMemory(state);
+            lua.pushJson(state, args);
+            c.lua_setfield(state, -2, "args");
+        }
+        c.lua_rawseti(state, -2, @intCast(index));
+    }
+    return 1;
+}
+
+/// Pushes a list of the actions that can run now, as the footer gets them.
+fn pushHints(state: State, hints: []const widgets.Hint) void {
+    c.lua_createtable(state, @intCast(hints.len), 0);
+    for (hints, 1..) |hint, index| {
+        pushHint(state, hint);
+        c.lua_rawseti(state, -2, @intCast(index));
+    }
+}
+
+fn pushHint(state: State, hint: widgets.Hint) void {
+    c.lua_createtable(state, 0, 4);
+    setString(state, "name", hint.name);
+    setString(state, "label", hint.label);
+    if (hint.key) |key| setString(state, "key", key);
+}
+
+/// Pushes `jig.actions`: each action that can run now, at its name, with
+/// `trigger`.
+fn pushActions(state: State, host: *Host) void {
+    const arena = host.scratch.allocator();
+    const hints = if (host.actor) |actor| actor.list(actor.ctx, arena) catch outOfMemory(state) else &.{};
+    c.lua_createtable(state, 0, @intCast(hints.len));
+    for (hints) |hint| {
+        const top = c.lua_gettop(state);
+        var parts = std.mem.splitScalar(u8, hint.name, '.');
+        var part = parts.next().?;
+        while (parts.peek()) |_| : (part = parts.next().?) {
+            lua.pushString(state, part);
+            if (c.lua_rawget(state, -2) != c.LUA_TTABLE) {
+                c.lua_settop(state, -2);
+                c.lua_createtable(state, 0, 2);
+                lua.pushString(state, part);
+                c.lua_pushvalue(state, -2);
+                c.lua_rawset(state, -4);
+            }
+        }
+        lua.pushString(state, part);
+        pushHint(state, hint);
+        c.lua_pushlightuserdata(state, host);
+        lua.pushString(state, hint.name);
+        c.lua_pushcclosure(state, triggerAction, 2);
+        c.lua_setfield(state, -2, "trigger");
+        c.lua_rawset(state, -3);
+        c.lua_settop(state, top);
+    }
+}
+
+fn triggerAction(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    const name = lua.string(state, c.lua_upvalueindex(2)).?;
+    const ran = if (host.actor) |actor| actor.trigger(actor.ctx, name) else false;
+    c.lua_pushboolean(state, @intFromBool(ran));
+    return 1;
+}
+
 const FooterRun = struct {
     arena: Allocator,
     status: widgets.Status,
@@ -951,6 +1144,8 @@ const FooterRun = struct {
         setString(state, "cwd", status.cwd);
         pushUsage(state, status);
         c.lua_setfield(state, -2, "usage");
+        pushHints(state, status.actions);
+        c.lua_setfield(state, -2, "actions");
         c.lua_callk(state, 1, 1, 0, null);
         self.rows = self.readRows(state);
     }
@@ -1376,6 +1571,10 @@ fn jigIndex(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
     const key = lua.string(state, 2) orelse "";
+    if (std.mem.eql(u8, key, "actions")) {
+        pushActions(state, host);
+        return 1;
+    }
     const current: Host.Selector.Current = if (host.selector) |selector|
         selector.get(selector.ctx)
     else
@@ -1403,6 +1602,8 @@ fn jigNewIndex(state_or_null: ?State) callconv(.c) c_int {
         const text = if (c.lua_type(state, 3) == c.LUA_TSTRING) lua.string(state, 3).? else "";
         level = std.meta.stringToEnum(models.Level, text) orelse
             lua.raise(state, "jig.thinking must be one of off, low, medium, high, max", .{});
+    } else if (std.mem.eql(u8, key, "actions")) {
+        lua.raise(state, "jig.actions cannot be set; use jig.bind for keys", .{});
     } else {
         c.lua_rawset(state, 1);
         return 0;
@@ -2257,9 +2458,9 @@ test "the examples load, and their tools and hooks do what they show" {
     // A hook that tells the user how long a prompt took.
     made.runEnd(t.host.sink);
     try testing.expect(std.mem.startsWith(u8, t.lastNotice(), "the prompt took "));
-    // A footer with the cache hit rate between the two segments of jig's.
-    try expectFooter(&t, &.{&.{ "fake/model • high · /work", "cache 40%", "↑12k ↓1.2k R8.3k $0.012 95.4%/1M" }}, footer_status);
-    try expectFooter(&t, &.{&.{"m · /"}}, .{ .model = "m", .cwd = "/" });
+    // A footer with the cache hit rate between the usage and the model.
+    try expectFooter(&t, &.{ &.{"/work"}, &.{ "↑12k ↓1.2k R8.3k $0.012 95.4%/1M", "cache 40%", "fake/model • high" } }, footer_status);
+    try expectFooter(&t, &.{ &.{"/"}, &.{ "", "m" } }, .{ .model = "m", .cwd = "/" });
 }
 
 fn expectFooter(t: *TestHost, expected: []const []const []const u8, status: widgets.Status) !void {
@@ -2292,7 +2493,13 @@ test "jig.footer starts as the footer of jig, with the same rows, segments and r
     defer t.deinit();
     const arena = t.dir.arena();
 
-    for ([_]widgets.Status{ footer_status, .{ .model = "m", .cwd = "/" }, .{ .model = "m", .cwd = "/", .usage = .{ .output = 3 }, .cost = null } }) |status| {
+    var with_actions = footer_status;
+    with_actions.actions = &.{
+        .{ .name = "bash.stop", .label = "stop", .key = "alt+x" },
+        .{ .name = "bash.background", .label = "run in background" },
+        .{ .name = "interrupt", .label = "interrupt", .key = "esc" },
+    };
+    for ([_]widgets.Status{ footer_status, with_actions, .{ .model = "m", .cwd = "/" }, .{ .model = "m", .cwd = "/", .usage = .{ .output = 3 }, .cost = null } }) |status| {
         const expected = try widgets.defaultFooter(arena, status);
         const rows = t.host.footer(arena, status).?;
         try testing.expectEqual(expected.len, rows.len);
@@ -2307,7 +2514,7 @@ test "jig.footer starts as the footer of jig, with the same rows, segments and r
             }
         }
     }
-    try expectFooter(&t, &.{&.{ "fake/model • high · /work", "↑12k ↓1.2k R8.3k $0.012 95.4%/1M" }}, footer_status);
+    try expectFooter(&t, &.{ &.{ "/work", "alt+x stop · esc interrupt" }, &.{ "↑12k ↓1.2k R8.3k $0.012 95.4%/1M", "fake/model • high" } }, with_actions);
 }
 
 test "Lua code can make the footer of jig from what jig gives it" {
@@ -2331,9 +2538,13 @@ test "Lua code can make the footer of jig from what jig gives it" {
         \\end
         \\local default = jig.footer
         \\function jig.footer(ctx)
-        \\  local where = ctx.thinking and string.format("%s • %s · %s", ctx.model, ctx.thinking, ctx.cwd)
-        \\    or string.format("%s · %s", ctx.model, ctx.cwd)
-        \\  local row, used, parts = { { where } }, {}, {}
+        \\  local hints = {}
+        \\  for _, action in ipairs(ctx.actions) do
+        \\    if action.key then hints[#hints + 1] = action.key .. " " .. action.label end
+        \\  end
+        \\  local first = { { ctx.cwd } }
+        \\  if #hints > 0 then first[2] = { table.concat(hints, " · ") } end
+        \\  local used, parts = {}, {}
         \\  local usage = ctx.usage
         \\  for _, count in ipairs({ { "↑", usage.input }, { "↓", usage.output }, { "R", usage.cache_read }, { "W", usage.cache_write } }) do
         \\    if count[2] > 0 then parts[#parts + 1] = count[1] .. tokens(count[2]) end
@@ -2347,22 +2558,28 @@ test "Lua code can make the footer of jig from what jig gives it" {
         \\    local role = percent > 90 and "error" or percent > 70 and "warning"
         \\    used[#used + 1] = role and { text, { role = role } } or text
         \\  end
-        \\  if #used > 0 then row[2] = used end
-        \\  local mine = { row }
+        \\  local model = ctx.thinking and ctx.model .. " • " .. ctx.thinking or ctx.model
+        \\  local mine = { first, { used, { model } } }
         \\  assert(same(mine, default(ctx)), jig.json.encode(mine))
         \\  return mine
         \\end
     );
     var status = footer_status;
-    try expectFooter(&t, &.{&.{ "fake/model • high · /work", "↑12k ↓1.2k R8.3k $0.012 95.4%/1M" }}, status);
+    status.actions = &.{
+        .{ .name = "bash.stop", .label = "stop", .key = "alt+x" },
+        .{ .name = "bash.background", .label = "run in background" },
+        .{ .name = "interrupt", .label = "interrupt", .key = "esc" },
+    };
+    try expectFooter(&t, &.{ &.{ "/work", "alt+x stop · esc interrupt" }, &.{ "↑12k ↓1.2k R8.3k $0.012 95.4%/1M", "fake/model • high" } }, status);
+    status.actions = &.{};
     status.context.?.tokens = 800_000;
     status.cost = null;
     status.level = null;
-    try expectFooter(&t, &.{&.{ "fake/model · /work", "↑12k ↓1.2k R8.3k 76.3%/1M" }}, status);
+    try expectFooter(&t, &.{ &.{"/work"}, &.{ "↑12k ↓1.2k R8.3k 76.3%/1M", "fake/model" } }, status);
     status.usage = .{ .output = 1_250_000 };
     status.context = null;
-    try expectFooter(&t, &.{&.{ "fake/model · /work", "↓1.2M" }}, status);
-    try expectFooter(&t, &.{&.{"m · /"}}, .{ .model = "m", .cwd = "/" });
+    try expectFooter(&t, &.{ &.{"/work"}, &.{ "↓1.2M", "fake/model" } }, status);
+    try expectFooter(&t, &.{ &.{"/"}, &.{ "", "m" } }, .{ .model = "m", .cwd = "/" });
 }
 
 const FixedReport = struct {
@@ -2421,7 +2638,7 @@ test "a jig.footer of init.lua makes the footer, of rows of segments that are st
         \\  return rows
         \\end
     );
-    try expectFooter(&t, &.{ &.{ "m · /work", "middle" }, &.{ "ab3", "/work" } }, .{ .model = "m", .cwd = "/work" });
+    try expectFooter(&t, &.{ &.{ "/work", "middle" }, &.{ "ab3", "/work" } }, .{ .model = "m", .cwd = "/work" });
     const rows = t.host.footer(t.dir.arena(), .{ .model = "m", .cwd = "/work" }).?;
     const styled = rows[1][0][1];
     try testing.expectEqual(tools.content.Role.accent, styled.style.role);
@@ -2468,6 +2685,125 @@ test "a footer that fails keeps the footer and gives one notice for each message
     try testing.expectEqual(wrong.len + 2, notices.lines.items.len);
 }
 
+const FakeActor = struct {
+    hints: []const widgets.Hint = &.{},
+    triggered: std.ArrayList(u8) = .empty,
+
+    fn actor(self: *FakeActor) Host.Actor {
+        return .{ .ctx = self, .list = list, .trigger = trigger };
+    }
+
+    fn list(ctx: *anyopaque, arena: Allocator) Allocator.Error![]const widgets.Hint {
+        const self: *FakeActor = @ptrCast(@alignCast(ctx));
+        return arena.dupe(widgets.Hint, self.hints);
+    }
+
+    fn trigger(ctx: *anyopaque, name: []const u8) bool {
+        const self: *FakeActor = @ptrCast(@alignCast(ctx));
+        for (self.hints) |hint| {
+            if (!std.mem.eql(u8, hint.name, name)) continue;
+            self.triggered.print(testing.allocator, "{s};", .{name}) catch {};
+            return true;
+        }
+        return false;
+    }
+};
+
+test "jig.bind binds a key to an action or a function, jig.unbind removes bindings, and jig.bindings lists them" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
+    defer bindings.deinit();
+    t.host.bindings = &bindings;
+    const arena = t.dir.arena();
+
+    try t.load(
+        \\jig.bind("Ctrl+Shift+G", "bash.background")
+        \\jig.bind("f5", function(args) jig.notify("f5 " .. args.n) end, { n = 2 })
+        \\jig.unbind("ctrl+c", "quit")
+        \\jig.unbind("pageup")
+        \\local found = {}
+        \\for _, binding in ipairs(jig.bindings()) do
+        \\  found[binding.key] = binding
+        \\end
+        \\assert(found["ctrl+shift+g"].action == "bash.background")
+        \\assert(type(found["f5"].action) == "function" and found["f5"].args.n == 2)
+        \\assert(found["esc"].action == "interrupt" and found["pageup"] == nil)
+        \\found["f5"].action({ n = 1 })
+    );
+    try testing.expectEqualStrings("f5 1", t.lastNotice());
+    try testing.expectEqualStrings("ctrl+shift+g", (try bindings.keyOf(arena, "bash.background")).?);
+    try testing.expectEqual(null, try bindings.keyOf(arena, "quit"));
+    try testing.expectEqual(null, try bindings.keyOf(arena, "page_up"));
+    try testing.expectEqualStrings("ctrl+c", (try bindings.keyOf(arena, "clear_prompt")).?);
+
+    // A key runs its function through the caller, with the arguments of the binding.
+    const all = try bindings.snapshot(arena);
+    const f5 = for (all) |binding| {
+        if (binding.action == .function) break binding;
+    } else return error.TestUnexpectedResult;
+    const caller = t.host.caller();
+    caller.call(caller.ctx, f5.action.function, f5.args_json);
+    try testing.expectEqualStrings("f5 2", t.lastNotice());
+
+    const wrong = [_]struct { []const u8, []const u8 }{
+        .{ "jig.bind('ctrl+b>c', 'quit')", "jig.bind: cannot read the key ctrl+b>c" },
+        .{ "jig.bind('f1', 3)", "jig.bind: the action must be the name of an action or a function" },
+        .{ "jig.bind('f1', 'quit', 'now')", "jig.bind: args must be a table" },
+        .{ "jig.unbind('hyper+x')", "jig.unbind: cannot read the key hyper+x" },
+        .{ "jig.actions = {}", "jig.actions cannot be set; use jig.bind for keys" },
+    };
+    for (wrong) |case| {
+        try t.load(case[0]);
+        try testing.expect(std.mem.endsWith(u8, t.lastNotice(), case[1]));
+    }
+}
+
+test "a function bound to a key that fails gives a notice" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
+    defer bindings.deinit();
+    t.host.bindings = &bindings;
+    try t.loadClean("jig.bind('f6', function() error('no luck') end)");
+    const all = try bindings.snapshot(t.dir.arena());
+    const caller = t.host.caller();
+    caller.call(caller.ctx, all[all.len - 1].action.function, "");
+    try testing.expect(std.mem.indexOf(u8, t.lastNotice(), "no luck") != null);
+}
+
+test "jig.actions lists the actions that can run now at their names, and trigger runs one" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.loadClean("assert(next(jig.actions) == nil)");
+
+    var fake: FakeActor = .{ .hints = &.{
+        .{ .name = "bash.background", .label = "run in background", .key = "alt+b" },
+        .{ .name = "interrupt", .label = "interrupt", .key = "esc" },
+        .{ .name = "mine.go", .label = "go" },
+    } };
+    defer fake.triggered.deinit(testing.allocator);
+    t.host.actor = fake.actor();
+    try t.loadClean(
+        \\local a = jig.actions
+        \\assert(a.bash.background.key == "alt+b" and a.bash.background.label == "run in background")
+        \\assert(a.bash.background.name == "bash.background")
+        \\assert(a.interrupt.key == "esc" and a.mine.go.key == nil)
+        \\assert(a.bash.stop == nil)
+        \\assert(a.bash.background.trigger() == true)
+        \\assert(a.interrupt.trigger() == true)
+    );
+    try testing.expectEqualStrings("bash.background;interrupt;", fake.triggered.items);
+
+    // An action that ended by the time it is triggered does not run.
+    try t.loadClean("local stale = jig.actions.mine.go; jig.ended = stale");
+    fake.hints = fake.hints[0..2];
+    try t.loadClean("assert(jig.ended.trigger() == false)");
+}
+
 test "the type definitions have an entry for every function of jig" {
     inline for (functions) |entry| {
         try testing.expect(std.mem.indexOf(u8, types, "\nfunction jig." ++ entry[0] ++ "(") != null);
@@ -2477,6 +2813,7 @@ test "the type definitions have an entry for every function of jig" {
     }
     try testing.expect(std.mem.indexOf(u8, types, "\njig.json.null") != null);
     try testing.expect(std.mem.indexOf(u8, types, "\njig.paths = ") != null);
+    try testing.expect(std.mem.indexOf(u8, types, "\njig.actions = ") != null);
     inline for (comptime std.meta.fieldNames(Host.Settings)) |name| {
         try testing.expect(std.mem.indexOf(u8, types, "\njig." ++ name ++ " = ") != null);
     }
@@ -2517,7 +2854,7 @@ test "in a run, a Lua tool is in the request, its result reaches the model, and 
         .{ .text = &.{"five"} },
     });
     defer script.deinit();
-    var log: helpers.EventLog(protocol.core.Message) = .{ .skip = helpers.isWidget };
+    var log: helpers.EventLog(protocol.core.Message) = .{ .skip = helpers.isState };
     defer log.deinit();
     const model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = "fake", .max_output = 0 };
     const core = try Agent.init(testing.allocator, testing.io, .{

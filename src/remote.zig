@@ -417,6 +417,7 @@ test "a TUI behind pipes shows the prompt and the reply of the core" {
     defer link.deinit();
 
     try tui.attach(link.ui_end.sink());
+    try tui.awaitBindings();
     try tui.editor.insert("ping");
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
     {

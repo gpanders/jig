@@ -87,12 +87,9 @@ pub const Definition = struct {
 };
 
 /// Something the user can ask a call to do while it runs, such as stop.
-pub const Action = struct {
-    /// What the UI sends back.
-    name: []const u8,
-    /// What the UI shows.
-    label: []const u8,
-};
+/// An action that a tool offers while a call runs. Its name is the tool's
+/// own; the core puts the name of the tool before it.
+pub const Action = @import("actions.zig").Available;
 
 /// Something a model can call.
 pub const Tool = struct {

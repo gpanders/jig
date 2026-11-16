@@ -15,6 +15,15 @@ pub const footer = "footer";
 /// One row: the segments that a UI lays out across it.
 pub const Row = []const content.Content;
 
+/// An action of the core that can run now.
+pub const Hint = struct {
+    /// Such as `interrupt` or `bash.background`.
+    name: []const u8,
+    label: []const u8,
+    /// Null when no key is bound to the action.
+    key: ?[]const u8 = null,
+};
+
 /// What the footer can show of the session.
 pub const Status = struct {
     /// `provider/name`.
@@ -28,6 +37,8 @@ pub const Status = struct {
     cost: ?f64 = 0,
     /// Null while the size of the conversation or of the model is unknown.
     context: ?Context = null,
+    /// The actions of the core that can run now, in the order to show them.
+    actions: []const Hint = &.{},
 
     pub const Context = struct {
         /// How many tokens the conversation holds.
@@ -83,18 +94,23 @@ pub fn writeTokens(writer: *std.Io.Writer, count: u64) std.Io.Writer.Error!void 
     return writer.print("{d}{c}", .{ whole, suffix });
 }
 
-/// The footer of jig: one row with `MODEL • LEVEL · CWD`, and then a segment
-/// with the tokens and the cost of the session, such as
-/// `↑12k ↓1.2k R8.3k $0.012`, and how full the context is, such as `4.3%/1M`,
-/// in a role that warns when it is nearly full. Leaves out a count and a
-/// cost of zero, and what is unknown.
+/// The footer of jig, in two rows. The first has the working directory, and
+/// at the right the key and the label of each action that has a key, such as
+/// `alt+b run in background · esc interrupt`. The second has the tokens and
+/// the cost of the session, such as `↑12k ↓1.2k R8.3k $0.012`, and how full
+/// the context is, such as `4.3%/1M`, in a role that warns when it is nearly
+/// full; and at the right `MODEL • LEVEL`. Leaves out a count and a cost of
+/// zero, and what is unknown.
 pub fn defaultFooter(arena: Allocator, status: Status) Allocator.Error![]const Row {
-    const where = if (status.level) |level|
-        try std.fmt.allocPrint(arena, "{s} • {t} · {s}", .{ status.model, level, status.cwd })
-    else
-        try std.fmt.allocPrint(arena, "{s} · {s}", .{ status.model, status.cwd });
-    var segments: std.ArrayList(content.Content) = try .initCapacity(arena, 2);
-    segments.appendAssumeCapacity(try content.text(arena, where));
+    var first: std.ArrayList(content.Content) = try .initCapacity(arena, 2);
+    first.appendAssumeCapacity(try content.text(arena, status.cwd));
+    var hints: std.Io.Writer.Allocating = .init(arena);
+    for (status.actions) |action| {
+        const key = action.key orelse continue;
+        if (hints.written().len > 0) hints.writer.writeAll(" \u{b7} ") catch return error.OutOfMemory;
+        hints.writer.print("{s} {s}", .{ key, action.label }) catch return error.OutOfMemory;
+    }
+    if (hints.written().len > 0) first.appendAssumeCapacity(try content.text(arena, hints.written()));
 
     var used: std.ArrayList(content.Span) = try .initCapacity(arena, 3);
     var out: std.Io.Writer.Allocating = .init(arena);
@@ -111,8 +127,12 @@ pub fn defaultFooter(arena: Allocator, status: Status) Allocator.Error![]const R
             .style = .{ .role = if (percent > 90) .err else if (percent > 70) .warning else .normal },
         });
     }
-    if (used.items.len > 0) segments.appendAssumeCapacity(used.items);
-    return arena.dupe(Row, &.{segments.items});
+    const model = if (status.level) |level|
+        try std.fmt.allocPrint(arena, "{s} • {t}", .{ status.model, level })
+    else
+        status.model;
+    const second = try arena.dupe(content.Content, &.{ used.items, try content.text(arena, model) });
+    return arena.dupe(Row, &.{ first.items, second });
 }
 
 fn writeTotals(writer: *std.Io.Writer, status: Status) std.Io.Writer.Error!void {
@@ -169,15 +189,17 @@ test "a token count is short and rounds down" {
     try expectTokens("12M", 12_345_678);
 }
 
-fn expectRow(expected: []const []const u8, status: Status) !void {
+fn expectRows(expected: []const []const []const u8, status: Status) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const rows = try defaultFooter(arena, status);
-    try testing.expectEqual(@as(usize, 1), rows.len);
-    try testing.expectEqual(expected.len, rows[0].len);
-    for (expected, rows[0]) |text, segment| {
-        try testing.expectEqualStrings(text, try content.plain(arena, segment));
+    try testing.expectEqual(expected.len, rows.len);
+    for (expected, rows) |expected_row, row| {
+        try testing.expectEqual(expected_row.len, row.len);
+        for (expected_row, row) |text, segment| {
+            try testing.expectEqualStrings(text, try content.plain(arena, segment));
+        }
     }
 }
 
@@ -189,22 +211,31 @@ const sample: Status = .{
     .context = .{ .tokens = 45_000, .window = 1_048_576 },
 };
 
-test "the footer of jig shows the model, the level and the directory, then what the session used and how full the context is" {
-    try expectRow(&.{"fake/model · /work"}, .{ .model = "fake/model", .cwd = "/work" });
-    try expectRow(&.{"fake/model • high · /work"}, .{ .model = "fake/model", .level = .high, .cwd = "/work" });
-    try expectRow(&.{ "fake/model · /work", "↑12k ↓1.2k R8.3k $0.012 4.3%/1M" }, sample);
+test "the footer of jig shows the directory, then what the session used and how full the context is, with the model and the level at the right" {
+    try expectRows(&.{ &.{"/work"}, &.{ "", "fake/model" } }, .{ .model = "fake/model", .cwd = "/work" });
+    try expectRows(&.{ &.{"/work"}, &.{ "", "fake/model • high" } }, .{ .model = "fake/model", .level = .high, .cwd = "/work" });
+    try expectRows(&.{ &.{"/work"}, &.{ "↑12k ↓1.2k R8.3k $0.012 4.3%/1M", "fake/model" } }, sample);
 
     // A count of zero, an unknown cost and an unknown context are left out.
     var status = sample;
     status.usage = .{ .output = 7, .cache_write = 2_000_000 };
     status.cost = null;
     status.context = null;
-    try expectRow(&.{ "fake/model · /work", "↓7 W2M" }, status);
+    try expectRows(&.{ &.{"/work"}, &.{ "↓7 W2M", "fake/model" } }, status);
     status.usage = .{};
     status.cost = 0;
-    try expectRow(&.{"fake/model · /work"}, status);
     status.context = sample.context;
-    try expectRow(&.{ "fake/model · /work", "4.3%/1M" }, status);
+    try expectRows(&.{ &.{"/work"}, &.{ "4.3%/1M", "fake/model" } }, status);
+}
+
+test "the footer of jig shows the key and the label of each action with a key, at the right of the first row" {
+    var status = sample;
+    status.actions = &.{
+        .{ .name = "bash.stop", .label = "stop", .key = "alt+x" },
+        .{ .name = "bash.background", .label = "run in background" },
+        .{ .name = "interrupt", .label = "interrupt", .key = "esc" },
+    };
+    try expectRows(&.{ &.{ "/work", "alt+x stop · esc interrupt" }, &.{ "↑12k ↓1.2k R8.3k $0.012 4.3%/1M", "fake/model" } }, status);
 }
 
 test "the footer of jig warns about a context that is nearly full with the role of the percent" {
@@ -213,7 +244,7 @@ test "the footer of jig warns about a context that is nearly full with the role 
     for ([_]struct { u64, content.Role }{ .{ 45_000, .normal }, .{ 800_000, .warning }, .{ 1_000_000, .err } }) |case| {
         var status = sample;
         status.context.?.tokens = case[0];
-        const used = (try defaultFooter(arena_state.allocator(), status))[0][1];
+        const used = (try defaultFooter(arena_state.allocator(), status))[1][0];
         try testing.expectEqual(case[1], used[used.len - 1].style.role);
         try testing.expectEqual(content.Role.normal, used[0].style.role);
     }

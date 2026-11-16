@@ -1,5 +1,5 @@
 //! One row of the footer: the segments that the core set, spread evenly over
-//! the width, and a hint of the view at the right edge.
+//! the width.
 
 const std = @import("std");
 const vaxis = @import("vaxis");
@@ -10,7 +10,7 @@ const Block = @import("../content.zig").Block;
 const Theme = @import("theme.zig").Theme;
 const styleOf = @import("tool.zig").styleOf;
 
-/// The least room between two segments, and between the segments and the hint.
+/// The least room between two segments.
 const gap = 2;
 
 const Piece = struct {
@@ -19,39 +19,29 @@ const Piece = struct {
 };
 
 /// Draws `segments` over `width` cells: one at the left edge, two at both
-/// edges, and more with equal room between them. `hint` sits at the right
-/// edge and the segments share what is left of it. Segments that do not fit
-/// are left out, the last one first, and a first one that is still too wide
-/// is cut. A segment shows its first line only.
-pub fn row(ctx: vxfw.DrawContext, owner: vxfw.Widget, theme: *const Theme, width: u16, segments: []const Block, hint: []const u8) std.mem.Allocator.Error!vxfw.Surface {
+/// edges, and more with equal room between them. An empty segment keeps its
+/// place. Segments that do not fit are left out, the last one first, and a
+/// first one that is still too wide is cut. A segment shows its first line
+/// only.
+pub fn row(ctx: vxfw.DrawContext, owner: vxfw.Widget, theme: *const Theme, width: u16, segments: []const Block) std.mem.Allocator.Error!vxfw.Surface {
     const arena = ctx.arena;
-    var pieces: std.ArrayList(Piece) = try .initCapacity(arena, segments.len + 1);
+    var pieces: std.ArrayList(Piece) = try .initCapacity(arena, segments.len);
     var total: usize = 0;
     for (segments) |segment| {
         const piece = try pieceOf(ctx, theme, segment);
-        if (piece.width == 0) continue;
         pieces.appendAssumeCapacity(piece);
         total += piece.width;
     }
-
-    var shown_hint = hint;
-    var hint_width: u16 = @intCast(@min(ctx.stringWidth(hint), std.math.maxInt(u16)));
-    if (hint_width >= width) {
-        shown_hint = "";
-        hint_width = 0;
-    }
-    const reserved = if (hint_width > 0 and pieces.items.len > 0) hint_width + gap else hint_width;
-    const room: u16 = width -| reserved;
-    while (pieces.items.len > 1 and total + gap * (pieces.items.len - 1) > room) {
+    while (pieces.items.len > 1 and total + gap * (pieces.items.len - 1) > width) {
         total -= pieces.pop().?.width;
     }
 
-    var children: std.ArrayList(vxfw.SubSurface) = try .initCapacity(arena, pieces.items.len + 1);
+    var children: std.ArrayList(vxfw.SubSurface) = try .initCapacity(arena, pieces.items.len);
     const count = pieces.items.len;
-    const free: usize = room -| total;
+    const free: usize = width -| total;
     var col: usize = 0;
     for (pieces.items, 0..) |piece, index| {
-        const shown: u16 = @min(piece.width, room);
+        const shown: u16 = @min(piece.width, width);
         if (shown > 0) {
             children.appendAssumeCapacity(.{
                 .origin = .{ .row = 0, .col = @intCast(col) },
@@ -62,13 +52,6 @@ pub fn row(ctx: vxfw.DrawContext, owner: vxfw.Widget, theme: *const Theme, width
         const between = count - 1;
         const share = if (between == 0) 0 else free / between + @intFromBool(index < free % between);
         col += shown + share;
-    }
-    if (hint_width > 0) {
-        const text = try arena.dupe(vaxis.Segment, &.{.{ .text = shown_hint }});
-        children.appendAssumeCapacity(.{
-            .origin = .{ .row = 0, .col = width - hint_width },
-            .surface = try draw(ctx, text, hint_width),
-        });
     }
     return .{
         .size = .{ .width = width, .height = 1 },

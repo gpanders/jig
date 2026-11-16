@@ -111,6 +111,19 @@ pub const core = struct {
 
     pub const Level = @import("models.zig").Level;
     pub const Action = @import("tools.zig").Action;
+    /// An action of the core that can run now.
+    pub const Available = @import("actions.zig").Available;
+
+    /// A key and what it does.
+    pub const Binding = struct {
+        /// What a UI sends in `press`.
+        id: u32,
+        /// In its one spelling, such as `ctrl+shift+r`.
+        key: []const u8,
+        /// The name of an action. Empty for a function of an extension,
+        /// which the core runs.
+        action: []const u8,
+    };
 
     /// The model that answers the next request.
     pub const Selection = struct {
@@ -159,13 +172,11 @@ pub const core = struct {
             /// To `restart`: the core could not restart and goes on. A notice
             /// before the response tells why.
             restart_failed,
-            /// To `tool_action`: the call does not offer this action.
+            /// To `press`: the binding is gone, or its action cannot run now.
             unknown_action,
-            /// To `tool_action`: the call is not running.
-            not_running,
             /// To `detach`, `interrupt`, a change of the selection, to
             /// `restart` from the core that took the place of the old one,
-            /// and to `tool_action` once the running call has the action.
+            /// and to `press` once the action ran or was passed on.
             ok,
         };
     };
@@ -185,7 +196,8 @@ pub const core = struct {
         /// a UI shows them.
         tool_call: struct { id: []const u8, name: []const u8, call: Block },
         /// A call started to run. `started_ms` is the wall-clock time, in
-        /// Unix milliseconds. `actions` are what a `tool_action` can ask of it.
+        /// Unix milliseconds. `actions` are the actions of the call, named
+        /// `tool.action`.
         tool_start: struct { call_id: []const u8, started_ms: i64, actions: []const Action },
         /// A finished call. `summary` is one short line that a UI shows
         /// beside the call; `expanded` is what it shows once the call is open.
@@ -200,6 +212,15 @@ pub const core = struct {
         /// A provider request ended and reported what it used. A request that
         /// failed or was interrupted can report usage too.
         usage: UsageReport,
+        /// The key bindings, oldest first, which take the place of the ones
+        /// before. Of the bindings of a key, the newest one whose action can
+        /// run now handles it. Sent after the response to `attach` and when
+        /// they change.
+        bindings: []const Binding,
+        /// The actions of the core that can run now, which take the place of
+        /// the ones before. Sent after the response to `attach` and when they
+        /// change.
+        actions: []const Available,
         /// A widget has new content, which takes the place of what it showed.
         /// A UI ignores a widget whose name it does not know.
         widget: Widget,
@@ -218,7 +239,7 @@ pub const core = struct {
             switch (self) {
                 .response => |response| switch (response.result) {
                     .attached => |session| session.deinit(gpa),
-                    .already_attached, .incompatible, .queued, .refused, .unknown_model, .busy, .restart_failed, .unknown_action, .not_running, .ok => {},
+                    .already_attached, .incompatible, .queued, .refused, .unknown_model, .busy, .restart_failed, .unknown_action, .ok => {},
                 },
                 .user_message => |text| gpa.free(text),
                 .text_delta => |text| gpa.free(text),
@@ -248,6 +269,20 @@ pub const core = struct {
                 },
                 .selection => |selection| gpa.free(selection.model),
                 .widget => |widget| widget.deinit(gpa),
+                .bindings => |bindings| {
+                    for (bindings) |binding| {
+                        gpa.free(binding.key);
+                        gpa.free(binding.action);
+                    }
+                    gpa.free(bindings);
+                },
+                .actions => |available| {
+                    for (available) |action| {
+                        gpa.free(action.name);
+                        gpa.free(action.label);
+                    }
+                    gpa.free(available);
+                },
                 .prompts_returned => |returned| gpa.free(returned.text),
                 .usage, .replay_start, .replay_end, .prompt_start, .agent_start, .agent_end => {},
             }
@@ -282,9 +317,9 @@ pub const ui = struct {
             /// Selects the next reasoning level that the model supports, and
             /// the first one after the last.
             cycle_level,
-            /// Asks the running call `call_id` to do one of the actions that
-            /// its `tool_start` listed.
-            tool_action: struct { call_id: []const u8, action: []const u8 },
+            /// The user pressed the key of the binding with this id, whose
+            /// action the core runs.
+            press: u32,
             /// The core's program takes the place of the core, as it is on
             /// disk now, and goes on with the session. The UI sends nothing
             /// until the response. After `ok` no UI is attached.
@@ -294,11 +329,7 @@ pub const ui = struct {
         pub fn deinit(self: Request, gpa: std.mem.Allocator) void {
             switch (self.method) {
                 .submit, .select_model => |text| gpa.free(text),
-                .tool_action => |action| {
-                    gpa.free(action.call_id);
-                    gpa.free(action.action);
-                },
-                .attach, .detach, .interrupt, .cycle_model, .cycle_level, .restart => {},
+                .attach, .detach, .interrupt, .cycle_model, .cycle_level, .restart, .press => {},
             }
         }
     };

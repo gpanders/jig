@@ -78,7 +78,7 @@ pub const Transcript = struct {
             .notice => |notice| {
                 self.items.append(self.gpa, .{ .notice = notice }) catch self.gpa.free(notice.text);
             },
-            .response, .selection, .usage, .widget, .replay_start, .replay_end, .user_message, .prompt_start, .prompts_returned, .agent_start, .agent_end => event.deinit(self.gpa),
+            .response, .selection, .usage, .widget, .bindings, .actions, .replay_start, .replay_end, .user_message, .prompt_start, .prompts_returned, .agent_start, .agent_end => event.deinit(self.gpa),
         }
     }
 
