@@ -593,6 +593,14 @@ pub fn lastUsed(io: Io, dir: Io.Dir) !?[id_len]u8 {
 const testing = std.testing;
 const helpers = @import("testing.zig");
 
+/// Sets when the session file `id` was last written, in seconds since 1970.
+fn setModified(io: Io, dir: Io.Dir, id: []const u8, seconds: i64) !void {
+    var name_buffer: [id_len + extension.len]u8 = undefined;
+    const file = try dir.openFile(io, try fileName(&name_buffer, id), .{ .mode = .read_write });
+    defer file.close(io);
+    try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = .fromNanoseconds(seconds * std.time.ns_per_s) } });
+}
+
 const test_entries = [_]models.Entry{
     .{ .name = "kimi-k2.6", .id = "k", .provider = "p", .max_output = 0, .cost = .{ .input = 0.95, .output = 4.00, .cache_read = 0.16 } },
     .{ .name = "gpt-oss-120b", .id = "g", .provider = "p", .max_output = 0, .cost = .{ .input = 0.35, .output = 0.75, .cache_read = 0.35 } },
@@ -868,12 +876,12 @@ test "two paths to one directory give the same session directory, and another di
         const dir = try openDir(io, sessions, project);
         defer dir.close(io);
         try testing.expectEqual(null, try lastUsed(io, dir));
-        try journal.create(io, dir, "20260102T030405-0123abcd", project);
-        journal.close();
-        try journal.create(io, dir, "20260102T030406-00000000", project);
-        journal.close();
-        try journal.create(io, dir, "20260101T235959-ffffffff", project);
-        journal.close();
+        // Files written one after the other can have the same time, so each one gets its own.
+        for ([_][]const u8{ "20260102T030405-0123abcd", "20260102T030406-00000000", "20260101T235959-ffffffff" }, 1..) |id, second| {
+            try journal.create(io, dir, id, project);
+            journal.close();
+            try setModified(io, dir, id, @intCast(second));
+        }
     }
     {
         const dir = try openDir(io, sessions, try std.fs.path.join(arena, &.{ base, "link" }));

@@ -944,8 +944,13 @@ test "stop ends a job, and its output says it was stopped" {
     const stopped = dir.call("bash", .{ .action = "stop", .job = 1 });
     try testing.expect(!stopped.is_error);
     try testing.expectEqualStrings("stopped job 1", stopped.text);
-    sleepMs(300);
-    const out = dir.call("bash", .{ .action = "output", .job = 1 });
+    // The job ends once its command is gone, which a busy machine can take a while for.
+    var out = dir.call("bash", .{ .action = "output", .job = 1 });
+    for (0..1000) |_| {
+        if (std.mem.indexOf(u8, out.text, "[job 1 was stopped after") != null) break;
+        sleepMs(10);
+        out = dir.call("bash", .{ .action = "output", .job = 1 });
+    }
     try testing.expect(std.mem.indexOf(u8, out.text, "[job 1 was stopped after") != null);
     try testing.expectEqualStrings("job 1 is not running", dir.call("bash", .{ .action = "stop", .job = 1 }).text);
 }
