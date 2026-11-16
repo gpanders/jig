@@ -566,8 +566,9 @@ fn waitForFooter(messages: *Messages, rows: usize) !protocol.core.Widget {
         seen = messages.count(.widget);
         var index = messages.events.items.len;
         while (index > 0) : (index -= 1) switch (messages.events.items[index - 1]) {
-            .widget => |widget| {
-                if (std.mem.eql(u8, widget.name, "footer") and widget.rows.len == rows) return widget;
+            // The newest footer counts, and the other widgets come between.
+            .widget => |widget| if (std.mem.eql(u8, widget.name, "footer")) {
+                if (widget.rows.len == rows) return widget;
                 break;
             },
             else => {},

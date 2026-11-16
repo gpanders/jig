@@ -257,10 +257,25 @@ fn spawnSession(ctx: tools.Context, arena: std.mem.Allocator, command: []const u
     // The launcher exists only on systems that take the branch above.
     std.debug.assert(launcher == null);
     const system = std.posix.system;
+    // Closes when the child runs bash or fails, and so after setsid: until then
+    // the pid is no process group, and a kill of the group would miss it.
+    const started = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer std.Io.File.close(.{ .handle = started[0], .flags = .{ .nonblocking = false } }, ctx.io);
     const rc = system.fork();
     switch (std.posix.errno(rc)) {
         .SUCCESS => {},
-        else => |err| return std.posix.unexpectedErrno(err),
+        else => |err| {
+            std.Io.File.close(.{ .handle = started[1], .flags = .{ .nonblocking = false } }, ctx.io);
+            return std.posix.unexpectedErrno(err);
+        },
+    }
+    if (rc != 0) {
+        std.Io.File.close(.{ .handle = started[1], .flags = .{ .nonblocking = false } }, ctx.io);
+        var byte: [1]u8 = undefined;
+        while (true) {
+            const got = system.read(started[0], &byte, 1);
+            if (std.posix.errno(got) != .INTR) break;
+        }
     }
     if (rc == 0) {
         // Only async-signal-safe calls between fork and exec.
