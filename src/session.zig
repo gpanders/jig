@@ -8,7 +8,7 @@
 
 const std = @import("std");
 
-const content = @import("content.zig");
+const content = @import("ui/content.zig");
 const models = @import("models.zig");
 const provider = @import("provider.zig");
 const Message = provider.Message;

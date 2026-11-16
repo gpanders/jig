@@ -5,12 +5,13 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const protocol = @import("protocol.zig");
-const actions = @import("actions.zig");
-const keys = @import("keys.zig");
-const widgets = @import("widgets.zig");
+const actions = @import("ui/actions.zig");
+const keys = @import("ui/keys.zig");
+const widgets = @import("ui/widgets.zig");
 const editors = @import("editor.zig");
 const transcripts = @import("transcript.zig");
 const View = @import("view/root.zig").View;
+const Overlays = @import("view/overlay.zig").Overlays;
 
 pub const Event = union(enum) {
     key_press: vaxis.Key,
@@ -156,6 +157,8 @@ pub const Tui = struct {
     footer: ?protocol.core.Widget = null,
     /// The borders of the editor as the core set them last.
     editor_borders: ?protocol.core.Widget = null,
+    /// The overlays that the core opened.
+    overlays: Overlays,
     /// Where the TUI sends its requests. `attach` sets it.
     core: protocol.Sink(protocol.ui.Request) = undefined,
     attached: bool = false,
@@ -192,6 +195,7 @@ pub const Tui = struct {
             .transcript = .init(gpa),
             .editor = .init(gpa),
             .view = .init(gpa, io),
+            .overlays = .init(gpa),
             .paste = .init(gpa),
             .timers = .init(gpa, io),
             .ctx = .{
@@ -245,6 +249,7 @@ pub const Tui = struct {
         }
         if (self.footer) |footer| footer.deinit(self.gpa);
         if (self.editor_borders) |borders| borders.deinit(self.gpa);
+        self.overlays.deinit();
         if (self.bindings_message) |message| message.deinit(self.gpa);
         if (self.available) |message| message.deinit(self.gpa);
         self.bindings.deinit(self.gpa);
@@ -425,6 +430,9 @@ pub const Tui = struct {
                 // The footer tells what the session used.
                 .usage => {},
                 .widget => |widget| try self.setWidget(widget),
+                .overlay_open => try self.overlays.show(update),
+                .overlay_update => try self.overlays.update(update),
+                .overlay_close => |id| self.overlays.close(id),
                 .bindings => |list| try self.setBindings(update, list),
                 .actions => {
                     if (self.available) |old| old.deinit(self.gpa);
@@ -512,6 +520,7 @@ pub const Tui = struct {
     /// editor, oldest first, and tells the user what the core last wrote.
     fn coreEnded(self: *Tui, output: []const u8) !void {
         self.attached = false;
+        self.overlays.clear();
         self.view.working = false;
         _ = self.view.setSpinning(false);
 
@@ -765,6 +774,23 @@ pub const Tui = struct {
     fn pressKey(self: *Tui, key: vaxis.Key) !KeyResult {
         // Before the core sent its bindings, a way out.
         if (self.bindings_message == null and key.matches('c', .{ .ctrl = true })) return .quit;
+        // An overlay gets the key first, and a key it has no use for never reaches the editor.
+        const overlay = try self.overlays.handleKey(key, self.width);
+        switch (overlay) {
+            .none => {},
+            .handled => return .handled,
+            .ignored => {},
+            .event => |event| {
+                const copy = try event.dupe(self.gpa);
+                if (!self.canRequest() or !self.request(.{ .overlay_event = copy }, null)) {
+                    copy.deinit(self.gpa);
+                    try self.notify(busy);
+                    return .handled;
+                }
+                if (event.kind == .cancel) self.overlays.close(event.id);
+                return .handled;
+            },
+        }
         var index = self.bindings.items.len;
         while (index > 0) {
             index -= 1;
@@ -779,7 +805,7 @@ pub const Tui = struct {
             try self.ask(.{ .press = bound.id });
             return .handled;
         }
-        try self.editor.handleKey(key, self.width);
+        if (overlay == .none) try self.editor.handleKey(key, self.width);
         return .handled;
     }
 
@@ -792,7 +818,7 @@ pub const Tui = struct {
     }
 
     fn runUiAction(self: *Tui, name: []const u8) !KeyResult {
-        const Name = enum { submit, newline, clear_prompt, quit, page_up, page_down, toggle_expanded, toggle_thinking, cycle_model, cycle_level, restart };
+        const Name = enum { submit, newline, clear_prompt, quit, page_up, page_down, toggle_expanded, toggle_thinking, cycle_model, cycle_level, pick_model, restart };
         switch (std.meta.stringToEnum(Name, name) orelse return .passed) {
             .quit => return .quit,
             .clear_prompt => {
@@ -805,6 +831,7 @@ pub const Tui = struct {
             .toggle_thinking => self.transcript.toggleThinking(),
             .cycle_level => try self.ask(.cycle_level),
             .cycle_model => try self.ask(.cycle_model),
+            .pick_model => try self.ask(.pick_model),
             .restart => {
                 const id = self.next_id;
                 if (self.canRequest() and self.request(.restart, null)) {
@@ -822,6 +849,7 @@ pub const Tui = struct {
     pub fn draw(self: *Tui, win: vaxis.Window) !void {
         self.dirty = false;
         self.view.queued = self.queued.items;
+        self.view.overlays = &self.overlays;
         try self.view.render(win, &self.transcript, &self.editor);
     }
 };
@@ -1298,6 +1326,67 @@ test "bindings from the core take the place of the ones before, a newer binding 
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.f5 } }));
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "mine.go", "" }), try harness.pressed(arena));
     try testing.expectEqual(@as(u32, 52), harness.sent.requests.items[harness.sent.requests.items.len - 1].method.press);
+}
+
+fn overlayOpen(id: u32, nodes: []const @import("ui/overlay.zig").Node) !protocol.core.Message {
+    return .{ .overlay_open = try (protocol.core.Overlay{ .id = id, .nodes = nodes }).dupe(testing.allocator) };
+}
+
+test "an open overlay gets the keys first: what it submits goes to the core, esc closes it, and typing never reaches the prompt" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try tui.editor.insert("draft");
+
+    try harness.apply(try overlayOpen(5, &.{
+        .{ .kind = .box, .children = 1, .title = "Model" },
+        .{ .kind = .list, .items = &.{ .{ .label = "one" }, .{ .label = "two" } }, .filter = true },
+    }));
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 't', .text = "t" } }));
+    try harness.key(vaxis.Key.enter);
+    const submitted = harness.sent.requests.items[harness.sent.requests.items.len - 1].method.overlay_event;
+    try testing.expectEqual(@as(u32, 5), submitted.id);
+    try testing.expectEqual(@as(?u32, 1), submitted.index);
+    try harness.respond(.ok);
+    try testing.expectEqualStrings("draft", tui.editor.slice());
+
+    // A key that the overlay has no use for still reaches the bindings.
+    const expanded = tui.transcript.expanded_all;
+    try testing.expect(try tui.handle(ctrl('o')));
+    try testing.expectEqual(!expanded, tui.transcript.expanded_all);
+
+    var screen: Fixture = undefined;
+    try screen.init(16, 40);
+    defer screen.deinit();
+    try tui.draw(screen.win);
+    var found = false;
+    for (0..16) |row| {
+        const text = try screen.row(@intCast(row), arena_state.allocator());
+        found = found or std.mem.indexOf(u8, text, "╭─ Model ") != null;
+    }
+    try testing.expect(found);
+
+    try harness.key(vaxis.Key.escape);
+    try testing.expectEqual(.cancel, harness.sent.requests.items[harness.sent.requests.items.len - 1].method.overlay_event.kind);
+    try harness.respond(.ok);
+    try testing.expect(tui.overlays.isEmpty());
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = '!', .text = "!" } }));
+    try testing.expectEqualStrings("draft!", tui.editor.slice());
+}
+
+test "ctrl l asks the core for the model picker, and the core closes an overlay by its id" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    try testing.expect(try harness.tui.handle(ctrl('l')));
+    try testing.expectEqual(@as(usize, 1), harness.sent.count(.pick_model));
+    try harness.respond(.ok);
+    try harness.apply(try overlayOpen(9, &.{.{ .kind = .list }}));
+    try harness.apply(.{ .overlay_close = 9 });
+    try testing.expect(harness.tui.overlays.isEmpty());
 }
 
 test "before the core sent its bindings, ctrl c quits" {

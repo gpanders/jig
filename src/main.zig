@@ -2,8 +2,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 const agent = @import("agent.zig");
-const actions = @import("actions.zig");
-const widgets = @import("widgets.zig");
+const actions = @import("ui/actions.zig");
+const widgets = @import("ui/widgets.zig");
 const Child = @import("child.zig").Child;
 const auth = @import("auth.zig");
 const config = @import("config.zig");
@@ -734,14 +734,15 @@ fn runUi(init: std.process.Init, args: []const []const u8) !?[]const u8 {
 
 test {
     _ = @import("abort.zig");
-    _ = @import("widgets.zig");
-    _ = @import("keys.zig");
-    _ = @import("actions.zig");
+    _ = @import("ui/widgets.zig");
+    _ = @import("ui/keys.zig");
+    _ = @import("ui/actions.zig");
+    _ = @import("ui/overlay.zig");
     _ = @import("agent.zig");
     _ = @import("child.zig");
     _ = @import("config.zig");
     _ = @import("auth.zig");
-    _ = @import("content.zig");
+    _ = @import("ui/content.zig");
     _ = @import("editor.zig");
     _ = @import("extension.zig");
     _ = @import("lua.zig");
@@ -764,6 +765,7 @@ test {
     _ = @import("tui.zig");
     _ = @import("view/block.zig");
     _ = @import("view/row.zig");
+    _ = @import("view/overlay.zig");
     _ = @import("view/prompt.zig");
     _ = @import("view/root.zig");
     _ = @import("view/testing.zig");

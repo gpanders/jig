@@ -8,9 +8,10 @@ const Abort = @import("abort.zig").Abort;
 const Sandbox = @import("sandbox.zig").Sandbox;
 const Jobs = tools.Jobs;
 const protocol = @import("protocol.zig");
-const widgets = @import("widgets.zig");
-const actions = @import("actions.zig");
-const keys = @import("keys.zig");
+const widgets = @import("ui/widgets.zig");
+const actions = @import("ui/actions.zig");
+const overlays = @import("ui/overlay.zig");
+const keys = @import("ui/keys.zig");
 const sessions = @import("session.zig");
 const Block = protocol.core.Block;
 const Notice = protocol.core.Notice;
@@ -112,6 +113,7 @@ pub const Agent = struct {
     /// the paint, so one is enough.
     paint_queued: std.atomic.Value(bool) = .init(false),
     helper_task: ?std.Io.Future(void) = null,
+    next_overlay: std.atomic.Value(u32) = .init(1),
     runner_task: ?std.Io.Future(void) = null,
     owner_task: ?std.Io.Future(void) = null,
     forwarder_task: ?std.Io.Future(void) = null,
@@ -130,12 +132,25 @@ pub const Agent = struct {
         rebound,
         /// `trigger` asks for an action by name. The owner owns the name.
         trigger: []const u8,
+        /// The owner owns the overlay.
+        overlay_open: struct { overlay: overlays.Overlay, handler: OverlayHandler },
+        overlay_update: overlays.Overlay,
+        overlay_close: u32,
+    };
+
+    /// Hears what the user did in an overlay. A cancel means that the
+    /// overlay is closed.
+    pub const OverlayHandler = struct {
+        ctx: *anyopaque,
+        deliver: *const fn (ctx: *anyopaque, event: overlays.Event) void,
     };
 
     const Chore = union(enum) {
         paint,
         /// The helper owns `args_json`.
         call: struct { function: i32, args_json: []const u8 },
+        /// The helper owns the event.
+        deliver: struct { handler: OverlayHandler, event: overlays.Event },
     };
 
     pub const Options = struct {
@@ -414,11 +429,14 @@ pub const Agent = struct {
             .request => |request| request.deinit(self.gpa),
             .wake => |event| event.deinit(self.gpa),
             .trigger => |name| self.gpa.free(name),
-            .done, .stop, .chosen, .rebound => {},
+            .overlay_open => |open| open.overlay.deinit(self.gpa),
+            .overlay_update => |overlay| overlay.deinit(self.gpa),
+            .done, .stop, .chosen, .rebound, .overlay_close => {},
         };
         var chores: [1]Chore = undefined;
         while ((self.chores.getUncancelable(self.io, &chores, 0) catch 0) == 1) switch (chores[0]) {
             .call => |call| self.gpa.free(call.args_json),
+            .deliver => |deliver| deliver.event.deinit(self.gpa),
             .paint => {},
         };
         self.bindings.changed = null;
@@ -499,6 +517,76 @@ pub const Agent = struct {
         return true;
     }
 
+    /// Opens an overlay above the others and returns its id, from any task.
+    /// Copies `overlay`, whose id does not count. `handler` hears what the
+    /// user does in it; without an attached UI, at once that it was
+    /// cancelled.
+    pub fn openOverlay(self: *Agent, overlay: overlays.Overlay, handler: OverlayHandler) std.mem.Allocator.Error!u32 {
+        var copy = try overlay.dupe(self.gpa);
+        copy.id = self.next_overlay.fetchAdd(1, .monotonic);
+        self.events.putOneUncancelable(self.io, .{ .overlay_open = .{ .overlay = copy, .handler = handler } }) catch {
+            copy.deinit(self.gpa);
+            return error.OutOfMemory;
+        };
+        return copy.id;
+    }
+
+    /// Gives the open overlay `id` the widgets of `overlay`, from any task.
+    pub fn updateOverlay(self: *Agent, id: u32, overlay: overlays.Overlay) std.mem.Allocator.Error!void {
+        var copy = try overlay.dupe(self.gpa);
+        copy.id = id;
+        self.events.putOneUncancelable(self.io, .{ .overlay_update = copy }) catch copy.deinit(self.gpa);
+    }
+
+    /// Closes the overlay `id`, from any task. Its handler hears nothing more.
+    pub fn closeOverlay(self: *Agent, id: u32) void {
+        self.events.putOneUncancelable(self.io, .{ .overlay_close = id }) catch {};
+    }
+
+    /// The models that can be selected, in order, for the picker.
+    fn selectableModels(self: *Agent, buffer: []u16) []u16 {
+        var count: usize = 0;
+        for (self.models, 0..) |*entry, index| {
+            if (count == buffer.len) break;
+            if (self.providerOf(entry) == null) continue;
+            buffer[count] = @intCast(index);
+            count += 1;
+        }
+        return buffer[0..count];
+    }
+
+    fn pickerHandler(self: *Agent) OverlayHandler {
+        return .{ .ctx = self, .deliver = pickerEvent };
+    }
+
+    fn pickerEvent(ctx: *anyopaque, event: overlays.Event) void {
+        const self: *Agent = @ptrCast(@alignCast(ctx));
+        if (event.kind != .submit) return;
+        self.closeOverlay(event.id);
+        var buffer: [256]u16 = undefined;
+        const selectable = self.selectableModels(&buffer);
+        const index = event.index orelse return;
+        if (index >= selectable.len) return;
+        self.choose(self.full_names[selectable[index]], null) catch {};
+    }
+
+    /// Opens the dialog that picks the model, with the one that is selected now.
+    fn openPicker(self: *Agent) std.mem.Allocator.Error!void {
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var buffer: [256]u16 = undefined;
+        const selectable = self.selectableModels(&buffer);
+        const now: Selection = .unpack(self.selection.load(.acquire));
+        const items = try arena.alloc(overlays.Item, selectable.len);
+        var selected: u32 = 0;
+        for (selectable, items, 0..) |index, *item, position| {
+            item.* = .{ .label = self.full_names[index] };
+            if (index == now.model) selected = @intCast(position);
+        }
+        _ = try self.openOverlay(.{ .id = 0, .nodes = try overlays.selectNodes(arena, "Model", items, selected) }, self.pickerHandler());
+    }
+
     /// Makes the footer whenever something that it shows changed, and runs
     /// the functions of keys. A task of its own, because both can wait long
     /// and the owner must not.
@@ -515,6 +603,10 @@ pub const Agent = struct {
                 .call => |call| {
                     defer self.gpa.free(call.args_json);
                     if (self.caller) |caller| caller.call(caller.ctx, call.function, call.args_json);
+                },
+                .deliver => |deliver| {
+                    defer deliver.event.deinit(self.gpa);
+                    deliver.handler.deliver(deliver.handler.ctx, deliver.event);
                 },
             }
         } else |_| {}
@@ -903,10 +995,14 @@ const Owner = struct {
     call: ?RunningCall = null,
     /// The widgets that were made last, for a UI that attaches.
     kept: [kept_names.len]?protocol.core.Widget = @splat(null),
+    /// The overlays that are open, oldest first.
+    open_overlays: std.ArrayList(OpenOverlay) = .empty,
     /// The user interrupted the last run, so events wait for their next prompt.
     waiting_for_user: bool = false,
     /// The events that wait for the next prompt of the user.
     held: std.ArrayList(provider.Event) = .empty,
+
+    const OpenOverlay = struct { id: u32, handler: Agent.OverlayHandler };
 
     const RunningCall = struct {
         id: []const u8,
@@ -923,6 +1019,7 @@ const Owner = struct {
         var buffer: [max_queued][]const u8 = undefined;
         var self: Owner = .{ .agent = agent, .queued = .initBuffer(&buffer) };
         defer for (self.kept) |kept| if (kept) |widget| widget.deinit(agent.gpa);
+        defer self.open_overlays.deinit(agent.gpa);
         self.report(self.earlier() catch null);
         while (!self.stopping or self.running) {
             switch (agent.events.getOneUncancelable(agent.io) catch unreachable) {
@@ -949,6 +1046,18 @@ const Owner = struct {
                 .trigger => |name| {
                     defer agent.gpa.free(name);
                     _ = self.runAction(name);
+                },
+                .overlay_open => |open| self.openOverlay(open.overlay, open.handler),
+                .overlay_update => |overlay| {
+                    if (self.overlayIndex(overlay.id) == null) {
+                        overlay.deinit(agent.gpa);
+                    } else {
+                        self.send(.{ .overlay_update = overlay });
+                    }
+                },
+                .overlay_close => |id| if (self.overlayIndex(id)) |index| {
+                    _ = self.open_overlays.orderedRemove(index);
+                    self.send(.{ .overlay_close = id });
                 },
             }
         }
@@ -984,6 +1093,40 @@ const Owner = struct {
             },
             else => {},
         }
+    }
+
+    fn overlayIndex(self: *Owner, id: u32) ?usize {
+        for (self.open_overlays.items, 0..) |open, index| {
+            if (open.id == id) return index;
+        }
+        return null;
+    }
+
+    /// Shows the overlay, which the owner owns, or tells its handler that it
+    /// was cancelled when no UI can show it.
+    fn openOverlay(self: *Owner, overlay: overlays.Overlay, handler: Agent.OverlayHandler) void {
+        const gpa = self.agent.gpa;
+        if (self.ui == null or !overlays.valid(overlay.nodes)) {
+            defer overlay.deinit(gpa);
+            return self.deliver(handler, .{ .id = overlay.id, .kind = .cancel });
+        }
+        self.open_overlays.append(gpa, .{ .id = overlay.id, .handler = handler }) catch {
+            defer overlay.deinit(gpa);
+            return self.deliver(handler, .{ .id = overlay.id, .kind = .cancel });
+        };
+        self.send(.{ .overlay_open = overlay });
+    }
+
+    /// Has the helper give `event`, which the owner owns, to `handler`.
+    fn deliver(self: *Owner, handler: Agent.OverlayHandler, event: overlays.Event) void {
+        const agent = self.agent;
+        agent.chores.putOneUncancelable(agent.io, .{ .deliver = .{ .handler = handler, .event = event } }) catch event.deinit(agent.gpa);
+    }
+
+    /// Cancels every open overlay, because no UI shows them.
+    fn cancelOverlays(self: *Owner) void {
+        for (self.open_overlays.items) |open| self.deliver(open.handler, .{ .id = open.id, .kind = .cancel });
+        self.open_overlays.clearRetainingCapacity();
     }
 
     fn forgetCall(self: *Owner) void {
@@ -1131,6 +1274,20 @@ const Owner = struct {
             },
             .detach => |ui| self.detach(id, ui),
             .press => |binding| self.press(id, binding),
+            .overlay_event => |event| {
+                const index = self.overlayIndex(event.id) orelse {
+                    event.deinit(self.agent.gpa);
+                    return self.respond(id, .unknown_action);
+                };
+                const handler = self.open_overlays.items[index].handler;
+                if (event.kind == .cancel) _ = self.open_overlays.orderedRemove(index);
+                self.respond(id, .ok);
+                self.deliver(handler, event);
+            },
+            .pick_model => {
+                self.agent.openPicker() catch {};
+                self.respond(id, .ok);
+            },
             .submit => |prompt| self.submit(id, prompt),
             .interrupt => {
                 self.respond(id, .ok);
@@ -1335,6 +1492,7 @@ const Owner = struct {
         if (self.ui) |attached| {
             if (attached.eql(ui)) {
                 self.ui = null;
+                self.cancelOverlays();
             }
         }
         _ = ui.send(.{ .response = .{ .id = id, .result = .ok } });
@@ -2420,6 +2578,123 @@ test "interrupt can run while a run goes on, and its trigger interrupts it" {
     try harness.log.waitFor(.agent_end, 1);
     try expectActions(&harness, &.{});
     try testing.expect(!harness.agent.trigger("interrupt"));
+}
+
+const Heard = struct {
+    mutex: std.Io.Mutex = .init,
+    events: std.ArrayList(overlays.Event) = .empty,
+
+    fn handler(self: *Heard) Agent.OverlayHandler {
+        return .{ .ctx = self, .deliver = deliver };
+    }
+
+    fn deliver(ctx: *anyopaque, event: overlays.Event) void {
+        const self: *Heard = @ptrCast(@alignCast(ctx));
+        self.mutex.lockUncancelable(testing.io);
+        defer self.mutex.unlock(testing.io);
+        self.events.append(testing.allocator, event.dupe(testing.allocator) catch return) catch {};
+    }
+
+    fn deinit(self: *Heard) void {
+        for (self.events.items) |event| event.deinit(testing.allocator);
+        self.events.deinit(testing.allocator);
+    }
+
+    /// Waits until `count` events came, and returns the last.
+    fn waitFor(self: *Heard, count: usize) !overlays.Event {
+        for (0..2000) |_| {
+            self.mutex.lockUncancelable(testing.io);
+            const got = self.events.items.len;
+            self.mutex.unlock(testing.io);
+            if (got >= count) return self.events.items[count - 1];
+            try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+        }
+        return error.Timeout;
+    }
+};
+
+const picked_nodes = [_]overlays.Node{.{ .kind = .list, .items = &.{ .{ .label = "a" }, .{ .label = "b" } } }};
+
+test "an overlay goes to the UI, what the user does in it goes to its handler, and a cancel or a close ends it" {
+    var heard: Heard = .{};
+    defer heard.deinit();
+    var harness: Harness = undefined;
+    try harness.init(&.{});
+    defer harness.deinit();
+
+    const id = try harness.agent.openOverlay(.{ .id = 0, .nodes = &picked_nodes }, heard.handler());
+    try harness.log.waitFor(.overlay_open, 1);
+    const shown = harness.log.events.items[harness.log.events.items.len - 1].overlay_open;
+    try testing.expectEqual(id, shown.id);
+    try testing.expectEqualStrings("b", shown.nodes[0].items[1].label);
+
+    try testing.expectEqual(.ok, try harness.ask(.{ .overlay_event = .{ .id = id, .kind = .submit, .index = 1 } }));
+    const submitted = try heard.waitFor(1);
+    try testing.expectEqual(@as(?u32, 1), submitted.index);
+    try testing.expectEqual(.ok, try harness.ask(.{ .overlay_event = .{ .id = id, .kind = .cancel } }));
+    try testing.expectEqual(.cancel, (try heard.waitFor(2)).kind);
+    // A cancel closed it.
+    try testing.expectEqual(.unknown_action, try harness.ask(.{ .overlay_event = .{ .id = id, .kind = .submit } }));
+
+    const second = try harness.agent.openOverlay(.{ .id = 0, .nodes = &picked_nodes }, heard.handler());
+    try testing.expect(second != id);
+    try harness.log.waitFor(.overlay_open, 2);
+    try harness.agent.updateOverlay(second, .{ .id = 0, .nodes = &.{.{ .kind = .text }} });
+    try harness.log.waitFor(.overlay_update, 1);
+    harness.agent.closeOverlay(second);
+    try harness.log.waitFor(.overlay_close, 1);
+    try testing.expectEqual(second, harness.log.events.items[harness.log.events.items.len - 1].overlay_close);
+    try testing.expectEqual(.unknown_action, try harness.ask(.{ .overlay_event = .{ .id = second, .kind = .cancel } }));
+    try testing.expectEqual(@as(usize, 2), heard.events.items.len);
+}
+
+test "an overlay fails closed: without a UI, with widgets that are no tree, and when the UI detaches, it is cancelled" {
+    var heard: Heard = .{};
+    defer heard.deinit();
+    var harness: Harness = undefined;
+    try harness.init(&.{});
+    defer harness.deinit();
+
+    const wrong = try harness.agent.openOverlay(.{ .id = 0, .nodes = &.{ .{ .kind = .column, .children = 2 }, .{ .kind = .text } } }, heard.handler());
+    try testing.expectEqual(wrong, (try heard.waitFor(1)).id);
+    try testing.expectEqual(.cancel, heard.events.items[0].kind);
+
+    const open = try harness.agent.openOverlay(.{ .id = 0, .nodes = &picked_nodes }, heard.handler());
+    try harness.log.waitFor(.overlay_open, 1);
+    try harness.send(.{ .detach = harness.log.sink() });
+    const detached = try heard.waitFor(2);
+    try testing.expectEqual(open, detached.id);
+    try testing.expectEqual(.cancel, detached.kind);
+
+    const alone = try harness.agent.openOverlay(.{ .id = 0, .nodes = &picked_nodes }, heard.handler());
+    const unseen = try heard.waitFor(3);
+    try testing.expectEqual(alone, unseen.id);
+    try testing.expectEqual(.cancel, unseen.kind);
+    try testing.expectEqual(@as(usize, 1), harness.log.count(.overlay_open));
+}
+
+test "pick_model opens a list of the models that can be selected, and picking one selects it" {
+    var harness: Harness = undefined;
+    try harness.initModels(&.{}, &choices, .high);
+    defer harness.deinit();
+
+    try testing.expectEqual(.ok, try harness.ask(.pick_model));
+    try harness.log.waitFor(.overlay_open, 1);
+    const picker = harness.log.events.items[harness.log.events.items.len - 1].overlay_open;
+    try testing.expectEqualStrings("Model", picker.nodes[0].title);
+    const list = picker.nodes[1];
+    try testing.expect(list.filter);
+    try testing.expectEqual(@as(usize, 3), list.items.len);
+    try testing.expectEqualStrings("fake/wide", list.items[list.selected].label);
+    var wanted: ?u32 = null;
+    for (list.items, 0..) |item, index| {
+        if (std.mem.eql(u8, item.label, "fake/narrow")) wanted = @intCast(index);
+    }
+
+    try testing.expectEqual(.ok, try harness.ask(.{ .overlay_event = .{ .id = picker.id, .kind = .submit, .widget = 1, .index = wanted } }));
+    try harness.log.waitFor(.overlay_close, 1);
+    try harness.log.waitFor(.selection, 1);
+    try expectSelection(&harness, "fake/narrow", .medium);
 }
 
 test "a UI that attaches gets the bindings and the actions, and again when they change" {

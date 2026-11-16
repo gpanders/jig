@@ -14,7 +14,7 @@ const Allocator = std.mem.Allocator;
 pub const ui_actions = [_][]const u8{
     "submit",      "newline",     "clear_prompt",    "quit",
     "page_up",     "page_down",   "toggle_expanded", "toggle_thinking",
-    "cycle_model", "cycle_level", "restart",
+    "cycle_model", "cycle_level", "pick_model",      "restart",
 };
 
 pub fn isUiAction(name: []const u8) bool {
@@ -49,6 +49,7 @@ pub const defaults = [_]struct { []const u8, []const u8 }{
     .{ "shift+tab", "toggle_thinking" },
     .{ "ctrl+t", "cycle_level" },
     .{ "ctrl+p", "cycle_model" },
+    .{ "ctrl+l", "pick_model" },
     .{ "ctrl+shift+r", "restart" },
     .{ "alt+x", "bash.stop" },
     .{ "alt+b", "bash.background" },

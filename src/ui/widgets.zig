@@ -3,9 +3,9 @@
 const std = @import("std");
 
 const content = @import("content.zig");
-const models = @import("models.zig");
-const protocol = @import("protocol.zig");
-const provider = @import("provider.zig");
+const models = @import("../models.zig");
+const protocol = @import("../protocol.zig");
+const provider = @import("../provider.zig");
 
 const Allocator = std.mem.Allocator;
 

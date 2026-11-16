@@ -23,8 +23,8 @@ pub const core = struct {
         pub const Kind = enum { err, interrupted, info };
     };
 
-    pub const Block = @import("content.zig").Block;
-    pub const Content = @import("content.zig").Content;
+    pub const Block = @import("ui/content.zig").Block;
+    pub const Content = @import("ui/content.zig").Content;
     pub const Usage = @import("provider.zig").Usage;
 
     /// What one provider request used, and the totals since the core started.
@@ -111,8 +111,9 @@ pub const core = struct {
 
     pub const Level = @import("models.zig").Level;
     pub const Action = @import("tools.zig").Action;
+    pub const Overlay = @import("ui/overlay.zig").Overlay;
     /// An action of the core that can run now.
-    pub const Available = @import("actions.zig").Available;
+    pub const Available = @import("ui/actions.zig").Available;
 
     /// A key and what it does.
     pub const Binding = struct {
@@ -221,6 +222,13 @@ pub const core = struct {
         /// the ones before. Sent after the response to `attach` and when they
         /// change.
         actions: []const Available,
+        /// An overlay opens above the others and gets the focus.
+        overlay_open: Overlay,
+        /// An open overlay has new widgets. The UI keeps what the user did in
+        /// a widget that is still there.
+        overlay_update: Overlay,
+        /// An overlay closes. A UI ignores an id that is not open.
+        overlay_close: u32,
         /// A widget has new content, which takes the place of what it showed.
         /// A UI ignores a widget whose name it does not know.
         widget: Widget,
@@ -269,6 +277,8 @@ pub const core = struct {
                 },
                 .selection => |selection| gpa.free(selection.model),
                 .widget => |widget| widget.deinit(gpa),
+                .overlay_open, .overlay_update => |overlay| overlay.deinit(gpa),
+                .overlay_close => {},
                 .bindings => |bindings| {
                     for (bindings) |binding| {
                         gpa.free(binding.key);
@@ -320,6 +330,10 @@ pub const ui = struct {
             /// The user pressed the key of the binding with this id, whose
             /// action the core runs.
             press: u32,
+            /// The user submitted or cancelled in an overlay. A cancel closes it.
+            overlay_event: @import("ui/overlay.zig").Event,
+            /// Opens the dialog that picks the model.
+            pick_model,
             /// The core's program takes the place of the core, as it is on
             /// disk now, and goes on with the session. The UI sends nothing
             /// until the response. After `ok` no UI is attached.
@@ -329,7 +343,8 @@ pub const ui = struct {
         pub fn deinit(self: Request, gpa: std.mem.Allocator) void {
             switch (self.method) {
                 .submit, .select_model => |text| gpa.free(text),
-                .attach, .detach, .interrupt, .cycle_model, .cycle_level, .restart, .press => {},
+                .overlay_event => |event| event.deinit(gpa),
+                .attach, .detach, .interrupt, .cycle_model, .cycle_level, .restart, .press, .pick_model => {},
             }
         }
     };

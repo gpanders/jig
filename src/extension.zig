@@ -11,9 +11,9 @@ const provider = @import("provider.zig");
 const registry = @import("registry.zig");
 const sandbox = @import("sandbox.zig");
 const tools = @import("tools.zig");
-const widgets = @import("widgets.zig");
-const actions = @import("actions.zig");
-const keys = @import("keys.zig");
+const widgets = @import("ui/widgets.zig");
+const actions = @import("ui/actions.zig");
+const keys = @import("ui/keys.zig");
 const Abort = @import("abort.zig").Abort;
 
 const Allocator = std.mem.Allocator;

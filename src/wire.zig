@@ -43,7 +43,11 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
             try json.objectField("params");
             try json.write(id);
         },
-        .detach, .interrupt, .cycle_model, .cycle_level, .restart => {},
+        .overlay_event => |event| {
+            try json.objectField("params");
+            try json.write(event);
+        },
+        .detach, .interrupt, .cycle_model, .cycle_level, .restart, .pick_model => {},
     }
     try json.endObject();
     try writer.writeByte('\n');
@@ -68,6 +72,8 @@ pub fn readRequest(gpa: Allocator, line: []const u8, channel: protocol.Sink(Mess
         .submit => .{ .submit = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)) },
         .select_model => .{ .select_model = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)) },
         .press => .{ .press = try fromValue(u32, arena, envelope.params) },
+        .overlay_event => .{ .overlay_event = try (try fromValue(@import("ui/overlay.zig").Event, arena, envelope.params)).dupe(gpa) },
+        .pick_model => .pick_model,
         .interrupt => .interrupt,
         .cycle_model => .cycle_model,
         .cycle_level => .cycle_level,
@@ -301,6 +307,15 @@ test "every message is one line and reads back as the same message" {
         .{ .actions = &.{ .{ .name = "bash.stop", .label = "stop" }, .{ .name = "interrupt", .label = "interrupt" } } },
         .{ .actions = &.{} },
         .{ .widget = .{ .name = "footer", .rows = &.{ &.{ block, .{} }, &.{} } } },
+        .{ .overlay_open = .{ .id = 4, .place = .top, .width = .{ .cells = 40 }, .height = .{ .percent = 50 }, .nodes = &.{
+            .{ .kind = .box, .children = 1, .title = "Model" },
+            .{ .kind = .column, .children = 3 },
+            .{ .kind = .text, .text = block },
+            .{ .kind = .list, .items = &.{ .{ .label = "a", .detail = "1" }, .{ .label = tricky } }, .filter = true, .selected = 1 },
+            .{ .kind = .field, .value = "x", .placeholder = "name" },
+        } } },
+        .{ .overlay_update = .{ .id = 4, .nodes = &.{.{ .kind = .text }} } },
+        .{ .overlay_close = 4 },
         .prompt_start,
         .{ .prompts_returned = .{ .count = 2, .text = "one\n\ntwo" } },
         .agent_start,
@@ -331,6 +346,8 @@ test "every request is one line and reads back as the same request, with the cha
         .{ .id = 5, .method = .{ .select_model = "kimi-k2.6" } },
         .{ .id = 6, .method = .cycle_model },
         .{ .id = 7, .method = .{ .press = 4_000_000_000 } },
+        .{ .id = 8, .method = .{ .overlay_event = .{ .id = 4, .kind = .submit, .widget = 2, .index = 1, .text = tricky } } },
+        .{ .id = 10, .method = .pick_model },
         .{ .id = std.math.maxInt(protocol.RequestId), .method = .cycle_level },
     };
     for (requests) |request| {
@@ -349,7 +366,8 @@ test "every request is one line and reads back as the same request, with the cha
             .submit => |text| try testing.expectEqualStrings(request.method.submit, text),
             .select_model => |name| try testing.expectEqualStrings(request.method.select_model, name),
             .press => |id| try testing.expectEqual(@as(u32, 4_000_000_000), id),
-            .interrupt, .cycle_model, .cycle_level, .restart => {},
+            .overlay_event => |event| try testing.expectEqualDeep(request.method.overlay_event, event),
+            .interrupt, .cycle_model, .cycle_level, .restart, .pick_model => {},
         }
     }
 }

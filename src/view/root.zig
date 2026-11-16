@@ -8,6 +8,7 @@ const vxfw = vaxis.vxfw;
 
 const editors = @import("../editor.zig");
 const row_view = @import("row.zig");
+const overlay_view = @import("overlay.zig");
 const prompt_view = @import("prompt.zig");
 const protocol = @import("../protocol.zig");
 const transcript_view = @import("transcript.zig");
@@ -40,6 +41,8 @@ pub const View = struct {
     /// The rows of the footer as the core set them, and in each row its
     /// segments. The footer has one row until the core sets more.
     footer_rows: []const []const protocol.core.Block = &.{},
+    /// The overlays that the core opened, drawn above the rest.
+    overlays: ?*overlay_view.Overlays = null,
     /// The segments of the top and the bottom border of the prompt, as the
     /// core set them.
     borders: [2][]const protocol.core.Block = .{ &.{}, &.{} },
@@ -140,6 +143,7 @@ pub const View = struct {
             });
         }
 
+        if (self.overlays) |set| try children.appendSlice(ctx.arena, try set.draw(ctx, self.widget(), theme, size));
         surface.children = children.items;
         return surface;
     }
@@ -193,7 +197,9 @@ pub const View = struct {
         self.cache.sweep();
         win.clear();
         win.hideCursor();
-        surface.render(win, self.prompt.widget());
+        // An overlay has the focus, and draws its own cursor.
+        const typing = if (self.overlays) |set| set.isEmpty() else true;
+        surface.render(win, if (typing) self.prompt.widget() else self.widget());
         self.last = surface;
     }
 
@@ -252,7 +258,7 @@ fn rowContext(ctx: vxfw.DrawContext, width: u16, height: u16) vxfw.DrawContext {
 }
 
 const Fixture = @import("testing.zig").Fixture;
-const content = @import("../content.zig");
+const content = @import("../ui/content.zig");
 
 const fake_footer: protocol.core.Block = .{
     .text = "fake · /tmp",

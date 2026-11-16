@@ -9,7 +9,7 @@ pub const write = @import("tools/write.zig");
 pub const edit = @import("tools/edit.zig");
 pub const bash = @import("tools/bash.zig");
 pub const schema = @import("tools/schema.zig");
-pub const content = @import("content.zig");
+pub const content = @import("ui/content.zig");
 const Registry = @import("registry.zig").Registry;
 const sandbox = @import("sandbox.zig");
 pub const Jobs = @import("tools/bash/jobs.zig").Jobs;
@@ -89,7 +89,7 @@ pub const Definition = struct {
 /// Something the user can ask a call to do while it runs, such as stop.
 /// An action that a tool offers while a call runs. Its name is the tool's
 /// own; the core puts the name of the tool before it.
-pub const Action = @import("actions.zig").Available;
+pub const Action = @import("ui/actions.zig").Available;
 
 /// Something a model can call.
 pub const Tool = struct {
