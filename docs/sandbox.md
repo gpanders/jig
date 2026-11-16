@@ -21,4 +21,25 @@ jig.sandbox = {
 
 Denying writes to `jig.paths.config` stops the agent from changing your `init.lua`. Leave it out if you want the agent to help with your config, and read what it changes before you restart.
 
+## Commands with their own rules
+
+```lua
+jig.sandbox = {
+  write = { allow = { "." }, deny = { "~/**/.jj" } },
+  commands = {
+    jj = { write = { allow = { "~/**/.jj" } }, env = { allow = { "JJ_EDITOR" } } },
+    curl = "deny",
+    timeout = { "deny", "use the timeout of bash" }, -- the reason goes to the model
+  },
+}
+```
+
+- A command's rules join the base. When two rules are equally long, the command's wins, so `jj` may write `.jj` while nothing else may. A broad rule of a command, such as `"~"`, never lifts a narrower deny of the base, such as `~/.ssh`.
+- The rules hold for the process, not the command line: in `jj log | tee .jj/x`, `jj` gets its rules and `tee` gets the base.
+- What a command starts gets the command's rules too.
+- A command with its own rules runs through a copy of jig placed first on `PATH`. A call by full path, such as `/usr/bin/curl`, skips it.
+- When the sandbox could write a command's program, the command gets no rules of its own, and jig says so.
+
+Allowing writes to `jig.paths.config` or `jig.paths.program` lets the agent change code that runs outside the sandbox the next time jig restarts. Do it when you want jig to change itself, and read the change before you restart.
+
 `examples/lua/sandbox.lua` is a fuller policy to start from.

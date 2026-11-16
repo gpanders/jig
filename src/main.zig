@@ -20,6 +20,7 @@ const context = @import("context.zig");
 const skills = @import("skills.zig");
 const system_prompt = @import("prompt.zig");
 const docs = @import("docs.zig");
+const shims = @import("shims.zig");
 const tui = @import("tui.zig");
 const vaxis = @import("vaxis");
 
@@ -342,6 +343,19 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
 
+    // A shim runs outside the sandbox, so it does the least it can, before
+    // jig reads anything else.
+    var image_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    if (shims.imagePath(&image_buffer)) |image| if (shims.isShim(io, image)) {
+        const shim_arena = init.arena.allocator();
+        const shim_argv = try init.minimal.args.toSlice(shim_arena);
+        const shim_args = try shim_arena.alloc([]const u8, shim_argv.len -| 1);
+        for (shim_args, shim_argv[1..]) |*arg, given| arg.* = given;
+        var err_buffer: [512]u8 = undefined;
+        var err = std.Io.File.stderr().writerStreaming(io, &err_buffer);
+        std.process.exit(shims.run(io, shim_arena, image, shim_args, init.environ_map, &err.interface));
+    };
+
     var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const cwd_length = try std.process.currentPath(io, &cwd_buffer);
     const cwd = cwd_buffer[0..cwd_length];
@@ -513,12 +527,14 @@ pub fn main(init: std.process.Init) !void {
         fail("{s}", .{try explainStart(arena, &loaded, entries, name, err)});
     };
 
-    const limits = try sandboxFor(io, arena, .{
+    var shim_set: ?*shims.Shims = null;
+    defer if (shim_set) |set| set.destroy();
+    const limits = try sandboxFor(io, gpa, arena, .{
         .cwd = cwd,
         .exe = exe,
         .environ = init.environ_map,
         .specs = if (settings.sandbox) |spec| try arena.dupe(sandbox.Spec, &.{spec}) else &.{},
-    }, &notices);
+    }, &notices, &shim_set);
     const context_files = try context.find(io, arena, config_dir, cwd, settings.context);
     const found_skills = try skills.find(io, arena, try skills.expand(arena, init.environ_map, cwd, settings.skills));
     for (found_skills.notices) |text| try notices.append(arena, .{ .kind = .err, .text = text });
@@ -576,7 +592,7 @@ pub fn main(init: std.process.Init) !void {
         .notices = notices.items,
         .cwd = cwd,
         .sandbox = if (limits) |*found| found else null,
-        .environ = if (limits) |*found| try sandbox.environ(arena, init.environ_map, &found.policy) else init.minimal.environ,
+        .environ = if (limits) |*found| try commandEnviron(arena, init.environ_map, &found.policy, if (shim_set) |set| set.bin else null) else init.minimal.environ,
         .system = prompt,
         .session_id = session_id,
         .journal = if (flags.session != .none) &journal else null,
@@ -596,8 +612,9 @@ const SandboxInputs = struct {
 };
 
 /// The limits of the agent, from `init.lua` alone, or null when it set none.
-/// Problems go to `notices`.
-fn sandboxFor(io: std.Io, arena: std.mem.Allocator, inputs: SandboxInputs, notices: *std.ArrayList(protocol.core.Notice)) !?sandbox.Sandbox {
+/// Problems go to `notices`. When commands have their own rules, makes
+/// their shims in `shim_set`.
+fn sandboxFor(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, inputs: SandboxInputs, notices: *std.ArrayList(protocol.core.Notice), shim_set: *?*shims.Shims) !?sandbox.Sandbox {
     if (inputs.specs.len == 0) {
         return null;
     }
@@ -606,13 +623,66 @@ fn sandboxFor(io: std.Io, arena: std.mem.Allocator, inputs: SandboxInputs, notic
         error.OutOfMemory => return error.OutOfMemory,
         error.NoHome => &.{},
     };
-    const policy = try sandbox.build(io, arena, inputs.specs, .{ .cwd = inputs.cwd, .home = inputs.environ.get("HOME"), .closed = closed }, &problems);
+    var places: sandbox.Places = .{ .cwd = inputs.cwd, .home = inputs.environ.get("HOME"), .closed = closed };
+    var commands: []const sandbox.Command = &.{};
+    for (inputs.specs) |spec| commands = try std.mem.concat(arena, sandbox.Command, &.{ commands, spec.commands });
+    const root: ?[]const u8 = if (sandbox.supported and commands.len > 0)
+        try shims.rootPath(io, arena, inputs.environ.get("TMPDIR") orelse "/tmp")
+    else
+        null;
+    if (root) |dir| places.sealed = try arena.dupe([]const u8, &.{dir});
+    var policy = try sandbox.build(io, arena, inputs.specs, places, &problems);
     for (problems.items) |text| try notices.append(arena, .{ .kind = .err, .text = text });
     if (!sandbox.supported) {
         try notices.append(arena, .{ .kind = .info, .text = "this system has no sandbox for commands yet; the limits hold only for read, write and edit" });
         return .{ .policy = policy, .cwd = inputs.cwd };
     }
+    if (root) |dir| {
+        // A command whose program the sandbox can write would give its rights to what is written there.
+        var names: std.ArrayList([]const u8) = .empty;
+        for (commands) |command| {
+            if (command.decision != .deny) {
+                const path = try shims.find(io, arena, inputs.environ.get("PATH") orelse "", command.name, null) orelse continue;
+                const real = sandbox.resolve(io, arena, inputs.cwd, path) catch path;
+                if (policy.allows(.write, path) or policy.allows(.write, real)) {
+                    try notices.append(arena, .{ .kind = .err, .text = try std.fmt.allocPrint(arena, "the sandbox can write {s}, so {s} gets no rules of its own", .{ real, command.name }) });
+                    continue;
+                }
+            }
+            try names.append(arena, command.name);
+        }
+        const base_policy = try arena.create(sandbox.Policy);
+        base_policy.* = policy;
+        const policies = try arena.create(shims.Policies);
+        policies.* = .{
+            .io = io,
+            .base = inputs.specs,
+            .commands = commands,
+            .places = places,
+            .root = dir,
+            .bin = try std.fs.path.join(arena, &.{ dir, "bin" }),
+            .env = inputs.environ,
+            .base_policy = base_policy,
+        };
+        if (shims.Shims.create(gpa, io, dir, inputs.exe, names.items, policies.decider())) |set| {
+            shim_set.* = set;
+            policy.shims = set.bin;
+            policy.hidden_sockets = try arena.dupe([]const u8, &.{dir});
+        } else |err| {
+            try notices.append(arena, .{ .kind = .err, .text = try std.fmt.allocPrint(arena, "the commands of the sandbox get no rules of their own: cannot make their shims in {s}: {t}", .{ dir, err }) });
+        }
+    }
     return .{ .policy = policy, .cwd = inputs.cwd, .launcher = try arena.dupeSentinel(u8, inputs.exe, 0), .profile = try policy.profile(arena) };
+}
+
+/// The environment of commands: the variables that the policy lets through,
+/// with the shims first on PATH.
+fn commandEnviron(arena: std.mem.Allocator, env: *const std.process.Environ.Map, policy: *const sandbox.Policy, bin: ?[]const u8) !std.process.Environ {
+    const dir = bin orelse return sandbox.environ(arena, env, policy);
+    var copy = try env.clone(arena);
+    const path = env.get("PATH") orelse "";
+    try copy.put("PATH", if (path.len == 0) dir else try std.fmt.allocPrint(arena, "{s}:{s}", .{ dir, path }));
+    return sandbox.environ(arena, &copy, policy);
 }
 
 /// Puts the program at the path of this executable in the place of this
@@ -796,6 +866,7 @@ test {
     _ = @import("markdown.zig");
     _ = @import("prompt.zig");
     _ = @import("docs.zig");
+    _ = @import("shims.zig");
     _ = @import("context.zig");
     _ = @import("skills.zig");
     _ = @import("view/markdown.zig");

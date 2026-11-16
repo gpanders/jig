@@ -440,7 +440,7 @@ pub const Host = struct {
                 const index = c.lua_gettop(state);
                 const field = &@field(self.into, name);
                 switch (@TypeOf(field.*)) {
-                    ?sandbox.Spec => field.* = if (kind == c.LUA_TNIL) null else readAt(state, self.arena, index, sandbox.Spec, who),
+                    ?sandbox.Spec => field.* = if (kind == c.LUA_TNIL) null else readSandbox(state, self.arena, index),
                     []const config.ProviderEntry => field.* = if (kind == c.LUA_TNIL) &.{} else readProviders(state, self.arena, index),
                     []const auth.Source => field.* = if (kind == c.LUA_TNIL) &.{} else readSources(state, self.arena, index),
                     []const []const u8 => field.* = readList(state, self.arena, index, kind) orelse
@@ -449,6 +449,77 @@ pub const Host = struct {
                 }
             }
         };
+    }
+
+    /// The sandbox at `index`: its rules, and the commands with their own.
+    fn readSandbox(state: State, arena: Allocator, index: c_int) sandbox.Spec {
+        if (c.lua_type(state, index) != c.LUA_TTABLE) lua.raise(state, "jig.sandbox must be a table", .{});
+        // The rules without `commands`, which is a table by name.
+        c.lua_createtable(state, 0, 4);
+        const rules = c.lua_gettop(state);
+        c.lua_pushnil(state);
+        while (c.lua_next(state, index) != 0) {
+            const commands = c.lua_type(state, -2) == c.LUA_TSTRING and std.mem.eql(u8, lua.string(state, -2).?, "commands");
+            if (commands) {
+                c.lua_settop(state, -2);
+                continue;
+            }
+            c.lua_pushvalue(state, -2);
+            c.lua_rotate(state, -2, 1);
+            c.lua_rawset(state, rules);
+        }
+        var spec = readAt(state, arena, rules, sandbox.Spec, "jig.sandbox");
+        c.lua_settop(state, -2);
+        switch (c.lua_getfield(state, index, "commands")) {
+            c.LUA_TNIL => {},
+            c.LUA_TTABLE => spec.commands = readCommands(state, arena, c.lua_gettop(state)),
+            else => lua.raise(state, "jig.sandbox.commands must be a table of commands by name", .{}),
+        }
+        c.lua_settop(state, -2);
+        return spec;
+    }
+
+    /// The table of commands at `index`, sorted by name.
+    fn readCommands(state: State, arena: Allocator, index: c_int) []const sandbox.Command {
+        var commands: std.ArrayList(sandbox.Command) = .empty;
+        c.lua_pushnil(state);
+        while (c.lua_next(state, index) != 0) : (c.lua_settop(state, -2)) {
+            const name = keyAt(state, arena, -2, "jig.sandbox.commands");
+            if (name.len == 0 or std.mem.indexOfScalar(u8, name, '/') != null) {
+                lua.raise(state, "jig.sandbox.commands: {s} is not the name of a command", .{name});
+            }
+            const who = std.fmt.allocPrint(arena, "jig.sandbox.commands.{s}", .{name}) catch outOfMemory(state);
+            const decision: sandbox.Decision = switch (c.lua_type(state, -1)) {
+                c.LUA_TSTRING => decision: {
+                    const word = lua.string(state, -1).?;
+                    if (std.mem.eql(u8, word, "deny")) break :decision .{ .deny = std.fmt.allocPrint(arena, "the sandbox does not run {s}", .{name}) catch outOfMemory(state) };
+                    lua.raise(state, "{s} must be a table of rules, \"deny\" or {{ \"deny\", reason }}", .{who});
+                },
+                c.LUA_TTABLE => decision: {
+                    if (c.lua_rawgeti(state, -1, 1) == c.LUA_TSTRING and std.mem.eql(u8, lua.string(state, -1).?, "deny")) {
+                        c.lua_settop(state, -2);
+                        const reason = if (c.lua_rawgeti(state, -1, 2) == c.LUA_TSTRING)
+                            arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state)
+                        else
+                            lua.raise(state, "{s}: a deny needs a reason after it", .{who});
+                        c.lua_settop(state, -2);
+                        break :decision .{ .deny = reason };
+                    }
+                    c.lua_settop(state, -2);
+                    if (c.lua_getfield(state, -1, "commands") != c.LUA_TNIL) lua.raise(state, "{s}: a command has no commands of its own", .{who});
+                    c.lua_settop(state, -2);
+                    break :decision .{ .rules = readAt(state, arena, c.lua_absindex(state, -1), sandbox.Spec, who) };
+                },
+                else => lua.raise(state, "{s} must be a table of rules, \"deny\" or {{ \"deny\", reason }}", .{who}),
+            };
+            commands.append(arena, .{ .name = name, .decision = decision }) catch outOfMemory(state);
+        }
+        std.mem.sort(sandbox.Command, commands.items, {}, struct {
+            fn lessThan(_: void, a: sandbox.Command, b: sandbox.Command) bool {
+                return std.mem.order(u8, a.name, b.name) == .lt;
+            }
+        }.lessThan);
+        return commands.items;
     }
 
     /// The table of providers at `index`, in no order.
@@ -3080,6 +3151,56 @@ test "the settings on jig start with the defaults that the core gives, and the c
     try testing.expectEqualStrings("# Project\n\nKeep it small.", read.prompt[0]);
     try testing.expectEqualStrings("Answer in English.", read.prompt[1]);
     try testing.expectEqual(0, t.host.notices.items.len);
+}
+
+test "jig.sandbox.commands gives each command its rules or a deny with a reason, sorted by name" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.loadClean(
+        \\jig.sandbox = {
+        \\  write = { allow = { "." } },
+        \\  commands = {
+        \\    jj = { write = { allow = { "~/**/.jj" } }, env = { allow = { "JJ_EDITOR" } } },
+        \\    curl = "deny",
+        \\    timeout = { "deny", "use the timeout of bash" },
+        \\  },
+        \\}
+    );
+    const read = try t.host.readSettings(t.dir.arena(), .{});
+    const spec = read.sandbox.?;
+    try testing.expectEqualStrings(".", spec.write.allow[0]);
+    const commands = spec.commands;
+    try testing.expectEqual(@as(usize, 3), commands.len);
+    try testing.expectEqualStrings("curl", commands[0].name);
+    try testing.expectEqualStrings("the sandbox does not run curl", commands[0].decision.deny);
+    try testing.expectEqualStrings("jj", commands[1].name);
+    try testing.expectEqualStrings("~/**/.jj", commands[1].decision.rules.write.allow[0]);
+    try testing.expectEqualStrings("JJ_EDITOR", commands[1].decision.rules.env.allow[0]);
+    try testing.expectEqualStrings("use the timeout of bash", commands[2].decision.deny);
+}
+
+test "a command of the sandbox that jig cannot read gives a notice, and the sandbox has no rules" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const wrong = [_]struct { []const u8, []const u8 }{
+        .{ "jig.sandbox = { commands = { jj = 3 } }", "jig.sandbox.commands.jj must be a table of rules, \"deny\" or { \"deny\", reason }" },
+        .{ "jig.sandbox = { commands = { jj = \"host\" } }", "jig.sandbox.commands.jj must be a table of rules, \"deny\" or { \"deny\", reason }" },
+        .{ "jig.sandbox = { commands = { jj = { \"deny\" } } }", "jig.sandbox.commands.jj: a deny needs a reason after it" },
+        .{ "jig.sandbox = { commands = { [\"/bin/jj\"] = \"deny\" } }", "jig.sandbox.commands: /bin/jj is not the name of a command" },
+        .{ "jig.sandbox = { commands = \"jj\" }", "jig.sandbox.commands must be a table of commands by name" },
+        .{ "jig.sandbox = { commands = { jj = { commands = { git = \"deny\" } } } }", "jig.sandbox.commands.jj: a command has no commands of its own" },
+    };
+    for (wrong) |case| {
+        try t.loadClean(case[0]);
+        const read = try t.host.readSettings(t.dir.arena(), .{});
+        try testing.expectEqual(@as(usize, 0), read.sandbox.?.commands.len);
+        if (std.mem.indexOf(u8, t.lastNotice(), case[1]) == null) {
+            std.debug.print("got: {s}\n", .{t.lastNotice()});
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
 test "a setting that the core cannot read gives a notice and its default, and a sandbox that it cannot read has no rules" {

@@ -15,7 +15,12 @@ pub const Rule = struct {
     /// An absolute path pattern with its fixed part resolved.
     pattern: []const u8,
     effect: Effect,
+    /// Of two rules with fixed parts of the same length, the higher rank
+    /// wins: the rules of a command over the base, and jig's own over both.
+    rank: Rank = .base,
 };
+
+pub const Rank = enum(u2) { base, command, fixed };
 
 /// What the user asks for, before the paths are made absolute.
 pub const Spec = struct {
@@ -23,6 +28,9 @@ pub const Spec = struct {
     write: Lists = .{},
     network: ?Network = null,
     env: Env = .{},
+    /// What each named command gets in place of the base. Only the base
+    /// spec of a sandbox has them.
+    commands: []const Command = &.{},
 
     pub const Lists = struct {
         allow: []const []const u8 = &.{},
@@ -35,6 +43,19 @@ pub const Spec = struct {
     };
 };
 
+/// A command that runs through a shim, and what it gets.
+pub const Command = struct {
+    name: []const u8,
+    decision: Decision,
+};
+
+pub const Decision = union(enum) {
+    /// The base with these rules joined in.
+    rules: Spec,
+    /// Does not run, and the reason goes to the caller.
+    deny: []const u8,
+};
+
 /// Where the relative and the `~` patterns start.
 pub const Places = struct {
     cwd: []const u8,
@@ -42,6 +63,8 @@ pub const Places = struct {
     /// Absolute paths that commands may not read or write, such as the
     /// credential file of jig.
     closed: []const []const u8 = &.{},
+    /// Absolute paths that commands may read but not write.
+    sealed: []const []const u8 = &.{},
 };
 
 pub const Policy = struct {
@@ -51,6 +74,10 @@ pub const Policy = struct {
     network: Network = .open,
     /// The names of the variables that a command gets, with `*`.
     env: []const []const u8 = &.{},
+    /// A directory whose programs start outside the sandbox: the shims.
+    shims: ?[]const u8 = null,
+    /// Directories of sockets that no process in the sandbox may connect to.
+    hidden_sockets: []const []const u8 = &.{},
 
     /// Whether the policy allows `access` to the resolved path `path`.
     pub fn allows(self: *const Policy, access: Access, path: []const u8) bool {
@@ -102,6 +129,16 @@ pub const Policy = struct {
         }
         if (self.network == .none) {
             try out.appendSlice(arena, "(deny network*)\n");
+        }
+        for (self.hidden_sockets) |dir| {
+            try out.appendSlice(arena, "(deny network-outbound (remote unix-socket (subpath ");
+            try quote(arena, &out, dir);
+            try out.appendSlice(arena, ")))\n");
+        }
+        if (self.shims) |dir| {
+            try out.appendSlice(arena, "(allow process-exec (with no-sandbox) (subpath ");
+            try quote(arena, &out, dir);
+            try out.appendSlice(arena, "))\n");
         }
         return out.toOwnedSliceSentinel(arena, 0);
     }
@@ -231,18 +268,40 @@ pub fn build(
     places: Places,
     problems: *std.ArrayList([]const u8),
 ) Allocator.Error!Policy {
+    return buildFor(io, arena, specs, null, places, problems);
+}
+
+/// Like `build`, with the rules of one command after the base `specs`. Of
+/// two rules with fixed parts of the same length, the command's wins.
+pub fn buildFor(
+    io: Io,
+    arena: Allocator,
+    specs: []const Spec,
+    command: ?Spec,
+    places: Places,
+    problems: *std.ArrayList([]const u8),
+) Allocator.Error!Policy {
     var read: std.ArrayList(Rule) = .empty;
     var write: std.ArrayList(Rule) = .empty;
     var env: std.ArrayList([]const u8) = .empty;
     var network: Network = .open;
     // A deny of the whole path wins over every allow: a wider one has a
-    // shorter fixed part, and an equal one loses the tie.
+    // shorter fixed part, and an equal one has a lower rank.
     const closed: Spec = .{ .read = .{ .deny = places.closed }, .write = .{ .deny = places.closed } };
-    for ([_][]const Spec{ &.{essential}, specs, &.{closed} }) |list| for (list) |spec| {
-        try addRules(io, arena, &read, spec.read.allow, .allow, places, problems);
-        try addRules(io, arena, &read, spec.read.deny, .deny, places, problems);
-        try addRules(io, arena, &write, spec.write.allow, .allow, places, problems);
-        try addRules(io, arena, &write, spec.write.deny, .deny, places, problems);
+    const sealed: Spec = .{ .write = .{ .deny = places.sealed } };
+    const own: []const Spec = if (command) |spec| &.{spec} else &.{};
+    const layers = [_]struct { []const Spec, Rank }{
+        .{ &.{essential}, .base },
+        .{ specs, .base },
+        .{ own, .command },
+        .{ &.{ closed, sealed }, .fixed },
+    };
+    for (layers) |layer| for (layer[0]) |spec| {
+        const rank = layer[1];
+        try addRules(io, arena, &read, spec.read.allow, .allow, rank, places, problems);
+        try addRules(io, arena, &read, spec.read.deny, .deny, rank, places, problems);
+        try addRules(io, arena, &write, spec.write.allow, .allow, rank, places, problems);
+        try addRules(io, arena, &write, spec.write.deny, .deny, rank, places, problems);
         try env.appendSlice(arena, spec.env.allow);
         network = spec.network orelse network;
     };
@@ -257,6 +316,7 @@ fn addRules(
     rules: *std.ArrayList(Rule),
     patterns: []const []const u8,
     effect: Effect,
+    rank: Rank,
     places: Places,
     problems: *std.ArrayList([]const u8),
 ) Allocator.Error!void {
@@ -274,7 +334,7 @@ fn addRules(
                 continue;
             },
         };
-        try rules.append(arena, .{ .pattern = pattern, .effect = effect });
+        try rules.append(arena, .{ .pattern = pattern, .effect = effect, .rank = rank });
     }
 }
 
@@ -290,6 +350,9 @@ fn weaker(_: void, a: Rule, b: Rule) bool {
     const b_fixed = fixedLength(b.pattern);
     if (a_fixed != b_fixed) {
         return a_fixed < b_fixed;
+    }
+    if (a.rank != b.rank) {
+        return @backingInt(a.rank) < @backingInt(b.rank);
     }
     return a.effect == .allow and b.effect == .deny;
 }
@@ -582,6 +645,39 @@ test "the rule with the longer fixed part wins, and a deny wins over an allow of
         try testing.expect(!policy.allows(.write, "/etc/hosts"));
     }
     try testing.expectEqual(0, fixture.problems.items.len);
+}
+
+test "the rules of a command win a tie with the base, a broad grant never lifts a narrower deny, and jig's own rules win over both" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const home = try fixture.path("home");
+    const base: Spec = .{ .write = .{ .allow = &.{"."}, .deny = &.{ "~/**/.jj", "~/.ssh" } } };
+    const jj: Spec = .{ .write = .{ .allow = &.{ "~/**/.jj", "~" } } };
+    const sealed = try fixture.path("shims");
+    const policy = try buildFor(testing.io, fixture.arena(), &.{base}, jj, .{ .cwd = fixture.root, .home = home, .sealed = &.{sealed} }, &fixture.problems);
+
+    try testing.expect(policy.allows(.write, try std.fs.path.join(fixture.arena(), &.{ home, "repo/.jj/store" })));
+    try testing.expect(!policy.allows(.write, try std.fs.path.join(fixture.arena(), &.{ home, ".ssh/id" })));
+    try testing.expect(policy.allows(.write, try std.fs.path.join(fixture.arena(), &.{ home, "notes" })));
+    try testing.expect(!policy.allows(.write, try std.fs.path.join(fixture.arena(), &.{ sealed, "bin/jj" })));
+    try testing.expect(policy.allows(.read, try std.fs.path.join(fixture.arena(), &.{ sealed, "bin/jj" })));
+
+    // Without the command the base holds.
+    const plain = try build(testing.io, fixture.arena(), &.{base}, .{ .cwd = fixture.root, .home = home }, &fixture.problems);
+    try testing.expect(!plain.allows(.write, try std.fs.path.join(fixture.arena(), &.{ home, "repo/.jj/store" })));
+}
+
+test "the profile lets the shims start outside the sandbox and keeps the sandbox from the hidden sockets" {
+    const policy: Policy = .{ .shims = "/run/jig/1/bin", .hidden_sockets = &.{"/run/jig/1"} };
+    const profile = try policy.profile(testing.allocator);
+    defer testing.allocator.free(profile);
+    try testing.expect(std.mem.indexOf(u8, profile, "(allow process-exec (with no-sandbox) (subpath \"/run/jig/1/bin\"))") != null);
+    try testing.expect(std.mem.indexOf(u8, profile, "(deny network-outbound (remote unix-socket (subpath \"/run/jig/1\")))") != null);
+    const plain: Policy = .{};
+    const without = try plain.profile(testing.allocator);
+    defer testing.allocator.free(without);
+    try testing.expect(std.mem.indexOf(u8, without, "no-sandbox") == null);
 }
 
 test "a read rule denies a path and a narrower rule opens a part of it" {

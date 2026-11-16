@@ -4,6 +4,7 @@
 const std = @import("std");
 
 const protocol = @import("protocol.zig");
+const sandbox = @import("sandbox.zig");
 const remote = @import("remote.zig");
 const Request = protocol.ui.Request;
 const Message = protocol.core.Message;
@@ -619,6 +620,64 @@ test "the built jig sends its footer to a UI, and a jig.ui.footer of init.lua ad
             try testing.expectEqualStrings("fake/fake same", footer.rows[2][1].text);
         }
     }
+}
+
+test "the built jig gives a command its own rules through a shim, denies one with a reason, and leaves the rest to the base" {
+    if (!sandbox.supported) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    const exe = try builtJig();
+    defer testing.allocator.free(exe);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "jig");
+    try tmp.dir.createDirPath(io, "work/guarded");
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try arena.dupe(u8, buffer[0..try tmp.dir.realPath(io, &buffer)]);
+    const work = try std.fs.path.join(arena, &.{ root, "work" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data = try std.fmt.allocPrint(arena,
+        \\jig.model = "fake"
+        \\jig.sandbox = {{
+        \\  write = {{ allow = {{ "{0s}" }}, deny = {{ "{0s}/guarded" }} }},
+        \\  commands = {{
+        \\    touch = {{ write = {{ allow = {{ "{0s}/guarded" }} }} }},
+        \\    mkdir = {{ "deny", "use the write tool" }},
+        \\  }},
+        \\}}
+    , .{work}) });
+    var environ = try testing.environ.createMap(arena);
+    try environ.put("XDG_CONFIG_HOME", root);
+
+    var messages: Messages = .{ .skip = helpers.isState };
+    defer messages.deinit();
+    var ending: Ending = .{};
+    defer ending.deinit();
+    const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session" }, &environ, messages.sink(), ending.sink());
+    defer child.stop();
+    const core = child.sink();
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
+    const script = try std.fmt.allocPrint(arena,
+        \\$ touch {0s}/guarded/a; echo touch=$?; mkdir {0s}/new; echo mkdir=$?; printf x | tee {0s}/guarded/b > /dev/null; echo tee=$?
+    , .{work});
+    try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, script) } }));
+    try messages.waitFor(.agent_end, 1);
+    messages.collect();
+
+    const output = for (messages.events.items) |event| switch (event) {
+        .tool_result => |result| break result.expanded.text,
+        else => {},
+    } else return error.TestUnexpectedResult;
+    errdefer std.debug.print("the command printed:\n{s}\n", .{output});
+    try testing.expect(std.mem.indexOf(u8, output, "touch=0") != null);
+    try tmp.dir.access(io, "work/guarded/a", .{});
+    try testing.expect(std.mem.indexOf(u8, output, "jig: use the write tool") != null);
+    try testing.expect(std.mem.indexOf(u8, output, "mkdir=1") != null);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "work/new", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "work/guarded/b", .{}));
+    try testing.expect(std.mem.indexOf(u8, output, "tee=1") != null);
 }
 
 test "the built jig holds the tools to the sandbox policy of init.lua and tells the model about it" {

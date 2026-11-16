@@ -33,7 +33,29 @@ pub fn build(b: *std.Build) void {
     root_module.linkLibrary(lua_library);
 
     const exe = b.addExecutable(.{ .name = "jig", .root_module = root_module });
-    b.installArtifact(exe);
+    // A copy of jig runs outside the sandbox as a shim, so dyld must not load
+    // what a sandboxed caller names in DYLD_* variables: the hardened runtime.
+    if (b.graph.host.result.os.tag.isDarwin() and target.result.os.tag.isDarwin()) {
+        const files = b.addWriteFiles();
+        const entitlements = files.add("entitlements.plist", if (optimize == .debug)
+            \\<?xml version="1.0" encoding="UTF-8"?>
+            \\<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+            \\<plist version="1.0"><dict><key>com.apple.security.get-task-allow</key><true/></dict></plist>
+            \\
+        else
+            \\<?xml version="1.0" encoding="UTF-8"?>
+            \\<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+            \\<plist version="1.0"><dict/></plist>
+            \\
+        );
+        const sign = b.addSystemCommand(&.{ "/bin/sh", "-c", "cp \"$1\" \"$3\" && out=$(/usr/bin/codesign --force --sign - --options runtime --entitlements \"$2\" \"$3\" 2>&1) || { echo \"$out\" >&2; exit 1; }", "sign" });
+        sign.addFileArg(exe.getEmittedBin());
+        sign.addFileArg(entitlements);
+        const signed = sign.addOutputFileArg("jig");
+        b.getInstallStep().dependOn(&b.addInstallBinFile(signed, "jig").step);
+    } else {
+        b.installArtifact(exe);
+    }
     // For the Lua language server, which reads init.lua with these definitions.
     b.installFile("src/jig.lua", "share/jig/types/jig.lua");
     // The docs that jig names in its system prompt and that `jig docs` searches.

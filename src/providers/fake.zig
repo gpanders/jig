@@ -43,6 +43,9 @@ pub const Fake = struct {
         if (std.mem.eql(u8, prompt, "slow")) {
             return self.slow(out, abort);
         }
+        if (std.mem.startsWith(u8, prompt, "$ ")) {
+            return self.command(out, prompt["$ ".len..]);
+        }
 
         out.textDelta(prompt);
         return .stop;
@@ -86,6 +89,14 @@ pub const Fake = struct {
         var buffer: [std.fs.max_path_bytes + 256]u8 = undefined;
         const args = std.fmt.bufPrint(&buffer, "{f}", .{std.json.fmt(.{ .command = "sleep 60", .timeout = 120, .cwd = self.cwd }, .{})}) catch return error.Provider;
         out.toolCall(.{ .id = "call-sleep", .name = "bash", .args_json = args });
+        return .tool_calls;
+    }
+
+    /// Runs `text` with bash in `cwd`.
+    fn command(self: *Fake, out: provider.StreamSink, text: []const u8) provider.StreamError!provider.Finish {
+        var buffer: [16 * 1024]u8 = undefined;
+        const args = std.fmt.bufPrint(&buffer, "{f}", .{std.json.fmt(.{ .command = text, .timeout = 60, .cwd = self.cwd }, .{})}) catch return error.Provider;
+        out.toolCall(.{ .id = "call-command", .name = "bash", .args_json = args });
         return .tool_calls;
     }
 
