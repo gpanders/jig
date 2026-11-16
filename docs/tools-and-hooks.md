@@ -1,0 +1,118 @@
+# Tools and hooks
+
+## A tool
+
+```lua
+jig.tool {
+  name = "now",
+  description = "The local date and time.",
+  execute = function()
+    return os.date("%Y-%m-%dT%H:%M:%S")
+  end,
+}
+```
+
+The model sees `description`. What `execute` returns is what the model reads. An error becomes a failed result, and the model reads the message.
+
+## Arguments
+
+`parameters` is a JSON schema. `execute` gets the arguments as a table.
+
+```lua
+jig.tool {
+  name = "greet",
+  description = "Say hello to someone.",
+  parameters = {
+    type = "object",
+    properties = { name = { type = "string" } },
+    required = { "name" },
+  },
+  execute = function(args)
+    return "hello, " .. args.name
+  end,
+}
+```
+
+## How a call looks
+
+```lua
+render_call = function(args, ctx) return args.name end,        -- after the tool's name
+render_result = function(text) return "greeted", text end,     -- a summary, then the full text
+```
+
+## Guidelines for the model
+
+`prompt` is Markdown that goes in the system prompt while the tool exists.
+
+```lua
+prompt = "Use `greet` only when the user asks you to say hello.",
+```
+
+## Replace a built-in tool
+
+A tool with the name of an earlier one takes its place. `ctx.previous` runs the old one.
+
+```lua
+jig.tool {
+  name = "bash",
+  description = "Run a shell command.",
+  parameters = { type = "object", properties = { command = { type = "string" } }, required = { "command" } },
+  execute = function(args, ctx)
+    if args.command:find("sudo") then error("no sudo", 0) end
+    return ctx.previous.execute(args)
+  end,
+}
+```
+
+## Hooks
+
+```lua
+-- Refuse a command before it runs. A string you return is why.
+jig.on("tool_call", function(call)
+  if call.name == "bash" and call.args.command:find("git push") then
+    return "pushing is for the user"
+  end
+end)
+
+-- Ask before every write.
+jig.on("tool_call", function(call)
+  if call.name ~= "write" then return end
+  return jig.ui.confirm("Write " .. call.args.path .. "?", function(yes)
+    if not yes then return "the user said no" end
+  end)
+end)
+
+-- Change a result before the model reads it.
+jig.on("tool_result", function(call, result)
+  return (result.text:gsub("sk%-%w+", "[key]"))
+end)
+
+-- Add to one request without changing the conversation.
+jig.on("before_request", function(prompt)
+  return { system = prompt.system .. "\n\nToday is " .. os.date("%A") .. "." }
+end)
+
+-- Run when a prompt ends.
+jig.on("run_end", function()
+  jig.notify("done")
+end)
+```
+
+Hooks run in the order you add them. A hook that fails shows a notice and changes nothing.
+
+## Show a line to the user
+
+```lua
+jig.notify("tests passed")
+jig.notify("tests failed", "error")
+```
+
+## JSON
+
+```lua
+local text = jig.json.encode({ a = 1 })
+local value = jig.json.decode('{"a":1}')
+local empty = jig.json.encode(jig.json.array())   -- []
+```
+
+More in `examples/lua/tools` and `examples/lua/hooks`.

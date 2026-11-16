@@ -256,6 +256,8 @@ pub const Host = struct {
         sessions: ?[]const u8 = null,
         /// The jig program.
         program: ?[]const u8 = null,
+        /// The docs of jig.
+        docs: ?[]const u8 = null,
     };
 
     /// Sets `jig.paths`, so that Lua code can name the places of jig.

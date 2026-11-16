@@ -778,6 +778,55 @@ test "the built jig has no sandbox unless init.lua turns it on, and its prompt h
     try testing.expectEqualStrings("none", told.?);
 }
 
+test "the built jig names its installed docs in the prompt and in jig.paths.docs, and jig docs searches them" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    const exe = try builtJig();
+    defer testing.allocator.free(exe);
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buffer[0..try std.Io.Dir.cwd().realPathFile(io, "zig-out/share/jig/doc", &buffer)];
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "jig");
+    try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
+        \\jig.model = "fake"
+        \\jig.on("before_request", function(prompt)
+        \\  local section = jig.paths.docs .. ": start with index.md"
+        \\  jig.notify(prompt.system:find(section, 1, true) and "docs" or "no docs")
+        \\end)
+    });
+    var config_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var environ = try testing.environ.createMap(arena);
+    try environ.put("XDG_CONFIG_HOME", config_buffer[0..try tmp.dir.realPath(io, &config_buffer)]);
+
+    var messages: Messages = .{ .skip = helpers.isState };
+    defer messages.deinit();
+    var ending: Ending = .{};
+    defer ending.deinit();
+    const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session" }, &environ, messages.sink(), ending.sink());
+    defer child.stop();
+    try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
+    try testing.expect(child.sink().send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
+    try messages.waitFor(.agent_end, 1);
+    messages.collect();
+    var told: ?[]const u8 = null;
+    for (messages.events.items) |event| switch (event) {
+        .notice => |notice| if (std.mem.endsWith(u8, notice.text, "docs")) {
+            told = notice.text;
+        },
+        else => {},
+    };
+    try testing.expectEqualStrings("docs", told.?);
+
+    const run = try std.process.run(arena, io, .{ .argv = &.{ exe, "docs" } });
+    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{s}\n", .{root}), run.stdout);
+    const found = try std.process.run(arena, io, .{ .argv = &.{ exe, "docs", "jig docs" } });
+    try testing.expect(std.mem.indexOf(u8, found.stdout, "index.md:") != null);
+}
+
 test "the built jig puts the context files and the skills in the prompt, and tells the user of a skill in two places" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

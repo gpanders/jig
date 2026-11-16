@@ -161,7 +161,8 @@ jig.model = ""
 jig.thinking = "medium"
 
 ---Sections of the system prompt in Markdown, in order, after the guidelines
----of the tools.
+---of the tools. Starts with one that tells the model where the docs of jig
+---are, when they are installed.
 ---@type string[]
 jig.prompt = {}
 
@@ -351,6 +352,7 @@ function jig.bindings() end
 ---@field config? string The config directory, with init.lua.
 ---@field sessions? string The directory of the session files.
 ---@field program? string The jig program.
+---@field docs? string The docs of jig.
 
 ---The places of jig, for sandbox rules that keep the agent out of them.
 ---@type jig.Paths

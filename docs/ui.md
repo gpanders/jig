@@ -1,0 +1,88 @@
+# The UI
+
+## Text with a look
+
+A segment is a string, or a list of spans. A span is a string, or `{ "text", attrs }`:
+
+```lua
+"plain"
+{ "warning", { role = "warning", bold = true } }
+{ "↑12k ", { "95%", { role = "error" } } }
+```
+
+Roles: `normal`, `muted`, `accent`, `added`, `removed`, `warning`, `error`. The UI picks the colors.
+
+## The footer
+
+`jig.ui.footer(ctx)` returns rows, and each row is a list of segments. The UI spreads a row's segments over the width: two segments sit at the left and the right edge.
+
+```lua
+local footer = jig.ui.footer
+function jig.ui.footer(ctx)
+  local rows = footer(ctx)
+  table.insert(rows, { "", string.format("%d tokens out", ctx.usage.output) })
+  return rows
+end
+```
+
+`ctx` has `model`, `thinking`, `cwd`, `working` (a run goes on), `usage` (as `jig.usage()` gives) and `actions` (as `jig.actions` has them). jig calls the function when one of these changes, so it must not depend on anything else.
+
+## The editor borders
+
+`jig.ui.editor(ctx)` returns `{ top = segments, bottom = segments }`. The UI fills each border with `─`. Text brings its own spaces.
+
+```lua
+local editor = jig.ui.editor
+function jig.ui.editor(ctx)
+  local borders = editor(ctx)
+  if ctx.working then borders.top[1] = " " .. jig.ui.spinner() .. " Thinking " end
+  borders.bottom = { "", " " .. ctx.model .. " " }
+  return borders
+end
+```
+
+`jig.ui.spinner()` is a span that the UI animates. `..` joins it with text.
+
+## Dialogs
+
+```lua
+jig.ui.select({ "small", "large" }, { title = "Size" }, function(value)
+  if value then jig.notify("picked " .. value) end
+end)
+
+jig.ui.confirm("Delete the build folder?", function(yes) end)
+
+jig.ui.ask("Branch name", { value = "fix-" }, function(text) end)
+```
+
+Esc cancels a dialog, and the function gets nil (`false` for `confirm`). With no UI, a dialog is cancelled at once.
+
+A `tool_call` hook can return a dialog. The call waits for the answer, and what the function returns is the hook's answer. See [Tools and hooks](tools-and-hooks.md).
+
+## Your own overlay
+
+```lua
+local overlay = jig.ui.open(
+  jig.ui.box{ title = "Deploy",
+    jig.ui.column{
+      "Pick a target and a note.",
+      jig.ui.list{ items = { "staging", { label = "production", detail = "careful", value = "prod" } }, filter = true },
+      jig.ui.field{ placeholder = "note" },
+    },
+  },
+  {
+    place = "center",   -- or "top", "bottom"
+    width = "60%",      -- or a number of cells
+    on = function(event)
+      if event.kind == "submit" then
+        jig.notify(tostring(event.value))   -- the item's value, or the field's text
+        event.overlay:close()
+      end
+    end,
+  }
+)
+```
+
+Widgets: `list` (pick an item; `filter = true` filters as you type), `field` (one line of text), `column`, `row`, `box`. Any other child is text. Tab moves between a list and a field.
+
+`on` gets `{ kind = "submit" or "cancel", value, widget, overlay }`. Esc sends `cancel` and closes the overlay. `overlay:update(tree)` changes what it shows; `overlay:close()` closes it.

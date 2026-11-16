@@ -36,6 +36,9 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe);
     // For the Lua language server, which reads init.lua with these definitions.
     b.installFile("src/jig.lua", "share/jig/types/jig.lua");
+    // The docs that jig names in its system prompt and that `jig docs` searches.
+    b.installDirectory(.{ .source_dir = b.path("docs"), .install_dir = .prefix, .install_subdir = "share/jig/doc" });
+    b.installDirectory(.{ .source_dir = b.path("examples"), .install_dir = .prefix, .install_subdir = "share/jig/doc/examples" });
 
     const run = b.addRunArtifact(exe);
     run.step.dependOn(b.getInstallStep());
@@ -49,7 +52,22 @@ pub fn build(b: *std.Build) void {
     run_tests.step.dependOn(b.getInstallStep());
     run_tests.setCwd(b.path("."));
     run_tests.setEnvironmentVariable("JIG_EXE", "zig-out/bin/jig");
+    // Tests read the docs and the examples, so a change to them runs the tests again.
+    for ([_][]const u8{ "docs", "examples" }) |dir| addFileInputs(b, run_tests, dir);
     test_step.dependOn(&run_tests.step);
+}
+
+/// Makes every file below `dir` an input of `run`.
+fn addFileInputs(b: *std.Build, run: *std.Build.Step.Run, dir: []const u8) void {
+    const io = b.graph.io;
+    var root = b.root.root_dir.handle.openDir(io, b.pathJoin(&.{ b.root.sub_path, dir }), .{ .iterate = true }) catch return;
+    defer root.close(io);
+    var walker = root.walk(b.allocator) catch @panic("out of memory");
+    defer walker.deinit();
+    while (walker.next(io) catch null) |entry| {
+        if (entry.kind != .file) continue;
+        run.addFileInput(b.path(b.pathJoin(&.{ dir, entry.path })));
+    }
 }
 
 /// The Lua library without the `lua` and `luac` programs.

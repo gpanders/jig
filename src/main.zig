@@ -19,6 +19,7 @@ const sandbox = @import("sandbox.zig");
 const context = @import("context.zig");
 const skills = @import("skills.zig");
 const system_prompt = @import("prompt.zig");
+const docs = @import("docs.zig");
 const tui = @import("tui.zig");
 const vaxis = @import("vaxis");
 
@@ -54,6 +55,18 @@ fn authCommand(io: std.Io, arena: std.mem.Allocator, env: *const std.process.Env
     const hidden = hideInput(io);
     defer if (hidden) |saved| showInput(saved);
     return auth.command(io, arena, path, args, &in.interface, &out.interface);
+}
+
+fn docsCommand(io: std.Io, arena: std.mem.Allocator, args: []const []const u8) !u8 {
+    var out_buffer: [4096]u8 = undefined;
+    var out = std.Io.File.stdout().writerStreaming(io, &out_buffer);
+    defer out.interface.flush() catch {};
+    var err_buffer: [256]u8 = undefined;
+    var err = std.Io.File.stderr().writerStreaming(io, &err_buffer);
+    defer err.interface.flush() catch {};
+    var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const exe = exe_buffer[0..try std.process.executablePath(io, &exe_buffer)];
+    return docs.command(io, arena, try docs.dir(io, arena, exe), args, &out.interface, &err.interface);
 }
 
 const Echo = if (builtin.os.tag == .windows) void else std.posix.termios;
@@ -340,6 +353,9 @@ pub fn main(init: std.process.Init) !void {
     if (args.len > 1 and std.mem.eql(u8, args[1], "auth")) {
         std.process.exit(try authCommand(io, arena, init.environ_map, args[2..]));
     }
+    if (args.len > 1 and std.mem.eql(u8, args[1], "docs")) {
+        std.process.exit(try docsCommand(io, arena, args[2..]));
+    }
     if (std.mem.eql(u8, std.fs.path.basename(args[0]), sandbox.launcher_name)) {
         var detail: []const u8 = "";
         const failure = sandbox.launch(io, arena, args[1..], &detail);
@@ -386,8 +402,10 @@ pub fn main(init: std.process.Init) !void {
     var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const exe = exe_buffer[0..try std.process.executablePath(io, &exe_buffer)];
 
+    const docs_dir = try docs.dir(io, arena, exe);
     // The settings on `jig` before `init.lua` changes them, and all there is without one.
     const defaults: extension.Host.Settings = .{
+        .prompt = if (docs_dir) |path| try arena.dupe([]const u8, &.{try docs.section(arena, path)}) else &.{},
         .context = &context.default_names,
         .skills = try skills.defaults(arena, init.environ_map, config_dir),
         .providers = config.builtin_providers,
@@ -415,6 +433,7 @@ pub fn main(init: std.process.Init) !void {
                 error.NoHome => null,
             },
             .program = exe,
+            .docs = docs_dir,
         });
         try lua_host.setSettings(defaults);
         try lua_host.loadSource(source, "@init.lua");
@@ -776,6 +795,7 @@ test {
     _ = @import("transcript.zig");
     _ = @import("markdown.zig");
     _ = @import("prompt.zig");
+    _ = @import("docs.zig");
     _ = @import("context.zig");
     _ = @import("skills.zig");
     _ = @import("view/markdown.zig");
