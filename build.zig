@@ -16,7 +16,7 @@ pub fn build(b: *std.Build) void {
     const lua = b.dependency("lua", .{});
     const lua_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
     lua_module.addCSourceFiles(.{
-        .root = lua.path("lua-5.5.1/src"),
+        .root = lua.path("src"),
         .files = &lua_sources,
         // No LUA_USE_DLOPEN: jig does not load C modules.
         .flags = &.{ "-std=c99", "-DLUA_USE_POSIX" },
@@ -28,7 +28,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    lua_headers.addIncludePath(lua.path("lua-5.5.1/src"));
+    lua_headers.addIncludePath(lua.path("src"));
     root_module.addImport("lua_c", lua_headers.createModule());
     root_module.linkLibrary(lua_library);
 
