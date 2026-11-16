@@ -54,7 +54,7 @@ pub const ProviderEntry = struct {
 pub const builtin_providers: []const ProviderEntry = @import("providers.zon");
 
 /// The model that a new session starts with, without an `init.lua`.
-pub const builtin_model = "workers_ai/deepseek-v4.1-flash";
+pub const builtin_model = "workers-ai/deepseek-v4.1-flash";
 
 /// Where the token of a provider comes from. Not part of a provider, so
 /// that a config of providers holds no secret.
@@ -66,7 +66,7 @@ pub const Token = struct {
 
 /// The tokens of the built-in providers. A provider without one sends none.
 pub const builtin_tokens = [_]Token{
-    .{ .provider = "workers_ai", .value = "${CLOUDFLARE_API_TOKEN}" },
+    .{ .provider = "workers-ai", .value = "${CLOUDFLARE_API_TOKEN}" },
 };
 
 /// What the config is built from.
@@ -276,7 +276,7 @@ test "the built-in config gives the three Workers AI models and their provider" 
     defer fixture.deinit();
     const built = try fixture.build(.{});
 
-    try testing.expectEqualStrings("workers_ai/deepseek-v4.1-flash", built.model);
+    try testing.expectEqualStrings("workers-ai/deepseek-v4.1-flash", built.model);
     try testing.expectEqual(models.Level.medium, built.level);
     try testing.expectEqual(0, built.notices.len);
     try testing.expectEqual(3, built.models.len);
@@ -284,7 +284,7 @@ test "the built-in config gives the three Workers AI models and their provider" 
     const deepseek = built.models[0];
     try testing.expectEqualStrings("deepseek-v4.1-flash", deepseek.name);
     try testing.expectEqualStrings("@cf/deepseek-ai/deepseek-v4.1-flash-1017", deepseek.id);
-    try testing.expectEqualStrings("workers_ai", deepseek.provider);
+    try testing.expectEqualStrings("workers-ai", deepseek.provider);
     try testing.expectEqual(1_048_576, deepseek.context_window);
     try testing.expectEqual(16 * 1024, deepseek.max_output);
     try testing.expectEqual(models.Cost{ .input = 0.30, .output = 1.20, .cache_read = 0.006 }, deepseek.cost.?);
@@ -309,7 +309,7 @@ test "the built-in config gives the three Workers AI models and their provider" 
     try testing.expectEqualStrings("medium", oss.levels.get(.medium).?);
 
     try testing.expectEqual(1, built.providers.len);
-    const provider = built.provider("workers_ai").?;
+    const provider = built.provider("workers-ai").?;
     try testing.expectEqual(Shape.chat_completions, provider.shape);
     try testing.expectEqualStrings("https://api.cloudflare.com/client/v4/accounts/acct/ai/v1/chat/completions", provider.url);
     try testing.expectEqualStrings("secret", provider.token.?);
@@ -375,13 +375,13 @@ test "a variable that is not set makes its provider unavailable with a notice, a
     const built = try fixture.build(.{ .providers = providers });
     try testing.expectEqual(1, built.providers.len);
     try testing.expectEqual(null, built.provider("local").?.token);
-    try testing.expectEqual(null, built.provider("workers_ai"));
+    try testing.expectEqual(null, built.provider("workers-ai"));
     try testing.expectEqual(null, built.whyNot("local"));
-    try testing.expectEqualStrings("CLOUDFLARE_API_TOKEN is not set", built.whyNot("workers_ai").?);
+    try testing.expectEqualStrings("CLOUDFLARE_API_TOKEN is not set", built.whyNot("workers-ai").?);
     try testing.expectEqualStrings("FAR_HOST is not set", built.whyNot("far").?);
     try testing.expectEqual(2, built.notices.len);
     try testing.expectEqualStrings("the provider far is not available: FAR_HOST is not set", built.notices[0]);
-    try testing.expectEqualStrings("the provider workers_ai is not available: CLOUDFLARE_API_TOKEN is not set", built.notices[1]);
+    try testing.expectEqualStrings("the provider workers-ai is not available: CLOUDFLARE_API_TOKEN is not set", built.notices[1]);
     // The models stay known.
     try testing.expectEqual(5, built.models.len);
 }

@@ -769,7 +769,7 @@ test "an unknown model is an error that lists the known ones" {
     var loaded: Loaded = undefined;
     try loaded.init(&.{}, .{});
     defer loaded.deinit();
-    try testing.expectEqualStrings("unknown model gpt; known models: workers_ai/deepseek-v4.1-flash, workers_ai/gpt-oss-120b, workers_ai/kimi-k2.6", try loaded.start("gpt"));
+    try testing.expectEqualStrings("unknown model gpt; known models: workers-ai/deepseek-v4.1-flash, workers-ai/gpt-oss-120b, workers-ai/kimi-k2.6", try loaded.start("gpt"));
 }
 
 test "a name that two providers have is an error that lists the full names, and a full name starts the model" {
@@ -789,7 +789,7 @@ test "a model of a provider that lacks a variable is an error that names the var
     try loaded.init(&.{.{ "CLOUDFLARE_API_TOKEN", "t" }}, .{});
     defer loaded.deinit();
     try testing.expectEqualStrings(
-        "the model kimi-k2.6 cannot be used: the provider workers_ai is not available: CLOUDFLARE_ACCOUNT_ID is not set",
+        "the model kimi-k2.6 cannot be used: the provider workers-ai is not available: CLOUDFLARE_ACCOUNT_ID is not set",
         try loaded.start("kimi-k2.6"),
     );
     try loaded.env.put("CLOUDFLARE_ACCOUNT_ID", "1");

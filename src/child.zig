@@ -423,7 +423,7 @@ test "the built jig tells a UI which provider cannot be used, and works with ano
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
     try messages.waitFor(.notice, 1);
     try testing.expectEqualStrings("fake/fake", messages.events.items[0].response.result.attached.model);
-    try testing.expectEqualStrings("the provider workers_ai is not available: CLOUDFLARE_ACCOUNT_ID is not set", messages.events.items[1].notice.text);
+    try testing.expectEqualStrings("the provider workers-ai is not available: CLOUDFLARE_ACCOUNT_ID is not set", messages.events.items[1].notice.text);
     try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
     try messages.waitFor(.agent_end, 1);
     try testing.expectEqualStrings("pong", try messages.text(arena));

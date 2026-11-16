@@ -1,6 +1,6 @@
 .{
     .{
-        .name = "workers_ai",
+        .name = "workers-ai",
         .shape = .chat_completions,
         .url = "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/ai/v1/chat/completions",
         // Requests with the same value reach the instance that holds the prompt cache.
