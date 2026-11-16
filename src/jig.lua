@@ -135,12 +135,15 @@ jig.sandbox = nil
 ---@type table<string, jig.Provider>
 jig.providers = {}
 
----The model that a new session starts with: "provider/name", or the name
----alone when one provider has a model with that name.
+---The model: "provider/name", or the name alone when one provider has a
+---model with that name. In init.lua, what a new session starts with. Once
+---the core runs, the model of the next request: writing it selects a model
+---as the UI does, and an unknown model is an error.
 ---@type string
 jig.model = ""
 
----The reasoning level that a new session starts with.
+---The reasoning level, like `jig.model`. A model that lacks the level uses
+---the nearest one it has, and reading gives that one.
 ---@type "off"|"low"|"medium"|"high"|"max"
 jig.thinking = "medium"
 

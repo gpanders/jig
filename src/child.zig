@@ -486,8 +486,9 @@ test "the built jig runs init.lua: its defaults, its notices and its hooks work,
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
         \\local words = require("words")
         \\jig.model = "fake"
+        \\jig.providers["local"] = { url = "http://127.0.0.1:9/v1", models = { small = {} } }
         \\jig.notify("loaded")
-        \\jig.on("run_end", function() jig.notify(words.ended) end)
+        \\jig.on("run_end", function() jig.notify(words.ended); jig.model = "local/small" end)
         \\jig.on("tool_call", function(call) return "no " .. call.name end)
         \\error("the rest is skipped")
     });
@@ -511,7 +512,7 @@ test "the built jig runs init.lua: its defaults, its notices and its hooks work,
         try testing.expectEqualStrings("fake/fake", messages.events.items[0].response.result.attached.model);
         try testing.expectEqualStrings("loaded", messages.events.items[1].notice.text);
         try testing.expectEqual(.info, messages.events.items[1].notice.kind);
-        try testing.expectEqualStrings("init.lua:6: the rest is skipped", messages.events.items[2].notice.text);
+        try testing.expectEqualStrings("init.lua:7: the rest is skipped", messages.events.items[2].notice.text);
 
         try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "tools") } }));
         try messages.waitFor(.agent_end, 1);
@@ -529,6 +530,15 @@ test "the built jig runs init.lua: its defaults, its notices and its hooks work,
         };
         try testing.expect(blocked >= 1);
         try testing.expect(ended);
+
+        // The hook selected a model, as a UI does.
+        try messages.waitFor(.selection, 1);
+        messages.collect();
+        const selected = for (messages.events.items) |event| switch (event) {
+            .selection => |selection| break selection,
+            else => {},
+        } else unreachable;
+        try testing.expectEqualStrings("local/small", selected.model);
     }
 
     var messages: Messages = .{};

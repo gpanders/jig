@@ -55,6 +55,11 @@ pub const Host = struct {
     notices: std.ArrayList(Notice) = .empty,
     /// Where `jig.notify` sends a line once the core runs.
     sink: ?tools.Notify = null,
+    /// What `jig.model` and `jig.thinking` read and write once the core runs.
+    selector: ?Selector = null,
+    /// `jig.model` and `jig.thinking` until the core runs.
+    start_model: []const u8 = "",
+    start_thinking: models.Level = models.default_level,
     /// Stops the Lua code of a hook.
     abort: ?*const Abort = null,
     /// One task at a time is in the VM.
@@ -70,6 +75,23 @@ pub const Host = struct {
     failure: []const u8 = "",
 
     const Running = struct { ctx: tools.Context, arena: Allocator };
+
+    /// The selection of the core: the model and the level of the next
+    /// request. Both functions can be called from any task.
+    pub const Selector = struct {
+        ctx: *anyopaque,
+        get: *const fn (ctx: *anyopaque) Current,
+        /// Selects `model`, `level` or both, as a UI does.
+        set: *const fn (ctx: *anyopaque, model: ?[]const u8, level: ?models.Level) Error!void,
+
+        pub const Current = struct {
+            /// `provider/name`. Lives as long as the core.
+            model: []const u8,
+            level: models.Level,
+        };
+
+        pub const Error = error{ UnknownModel, AmbiguousModel, ProviderUnavailable };
+    };
 
     pub fn create(gpa: Allocator, io: Io, builder: *registry.Registry.Builder, options: Options) error{OutOfMemory}!*Host {
         const self = try gpa.create(Host);
@@ -108,6 +130,14 @@ pub const Host = struct {
         c.lua_setfield(state, -2, "json");
         c.lua_createtable(state, 0, 0);
         c.lua_setfield(state, -2, "paths");
+        c.lua_createtable(state, 0, 2);
+        c.lua_pushlightuserdata(state, self);
+        c.lua_pushcclosure(state, jigIndex, 1);
+        c.lua_setfield(state, -2, "__index");
+        c.lua_pushlightuserdata(state, self);
+        c.lua_pushcclosure(state, jigNewIndex, 1);
+        c.lua_setfield(state, -2, "__newindex");
+        _ = c.lua_setmetatable(state, -2);
         c.lua_setglobal(state, "jig");
     }
 
@@ -167,6 +197,8 @@ pub const Host = struct {
 
     /// Puts `defaults` on `jig`, so that `init.lua` sees them and can change them.
     pub fn setSettings(self: *Host, defaults: Settings) error{OutOfMemory}!void {
+        self.start_model = try self.kept.allocator().dupe(u8, defaults.model);
+        self.start_thinking = defaults.thinking;
         var request: SettingsWrite = .{ .settings = defaults };
         self.vm.protect(SettingsWrite, SettingsWrite.body, &request) catch {
             c.lua_settop(self.vm.state, 0);
@@ -188,8 +220,6 @@ pub const Host = struct {
             c.lua_setfield(state, -2, "prompt");
             pushProviders(state, self.settings.providers);
             c.lua_setfield(state, -2, "providers");
-            setString(state, "model", self.settings.model);
-            setString(state, "thinking", @tagName(self.settings.thinking));
             c.lua_settop(state, 0);
         }
 
@@ -257,7 +287,10 @@ pub const Host = struct {
         self.enter(null);
         defer self.leave();
         var read: Settings = defaults;
+        read.model = try arena.dupe(u8, self.start_model);
+        read.thinking = self.start_thinking;
         inline for (comptime std.meta.fieldNames(Settings)) |name| {
+            if (comptime std.mem.eql(u8, name, "model") or std.mem.eql(u8, name, "thinking")) continue;
             var request: SettingsRead(name) = .{ .arena = arena, .into = &read };
             self.vm.protect(SettingsRead(name), SettingsRead(name).body, &request) catch {
                 const message = self.vm.takeMessage();
@@ -289,15 +322,6 @@ pub const Host = struct {
                 switch (@TypeOf(field.*)) {
                     ?sandbox.Spec => field.* = if (kind == c.LUA_TNIL) null else readAt(state, self.arena, index, sandbox.Spec, who),
                     []const config.ProviderEntry => field.* = if (kind == c.LUA_TNIL) &.{} else readProviders(state, self.arena, index),
-                    []const u8 => if (kind != c.LUA_TNIL) {
-                        if (kind != c.LUA_TSTRING) lua.raise(state, who ++ " must be a string", .{});
-                        field.* = self.arena.dupe(u8, lua.string(state, index).?) catch outOfMemory(state);
-                    },
-                    models.Level => if (kind != c.LUA_TNIL) {
-                        const text = if (kind == c.LUA_TSTRING) lua.string(state, index).? else "";
-                        field.* = std.meta.stringToEnum(models.Level, text) orelse
-                            lua.raise(state, who ++ " must be one of off, low, medium, high, max", .{});
-                    },
                     []const []const u8 => field.* = readList(state, self.arena, index, kind) orelse
                         lua.raise(state, who ++ " must be a list of strings", .{}),
                     else => comptime unreachable,
@@ -1022,6 +1046,59 @@ fn readAt(state: State, arena: Allocator, index: c_int, comptime T: type, who: [
     };
 }
 
+/// `jig.model` and `jig.thinking`, which the metatable of `jig` serves so
+/// that a write reaches the core.
+fn jigIndex(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    const key = lua.string(state, 2) orelse "";
+    const current: Host.Selector.Current = if (host.selector) |selector|
+        selector.get(selector.ctx)
+    else
+        .{ .model = host.start_model, .level = host.start_thinking };
+    if (std.mem.eql(u8, key, "model")) {
+        lua.pushString(state, current.model);
+    } else if (std.mem.eql(u8, key, "thinking")) {
+        lua.pushString(state, @tagName(current.level));
+    } else {
+        c.lua_pushnil(state);
+    }
+    return 1;
+}
+
+fn jigNewIndex(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    const key = lua.string(state, 2) orelse "";
+    var model: ?[]const u8 = null;
+    var level: ?models.Level = null;
+    if (std.mem.eql(u8, key, "model")) {
+        if (c.lua_type(state, 3) != c.LUA_TSTRING) lua.raise(state, "jig.model must be a string", .{});
+        model = lua.string(state, 3).?;
+    } else if (std.mem.eql(u8, key, "thinking")) {
+        const text = if (c.lua_type(state, 3) == c.LUA_TSTRING) lua.string(state, 3).? else "";
+        level = std.meta.stringToEnum(models.Level, text) orelse
+            lua.raise(state, "jig.thinking must be one of off, low, medium, high, max", .{});
+    } else {
+        c.lua_rawset(state, 1);
+        return 0;
+    }
+    const selector = host.selector orelse {
+        if (model) |name| host.start_model = host.kept.allocator().dupe(u8, name) catch outOfMemory(state);
+        if (level) |given| host.start_thinking = given;
+        return 0;
+    };
+    selector.set(selector.ctx, model, level) catch |err| {
+        const name = model orelse "";
+        switch (err) {
+            error.UnknownModel => lua.raise(state, "jig.model: unknown model {s}", .{name}),
+            error.AmbiguousModel => lua.raise(state, "jig.model: the model {s} is in more than one provider; name it as provider/name", .{name}),
+            error.ProviderUnavailable => lua.raise(state, "jig.model: the provider of {s} is not available", .{name}),
+        }
+    };
+    return 0;
+}
+
 fn jsonEncode(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     c.luaL_checkany(state, 1);
@@ -1537,6 +1614,83 @@ test "jig.providers starts with the providers that the core gives, and Lua adds,
     try testing.expectEqual(null, models.indexOf(built.models, "old"));
 }
 
+test "jig.model and jig.thinking are what a new session starts with until the core starts, and a wrong value is an error where it is written" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const arena = t.dir.arena();
+    try t.host.setSettings(.{ .model = "cloud/big", .thinking = .low });
+    try t.loadClean(
+        \\assert(jig.model == "cloud/big" and jig.thinking == "low")
+        \\jig.model = "local/small"
+        \\jig.thinking = "high"
+        \\assert(jig.model == "local/small" and jig.thinking == "high")
+        \\assert(rawget(jig, "model") == nil)
+    );
+    const read = try t.host.readSettings(arena, .{});
+    try testing.expectEqualStrings("local/small", read.model);
+    try testing.expectEqual(models.Level.high, read.thinking);
+
+    try t.load("jig.model = 5");
+    try testing.expectEqualStrings("init.lua:1: jig.model must be a string", t.lastNotice());
+    try t.load("jig.thinking = 'extreme'");
+    try testing.expectEqualStrings("init.lua:1: jig.thinking must be one of off, low, medium, high, max", t.lastNotice());
+    try testing.expectEqualStrings("local/small", (try t.host.readSettings(arena, .{})).model);
+}
+
+test "once the core runs, jig.model and jig.thinking are the selection, and writing them selects" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const Chooser = struct {
+        model: []const u8 = "cloud/big",
+        level: models.Level = .medium,
+        calls: usize = 0,
+
+        fn get(ctx: *anyopaque) Host.Selector.Current {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return .{ .model = self.model, .level = self.level };
+        }
+
+        fn set(ctx: *anyopaque, model: ?[]const u8, level: ?models.Level) Host.Selector.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            if (model) |name| {
+                if (std.mem.eql(u8, name, "nope")) return error.UnknownModel;
+                if (std.mem.eql(u8, name, "both")) return error.AmbiguousModel;
+                if (std.mem.eql(u8, name, "away/m")) return error.ProviderUnavailable;
+                self.model = if (std.mem.eql(u8, name, "small")) "local/small" else "cloud/big";
+            }
+            if (level) |given| self.level = given;
+        }
+    };
+    var chooser: Chooser = .{};
+    t.host.selector = .{ .ctx = &chooser, .get = Chooser.get, .set = Chooser.set };
+    try t.loadClean(
+        \\jig.tool { name = "switch", execute = function(args)
+        \\  local before = jig.model .. " " .. jig.thinking
+        \\  jig.model = args.model
+        \\  jig.thinking = "max"
+        \\  return before .. " -> " .. jig.model .. " " .. jig.thinking
+        \\end }
+    );
+    try testing.expectEqualStrings("cloud/big medium -> local/small max", t.call("switch", "{\"model\":\"small\"}").text);
+    try testing.expectEqual(2, chooser.calls);
+
+    const cases = [_][2][]const u8{
+        .{ "nope", "jig.model: unknown model nope" },
+        .{ "both", "jig.model: the model both is in more than one provider; name it as provider/name" },
+        .{ "away/m", "jig.model: the provider of away/m is not available" },
+    };
+    for (cases) |case| {
+        const failed = t.call("switch", try std.fmt.allocPrint(t.dir.arena(), "{{\"model\":\"{s}\"}}", .{case[0]}));
+        errdefer std.debug.print("{s}\n", .{failed.text});
+        try testing.expect(failed.is_error);
+        try testing.expect(std.mem.indexOf(u8, failed.text, case[1]) != null);
+    }
+    try testing.expectEqualStrings("local/small", chooser.model);
+}
+
 test "a provider or a model that the core cannot read gives a notice that names it, and the providers keep their default" {
     var t: TestHost = undefined;
     try t.init(.{});
@@ -1550,8 +1704,6 @@ test "a provider or a model that the core cannot read gives a notice that names 
         .{ "jig.providers.mine = { url = 'x', token = 't' }", "jig.providers.mine: unknown field token" },
         .{ "jig.providers.mine = { url = 'x', models = { m = { context_window = 'big' } } }", "jig.providers.mine.models.m: a field has a value of the wrong type" },
         .{ "jig.providers.mine = { url = 'x', models = { 'm' } }", "jig.providers.mine.models: a name must be a string" },
-        .{ "jig.model = 5", "jig.model must be a string" },
-        .{ "jig.thinking = 'extreme'", "jig.thinking must be one of off, low, medium, high, max" },
     };
     for (cases) |case| {
         try t.host.setSettings(defaults);
@@ -1631,12 +1783,11 @@ test "a setting that the core cannot read gives a notice and its default, and a 
     try testing.expect(std.mem.indexOf(u8, all, "jig.prompt must be a list of strings") != null);
     try testing.expect(std.mem.indexOf(u8, all, "jig.sandbox: unknown field writes; the sandbox has no rules") != null);
 
-    // A list that is nil is empty, and a model that is nil keeps its default.
-    try t.loadClean("jig.context = nil; jig.prompt = nil; jig.model = nil");
+    // A list that is nil is empty.
+    try t.loadClean("jig.context = nil; jig.prompt = nil");
     const cleared = try t.host.readSettings(arena, defaults);
     try testing.expectEqual(0, cleared.context.len);
     try testing.expectEqual(0, cleared.prompt.len);
-    try testing.expectEqualStrings("small", cleared.model);
 }
 
 test "jig.paths holds the places of jig, for rules that keep the agent out of them" {
@@ -1762,7 +1913,8 @@ test "the type definitions have an entry for every function of jig" {
         try testing.expect(std.mem.indexOf(u8, types, "\njig." ++ name ++ " = ") != null);
     }
 
-    // And the table has nothing else: the functions, `json`, `paths` and the settings, of which `sandbox` is nil.
+    // And the table has nothing else: the functions, `json`, `paths` and the settings. `sandbox` is nil, and
+    // the metatable serves `model` and `thinking`.
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -1773,7 +1925,7 @@ test "the type definitions have an entry for every function of jig" {
         \\count = 0
         \\for _ in pairs(jig.json) do count = count + 1 end
         \\assert(count == {d}, count)
-    , .{ functions.len + 2 + comptime std.meta.fieldNames(Host.Settings).len - 1, json_functions.len + 1 }));
+    , .{ functions.len + 2 + comptime std.meta.fieldNames(Host.Settings).len - 3, json_functions.len + 1 }));
 }
 
 test "in a run, a Lua tool is in the request, its result reaches the model, and a Lua hook changes the request" {

@@ -32,6 +32,17 @@ pub const StartError = error{ UnknownModel, AmbiguousModel, ProviderUnavailable 
 /// starts with it.
 const fake_model: models.Entry = .{ .name = "fake", .id = "fake", .provider = config.fake_provider, .max_output = 0 };
 
+fn currentOf(ctx: *anyopaque) extension.Host.Selector.Current {
+    const core: *agent.Agent = @ptrCast(@alignCast(ctx));
+    const selected = core.current();
+    return .{ .model = selected.model, .level = selected.level };
+}
+
+fn chooseFor(ctx: *anyopaque, model: ?[]const u8, level: ?models.Level) extension.Host.Selector.Error!void {
+    const core: *agent.Agent = @ptrCast(@alignCast(ctx));
+    return core.choose(model, level);
+}
+
 fn isFake(name: []const u8) bool {
     return models.indexOf((&fake_model)[0..1], name) != null;
 }
@@ -545,6 +556,7 @@ fn runCore(init: std.process.Init, options: Core) !void {
     if (options.host) |host| {
         host.sink = core.notifier();
         host.abort = &core.abort;
+        host.selector = .{ .ctx = core, .get = currentOf, .set = chooseFor };
     }
 
     var in_buffer: [4096]u8 = undefined;

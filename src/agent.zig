@@ -96,6 +96,8 @@ pub const Agent = struct {
         stop,
         /// Something happened that the model should hear. The owner owns it.
         wake: provider.Event,
+        /// `choose` changed the selection.
+        chosen,
     };
 
     pub const Options = struct {
@@ -257,6 +259,37 @@ pub const Agent = struct {
         /// Before the prompt. The runner owns them and the slice.
         events: []const provider.Event = &.{},
     };
+
+    pub const Current = struct {
+        /// `provider/name`. Lives as long as the agent.
+        model: []const u8,
+        level: models.Level,
+    };
+
+    /// The model and the level of the next request. From any task.
+    pub fn current(self: *Agent) Current {
+        const selected: Selection = .unpack(self.selection.load(.acquire));
+        return .{ .model = self.full_names[selected.model], .level = selected.level };
+    }
+
+    pub const ChooseError = error{ UnknownModel, AmbiguousModel, ProviderUnavailable };
+
+    /// Selects `model`, the level the user wants, or both, as a UI does,
+    /// from any task. `current` gives the choice at once, and the UI hears
+    /// it. The level is the nearest one that the model supports.
+    pub fn choose(self: *Agent, model: ?[]const u8, level: ?models.Level) ChooseError!void {
+        var selected: Selection = .unpack(self.selection.load(.acquire));
+        if (model) |name| {
+            const index = models.indexOf(self.models, name) orelse
+                return if (models.count(self.models, name) > 1) error.AmbiguousModel else error.UnknownModel;
+            if (self.providerOf(&self.models[index]) == null) return error.ProviderUnavailable;
+            selected.model = @intCast(index);
+        }
+        if (level) |wanted| selected.wanted = wanted;
+        selected.level = models.clamp(&self.models[selected.model], selected.wanted);
+        self.selection.store(selected.pack(), .release);
+        self.events.putOneUncancelable(self.io, .chosen) catch {};
+    }
 
     /// Tells the agent that something happened, from any task. The model
     /// hears it as an event: at once when the agent is idle, before its next
@@ -687,6 +720,11 @@ const Owner = struct {
                 },
                 .stop => self.stop(),
                 .wake => |event| self.wake(event),
+                .chosen => {
+                    const selected = self.selection();
+                    self.agent.wanted_level = selected.wanted;
+                    self.announce(selected);
+                },
             }
         }
         self.forgetCall();
@@ -829,6 +867,10 @@ const Owner = struct {
     fn select(self: *Owner, id: protocol.RequestId, selected: Agent.Selection) void {
         self.agent.selection.store(selected.pack(), .release);
         defer self.respond(id, .ok);
+        self.announce(selected);
+    }
+
+    fn announce(self: *Owner, selected: Agent.Selection) void {
         const entry = &self.agent.models[selected.model];
         const model = self.agent.gpa.dupe(u8, self.agent.full_names[selected.model]) catch return;
         self.send(.{ .selection = .{ .model = model, .level = if (models.reasons(entry)) selected.level else null } });
@@ -2430,6 +2472,35 @@ test "a model is selected by its full name or its name alone, and an unknown nam
     try testing.expectEqual(.unknown_model, try harness.ask(.{ .select_model = try testing.allocator.dupe(u8, "away") }));
     try testing.expectEqual(@as(usize, 3), harness.log.count(.selection));
     try expectSelection(&harness, "fake/narrow", .medium);
+}
+
+test "a choice from outside the owner selects like a UI: the UI hears it, and the next request uses it" {
+    var harness: Harness = undefined;
+    try harness.initModels(&.{.{ .text = &.{"a"} }}, &choices, .high);
+    defer harness.deinit();
+
+    try harness.agent.choose("narrow", null);
+    // Seen at once by the one that chose.
+    try testing.expectEqualStrings("fake/narrow", harness.agent.current().model);
+    try testing.expectEqual(models.Level.medium, harness.agent.current().level);
+    try harness.log.waitFor(.selection, 1);
+    try expectSelection(&harness, "fake/narrow", .medium);
+
+    try harness.agent.choose(null, .low);
+    try harness.log.waitFor(.selection, 2);
+    try expectSelection(&harness, "fake/narrow", .low);
+
+    try testing.expectError(error.UnknownModel, harness.agent.choose("nope", null));
+    try testing.expectError(error.ProviderUnavailable, harness.agent.choose("away", null));
+    try testing.expectEqualStrings("fake/narrow", harness.agent.current().model);
+
+    try harness.run("go");
+    try testing.expectEqualStrings("narrow", harness.request(0).model);
+    try testing.expectEqual(models.Level.low, harness.request(0).level);
+
+    // The level that was chosen comes back with a model that has it.
+    _ = try harness.ask(.cycle_model);
+    try expectSelection(&harness, "fake/wide", .low);
 }
 
 test "a change during a request applies from the next request of the same prompt" {
