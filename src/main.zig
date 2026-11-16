@@ -26,11 +26,15 @@ fn panicHandler(message: []const u8, ret_addr: ?usize) noreturn {
 }
 
 pub const FlagError = error{ MissingModel, MissingLevel, UnknownLevel, MissingSession, UnknownArgument };
-pub const StartError = error{ UnknownModel, ProviderUnavailable };
+pub const StartError = error{ UnknownModel, AmbiguousModel, ProviderUnavailable };
 
 /// The model of jig's scripted provider. It is known only when a session
 /// starts with it.
 const fake_model: models.Entry = .{ .name = "fake", .id = "fake", .provider = config.fake_provider, .max_output = 0 };
+
+fn isFake(name: []const u8) bool {
+    return models.indexOf((&fake_model)[0..1], name) != null;
+}
 
 /// What the command line asks for.
 pub const Flags = struct {
@@ -102,7 +106,7 @@ pub fn parseFlagsNaming(args: []const []const u8, unknown: *[]const u8) FlagErro
 /// The models of the config, and the fake model after them when `name` asks
 /// for it and the config has no model with that name.
 pub fn entriesFor(arena: std.mem.Allocator, loaded: *const config.Config, name: []const u8) ![]const models.Entry {
-    if (!std.mem.eql(u8, name, fake_model.name) or models.indexOf(loaded.models, name) != null) {
+    if (!isFake(name) or models.indexOf(loaded.models, name) != null) {
         return loaded.models;
     }
     return std.mem.concat(arena, models.Entry, &.{ loaded.models, &.{fake_model} });
@@ -111,7 +115,8 @@ pub fn entriesFor(arena: std.mem.Allocator, loaded: *const config.Config, name: 
 /// Where in `entries` the model to start with is. It is an error when its
 /// provider cannot be used.
 pub fn startModel(loaded: *const config.Config, entries: []const models.Entry, name: []const u8) StartError!usize {
-    const index = models.indexOf(entries, name) orelse return error.UnknownModel;
+    const index = models.indexOf(entries, name) orelse
+        return if (models.count(entries, name) > 1) error.AmbiguousModel else error.UnknownModel;
     const provider = entries[index].provider;
     if (!std.mem.eql(u8, provider, config.fake_provider) and loaded.provider(provider) == null) {
         return error.ProviderUnavailable;
@@ -125,9 +130,17 @@ fn explainStart(arena: std.mem.Allocator, loaded: *const config.Config, entries:
         error.UnknownModel => {
             var known: std.ArrayList(u8) = .empty;
             for (entries, 0..) |entry, index| {
-                try known.print(arena, "{s}{s}", .{ if (index == 0) "" else ", ", entry.name });
+                try known.print(arena, "{s}{s}/{s}", .{ if (index == 0) "" else ", ", entry.provider, entry.name });
             }
             return std.fmt.allocPrint(arena, "unknown model {s}; known models: {s}", .{ name, known.items });
+        },
+        error.AmbiguousModel => {
+            var known: std.ArrayList(u8) = .empty;
+            for (entries) |entry| {
+                if (!std.mem.eql(u8, entry.name, name)) continue;
+                try known.print(arena, "{s}{s}/{s}", .{ if (known.items.len == 0) "" else ", ", entry.provider, entry.name });
+            }
+            return std.fmt.allocPrint(arena, "the model {s} is in more than one provider; name one of {s}", .{ name, known.items });
         },
         error.ProviderUnavailable => {
             const provider = entries[models.indexOf(entries, name).?].provider;
@@ -243,7 +256,7 @@ pub fn main(init: std.process.Init) !void {
         // earlier session is known only to the core, and so is what
         // `init.lua` adds, because only the core runs it.
         if (init_source == null and (flags.session == .new or flags.session == .none)) {
-            var loaded = try config.build(arena, &.{}, init.environ_map);
+            var loaded = try config.build(arena, .{}, init.environ_map);
             const name = flags.model orelse loaded.model;
             const entries = try entriesFor(arena, &loaded, name);
             _ = startModel(&loaded, entries, name) catch |err| fail("{s}", .{try explainStart(arena, &loaded, entries, name, err)});
@@ -261,7 +274,9 @@ pub fn main(init: std.process.Init) !void {
     const defaults: extension.Host.Settings = .{
         .context = &context.default_names,
         .skills = try skills.defaults(arena, init.environ_map, config_dir),
-        .defaults = .{ .model = config.builtin.model.?, .thinking = config.builtin.thinking.? },
+        .providers = config.builtin_providers,
+        .model = config.builtin_model,
+        .thinking = models.default_level,
     };
     var settings = defaults;
 
@@ -287,10 +302,11 @@ pub fn main(init: std.process.Init) !void {
     }
     const registry = builder.registry();
 
-    var files: std.ArrayList(config.File) = .empty;
-    if (host) |lua_host| try files.appendSlice(arena, lua_host.files.items);
-    try files.append(arena, .{ .model = settings.defaults.model, .thinking = settings.defaults.thinking });
-    var loaded = try config.build(arena, files.items, init.environ_map);
+    var loaded = try config.build(arena, .{
+        .providers = settings.providers,
+        .model = settings.model,
+        .level = settings.thinking,
+    }, init.environ_map);
     var notices: std.ArrayList(protocol.core.Notice) = .empty;
     if (host) |lua_host| for (lua_host.notices.items) |notice| {
         try notices.append(arena, .{ .kind = switch (notice.level) {
@@ -335,7 +351,7 @@ pub fn main(init: std.process.Init) !void {
     if (earlier) |earlier_session| {
         if (earlier_session.selection) |selection| {
             level = selection.level;
-            if (models.indexOf(loaded.models, selection.model) != null or std.mem.eql(u8, selection.model, fake_model.name)) {
+            if (models.indexOf(loaded.models, selection.model) != null or isFake(selection.model)) {
                 name = try arena.dupe(u8, selection.model);
             } else {
                 try notices.append(arena, .{ .kind = .err, .text = try std.fmt.allocPrint(arena, "the model {s} of the session is not known; using {s}", .{ selection.model, name }) });
@@ -720,11 +736,11 @@ const Loaded = struct {
     env: std.process.Environ.Map,
     config: config.Config,
 
-    fn init(self: *Loaded, variables: []const [2][]const u8, more: []const config.File) !void {
+    fn init(self: *Loaded, variables: []const [2][]const u8, input: config.Input) !void {
         self.arena_state = .init(testing.allocator);
         self.env = .init(testing.allocator);
         for (variables) |variable| try self.env.put(variable[0], variable[1]);
-        self.config = try config.build(self.arena_state.allocator(), more, &self.env);
+        self.config = try config.build(self.arena_state.allocator(), input, &self.env);
     }
 
     fn deinit(self: *Loaded) void {
@@ -743,7 +759,7 @@ const Loaded = struct {
 
 test "fake is a model only when a session starts with it, and it needs no variable" {
     var loaded: Loaded = undefined;
-    try loaded.init(&.{}, &.{});
+    try loaded.init(&.{}, .{});
     defer loaded.deinit();
     try testing.expectEqualStrings("fake", try loaded.start("fake"));
     try testing.expectEqual(null, models.indexOf(try entriesFor(loaded.arena_state.allocator(), &loaded.config, "kimi-k2.6"), "fake"));
@@ -751,27 +767,39 @@ test "fake is a model only when a session starts with it, and it needs no variab
 
 test "an unknown model is an error that lists the known ones" {
     var loaded: Loaded = undefined;
-    try loaded.init(&.{}, &.{});
+    try loaded.init(&.{}, .{});
     defer loaded.deinit();
-    try testing.expectEqualStrings("unknown model gpt; known models: deepseek-v4.1-flash, kimi-k2.6, gpt-oss-120b", try loaded.start("gpt"));
+    try testing.expectEqualStrings("unknown model gpt; known models: workers_ai/deepseek-v4.1-flash, workers_ai/gpt-oss-120b, workers_ai/kimi-k2.6", try loaded.start("gpt"));
+}
+
+test "a name that two providers have is an error that lists the full names, and a full name starts the model" {
+    var loaded: Loaded = undefined;
+    try loaded.init(&.{}, .{ .providers = &.{
+        .{ .name = "local", .url = "http://localhost/v1", .models = &.{.{ .name = "kimi", .id = "local-kimi" }} },
+        .{ .name = "gateway", .url = "http://localhost/v2", .models = &.{.{ .name = "kimi", .id = "gateway-kimi" }} },
+    } });
+    defer loaded.deinit();
+    try testing.expectEqualStrings("the model kimi is in more than one provider; name one of gateway/kimi, local/kimi", try loaded.start("kimi"));
+    try testing.expectEqualStrings("local-kimi", try loaded.start("local/kimi"));
+    try testing.expectEqualStrings("gateway-kimi", try loaded.start("gateway/kimi"));
 }
 
 test "a model of a provider that lacks a variable is an error that names the variable" {
     var loaded: Loaded = undefined;
-    try loaded.init(&.{.{ "CLOUDFLARE_API_TOKEN", "t" }}, &.{});
+    try loaded.init(&.{.{ "CLOUDFLARE_API_TOKEN", "t" }}, .{});
     defer loaded.deinit();
     try testing.expectEqualStrings(
         "the model kimi-k2.6 cannot be used: the provider workers_ai is not available: CLOUDFLARE_ACCOUNT_ID is not set",
         try loaded.start("kimi-k2.6"),
     );
     try loaded.env.put("CLOUDFLARE_ACCOUNT_ID", "1");
-    loaded.config = try config.build(loaded.arena_state.allocator(), &.{}, &loaded.env);
+    loaded.config = try config.build(loaded.arena_state.allocator(), .{}, &loaded.env);
     try testing.expectEqualStrings("@cf/moonshotai/kimi-k2.6", try loaded.start("kimi-k2.6"));
 }
 
 test "a model with the name fake that the config has is the one that starts" {
     var loaded: Loaded = undefined;
-    try loaded.init(&.{}, &.{.{ .providers = &.{.{ .name = "local", .url = "http://localhost/v1", .models = &.{.{ .name = "fake", .id = "mine" }} }} }});
+    try loaded.init(&.{}, .{ .providers = &.{.{ .name = "local", .url = "http://localhost/v1", .models = &.{.{ .name = "fake", .id = "mine" }} }} });
     defer loaded.deinit();
     try testing.expectEqualStrings("mine", try loaded.start("fake"));
 }

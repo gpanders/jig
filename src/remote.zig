@@ -388,7 +388,7 @@ test "a core behind pipes answers an attach, runs a prompt and stops when its in
     const core = link.ui_end.sink();
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
     try messages.waitFor(.response, 1);
-    try testing.expectEqualStrings("model", messages.events.items[0].response.result.attached.model);
+    try testing.expectEqualStrings("fake/model", messages.events.items[0].response.result.attached.model);
 
     // Longer than every buffer on the way.
     const prompt = try testing.allocator.alloc(u8, 100_000);
@@ -434,5 +434,5 @@ test "a TUI behind pipes shows the prompt and the reply of the core" {
     try testing.expectEqual(2, items.len);
     try testing.expectEqualStrings("ping", items[0].user);
     try testing.expectEqualStrings("pong", items[1].assistant.items);
-    try testing.expectEqualStrings("model", tui.view.model);
+    try testing.expectEqualStrings("fake/model", tui.view.model);
 }

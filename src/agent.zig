@@ -40,6 +40,8 @@ pub const Agent = struct {
     registry: *const Registry,
     notices: []const Notice,
     models: []const models.Entry,
+    /// `provider/name` of each model, which a UI and the session file get.
+    full_names: []const []const u8,
     /// The level the user asked for. Only the owner uses it after the start.
     wanted_level: models.Level,
     /// The model and the level of the next request. The owner writes it and
@@ -192,6 +194,16 @@ pub const Agent = struct {
         }
         const providers = try gpa.dupe(NamedProvider, options.providers);
         errdefer gpa.free(providers);
+        const full_names = try gpa.alloc([]const u8, options.models.len);
+        var made: usize = 0;
+        errdefer {
+            for (full_names[0..made]) |name| gpa.free(name);
+            gpa.free(full_names);
+        }
+        for (full_names, options.models) |*name, *entry| {
+            name.* = try models.fullName(gpa, entry);
+            made += 1;
+        }
         const self = try gpa.create(Agent);
         self.* = .{
             .gpa = gpa,
@@ -204,6 +216,7 @@ pub const Agent = struct {
             .system_prompt = options.system_prompt,
             .registry = options.registry,
             .models = options.models,
+            .full_names = full_names,
             .wanted_level = options.level,
             .selection = .init(Selection.pack(.{
                 .model = @intCast(options.model),
@@ -305,6 +318,8 @@ pub const Agent = struct {
         for (self.history.items) |message| message.deinit(self.gpa);
         self.history.deinit(self.gpa);
         self.gpa.free(self.providers);
+        for (self.full_names) |name| self.gpa.free(name);
+        self.gpa.free(self.full_names);
         self.gpa.destroy(self);
     }
 
@@ -423,7 +438,7 @@ pub const Agent = struct {
             const used = [2]u16{ selection.model, @backingInt(selection.wanted) };
             if (self.journal) |journal| if (self.journaled == null or !std.mem.eql(u16, &used, &self.journaled.?)) {
                 self.journaled = used;
-                self.keep(journal.selection(model.name, selection.wanted));
+                self.keep(journal.selection(self.full_names[selection.model], selection.wanted));
             };
             var stream: Stream = .{ .agent = self };
             defer stream.deinit();
@@ -446,7 +461,7 @@ pub const Agent = struct {
             );
             // A request that failed or was interrupted was billed too.
             if (stream.usage) |usage| {
-                self.recordUsage(model, usage);
+                self.recordUsage(selection.model, usage);
             }
             const finish = reply catch |err| {
                 if (self.abort.isSet()) {
@@ -479,7 +494,7 @@ pub const Agent = struct {
                 const calls = try stream.calls.toOwnedSlice(self.gpa);
                 const answer: provider.Assistant = .{ .text = text, .thinking = thinking, .tool_calls = calls };
                 self.history.appendAssumeCapacity(.{ .assistant = answer });
-                if (self.journal) |journal| self.keep(journal.assistant(model.name, answer));
+                if (self.journal) |journal| self.keep(journal.assistant(self.full_names[selection.model], answer));
                 break :calls calls;
             };
 
@@ -566,9 +581,10 @@ pub const Agent = struct {
     }
 
     /// Adds the usage of one request to the session and tells the UI.
-    fn recordUsage(self: *Agent, model: *const models.Entry, usage: provider.Usage) void {
+    fn recordUsage(self: *Agent, index: usize, usage: provider.Usage) void {
+        const model = &self.models[index];
         const request_cost: ?f64 = if (model.cost) |prices| models.cost(prices, usage) else null;
-        if (self.journal) |journal| self.keep(journal.usage(model.name, usage));
+        if (self.journal) |journal| self.keep(journal.usage(self.full_names[index], usage));
         self.session.add(usage);
         self.session_cost = if (self.session_cost != null and request_cost != null) self.session_cost.? + request_cost.? else null;
         self.send(.{ .usage = .{
@@ -814,7 +830,7 @@ const Owner = struct {
         self.agent.selection.store(selected.pack(), .release);
         defer self.respond(id, .ok);
         const entry = &self.agent.models[selected.model];
-        const model = self.agent.gpa.dupe(u8, entry.name) catch return;
+        const model = self.agent.gpa.dupe(u8, self.agent.full_names[selected.model]) catch return;
         self.send(.{ .selection = .{ .model = model, .level = if (models.reasons(entry)) selected.level else null } });
     }
 
@@ -910,7 +926,7 @@ const Owner = struct {
         const gpa = self.agent.gpa;
         const selected = self.selection();
         const entry = &self.agent.models[selected.model];
-        const model = gpa.dupe(u8, entry.name) catch return .{ .model = "", .cwd = "" };
+        const model = gpa.dupe(u8, self.agent.full_names[selected.model]) catch return .{ .model = "", .cwd = "" };
         const cwd = gpa.dupe(u8, self.agent.cwd) catch {
             gpa.free(model);
             return .{ .model = "", .cwd = "" };
@@ -1354,7 +1370,7 @@ test "attach answers with the model and the working directory" {
     try log.waitFor(.response, 1);
     const response = log.events.items[0].response;
     try testing.expectEqual(7, response.id);
-    try testing.expectEqualStrings("model", response.result.attached.model);
+    try testing.expectEqualStrings("fake/model", response.result.attached.model);
     try testing.expectEqual(null, response.result.attached.level);
     try testing.expectEqualStrings("/work", response.result.attached.cwd);
 }
@@ -1374,7 +1390,7 @@ test "an attach with another protocol version is answered incompatible and does 
 
     try testing.expect(agent.sink().send(.{ .id = 4, .method = .{ .attach = .{ .sink = log.sink() } } }));
     try log.waitFor(.response, 2);
-    try testing.expectEqualStrings("model", log.events.items[1].response.result.attached.model);
+    try testing.expectEqualStrings("fake/model", log.events.items[1].response.result.attached.model);
 }
 
 const session_id = "20260102T030405-0123abcd";
@@ -1411,7 +1427,7 @@ test "the agent records the conversation, the usage and the selection in its jou
     try testing.expectEqualDeep(harness.agent.history.items, loaded.history);
     try testing.expectEqualStrings("hm", loaded.history[1].assistant.thinking);
     try testing.expectEqual(0, loaded.added);
-    try testing.expectEqualStrings("model", loaded.selection.?.model);
+    try testing.expectEqualStrings("fake/model", loaded.selection.?.model);
     try testing.expectEqual(models.Level.high, loaded.selection.?.level);
     try testing.expectEqual(provider.Usage{ .input = 30, .output = 2, .cache_read = 10 }, loaded.usage);
 
@@ -2350,7 +2366,7 @@ test "attach answers with the reasoning level of a model that reasons" {
     try log.waitFor(.response, 1);
 
     const session = log.events.items[0].response.result.attached;
-    try testing.expectEqualStrings("wide", session.model);
+    try testing.expectEqualStrings("fake/wide", session.model);
     try testing.expectEqual(models.Level.high, session.level.?);
 }
 
@@ -2360,11 +2376,11 @@ test "cycling the level steps through the levels of the model and wraps around" 
     defer harness.deinit();
 
     try testing.expectEqual(.ok, try harness.ask(.cycle_level));
-    try expectSelection(&harness, "wide", .off);
+    try expectSelection(&harness, "fake/wide", .off);
     _ = try harness.ask(.cycle_level);
-    try expectSelection(&harness, "wide", .low);
+    try expectSelection(&harness, "fake/wide", .low);
     _ = try harness.ask(.cycle_level);
-    try expectSelection(&harness, "wide", .high);
+    try expectSelection(&harness, "fake/wide", .high);
 }
 
 test "cycling the model skips a model without a provider and wraps around" {
@@ -2373,16 +2389,16 @@ test "cycling the model skips a model without a provider and wraps around" {
     defer harness.deinit();
 
     try testing.expectEqual(.ok, try harness.ask(.cycle_model));
-    try expectSelection(&harness, "plain", null);
+    try expectSelection(&harness, "fake/plain", null);
     _ = try harness.ask(.cycle_model);
-    try expectSelection(&harness, "narrow", .medium);
+    try expectSelection(&harness, "fake/narrow", .medium);
 
     try harness.run("go");
     try testing.expectEqualStrings("narrow", harness.request(0).model);
     try testing.expectEqual(models.Level.medium, harness.request(0).level);
 
     _ = try harness.ask(.cycle_model);
-    try expectSelection(&harness, "wide", .high);
+    try expectSelection(&harness, "fake/wide", .high);
 }
 
 test "a model without reasoning stays off, and the level the user chose comes back with the next model" {
@@ -2392,23 +2408,28 @@ test "a model without reasoning stays off, and the level the user chose comes ba
 
     _ = try harness.ask(.cycle_model);
     _ = try harness.ask(.cycle_level);
-    try expectSelection(&harness, "plain", null);
+    try expectSelection(&harness, "fake/plain", null);
     _ = try harness.ask(.cycle_model);
-    try expectSelection(&harness, "narrow", .low);
+    try expectSelection(&harness, "fake/narrow", .low);
 }
 
-test "a model is selected by name, and an unknown name or a missing provider is refused" {
+test "a model is selected by its full name or its name alone, and an unknown name or a missing provider is refused" {
     var harness: Harness = undefined;
     try harness.initModels(&.{}, &choices, .high);
     defer harness.deinit();
 
     try testing.expectEqual(.ok, try harness.ask(.{ .select_model = try testing.allocator.dupe(u8, "narrow") }));
-    try expectSelection(&harness, "narrow", .medium);
+    try expectSelection(&harness, "fake/narrow", .medium);
+
+    try testing.expectEqual(.ok, try harness.ask(.{ .select_model = try testing.allocator.dupe(u8, "fake/plain") }));
+    try expectSelection(&harness, "fake/plain", null);
+    try testing.expectEqual(.ok, try harness.ask(.{ .select_model = try testing.allocator.dupe(u8, "narrow") }));
 
     try testing.expectEqual(.unknown_model, try harness.ask(.{ .select_model = try testing.allocator.dupe(u8, "nope") }));
+    try testing.expectEqual(.unknown_model, try harness.ask(.{ .select_model = try testing.allocator.dupe(u8, "away/narrow") }));
     try testing.expectEqual(.unknown_model, try harness.ask(.{ .select_model = try testing.allocator.dupe(u8, "away") }));
-    try testing.expectEqual(@as(usize, 1), harness.log.count(.selection));
-    try expectSelection(&harness, "narrow", .medium);
+    try testing.expectEqual(@as(usize, 3), harness.log.count(.selection));
+    try expectSelection(&harness, "fake/narrow", .medium);
 }
 
 test "a change during a request applies from the next request of the same prompt" {

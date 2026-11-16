@@ -35,14 +35,34 @@ pub const Entry = struct {
     cost: ?Cost = null,
 };
 
-/// Where in `list` the entry with this short name is.
+/// Where in `list` the model `name` is. `name` is `provider/name`, or the
+/// name alone when only one provider has a model with that name.
 pub fn indexOf(list: []const Entry, name: []const u8) ?usize {
     for (list, 0..) |entry, at| {
-        if (std.mem.eql(u8, entry.name, name)) {
-            return at;
-        }
+        if (name.len == entry.provider.len + 1 + entry.name.len and
+            std.mem.startsWith(u8, name, entry.provider) and
+            name[entry.provider.len] == '/' and
+            std.mem.endsWith(u8, name, entry.name)) return at;
     }
-    return null;
+    var found: ?usize = null;
+    for (list, 0..) |entry, at| {
+        if (!std.mem.eql(u8, entry.name, name)) continue;
+        if (found != null) return null;
+        found = at;
+    }
+    return found;
+}
+
+/// How many models in `list` have `name` as their name alone.
+pub fn count(list: []const Entry, name: []const u8) usize {
+    var found: usize = 0;
+    for (list) |entry| found += @intFromBool(std.mem.eql(u8, entry.name, name));
+    return found;
+}
+
+/// `provider/name`, which names the model among all providers.
+pub fn fullName(gpa: std.mem.Allocator, entry: *const Entry) std.mem.Allocator.Error![]u8 {
+    return std.fmt.allocPrint(gpa, "{s}/{s}", .{ entry.provider, entry.name });
 }
 
 /// The level nearest to `level` that the model supports: `level` itself, else
@@ -100,14 +120,33 @@ pub fn cost(prices: Cost, usage: Usage) f64 {
 
 const testing = std.testing;
 
-test "a model is found by its short name, not by its provider id" {
+test "a model is found by provider/name, or by its name alone when one provider has it" {
     const list = [_]Entry{
-        .{ .name = "a", .id = "provider/a", .provider = "p", .max_output = 0 },
-        .{ .name = "b", .id = "provider/b", .provider = "p", .max_output = 0 },
+        .{ .name = "a", .id = "vendor/a", .provider = "p", .max_output = 0 },
+        .{ .name = "b", .id = "vendor/b", .provider = "p", .max_output = 0 },
+        .{ .name = "b", .id = "b", .provider = "gateway", .max_output = 0 },
+        .{ .name = "org/c", .id = "c", .provider = "p", .max_output = 0 },
     };
-    try testing.expectEqual(1, indexOf(&list, "b").?);
-    try testing.expectEqual(null, indexOf(&list, "provider/b"));
+    try testing.expectEqual(0, indexOf(&list, "a").?);
+    try testing.expectEqual(0, indexOf(&list, "p/a").?);
+    try testing.expectEqual(1, indexOf(&list, "p/b").?);
+    try testing.expectEqual(2, indexOf(&list, "gateway/b").?);
+    try testing.expectEqual(3, indexOf(&list, "p/org/c").?);
+    try testing.expectEqual(3, indexOf(&list, "org/c").?);
+    // Two providers have it, so the name alone does not say which.
+    try testing.expectEqual(null, indexOf(&list, "b"));
+    try testing.expectEqual(2, count(&list, "b"));
+    // The id of a model is not its name.
+    try testing.expectEqual(null, indexOf(&list, "vendor/a"));
+    try testing.expectEqual(null, indexOf(&list, "gateway/a"));
     try testing.expectEqual(null, indexOf(&list, ""));
+}
+
+test "the full name of a model is its provider and its name" {
+    const entry: Entry = .{ .name = "org/c", .id = "c", .provider = "p", .max_output = 0 };
+    const name = try fullName(testing.allocator, &entry);
+    defer testing.allocator.free(name);
+    try testing.expectEqualStrings("p/org/c", name);
 }
 
 test "the cost is each token count at its price per million" {

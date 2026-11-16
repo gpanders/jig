@@ -36,41 +36,47 @@ pub const Model = struct {
     cost: ?models.Cost = null,
 };
 
-/// A provider as it is given. A field that is null keeps the value of an
-/// earlier provider with the same name.
+/// A provider as it is given.
 pub const ProviderEntry = struct {
     name: []const u8,
-    shape: ?Shape = null,
+    shape: Shape = .chat_completions,
     /// `${NAME}` stands for the environment variable NAME.
-    url: ?[]const u8 = null,
-    /// `${NAME}` stands for the environment variable NAME. Null for a
-    /// provider that takes no token.
-    token: ?[]const u8 = null,
+    url: []const u8,
     /// The header that carries the id of the session.
     session_header: ?[]const u8 = null,
     /// Sent with every request. `${NAME}` in a value stands for the
     /// environment variable NAME.
-    headers: ?[]const Header = null,
+    headers: []const Header = &.{},
     models: []const Model = &.{},
-};
-
-/// A set of providers and models, and what a new session starts with.
-pub const File = struct {
-    /// The model that a new session starts with.
-    model: ?[]const u8 = null,
-    /// The reasoning level that a new session starts with.
-    thinking: ?models.Level = null,
-    providers: []const ProviderEntry = &.{},
 };
 
 /// The providers and models that jig has without an `init.lua`.
 pub const builtin_providers: []const ProviderEntry = @import("providers.zon");
 
-/// What jig starts with, before the config of the user.
-pub const builtin: File = .{
-    .model = "deepseek-v4.1-flash",
-    .thinking = .medium,
-    .providers = builtin_providers,
+/// The model that a new session starts with, without an `init.lua`.
+pub const builtin_model = "workers_ai/deepseek-v4.1-flash";
+
+/// Where the token of a provider comes from. Not part of a provider, so
+/// that a config of providers holds no secret.
+pub const Token = struct {
+    provider: []const u8,
+    /// `${NAME}` stands for the environment variable NAME.
+    value: []const u8,
+};
+
+/// The tokens of the built-in providers. A provider without one sends none.
+pub const builtin_tokens = [_]Token{
+    .{ .provider = "workers_ai", .value = "${CLOUDFLARE_API_TOKEN}" },
+};
+
+/// What the config is built from.
+pub const Input = struct {
+    providers: []const ProviderEntry = builtin_providers,
+    tokens: []const Token = &builtin_tokens,
+    /// The model that a new session starts with.
+    model: []const u8 = builtin_model,
+    /// The reasoning level that a new session starts with.
+    level: models.Level = models.default_level,
 };
 
 /// The name that jig keeps for its scripted provider.
@@ -130,20 +136,43 @@ pub fn dir(arena: Allocator, env: *const Environ.Map) error{ OutOfMemory, NoHome
     return std.fs.path.join(arena, &.{ home, ".config", "jig" });
 }
 
-/// The config from the built-in file and then from each of `more`, in
-/// order. A later provider with the name of an earlier one changes the
-/// fields that it gives, and a later model with the name of an earlier one
-/// replaces it. The result lives in `arena`, in `more` and in `env`.
-pub fn build(arena: Allocator, more: []const File, env: *const Environ.Map) error{OutOfMemory}!Config {
-    var builder: Builder = .{ .arena = arena };
-    try builder.apply(builtin);
-    for (more) |file| try builder.apply(file);
+/// The config of `input`, with providers and models in the order of their
+/// names. The result lives in `arena`, in `input` and in `env`.
+pub fn build(arena: Allocator, input: Input, env: *const Environ.Map) error{OutOfMemory}!Config {
+    var notices: std.ArrayList([]const u8) = .empty;
+    const given = try arena.dupe(ProviderEntry, input.providers);
+    std.mem.sort(ProviderEntry, given, {}, byName(ProviderEntry));
 
+    var entries: std.ArrayList(models.Entry) = .empty;
     var usable: std.ArrayList(Provider) = .empty;
     var unavailable: std.ArrayList(Config.Unavailable) = .empty;
-    for (builder.providers.items) |entry| {
+    for (given) |entry| {
+        if (std.mem.eql(u8, entry.name, fake_provider)) {
+            try notices.append(arena, try std.fmt.allocPrint(arena, "the provider name {s} is taken; choose another", .{fake_provider}));
+            continue;
+        }
+        const sorted = try arena.dupe(Model, entry.models);
+        std.mem.sort(Model, sorted, {}, byName(Model));
+        for (sorted) |model| {
+            var known: models.Entry = .{
+                .name = model.name,
+                .id = model.id,
+                .provider = entry.name,
+                .context_window = model.context_window,
+                .max_output = model.max_output,
+                .cost = model.cost,
+            };
+            inline for (comptime std.enums.values(models.Level)) |level| {
+                known.levels.set(level, @field(model.levels, @tagName(level)));
+            }
+            try entries.append(arena, known);
+        }
+
+        const token = for (input.tokens) |candidate| {
+            if (std.mem.eql(u8, candidate.provider, entry.name)) break candidate.value;
+        } else null;
         var missing: []const u8 = undefined;
-        if (resolve(arena, entry, env, &missing)) |provider| {
+        if (resolve(arena, entry, token, env, &missing)) |provider| {
             try usable.append(arena, provider);
         } else |err| {
             const reason = switch (err) {
@@ -152,95 +181,41 @@ pub fn build(arena: Allocator, more: []const File, env: *const Environ.Map) erro
                 error.BadUrl => "its url is not valid",
             };
             try unavailable.append(arena, .{ .name = entry.name, .reason = reason });
-            try builder.note("the provider {s} is not available: {s}", .{ entry.name, reason });
+            try notices.append(arena, try std.fmt.allocPrint(arena, "the provider {s} is not available: {s}", .{ entry.name, reason }));
         }
     }
     return .{
-        .model = builder.model,
-        .level = builder.level,
-        .models = builder.models.items,
+        .model = input.model,
+        .level = input.level,
+        .models = entries.items,
         .providers = usable.items,
         .unavailable = unavailable.items,
-        .notices = builder.notices.items,
+        .notices = notices.items,
     };
 }
 
-const Builder = struct {
-    arena: Allocator,
-    model: []const u8 = "",
-    level: models.Level = models.default_level,
-    providers: std.ArrayList(ProviderEntry) = .empty,
-    models: std.ArrayList(models.Entry) = .empty,
-    notices: std.ArrayList([]const u8) = .empty,
-
-    fn note(self: *Builder, comptime format: []const u8, args: anytype) !void {
-        try self.notices.append(self.arena, try std.fmt.allocPrint(self.arena, format, args));
-    }
-
-    fn apply(self: *Builder, file: File) !void {
-        if (file.model) |name| self.model = name;
-        if (file.thinking) |level| self.level = level;
-        for (file.providers) |given| {
-            if (std.mem.eql(u8, given.name, fake_provider)) {
-                try self.note("the provider name {s} is taken; choose another", .{fake_provider});
-                continue;
-            }
-            if (self.find(given.name)) |known| {
-                inline for (.{ "shape", "url", "token", "session_header", "headers" }) |field| {
-                    if (@field(given, field)) |value| @field(known, field) = value;
-                }
-            } else if (given.url == null) {
-                try self.note("the provider {s} has no url", .{given.name});
-                continue;
-            } else {
-                try self.providers.append(self.arena, given);
-            }
-            for (given.models) |model| {
-                var entry: models.Entry = .{
-                    .name = model.name,
-                    .id = model.id,
-                    .provider = given.name,
-                    .context_window = model.context_window,
-                    .max_output = model.max_output,
-                    .cost = model.cost,
-                };
-                inline for (comptime std.enums.values(models.Level)) |level| {
-                    entry.levels.set(level, @field(model.levels, @tagName(level)));
-                }
-                if (models.indexOf(self.models.items, model.name)) |at| {
-                    self.models.items[at] = entry;
-                } else {
-                    try self.models.append(self.arena, entry);
-                }
-            }
+fn byName(comptime T: type) fn (void, T, T) bool {
+    return struct {
+        fn lessThan(_: void, a: T, b: T) bool {
+            return std.mem.lessThan(u8, a.name, b.name);
         }
-    }
-
-    fn find(self: *Builder, name: []const u8) ?*ProviderEntry {
-        for (self.providers.items) |*entry| {
-            if (std.mem.eql(u8, entry.name, name)) {
-                return entry;
-            }
-        }
-        return null;
-    }
-};
+    }.lessThan;
+}
 
 const ResolveError = error{ OutOfMemory, NotSet, BadUrl };
 
 /// With `error.NotSet`, `missing` is the name of the variable.
-fn resolve(arena: Allocator, entry: ProviderEntry, env: *const Environ.Map, missing: *[]const u8) ResolveError!Provider {
-    const url = try expand(arena, entry.url.?, env, missing);
+fn resolve(arena: Allocator, entry: ProviderEntry, token_source: ?[]const u8, env: *const Environ.Map, missing: *[]const u8) ResolveError!Provider {
+    const url = try expand(arena, entry.url, env, missing);
     _ = std.Uri.parse(url) catch return error.BadUrl;
-    const given = entry.headers orelse &.{};
-    const headers = try arena.alloc(Header, given.len);
-    for (headers, given) |*header, source| {
+    const headers = try arena.alloc(Header, entry.headers.len);
+    for (headers, entry.headers) |*header, source| {
         header.* = .{ .name = source.name, .value = try expand(arena, source.value, env, missing) };
     }
-    const token: ?[]const u8 = if (entry.token) |text| try expand(arena, text, env, missing) else null;
+    const token: ?[]const u8 = if (token_source) |text| try expand(arena, text, env, missing) else null;
     return .{
         .name = entry.name,
-        .shape = entry.shape orelse .chat_completions,
+        .shape = entry.shape,
         .url = url,
         .token = token,
         .session_header = entry.session_header,
@@ -287,8 +262,8 @@ const Fixture = struct {
         self.arena_state.deinit();
     }
 
-    fn build(self: *Fixture, more: []const File) !Config {
-        return config.build(self.arena_state.allocator(), more, &self.env);
+    fn build(self: *Fixture, input: Input) !Config {
+        return config.build(self.arena_state.allocator(), input, &self.env);
     }
 };
 
@@ -299,9 +274,9 @@ test "the built-in config gives the three Workers AI models and their provider" 
     var fixture: Fixture = undefined;
     try fixture.init(&cloudflare);
     defer fixture.deinit();
-    const built = try fixture.build(&.{});
+    const built = try fixture.build(.{});
 
-    try testing.expectEqualStrings("deepseek-v4.1-flash", built.model);
+    try testing.expectEqualStrings("workers_ai/deepseek-v4.1-flash", built.model);
     try testing.expectEqual(models.Level.medium, built.level);
     try testing.expectEqual(0, built.notices.len);
     try testing.expectEqual(3, built.models.len);
@@ -317,7 +292,7 @@ test "the built-in config gives the three Workers AI models and their provider" 
     try testing.expectEqual(null, deepseek.levels.get(.medium));
     try testing.expectEqualStrings("max", deepseek.levels.get(.max).?);
 
-    const kimi = built.models[1];
+    const kimi = built.models[2];
     try testing.expectEqualStrings("kimi-k2.6", kimi.name);
     try testing.expectEqualStrings("@cf/moonshotai/kimi-k2.6", kimi.id);
     try testing.expectEqual(262_144, kimi.context_window);
@@ -325,7 +300,7 @@ test "the built-in config gives the three Workers AI models and their provider" 
     try testing.expectEqual(null, kimi.levels.get(.low));
     try testing.expectEqualStrings("high", kimi.levels.get(.high).?);
 
-    const oss = built.models[2];
+    const oss = built.models[1];
     try testing.expectEqualStrings("gpt-oss-120b", oss.name);
     try testing.expectEqualStrings("@cf/openai/gpt-oss-120b", oss.id);
     try testing.expectEqual(128_000, oss.context_window);
@@ -341,83 +316,63 @@ test "the built-in config gives the three Workers AI models and their provider" 
     try testing.expectEqualStrings("x-session-affinity", provider.session_header.?);
 }
 
-test "a later file adds a provider, replaces a model and sets the defaults" {
+test "the providers and their models are in the order of their names, and two providers can have a model with the same name" {
     var fixture: Fixture = undefined;
-    try fixture.init(&(cloudflare ++ .{.{ "LOCAL_KEY", "k" }}));
+    try fixture.init(&.{.{ "LOCAL_KEY", "k" }});
     defer fixture.deinit();
-    const built = try fixture.build(&.{.{
-        .model = "qwen",
-        .thinking = .high,
+    const built = try fixture.build(.{
+        .model = "local/qwen",
+        .level = .high,
         .providers = &.{
             .{
                 .name = "local",
                 .url = "http://localhost:8080/v1/chat/completions",
-                .token = "plain",
                 .headers = &.{.{ .name = "x-key", .value = "key ${LOCAL_KEY}!" }},
                 .models = &.{
                     .{ .name = "qwen", .id = "qwen3", .levels = .{ .high = "high" }, .max_output = 4096 },
-                    .{ .name = "kimi-k2.6", .id = "kimi-local" },
+                    .{ .name = "kimi", .id = "kimi-local" },
                 },
             },
-            .{ .name = "workers_ai", .models = &.{.{ .name = "llama", .id = "@cf/meta/llama" }} },
+            .{ .name = "gateway", .url = "https://gateway.example/v1", .session_header = "x-s", .models = &.{.{ .name = "kimi", .id = "vendor/kimi" }} },
         },
-    }});
+        .tokens = &.{.{ .provider = "local", .value = "plain" }},
+    });
     try testing.expectEqual(0, built.notices.len);
-    try testing.expectEqualStrings("qwen", built.model);
+    try testing.expectEqualStrings("local/qwen", built.model);
     try testing.expectEqual(models.Level.high, built.level);
 
-    try testing.expectEqual(5, built.models.len);
-    try testing.expectEqualStrings("workers_ai", built.models[0].provider);
-    // The model keeps its place and is the later one in every field.
-    const kimi = built.models[1];
-    try testing.expectEqualStrings("kimi-local", kimi.id);
-    try testing.expectEqualStrings("local", kimi.provider);
-    try testing.expectEqual(null, kimi.cost);
-    try testing.expectEqual(0, kimi.context_window);
-    try testing.expectEqual(null, kimi.levels.get(.high));
-    const qwen = built.models[3];
+    try testing.expectEqual(3, built.models.len);
+    try testing.expectEqualStrings("gateway", built.models[0].provider);
+    try testing.expectEqualStrings("vendor/kimi", built.models[0].id);
+    try testing.expectEqualStrings("kimi-local", built.models[1].id);
+    try testing.expectEqualStrings("local", built.models[1].provider);
+    const qwen = built.models[2];
     try testing.expectEqualStrings("qwen", qwen.name);
-    try testing.expectEqualStrings("local", qwen.provider);
     try testing.expectEqual(4096, qwen.max_output);
     try testing.expectEqualStrings("high", qwen.levels.get(.high).?);
-    try testing.expectEqualStrings("llama", built.models[4].name);
-    try testing.expectEqualStrings("workers_ai", built.models[4].provider);
+    try testing.expectEqual(null, qwen.levels.get(.low));
 
     try testing.expectEqual(2, built.providers.len);
+    try testing.expectEqualStrings("gateway", built.providers[0].name);
     const local = built.provider("local").?;
     try testing.expectEqualStrings("http://localhost:8080/v1/chat/completions", local.url);
     try testing.expectEqualStrings("plain", local.token.?);
     try testing.expectEqual(null, local.session_header);
     try testing.expectEqualStrings("x-key", local.headers[0].name);
     try testing.expectEqualStrings("key k!", local.headers[0].value);
-    // A provider that is named again keeps the fields that are not given again.
-    const workers_ai = built.provider("workers_ai").?;
-    try testing.expectEqualStrings("secret", workers_ai.token.?);
-    try testing.expect(std.mem.endsWith(u8, workers_ai.url, "/accounts/acct/ai/v1/chat/completions"));
-}
-
-test "a later file can change one field of a built-in provider, and the last one counts" {
-    var fixture: Fixture = undefined;
-    try fixture.init(&.{ .{ "CLOUDFLARE_ACCOUNT_ID", "acct" }, .{ "OTHER_TOKEN", "other" } });
-    defer fixture.deinit();
-    const built = try fixture.build(&.{
-        .{ .providers = &.{.{ .name = "workers_ai", .token = "${NOT_SET}" }} },
-        .{ .providers = &.{.{ .name = "workers_ai", .token = "id ${OTHER_TOKEN}" }} },
-    });
-    try testing.expectEqual(0, built.notices.len);
-    try testing.expectEqualStrings("id other", built.provider("workers_ai").?.token.?);
-    try testing.expectEqualStrings("deepseek-v4.1-flash", built.model);
-    try testing.expectEqual(3, built.models.len);
+    // A provider without a token sends none.
+    try testing.expectEqual(null, built.provider("gateway").?.token);
 }
 
 test "a variable that is not set makes its provider unavailable with a notice, and the others still work" {
     var fixture: Fixture = undefined;
     try fixture.init(&.{.{ "CLOUDFLARE_ACCOUNT_ID", "acct" }});
     defer fixture.deinit();
-    const built = try fixture.build(&.{.{ .providers = &.{
+    const providers = builtin_providers ++ [_]ProviderEntry{
         .{ .name = "local", .url = "http://localhost/v1", .models = &.{.{ .name = "qwen", .id = "q" }} },
         .{ .name = "far", .url = "https://${FAR_HOST}/v1", .models = &.{.{ .name = "big", .id = "b" }} },
-    } }});
+    };
+    const built = try fixture.build(.{ .providers = providers });
     try testing.expectEqual(1, built.providers.len);
     try testing.expectEqual(null, built.provider("local").?.token);
     try testing.expectEqual(null, built.provider("workers_ai"));
@@ -425,28 +380,25 @@ test "a variable that is not set makes its provider unavailable with a notice, a
     try testing.expectEqualStrings("CLOUDFLARE_API_TOKEN is not set", built.whyNot("workers_ai").?);
     try testing.expectEqualStrings("FAR_HOST is not set", built.whyNot("far").?);
     try testing.expectEqual(2, built.notices.len);
-    try testing.expectEqualStrings("the provider workers_ai is not available: CLOUDFLARE_API_TOKEN is not set", built.notices[0]);
-    try testing.expectEqualStrings("the provider far is not available: FAR_HOST is not set", built.notices[1]);
+    try testing.expectEqualStrings("the provider far is not available: FAR_HOST is not set", built.notices[0]);
+    try testing.expectEqualStrings("the provider workers_ai is not available: CLOUDFLARE_API_TOKEN is not set", built.notices[1]);
     // The models stay known.
     try testing.expectEqual(5, built.models.len);
 }
 
-test "a new provider without a url and a provider with the name fake are left out with a notice" {
+test "a provider with the name fake and a provider with a bad url are left out with a notice" {
     var fixture: Fixture = undefined;
     try fixture.init(&cloudflare);
     defer fixture.deinit();
-    const built = try fixture.build(&.{.{ .providers = &.{
-        .{ .name = "nowhere", .models = &.{.{ .name = "lost", .id = "l" }} },
+    const built = try fixture.build(.{ .providers = &.{
         .{ .name = "fake", .url = "http://localhost/v1", .models = &.{.{ .name = "mine", .id = "m" }} },
         .{ .name = "odd", .url = "://", .models = &.{.{ .name = "odd-one", .id = "o" }} },
-    } }});
-    try testing.expectEqual(3, built.notices.len);
-    try testing.expectEqualStrings("the provider nowhere has no url", built.notices[0]);
-    try testing.expectEqualStrings("the provider name fake is taken; choose another", built.notices[1]);
-    try testing.expectEqualStrings("the provider odd is not available: its url is not valid", built.notices[2]);
-    try testing.expectEqual(null, models.indexOf(built.models, "lost"));
+    } });
+    try testing.expectEqual(2, built.notices.len);
+    try testing.expectEqualStrings("the provider name fake is taken; choose another", built.notices[0]);
+    try testing.expectEqualStrings("the provider odd is not available: its url is not valid", built.notices[1]);
     try testing.expectEqual(null, models.indexOf(built.models, "mine"));
-    try testing.expectEqual(1, built.providers.len);
+    try testing.expectEqual(0, built.providers.len);
 }
 
 test "a variable is replaced wherever it is named, and text without one stays as it is" {

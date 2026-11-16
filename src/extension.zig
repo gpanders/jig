@@ -24,8 +24,6 @@ pub const functions = .{
     .{ "tool", tool },
     .{ "on", on },
     .{ "notify", notify },
-    .{ "provider", addProvider },
-    .{ "model", addModel },
 };
 
 /// The functions of the `jig.json` table.
@@ -53,9 +51,6 @@ pub const Host = struct {
     kept: std.heap.ArenaAllocator,
     /// Holds what one entry into the VM needs.
     scratch: std.heap.ArenaAllocator,
-    /// The providers, the models and the defaults that Lua code gave, in
-    /// the order of the calls.
-    files: std.ArrayList(config.File) = .empty,
     /// What Lua code and failed loads told the user before `sink` was set.
     notices: std.ArrayList(Notice) = .empty,
     /// Where `jig.notify` sends a line once the core runs.
@@ -161,15 +156,13 @@ pub const Host = struct {
         skills: []const []const u8 = &.{},
         /// Null: no sandbox.
         sandbox: ?sandbox.Spec = null,
-        /// What a new session starts with.
-        defaults: Defaults = .{},
         /// Sections of the system prompt, in order.
         prompt: []const []const u8 = &.{},
-
-        pub const Defaults = struct {
-            model: []const u8 = "",
-            thinking: models.Level = models.default_level,
-        };
+        providers: []const config.ProviderEntry = &.{},
+        /// The model that a new session starts with.
+        model: []const u8 = "",
+        /// The reasoning level that a new session starts with.
+        thinking: models.Level = models.default_level,
     };
 
     /// Puts `defaults` on `jig`, so that `init.lua` sees them and can change them.
@@ -193,13 +186,59 @@ pub const Host = struct {
             c.lua_setfield(state, -2, "skills");
             pushList(state, self.settings.prompt);
             c.lua_setfield(state, -2, "prompt");
-            c.lua_createtable(state, 0, 2);
-            lua.pushString(state, self.settings.defaults.model);
-            c.lua_setfield(state, -2, "model");
-            lua.pushString(state, @tagName(self.settings.defaults.thinking));
-            c.lua_setfield(state, -2, "thinking");
-            c.lua_setfield(state, -2, "defaults");
+            pushProviders(state, self.settings.providers);
+            c.lua_setfield(state, -2, "providers");
+            setString(state, "model", self.settings.model);
+            setString(state, "thinking", @tagName(self.settings.thinking));
             c.lua_settop(state, 0);
+        }
+
+        fn pushProviders(state: State, providers: []const config.ProviderEntry) void {
+            c.lua_createtable(state, 0, @intCast(providers.len));
+            for (providers) |entry| {
+                lua.pushString(state, entry.name);
+                c.lua_createtable(state, 0, 5);
+                setString(state, "shape", @tagName(entry.shape));
+                setString(state, "url", entry.url);
+                if (entry.session_header) |header| setString(state, "session_header", header);
+                c.lua_createtable(state, 0, @intCast(entry.headers.len));
+                for (entry.headers) |header| {
+                    lua.pushString(state, header.name);
+                    lua.pushString(state, header.value);
+                    c.lua_rawset(state, -3);
+                }
+                c.lua_setfield(state, -2, "headers");
+                c.lua_createtable(state, 0, @intCast(entry.models.len));
+                for (entry.models) |model| {
+                    lua.pushString(state, model.name);
+                    pushModel(state, model);
+                    c.lua_rawset(state, -3);
+                }
+                c.lua_setfield(state, -2, "models");
+                c.lua_rawset(state, -3);
+            }
+        }
+
+        fn pushModel(state: State, model: config.Model) void {
+            c.lua_createtable(state, 0, 5);
+            setString(state, "id", model.id);
+            c.lua_createtable(state, 0, 0);
+            inline for (comptime std.meta.fieldNames(config.Levels)) |level| {
+                if (@field(model.levels, level)) |value| setString(state, level, value);
+            }
+            c.lua_setfield(state, -2, "levels");
+            c.lua_pushinteger(state, model.context_window);
+            c.lua_setfield(state, -2, "context_window");
+            c.lua_pushinteger(state, model.max_output);
+            c.lua_setfield(state, -2, "max_output");
+            if (model.cost) |cost| {
+                c.lua_createtable(state, 0, 4);
+                inline for (comptime std.meta.fieldNames(models.Cost)) |name| {
+                    c.lua_pushnumber(state, @field(cost, name));
+                    c.lua_setfield(state, -2, name);
+                }
+                c.lua_setfield(state, -2, "cost");
+            }
         }
 
         fn pushList(state: State, items: []const []const u8) void {
@@ -249,11 +288,15 @@ pub const Host = struct {
                 const field = &@field(self.into, name);
                 switch (@TypeOf(field.*)) {
                     ?sandbox.Spec => field.* = if (kind == c.LUA_TNIL) null else readAt(state, self.arena, index, sandbox.Spec, who),
-                    Settings.Defaults => if (kind != c.LUA_TNIL) {
-                        const Given = struct { model: ?[]const u8 = null, thinking: ?models.Level = null };
-                        const given = readAt(state, self.arena, index, Given, who);
-                        if (given.model) |model| field.model = model;
-                        if (given.thinking) |thinking| field.thinking = thinking;
+                    []const config.ProviderEntry => field.* = if (kind == c.LUA_TNIL) &.{} else readProviders(state, self.arena, index),
+                    []const u8 => if (kind != c.LUA_TNIL) {
+                        if (kind != c.LUA_TSTRING) lua.raise(state, who ++ " must be a string", .{});
+                        field.* = self.arena.dupe(u8, lua.string(state, index).?) catch outOfMemory(state);
+                    },
+                    models.Level => if (kind != c.LUA_TNIL) {
+                        const text = if (kind == c.LUA_TSTRING) lua.string(state, index).? else "";
+                        field.* = std.meta.stringToEnum(models.Level, text) orelse
+                            lua.raise(state, who ++ " must be one of off, low, medium, high, max", .{});
                     },
                     []const []const u8 => field.* = readList(state, self.arena, index, kind) orelse
                         lua.raise(state, who ++ " must be a list of strings", .{}),
@@ -261,6 +304,81 @@ pub const Host = struct {
                 }
             }
         };
+    }
+
+    /// The table of providers at `index`, in no order.
+    fn readProviders(state: State, arena: Allocator, index: c_int) []const config.ProviderEntry {
+        if (c.lua_type(state, index) != c.LUA_TTABLE) lua.raise(state, "jig.providers must be a table of providers by name", .{});
+        const Fields = struct {
+            shape: config.Shape = .chat_completions,
+            url: []const u8,
+            session_header: ?[]const u8 = null,
+            headers: ?std.json.ArrayHashMap([]const u8) = null,
+            models: ?std.json.Value = null,
+        };
+        var providers: std.ArrayList(config.ProviderEntry) = .empty;
+        c.lua_pushnil(state);
+        while (c.lua_next(state, index) != 0) {
+            const at = c.lua_gettop(state);
+            const name = keyAt(state, arena, at - 1, "jig.providers");
+            const who = std.fmt.allocPrint(arena, "jig.providers.{s}", .{name}) catch outOfMemory(state);
+            if (c.lua_type(state, at) != c.LUA_TTABLE) lua.raise(state, "{s} must be a table", .{who});
+            const fields = readAt(state, arena, at, Fields, who);
+            var headers: []config.Header = &.{};
+            if (fields.headers) |given| {
+                headers = arena.alloc(config.Header, given.map.count()) catch outOfMemory(state);
+                for (headers, given.map.keys(), given.map.values()) |*header, key, value| header.* = .{ .name = key, .value = value };
+            }
+            providers.append(arena, .{
+                .name = name,
+                .shape = fields.shape,
+                .url = fields.url,
+                .session_header = fields.session_header,
+                .headers = headers,
+                .models = readModels(state, arena, at, who),
+            }) catch outOfMemory(state);
+            c.lua_settop(state, at - 1);
+        }
+        return providers.items;
+    }
+
+    fn readModels(state: State, arena: Allocator, owner: c_int, provider_who: []const u8) []const config.Model {
+        const Fields = struct {
+            id: ?[]const u8 = null,
+            levels: config.Levels = .{},
+            context_window: u32 = 0,
+            max_output: u32 = (config.Model{ .name = "", .id = "" }).max_output,
+            cost: ?models.Cost = null,
+        };
+        const table_who = std.fmt.allocPrint(arena, "{s}.models", .{provider_who}) catch outOfMemory(state);
+        const kind = c.lua_getfield(state, owner, "models");
+        const table = c.lua_gettop(state);
+        if (kind == c.LUA_TNIL) return &.{};
+        if (kind != c.LUA_TTABLE) lua.raise(state, "{s} must be a table of models by name", .{table_who});
+        var list: std.ArrayList(config.Model) = .empty;
+        c.lua_pushnil(state);
+        while (c.lua_next(state, table) != 0) {
+            const at = c.lua_gettop(state);
+            const name = keyAt(state, arena, at - 1, table_who);
+            const who = std.fmt.allocPrint(arena, "{s}.{s}", .{ table_who, name }) catch outOfMemory(state);
+            if (c.lua_type(state, at) != c.LUA_TTABLE) lua.raise(state, "{s} must be a table", .{who});
+            const fields = readAt(state, arena, at, Fields, who);
+            list.append(arena, .{
+                .name = name,
+                .id = fields.id orelse name,
+                .levels = fields.levels,
+                .context_window = fields.context_window,
+                .max_output = fields.max_output,
+                .cost = fields.cost,
+            }) catch outOfMemory(state);
+            c.lua_settop(state, at - 1);
+        }
+        return list.items;
+    }
+
+    fn keyAt(state: State, arena: Allocator, index: c_int, who: []const u8) []const u8 {
+        if (c.lua_type(state, index) != c.LUA_TSTRING) lua.raise(state, "{s}: a name must be a string", .{who});
+        return arena.dupe(u8, lua.string(state, index).?) catch outOfMemory(state);
     }
 
     fn readList(state: State, arena: Allocator, index: c_int, kind: c_int) ?[]const []const u8 {
@@ -384,11 +502,11 @@ fn functionField(state: State, index: c_int, comptime who: []const u8, comptime 
     return c.luaL_ref(state, c.LUA_REGISTRYINDEX);
 }
 
-fn encode(state: State, arena: Allocator, index: c_int, comptime who: []const u8) []const u8 {
+fn encode(state: State, arena: Allocator, index: c_int, who: []const u8) []const u8 {
     var problem: []const u8 = "";
     return lua.toJson(arena, state, index, &problem) catch |err| switch (err) {
         error.OutOfMemory => outOfMemory(state),
-        error.Unsupported => lua.raise(state, who ++ ": {s}", .{problem}),
+        error.Unsupported => lua.raise(state, "{s}: {s}", .{ who, problem }),
     };
 }
 
@@ -868,118 +986,40 @@ fn notify(state_or_null: ?State) callconv(.c) c_int {
 
 /// Raises a Lua error when the table at `index` has a key that is not a
 /// field of `T`, or lacks a field that `T` requires.
-fn checkFields(state: State, index: c_int, comptime T: type, comptime who: []const u8) void {
+fn checkFields(state: State, index: c_int, comptime T: type, who: []const u8) void {
     c.luaL_checktype(state, index, c.LUA_TTABLE);
     const info = @typeInfo(T).@"struct";
     c.lua_pushnil(state);
     while (c.lua_next(state, index) != 0) {
         c.lua_settop(state, -2);
-        const key = if (c.lua_type(state, -1) == c.LUA_TSTRING) lua.string(state, -1).? else lua.raise(state, who ++ ": a field name must be a string", .{});
+        const key = if (c.lua_type(state, -1) == c.LUA_TSTRING) lua.string(state, -1).? else lua.raise(state, "{s}: a field name must be a string", .{who});
         const known = inline for (info.field_names) |name| {
             if (std.mem.eql(u8, key, name)) break true;
         } else false;
         if (!known) {
-            lua.raise(state, who ++ ": unknown field {s}", .{key});
+            lua.raise(state, "{s}: unknown field {s}", .{ who, key });
         }
     }
     inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
         if (attrs.defaultValue(Field) == null) {
             if (c.lua_getfield(state, index, name) == c.LUA_TNIL) {
-                lua.raise(state, who ++ ": " ++ name ++ " is required", .{});
+                lua.raise(state, "{s}: " ++ name ++ " is required", .{who});
             }
             c.lua_settop(state, -2);
         }
     }
 }
 
-/// The table at index 1 as a `T`.
-fn readTable(state: State, arena: Allocator, comptime T: type, comptime who: []const u8) T {
-    return readAt(state, arena, 1, T, who);
-}
-
 /// The table at `index` as a `T`.
-fn readAt(state: State, arena: Allocator, index: c_int, comptime T: type, comptime who: []const u8) T {
+fn readAt(state: State, arena: Allocator, index: c_int, comptime T: type, who: []const u8) T {
     checkFields(state, index, T, who);
     const text = encode(state, arena, index, who);
     return std.json.parseFromSliceLeaky(T, arena, text, .{}) catch |err| switch (err) {
         error.OutOfMemory => outOfMemory(state),
-        error.UnknownField => lua.raise(state, who ++ ": a table in it has a field that jig does not know", .{}),
-        error.MissingField => lua.raise(state, who ++ ": a table in it lacks a required field", .{}),
-        else => lua.raise(state, who ++ ": a field has a value of the wrong type ({t})", .{err}),
+        error.UnknownField => lua.raise(state, "{s}: a table in it has a field that jig does not know", .{who}),
+        error.MissingField => lua.raise(state, "{s}: a table in it lacks a required field", .{who}),
+        else => lua.raise(state, "{s}: a field has a value of the wrong type ({t})", .{ who, err }),
     };
-}
-
-const ModelSpec = struct {
-    name: []const u8,
-    id: []const u8,
-    levels: config.Levels = .{},
-    context_window: u32 = 0,
-    max_output: u32 = (config.Model{ .name = "", .id = "" }).max_output,
-    cost: ?models.Cost = null,
-
-    fn model(self: ModelSpec) config.Model {
-        return .{ .name = self.name, .id = self.id, .levels = self.levels, .context_window = self.context_window, .max_output = self.max_output, .cost = self.cost };
-    }
-};
-
-const ProviderSpec = struct {
-    name: []const u8,
-    shape: ?config.Shape = null,
-    url: ?[]const u8 = null,
-    token: ?[]const u8 = null,
-    session_header: ?[]const u8 = null,
-    headers: ?std.json.ArrayHashMap([]const u8) = null,
-    models: ?[]const ModelSpec = null,
-};
-
-fn addProvider(state_or_null: ?State) callconv(.c) c_int {
-    const state = state_or_null.?;
-    const host = Host.of(state);
-    const arena = host.kept.allocator();
-    const spec = readTable(state, arena, ProviderSpec, "jig.provider");
-
-    var headers: ?[]config.Header = null;
-    if (spec.headers) |given| {
-        headers = arena.alloc(config.Header, given.map.count()) catch outOfMemory(state);
-        for (headers.?, given.map.keys(), given.map.values()) |*header, name, value| header.* = .{ .name = name, .value = value };
-    }
-    const given_models = spec.models orelse &.{};
-    const entries = arena.alloc(config.Model, given_models.len) catch outOfMemory(state);
-    for (entries, given_models) |*entry, given| entry.* = given.model();
-    const providers = arena.alloc(config.ProviderEntry, 1) catch outOfMemory(state);
-    providers[0] = .{
-        .name = spec.name,
-        .shape = spec.shape,
-        .url = spec.url,
-        .token = spec.token,
-        .session_header = spec.session_header,
-        .headers = headers,
-        .models = entries,
-    };
-    host.files.append(arena, .{ .providers = providers }) catch outOfMemory(state);
-    return 0;
-}
-
-fn addModel(state_or_null: ?State) callconv(.c) c_int {
-    const state = state_or_null.?;
-    const host = Host.of(state);
-    const arena = host.kept.allocator();
-    const Spec = struct {
-        provider: []const u8,
-        name: []const u8,
-        id: []const u8,
-        levels: config.Levels = .{},
-        context_window: u32 = 0,
-        max_output: u32 = (config.Model{ .name = "", .id = "" }).max_output,
-        cost: ?models.Cost = null,
-    };
-    const spec = readTable(state, arena, Spec, "jig.model");
-    const entries = arena.alloc(config.Model, 1) catch outOfMemory(state);
-    entries[0] = .{ .name = spec.name, .id = spec.id, .levels = spec.levels, .context_window = spec.context_window, .max_output = spec.max_output, .cost = spec.cost };
-    const providers = arena.alloc(config.ProviderEntry, 1) catch outOfMemory(state);
-    providers[0] = .{ .name = spec.provider, .models = entries };
-    host.files.append(arena, .{ .providers = providers }) catch outOfMemory(state);
-    return 0;
 }
 
 fn jsonEncode(state_or_null: ?State) callconv(.c) c_int {
@@ -1151,10 +1191,6 @@ test "a wrong argument to a jig function is an error that names the function and
         .{ "jig.tool { execute = function() end }", "init.lua:1: jig.tool: name must be a string" },
         .{ "jig.tool { name = 'x' }", "init.lua:1: jig.tool: execute must be a function" },
         .{ "jig.tool { name = 'x', execute = function() end, parameters = { f = print } }", "init.lua:1: jig.tool: a function, a thread or a userdata has no JSON form" },
-        .{ "jig.provider { name = 'p', ulr = 'x' }", "init.lua:1: jig.provider: unknown field ulr" },
-        .{ "jig.provider { url = 'x' }", "init.lua:1: jig.provider: name is required" },
-        .{ "jig.model { name = 'm', id = 'm' }", "init.lua:1: jig.model: provider is required" },
-        .{ "jig.model { provider = 'p', name = 'm', id = 'm', context_window = 'big' }", "init.lua:1: jig.model: a field has a value of the wrong type (InvalidCharacter)" },
         .{ "jig.json.decode('{')", "init.lua:1: jig.json.decode: the text is not JSON" },
     };
     for (cases) |case| {
@@ -1164,7 +1200,6 @@ test "a wrong argument to a jig function is an error that names the function and
     try t.load("jig.on('nope', function() end)");
     try testing.expect(std.mem.indexOf(u8, t.lastNotice(), "invalid option 'nope'") != null);
     try testing.expectEqual(4, t.builder.registry().tools.len);
-    try testing.expectEqual(0, t.host.files.items.len);
 }
 
 test "a tool that never ends stops soon after the interrupt, and the next call works" {
@@ -1436,50 +1471,96 @@ test "jig.notify keeps a line for the UI while the file loads, and sends it at o
     try testing.expectEqual(tools.Notify.Level.info, notices.lines.items[0].level);
 }
 
-test "jig.provider and jig.model give the config its providers and models" {
+test "jig.providers starts with the providers that the core gives, and Lua adds, changes and removes providers and models" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
+    const arena = t.dir.arena();
+    const defaults: Host.Settings = .{
+        .providers = &.{
+            .{
+                .name = "cloud",
+                .url = "https://cloud.example/v1",
+                .session_header = "x-session",
+                .models = &.{
+                    .{ .name = "big", .id = "vendor/big", .levels = .{ .high = "high" }, .context_window = 1_048_576, .cost = .{ .input = 0.3, .output = 1.2 } },
+                    .{ .name = "old", .id = "vendor/old" },
+                },
+            },
+            .{ .name = "gone", .url = "https://gone.example/v1" },
+        },
+        .model = "cloud/big",
+    };
+    try t.host.setSettings(defaults);
     try t.loadClean(
-        \\jig.provider {
-        \\  name = "local",
+        \\local cloud = jig.providers.cloud
+        \\assert(cloud.url == "https://cloud.example/v1" and cloud.session_header == "x-session" and cloud.shape == "chat_completions")
+        \\local big = cloud.models.big
+        \\assert(big.id == "vendor/big" and big.levels.high == "high" and big.levels.low == nil)
+        \\assert(big.context_window == 1048576 and big.cost.input == 0.3 and big.max_output > 0)
+        \\assert(jig.model == "cloud/big" and jig.thinking == "medium")
+        \\cloud.models.old = nil
+        \\cloud.models.small = { context_window = 8192 }
+        \\jig.providers.gone = nil
+        \\jig.providers["local"] = {
         \\  url = "http://localhost:8080/v1/chat/completions",
-        \\  token = "${LOCAL_TOKEN}",
-        \\  headers = { ["x-key"] = "key ${LOCAL_TOKEN}" },
-        \\  models = {
-        \\    { name = "qwen", id = "qwen3", levels = { high = "high" }, max_output = 4096, cost = { input = 1, output = 2.5 } },
-        \\  },
+        \\  headers = { ["x-key"] = "key ${LOCAL_KEY}" },
+        \\  models = { big = { id = "qwen3", max_output = 4096 } },
         \\}
-        \\jig.model { provider = "local", name = "small", id = "small-1", context_window = 8192 }
-        \\jig.model { provider = "workers_ai", name = "kimi-k2.6", id = "@cf/other/kimi" }
-        \\jig.provider { name = "workers_ai", token = "${OTHER}" }
+        \\jig.model = "local/big"
+        \\jig.thinking = "high"
     );
+    const read = try t.host.readSettings(arena, defaults);
+    try testing.expectEqualStrings("local/big", read.model);
+    try testing.expectEqual(models.Level.high, read.thinking);
+
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
-    try env.put("LOCAL_TOKEN", "t");
-    try env.put("OTHER", "o");
-    try env.put("CLOUDFLARE_ACCOUNT_ID", "acct");
-    const built = try config.build(t.dir.arena(), t.host.files.items, &env);
-
+    try env.put("LOCAL_KEY", "k");
+    const built = try config.build(arena, .{ .providers = read.providers, .tokens = &.{}, .model = read.model }, &env);
     try testing.expectEqual(0, built.notices.len);
-    try testing.expectEqual(5, built.models.len);
-    const qwen = built.models[models.indexOf(built.models, "qwen").?];
-    try testing.expectEqualStrings("qwen3", qwen.id);
-    try testing.expectEqualStrings("local", qwen.provider);
-    try testing.expectEqual(4096, qwen.max_output);
-    try testing.expectEqualStrings("high", qwen.levels.get(.high).?);
-    try testing.expectEqual(null, qwen.levels.get(.low));
-    try testing.expectEqual(models.Cost{ .input = 1, .output = 2.5 }, qwen.cost.?);
-    const small = built.models[models.indexOf(built.models, "small").?];
-    try testing.expectEqual(8192, small.context_window);
-    try testing.expectEqual(16 * 1024, small.max_output);
-    try testing.expectEqualStrings("@cf/other/kimi", built.models[1].id);
-
+    try testing.expectEqual(2, built.providers.len);
+    try testing.expectEqual(null, built.provider("gone"));
     const local = built.provider("local").?;
-    try testing.expectEqualStrings("t", local.token.?);
     try testing.expectEqualStrings("x-key", local.headers[0].name);
-    try testing.expectEqualStrings("key t", local.headers[0].value);
-    try testing.expectEqualStrings("o", built.provider("workers_ai").?.token.?);
+    try testing.expectEqualStrings("key k", local.headers[0].value);
+    try testing.expectEqual(null, local.token);
+
+    try testing.expectEqual(3, built.models.len);
+    const cloud_big = built.models[models.indexOf(built.models, "cloud/big").?];
+    try testing.expectEqualStrings("vendor/big", cloud_big.id);
+    try testing.expectEqual(models.Cost{ .input = 0.3, .output = 1.2 }, cloud_big.cost.?);
+    try testing.expectEqual(1_048_576, cloud_big.context_window);
+    // A model without an id is known to its provider by its name.
+    try testing.expectEqualStrings("small", built.models[models.indexOf(built.models, "small").?].id);
+    try testing.expectEqual(4096, built.models[models.indexOf(built.models, "local/big").?].max_output);
+    try testing.expectEqual(null, models.indexOf(built.models, "old"));
+}
+
+test "a provider or a model that the core cannot read gives a notice that names it, and the providers keep their default" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const arena = t.dir.arena();
+    const defaults: Host.Settings = .{ .providers = &.{.{ .name = "cloud", .url = "https://cloud.example/v1" }} };
+    try t.host.setSettings(defaults);
+    const cases = [_][2][]const u8{
+        .{ "jig.providers.mine = { ulr = 'x' }", "jig.providers.mine: unknown field ulr" },
+        .{ "jig.providers.mine = { models = {} }", "jig.providers.mine: url is required" },
+        .{ "jig.providers.mine = { url = 'x', token = 't' }", "jig.providers.mine: unknown field token" },
+        .{ "jig.providers.mine = { url = 'x', models = { m = { context_window = 'big' } } }", "jig.providers.mine.models.m: a field has a value of the wrong type" },
+        .{ "jig.providers.mine = { url = 'x', models = { 'm' } }", "jig.providers.mine.models: a name must be a string" },
+        .{ "jig.model = 5", "jig.model must be a string" },
+        .{ "jig.thinking = 'extreme'", "jig.thinking must be one of off, low, medium, high, max" },
+    };
+    for (cases) |case| {
+        try t.host.setSettings(defaults);
+        try t.loadClean(case[0]);
+        const read = try t.host.readSettings(arena, defaults);
+        errdefer std.debug.print("{s}\n", .{t.lastNotice()});
+        try testing.expect(std.mem.startsWith(u8, t.lastNotice(), case[1]));
+        try testing.expectEqual(1, read.providers.len);
+    }
 }
 
 test "the settings on jig start with the defaults that the core gives, and the core reads what init.lua made of them" {
@@ -1490,16 +1571,16 @@ test "the settings on jig start with the defaults that the core gives, and the c
     const defaults: Host.Settings = .{
         .context = &.{"AGENTS.md"},
         .skills = &.{ ".agents/skills", "/home/me/.agents/skills" },
-        .defaults = .{ .model = "small", .thinking = .medium },
+        .model = "small",
     };
     try t.host.setSettings(defaults);
     try t.loadClean(
         \\assert(jig.context[1] == "AGENTS.md" and #jig.skills == 2 and jig.sandbox == nil and #jig.prompt == 0)
-        \\assert(jig.defaults.model == "small" and jig.defaults.thinking == "medium")
+        \\assert(jig.model == "small" and jig.thinking == "medium")
         \\table.insert(jig.context, "AGENTS.user.md")
         \\jig.skills = { "~/team/skills", jig.skills[1] }
         \\jig.sandbox = { write = { allow = { "." } }, network = "none", env = { allow = { "EDITOR" } } }
-        \\jig.defaults.thinking = "high"
+        \\jig.thinking = "high"
         \\table.insert(jig.prompt, "# Project\n\nKeep it small.")
         \\table.insert(jig.prompt, "Answer in English.")
     );
@@ -1513,18 +1594,12 @@ test "the settings on jig start with the defaults that the core gives, and the c
     try testing.expectEqualStrings(".", spec.write.allow[0]);
     try testing.expectEqual(.none, spec.network.?);
     try testing.expectEqualStrings("EDITOR", spec.env.allow[0]);
-    try testing.expectEqualStrings("small", read.defaults.model);
-    try testing.expectEqual(models.Level.high, read.defaults.thinking);
+    try testing.expectEqualStrings("small", read.model);
+    try testing.expectEqual(models.Level.high, read.thinking);
     try testing.expectEqual(2, read.prompt.len);
     try testing.expectEqualStrings("# Project\n\nKeep it small.", read.prompt[0]);
     try testing.expectEqualStrings("Answer in English.", read.prompt[1]);
     try testing.expectEqual(0, t.host.notices.items.len);
-
-    // A table of defaults with only some fields keeps the others.
-    try t.loadClean("jig.defaults = { model = 'qwen' }");
-    const replaced = (try t.host.readSettings(arena, defaults)).defaults;
-    try testing.expectEqualStrings("qwen", replaced.model);
-    try testing.expectEqual(models.Level.medium, replaced.thinking);
 }
 
 test "a setting that the core cannot read gives a notice and its default, and a sandbox that it cannot read has no rules" {
@@ -1532,19 +1607,17 @@ test "a setting that the core cannot read gives a notice and its default, and a 
     try t.init(.{});
     defer t.deinit();
     const arena = t.dir.arena();
-    const defaults: Host.Settings = .{ .context = &.{"AGENTS.md"}, .skills = &.{"/s"}, .defaults = .{ .model = "small", .thinking = .medium } };
+    const defaults: Host.Settings = .{ .context = &.{"AGENTS.md"}, .skills = &.{"/s"}, .model = "small" };
     try t.host.setSettings(defaults);
     try t.loadClean(
         \\jig.context = "AGENTS.md"
         \\jig.skills = { "/a", 5 }
         \\jig.sandbox = { writes = {} }
-        \\jig.defaults = { thinking = "extreme" }
         \\jig.prompt = { "fine", {} }
     );
     const read = try t.host.readSettings(arena, defaults);
     try testing.expectEqualStrings("AGENTS.md", read.context[0]);
     try testing.expectEqualStrings("/s", read.skills[0]);
-    try testing.expectEqual(models.Level.medium, read.defaults.thinking);
     try testing.expectEqual(0, read.prompt.len);
     // On, with no rule of the user: the safe side of a mistake.
     const spec = read.sandbox.?;
@@ -1556,15 +1629,14 @@ test "a setting that the core cannot read gives a notice and its default, and a 
     try testing.expect(std.mem.indexOf(u8, all, "jig.context must be a list of strings") != null);
     try testing.expect(std.mem.indexOf(u8, all, "jig.skills must be a list of strings") != null);
     try testing.expect(std.mem.indexOf(u8, all, "jig.prompt must be a list of strings") != null);
-    try testing.expect(std.mem.indexOf(u8, all, "jig.defaults: a field has a value of the wrong type") != null);
     try testing.expect(std.mem.indexOf(u8, all, "jig.sandbox: unknown field writes; the sandbox has no rules") != null);
 
-    // A list that is nil is empty.
-    try t.loadClean("jig.context = nil; jig.prompt = nil; jig.defaults = nil");
+    // A list that is nil is empty, and a model that is nil keeps its default.
+    try t.loadClean("jig.context = nil; jig.prompt = nil; jig.model = nil");
     const cleared = try t.host.readSettings(arena, defaults);
     try testing.expectEqual(0, cleared.context.len);
     try testing.expectEqual(0, cleared.prompt.len);
-    try testing.expectEqualStrings("small", cleared.defaults.model);
+    try testing.expectEqualStrings("small", cleared.model);
 }
 
 test "jig.paths holds the places of jig, for rules that keep the agent out of them" {

@@ -80,32 +80,18 @@ function jig.notify(text, level) end
 ---@field cache_write? number
 
 ---@class jig.Model
----@field name string The short name that `--model` takes.
----@field id string The name the provider knows the model by.
+---@field id? string The name the provider knows the model by. The default is the name of the model.
 ---@field levels? jig.Levels
 ---@field context_window? integer In tokens.
 ---@field max_output? integer The most tokens one reply may hold.
 ---@field cost? jig.Cost
 
 ---@class jig.Provider
----@field name string A provider with the name of an earlier one changes the fields that it gives.
 ---@field shape? "chat_completions"
----@field url? string `${NAME}` stands for the environment variable NAME.
----@field token? string `${NAME}` stands for the environment variable NAME.
+---@field url string `${NAME}` stands for the environment variable NAME.
 ---@field session_header? string The header that carries the id of the session.
 ---@field headers? table<string, string> `${NAME}` in a value stands for the environment variable NAME.
----@field models? jig.Model[]
-
----Adds a provider, or changes one.
----@param provider jig.Provider
-function jig.provider(provider) end
-
----@class jig.ProviderModel: jig.Model
----@field provider string The name of the provider that serves the model.
-
----Adds a model to a provider. A model with the name of an earlier one takes its place.
----@param model jig.ProviderModel
-function jig.model(model) end
+---@field models? table<string, jig.Model> The models by name.
 
 ---@class jig.SandboxPaths
 ---@field allow? string[] Path patterns to open.
@@ -144,9 +130,19 @@ jig.skills = {}
 ---@type jig.Sandbox?
 jig.sandbox = nil
 
----What a new session starts with. A field that is left out keeps its default.
----@type { model?: string, thinking?: "off"|"low"|"medium"|"high"|"max" }
-jig.defaults = {}
+---The providers by name, the built-in ones to start. The token of a
+---provider is not part of it.
+---@type table<string, jig.Provider>
+jig.providers = {}
+
+---The model that a new session starts with: "provider/name", or the name
+---alone when one provider has a model with that name.
+---@type string
+jig.model = ""
+
+---The reasoning level that a new session starts with.
+---@type "off"|"low"|"medium"|"high"|"max"
+jig.thinking = "medium"
 
 ---Sections of the system prompt in Markdown, in order, after the guidelines
 ---of the tools.

@@ -276,7 +276,7 @@ test "the built jig with --embed is a core that answers a prompt and ends with i
     const core = child.sink();
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
     try messages.waitFor(.response, 1);
-    try testing.expectEqualStrings("fake", messages.events.items[0].response.result.attached.model);
+    try testing.expectEqualStrings("fake/fake", messages.events.items[0].response.result.attached.model);
 
     try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
     try messages.waitFor(.agent_end, 1);
@@ -335,7 +335,7 @@ test "a new core goes on with the session file of an earlier core" {
         const session = messages.events.items[0].response.result.attached;
         try testing.expectEqual(sessions.id_len, session.id.len);
         // The second core has no model flag: the session names the model.
-        try testing.expectEqualStrings("fake", session.model);
+        try testing.expectEqualStrings("fake/fake", session.model);
         if (id.len > 0) {
             try testing.expectEqualStrings(id, session.id);
         }
@@ -394,7 +394,7 @@ test "the built jig restarts into a new core that goes on with the session and s
     try messages.waitFor(.replay_end, 1);
     const after = messages.events.items[before..];
     try testing.expectEqualStrings(first.id, after[0].response.result.attached.id);
-    try testing.expectEqualStrings("fake", after[0].response.result.attached.model);
+    try testing.expectEqualStrings("fake/fake", after[0].response.result.attached.model);
     try testing.expectEqual(.replay_start, std.meta.activeTag(after[1]));
     try testing.expectEqualStrings("ping", after[2].user_message);
     try testing.expectEqualStrings("pong", after[3].text_delta);
@@ -422,7 +422,7 @@ test "the built jig tells a UI which provider cannot be used, and works with ano
 
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
     try messages.waitFor(.notice, 1);
-    try testing.expectEqualStrings("fake", messages.events.items[0].response.result.attached.model);
+    try testing.expectEqualStrings("fake/fake", messages.events.items[0].response.result.attached.model);
     try testing.expectEqualStrings("the provider workers_ai is not available: CLOUDFLARE_ACCOUNT_ID is not set", messages.events.items[1].notice.text);
     try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
     try messages.waitFor(.agent_end, 1);
@@ -465,7 +465,7 @@ test "a core that restarts before the first prompt keeps the model that it start
         try testing.expect(core.send(.{ .id = 2, .method = .{ .attach = .{ .sink = messages.sink() } } }));
         try messages.waitFor(.response, 3);
         messages.collect();
-        try testing.expectEqualStrings("fake", messages.events.items[before].response.result.attached.model);
+        try testing.expectEqualStrings("fake/fake", messages.events.items[before].response.result.attached.model);
         try testing.expect(core.send(.{ .id = 3, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
         try messages.waitFor(.agent_end, 1);
     }
@@ -485,7 +485,7 @@ test "the built jig runs init.lua: its defaults, its notices and its hooks work,
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/lua/words.lua", .data = "return { ended = 'the run ended' }" });
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
         \\local words = require("words")
-        \\jig.defaults.model = "fake"
+        \\jig.model = "fake"
         \\jig.notify("loaded")
         \\jig.on("run_end", function() jig.notify(words.ended) end)
         \\jig.on("tool_call", function(call) return "no " .. call.name end)
@@ -508,7 +508,7 @@ test "the built jig runs init.lua: its defaults, its notices and its hooks work,
 
         try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
         try messages.waitFor(.notice, 2);
-        try testing.expectEqualStrings("fake", messages.events.items[0].response.result.attached.model);
+        try testing.expectEqualStrings("fake/fake", messages.events.items[0].response.result.attached.model);
         try testing.expectEqualStrings("loaded", messages.events.items[1].notice.text);
         try testing.expectEqual(.info, messages.events.items[1].notice.kind);
         try testing.expectEqualStrings("init.lua:6: the rest is skipped", messages.events.items[2].notice.text);
@@ -555,7 +555,7 @@ test "the built jig holds the tools to the sandbox policy of init.lua and tells 
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "jig");
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
-        \\jig.defaults.model = "fake"
+        \\jig.model = "fake"
         \\jig.sandbox = { write = { deny = { ".", "" } } }
         \\jig.on("before_request", function(prompt)
         \\  if prompt.system:find("- Writes are not allowed below: ", 1, true) then jig.notify("the prompt has the policy") end
@@ -658,7 +658,7 @@ test "the built jig has no sandbox unless init.lua turns it on, and its prompt h
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "jig");
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
-        \\jig.defaults.model = "fake"
+        \\jig.model = "fake"
         \\table.insert(jig.prompt, "Rules of the project.")
         \\jig.on("before_request", function(prompt)
         \\  jig.notify(prompt.system:find("sandbox", 1, true) and "sandbox" or "none")
@@ -717,7 +717,7 @@ test "the built jig puts the context files and the skills in the prompt, and tel
         .{ "data/jig/skills/demo/SKILL.md", "---\nname: demo\ndescription: The data one.\n---\n" },
         .{
             "config/jig/init.lua",
-            \\jig.defaults.model = "fake"
+            \\jig.model = "fake"
             \\table.insert(jig.context, "NOTES.md")
             \\jig.on("before_request", function(prompt)
             \\  for _, part in ipairs({ "GLOBAL RULES", "GLOBAL NOTES", "- demo (", "The data one." }) do
