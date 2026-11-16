@@ -1,4 +1,4 @@
-//! One row of the footer: the segments that the core set, spread evenly over
+//! One row of a widget: the segments that the core set, spread evenly over
 //! the width.
 
 const std = @import("std");
@@ -13,6 +13,17 @@ const styleOf = @import("tool.zig").styleOf;
 /// The least room between two segments.
 const gap = 2;
 
+/// How a row looks around its segments.
+pub const Frame = struct {
+    /// What fills the cells that no segment takes, one cell wide. Null for
+    /// nothing.
+    fill: ?[]const u8 = null,
+    /// Cells of fill at each end that no segment takes.
+    pad: u16 = 0,
+    /// What a spinner span shows now, one cell wide.
+    spinner: []const u8 = " ",
+};
+
 const Piece = struct {
     text: []const vaxis.Segment,
     width: u16,
@@ -23,12 +34,14 @@ const Piece = struct {
 /// place. Segments that do not fit are left out, the last one first, and a
 /// first one that is still too wide is cut. A segment shows its first line
 /// only.
-pub fn row(ctx: vxfw.DrawContext, owner: vxfw.Widget, theme: *const Theme, width: u16, segments: []const Block) std.mem.Allocator.Error!vxfw.Surface {
+pub fn row(ctx: vxfw.DrawContext, owner: vxfw.Widget, theme: *const Theme, full: u16, segments: []const Block, frame: Frame) std.mem.Allocator.Error!vxfw.Surface {
     const arena = ctx.arena;
+    const pad = @min(frame.pad, full / 2);
+    const width = full - 2 * pad;
     var pieces: std.ArrayList(Piece) = try .initCapacity(arena, segments.len);
     var total: usize = 0;
     for (segments) |segment| {
-        const piece = try pieceOf(ctx, theme, segment);
+        const piece = try pieceOf(ctx, theme, segment, frame.spinner);
         pieces.appendAssumeCapacity(piece);
         total += piece.width;
     }
@@ -39,7 +52,7 @@ pub fn row(ctx: vxfw.DrawContext, owner: vxfw.Widget, theme: *const Theme, width
     var children: std.ArrayList(vxfw.SubSurface) = try .initCapacity(arena, pieces.items.len);
     const count = pieces.items.len;
     const free: usize = width -| total;
-    var col: usize = 0;
+    var col: usize = pad;
     for (pieces.items, 0..) |piece, index| {
         const shown: u16 = @min(piece.width, width);
         if (shown > 0) {
@@ -53,12 +66,17 @@ pub fn row(ctx: vxfw.DrawContext, owner: vxfw.Widget, theme: *const Theme, width
         const share = if (between == 0) 0 else free / between + @intFromBool(index < free % between);
         col += shown + share;
     }
-    return .{
-        .size = .{ .width = width, .height = 1 },
+    var surface: vxfw.Surface = .{
+        .size = .{ .width = full, .height = 1 },
         .widget = owner,
         .buffer = &.{},
         .children = children.items,
     };
+    if (frame.fill) |fill| {
+        surface.buffer = (try vxfw.Surface.init(arena, owner, surface.size)).buffer;
+        @memset(surface.buffer, .{ .char = .{ .grapheme = fill, .width = 1 } });
+    }
+    return surface;
 }
 
 fn draw(ctx: vxfw.DrawContext, text: []const vaxis.Segment, width: u16) std.mem.Allocator.Error!vxfw.Surface {
@@ -67,10 +85,15 @@ fn draw(ctx: vxfw.DrawContext, text: []const vaxis.Segment, width: u16) std.mem.
     return rich.widget().draw(ctx.withConstraints(.{ .width = width, .height = 1 }, .{ .width = width, .height = 1 }));
 }
 
-fn pieceOf(ctx: vxfw.DrawContext, theme: *const Theme, block: Block) std.mem.Allocator.Error!Piece {
+fn pieceOf(ctx: vxfw.DrawContext, theme: *const Theme, block: Block, spinner: []const u8) std.mem.Allocator.Error!Piece {
     var text: std.ArrayList(vaxis.Segment) = try .initCapacity(ctx.arena, block.runs.len);
     var width: usize = 0;
     for (block.runs) |run| {
+        if (run.style.spinner) {
+            text.appendAssumeCapacity(.{ .text = spinner, .style = styleOf(theme, run.style) });
+            width += 1;
+            continue;
+        }
         const whole = block.slice(run);
         const line = whole[0 .. std.mem.indexOfScalar(u8, whole, '\n') orelse whole.len];
         if (line.len > 0) {

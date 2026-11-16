@@ -154,6 +154,8 @@ pub const Tui = struct {
     session: ?protocol.core.Session = null,
     /// The footer as the core set it last. The view draws its rows.
     footer: ?protocol.core.Widget = null,
+    /// The borders of the editor as the core set them last.
+    editor_borders: ?protocol.core.Widget = null,
     /// Where the TUI sends its requests. `attach` sets it.
     core: protocol.Sink(protocol.ui.Request) = undefined,
     attached: bool = false,
@@ -242,6 +244,7 @@ pub const Tui = struct {
             session.deinit(self.gpa);
         }
         if (self.footer) |footer| footer.deinit(self.gpa);
+        if (self.editor_borders) |borders| borders.deinit(self.gpa);
         if (self.bindings_message) |message| message.deinit(self.gpa);
         if (self.available) |message| message.deinit(self.gpa);
         self.bindings.deinit(self.gpa);
@@ -397,10 +400,8 @@ pub const Tui = struct {
                 .response => |response| try self.receive(response),
                 // The core reports when it picks work up and when it runs out, so
                 // the spinner follows the run and not the submit.
-                .agent_start => if (self.view.setWorking(true)) |tick| {
-                    try self.timers.arm(tick);
-                },
-                .agent_end => _ = self.view.setWorking(false),
+                .agent_start => self.view.working = true,
+                .agent_end => self.view.working = false,
                 .prompt_start => {
                     const prompt = self.queued.orderedRemove(0);
                     self.transcript.items.append(self.gpa, .{ .user = prompt }) catch |err| {
@@ -423,7 +424,7 @@ pub const Tui = struct {
                 },
                 // The footer tells what the session used.
                 .usage => {},
-                .widget => |widget| self.setWidget(widget),
+                .widget => |widget| try self.setWidget(widget),
                 .bindings => |list| try self.setBindings(update, list),
                 .actions => {
                     if (self.available) |old| old.deinit(self.gpa);
@@ -511,7 +512,8 @@ pub const Tui = struct {
     /// editor, oldest first, and tells the user what the core last wrote.
     fn coreEnded(self: *Tui, output: []const u8) !void {
         self.attached = false;
-        _ = self.view.setWorking(false);
+        self.view.working = false;
+        _ = self.view.setSpinning(false);
 
         var waiting: std.ArrayList(u8) = .empty;
         defer waiting.deinit(self.gpa);
@@ -623,14 +625,32 @@ pub const Tui = struct {
     }
 
     /// Shows the new content of a widget, and takes ownership of it.
-    fn setWidget(self: *Tui, widget: protocol.core.Widget) void {
-        if (!std.mem.eql(u8, widget.name, widgets.footer)) {
-            widget.deinit(self.gpa);
-            return;
+    fn setWidget(self: *Tui, widget: protocol.core.Widget) !void {
+        const kept = if (std.mem.eql(u8, widget.name, widgets.footer))
+            &self.footer
+        else if (std.mem.eql(u8, widget.name, widgets.editor))
+            &self.editor_borders
+        else
+            return widget.deinit(self.gpa);
+        if (kept.*) |old| old.deinit(self.gpa);
+        kept.* = widget;
+        self.view.footer_rows = if (self.footer) |footer| footer.rows else &.{};
+        self.view.borders = .{ &.{}, &.{} };
+        if (self.editor_borders) |borders| for (borders.rows[0..@min(2, borders.rows.len)], 0..) |row, index| {
+            self.view.borders[index] = row;
+        };
+        if (self.view.setSpinning(self.showsSpinner())) |tick| try self.timers.arm(tick);
+    }
+
+    /// Whether a widget has a spinner, which then animates.
+    fn showsSpinner(self: *const Tui) bool {
+        for ([_]?protocol.core.Widget{ self.footer, self.editor_borders }) |kept| {
+            const widget = kept orelse continue;
+            for (widget.rows) |row| for (row) |segment| for (segment.runs) |piece| {
+                if (piece.style.spinner) return true;
+            };
         }
-        if (self.footer) |old| old.deinit(self.gpa);
-        self.footer = widget;
-        self.view.footer_rows = widget.rows;
+        return false;
     }
 
     /// Shows a new selection in the transcript. Takes ownership of the
@@ -1331,15 +1351,21 @@ fn sendUntilRefused(sink: protocol.Sink(protocol.core.Message)) void {
     }
 }
 
-test "agent_start arms the spinner timer" {
+test "a widget with a spinner arms the spinner timer, and the spinner stops when no widget has one" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
     try harness.tui.timers.start(&harness.tui.loop.queue);
+    const gpa = testing.allocator;
 
     try harness.apply(.agent_start);
-    try harness.applyUntilTick();
     try testing.expect(harness.tui.view.working);
+    try testing.expect(!harness.tui.view.spinning);
+    try harness.apply(.{ .widget = try .init(gpa, "editor", &.{ &.{&.{ .{ .text = " " }, .{ .text = "", .style = .{ .spinner = true } } }}, &.{} }) });
+    try testing.expect(harness.tui.view.spinning);
+    try harness.applyUntilTick();
+    try harness.apply(.{ .widget = try .init(gpa, "editor", &.{ &.{}, &.{} }) });
+    try testing.expect(!harness.tui.view.spinning);
 }
 
 test "ctrl t and ctrl p ask the core for the next level and the next model" {

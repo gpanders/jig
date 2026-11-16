@@ -1,4 +1,4 @@
-//! The root widget: transcript viewport, prompt, the rows around the prompt and
+//! The root widget: transcript viewport, prompt, the borders of the prompt and
 //! the footer. Also owns the scroll and spinner state that outlives a frame.
 
 const std = @import("std");
@@ -6,9 +6,8 @@ const vaxis = @import("vaxis");
 
 const vxfw = vaxis.vxfw;
 
-const chrome = @import("chrome.zig");
 const editors = @import("../editor.zig");
-const footer_view = @import("footer.zig");
+const row_view = @import("row.zig");
 const prompt_view = @import("prompt.zig");
 const protocol = @import("../protocol.zig");
 const transcript_view = @import("transcript.zig");
@@ -25,8 +24,10 @@ pub const View = struct {
     cache: transcript_view.Cache,
     prompt: prompt_view.Prompt,
     spinner: vxfw.Spinner,
-    top_border: chrome.Border = .{},
+    /// A run goes on.
     working: bool = false,
+    /// The spinner animates.
+    spinning: bool = false,
     /// True while the view follows new output, i.e. while it sits at the bottom.
     follow: bool = true,
     /// Transcript rows drawn last frame; a page is one viewport.
@@ -39,6 +40,9 @@ pub const View = struct {
     /// The rows of the footer as the core set them, and in each row its
     /// segments. The footer has one row until the core sets more.
     footer_rows: []const []const protocol.core.Block = &.{},
+    /// The segments of the top and the bottom border of the prompt, as the
+    /// core set them.
+    borders: [2][]const protocol.core.Block = .{ &.{}, &.{} },
 
     /// A scroll large enough to run past the last item, so that a last item
     /// taller than the viewport shows its bottom instead of its top.
@@ -97,7 +101,8 @@ pub const View = struct {
             .{ .width = size.width, .height = list_rows },
         ));
         self.follow = self.atBottom(list, self.builder.transcript.items.items.len, self.list.scroll.top, list_rows);
-        self.top_border.spinner = if (self.working) &self.spinner else null;
+        const spin = try self.spinner.draw(ctx.withConstraints(.{ .width = 1, .height = 1 }, .{ .width = 1, .height = 1 }));
+        const border: row_view.Frame = .{ .fill = "─", .pad = 1, .spinner = spin.buffer[0].char.grapheme };
 
         var children: std.ArrayList(vxfw.SubSurface) = .empty;
         try children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = list });
@@ -117,7 +122,7 @@ pub const View = struct {
         }
         try children.append(ctx.arena, .{
             .origin = .{ .row = top_row, .col = 0 },
-            .surface = try self.top_border.draw(rowContext(ctx, size.width, 1)),
+            .surface = try row_view.row(ctx, self.widget(), theme, size.width, self.borders[0], border),
         });
         try children.append(ctx.arena, .{
             .origin = .{ .row = prompt_row, .col = 0 },
@@ -125,13 +130,13 @@ pub const View = struct {
         });
         try children.append(ctx.arena, .{
             .origin = .{ .row = bottom_row, .col = 0 },
-            .surface = try bottom_border.draw(rowContext(ctx, size.width, 1)),
+            .surface = try row_view.row(ctx, self.widget(), theme, size.width, self.borders[1], border),
         });
         for (0..footer_height) |index| {
             const segments = if (index < self.footer_rows.len) self.footer_rows[index] else &.{};
             try children.append(ctx.arena, .{
                 .origin = .{ .row = @intCast(bottom_row + 1 + index), .col = 0 },
-                .surface = try footer_view.row(ctx, self.widget(), theme, size.width, segments),
+                .surface = try row_view.row(ctx, self.widget(), theme, size.width, segments, .{ .spinner = border.spinner }),
             });
         }
 
@@ -203,12 +208,12 @@ pub const View = struct {
 
     /// Starts or stops the spinner and returns the tick it wants next, so the
     /// caller can arm its timer with the widget that armed it.
-    pub fn setWorking(self: *View, working: bool) ?vxfw.Tick {
-        if (self.working == working) {
+    pub fn setSpinning(self: *View, spinning: bool) ?vxfw.Tick {
+        if (self.spinning == spinning) {
             return null;
         }
-        self.working = working;
-        if (working) {
+        self.spinning = spinning;
+        if (spinning) {
             const command = self.spinner.start() orelse return null;
             return command.tick;
         }
@@ -245,8 +250,6 @@ fn rowContext(ctx: vxfw.DrawContext, width: u16, height: u16) vxfw.DrawContext {
         .{ .width = width, .height = height },
     );
 }
-
-const bottom_border: chrome.Border = .{};
 
 const Fixture = @import("testing.zig").Fixture;
 const content = @import("../content.zig");
@@ -507,6 +510,13 @@ test "text wraps by display width and wide characters take two cells" {
     try testing.expect(std.mem.startsWith(u8, second, "\u{597d}"));
 }
 
+/// `count` cells of `─`.
+fn rule(arena: std.mem.Allocator, count: usize) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (0..count) |_| try out.appendSlice(arena, "─");
+    return out.items;
+}
+
 /// The rows of a footer, of plain segments, in `arena`.
 fn footerRows(arena: std.mem.Allocator, rows: []const []const []const u8) ![]const []const protocol.core.Block {
     const out = try arena.alloc([]const protocol.core.Block, rows.len);
@@ -527,17 +537,37 @@ test "the status rows show borders, the spinner and the footer" {
     try draw_state.init(10, 40);
     defer draw_state.deinit();
     draw_state.editor.insert("hi") catch unreachable;
-    _ = draw_state.view.setWorking(true);
 
     try draw_state.redraw();
 
     // footer, prompt bottom border, prompt row, prompt top border
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(9, arena), "fake · /tmp"));
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(8, arena), "────"));
+    try testing.expectEqualStrings(try rule(arena, 40), try draw_state.fixture.row(8, arena));
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(7, arena), "hi"));
-    const top = try draw_state.fixture.row(6, arena);
-    try testing.expect(std.mem.startsWith(u8, top, "─ ⣶ Working"));
-    try testing.expect(std.mem.endsWith(u8, top, "────"));
+    try testing.expectEqualStrings(try rule(arena, 40), try draw_state.fixture.row(6, arena));
+}
+
+test "the borders of the prompt show their segments over a line with one cell of it at each end, and a spinner span animates" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var draw_state: Draw = undefined;
+    try draw_state.init(10, 40);
+    defer draw_state.deinit();
+    const working: protocol.core.Block = try .init(arena, &.{ .{ .text = " " }, .{ .text = "", .style = .{ .spinner = true } }, .{ .text = " Working " } });
+    const hints: protocol.core.Block = try .init(arena, &.{.{ .text = " esc interrupt " }});
+    const tight: protocol.core.Block = try .init(arena, &.{.{ .text = "[x]" }});
+    draw_state.view.borders = .{ try arena.dupe(protocol.core.Block, &.{ working, hints }), try arena.dupe(protocol.core.Block, &.{ .{}, tight }) };
+
+    // Without the timer the spinner shows nothing.
+    try draw_state.redraw();
+    try testing.expectEqualStrings("─   Working ──────────── esc interrupt ─", try draw_state.fixture.row(6, arena));
+    try testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ try rule(arena, 36), "[x]─" }), try draw_state.fixture.row(8, arena));
+
+    _ = draw_state.view.setSpinning(true);
+    try draw_state.redraw();
+    try testing.expectEqualStrings("─ ⣶ Working ──────────── esc interrupt ─", try draw_state.fixture.row(6, arena));
 }
 
 test "a footer without content is one empty row" {

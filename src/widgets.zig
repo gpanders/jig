@@ -9,8 +9,11 @@ const provider = @import("provider.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// The name of the rows below the prompt.
+/// The name of the rows below the editor.
 pub const footer = "footer";
+
+/// The name of the borders of the editor: the top one, then the bottom one.
+pub const editor = "editor";
 
 /// One row: the segments that a UI lays out across it.
 pub const Row = []const content.Content;
@@ -39,6 +42,8 @@ pub const Status = struct {
     context: ?Context = null,
     /// The actions of the core that can run now, in the order to show them.
     actions: []const Hint = &.{},
+    /// A run goes on.
+    working: bool = false,
 
     pub const Context = struct {
         /// How many tokens the conversation holds.
@@ -66,16 +71,26 @@ pub const Source = struct {
     /// The rows of the footer for `status`, in `arena`. Null keeps the footer
     /// that a UI shows. May take long, and is called from one task at a time.
     footerFn: *const fn (ctx: ?*anyopaque, arena: Allocator, status: Status) ?[]const Row,
+    /// The top and the bottom border of the editor for `status`, like `footerFn`.
+    editorFn: *const fn (ctx: ?*anyopaque, arena: Allocator, status: Status) ?[2]Row,
 
-    /// Makes the footer of jig.
-    pub const builtin: Source = .{ .footerFn = builtinFooter };
+    /// Makes the widgets of jig.
+    pub const builtin: Source = .{ .footerFn = builtinFooter, .editorFn = builtinEditor };
 
     pub fn footer(self: Source, arena: Allocator, status: Status) ?[]const Row {
         return self.footerFn(self.ctx, arena, status);
     }
 
+    pub fn editor(self: Source, arena: Allocator, status: Status) ?[2]Row {
+        return self.editorFn(self.ctx, arena, status);
+    }
+
     fn builtinFooter(_: ?*anyopaque, arena: Allocator, status: Status) ?[]const Row {
         return defaultFooter(arena, status) catch null;
+    }
+
+    fn builtinEditor(_: ?*anyopaque, arena: Allocator, status: Status) ?[2]Row {
+        return defaultEditor(arena, status) catch null;
     }
 };
 
@@ -94,23 +109,14 @@ pub fn writeTokens(writer: *std.Io.Writer, count: u64) std.Io.Writer.Error!void 
     return writer.print("{d}{c}", .{ whole, suffix });
 }
 
-/// The footer of jig, in two rows. The first has the working directory, and
-/// at the right the key and the label of each action that has a key, such as
-/// `alt+b run in background · esc interrupt`. The second has the tokens and
-/// the cost of the session, such as `↑12k ↓1.2k R8.3k $0.012`, and how full
-/// the context is, such as `4.3%/1M`, in a role that warns when it is nearly
-/// full; and at the right `MODEL • LEVEL`. Leaves out a count and a cost of
-/// zero, and what is unknown.
+/// The footer of jig, in two rows. The first has the working directory. The
+/// second has the tokens and the cost of the session, such as
+/// `↑12k ↓1.2k R8.3k $0.012`, and how full the context is, such as
+/// `4.3%/1M`, in a role that warns when it is nearly full; and at the right
+/// `MODEL • LEVEL`. Leaves out a count and a cost of zero, and what is
+/// unknown.
 pub fn defaultFooter(arena: Allocator, status: Status) Allocator.Error![]const Row {
-    var first: std.ArrayList(content.Content) = try .initCapacity(arena, 2);
-    first.appendAssumeCapacity(try content.text(arena, status.cwd));
-    var hints: std.Io.Writer.Allocating = .init(arena);
-    for (status.actions) |action| {
-        const key = action.key orelse continue;
-        if (hints.written().len > 0) hints.writer.writeAll(" \u{b7} ") catch return error.OutOfMemory;
-        hints.writer.print("{s} {s}", .{ key, action.label }) catch return error.OutOfMemory;
-    }
-    if (hints.written().len > 0) first.appendAssumeCapacity(try content.text(arena, hints.written()));
+    const first = try arena.dupe(content.Content, &.{try content.text(arena, status.cwd)});
 
     var used: std.ArrayList(content.Span) = try .initCapacity(arena, 3);
     var out: std.Io.Writer.Allocating = .init(arena);
@@ -132,7 +138,27 @@ pub fn defaultFooter(arena: Allocator, status: Status) Allocator.Error![]const R
     else
         status.model;
     const second = try arena.dupe(content.Content, &.{ used.items, try content.text(arena, model) });
-    return arena.dupe(Row, &.{ first.items, second });
+    return arena.dupe(Row, &.{ first, second });
+}
+
+/// The borders of the editor of jig. The top one has ` ⣶ Working ` at the
+/// left while a run goes on, the spinner animated, and at the right the key
+/// and the label of each action that has a key, such as
+/// ` alt+b run in background · esc interrupt `. The bottom one is empty.
+pub fn defaultEditor(arena: Allocator, status: Status) Allocator.Error![2]Row {
+    const working: content.Content = if (status.working)
+        try content.spans(arena, &.{ .{ .text = " " }, .{ .text = "", .style = .{ .spinner = true } }, .{ .text = " Working " } })
+    else
+        try content.text(arena, "");
+    var hints: std.Io.Writer.Allocating = .init(arena);
+    for (status.actions) |action| {
+        const key = action.key orelse continue;
+        hints.writer.writeAll(if (hints.written().len == 0) " " else " \u{b7} ") catch return error.OutOfMemory;
+        hints.writer.print("{s} {s}", .{ key, action.label }) catch return error.OutOfMemory;
+    }
+    if (hints.written().len > 0) hints.writer.writeByte(' ') catch return error.OutOfMemory;
+    const top = try arena.dupe(content.Content, &.{ working, try content.text(arena, hints.written()) });
+    return .{ top, &.{} };
 }
 
 fn writeTotals(writer: *std.Io.Writer, status: Status) std.Io.Writer.Error!void {
@@ -213,6 +239,10 @@ const sample: Status = .{
 
 test "the footer of jig shows the directory, then what the session used and how full the context is, with the model and the level at the right" {
     try expectRows(&.{ &.{"/work"}, &.{ "", "fake/model" } }, .{ .model = "fake/model", .cwd = "/work" });
+    // The actions are in the editor.
+    var acting = sample;
+    acting.actions = &.{.{ .name = "interrupt", .label = "interrupt", .key = "esc" }};
+    try expectRows(&.{ &.{"/work"}, &.{ "↑12k ↓1.2k R8.3k $0.012 4.3%/1M", "fake/model" } }, acting);
     try expectRows(&.{ &.{"/work"}, &.{ "", "fake/model • high" } }, .{ .model = "fake/model", .level = .high, .cwd = "/work" });
     try expectRows(&.{ &.{"/work"}, &.{ "↑12k ↓1.2k R8.3k $0.012 4.3%/1M", "fake/model" } }, sample);
 
@@ -228,14 +258,34 @@ test "the footer of jig shows the directory, then what the session used and how 
     try expectRows(&.{ &.{"/work"}, &.{ "4.3%/1M", "fake/model" } }, status);
 }
 
-test "the footer of jig shows the key and the label of each action with a key, at the right of the first row" {
+fn expectEditor(top: []const []const u8, status: Status) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const borders = try defaultEditor(arena, status);
+    try testing.expectEqual(top.len, borders[0].len);
+    for (top, borders[0]) |text, segment| {
+        try testing.expectEqualStrings(text, try content.plain(arena, segment));
+    }
+    try testing.expectEqual(@as(usize, 0), borders[1].len);
+}
+
+test "the editor of jig shows a spinner while a run goes on, and the key and the label of each action with a key at the right" {
+    try expectEditor(&.{ "", "" }, sample);
     var status = sample;
+    status.working = true;
     status.actions = &.{
         .{ .name = "bash.stop", .label = "stop", .key = "alt+x" },
         .{ .name = "bash.background", .label = "run in background" },
         .{ .name = "interrupt", .label = "interrupt", .key = "esc" },
     };
-    try expectRows(&.{ &.{ "/work", "alt+x stop · esc interrupt" }, &.{ "↑12k ↓1.2k R8.3k $0.012 4.3%/1M", "fake/model" } }, status);
+    try expectEditor(&.{ "  Working ", " alt+x stop · esc interrupt " }, status);
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const working = (try defaultEditor(arena_state.allocator(), status))[0][0];
+    try testing.expectEqual(@as(usize, 3), working.len);
+    try testing.expect(working[1].style.spinner and !working[0].style.spinner);
 }
 
 test "the footer of jig warns about a context that is nearly full with the role of the percent" {

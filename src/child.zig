@@ -575,7 +575,7 @@ fn waitForFooter(messages: *Messages, rows: usize) !protocol.core.Widget {
     }
 }
 
-test "the built jig sends its footer to a UI, and a jig.footer of init.lua adds to it" {
+test "the built jig sends its footer to a UI, and a jig.ui.footer of init.lua adds to it" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -588,8 +588,8 @@ test "the built jig sends its footer to a UI, and a jig.footer of init.lua adds 
     try tmp.dir.createDirPath(io, "jig");
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
         \\jig.model = "fake"
-        \\local default = jig.footer
-        \\function jig.footer(ctx)
+        \\local default = jig.ui.footer
+        \\function jig.ui.footer(ctx)
         \\  local rows = default(ctx)
         \\  rows[3] = { "mine", ctx.model .. " " .. (jig.usage().output == ctx.usage.output and "same" or "other") }
         \\  return rows

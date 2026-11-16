@@ -20,6 +20,8 @@ pub const Style = struct {
     bold: bool = false,
     italic: bool = false,
     role: Role = .normal,
+    /// The UI draws a spinner that it animates, in place of the text.
+    spinner: bool = false,
 };
 
 /// One plain span.
@@ -80,7 +82,7 @@ pub const Block = struct {
                 write += 1;
             }
             out.shrinkRetainingCapacity(write);
-            if (write > start) {
+            if (write > start or span.style.spinner) {
                 runs.appendAssumeCapacity(.{ .start = @intCast(start), .len = @intCast(write - start), .style = span.style });
             }
         }
@@ -122,6 +124,18 @@ test "a block keeps each span's text and style in order and drops empty spans" {
     try testing.expect(block.runs[0].style.bold);
     try testing.expectEqualStrings(" ls", block.slice(block.runs[1]));
     try testing.expectEqual(Role.accent, block.runs[1].style.role);
+}
+
+test "a spinner is a run of its own, also without text" {
+    const block: Block = try .init(testing.allocator, &.{
+        .{ .text = " " },
+        .{ .text = "", .style = .{ .spinner = true } },
+        .{ .text = " Working" },
+    });
+    defer block.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 3), block.runs.len);
+    try testing.expect(block.runs[1].style.spinner);
+    try testing.expectEqual(@as(u32, 0), block.runs[1].len);
 }
 
 test "a block breaks lines at a CR or a CRLF and replaces invalid UTF-8" {

@@ -96,6 +96,8 @@ pub const Agent = struct {
     /// The actions of the core that can run now. The owner writes it.
     /// Guarded by `status_lock`.
     available: []actions.Available = &.{},
+    /// A run goes on. Guarded by `status_lock`.
+    working: bool = false,
     /// The key bindings. Must outlive the agent.
     bindings: *actions.Bindings,
     /// The bindings that the agent made itself, when none were given.
@@ -527,8 +529,17 @@ pub const Agent = struct {
             self.lastUsage(),
         );
         status.actions = try self.actionList(arena);
-        const rows = self.widgets.footer(arena, status) orelse return;
-        const widget = try protocol.core.Widget.init(self.gpa, widgets.footer, rows);
+        {
+            self.status_lock.lockUncancelable(self.io);
+            defer self.status_lock.unlock(self.io);
+            status.working = self.working;
+        }
+        if (self.widgets.footer(arena, status)) |rows| try self.postWidget(widgets.footer, rows);
+        if (self.widgets.editor(arena, status)) |borders| try self.postWidget(widgets.editor, &borders);
+    }
+
+    fn postWidget(self: *Agent, name: []const u8, rows: []const widgets.Row) std.mem.Allocator.Error!void {
+        const widget = try protocol.core.Widget.init(self.gpa, name, rows);
         self.events.putOneUncancelable(self.io, .{ .message = .{ .widget = widget } }) catch widget.deinit(self.gpa);
     }
 
@@ -876,6 +887,9 @@ fn freeActions(gpa: std.mem.Allocator, list: []const actions.Available) void {
     gpa.free(list);
 }
 
+/// The widgets that the owner keeps for a UI that attaches.
+const kept_names = [_][]const u8{ widgets.footer, widgets.editor };
+
 /// The state of the owner task. No other task can reach it.
 const Owner = struct {
     agent: *Agent,
@@ -887,8 +901,8 @@ const Owner = struct {
     stopping: bool = false,
     /// The call that runs, as the UI was told, and the names of its actions.
     call: ?RunningCall = null,
-    /// The footer that was made last, for a UI that attaches.
-    footer: ?protocol.core.Widget = null,
+    /// The widgets that were made last, for a UI that attaches.
+    kept: [kept_names.len]?protocol.core.Widget = @splat(null),
     /// The user interrupted the last run, so events wait for their next prompt.
     waiting_for_user: bool = false,
     /// The events that wait for the next prompt of the user.
@@ -908,7 +922,7 @@ const Owner = struct {
     fn main(agent: *Agent) void {
         var buffer: [max_queued][]const u8 = undefined;
         var self: Owner = .{ .agent = agent, .queued = .initBuffer(&buffer) };
-        defer if (self.footer) |footer| footer.deinit(agent.gpa);
+        defer for (self.kept) |kept| if (kept) |widget| widget.deinit(agent.gpa);
         self.report(self.earlier() catch null);
         while (!self.stopping or self.running) {
             switch (agent.events.getOneUncancelable(agent.io) catch unreachable) {
@@ -962,10 +976,11 @@ const Owner = struct {
                 }
             },
             .usage => |used| self.report(used),
-            .widget => |widget| if (std.mem.eql(u8, widget.name, widgets.footer)) {
+            .widget => |widget| for (&self.kept, kept_names) |*kept, name| {
+                if (!std.mem.eql(u8, widget.name, name)) continue;
                 const copy = widget.dupe(self.agent.gpa) catch return;
-                if (self.footer) |old| old.deinit(self.agent.gpa);
-                self.footer = copy;
+                if (kept.*) |old| old.deinit(self.agent.gpa);
+                kept.* = copy;
             },
             else => {},
         }
@@ -998,13 +1013,15 @@ const Owner = struct {
         const agent = self.agent;
         var buffer: [16]actions.Available = undefined;
         const now = self.availableNow(&buffer);
-        if (sameActions(now, agent.available)) return;
+        const same = sameActions(now, agent.available) and agent.working == self.running;
+        if (same) return;
         const copy = copyActions(agent.gpa, now) catch return;
         {
             agent.status_lock.lockUncancelable(agent.io);
             defer agent.status_lock.unlock(agent.io);
             freeActions(agent.gpa, agent.available);
             agent.available = copy;
+            agent.working = self.running;
         }
         self.sendActions();
         agent.repaint();
@@ -1293,9 +1310,9 @@ const Owner = struct {
             return false;
         }
         self.ui = ui;
-        if (self.footer) |footer| {
-            if (footer.dupe(self.agent.gpa)) |copy| self.send(.{ .widget = copy }) else |_| {}
-        }
+        for (self.kept) |kept| if (kept) |widget| {
+            if (widget.dupe(self.agent.gpa)) |copy| self.send(.{ .widget = copy }) else |_| {}
+        };
         return true;
     }
 
@@ -1544,13 +1561,23 @@ fn testOptions(providers: []const Agent.NamedProvider) Agent.Options {
         .models = (&test_model)[0..1],
         .model = 0,
         .cwd = "/work",
-        // No footer, so that a test knows which messages come.
-        .widgets = .{ .footerFn = noFooter },
+        // No widgets, so that a test knows which messages come.
+        .widgets = .{ .footerFn = noFooter, .editorFn = noEditor },
     };
 }
 
 fn noFooter(_: ?*anyopaque, _: std.mem.Allocator, _: widgets.Status) ?[]const widgets.Row {
     return null;
+}
+
+fn noEditor(_: ?*anyopaque, _: std.mem.Allocator, _: widgets.Status) ?[2]widgets.Row {
+    return null;
+}
+
+/// A top border of one segment that tells whether a run goes on.
+fn statusEditor(_: ?*anyopaque, arena: std.mem.Allocator, status: widgets.Status) ?[2]widgets.Row {
+    const segment = tools.content.text(arena, if (status.working) "working" else "idle") catch return null;
+    return .{ arena.dupe(tools.content.Content, &.{segment}) catch return null, &.{} };
 }
 
 /// A footer of one segment that tells the status.
@@ -1562,35 +1589,59 @@ fn statusFooter(_: ?*anyopaque, arena: std.mem.Allocator, status: widgets.Status
 
 /// Waits until the last footer that `log` got is one segment with `text`.
 fn expectFooter(log: *EventLog, text: []const u8) !void {
+    return expectWidget(log, widgets.footer, text);
+}
+
+/// Waits until the last widget `name` that `log` got starts with `text`.
+fn expectWidget(log: *EventLog, name: []const u8, text: []const u8) !void {
     var seen: usize = 0;
     while (true) {
         log.collect();
         var last: ?protocol.core.Widget = null;
-        var count: usize = 0;
         for (log.events.items) |event| switch (event) {
-            .widget => |widget| {
+            .widget => |widget| if (std.mem.eql(u8, widget.name, name)) {
                 last = widget;
-                count += 1;
             },
             else => {},
         };
         if (last) |widget| {
-            try testing.expectEqualStrings("footer", widget.name);
             if (std.mem.eql(u8, widget.rows[0][0].text, text)) return;
         }
-        seen = count;
+        seen = log.count(.widget);
         log.waitFor(.widget, seen + 1) catch {
-            std.debug.print("the last footer: {s}\n", .{if (last) |widget| widget.rows[0][0].text else "none"});
+            std.debug.print("the last {s}: {s}\n", .{ name, if (last) |widget| widget.rows[0][0].text else "none" });
             return error.Timeout;
         };
     }
+}
+
+test "the editor borders know whether a run goes on, and are told to the next UI that attaches" {
+    var options = testOptions(&.{});
+    options.widgets = .{ .footerFn = noFooter, .editorFn = statusEditor };
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{.{ .text = &.{"partial"}, .wait_for_abort = true }}, options);
+    defer harness.deinit();
+    harness.log.skip = null;
+
+    try harness.submit("go");
+    try expectWidget(&harness.log, widgets.editor, "working");
+    try testing.expect(harness.agent.trigger("interrupt"));
+    try expectWidget(&harness.log, widgets.editor, "idle");
+
+    try harness.send(.{ .detach = harness.log.sink() });
+    try harness.log.waitFor(.response, harness.log.count(.response) + 1);
+    var next: EventLog = .{ .skip = helpers.isWidgetless };
+    defer next.deinit();
+    try harness.send(.{ .attach = .{ .sink = next.sink() } });
+    try next.waitFor(.response, 1);
+    try expectWidget(&next, widgets.editor, "idle");
 }
 
 test "the footer tells the session to a UI, again when the usage or the selection changes, and to the next UI that attaches" {
     var options = testOptions(&.{});
     options.models = &choices;
     options.level = .high;
-    options.widgets = .{ .footerFn = statusFooter };
+    options.widgets = .{ .footerFn = statusFooter, .editorFn = noEditor };
     var harness: Harness = undefined;
     try harness.initOptions(&.{.{ .text = &.{"hi"}, .usage = .{ .input = 7, .output = 2 } }}, options);
     defer harness.deinit();

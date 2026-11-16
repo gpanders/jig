@@ -167,6 +167,7 @@ jig.prompt = {}
 ---@field role? "normal"|"muted"|"accent"|"added"|"removed"|"warning"|"error"
 ---@field bold? boolean
 ---@field italic? boolean
+---@field spinner? boolean A spinner that the UI animates, in place of the text. `jig.ui.spinner()` makes one.
 
 ---@alias jig.Span string|{ [1]: string, [2]: jig.Attrs? } A piece of text: plain, or `{ "text", { bold = true } }`.
 
@@ -185,25 +186,46 @@ jig.prompt = {}
 ---@return jig.Usage
 function jig.usage() end
 
----@class jig.FooterContext What a footer can show of the session.
+---@class jig.UiContext What the functions of `jig.ui` can show of the session.
 ---@field model string "provider/name".
 ---@field thinking? "off"|"low"|"medium"|"high"|"max" The reasoning level. Nil for a model without reasoning.
 ---@field cwd string The working directory.
+---@field working boolean A run goes on.
 ---@field usage jig.Usage What `jig.usage` gives.
 ---@field actions jig.Action[] The actions that can run now, as `jig.actions` has them, in the order to show them: those of the running call, then `interrupt`.
 
----The footer of a UI: its rows, and in each row the segments. The UI lays
----the segments out; a terminal spreads them evenly over the row, so two
----segments sit at the left and the right edge, and an empty segment keeps
----its place. jig calls it whenever a field of `ctx` changes, so it must
----depend on nothing else and change nothing. It starts as the footer of jig:
----the working directory with the keys of the actions at the right, then the
----usage with the model at the right. That one returns every segment as a
----list of spans. Assign a function to replace it, and call the old one to
----add to it.
----@param ctx jig.FooterContext
+---@class jig.Borders
+---@field top? jig.Segment[]
+---@field bottom? jig.Segment[]
+
+-- The functions of `jig.ui` that make widgets return segments, which the UI
+-- lays out: a terminal spreads the segments of a row evenly over it, so two
+-- segments sit at the left and the right edge, and an empty segment keeps
+-- its place. jig calls them whenever a field of `ctx` changes, so they must
+-- depend on nothing else and change nothing. Each one starts as the one of
+-- jig, which returns every segment as a list of spans. Assign a function to
+-- replace one, and call the old one to add to it.
+jig.ui = {}
+
+---The rows of the footer, each a list of segments. The footer of jig has the
+---working directory, then the usage with the model at the right.
+---@param ctx jig.UiContext
 ---@return jig.Segment[][]
-function jig.footer(ctx) end
+function jig.ui.footer(ctx) end
+
+---The borders of the editor, each a list of segments. A terminal fills a
+---border with "─" and keeps one cell of it at each end; the text of a
+---segment brings its own spaces. The editor of jig has
+---`" " .. jig.ui.spinner() .. " Working "` at the left of the top border
+---while a run goes on, and the keys of the actions at the right.
+---@param ctx jig.UiContext
+---@return jig.Borders
+function jig.ui.editor(ctx) end
+
+---A span that the UI animates. `..` joins it with text or spans into a
+---segment, and a segment that `..` made joins on.
+---@return jig.Span
+function jig.ui.spinner() end
 
 ---@class jig.Action An action that can run now.
 ---@field name string Such as "interrupt", or "bash.background" for an action of a tool.
