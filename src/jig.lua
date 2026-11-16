@@ -61,11 +61,6 @@ function jig.tool(tool) end
 ---@param hook function
 function jig.on(event, hook) end
 
----Adds a section to the system prompt, after the guidelines of the tools.
----Sections keep the order of the calls.
----@param text string Markdown.
-function jig.prompt(text) end
-
 ---Shows one line to the user.
 ---@param text string
 ---@param level? "info"|"error" The default is "info".
@@ -112,10 +107,6 @@ function jig.provider(provider) end
 ---@param model jig.ProviderModel
 function jig.model(model) end
 
----Sets what a new session starts with.
----@param defaults { model?: string, thinking?: "off"|"low"|"medium"|"high"|"max" }
-function jig.defaults(defaults) end
-
 ---@class jig.SandboxPaths
 ---@field allow? string[] Path patterns to open.
 ---@field deny? string[] Path patterns to close.
@@ -129,17 +120,38 @@ function jig.defaults(defaults) end
 ---@field read? jig.SandboxPaths
 ---@field write? jig.SandboxPaths
 ---@field network? "open"|"none"
----@field env? { allow?: string[] } With the sandbox on, the names of the only variables that commands get, with `*`, besides PATH, HOME, TMPDIR and the locale (LANG and the POSIX LC_ variables), which they always get. Each call adds to the list.
+---@field env? { allow?: string[] } With the sandbox on, the names of the only variables that commands get, with `*`, besides PATH, HOME, TMPDIR and the locale (LANG and the POSIX LC_ variables), which they always get.
 
----@class jig.Config Settings that are data. jig fills this table with the
----defaults before init.lua runs, and reads it after.
----@field context string[] Names of context files, read in the config directory and in every directory from the root down to the working directory. Starts as { "AGENTS.md" }.
----@field skills string[] Places of skills, highest priority first. "~/" starts at the home directory, and a relative path at the working directory. Starts as the project's .agents/skills, ~/.local/share/jig/skills, ~/.config/jig/skills and ~/.agents/skills.
----@field sandbox? jig.Sandbox The sandbox, or nil for none, the default. With a table and no rule, a read is allowed and a write is not, except to /dev/null. A write deny also stops a rename of each directory above it. A table that jig cannot read gives a sandbox with no rules.
+-- Settings that are data. jig sets them to the defaults before init.lua
+-- runs and reads them after, so plain Lua changes them.
 
----Settings that are data: change them with plain Lua.
----@type jig.Config
-jig.config = {}
+---Names of context files, read in the config directory and in every
+---directory from the root down to the working directory.
+---@type string[]
+jig.context = { "AGENTS.md" }
+
+---Places of skills, highest priority first. "~/" starts at the home
+---directory, and a relative path at the working directory. Starts as the
+---project's .agents/skills, ~/.local/share/jig/skills, ~/.config/jig/skills
+---and ~/.agents/skills.
+---@type string[]
+jig.skills = {}
+
+---The sandbox, or nil for none, the default. With a table and no rule, a
+---read is allowed and a write is not, except to /dev/null. A write deny also
+---stops a rename of each directory above it. A table that jig cannot read
+---gives a sandbox with no rules.
+---@type jig.Sandbox?
+jig.sandbox = nil
+
+---What a new session starts with. A field that is left out keeps its default.
+---@type { model?: string, thinking?: "off"|"low"|"medium"|"high"|"max" }
+jig.defaults = {}
+
+---Sections of the system prompt in Markdown, in order, after the guidelines
+---of the tools.
+---@type string[]
+jig.prompt = {}
 
 ---@class jig.Paths Where jig keeps things. A place that jig cannot find is nil.
 ---@field config? string The config directory, with init.lua.

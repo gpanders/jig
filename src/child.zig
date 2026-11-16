@@ -485,7 +485,7 @@ test "the built jig runs init.lua: its defaults, its notices and its hooks work,
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/lua/words.lua", .data = "return { ended = 'the run ended' }" });
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
         \\local words = require("words")
-        \\jig.defaults { model = "fake" }
+        \\jig.defaults.model = "fake"
         \\jig.notify("loaded")
         \\jig.on("run_end", function() jig.notify(words.ended) end)
         \\jig.on("tool_call", function(call) return "no " .. call.name end)
@@ -555,8 +555,8 @@ test "the built jig holds the tools to the sandbox policy of init.lua and tells 
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "jig");
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
-        \\jig.defaults { model = "fake" }
-        \\jig.config.sandbox = { write = { deny = { ".", "" } } }
+        \\jig.defaults.model = "fake"
+        \\jig.sandbox = { write = { deny = { ".", "" } } }
         \\jig.on("before_request", function(prompt)
         \\  if prompt.system:find("- Writes are not allowed below: ", 1, true) then jig.notify("the prompt has the policy") end
         \\end)
@@ -658,8 +658,8 @@ test "the built jig has no sandbox unless init.lua turns it on, and its prompt h
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "jig");
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
-        \\jig.defaults { model = "fake" }
-        \\jig.prompt("Rules of the project.")
+        \\jig.defaults.model = "fake"
+        \\table.insert(jig.prompt, "Rules of the project.")
         \\jig.on("before_request", function(prompt)
         \\  jig.notify(prompt.system:find("sandbox", 1, true) and "sandbox" or "none")
         \\  local parts = { "\n# Tools\n", "\n## bash\n", "Rules of the project.", "\nWorking directory: " }
@@ -717,8 +717,8 @@ test "the built jig puts the context files and the skills in the prompt, and tel
         .{ "data/jig/skills/demo/SKILL.md", "---\nname: demo\ndescription: The data one.\n---\n" },
         .{
             "config/jig/init.lua",
-            \\jig.defaults { model = "fake" }
-            \\table.insert(jig.config.context, "NOTES.md")
+            \\jig.defaults.model = "fake"
+            \\table.insert(jig.context, "NOTES.md")
             \\jig.on("before_request", function(prompt)
             \\  for _, part in ipairs({ "GLOBAL RULES", "GLOBAL NOTES", "- demo (", "The data one." }) do
             \\    if not prompt.system:find(part, 1, true) then jig.notify("missing: " .. part) end

@@ -26,8 +26,6 @@ pub const functions = .{
     .{ "notify", notify },
     .{ "provider", addProvider },
     .{ "model", addModel },
-    .{ "defaults", setDefaults },
-    .{ "prompt", addPrompt },
 };
 
 /// The functions of the `jig.json` table.
@@ -58,8 +56,6 @@ pub const Host = struct {
     /// The providers, the models and the defaults that Lua code gave, in
     /// the order of the calls.
     files: std.ArrayList(config.File) = .empty,
-    /// The sections that Lua code added to the system prompt, in order.
-    prompt_sections: std.ArrayList([]const u8) = .empty,
     /// What Lua code and failed loads told the user before `sink` was set.
     notices: std.ArrayList(Notice) = .empty,
     /// Where `jig.notify` sends a line once the core runs.
@@ -87,6 +83,7 @@ pub const Host = struct {
         errdefer vm.destroy();
         self.* = .{ .gpa = gpa, .io = io, .vm = vm, .builder = builder, .kept = .init(gpa), .scratch = .init(gpa) };
         vm.protect(Host, setUp, self) catch return error.OutOfMemory;
+        try self.setSettings(.{});
         return self;
     }
 
@@ -116,8 +113,6 @@ pub const Host = struct {
         c.lua_setfield(state, -2, "json");
         c.lua_createtable(state, 0, 0);
         c.lua_setfield(state, -2, "paths");
-        c.lua_createtable(state, 0, 3);
-        c.lua_setfield(state, -2, "config");
         c.lua_setglobal(state, "jig");
     }
 
@@ -158,36 +153,52 @@ pub const Host = struct {
         }
     };
 
-    /// The settings in `jig.config` that the core reads after `init.lua` ran.
-    pub const Config = struct {
+    /// The settings on `jig` that the core reads after `init.lua` ran.
+    pub const Settings = struct {
         /// The names of context files.
         context: []const []const u8 = &.{},
         /// The places of skills, highest priority first.
         skills: []const []const u8 = &.{},
         /// Null: no sandbox.
         sandbox: ?sandbox.Spec = null,
+        /// What a new session starts with.
+        defaults: Defaults = .{},
+        /// Sections of the system prompt, in order.
+        prompt: []const []const u8 = &.{},
+
+        pub const Defaults = struct {
+            model: []const u8 = "",
+            thinking: models.Level = models.default_level,
+        };
     };
 
-    /// Fills `jig.config` with `defaults`, so that `init.lua` sees them and can change them.
-    pub fn setConfig(self: *Host, defaults: Config) error{OutOfMemory}!void {
-        var request: ConfigWrite = .{ .config = defaults };
-        self.vm.protect(ConfigWrite, ConfigWrite.body, &request) catch {
+    /// Puts `defaults` on `jig`, so that `init.lua` sees them and can change them.
+    pub fn setSettings(self: *Host, defaults: Settings) error{OutOfMemory}!void {
+        var request: SettingsWrite = .{ .settings = defaults };
+        self.vm.protect(SettingsWrite, SettingsWrite.body, &request) catch {
             c.lua_settop(self.vm.state, 0);
             return error.OutOfMemory;
         };
     }
 
-    const ConfigWrite = struct {
-        config: Config,
+    const SettingsWrite = struct {
+        settings: Settings,
 
-        fn body(vm: *lua.Vm, self: *ConfigWrite) void {
+        fn body(vm: *lua.Vm, self: *SettingsWrite) void {
             const state = vm.state;
             _ = c.lua_getglobal(state, "jig");
-            _ = c.lua_getfield(state, -1, "config");
-            pushList(state, self.config.context);
+            pushList(state, self.settings.context);
             c.lua_setfield(state, -2, "context");
-            pushList(state, self.config.skills);
+            pushList(state, self.settings.skills);
             c.lua_setfield(state, -2, "skills");
+            pushList(state, self.settings.prompt);
+            c.lua_setfield(state, -2, "prompt");
+            c.lua_createtable(state, 0, 2);
+            lua.pushString(state, self.settings.defaults.model);
+            c.lua_setfield(state, -2, "model");
+            lua.pushString(state, @tagName(self.settings.defaults.thinking));
+            c.lua_setfield(state, -2, "thinking");
+            c.lua_setfield(state, -2, "defaults");
             c.lua_settop(state, 0);
         }
 
@@ -200,16 +211,16 @@ pub const Host = struct {
         }
     };
 
-    /// What `init.lua` made of `jig.config`. A value that cannot be read
-    /// gives a notice and its default, except a sandbox, which then has no
-    /// rules of the user: a mistake in it must not turn the sandbox off.
-    pub fn readConfig(self: *Host, arena: Allocator, defaults: Config) error{OutOfMemory}!Config {
+    /// What `init.lua` made of the settings on `jig`. A value that cannot
+    /// be read gives a notice and its default, except a sandbox, which then
+    /// has no rules of the user: a mistake in it must not turn the sandbox off.
+    pub fn readSettings(self: *Host, arena: Allocator, defaults: Settings) error{OutOfMemory}!Settings {
         self.enter(null);
         defer self.leave();
-        var read: Config = defaults;
-        inline for (.{ "context", "skills", "sandbox" }) |name| {
-            var request: ConfigRead = .{ .arena = arena, .name = name, .into = &read };
-            self.vm.protect(ConfigRead, ConfigRead.body, &request) catch {
+        var read: Settings = defaults;
+        inline for (comptime std.meta.fieldNames(Settings)) |name| {
+            var request: SettingsRead(name) = .{ .arena = arena, .into = &read };
+            self.vm.protect(SettingsRead(name), SettingsRead(name).body, &request) catch {
                 const message = self.vm.takeMessage();
                 c.lua_settop(self.vm.state, 0);
                 if (comptime std.mem.eql(u8, name, "sandbox")) {
@@ -223,44 +234,46 @@ pub const Host = struct {
         return read;
     }
 
-    const ConfigRead = struct {
-        arena: Allocator,
-        name: []const u8,
-        into: *Config,
+    fn SettingsRead(comptime name: []const u8) type {
+        return struct {
+            arena: Allocator,
+            into: *Settings,
 
-        fn body(vm: *lua.Vm, self: *ConfigRead) void {
-            const state = vm.state;
-            _ = c.lua_getglobal(state, "jig");
-            if (c.lua_getfield(state, -1, "config") != c.LUA_TTABLE) {
-                if (std.mem.eql(u8, self.name, "context")) lua.raise(state, "jig.config must be a table; using the defaults", .{});
-                return;
-            }
-            const kind = c.lua_getfield(state, -1, @ptrCast(self.name.ptr));
-            const index = c.lua_gettop(state);
-            if (std.mem.eql(u8, self.name, "sandbox")) {
-                if (kind == c.LUA_TNIL) {
-                    self.into.sandbox = null;
-                    return;
+            const who = "jig." ++ name;
+
+            fn body(vm: *lua.Vm, self: *@This()) void {
+                const state = vm.state;
+                _ = c.lua_getglobal(state, "jig");
+                const kind = c.lua_getfield(state, -1, name ++ "");
+                const index = c.lua_gettop(state);
+                const field = &@field(self.into, name);
+                switch (@TypeOf(field.*)) {
+                    ?sandbox.Spec => field.* = if (kind == c.LUA_TNIL) null else readAt(state, self.arena, index, sandbox.Spec, who),
+                    Settings.Defaults => if (kind != c.LUA_TNIL) {
+                        const Given = struct { model: ?[]const u8 = null, thinking: ?models.Level = null };
+                        const given = readAt(state, self.arena, index, Given, who);
+                        if (given.model) |model| field.model = model;
+                        if (given.thinking) |thinking| field.thinking = thinking;
+                    },
+                    []const []const u8 => field.* = readList(state, self.arena, index, kind) orelse
+                        lua.raise(state, who ++ " must be a list of strings", .{}),
+                    else => comptime unreachable,
                 }
-                self.into.sandbox = readAt(state, self.arena, index, sandbox.Spec, "jig.config.sandbox");
-                return;
             }
-            const list = self.readList(state, index, kind) orelse lua.raise(state, "jig.config.{s} must be a list of strings", .{self.name});
-            if (std.mem.eql(u8, self.name, "context")) self.into.context = list else self.into.skills = list;
-        }
+        };
+    }
 
-        fn readList(self: *ConfigRead, state: State, index: c_int, kind: c_int) ?[]const []const u8 {
-            if (kind == c.LUA_TNIL) return &.{};
-            if (kind != c.LUA_TTABLE) return null;
-            const items = self.arena.alloc([]const u8, c.lua_rawlen(state, index)) catch outOfMemory(state);
-            for (items, 1..) |*item, position| {
-                if (c.lua_rawgeti(state, index, @intCast(position)) != c.LUA_TSTRING) return null;
-                item.* = self.arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state);
-                c.lua_settop(state, index);
-            }
-            return items;
+    fn readList(state: State, arena: Allocator, index: c_int, kind: c_int) ?[]const []const u8 {
+        if (kind == c.LUA_TNIL) return &.{};
+        if (kind != c.LUA_TTABLE) return null;
+        const items = arena.alloc([]const u8, c.lua_rawlen(state, index)) catch outOfMemory(state);
+        for (items, 1..) |*item, position| {
+            if (c.lua_rawgeti(state, index, @intCast(position)) != c.LUA_TSTRING) return null;
+            item.* = arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state);
+            c.lua_settop(state, index);
         }
-    };
+        return items;
+    }
 
     /// Makes `require` look for modules in the `lua` directory below `dir`.
     pub fn setModuleDir(self: *Host, dir: []const u8) error{OutOfMemory}!void {
@@ -969,27 +982,6 @@ fn addModel(state_or_null: ?State) callconv(.c) c_int {
     return 0;
 }
 
-fn setDefaults(state_or_null: ?State) callconv(.c) c_int {
-    const state = state_or_null.?;
-    const host = Host.of(state);
-    const arena = host.kept.allocator();
-    const Spec = struct { model: ?[]const u8 = null, thinking: ?models.Level = null };
-    const spec = readTable(state, arena, Spec, "jig.defaults");
-    host.files.append(arena, .{ .model = spec.model, .thinking = spec.thinking }) catch outOfMemory(state);
-    return 0;
-}
-
-fn addPrompt(state_or_null: ?State) callconv(.c) c_int {
-    const state = state_or_null.?;
-    const host = Host.of(state);
-    if (c.lua_type(state, 1) != c.LUA_TSTRING) {
-        lua.raise(state, "jig.prompt: the section must be a string", .{});
-    }
-    const text = host.kept.allocator().dupe(u8, lua.string(state, 1).?) catch outOfMemory(state);
-    host.prompt_sections.append(host.kept.allocator(), text) catch outOfMemory(state);
-    return 0;
-}
-
 fn jsonEncode(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     c.luaL_checkany(state, 1);
@@ -1163,7 +1155,6 @@ test "a wrong argument to a jig function is an error that names the function and
         .{ "jig.provider { url = 'x' }", "init.lua:1: jig.provider: name is required" },
         .{ "jig.model { name = 'm', id = 'm' }", "init.lua:1: jig.model: provider is required" },
         .{ "jig.model { provider = 'p', name = 'm', id = 'm', context_window = 'big' }", "init.lua:1: jig.model: a field has a value of the wrong type (InvalidCharacter)" },
-        .{ "jig.defaults { thinking = 'extreme' }", "init.lua:1: jig.defaults: a field has a value of the wrong type (InvalidEnumTag)" },
         .{ "jig.json.decode('{')", "init.lua:1: jig.json.decode: the text is not JSON" },
     };
     for (cases) |case| {
@@ -1445,7 +1436,7 @@ test "jig.notify keeps a line for the UI while the file loads, and sends it at o
     try testing.expectEqual(tools.Notify.Level.info, notices.lines.items[0].level);
 }
 
-test "jig.provider, jig.model and jig.defaults give the config its providers, models and defaults" {
+test "jig.provider and jig.model give the config its providers and models" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -1462,8 +1453,6 @@ test "jig.provider, jig.model and jig.defaults give the config its providers, mo
         \\jig.model { provider = "local", name = "small", id = "small-1", context_window = 8192 }
         \\jig.model { provider = "workers_ai", name = "kimi-k2.6", id = "@cf/other/kimi" }
         \\jig.provider { name = "workers_ai", token = "${OTHER}" }
-        \\jig.defaults { model = "qwen" }
-        \\jig.defaults { thinking = "high" }
     );
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
@@ -1473,8 +1462,6 @@ test "jig.provider, jig.model and jig.defaults give the config its providers, mo
     const built = try config.build(t.dir.arena(), t.host.files.items, &env);
 
     try testing.expectEqual(0, built.notices.len);
-    try testing.expectEqualStrings("qwen", built.model);
-    try testing.expectEqual(models.Level.high, built.level);
     try testing.expectEqual(5, built.models.len);
     const qwen = built.models[models.indexOf(built.models, "qwen").?];
     try testing.expectEqualStrings("qwen3", qwen.id);
@@ -1495,20 +1482,28 @@ test "jig.provider, jig.model and jig.defaults give the config its providers, mo
     try testing.expectEqualStrings("o", built.provider("workers_ai").?.token.?);
 }
 
-test "jig.config starts with the defaults that the core gives, and the core reads what init.lua made of it" {
+test "the settings on jig start with the defaults that the core gives, and the core reads what init.lua made of them" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
     const arena = t.dir.arena();
-    const defaults: Host.Config = .{ .context = &.{"AGENTS.md"}, .skills = &.{ ".agents/skills", "/home/me/.agents/skills" } };
-    try t.host.setConfig(defaults);
+    const defaults: Host.Settings = .{
+        .context = &.{"AGENTS.md"},
+        .skills = &.{ ".agents/skills", "/home/me/.agents/skills" },
+        .defaults = .{ .model = "small", .thinking = .medium },
+    };
+    try t.host.setSettings(defaults);
     try t.loadClean(
-        \\assert(jig.config.context[1] == "AGENTS.md" and #jig.config.skills == 2 and jig.config.sandbox == nil)
-        \\table.insert(jig.config.context, "AGENTS.user.md")
-        \\jig.config.skills = { "~/team/skills", jig.config.skills[1] }
-        \\jig.config.sandbox = { write = { allow = { "." } }, network = "none", env = { allow = { "EDITOR" } } }
+        \\assert(jig.context[1] == "AGENTS.md" and #jig.skills == 2 and jig.sandbox == nil and #jig.prompt == 0)
+        \\assert(jig.defaults.model == "small" and jig.defaults.thinking == "medium")
+        \\table.insert(jig.context, "AGENTS.user.md")
+        \\jig.skills = { "~/team/skills", jig.skills[1] }
+        \\jig.sandbox = { write = { allow = { "." } }, network = "none", env = { allow = { "EDITOR" } } }
+        \\jig.defaults.thinking = "high"
+        \\table.insert(jig.prompt, "# Project\n\nKeep it small.")
+        \\table.insert(jig.prompt, "Answer in English.")
     );
-    const read = try t.host.readConfig(arena, defaults);
+    const read = try t.host.readSettings(arena, defaults);
     try testing.expectEqual(2, read.context.len);
     try testing.expectEqualStrings("AGENTS.user.md", read.context[1]);
     try testing.expectEqual(2, read.skills.len);
@@ -1518,24 +1513,39 @@ test "jig.config starts with the defaults that the core gives, and the core read
     try testing.expectEqualStrings(".", spec.write.allow[0]);
     try testing.expectEqual(.none, spec.network.?);
     try testing.expectEqualStrings("EDITOR", spec.env.allow[0]);
+    try testing.expectEqualStrings("small", read.defaults.model);
+    try testing.expectEqual(models.Level.high, read.defaults.thinking);
+    try testing.expectEqual(2, read.prompt.len);
+    try testing.expectEqualStrings("# Project\n\nKeep it small.", read.prompt[0]);
+    try testing.expectEqualStrings("Answer in English.", read.prompt[1]);
     try testing.expectEqual(0, t.host.notices.items.len);
+
+    // A table of defaults with only some fields keeps the others.
+    try t.loadClean("jig.defaults = { model = 'qwen' }");
+    const replaced = (try t.host.readSettings(arena, defaults)).defaults;
+    try testing.expectEqualStrings("qwen", replaced.model);
+    try testing.expectEqual(models.Level.medium, replaced.thinking);
 }
 
-test "a value of jig.config that the core cannot read gives a notice and its default, and a sandbox that it cannot read has no rules" {
+test "a setting that the core cannot read gives a notice and its default, and a sandbox that it cannot read has no rules" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
     const arena = t.dir.arena();
-    const defaults: Host.Config = .{ .context = &.{"AGENTS.md"}, .skills = &.{"/s"} };
-    try t.host.setConfig(defaults);
+    const defaults: Host.Settings = .{ .context = &.{"AGENTS.md"}, .skills = &.{"/s"}, .defaults = .{ .model = "small", .thinking = .medium } };
+    try t.host.setSettings(defaults);
     try t.loadClean(
-        \\jig.config.context = "AGENTS.md"
-        \\jig.config.skills = { "/a", 5 }
-        \\jig.config.sandbox = { writes = {} }
+        \\jig.context = "AGENTS.md"
+        \\jig.skills = { "/a", 5 }
+        \\jig.sandbox = { writes = {} }
+        \\jig.defaults = { thinking = "extreme" }
+        \\jig.prompt = { "fine", {} }
     );
-    const read = try t.host.readConfig(arena, defaults);
+    const read = try t.host.readSettings(arena, defaults);
     try testing.expectEqualStrings("AGENTS.md", read.context[0]);
     try testing.expectEqualStrings("/s", read.skills[0]);
+    try testing.expectEqual(models.Level.medium, read.defaults.thinking);
+    try testing.expectEqual(0, read.prompt.len);
     // On, with no rule of the user: the safe side of a mistake.
     const spec = read.sandbox.?;
     try testing.expectEqual(0, spec.write.allow.len);
@@ -1543,15 +1553,18 @@ test "a value of jig.config that the core cannot read gives a notice and its def
     for (t.host.notices.items) |notice| try texts.append(arena, notice.text);
     const all = try std.mem.join(arena, "\n", texts.items);
     errdefer std.debug.print("{s}\n", .{all});
-    try testing.expect(std.mem.indexOf(u8, all, "jig.config.context must be a list of strings") != null);
-    try testing.expect(std.mem.indexOf(u8, all, "jig.config.skills must be a list of strings") != null);
-    try testing.expect(std.mem.indexOf(u8, all, "jig.config.sandbox: unknown field writes; the sandbox has no rules") != null);
+    try testing.expect(std.mem.indexOf(u8, all, "jig.context must be a list of strings") != null);
+    try testing.expect(std.mem.indexOf(u8, all, "jig.skills must be a list of strings") != null);
+    try testing.expect(std.mem.indexOf(u8, all, "jig.prompt must be a list of strings") != null);
+    try testing.expect(std.mem.indexOf(u8, all, "jig.defaults: a field has a value of the wrong type") != null);
+    try testing.expect(std.mem.indexOf(u8, all, "jig.sandbox: unknown field writes; the sandbox has no rules") != null);
 
-    // A config that is not a table keeps every default.
-    try t.loadClean("jig.config = 5");
-    const kept = try t.host.readConfig(arena, defaults);
-    try testing.expectEqualStrings("/s", kept.skills[0]);
-    try testing.expectEqual(null, kept.sandbox);
+    // A list that is nil is empty.
+    try t.loadClean("jig.context = nil; jig.prompt = nil; jig.defaults = nil");
+    const cleared = try t.host.readSettings(arena, defaults);
+    try testing.expectEqual(0, cleared.context.len);
+    try testing.expectEqual(0, cleared.prompt.len);
+    try testing.expectEqualStrings("small", cleared.defaults.model);
 }
 
 test "jig.paths holds the places of jig, for rules that keep the agent out of them" {
@@ -1560,10 +1573,10 @@ test "jig.paths holds the places of jig, for rules that keep the agent out of th
     defer t.deinit();
     try t.host.setPaths(.{ .config = "/home/me/.config/jig", .sessions = "/home/me/.local/state/jig/sessions", .program = "/usr/bin/jig" });
     try t.loadClean(
-        \\jig.config.sandbox = { write = { deny = { jig.paths.config, jig.paths.sessions, jig.paths.program } } }
+        \\jig.sandbox = { write = { deny = { jig.paths.config, jig.paths.sessions, jig.paths.program } } }
         \\assert(jig.paths.missing == nil)
     );
-    const denied = (try t.host.readConfig(t.dir.arena(), .{})).sandbox.?.write.deny;
+    const denied = (try t.host.readSettings(t.dir.arena(), .{})).sandbox.?.write.deny;
     try testing.expectEqualStrings("/home/me/.config/jig", denied[0]);
     try testing.expectEqualStrings("/home/me/.local/state/jig/sessions", denied[1]);
     try testing.expectEqualStrings("/usr/bin/jig", denied[2]);
@@ -1577,22 +1590,14 @@ test "jig.paths holds the places of jig, for rules that keep the agent out of th
     try t.loadClean("assert(jig.paths.config == nil and jig.paths.program == '/usr/bin/jig')");
 }
 
-test "jig.prompt adds sections to the system prompt in order, and a Lua tool can have guidelines" {
+test "a Lua tool can have guidelines for the system prompt" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
     try t.loadClean(
-        \\jig.prompt("# Project\n\nKeep it small.")
         \\jig.tool { name = "lookup", prompt = "Look a word up before you use it.", execute = function() return "" end }
-        \\jig.prompt("Answer in English.")
     );
-    try testing.expectEqual(2, t.host.prompt_sections.items.len);
-    try testing.expectEqualStrings("# Project\n\nKeep it small.", t.host.prompt_sections.items[0]);
-    try testing.expectEqualStrings("Answer in English.", t.host.prompt_sections.items[1]);
     try testing.expectEqualStrings("Look a word up before you use it.", t.builder.registry().find("lookup").?.prompt);
-
-    try t.load("jig.prompt(5)");
-    try testing.expect(std.mem.indexOf(u8, t.lastNotice(), "jig.prompt") != null);
 }
 
 test "init.lua loads from a file and requires a module from the lua directory beside it" {
@@ -1631,7 +1636,7 @@ test "the examples load, and their tools and hooks do what they show" {
     const arena = t.dir.arena();
 
     // A sandbox that the user turns on.
-    try testing.expect((try t.host.readConfig(arena, .{})).sandbox != null);
+    try testing.expect((try t.host.readSettings(arena, .{})).sandbox != null);
 
     // A tool with no arguments.
     try testing.expect(std.mem.indexOf(u8, t.call("now", "{}").text, "T") != null);
@@ -1681,9 +1686,11 @@ test "the type definitions have an entry for every function of jig" {
     }
     try testing.expect(std.mem.indexOf(u8, types, "\njig.json.null") != null);
     try testing.expect(std.mem.indexOf(u8, types, "\njig.paths = ") != null);
-    try testing.expect(std.mem.indexOf(u8, types, "\njig.config = ") != null);
+    inline for (comptime std.meta.fieldNames(Host.Settings)) |name| {
+        try testing.expect(std.mem.indexOf(u8, types, "\njig." ++ name ++ " = ") != null);
+    }
 
-    // And the table has nothing else: the functions, `json`, `paths` and `config`.
+    // And the table has nothing else: the functions, `json`, `paths` and the settings, of which `sandbox` is nil.
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -1694,7 +1701,7 @@ test "the type definitions have an entry for every function of jig" {
         \\count = 0
         \\for _ in pairs(jig.json) do count = count + 1 end
         \\assert(count == {d}, count)
-    , .{ functions.len + 3, json_functions.len + 1 }));
+    , .{ functions.len + 2 + comptime std.meta.fieldNames(Host.Settings).len - 1, json_functions.len + 1 }));
 }
 
 test "in a run, a Lua tool is in the request, its result reaches the model, and a Lua hook changes the request" {

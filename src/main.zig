@@ -257,10 +257,11 @@ pub fn main(init: std.process.Init) !void {
     var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const exe = exe_buffer[0..try std.process.executablePath(io, &exe_buffer)];
 
-    // What `jig.config` holds before `init.lua` changes it, and all there is without one.
-    const defaults: extension.Host.Config = .{
+    // The settings on `jig` before `init.lua` changes them, and all there is without one.
+    const defaults: extension.Host.Settings = .{
         .context = &context.default_names,
         .skills = try skills.defaults(arena, init.environ_map, config_dir),
+        .defaults = .{ .model = config.builtin.model.?, .thinking = config.builtin.thinking.? },
     };
     var settings = defaults;
 
@@ -280,13 +281,16 @@ pub fn main(init: std.process.Init) !void {
             },
             .program = exe,
         });
-        try lua_host.setConfig(defaults);
+        try lua_host.setSettings(defaults);
         try lua_host.loadSource(source, "@init.lua");
-        settings = try lua_host.readConfig(arena, defaults);
+        settings = try lua_host.readSettings(arena, defaults);
     }
     const registry = builder.registry();
 
-    var loaded = try config.build(arena, if (host) |lua_host| lua_host.files.items else &.{}, init.environ_map);
+    var files: std.ArrayList(config.File) = .empty;
+    if (host) |lua_host| try files.appendSlice(arena, lua_host.files.items);
+    try files.append(arena, .{ .model = settings.defaults.model, .thinking = settings.defaults.thinking });
+    var loaded = try config.build(arena, files.items, init.environ_map);
     var notices: std.ArrayList(protocol.core.Notice) = .empty;
     if (host) |lua_host| for (lua_host.notices.items) |notice| {
         try notices.append(arena, .{ .kind = switch (notice.level) {
@@ -365,7 +369,7 @@ pub fn main(init: std.process.Init) !void {
         .context = try context.section(arena, context_files),
         .skills = try skills.section(arena, found_skills.skills),
         .tools = registry.tools,
-        .sections = if (host) |lua_host| lua_host.prompt_sections.items else &.{},
+        .sections = settings.prompt,
         .sandbox = if (limits) |found| try found.policy.describe(arena) else "",
         .cwd = cwd,
     });
