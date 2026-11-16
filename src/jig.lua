@@ -66,6 +66,19 @@ function jig.on(event, hook) end
 ---@param text string Markdown.
 function jig.prompt(text) end
 
+---Adds a name of context files, such as "AGENTS.user.md". Jig reads each name,
+---after AGENTS.md, in the config directory and in every directory from the
+---root down to the working directory, and puts the files in the system prompt.
+---@param name string
+function jig.context_file(name) end
+
+---Adds a place of skills: a directory of skill directories, each with a
+---SKILL.md. "~/" starts at the home directory, and a relative path at the
+---working directory. It ranks below the project's .agents/skills and above
+---the places of jig, in the order of the calls.
+---@param path string
+function jig.skill_path(path) end
+
 ---Shows one line to the user.
 ---@param text string
 ---@param level? "info"|"error" The default is "info".

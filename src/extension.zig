@@ -29,6 +29,8 @@ pub const functions = .{
     .{ "defaults", setDefaults },
     .{ "sandbox", addSandbox },
     .{ "prompt", addPrompt },
+    .{ "context_file", addContextFile },
+    .{ "skill_path", addSkillPath },
 };
 
 /// The functions of the `jig.json` table.
@@ -61,6 +63,10 @@ pub const Host = struct {
     files: std.ArrayList(config.File) = .empty,
     /// The sections that Lua code added to the system prompt, in order.
     prompt_sections: std.ArrayList([]const u8) = .empty,
+    /// The names of context files that Lua code added, in order.
+    context_names: std.ArrayList([]const u8) = .empty,
+    /// The places of skills that Lua code added, in order.
+    skill_paths: std.ArrayList([]const u8) = .empty,
     /// What Lua code added to the sandbox policy, in the order of the calls.
     sandbox: std.ArrayList(sandbox.Spec) = .empty,
     /// What Lua code and failed loads told the user before `sink` was set.
@@ -882,6 +888,27 @@ fn addPrompt(state_or_null: ?State) callconv(.c) c_int {
     return 0;
 }
 
+/// Appends the string argument of a `jig` function to `list`.
+fn addString(state: State, list: *std.ArrayList([]const u8), comptime who: []const u8, comptime what: []const u8) c_int {
+    const host = Host.of(state);
+    if (c.lua_type(state, 1) != c.LUA_TSTRING) {
+        lua.raise(state, who ++ ": the " ++ what ++ " must be a string", .{});
+    }
+    const text = host.kept.allocator().dupe(u8, lua.string(state, 1).?) catch outOfMemory(state);
+    list.append(host.kept.allocator(), text) catch outOfMemory(state);
+    return 0;
+}
+
+fn addContextFile(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    return addString(state, &Host.of(state).context_names, "jig.context_file", "name");
+}
+
+fn addSkillPath(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    return addString(state, &Host.of(state).skill_paths, "jig.skill_path", "path");
+}
+
 fn addSandbox(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
@@ -1420,6 +1447,28 @@ test "jig.sandbox gives the policy its rules, and each call adds to them" {
     try t.load("jig.sandbox { writes = {} }");
     try testing.expectEqualStrings("init.lua:1: jig.sandbox: unknown field writes", t.lastNotice());
     try testing.expectEqual(2, t.host.sandbox.items.len);
+}
+
+test "jig.context_file adds names of context files and jig.skill_path adds places of skills, in order" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.loadClean(
+        \\jig.context_file("AGENTS.user.md")
+        \\jig.skill_path("~/team/skills")
+        \\jig.context_file("NOTES.md")
+        \\jig.skill_path("/opt/skills")
+    );
+    try testing.expectEqual(2, t.host.context_names.items.len);
+    try testing.expectEqualStrings("AGENTS.user.md", t.host.context_names.items[0]);
+    try testing.expectEqualStrings("NOTES.md", t.host.context_names.items[1]);
+    try testing.expectEqual(2, t.host.skill_paths.items.len);
+    try testing.expectEqualStrings("~/team/skills", t.host.skill_paths.items[0]);
+
+    try t.load("jig.context_file(5)");
+    try testing.expectEqualStrings("init.lua:1: jig.context_file: the name must be a string", t.lastNotice());
+    try t.load("jig.skill_path({})");
+    try testing.expectEqualStrings("init.lua:1: jig.skill_path: the path must be a string", t.lastNotice());
 }
 
 test "jig.paths holds the places of jig, for rules that keep the agent out of them" {

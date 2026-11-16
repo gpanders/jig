@@ -11,6 +11,8 @@ const providers = @import("providers.zig");
 const remote = @import("remote.zig");
 const sessions = @import("session.zig");
 const sandbox = @import("sandbox.zig");
+const context = @import("context.zig");
+const skills = @import("skills.zig");
 const system_prompt = @import("prompt.zig");
 const tui = @import("tui.zig");
 const vaxis = @import("vaxis");
@@ -346,7 +348,17 @@ pub fn main(init: std.process.Init) !void {
         .environ = init.environ_map,
         .specs = if (host) |lua_host| lua_host.sandbox.items else &.{},
     }, &notices);
+    var context_names: std.ArrayList([]const u8) = .empty;
+    try context_names.appendSlice(arena, &context.default_names);
+    if (host) |lua_host| try context_names.appendSlice(arena, lua_host.context_names.items);
+    const context_files = try context.find(io, arena, config_dir, cwd, context_names.items);
+    const skill_places = try skills.places(arena, init.environ_map, cwd, config_dir, if (host) |lua_host| lua_host.skill_paths.items else &.{});
+    const found_skills = try skills.find(io, arena, skill_places);
+    for (found_skills.notices) |text| try notices.append(arena, .{ .kind = .err, .text = text });
+
     const prompt = try system_prompt.build(arena, .{
+        .context = try context.section(arena, context_files),
+        .skills = try skills.section(arena, found_skills.skills),
         .tools = registry.tools,
         .sections = if (host) |lua_host| lua_host.prompt_sections.items else &.{},
         .sandbox = if (limits) |found| try found.policy.describe(arena) else "",
@@ -598,6 +610,8 @@ test {
     _ = @import("transcript.zig");
     _ = @import("markdown.zig");
     _ = @import("prompt.zig");
+    _ = @import("context.zig");
+    _ = @import("skills.zig");
     _ = @import("view/markdown.zig");
     _ = @import("tui.zig");
     _ = @import("view/block.zig");

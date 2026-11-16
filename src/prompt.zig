@@ -1,6 +1,7 @@
 //! The system prompt of a core, made of parts so that it says only what is
-//! true for the session: the base, the guidelines of the tools that are
-//! registered, the sections of extensions, the sandbox and the directory.
+//! true for the session: the base, the context files, the guidelines of the
+//! tools that are registered, the skills, the sections of extensions, the
+//! sandbox and the directory.
 
 const std = @import("std");
 const tools = @import("tools.zig");
@@ -13,8 +14,12 @@ pub const base = @embedFile("prompt.md");
 
 pub const Parts = struct {
     base: []const u8 = base,
+    /// The section of the context files.
+    context: []const u8 = "",
     /// The tools of the session, in the order of the request.
     tools: []const *const tools.Tool = &.{},
+    /// The section that lists the skills.
+    skills: []const u8 = "",
     /// What extensions added, in order.
     sections: []const []const u8 = &.{},
     /// What the sandbox lets the agent do. Empty without a sandbox.
@@ -26,6 +31,7 @@ pub const Parts = struct {
 pub fn build(arena: Allocator, parts: Parts) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     try add(arena, &out, parts.base);
+    try add(arena, &out, parts.context);
     var heading = false;
     for (parts.tools) |tool| {
         const guidelines = std.mem.trim(u8, tool.prompt, " \n");
@@ -36,6 +42,7 @@ pub fn build(arena: Allocator, parts: Parts) Allocator.Error![]const u8 {
         }
         try add(arena, &out, try std.fmt.allocPrint(arena, "## {s}\n\n{s}", .{ tool.name, guidelines }));
     }
+    try add(arena, &out, parts.skills);
     for (parts.sections) |section| try add(arena, &out, section);
     try add(arena, &out, parts.sandbox);
     try add(arena, &out, try std.fmt.allocPrint(arena, "Working directory: {s}", .{parts.cwd}));
@@ -55,7 +62,7 @@ fn noop(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8)
     return tools.plainResult(arena, "", false);
 }
 
-test "the prompt has the base, the guidelines of each tool that has them, the sections, the sandbox and the directory, in that order" {
+test "the prompt has the base, the context files, the guidelines of each tool that has them, the skills, the sections, the sandbox and the directory, in that order" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -65,13 +72,21 @@ test "the prompt has the base, the guidelines of each tool that has them, the se
     const second: tools.Tool = .{ .name = "second", .description = "", .parameters_json = "{}", .execute = noop, .prompt = "- one\n- two" };
     const text = try build(arena, .{
         .base = "You help.\n",
+        .context = "# Context files\n\n<file path=\"/w/AGENTS.md\">\nRules.\n</file>",
         .tools = &.{ &first, &quiet, &second },
+        .skills = "# Skills\n\n- pdf (/s/pdf/SKILL.md): PDF files.",
         .sections = &.{ "# Project\n\nKeep it small.", "" },
         .sandbox = "A sandbox limits the tools.\n",
         .cwd = "/work",
     });
     try testing.expectEqualStrings(
         \\You help.
+        \\
+        \\# Context files
+        \\
+        \\<file path="/w/AGENTS.md">
+        \\Rules.
+        \\</file>
         \\
         \\# Tools
         \\
@@ -83,6 +98,10 @@ test "the prompt has the base, the guidelines of each tool that has them, the se
         \\
         \\- one
         \\- two
+        \\
+        \\# Skills
+        \\
+        \\- pdf (/s/pdf/SKILL.md): PDF files.
         \\
         \\# Project
         \\

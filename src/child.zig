@@ -699,3 +699,69 @@ test "the built jig has no sandbox unless init.lua turns it on, and its prompt h
     };
     try testing.expectEqualStrings("none", told.?);
 }
+
+test "the built jig puts the context files and the skills in the prompt, and tells the user of a skill in two places" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    const exe = try builtJig();
+    defer testing.allocator.free(exe);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const files = [_][2][]const u8{
+        .{ "config/jig/AGENTS.md", "GLOBAL RULES" },
+        .{ "config/jig/NOTES.md", "GLOBAL NOTES" },
+        .{ "config/jig/skills/demo/SKILL.md", "---\nname: demo\ndescription: The config one.\n---\n" },
+        .{ "data/jig/skills/demo/SKILL.md", "---\nname: demo\ndescription: The data one.\n---\n" },
+        .{
+            "config/jig/init.lua",
+            \\jig.defaults { model = "fake" }
+            \\jig.context_file("NOTES.md")
+            \\jig.on("before_request", function(prompt)
+            \\  for _, part in ipairs({ "GLOBAL RULES", "GLOBAL NOTES", "- demo (", "The data one." }) do
+            \\    if not prompt.system:find(part, 1, true) then jig.notify("missing: " .. part) end
+            \\  end
+            \\  if prompt.system:find("The config one.", 1, true) then jig.notify("both skills") end
+            \\end)
+        },
+    };
+    for (files) |file| {
+        try tmp.dir.createDirPath(io, std.fs.path.dirname(file[0]).?);
+        try tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
+    }
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buffer[0..try tmp.dir.realPath(io, &buffer)];
+    var environ = try testing.environ.createMap(arena);
+    try environ.put("XDG_CONFIG_HOME", try std.fs.path.join(arena, &.{ root, "config" }));
+    try environ.put("XDG_DATA_HOME", try std.fs.path.join(arena, &.{ root, "data" }));
+    try environ.put("CLOUDFLARE_ACCOUNT_ID", "a");
+    try environ.put("CLOUDFLARE_API_TOKEN", "t");
+
+    var messages: Messages = .{};
+    defer messages.deinit();
+    var ending: Ending = .{};
+    defer ending.deinit();
+    const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session" }, &environ, messages.sink(), ending.sink());
+    defer child.stop();
+    try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
+    try testing.expect(child.sink().send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
+    try messages.waitFor(.agent_end, 1);
+    messages.collect();
+
+    var duplicate = false;
+    for (messages.events.items) |event| switch (event) {
+        .notice => |notice| {
+            errdefer std.debug.print("{s}\n", .{notice.text});
+            try testing.expect(!std.mem.startsWith(u8, notice.text, "missing: "));
+            try testing.expect(!std.mem.eql(u8, notice.text, "both skills"));
+            if (std.mem.startsWith(u8, notice.text, "the skill demo is in more than one place; using ")) {
+                duplicate = true;
+                try testing.expect(std.mem.indexOf(u8, notice.text, "/data/jig/skills/demo/SKILL.md, not ") != null);
+            }
+        },
+        else => {},
+    };
+    try testing.expect(duplicate);
+}
