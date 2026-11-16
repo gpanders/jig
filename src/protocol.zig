@@ -24,6 +24,7 @@ pub const core = struct {
     };
 
     pub const Block = @import("content.zig").Block;
+    pub const Content = @import("content.zig").Content;
     pub const Usage = @import("provider.zig").Usage;
 
     /// What one provider request used, and the totals since the core started.
@@ -38,6 +39,74 @@ pub const core = struct {
         context_tokens: u64,
         /// How many tokens the model can hold. Zero when unknown.
         context_window: u32,
+    };
+
+    /// What one named element of a UI shows: rows, and in each row the
+    /// segments that the UI lays out across it.
+    pub const Widget = struct {
+        name: []const u8,
+        rows: []const []const Block = &.{},
+
+        /// Copies `name` and `rows`.
+        pub fn init(gpa: std.mem.Allocator, name: []const u8, rows: []const []const Content) std.mem.Allocator.Error!Widget {
+            const copy = try gpa.alloc([]const Block, rows.len);
+            var made: usize = 0;
+            errdefer {
+                for (copy[0..made]) |row| freeRow(gpa, row);
+                gpa.free(copy);
+            }
+            for (rows) |row| {
+                const segments = try gpa.alloc(Block, row.len);
+                var done: usize = 0;
+                errdefer {
+                    for (segments[0..done]) |segment| segment.deinit(gpa);
+                    gpa.free(segments);
+                }
+                for (row) |segment| {
+                    segments[done] = try .init(gpa, segment);
+                    done += 1;
+                }
+                copy[made] = segments;
+                made += 1;
+            }
+            return .{ .name = try gpa.dupe(u8, name), .rows = copy };
+        }
+
+        /// A copy that `gpa` owns.
+        pub fn dupe(self: Widget, gpa: std.mem.Allocator) std.mem.Allocator.Error!Widget {
+            const copy = try gpa.alloc([]const Block, self.rows.len);
+            var made: usize = 0;
+            errdefer {
+                for (copy[0..made]) |row| freeRow(gpa, row);
+                gpa.free(copy);
+            }
+            for (self.rows) |row| {
+                const segments = try gpa.alloc(Block, row.len);
+                var done: usize = 0;
+                errdefer {
+                    for (segments[0..done]) |segment| segment.deinit(gpa);
+                    gpa.free(segments);
+                }
+                for (row) |segment| {
+                    segments[done] = try segment.dupe(gpa);
+                    done += 1;
+                }
+                copy[made] = segments;
+                made += 1;
+            }
+            return .{ .name = try gpa.dupe(u8, self.name), .rows = copy };
+        }
+
+        pub fn deinit(self: Widget, gpa: std.mem.Allocator) void {
+            gpa.free(self.name);
+            for (self.rows) |row| freeRow(gpa, row);
+            gpa.free(self.rows);
+        }
+
+        fn freeRow(gpa: std.mem.Allocator, row: []const Block) void {
+            for (row) |segment| segment.deinit(gpa);
+            gpa.free(row);
+        }
     };
 
     pub const Level = @import("models.zig").Level;
@@ -131,6 +200,9 @@ pub const core = struct {
         /// A provider request ended and reported what it used. A request that
         /// failed or was interrupted can report usage too.
         usage: UsageReport,
+        /// A widget has new content, which takes the place of what it showed.
+        /// A UI ignores a widget whose name it does not know.
+        widget: Widget,
         /// The first queued prompt started running.
         prompt_start,
         /// An interrupt took the first `count` queued prompts off the queue. `text`
@@ -175,6 +247,7 @@ pub const core = struct {
                     gpa.free(event.text);
                 },
                 .selection => |selection| gpa.free(selection.model),
+                .widget => |widget| widget.deinit(gpa),
                 .prompts_returned => |returned| gpa.free(returned.text),
                 .usage, .replay_start, .replay_end, .prompt_start, .agent_start, .agent_end => {},
             }

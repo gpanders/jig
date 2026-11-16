@@ -163,6 +163,44 @@ jig.thinking = "medium"
 ---@type string[]
 jig.prompt = {}
 
+---@class jig.Attrs How a span looks. A UI gives each role its colors.
+---@field role? "normal"|"muted"|"accent"|"added"|"removed"|"warning"|"error"
+---@field bold? boolean
+---@field italic? boolean
+
+---@alias jig.Span string|{ [1]: string, [2]: jig.Attrs? } A piece of text: plain, or `{ "text", { bold = true } }`.
+
+---@alias jig.Segment string|jig.Span[] One piece of a row: a text, or a list of spans.
+
+---@class jig.Usage What the session used.
+---@field input integer Prompt tokens that no cache gave.
+---@field output integer Tokens of the replies, with the reasoning.
+---@field cache_read integer Prompt tokens that a cache gave.
+---@field cache_write integer Prompt tokens that went into a cache.
+---@field cost? number In USD. Nil when the price of a request is unknown.
+---@field cache_hit? number The part of the prompt tokens that a cache gave, from 0 to 1. Nil without prompt tokens.
+---@field context? { tokens: integer, window: integer } How many tokens the conversation holds and how many the model can hold. Nil while one of them is unknown.
+
+---What the session used so far.
+---@return jig.Usage
+function jig.usage() end
+
+---@class jig.FooterContext What a footer can show of the session.
+---@field model string "provider/name".
+---@field thinking? "off"|"low"|"medium"|"high"|"max" The reasoning level. Nil for a model without reasoning.
+---@field cwd string The working directory.
+---@field usage jig.Usage What `jig.usage` gives.
+
+---The footer of a UI: its rows, and in each row the segments. The UI lays
+---the segments out; a terminal spreads them evenly over the row, so two
+---segments sit at the left and the right edge. jig calls it whenever a field
+---of `ctx` changes, so it must depend on nothing else and change nothing.
+---It starts as the footer of jig, which returns every segment as a list of
+---spans. Assign a function to replace it, and call the old one to add to it.
+---@param ctx jig.FooterContext
+---@return jig.Segment[][]
+function jig.footer(ctx) end
+
 ---@class jig.Paths Where jig keeps things. A place that jig cannot find is nil.
 ---@field config? string The config directory, with init.lua.
 ---@field sessions? string The directory of the session files.

@@ -434,5 +434,5 @@ test "a TUI behind pipes shows the prompt and the reply of the core" {
     try testing.expectEqual(2, items.len);
     try testing.expectEqualStrings("ping", items[0].user);
     try testing.expectEqualStrings("pong", items[1].assistant.items);
-    try testing.expectEqualStrings("fake/model", tui.view.model);
+    try testing.expectEqualStrings("fake/model", tui.session.?.model);
 }

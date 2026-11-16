@@ -8,6 +8,7 @@ const Abort = @import("abort.zig").Abort;
 const Sandbox = @import("sandbox.zig").Sandbox;
 const Jobs = tools.Jobs;
 const protocol = @import("protocol.zig");
+const widgets = @import("widgets.zig");
 const sessions = @import("session.zig");
 const Block = protocol.core.Block;
 const Notice = protocol.core.Notice;
@@ -84,6 +85,17 @@ pub const Agent = struct {
     /// The actions that the owner passes to the running call.
     actions: tools.Actions,
     actions_buffer: [4]u8 = undefined,
+    /// Makes the content of the widgets.
+    widgets: widgets.Source,
+    /// Guards `reported`.
+    status_lock: std.Io.Mutex = .init,
+    /// The last usage report. Null until a request reported usage. The owner writes it.
+    reported: ?protocol.core.UsageReport = null,
+    /// Wakes the painter. One entry is enough: the painter reads the
+    /// status after it took the entry.
+    paints: std.Io.Queue(u8),
+    paints_buffer: [1]u8 = undefined,
+    painter_task: ?std.Io.Future(void) = null,
     runner_task: ?std.Io.Future(void) = null,
     owner_task: ?std.Io.Future(void) = null,
     forwarder_task: ?std.Io.Future(void) = null,
@@ -139,6 +151,8 @@ pub const Agent = struct {
         restart: ?Restart = null,
         /// What each UI that attaches must be told. Must outlive the agent.
         notices: []const Notice = &.{},
+        /// Makes the content of the widgets. What it points to must outlive the agent.
+        widgets: widgets.Source = .builtin,
     };
 
     /// How the program of the core takes the place of the core. `run` gets
@@ -239,6 +253,8 @@ pub const Agent = struct {
             .prompts = .init(&self.prompt_buffer),
             .wakes = .init(&self.wakes_buffer),
             .actions = .init(&self.actions_buffer),
+            .widgets = options.widgets,
+            .paints = .init(&self.paints_buffer),
         };
         return self;
     }
@@ -248,6 +264,7 @@ pub const Agent = struct {
     pub fn start(self: *Agent) !void {
         errdefer self.stop();
         if (self.jobs) |jobs| jobs.listen(.{ .ctx = self, .send = jobEnded });
+        self.painter_task = try self.io.concurrent(painterMain, .{self});
         self.runner_task = try self.io.concurrent(runnerMain, .{self});
         self.owner_task = try self.io.concurrent(Owner.main, .{self});
         self.forwarder_task = try self.io.concurrent(forwarderMain, .{self});
@@ -321,6 +338,7 @@ pub const Agent = struct {
     /// wait. An attached UI must not block forever meanwhile.
     pub fn stop(self: *Agent) void {
         self.inbox.close(self.io);
+        self.paints.close(self.io);
         if (self.forwarder_task) |*task| {
             task.await(self.io);
             self.forwarder_task = null;
@@ -336,12 +354,25 @@ pub const Agent = struct {
             task.await(self.io);
             self.runner_task = null;
         }
+        // Last, because a footer can wait for Lua code that only the end of the run stops.
+        if (self.painter_task) |*task| {
+            task.await(self.io);
+            self.painter_task = null;
+        }
     }
 
     pub fn deinit(self: *Agent) void {
         // Before the owner stops, so a report on its way can still reach it.
         if (self.jobs) |jobs| jobs.listen(null);
         self.stop();
+        // A footer that was made after the owner stopped.
+        var unread: [1]Event = undefined;
+        while ((self.events.getUncancelable(self.io, &unread, 0) catch 0) == 1) switch (unread[0]) {
+            .message => |message| message.deinit(self.gpa),
+            .request => |request| request.deinit(self.gpa),
+            .wake => |event| event.deinit(self.gpa),
+            .done, .stop, .chosen => {},
+        };
         var buffer: [8]provider.Event = undefined;
         while (true) {
             const got = self.wakes.getUncancelable(self.io, &buffer, 0) catch 0;
@@ -354,6 +385,39 @@ pub const Agent = struct {
         for (self.full_names) |name| self.gpa.free(name);
         self.gpa.free(self.full_names);
         self.gpa.destroy(self);
+    }
+
+    /// What the session used so far, from any task. Null until a request
+    /// reported usage.
+    pub fn lastUsage(self: *Agent) ?protocol.core.UsageReport {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        return self.reported;
+    }
+
+    /// Has the footer made again, soon. Never waits.
+    fn repaint(self: *Agent) void {
+        _ = self.paints.putUncancelable(self.io, &.{0}, 0) catch 0;
+    }
+
+    /// Makes the footer whenever something that it shows changed. A task of
+    /// its own, because the source can wait long and the owner must not.
+    fn painterMain(self: *Agent) void {
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        while (self.paints.getOneUncancelable(self.io)) |_| {
+            _ = arena_state.reset(.retain_capacity);
+            const selected: Selection = .unpack(self.selection.load(.acquire));
+            const status: widgets.Status = .init(
+                self.full_names[selected.model],
+                if (models.reasons(&self.models[selected.model])) selected.level else null,
+                self.cwd,
+                self.lastUsage(),
+            );
+            const rows = self.widgets.footer(arena_state.allocator(), status) orelse continue;
+            const widget = protocol.core.Widget.init(self.gpa, widgets.footer, rows) catch continue;
+            self.events.putOneUncancelable(self.io, .{ .message = .{ .widget = widget } }) catch widget.deinit(self.gpa);
+        } else |_| {}
     }
 
     fn forwarderMain(self: *Agent) void {
@@ -688,6 +752,8 @@ const Owner = struct {
     stopping: bool = false,
     /// The call that runs, as the UI was told, and the names of its actions.
     call: ?RunningCall = null,
+    /// The footer that was made last, for a UI that attaches.
+    footer: ?protocol.core.Widget = null,
     /// The user interrupted the last run, so events wait for their next prompt.
     waiting_for_user: bool = false,
     /// The events that wait for the next prompt of the user.
@@ -707,6 +773,8 @@ const Owner = struct {
     fn main(agent: *Agent) void {
         var buffer: [max_queued][]const u8 = undefined;
         var self: Owner = .{ .agent = agent, .queued = .initBuffer(&buffer) };
+        defer if (self.footer) |footer| footer.deinit(agent.gpa);
+        self.report(self.earlier() catch null);
         while (!self.stopping or self.running) {
             switch (agent.events.getOneUncancelable(agent.io) catch unreachable) {
                 .request => |request| self.handle(request),
@@ -753,6 +821,12 @@ const Owner = struct {
             },
             .tool_result => |result| if (self.call) |call| {
                 if (std.mem.eql(u8, call.id, result.call_id)) self.forgetCall();
+            },
+            .usage => |used| self.report(used),
+            .widget => |widget| if (std.mem.eql(u8, widget.name, widgets.footer)) {
+                const copy = widget.dupe(self.agent.gpa) catch return;
+                if (self.footer) |old| old.deinit(self.agent.gpa);
+                self.footer = copy;
             },
             else => {},
         }
@@ -870,7 +944,45 @@ const Owner = struct {
         self.announce(selected);
     }
 
+    /// Keeps what the session used, for `Agent.lastUsage` and the footer.
+    fn report(self: *Owner, used: ?protocol.core.UsageReport) void {
+        const agent = self.agent;
+        if (used) |known| {
+            agent.status_lock.lockUncancelable(agent.io);
+            agent.reported = known;
+            agent.status_lock.unlock(agent.io);
+        }
+        agent.repaint();
+    }
+
+    /// What the session file tells that the session used. Null without a
+    /// request in it.
+    fn earlier(self: *Owner) !?protocol.core.UsageReport {
+        const journal = self.agent.session_file orelse return null;
+        var arena_state: std.heap.ArenaAllocator = .init(self.agent.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const file = try sessions.read(arena, try journal.snapshot(arena), self.agent.models);
+        return self.reportOf(file);
+    }
+
+    fn reportOf(self: *Owner, file: sessions.File) ?protocol.core.UsageReport {
+        const last = file.last_request orelse return null;
+        const used = sessions.tokens(last);
+        const entry = if (models.indexOf(self.agent.models, last.model)) |index| &self.agent.models[index] else null;
+        const prices = if (entry) |known| known.cost else null;
+        return .{
+            .request = used,
+            .request_cost = if (prices) |known| models.cost(known, used) else null,
+            .session = file.usage,
+            .session_cost = file.cost,
+            .context_tokens = used.total(),
+            .context_window = if (entry) |known| known.context_window else 0,
+        };
+    }
+
     fn announce(self: *Owner, selected: Agent.Selection) void {
+        self.agent.repaint();
         const entry = &self.agent.models[selected.model];
         const model = self.agent.gpa.dupe(u8, self.agent.full_names[selected.model]) catch return;
         self.send(.{ .selection = .{ .model = model, .level = if (models.reasons(entry)) selected.level else null } });
@@ -923,19 +1035,7 @@ const Owner = struct {
             },
             .selection, .usage => {},
         };
-        if (file.last_request) |last| {
-            const used = sessions.tokens(last);
-            const entry = if (models.indexOf(self.agent.models, last.model)) |index| &self.agent.models[index] else null;
-            const prices = if (entry) |known| known.cost else null;
-            self.send(.{ .usage = .{
-                .request = used,
-                .request_cost = if (prices) |known| models.cost(known, used) else null,
-                .session = file.usage,
-                .session_cost = file.cost,
-                .context_tokens = used.total(),
-                .context_window = if (entry) |known| known.context_window else 0,
-            } });
-        }
+        if (self.reportOf(file)) |used| self.send(.{ .usage = used });
     }
 
     /// Returns whether the UI is attached now.
@@ -959,6 +1059,9 @@ const Owner = struct {
             return false;
         }
         self.ui = ui;
+        if (self.footer) |footer| {
+            if (footer.dupe(self.agent.gpa)) |copy| self.send(.{ .widget = copy }) else |_| {}
+        }
         return true;
     }
 
@@ -1198,7 +1301,80 @@ fn named(streamer: provider.Provider) Agent.NamedProvider {
 }
 
 fn testOptions(providers: []const Agent.NamedProvider) Agent.Options {
-    return .{ .environ = testing.environ, .providers = providers, .system_prompt = "system", .models = (&test_model)[0..1], .model = 0, .cwd = "/work" };
+    return .{
+        .environ = testing.environ,
+        .providers = providers,
+        .system_prompt = "system",
+        .models = (&test_model)[0..1],
+        .model = 0,
+        .cwd = "/work",
+        // No footer, so that a test knows which messages come.
+        .widgets = .{ .footerFn = noFooter },
+    };
+}
+
+fn noFooter(_: ?*anyopaque, _: std.mem.Allocator, _: widgets.Status) ?[]const widgets.Row {
+    return null;
+}
+
+/// A footer of one segment that tells the status.
+fn statusFooter(_: ?*anyopaque, arena: std.mem.Allocator, status: widgets.Status) ?[]const widgets.Row {
+    const text = std.fmt.allocPrint(arena, "{s} {?t} {s} {d}", .{ status.model, status.level, status.cwd, status.usage.input }) catch return null;
+    const segment = tools.content.text(arena, text) catch return null;
+    return arena.dupe(widgets.Row, &.{arena.dupe(tools.content.Content, &.{segment}) catch return null}) catch null;
+}
+
+/// Waits until the last footer that `log` got is one segment with `text`.
+fn expectFooter(log: *EventLog, text: []const u8) !void {
+    var seen: usize = 0;
+    while (true) {
+        log.collect();
+        var last: ?protocol.core.Widget = null;
+        var count: usize = 0;
+        for (log.events.items) |event| switch (event) {
+            .widget => |widget| {
+                last = widget;
+                count += 1;
+            },
+            else => {},
+        };
+        if (last) |widget| {
+            try testing.expectEqualStrings("footer", widget.name);
+            if (std.mem.eql(u8, widget.rows[0][0].text, text)) return;
+        }
+        seen = count;
+        log.waitFor(.widget, seen + 1) catch {
+            std.debug.print("the last footer: {s}\n", .{if (last) |widget| widget.rows[0][0].text else "none"});
+            return error.Timeout;
+        };
+    }
+}
+
+test "the footer tells the session to a UI, again when the usage or the selection changes, and to the next UI that attaches" {
+    var options = testOptions(&.{});
+    options.models = &choices;
+    options.level = .high;
+    options.widgets = .{ .footerFn = statusFooter };
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{.{ .text = &.{"hi"}, .usage = .{ .input = 7, .output = 2 } }}, options);
+    defer harness.deinit();
+
+    try harness.run("go");
+    try expectFooter(&harness.log, "fake/wide high /work 7");
+    try testing.expectEqual(@as(u64, 7), harness.agent.lastUsage().?.session.input);
+
+    _ = try harness.ask(.cycle_model);
+    try expectFooter(&harness.log, "fake/plain null /work 7");
+    try harness.agent.choose("narrow", .low);
+    try expectFooter(&harness.log, "fake/narrow low /work 7");
+
+    try harness.send(.{ .detach = harness.log.sink() });
+    try harness.log.waitFor(.response, harness.log.count(.response) + 1);
+    var next: EventLog = .{};
+    defer next.deinit();
+    try harness.send(.{ .attach = .{ .sink = next.sink() } });
+    try next.waitFor(.response, 1);
+    try expectFooter(&next, "fake/narrow low /work 7");
 }
 
 /// A started agent with a scripted provider and an attached message log. Do

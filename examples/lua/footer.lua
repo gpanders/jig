@@ -1,0 +1,12 @@
+-- Adds how much of the prompts came from the cache to the footer of jig.
+
+local default = jig.footer
+
+function jig.footer(ctx)
+  local rows = default(ctx)
+  local hit = ctx.usage.cache_hit
+  if hit then
+    table.insert(rows[1], 2, { { string.format("cache %d%%", hit * 100 // 1), { role = "muted" } } })
+  end
+  return rows
+end

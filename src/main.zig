@@ -106,6 +106,11 @@ fn currentOf(ctx: *anyopaque) extension.Host.Selector.Current {
     return .{ .model = selected.model, .level = selected.level };
 }
 
+fn usageOf(ctx: *anyopaque) ?protocol.core.UsageReport {
+    const core: *agent.Agent = @ptrCast(@alignCast(ctx));
+    return core.lastUsage();
+}
+
 fn chooseFor(ctx: *anyopaque, model: ?[]const u8, level: ?models.Level) extension.Host.Selector.Error!void {
     const core: *agent.Agent = @ptrCast(@alignCast(ctx));
     return core.choose(model, level);
@@ -631,12 +636,14 @@ fn runCore(init: std.process.Init, options: Core) !void {
         .cost = options.cost,
         .restart = options.restart,
         .notices = options.notices,
+        .widgets = if (options.host) |host| host.widgetSource() else .builtin,
     });
     defer core.deinit();
     if (options.host) |host| {
         host.sink = core.notifier();
         host.abort = &core.abort;
         host.selector = .{ .ctx = core, .get = currentOf, .set = chooseFor };
+        host.reporter = .{ .ctx = core, .get = usageOf };
     }
 
     var in_buffer: [4096]u8 = undefined;
@@ -707,6 +714,7 @@ fn runUi(init: std.process.Init, args: []const []const u8) !?[]const u8 {
 
 test {
     _ = @import("abort.zig");
+    _ = @import("widgets.zig");
     _ = @import("agent.zig");
     _ = @import("child.zig");
     _ = @import("config.zig");

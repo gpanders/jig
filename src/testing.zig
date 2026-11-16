@@ -129,6 +129,11 @@ pub const Scripted = struct {
     }
 };
 
+/// True for the new content of a widget, which the core sends when it is ready.
+pub fn isWidget(message: protocol.core.Message) bool {
+    return message == .widget;
+}
+
 /// Receives events and keeps them in arrival order. The test thread reads
 /// `events`, which `collect` fills. Do not move it after the first event.
 pub fn EventLog(comptime T: type) type {
@@ -139,6 +144,8 @@ pub fn EventLog(comptime T: type) type {
         incoming: std.ArrayList(T) = .empty,
         events: std.ArrayList(T) = .empty,
         arrived: std.Io.Event = .unset,
+        /// Says which events to drop, for a test that does not care when they come.
+        skip: ?*const fn (event: T) bool = null,
 
         pub const Tag = std.meta.Tag(T);
 
@@ -208,6 +215,10 @@ pub fn EventLog(comptime T: type) type {
 
         fn send(ctx: *anyopaque, event: T) bool {
             const self: *Self = @ptrCast(@alignCast(ctx));
+            if (self.skip) |skip| if (skip(event)) {
+                event.deinit(std.testing.allocator);
+                return true;
+            };
             {
                 self.mutex.lockUncancelable(io);
                 defer self.mutex.unlock(io);

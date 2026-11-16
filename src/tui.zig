@@ -5,6 +5,7 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const protocol = @import("protocol.zig");
+const widgets = @import("widgets.zig");
 const editors = @import("editor.zig");
 const transcripts = @import("transcript.zig");
 const View = @import("view/root.zig").View;
@@ -179,6 +180,8 @@ pub const Tui = struct {
     /// Terminal columns, from the last resize.
     width: u16 = 0,
     session: ?protocol.core.Session = null,
+    /// The footer as the core set it last. The view draws its rows.
+    footer: ?protocol.core.Widget = null,
     /// Where the TUI sends its requests. `attach` sets it.
     core: protocol.Sink(protocol.ui.Request) = undefined,
     attached: bool = false,
@@ -262,6 +265,7 @@ pub const Tui = struct {
         if (self.session) |session| {
             session.deinit(self.gpa);
         }
+        if (self.footer) |footer| footer.deinit(self.gpa);
         self.gpa.destroy(self);
     }
 
@@ -474,7 +478,9 @@ pub const Tui = struct {
                     self.gpa.free(prompt);
                     return err;
                 },
-                .usage => |report| self.view.usage = report,
+                // The footer tells what the session used.
+                .usage => {},
+                .widget => |widget| self.setWidget(widget),
                 .selection => |selection| try self.select(selection),
                 .text_delta,
                 .thinking_delta,
@@ -516,9 +522,6 @@ pub const Tui = struct {
                     old.deinit(self.gpa);
                 }
                 self.session = session;
-                self.view.model = session.model;
-                self.view.level = session.level;
-                self.view.cwd = session.cwd;
             },
             .already_attached => return error.AlreadyAttached,
             .incompatible => return error.IncompatibleCore,
@@ -672,8 +675,19 @@ pub const Tui = struct {
         try self.notify(busy);
     }
 
-    /// Shows a new selection in the footer and in the transcript. Takes
-    /// ownership of the model name.
+    /// Shows the new content of a widget, and takes ownership of it.
+    fn setWidget(self: *Tui, widget: protocol.core.Widget) void {
+        if (!std.mem.eql(u8, widget.name, widgets.footer)) {
+            widget.deinit(self.gpa);
+            return;
+        }
+        if (self.footer) |old| old.deinit(self.gpa);
+        self.footer = widget;
+        self.view.footer_rows = widget.rows;
+    }
+
+    /// Shows a new selection in the transcript. Takes ownership of the
+    /// model name.
     fn select(self: *Tui, selection: protocol.core.Selection) !void {
         const session = if (self.session) |*session| session else {
             self.gpa.free(selection.model);
@@ -682,8 +696,6 @@ pub const Tui = struct {
         self.gpa.free(session.model);
         session.model = selection.model;
         session.level = selection.level;
-        self.view.model = selection.model;
-        self.view.level = selection.level;
 
         const text = if (selection.level) |level|
             try std.fmt.allocPrint(self.gpa, "{s} • {t}", .{ selection.model, level })
@@ -1303,24 +1315,24 @@ test "ctrl t and ctrl p ask the core for the next level and the next model" {
     try testing.expectEqual(@as(usize, 0), harness.tui.transcript.items.items.len);
 }
 
-test "a new selection shows in the footer and as a notice" {
+test "a new selection shows as a notice" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
     const tui = harness.tui;
-    try testing.expectEqualStrings("fake", tui.view.model);
-    try testing.expectEqual(null, tui.view.level);
+    try testing.expectEqualStrings("fake", tui.session.?.model);
+    try testing.expectEqual(null, tui.session.?.level);
 
     try harness.apply(.{ .selection = .{ .model = try dupe("kimi"), .level = .high } });
-    try testing.expectEqualStrings("kimi", tui.view.model);
-    try testing.expectEqual(protocol.core.Level.high, tui.view.level.?);
+    try testing.expectEqualStrings("kimi", tui.session.?.model);
+    try testing.expectEqual(protocol.core.Level.high, tui.session.?.level.?);
     const first = tui.transcript.items.items[0].notice;
     try testing.expectEqual(protocol.core.Notice.Kind.info, first.kind);
     try testing.expectEqualStrings("kimi • high", first.text);
 
     try harness.apply(.{ .selection = .{ .model = try dupe("plain"), .level = null } });
-    try testing.expectEqualStrings("plain", tui.view.model);
-    try testing.expectEqual(null, tui.view.level);
+    try testing.expectEqualStrings("plain", tui.session.?.model);
+    try testing.expectEqual(null, tui.session.?.level);
     try testing.expectEqualStrings("plain", tui.transcript.items.items[1].notice.text);
 }
 
@@ -1337,28 +1349,6 @@ test "shift tab hides and shows thinking" {
     try testing.expect(try tui.handle(shift_tab));
     try testing.expect(tui.transcript.show_thinking);
     try testing.expect(tui.editor.isEmpty());
-}
-
-test "a usage report reaches the footer and the next one replaces it" {
-    var harness: Harness = undefined;
-    try harness.init();
-    defer harness.deinit();
-    const tui = harness.tui;
-    try testing.expectEqual(null, tui.view.usage);
-
-    var report: protocol.core.UsageReport = .{
-        .request = .{ .input = 5 },
-        .request_cost = null,
-        .session = .{ .input = 5 },
-        .session_cost = null,
-        .context_tokens = 5,
-        .context_window = 0,
-    };
-    try harness.apply(.{ .usage = report });
-    try testing.expectEqual(@as(u64, 5), tui.view.usage.?.session.input);
-    report.session.input = 9;
-    try harness.apply(.{ .usage = report });
-    try testing.expectEqual(@as(u64, 9), tui.view.usage.?.session.input);
 }
 
 test "a prompt submitted during a run waits dim below the transcript and then runs" {
@@ -1451,18 +1441,30 @@ test "an interrupt puts the returned prompts before the draft in the editor" {
     try testing.expectEqualStrings("the agent is busy; try again", tui.transcript.items.items[0].notice.text);
 }
 
-test "the footer shows the model and the working directory from the attach response" {
+test "the footer shows the rows that the core set last, and a widget with another name changes nothing" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
+    const arena = arena_state.allocator();
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
 
     var screen: Fixture = undefined;
-    try screen.init(6, 40);
+    try screen.init(6, 20);
     defer screen.deinit();
     try harness.tui.draw(screen.win);
-    try testing.expectEqualStrings("fake · /tmp", std.mem.trimEnd(u8, try screen.row(5, arena_state.allocator()), " "));
+    try testing.expectEqualStrings("", std.mem.trimEnd(u8, try screen.row(5, arena), " "));
+
+    const gpa = testing.allocator;
+    try harness.apply(.{ .widget = try .init(gpa, "footer", &.{&.{ &.{.{ .text = "fake · /tmp" }}, &.{.{ .text = "1%" }} }}) });
+    try harness.tui.draw(screen.win);
+    try testing.expectEqualStrings("fake · /tmp       1%", try screen.row(5, arena));
+
+    try harness.apply(.{ .widget = try .init(gpa, "sidebar", &.{&.{&.{.{ .text = "other" }}}}) });
+    try harness.apply(.{ .widget = try .init(gpa, "footer", &.{ &.{&.{.{ .text = "one" }}}, &.{&.{.{ .text = "two" }}} }) });
+    try harness.tui.draw(screen.win);
+    try testing.expectEqualStrings("one", std.mem.trimEnd(u8, try screen.row(4, arena), " "));
+    try testing.expectEqualStrings("two", std.mem.trimEnd(u8, try screen.row(5, arena), " "));
 }
 
 test "an attach that finds another UI attached ends the TUI" {
@@ -1531,7 +1533,7 @@ test "when the core ends, a notice shows its last output, the waiting prompts go
     try testing.expectEqual(1, next.count(.attach));
     const session: protocol.core.Session = .{ .model = try dupe("next"), .cwd = try dupe("/tmp") };
     try testing.expect(try tui.handle(.{ .core = .{ .response = .{ .id = next.requests.items[0].id, .result = .{ .attached = session } } } }));
-    try testing.expectEqualStrings("next", tui.view.model);
+    try testing.expectEqualStrings("next", tui.session.?.model);
 }
 
 test "a core that ends without output is reported without a colon" {
@@ -1602,7 +1604,7 @@ test "ctrl shift r asks the core to restart, holds other requests until the answ
     try testing.expect(requests[0].method.attach.replay);
     try testing.expect(!requests[requests.len - 1].method.attach.replay);
     try harness.respond(.{ .attached = .{ .model = try dupe("next"), .cwd = try dupe("/tmp") } });
-    try testing.expectEqualStrings("next", tui.view.model);
+    try testing.expectEqualStrings("next", tui.session.?.model);
 
     try harness.key(vaxis.Key.enter);
     try harness.expectSubmitted(&.{"p"});

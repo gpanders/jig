@@ -264,7 +264,7 @@ test "the built jig with --embed is a core that answers a prompt and ends with i
     defer arena_state.deinit();
     const exe = try builtJig();
     defer testing.allocator.free(exe);
-    var messages: Messages = .{};
+    var messages: Messages = .{ .skip = helpers.isWidget };
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
@@ -290,7 +290,7 @@ test "the built jig with --embed is a core that answers a prompt and ends with i
 test "a core that cannot start reports why" {
     const exe = try builtJig();
     defer testing.allocator.free(exe);
-    var messages: Messages = .{};
+    var messages: Messages = .{ .skip = helpers.isWidget };
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
@@ -322,7 +322,7 @@ test "a new core goes on with the session file of an earlier core" {
         &.{ exe, "--embed", "--model", "fake" },
         &.{ exe, "--embed", "--continue" },
     }) |argv| {
-        var messages: Messages = .{};
+        var messages: Messages = .{ .skip = helpers.isWidget };
         defer messages.deinit();
         var ending: Ending = .{};
         defer ending.deinit();
@@ -371,7 +371,7 @@ test "the built jig restarts into a new core that goes on with the session and s
     var environ = try testing.environ.createMap(arena);
     try environ.put("XDG_STATE_HOME", buffer[0..try tmp.dir.realPath(io, &buffer)]);
 
-    var messages: Messages = .{};
+    var messages: Messages = .{ .skip = helpers.isWidget };
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
@@ -417,7 +417,7 @@ test "the built jig tells a UI which provider cannot be used, and works with ano
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     try environ.put("XDG_STATE_HOME", buffer[0..try state.dir.realPath(testing.io, &buffer)]);
 
-    var messages: Messages = .{};
+    var messages: Messages = .{ .skip = helpers.isWidget };
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
@@ -452,7 +452,7 @@ test "a core that restarts before the first prompt keeps the model that it start
         &.{ exe, "--embed", "--model", "fake", "--thinking", "low" },
         &.{ exe, "--embed", "--model", "fake", "--no-session" },
     }) |argv| {
-        var messages: Messages = .{};
+        var messages: Messages = .{ .skip = helpers.isWidget };
         defer messages.deinit();
         var ending: Ending = .{};
         defer ending.deinit();
@@ -504,7 +504,7 @@ test "the built jig runs init.lua: its defaults, its notices and its hooks work,
     try environ.put("CLOUDFLARE_API_TOKEN", "t");
 
     {
-        var messages: Messages = .{};
+        var messages: Messages = .{ .skip = helpers.isWidget };
         defer messages.deinit();
         var ending: Ending = .{};
         defer ending.deinit();
@@ -546,7 +546,7 @@ test "the built jig runs init.lua: its defaults, its notices and its hooks work,
         try testing.expectEqualStrings("local/small", selected.model);
     }
 
-    var messages: Messages = .{};
+    var messages: Messages = .{ .skip = helpers.isWidget };
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
@@ -556,6 +556,67 @@ test "the built jig runs init.lua: its defaults, its notices and its hooks work,
     try testing.expect(child.sink().send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
     try messages.waitFor(.agent_end, 1);
     try testing.expectEqual(0, messages.count(.notice));
+}
+
+/// Waits for a footer with `rows` rows and returns it. The log owns it.
+fn waitForFooter(messages: *Messages, rows: usize) !protocol.core.Widget {
+    var seen: usize = 0;
+    while (true) {
+        try messages.waitFor(.widget, seen + 1);
+        seen = messages.count(.widget);
+        var index = messages.events.items.len;
+        while (index > 0) : (index -= 1) switch (messages.events.items[index - 1]) {
+            .widget => |widget| {
+                if (std.mem.eql(u8, widget.name, "footer") and widget.rows.len == rows) return widget;
+                break;
+            },
+            else => {},
+        };
+    }
+}
+
+test "the built jig sends its footer to a UI, and a jig.footer of init.lua adds to it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    const exe = try builtJig();
+    defer testing.allocator.free(exe);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "jig");
+    try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
+        \\jig.model = "fake"
+        \\local default = jig.footer
+        \\function jig.footer(ctx)
+        \\  local rows = default(ctx)
+        \\  rows[2] = { "mine", ctx.model .. " " .. (jig.usage().output == ctx.usage.output and "same" or "other") }
+        \\  return rows
+        \\end
+    });
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var environ = try testing.environ.createMap(arena);
+    try environ.put("XDG_CONFIG_HOME", buffer[0..try tmp.dir.realPath(io, &buffer)]);
+
+    for ([_]struct { []const []const u8, usize }{
+        .{ &.{ exe, "--embed", "--no-session", "--no-init", "--model", "fake" }, 1 },
+        .{ &.{ exe, "--embed", "--no-session" }, 2 },
+    }) |case| {
+        var messages: Messages = .{};
+        defer messages.deinit();
+        var ending: Ending = .{};
+        defer ending.deinit();
+        const child = try Child.start(testing.allocator, io, case[0], &environ, messages.sink(), ending.sink());
+        defer child.stop();
+        try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
+        const footer = try waitForFooter(&messages, case[1]);
+        try testing.expect(std.mem.startsWith(u8, footer.rows[0][0].text, "fake/fake \u{b7} /"));
+        if (case[1] == 2) {
+            try testing.expectEqualStrings("mine", footer.rows[1][0].text);
+            try testing.expectEqualStrings("fake/fake same", footer.rows[1][1].text);
+        }
+    }
 }
 
 test "the built jig holds the tools to the sandbox policy of init.lua and tells the model about it" {
@@ -582,7 +643,7 @@ test "the built jig holds the tools to the sandbox policy of init.lua and tells 
     try environ.put("CLOUDFLARE_ACCOUNT_ID", "a");
     try environ.put("CLOUDFLARE_API_TOKEN", "t");
 
-    var messages: Messages = .{};
+    var messages: Messages = .{ .skip = helpers.isWidget };
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
@@ -692,7 +753,7 @@ test "the built jig has no sandbox unless init.lua turns it on, and its prompt h
     try environ.put("CLOUDFLARE_ACCOUNT_ID", "a");
     try environ.put("CLOUDFLARE_API_TOKEN", "t");
 
-    var messages: Messages = .{};
+    var messages: Messages = .{ .skip = helpers.isWidget };
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
@@ -754,7 +815,7 @@ test "the built jig puts the context files and the skills in the prompt, and tel
     try environ.put("CLOUDFLARE_ACCOUNT_ID", "a");
     try environ.put("CLOUDFLARE_API_TOKEN", "t");
 
-    var messages: Messages = .{};
+    var messages: Messages = .{ .skip = helpers.isWidget };
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
