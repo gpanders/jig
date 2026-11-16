@@ -411,6 +411,11 @@ test "the built jig tells a UI which provider cannot be used, and works with ano
     defer testing.allocator.free(exe);
     var environ = try testing.environ.createMap(arena);
     _ = environ.swapRemove("CLOUDFLARE_ACCOUNT_ID");
+    try environ.put("CLOUDFLARE_API_TOKEN", "t");
+    var state = testing.tmpDir(.{});
+    defer state.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    try environ.put("XDG_STATE_HOME", buffer[0..try state.dir.realPath(testing.io, &buffer)]);
 
     var messages: Messages = .{};
     defer messages.deinit();

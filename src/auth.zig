@@ -1,0 +1,409 @@
+//! Credentials of providers, kept apart from the config of providers. Lua
+//! says where a credential comes from; the secret itself is in the
+//! credential file, in a variable, or what a command prints.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const config = @import("config.zig");
+
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const Environ = std.process.Environ;
+
+/// Where the credential of a provider comes from, besides the credential
+/// file. Holds no secret.
+pub const Source = struct {
+    provider: []const u8,
+    /// A command whose output is the credential.
+    command: ?[]const u8 = null,
+    /// The variable that holds the credential.
+    env: ?[]const u8 = null,
+};
+
+/// The sources that jig starts with.
+pub const default_sources = [_]Source{
+    .{ .provider = "workers-ai", .env = "CLOUDFLARE_API_TOKEN" },
+};
+
+/// One entry of the credential file.
+pub const Stored = struct {
+    type: Kind,
+    /// For `api_key`.
+    key: ?[]const u8 = null,
+    /// For `oauth`.
+    access: ?[]const u8 = null,
+    refresh: ?[]const u8 = null,
+    /// When `access` expires, in milliseconds since the epoch.
+    expires: ?i64 = null,
+
+    pub const Kind = enum { api_key, oauth };
+};
+
+/// The credential file: entries by provider name.
+pub const Store = std.json.ArrayHashMap(Stored);
+
+/// The path of the credential file.
+pub fn filePath(arena: Allocator, env: *const Environ.Map) error{ OutOfMemory, NoHome }![]const u8 {
+    if (env.get("XDG_STATE_HOME")) |state| if (state.len > 0) {
+        return std.fs.path.join(arena, &.{ state, "jig", "auth.json" });
+    };
+    const home = env.get("HOME") orelse return error.NoHome;
+    return std.fs.path.join(arena, &.{ home, ".local", "state", "jig", "auth.json" });
+}
+
+pub const LoadError = error{ OutOfMemory, BadFile, Unreadable };
+
+/// The entries of the file at `path`. No file is no entries.
+pub fn load(io: Io, arena: Allocator, path: []const u8) LoadError!Store {
+    const text = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1024 * 1024)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FileNotFound => return .{},
+        else => return error.Unreadable,
+    };
+    return std.json.parseFromSliceLeaky(Store, arena, text, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.BadFile,
+    };
+}
+
+/// Replaces the file at `path` with `store`, readable by its owner alone.
+/// A crash leaves the old file.
+pub fn save(io: Io, arena: Allocator, path: []const u8, store: Store) !void {
+    const dir_path = std.fs.path.dirname(path) orelse ".";
+    _ = try Io.Dir.cwd().createDirPathStatus(io, dir_path, private_dir);
+    var text: Io.Writer.Allocating = .init(arena);
+    try std.json.Stringify.value(store, .{ .whitespace = .indent_2, .emit_null_optional_fields = false }, &text.writer);
+    try text.writer.writeByte('\n');
+    var file = try Io.Dir.cwd().createFileAtomic(io, path, .{ .permissions = private_file, .replace = true });
+    defer file.deinit(io);
+    try file.file.writeStreamingAll(io, text.written());
+    try file.replace(io);
+}
+
+const Permissions = Io.File.Permissions;
+const private_file: Permissions = if (@hasDecl(Permissions, "fromMode")) .fromMode(0o600) else .default_file;
+const private_dir: Permissions = if (@hasDecl(Permissions, "fromMode")) .fromMode(0o700) else .default_dir;
+
+pub const Options = struct {
+    sources: []const Source = &default_sources,
+    store: Store = .{},
+    /// For variables, and for commands, which run outside the sandbox.
+    env: *const Environ.Map,
+    /// The most that a command may take.
+    timeout: Io.Duration = .fromSeconds(30),
+    /// For the expiry of OAuth tokens, in milliseconds since the epoch.
+    now_ms: i64,
+};
+
+/// The credential of each provider that has a source or an entry in the
+/// file: from its command, else from the file, else from its variable.
+pub fn resolve(io: Io, arena: Allocator, options: Options) Allocator.Error![]const config.Credential {
+    var found: std.ArrayList(config.Credential) = .empty;
+    for (options.sources) |source| {
+        try found.append(arena, try resolveOne(io, arena, options, source.provider, source));
+    }
+    for (options.store.map.keys()) |provider| {
+        const known = for (found.items) |credential| {
+            if (std.mem.eql(u8, credential.provider, provider)) break true;
+        } else false;
+        if (!known) try found.append(arena, try resolveOne(io, arena, options, provider, .{ .provider = provider }));
+    }
+    return found.items;
+}
+
+fn resolveOne(io: Io, arena: Allocator, options: Options, provider: []const u8, source: Source) Allocator.Error!config.Credential {
+    if (source.command) |line| return run(io, arena, options, provider, line);
+    if (options.store.map.get(provider)) |stored| switch (stored.type) {
+        .api_key => if (stored.key) |key| return .{ .provider = provider, .token = key },
+        .oauth => if (stored.access) |access| {
+            if (stored.expires) |expires| if (expires <= options.now_ms) {
+                return problem(arena, provider, "its OAuth token expired; run `jig auth login {s}`", .{provider});
+            };
+            return .{ .provider = provider, .token = access };
+        },
+    };
+    if (source.env) |name| {
+        if (options.env.get(name)) |value| if (value.len > 0) return .{ .provider = provider, .token = value };
+        return problem(arena, provider, "{s} is not set; set it or run `jig auth login {s}`", .{ name, provider });
+    }
+    return problem(arena, provider, "it has no credential; run `jig auth login {s}`", .{provider});
+}
+
+fn problem(arena: Allocator, provider: []const u8, comptime format: []const u8, args: anytype) Allocator.Error!config.Credential {
+    return .{ .provider = provider, .problem = try std.fmt.allocPrint(arena, format, args) };
+}
+
+fn run(io: Io, arena: Allocator, options: Options, provider: []const u8, line: []const u8) Allocator.Error!config.Credential {
+    const argv: []const []const u8 = if (builtin.os.tag == .windows) &.{ "cmd.exe", "/c", line } else &.{ "/bin/sh", "-c", line };
+    const Done = union(enum) { ran: std.process.RunError!std.process.RunResult, late: Io.Cancelable!void };
+    var buffer: [2]Done = undefined;
+    var select: Io.Select(Done) = .init(io, &buffer);
+    defer select.cancelDiscard();
+    const limit: Io.Limit = .limited(64 * 1024);
+    select.concurrent(.ran, std.process.run, .{ arena, io, std.process.RunOptions{
+        .argv = argv,
+        .environ_map = options.env,
+        .stdout_limit = limit,
+        .stderr_limit = limit,
+    } }) catch return problem(arena, provider, "its auth command cannot run", .{});
+    select.concurrent(.late, Io.sleep, .{ io, options.timeout, .awake }) catch
+        return problem(arena, provider, "its auth command cannot run", .{});
+    const done = select.await() catch return problem(arena, provider, "its auth command was stopped", .{});
+    const result = switch (done) {
+        .late => return problem(arena, provider, "its auth command did not end within {d} seconds", .{@as(f64, @floatFromInt(options.timeout.toMilliseconds())) / 1000}),
+        .ran => |ran| ran catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return problem(arena, provider, "its auth command cannot run: {t}", .{err}),
+        },
+    };
+    const failed = switch (result.term) {
+        .exited => |code| code != 0,
+        else => true,
+    };
+    if (failed) {
+        const first = std.mem.sliceTo(std.mem.trim(u8, result.stderr, " \r\n"), '\n');
+        return problem(arena, provider, "its auth command failed{s}{s}", .{ if (first.len > 0) ": " else "", first });
+    }
+    const token = std.mem.trim(u8, result.stdout, " \r\n");
+    if (token.len == 0) return problem(arena, provider, "its auth command printed nothing", .{});
+    return .{ .provider = provider, .token = token };
+}
+
+pub const usage =
+    \\usage: jig auth login <provider>   store the key of a provider
+    \\       jig auth logout <provider>  remove it
+    \\
+;
+
+/// `jig auth` with `args`, the arguments after `auth`, on the credential
+/// file at `path`. `login` reads the key from one line of `input`. Returns
+/// the exit code: 2 for a wrong use.
+pub fn command(io: Io, arena: Allocator, path: []const u8, args: []const []const u8, input: *Io.Reader, out: *Io.Writer) !u8 {
+    if (args.len != 2 or !(std.mem.eql(u8, args[0], "login") or std.mem.eql(u8, args[0], "logout"))) {
+        try out.writeAll(usage);
+        return 2;
+    }
+    const provider = args[1];
+    var store = load(io, arena, path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.BadFile => {
+            try out.print("the credential file {s} is not valid; fix or remove it\n", .{path});
+            return 1;
+        },
+        error.Unreadable => {
+            try out.print("cannot read the credential file {s}\n", .{path});
+            return 1;
+        },
+    };
+    if (std.mem.eql(u8, args[0], "logout")) {
+        if (!store.map.orderedRemove(provider)) {
+            try out.print("no credential of {s} is stored\n", .{provider});
+            return 1;
+        }
+        try save(io, arena, path, store);
+        try out.print("removed the credential of {s}\n", .{provider});
+        return 0;
+    }
+    try out.print("key of {s}: ", .{provider});
+    try out.flush();
+    const line = input.takeDelimiter('\n') catch |err| switch (err) {
+        error.StreamTooLong => {
+            try out.writeAll("\nthe key is too long\n");
+            return 1;
+        },
+        else => |other| return other,
+    } orelse "";
+    const key = std.mem.trim(u8, line, " \t\r");
+    try out.writeAll("\n");
+    if (key.len == 0) {
+        try out.writeAll("no key given; nothing is stored\n");
+        return 1;
+    }
+    try store.map.put(arena, try arena.dupe(u8, provider), .{ .type = .api_key, .key = try arena.dupe(u8, key) });
+    try save(io, arena, path, store);
+    try out.print("stored the key of {s} in {s}\n", .{ provider, path });
+    return 0;
+}
+
+const testing = std.testing;
+
+fn expectToken(credentials: []const config.Credential, provider: []const u8, token: []const u8) !void {
+    for (credentials) |credential| if (std.mem.eql(u8, credential.provider, provider)) {
+        errdefer std.debug.print("{s}: {?s}\n", .{ provider, credential.problem });
+        return testing.expectEqualStrings(token, credential.token orelse return error.NoToken);
+    };
+    return error.NoProvider;
+}
+
+fn expectProblem(credentials: []const config.Credential, provider: []const u8, text: []const u8) !void {
+    for (credentials) |credential| if (std.mem.eql(u8, credential.provider, provider)) {
+        try testing.expectEqual(null, credential.token);
+        return testing.expectEqualStrings(text, credential.problem.?);
+    };
+    return error.NoProvider;
+}
+
+test "a command wins over the file, the file wins over the variable, and a provider with only a file entry has it" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env: Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("CLOUD_TOKEN", "from-env");
+    try env.put("EMPTY", "");
+
+    var store: Store = .{};
+    try store.map.put(arena, "commanded", .{ .type = .api_key, .key = "from-file" });
+    try store.map.put(arena, "filed", .{ .type = .api_key, .key = "from-file" });
+    try store.map.put(arena, "only-file", .{ .type = .oauth, .access = "access", .refresh = "r", .expires = 2000 });
+    try store.map.put(arena, "expired", .{ .type = .oauth, .access = "old", .expires = 1000 });
+
+    const credentials = try resolve(testing.io, arena, .{
+        .sources = &.{
+            .{ .provider = "commanded", .command = "printf 'from-command\\n'", .env = "CLOUD_TOKEN" },
+            .{ .provider = "filed", .env = "CLOUD_TOKEN" },
+            .{ .provider = "env", .env = "CLOUD_TOKEN" },
+            .{ .provider = "unset", .env = "NOT_SET" },
+            .{ .provider = "empty", .env = "EMPTY" },
+            .{ .provider = "nothing" },
+        },
+        .store = store,
+        .env = &env,
+        .now_ms = 1500,
+    });
+    try testing.expectEqual(8, credentials.len);
+    try expectToken(credentials, "commanded", "from-command");
+    try expectToken(credentials, "filed", "from-file");
+    try expectToken(credentials, "env", "from-env");
+    try expectToken(credentials, "only-file", "access");
+    try expectProblem(credentials, "unset", "NOT_SET is not set; set it or run `jig auth login unset`");
+    try expectProblem(credentials, "empty", "EMPTY is not set; set it or run `jig auth login empty`");
+    try expectProblem(credentials, "nothing", "it has no credential; run `jig auth login nothing`");
+    try expectProblem(credentials, "expired", "its OAuth token expired; run `jig auth login expired`");
+}
+
+test "a command that fails, prints nothing or takes too long gives a problem and no token" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env: Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+
+    const credentials = try resolve(testing.io, arena, .{
+        .sources = &.{
+            .{ .provider = "failed", .command = "echo 'no such item' >&2; exit 3" },
+            .{ .provider = "silent", .command = "true" },
+            .{ .provider = "slow", .command = "sleep 5; echo late" },
+        },
+        .env = &env,
+        .timeout = .fromMilliseconds(300),
+        .now_ms = 0,
+    });
+    try expectProblem(credentials, "failed", "its auth command failed: no such item");
+    try expectProblem(credentials, "silent", "its auth command printed nothing");
+    try expectProblem(credentials, "slow", "its auth command did not end within 0.3 seconds");
+}
+
+test "the credential file is private, survives a round trip, and no file is no entries" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buffer[0..try tmp.dir.realPath(testing.io, &buffer)];
+    const path = try std.fs.path.join(arena, &.{ root, "state", "jig", "auth.json" });
+
+    try testing.expectEqual(0, (try load(testing.io, arena, path)).map.count());
+    var store: Store = .{};
+    try store.map.put(arena, "workers-ai", .{ .type = .api_key, .key = "secret" });
+    try store.map.put(arena, "sub", .{ .type = .oauth, .access = "a", .refresh = "r", .expires = 42 });
+    try save(testing.io, arena, path, store);
+
+    const read = try load(testing.io, arena, path);
+    try testing.expectEqualStrings("secret", read.map.get("workers-ai").?.key.?);
+    try testing.expectEqual(Stored.Kind.oauth, read.map.get("sub").?.type);
+    try testing.expectEqual(42, read.map.get("sub").?.expires.?);
+
+    if (@hasDecl(Permissions, "toMode")) {
+        const file_stat = try Io.Dir.cwd().statFile(testing.io, path, .{});
+        try testing.expectEqual(0o600, file_stat.permissions.toMode() & 0o777);
+        const dir_stat = try Io.Dir.cwd().statFile(testing.io, std.fs.path.dirname(path).?, .{});
+        try testing.expectEqual(0o700, dir_stat.permissions.toMode() & 0o777);
+    }
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "state/jig/auth.json", .data = "{ not json" });
+    try testing.expectError(error.BadFile, load(testing.io, arena, path));
+}
+
+const Cli = struct {
+    tmp: testing.TmpDir,
+    arena_state: std.heap.ArenaAllocator,
+    path: []const u8,
+    out: Io.Writer.Allocating,
+
+    fn init(self: *Cli) !void {
+        self.tmp = testing.tmpDir(.{});
+        self.arena_state = .init(testing.allocator);
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const root = buffer[0..try self.tmp.dir.realPath(testing.io, &buffer)];
+        self.path = try std.fs.path.join(self.arena_state.allocator(), &.{ root, "jig", "auth.json" });
+        self.out = .init(testing.allocator);
+    }
+
+    fn deinit(self: *Cli) void {
+        self.out.deinit();
+        self.arena_state.deinit();
+        self.tmp.cleanup();
+    }
+
+    fn run(self: *Cli, args: []const []const u8, typed: []const u8) !u8 {
+        self.out.clearRetainingCapacity();
+        var input: Io.Reader = .fixed(typed);
+        return command(testing.io, self.arena_state.allocator(), self.path, args, &input, &self.out.writer);
+    }
+
+    fn stored(self: *Cli) !Store {
+        return load(testing.io, self.arena_state.allocator(), self.path);
+    }
+};
+
+test "jig auth login stores the key that the user types, and keeps the other entries" {
+    var cli: Cli = undefined;
+    try cli.init();
+    defer cli.deinit();
+
+    try testing.expectEqual(0, try cli.run(&.{ "login", "workers-ai" }, "secret-one\n"));
+    try testing.expectEqual(0, try cli.run(&.{ "login", "local" }, "  secret-two \r\n"));
+    try testing.expect(std.mem.indexOf(u8, cli.out.written(), "local") != null);
+    // A second login replaces the key.
+    try testing.expectEqual(0, try cli.run(&.{ "login", "workers-ai" }, "secret-three"));
+
+    const store = try cli.stored();
+    try testing.expectEqual(2, store.map.count());
+    try testing.expectEqual(Stored.Kind.api_key, store.map.get("workers-ai").?.type);
+    try testing.expectEqualStrings("secret-three", store.map.get("workers-ai").?.key.?);
+    try testing.expectEqualStrings("secret-two", store.map.get("local").?.key.?);
+    // The key is not shown.
+    try testing.expect(std.mem.indexOf(u8, cli.out.written(), "secret") == null);
+}
+
+test "jig auth logout removes the entry, and a wrong use says how to use it" {
+    var cli: Cli = undefined;
+    try cli.init();
+    defer cli.deinit();
+
+    _ = try cli.run(&.{ "login", "local" }, "key\n");
+    try testing.expectEqual(0, try cli.run(&.{ "logout", "local" }, ""));
+    try testing.expectEqual(0, (try cli.stored()).map.count());
+    try testing.expectEqual(1, try cli.run(&.{ "logout", "local" }, ""));
+    try testing.expect(std.mem.indexOf(u8, cli.out.written(), "no credential") != null);
+
+    try testing.expectEqual(1, try cli.run(&.{ "login", "local" }, "\n"));
+    try testing.expectEqual(0, (try cli.stored()).map.count());
+    for ([_][]const []const u8{ &.{}, &.{"login"}, &.{ "login", "a", "b" }, &.{ "dance", "a" } }) |args| {
+        try testing.expectEqual(2, try cli.run(args, ""));
+        try testing.expect(std.mem.indexOf(u8, cli.out.written(), "jig auth login <provider>") != null);
+    }
+}

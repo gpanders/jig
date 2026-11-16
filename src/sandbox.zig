@@ -39,6 +39,9 @@ pub const Spec = struct {
 pub const Places = struct {
     cwd: []const u8,
     home: ?[]const u8 = null,
+    /// Absolute paths that commands may not read or write, such as the
+    /// credential file of jig.
+    closed: []const []const u8 = &.{},
 };
 
 pub const Policy = struct {
@@ -232,7 +235,10 @@ pub fn build(
     var write: std.ArrayList(Rule) = .empty;
     var env: std.ArrayList([]const u8) = .empty;
     var network: Network = .open;
-    for ([_][]const Spec{ &.{essential}, specs }) |list| for (list) |spec| {
+    // A deny of the whole path wins over every allow: a wider one has a
+    // shorter fixed part, and an equal one loses the tie.
+    const closed: Spec = .{ .read = .{ .deny = places.closed }, .write = .{ .deny = places.closed } };
+    for ([_][]const Spec{ &.{essential}, specs, &.{closed} }) |list| for (list) |spec| {
         try addRules(io, arena, &read, spec.read.allow, .allow, places, problems);
         try addRules(io, arena, &read, spec.read.deny, .deny, places, problems);
         try addRules(io, arena, &write, spec.write.allow, .allow, places, problems);
@@ -657,6 +663,22 @@ test "a sandbox always lets the variables and the writes through that commands c
     // A rule of the user can still close it.
     const closed = try fixture.policy(&.{.{ .write = .{ .deny = &.{"/dev/null"} } }});
     try testing.expect(!closed.allows(.write, "/dev/null"));
+}
+
+test "a closed place of jig stays closed to reads and writes, whatever the rules of the user open" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const secret = try fixture.path("state/jig/auth.json");
+    const specs = [_]Spec{.{
+        .read = .{ .allow = &.{ "/", secret } },
+        .write = .{ .allow = &.{ fixture.root, secret } },
+    }};
+    const policy = try build(testing.io, fixture.arena(), &specs, .{ .cwd = fixture.root, .closed = &.{secret} }, &fixture.problems);
+    try testing.expect(!policy.allows(.read, secret));
+    try testing.expect(!policy.allows(.write, secret));
+    try testing.expect(policy.allows(.read, try fixture.path("state/jig/other")));
+    try testing.expect(policy.allows(.write, try fixture.path("state/jig/other")));
 }
 
 test "resolve follows links, also for a path that ends in nothing or in a link to nothing" {

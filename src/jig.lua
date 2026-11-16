@@ -135,6 +135,17 @@ jig.sandbox = nil
 ---@type table<string, jig.Provider>
 jig.providers = {}
 
+---@class jig.Auth Where the credential of a provider comes from. It holds no
+---secret: `jig auth login` keeps a key or an OAuth token in the credential
+---file. Which one counts: the command, then the credential file, then the
+---variable.
+---@field command? string A command whose output is the credential, such as `pass show cloud`. It runs once per core, outside the sandbox.
+---@field env? string The variable that holds the credential.
+
+---Where the credentials of providers come from, by provider name.
+---@type table<string, jig.Auth>
+jig.auth = { ["workers-ai"] = { env = "CLOUDFLARE_API_TOKEN" } }
+
 ---The model: "provider/name", or the name alone when one provider has a
 ---model with that name. In init.lua, what a new session starts with. Once
 ---the core runs, the model of the next request: writing it selects a model

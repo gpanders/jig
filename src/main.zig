@@ -1,7 +1,9 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 const agent = @import("agent.zig");
 const Child = @import("child.zig").Child;
+const auth = @import("auth.zig");
 const config = @import("config.zig");
 const extension = @import("extension.zig");
 const models = @import("models.zig");
@@ -31,6 +33,72 @@ pub const StartError = error{ UnknownModel, AmbiguousModel, ProviderUnavailable 
 /// The model of jig's scripted provider. It is known only when a session
 /// starts with it.
 const fake_model: models.Entry = .{ .name = "fake", .id = "fake", .provider = config.fake_provider, .max_output = 0 };
+
+/// `jig auth`. The key is not shown while the user types it.
+fn authCommand(io: std.Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, args: []const []const u8) !u8 {
+    var out_buffer: [256]u8 = undefined;
+    var out = std.Io.File.stdout().writerStreaming(io, &out_buffer);
+    defer out.interface.flush() catch {};
+    const path = auth.filePath(arena, env) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NoHome => {
+            try out.interface.writeAll("cannot find the credential file: HOME is not set\n");
+            return 1;
+        },
+    };
+    var in_buffer: [4096]u8 = undefined;
+    var in = std.Io.File.stdin().readerStreaming(io, &in_buffer);
+    const hidden = hideInput(io);
+    defer if (hidden) |saved| showInput(saved);
+    return auth.command(io, arena, path, args, &in.interface, &out.interface);
+}
+
+const Echo = if (builtin.os.tag == .windows) void else std.posix.termios;
+
+/// Turns off the echo of a terminal on standard input, and returns what to
+/// restore. Null when standard input is not a terminal.
+fn hideInput(io: std.Io) ?Echo {
+    if (builtin.os.tag == .windows) return null;
+    const stdin = std.Io.File.stdin();
+    if (!(stdin.isTty(io) catch false)) return null;
+    const saved = std.posix.tcgetattr(stdin.handle) catch return null;
+    var quiet = saved;
+    quiet.lflag.ECHO = false;
+    std.posix.tcsetattr(stdin.handle, .FLUSH, quiet) catch return null;
+    return saved;
+}
+
+fn showInput(saved: Echo) void {
+    if (builtin.os.tag == .windows) return;
+    std.posix.tcsetattr(std.Io.File.stdin().handle, .FLUSH, saved) catch {};
+}
+
+const Found = struct { credentials: []const config.Credential, notice: ?[]const u8 = null };
+
+/// The credentials of the providers, from `sources` and the credential file.
+fn credentialsFor(io: std.Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, sources: []const auth.Source) !Found {
+    var notice: ?[]const u8 = null;
+    const store: auth.Store = store: {
+        const path = auth.filePath(arena, env) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NoHome => break :store .{},
+        };
+        break :store auth.load(io, arena, path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.BadFile => {
+                notice = try std.fmt.allocPrint(arena, "the credential file {s} is not valid; it is not used", .{path});
+                break :store .{};
+            },
+            error.Unreadable => {
+                notice = try std.fmt.allocPrint(arena, "cannot read the credential file {s}", .{path});
+                break :store .{};
+            },
+        };
+    };
+    const now_ms = std.Io.Clock.real.now(io).toMilliseconds();
+    const credentials = try auth.resolve(io, arena, .{ .sources = sources, .store = store, .env = env, .now_ms = now_ms });
+    return .{ .credentials = credentials, .notice = notice };
+}
 
 fn currentOf(ctx: *anyopaque) extension.Host.Selector.Current {
     const core: *agent.Agent = @ptrCast(@alignCast(ctx));
@@ -236,6 +304,9 @@ pub fn main(init: std.process.Init) !void {
     const argv = try init.minimal.args.toSlice(arena);
     const args = try arena.alloc([]const u8, argv.len);
     for (args, argv) |*arg, given| arg.* = given;
+    if (args.len > 1 and std.mem.eql(u8, args[1], "auth")) {
+        std.process.exit(try authCommand(io, arena, init.environ_map, args[2..]));
+    }
     if (std.mem.eql(u8, std.fs.path.basename(args[0]), sandbox.launcher_name)) {
         var detail: []const u8 = "";
         const failure = sandbox.launch(io, arena, args[1..], &detail);
@@ -267,7 +338,8 @@ pub fn main(init: std.process.Init) !void {
         // earlier session is known only to the core, and so is what
         // `init.lua` adds, because only the core runs it.
         if (init_source == null and (flags.session == .new or flags.session == .none)) {
-            var loaded = try config.build(arena, .{}, init.environ_map);
+            const found = try credentialsFor(io, arena, init.environ_map, &auth.default_sources);
+            var loaded = try config.build(arena, .{ .credentials = found.credentials }, init.environ_map);
             const name = flags.model orelse loaded.model;
             const entries = try entriesFor(arena, &loaded, name);
             _ = startModel(&loaded, entries, name) catch |err| fail("{s}", .{try explainStart(arena, &loaded, entries, name, err)});
@@ -286,6 +358,7 @@ pub fn main(init: std.process.Init) !void {
         .context = &context.default_names,
         .skills = try skills.defaults(arena, init.environ_map, config_dir),
         .providers = config.builtin_providers,
+        .auth = &auth.default_sources,
         .model = config.builtin_model,
         .thinking = models.default_level,
     };
@@ -313,12 +386,15 @@ pub fn main(init: std.process.Init) !void {
     }
     const registry = builder.registry();
 
+    const known = try credentialsFor(io, arena, init.environ_map, settings.auth);
     var loaded = try config.build(arena, .{
         .providers = settings.providers,
+        .credentials = known.credentials,
         .model = settings.model,
         .level = settings.thinking,
     }, init.environ_map);
     var notices: std.ArrayList(protocol.core.Notice) = .empty;
+    if (known.notice) |text| try notices.append(arena, .{ .kind = .err, .text = text });
     if (host) |lua_host| for (lua_host.notices.items) |notice| {
         try notices.append(arena, .{ .kind = switch (notice.level) {
             .info => .info,
@@ -470,7 +546,11 @@ fn sandboxFor(io: std.Io, arena: std.mem.Allocator, inputs: SandboxInputs, notic
         return null;
     }
     var problems: std.ArrayList([]const u8) = .empty;
-    const policy = try sandbox.build(io, arena, inputs.specs, .{ .cwd = inputs.cwd, .home = inputs.environ.get("HOME") }, &problems);
+    const closed: []const []const u8 = if (auth.filePath(arena, inputs.environ)) |path| try arena.dupe([]const u8, &.{path}) else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NoHome => &.{},
+    };
+    const policy = try sandbox.build(io, arena, inputs.specs, .{ .cwd = inputs.cwd, .home = inputs.environ.get("HOME"), .closed = closed }, &problems);
     for (problems.items) |text| try notices.append(arena, .{ .kind = .err, .text = text });
     if (!sandbox.supported) {
         try notices.append(arena, .{ .kind = .info, .text = "this system has no sandbox for commands yet; the limits hold only for read, write and edit" });
@@ -630,6 +710,7 @@ test {
     _ = @import("agent.zig");
     _ = @import("child.zig");
     _ = @import("config.zig");
+    _ = @import("auth.zig");
     _ = @import("content.zig");
     _ = @import("editor.zig");
     _ = @import("extension.zig");

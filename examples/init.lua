@@ -2,6 +2,7 @@
 -- own init.lua ($XDG_CONFIG_HOME/jig) and require the ones you want.
 
 require("sandbox")
+require("providers")
 
 require("tools.now")
 require("tools.todo")

@@ -56,23 +56,19 @@ pub const builtin_providers: []const ProviderEntry = @import("providers.zon");
 /// The model that a new session starts with, without an `init.lua`.
 pub const builtin_model = "workers-ai/deepseek-v4.1-flash";
 
-/// Where the token of a provider comes from. Not part of a provider, so
-/// that a config of providers holds no secret.
-pub const Token = struct {
+/// The credential of a provider, or why it has none.
+pub const Credential = struct {
     provider: []const u8,
-    /// `${NAME}` stands for the environment variable NAME.
-    value: []const u8,
-};
-
-/// The tokens of the built-in providers. A provider without one sends none.
-pub const builtin_tokens = [_]Token{
-    .{ .provider = "workers-ai", .value = "${CLOUDFLARE_API_TOKEN}" },
+    token: ?[]const u8 = null,
+    /// Why there is no token. The provider cannot be used.
+    problem: ?[]const u8 = null,
 };
 
 /// What the config is built from.
 pub const Input = struct {
     providers: []const ProviderEntry = builtin_providers,
-    tokens: []const Token = &builtin_tokens,
+    /// A provider without one sends no token.
+    credentials: []const Credential = &.{},
     /// The model that a new session starts with.
     model: []const u8 = builtin_model,
     /// The reasoning level that a new session starts with.
@@ -168,17 +164,18 @@ pub fn build(arena: Allocator, input: Input, env: *const Environ.Map) error{OutO
             try entries.append(arena, known);
         }
 
-        const token = for (input.tokens) |candidate| {
-            if (std.mem.eql(u8, candidate.provider, entry.name)) break candidate.value;
-        } else null;
+        const credential: Credential = for (input.credentials) |candidate| {
+            if (std.mem.eql(u8, candidate.provider, entry.name)) break candidate;
+        } else .{ .provider = entry.name };
         var missing: []const u8 = undefined;
-        if (resolve(arena, entry, token, env, &missing)) |provider| {
+        if (resolve(arena, entry, credential, env, &missing)) |provider| {
             try usable.append(arena, provider);
         } else |err| {
             const reason = switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.NotSet => try std.fmt.allocPrint(arena, "{s} is not set", .{missing}),
                 error.BadUrl => "its url is not valid",
+                error.NoCredential => credential.problem.?,
             };
             try unavailable.append(arena, .{ .name = entry.name, .reason = reason });
             try notices.append(arena, try std.fmt.allocPrint(arena, "the provider {s} is not available: {s}", .{ entry.name, reason }));
@@ -202,22 +199,22 @@ fn byName(comptime T: type) fn (void, T, T) bool {
     }.lessThan;
 }
 
-const ResolveError = error{ OutOfMemory, NotSet, BadUrl };
+const ResolveError = error{ OutOfMemory, NotSet, BadUrl, NoCredential };
 
 /// With `error.NotSet`, `missing` is the name of the variable.
-fn resolve(arena: Allocator, entry: ProviderEntry, token_source: ?[]const u8, env: *const Environ.Map, missing: *[]const u8) ResolveError!Provider {
+fn resolve(arena: Allocator, entry: ProviderEntry, credential: Credential, env: *const Environ.Map, missing: *[]const u8) ResolveError!Provider {
+    if (credential.problem != null) return error.NoCredential;
     const url = try expand(arena, entry.url, env, missing);
     _ = std.Uri.parse(url) catch return error.BadUrl;
     const headers = try arena.alloc(Header, entry.headers.len);
     for (headers, entry.headers) |*header, source| {
         header.* = .{ .name = source.name, .value = try expand(arena, source.value, env, missing) };
     }
-    const token: ?[]const u8 = if (token_source) |text| try expand(arena, text, env, missing) else null;
     return .{
         .name = entry.name,
         .shape = entry.shape,
         .url = url,
-        .token = token,
+        .token = credential.token,
         .session_header = entry.session_header,
         .headers = headers,
     };
@@ -274,7 +271,7 @@ test "the built-in config gives the three Workers AI models and their provider" 
     var fixture: Fixture = undefined;
     try fixture.init(&cloudflare);
     defer fixture.deinit();
-    const built = try fixture.build(.{});
+    const built = try fixture.build(.{ .credentials = &.{.{ .provider = "workers-ai", .token = "secret" }} });
 
     try testing.expectEqualStrings("workers-ai/deepseek-v4.1-flash", built.model);
     try testing.expectEqual(models.Level.medium, built.level);
@@ -335,7 +332,7 @@ test "the providers and their models are in the order of their names, and two pr
             },
             .{ .name = "gateway", .url = "https://gateway.example/v1", .session_header = "x-s", .models = &.{.{ .name = "kimi", .id = "vendor/kimi" }} },
         },
-        .tokens = &.{.{ .provider = "local", .value = "plain" }},
+        .credentials = &.{.{ .provider = "local", .token = "plain" }},
     });
     try testing.expectEqual(0, built.notices.len);
     try testing.expectEqualStrings("local/qwen", built.model);
@@ -364,7 +361,7 @@ test "the providers and their models are in the order of their names, and two pr
     try testing.expectEqual(null, built.provider("gateway").?.token);
 }
 
-test "a variable that is not set makes its provider unavailable with a notice, and the others still work" {
+test "a variable that is not set and a credential with a problem make their provider unavailable with a notice, and the others still work" {
     var fixture: Fixture = undefined;
     try fixture.init(&.{.{ "CLOUDFLARE_ACCOUNT_ID", "acct" }});
     defer fixture.deinit();
@@ -372,7 +369,9 @@ test "a variable that is not set makes its provider unavailable with a notice, a
         .{ .name = "local", .url = "http://localhost/v1", .models = &.{.{ .name = "qwen", .id = "q" }} },
         .{ .name = "far", .url = "https://${FAR_HOST}/v1", .models = &.{.{ .name = "big", .id = "b" }} },
     };
-    const built = try fixture.build(.{ .providers = providers });
+    const built = try fixture.build(.{ .providers = providers, .credentials = &.{
+        .{ .provider = "workers-ai", .problem = "CLOUDFLARE_API_TOKEN is not set" },
+    } });
     try testing.expectEqual(1, built.providers.len);
     try testing.expectEqual(null, built.provider("local").?.token);
     try testing.expectEqual(null, built.provider("workers-ai"));

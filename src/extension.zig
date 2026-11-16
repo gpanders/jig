@@ -1,7 +1,8 @@
-//! The `jig` table of Lua: what `init.lua` uses to add tools, hooks,
-//! providers and models to a core.
+//! The `jig` table of Lua: what `init.lua` uses to add tools, hooks and
+//! settings to a core.
 
 const std = @import("std");
+const auth = @import("auth.zig");
 const config = @import("config.zig");
 const lua = @import("lua.zig");
 const models = @import("models.zig");
@@ -189,6 +190,8 @@ pub const Host = struct {
         /// Sections of the system prompt, in order.
         prompt: []const []const u8 = &.{},
         providers: []const config.ProviderEntry = &.{},
+        /// Where the credential of each provider comes from.
+        auth: []const auth.Source = &.{},
         /// The model that a new session starts with.
         model: []const u8 = "",
         /// The reasoning level that a new session starts with.
@@ -220,6 +223,15 @@ pub const Host = struct {
             c.lua_setfield(state, -2, "prompt");
             pushProviders(state, self.settings.providers);
             c.lua_setfield(state, -2, "providers");
+            c.lua_createtable(state, 0, @intCast(self.settings.auth.len));
+            for (self.settings.auth) |source| {
+                lua.pushString(state, source.provider);
+                c.lua_createtable(state, 0, 2);
+                if (source.command) |command| setString(state, "command", command);
+                if (source.env) |name| setString(state, "env", name);
+                c.lua_rawset(state, -3);
+            }
+            c.lua_setfield(state, -2, "auth");
             c.lua_settop(state, 0);
         }
 
@@ -322,6 +334,7 @@ pub const Host = struct {
                 switch (@TypeOf(field.*)) {
                     ?sandbox.Spec => field.* = if (kind == c.LUA_TNIL) null else readAt(state, self.arena, index, sandbox.Spec, who),
                     []const config.ProviderEntry => field.* = if (kind == c.LUA_TNIL) &.{} else readProviders(state, self.arena, index),
+                    []const auth.Source => field.* = if (kind == c.LUA_TNIL) &.{} else readSources(state, self.arena, index),
                     []const []const u8 => field.* = readList(state, self.arena, index, kind) orelse
                         lua.raise(state, who ++ " must be a list of strings", .{}),
                     else => comptime unreachable,
@@ -398,6 +411,24 @@ pub const Host = struct {
             c.lua_settop(state, at - 1);
         }
         return list.items;
+    }
+
+    /// The table of auth sources at `index`, in no order.
+    fn readSources(state: State, arena: Allocator, index: c_int) []const auth.Source {
+        if (c.lua_type(state, index) != c.LUA_TTABLE) lua.raise(state, "jig.auth must be a table of providers by name", .{});
+        const Fields = struct { command: ?[]const u8 = null, env: ?[]const u8 = null };
+        var sources: std.ArrayList(auth.Source) = .empty;
+        c.lua_pushnil(state);
+        while (c.lua_next(state, index) != 0) {
+            const at = c.lua_gettop(state);
+            const name = keyAt(state, arena, at - 1, "jig.auth");
+            const who = std.fmt.allocPrint(arena, "jig.auth.{s}", .{name}) catch outOfMemory(state);
+            if (c.lua_type(state, at) != c.LUA_TTABLE) lua.raise(state, "{s} must be a table", .{who});
+            const fields = readAt(state, arena, at, Fields, who);
+            sources.append(arena, .{ .provider = name, .command = fields.command, .env = fields.env }) catch outOfMemory(state);
+            c.lua_settop(state, at - 1);
+        }
+        return sources.items;
     }
 
     fn keyAt(state: State, arena: Allocator, index: c_int, who: []const u8) []const u8 {
@@ -1594,7 +1625,7 @@ test "jig.providers starts with the providers that the core gives, and Lua adds,
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
     try env.put("LOCAL_KEY", "k");
-    const built = try config.build(arena, .{ .providers = read.providers, .tokens = &.{}, .model = read.model }, &env);
+    const built = try config.build(arena, .{ .providers = read.providers, .model = read.model }, &env);
     try testing.expectEqual(0, built.notices.len);
     try testing.expectEqual(2, built.providers.len);
     try testing.expectEqual(null, built.provider("gone"));
@@ -1612,6 +1643,39 @@ test "jig.providers starts with the providers that the core gives, and Lua adds,
     try testing.expectEqualStrings("small", built.models[models.indexOf(built.models, "small").?].id);
     try testing.expectEqual(4096, built.models[models.indexOf(built.models, "local/big").?].max_output);
     try testing.expectEqual(null, models.indexOf(built.models, "old"));
+}
+
+test "jig.auth starts with the sources that the core gives, and Lua adds and changes them" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const arena = t.dir.arena();
+    const defaults: Host.Settings = .{ .auth = &.{.{ .provider = "cloud", .env = "CLOUD_TOKEN" }} };
+    try t.host.setSettings(defaults);
+    try t.loadClean(
+        \\assert(jig.auth.cloud.env == "CLOUD_TOKEN" and jig.auth.cloud.command == nil)
+        \\jig.auth.cloud.command = "pass show cloud"
+        \\jig.auth["local"] = { env = "LOCAL_KEY" }
+    );
+    const read = try t.host.readSettings(arena, defaults);
+    try testing.expectEqual(2, read.auth.len);
+    for (read.auth) |source| {
+        if (std.mem.eql(u8, source.provider, "cloud")) {
+            try testing.expectEqualStrings("pass show cloud", source.command.?);
+            try testing.expectEqualStrings("CLOUD_TOKEN", source.env.?);
+        } else {
+            try testing.expectEqualStrings("local", source.provider);
+            try testing.expectEqualStrings("LOCAL_KEY", source.env.?);
+            try testing.expectEqual(null, source.command);
+        }
+    }
+
+    // A secret has no place there.
+    try t.host.setSettings(defaults);
+    try t.loadClean("jig.auth.cloud.key = 'secret'");
+    const refused = try t.host.readSettings(arena, defaults);
+    try testing.expect(std.mem.startsWith(u8, t.lastNotice(), "jig.auth.cloud: unknown field key"));
+    try testing.expectEqual(null, refused.auth[0].command);
 }
 
 test "jig.model and jig.thinking are what a new session starts with until the core starts, and a wrong value is an error where it is written" {
@@ -1858,8 +1922,11 @@ test "the examples load, and their tools and hooks do what they show" {
     const made = t.builder.registry();
     const arena = t.dir.arena();
 
-    // A sandbox that the user turns on.
-    try testing.expect((try t.host.readSettings(arena, .{})).sandbox != null);
+    // A sandbox that the user turns on, and a provider with its credential from a command.
+    const settings = try t.host.readSettings(arena, .{});
+    try testing.expect(settings.sandbox != null);
+    try testing.expectEqualStrings("local-llm", settings.providers[0].name);
+    try testing.expect(std.mem.startsWith(u8, settings.auth[0].command.?, "security "));
 
     // A tool with no arguments.
     try testing.expect(std.mem.indexOf(u8, t.call("now", "{}").text, "T") != null);
