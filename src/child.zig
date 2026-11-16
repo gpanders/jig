@@ -416,7 +416,7 @@ test "the built jig tells a UI which provider cannot be used, and works with ano
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--embed", "--no-session", "--model", "fake" }, &environ, messages.sink(), ending.sink());
+    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--embed", "--no-session", "--no-init", "--model", "fake" }, &environ, messages.sink(), ending.sink());
     defer child.stop();
     const core = child.sink();
 
@@ -556,7 +556,7 @@ test "the built jig holds the tools to the sandbox policy of init.lua and tells 
     try tmp.dir.createDirPath(io, "jig");
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
         \\jig.defaults { model = "fake" }
-        \\jig.sandbox { write = { deny = { ".", "" } } }
+        \\jig.config.sandbox = { write = { deny = { ".", "" } } }
         \\jig.on("before_request", function(prompt)
         \\  if prompt.system:find("- Writes are not allowed below: ", 1, true) then jig.notify("the prompt has the policy") end
         \\end)
@@ -718,7 +718,7 @@ test "the built jig puts the context files and the skills in the prompt, and tel
         .{
             "config/jig/init.lua",
             \\jig.defaults { model = "fake" }
-            \\jig.context_file("NOTES.md")
+            \\table.insert(jig.config.context, "NOTES.md")
             \\jig.on("before_request", function(prompt)
             \\  for _, part in ipairs({ "GLOBAL RULES", "GLOBAL NOTES", "- demo (", "The data one." }) do
             \\    if not prompt.system:find(part, 1, true) then jig.notify("missing: " .. part) end

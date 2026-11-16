@@ -1,5 +1,5 @@
--- A sandbox to start from. Jig has no sandbox until init.lua calls
--- jig.sandbox. Then it adds only what commands cannot work without: writes
+-- A sandbox to start from. Jig has no sandbox until init.lua sets
+-- jig.config.sandbox. Then it adds only what commands cannot work without: writes
 -- to /dev/null, the variables PATH, HOME and TMPDIR, and the locale (LANG
 -- and the LC_ variables). Every other rule is here.
 
@@ -15,7 +15,7 @@ for _, place in ipairs({ "config", "sessions", "program" }) do
   if jig.paths[place] then closed[#closed + 1] = jig.paths[place] end
 end
 
-jig.sandbox {
+jig.config.sandbox = {
   -- With the sandbox on, a write needs a rule and a read does not. A deny
   -- with a longer path before its first wildcard wins over an allow, and
   -- also stops a rename of each directory above it.

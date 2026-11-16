@@ -21,22 +21,13 @@ pub const Found = struct {
     notices: []const []const u8,
 };
 
-/// Where skills are, highest priority first: the project's `.agents/skills`,
-/// the paths that Lua added in their order, then the data directory, the
-/// config directory and `~/.agents/skills` of jig.
-pub fn places(arena: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, config_dir: ?[]const u8, added: []const []const u8) Allocator.Error![]const []const u8 {
+/// The places of skills when `init.lua` does not change them, highest
+/// priority first: the project's `.agents/skills`, then the data directory,
+/// the config directory and `~/.agents/skills`.
+pub fn defaults(arena: Allocator, env: *const std.process.Environ.Map, config_dir: ?[]const u8) Allocator.Error![]const []const u8 {
     var dirs: std.ArrayList([]const u8) = .empty;
-    try dirs.append(arena, try std.fs.path.join(arena, &.{ cwd, ".agents", "skills" }));
+    try dirs.append(arena, ".agents/skills");
     const home = env.get("HOME");
-    for (added) |path| {
-        if (std.mem.startsWith(u8, path, "~/")) {
-            if (home) |dir| try dirs.append(arena, try std.fs.path.join(arena, &.{ dir, path[2..] }));
-        } else if (std.fs.path.isAbsolute(path)) {
-            try dirs.append(arena, path);
-        } else {
-            try dirs.append(arena, try std.fs.path.join(arena, &.{ cwd, path }));
-        }
-    }
     const data = env.get("XDG_DATA_HOME") orelse "";
     if (data.len > 0) {
         try dirs.append(arena, try std.fs.path.join(arena, &.{ data, "jig", "skills" }));
@@ -45,6 +36,23 @@ pub fn places(arena: Allocator, env: *const std.process.Environ.Map, cwd: []cons
     }
     if (config_dir) |dir| try dirs.append(arena, try std.fs.path.join(arena, &.{ dir, "skills" }));
     if (home) |dir| try dirs.append(arena, try std.fs.path.join(arena, &.{ dir, ".agents", "skills" }));
+    return dirs.items;
+}
+
+/// `paths` as absolute paths: `~` starts at the home directory and a
+/// relative path at `cwd`. A path from `~` without a home is left out.
+pub fn expand(arena: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, paths: []const []const u8) Allocator.Error![]const []const u8 {
+    var dirs: std.ArrayList([]const u8) = .empty;
+    const home = env.get("HOME");
+    for (paths) |path| {
+        if (std.mem.eql(u8, path, "~") or std.mem.startsWith(u8, path, "~/")) {
+            if (home) |dir| try dirs.append(arena, try std.fs.path.join(arena, &.{ dir, path[1..] }));
+        } else if (std.fs.path.isAbsolute(path)) {
+            try dirs.append(arena, path);
+        } else {
+            try dirs.append(arena, try std.fs.path.join(arena, &.{ cwd, path }));
+        }
+    }
     return dirs.items;
 }
 
@@ -210,28 +218,28 @@ test "a skill in a place of higher priority wins over one of the same name, with
     try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "the skill zig is in more than one place; using {s}/zig/SKILL.md, not {s}/zig/SKILL.md", .{ project, global }), found.notices[0]);
 }
 
-test "the places of skills follow the priority, with the paths that Lua added after the project" {
+test "the default places of skills follow the priority, and a place from Lua starts at home or at the working directory" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var env: std.process.Environ.Map = .init(arena);
     try env.put("HOME", "/home/me");
 
-    const dirs = try places(arena, &env, "/work", "/home/me/.config/jig", &.{ "~/team/skills", "/opt/skills", "local" });
+    const dirs = try defaults(arena, &env, "/home/me/.config/jig");
     const expected = [_][]const u8{
-        "/work/.agents/skills",
-        "/home/me/team/skills",
-        "/opt/skills",
-        "/work/local",
+        ".agents/skills",
         "/home/me/.local/share/jig/skills",
         "/home/me/.config/jig/skills",
         "/home/me/.agents/skills",
     };
     try testing.expectEqual(expected.len, dirs.len);
     for (expected, dirs) |want, got| try testing.expectEqualStrings(want, got);
-
     try env.put("XDG_DATA_HOME", "/data");
-    try testing.expectEqualStrings("/data/jig/skills", (try places(arena, &env, "/work", null, &.{}))[1]);
+    try testing.expectEqualStrings("/data/jig/skills", (try defaults(arena, &env, null))[1]);
+
+    const expanded = try expand(arena, &env, "/work", &.{ "~/team/skills", "/opt/skills", "local", "~" });
+    const resolved = [_][]const u8{ "/home/me/team/skills", "/opt/skills", "/work/local", "/home/me" };
+    for (resolved, expanded) |want, got| try testing.expectEqualStrings(want, got);
 }
 
 test "the section lists each skill with its path and its description on one line" {

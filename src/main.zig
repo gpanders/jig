@@ -257,6 +257,13 @@ pub fn main(init: std.process.Init) !void {
     var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const exe = exe_buffer[0..try std.process.executablePath(io, &exe_buffer)];
 
+    // What `jig.config` holds before `init.lua` changes it, and all there is without one.
+    const defaults: extension.Host.Config = .{
+        .context = &context.default_names,
+        .skills = try skills.defaults(arena, init.environ_map, config_dir),
+    };
+    var settings = defaults;
+
     // The VM starts only for a user who has an `init.lua`.
     var builder: Registry.Builder = try .init(arena);
     var host: ?*extension.Host = null;
@@ -273,7 +280,9 @@ pub fn main(init: std.process.Init) !void {
             },
             .program = exe,
         });
+        try lua_host.setConfig(defaults);
         try lua_host.loadSource(source, "@init.lua");
+        settings = try lua_host.readConfig(arena, defaults);
     }
     const registry = builder.registry();
 
@@ -346,14 +355,10 @@ pub fn main(init: std.process.Init) !void {
         .cwd = cwd,
         .exe = exe,
         .environ = init.environ_map,
-        .specs = if (host) |lua_host| lua_host.sandbox.items else &.{},
+        .specs = if (settings.sandbox) |spec| try arena.dupe(sandbox.Spec, &.{spec}) else &.{},
     }, &notices);
-    var context_names: std.ArrayList([]const u8) = .empty;
-    try context_names.appendSlice(arena, &context.default_names);
-    if (host) |lua_host| try context_names.appendSlice(arena, lua_host.context_names.items);
-    const context_files = try context.find(io, arena, config_dir, cwd, context_names.items);
-    const skill_places = try skills.places(arena, init.environ_map, cwd, config_dir, if (host) |lua_host| lua_host.skill_paths.items else &.{});
-    const found_skills = try skills.find(io, arena, skill_places);
+    const context_files = try context.find(io, arena, config_dir, cwd, settings.context);
+    const found_skills = try skills.find(io, arena, try skills.expand(arena, init.environ_map, cwd, settings.skills));
     for (found_skills.notices) |text| try notices.append(arena, .{ .kind = .err, .text = text });
 
     const prompt = try system_prompt.build(arena, .{
