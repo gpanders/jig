@@ -973,27 +973,43 @@ fn processEmphasis(arena: Allocator, tokens: *std.ArrayList(Token), bottom: usiz
 
 fn toInlines(arena: Allocator, tokens: []const Token) Allocator.Error![]const Inline {
     var out: std.ArrayList(Inline) = .empty;
-    for (tokens) |token| {
-        const piece: Inline = switch (token) {
-            .text => |text| .{ .text = text },
-            .node => |node| node,
-            .delimiter => |delimiter| .{ .text = try repeat(arena, delimiter.char, delimiter.len) },
-            .bracket => .{ .text = "[" },
-        };
-        if (piece == .text and out.items.len > 0 and out.items[out.items.len - 1] == .text) {
-            const last = &out.items[out.items.len - 1];
-            last.* = .{ .text = try std.mem.concat(arena, u8, &.{ last.text, piece.text }) };
-        } else {
-            try out.append(arena, piece);
+    var i: usize = 0;
+    while (i < tokens.len) {
+        if (tokens[i] == .node) {
+            try out.append(arena, tokens[i].node);
+            i += 1;
+            continue;
         }
+
+        const start = i;
+        var len: usize = 0;
+        while (i < tokens.len and tokens[i] != .node) : (i += 1) {
+            len += switch (tokens[i]) {
+                .text => |text| text.len,
+                .delimiter => |delimiter| delimiter.len,
+                .bracket => 1,
+                .node => unreachable,
+            };
+        }
+        try out.append(arena, .{ .text = try joinText(arena, tokens[start..i], len) });
     }
     return out.items;
 }
 
-fn repeat(arena: Allocator, char: u8, count: usize) Allocator.Error![]const u8 {
-    const out = try arena.alloc(u8, count);
-    @memset(out, char);
-    return out;
+fn joinText(arena: Allocator, tokens: []const Token, len: usize) Allocator.Error![]const u8 {
+    if (tokens.len == 1) switch (tokens[0]) {
+        .text => |text| return text,
+        .bracket => return "[",
+        else => {},
+    };
+    var writer: std.Io.Writer = .fixed(try arena.alloc(u8, len));
+    for (tokens) |token| switch (token) {
+        .text => |text| writer.writeAll(text) catch unreachable,
+        .delimiter => |delimiter| writer.splatByteAll(delimiter.char, delimiter.len) catch unreachable,
+        .bracket => writer.writeByte('[') catch unreachable,
+        .node => unreachable,
+    };
+    return writer.buffered();
 }
 
 /// The blocks as HTML, in the form of the CommonMark reference renderer.
@@ -1312,6 +1328,21 @@ test "text without markup is one paragraph of its own words" {
     const blocks = try parse(arena, "just words");
     try testing.expectEqual(1, blocks.len);
     try testing.expectEqualStrings("just words", blocks[0].paragraph[0].text);
+}
+
+test "many adjacent inline pieces fit in bounded memory" {
+    var buffer: [256 * 1024]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+    const suffix = " `code` tail";
+    var input: [2048 + suffix.len]u8 = undefined;
+    for (0..1024) |i| input[2 * i ..][0..2].* = "\\*".*;
+    input[2048..].* = suffix.*;
+    const inlines = try parseInlines(fixed.allocator(), &input);
+    try testing.expectEqual(3, inlines.len);
+    const stars: [1024]u8 = @splat('*');
+    try testing.expectEqualStrings(&(stars ++ " ".*), inlines[0].text);
+    try testing.expectEqualStrings("code", inlines[1].code);
+    try testing.expectEqualStrings(" tail", inlines[2].text);
 }
 
 test "a part that the stable end leaves out parses to the same blocks as all of it" {
