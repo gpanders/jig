@@ -163,7 +163,9 @@ pub const Overlays = struct {
                 .field => field: {
                     var editor: editors.Editor = .init(self.gpa);
                     errdefer editor.deinit();
-                    try editor.insert(node.value);
+                    const value = try std.fmt.allocPrint(self.gpa, "{f}", .{std.unicode.fmtUtf8(node.value)});
+                    defer self.gpa.free(value);
+                    try editor.insert(value);
                     break :field .{ .field = editor };
                 },
                 else => .none,
@@ -228,6 +230,44 @@ pub const Overlays = struct {
                 if (field.text.items.len == before and field.cursor == cursor and key.text == null) return .ignored;
                 return .handled;
             },
+        }
+    }
+
+    /// The widget that has the focus in an overlay.
+    pub const Focus = struct { id: u32, widget: ?u32, kind: ?overlays.Kind };
+
+    /// The widget that has the focus in the overlay on top.
+    pub fn focused(self: *const Overlays) ?Focus {
+        const open = self.top() orelse return null;
+        const widget = open.focus orelse return .{ .id = open.overlay().id, .widget = null, .kind = null };
+        return .{ .id = open.overlay().id, .widget = widget, .kind = open.overlay().nodes[widget].kind };
+    }
+
+    fn top(self: *const Overlays) ?*Open {
+        if (self.open.items.len == 0) return null;
+        return &self.open.items[self.open.items.len - 1];
+    }
+
+    /// Gives the first line of pasted `text` to the widget `to`, as if it was
+    /// typed, when that widget still has the focus.
+    pub fn paste(self: *Overlays, to: Focus, text: []const u8) !void {
+        if (!std.meta.eql(self.focused(), to)) return;
+        const open = self.top().?;
+        const widget = to.widget orelse return;
+        const raw = text[0 .. std.mem.indexOfScalar(u8, text, '\n') orelse text.len];
+        if (raw.len == 0) return;
+        const line = try std.fmt.allocPrint(self.gpa, "{f}", .{std.unicode.fmtUtf8(raw)});
+        defer self.gpa.free(line);
+        switch (open.states[widget]) {
+            .none => {},
+            .list => |*list| {
+                const node = open.overlay().nodes[widget];
+                if (!node.filter) return;
+                try list.filter.appendSlice(self.gpa, line);
+                list.selected = firstMatch(node, list.filter.items) orelse list.selected;
+                list.top = 0;
+            },
+            .field => |*field| try field.insert(line),
         }
     }
 
@@ -335,11 +375,32 @@ const Drawer = struct {
 
     fn line(self: *Drawer, segments: []const vaxis.Segment, width: u16) Allocator.Error!vxfw.Surface {
         const rich = try self.ctx.arena.create(vxfw.RichText);
-        rich.* = .{ .text = segments, .softwrap = false, .overflow = .clip, .width_basis = .parent };
+        rich.* = .{ .text = try self.clip(segments, width), .softwrap = false, .overflow = .clip, .width_basis = .parent };
         const drawn = try rich.widget().draw(self.ctx.withConstraints(.{ .width = width, .height = 1 }, .{ .width = width, .height = 1 }));
         var background = try self.blank(width, 1);
         background.children = try self.ctx.arena.dupe(vxfw.SubSurface, &.{.{ .origin = .{ .row = 0, .col = 0 }, .surface = drawn }});
         return background;
+    }
+
+    /// The start of `segments` that fits in `width` cells. RichText counts
+    /// columns past the edge too, and a very wide line would overflow them.
+    /// It draws a tab as eight cells.
+    fn clip(self: *Drawer, segments: []const vaxis.Segment, width: u16) Allocator.Error![]const vaxis.Segment {
+        var left: usize = width;
+        for (segments, 0..) |segment, index| {
+            var iter = self.ctx.graphemeIterator(segment.text);
+            while (iter.next()) |grapheme| {
+                const bytes = grapheme.bytes(segment.text);
+                const cells = if (std.mem.eql(u8, bytes, "\t")) 8 else self.ctx.stringWidth(bytes);
+                if (cells > left) {
+                    const kept = try self.ctx.arena.dupe(vaxis.Segment, segments[0 .. index + 1]);
+                    kept[index].text = segment.text[0..grapheme.start];
+                    return kept;
+                }
+                left -= cells;
+            }
+        }
+        return segments;
     }
 
     /// The node at `index` and its children, at most `height` rows tall.
@@ -370,7 +431,7 @@ const Drawer = struct {
                     try segments.append(arena, .{ .text = text[0..editor.cursor] });
                     if (focused) {
                         const rest = text[editor.cursor..];
-                        const len = if (rest.len == 0) 0 else std.unicode.utf8ByteSequenceLength(rest[0]) catch 1;
+                        const len = if (rest.len == 0) 0 else @min(rest.len, std.unicode.utf8ByteSequenceLength(rest[0]) catch 1);
                         try segments.append(arena, .{ .text = if (len == 0) " " else rest[0..len], .style = cursor_style });
                         try segments.append(arena, .{ .text = rest[len..] });
                     } else {
@@ -498,6 +559,32 @@ fn typed(text: []const u8) vaxis.Key {
     return .{ .codepoint = text[0], .text = text };
 }
 
+test "a pasted line wider than the screen draws clipped and keeps its whole text" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    vxfw.DrawContext.init(.wcwidth);
+    const wide = try testing.allocator.alloc(u8, 70_000);
+    defer testing.allocator.free(wide);
+    const owner: vxfw.Widget = .{ .userdata = undefined, .drawFn = undefined };
+    const ctx: vxfw.DrawContext = .{ .arena = arena_state.allocator(), .min = .{}, .max = .{ .width = 20, .height = 8 }, .cell_size = .{} };
+
+    // RichText draws a tab as eight cells.
+    for ("a\t") |byte| {
+        @memset(wide, byte);
+        var set: Overlays = .init(testing.allocator);
+        defer set.deinit();
+        try set.show(try openMessage(testing.allocator, 7, &.{.{ .kind = .list, .items = &.{.{ .label = "a" }}, .filter = true }}));
+        try set.paste(set.focused().?, wide);
+        _ = try set.draw(ctx, owner, &@import("theme.zig").default, .{ .width = 20, .height = 8 });
+        try testing.expectEqualStrings(wide, set.open.items[0].states[0].list.filter.items);
+
+        try set.show(try openMessage(testing.allocator, 8, &.{.{ .kind = .field }}));
+        try set.paste(set.focused().?, wide);
+        _ = try set.draw(ctx, owner, &@import("theme.zig").default, .{ .width = 20, .height = 8 });
+        try testing.expectEqualStrings(wide, (try press(&set, .{ .codepoint = vaxis.Key.enter })).event.text);
+    }
+}
+
 const fruit = [_]Node{
     .{ .kind = .box, .children = 1, .title = "Fruit" },
     .{ .kind = .column, .children = 2 },
@@ -542,6 +629,24 @@ test "tab moves the focus to the field, which edits locally and submits its text
     try testing.expectEqualStrings("hi!", outcome.event.text);
     try testing.expectEqual(@as(u32, 3), outcome.event.widget);
     try testing.expectEqual(.cancel, (try press(&set, .{ .codepoint = vaxis.Key.escape })).event.kind);
+}
+
+test "a field shows and submits text that is not UTF-8 as text" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    vxfw.DrawContext.init(.wcwidth);
+    var set: Overlays = .init(testing.allocator);
+    defer set.deinit();
+    try set.show(try openMessage(testing.allocator, 7, &.{.{ .kind = .field, .value = "a\xe2" }}));
+    try testing.expectEqualStrings("a\u{FFFD}", (try press(&set, .{ .codepoint = vaxis.Key.enter })).event.text);
+    try set.paste(set.focused().?, "b\xff\nc");
+    try testing.expectEqualStrings("a\u{FFFD}b\u{FFFD}", (try press(&set, .{ .codepoint = vaxis.Key.enter })).event.text);
+
+    try set.open.items[0].states[0].field.insert("\xe2");
+    _ = try press(&set, .{ .codepoint = vaxis.Key.left });
+    const owner: vxfw.Widget = .{ .userdata = &set, .drawFn = undefined };
+    const ctx: vxfw.DrawContext = .{ .arena = arena_state.allocator(), .min = .{}, .max = .{ .width = 20, .height = 5 }, .cell_size = .{} };
+    _ = try set.draw(ctx, owner, &@import("theme.zig").default, .{ .width = 20, .height = 5 });
 }
 
 test "an update keeps what the user did in a widget of the same kind at the same place, and close takes the overlay away" {

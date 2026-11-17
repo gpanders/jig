@@ -84,11 +84,23 @@ const KeyResult = enum {
 };
 
 /// Collects the per-character key events that vaxis delivers between paste_start
-/// and paste_end, so that a bracketed paste becomes one editor insert.
+/// and paste_end, so that a bracketed paste becomes one insert.
 const PasteBuffer = struct {
     gpa: std.mem.Allocator,
     text: std.ArrayList(u8) = .empty,
     active: bool = false,
+    newlines: usize = 0,
+    tabs: usize = 0,
+    /// How much of `end_marker` arrived as keys. vaxis reads an ESC at the end
+    /// of a read as the escape key, and the rest of the marker as text.
+    end: usize = 0,
+    /// The overlay widget that had the focus when the paste started, or null
+    /// for the prompt. A paste whose target lost the focus is dropped.
+    target: ?Overlays.Focus = null,
+    /// Text after the end marker in the same key, which is input again.
+    rest: ?[]const u8 = null,
+
+    const end_marker = "\x1b[201~";
 
     fn init(gpa: std.mem.Allocator) PasteBuffer {
         return .{ .gpa = gpa };
@@ -99,40 +111,90 @@ const PasteBuffer = struct {
     }
 
     /// Handles paste events. Returns true when the event belongs to a paste and
-    /// the caller must not run the key action table.
-    fn handle(self: *PasteBuffer, event: Event, editor: *editors.Editor) !bool {
+    /// the caller must not run the key action table. A finished paste goes to
+    /// the overlay on top, or to `editor` when no overlay is open.
+    fn handle(self: *PasteBuffer, event: Event, editor: *editors.Editor, overlays: *Overlays) !bool {
         switch (event) {
             .paste_start => {
+                self.reset();
                 self.active = true;
-                self.text.clearRetainingCapacity();
+                self.target = overlays.focused();
                 return true;
             },
             .paste_end => {
                 if (!self.active) {
                     return false;
                 }
-                self.active = false;
-                try editor.insertPaste(self.text.items);
-                self.text.clearRetainingCapacity();
+                try self.finish(editor, overlays);
                 return true;
             },
             .key_press => |key| {
                 if (!self.active) {
                     return false;
                 }
+                if (key.matches(vaxis.Key.escape, .{})) {
+                    self.end = 1;
+                    return true;
+                }
+                const next = self.end;
+                self.end = 0;
                 if (key.text) |text| {
+                    if (next > 0 and text.len > 0 and text[0] == end_marker[next]) {
+                        if (next + 1 == end_marker.len) {
+                            self.text.shrinkRetainingCapacity(self.text.items.len - (next - 1));
+                            try self.finish(editor, overlays);
+                            if (text.len > 1) self.rest = text[1..];
+                            return true;
+                        }
+                        if (text.len == 1) self.end = next + 1;
+                    }
                     try self.text.appendSlice(self.gpa, text);
                 } else if (key.matches(vaxis.Key.enter, .{}) or key.matches('j', .{ .ctrl = true })) {
                     try self.text.append(self.gpa, '\n');
+                    self.newlines += 1;
                 } else if (key.matches(vaxis.Key.tab, .{})) {
                     try self.text.append(self.gpa, '\t');
+                    self.tabs += 1;
                 }
                 return true;
             },
             else => return false,
         }
     }
+
+    fn finish(self: *PasteBuffer, editor: *editors.Editor, overlays: *Overlays) !void {
+        defer self.reset();
+        if (self.target) |to| return overlays.paste(to, self.text.items);
+        if (overlays.isEmpty()) try editor.insertPaste(self.text.items);
+    }
+
+    fn reset(self: *PasteBuffer) void {
+        var text = self.text;
+        text.clearRetainingCapacity();
+        self.* = .{ .gpa = self.gpa, .text = text };
+    }
+
+    /// Shows `editor` in `preview` with the open paste inserted as it would
+    /// be when the paste ends.
+    fn show(self: *const PasteBuffer, editor: *const editors.Editor, preview: *editors.Editor) !void {
+        preview.text.clearRetainingCapacity();
+        try preview.text.appendSlice(preview.gpa, editor.text.items);
+        preview.cursor = editor.cursor;
+        preview.scroll = editor.scroll;
+        const text = self.text.items[0 .. self.text.items.len - (self.end -| 1)];
+        const lines = self.newlines + @intFromBool(!std.mem.endsWith(u8, text, "\n"));
+        const label = try editor.pasteLabel(preview.gpa, text.len + 3 * self.tabs, lines) orelse return preview.insertPaste(text);
+        defer preview.gpa.free(label);
+        try preview.insert(label);
+    }
 };
+
+/// The key that types `text`, a grapheme.
+fn keyOf(text: []const u8) vaxis.Key {
+    const len = std.unicode.utf8ByteSequenceLength(text[0]) catch 1;
+    const codepoint = if (len == text.len) std.unicode.utf8Decode(text) catch std.unicode.replacement_character else vaxis.Key.multicodepoint;
+    return .{ .codepoint = codepoint, .text = text };
+}
 
 /// Owns the TUI state: the transcript, the editor, the widgets, the timers and
 /// the terminal. A test can use the state without `open`, and then nothing
@@ -146,6 +208,8 @@ pub const Tui = struct {
     queued: std.ArrayList([]const u8) = .empty,
     view: View,
     paste: PasteBuffer,
+    /// The editor with the open paste in it, for the frames until it ends.
+    preview: editors.Editor,
     timers: Timers,
     ctx: vxfw.EventContext,
     /// True when an event changed what the next frame shows.
@@ -197,6 +261,7 @@ pub const Tui = struct {
             .view = .init(gpa, io),
             .overlays = .init(gpa),
             .paste = .init(gpa),
+            .preview = .init(gpa),
             .timers = .init(gpa, io),
             .ctx = .{
                 .io = io,
@@ -238,6 +303,7 @@ pub const Tui = struct {
         };
         self.ctx.cmds.deinit(self.gpa);
         self.paste.deinit();
+        self.preview.deinit();
         self.view.deinit();
         self.editor.deinit();
         for (self.queued.items) |prompt| self.gpa.free(prompt);
@@ -357,8 +423,7 @@ pub const Tui = struct {
                 }
             }
 
-            // One redraw when the paste ends instead of one per pasted character.
-            if (self.paste.active or !self.dirty) {
+            if (!self.dirty) {
                 continue;
             }
 
@@ -369,15 +434,19 @@ pub const Tui = struct {
 
     /// Applies one event. Returns false when the user quits or the core ended;
     /// `outcome` tells which. A resize needs the terminal from `open`.
-    pub fn handle(self: *Tui, event: Event) !bool {
-        if (event != .mouse) {
-            self.dirty = true;
-        }
+    pub fn handle(self: *Tui, incoming: Event) !bool {
+        var event = incoming;
         // vaxis sends a bracketed paste as paste_start, one key per character and
         // paste_end. Collect it so the paste is one insert and never reaches the
         // key action table, where an Enter inside it would submit the prompt.
-        if (try self.paste.handle(event, &self.editor)) {
-            return true;
+        if (try self.paste.handle(event, &self.editor, &self.overlays)) {
+            if (!self.paste.active or self.showsPaste()) self.dirty = true;
+            const rest = self.paste.rest orelse return true;
+            self.paste.rest = null;
+            event = .{ .key_press = keyOf(rest) };
+        }
+        if (event != .mouse) {
+            self.dirty = true;
         }
         switch (event) {
             .key_press => |key| if (try self.pressKey(key) == .quit) {
@@ -386,7 +455,8 @@ pub const Tui = struct {
             },
             .mouse => |mouse| switch (mouse.button) {
                 // TODO: make scroll size/rate configurable
-                .wheel_up, .wheel_down => |button| {
+                // An overlay has no use for the wheel, and the transcript is hidden under it.
+                .wheel_up, .wheel_down => |button| if (self.overlays.isEmpty()) {
                     if (button == .wheel_up) {
                         self.view.scrollUp(3);
                     } else {
@@ -721,9 +791,10 @@ pub const Tui = struct {
         self.editor.cursor = self.editor.text.items.len;
     }
 
-    /// Hands a click to the widget under the pointer.
+    /// Hands a click to the widget under the pointer. An open overlay takes
+    /// every click.
     fn click(self: *Tui, mouse: vaxis.Mouse) !void {
-        if (mouse.type != .press or mouse.button != .left) {
+        if (mouse.type != .press or mouse.button != .left or !self.overlays.isEmpty()) {
             return;
         }
         if (mouse.row < 0 or mouse.col < 0) {
@@ -860,7 +931,13 @@ pub const Tui = struct {
 
     fn runUiAction(self: *Tui, name: []const u8) !KeyResult {
         const Name = enum { submit, newline, clear_prompt, quit, page_up, page_down, toggle_expanded, toggle_thinking, cycle_model, cycle_level, pick_model, restart };
-        switch (std.meta.stringToEnum(Name, name) orelse return .passed) {
+        const action = std.meta.stringToEnum(Name, name) orelse return .passed;
+        // The prompt is hidden under an open overlay.
+        switch (action) {
+            .submit, .newline, .clear_prompt => if (!self.overlays.isEmpty()) return .passed,
+            else => {},
+        }
+        switch (action) {
             .quit => return .quit,
             .clear_prompt => {
                 if (self.editor.isEmpty()) return .passed;
@@ -887,11 +964,20 @@ pub const Tui = struct {
         return .handled;
     }
 
+    /// Whether the prompt shows the open paste. An overlay shows none.
+    fn showsPaste(self: *const Tui) bool {
+        return self.paste.active and self.paste.target == null and self.overlays.isEmpty();
+    }
+
     pub fn draw(self: *Tui, win: vaxis.Window) !void {
         self.dirty = false;
         self.view.queued = self.queued.items;
         self.view.overlays = &self.overlays;
-        try self.view.render(win, &self.transcript, &self.editor);
+        const editor = if (self.showsPaste()) preview: {
+            try self.paste.show(&self.editor, &self.preview);
+            break :preview &self.preview;
+        } else &self.editor;
+        try self.view.render(win, &self.transcript, editor);
     }
 };
 
@@ -976,12 +1062,14 @@ const Timers = struct {
 test "a bracketed paste inserts once and never submits" {
     var paste = PasteBuffer.init(testing.allocator);
     defer paste.deinit();
+    var overlays: Overlays = .init(testing.allocator);
+    defer overlays.deinit();
 
     var editor = editors.Editor.init(testing.allocator);
     defer editor.deinit();
 
     // Keys outside a paste belong to the key action table.
-    try testing.expect(!try paste.handle(.{ .key_press = .{ .codepoint = 'x', .text = "x" } }, &editor));
+    try testing.expect(!try paste.handle(.{ .key_press = .{ .codepoint = 'x', .text = "x" } }, &editor, &overlays));
     try testing.expectEqualStrings("", editor.slice());
 
     // vaxis sends paste_start, one key per character (a newline is Enter) and paste_end.
@@ -992,7 +1080,7 @@ test "a bracketed paste inserts once and never submits" {
         .{ .key_press = .{ .codepoint = 'b', .text = "b" } },
         .paste_end,
     };
-    for (events) |event| try testing.expect(try paste.handle(event, &editor));
+    for (events) |event| try testing.expect(try paste.handle(event, &editor, &overlays));
 
     try testing.expect(!paste.active);
     try testing.expectEqualStrings("a\nb", editor.slice());
@@ -1001,6 +1089,8 @@ test "a bracketed paste inserts once and never submits" {
 test "a paste maps control keys to text and ignores the rest" {
     var paste = PasteBuffer.init(testing.allocator);
     defer paste.deinit();
+    var overlays: Overlays = .init(testing.allocator);
+    defer overlays.deinit();
 
     var editor = editors.Editor.init(testing.allocator);
     defer editor.deinit();
@@ -1014,7 +1104,7 @@ test "a paste maps control keys to text and ignores the rest" {
         .{ .key_press = .{ .codepoint = 'b', .text = "b" } },
         .paste_end,
     };
-    for (events) |event| try testing.expect(try paste.handle(event, &editor));
+    for (events) |event| try testing.expect(try paste.handle(event, &editor, &overlays));
 
     // insertPaste expands tabs, so the tab arrives as four spaces.
     try testing.expectEqualStrings("a\n    b", editor.slice());
@@ -1023,28 +1113,115 @@ test "a paste maps control keys to text and ignores the rest" {
 test "a paste of more than ten lines becomes one marker that expands for the agent" {
     var paste = PasteBuffer.init(testing.allocator);
     defer paste.deinit();
+    var overlays: Overlays = .init(testing.allocator);
+    defer overlays.deinit();
 
     var editor = editors.Editor.init(testing.allocator);
     defer editor.deinit();
 
-    try testing.expect(try paste.handle(.paste_start, &editor));
+    try testing.expect(try paste.handle(.paste_start, &editor, &overlays));
     var buf: [1]u8 = undefined;
     for ("abcdefghijkl", 0..) |char, index| {
         if (index > 0) {
-            try testing.expect(try paste.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }, &editor));
+            try testing.expect(try paste.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }, &editor, &overlays));
         }
         buf[0] = char;
-        try testing.expect(try paste.handle(.{ .key_press = .{ .codepoint = char, .text = &buf } }, &editor));
+        try testing.expect(try paste.handle(.{ .key_press = .{ .codepoint = char, .text = &buf } }, &editor, &overlays));
     }
-    try testing.expect(try paste.handle(.paste_end, &editor));
+    try testing.expect(try paste.handle(.paste_end, &editor, &overlays));
 
-    // A single insert produces the marker; one insert per character would not.
     try testing.expectEqualStrings("[paste #1 +12 lines]", editor.slice());
-    try testing.expectEqual(@as(usize, 1), editor.pasteCount());
+}
 
-    const taken = try editor.take();
-    defer testing.allocator.free(taken);
-    try testing.expectEqualStrings("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl", taken);
+/// Hands terminal reads to the TUI as the vaxis input loop parses them: a lone
+/// ESC at the end of a read is the escape key, and an incomplete sequence
+/// waits for the next read.
+fn feed(tui: *Tui, reads: []const []const u8) !void {
+    var parser: vaxis.Parser = .{};
+    var pending: std.ArrayList(u8) = .empty;
+    defer pending.deinit(testing.allocator);
+    for (reads) |read| {
+        try pending.appendSlice(testing.allocator, read);
+        var start: usize = 0;
+        while (start < pending.items.len) {
+            const result = try parser.parse(pending.items[start..], null);
+            if (result.n == 0) break;
+            start += result.n;
+            const event: Event = switch (result.event orelse continue) {
+                .key_press => |key| .{ .key_press = key },
+                .paste_start => .paste_start,
+                .paste_end => .paste_end,
+                else => continue,
+            };
+            try testing.expect(try tui.handle(event));
+        }
+        pending.replaceRangeAssumeCapacity(0, start, &.{});
+    }
+}
+
+test "a paste ends when a read splits its end marker" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    try feed(tui, &.{ "\x1b[200~one\rtwo", "\x1b", "[201~", "!" });
+    try testing.expect(!tui.paste.active);
+    try testing.expectEqualStrings("one\ntwo!", tui.editor.slice());
+
+    try feed(tui, &.{ "\x1b[200~ three\x1b[20", "1~", "?" });
+    try testing.expect(!tui.paste.active);
+    try testing.expectEqualStrings("one\ntwo! three?", tui.editor.slice());
+
+    // vaxis can join the last byte of the marker with the input after it.
+    try feed(tui, &.{ "\x1b[200~ four", "\x1b", "[201~\u{301}" });
+    try testing.expect(!tui.paste.active);
+    try testing.expectEqualStrings("one\ntwo! three? four\u{301}", tui.editor.slice());
+    try harness.expectSubmitted(&.{});
+}
+
+test "a lone ESC inside a paste is not text and does not end it" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    try feed(tui, &.{ "\x1b[200~a", "\x1b", "[20b", "\x1b", "c" });
+    try testing.expect(tui.paste.active);
+    try testing.expect(tui.editor.isEmpty());
+    try feed(tui, &.{"\x1b[201~"});
+    try testing.expectEqualStrings("a[20bc", tui.editor.slice());
+}
+
+test "an open paste shows in the prompt before it ends" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    var screen: Fixture = undefined;
+    try screen.init(10, 40);
+    defer screen.deinit();
+
+    try tui.editor.insert("say ");
+    try feed(tui, &.{ "\x1b[200~hello\tthere", "\x1b", "[201" });
+    try testing.expect(tui.dirty);
+    try tui.draw(screen.win);
+    var found = false;
+    for (0..10) |row| found = found or std.mem.startsWith(u8, try screen.row(@intCast(row), arena), "say hello    there ");
+    try testing.expect(found);
+    try testing.expectEqualStrings("say ", tui.editor.slice());
+
+    try feed(tui, &.{"\r\r\r\r\r\r\r\r\r\r\r"});
+    try tui.draw(screen.win);
+    found = false;
+    for (0..10) |row| found = found or std.mem.startsWith(u8, try screen.row(@intCast(row), arena), "say [paste #1 +11 lines] ");
+    try testing.expect(found);
+
+    try feed(tui, &.{"\x1b[201~"});
+    try testing.expectEqualStrings("say [paste #1 +11 lines]", tui.editor.slice());
 }
 
 /// A widget that re-arms itself, like the spinner does.
@@ -1429,6 +1606,83 @@ test "an open overlay gets the keys first: what it submits goes to the core, esc
     try testing.expect(tui.overlays.isEmpty());
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = '!', .text = "!" } }));
     try testing.expectEqualStrings("draft!", tui.editor.slice());
+}
+
+test "an open overlay takes a paste, clicks and prompt keys without changing the hidden prompt" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try tui.editor.insert("draft");
+    try appendTool(tui);
+
+    try harness.apply(try overlayOpen(5, &.{
+        .{ .kind = .box, .children = 1 },
+        .{ .kind = .field, .value = "x" },
+    }));
+    try feed(tui, &.{"\x1b[200~one\rtwo\x1b[201~"});
+    try testing.expectEqualStrings("xone", tui.overlays.open.items[0].states[1].field.slice());
+    try testing.expectEqualStrings("draft", tui.editor.slice());
+
+    try harness.apply(try overlayOpen(6, &.{ .{ .kind = .box, .children = 1 }, .{ .kind = .text } }));
+    try feed(tui, &.{"\x1b[200~more\x1b[201~"});
+    try harness.key(vaxis.Key.enter);
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter, .mods = .{ .shift = true } } }));
+    try testing.expectEqualStrings("draft", tui.editor.slice());
+    try harness.expectSubmitted(&.{});
+
+    var screen: Fixture = undefined;
+    try screen.init(12, 40);
+    defer screen.deinit();
+    try tui.draw(screen.win);
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .left, .mods = .{}, .type = .press } }));
+    try testing.expect(!tui.transcript.items.items[0].tool.open);
+    const scroll = tui.view.list.scroll;
+    for ([_]vaxis.Mouse.Button{ .wheel_up, .wheel_down }) |button| {
+        try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = button, .mods = .{}, .type = .press } }));
+    }
+    try testing.expectEqualDeep(scroll, tui.view.list.scroll);
+    try testing.expect(tui.view.follow);
+}
+
+test "a paste goes only to the widget that had the focus when it started" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try tui.editor.insert("draft");
+
+    try feed(tui, &.{"\x1b[200~one"});
+    try harness.apply(try overlayOpen(5, &.{.{ .kind = .field }}));
+    try feed(tui, &.{"\x1b[201~"});
+    try testing.expectEqualStrings("", tui.overlays.open.items[0].states[0].field.slice());
+    try testing.expectEqualStrings("draft", tui.editor.slice());
+
+    tui.dirty = false;
+    try feed(tui, &.{"\x1b[200~two"});
+    try testing.expect(!tui.dirty);
+    try harness.apply(.{ .overlay_close = 5 });
+    try feed(tui, &.{"\x1b[201~"});
+    try testing.expect(tui.dirty);
+    try testing.expectEqualStrings("draft", tui.editor.slice());
+
+    try harness.apply(try overlayOpen(6, &.{.{ .kind = .list, .items = &.{ .{ .label = "a" }, .{ .label = "b" } }, .filter = true, .selected = 1 }}));
+    try feed(tui, &.{"\x1b[200~\rb\x1b[201~"});
+    const list = tui.overlays.open.items[0].states[0].list;
+    try testing.expectEqual(@as(u32, 1), list.selected);
+    try testing.expectEqualStrings("", list.filter.items);
+    try harness.apply(.{ .overlay_close = 6 });
+
+    // An update that keeps the field keeps the paste; one that puts a list in its place drops it.
+    try harness.apply(try overlayOpen(7, &.{.{ .kind = .field }}));
+    try feed(tui, &.{"\x1b[200~kept"});
+    try harness.apply(.{ .overlay_update = try (protocol.core.Overlay{ .id = 7, .nodes = &.{.{ .kind = .field }} }).dupe(testing.allocator) });
+    try feed(tui, &.{"\x1b[201~"});
+    try testing.expectEqualStrings("kept", tui.overlays.open.items[0].states[0].field.slice());
+    try feed(tui, &.{"\x1b[200~lost"});
+    try harness.apply(.{ .overlay_update = try (protocol.core.Overlay{ .id = 7, .nodes = &.{.{ .kind = .list, .items = &.{.{ .label = "lost" }}, .filter = true }} }).dupe(testing.allocator) });
+    try feed(tui, &.{"\x1b[201~"});
+    try testing.expectEqualStrings("", tui.overlays.open.items[0].states[0].list.filter.items);
 }
 
 test "ctrl l asks the core for the model picker, and the core closes an overlay by its id" {

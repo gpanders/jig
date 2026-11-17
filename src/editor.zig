@@ -150,25 +150,28 @@ pub const Editor = struct {
         }
         const text = normalized.items;
         const lines = std.mem.countScalar(u8, text, '\n') + @intFromBool(!std.mem.endsWith(u8, text, "\n"));
-        if (lines <= max_paste_lines and text.len <= max_paste_chars) {
-            return self.insert(text);
-        }
-        const id = self.next_paste_id;
-        const label = if (lines > max_paste_lines)
-            try std.fmt.allocPrint(self.gpa, "[paste #{d} +{d} lines]", .{ id, lines })
-        else
-            try std.fmt.allocPrint(self.gpa, "[paste #{d} {d} chars]", .{ id, text.len });
+        const label = try self.pasteLabel(self.gpa, text.len, lines) orelse return self.insert(text);
         errdefer self.gpa.free(label);
         try self.pastes.ensureUnusedCapacity(self.gpa, 1);
         try self.text.ensureUnusedCapacity(self.gpa, label.len);
         const content = try normalized.toOwnedSlice(self.gpa);
-        self.pastes.appendAssumeCapacity(.{ .id = id, .label = label, .content = content });
+        self.pastes.appendAssumeCapacity(.{ .id = self.next_paste_id, .label = label, .content = content });
         self.text.insertSliceAssumeCapacity(self.cursor, label);
         self.cursor += label.len;
         self.next_paste_id += 1;
     }
 
-    /// Like `expand`, then clears the buffer.
+    /// The marker that the next paste of `len` normalized bytes in `lines`
+    /// lines gets, or null when the paste is inserted as text. The caller owns
+    /// the marker.
+    pub fn pasteLabel(self: *const Editor, gpa: std.mem.Allocator, len: usize, lines: usize) !?[]u8 {
+        if (lines <= max_paste_lines and len <= max_paste_chars) return null;
+        const id = self.next_paste_id;
+        if (lines > max_paste_lines) return try std.fmt.allocPrint(gpa, "[paste #{d} +{d} lines]", .{ id, lines });
+        return try std.fmt.allocPrint(gpa, "[paste #{d} {d} chars]", .{ id, len });
+    }
+
+    /// Returns the expanded text and clears the buffer. The caller owns the text.
     pub fn take(self: *Editor) ![]const u8 {
         const owned = try self.expand();
         self.clear();
