@@ -1294,8 +1294,17 @@ fn statusOf(state: State, arena: Allocator, comptime who: []const u8) widgets.St
     if (stringField(state, arena, 1, who, "thinking", false)) |name| {
         status.level = std.meta.stringToEnum(models.Level, name) orelse lua.raise(state, who ++ ".thinking: unknown level {s}", .{name});
     }
-    _ = c.lua_getfield(state, 1, "working");
-    status.working = c.lua_toboolean(state, -1) != 0;
+    switch (c.lua_getfield(state, 1, "activity")) {
+        c.LUA_TNIL => {},
+        c.LUA_TTABLE => {
+            status.activity = .{ .text = stringField(state, arena, -1, who ++ ".activity", "text", true).? };
+            if (c.lua_getfield(state, -1, "progress") != c.LUA_TNIL) {
+                status.activity.?.progress = @intCast(@min(100, countAt(state, -1, who ++ ".activity.progress")));
+            }
+            c.lua_settop(state, -2);
+        },
+        else => lua.raise(state, who ++ ".activity must be a table", .{}),
+    }
     c.lua_settop(state, -2);
     switch (c.lua_getfield(state, 1, "usage")) {
         c.LUA_TNIL => {},
@@ -1349,8 +1358,15 @@ fn pushContext(state: State, status: widgets.Status) void {
     setString(state, "model", status.model);
     if (status.level) |level| setString(state, "thinking", @tagName(level));
     setString(state, "cwd", status.cwd);
-    c.lua_pushboolean(state, @intFromBool(status.working));
-    c.lua_setfield(state, -2, "working");
+    if (status.activity) |activity| {
+        c.lua_createtable(state, 0, 2);
+        setString(state, "text", activity.text);
+        if (activity.progress) |percent| {
+            c.lua_pushinteger(state, percent);
+            c.lua_setfield(state, -2, "progress");
+        }
+        c.lua_setfield(state, -2, "activity");
+    }
     pushUsage(state, status);
     c.lua_setfield(state, -2, "usage");
     pushHints(state, status.actions);
@@ -3677,7 +3693,7 @@ fn expectSameRows(expected: []const widgets.Row, rows: []const widgets.Row) !voi
 /// Statuses that show every part of the widgets of jig.
 fn sampleStatuses() [4]widgets.Status {
     var acting = footer_status;
-    acting.working = true;
+    acting.activity = .{ .text = "Working", .progress = 45 };
     acting.actions = &.{
         .{ .name = "bash.stop", .label = "stop", .key = "alt+x" },
         .{ .name = "bash.background", .label = "run in background" },
@@ -3744,7 +3760,12 @@ test "Lua code can make the widgets of jig from what jig gives it" {
         \\  for _, action in ipairs(ctx.actions) do
         \\    if action.key then hints[#hints + 1] = action.key .. " " .. action.label end
         \\  end
-        \\  local working = ctx.working and " " .. jig.ui.spinner() .. " Working " or { "" }
+        \\  local activity = ctx.activity
+        \\  local working = { "" }
+        \\  if activity then
+        \\    local text = activity.progress and (activity.text .. " (" .. activity.progress .. "%)") or activity.text
+        \\    working = " " .. jig.ui.spinner() .. " " .. text .. " "
+        \\  end
         \\  local mine = {
         \\    top = { working, { #hints > 0 and " " .. table.concat(hints, " · ") .. " " or "" } },
         \\    bottom = {},

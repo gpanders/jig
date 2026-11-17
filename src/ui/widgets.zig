@@ -42,8 +42,8 @@ pub const Status = struct {
     context: ?Context = null,
     /// The actions of the core that can run now, in the order to show them.
     actions: []const Hint = &.{},
-    /// A run goes on.
-    working: bool = false,
+    /// What the core does, such as a run, or null when it is idle.
+    activity: ?Activity = null,
 
     pub const Context = struct {
         /// How many tokens the conversation holds.
@@ -109,6 +109,60 @@ pub fn writeTokens(writer: *std.Io.Writer, count: u64) std.Io.Writer.Error!void 
     return writer.print("{d}{c}", .{ whole, suffix });
 }
 
+/// Something that the core does while the user waits.
+pub const Activity = struct {
+    text: []const u8,
+    /// In percent, when it is known.
+    progress: ?u8 = null,
+
+    fn eql(a: ?Activity, b: ?Activity) bool {
+        const left = a orelse return b == null;
+        const right = b orelse return false;
+        return left.progress == right.progress and std.mem.eql(u8, left.text, right.text);
+    }
+};
+
+/// Which activity to show, so that a short one does not flicker: an activity
+/// shows once it lasted `delay_ms`, and stays at least `hold_ms`.
+pub const ActivityDisplay = struct {
+    shown: ?Activity = null,
+    /// When `shown` started to show, or when the activity that waits to
+    /// show started.
+    since: ?i64 = null,
+
+    pub const delay_ms = 200;
+    pub const hold_ms = 500;
+
+    /// Takes the activity at `now_ms`. Returns when to call it again, or
+    /// null when nothing waits.
+    pub fn update(self: *ActivityDisplay, now_ms: i64, wanted: ?Activity) ?i64 {
+        if (self.shown != null) {
+            if (wanted != null) {
+                self.shown = wanted;
+                return null;
+            }
+            const until = self.since.? + hold_ms;
+            if (now_ms < until) return until;
+            self.* = .{};
+            return null;
+        }
+        if (wanted == null) {
+            self.since = null;
+            return null;
+        }
+        const started = self.since orelse now_ms;
+        self.since = started;
+        if (now_ms < started + delay_ms) return started + delay_ms;
+        self.* = .{ .shown = wanted, .since = now_ms };
+        return null;
+    }
+
+    /// Whether `update` changed what shows from `before`.
+    pub fn changed(self: *const ActivityDisplay, before: ?Activity) bool {
+        return !Activity.eql(before, self.shown);
+    }
+};
+
 /// The footer of jig, in two rows. The first has the working directory. The
 /// second has the tokens and the cost of the session, such as
 /// `↑12k ↓1.2k R8.3k $0.012`, and how full the context is, such as
@@ -141,15 +195,19 @@ pub fn defaultFooter(arena: Allocator, status: Status) Allocator.Error![]const R
     return arena.dupe(Row, &.{ first, second });
 }
 
-/// The borders of the editor of jig. The top one has ` ⣶ Working ` at the
-/// left while a run goes on, the spinner animated, and at the right the key
-/// and the label of each action that has a key, such as
-/// ` alt+b run in background · esc interrupt `. The bottom one is empty.
+/// The borders of the editor of jig. The top one has the activity at the
+/// left, such as ` ⣶ Working ` or ` ⣶ Downloading (45%) `, the spinner
+/// animated, and at the right the key and the label of each action that has
+/// a key, such as ` alt+b run in background · esc interrupt `. The bottom
+/// one is empty.
 pub fn defaultEditor(arena: Allocator, status: Status) Allocator.Error![2]Row {
-    const working: content.Content = if (status.working)
-        try content.spans(arena, &.{ .{ .text = " " }, .{ .text = "", .style = .{ .spinner = true } }, .{ .text = " Working " } })
-    else
-        try content.text(arena, "");
+    const working: content.Content = if (status.activity) |activity| working: {
+        const text = if (activity.progress) |percent|
+            try std.fmt.allocPrint(arena, " {s} ({d}%) ", .{ activity.text, percent })
+        else
+            try std.fmt.allocPrint(arena, " {s} ", .{activity.text});
+        break :working try content.spans(arena, &.{ .{ .text = " " }, .{ .text = "", .style = .{ .spinner = true } }, .{ .text = text } });
+    } else try content.text(arena, "");
     var hints: std.Io.Writer.Allocating = .init(arena);
     for (status.actions) |action| {
         const key = action.key orelse continue;
@@ -270,10 +328,10 @@ fn expectEditor(top: []const []const u8, status: Status) !void {
     try testing.expectEqual(@as(usize, 0), borders[1].len);
 }
 
-test "the editor of jig shows a spinner while a run goes on, and the key and the label of each action with a key at the right" {
+test "the editor of jig shows a spinner and the activity, and the key and the label of each action with a key at the right" {
     try expectEditor(&.{ "", "" }, sample);
     var status = sample;
-    status.working = true;
+    status.activity = .{ .text = "Working" };
     status.actions = &.{
         .{ .name = "bash.stop", .label = "stop", .key = "alt+x" },
         .{ .name = "bash.background", .label = "run in background" },
@@ -286,6 +344,41 @@ test "the editor of jig shows a spinner while a run goes on, and the key and the
     const working = (try defaultEditor(arena_state.allocator(), status))[0][0];
     try testing.expectEqual(@as(usize, 3), working.len);
     try testing.expect(working[1].style.spinner and !working[0].style.spinner);
+
+    status.activity = .{ .text = "Downloading model catalog", .progress = 45 };
+    try expectEditor(&.{ "  Downloading model catalog (45%) ", " alt+x stop · esc interrupt " }, status);
+}
+
+test "an activity shows only once it lasted a moment, and stays a moment once shown" {
+    const working: Activity = .{ .text = "Working" };
+    var display: ActivityDisplay = .{};
+    try testing.expectEqual(@as(?i64, 200), display.update(0, working));
+    try testing.expectEqual(null, display.shown);
+    // It ended before it showed.
+    try testing.expectEqual(@as(?i64, null), display.update(150, null));
+    try testing.expectEqual(null, display.shown);
+
+    try testing.expectEqual(@as(?i64, 1200), display.update(1000, working));
+    try testing.expectEqual(@as(?i64, null), display.update(1200, working));
+    try testing.expectEqualStrings("Working", display.shown.?.text);
+    try testing.expectEqual(@as(?i64, 1700), display.update(1300, null));
+    try testing.expectEqualStrings("Working", display.shown.?.text);
+    // It came back while it still showed.
+    try testing.expectEqual(@as(?i64, null), display.update(1400, working));
+    try testing.expectEqual(@as(?i64, 1700), display.update(1500, null));
+    try testing.expectEqual(@as(?i64, null), display.update(1700, null));
+    try testing.expectEqual(null, display.shown);
+}
+
+test "a shown activity takes a new text or progress at once" {
+    var display: ActivityDisplay = .{};
+    _ = display.update(0, .{ .text = "Downloading", .progress = 10 });
+    _ = display.update(200, .{ .text = "Downloading", .progress = 10 });
+    try testing.expectEqual(@as(?i64, null), display.update(210, .{ .text = "Downloading", .progress = 60 }));
+    try testing.expectEqual(@as(?u8, 60), display.shown.?.progress);
+    try testing.expectEqual(@as(?i64, null), display.update(220, .{ .text = "Working" }));
+    try testing.expectEqualStrings("Working", display.shown.?.text);
+    try testing.expectEqual(null, display.shown.?.progress);
 }
 
 test "the footer of jig warns about a context that is nearly full with the role of the percent" {

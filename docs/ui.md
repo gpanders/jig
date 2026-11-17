@@ -25,7 +25,7 @@ function jig.ui.footer(ctx)
 end
 ```
 
-`ctx` has `model`, `thinking`, `cwd`, `working` (a run goes on), `usage` (as `jig.usage()` gives) and `actions` (as `jig.actions` has them). jig calls the function when one of these changes, so it must not depend on anything else.
+`ctx` has `model`, `thinking`, `cwd`, `activity` (what the core does, such as `{ text = "Working" }`, with `progress` in percent when known; nil when idle), `usage` (as `jig.usage()` gives) and `actions` (as `jig.actions` has them). jig calls the function when one of these changes, so it must not depend on anything else.
 
 ## The editor borders
 
@@ -35,7 +35,7 @@ end
 local editor = jig.ui.editor
 function jig.ui.editor(ctx)
   local borders = editor(ctx)
-  if ctx.working then borders.top[1] = " " .. jig.ui.spinner() .. " Thinking " end
+  if ctx.activity then borders.top[1] = " " .. jig.ui.spinner() .. " Busy " end
   borders.bottom = { "", " " .. ctx.model .. " " }
   return borders
 end

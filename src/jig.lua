@@ -212,7 +212,7 @@ function jig.usage() end
 ---@field model string "provider/name".
 ---@field thinking? "off"|"low"|"medium"|"high"|"max" The reasoning level. Nil for a model without reasoning.
 ---@field cwd string The working directory.
----@field working boolean A run goes on.
+---@field activity? { text: string, progress?: integer } What the core does, such as "Working" during a run, with the progress in percent when it is known. Nil when it is idle. A short activity does not show at all, and a shown one stays a moment.
 ---@field usage jig.Usage What `jig.usage` gives.
 ---@field actions jig.Action[] The actions that can run now, as `jig.actions` has them, in the order to show them: those of the running call, then `interrupt`.
 
@@ -238,8 +238,9 @@ function jig.ui.footer(ctx) end
 ---The borders of the editor, each a list of segments. A terminal fills a
 ---border with "─" and keeps one cell of it at each end; the text of a
 ---segment brings its own spaces. The editor of jig has
----`" " .. jig.ui.spinner() .. " Working "` at the left of the top border
----while a run goes on, and the keys of the actions at the right.
+---`" " .. jig.ui.spinner() .. " " .. text .. " "` at the left of the top
+---border while there is an activity, with ` (N%)` after the text when its
+---progress is known, and the keys of the actions at the right.
 ---@param ctx jig.UiContext
 ---@return jig.Borders
 function jig.ui.editor(ctx) end

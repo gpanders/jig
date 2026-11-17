@@ -97,8 +97,8 @@ pub const Agent = struct {
     /// The actions of the core that can run now. The owner writes it.
     /// Guarded by `status_lock`.
     available: []actions.Available = &.{},
-    /// A run goes on. Guarded by `status_lock`.
-    working: bool = false,
+    /// The activity that the widgets show. Guarded by `status_lock`.
+    activity: ?widgets.Activity = null,
     /// The key bindings. Must outlive the agent.
     bindings: *actions.Bindings,
     /// The bindings that the agent made itself, when none were given.
@@ -134,6 +134,8 @@ pub const Agent = struct {
         chosen,
         /// The key bindings changed.
         rebound,
+        /// The activity that shows may change now.
+        tick,
         /// `trigger` asks for an action by name. The owner owns the name.
         trigger: []const u8,
         /// The owner owns the overlay.
@@ -442,7 +444,7 @@ pub const Agent = struct {
             .trigger => |name| self.gpa.free(name),
             .overlay_open => |open| open.overlay.deinit(self.gpa),
             .overlay_update => |overlay| overlay.deinit(self.gpa),
-            .done, .stop, .chosen, .rebound, .overlay_close => {},
+            .done, .stop, .chosen, .rebound, .tick, .overlay_close => {},
         };
         var chores: [1]Chore = undefined;
         while ((self.chores.getUncancelable(self.io, &chores, 0) catch 0) == 1) switch (chores[0]) {
@@ -687,7 +689,7 @@ pub const Agent = struct {
         {
             self.status_lock.lockUncancelable(self.io);
             defer self.status_lock.unlock(self.io);
-            status.working = self.working;
+            status.activity = self.activity;
         }
         if (self.widgets.footer(arena, status)) |rows| try self.postWidget(widgets.footer, rows);
         if (self.widgets.editor(arena, status)) |borders| try self.postWidget(widgets.editor, &borders);
@@ -1064,6 +1066,9 @@ const Owner = struct {
     waiting_for_user: bool = false,
     /// The events that wait for the next prompt of the user.
     held: std.ArrayList(provider.Event) = .empty,
+    display: widgets.ActivityDisplay = .{},
+    /// Sends `tick` when the activity that shows may change.
+    timer: ?std.Io.Future(void) = null,
 
     const OpenOverlay = struct { id: u32, handler: Agent.OverlayHandler };
 
@@ -1106,6 +1111,7 @@ const Owner = struct {
                     self.sendBindings();
                     agent.repaint();
                 },
+                .tick => self.showActivity(),
                 .trigger => |name| {
                     defer agent.gpa.free(name);
                     _ = self.runAction(name);
@@ -1125,8 +1131,45 @@ const Owner = struct {
             }
         }
         self.forgetCall();
+        if (self.timer) |*timer| timer.cancel(agent.io);
         for (self.held.items) |event| event.deinit(agent.gpa);
         self.held.deinit(agent.gpa);
+    }
+
+    /// Shows what the core does now, after the delays of `ActivityDisplay`.
+    fn showActivity(self: *Owner) void {
+        const agent = self.agent;
+        const wanted: ?widgets.Activity = if (self.running) .{ .text = "Working" } else null;
+        const now = std.Io.Clock.awake.now(agent.io).toMilliseconds();
+        const before = self.display.shown;
+        const next = self.display.update(now, wanted);
+        if (self.display.changed(before)) {
+            {
+                agent.status_lock.lockUncancelable(agent.io);
+                defer agent.status_lock.unlock(agent.io);
+                agent.activity = self.display.shown;
+            }
+            agent.repaint();
+        }
+        if (self.timer) |*timer| timer.cancel(agent.io);
+        self.timer = null;
+        const at = next orelse return;
+        self.timer = agent.io.concurrent(tickAfter, .{ agent, at - now }) catch {
+            // Without a timer, nothing would show or hide it later.
+            self.display = .{ .shown = wanted, .since = now };
+            {
+                agent.status_lock.lockUncancelable(agent.io);
+                defer agent.status_lock.unlock(agent.io);
+                agent.activity = wanted;
+            }
+            agent.repaint();
+            return;
+        };
+    }
+
+    fn tickAfter(agent: *Agent, delay_ms: i64) void {
+        agent.io.sleep(.fromMilliseconds(delay_ms), .awake) catch return;
+        agent.events.putOne(agent.io, .tick) catch {};
     }
 
     /// Follows which call runs from what the runner tells the UI, so that an
@@ -1219,15 +1262,13 @@ const Owner = struct {
         const agent = self.agent;
         var buffer: [16]actions.Available = undefined;
         const now = self.availableNow(&buffer);
-        const same = sameActions(now, agent.available) and agent.working == self.running;
-        if (same) return;
+        if (sameActions(now, agent.available)) return;
         const copy = copyActions(agent.gpa, now) catch return;
         {
             agent.status_lock.lockUncancelable(agent.io);
             defer agent.status_lock.unlock(agent.io);
             freeActions(agent.gpa, agent.available);
             agent.available = copy;
-            agent.working = self.running;
         }
         self.sendActions();
         agent.repaint();
@@ -1619,6 +1660,7 @@ const Owner = struct {
         self.agent.prompts.putOneUncancelable(self.agent.io, .{ .prompt = prompt, .events = events }) catch unreachable;
         self.running = true;
         self.publish();
+        self.showActivity();
     }
 
     fn submit(self: *Owner, id: protocol.RequestId, prompt: []const u8) void {
@@ -1642,6 +1684,7 @@ const Owner = struct {
 
     fn finish(self: *Owner) void {
         self.running = false;
+        defer self.showActivity();
         defer self.publish();
         if (self.agent.abort.isSet()) {
             self.returnQueued();
@@ -1828,9 +1871,9 @@ fn noEditor(_: ?*anyopaque, _: std.mem.Allocator, _: widgets.Status) ?[2]widgets
     return null;
 }
 
-/// A top border of one segment that tells whether a run goes on.
+/// A top border of one segment that tells the activity.
 fn statusEditor(_: ?*anyopaque, arena: std.mem.Allocator, status: widgets.Status) ?[2]widgets.Row {
-    const segment = tools.content.text(arena, if (status.working) "working" else "idle") catch return null;
+    const segment = tools.content.text(arena, if (status.activity) |activity| activity.text else "idle") catch return null;
     return .{ arena.dupe(tools.content.Content, &.{segment}) catch return null, &.{} };
 }
 
@@ -1869,7 +1912,7 @@ fn expectWidget(log: *EventLog, name: []const u8, text: []const u8) !void {
     }
 }
 
-test "the editor borders know whether a run goes on, and are told to the next UI that attaches" {
+test "the editor borders show the activity of a run, and are told to the next UI that attaches" {
     var options = testOptions(&.{});
     options.widgets = .{ .footerFn = noFooter, .editorFn = statusEditor };
     var harness: Harness = undefined;
@@ -1878,7 +1921,7 @@ test "the editor borders know whether a run goes on, and are told to the next UI
     harness.log.skip = null;
 
     try harness.submit("go");
-    try expectWidget(&harness.log, widgets.editor, "working");
+    try expectWidget(&harness.log, widgets.editor, "Working");
     try testing.expect(harness.agent.trigger("interrupt"));
     try expectWidget(&harness.log, widgets.editor, "idle");
 
