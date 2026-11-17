@@ -17,7 +17,6 @@ tree) to the `workspace.library` of the Lua language server.
 | [tools/strict_bash.lua](tools/strict_bash.lua) | Replacing a built-in tool and running it through `ctx.previous`. |
 | [hooks/guard.lua](hooks/guard.lua) | A `tool_call` hook that refuses some commands and tells the model why. |
 | [hooks/redact.lua](hooks/redact.lua) | A `tool_result` hook that changes what the model reads. |
-| [hooks/project_rules.lua](hooks/project_rules.lua) | A `before_request` hook that adds to the system prompt. |
 | [hooks/timing.lua](hooks/timing.lua) | Two hooks that share state, and `jig.notify`. |
 
 Lua in your config runs with your rights, outside the sandbox. A tool that

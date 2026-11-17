@@ -3880,13 +3880,9 @@ test "the examples load, and their tools and hooks do what they show" {
     try testing.expect(std.mem.indexOf(u8, leaked.text, "sk-abc") == null);
     try testing.expect(std.mem.indexOf(u8, leaked.text, "[redacted]") != null);
 
-    // A hook that adds to the system prompt of each request.
-    const messages = [_]provider.Message{.{ .user = "hi" }};
-    const prompt = made.beforeRequest(arena, .{ .system = "system.", .messages = &messages }, null);
-    try testing.expect(std.mem.startsWith(u8, prompt.system, "system."));
-    try testing.expect(prompt.system.len > "system.".len);
-
     // A hook that tells the user how long a prompt took.
+    const messages = [_]provider.Message{.{ .user = "hi" }};
+    _ = made.beforeRequest(arena, .{ .system = "system.", .messages = &messages }, null);
     made.runEnd(t.host.sink);
     try testing.expect(std.mem.startsWith(u8, t.lastNotice(), "the prompt took "));
     // A footer with the cache hit rate between the usage and the model.

@@ -26,7 +26,7 @@ Doc comments are comments on public interfaces (functions, APIs, types, etc). Do
 
 ## Docs
 
-Ensure docs are kept up to date with source changes. Reviews should include documentation reviews that check for stale or out of date content, as well as style reviewers that check for verbosity, opportunities for simplification, and correctness of examples.
+Ensure docs and examples are kept up to date with source changes. Reviews should include documentation reviews that check for stale or out of date content, as well as style reviewers that check for verbosity, opportunities for simplification, and correctness of examples.
 
 ## Zig
 

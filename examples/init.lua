@@ -11,5 +11,4 @@ require("tools.strict_bash")
 
 require("hooks.guard")
 require("hooks.redact")
-require("hooks.project_rules")
 require("hooks.timing")
