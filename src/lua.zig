@@ -295,7 +295,11 @@ pub const Encoder = struct {
                 }
                 try self.json.write(number);
             },
-            c.LUA_TSTRING => try self.json.write(string(state, index).?),
+            c.LUA_TSTRING => {
+                const text = string(state, index).?;
+                if (!std.unicode.utf8ValidateSlice(text)) return self.fail("a string that is not UTF-8 has no JSON form");
+                try self.json.write(text);
+            },
             c.LUA_TLIGHTUSERDATA => if (c.lua_touserdata(state, index) == null) {
                 try self.json.write(null);
             } else {
@@ -328,7 +332,15 @@ pub const Encoder = struct {
                         c.lua_settop(state, -3);
                         return self.fail("a key of an object must be a string");
                     }
-                    try self.json.objectField(string(state, -2).?);
+                    const key = string(state, -2).?;
+                    if (!std.unicode.utf8ValidateSlice(key)) {
+                        c.lua_settop(state, -3);
+                        return self.fail("a key that is not UTF-8 has no JSON form");
+                    }
+                    self.json.objectField(key) catch |err| {
+                        c.lua_settop(state, -3);
+                        return err;
+                    };
                     const field = self.value(state, c.lua_gettop(state), depth + 1);
                     c.lua_settop(state, -2);
                     field catch |err| {
@@ -469,6 +481,8 @@ test "Lua values become JSON: an empty table is an object, and a table with a fi
     try testing.expectEqualStrings("null", try encoded(vm, arena, "nil"));
     try testing.expectEqualStrings("-3", try encoded(vm, arena, "-3"));
     try testing.expectEqualStrings("error: a key of an object must be a string", try encoded(vm, arena, "{[2] = 'x'}"));
+    try testing.expectEqualStrings("error: a string that is not UTF-8 has no JSON form", try encoded(vm, arena, "'\\255'"));
+    try testing.expectEqualStrings("error: a key that is not UTF-8 has no JSON form", try encoded(vm, arena, "{['\\255'] = 1}"));
     try testing.expectEqualStrings("error: a number that is not finite has no JSON form", try encoded(vm, arena, "{1/0}"));
     try testing.expectEqualStrings("error: a function, a thread or a userdata has no JSON form", try encoded(vm, arena, "{f = print}"));
     try vm.run("loop = {} loop.self = loop", "=test");
