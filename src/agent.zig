@@ -430,10 +430,17 @@ pub const Agent = struct {
     /// Tells the agent that something happened, from any task. The model
     /// hears it as an event: at once when the agent is idle, before its next
     /// request when a run goes on, and with the next prompt after the user
-    /// interrupted. Copies `source` and `text`.
+    /// interrupted. Copies `source` and `text`, with U+FFFD in place of
+    /// bytes that are not UTF-8.
     pub fn raise(self: *Agent, source: []const u8, text: []const u8) void {
-        const event = (provider.Event{ .source = source, .text = text }).dupe(self.gpa) catch return;
+        const event = self.textEvent(source, text) catch return;
         self.events.putOneUncancelable(self.io, .{ .wake = event }) catch event.deinit(self.gpa);
+    }
+
+    fn textEvent(self: *Agent, source: []const u8, text: []const u8) !provider.Event {
+        const clean_source = try std.fmt.allocPrint(self.gpa, "{f}", .{std.unicode.fmtUtf8(source)});
+        errdefer self.gpa.free(clean_source);
+        return .{ .source = clean_source, .text = try std.fmt.allocPrint(self.gpa, "{f}", .{std.unicode.fmtUtf8(text)}) };
     }
 
     fn jobEnded(ctx: *anyopaque, _: u32, text: []const u8) void {
@@ -4147,6 +4154,41 @@ test "stopping the agent during a run ends the run" {
     harness.agent.stop();
     try harness.log.waitFor(.agent_end, 1);
     try testing.expectEqual(Notice.Kind.interrupted, harness.log.events.items[4].notice.kind);
+}
+
+test "an event with bytes that are not UTF-8 reaches the user, the provider and the session file as text" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var journal: sessions.Journal = undefined;
+    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    defer journal.close();
+    var options = testOptions(&.{});
+    options.journal = &journal;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{.{ .text = &.{"seen"} }}, options);
+    defer harness.deinit();
+
+    harness.agent.raise("ba\xffsh", "job \xff ended \xe2\x82");
+    try harness.log.waitFor(.agent_end, 1);
+    harness.agent.stop();
+
+    const shown = harness.log.events.items[0].event;
+    try testing.expectEqualStrings("ba\u{FFFD}sh", shown.source);
+    try testing.expectEqualStrings("job \u{FFFD} ended \u{FFFD}", shown.text);
+    const body = try @import("providers/http.zig").bodyOf(@import("providers/chat_completions.zig"), arena, .{
+        .system = "system",
+        .messages = harness.request(0).messages,
+        .tools = &.{},
+        .model = &test_model,
+    });
+    const sent = body.get("messages").?.array.items;
+    try testing.expectEqualStrings("<event source=\"ba\u{FFFD}sh\">job \u{FFFD} ended \u{FFFD}</event>", sent[sent.len - 1].object.get("content").?.string);
+    const text = try tmp.dir.readFileAlloc(testing.io, session_id ++ ".jsonl", arena, .limited(1 << 20));
+    const file = try sessions.read(arena, text, (&test_model)[0..1]);
+    try testing.expectEqualStrings("job \u{FFFD} ended \u{FFFD}", file.path[0].event.text);
 }
 
 fn eventTag(message: Message) ?[]const u8 {

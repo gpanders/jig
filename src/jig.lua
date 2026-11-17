@@ -371,14 +371,14 @@ function jig.ui.spinner() end
 ---@type table<string, jig.Action|table<string, jig.Action>>
 jig.actions = {}
 
----Binds a key, as in Rex: modifiers and one key joined by "+", such as
+---Binds a key: modifiers and one key joined by "+", such as
 ---"ctrl+shift+r", "alt+b" or "esc", in any case and order. A key can have
 ---many bindings: the newest one whose action can run now handles it, and a
 ---key that none handles goes to the editor.
 ---
 ---The action is the name of an action of the UI ("submit", "newline",
 ---"clear_prompt", "quit", "page_up", "page_down", "toggle_expanded",
----"toggle_thinking", "cycle_model", "cycle_level", "restart"), of the core
+---"toggle_thinking", "cycle_model", "cycle_level", "pick_model", "restart"), of the core
 ---("interrupt"), or of a tool ("bash.stop", "bash.background"); or a
 ---function, which gets `args` and always handles its key.
 ---@param key string

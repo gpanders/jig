@@ -3,6 +3,7 @@
 //! directory.
 
 const std = @import("std");
+const content = @import("ui/content.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -10,7 +11,8 @@ const Io = std.Io;
 /// The names that jig looks for without an `init.lua`.
 pub const default_names = [_][]const u8{"AGENTS.md"};
 
-/// The most of one file that the prompt holds.
+/// The most bytes of one file that the prompt holds, counted before
+/// invalid UTF-8 becomes U+FFFD.
 pub const max_bytes = 256 * 1024;
 
 pub const File = struct {
@@ -23,6 +25,7 @@ pub const File = struct {
 /// The context files of a session in `cwd`: those in `config_dir` first,
 /// then those of each directory from the root down to `cwd`. In each
 /// directory the files keep the order of `names`. A file is in the list once.
+/// Bytes that are not UTF-8 become U+FFFD.
 pub fn find(io: Io, arena: Allocator, config_dir: ?[]const u8, cwd: []const u8, names: []const []const u8) Allocator.Error![]const File {
     var files: std.ArrayList(File) = .empty;
     var dirs: std.ArrayList([]const u8) = .empty;
@@ -55,11 +58,18 @@ pub fn find(io: Io, arena: Allocator, config_dir: ?[]const u8, cwd: []const u8, 
         defer file.close(io);
         const stat = file.stat(io) catch continue;
         if (stat.kind != .file) continue;
-        const buffer = try arena.alloc(u8, @min(stat.size, max_bytes));
-        const length = file.readPositionalAll(io, buffer, 0) catch continue;
-        try files.append(arena, .{ .path = path, .text = buffer[0..length], .cut = stat.size > max_bytes });
+        const buffer = try arena.alloc(u8, @min(stat.size, max_bytes + 1));
+        var length = file.readPositionalAll(io, buffer, 0) catch continue;
+        const cut = length > max_bytes;
+        if (cut) length = content.cut(buffer[0..length], max_bytes);
+        try files.append(arena, .{ .path = try utf8(arena, path), .text = try utf8(arena, buffer[0..length]), .cut = cut });
     };
     return files.items;
+}
+
+fn utf8(arena: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
+    if (std.unicode.utf8ValidateSlice(bytes)) return bytes;
+    return std.fmt.allocPrint(arena, "{f}", .{std.unicode.fmtUtf8(bytes)});
 }
 
 /// The section of the system prompt that holds `files`, or "" without any.
@@ -144,6 +154,31 @@ test "a file is read once when the working directory is below the config directo
     const cut = files[files.len - 1];
     try testing.expect(cut.cut);
     try testing.expectEqual(max_bytes, cut.text.len);
+}
+
+test "a context file is UTF-8 text, also when it holds other bytes or is cut inside a character" {
+    var tree: Tree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const arena = tree.arena_state.allocator();
+    try tree.write("config/AGENTS.md", "a\xffb");
+    const large = try arena.alloc(u8, max_bytes + 10);
+    @memset(large, 'x');
+    @memcpy(large[max_bytes - 1 ..][0..3], "\u{20AC}");
+    try tree.write("config/sub/AGENTS.md", large);
+
+    const files = try find(testing.io, arena, try tree.path("config"), try tree.path("config/sub"), &.{"AGENTS.md"});
+    try testing.expectEqualStrings("a\u{FFFD}b", files[0].text);
+    const cut = files[files.len - 1];
+    try testing.expect(cut.cut);
+    try testing.expectEqual(max_bytes - 1, cut.text.len);
+    try testing.expect(std.unicode.utf8ValidateSlice(cut.text));
+
+    large[max_bytes - 1] = 'x';
+    large[max_bytes] = 0x80;
+    try tree.write("config/sub/AGENTS.md", large);
+    const stray = try find(testing.io, arena, try tree.path("config"), try tree.path("config/sub"), &.{"AGENTS.md"});
+    try testing.expectEqual(max_bytes, stray[stray.len - 1].text.len);
 }
 
 test "the section holds each file under its path, and is empty without files" {

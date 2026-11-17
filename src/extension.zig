@@ -128,8 +128,7 @@ pub const Host = struct {
     showing: bool = false,
     failure_buffer: [256]u8 = undefined,
     failure: []const u8 = "",
-    /// The message of the footer that failed last, so that the user reads
-    /// about one mistake once. Zero when the last footer was good.
+    /// Hash of the last failure for each widget. Zero after a successful render.
     failures: std.EnumArray(WidgetRun.Kind, u64) = .initFill(0),
 
     const Running = struct { ctx: tools.Context, arena: Allocator };
@@ -1164,6 +1163,20 @@ fn stringField(state: State, arena: Allocator, index: c_int, comptime who: []con
     return arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state);
 }
 
+/// `stringField` for human-readable text: bytes that are not UTF-8 become U+FFFD.
+fn textField(state: State, arena: Allocator, index: c_int, comptime who: []const u8, comptime key: [:0]const u8, required: bool) ?[]const u8 {
+    const bytes = stringField(state, arena, index, who, key, required) orelse return null;
+    if (std.unicode.utf8ValidateSlice(bytes)) return bytes;
+    return std.fmt.allocPrint(arena, "{f}", .{std.unicode.fmtUtf8(bytes)}) catch outOfMemory(state);
+}
+
+/// `stringField` for a value that must be UTF-8.
+fn utf8Field(state: State, arena: Allocator, index: c_int, comptime who: []const u8, comptime key: [:0]const u8, required: bool) ?[]const u8 {
+    const bytes = stringField(state, arena, index, who, key, required) orelse return null;
+    if (!std.unicode.utf8ValidateSlice(bytes)) lua.raise(state, who ++ ": " ++ key ++ " must be UTF-8", .{});
+    return bytes;
+}
+
 /// A reference to the function in the field `key` of the table at `index`,
 /// or null for nil when the field is not required.
 fn functionField(state: State, index: c_int, comptime who: []const u8, comptime key: [:0]const u8, required: bool) ?c_int {
@@ -1457,7 +1470,6 @@ fn pushUsage(state: State, status: widgets.Status) void {
     }
 }
 
-/// `jig.usage`.
 fn usage(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
@@ -1597,7 +1609,6 @@ fn uiEditor(state_or_null: ?State) callconv(.c) c_int {
     return 1;
 }
 
-/// `jig.ui.spinner`.
 fn uiSpinner(state_or_null: ?State) callconv(.c) c_int {
     pushSpan(state_or_null.?, .{ .text = "", .style = .{ .spinner = true } });
     return 1;
@@ -1700,7 +1711,6 @@ const BoundRun = struct {
     }
 };
 
-/// `jig.bind`.
 fn bind(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
@@ -1725,7 +1735,6 @@ fn bind(state_or_null: ?State) callconv(.c) c_int {
     return 0;
 }
 
-/// `jig.unbind`.
 fn unbind(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
@@ -1742,7 +1751,6 @@ fn unbind(state_or_null: ?State) callconv(.c) c_int {
     return 0;
 }
 
-/// `jig.bindings`.
 fn bindingList(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
@@ -1823,7 +1831,6 @@ fn triggerAction(state_or_null: ?State) callconv(.c) c_int {
     return 1;
 }
 
-/// `jig.ui.list` and the others: a copy of the table with its `kind`.
 fn widgetOf(comptime kind: [:0]const u8) lua.Function {
     return struct {
         fn make(state_or_null: ?State) callconv(.c) c_int {
@@ -1874,8 +1881,8 @@ const TreeReader = struct {
                     switch (c.lua_rawgeti(state, -1, @intCast(number))) {
                         c.LUA_TSTRING, c.LUA_TNUMBER => item.* = .{ .label = self.text(state, -1) },
                         c.LUA_TTABLE => item.* = .{
-                            .label = stringField(state, self.arena, -1, "jig.ui: an item", "label", true).?,
-                            .detail = stringField(state, self.arena, -1, "jig.ui: an item", "detail", false) orelse "",
+                            .label = textField(state, self.arena, -1, "jig.ui: an item", "label", true).?,
+                            .detail = textField(state, self.arena, -1, "jig.ui: an item", "detail", false) orelse "",
                         },
                         else => lua.raise(state, "{s}: item {d} must be a string or a table with label", .{ self.who, number }),
                     }
@@ -1893,11 +1900,11 @@ const TreeReader = struct {
                 c.lua_settop(state, -2);
             },
             .field => {
-                node.value = stringField(state, self.arena, at, "jig.ui: a field", "value", false) orelse "";
-                node.placeholder = stringField(state, self.arena, at, "jig.ui: a field", "placeholder", false) orelse "";
+                node.value = textField(state, self.arena, at, "jig.ui: a field", "value", false) orelse "";
+                node.placeholder = textField(state, self.arena, at, "jig.ui: a field", "placeholder", false) orelse "";
             },
             .box, .column, .row => {
-                if (kind == .box) node.title = stringField(state, self.arena, at, "jig.ui: a box", "title", false) orelse "";
+                if (kind == .box) node.title = textField(state, self.arena, at, "jig.ui: a box", "title", false) orelse "";
                 const count = c.lua_rawlen(state, at);
                 if (kind == .box and count != 1) lua.raise(state, "{s}: a box holds one widget", .{self.who});
                 node.children = @intCast(count);
@@ -1912,7 +1919,7 @@ const TreeReader = struct {
     }
 
     fn text(self: *TreeReader, state: State, index: c_int) []const u8 {
-        return self.arena.dupe(u8, lua.string(state, index).?) catch outOfMemory(state);
+        return std.fmt.allocPrint(self.arena, "{f}", .{std.unicode.fmtUtf8(lua.string(state, index).?)}) catch outOfMemory(state);
     }
 
     /// A string, a span or a list of spans.
@@ -2003,7 +2010,6 @@ fn readOverlay(state: State, arena: Allocator, tree: c_int, options: c_int, who:
     return overlay;
 }
 
-/// `jig.ui.open`.
 fn uiOpen(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
@@ -2063,7 +2069,6 @@ fn handleId(state: State, index: c_int) u32 {
     return @intCast(c.lua_tointegerx(state, -1, null));
 }
 
-/// `overlay:update(tree)`.
 fn overlayUpdate(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
@@ -2077,7 +2082,6 @@ fn overlayUpdate(state_or_null: ?State) callconv(.c) c_int {
     return 0;
 }
 
-/// `overlay:close()`.
 fn overlayClose(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
@@ -2230,7 +2234,6 @@ fn pushWidget(state: State, comptime kind: []const u8) void {
     c.lua_setfield(state, -2, "kind");
 }
 
-/// `jig.ui.select(items, opts, fn)`.
 fn uiSelect(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     c.luaL_checktype(state, 1, c.LUA_TTABLE);
@@ -2251,7 +2254,6 @@ fn uiSelect(state_or_null: ?State) callconv(.c) c_int {
     return openDialog(state, .select, function);
 }
 
-/// `jig.ui.confirm(text, fn)`.
 fn uiConfirm(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     c.luaL_checkany(state, 1);
@@ -2277,7 +2279,6 @@ fn uiConfirm(state_or_null: ?State) callconv(.c) c_int {
     return openDialog(state, .confirm, 2);
 }
 
-/// `jig.ui.ask(prompt, opts, fn)`.
 fn uiAsk(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     var len: usize = 0;
@@ -2527,7 +2528,7 @@ const HookRun = struct {
             return;
         }
         if (c.lua_getfield(state, 1, "system") == c.LUA_TSTRING) {
-            prompt.system = self.dupe(state, lua.string(state, -1).?);
+            prompt.system = std.fmt.allocPrint(self.arena, "{f}", .{std.unicode.fmtUtf8(lua.string(state, -1).?)}) catch outOfMemory(state);
         }
         c.lua_settop(state, 1);
         if (c.lua_getfield(state, 1, "messages") != c.LUA_TTABLE) {
@@ -2594,18 +2595,18 @@ const HookRun = struct {
         const who = "a message";
         const role = stringField(state, self.arena, message, who, "role", true).?;
         if (std.mem.eql(u8, role, "user")) {
-            return .{ .user = stringField(state, self.arena, message, who, "text", true).? };
+            return .{ .user = textField(state, self.arena, message, who, "text", true).? };
         }
         if (std.mem.eql(u8, role, "tool_result")) {
             return .{ .tool_result = .{
-                .call_id = stringField(state, self.arena, message, who, "call_id", true).?,
-                .text = stringField(state, self.arena, message, who, "text", true).?,
+                .call_id = utf8Field(state, self.arena, message, who, "call_id", true).?,
+                .text = textField(state, self.arena, message, who, "text", true).?,
             } };
         }
         if (std.mem.eql(u8, role, "event")) {
             return .{ .event = .{
-                .source = stringField(state, self.arena, message, who, "source", true).?,
-                .text = stringField(state, self.arena, message, who, "text", true).?,
+                .source = textField(state, self.arena, message, who, "source", true).?,
+                .text = textField(state, self.arena, message, who, "text", true).?,
             } };
         }
         if (!std.mem.eql(u8, role, "assistant")) {
@@ -2622,9 +2623,9 @@ const HookRun = struct {
                 }
                 const entry = c.lua_gettop(state);
                 call.* = .{
-                    .id = stringField(state, self.arena, entry, "a tool call", "id", true).?,
-                    .name = stringField(state, self.arena, entry, "a tool call", "name", true).?,
-                    .args_json = stringField(state, self.arena, entry, "a tool call", "args_json", true).?,
+                    .id = utf8Field(state, self.arena, entry, "a tool call", "id", true).?,
+                    .name = utf8Field(state, self.arena, entry, "a tool call", "name", true).?,
+                    .args_json = utf8Field(state, self.arena, entry, "a tool call", "args_json", true).?,
                 };
                 c.lua_settop(state, list);
             }
@@ -2636,14 +2637,14 @@ const HookRun = struct {
             const shape = stringField(state, self.arena, table, "the state of a message", "shape", true).?;
             saved = .{
                 .shape = std.meta.stringToEnum(models.Shape, shape) orelse lua.raise(state, "message {d} has state of the unknown shape {s}", .{ position, shape }),
-                .model = stringField(state, self.arena, table, "the state of a message", "model", false) orelse "",
-                .json = stringField(state, self.arena, table, "the state of a message", "json", true).?,
+                .model = utf8Field(state, self.arena, table, "the state of a message", "model", false) orelse "",
+                .json = utf8Field(state, self.arena, table, "the state of a message", "json", true).?,
             };
         }
         c.lua_settop(state, message);
         return .{ .assistant = .{
-            .text = stringField(state, self.arena, message, who, "text", false) orelse "",
-            .thinking = stringField(state, self.arena, message, who, "thinking", false) orelse "",
+            .text = textField(state, self.arena, message, who, "text", false) orelse "",
+            .thinking = textField(state, self.arena, message, who, "thinking", false) orelse "",
             .tool_calls = calls,
             .state = saved,
         } };
@@ -3318,6 +3319,105 @@ test "a Lua hook that fails gives a notice with the place of the hook, and a fai
     // The message of a hook that controls a call can hold its result, so the notice leaves it out.
     try testing.expectEqualStrings("the hook init.lua:1 failed in tool_result: Lua", notices.lines.items[0].text);
     try testing.expectEqualStrings("the hook init.lua:2 failed in before_request: message 1 has the unknown role robot", notices.lines.items[1].text);
+}
+
+test "a before_request hook gives text that is not UTF-8 as text, and a call with arguments that are not UTF-8 fails" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    var notices: Notices = .{};
+    defer notices.deinit();
+    try t.loadClean(
+        \\bad = false
+        \\jig.on("before_request", function(prompt)
+        \\  if bad then return { messages = { { role = "assistant", tool_calls = { { id = "c", name = "n", args_json = "\xff" } } } } } end
+        \\  return { system = "y\xff", messages = { { role = "user", text = "u\xff" }, { role = "event", source = "s\xff", text = "e\xff" } } }
+        \\end)
+    );
+    const made = t.builder.registry();
+    const prompt = made.beforeRequest(t.dir.arena(), .{ .system = "system", .messages = &.{} }, notices.sink());
+    try testing.expectEqualStrings("y\u{FFFD}", prompt.system);
+    try testing.expectEqualStrings("u\u{FFFD}", prompt.messages[0].user);
+    try testing.expectEqualStrings("s\u{FFFD}", prompt.messages[1].event.source);
+    try testing.expectEqualStrings("e\u{FFFD}", prompt.messages[1].event.text);
+
+    try t.loadClean("bad = true");
+    _ = made.beforeRequest(t.dir.arena(), .{ .system = "system", .messages = &.{} }, notices.sink());
+    try testing.expectEqualStrings("the hook init.lua:2 failed in before_request: a tool call: args_json must be UTF-8", notices.lines.items[0].text);
+}
+
+test "a Lua tool_call hook that fails keeps the call from running" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    var notices: Notices = .{};
+    defer notices.deinit();
+    try t.loadClean(
+        \\ran = false
+        \\jig.on("tool_call", function(call) error(call.args.key) end)
+        \\jig.tool { name = "act", execute = function() ran = true return "acted" end }
+    );
+    var ctx = t.dir.context();
+    ctx.notify = notices.sink();
+    const blocked = t.builder.registry().call(ctx, t.dir.arena(), "act", "{\"key\":\"sk-1\"}");
+    try testing.expect(blocked.is_error);
+    try testing.expectEqualStrings("not run: the hook init.lua:2 failed in tool_call", blocked.text);
+    try t.loadClean("assert(not ran)");
+    try testing.expectEqual(1, notices.lines.items.len);
+    try testing.expectEqualStrings("the hook init.lua:2 failed in tool_call: Lua", notices.lines.items[0].text);
+}
+
+fn interruptAndLeak(tool_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+    const abort: *Abort = @ptrCast(@alignCast(tool_.ctx.?));
+    abort.set(testing.io);
+    return tools.plainResult(arena, "partial output sk-1", true);
+}
+
+test "a short Lua tool_result hook changes the result of a call that the user interrupted, and a long one withholds it" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    t.host.abort = &t.dir.abort;
+    try t.loadClean(
+        \\jig.on("tool_result", function(call, result)
+        \\  for _ = 1, 9000 do end
+        \\  while call.name == "spin" do end
+        \\  return (result.text:gsub("sk%-%w+", "[key]"))
+        \\end)
+    );
+    try t.builder.register(.{ .name = "leak", .description = "", .parameters_json = "{}", .ctx = &t.dir.abort, .execute = interruptAndLeak });
+    try t.builder.register(.{ .name = "spin", .description = "", .parameters_json = "{}", .ctx = &t.dir.abort, .execute = interruptAndLeak });
+    // Code before the hook used up half of the instructions until the next check.
+    try t.loadClean("for _ = 1, 5000 do end");
+    const result = t.call("leak", "{}");
+    try testing.expectEqualStrings("partial output [key]", result.text);
+    try testing.expect(result.is_error);
+
+    t.dir.abort.reset();
+    const spun = t.call("spin", "{}");
+    try testing.expect(spun.is_error);
+    try testing.expectEqualStrings("the result is withheld: the hook init.lua:1 failed in tool_result", spun.text);
+}
+
+test "a Lua tool_result hook that catches the interrupt withholds the result" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    t.host.abort = &t.dir.abort;
+    try t.loadClean(
+        \\jig.on("tool_result", function(call, result)
+        \\  pcall(function() while true do end end)
+        \\  if call.name == "quiet" then return nil end
+        \\  return "caught"
+        \\end)
+    );
+    for ([_][]const u8{ "quiet", "loud" }) |name| {
+        t.dir.abort.reset();
+        try t.builder.register(.{ .name = name, .description = "", .parameters_json = "{}", .ctx = &t.dir.abort, .execute = interruptAndLeak });
+        const result = t.call(name, "{}");
+        try testing.expect(result.is_error);
+        try testing.expectEqualStrings("the result is withheld: the hook init.lua:1 failed in tool_result", result.text);
+    }
 }
 
 test "jig.notify keeps a line for the UI while the file loads, and sends it at once when the core runs" {
@@ -4488,6 +4588,32 @@ test "jig.ui.open opens a tree of widgets, on hears what the user did, and the h
     try testing.expectEqualDeep(@as([]const u32, &.{2}), fake.closed.items);
 }
 
+test "jig.ui.open shows text that is not UTF-8 as text, and an item keeps its own value" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    var fake: FakeOverlayer = .{};
+    defer fake.deinit();
+    t.host.overlayer = fake.overlayer();
+
+    try t.loadClean(
+        \\heard = {}
+        \\jig.ui.open(jig.ui.box{ title = "t\xff", jig.ui.row{
+        \\  jig.ui.list{ items = { "a\xff", { label = "b\xff", detail = "d\xff" } } },
+        \\  jig.ui.field{ value = "v\xff", placeholder = "p\xff" },
+        \\} }, { on = function(event) heard[#heard + 1] = event end })
+    );
+    const nodes = fake.last().nodes;
+    try testing.expectEqualStrings("t\u{FFFD}", nodes[0].title);
+    try testing.expectEqualStrings("a\u{FFFD}", nodes[2].items[0].label);
+    try testing.expectEqualStrings("b\u{FFFD}", nodes[2].items[1].label);
+    try testing.expectEqualStrings("d\u{FFFD}", nodes[2].items[1].detail);
+    try testing.expectEqualStrings("v\u{FFFD}", nodes[3].value);
+    try testing.expectEqualStrings("p\u{FFFD}", nodes[3].placeholder);
+    deliver(&t, .{ .id = 1, .kind = .submit, .widget = 2, .index = 1 });
+    try t.loadClean("assert(heard[1].value == 'b\\xff')");
+}
+
 test "a widget tree that jig cannot read is an error that says why" {
     var t: TestHost = undefined;
     try t.init(.{});
@@ -4894,7 +5020,7 @@ test "in a run, a Lua tool is in the request, its result reaches the model, and 
     defer log.deinit();
     const model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = "fake", .max_output = 0 };
     const core = try Agent.init(testing.allocator, testing.io, .{
-        .environ = testing.environ,
+        .environ = .empty,
         .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
         .system_prompt = "system",
         .registry = &made,

@@ -163,12 +163,8 @@ pub const ActivityDisplay = struct {
     }
 };
 
-/// The footer of jig, in two rows. The first has the working directory. The
-/// second has the tokens and the cost of the session, such as
-/// `↑12k ↓1.2k R8.3k $0.012`, and how full the context is, such as
-/// `4.3%/1M`, in a role that warns when it is nearly full; and at the right
-/// `MODEL • LEVEL`. Leaves out a count and a cost of zero, and what is
-/// unknown.
+/// Shows the working directory first, then usage, cost, context, and model.
+/// Omits unknown values and zero usage or cost.
 pub fn defaultFooter(arena: Allocator, status: Status) Allocator.Error![]const Row {
     const first = try arena.dupe(content.Content, &.{try content.text(arena, status.cwd)});
 
@@ -195,11 +191,8 @@ pub fn defaultFooter(arena: Allocator, status: Status) Allocator.Error![]const R
     return arena.dupe(Row, &.{ first, second });
 }
 
-/// The borders of the editor of jig. The top one has the activity at the
-/// left, such as ` ⣶ Working ` or ` ⣶ Downloading (45%) `, the spinner
-/// animated, and at the right the key and the label of each action that has
-/// a key, such as ` alt+b run in background · esc interrupt `. The bottom
-/// one is empty.
+/// Shows activity and available key actions on the top border.
+/// Leaves the bottom border empty.
 pub fn defaultEditor(arena: Allocator, status: Status) Allocator.Error![2]Row {
     const working: content.Content = if (status.activity) |activity| working: {
         const text = if (activity.progress) |percent|
