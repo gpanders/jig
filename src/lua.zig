@@ -33,6 +33,9 @@ pub const Vm = struct {
     used: usize = 0,
     /// Lua code stops with an error soon after this is set.
     abort: ?*const Abort = null,
+    /// Lua code got the error of `abort`. It can catch that error, so this
+    /// stays set until the caller resets it.
+    interrupted: bool = false,
 
     /// A VM with the standard libraries, without the loading of C modules.
     /// Code that needs more than `limit` bytes gets a Lua error.
@@ -103,6 +106,7 @@ pub const Vm = struct {
     fn checkAbort(state: ?State, _: [*c]c.lua_Debug) callconv(.c) void {
         const self = of(state.?);
         if (self.abort) |abort| if (abort.isSet()) {
+            self.interrupted = true;
             _ = c.luaL_error(state, "interrupted");
         };
     }

@@ -493,6 +493,7 @@ pub fn main(init: std.process.Init) !void {
         });
         try lua_host.setSettings(defaults);
         try lua_host.loadSource(source, "@init.lua");
+        lua_host.freezeRegistration();
         settings = try lua_host.readSettings(arena, defaults);
     }
     const registry = builder.registry();

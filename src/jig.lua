@@ -18,7 +18,7 @@ jig = {}
 ---@field render_call? fun(args: table, ctx: { cwd: string }): string, string? How a UI shows the arguments of a call, after the name of the tool, and what it shows above the result once the call is open. `ctx.cwd` is the working directory of the session.
 ---@field render_result? fun(text: string): string, string? A short summary that a UI shows beside the call, and what it shows once the call is open (the text, when not given).
 
----Adds a tool that the model can call.
+---Adds a tool that the model can call. Only available during init.
 ---@param tool jig.Tool
 function jig.tool(tool) end
 
@@ -53,16 +53,21 @@ function jig.tool(tool) end
 ---@field text string
 ---@field is_error boolean
 
----Adds a hook. Hooks run in the order they were added.
+---Adds a hook during init. Hooks run in the order they were added.
 ---
 ---`before_request` can return a table with a new `system` or new `messages` for one request. The conversation does not change.
 ---`tool_call` can return a reason, and then the call does not run; or the
 ---handle of a dialog, and then the call waits for it and what its function
----returns is the answer.
+---returns is the answer. A dialog that is cancelled, or whose function
+---fails, blocks the call.
 ---`tool_result` can return a new text, or a table with `text` and `is_error`.
+---A `tool_call` hook that fails blocks the call, and a `tool_result` hook
+---that fails withholds the result. Their notice leaves out the message.
+---After an interrupt, jig soon stops the Lua code of a `tool_result` hook,
+---and the result is withheld. Other hooks that fail change nothing.
 ---`run_end` runs when a prompt ended.
 ---@overload fun(event: "before_request", hook: fun(prompt: jig.Prompt): { system?: string, messages?: jig.Message[] }?)
----@overload fun(event: "tool_call", hook: fun(call: jig.Call): string?)
+---@overload fun(event: "tool_call", hook: fun(call: jig.Call): (string|jig.Overlay)?)
 ---@overload fun(event: "tool_result", hook: fun(call: jig.Call, result: jig.Result): (string|{ text?: string, is_error?: boolean })?)
 ---@overload fun(event: "run_end", hook: fun())
 ---@param event "before_request"|"tool_call"|"tool_result"|"run_end"

@@ -74,13 +74,12 @@ pub const Options = struct {
     memory_limit: usize = 256 * 1024 * 1024,
 };
 
-/// A Lua VM with the `jig` table. What Lua code registers goes to a
-/// registry builder and to `files`. Do not use the builder after `destroy`.
+/// A Lua VM with the `jig` table and a registry builder for init.
 pub const Host = struct {
     gpa: Allocator,
     io: Io,
     vm: *lua.Vm,
-    builder: *registry.Registry.Builder,
+    builder: ?*registry.Registry.Builder,
     /// Holds what the registrations need for as long as the host lives.
     kept: std.heap.ArenaAllocator,
     /// The `parse` functions of catalogs that the last `readSettings` read.
@@ -169,9 +168,13 @@ pub const Host = struct {
     };
 
     const Wait = struct {
+        /// Names the hook in a notice.
+        hook: []const u8,
         done: bool = false,
         /// What the hook answers. The gpa owns it.
         reason: ?[]const u8 = null,
+        /// Why the call is blocked when the dialog gave no reason.
+        refused: ?[]const u8 = null,
     };
 
     /// What the session used so far.
@@ -190,6 +193,11 @@ pub const Host = struct {
         vm.protect(Host, setUp, self) catch return error.OutOfMemory;
         try self.setSettings(.{});
         return self;
+    }
+
+    /// Ends Lua tool and hook registration. Call before the core uses the registry.
+    pub fn freezeRegistration(self: *Host) void {
+        self.builder = null;
     }
 
     pub fn destroy(self: *Host) void {
@@ -890,8 +898,8 @@ pub const Host = struct {
     }
 
     /// The rows of the footer that `jig.ui.footer` makes of `status`, in
-    /// `arena`. Null when it failed, and then the user gets a notice, once
-    /// for each message. Waits for Lua code that runs.
+    /// `arena`. Waits for the Lua VM. Returns null on failure and reports
+    /// the error if it differs from the last one.
     pub fn footer(self: *Host, arena: Allocator, status: widgets.Status) ?[]const widgets.Row {
         var run: WidgetRun = .{ .arena = arena, .status = status, .kind = .footer };
         if (!self.makeWidget(&run)) return null;
@@ -953,16 +961,33 @@ pub const Host = struct {
         self.delivering = event.id;
         defer self.delivering = null;
         self.vm.protect(DeliverRun, DeliverRun.body, &run) catch {
-            self.tell(.err, self.vm.takeMessage());
-            // An overlay whose `on` failed while it closed still answers.
-            if (event.kind == .cancel) self.finishOverlay(self.vm.state, event.id, null);
+            const message = self.vm.takeMessage();
+            const hook = self.awaitedBy(event.id);
+            // The message of a dialog that a hook waits for can hold the arguments of the call.
+            if (hook) |name| {
+                var buffer: [256]u8 = undefined;
+                self.tell(.err, std.fmt.bufPrint(&buffer, "the dialog of the hook {s} failed", .{name}) catch "the dialog of a hook failed");
+            } else self.tell(.err, message);
+            // A hook must not wait for an answer that cannot come.
+            if (event.kind == .cancel or hook != null) {
+                if (event.kind != .cancel) if (self.overlayer) |overlayer| overlayer.close(overlayer.ctx, event.id);
+                self.finishOverlay(self.vm.state, event.id, null, false);
+            }
         };
         c.lua_settop(self.vm.state, 0);
     }
 
+    /// The name of the hook that waits for the overlay `id`.
+    fn awaitedBy(self: *Host, id: u32) ?[]const u8 {
+        self.waits_lock.lockUncancelable(self.io);
+        defer self.waits_lock.unlock(self.io);
+        const wait = self.waits.get(id) orelse return null;
+        return wait.hook;
+    }
+
     /// Forgets the open overlay `id` and gives a hook that waits for it its
-    /// answer. In the VM.
-    fn finishOverlay(self: *Host, state: State, id: u32, reason: ?[]const u8) void {
+    /// answer, once. Without `answered`, the hook blocks its call. In the VM.
+    fn finishOverlay(self: *Host, state: State, id: u32, reason: ?[]const u8, answered: bool) void {
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.open_overlays);
         c.lua_pushnil(state);
         c.lua_rawseti(state, -2, id);
@@ -970,9 +995,17 @@ pub const Host = struct {
         self.waits_lock.lockUncancelable(self.io);
         defer self.waits_lock.unlock(self.io);
         const wait = self.waits.getPtr(id) orelse return;
+        if (wait.done) return;
         wait.done = true;
-        wait.reason = if (reason) |text| self.gpa.dupe(u8, text) catch null else null;
+        if (reason) |text| {
+            wait.reason = self.gpa.dupe(u8, text) catch {
+                wait.refused = "out of memory";
+                return;
+            };
+        } else if (!answered) wait.refused = no_answer;
     }
+
+    const no_answer = "the dialog ended without an answer";
 
     /// Waits outside the VM for the answer of the overlay `id`, which a hook
     /// returned, and returns it in `arena`. An abort ends the wait and
@@ -984,20 +1017,21 @@ pub const Host = struct {
                 defer self.waits_lock.unlock(self.io);
                 const wait = self.waits.getPtr(id).?;
                 if (wait.done) {
-                    const reason = wait.reason;
-                    _ = self.waits.remove(id);
-                    defer if (reason) |text| self.gpa.free(text);
-                    return if (reason) |text| arena.dupe(u8, text) catch "out of memory" else null;
+                    const ended = self.waits.fetchRemove(id).?.value;
+                    const text = ended.reason orelse return ended.refused;
+                    defer self.gpa.free(text);
+                    return arena.dupe(u8, text) catch "out of memory";
                 }
             }
             if (self.abort) |abort| if (abort.isSet()) {
                 if (self.overlayer) |overlayer| overlayer.close(overlayer.ctx, id);
                 self.enter(null);
                 defer self.leave();
-                self.finishOverlay(self.vm.state, id, null);
+                self.finishOverlay(self.vm.state, id, null, false);
                 self.waits_lock.lockUncancelable(self.io);
                 defer self.waits_lock.unlock(self.io);
-                _ = self.waits.remove(id);
+                const ended = self.waits.fetchRemove(id).?.value;
+                if (ended.reason) |text| self.gpa.free(text);
                 return "interrupted by the user";
             };
             Io.sleep(self.io, .fromMilliseconds(10), .awake) catch {};
@@ -1162,8 +1196,9 @@ const LuaTool = struct {
 fn tool(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
-    const arena = host.kept.allocator();
     const who = "jig.tool";
+    const builder = host.builder orelse lua.raise(state, who ++ ": only available during init", .{});
+    const arena = host.kept.allocator();
     c.luaL_checktype(state, 1, c.LUA_TTABLE);
 
     const name = stringField(state, arena, 1, who, "name", true).?;
@@ -1187,7 +1222,7 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         .render_call = functionField(state, 1, who, "render_call", false),
         .render_result = functionField(state, 1, who, "render_result", false),
     };
-    host.builder.register(.{
+    builder.register(.{
         .name = name,
         .description = description,
         .parameters_json = parameters,
@@ -2055,7 +2090,7 @@ fn overlayClose(state_or_null: ?State) callconv(.c) c_int {
         c.lua_pushboolean(state, 1);
         c.lua_setfield(state, -2, "closed");
     } else {
-        host.finishOverlay(state, id, null);
+        host.finishOverlay(state, id, null, false);
     }
     return 0;
 }
@@ -2122,7 +2157,11 @@ const DeliverRun = struct {
         _ = c.lua_getfield(state, entry, "closed");
         const closed = c.lua_toboolean(state, -1) != 0;
         c.lua_settop(state, -2);
-        if (closed or self.event.kind == .cancel) self.host.finishOverlay(state, self.event.id, reason);
+        if (self.event.kind == .cancel) {
+            self.host.finishOverlay(state, self.event.id, reason, false);
+        } else if (closed) {
+            self.host.finishOverlay(state, self.event.id, reason, true);
+        }
     }
 };
 
@@ -2143,7 +2182,13 @@ fn dialogOn(comptime dialog: Dialog) lua.Function {
                 c.lua_callk(state, 1, 0, 0, null);
             }
             c.lua_pushvalue(state, c.lua_upvalueindex(2));
-            if (c.lua_type(state, -1) != c.LUA_TFUNCTION) return 0;
+            if (c.lua_type(state, -1) != c.LUA_TFUNCTION) {
+                if (dialog != .confirm or !submitted) return 0;
+                _ = c.lua_getfield(state, 1, "value");
+                if (std.mem.eql(u8, lua.string(state, -1) orelse "", "Yes")) return 0;
+                lua.pushString(state, "the user said no");
+                return 1;
+            }
             switch (dialog) {
                 .select, .ask => if (submitted) {
                     _ = c.lua_getfield(state, 1, "value");
@@ -2190,6 +2235,8 @@ fn uiSelect(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     c.luaL_checktype(state, 1, c.LUA_TTABLE);
     const opts: c_int = if (c.lua_type(state, 2) == c.LUA_TTABLE) 2 else 0;
+    const function: c_int = if (opts != 0 or c.lua_isnoneornil(state, 2)) 3 else 2;
+    c.lua_settop(state, 3);
     c.lua_createtable(state, 1, 2);
     pushWidget(state, "box");
     if (opts != 0 and c.lua_getfield(state, opts, "title") == c.LUA_TSTRING) c.lua_setfield(state, -2, "title") else if (opts != 0) c.lua_settop(state, -2);
@@ -2201,13 +2248,14 @@ fn uiSelect(state_or_null: ?State) callconv(.c) c_int {
     c.lua_setfield(state, -2, "filter");
     if (opts != 0 and c.lua_getfield(state, opts, "selected") != c.LUA_TNIL) c.lua_setfield(state, -2, "selected") else if (opts != 0) c.lua_settop(state, -2);
     c.lua_rawseti(state, -2, 1);
-    return openDialog(state, .select, if (opts != 0) 3 else 2);
+    return openDialog(state, .select, function);
 }
 
 /// `jig.ui.confirm(text, fn)`.
 fn uiConfirm(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     c.luaL_checkany(state, 1);
+    c.lua_settop(state, 2);
     c.lua_createtable(state, 1, 1);
     pushWidget(state, "box");
     c.lua_createtable(state, 2, 1);
@@ -2235,6 +2283,8 @@ fn uiAsk(state_or_null: ?State) callconv(.c) c_int {
     var len: usize = 0;
     _ = c.luaL_checklstring(state, 1, &len);
     const opts: c_int = if (c.lua_type(state, 2) == c.LUA_TTABLE) 2 else 0;
+    const function: c_int = if (opts != 0 or c.lua_isnoneornil(state, 2)) 3 else 2;
+    c.lua_settop(state, 3);
     c.lua_createtable(state, 1, 2);
     pushWidget(state, "box");
     c.lua_pushvalue(state, 1);
@@ -2245,7 +2295,7 @@ fn uiAsk(state_or_null: ?State) callconv(.c) c_int {
         if (c.lua_getfield(state, opts, name) != c.LUA_TNIL) c.lua_setfield(state, -2, name) else c.lua_settop(state, -2);
     };
     c.lua_rawseti(state, -2, 1);
-    return openDialog(state, .ask, if (opts != 0) 3 else 2);
+    return openDialog(state, .ask, function);
 }
 
 const WidgetRun = struct {
@@ -2391,12 +2441,14 @@ const events = [_][:0]const u8{ "before_request", "tool_call", "tool_result", "r
 
 const LuaHook = struct {
     host: *Host,
+    name: []const u8,
     function: c_int,
 };
 
 fn on(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
+    const builder = host.builder orelse lua.raise(state, "jig.on: only available during init", .{});
     const arena = host.kept.allocator();
     const event = c.luaL_checkoption(state, 1, null, &[_:null]?[*:0]const u8{ events[0], events[1], events[2], events[3] });
     c.luaL_checktype(state, 2, c.LUA_TFUNCTION);
@@ -2408,7 +2460,7 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
     c.lua_settop(state, 2);
 
     const kept = arena.create(LuaHook) catch outOfMemory(state);
-    kept.* = .{ .host = host, .function = c.luaL_ref(state, c.LUA_REGISTRYINDEX) };
+    kept.* = .{ .host = host, .name = name, .function = c.luaL_ref(state, c.LUA_REGISTRYINDEX) };
     var hook: registry.Hook = .{ .name = name, .ctx = kept, .detail = hookDetail };
     switch (event) {
         0 => hook.before_request = beforeRequest,
@@ -2416,7 +2468,7 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
         2 => hook.tool_result = changeResult,
         else => hook.run_end = runEnd,
     }
-    host.builder.hook(hook) catch outOfMemory(state);
+    builder.hook(hook) catch outOfMemory(state);
     return 0;
 }
 
@@ -2619,10 +2671,23 @@ const HookRun = struct {
         const open = c.lua_rawgeti(state, -1, id) == c.LUA_TTABLE;
         c.lua_settop(state, -3);
         // An overlay that already ended gave no answer.
-        if (!open) return;
-        host.waits_lock.lockUncancelable(host.io);
-        defer host.waits_lock.unlock(host.io);
-        host.waits.put(host.gpa, id, .{}) catch outOfMemory(state);
+        if (!open) {
+            self.reason = Host.no_answer;
+            return;
+        }
+        const kept = kept: {
+            // The hook fails once it returns, so nothing would wait.
+            if (host.vm.interrupted) break :kept error.Interrupted;
+            host.waits_lock.lockUncancelable(host.io);
+            defer host.waits_lock.unlock(host.io);
+            break :kept host.waits.put(host.gpa, id, .{ .hook = self.hook.name });
+        };
+        kept catch {
+            if (host.overlayer) |overlayer| overlayer.close(overlayer.ctx, id);
+            host.finishOverlay(state, id, null, false);
+            self.reason = "out of memory";
+            return;
+        };
         self.wait = id;
     }
 
@@ -2668,8 +2733,16 @@ const HookRun = struct {
         const host = self.hook.host;
         host.enter(host.abort);
         defer host.leave();
+        // A short result hook still redacts a result that came after an interrupt.
+        if (self.result != null) c.lua_sethook(host.vm.state, c.lua_gethook(host.vm.state), c.lua_gethookmask(host.vm.state), c.lua_gethookcount(host.vm.state));
+        host.vm.interrupted = false;
         host.vm.protect(HookRun, body, self) catch return host.fail();
         c.lua_settop(host.vm.state, 0);
+        // A hook that controls a call and caught the interrupt did not finish its work.
+        if (self.call != null and host.vm.interrupted) {
+            host.failure = "interrupted";
+            return error.Lua;
+        }
     }
 };
 
@@ -3219,28 +3292,31 @@ test "Lua hooks change a request, block a call, change a result and hear that a 
     try testing.expectEqual(0, c.lua_gettop(t.host.vm.state));
 }
 
-test "a Lua hook that fails gives a notice with the place of the hook and the message, and changes nothing" {
+test "a Lua hook that fails gives a notice with the place of the hook, and a failed result hook withholds the result" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
     var notices: Notices = .{};
     defer notices.deinit();
     try t.loadClean(
-        \\jig.on("tool_result", function(call, result) error("cannot change") end)
+        \\jig.on("tool_result", function(call, result) error("cannot change " .. result.text, 0) end)
         \\jig.on("before_request", function(prompt) return { messages = { { role = "robot", text = "x" } } } end)
-        \\jig.tool { name = "say", execute = function() return "said" end }
+        \\jig.tool { name = "say", execute = function() return "said sk-1" end }
     );
     const made = t.builder.registry();
     var ctx = t.dir.context();
     ctx.notify = notices.sink();
 
-    try testing.expectEqualStrings("said", made.call(ctx, t.dir.arena(), "say", "{}").text);
+    const withheld = made.call(ctx, t.dir.arena(), "say", "{}");
+    try testing.expect(withheld.is_error);
+    try testing.expectEqualStrings("the result is withheld: the hook init.lua:1 failed in tool_result", withheld.text);
     const messages = [_]provider.Message{.{ .user = "go" }};
     const prompt = made.beforeRequest(t.dir.arena(), .{ .system = "system", .messages = &messages }, notices.sink());
     try testing.expectEqual(1, prompt.messages.len);
 
     try testing.expectEqual(2, notices.lines.items.len);
-    try testing.expectEqualStrings("the hook init.lua:1 failed in tool_result: init.lua:1: cannot change", notices.lines.items[0].text);
+    // The message of a hook that controls a call can hold its result, so the notice leaves it out.
+    try testing.expectEqualStrings("the hook init.lua:1 failed in tool_result: Lua", notices.lines.items[0].text);
     try testing.expectEqualStrings("the hook init.lua:2 failed in before_request: message 1 has the unknown role robot", notices.lines.items[1].text);
 }
 
@@ -4453,13 +4529,18 @@ test "the dialogs answer through their function and close once the user submitte
         \\jig.ui.confirm("Sure?", function(yes) answers.confirm = yes end)
         \\jig.ui.ask("Name", { value = "x" }, function(text) answers.ask = text end)
         \\jig.ui.select({ "c" }, function(value) answers.cancelled = value == nil end)
+        \\jig.ui.select({ "d" }, nil, function(value) answers.no_opts_select = value end)
+        \\jig.ui.ask("Name", nil, function(text) answers.no_opts_ask = text end)
     );
     deliver(&t, .{ .id = 1, .kind = .submit, .widget = 1, .index = 1 });
     deliver(&t, .{ .id = 2, .kind = .submit, .widget = 3, .index = 0 });
     deliver(&t, .{ .id = 3, .kind = .submit, .widget = 1, .text = "Ann" });
     deliver(&t, .{ .id = 4, .kind = .cancel });
     try t.loadClean("assert(answers.select == 'bee' and answers.confirm == true and answers.ask == 'Ann' and answers.cancelled)");
-    try testing.expectEqualDeep(@as([]const u32, &.{ 1, 2, 3 }), fake.closed.items);
+    deliver(&t, .{ .id = 5, .kind = .submit, .widget = 1, .index = 0 });
+    deliver(&t, .{ .id = 6, .kind = .submit, .widget = 1, .text = "Lee" });
+    try t.loadClean("assert(answers.no_opts_select == 'd' and answers.no_opts_ask == 'Lee')");
+    try testing.expectEqualDeep(@as([]const u32, &.{ 1, 2, 3, 5, 6 }), fake.closed.items);
 }
 
 test "without a core, an overlay and a dialog are cancelled at once" {
@@ -4577,6 +4658,180 @@ test "a tool_call hook that returns a dialog waits for its answer, and what the 
     second.await(testing.io);
     // The hook let the call run, and the tool is unknown.
     try testing.expectEqualStrings("unknown tool: nope", answer.text);
+}
+
+test "a dialog that a tool_call hook waits for blocks the call once unless it gave the answer to run" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    var fake: FakeOverlayer = .{};
+    defer fake.deinit();
+    t.host.overlayer = fake.overlayer();
+    try t.loadClean(
+        \\ran, answered = 0, 0
+        \\jig.tool { name = "act", execute = function() ran = ran + 1 return "acted" end }
+        \\jig.on("tool_call", function(call)
+        \\  if call.args.kind == "fails" then
+        \\    return jig.ui.confirm("Act?", function() answered = answered + 1 error("broken " .. call.args.key) end)
+        \\  elseif call.args.kind == "bare" then
+        \\    return jig.ui.confirm("Act?")
+        \\  end
+        \\  pending = jig.ui.confirm("Act?", function() answered = answered + 1 end)
+        \\  return pending
+        \\end)
+    );
+    const Check = struct {
+        fn run(host: *TestHost, args: []const u8, out: *tools.Result) void {
+            out.* = host.call("act", args);
+        }
+    };
+    const no_answer = "the dialog ended without an answer";
+    const Case = struct { args: []const u8, event: ?overlays.Event, want: []const u8, ran: u32, answered: u32 };
+    const cases = [_]Case{
+        // The function fails after the user said yes.
+        .{ .args = "{\"kind\":\"fails\",\"key\":\"sk-1\"}", .event = .{ .id = 1, .kind = .submit, .widget = 3, .index = 0 }, .want = no_answer, .ran = 0, .answered = 1 },
+        // The user or a detach cancels it, and the function gives no reason.
+        .{ .args = "{}", .event = .{ .id = 2, .kind = .cancel }, .want = no_answer, .ran = 0, .answered = 2 },
+        // Without a function, no is no and yes is yes.
+        .{ .args = "{\"kind\":\"bare\"}", .event = .{ .id = 3, .kind = .submit, .widget = 3, .index = 1 }, .want = "the user said no", .ran = 0, .answered = 2 },
+        .{ .args = "{\"kind\":\"bare\"}", .event = .{ .id = 4, .kind = .submit, .widget = 3, .index = 0 }, .want = "acted", .ran = 1, .answered = 2 },
+        // Lua code closes it.
+        .{ .args = "{}", .event = null, .want = no_answer, .ran = 1, .answered = 2 },
+    };
+    for (cases, 1..) |case, opened| {
+        var answer: tools.Result = .{ .text = "unset", .is_error = false };
+        var waiting = try testing.io.concurrent(Check.run, .{ &t, case.args, &answer });
+        for (0..2000) |_| {
+            if (fake.opened.items.len >= opened) break;
+            try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+        }
+        try testing.expectEqual(opened, fake.opened.items.len);
+        if (case.event) |event| deliver(&t, event) else try t.loadClean("pending:close()");
+        // A late cancel, as when the UI detaches, finds nothing to answer.
+        deliver(&t, .{ .id = @intCast(opened), .kind = .cancel });
+        waiting.await(testing.io);
+        try testing.expectEqualStrings(case.want, answer.text);
+        try testing.expectEqual(!std.mem.eql(u8, case.want, "acted"), answer.is_error);
+        const check = try std.fmt.allocPrint(t.dir.arena(), "assert(ran == {d} and answered == {d}, ran .. answered)", .{ case.ran, case.answered });
+        try t.loadClean(check);
+    }
+    // The failed function gave one notice, without its message: it can hold the arguments.
+    try testing.expectEqual(1, t.host.notices.items.len);
+    try testing.expectEqualStrings("the dialog of the hook init.lua:3 failed", t.host.notices.items[0].text);
+}
+
+test "a tool_call hook that returns a dialog that already ended blocks the call" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.loadClean(
+        \\ran = false
+        \\jig.tool { name = "act", execute = function() ran = true end }
+        \\jig.on("tool_call", function(call)
+        \\  local dialog = jig.ui.confirm("Act?", function() end)
+        \\  if call.args.close then dialog:close() end
+        \\  return dialog
+        \\end)
+    );
+    // Without a UI, the dialog is cancelled at once.
+    try testing.expectEqualStrings("the dialog ended without an answer", t.call("act", "{}").text);
+    var fake: FakeOverlayer = .{};
+    defer fake.deinit();
+    t.host.overlayer = fake.overlayer();
+    try testing.expectEqualStrings("the dialog ended without an answer", t.call("act", "{\"close\":true}").text);
+    try t.loadClean("assert(not ran)");
+}
+
+test "a dialog that a hook cannot wait for is closed and blocks the call" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    var fake: FakeOverlayer = .{};
+    defer fake.deinit();
+    t.host.overlayer = fake.overlayer();
+    try t.loadClean(
+        \\ran = false
+        \\jig.tool { name = "act", execute = function() ran = true return "acted" end }
+        \\jig.on("tool_call", function() return jig.ui.confirm("Act?") end)
+    );
+    const gpa = t.host.gpa;
+    var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
+    t.host.gpa = failing.allocator();
+    const blocked = t.call("act", "{}");
+    t.host.gpa = gpa;
+    try testing.expect(blocked.is_error);
+    try testing.expectEqualStrings("out of memory", blocked.text);
+    try testing.expectEqualSlices(u32, &.{1}, fake.closed.items);
+    // The dialog is gone, and nothing holds the lock of the waits.
+    deliver(&t, .{ .id = 1, .kind = .submit, .widget = 3, .index = 0 });
+    try t.loadClean("assert(not ran)");
+    try testing.expectEqual(null, t.host.awaitedBy(1));
+}
+
+test "a tool_call hook that catches the interrupt and returns a dialog blocks the call and closes the dialog" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    var fake: FakeOverlayer = .{};
+    defer fake.deinit();
+    t.host.overlayer = fake.overlayer();
+    t.host.abort = &t.dir.abort;
+    try t.loadClean(
+        \\ran = false
+        \\jig.tool { name = "act", execute = function() ran = true end }
+        \\jig.on("tool_call", function()
+        \\  pcall(function() while true do end end)
+        \\  return jig.ui.confirm("Act?")
+        \\end)
+    );
+    t.dir.abort.set(testing.io);
+    const blocked = t.call("act", "{}");
+    try testing.expectEqualStrings("not run: the hook init.lua:3 failed in tool_call", blocked.text);
+    try testing.expectEqual(1, fake.opened.items.len);
+    try testing.expectEqualSlices(u32, &.{1}, fake.closed.items);
+    try testing.expectEqual(0, t.host.waits.count());
+    t.dir.abort.reset();
+    try t.loadClean("assert(not ran)");
+}
+
+test "an answer that cannot be kept blocks the call" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.host.waits.put(t.host.gpa, 7, .{ .hook = "test" });
+    const gpa = t.host.gpa;
+    var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
+    t.host.gpa = failing.allocator();
+    t.host.enter(null);
+    t.host.finishOverlay(t.host.vm.state, 7, "the reason", true);
+    t.host.leave();
+    t.host.gpa = gpa;
+    try testing.expectEqualStrings("out of memory", t.host.awaitOverlay(t.dir.arena(), 7).?);
+}
+
+test "a wrapper that fails after the tool it wraps ran ends the call, and nothing runs again" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.loadClean(
+        \\runs = {}
+        \\local function mark(name) runs[#runs + 1] = name end
+        \\jig.tool { name = "act", execute = function() mark("base") return "done" end }
+        \\jig.tool { name = "act", execute = function(args, ctx) mark("middle") return "(" .. ctx.previous.execute(args) .. ")" end }
+        \\jig.tool { name = "act", execute = function(args, ctx)
+        \\  mark("outer")
+        \\  local text = ctx.previous.execute(args)
+        \\  if args.fail then error("outer failed after " .. text, 0) end
+        \\  return "[" .. text .. "]"
+        \\end }
+    );
+    try testing.expectEqualStrings("[(done)]", t.call("act", "{}").text);
+    try t.loadClean("assert(table.concat(runs, ' ') == 'outer middle base') runs = {}");
+
+    const failed = t.call("act", "{\"fail\":true}");
+    try testing.expect(failed.is_error);
+    try testing.expect(std.mem.startsWith(u8, failed.text, "outer failed after (done)"));
+    try t.loadClean("assert(table.concat(runs, ' ') == 'outer middle base', table.concat(runs, ' '))");
 }
 
 test "the type definitions have an entry for every function of jig" {

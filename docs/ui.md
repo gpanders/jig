@@ -57,7 +57,7 @@ jig.ui.ask("Branch name", { value = "fix-" }, function(text) end)
 
 Esc cancels a dialog, and the function gets nil (`false` for `confirm`). With no UI, a dialog is cancelled at once.
 
-A `tool_call` hook can return a dialog. The call waits for the answer, and what the function returns is the hook's answer. See [Tools and hooks](tools-and-hooks.md).
+A `tool_call` hook can return a dialog. The call waits for the answer, and what the function returns is the hook's answer. A cancelled dialog blocks the call. See [Tools and hooks](tools-and-hooks.md).
 
 ## Your own overlay
 

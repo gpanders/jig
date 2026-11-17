@@ -1,5 +1,7 @@
 # Tools and hooks
 
+Add tools and hooks in `init.lua` and the modules it loads. To change them, restart jig.
+
 ## A tool
 
 ```lua
@@ -79,15 +81,17 @@ jig.tool {
 ```lua
 -- Refuse a command before it runs. A string you return is why.
 jig.on("tool_call", function(call)
-  if call.name == "bash" and call.args.command:find("git push") then
+  local command = call.name == "bash" and call.args and call.args.command
+  if type(command) == "string" and command:find("git push", 1, true) then
     return "pushing is for the user"
   end
 end)
 
 -- Ask before every write.
 jig.on("tool_call", function(call)
-  if call.name ~= "write" then return end
-  return jig.ui.confirm("Write " .. call.args.path .. "?", function(yes)
+  local path = call.name == "write" and call.args and call.args.path
+  if type(path) ~= "string" then return end
+  return jig.ui.confirm("Write " .. path .. "?", function(yes)
     if not yes then return "the user said no" end
   end)
 end)
@@ -108,7 +112,7 @@ jig.on("run_end", function()
 end)
 ```
 
-Hooks run in the order you add them. A hook that fails shows a notice and changes nothing.
+Hooks run in the order you add them. A hook that fails shows a notice. A failed `tool_call` hook blocks the call, and a failed `tool_result` hook withholds the result. Other hooks that fail change nothing. A dialog that a `tool_call` hook returns blocks the call when the user cancels it.
 
 ## Show a line to the user
 

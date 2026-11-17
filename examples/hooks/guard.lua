@@ -12,7 +12,8 @@ local refused = {
 
 jig.on("tool_call", function(call)
   if call.name ~= "bash" or not call.args then return nil end
-  local command = call.args.command or ""
+  local command = call.args.command
+  if type(command) ~= "string" then return nil end
   for _, rule in ipairs(refused) do
     if command:find(rule.pattern) then
       return "refused by a hook: " .. rule.why

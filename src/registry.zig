@@ -15,8 +15,11 @@ pub const Call = struct { name: []const u8, args_json: []const u8 };
 pub const Prompt = struct { system: []const u8, messages: []const provider.Message };
 
 /// Code that watches or changes what a run does. Each function is optional.
-/// A function that returns an error gives a notice, and the run goes on as
-/// if the hook did not have that function.
+/// A function that returns an error gives a notice, which for `tool_call`
+/// and `tool_result` leaves out the `detail`. A failed `tool_call`
+/// blocks the call, and a failed `tool_result` withholds the result. For
+/// the other functions, the run goes on as if the hook did not have that
+/// function.
 pub const Hook = struct {
     /// Names the hook in a notice.
     name: []const u8,
@@ -64,12 +67,14 @@ pub const Registry = struct {
             const check = hook.tool_call orelse continue;
             const reason = check(hook.ctx, arena, made) catch |err| {
                 failed(ctx.notify, hook, "tool_call", err);
-                continue;
+                return tools.fail(arena, "not run: the hook {s} failed in tool_call", .{hook.name});
             };
             if (reason) |text| {
                 return tools.plainResult(arena, text, true);
             }
         }
+        // The user can interrupt while a hook waits for an answer.
+        if (ctx.abort.isSet()) return tools.plainResult(arena, "not run: aborted by user", true);
         var result = if (self.find(name)) |tool|
             tool.execute(tool, ctx, arena, args_json)
         else
@@ -81,6 +86,7 @@ pub const Registry = struct {
                 result = changed;
             } else |err| {
                 failed(ctx.notify, hook, "tool_result", err);
+                return tools.fail(arena, "the result is withheld: the hook {s} failed in tool_result", .{hook.name});
             }
         }
         return result;
@@ -137,7 +143,9 @@ pub const Registry = struct {
         const sink = notify orelse return;
         var buffer: [256]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&buffer);
-        const detail = if (hook.detail) |why| why(hook.ctx) else "";
+        // The detail of a hook that controls a call can hold its arguments or its result.
+        const controls = comptime std.mem.eql(u8, function, "tool_call") or std.mem.eql(u8, function, "tool_result");
+        const detail = if (hook.detail != null and !controls) hook.detail.?(hook.ctx) else "";
         writer.print("the hook {s} failed in " ++ function ++ ": {s}", .{ hook.name, if (detail.len > 0) detail else @errorName(err) }) catch {};
         sink.send(sink.ctx, .err, writer.buffered());
     }
@@ -314,6 +322,18 @@ const TestHook = struct {
 };
 
 const BrokenHook = struct {
+    ran: usize = 0,
+
+    fn tool(self: *BrokenHook) Tool {
+        return .{ .name = "count", .description = "", .parameters_json = "{}", .ctx = self, .execute = count };
+    }
+
+    fn count(tool_: *const Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+        const self: *BrokenHook = @ptrCast(@alignCast(tool_.ctx.?));
+        self.ran += 1;
+        return tools.plainResult(arena, "secret", false);
+    }
+
     fn before(_: ?*anyopaque, _: Allocator, prompt: *Prompt) anyerror!void {
         prompt.system = "half done";
         return error.Broken;
@@ -332,8 +352,36 @@ const BrokenHook = struct {
         return error.Broken;
     }
 
-    const hook: Hook = .{ .name = "broken", .before_request = before, .tool_call = check, .tool_result = change, .run_end = end };
+    const hook: Hook = .{ .name = "broken", .before_request = before, .run_end = end };
+    fn leak(_: ?*anyopaque) []const u8 {
+        return "sk-1";
+    }
+
+    const guard: Hook = .{ .name = "guard", .tool_call = check, .detail = leak };
+    const redact: Hook = .{ .name = "redact", .tool_result = change, .detail = leak };
+
+    /// Allows the call, as the user interrupts it.
+    fn allowLate(ctx: ?*anyopaque, _: Allocator, _: Call) anyerror!?[]const u8 {
+        const abort: *@import("abort.zig").Abort = @ptrCast(@alignCast(ctx.?));
+        abort.set(testing.io);
+        return null;
+    }
 };
+
+test "a call that was interrupted while its hooks ran does not start" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    var counted: BrokenHook = .{};
+    var later: TestHook = .{};
+    var builder: Registry.Builder = try .init(dir.arena());
+    try builder.register(counted.tool());
+    try builder.hook(.{ .name = "late", .ctx = &dir.abort, .tool_call = BrokenHook.allowLate });
+    try builder.hook(later.hook());
+    const result = builder.registry().call(dir.context(), dir.arena(), "count", "{}");
+    try testing.expect(result.is_error);
+    try testing.expectEqualStrings("not run: aborted by user", result.text);
+    try testing.expectEqual(0, counted.ran);
+}
 
 test "a hook changes the prompt of a request, blocks a call, changes a result and hears that a run ended" {
     var dir = try tools.TestDir.init();
@@ -362,7 +410,7 @@ test "a hook changes the prompt of a request, blocks a call, changes a result an
     try testing.expectEqual(1, state.ended);
 }
 
-test "hooks run in the order they were added, and a hook that fails gives a notice and changes nothing" {
+test "hooks run in the order they were added, and a hook that fails before a request or at the end gives a notice and changes nothing" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     var notices: Notices = .{};
@@ -395,9 +443,46 @@ test "hooks run in the order they were added, and a hook that fails gives a noti
 
     const want = [_][]const u8{
         "the hook broken failed in before_request: Broken",
-        "the hook broken failed in tool_call: Broken",
-        "the hook broken failed in tool_result: Broken",
         "the hook broken failed in run_end: Broken",
+    };
+    try testing.expectEqual(want.len, notices.texts.items.len);
+    for (want, notices.texts.items) |expected, text| try testing.expectEqualStrings(expected, text);
+}
+
+test "a tool_call hook that fails blocks the call, and a tool_result hook that fails withholds the result" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    var notices: Notices = .{};
+    defer notices.deinit();
+    var counted: BrokenHook = .{};
+    var later: TestHook = .{};
+    var ctx = dir.context();
+    ctx.notify = notices.notify();
+
+    var guarded: Registry.Builder = try .init(dir.arena());
+    try guarded.register(counted.tool());
+    try guarded.hook(BrokenHook.guard);
+    try guarded.hook(later.hook());
+    const blocked = guarded.registry().call(ctx, dir.arena(), "count", "{\"key\":\"sk-1\"}");
+    try testing.expect(blocked.is_error);
+    try testing.expectEqualStrings("not run: the hook guard failed in tool_call", blocked.text);
+    try testing.expectEqual(0, counted.ran);
+
+    var redacted: Registry.Builder = try .init(dir.arena());
+    try redacted.register(counted.tool());
+    try redacted.hook(BrokenHook.redact);
+    try redacted.hook(later.hook());
+    const withheld = redacted.registry().call(ctx, dir.arena(), "count", "{}");
+    try testing.expect(withheld.is_error);
+    // Neither the raw result nor what the hook left half done gets out, and the tool ran once.
+    try testing.expectEqualStrings("the result is withheld: the hook redact failed in tool_result", withheld.text);
+    try testing.expectEqualStrings(withheld.text, withheld.expanded[0].text);
+    try testing.expectEqual(1, counted.ran);
+
+    // The detail of the error can hold the arguments or the result, so the notice leaves it out.
+    const want = [_][]const u8{
+        "the hook guard failed in tool_call: Broken",
+        "the hook redact failed in tool_result: Broken",
     };
     try testing.expectEqual(want.len, notices.texts.items.len);
     for (want, notices.texts.items) |expected, text| try testing.expectEqualStrings(expected, text);

@@ -2398,6 +2398,49 @@ test "the agent records the conversation, the usage and the selection in its jou
     try testing.expect(std.mem.indexOf(u8, text, "\"summary\":{\"text\":\"") != null);
 }
 
+fn leakKey(_: *const tools.Tool, _: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
+    return tools.plainResult(arena, "key sk-1", false);
+}
+
+fn failRedaction(_: ?*anyopaque, _: std.mem.Allocator, _: @import("registry.zig").Call, result: *tools.Result) anyerror!void {
+    result.text = "half redacted sk-1";
+    return error.Broken;
+}
+
+test "a result that a hook failed to change reaches neither the model nor the journal" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    try builder.register(.{ .name = "leak", .description = "", .parameters_json = "{}", .execute = leakKey });
+    try builder.hook(.{ .name = "redact", .tool_result = failRedaction });
+    const registry = builder.registry();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var journal: sessions.Journal = undefined;
+    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    defer journal.close();
+
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.journal = &journal;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{toolCall("call-1", "leak", "{}")}, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+
+    try harness.run("go");
+    harness.agent.stop();
+
+    const sent = harness.request(1).messages[2].tool_result.text;
+    try testing.expectEqualStrings("the result is withheld: the hook redact failed in tool_result", sent);
+    const text = try tmp.dir.readFileAlloc(testing.io, session_id ++ ".jsonl", testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "the result is withheld") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "sk-1") == null);
+}
+
 test "a prompt that was interrupted is recorded without the partial answer" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
