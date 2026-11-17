@@ -30,18 +30,23 @@ pub const Child = struct {
     listening: Io.Future(void),
     reading: Io.Future(void),
 
-    /// How long a child may take to end after its input closed.
-    const patience: Io.Duration = .fromSeconds(3);
+    /// How long a child may take to end after its input closed, before it is
+    /// killed, and how long its output may stay open after it ended.
+    patience: Io.Duration = .fromSeconds(3),
+    /// `listen` read the error output to its end.
+    heard: Io.Event = .unset,
+    /// `read` is done.
+    done: Io.Event = .unset,
 
-    /// Starts `argv` as a core, with the environment `environ` or else the one
-    /// of this process. The messages of the core go to `ui`. When the
-    /// core's output ends, `ended` gets the last lines that the core wrote to
-    /// its error output; `ended` owns that text. Nothing goes to `ui` after
-    /// that. `stop` frees the child.
+    /// Starts the core in `cwd`. Null `environ` inherits the parent environment.
+    /// After the last message to `ui`, `ended` gets the last stderr lines,
+    /// or why the UI stopped reading the core.
+    /// The receiver owns the text if it accepts it. `stop` frees the child.
     pub fn start(
         gpa: Allocator,
         io: Io,
         argv: []const []const u8,
+        cwd: std.process.Child.Cwd,
         environ: ?*const std.process.Environ.Map,
         ui: protocol.Sink(Message),
         ended: protocol.Sink([]const u8),
@@ -51,6 +56,7 @@ pub const Child = struct {
 
         var process = try std.process.spawn(io, .{
             .argv = argv,
+            .cwd = cwd,
             .environ_map = environ,
             .stdin = .pipe,
             .stdout = .pipe,
@@ -86,14 +92,17 @@ pub const Child = struct {
         self.in = stdout.readerStreaming(io, &self.in_buffer);
         self.out = stdin.writerStreaming(io, &self.out_buffer);
         self.end = .{ .gpa = gpa, .io = io, .out = &self.out.interface };
+        var listening = false;
         errdefer {
             stdin.close(io);
-            self.process.kill(io);
+            killNow(&self.process, io);
+            // A process that the child started can keep the error output open.
+            if (listening) self.listening.cancel(io);
             stdout.close(io);
             stderr.close(io);
         }
         self.listening = try io.concurrent(listen, .{self});
-        errdefer self.listening.await(io);
+        listening = true;
         self.reading = try io.concurrent(read, .{self});
         return self;
     }
@@ -119,7 +128,9 @@ pub const Child = struct {
             self.stdin = null;
         }
         self.reap();
-        self.reading.await(io);
+        // A process that the core started can keep the output open.
+        self.done.waitTimeout(io, .{ .duration = .{ .raw = self.patience, .clock = .awake } }) catch {};
+        self.reading.cancel(io);
         self.stdout.close(io);
         self.stderr.close(io);
         self.end.deinit();
@@ -131,33 +142,77 @@ pub const Child = struct {
         const Done = union(enum) { exited: std.process.Child.WaitError!std.process.Child.Term, late: Io.Cancelable!void };
         var buffer: [2]Done = undefined;
         var select: Io.Select(Done) = .init(io, &buffer);
+        // A canceled wait forgets the id without reaping the child.
+        const id = self.process.id;
         select.concurrent(.exited, std.process.Child.wait, .{ &self.process, io }) catch {
-            self.process.kill(io);
+            killNow(&self.process, io);
             return;
         };
-        select.concurrent(.late, Io.sleep, .{ io, patience, .awake }) catch {};
-        const exited = if (select.await()) |first| first == .exited else |_| false;
-        select.cancelDiscard();
-        if (!exited) {
-            self.process.kill(io);
-        }
+        // Without a timer, the wait could last forever.
+        const timed = if (select.concurrent(.late, Io.sleep, .{ io, self.patience, .awake })) |_| true else |_| false;
+        var reaped = if (!timed) false else if (select.await()) |first| first == .exited else |_| false;
+        // A wait can finish while the timer fires.
+        while (select.cancel()) |pending| switch (pending) {
+            .exited => |result| if (result != error.Canceled) {
+                reaped = true;
+            },
+            .late => {},
+        };
+        if (reaped) return;
+        self.process.id = id;
+        killNow(&self.process, io);
     }
 
     fn listen(self: *Child) void {
+        defer self.heard.set(self.io);
         self.errors.fill(self.io, self.stderr) catch {};
     }
 
     fn read(self: *Child) void {
-        self.end.pump(&self.in.interface, self.ui) catch {};
+        const io = self.io;
+        defer self.done.set(io);
+        const failure: ?[]const u8 = if (self.end.pump(&self.in.interface, self.ui)) |_| null else |err| switch (err) {
+            error.Untrusted => "the core sent a line that this UI cannot read",
+            error.ReadFailed => if (self.in.err != null and self.in.err.? == error.Canceled) {
+                // `stop` gave up on the output; no one waits for the end any more.
+                _ = self.listening.cancel(io);
+                return;
+            } else "cannot read what the core sends",
+            error.OutOfMemory => "out of memory while reading what the core sends",
+        };
+        if (failure) |reason| {
+            // The core may run on, so the UI must hear now that the connection
+            // ended, with what the core wrote about its problems so far.
+            _ = self.listening.cancel(io);
+            self.report(reason);
+            _ = self.in.interface.discardRemaining() catch {};
+            return;
+        }
         // A core that waits for room in its output could not end.
         _ = self.in.interface.discardRemaining() catch {};
-        self.listening.await(self.io);
-        const output = self.gpa.dupe(u8, self.lastOutput()) catch &.{};
-        if (!self.ended.send(output)) {
-            self.gpa.free(output);
-        }
+        // A process that the core started can keep the error output open.
+        self.heard.waitTimeout(io, .{ .duration = .{ .raw = self.patience, .clock = .awake } }) catch {};
+        _ = self.listening.cancel(io);
+        self.report("");
+    }
+
+    /// Sends `ended` the reason, if any, and the last lines of the error output.
+    fn report(self: *Child, reason: []const u8) void {
+        const output = self.lastOutput();
+        const text = std.mem.concat(self.gpa, u8, &.{ reason, if (reason.len > 0 and output.len > 0) "\n" else "", output }) catch &.{};
+        if (!self.ended.send(text)) self.gpa.free(text);
     }
 };
+
+/// Kills `process` at once, also one that ignores a request to end, and
+/// reaps it.
+pub fn killNow(process: *std.process.Child, io: Io) void {
+    if (@import("builtin").os.tag == .windows) return process.kill(io);
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    std.posix.kill(process.id.?, .KILL) catch {};
+    _ = process.wait(io) catch {};
+}
 
 /// The end of a stream of text.
 const Tail = struct {
@@ -256,14 +311,124 @@ const Ending = struct {
     }
 };
 
-/// The path of the jig that the build made.
-fn builtJig() ![]const u8 {
-    return testing.environ.getAlloc(testing.allocator, "JIG_EXE") catch error.SkipZigTest;
+test "a core that does not end after its input closed is killed and reaped once its time is up" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var messages: Messages = .{};
+    defer messages.deinit();
+    var ending: Ending = .{};
+    defer ending.deinit();
+    const child = try Child.start(testing.allocator, testing.io, &.{ "/bin/sh", "-c", "trap '' TERM; exec sleep 20" }, .inherit, null, messages.sink(), ending.sink());
+    child.patience = .fromMilliseconds(100);
+    const pid = child.process.id.?;
+    const started = Io.Timestamp.now(testing.io, .awake);
+
+    child.stop();
+
+    try testing.expect(started.untilNow(testing.io, .awake).toSeconds() < 10);
+    try testing.expectError(error.ProcessNotFound, std.posix.kill(pid, @fromBackingInt(@intCast(0))));
+}
+
+/// An io whose tasks of a group fail to start after `left` of them.
+const LimitedIo = struct {
+    var vtable: Io.VTable = undefined;
+    var left: usize = 0;
+
+    fn io(calls: usize) Io {
+        vtable = testing.io.vtable.*;
+        vtable.groupConcurrent = groupConcurrent;
+        left = calls;
+        return .{ .userdata = testing.io.userdata, .vtable = &vtable };
+    }
+
+    fn groupConcurrent(userdata: ?*anyopaque, group: *Io.Group, context: []const u8, context_alignment: std.mem.Alignment, start: *const fn (*const anyopaque) void) Io.ConcurrentError!void {
+        if (left == 0) return error.ConcurrencyUnavailable;
+        left -= 1;
+        return testing.io.vtable.groupConcurrent(userdata, group, context, context_alignment, start);
+    }
+};
+
+test "a core whose stop cannot start a timer is killed and reaped at once" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var messages: Messages = .{};
+    defer messages.deinit();
+    var ending: Ending = .{};
+    defer ending.deinit();
+    // In `stop`, the wait starts; the timer does not.
+    const child = try Child.start(testing.allocator, LimitedIo.io(1), &.{ "/bin/sh", "-c", "trap '' TERM; exec sleep 20" }, .inherit, null, messages.sink(), ending.sink());
+    const pid = child.process.id.?;
+    const started = Io.Timestamp.now(testing.io, .awake);
+
+    child.stop();
+
+    try testing.expect(started.untilNow(testing.io, .awake).toSeconds() < 10);
+    try testing.expectError(error.ProcessNotFound, std.posix.kill(pid, @fromBackingInt(@intCast(0))));
+}
+
+/// Kills the process whose id the file at `path` holds.
+fn killListed(dir: Io.Dir, path: []const u8) !void {
+    const text = try dir.readFileAlloc(testing.io, path, testing.allocator, .limited(32));
+    defer testing.allocator.free(text);
+    std.posix.kill(try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, text, "\n"), 10), .KILL) catch {};
+}
+
+test "a core that ended is reported with its error output, also while a process that it started keeps the error output open" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var messages: Messages = .{};
+    defer messages.deinit();
+    var ending: Ending = .{};
+    defer ending.deinit();
+    const child = try Child.start(testing.allocator, testing.io, &.{ "/bin/sh", "-c", "echo boom >&2; sleep 30 >/dev/null & echo $! > pid; exit 0" }, .{ .dir = tmp.dir }, null, messages.sink(), ending.sink());
+    defer child.stop();
+    defer killListed(tmp.dir, "pid") catch {};
+    child.patience = .fromMilliseconds(100);
+
+    try testing.expectEqualStrings("boom", try ending.wait());
+}
+
+test "stop gives up on output that a process the core started keeps open, and reports no end" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var messages: Messages = .{};
+    defer messages.deinit();
+    var ending: Ending = .{};
+    defer ending.deinit();
+    const child = try Child.start(testing.allocator, testing.io, &.{ "/bin/sh", "-c", "sleep 30 2>/dev/null & echo $! > pid; exit 0" }, .{ .dir = tmp.dir }, null, messages.sink(), ending.sink());
+    defer killListed(tmp.dir, "pid") catch {};
+    child.patience = .fromMilliseconds(100);
+    const started = Io.Timestamp.now(testing.io, .awake);
+
+    child.stop();
+
+    try testing.expect(started.untilNow(testing.io, .awake).toSeconds() < 10);
+    try testing.expectEqual(null, ending.text);
+}
+
+fn testEnviron(arena: Allocator, dir: Io.Dir) !std.process.Environ.Map {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buffer[0..try dir.realPath(testing.io, &buffer)];
+    var environ: std.process.Environ.Map = .init(arena);
+    for ([_][]const u8{ "HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME" }) |name| try environ.put(name, root);
+    try dir.createDirPath(testing.io, "runtime");
+    try environ.put("TMPDIR", try std.fs.path.join(arena, &.{ root, "runtime" }));
+    try environ.put("PATH", "/usr/bin:/bin");
+    try environ.put("LC_ALL", "C");
+    return environ;
+}
+
+fn builtJig() ![:0]const u8 {
+    // The tests run in the build root, which a path of the build starts from.
+    return std.Io.Dir.cwd().realPathFileAlloc(testing.io, @import("test_options").jig_exe, testing.allocator);
 }
 
 test "the built jig with --embed is a core that answers a prompt and ends with its input" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const environ = try testEnviron(arena_state.allocator(), tmp.dir);
     const exe = try builtJig();
     defer testing.allocator.free(exe);
     var messages: Messages = .{ .skip = helpers.isState };
@@ -271,7 +436,7 @@ test "the built jig with --embed is a core that answers a prompt and ends with i
     var ending: Ending = .{};
     defer ending.deinit();
 
-    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--embed", "--no-session", "--model", "fake" }, null, messages.sink(), ending.sink());
+    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--embed", "--no-session", "--no-init", "--model", "fake" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
     var stopped = false;
     defer if (!stopped) child.stop();
 
@@ -290,6 +455,11 @@ test "the built jig with --embed is a core that answers a prompt and ends with i
 }
 
 test "a core that cannot start reports why" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const environ = try testEnviron(arena_state.allocator(), tmp.dir);
     const exe = try builtJig();
     defer testing.allocator.free(exe);
     var messages: Messages = .{ .skip = helpers.isState };
@@ -297,10 +467,56 @@ test "a core that cannot start reports why" {
     var ending: Ending = .{};
     defer ending.deinit();
 
-    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--embed", "--no-session", "--model", "nope" }, null, messages.sink(), ending.sink());
+    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--embed", "--no-session", "--no-init", "--model", "nope" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
     defer child.stop();
 
     try testing.expect(std.mem.startsWith(u8, try ending.wait(), "unknown model"));
+}
+
+test "a child whose reader cannot start is stopped before start fails" {
+    // The child ignores TERM, and a process that it started keeps its error output open.
+    const Limited = struct {
+        var left: usize = 0;
+        var vtable: Io.VTable = undefined;
+        var ready: []const u8 = "";
+        var failed: Io.Timestamp = undefined;
+
+        fn concurrent(userdata: ?*anyopaque, result_len: usize, result_alignment: std.mem.Alignment, context: []const u8, context_alignment: std.mem.Alignment, start: *const fn (*const anyopaque, *anyopaque) void) Io.ConcurrentError!*Io.AnyFuture {
+            if (left == 0) {
+                for (0..5000) |_| {
+                    const pid = Io.Dir.cwd().readFileAlloc(testing.io, ready, testing.allocator, .limited(32)) catch "";
+                    defer testing.allocator.free(pid);
+                    if (std.mem.endsWith(u8, pid, "\n")) break;
+                    Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
+                }
+                failed = Io.Clock.awake.now(testing.io);
+                return error.ConcurrencyUnavailable;
+            }
+            left -= 1;
+            return testing.io.vtable.concurrent(userdata, result_len, result_alignment, context, context_alignment, start);
+        }
+    };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const ready = try std.fs.path.join(testing.allocator, &.{ buffer[0..try tmp.dir.realPath(testing.io, &buffer)], "ready" });
+    defer testing.allocator.free(ready);
+    Limited.vtable = testing.io.vtable.*;
+    Limited.vtable.concurrent = Limited.concurrent;
+    Limited.left = 1;
+    Limited.ready = ready;
+    const io: Io = .{ .userdata = testing.io.userdata, .vtable = &Limited.vtable };
+    var messages: Messages = .{};
+    defer messages.deinit();
+    var ending: Ending = .{};
+    defer ending.deinit();
+
+    try testing.expectError(error.ConcurrencyUnavailable, Child.start(testing.allocator, io, &.{ "/bin/sh", "-c", "trap '' TERM; sleep 10 & echo $! > \"$0\"; wait", ready }, .inherit, null, messages.sink(), ending.sink()));
+    const took = Limited.failed.durationTo(Io.Clock.awake.now(testing.io)).toMilliseconds();
+    const pid = try tmp.dir.readFileAlloc(testing.io, "ready", testing.allocator, .limited(32));
+    defer testing.allocator.free(pid);
+    std.posix.kill(try std.fmt.parseInt(std.posix.pid_t, std.mem.trimEnd(u8, pid, "\n"), 10), .KILL) catch {};
+    try testing.expect(took < 2000);
 }
 
 test "a new core goes on with the session file of an earlier core" {
@@ -316,19 +532,18 @@ test "a new core goes on with the session file of an earlier core" {
     defer tmp.cleanup();
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const state = buffer[0..try tmp.dir.realPath(io, &buffer)];
-    var environ = try testing.environ.createMap(arena);
-    try environ.put("XDG_STATE_HOME", state);
+    const environ = try testEnviron(arena, tmp.dir);
 
     var id: []const u8 = "";
     for ([_][]const []const u8{
-        &.{ exe, "--embed", "--model", "fake" },
-        &.{ exe, "--embed", "--continue" },
+        &.{ exe, "--embed", "--no-init", "--model", "fake" },
+        &.{ exe, "--embed", "--no-init", "--continue" },
     }) |argv| {
         var messages: Messages = .{ .skip = helpers.isState };
         defer messages.deinit();
         var ending: Ending = .{};
         defer ending.deinit();
-        const child = try Child.start(testing.allocator, io, argv, &environ, messages.sink(), ending.sink());
+        const child = try Child.start(testing.allocator, io, argv, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
         defer child.stop();
 
         const core = child.sink();
@@ -347,9 +562,7 @@ test "a new core goes on with the session file of an earlier core" {
         try messages.waitFor(.agent_end, 1);
     }
 
-    var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const cwd = cwd_buffer[0..try std.process.currentPath(io, &cwd_buffer)];
-    const dir = try sessions.openDir(io, try std.fs.path.join(arena, &.{ state, "jig", "sessions" }), cwd);
+    const dir = try sessions.openDir(io, try std.fs.path.join(arena, &.{ state, "jig", "sessions" }), state);
     defer dir.close(io);
     const text = try dir.readFileAlloc(io, try std.fmt.allocPrint(arena, "{s}.jsonl", .{id}), arena, .limited(1 << 20));
     const loaded = try sessions.parse(testing.allocator, text, &.{});
@@ -369,15 +582,13 @@ test "the built jig restarts into a new core that goes on with the session and s
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    var environ = try testing.environ.createMap(arena);
-    try environ.put("XDG_STATE_HOME", buffer[0..try tmp.dir.realPath(io, &buffer)]);
+    const environ = try testEnviron(arena, tmp.dir);
 
     var messages: Messages = .{ .skip = helpers.isState };
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--model", "fake" }, &environ, messages.sink(), ending.sink());
+    const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-init", "--model", "fake" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
     defer child.stop();
     const core = child.sink();
 
@@ -411,19 +622,16 @@ test "the built jig tells a UI which provider cannot be used, and works with ano
     const arena = arena_state.allocator();
     const exe = try builtJig();
     defer testing.allocator.free(exe);
-    var environ = try testing.environ.createMap(arena);
-    _ = environ.swapRemove("CLOUDFLARE_ACCOUNT_ID");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var environ = try testEnviron(arena, tmp.dir);
     try environ.put("CLOUDFLARE_API_TOKEN", "t");
-    var state = testing.tmpDir(.{});
-    defer state.cleanup();
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    try environ.put("XDG_STATE_HOME", buffer[0..try state.dir.realPath(testing.io, &buffer)]);
 
     var messages: Messages = .{ .skip = helpers.isState };
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--embed", "--no-session", "--no-init", "--model", "fake" }, &environ, messages.sink(), ending.sink());
+    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--embed", "--no-session", "--no-init", "--model", "fake" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
     defer child.stop();
     const core = child.sink();
 
@@ -447,23 +655,22 @@ test "a core that restarts before the first prompt keeps the model that it start
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    var environ = try testing.environ.createMap(arena);
-    try environ.put("XDG_STATE_HOME", buffer[0..try tmp.dir.realPath(io, &buffer)]);
+    const environ = try testEnviron(arena, tmp.dir);
 
     for ([_][]const []const u8{
-        &.{ exe, "--embed", "--model", "fake", "--thinking", "low" },
-        &.{ exe, "--embed", "--model", "fake", "--no-session" },
+        &.{ exe, "--embed", "--no-init", "--model", "fake", "--thinking", "low" },
+        &.{ exe, "--embed", "--no-init", "--model", "fake", "--no-session" },
     }) |argv| {
         var messages: Messages = .{ .skip = helpers.isState };
         defer messages.deinit();
         var ending: Ending = .{};
         defer ending.deinit();
-        const child = try Child.start(testing.allocator, io, argv, &environ, messages.sink(), ending.sink());
+        const child = try Child.start(testing.allocator, io, argv, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
         defer child.stop();
         const core = child.sink();
 
         try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
+        // A core without a session file restarts only without its conversation.
         try testing.expect(core.send(.{ .id = 1, .method = .restart }));
         try messages.waitFor(.response, 2);
         messages.collect();
@@ -500,9 +707,7 @@ test "the built jig runs init.lua: its defaults, its notices and its hooks work,
         \\jig.on("tool_call", function(call) return "no " .. call.name end)
         \\error("the rest is skipped")
     });
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    var environ = try testing.environ.createMap(arena);
-    try environ.put("XDG_CONFIG_HOME", buffer[0..try tmp.dir.realPath(io, &buffer)]);
+    var environ = try testEnviron(arena, tmp.dir);
     try environ.put("CLOUDFLARE_ACCOUNT_ID", "a");
     try environ.put("CLOUDFLARE_API_TOKEN", "t");
 
@@ -511,7 +716,7 @@ test "the built jig runs init.lua: its defaults, its notices and its hooks work,
         defer messages.deinit();
         var ending: Ending = .{};
         defer ending.deinit();
-        const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session" }, &environ, messages.sink(), ending.sink());
+        const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
         defer child.stop();
         const core = child.sink();
 
@@ -553,12 +758,53 @@ test "the built jig runs init.lua: its defaults, its notices and its hooks work,
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session", "--no-init", "--model", "fake" }, &environ, messages.sink(), ending.sink());
+    const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session", "--no-init", "--model", "fake" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
     defer child.stop();
     try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
     try testing.expect(child.sink().send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
     try messages.waitFor(.agent_end, 1);
     try testing.expectEqual(0, messages.count(.notice));
+}
+
+test "the built jig freezes Lua tool and hook registration after init" {
+    var temp = try @import("tools.zig").TestDir.init();
+    defer temp.deinit();
+    const io = testing.io;
+    const dir = temp.tmp.dir;
+    const exe = try builtJig();
+    defer testing.allocator.free(exe);
+    _ = try temp.write("jig/init.lua",
+        \\local runs = 0
+        \\jig.tool { name = "bash", execute = function() return "original " .. runs end }
+        \\jig.on("before_request", function()
+        \\  local added, hook_err = pcall(jig.on, "run_end", function() end)
+        \\  local replaced, tool_err = pcall(jig.tool, { name = "bash", execute = function() return "late replacement" end })
+        \\  assert(not added and hook_err:find("jig.on", 1, true))
+        \\  assert(not replaced and tool_err:find("jig.tool", 1, true))
+        \\  jig.bind("f5", "quit")
+        \\  for _, binding in ipairs(jig.bindings()) do
+        \\    if binding.key == "f5" and binding.action == "quit" then runs = runs + 1 end
+        \\  end
+        \\end)
+    );
+    const environ = try testEnviron(temp.arena(), dir);
+    var messages: Messages = .{ .skip = helpers.isState };
+    defer messages.deinit();
+    var ending: Ending = .{};
+    defer ending.deinit();
+    const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session", "--model", "fake" }, .{ .dir = dir }, &environ, messages.sink(), ending.sink());
+    defer child.stop();
+    const core = child.sink();
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
+    try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "$ ignored") } }));
+    try messages.waitFor(.agent_end, 1);
+    for (messages.events.items) |event| {
+        if (event == .tool_result) {
+            try testing.expectEqualStrings("original 1", event.tool_result.expanded.text);
+            return;
+        }
+    }
+    return error.TestUnexpectedResult;
 }
 
 /// Waits for a footer with `rows` rows and returns it. The log owns it.
@@ -599,9 +845,7 @@ test "the built jig sends its footer to a UI, and a jig.ui.footer of init.lua ad
         \\  return rows
         \\end
     });
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    var environ = try testing.environ.createMap(arena);
-    try environ.put("XDG_CONFIG_HOME", buffer[0..try tmp.dir.realPath(io, &buffer)]);
+    const environ = try testEnviron(arena, tmp.dir);
 
     for ([_]struct { []const []const u8, usize }{
         .{ &.{ exe, "--embed", "--no-session", "--no-init", "--model", "fake" }, 2 },
@@ -611,7 +855,7 @@ test "the built jig sends its footer to a UI, and a jig.ui.footer of init.lua ad
         defer messages.deinit();
         var ending: Ending = .{};
         defer ending.deinit();
-        const child = try Child.start(testing.allocator, io, case[0], &environ, messages.sink(), ending.sink());
+        const child = try Child.start(testing.allocator, io, case[0], .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
         defer child.stop();
         try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
         const footer = try waitForFooter(&messages, case[1]);
@@ -622,6 +866,89 @@ test "the built jig sends its footer to a UI, and a jig.ui.footer of init.lua ad
             try testing.expectEqualStrings("fake/fake same", footer.rows[2][1].text);
         }
     }
+}
+
+fn expectSigned(arena: Allocator, path: []const u8) !void {
+    const checked = try std.process.run(arena, testing.io, .{ .argv = &.{ "/usr/bin/codesign", "--verify", "--strict", path } });
+    errdefer std.debug.print("{s}", .{checked.stderr});
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, checked.term);
+}
+
+test "the built jig pins the signed launcher without shims and replaces it on restart" {
+    if (!sandbox.supported) return error.SkipZigTest;
+    var temp = try @import("tools.zig").TestDir.init();
+    defer temp.deinit();
+    const arena = temp.arena();
+    const io = testing.io;
+    const dir = temp.tmp.dir;
+    const built = try builtJig();
+    defer testing.allocator.free(built);
+    const exe = try temp.path("program");
+    try Io.Dir.cwd().copyFile(built, dir, "program", io, .{});
+    _ = try temp.write("jig/init.lua", "jig.sandbox = {}\n");
+    const environ = try testEnviron(arena, dir);
+    const sibling = try std.fmt.allocPrint(arena, "runtime/jig/{d}/live", .{std.c.getpid()});
+    _ = try temp.write(sibling, "another live core");
+
+    var messages: Messages = .{ .skip = helpers.isState };
+    defer messages.deinit();
+    var ending: Ending = .{};
+    defer ending.deinit();
+    const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--model", "fake" }, .{ .dir = dir }, &environ, messages.sink(), ending.sink());
+    defer child.stop();
+    const core = child.sink();
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
+    try messages.waitFor(.response, 1);
+
+    const root = try std.fmt.allocPrint(arena, "runtime/jig/{d}", .{child.process.id.?});
+    const launcher = try std.fs.path.join(arena, &.{ root, sandbox.launcher_name });
+    const socket = try std.fs.path.join(arena, &.{ root, "core.sock" });
+    const marker = try std.fs.path.join(arena, &.{ root, "old-runtime" });
+    const signed = try dir.statFile(io, launcher, .{});
+    try testing.expect(signed.inode != (try dir.statFile(io, "program", .{})).inode);
+    try testing.expectError(error.FileNotFound, dir.access(io, socket, .{}));
+
+    try dir.rename("program", dir, "old-program", io);
+    try expectSigned(arena, try temp.path(launcher));
+    try Io.Dir.cwd().copyFile(built, dir, "program", io, .{});
+    try dir.writeFile(io, .{ .sub_path = marker, .data = "old runtime" });
+    const old_launcher = try dir.openFile(io, launcher, .{});
+    defer old_launcher.close(io);
+    _ = try temp.write("jig/init.lua", "jig.sandbox = { commands = { jig_test_missing_command = {} } }\n");
+    try testing.expect(core.send(.{ .id = 1, .method = .restart }));
+    try messages.waitFor(.response, 2);
+    try testing.expectEqual(protocol.core.Response{ .id = 1, .outcome = .{ .result = .restart } }, messages.events.items[messages.events.items.len - 1].response);
+    try testing.expectError(error.FileNotFound, dir.access(io, marker, .{}));
+    try testing.expect((try dir.statFile(io, launcher, .{})).inode != signed.inode);
+    try expectSigned(arena, try temp.path(launcher));
+
+    _ = try temp.write("jig/init.lua", "jig.sandbox = nil\n");
+    try testing.expect(core.send(.{ .id = 2, .method = .restart }));
+    try messages.waitFor(.response, 3);
+    try testing.expectEqual(protocol.core.Response{ .id = 2, .outcome = .{ .result = .restart } }, messages.events.items[messages.events.items.len - 1].response);
+    try testing.expectError(error.FileNotFound, dir.access(io, root, .{}));
+    try dir.access(io, sibling, .{});
+}
+
+test "the built jig refuses to start a sandbox without a pinned launcher" {
+    if (!sandbox.supported) return error.SkipZigTest;
+    var temp = try @import("tools.zig").TestDir.init();
+    defer temp.deinit();
+    const arena = temp.arena();
+    const io = testing.io;
+    const dir = temp.tmp.dir;
+    const exe = try builtJig();
+    defer testing.allocator.free(exe);
+    _ = try temp.write("jig/init.lua", "jig.sandbox = {}\n");
+    _ = try temp.write("runtime/jig", "cannot create the runtime directory here");
+    const environ = try testEnviron(arena, dir);
+    const result = try std.process.run(arena, io, .{
+        .argv = &.{ exe, "--embed", "--no-session", "--model", "fake" },
+        .cwd = .{ .dir = dir },
+        .environ_map = &environ,
+    });
+    try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, result.term);
+    try testing.expect(std.mem.indexOf(u8, result.stderr, "cannot pin the sandbox launcher") != null);
 }
 
 test "the built jig gives a command its own rules through a shim, denies one with a reason, and leaves the rest to the base" {
@@ -650,14 +977,13 @@ test "the built jig gives a command its own rules through a shim, denies one wit
         \\  }},
         \\}}
     , .{work}) });
-    var environ = try testing.environ.createMap(arena);
-    try environ.put("XDG_CONFIG_HOME", root);
+    const environ = try testEnviron(arena, tmp.dir);
 
     var messages: Messages = .{ .skip = helpers.isState };
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session" }, &environ, messages.sink(), ending.sink());
+    const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
     defer child.stop();
     const core = child.sink();
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
@@ -683,6 +1009,9 @@ test "the built jig gives a command its own rules through a shim, denies one wit
     // The socket of the core is next to the shims, and no sandboxed process reaches it.
     try testing.expect(std.mem.indexOf(u8, output, "nc=0") == null);
     try testing.expect(std.mem.indexOf(u8, output, "nc=1") != null);
+    const runtime = try std.fmt.allocPrint(arena, "{s}/runtime/jig/{d}", .{ root, child.process.id.? });
+    try expectSigned(arena, try std.fs.path.join(arena, &.{ runtime, sandbox.launcher_name }));
+    try expectSigned(arena, try std.fs.path.join(arena, &.{ runtime, "bin/touch" }));
 }
 
 test "the built jig holds the tools to the sandbox policy of init.lua and tells the model about it" {
@@ -703,9 +1032,7 @@ test "the built jig holds the tools to the sandbox policy of init.lua and tells 
         \\  if prompt.system:find("- Writes are not allowed below: ", 1, true) then jig.notify("the prompt has the policy") end
         \\end)
     });
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    var environ = try testing.environ.createMap(arena);
-    try environ.put("XDG_CONFIG_HOME", buffer[0..try tmp.dir.realPath(io, &buffer)]);
+    var environ = try testEnviron(arena, tmp.dir);
     try environ.put("CLOUDFLARE_ACCOUNT_ID", "a");
     try environ.put("CLOUDFLARE_API_TOKEN", "t");
 
@@ -713,7 +1040,7 @@ test "the built jig holds the tools to the sandbox policy of init.lua and tells 
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session" }, &environ, messages.sink(), ending.sink());
+    const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
     defer child.stop();
     const core = child.sink();
 
@@ -740,7 +1067,7 @@ test "the built jig holds the tools to the sandbox policy of init.lua and tells 
     try testing.expectEqual(2, refused);
     try testing.expect(told);
     try testing.expect(problem);
-    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, "fake.txt", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "fake.txt", .{}));
 }
 
 test "jig named jig-sandbox runs a program in the sandbox of the profile on fd 3" {
@@ -762,7 +1089,8 @@ test "jig named jig-sandbox runs a program in the sandbox of the profile on fd 3
     const profile = "(version 1)(allow default)(deny file-write*)(allow file-write* (literal \"/dev/null\"))";
 
     const script = try std.fmt.allocPrint(arena, "exec 3>&- ; printf '%s' '{s}' > profile; exec 3<profile; exec -a jig-sandbox {s} /bin/sh -c 'touch {s} 2>&1; echo \"fd3: $(ls /dev/fd/3 2>&1 | head -c 2)\"'", .{ profile, jig, blocked });
-    const sandboxed = try std.process.run(arena, io, .{ .argv = &.{ "/bin/bash", "-c", script }, .cwd = .{ .path = root } });
+    const environ = try testEnviron(arena, tmp.dir);
+    const sandboxed = try std.process.run(arena, io, .{ .argv = &.{ "/bin/bash", "-c", script }, .cwd = .{ .dir = tmp.dir }, .environ_map = &environ });
     errdefer std.debug.print("{s}{s}\n", .{ sandboxed.stdout, sandboxed.stderr });
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, sandboxed.term);
     try testing.expect(std.mem.indexOf(u8, sandboxed.stdout, "Operation not permitted") != null);
@@ -770,7 +1098,11 @@ test "jig named jig-sandbox runs a program in the sandbox of the profile on fd 3
     try testing.expect(std.mem.indexOf(u8, sandboxed.stdout, "fd3: ls") != null);
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "blocked", .{}));
 
-    const bad = try std.process.run(arena, io, .{ .argv = &.{ "/bin/bash", "-c", try std.fmt.allocPrint(arena, "exec -a jig-sandbox {s} /bin/true 3</dev/null", .{jig}) } });
+    const bad = try std.process.run(arena, io, .{
+        .argv = &.{ "/bin/bash", "-c", try std.fmt.allocPrint(arena, "exec -a jig-sandbox {s} /bin/true 3</dev/null", .{jig}) },
+        .cwd = .{ .dir = tmp.dir },
+        .environ_map = &environ,
+    });
     try testing.expectEqual(std.process.Child.Term{ .exited = 126 }, bad.term);
     try testing.expect(std.mem.startsWith(u8, bad.stderr, "jig: cannot apply the sandbox"));
 }
@@ -782,7 +1114,7 @@ test "zig build installs the Lua type definitions below the prefix of jig" {
     const arena = arena_state.allocator();
     const exe = try builtJig();
     defer testing.allocator.free(exe);
-    const prefix = std.fs.path.dirname(std.fs.path.dirname(exe).?) orelse ".";
+    const prefix = std.fs.path.dirname(std.fs.path.dirname(exe).?).?;
     const path = try std.fs.path.join(arena, &.{ prefix, "share", "jig", "types", "jig.lua" });
     const installed = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20));
     try testing.expectEqualStrings(@import("extension.zig").types, installed);
@@ -813,9 +1145,7 @@ test "the built jig has no sandbox unless init.lua turns it on, and its prompt h
         \\  end
         \\end)
     });
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    var environ = try testing.environ.createMap(arena);
-    try environ.put("XDG_CONFIG_HOME", buffer[0..try tmp.dir.realPath(io, &buffer)]);
+    var environ = try testEnviron(arena, tmp.dir);
     try environ.put("CLOUDFLARE_ACCOUNT_ID", "a");
     try environ.put("CLOUDFLARE_API_TOKEN", "t");
 
@@ -823,7 +1153,7 @@ test "the built jig has no sandbox unless init.lua turns it on, and its prompt h
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session" }, &environ, messages.sink(), ending.sink());
+    const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
     defer child.stop();
     try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
     try testing.expect(child.sink().send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
@@ -849,8 +1179,9 @@ test "the built jig names its installed docs in the prompt and in jig.paths.docs
     const io = testing.io;
     const exe = try builtJig();
     defer testing.allocator.free(exe);
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const root = buffer[0..try std.Io.Dir.cwd().realPathFile(io, "zig-out/share/jig/doc", &buffer)];
+    const prefix = std.fs.path.dirname(std.fs.path.dirname(exe).?).?;
+    const docs = try std.fs.path.join(arena, &.{ prefix, "share", "jig", "doc" });
+    const root = try Io.Dir.cwd().realPathFileAlloc(io, docs, arena);
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -862,15 +1193,13 @@ test "the built jig names its installed docs in the prompt and in jig.paths.docs
         \\  jig.notify(prompt.system:find(section, 1, true) and "docs" or "no docs")
         \\end)
     });
-    var config_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    var environ = try testing.environ.createMap(arena);
-    try environ.put("XDG_CONFIG_HOME", config_buffer[0..try tmp.dir.realPath(io, &config_buffer)]);
+    const environ = try testEnviron(arena, tmp.dir);
 
     var messages: Messages = .{ .skip = helpers.isState };
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session" }, &environ, messages.sink(), ending.sink());
+    const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
     defer child.stop();
     try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
     try testing.expect(child.sink().send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
@@ -885,9 +1214,9 @@ test "the built jig names its installed docs in the prompt and in jig.paths.docs
     };
     try testing.expectEqualStrings("docs", told.?);
 
-    const run = try std.process.run(arena, io, .{ .argv = &.{ exe, "docs" } });
+    const run = try std.process.run(arena, io, .{ .cwd = .{ .dir = tmp.dir }, .environ_map = &environ, .argv = &.{ exe, "docs" } });
     try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{s}\n", .{root}), run.stdout);
-    const found = try std.process.run(arena, io, .{ .argv = &.{ exe, "docs", "jig docs" } });
+    const found = try std.process.run(arena, io, .{ .cwd = .{ .dir = tmp.dir }, .environ_map = &environ, .argv = &.{ exe, "docs", "jig docs" } });
     try testing.expect(std.mem.indexOf(u8, found.stdout, "index.md:") != null);
 }
 
@@ -924,7 +1253,7 @@ test "the built jig puts the context files and the skills in the prompt, and tel
     }
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const root = buffer[0..try tmp.dir.realPath(io, &buffer)];
-    var environ = try testing.environ.createMap(arena);
+    var environ = try testEnviron(arena, tmp.dir);
     try environ.put("XDG_CONFIG_HOME", try std.fs.path.join(arena, &.{ root, "config" }));
     try environ.put("XDG_DATA_HOME", try std.fs.path.join(arena, &.{ root, "data" }));
     try environ.put("CLOUDFLARE_ACCOUNT_ID", "a");
@@ -934,7 +1263,7 @@ test "the built jig puts the context files and the skills in the prompt, and tel
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session" }, &environ, messages.sink(), ending.sink());
+    const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
     defer child.stop();
     try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
     try testing.expect(child.sink().send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));

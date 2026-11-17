@@ -20,10 +20,10 @@ jig
 
 Or set `CLOUDFLARE_API_TOKEN` in place of `jig auth login`.
 
-jig also has Cloudflare AI Gateway, as `cloudflare-ai-gateway`, with the same models and some of Anthropic and OpenAI. It takes the same variables, and `CLOUDFLARE_GATEWAY_ID` when the gateway is not `default`. It keeps its own key, so run `jig auth login cloudflare-ai-gateway` too, or set `CLOUDFLARE_API_TOKEN`. For Anthropic and OpenAI models, the gateway uses a key stored in it under `default`, or else bills your Cloudflare credits.
+`cloudflare-ai-gateway` has the same models, and some of Anthropic and OpenAI. It takes the same variables, and `CLOUDFLARE_GATEWAY_ID` when your gateway is not `default`:
 
 ```sh
-jig --model cloudflare-ai-gateway/kimi-k2.6
+jig auth login cloudflare-ai-gateway
 jig --model claude-opus-5.5
 ```
 
@@ -60,5 +60,7 @@ Sessions are kept in `~/.local/state/jig/sessions`. If jig stops in the middle o
 | alt+x | stop a running command |
 | ctrl+shift+r | restart jig and keep the session |
 | pageup, pagedown | scroll |
+
+With `--no-session`, a restart loses the conversation. When the core stops by itself, jig starts a new one that goes on from the session file.
 
 A prompt you send during a run waits until the run ends. To change the keys, see [Keys and actions](keys.md).

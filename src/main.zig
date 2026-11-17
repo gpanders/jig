@@ -442,9 +442,7 @@ pub fn main(init: std.process.Init) !void {
             const entries = try entriesFor(arena, &loaded, name);
             _ = startModel(&loaded, entries, name) catch |err| fail("{s}", .{try explainStart(arena, &loaded, entries, name, err)});
         }
-        if (try runUi(init, args)) |failure| {
-            fail("the core did not start{s}{s}", .{ if (failure.len == 0) "" else ": ", failure });
-        }
+        if (try runUi(init, args)) |failure| fail("{s}", .{failure});
         return;
     }
 
@@ -1105,9 +1103,9 @@ fn runCore(init: std.process.Init, options: Core) !void {
 }
 
 /// Runs the TUI with this executable as its core in a child process, and
-/// starts a new core when one ends. Returns null when the user quit, or what
-/// a core that could not start last wrote. The terminal is free again when
-/// it returns.
+/// starts a new core when one ends that kept a session file. Returns null
+/// when the user quit, or why jig stops. The terminal is free again when it
+/// returns.
 fn runUi(init: std.process.Init, args: []const []const u8) !?[]const u8 {
     const gpa = init.gpa;
     const io = init.io;
@@ -1123,33 +1121,63 @@ fn runUi(init: std.process.Init, args: []const []const u8) !?[]const u8 {
     try ui.open(init.environ_map);
     defer ui.close();
 
+    // The last core ended soon after it started, so a new one would likely end too.
+    var rapid = false;
     while (true) {
         const started = std.Io.Timestamp.now(io, .awake);
-        const child = try Child.start(gpa, io, core_args, null, ui.sink(), ui.endSink());
+        const child = try Child.start(gpa, io, core_args, .inherit, null, ui.sink(), ui.endSink());
         defer child.stop();
         const outcome = ui.run(child.sink()) catch |err| switch (err) {
-            error.IncompatibleCore => return "the core has another protocol version than this UI; start jig again",
+            error.IncompatibleCore => return try stopReason(arena, "the core has another protocol version than this UI; start jig again", "", ui.editor.slice()),
             else => |other| return other,
         };
+        // Complete once the core ended, unlike the output that the child still reads.
+        const output = ui.end_reason orelse "";
         switch (outcome) {
             .quit => return null,
-            // A core that ends this soon would end again, without end.
             .core_ended => {
-                if (started.untilNow(io, .awake).nanoseconds < 2 * std.time.ns_per_s) {
-                    return try arena.dupe(u8, child.lastOutput());
+                const session = ui.session.?;
+                // A new core would not know the conversation.
+                if (session.id.len == 0) {
+                    return try stopReason(arena, "the core stopped, and the session was not saved", output, ui.editor.slice());
                 }
+                const soon = started.untilNow(io, .awake).nanoseconds < 2 * std.time.ns_per_s;
+                if (soon and rapid) {
+                    return try stopReason(arena, "the core stopped again soon after it started", output, ui.editor.slice());
+                }
+                rapid = soon;
                 // The new core goes on with the session and the selection
                 // of the one that ended.
-                if (ui.session) |session| {
-                    core_args = try coreArgs(arena, exe, args, session.id, .{
-                        .model = try arena.dupe(u8, session.model),
-                        .level = session.level,
-                    });
-                }
+                core_args = try coreArgs(arena, exe, args, session.id, .{
+                    .model = try arena.dupe(u8, session.model),
+                    .level = session.level,
+                });
             },
-            .core_failed => return try arena.dupe(u8, child.lastOutput()),
+            .core_failed => return try stopReason(arena, "the core did not start", output, ui.editor.slice()),
         }
     }
+}
+
+/// Why jig stops, with what the core last wrote and the prompt that was not sent.
+fn stopReason(arena: std.mem.Allocator, what: []const u8, output: []const u8, draft: []const u8) ![]const u8 {
+    const shown = std.mem.trim(u8, output, &std.ascii.whitespace);
+    return std.fmt.allocPrint(arena, "{s}{s}{s}{s}{s}", .{
+        what,
+        if (shown.len == 0) "" else ": ",
+        shown,
+        if (draft.len == 0) "" else "\nthe prompt that was not sent:\n",
+        draft,
+    });
+}
+
+test "why jig stops names what the core wrote and keeps the prompt that was not sent" {
+    const arena = testing.allocator;
+    const plain = try stopReason(arena, "the core did not start", " \n", "");
+    defer arena.free(plain);
+    try testing.expectEqualStrings("the core did not start", plain);
+    const full = try stopReason(arena, "the core stopped, and the session was not saved", "boom\n", "one\n\ntwo");
+    defer arena.free(full);
+    try testing.expectEqualStrings("the core stopped, and the session was not saved: boom\nthe prompt that was not sent:\none\n\ntwo", full);
 }
 
 test {
@@ -1397,7 +1425,7 @@ test "the models of a catalog reach the agent while it runs, and their copy stan
     var script: @import("testing.zig").Scripted = .init(&.{});
     defer script.deinit();
     const core = try agent.Agent.init(testing.allocator, testing.io, .{
-        .environ = testing.environ,
+        .environ = .empty,
         .providers = &.{.{ .name = "mock", .provider = script.asProvider() }},
         .system_prompt = "",
         .models = loaded.models,
@@ -1462,7 +1490,7 @@ const CatalogTest = struct {
         self.script = .init(&.{});
         self.log = .{ .skip = @import("testing.zig").isState };
         self.core = try agent.Agent.init(testing.allocator, testing.io, .{
-            .environ = testing.environ,
+            .environ = .empty,
             .providers = &.{.{ .name = "mock", .provider = self.script.asProvider() }},
             .system_prompt = "",
             .models = self.loaded.models,
@@ -1597,7 +1625,7 @@ test "the tools prompt shows every tool call as done and then the answer" {
 
     var fake: providers.fake.Fake = .{ .io = testing.io, .cwd = dir.root };
     const core = try agent.Agent.init(testing.allocator, testing.io, .{
-        .environ = testing.environ,
+        .environ = .empty,
         .providers = &.{.{ .name = config.fake_provider, .provider = fake.asProvider() }},
         .system_prompt = "system",
         .models = (&fake_model)[0..1],
@@ -1706,7 +1734,7 @@ test "a TUI that attaches to a core with an earlier session shows the same rows 
 
     var fake: providers.fake.Fake = .{ .io = testing.io, .cwd = dir.root };
     var options: agent.Agent.Options = .{
-        .environ = testing.environ,
+        .environ = .empty,
         .providers = &.{.{ .name = config.fake_provider, .provider = fake.asProvider() }},
         .system_prompt = "system",
         .models = (&fake_model)[0..1],
