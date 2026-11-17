@@ -54,7 +54,9 @@ credential_header = { name = "x-gateway-key" }                    -- the key alo
 credential_header = { name = "authorization", scheme = "Bearer" } -- "Bearer <key>"
 ```
 
-A gateway serves several APIs under one URL. Each model can have its own `url`, resolved against the provider's as a link is:
+### Gateways
+
+A gateway serves several APIs under one URL. Each model can have its own `url`, resolved against the provider's as a link is, and its own `shape`:
 
 ```lua
 jig.providers["my-gateway"] = {
@@ -67,31 +69,23 @@ jig.providers["my-gateway"] = {
 }
 ```
 
-`shape` names the API, on a provider or a model, the model's winning:
+- `shape` is `chat_completions` (the default), `anthropic_messages` or `openai_responses`.
+- `chat_completions = { include_usage = true }` asks the server for usage in the stream.
+- `responses = { store = true }` lets the server keep replies, so jig sends only what came after the last one. The server still bills the whole input.
+- These go on a provider or a model, and the model's win.
 
-- `chat_completions`, the default: the OpenAI chat completions API.
-- `anthropic_messages`: the Anthropic Messages API. jig sends `anthropic-version`, and a level other than `off` asks for adaptive thinking with the level's value as the effort.
-- `openai_responses`: the OpenAI Responses API. The level's value is the reasoning effort, and jig asks for a summary of the reasoning.
-
-Options for one shape go on a provider or a model, the model's fields winning:
-
-- `chat_completions = { include_usage = true }` asks the server to send usage with the stream.
-- `responses = { store = true }` lets the server keep each reply. The default is `false`: jig then asks for the reasoning encrypted and sends it back in the next request.
+After HTTP 429 with a `Retry-After` of at most 30 seconds, jig waits and tries once more.
 
 ### Catalogs
 
-A provider can get its models from a server. Without `parse`, jig reads the form of OpenAI `GET /models`, which most servers serve.
+A provider can get its models from a server. jig reads the form of OpenAI `GET /models` unless `parse` reads another:
 
 ```lua
 jig.providers["local-llm"] = {
   url = "http://localhost:8080/v1/chat/completions",
   catalog = { url = "../models" },
 }
-```
 
-`parse` gets the decoded body and returns models as `models` holds them:
-
-```lua
 jig.providers["my-gateway"].catalog = {
   url = "https://models.example/list.json",
   parse = function(doc)
@@ -104,11 +98,10 @@ jig.providers["my-gateway"].catalog = {
 }
 ```
 
-- A catalog url with the origin of the provider gets its headers and its key. Another url gets only `catalog.headers`. jig does not follow a redirect.
-- A model in `models` takes the place of a model of the catalog with the same name. The name alone of a model that is in `models` of one provider and in the catalog of another is the one in `models`.
-- jig keeps the first 4096 models of a catalog. A provider whose name has `/`, `\` or `..` gets no catalog.
-- jig keeps a copy in `~/.cache/jig/catalogs/` (or below `$XDG_CACHE_HOME`) and uses it at the start. It asks the server for a new one in the background.
-- Without a copy, a prompt waits until the catalog comes, and the editor shows the download.
+- A catalog gets the key and the headers of its provider only when it is at the same origin. Elsewhere it gets `catalog.headers`.
+- A model of the catalog at another origin than its provider is left out.
+- A model in `models` wins over one of the catalog with the same name.
+- jig keeps a copy in `~/.cache/jig/catalogs/` and gets a new one in the background. Without a copy, the first prompt waits for it.
 
 ## Keys for providers
 

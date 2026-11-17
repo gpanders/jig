@@ -35,10 +35,12 @@
         .shape = .chat_completions,
         .url = "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/ai/v1/chat/completions",
         .session_header = "x-session-affinity",
-        // A key stored in the gateway under `default` pays for a model of another provider, else the Cloudflare credits do.
-        .headers = .{.{ .name = "cf-aig-gateway-id", .value = "${CLOUDFLARE_GATEWAY_ID:-default}" }},
         // Also for the Messages API, which would send the credential in x-api-key.
         .credential_header = .{ .name = "authorization", .scheme = "Bearer" },
+        // A key stored in the gateway under `default` pays for a model of another provider, else the Cloudflare credits do.
+        .headers = .{
+            .{ .name = "cf-aig-gateway-id", .value = "${CLOUDFLARE_GATEWAY_ID:-default}" },
+        },
         .chat_completions = .{ .include_usage = true },
         .models = .{
             .{

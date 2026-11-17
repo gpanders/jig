@@ -12,7 +12,7 @@ pub const default_level: Level = .medium;
 /// The API that a model is asked through.
 pub const Shape = enum { chat_completions, anthropic_messages, openai_responses };
 
-/// The header that carries the credential of a provider.
+/// The header that carries a credential.
 pub const CredentialHeader = struct {
     name: []const u8,
     /// Comes before the credential, with a space between them, as `Bearer`

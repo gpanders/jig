@@ -106,7 +106,7 @@ function jig.notify(text, level) end
 
 ---@alias jig.Shape
 ---| "chat_completions" # The OpenAI chat completions API.
----| "anthropic_messages" # The Anthropic Messages API. The credential goes in an `x-api-key` header.
+---| "anthropic_messages" # The Anthropic Messages API. The credential goes in an `x-api-key` header by default.
 ---| "openai_responses" # The OpenAI Responses API.
 
 ---@class jig.Provider
@@ -120,14 +120,14 @@ function jig.notify(text, level) end
 ---@field models? table<string, jig.Model> The models by name. One here takes the place of a model of the catalog with the same name.
 ---@field catalog? jig.Catalog Where more models come from.
 
+---@class jig.CredentialHeader
+---@field name string
+---@field scheme? string Comes before the credential, with a space, as "Bearer" does. Without it, the header holds the credential alone.
+
 ---@class jig.Catalog A list of models on a server. jig keeps a copy, uses it at the start, and asks the server for a new one in the background.
 ---@field url string Resolved against the url of the provider and expanded as it is. A url with the origin of the provider gets its headers and its credential.
 ---@field headers? table<string, string> Sent with the request, expanded as the headers of the provider.
 ---@field parse? fun(doc: any): table<string, jig.Model> Makes the models of the decoded body. The default reads `{ data = { { id = ... } } }`, the form of OpenAI `GET /models`.
-
----@class jig.CredentialHeader
----@field name string
----@field scheme? string Comes before the credential, with a space, as "Bearer" does.
 
 ---@class jig.SandboxPaths
 ---@field allow? string[] Path patterns to open.
@@ -180,9 +180,8 @@ jig.sandbox = nil
 jig.providers = {}
 
 ---@class jig.Auth Where the credential of a provider comes from. It holds no
----secret: `jig auth login` keeps a key or an OAuth token in the credential
----file. Which one counts: the command, then the credential file, then the
----variable.
+---secret. `jig auth login` saves a key in the credential file. The command
+---takes precedence, then the credential file, then the variable.
 ---@field command? string A command whose output is the credential, such as `pass show cloud`. It runs once per core, outside the sandbox.
 ---@field env? string The variable that holds the credential.
 

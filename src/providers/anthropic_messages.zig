@@ -12,7 +12,7 @@ const Diagnostics = provider.Diagnostics;
 /// Sent with each request besides the headers of the provider.
 pub const headers: []const std.http.Header = &.{.{ .name = "anthropic-version", .value = "2026-10-21" }};
 
-/// Where the shape takes the credential by default.
+/// The header that carries the credential by default.
 pub const credential_header = models.defaultCredentialHeader(.anthropic_messages);
 
 /// The API needs a limit for each reply.
@@ -254,13 +254,8 @@ pub const Parser = struct {
         self.arena.deinit();
     }
 
-    /// Applies one line of the event stream. Returns true when the message has stopped.
-    pub fn line(self: *Parser, text: []const u8, out: provider.StreamSink) provider.StreamError!bool {
-        const trimmed = std.mem.trimEnd(u8, text, "\r");
-        if (!std.mem.startsWith(u8, trimmed, "data:")) {
-            return false;
-        }
-        const payload = std.mem.trim(u8, trimmed["data:".len..], " ");
+    /// Applies the data of one event. Returns true when the message has stopped.
+    pub fn apply(self: *Parser, payload: []const u8, out: provider.StreamSink) provider.StreamError!bool {
         _ = self.arena.reset(.retain_capacity);
         const arena = self.arena.allocator();
         const event = std.json.parseFromSliceLeaky(Event, arena, payload, .{ .ignore_unknown_fields = true }) catch |err| {
@@ -576,10 +571,10 @@ test "each stop reason maps to how the reply ended, and another one is named" {
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
         var buffer: [160]u8 = undefined;
-        const event = try std.fmt.bufPrint(&buffer, "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":3}}}}", .{case[0]});
+        const event = try std.fmt.bufPrint(&buffer, "{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":3}}}}", .{case[0]});
 
-        _ = try parser.line(event, recorder.sink());
-        try testing.expect(try parser.line("data: {\"type\":\"message_stop\"}", recorder.sink()));
+        _ = try parser.apply(event, recorder.sink());
+        try testing.expect(try parser.apply("{\"type\":\"message_stop\"}", recorder.sink()));
         try testing.expectEqual(case[1], try parser.end(recorder.sink()));
         if (case[1] == .other) {
             try testing.expectEqualStrings("stop reason: pause_turn", diagnostics.message());
@@ -592,7 +587,10 @@ test "a stream that ends before the message stops is an error that still reports
     defer recorder.deinit();
     try testing.expectError(error.Provider, http.replay(Parser, &recorder,
         \\data: {"type":"message_start","message":{"usage":{"input_tokens":4,"output_tokens":1}}}
+        \\
         \\data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"read","input":{}}}
+        \\
+        \\
     ));
     try testing.expectEqual(@as(usize, 0), recorder.calls.items.len);
     try testing.expectEqual(provider.Usage{ .input = 4, .output = 1 }, recorder.usage.?);
@@ -600,9 +598,9 @@ test "a stream that ends before the message stops is an error that still reports
 
 test "an error event, a delta for an unknown block and an event that is not JSON are errors with a detail" {
     const cases = [_]struct { []const u8, []const u8 }{
-        .{ "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}", "Overloaded" },
-        .{ "data: {\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"text_delta\",\"text\":\"a\"}}", "a delta for block 3 arrived before its start" },
-        .{ "data: {not json", "bad event from the server: {not json" },
+        .{ "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}", "Overloaded" },
+        .{ "{\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"text_delta\",\"text\":\"a\"}}", "a delta for block 3 arrived before its start" },
+        .{ "{not json", "bad event from the server: {not json" },
     };
     for (cases) |case| {
         var diagnostics: Diagnostics = .{};
@@ -610,7 +608,7 @@ test "an error event, a delta for an unknown block and an event that is not JSON
         defer parser.deinit();
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
-        try testing.expectError(error.Provider, parser.line(case[0], recorder.sink()));
+        try testing.expectError(error.Provider, parser.apply(case[0], recorder.sink()));
         try testing.expectEqualStrings(case[1], diagnostics.message());
     }
 }
@@ -620,8 +618,12 @@ test "tool input that is not JSON is an error" {
     defer recorder.deinit();
     try testing.expectError(error.Provider, http.replay(Parser, &recorder,
         \\data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"read","input":{}}}
+        \\
         \\data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}
+        \\
         \\data: {"type":"content_block_stop","index":0}
+        \\
+        \\
     ));
 }
 
@@ -673,10 +675,16 @@ test "thinking that was cut off before its signature is not kept" {
     defer recorder.deinit();
     try testing.expectEqual(provider.Finish.length, try http.replay(Parser, &recorder,
         \\data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
+        \\
         \\data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"long"}}
+        \\
         \\data: {"type":"content_block_stop","index":0}
+        \\
         \\data: {"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":9}}
+        \\
         \\data: {"type":"message_stop"}
+        \\
+        \\
     ));
     try testing.expectEqualStrings("long", recorder.thinking.items);
     try testing.expectEqual(null, recorder.state);

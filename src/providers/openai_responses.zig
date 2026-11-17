@@ -8,11 +8,12 @@ const http = @import("http.zig");
 
 const Allocator = std.mem.Allocator;
 const Diagnostics = provider.Diagnostics;
+const Sha256 = std.crypto.hash.sha2.Sha256;
 
 /// Sent with each request besides the headers of the provider.
 pub const headers: []const std.http.Header = &.{};
 
-/// Where the shape takes the credential by default.
+/// The header that carries the credential by default.
 pub const credential_header = models.defaultCredentialHeader(.openai_responses);
 
 const incomplete_reasons: std.StaticStringMap(provider.Finish) = .initComptime(.{
@@ -20,9 +21,97 @@ const incomplete_reasons: std.StaticStringMap(provider.Finish) = .initComptime(.
     .{ "content_filter", .filtered },
 });
 
-/// Writes the JSON body of a streaming Responses request.
-pub fn writeBody(writer: *std.Io.Writer, request: provider.Request) std.Io.Writer.Error!void {
+/// Links a request to the stored reply that it continues. It holds no
+/// credential and is never kept.
+pub const Chain = struct {
+    /// A hash of the endpoint and the request headers, credentials included.
+    account: [Sha256.digest_length]u8 = @splat(0),
+    /// Cleared to send the full history, such as after the server rejected
+    /// the stored reply.
+    allowed: bool = true,
+    /// The ID of the stored reply that the request continues, or empty.
+    previous: []const u8 = "",
+    /// Whether the request asked the server to store its reply.
+    store: bool = false,
+    /// The input before the reply, as the full history sends it.
+    input: Sha256 = .init(.{}),
+    /// Set when the server rejected `previous` without generating a reply.
+    rejected: bool = false,
+
+    /// Sets the account to that of a request to `url` with `headers`.
+    pub fn identify(self: *Chain, url: []const u8, request_headers: []const std.http.Header) void {
+        var hash: Sha256 = .init(.{});
+        hashPart(&hash, url);
+        for (request_headers) |header| {
+            hashPart(&hash, header.name);
+            hashPart(&hash, header.value);
+        }
+        hash.final(&self.account);
+    }
+
+    /// Records whether the response of a rejected request refuses `previous`.
+    pub fn reject(self: *Chain, status: std.http.Status, body: std.json.Value) void {
+        self.rejected = self.previous.len > 0 and rejectsPrevious(status, body);
+    }
+};
+
+/// Whether an error response refuses the `previous_response_id` of a
+/// request before the server generated anything.
+pub fn rejectsPrevious(status: std.http.Status, value: std.json.Value) bool {
+    if (status != .bad_request and status != .not_found) return false;
+    const body = switch (value) {
+        .object => |object| object,
+        else => return false,
+    };
+    const detail = switch (body.get("error") orelse return false) {
+        .object => |object| object,
+        else => return false,
+    };
+    return isString(detail.get("code"), "previous_response_not_found") or isString(detail.get("param"), "previous_response_id");
+}
+
+fn isString(value: ?std.json.Value, expected: []const u8) bool {
+    const text = switch (value orelse return false) {
+        .string => |text| text,
+        else => return false,
+    };
+    return std.mem.eql(u8, text, expected);
+}
+
+fn hashPart(hash: *Sha256, bytes: []const u8) void {
+    hash.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, bytes.len)));
+    hash.update(bytes);
+}
+
+/// Hashes a stored reply: its ID, the items of its state before the stored
+/// reply item, and the hash of its text. Its calls follow with `hashCall`.
+fn hashReply(hash: *Sha256, id: []const u8, state_items: []const u8, text: *const [Sha256.digest_length]u8) void {
+    hashPart(hash, id);
+    hashPart(hash, state_items);
+    hash.update(text);
+}
+
+fn hashCall(hash: *Sha256, id: []const u8, name: []const u8, args: []const u8) void {
+    hashPart(hash, id);
+    hashPart(hash, name);
+    hashPart(hash, args);
+}
+
+pub const Error = std.Io.Writer.Error || Allocator.Error;
+
+/// Writes the JSON body of a streaming Responses request with the full
+/// history. `scratch` holds temporary data.
+pub fn writeBody(scratch: Allocator, writer: *std.Io.Writer, request: provider.Request) Error!void {
+    var chain: Chain = .{ .allowed = false };
+    return writeChainedBody(scratch, writer, request, &chain);
+}
+
+/// Writes the JSON body of a streaming Responses request. A stored request
+/// continues the most recent stored reply whose input and reply are those
+/// of `request`, and sends only the messages after it.
+pub fn writeChainedBody(scratch: Allocator, writer: *std.Io.Writer, request: provider.Request, chain: *Chain) Error!void {
     const store = request.model.responses.store orelse false;
+    const start = if (store) try findStored(scratch, request, chain) else 0;
     var json: std.json.Stringify = .{ .writer = writer };
     try json.beginObject();
     try json.objectField("model");
@@ -31,10 +120,12 @@ pub fn writeBody(writer: *std.Io.Writer, request: provider.Request) std.Io.Write
     try json.write(true);
     try json.objectField("store");
     try json.write(store);
-    if (!store) {
-        // Without a stored reply, the reasoning can only come back in the next request.
-        try json.objectField("include");
-        try json.write(.{"reasoning.encrypted_content"});
+    // The reasoning stays in the local history, which can replace a stored reply.
+    try json.objectField("include");
+    try json.write(.{"reasoning.encrypted_content"});
+    if (chain.previous.len > 0) {
+        try json.objectField("previous_response_id");
+        try json.write(chain.previous);
     }
     if (request.system.len > 0) {
         try json.objectField("instructions");
@@ -55,13 +146,7 @@ pub fn writeBody(writer: *std.Io.Writer, request: provider.Request) std.Io.Write
 
     try json.objectField("input");
     try json.beginArray();
-    for (request.messages) |message| switch (message) {
-        .user => |text| if (text.len > 0) try writeMessage(&json, "user", &.{text}),
-        // The format has no role for an event, so it goes as a marked user message.
-        .event => |event| try writeMessage(&json, "user", &.{ "<event source=\"", event.source, "\">", event.text, "</event>" }),
-        .tool_result => |result| try json.write(.{ .type = "function_call_output", .call_id = result.call_id, .output = result.text }),
-        .assistant => |assistant| try writeReply(&json, assistant, request.model),
-    };
+    for (request.messages[start..]) |message| try writeItems(scratch, &json, message, request.model);
     try json.endArray();
 
     try json.objectField("tools");
@@ -84,48 +169,310 @@ pub fn writeBody(writer: *std.Io.Writer, request: provider.Request) std.Io.Write
     try json.endObject();
 }
 
-/// Writes the text and the calls of a reply, with the reasoning of the
-/// state where the reply had it. The state is an array of reasoning items
-/// and the markers "message" and "function_call", in the order of the reply.
-fn writeReply(json: *std.json.Stringify, assistant: provider.Assistant, model: *const models.Entry) std.Io.Writer.Error!void {
+/// Hashes the input of `request` into `chain` and returns where the input
+/// after the stored reply that it continues starts.
+fn findStored(scratch: Allocator, request: provider.Request, chain: *Chain) Error!usize {
+    var buffer: [1024]u8 = undefined;
+    var hashing: std.Io.Writer.Hashing(Sha256) = .initHasher(.init(.{}), &buffer);
+    hashPart(&hashing.hasher, &chain.account);
+    hashPart(&hashing.hasher, request.model.id);
+    var start: usize = 0;
+    chain.previous = "";
+    chain.store = true;
+    for (request.messages, 0..) |message, at| {
+        if (chain.allowed) if (storedReply(message, request.model)) |stored| {
+            try hashing.writer.flush();
+            var hash = hashing.hasher;
+            const assistant = message.assistant;
+            const json = assistant.state.?.json;
+            var text: [Sha256.digest_length]u8 = undefined;
+            Sha256.hash(assistant.text, &text, .{});
+            hashReply(&hash, stored.id, if (stored.start > 1) json[1 .. stored.start - 1] else "", &text);
+            for (assistant.tool_calls) |call| hashCall(&hash, call.id, call.name, call.args_json);
+            var digest: [Sha256.digest_length]u8 = undefined;
+            hash.final(&digest);
+            if (std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), stored.digest)) {
+                start = at + 1;
+                chain.previous = stored.id;
+            }
+        };
+        var json: std.json.Stringify = .{ .writer = &hashing.writer };
+        try json.beginArray();
+        try writeItems(scratch, &json, message, request.model);
+        try json.endArray();
+    }
+    try hashing.writer.flush();
+    chain.input = hashing.hasher;
+    return start;
+}
+
+/// The stored reply that the state of `message` names, when `model` gave it
+/// and it is the last item of a valid state.
+fn storedReply(message: provider.Message, model: *const models.Entry) ?StateItem.Stored {
+    const assistant = switch (message) {
+        .assistant => |assistant| assistant,
+        else => return null,
+    };
+    if (http.stateItems(assistant, model).len == 0) return null;
+    var items: StateItems = .init(assistant.state.?.json);
+    defer items.deinit();
+    while (items.next()) |item| switch (item) {
+        .stored => |stored| return if (items.atEnd()) stored else null,
+        else => {},
+    };
+    return null;
+}
+
+fn writeItems(scratch: Allocator, json: *std.json.Stringify, message: provider.Message, model: *const models.Entry) Error!void {
+    switch (message) {
+        .user => |text| if (text.len > 0) try writeMessage(json, "user", &.{text}, ""),
+        // The format has no role for an event, so it goes as a marked user message.
+        .event => |event| try writeMessage(json, "user", &.{ "<event source=\"", event.source, "\">", event.text, "</event>" }, ""),
+        .tool_result => |result| try json.write(.{ .type = "function_call_output", .call_id = result.call_id, .output = result.text }),
+        .assistant => |assistant| try writeReply(scratch, json, assistant, model),
+    }
+}
+
+/// Joins the text of the message items of one reply.
+const separator = "\n\n";
+
+/// One item of the state of a reply. The state is an array that holds, in
+/// the order of the reply, the items to send back unchanged, such as
+/// reasoning, a `{"type":"message","phase":...,"ranges":[start,length,...],"sha256":...}`
+/// per message, with the ranges of the reply text that the message holds, a `{"type":"function_call","call_id":...}` per call, and
+/// last, for a reply that the server stored,
+/// `{"type":"response","id":...,"digest":...}`.
+const StateItem = union(enum) {
+    /// The JSON of an item to send back unchanged.
+    raw: []const u8,
+    /// The ID of a call.
+    call: []const u8,
+    /// The phase of a message, and the size and hash of its text.
+    message: Message,
+    stored: Stored,
+
+    const Message = struct {
+        phase: []const u8,
+        /// A JSON array of the start and the length of each range.
+        ranges: []const u8,
+        sha256: []const u8,
+
+        fn rangeList(self: Message) error{Invalid}!Ranges {
+            return .init(self.ranges);
+        }
+    };
+
+    const Stored = struct {
+        id: []const u8,
+        digest: []const u8,
+        /// Where the item starts in the state.
+        start: usize,
+    };
+};
+
+/// Reads the items of a state in order, and stops at one it cannot read.
+const StateItems = struct {
+    json: []const u8,
+    started: bool = false,
+    buffer: [256]u8 = undefined,
+    fixed: std.heap.FixedBufferAllocator = undefined,
+    scanner: std.json.Scanner = undefined,
+
+    fn init(json: []const u8) StateItems {
+        return .{ .json = json };
+    }
+
+    fn deinit(self: *StateItems) void {
+        if (self.started) self.scanner.deinit();
+    }
+
+    fn next(self: *StateItems) ?StateItem {
+        if (!self.started) {
+            self.started = true;
+            self.fixed = .init(&self.buffer);
+            self.scanner = .initCompleteInput(self.fixed.allocator(), self.json);
+            if ((self.scanner.next() catch return null) != .array_begin) return null;
+        }
+        return self.read() catch null;
+    }
+
+    /// Whether the state ends after the last item read.
+    fn atEnd(self: *StateItems) bool {
+        if ((self.scanner.next() catch return false) != .array_end) return false;
+        return (self.scanner.next() catch return false) == .end_of_document;
+    }
+
+    fn read(self: *StateItems) !?StateItem {
+        switch (try self.scanner.peekNextTokenType()) {
+            .string => {
+                try self.scanner.skipValue();
+                return .{ .raw = "" };
+            },
+            .object_begin => {},
+            else => return null,
+        }
+        const start = self.scanner.cursor;
+        _ = try self.scanner.next();
+        const Field = enum { type, phase, ranges, sha256, call_id, id, digest };
+        var fields: std.EnumArray(Field, []const u8) = .initFill("");
+        while (true) {
+            const name = switch (try self.scanner.next()) {
+                .object_end => break,
+                .string => |name| name,
+                else => return null,
+            };
+            const field = std.meta.stringToEnum(Field, name) orelse {
+                try self.scanner.skipValue();
+                continue;
+            };
+            if (field == .ranges) {
+                if (try self.scanner.peekNextTokenType() != .array_begin) return null;
+                const at = self.scanner.cursor;
+                try self.scanner.skipValue();
+                fields.set(.ranges, self.json[at..self.scanner.cursor]);
+                continue;
+            }
+            switch (try self.scanner.next()) {
+                .string, .number => |value| fields.set(field, value),
+                .null => {},
+                else => return null,
+            }
+        }
+        const kind = fields.get(.type);
+        if (std.mem.eql(u8, kind, "message")) {
+            return .{ .message = .{ .phase = fields.get(.phase), .ranges = fields.get(.ranges), .sha256 = fields.get(.sha256) } };
+        } else if (std.mem.eql(u8, kind, "function_call")) {
+            return .{ .call = fields.get(.call_id) };
+        } else if (std.mem.eql(u8, kind, "response")) {
+            return .{ .stored = .{ .id = fields.get(.id), .digest = fields.get(.digest), .start = start } };
+        }
+        return .{ .raw = self.json[start..self.scanner.cursor] };
+    }
+};
+
+/// The ranges of a message in the text of its reply, read from a flat
+/// JSON array of start and length pairs.
+const Ranges = struct {
+    numbers: std.mem.SplitIterator(u8, .scalar),
+    empty: bool,
+
+    fn init(json: []const u8) error{Invalid}!Ranges {
+        const array = std.mem.trim(u8, json, whitespace);
+        if (array.len < 2 or array[0] != '[' or array[array.len - 1] != ']') return error.Invalid;
+        const inner = std.mem.trim(u8, array[1 .. array.len - 1], whitespace);
+        return .{ .numbers = std.mem.splitScalar(u8, inner, ','), .empty = inner.len == 0 };
+    }
+
+    /// The next range, or null after the last one.
+    fn next(self: *Ranges, text: []const u8) error{Invalid}!?[]const u8 {
+        if (self.empty) return null;
+        const first = self.numbers.next() orelse return null;
+        const start = try number(first);
+        const length = try number(self.numbers.next() orelse return error.Invalid);
+        if (length == 0 or start > text.len or length > text.len - start) return error.Invalid;
+        return text[start..][0..length];
+    }
+
+    fn number(token: []const u8) error{Invalid}!usize {
+        const digits = std.mem.trim(u8, token, whitespace);
+        if (digits.len == 0) return error.Invalid;
+        for (digits) |c| if (!std.ascii.isDigit(c)) return error.Invalid;
+        return std.fmt.parseUnsigned(usize, digits, 10) catch error.Invalid;
+    }
+
+    const whitespace = " \t\r\n";
+};
+
+/// Whether the messages of the state hold exactly the original `text`,
+/// with only separators between their ranges, so that each can go back as
+/// its own item.
+fn splits(scratch: Allocator, state: []const u8, text: []const u8) Allocator.Error!bool {
+    var found: std.ArrayList([]const u8) = .empty;
+    defer found.deinit(scratch);
+    var items: StateItems = .init(state);
+    defer items.deinit();
+    while (items.next()) |item| switch (item) {
+        .message => |message| {
+            var hash: Sha256 = .init(.{});
+            var ranges = message.rangeList() catch return false;
+            while (ranges.next(text) catch return false) |range| {
+                try found.append(scratch, range);
+                hash.update(range);
+            }
+            var digest: [Sha256.digest_length]u8 = undefined;
+            hash.final(&digest);
+            if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), message.sha256)) return false;
+        },
+        else => {},
+    };
+    if (!items.atEnd()) return false;
+    std.mem.sort([]const u8, found.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return @intFromPtr(a.ptr) < @intFromPtr(b.ptr);
+        }
+    }.lessThan);
+    var at: usize = 0;
+    for (found.items, 0..) |range, index| {
+        if (index > 0) {
+            if (!std.mem.startsWith(u8, text[at..], separator)) return false;
+            at += separator.len;
+        }
+        if (range.ptr != text[at..].ptr) return false;
+        at += range.len;
+    }
+    return found.items.len > 0 and at == text.len;
+}
+
+/// Writes the messages and the calls of a reply, with the items of its
+/// state where the reply had them.
+fn writeReply(scratch: Allocator, json: *std.json.Stringify, assistant: provider.Assistant, model: *const models.Entry) Error!void {
     var text_written = assistant.text.len == 0;
     var calls_written: usize = 0;
     // The API rejects reasoning without an item after it, so reasoning waits for the next item written.
     var pending: []const u8 = "";
     if (http.stateItems(assistant, model).len > 0) {
         const state = assistant.state.?.json;
-        var buffer: [256]u8 = undefined;
-        var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
-        var scanner: std.json.Scanner = .initCompleteInput(fixed.allocator(), state);
-        defer scanner.deinit();
-        if ((scanner.next() catch .end_of_document) == .array_begin) while (true) {
-            switch (scanner.peekNextTokenType() catch break) {
-                .object_begin => {
-                    const start = if (pending.len > 0) pending.ptr - state.ptr else scanner.cursor;
-                    scanner.skipValue() catch break;
-                    pending = state[start..scanner.cursor];
-                },
-                .string => {
-                    const marker = switch (scanner.next() catch break) {
-                        .string => |marker| marker,
-                        else => break,
-                    };
-                    if (std.mem.eql(u8, marker, "message") and !text_written) {
-                        try writeRaw(json, &pending);
-                        try writeMessage(json, "assistant", &.{assistant.text});
-                        text_written = true;
-                    } else if (std.mem.eql(u8, marker, "function_call") and calls_written < assistant.tool_calls.len) {
-                        try writeRaw(json, &pending);
-                        try writeCall(json, assistant.tool_calls[calls_written]);
-                        calls_written += 1;
-                    } else pending = "";
-                },
-                else => break,
-            }
+        const split = !text_written and try splits(scratch, state, assistant.text);
+        if (split) text_written = true;
+        var items: StateItems = .init(state);
+        defer items.deinit();
+        while (items.next()) |item| switch (item) {
+            .raw => |raw| if (raw.len > 0) {
+                const start = if (pending.len > 0) pending.ptr - state.ptr else raw.ptr - state.ptr;
+                pending = state[start .. raw.ptr - state.ptr + raw.len];
+            },
+            // A call that a hook removed or moved loses the reasoning before it.
+            .call => |id| if (calls_written < assistant.tool_calls.len and std.mem.eql(u8, assistant.tool_calls[calls_written].id, id)) {
+                try writeRaw(json, &pending);
+                try writeCall(json, assistant.tool_calls[calls_written]);
+                calls_written += 1;
+            } else {
+                pending = "";
+            },
+            .message => |message| if (split) {
+                var parts: std.ArrayList([]const u8) = .empty;
+                defer parts.deinit(scratch);
+                // `splits` read the ranges already.
+                var ranges = message.rangeList() catch unreachable;
+                while (ranges.next(assistant.text) catch unreachable) |range| try parts.append(scratch, range);
+                if (parts.items.len == 0) {
+                    pending = "";
+                    continue;
+                }
+                try writeRaw(json, &pending);
+                try writeMessage(json, "assistant", parts.items, message.phase);
+            } else if (!text_written) {
+                try writeRaw(json, &pending);
+                try writeMessage(json, "assistant", &.{assistant.text}, "");
+                text_written = true;
+            } else {
+                pending = "";
+            },
+            .stored => {},
         };
     }
     if (!text_written or calls_written < assistant.tool_calls.len) try writeRaw(json, &pending);
-    if (!text_written) try writeMessage(json, "assistant", &.{assistant.text});
+    if (!text_written) try writeMessage(json, "assistant", &.{assistant.text}, "");
     for (assistant.tool_calls[calls_written..]) |call| try writeCall(json, call);
 }
 
@@ -147,13 +494,17 @@ fn writeCall(json: *std.json.Stringify, call: provider.ToolCall) std.Io.Writer.E
     });
 }
 
-/// Writes a message whose content is the parts joined.
-fn writeMessage(json: *std.json.Stringify, role: []const u8, parts: []const []const u8) std.Io.Writer.Error!void {
+/// Writes a message whose content is the parts joined, with its phase unless empty.
+fn writeMessage(json: *std.json.Stringify, role: []const u8, parts: []const []const u8, phase: []const u8) std.Io.Writer.Error!void {
     try json.beginObject();
     try json.objectField("role");
     try json.write(role);
     try json.objectField("content");
     try http.writeString(json, parts);
+    if (phase.len > 0) {
+        try json.objectField("phase");
+        try json.write(phase);
+    }
     try json.endObject();
 }
 
@@ -164,6 +515,7 @@ const Item = struct {
     name: []const u8 = "",
     arguments: []const u8 = "",
     encrypted_content: ?[]const u8 = null,
+    phase: ?[]const u8 = null,
     summary: []const struct { type: []const u8 = "summary_text", text: []const u8 = "" } = &.{},
 };
 
@@ -175,7 +527,11 @@ const Event = struct {
     delta: []const u8 = "",
     arguments: ?[]const u8 = null,
     response: ?struct {
+        id: []const u8 = "",
         status: []const u8 = "",
+        store: ?bool = null,
+        /// Stays false when the server does not know the field.
+        previous_response_id: std.json.Value = .{ .bool = false },
         incomplete_details: ?struct { reason: []const u8 = "" } = null,
         usage: ?struct {
             /// Includes the cached tokens and those written to the cache.
@@ -196,14 +552,36 @@ pub const Parser = struct {
     /// Holds the parsed event; reset for each line.
     arena: std.heap.ArenaAllocator,
     calls: std.ArrayList(Call) = .empty,
-    /// The state, without its closing bracket. See `writeReply`.
+    /// The items of the state, in the order that they ended.
+    items: std.Io.Writer.Allocating,
+    kept: std.ArrayList(Kept) = .empty,
+    /// The state in the order of the reply, without its closing bracket.
+    /// See `writeReply`.
     state: std.Io.Writer.Allocating,
-    has_reasoning: bool = false,
+    /// Whether the state holds an item that a later request needs.
+    keeps_state: bool = false,
+    /// The text that the sink got, in stretches of one message each, joined by `separator`.
+    stretches: std.ArrayList(Stretch) = .empty,
+    /// The bytes of text that the sink got.
+    text_length: usize = 0,
+    /// A hash of the text of each message that has text.
+    message_texts: std.ArrayList(MessageText) = .empty,
+    /// A hash of the text that the sink got.
+    text: Sha256 = .init(.{}),
+    messages: usize = 0,
     /// The output and summary index of the last summary text.
     summary: ?[2]usize = null,
     finish: ?provider.Finish = null,
     usage: http.UsageReport = .{},
     diagnostics: *Diagnostics,
+    /// The request of the reply, when it may be stored.
+    chain: ?*const Chain = null,
+
+    const Stretch = struct { output_index: usize, start: usize, length: usize = 0 };
+    const MessageText = struct { output_index: usize, hash: Sha256 = .init(.{}) };
+
+    /// Where an item of the reply is in `items`.
+    const Kept = struct { output_index: usize, start: usize, end: usize };
 
     const Call = struct {
         output_index: usize,
@@ -213,7 +591,7 @@ pub const Parser = struct {
     };
 
     pub fn init(gpa: Allocator, diagnostics: *Diagnostics) Parser {
-        return .{ .gpa = gpa, .arena = .init(gpa), .state = .init(gpa), .diagnostics = diagnostics };
+        return .{ .gpa = gpa, .arena = .init(gpa), .items = .init(gpa), .state = .init(gpa), .diagnostics = diagnostics };
     }
 
     pub fn deinit(self: *Parser) void {
@@ -223,17 +601,16 @@ pub const Parser = struct {
             call.arguments.deinit(self.gpa);
         }
         self.calls.deinit(self.gpa);
+        self.items.deinit();
+        self.kept.deinit(self.gpa);
+        self.stretches.deinit(self.gpa);
+        self.message_texts.deinit(self.gpa);
         self.state.deinit();
         self.arena.deinit();
     }
 
-    /// Applies one line of the event stream. Returns true when the reply has ended.
-    pub fn line(self: *Parser, text: []const u8, out: provider.StreamSink) provider.StreamError!bool {
-        const trimmed = std.mem.trimEnd(u8, text, "\r");
-        if (!std.mem.startsWith(u8, trimmed, "data:")) {
-            return false;
-        }
-        const payload = std.mem.trim(u8, trimmed["data:".len..], " ");
+    /// Applies the data of one event. Returns true when the reply has ended.
+    pub fn apply(self: *Parser, payload: []const u8, out: provider.StreamSink) provider.StreamError!bool {
         _ = self.arena.reset(.retain_capacity);
         const arena = self.arena.allocator();
         const event = std.json.parseFromSliceLeaky(Event, arena, payload, .{ .ignore_unknown_fields = true }) catch |err| {
@@ -256,7 +633,22 @@ pub const Parser = struct {
             @"error",
         };
         switch (std.meta.stringToEnum(Kind, event.type) orelse return false) {
-            .@"response.output_text.delta", .@"response.refusal.delta" => if (event.delta.len > 0) out.textDelta(event.delta),
+            .@"response.output_text.delta", .@"response.refusal.delta" => if (event.delta.len > 0) {
+                const items = self.stretches.items;
+                if (items.len == 0 or items[items.len - 1].output_index != event.output_index) {
+                    if (items.len > 0) self.addText(separator, out);
+                    try self.stretches.append(self.gpa, .{ .output_index = event.output_index, .start = self.text_length });
+                }
+                self.stretches.items[self.stretches.items.len - 1].length += event.delta.len;
+                const message = for (self.message_texts.items) |*known| {
+                    if (known.output_index == event.output_index) break known;
+                } else message: {
+                    try self.message_texts.append(self.gpa, .{ .output_index = event.output_index });
+                    break :message &self.message_texts.items[self.message_texts.items.len - 1];
+                };
+                message.hash.update(event.delta);
+                self.addText(event.delta, out);
+            },
             .@"response.reasoning_summary_text.delta" => if (event.delta.len > 0) {
                 const at: [2]usize = .{ event.output_index, event.summary_index };
                 if (self.summary) |last| if (!std.mem.eql(usize, &last, &at)) out.thinkingDelta("\n\n");
@@ -281,14 +673,31 @@ pub const Parser = struct {
                         return self.diagnostics.fail("the arguments of the call of {s} are not JSON", .{item.name});
                     }
                     try self.setCall(event.output_index, item);
-                    try self.keep("function_call");
+                    try self.keep(event.output_index, .{ .type = "function_call", .call_id = self.callAt(event.output_index).?.id.items });
                 } else if (std.mem.eql(u8, item.type, "message")) {
-                    try self.keep("message");
+                    var ranges: std.ArrayList(usize) = .empty;
+                    for (self.stretches.items) |stretch| if (stretch.output_index == event.output_index) {
+                        try ranges.appendSlice(arena, &.{ stretch.start, stretch.length });
+                    };
+                    var hash: Sha256 = .init(.{});
+                    for (self.message_texts.items) |known| if (known.output_index == event.output_index) {
+                        hash = known.hash;
+                    };
+                    var digest: [Sha256.digest_length]u8 = undefined;
+                    hash.final(&digest);
+                    const sha256 = std.fmt.bytesToHex(digest, .lower);
+                    self.messages += 1;
+                    if (item.phase) |phase| if (phase.len > 0) {
+                        self.keeps_state = true;
+                        try self.keep(event.output_index, .{ .type = "message", .phase = phase, .ranges = ranges.items, .sha256 = &sha256 });
+                        return false;
+                    };
+                    try self.keep(event.output_index, .{ .type = "message", .ranges = ranges.items, .sha256 = &sha256 });
                 } else if (std.mem.eql(u8, item.type, "reasoning")) {
                     const encrypted = item.encrypted_content orelse "";
                     if (encrypted.len == 0) return false;
-                    try self.keep(.{ .type = "reasoning", .id = item.id, .summary = item.summary, .encrypted_content = encrypted });
-                    self.has_reasoning = true;
+                    try self.keep(event.output_index, .{ .type = "reasoning", .id = item.id, .summary = item.summary, .encrypted_content = encrypted });
+                    self.keeps_state = true;
                 }
             },
             .@"response.completed", .@"response.incomplete" => {
@@ -303,6 +712,8 @@ pub const Parser = struct {
                         break :other .other;
                     };
                 }
+                try self.order();
+                try self.keepStored(response.id, response.store, response.previous_response_id);
                 return true;
             },
             .@"response.failed" => {
@@ -315,12 +726,70 @@ pub const Parser = struct {
         return false;
     }
 
-    /// Appends `value` to the state.
-    fn keep(self: *Parser, value: anytype) Allocator.Error!void {
+    /// Keeps `value` as the item of the reply at `output_index`.
+    fn keep(self: *Parser, output_index: usize, value: anytype) Allocator.Error!void {
+        const start = self.items.written().len;
+        var json: std.json.Stringify = .{ .writer = &self.items.writer };
+        json.write(value) catch return error.OutOfMemory;
+        try self.kept.append(self.gpa, .{ .output_index = output_index, .start = start, .end = self.items.written().len });
+    }
+
+    /// Puts the kept items and the calls in the order of the reply, since
+    /// items can end in another order.
+    fn order(self: *Parser) Allocator.Error!void {
+        std.sort.insertion(Kept, self.kept.items, {}, before(Kept));
+        std.sort.insertion(Call, self.calls.items, {}, before(Call));
+        for (self.kept.items) |kept| try self.appendState(self.items.written()[kept.start..kept.end]);
+    }
+
+    fn before(comptime T: type) fn (void, T, T) bool {
+        return struct {
+            fn lessThan(_: void, a: T, b: T) bool {
+                return a.output_index < b.output_index;
+            }
+        }.lessThan;
+    }
+
+    /// Appends the JSON `item` to the state.
+    fn appendState(self: *Parser, item: []const u8) Allocator.Error!void {
         const writer = &self.state.writer;
         writer.writeByte(if (self.state.written().len == 0) '[' else ',') catch return error.OutOfMemory;
-        var json: std.json.Stringify = .{ .writer = writer };
-        json.write(value) catch return error.OutOfMemory;
+        writer.writeAll(item) catch return error.OutOfMemory;
+    }
+
+    fn addText(self: *Parser, text: []const u8, out: provider.StreamSink) void {
+        self.text.update(text);
+        self.text_length += text.len;
+        out.textDelta(text);
+    }
+
+    /// Keeps the stored reply `id` for a later request to continue, when the
+    /// server confirms that it stored the reply and that it continued from
+    /// what the request named.
+    fn keepStored(self: *Parser, id: []const u8, stored: ?bool, previous: std.json.Value) Allocator.Error!void {
+        const chain = self.chain orelse return;
+        if (!chain.store or stored != true or id.len == 0) return;
+        const continued = switch (previous) {
+            .null => "",
+            .string => |text| text,
+            else => return,
+        };
+        if (!std.mem.eql(u8, continued, chain.previous)) return;
+        var hash = chain.input;
+        var text: [Sha256.digest_length]u8 = undefined;
+        var text_hash = self.text;
+        text_hash.final(&text);
+        const items = self.state.written();
+        hashReply(&hash, id, if (items.len > 0) items[1..] else "", &text);
+        for (self.calls.items) |call| hashCall(&hash, call.id.items, call.name.items, if (call.arguments.items.len > 0) call.arguments.items else "{}");
+        var digest: [Sha256.digest_length]u8 = undefined;
+        hash.final(&digest);
+        const hex = std.fmt.bytesToHex(digest, .lower);
+        var buffer: [256]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buffer);
+        std.json.Stringify.value(.{ .type = "response", .id = id, .digest = &hex }, .{}, &writer) catch return;
+        try self.appendState(writer.buffered());
+        self.keeps_state = true;
     }
 
     fn callAt(self: *Parser, output_index: usize) ?*Call {
@@ -357,14 +826,15 @@ pub const Parser = struct {
         };
     }
 
-    /// Hands the usage, the encrypted reasoning as state and the tool calls
+    /// Hands the usage, the state and the tool calls
     /// to the sink and returns how the reply ended.
     pub fn end(self: *Parser, out: provider.StreamSink) provider.StreamError!provider.Finish {
         // A reply that ended badly was billed too.
         self.usage.report(out);
         const finish = self.finish orelse return self.diagnostics.fail("the stream ended before the reply finished", .{});
 
-        if (self.has_reasoning) {
+        // A single message keeps its place among the calls.
+        if (self.keeps_state or self.messages > 1 or (self.messages > 0 and self.calls.items.len > 0)) {
             self.state.writer.writeByte(']') catch return error.OutOfMemory;
             out.keepState(.{ .shape = .openai_responses, .json = self.state.written() });
         }
@@ -439,7 +909,7 @@ test "the body holds the model, the instructions, the input items in order and t
     }
 }
 
-test "a stored reply asks for no encrypted reasoning, and an empty system prompt and empty text are left out" {
+test "a stored reply still asks for encrypted reasoning, and an empty system prompt and empty text are left out" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -454,9 +924,10 @@ test "a stored reply asks for no encrypted reasoning, and an empty system prompt
     };
     const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &stored });
     try testing.expect(body.get("store").?.bool);
-    try testing.expect(body.get("include") == null);
+    try expectJson("[\"reasoning.encrypted_content\"]", body.get("include").?);
     try testing.expect(body.get("instructions") == null);
     try testing.expect(body.get("max_output_tokens") == null);
+    try testing.expect(body.get("previous_response_id") == null);
     try expectJson("[{\"role\":\"user\",\"content\":\"a\"},{\"role\":\"user\",\"content\":\"b\"}]", body.get("input").?);
 }
 
@@ -485,7 +956,7 @@ test "reasoning goes back between the text and the calls in the order that the r
         .{ .id = "call_A", .name = "read", .args_json = "{}" },
         .{ .id = "call_B", .name = "read", .args_json = "{}" },
     };
-    const state: provider.State = .{ .shape = .openai_responses, .model = "fake/gpt", .json = "[{\"type\":\"reasoning\",\"id\":\"rs_1\"},\"message\",{\"type\":\"reasoning\",\"id\":\"rs_2\"},\"function_call\"]" };
+    const state: provider.State = .{ .shape = .openai_responses, .model = "fake/gpt", .json = "[{\"type\":\"reasoning\",\"id\":\"rs_1\"},{\"type\":\"message\",\"length\":1},{\"type\":\"reasoning\",\"id\":\"rs_2\"},{\"type\":\"function_call\",\"call_id\":\"call_A\"}]" };
     const messages = [_]provider.Message{ .{ .user = "a" }, .{ .assistant = .{ .text = "t", .tool_calls = &calls, .state = state } } };
     const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
     const input = body.get("input").?.array.items;
@@ -505,16 +976,16 @@ test "reasoning goes back only before an item that is written" {
 
     const calls = [_]provider.ToolCall{.{ .id = "call_A", .name = "read", .args_json = "{}" }};
     const cases = [_]struct { json: []const u8, calls: []const provider.ToolCall, expected: []const u8 }{
-        .{ .json = "[{\"id\":\"rs_1\"},\"message\",{\"id\":\"rs_2\"},\"message\"]", .calls = &.{}, .expected = "[{\"role\":\"user\",\"content\":\"a\"},{\"id\":\"rs_1\"},{\"role\":\"assistant\",\"content\":\"t\"}]" },
-        .{ .json = "[{\"id\":\"rs_1\"},\"message\",{\"id\":\"rs_2\"}]", .calls = &.{}, .expected = "[{\"role\":\"user\",\"content\":\"a\"},{\"id\":\"rs_1\"},{\"role\":\"assistant\",\"content\":\"t\"}]" },
+        .{ .json = "[{\"id\":\"rs_1\"},{\"type\":\"message\",\"length\":1},{\"id\":\"rs_2\"},{\"type\":\"message\",\"length\":0}]", .calls = &.{}, .expected = "[{\"role\":\"user\",\"content\":\"a\"},{\"id\":\"rs_1\"},{\"role\":\"assistant\",\"content\":\"t\"}]" },
+        .{ .json = "[{\"id\":\"rs_1\"},{\"type\":\"message\",\"length\":1},{\"id\":\"rs_2\"}]", .calls = &.{}, .expected = "[{\"role\":\"user\",\"content\":\"a\"},{\"id\":\"rs_1\"},{\"role\":\"assistant\",\"content\":\"t\"}]" },
         .{
-            .json = "[{\"id\":\"rs_1\"},\"message\",{\"id\":\"rs_2\"}]",
+            .json = "[{\"id\":\"rs_1\"},{\"type\":\"message\",\"length\":1},{\"id\":\"rs_2\"}]",
             .calls = &calls,
             .expected = "[{\"role\":\"user\",\"content\":\"a\"},{\"id\":\"rs_1\"},{\"role\":\"assistant\",\"content\":\"t\"},{\"id\":\"rs_2\"}," ++
                 "{\"type\":\"function_call\",\"call_id\":\"call_A\",\"name\":\"read\",\"arguments\":\"{}\"}]",
         },
         .{
-            .json = "[{\"id\":\"rs_1\"},\"message\",{\"id\":\"rs_2\"},\"message\",{\"id\":\"rs_3\"},\"function_call\"]",
+            .json = "[{\"id\":\"rs_1\"},{\"type\":\"message\",\"length\":1},{\"id\":\"rs_2\"},{\"type\":\"message\",\"length\":1},{\"id\":\"rs_3\"},{\"type\":\"function_call\",\"call_id\":\"call_A\"}]",
             .calls = &calls,
             .expected = "[{\"role\":\"user\",\"content\":\"a\"},{\"id\":\"rs_1\"},{\"role\":\"assistant\",\"content\":\"t\"},{\"id\":\"rs_3\"}," ++
                 "{\"type\":\"function_call\",\"call_id\":\"call_A\",\"name\":\"read\",\"arguments\":\"{}\"}]",
@@ -573,7 +1044,7 @@ test "reasoning summaries and calls reach the sink, and the encrypted reasoning 
     const state = recorder.state.?;
     try testing.expectEqual(models.Shape.openai_responses, state.shape);
     try testing.expectEqualStrings(
-        "[{\"type\":\"reasoning\",\"id\":\"rs_02\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Both files are needed.\"}],\"encrypted_content\":\"gAAAAABoX2\"},\"function_call\",\"function_call\"]",
+        "[{\"type\":\"reasoning\",\"id\":\"rs_02\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Both files are needed.\"}],\"encrypted_content\":\"gAAAAABoX2\"},{\"type\":\"function_call\",\"call_id\":\"call_A\"},{\"type\":\"function_call\",\"call_id\":\"call_B\"}]",
         state.json,
     );
 
@@ -595,10 +1066,16 @@ test "reasoning without encrypted content is not kept" {
     defer recorder.deinit();
     try testing.expectEqual(provider.Finish.stop, try http.replay(Parser, &recorder,
         \\data: {"type":"response.output_item.done","output_index":0,"item":{"id":"rs_1","type":"reasoning","summary":[]}}
+        \\
         \\data: {"type":"response.output_item.done","output_index":1,"item":{"id":"rs_2","type":"reasoning","encrypted_content":"","summary":[]}}
+        \\
         \\data: {"type":"response.output_item.done","output_index":1,"item":{"id":"rs_3","type":"reasoning","encrypted_content":null,"summary":[]}}
+        \\
         \\data: {"type":"response.output_text.delta","output_index":2,"delta":"ok"}
+        \\
         \\data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":3,"output_tokens":1}}}
+        \\
+        \\
     ));
     try testing.expectEqualStrings("ok", recorder.text.items);
     try testing.expectEqual(null, recorder.state);
@@ -617,9 +1094,9 @@ test "an incomplete reply maps its reason to how the reply ended, and another re
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
         var buffer: [200]u8 = undefined;
-        const event = try std.fmt.bufPrint(&buffer, "data: {{\"type\":\"response.incomplete\",\"response\":{{\"status\":\"incomplete\",\"incomplete_details\":{{\"reason\":\"{s}\"}},\"usage\":{{\"input_tokens\":5,\"output_tokens\":3}}}}}}", .{case[0]});
+        const event = try std.fmt.bufPrint(&buffer, "{{\"type\":\"response.incomplete\",\"response\":{{\"status\":\"incomplete\",\"incomplete_details\":{{\"reason\":\"{s}\"}},\"usage\":{{\"input_tokens\":5,\"output_tokens\":3}}}}}}", .{case[0]});
 
-        try testing.expect(try parser.line(event, recorder.sink()));
+        try testing.expect(try parser.apply(event, recorder.sink()));
         try testing.expectEqual(case[1], try parser.end(recorder.sink()));
         try testing.expectEqual(provider.Usage{ .input = 5, .output = 3 }, recorder.usage.?);
         if (case[1] == .other) {
@@ -633,18 +1110,21 @@ test "a stream that ends before the reply completes is an error" {
     defer recorder.deinit();
     try testing.expectError(error.Provider, http.replay(Parser, &recorder,
         \\data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c","name":"read","arguments":""}}
+        \\
         \\data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"{}"}
+        \\
+        \\
     ));
     try testing.expectEqual(@as(usize, 0), recorder.calls.items.len);
 }
 
 test "an error event, a failed response, bad call arguments and an event that is not JSON are errors with a detail" {
     const cases = [_]struct { []const u8, []const u8 }{
-        .{ "data: {\"type\":\"error\",\"code\":\"rate_limit_exceeded\",\"message\":\"Slow down\",\"param\":null}", "Slow down" },
-        .{ "data: {\"type\":\"error\",\"error\":{\"message\":\"Overloaded\"}}", "Overloaded" },
-        .{ "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"The server failed\"}}}", "The server failed" },
-        .{ "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\"}}", "the arguments of the call of read are not JSON" },
-        .{ "data: {not json", "bad event from the server: {not json" },
+        .{ "{\"type\":\"error\",\"code\":\"rate_limit_exceeded\",\"message\":\"Slow down\",\"param\":null}", "Slow down" },
+        .{ "{\"type\":\"error\",\"error\":{\"message\":\"Overloaded\"}}", "Overloaded" },
+        .{ "{\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"The server failed\"}}}", "The server failed" },
+        .{ "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\"}}", "the arguments of the call of read are not JSON" },
+        .{ "{not json", "bad event from the server: {not json" },
     };
     for (cases) |case| {
         var diagnostics: Diagnostics = .{};
@@ -652,7 +1132,7 @@ test "an error event, a failed response, bad call arguments and an event that is
         defer parser.deinit();
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
-        try testing.expectError(error.Provider, parser.line(case[0], recorder.sink()));
+        try testing.expectError(error.Provider, parser.apply(case[0], recorder.sink()));
         try testing.expectEqualStrings(case[1], diagnostics.message());
     }
 }
@@ -663,7 +1143,10 @@ test "unknown events are ignored" {
     try testing.expectEqual(provider.Finish.stop, try http.replay(Parser, &recorder,
         \\event: response.web_search_call.searching
         \\data: {"type":"response.web_search_call.searching","output_index":0}
+        \\
         \\data: {"type":"response.completed","response":{"status":"completed"}}
+        \\
+        \\
     ));
 }
 
@@ -672,14 +1155,24 @@ test "summary parts and reasoning items are apart in the thinking, and two reaso
     defer recorder.deinit();
     try testing.expectEqual(provider.Finish.tool_calls, try http.replay(Parser, &recorder,
         \\data: {"type":"response.reasoning_summary_text.delta","output_index":0,"summary_index":0,"delta":"a"}
+        \\
         \\data: {"type":"response.output_item.done","output_index":0,"item":{"id":"rs_1","type":"reasoning","encrypted_content":"e1","summary":[{"type":"summary_text","text":"a"}]}}
+        \\
         \\data: {"type":"response.output_text.delta","output_index":1,"delta":"t"}
+        \\
         \\data: {"type":"response.output_item.done","output_index":1,"item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}
+        \\
         \\data: {"type":"response.reasoning_summary_text.delta","output_index":2,"summary_index":0,"delta":"b"}
+        \\
         \\data: {"type":"response.reasoning_summary_text.delta","output_index":2,"summary_index":1,"delta":"c"}
+        \\
         \\data: {"type":"response.output_item.done","output_index":2,"item":{"id":"rs_2","type":"reasoning","encrypted_content":"e2","summary":[]}}
+        \\
         \\data: {"type":"response.output_item.done","output_index":3,"item":{"type":"function_call","call_id":"call_A","name":"read","arguments":"{}"}}
+        \\
         \\data: {"type":"response.completed","response":{"status":"completed"}}
+        \\
+        \\
     ));
     try testing.expectEqualStrings("a\n\nb\n\nc", recorder.thinking.items);
     try testing.expectEqualStrings("t", recorder.text.items);
@@ -703,7 +1196,10 @@ test "a refusal reaches the sink as text" {
     defer recorder.deinit();
     try testing.expectEqual(provider.Finish.stop, try http.replay(Parser, &recorder,
         \\data: {"type":"response.refusal.delta","output_index":0,"content_index":0,"delta":"I can't help with that."}
+        \\
         \\data: {"type":"response.completed","response":{"status":"completed"}}
+        \\
+        \\
     ));
     try testing.expectEqualStrings("I can't help with that.", recorder.text.items);
 }
@@ -713,13 +1209,22 @@ test "the arguments of a finished call replace the streamed ones" {
     defer recorder.deinit();
     try testing.expectEqual(provider.Finish.tool_calls, try http.replay(Parser, &recorder,
         \\data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"call_A","name":"read","arguments":""}}
+        \\
         \\data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"path\":\"x"}
+        \\
         \\data: {"type":"response.function_call_arguments.done","output_index":0,"arguments":"{\"path\":\"a\"}"}
+        \\
         \\data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"call_A","name":"read","arguments":""}}
+        \\
         \\data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"call_B","name":"read","arguments":""}}
+        \\
         \\data: {"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\"path\":\"x\"}"}
+        \\
         \\data: {"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","call_id":"call_B","name":"read","arguments":"{\"path\":\"b\"}"}}
+        \\
         \\data: {"type":"response.completed","response":{"status":"completed"}}
+        \\
+        \\
     ));
     try testing.expectEqual(@as(usize, 2), recorder.calls.items.len);
     try testing.expectEqualStrings("{\"path\":\"a\"}", recorder.calls.items[0].args_json);
@@ -731,9 +1236,441 @@ test "a call that the reply cut off reaches the sink with the arguments that cam
     defer recorder.deinit();
     try testing.expectEqual(provider.Finish.length, try http.replay(Parser, &recorder,
         \\data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"call_A","name":"write","arguments":""}}
+        \\
         \\data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"path\":"}
+        \\
         \\data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}
+        \\
+        \\
     ));
     try testing.expectEqual(@as(usize, 1), recorder.calls.items.len);
     try testing.expectEqualStrings("{\"path\":", recorder.calls.items[0].args_json);
+}
+
+test "message items keep their order, phase and reasoning, and edited text goes back as one message" {
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    try testing.expectEqual(provider.Finish.stop, try http.replay(Parser, &recorder,
+        \\data: {"type":"response.output_text.delta","output_index":0,"delta":"Plan"}
+        \\
+        \\data: {"type":"response.output_text.delta","output_index":0,"delta":"."}
+        \\
+        \\data: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","phase":"commentary","content":[]}}
+        \\
+        \\data: {"type":"response.output_item.done","output_index":1,"item":{"id":"rs_1","type":"reasoning","encrypted_content":"e1","summary":[]}}
+        \\
+        \\data: {"type":"response.output_text.delta","output_index":2,"delta":"Done."}
+        \\
+        \\data: {"type":"response.output_item.done","output_index":2,"item":{"id":"msg_2","type":"message","role":"assistant","phase":"final_answer","content":[]}}
+        \\
+        \\data: {"type":"response.completed","response":{"status":"completed"}}
+        \\
+        \\
+    ));
+    try testing.expectEqualStrings("Plan.\n\nDone.", recorder.text.items);
+    var state = recorder.state.?;
+    var expected: [512]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "[{{\"type\":\"message\",\"phase\":\"commentary\",\"ranges\":[0,5],\"sha256\":\"{s}\"}}," ++
+        "{{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"encrypted_content\":\"e1\"}}," ++
+        "{{\"type\":\"message\",\"phase\":\"final_answer\",\"ranges\":[7,5],\"sha256\":\"{s}\"}}]", .{ &sha256Hex("Plan."), &sha256Hex("Done.") }), state.json);
+    state.model = "fake/gpt";
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const replayed = [_]provider.Message{ .{ .user = "a" }, .{ .assistant = .{ .text = recorder.text.items, .tool_calls = &.{}, .state = state } } };
+    const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &replayed, .tools = &.{}, .model = &test_model });
+    try expectJson(
+        "[{\"role\":\"user\",\"content\":\"a\"},{\"role\":\"assistant\",\"content\":\"Plan.\",\"phase\":\"commentary\"}," ++
+            "{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"encrypted_content\":\"e1\"},{\"role\":\"assistant\",\"content\":\"Done.\",\"phase\":\"final_answer\"}]",
+        body.get("input").?,
+    );
+
+    // Text that a hook changed, also to the same size, goes back whole without the phases.
+    for ([_][]const u8{ "Plan. Done!", "Plan.\n\nDone!" }) |text| {
+        const edited = [_]provider.Message{ .{ .user = "a" }, .{ .assistant = .{ .text = text, .tool_calls = &.{}, .state = state } } };
+        const changed = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &edited, .tools = &.{}, .model = &test_model });
+        try testing.expectEqual(@as(usize, 2), changed.get("input").?.array.items.len);
+        try testing.expectEqualStrings(text, changed.get("input").?.array.items[1].object.get("content").?.string);
+        try testing.expect(changed.get("input").?.array.items[1].object.get("phase") == null);
+    }
+}
+
+fn sha256Hex(text: []const u8) [2 * Sha256.digest_length]u8 {
+    var digest: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(text, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+test "a message keeps its own text when messages end late or their text interleaves" {
+    const cases = [_]struct { events: []const u8, text: []const u8, input: []const u8 }{
+        .{
+            .events =
+            \\data: {"type":"response.output_text.delta","output_index":0,"delta":"Plan."}
+            \\
+            \\data: {"type":"response.output_text.delta","output_index":2,"delta":"Done."}
+            \\
+            \\data: {"type":"response.output_item.done","output_index":2,"item":{"id":"msg_2","type":"message","role":"assistant","phase":"final_answer","content":[]}}
+            \\
+            \\data: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","phase":"commentary","content":[]}}
+            \\
+            \\data: {"type":"response.output_item.done","output_index":1,"item":{"id":"rs_1","type":"reasoning","encrypted_content":"e1","summary":[]}}
+            \\
+            \\data: {"type":"response.completed","response":{"status":"completed"}}
+            \\
+            \\
+            ,
+            .text = "Plan.\n\nDone.",
+            .input = "[{\"role\":\"assistant\",\"content\":\"Plan.\",\"phase\":\"commentary\"},{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"encrypted_content\":\"e1\"}," ++
+                "{\"role\":\"assistant\",\"content\":\"Done.\",\"phase\":\"final_answer\"}]",
+        },
+        .{
+            .events =
+            \\data: {"type":"response.output_text.delta","output_index":0,"delta":"a"}
+            \\
+            \\data: {"type":"response.output_text.delta","output_index":2,"delta":"b"}
+            \\
+            \\data: {"type":"response.output_text.delta","output_index":0,"delta":"c"}
+            \\
+            \\data: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","phase":"commentary","content":[]}}
+            \\
+            \\data: {"type":"response.output_item.done","output_index":1,"item":{"id":"rs_1","type":"reasoning","encrypted_content":"e1","summary":[]}}
+            \\
+            \\data: {"type":"response.output_item.done","output_index":2,"item":{"id":"msg_2","type":"message","role":"assistant","phase":"final_answer","content":[]}}
+            \\
+            \\data: {"type":"response.completed","response":{"status":"completed"}}
+            \\
+            \\
+            ,
+            .text = "a\n\nb\n\nc",
+            .input = "[{\"role\":\"assistant\",\"content\":\"ac\",\"phase\":\"commentary\"},{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"encrypted_content\":\"e1\"}," ++
+                "{\"role\":\"assistant\",\"content\":\"b\",\"phase\":\"final_answer\"}]",
+        },
+    };
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (cases) |case| {
+        var recorder: Recorder = .{ .gpa = testing.allocator };
+        defer recorder.deinit();
+        try testing.expectEqual(provider.Finish.stop, try http.replay(Parser, &recorder, case.events));
+        // The text shows in the order that it came.
+        try testing.expectEqualStrings(case.text, recorder.text.items);
+        var state = recorder.state.?;
+        state.model = "fake/gpt";
+        const messages = [_]provider.Message{.{ .assistant = .{ .text = recorder.text.items, .tool_calls = &.{}, .state = state } }};
+        const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
+        try expectJson(case.input, body.get("input").?);
+
+        // Text that a hook changed goes back as the hook left it.
+        const edited = try std.mem.replaceOwned(u8, arena, recorder.text.items, "\n\n", " ");
+        const changed = [_]provider.Message{.{ .assistant = .{ .text = edited, .tool_calls = &.{}, .state = state } }};
+        const plain = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &changed, .tools = &.{}, .model = &test_model });
+        const input = plain.get("input").?.array.items;
+        try testing.expectEqual(@as(usize, 1), input.len);
+        try testing.expectEqualStrings(edited, input[0].object.get("content").?.string);
+        try testing.expect(input[0].object.get("phase") == null);
+    }
+}
+
+test "message ranges go back apart only when they are flat pairs inside the text" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const hash = sha256Hex("a");
+    for ([_]struct { []const u8, bool, []const u8 }{
+        .{ "[0,1]", true, "" },
+        .{ " [ 0 , 1 ] ", true, "" },
+        .{ "[0,1,99,1]", false, "" },
+        .{ "[0,1,2]", false, "" },
+        .{ "[0,1,]", false, "" },
+        .{ "[[0,1]]", false, "" },
+        .{ "[0,1,[0,1]]", false, "" },
+        .{ "[0,-1]", false, "" },
+        .{ "[0,1.0]", false, "" },
+        .{ "[]", false, "" },
+        .{ "[0,1]", false, ",{\"type\":\"message\",\"ranges\":null}" },
+    }) |case| {
+        const json = try std.fmt.allocPrint(arena, "[{{\"type\":\"message\",\"phase\":\"commentary\",\"ranges\":{s},\"sha256\":\"{s}\"}}{s}]", .{ case[0], &hash, case[2] });
+        const messages = [_]provider.Message{.{ .assistant = .{ .text = "a", .tool_calls = &.{}, .state = .{ .shape = .openai_responses, .model = "fake/gpt", .json = json } } }};
+        const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
+        const input = body.get("input").?.array.items;
+        try testing.expectEqual(@as(usize, 1), input.len);
+        try testing.expectEqualStrings("a", input[0].object.get("content").?.string);
+        try testing.expectEqual(case[1], input[0].object.get("phase") != null);
+    }
+}
+
+test "many short stretches of interleaved text keep their messages" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var events: std.Io.Writer.Allocating = .init(arena);
+    for (0..100) |at| {
+        try events.writer.print("data: {{\"type\":\"response.output_text.delta\",\"output_index\":{d},\"delta\":\"{s}\"}}\n\n", .{ (at % 2) * 2, if (at % 2 == 0) "x" else "y" });
+    }
+    try events.writer.writeAll(
+        \\data: {"type":"response.output_item.done","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","phase":"commentary","content":[]}}
+        \\
+        \\data: {"type":"response.output_item.done","output_index":1,"item":{"id":"rs_1","type":"reasoning","encrypted_content":"e1","summary":[]}}
+        \\
+        \\data: {"type":"response.output_item.done","output_index":2,"item":{"id":"msg_2","type":"message","role":"assistant","phase":"final_answer","content":[]}}
+        \\
+        \\data: {"type":"response.completed","response":{"status":"completed"}}
+        \\
+        \\
+    );
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    try testing.expectEqual(provider.Finish.stop, try http.replay(Parser, &recorder, events.written()));
+    var state = recorder.state.?;
+    state.model = "fake/gpt";
+    const messages = [_]provider.Message{.{ .assistant = .{ .text = recorder.text.items, .tool_calls = &.{}, .state = state } }};
+    const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
+    const input = body.get("input").?.array.items;
+    try testing.expectEqual(@as(usize, 3), input.len);
+    try testing.expectEqualStrings(&@as([50]u8, @splat('x')), input[0].object.get("content").?.string);
+    try testing.expectEqualStrings("commentary", input[0].object.get("phase").?.string);
+    try testing.expectEqualStrings("e1", input[1].object.get("encrypted_content").?.string);
+    try testing.expectEqualStrings(&@as([50]u8, @splat('y')), input[2].object.get("content").?.string);
+    try testing.expectEqualStrings("final_answer", input[2].object.get("phase").?.string);
+}
+
+test "the state and the calls keep the order of the reply when its items end in another order" {
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    try testing.expectEqual(provider.Finish.tool_calls, try http.replay(Parser, &recorder,
+        \\data: {"type":"response.output_item.done","output_index":2,"item":{"type":"function_call","call_id":"call_B","name":"read","arguments":"{}"}}
+        \\
+        \\data: {"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","call_id":"call_A","name":"read","arguments":"{}"}}
+        \\
+        \\data: {"type":"response.output_item.done","output_index":0,"item":{"id":"rs_1","type":"reasoning","encrypted_content":"e1","summary":[]}}
+        \\
+        \\data: {"type":"response.completed","response":{"status":"completed"}}
+        \\
+        \\
+    ));
+    try testing.expectEqualStrings("call_A", recorder.calls.items[0].id);
+    try testing.expectEqualStrings("call_B", recorder.calls.items[1].id);
+    var state = recorder.state.?;
+    try testing.expectEqualStrings(
+        "[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"encrypted_content\":\"e1\"},{\"type\":\"function_call\",\"call_id\":\"call_A\"},{\"type\":\"function_call\",\"call_id\":\"call_B\"}]",
+        state.json,
+    );
+    state.model = "fake/gpt";
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const messages = [_]provider.Message{.{ .assistant = .{ .text = "", .tool_calls = recorder.calls.items, .state = state } }};
+    const body = try http.bodyOf(@This(), arena_state.allocator(), .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
+    try expectJson(
+        "[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"encrypted_content\":\"e1\"}," ++
+            "{\"type\":\"function_call\",\"call_id\":\"call_A\",\"name\":\"read\",\"arguments\":\"{}\"},{\"type\":\"function_call\",\"call_id\":\"call_B\",\"name\":\"read\",\"arguments\":\"{}\"}]",
+        body.get("input").?,
+    );
+}
+
+test "a message keeps its place among the calls, and a call that a hook removed takes its reasoning with it" {
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    try testing.expectEqual(provider.Finish.tool_calls, try http.replay(Parser, &recorder,
+        \\data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"call_A","name":"read","arguments":"{}"}}
+        \\
+        \\data: {"type":"response.output_text.delta","output_index":1,"delta":"after"}
+        \\
+        \\data: {"type":"response.output_item.done","output_index":1,"item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}
+        \\
+        \\data: {"type":"response.completed","response":{"status":"completed"}}
+        \\
+        \\
+    ));
+    var state = recorder.state.?;
+    state.model = "fake/gpt";
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ordered = [_]provider.Message{.{ .assistant = .{ .text = "after", .tool_calls = recorder.calls.items, .state = state } }};
+    const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &ordered, .tools = &.{}, .model = &test_model });
+    try expectJson("[{\"type\":\"function_call\",\"call_id\":\"call_A\",\"name\":\"read\",\"arguments\":\"{}\"},{\"role\":\"assistant\",\"content\":\"after\"}]", body.get("input").?);
+
+    var calls: Recorder = .{ .gpa = testing.allocator };
+    defer calls.deinit();
+    _ = try http.replay(Parser, &calls,
+        \\data: {"type":"response.output_item.done","output_index":0,"item":{"id":"rs_1","type":"reasoning","encrypted_content":"e1","summary":[]}}
+        \\
+        \\data: {"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","call_id":"call_A","name":"read","arguments":"{}"}}
+        \\
+        \\data: {"type":"response.output_item.done","output_index":2,"item":{"id":"rs_2","type":"reasoning","encrypted_content":"e2","summary":[]}}
+        \\
+        \\data: {"type":"response.output_item.done","output_index":3,"item":{"type":"function_call","call_id":"call_B","name":"read","arguments":"{}"}}
+        \\
+        \\data: {"type":"response.completed","response":{"status":"completed"}}
+        \\
+        \\
+    );
+    var kept = calls.state.?;
+    kept.model = "fake/gpt";
+    const removed = [_]provider.Message{.{ .assistant = .{ .text = "", .tool_calls = calls.calls.items[1..], .state = kept } }};
+    const left = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &removed, .tools = &.{}, .model = &test_model });
+    try expectJson(
+        "[{\"type\":\"reasoning\",\"id\":\"rs_2\",\"summary\":[],\"encrypted_content\":\"e2\"},{\"type\":\"function_call\",\"call_id\":\"call_B\",\"name\":\"read\",\"arguments\":\"{}\"}]",
+        left.get("input").?,
+    );
+}
+
+/// The body that `writeChainedBody` writes for `request`, parsed.
+fn chainedBody(arena: Allocator, request: provider.Request, chain: *Chain) !std.json.ObjectMap {
+    var body: std.Io.Writer.Allocating = .init(arena);
+    try writeChainedBody(arena, &body.writer, request, chain);
+    return (try std.json.parseFromSliceLeaky(std.json.Value, arena, body.written(), .{})).object;
+}
+
+/// Parses `events` as the reply to a request of `chain` and returns its state, as the model gpt gave it.
+fn chainedReply(recorder: *Recorder, chain: *const Chain, events: []const u8) !?provider.State {
+    var diagnostics: Diagnostics = .{};
+    var parser: Parser = .init(testing.allocator, &diagnostics);
+    defer parser.deinit();
+    parser.chain = chain;
+    try http.feed(&parser, recorder.sink(), events);
+    _ = try parser.end(recorder.sink());
+    var state = recorder.state orelse return null;
+    state.model = "fake/gpt";
+    return state;
+}
+
+const test_url = "https://api.example/v1/responses";
+const test_headers = [_]std.http.Header{.{ .name = "authorization", .value = "Bearer secret" }};
+
+test "a stored reply is continued by its ID only while the account, the model and the history after hooks match" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stored = test_model;
+    stored.responses = .{ .store = true };
+
+    var chain: Chain = .{};
+    chain.identify(test_url, &test_headers);
+    const first = [_]provider.Message{.{ .user = "read a" }};
+    const body = try chainedBody(arena, .{ .system = "be brief", .messages = &first, .tools = &.{}, .model = &stored }, &chain);
+    try testing.expect(body.get("previous_response_id") == null);
+
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    const state = (try chainedReply(&recorder, &chain,
+        \\data: {"type":"response.output_item.done","output_index":0,"item":{"id":"rs_1","type":"reasoning","encrypted_content":"e1","summary":[]}}
+        \\
+        \\data: {"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","call_id":"call_A","name":"read","arguments":"{\"path\":\"a\"}"}}
+        \\
+        \\data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","store":true,"previous_response_id":null}}
+        \\
+        \\
+    )).?;
+    try testing.expectEqual(null, std.mem.indexOf(u8, state.json, "secret"));
+    try testing.expectEqual(null, std.mem.indexOf(u8, state.json, &std.fmt.bytesToHex(chain.account, .lower)));
+
+    const result: provider.Message = .{ .tool_result = .{ .call_id = "call_A", .text = "A" } };
+    const history = [_]provider.Message{ first[0], .{ .assistant = .{ .text = "", .tool_calls = recorder.calls.items, .state = state } }, result };
+    var next: Chain = .{};
+    next.identify(test_url, &test_headers);
+    const continued = try chainedBody(arena, .{ .system = "be briefer", .messages = &history, .tools = &tools.definitions, .model = &stored }, &next);
+    try testing.expectEqualStrings("resp_1", continued.get("previous_response_id").?.string);
+    // The server does not keep the instructions or the tools of an earlier reply.
+    try testing.expectEqualStrings("be briefer", continued.get("instructions").?.string);
+    try testing.expectEqual(tools.definitions.len, continued.get("tools").?.array.items.len);
+    try expectJson("[{\"type\":\"function_call_output\",\"call_id\":\"call_A\",\"output\":\"A\"}]", continued.get("input").?);
+
+    // A second stored reply on top of the first is continued too.
+    var second: Recorder = .{ .gpa = testing.allocator };
+    defer second.deinit();
+    const later = (try chainedReply(&second, &next,
+        \\data: {"type":"response.output_text.delta","output_index":0,"delta":"done"}
+        \\
+        \\data: {"type":"response.completed","response":{"id":"resp_2","status":"completed","store":true,"previous_response_id":"resp_1"}}
+        \\
+        \\
+    )).?;
+    const longer = history ++ [_]provider.Message{ .{ .assistant = .{ .text = "done", .tool_calls = &.{}, .state = later } }, .{ .user = "thanks" } };
+    var third: Chain = .{};
+    third.identify(test_url, &test_headers);
+    const again = try chainedBody(arena, .{ .system = "", .messages = &longer, .tools = &.{}, .model = &stored }, &third);
+    try testing.expectEqualStrings("resp_2", again.get("previous_response_id").?.string);
+    try expectJson("[{\"role\":\"user\",\"content\":\"thanks\"}]", again.get("input").?);
+
+    const other_args = [_]provider.ToolCall{.{ .id = "call_A", .name = "read", .args_json = "{\"path\":\"b\"}" }};
+    var other_model = state;
+    other_model.model = "fake/other";
+    var edited_state = state;
+    edited_state.json = try std.mem.replaceOwned(u8, arena, state.json, "\"e1\"", "\"e2\"");
+    var swapped_id = state;
+    swapped_id.json = try std.mem.replaceOwned(u8, arena, state.json, "resp_1", "resp_9");
+    const trailer = state.json[std.mem.indexOf(u8, state.json, "{\"type\":\"response\"").? .. state.json.len - 1];
+    var suffixed = state;
+    suffixed.json = try std.fmt.allocPrint(arena, "{s},{{\"type\":\"reasoning\",\"id\":\"rs_x\",\"encrypted_content\":\"x\"}}]", .{state.json[0 .. state.json.len - 1]});
+    var twice = state;
+    twice.json = try std.fmt.allocPrint(arena, "{s},{s}]", .{ state.json[0 .. state.json.len - 1], trailer });
+    const Case = struct { messages: []const provider.Message, url: []const u8 = test_url, token: []const u8 = "Bearer secret", allowed: bool = true };
+    const cases = [_]Case{
+        .{ .messages = &.{ .{ .user = "read [redacted]" }, history[1], result } },
+        .{ .messages = &history, .token = "Bearer other" },
+        .{ .messages = &history, .url = "https://other.example/v1/responses" },
+        .{ .messages = &.{ first[0], .{ .assistant = .{ .text = "", .tool_calls = recorder.calls.items, .state = other_model } }, result } },
+        .{ .messages = &.{ first[0], .{ .assistant = .{ .text = "", .tool_calls = &other_args, .state = state } }, result } },
+        .{ .messages = &.{ first[0], .{ .assistant = .{ .text = "hm", .tool_calls = recorder.calls.items, .state = state } }, result } },
+        .{ .messages = &.{ first[0], .{ .assistant = .{ .text = "", .tool_calls = recorder.calls.items, .state = edited_state } }, result } },
+        .{ .messages = &.{ first[0], .{ .assistant = .{ .text = "", .tool_calls = recorder.calls.items, .state = swapped_id } }, result } },
+        .{ .messages = &.{ first[0], .{ .assistant = .{ .text = "", .tool_calls = recorder.calls.items, .state = suffixed } }, result } },
+        .{ .messages = &.{ first[0], .{ .assistant = .{ .text = "", .tool_calls = recorder.calls.items, .state = twice } }, result } },
+        .{ .messages = &history, .allowed = false },
+    };
+    for (cases) |case| {
+        var diverged: Chain = .{ .allowed = case.allowed };
+        diverged.identify(case.url, &.{.{ .name = "authorization", .value = case.token }});
+        const full = try chainedBody(arena, .{ .system = "", .messages = case.messages, .tools = &.{}, .model = &stored }, &diverged);
+        try testing.expect(full.get("previous_response_id") == null);
+        try testing.expect(full.get("input").?.array.items.len >= 3);
+    }
+}
+
+test "a reply is kept for continuation only when the server confirms that it stored it" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var stored = test_model;
+    stored.responses = .{ .store = true };
+    const messages = [_]provider.Message{.{ .user = "a" }};
+    const cases = [_]struct { model: *const models.Entry, response: []const u8 }{
+        .{ .model = &stored, .response = "{\"id\":\"resp_1\",\"status\":\"completed\",\"store\":false,\"previous_response_id\":null}" },
+        .{ .model = &stored, .response = "{\"id\":\"resp_1\",\"status\":\"completed\",\"store\":true}" },
+        .{ .model = &stored, .response = "{\"status\":\"completed\",\"store\":true,\"previous_response_id\":null}" },
+        .{ .model = &stored, .response = "{\"id\":\"resp_1\",\"status\":\"completed\",\"store\":true,\"previous_response_id\":\"resp_0\"}" },
+        .{ .model = &test_model, .response = "{\"id\":\"resp_1\",\"status\":\"completed\",\"store\":true,\"previous_response_id\":null}" },
+    };
+    for (cases) |case| {
+        var chain: Chain = .{};
+        chain.identify(test_url, &test_headers);
+        _ = try chainedBody(arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = case.model }, &chain);
+        var recorder: Recorder = .{ .gpa = testing.allocator };
+        defer recorder.deinit();
+        const events = try std.fmt.allocPrint(arena, "data: {{\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"ok\"}}\n\ndata: {{\"type\":\"response.completed\",\"response\":{s}}}\n\n", .{case.response});
+        try testing.expectEqual(null, try chainedReply(&recorder, &chain, events));
+    }
+}
+
+test "only a 400 or 404 about the previous response ID rejects a continuation" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cases = [_]struct { std.http.Status, []const u8, bool }{
+        .{ .bad_request, "{\"error\":{\"message\":\"Previous response with id 'resp_1' not found.\",\"type\":\"invalid_request_error\",\"param\":\"previous_response_id\",\"code\":\"previous_response_not_found\"}}", true },
+        .{ .not_found, "{\"error\":{\"code\":\"previous_response_not_found\"}}", true },
+        .{ .bad_request, "{\"error\":{\"param\":\"previous_response_id\",\"code\":null}}", true },
+        .{ .too_many_requests, "{\"error\":{\"code\":\"previous_response_not_found\"}}", false },
+        .{ .internal_server_error, "{\"error\":{\"code\":\"previous_response_not_found\"}}", false },
+        .{ .unauthorized, "{\"error\":{\"param\":\"previous_response_id\"}}", false },
+        .{ .bad_request, "{\"error\":{\"message\":\"previous_response_not_found\",\"code\":\"invalid_value\",\"param\":\"input\"}}", false },
+        .{ .bad_request, "{\"error\":{\"code\":\"rate_limit_exceeded\"}}", false },
+        .{ .bad_request, "\"previous_response_not_found\"", false },
+    };
+    for (cases) |case| {
+        try testing.expectEqual(case[2], rejectsPrevious(case[0], try std.json.parseFromSliceLeaky(std.json.Value, arena, case[1], .{})));
+    }
 }

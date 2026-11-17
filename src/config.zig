@@ -8,6 +8,8 @@ const Environ = std.process.Environ;
 
 pub const Header = struct { name: []const u8, value: []const u8 };
 
+pub const CredentialHeader = models.CredentialHeader;
+
 /// What the provider calls each reasoning level. Null for a level the model
 /// does not support.
 pub const Levels = struct {
@@ -56,8 +58,8 @@ pub const ProviderEntry = struct {
     session_header: ?[]const u8 = null,
     /// Sent with every request. A value is expanded as `url` is.
     headers: []const Header = &.{},
-    /// Where the credential goes. Null for an `Authorization: Bearer`
-    /// header. A header in `headers` with the same name wins.
+    /// Where the credential goes. Null for the default of each API shape.
+    /// A header in `headers` with the same name wins.
     credential_header: ?CredentialHeader = null,
     chat_completions: models.ChatCompletionsOptions = .{},
     responses: models.ResponsesOptions = .{},
@@ -111,7 +113,7 @@ pub const Provider = struct {
     url: []const u8,
     /// Null when the provider takes none.
     token: ?[]const u8,
-    /// Null for an `Authorization: Bearer` header.
+    /// Null for the default of each API shape.
     credential_header: ?CredentialHeader,
     session_header: ?[]const u8,
     headers: []const Header,
@@ -128,8 +130,6 @@ pub const Provider = struct {
         parse: ?i32,
     };
 };
-
-pub const CredentialHeader = models.CredentialHeader;
 
 pub const Config = struct {
     model: []const u8,
@@ -224,7 +224,22 @@ pub fn build(arena: Allocator, input: Input, env: *const Environ.Map) error{OutO
             if (std.mem.eql(u8, candidate.provider, entry.name)) break candidate;
         } else .{ .provider = entry.name };
         var missing: []const u8 = undefined;
-        if (resolve(arena, entry, sorted, entries.items[first..], credential, env, &missing)) |provider| {
+        var left_out: std.ArrayList(LeftOut) = .empty;
+        const resolved = resolve(arena, entry, sorted, entries.items[first..], credential, env, &missing, &left_out);
+        var kept = first;
+        for (entries.items[first..], 0..) |known, at| {
+            const dropped = for (left_out.items) |out| {
+                if (out.at == at) break true;
+            } else false;
+            if (dropped) continue;
+            entries.items[kept] = known;
+            kept += 1;
+        }
+        entries.shrinkRetainingCapacity(kept);
+        for (left_out.items) |out| {
+            try notices.append(arena, try std.fmt.allocPrint(arena, "the model {s} of the catalog of {s} is left out: {s}", .{ sorted[out.at].name, entry.name, out.reason }));
+        }
+        if (resolved) |provider| {
             try usable.append(arena, provider);
         } else |err| {
             const reason = switch (err) {
@@ -233,6 +248,10 @@ pub fn build(arena: Allocator, input: Input, env: *const Environ.Map) error{OutO
                 error.BadUrl => if (missing.len > 0) try std.fmt.allocPrint(arena, "the url of its model {s} is not valid", .{missing}) else "its url is not valid",
                 error.NoCredential => credential.problem.?,
                 error.BadCatalogUrl => "the url of its catalog is not valid",
+                error.BadHeaderName => "a header name is not valid",
+                error.BadHeaderValue => try std.fmt.allocPrint(arena, "the value of its header {s} is not valid", .{missing}),
+                error.BadToken => "its credential is not a valid header value",
+                error.BadScheme => "the scheme of its credential header is not valid",
             };
             try unavailable.append(arena, .{ .name = entry.name, .reason = reason });
             try notices.append(arena, try std.fmt.allocPrint(arena, "the provider {s} is not available: {s}", .{ entry.name, reason }));
@@ -265,11 +284,15 @@ fn merge(comptime T: type, base: T, over: T) T {
     return merged;
 }
 
-const ResolveError = error{ OutOfMemory, NotSet, BadUrl, BadCatalogUrl, NoCredential };
+/// A model of a catalog that jig cannot use, by its place among the models.
+const LeftOut = struct { at: usize, reason: []const u8 };
+
+const ResolveError = error{ OutOfMemory, NotSet, BadUrl, BadCatalogUrl, NoCredential, BadHeaderName, BadHeaderValue, BadToken, BadScheme };
 
 /// The provider `entry`, and the url of each of its `models` in `known`.
 /// With `error.NotSet`, `missing` is the name of the variable; with
-/// `error.BadUrl`, the name of the model, or empty for the provider.
+/// `error.BadUrl`, the name of the model, or empty for the provider; with
+/// `error.BadHeaderValue`, the name of the header.
 fn resolve(
     arena: Allocator,
     entry: ProviderEntry,
@@ -278,49 +301,73 @@ fn resolve(
     credential: Credential,
     env: *const Environ.Map,
     missing: *[]const u8,
+    left_out: *std.ArrayList(LeftOut),
 ) ResolveError!Provider {
     if (credential.problem != null) return error.NoCredential;
+    const token = credential.token;
     missing.* = "";
-    const url = try expand(arena, entry.url, env, missing);
-    const base = std.Uri.parse(url) catch return error.BadUrl;
-    const headers = try arena.alloc(Header, entry.headers.len);
-    for (headers, entry.headers) |*header, source| {
-        header.* = .{ .name = source.name, .value = try expand(arena, source.value, env, missing) };
+    const url = try httpUrl(try expand(arena, entry.url, env, missing));
+    const base = std.Uri.parse(url) catch unreachable;
+    const headers = try expandHeaders(arena, entry.headers, env, missing);
+    if (entry.session_header) |name| if (!isToken(name)) return error.BadHeaderName;
+    if (entry.credential_header) |placement| {
+        if (!isToken(placement.name)) return error.BadHeaderName;
+        if (placement.scheme) |scheme| if (!isToken(scheme)) return error.BadScheme;
     }
-    for (given, known) |model, *slot| {
+    if (token) |value| if (!isValue(value)) return error.BadToken;
+    // A url from a catalog could take the credential and the headers to another server.
+    const sends_credentials = token != null or headers.len > 0 or entry.session_header != null;
+    const urls = try arena.alloc(?[]const u8, given.len);
+    for (given, urls, 0..) |model, *slot, at| {
+        slot.* = null;
         const reference = model.url orelse continue;
-        const expanded = try expand(arena, reference, env, missing);
-        slot.url = resolveUrl(arena, base, expanded) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.BadUrl => {
-                missing.* = model.name;
-                return error.BadUrl;
-            },
+        slot.* = modelUrl(arena, base, reference, env, model.remote and sends_credentials, missing) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (!model.remote) return switch (err) {
+                error.NotSet => error.NotSet,
+                // Only a model of a catalog is held to the origin of its provider.
+                error.BadUrl, error.OtherOrigin => {
+                    missing.* = model.name;
+                    return error.BadUrl;
+                },
+                error.OutOfMemory => error.OutOfMemory,
+            };
+            const reason = switch (err) {
+                error.NotSet => try std.fmt.allocPrint(arena, "{s} is not set", .{missing.*}),
+                error.OtherOrigin => "it is at another origin than its provider",
+                else => "its url is not valid",
+            };
+            try left_out.append(arena, .{ .at = at, .reason = reason });
+            continue;
         };
     }
+    missing.* = "";
     var catalog: ?Provider.CatalogRequest = null;
     if (entry.catalog) |source| {
-        const catalog_url = resolveUrl(arena, base, try expand(arena, source.url, env, missing)) catch |err| switch (err) {
+        const resolved = resolveUrl(arena, base, try expand(arena, source.url, env, missing)) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.BadUrl => return error.BadCatalogUrl,
         };
-        const same = sameOrigin(base, std.Uri.parse(catalog_url) catch return error.BadCatalogUrl);
+        const catalog_url = httpUrl(resolved) catch return error.BadCatalogUrl;
+        const own = try expandHeaders(arena, source.headers, env, missing);
+        const trusted = sameOrigin(base, std.Uri.parse(catalog_url) catch return error.BadCatalogUrl);
         var sent: std.ArrayList(Header) = .empty;
-        if (same) try sent.appendSlice(arena, headers);
-        for (source.headers) |header| {
-            try sent.append(arena, .{ .name = header.name, .value = try expand(arena, header.value, env, missing) });
-        }
-        const placement = entry.credential_header orelse CredentialHeader{ .name = "authorization", .scheme = "Bearer" };
+        if (trusted) try sent.appendSlice(arena, headers);
+        try sent.appendSlice(arena, own);
+        const placement = entry.credential_header orelse models.defaultCredentialHeader(.chat_completions);
         var with: ?Header = null;
-        if (same and !hasHeader(sent.items, placement.name)) if (credential.token) |value| {
+        if (trusted and !hasHeader(sent.items, placement.name)) if (token) |value| {
             with = .{ .name = placement.name, .value = if (placement.scheme) |scheme| try std.fmt.allocPrint(arena, "{s} {s}", .{ scheme, value }) else value };
         };
         catalog = .{ .url = catalog_url, .credential = with, .headers = sent.items, .parse = source.parse };
     }
+    for (urls, known) |resolved, *slot| if (resolved) |text| {
+        slot.url = text;
+    };
     return .{
         .name = entry.name,
         .url = url,
-        .token = credential.token,
+        .token = token,
         .credential_header = entry.credential_header,
         .session_header = entry.session_header,
         .headers = headers,
@@ -328,7 +375,63 @@ fn resolve(
     };
 }
 
-fn sameOrigin(a: std.Uri, b: std.Uri) bool {
+/// The url of a model at `reference`. With `guarded`, only one with the
+/// origin of `base`.
+fn modelUrl(arena: Allocator, base: std.Uri, reference: []const u8, env: *const Environ.Map, guarded: bool, missing: *[]const u8) error{ OutOfMemory, NotSet, BadUrl, OtherOrigin }![]const u8 {
+    const resolved = try httpUrl(try resolveUrl(arena, base, try expand(arena, reference, env, missing)));
+    if (guarded and !sameOrigin(base, std.Uri.parse(resolved) catch unreachable)) return error.OtherOrigin;
+    return resolved;
+}
+
+/// `text` when it is an http or https url.
+fn httpUrl(text: []const u8) error{BadUrl}![]const u8 {
+    const uri = std.Uri.parse(text) catch return error.BadUrl;
+    if (!std.mem.eql(u8, uri.scheme, "http") and !std.mem.eql(u8, uri.scheme, "https")) return error.BadUrl;
+    if (uri.host == null) return error.BadUrl;
+    return text;
+}
+
+/// Whether a header in `headers` has the name `name`, in any case.
+pub fn hasHeader(headers: []const Header, name: []const u8) bool {
+    for (headers) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, name)) return true;
+    }
+    return false;
+}
+
+/// `headers` with their values expanded and checked.
+fn expandHeaders(arena: Allocator, headers: []const Header, env: *const Environ.Map, missing: *[]const u8) ResolveError![]const Header {
+    const out = try arena.alloc(Header, headers.len);
+    for (out, headers) |*header, source| {
+        if (!isToken(source.name)) return error.BadHeaderName;
+        header.* = .{ .name = source.name, .value = try expand(arena, source.value, env, missing) };
+        if (!isValue(header.value)) {
+            missing.* = source.name;
+            return error.BadHeaderValue;
+        }
+    }
+    return out;
+}
+
+/// Whether `text` is an HTTP token, as a header name or a scheme must be.
+fn isToken(text: []const u8) bool {
+    if (text.len == 0) return false;
+    for (text) |c| {
+        if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", c) == null) return false;
+    }
+    return true;
+}
+
+/// Whether `text` can be the value of a header.
+fn isValue(text: []const u8) bool {
+    for (text) |c| {
+        if ((c < 0x20 and c != '\t') or c == 0x7f) return false;
+    }
+    return true;
+}
+
+/// Whether `a` and `b` have the same scheme, host and port.
+pub fn sameOrigin(a: std.Uri, b: std.Uri) bool {
     if (!std.ascii.eqlIgnoreCase(a.scheme, b.scheme)) return false;
     var buffers: [2][256]u8 = undefined;
     const host_a = (a.host orelse return false).toRaw(&buffers[0]) catch return false;
@@ -338,14 +441,6 @@ fn sameOrigin(a: std.Uri, b: std.Uri) bool {
 
 fn portOf(uri: std.Uri) ?u16 {
     return uri.port orelse if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) 443 else if (std.ascii.eqlIgnoreCase(uri.scheme, "http")) 80 else null;
-}
-
-/// Whether a header in `headers` has the name `name`, in any case.
-fn hasHeader(headers: []const Header, name: []const u8) bool {
-    for (headers) |header| {
-        if (std.ascii.eqlIgnoreCase(header.name, name)) return true;
-    }
-    return false;
 }
 
 /// `reference` resolved against `base`, as a browser resolves a link.
@@ -359,7 +454,12 @@ fn resolveUrl(arena: Allocator, base: std.Uri, reference: []const u8) error{ Out
 /// `text` with the value of the environment variable NAME in the place of
 /// each `${NAME}`. `${NAME:-text}` gives `text` when NAME is not set or
 /// empty. With `error.NotSet`, `missing` is the name of the variable.
-pub fn expand(arena: Allocator, text: []const u8, env: *const Environ.Map, missing: *[]const u8) error{ OutOfMemory, NotSet }![]const u8 {
+pub fn expand(
+    arena: Allocator,
+    text: []const u8,
+    env: *const Environ.Map,
+    missing: *[]const u8,
+) error{ OutOfMemory, NotSet }![]const u8 {
     if (std.mem.indexOf(u8, text, "${") == null) {
         return text;
     }
@@ -454,6 +554,7 @@ test "the built-in config gives the Workers AI models and their provider" {
     try testing.expectEqualStrings("https://api.cloudflare.com/client/v4/accounts/acct/ai/v1/chat/completions", provider.url);
     try testing.expectEqualStrings("secret", provider.token.?);
     try testing.expectEqualStrings("x-session-affinity", provider.session_header.?);
+    try testing.expectEqual(null, provider.credential_header);
 }
 
 test "the built-in AI Gateway provider names the gateway, takes its id from a variable, and asks Anthropic and OpenAI models through their own APIs" {
@@ -464,10 +565,11 @@ test "the built-in AI Gateway provider names the gateway, takes its id from a va
     const gateway = built.provider("cloudflare-ai-gateway").?;
     try testing.expectEqualStrings("https://api.cloudflare.com/client/v4/accounts/acct/ai/v1/chat/completions", gateway.url);
     try testing.expectEqualStrings("x-session-affinity", gateway.session_header.?);
-    // The Messages API would send the credential in x-api-key.
     try testing.expectEqualStrings("secret", gateway.token.?);
+    // Also for the Messages API, which would send the credential in x-api-key.
     try testing.expectEqualStrings("authorization", gateway.credential_header.?.name);
     try testing.expectEqualStrings("Bearer", gateway.credential_header.?.scheme.?);
+    try testing.expectEqual(1, gateway.headers.len);
     try testing.expectEqualStrings("cf-aig-gateway-id", gateway.headers[0].name);
     try testing.expectEqualStrings("default", gateway.headers[0].value);
 
@@ -658,21 +760,62 @@ test "a model url with a variable that is not set makes its provider unavailable
     try testing.expectEqualStrings("NOT_SET is not set", built.whyNot("unset").?);
 }
 
-test "a provider can name the header that carries its credential" {
+test "a header, a credential or a credential header that is not valid makes its provider unavailable, and no reason shows a value" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{.{ "EVIL", "sec\r\nx-injected: ret" }});
+    defer fixture.deinit();
+    const built = try fixture.build(.{
+        .providers = &.{
+            .{ .name = "name", .url = "https://p.example/", .headers = &.{.{ .name = "x key", .value = "v" }} },
+            .{ .name = "value", .url = "https://p.example/", .headers = &.{.{ .name = "x-evil", .value = "${EVIL}" }} },
+            .{ .name = "catalog", .url = "https://p.example/", .catalog = .{ .url = "models", .headers = &.{.{ .name = "x-list", .value = "a\x00b" }} } },
+            .{ .name = "session", .url = "https://p.example/", .session_header = "x-session:" },
+            .{ .name = "token", .url = "https://p.example/" },
+            .{ .name = "placement", .url = "https://p.example/", .credential_header = .{ .name = "" } },
+            .{ .name = "scheme", .url = "https://p.example/", .credential_header = .{ .name = "authorization", .scheme = "Bear er" } },
+            .{ .name = "fine", .url = "https://p.example/", .headers = &.{.{ .name = "x-tab", .value = "a\tb \xe2\x9c\x93" }}, .credential_header = .{ .name = "x-key" } },
+        },
+        .credentials = &.{
+            .{ .provider = "token", .token = "sec\nret" },
+            .{ .provider = "placement", .token = "secret" },
+            .{ .provider = "scheme", .token = "secret" },
+            .{ .provider = "fine", .token = "secret" },
+        },
+    });
+    try testing.expectEqualStrings("a header name is not valid", built.whyNot("name").?);
+    try testing.expectEqualStrings("the value of its header x-evil is not valid", built.whyNot("value").?);
+    try testing.expectEqualStrings("the value of its header x-list is not valid", built.whyNot("catalog").?);
+    try testing.expectEqualStrings("a header name is not valid", built.whyNot("session").?);
+    try testing.expectEqualStrings("its credential is not a valid header value", built.whyNot("token").?);
+    try testing.expectEqualStrings("a header name is not valid", built.whyNot("placement").?);
+    try testing.expectEqualStrings("the scheme of its credential header is not valid", built.whyNot("scheme").?);
+    try testing.expectEqualStrings("x-key", built.provider("fine").?.credential_header.?.name);
+    for (built.notices) |notice| {
+        try testing.expect(std.mem.indexOf(u8, notice, "sec") == null);
+        try testing.expect(std.mem.indexOf(u8, notice, "ret") == null);
+    }
+}
+
+test "a model of a catalog whose url jig cannot use is left out with a notice, and its provider stays available" {
     var fixture: Fixture = undefined;
     try fixture.init(&.{});
     defer fixture.deinit();
     const built = try fixture.build(.{
-        .providers = &.{
-            .{ .name = "gateway", .url = "https://gateway.example/", .credential_header = .{ .name = "cf-aig-authorization", .scheme = "Bearer" } },
-            .{ .name = "plain", .url = "https://plain.example/" },
-        },
-        .credentials = &.{ .{ .provider = "gateway", .token = "secret" }, .{ .provider = "plain", .token = "secret" } },
+        .providers = &.{.{ .name = "p", .url = "https://p.example/v1/", .models = &.{
+            .{ .name = "given", .id = "g", .url = "chat" },
+            .{ .name = "far", .id = "f", .url = "https://other.example/chat", .remote = true },
+            .{ .name = "unset", .id = "u", .url = "${NOT_SET}/chat", .remote = true },
+            .{ .name = "near", .id = "n", .url = "near/chat", .remote = true },
+        } }},
+        .credentials = &.{.{ .provider = "p", .token = "secret" }},
     });
-    const gateway = built.provider("gateway").?;
-    try testing.expectEqualStrings("cf-aig-authorization", gateway.credential_header.?.name);
-    try testing.expectEqualStrings("secret", gateway.token.?);
-    try testing.expectEqual(null, built.provider("plain").?.credential_header);
+    try testing.expect(built.provider("p") != null);
+    try testing.expectEqual(2, built.models.len);
+    try testing.expectEqualStrings("https://p.example/v1/chat", built.models[0].url);
+    try testing.expectEqualStrings("https://p.example/v1/near/chat", built.models[1].url);
+    try testing.expectEqual(2, built.notices.len);
+    try testing.expectEqualStrings("the model far of the catalog of p is left out: it is at another origin than its provider", built.notices[0]);
+    try testing.expectEqualStrings("the model unset of the catalog of p is left out: NOT_SET is not set", built.notices[1]);
 }
 
 test "a model of a catalog stays marked as one" {
@@ -689,17 +832,20 @@ test "a catalog url is resolved against its provider, and only a url of the same
     try fixture.init(&.{.{ "ORG", "o1" }});
     defer fixture.deinit();
     const headers = [_]Header{.{ .name = "x-org", .value = "${ORG}" }};
+    const list = [_]Header{.{ .name = "x-list", .value = "all" }};
     const built = try fixture.build(.{
         .providers = &.{
-            .{ .name = "same", .url = "https://gw.example/v1/chat/completions", .headers = &headers, .catalog = .{ .url = "../models", .headers = &.{.{ .name = "x-list", .value = "all" }}, .parse = 7 } },
-            .{ .name = "named", .url = "https://gw.example:443/v1/", .credential_header = .{ .name = "x-key" }, .catalog = .{ .url = "https://GW.example/v1/models" } },
-            .{ .name = "other", .url = "https://gw.example/v1/", .headers = &headers, .catalog = .{ .url = "https://list.example/${ORG}.json", .headers = &.{.{ .name = "x-list", .value = "all" }} } },
+            .{ .name = "same", .url = "https://gw.example/v1/chat/completions", .headers = &headers, .catalog = .{ .url = "../models", .headers = &list, .parse = 7 } },
+            .{ .name = "custom", .url = "https://gw.example:443/v1/", .credential_header = .{ .name = "x-key" }, .catalog = .{ .url = "https://GW.example/v1/models" } },
+            .{ .name = "explicit", .url = "https://gw.example/v1/", .headers = &.{.{ .name = "Authorization", .value = "Basic abc" }}, .catalog = .{ .url = "models" } },
+            .{ .name = "other", .url = "https://gw.example/v1/", .headers = &headers, .catalog = .{ .url = "https://list.example/${ORG}.json", .headers = &list } },
             .{ .name = "port", .url = "https://gw.example/v1/", .catalog = .{ .url = "https://gw.example:8443/models" } },
             .{ .name = "plain", .url = "https://gw.example/v1/" },
         },
         .credentials = &.{
             .{ .provider = "same", .token = "secret" },
-            .{ .provider = "named", .token = "secret" },
+            .{ .provider = "custom", .token = "secret" },
+            .{ .provider = "explicit", .token = "secret" },
             .{ .provider = "other", .token = "secret" },
             .{ .provider = "port", .token = "secret" },
         },
@@ -714,9 +860,13 @@ test "a catalog url is resolved against its provider, and only a url of the same
     try testing.expectEqualStrings("x-list", same.headers[1].name);
     try testing.expectEqual(7, same.parse.?);
 
-    const named = built.provider("named").?.catalog.?;
-    try testing.expectEqualStrings("x-key", named.credential.?.name);
-    try testing.expectEqualStrings("secret", named.credential.?.value);
+    const custom = built.provider("custom").?.catalog.?;
+    try testing.expectEqualStrings("x-key", custom.credential.?.name);
+    try testing.expectEqualStrings("secret", custom.credential.?.value);
+
+    const explicit = built.provider("explicit").?.catalog.?;
+    try testing.expectEqual(null, explicit.credential);
+    try testing.expectEqualStrings("Basic abc", explicit.headers[0].value);
 
     const other = built.provider("other").?.catalog.?;
     try testing.expectEqualStrings("https://list.example/o1.json", other.url);
@@ -725,6 +875,7 @@ test "a catalog url is resolved against its provider, and only a url of the same
     try testing.expectEqualStrings("x-list", other.headers[0].name);
 
     try testing.expectEqual(null, built.provider("port").?.catalog.?.credential);
+
     try testing.expectEqual(null, built.provider("plain").?.catalog);
 }
 

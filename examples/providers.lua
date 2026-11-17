@@ -11,9 +11,12 @@ jig.providers["local-llm"] = {
   },
 }
 
+-- A server that wants the key alone in a header of its own:
+-- jig.providers["local-llm"].credential_header = { name = "x-api-key" }
+
 jig.auth["local-llm"] = {
   command = "security find-generic-password -s jig -a local-llm -w",
 }
 
--- A model that two providers have is named with its provider.
+-- To start with this model:
 -- jig.model = "local-llm/qwen"

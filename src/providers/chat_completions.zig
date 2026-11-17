@@ -19,7 +19,7 @@ const finish_reasons: std.StaticStringMap(provider.Finish) = .initComptime(.{
 /// Sent with each request besides the headers of the provider.
 pub const headers: []const std.http.Header = &.{};
 
-/// Where the shape takes the credential by default.
+/// The header that carries the credential by default.
 pub const credential_header = models.defaultCredentialHeader(.chat_completions);
 
 /// Writes the JSON body of a streaming chat completions request.
@@ -165,14 +165,9 @@ pub const Parser = struct {
         self.arena.deinit();
     }
 
-    /// Applies one line of the event stream. Returns true when the stream has ended.
-    pub fn line(self: *Parser, text: []const u8, out: provider.StreamSink) provider.StreamError!bool {
-        const trimmed = std.mem.trimEnd(u8, text, "\r");
-        if (!std.mem.startsWith(u8, trimmed, "data:")) {
-            return false;
-        }
-        const payload = std.mem.trim(u8, trimmed["data:".len..], " ");
-        if (std.mem.eql(u8, payload, "[DONE]")) {
+    /// Applies the data of one event. Returns true when the stream has ended.
+    pub fn apply(self: *Parser, payload: []const u8, out: provider.StreamSink) provider.StreamError!bool {
+        if (std.mem.eql(u8, std.mem.trim(u8, payload, " "), "[DONE]")) {
             return true;
         }
 
@@ -429,9 +424,9 @@ test "each finish reason maps to how the reply ended, and an unknown one is name
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
         var buffer: [128]u8 = undefined;
-        const event = try std.fmt.bufPrint(&buffer, "data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"{s}\"}}]}}", .{case[0]});
+        const event = try std.fmt.bufPrint(&buffer, "{{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"{s}\"}}]}}", .{case[0]});
 
-        _ = try parser.line(event, recorder.sink());
+        _ = try parser.apply(event, recorder.sink());
         try testing.expectEqual(case[1], try parser.end(recorder.sink()));
         if (case[1] == .other) {
             try testing.expectEqualStrings("finish reason: insufficient_system_resource", diagnostics.message());
@@ -449,9 +444,14 @@ test "comments, other fields and blank lines are skipped" {
         \\id: 7
         \\
         \\data: {"choices":[{"delta":{"content":"a"}}]}
+        \\
         \\data: {"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}
+        \\
         \\data: {"choices":[{"delta":{"content":"b"},"finish_reason":"stop"}]}
+        \\
         \\data: [DONE]
+        \\
+        \\
     );
     try testing.expectEqual(provider.Finish.stop, finish);
     try testing.expectEqualStrings("ab", recorder.text.items);
@@ -530,8 +530,12 @@ test "a chunk with smaller totals does not replace the usage" {
     defer recorder.deinit();
     _ = try http.replay(Parser, &recorder,
         \\data: {"choices":[{"delta":{"content":"a"}}],"usage":{"prompt_tokens":7,"completion_tokens":3}}
+        \\
         \\data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":0}}
+        \\
         \\data: [DONE]
+        \\
+        \\
     );
     try testing.expectEqual(provider.Usage{ .input = 7, .output = 3 }, recorder.usage.?);
 }
@@ -541,9 +545,14 @@ test "usage that arrives in a last chunk without choices is reported" {
     defer recorder.deinit();
     const finish = try http.replay(Parser, &recorder,
         \\data: {"choices":[{"delta":{"content":"a"}}],"usage":null}
+        \\
         \\data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":null}
+        \\
         \\data: {"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":2,"prompt_tokens_details":null}}
+        \\
         \\data: [DONE]
+        \\
+        \\
     );
     try testing.expectEqual(provider.Finish.stop, finish);
     try testing.expectEqual(provider.Usage{ .input = 9, .output = 2 }, recorder.usage.?);
@@ -554,7 +563,10 @@ test "cached prompt tokens are reported apart from the other input" {
     defer recorder.deinit();
     _ = try http.replay(Parser, &recorder,
         \\data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":40}}}
+        \\
         \\data: [DONE]
+        \\
+        \\
     );
     try testing.expectEqual(provider.Usage{ .input = 60, .output = 5, .cache_read = 40 }, recorder.usage.?);
 }
@@ -564,8 +576,12 @@ test "a stream without usage reports none" {
     defer recorder.deinit();
     _ = try http.replay(Parser, &recorder,
         \\data: {"choices":[{"delta":{"content":"a"},"finish_reason":"stop"}]}
+        \\
         \\data: {"choices":[],"usage":{"prompt_tokens":0,"completion_tokens":0}}
+        \\
         \\data: [DONE]
+        \\
+        \\
     );
     try testing.expectEqual(@as(usize, 0), recorder.usage_reports);
 }
@@ -575,6 +591,8 @@ test "a stream that ends before the reply finished still reports its usage" {
     defer recorder.deinit();
     try testing.expectError(error.Provider, http.replay(Parser, &recorder,
         \\data: {"choices":[{"delta":{"content":"a"}}],"usage":{"prompt_tokens":4,"completion_tokens":1}}
+        \\
+        \\
     ));
     try testing.expectEqual(@as(usize, 1), recorder.usage_reports);
     try testing.expectEqual(provider.Usage{ .input = 4, .output = 1 }, recorder.usage.?);
@@ -586,6 +604,8 @@ test "a stream that ends before the reply finished is an error" {
 
     try testing.expectError(error.Provider, http.replay(Parser, &recorder,
         \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-a","function":{"name":"read","arguments":"{"}}]}}]}
+        \\
+        \\
     ));
     try testing.expectEqual(@as(usize, 0), recorder.calls.items.len);
 }
@@ -593,19 +613,27 @@ test "a stream that ends before the reply finished is an error" {
 test "error events, a skipped tool call index and a chunk that is not JSON are errors with a detail" {
     for ([_][]const u8{
         \\data: {"error":{"message":"model overloaded"}}
+        \\
+        \\
         ,
         \\data: {"errors":[{"message":"model overloaded"}],"success":false}
+        \\
+        \\
         ,
         \\data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call-b","function":{"name":"bash"}}]}}]}
+        \\
+        \\
         ,
         \\data: {not json
+        \\
+        \\
     }) |events| {
         var diagnostics: Diagnostics = .{};
         var parser: Parser = .init(testing.allocator, &diagnostics);
         defer parser.deinit();
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
-        try testing.expectError(error.Provider, parser.line(events, recorder.sink()));
+        try testing.expectError(error.Provider, http.feed(&parser, recorder.sink(), events));
         try testing.expect(diagnostics.message().len > 0);
     }
 }

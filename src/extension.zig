@@ -3277,6 +3277,7 @@ test "jig.providers starts with the providers that the core gives, and Lua adds,
                 .name = "cloud",
                 .url = "https://cloud.example/v1",
                 .session_header = "x-session",
+                .credential_header = .{ .name = "x-key", .scheme = "Key" },
                 .chat_completions = .{ .include_usage = true },
                 .responses = .{ .store = true },
                 .models = &.{
@@ -3297,6 +3298,7 @@ test "jig.providers starts with the providers that the core gives, and Lua adds,
         \\assert(big.context_window == 1048576 and big.cost.input == 0.3 and big.max_output > 0)
         \\assert(big.url == "big/chat" and cloud.chat_completions.include_usage == true and big.chat_completions == nil)
         \\assert(big.shape == nil and cloud.models.old.shape == "anthropic_messages")
+        \\assert(cloud.credential_header.name == "x-key" and cloud.credential_header.scheme == "Key")
         \\assert(cloud.responses.store == true and cloud.models.old.responses.store == false and big.responses == nil)
         \\big.chat_completions = { include_usage = false }
         \\big.responses = { store = false }
@@ -3308,6 +3310,7 @@ test "jig.providers starts with the providers that the core gives, and Lua adds,
         \\jig.providers["local"] = {
         \\  url = "http://localhost:8080/v1/chat/completions",
         \\  headers = { ["x-key"] = "key ${LOCAL_KEY}" },
+        \\  credential_header = { name = "x-local" },
         \\  models = { big = { id = "qwen3", max_output = 4096 } },
         \\}
         \\jig.model = "local/big"
@@ -3328,6 +3331,10 @@ test "jig.providers starts with the providers that the core gives, and Lua adds,
     try testing.expectEqualStrings("x-key", local.headers[0].name);
     try testing.expectEqualStrings("key k", local.headers[0].value);
     try testing.expectEqual(null, local.token);
+    try testing.expectEqualStrings("x-local", local.credential_header.?.name);
+    try testing.expectEqual(null, local.credential_header.?.scheme);
+    const cloud = built.provider("cloud").?;
+    try testing.expectEqualStrings("Key", cloud.credential_header.?.scheme.?);
 
     try testing.expectEqual(3, built.models.len);
     const cloud_big = built.models[models.indexOf(built.models, "cloud/big").?];

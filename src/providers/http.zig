@@ -2,19 +2,20 @@
 
 const std = @import("std");
 const models = @import("../models.zig");
+const config = @import("../config.zig");
 const provider = @import("../provider.zig");
 const Abort = @import("../abort.zig").Abort;
 const chat_completions = @import("chat_completions.zig");
 const anthropic_messages = @import("anthropic_messages.zig");
 const openai_responses = @import("openai_responses.zig");
+const sse = @import("sse.zig");
 
 const Allocator = std.mem.Allocator;
 const Diagnostics = provider.Diagnostics;
 
-/// The longest event line the stream may send.
-const max_event_bytes = 16 * 1024 * 1024;
 /// How much of an error body is kept.
 const max_error_bytes = 16 * 1024;
+const max_retry_seconds = 30;
 
 pub const Options = struct {
     /// The endpoint of a model without a url of its own.
@@ -65,7 +66,7 @@ pub const Http = struct {
         defer select.cancelDiscard();
         select.concurrent(.stop, Abort.wait, .{ abort, self.io, .none }) catch |err| return diagnostics.fail("{s}", .{@errorName(err)});
         select.concurrent(.idle, Progress.waitIdle, .{ &progress, self.io, self.options.idle_timeout }) catch |err| return diagnostics.fail("{s}", .{@errorName(err)});
-        select.concurrent(.reply, receive, .{ self, request, out, diagnostics, &progress }) catch |err| return diagnostics.fail("{s}", .{@errorName(err)});
+        select.concurrent(.reply, receive, .{ self, request, out, abort, diagnostics, &progress }) catch |err| return diagnostics.fail("{s}", .{@errorName(err)});
         while (true) switch (select.await() catch return error.Aborted) {
             .reply => |result| return result,
             .stop => |set| if (set) {
@@ -80,16 +81,25 @@ pub const Http = struct {
         };
     }
 
-    fn receive(self: *Http, request: provider.Request, out: provider.StreamSink, diagnostics: *Diagnostics, progress: *Progress) provider.StreamError!provider.Finish {
+    fn receive(self: *Http, request: provider.Request, out: provider.StreamSink, abort: *Abort, diagnostics: *Diagnostics, progress: *Progress) provider.StreamError!provider.Finish {
+        // One wait for a rate limit per reply, whichever body was refused.
+        var rate_retried = false;
         return switch (request.model.shape) {
-            inline else => |shape| self.receiveAs(Api(shape), request, out, diagnostics, progress),
+            .openai_responses => {
+                var chain: openai_responses.Chain = .{};
+                return self.receiveAs(openai_responses, request, out, abort, diagnostics, progress, &rate_retried, &chain) catch |err| {
+                    if (err != error.Provider or !chain.rejected) return err;
+                    // The server refused the stored reply before it generated anything, so the full history goes once.
+                    chain.allowed = false;
+                    diagnostics.len = 0;
+                    return self.receiveAs(openai_responses, request, out, abort, diagnostics, progress, &rate_retried, &chain);
+                };
+            },
+            inline else => |shape| self.receiveAs(Api(shape), request, out, abort, diagnostics, progress, &rate_retried, {}),
         };
     }
 
-    fn receiveAs(self: *Http, comptime api: type, request: provider.Request, out: provider.StreamSink, diagnostics: *Diagnostics, progress: *Progress) provider.StreamError!provider.Finish {
-        var body: std.Io.Writer.Allocating = .init(self.gpa);
-        defer body.deinit();
-        api.writeBody(&body.writer, request) catch return error.OutOfMemory;
+    fn receiveAs(self: *Http, comptime api: type, request: provider.Request, out: provider.StreamSink, abort: *Abort, diagnostics: *Diagnostics, progress: *Progress, rate_retried: *bool, chain: ChainOf(api)) provider.StreamError!provider.Finish {
         const uri: std.Uri = if (request.model.url.len > 0)
             std.Uri.parse(request.model.url) catch return diagnostics.fail("the url of {s} is not valid", .{request.model.name})
         else
@@ -102,30 +112,44 @@ pub const Http = struct {
         for (api.headers) |header| {
             if (!self.given(header.name)) try headers.append(self.gpa, header);
         }
-        if (self.options.token) |token| {
+        if (self.options.token) |token| if (token.len > 0) {
             const placement = self.options.credential_header orelse api.credential_header;
             if (!self.given(placement.name)) {
                 credential = if (placement.scheme) |scheme| try std.fmt.allocPrint(self.gpa, "{s} {s}", .{ scheme, token }) else try self.gpa.dupe(u8, token);
                 try headers.append(self.gpa, .{ .name = placement.name, .value = credential.? });
             }
-        }
+        };
         try headers.appendSlice(self.gpa, self.options.headers);
+        var body: std.Io.Writer.Allocating = .init(self.gpa);
+        defer body.deinit();
+        if (api == openai_responses) {
+            chain.identify(if (request.model.url.len > 0) request.model.url else self.options.url, headers.items);
+            api.writeChainedBody(self.gpa, &body.writer, request, chain) catch return error.OutOfMemory;
+        } else {
+            api.writeBody(&body.writer, request) catch return error.OutOfMemory;
+        }
 
         var req: std.http.Client.Request = undefined;
         var response: std.http.Client.Response = undefined;
-        // std does not check a pooled connection before reuse, and the server may have closed it.
-        self.send(&req, &response, uri, body.written(), headers.items) catch |err| switch (err) {
-            error.HttpConnectionClosing,
-            error.ConnectionResetByPeer,
-            error.BrokenPipe,
-            error.SocketUnconnected,
-            => {
-                self.send(&req, &response, uri, body.written(), headers.items) catch |again| return diagnostics.httpError(again);
-            },
-            else => return diagnostics.httpError(err),
-        };
+        var retry_after: ?u64 = null;
+        for (0..2) |_| {
+            if (abort.isSet()) return error.Aborted;
+            progress.mark(self.io);
+            self.send(&req, &response, uri, body.written(), headers.items) catch |err| return diagnostics.httpError(err);
+            progress.mark(self.io);
+            retry_after = retryAfter(response.head);
+            const seconds = retry_after orelse break;
+            if (rate_retried.* or seconds > max_retry_seconds) break;
+            const delay: std.Io.Duration = .fromSeconds(@intCast(seconds));
+            if (delay.nanoseconds >= self.options.idle_timeout.nanoseconds) break;
+            rate_retried.* = true;
+
+            // Do not wait for the rejected request's body before retrying.
+            req.connection.?.closing = true;
+            req.deinit();
+            self.io.sleep(delay, .awake) catch return error.Aborted;
+        }
         defer req.deinit();
-        progress.mark(self.io);
         const status = response.head.status;
         var transfer_buffer: [16 * 1024]u8 = undefined;
         const reader = response.reader(&transfer_buffer);
@@ -136,39 +160,33 @@ pub const Http = struct {
             const arena = arena_state.allocator();
             var error_buffer: [max_error_bytes]u8 = undefined;
             const raw = error_buffer[0 .. reader.readSliceShort(&error_buffer) catch return diagnostics.httpError(bodyError(&req, &response))];
-            const message = if (std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{})) |value| try errorMessage(arena, value) else |_| raw;
+            const value = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch null;
+            if (api == openai_responses) if (value) |parsed| chain.reject(status, parsed);
+            const message = if (value) |parsed| try errorMessage(arena, parsed) else raw;
+            if (retry_after) |seconds| return diagnostics.fail("HTTP 429 (retry after {d}s): {s}", .{ seconds, message });
             return diagnostics.fail("HTTP {d}: {s}", .{ @backingInt(status), message });
         }
 
         var parser: api.Parser = .init(self.gpa, diagnostics);
         defer parser.deinit();
+        if (api == openai_responses) parser.chain = chain;
         // A reply that fails or is aborted part way was billed too.
         defer parser.usage.report(out);
-        var line: std.Io.Writer.Allocating = .init(self.gpa);
-        defer line.deinit();
+        var events: sse.Events = .{};
+        defer events.deinit(self.gpa);
         while (true) {
-            line.clearRetainingCapacity();
-            _ = reader.streamDelimiterLimit(&line.writer, '\n', .limited(max_event_bytes)) catch |err| switch (err) {
-                error.ReadFailed => return diagnostics.httpError(bodyError(&req, &response)),
-                error.WriteFailed => return error.OutOfMemory,
-                error.StreamTooLong => return diagnostics.fail("an event is longer than {d} bytes", .{max_event_bytes}),
-            };
-            const ended = if (reader.takeByte()) |_| false else |err| switch (err) {
-                error.EndOfStream => true,
-                error.ReadFailed => return diagnostics.httpError(bodyError(&req, &response)),
-            };
+            const text = (events.readLine(self.gpa, reader) catch |err| return eventError(err, &req, &response, diagnostics)) orelse break;
             progress.mark(self.io);
-            const done = try parser.line(line.written(), out);
-            if (ended) {
-                break;
-            }
-            if (done) {
-                // The connection goes back to the pool only once its body is read.
-                // The reply is complete, so a failed read only closes the connection.
-                _ = reader.discardRemaining() catch {};
+            const data = (events.apply(self.gpa, text) catch |err| return eventError(err, &req, &response, diagnostics)) orelse continue;
+            // Some servers send an empty event to keep the stream alive.
+            if (data.len == 0) continue;
+            if (abort.isSet()) return error.Aborted;
+            if (try parser.apply(data, out)) {
+                drainBuffered(&req, reader);
                 break;
             }
         }
+        if (abort.isSet()) return error.Aborted;
         return parser.end(out);
     }
 
@@ -210,6 +228,51 @@ pub const Http = struct {
         return cause;
     }
 };
+
+/// Reads the rest of a body that has fully arrived, so that its connection
+/// goes back to the pool. A body that has not is left to close with its
+/// connection, so a complete reply does not wait for the network.
+fn drainBuffered(req: *std.http.Client.Request, body: *std.Io.Reader) void {
+    switch (req.reader.state) {
+        .body_remaining_content_length, .body_remaining_chunk_len => {},
+        // Any other body reads the connection itself.
+        else => return,
+    }
+    // The body reads only what has arrived, and runs out instead of waiting.
+    const in = req.reader.in;
+    var window: std.Io.Reader = .fixed(in.buffered());
+    req.reader.in = &window;
+    defer {
+        req.reader.in = in;
+        in.toss(window.seek);
+    }
+    _ = body.discardRemaining() catch {};
+}
+
+fn eventError(err: sse.Error, req: *std.http.Client.Request, response: *std.http.Client.Response, diagnostics: *Diagnostics) provider.StreamError {
+    return switch (err) {
+        error.ReadFailed => diagnostics.httpError(bodyError(req, response)),
+        error.OutOfMemory => error.OutOfMemory,
+        error.EventTooLong => diagnostics.fail("an event is longer than {d} bytes", .{sse.max_event_bytes}),
+    };
+}
+
+fn retryAfter(head: std.http.Client.Response.Head) ?u64 {
+    if (head.status != .too_many_requests) return null;
+    var seconds: ?u64 = null;
+    var headers = head.iterateHeaders();
+    while (headers.next()) |header| {
+        if (!std.ascii.eqlIgnoreCase(header.name, "Retry-After")) continue;
+        if (seconds != null or header.value.len == 0) return null;
+        for (header.value) |c| if (!std.ascii.isDigit(c)) return null;
+        seconds = std.fmt.parseUnsigned(u64, header.value, 10) catch return null;
+    }
+    return seconds;
+}
+
+fn ChainOf(comptime api: type) type {
+    return if (api == openai_responses) *openai_responses.Chain else void;
+}
 
 /// The request body, the stream parser and the credential header of a shape.
 fn Api(comptime shape: models.Shape) type {
@@ -327,25 +390,30 @@ const test_model: models.Entry = .{
     .max_output = 4096,
 };
 
-/// Feeds `events` to a new parser line by line and returns how the reply ended.
+/// Feeds the event stream `events` to a new parser and returns how the reply ended.
 pub fn replay(comptime Parser: type, recorder: *Recorder, events: []const u8) provider.StreamError!provider.Finish {
     var diagnostics: Diagnostics = .{};
     var parser: Parser = .init(testing.allocator, &diagnostics);
     defer parser.deinit();
     const out = recorder.sink();
-    var lines = std.mem.splitScalar(u8, events, '\n');
-    while (lines.next()) |text| {
-        if (try parser.line(text, out)) {
-            break;
-        }
-    }
+    try feed(&parser, out, events);
     return parser.end(out);
+}
+
+/// Feeds the events of the event stream `events` to `parser` until one ends the reply.
+pub fn feed(parser: anytype, out: provider.StreamSink, events: []const u8) provider.StreamError!void {
+    var reader: std.Io.Reader = .fixed(events);
+    var framing: sse.Events = .{};
+    defer framing.deinit(testing.allocator);
+    while (framing.next(testing.allocator, &reader) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.Provider) |data| {
+        if (data.len > 0 and try parser.apply(data, out)) return;
+    }
 }
 
 /// The body that the shape `api` writes for `request`, parsed.
 pub fn bodyOf(comptime api: type, arena: Allocator, request: provider.Request) !std.json.ObjectMap {
     var body: std.Io.Writer.Allocating = .init(arena);
-    try api.writeBody(&body.writer, request);
+    if (api == openai_responses) try api.writeBody(arena, &body.writer, request) else try api.writeBody(&body.writer, request);
     return (try std.json.parseFromSliceLeaky(std.json.Value, arena, body.written(), .{})).object;
 }
 
@@ -492,31 +560,21 @@ fn reply(connection: std.Io.net.Stream, response: []const u8) !void {
     try writer.interface.flush();
 }
 
-/// Answers the first request, then closes the connection when the next request
-/// arrives on it, as a server does with an idle connection. Answers one request
-/// on a second connection. Returns how many requests the first connection got.
-fn serveStale(server: *std.Io.net.Server, response: []const u8) !usize {
+fn dropSecondReply(server: *std.Io.net.Server, response: []const u8, requests: *usize) !void {
     var request: std.ArrayList(u8) = .empty;
     defer request.deinit(testing.allocator);
-    var seen: usize = 1;
     {
         const connection = try server.accept(testing.io);
         defer connection.close(testing.io);
         var read_buffer: [4096]u8 = undefined;
         var reader = connection.reader(testing.io, &read_buffer);
         try readRequest(&reader.interface, &request);
+        requests.* += 1;
         try reply(connection, response);
-        if (readRequest(&reader.interface, &request)) {
-            seen += 1;
-        } else |_| {}
+        try readRequest(&reader.interface, &request);
+        requests.* += 1;
     }
-    const connection = try server.accept(testing.io);
-    defer connection.close(testing.io);
-    var read_buffer: [4096]u8 = undefined;
-    var reader = connection.reader(testing.io, &read_buffer);
-    try readRequest(&reader.interface, &request);
-    try reply(connection, response);
-    return seen;
+    try serveResponses(server, &.{}, requests);
 }
 
 const stream_head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
@@ -559,6 +617,20 @@ test "a streamed reply reaches the sink and the request carries the token and th
     try testing.expect(std.mem.startsWith(u8, request, "POST /chat HTTP/1.1\r\n"));
     try testing.expect(std.mem.indexOf(u8, request, "\r\nauthorization: Bearer secret\r\n") != null);
     try testing.expect(std.mem.endsWith(u8, request, "\"reasoning_effort\":\"none\",\"max_completion_tokens\":4096,\"messages\":[{\"role\":\"system\",\"content\":\"\"},{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[]}"));
+}
+
+test "a redirect of a generation request is not followed, so the credential stays with the server" {
+    var server: TestServer = undefined;
+    try server.start("HTTP/1.1 307 Temporary Redirect\r\nlocation: http://127.0.0.1:1/elsewhere\r\ncontent-length: 0\r\n\r\n", false);
+    defer server.deinit();
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    var abort: Abort = .{};
+    var diagnostics: Diagnostics = .{};
+
+    try testing.expectError(error.Provider, ask(&recorder, server.url(), &abort, &diagnostics));
+    try testing.expectEqualStrings("HTTP 307: ", diagnostics.message());
+    try testing.expectEqual(1, std.mem.count(u8, try server.received(), "POST "));
 }
 
 test "a model with a url of its own is asked there" {
@@ -665,6 +737,81 @@ test "a provider header replaces the header of the shape with the same name" {
     try testing.expectEqual(null, std.mem.indexOf(u8, request, "secret"));
 }
 
+test "the credential goes in the header the provider names on every shape, in the default header of the shape without one, and a provider header with that name wins" {
+    const Case = struct { shape: models.Shape, options: Options, sent: []const u8, unsent: []const []const u8 };
+    const custom: models.CredentialHeader = .{ .name = "x-gateway-key" };
+    const bearer: models.CredentialHeader = .{ .name = "authorization", .scheme = "Bearer" };
+    const cases = [_]Case{
+        .{ .shape = .anthropic_messages, .options = .{ .url = "", .token = "secret", .credential_header = bearer }, .sent = "\r\nauthorization: Bearer secret\r\n", .unsent = &.{"x-api-key"} },
+        .{ .shape = .openai_responses, .options = .{ .url = "", .token = "secret", .credential_header = bearer }, .sent = "\r\nauthorization: Bearer secret\r\n", .unsent = &.{} },
+        .{ .shape = .openai_responses, .options = .{ .url = "", .token = "secret" }, .sent = "\r\nauthorization: Bearer secret\r\n", .unsent = &.{} },
+        .{ .shape = .chat_completions, .options = .{ .url = "", .token = "secret", .credential_header = custom }, .sent = "\r\nx-gateway-key: secret\r\n", .unsent = &.{"uthorization"} },
+        .{ .shape = .anthropic_messages, .options = .{ .url = "", .token = "secret", .credential_header = custom }, .sent = "\r\nx-gateway-key: secret\r\n", .unsent = &.{"x-api-key"} },
+        .{ .shape = .chat_completions, .options = .{ .url = "", .token = "secret", .headers = &.{.{ .name = "Authorization", .value = "Basic abc" }} }, .sent = "\r\nAuthorization: Basic abc\r\n", .unsent = &.{"secret"} },
+        .{ .shape = .chat_completions, .options = .{ .url = "", .token = "secret", .credential_header = custom, .headers = &.{.{ .name = "X-Gateway-Key", .value = "mine" }} }, .sent = "\r\nX-Gateway-Key: mine\r\n", .unsent = &.{"secret"} },
+        .{ .shape = .anthropic_messages, .options = .{ .url = "", .token = "" }, .sent = "\r\naccept: text/event-stream\r\n", .unsent = &.{"x-api-key"} },
+    };
+    inline for (cases) |case| {
+        var server: TestServer = undefined;
+        try server.start(stream_head ++ switch (case.shape) {
+            .chat_completions => "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            .anthropic_messages => "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+            .openai_responses => "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+        }, false);
+        defer server.deinit();
+        var recorder: Recorder = .{ .gpa = testing.allocator };
+        defer recorder.deinit();
+        var abort: Abort = .{};
+        var diagnostics: Diagnostics = .{};
+        var options = case.options;
+        options.url = server.url();
+        var client = try Http.init(testing.allocator, testing.io, options);
+        defer client.deinit();
+        var model = test_model;
+        model.shape = case.shape;
+        const messages = [_]provider.Message{.{ .user = "hi" }};
+        try testing.expectEqual(provider.Finish.stop, try client.asProvider().stream(.{ .system = "", .messages = &messages, .tools = &.{}, .model = &model }, recorder.sink(), &abort, &diagnostics));
+        const request = try server.received();
+        try testing.expect(std.mem.indexOf(u8, request, case.sent) != null);
+        for (case.unsent) |text| try testing.expectEqual(null, std.ascii.findIgnoreCase(request, text));
+        try testing.expectEqual(1, std.mem.count(u8, request, case.sent));
+    }
+}
+
+test "each shape reads standard event framing, skips an empty event, and an event that the end of the stream cuts off does not complete the reply" {
+    const Case = struct { shape: models.Shape, events: []const u8, finish: ?provider.Finish };
+    const cases = [_]Case{
+        .{ .shape = .chat_completions, .events = ": ping\r\n\r\nevent: message\r\ndata: {\"choices\":[{\"delta\":\r\ndata: {\"content\":\"hi\"}}]}\r\n\r\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\r\rdata: [DONE]\r\r", .finish = .stop },
+        .{ .shape = .anthropic_messages, .events = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\n: keep-alive\ndata: \"content_block\":{\"type\":\"text\",\"text\":\"hi\"}}\n\ndata:\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n", .finish = .stop },
+        .{ .shape = .openai_responses, .events = "\xEF\xBB\xBFdata: {\"type\":\"response.output_text.delta\",\r\ndata: \"output_index\":0,\"delta\":\"hi\"}\r\n\r\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n", .finish = .stop },
+        .{ .shape = .chat_completions, .events = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n", .finish = null },
+        .{ .shape = .anthropic_messages, .events = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"hi\"}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: {\"type\":\"message_stop\"}", .finish = null },
+        .{ .shape = .openai_responses, .events = "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"hi\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n", .finish = null },
+    };
+    inline for (cases) |case| {
+        var server: TestServer = undefined;
+        try server.start(stream_head ++ case.events, false);
+        defer server.deinit();
+        var recorder: Recorder = .{ .gpa = testing.allocator };
+        defer recorder.deinit();
+        var abort: Abort = .{};
+        var diagnostics: Diagnostics = .{};
+        var client = try Http.init(testing.allocator, testing.io, .{ .url = server.url(), .token = null });
+        defer client.deinit();
+        var model = test_model;
+        model.shape = case.shape;
+        const messages = [_]provider.Message{.{ .user = "hi" }};
+        const result = client.asProvider().stream(.{ .system = "", .messages = &messages, .tools = &.{}, .model = &model }, recorder.sink(), &abort, &diagnostics);
+        try testing.expectEqualStrings("hi", recorder.text.items);
+        if (case.finish) |finish| {
+            try testing.expectEqual(finish, try result);
+        } else {
+            try testing.expectError(error.Provider, result);
+            try testing.expectEqualStrings("the stream ended before the reply finished", diagnostics.message());
+        }
+    }
+}
+
 test "the request carries the extra headers" {
     var server: TestServer = undefined;
     try server.start(stream_head ++
@@ -724,6 +871,64 @@ test "an abort ends a stream that the server keeps open" {
     try testing.expectError(error.Aborted, ask(&recorder, server.url(), &abort, &diagnostics));
     try testing.expect(started.untilNow(testing.io, .awake).toSeconds() < 2);
     try testing.expectEqualStrings("a", recorder.text.items);
+}
+
+test "an abort stops the events that are already buffered and the calls at the end of the reply" {
+    var server: TestServer = undefined;
+    try server.start(stream_head ++
+        \\data: {"choices":[{"delta":{"content":"a","tool_calls":[{"index":0,"id":"c","function":{"name":"bash","arguments":"{}"}}]}}]}
+        \\
+        \\data: {"choices":[{"delta":{"content":"b"},"finish_reason":"tool_calls"}]}
+        \\
+        \\
+    , false);
+    defer server.deinit();
+    var abort: Abort = .{};
+    var recorder: Recorder = .{ .gpa = testing.allocator, .abort = &abort };
+    defer recorder.deinit();
+    var diagnostics: Diagnostics = .{};
+
+    try testing.expectError(error.Aborted, ask(&recorder, server.url(), &abort, &diagnostics));
+    try testing.expectEqualStrings("a", recorder.text.items);
+    try testing.expectEqual(0, recorder.calls.items.len);
+}
+
+test "a reply that is complete does not wait for the rest of a body that stays open" {
+    var server: TestServer = undefined;
+    try server.start(stream_head ++
+        \\data: {"choices":[{"delta":{"content":"a"},"finish_reason":"stop"}]}
+        \\
+        \\data: [DONE]
+        \\
+        \\
+    , true);
+    defer server.deinit();
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    var abort: Abort = .{};
+    var diagnostics: Diagnostics = .{};
+
+    try testing.expectEqual(provider.Finish.stop, try askWithin(&recorder, .{ .url = server.url(), .token = null, .idle_timeout = .fromMilliseconds(300) }, &abort, &diagnostics));
+    try testing.expectEqualStrings("a", recorder.text.items);
+}
+
+test "a reply that is complete does not wait for a chunk that has not fully arrived, even when its bytes look like the last chunk" {
+    const events = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    const cases = [_][]const u8{
+        std.fmt.comptimePrint("{x}\r\n", .{events.len}) ++ events ++ "\r\n100\r\nab0\r\n\r\n",
+        std.fmt.comptimePrint("{x}\r\n", .{events.len + 0x100}) ++ events ++ "ab0\r\n\r\n",
+    };
+    inline for (cases) |body| {
+        var server: TestServer = undefined;
+        try server.start("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n" ++ body, true);
+        defer server.deinit();
+        var recorder: Recorder = .{ .gpa = testing.allocator };
+        defer recorder.deinit();
+        var abort: Abort = .{};
+        var diagnostics: Diagnostics = .{};
+        try testing.expectEqual(provider.Finish.stop, try askWithin(&recorder, .{ .url = server.url(), .token = null, .idle_timeout = .fromMilliseconds(300) }, &abort, &diagnostics));
+        try testing.expectEqualStrings("a", recorder.text.items);
+    }
 }
 
 test "an aborted stream reports the usage it received" {
@@ -811,7 +1016,7 @@ test "an abort before the response head ends the request without a retry" {
     try testing.expect(started.untilNow(testing.io, .awake).toSeconds() < 2);
 }
 
-test "a second request reuses the connection and retries once when the server closed it" {
+test "a generation request reuses the connection without resending after a lost reply" {
     const events =
         \\data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}
         \\
@@ -822,28 +1027,29 @@ test "a second request reuses the connection and retries once when the server cl
     const response = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n{x}\r\n", .{events.len}) ++ events ++ "\r\n0\r\n\r\n";
     var server = try listen();
     defer server.deinit(testing.io);
-    var task = try testing.io.concurrent(serveStale, .{ &server, response });
-    defer _ = task.cancel(testing.io) catch {};
+    var requests: usize = 0;
+    var task = try testing.io.concurrent(dropSecondReply, .{ &server, response, &requests });
+    defer task.cancel(testing.io) catch {};
     var url_buffer: [64]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
 
-    var chat = try Http.init(testing.allocator, testing.io, .{ .url = url, .token = "secret" });
+    var chat = try Http.init(testing.allocator, testing.io, .{ .url = url, .token = "secret", .idle_timeout = .fromSeconds(2) });
     defer chat.deinit();
     const client = chat.asProvider();
     const messages = [_]provider.Message{.{ .user = "hi" }};
     var abort: Abort = .{};
     var diagnostics: Diagnostics = .{};
-    for (0..2) |_| {
-        var recorder: Recorder = .{ .gpa = testing.allocator };
-        defer recorder.deinit();
-        try testing.expectEqual(provider.Finish.stop, try client.stream(.{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model }, recorder.sink(), &abort, &diagnostics));
-        try testing.expectEqualStrings("hi", recorder.text.items);
-    }
-    try testing.expectEqual(2, try task.await(testing.io));
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    const request: provider.Request = .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model };
+    try testing.expectEqual(provider.Finish.stop, try client.stream(request, recorder.sink(), &abort, &diagnostics));
+    try testing.expectError(error.Http, client.stream(request, recorder.sink(), &abort, &diagnostics));
+    task.cancel(testing.io) catch |err| if (err != error.Canceled) return err;
+    try testing.expectEqual(2, requests);
+    try testing.expectEqualStrings("hi", recorder.text.items);
 }
 
-/// Answers every connection with a response that has an invalid head.
-fn serveInvalid(server: *std.Io.net.Server, requests: *usize) !void {
+fn serveResponses(server: *std.Io.net.Server, responses: []const []const u8, requests: *usize) !void {
     var request: std.ArrayList(u8) = .empty;
     defer request.deinit(testing.allocator);
     while (true) {
@@ -851,9 +1057,11 @@ fn serveInvalid(server: *std.Io.net.Server, requests: *usize) !void {
         defer connection.close(testing.io);
         var read_buffer: [4096]u8 = undefined;
         var reader = connection.reader(testing.io, &read_buffer);
+        request.clearRetainingCapacity();
         try readRequest(&reader.interface, &request);
+        const response = if (requests.* < responses.len) responses[requests.*] else "unexpected request\r\n\r\n";
         requests.* += 1;
-        try reply(connection, "nonsense\r\n\r\n");
+        try reply(connection, response);
     }
 }
 
@@ -863,7 +1071,7 @@ test "an invalid response head fails without a retry" {
     var url_buffer: [64]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
     var requests: usize = 0;
-    var task = try testing.io.concurrent(serveInvalid, .{ &server, &requests });
+    var task = try testing.io.concurrent(serveResponses, .{ &server, &.{"nonsense\r\n\r\n"}, &requests });
     defer task.cancel(testing.io) catch {};
 
     var recorder: Recorder = .{ .gpa = testing.allocator };
@@ -872,7 +1080,195 @@ test "an invalid response head fails without a retry" {
     var diagnostics: Diagnostics = .{};
 
     try testing.expectError(error.Http, ask(&recorder, url, &abort, &diagnostics));
+    task.cancel(testing.io) catch |err| if (err != error.Canceled) return err;
     try testing.expectEqual(@as(usize, 1), requests);
+}
+
+test "a generation request retries only a numeric Retry-After on HTTP 429" {
+    inline for (.{
+        "503 Busy\r\nRetry-After: 0",
+        "429 Limited",
+        "429 Limited\r\nRetry-After: 1_0",
+        "429 Limited\r\nRetry-After: -1",
+        "429 Limited\r\nRetry-After: 0\r\nretry-after: 0",
+        "429 Limited\r\nRetry-After: Sun, 06 Nov 1994 08:49:37 GMT",
+        "429 Limited\r\nRetry-After: 18446744073709551616",
+    }) |head| {
+        try testing.expectEqual(null, retryAfter(try .parse("HTTP/1.1 " ++ head ++ "\r\n\r\n")));
+    }
+}
+
+test "a generation request retries once after a rate limit with a short Retry-After" {
+    const limited = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nconnection: close\r\ncontent-length: 0\r\n\r\n";
+    const success = stream_head ++ "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n";
+    const later = "HTTP/1.1 429 Limited\r\nretry-after: 31\r\ncontent-length: 4\r\n\r\nwait";
+    for ([_]struct { first: []const u8, second: []const u8, requests: usize, err: ?[]const u8, idle_ms: i64 = 2000 }{
+        .{ .first = limited, .second = success, .requests = 2, .err = null },
+        .{ .first = limited, .second = limited, .requests = 2, .err = "HTTP 429 (retry after 0s): " },
+        .{ .first = later, .second = success, .requests = 1, .err = "HTTP 429 (retry after 31s): wait" },
+        .{ .first = "HTTP/1.1 429 Limited\r\nRetry-After: 1\r\ncontent-length: 0\r\n\r\n", .second = success, .requests = 1, .err = "HTTP 429 (retry after 1s): ", .idle_ms = 1000 },
+    }) |case| {
+        var server = try listen();
+        defer server.deinit(testing.io);
+        var requests: usize = 0;
+        var task = try testing.io.concurrent(serveResponses, .{ &server, &.{ case.first, case.second }, &requests });
+        defer task.cancel(testing.io) catch {};
+        var url_buffer: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
+        var recorder: Recorder = .{ .gpa = testing.allocator };
+        defer recorder.deinit();
+        var abort: Abort = .{};
+        var diagnostics: Diagnostics = .{};
+        const result = askWithin(&recorder, .{ .url = url, .token = null, .idle_timeout = .fromMilliseconds(case.idle_ms) }, &abort, &diagnostics);
+        if (case.err) |detail| {
+            try testing.expectError(error.Provider, result);
+            try testing.expectEqualStrings(detail, diagnostics.message());
+        } else {
+            try testing.expectEqual(provider.Finish.stop, try result);
+            try testing.expectEqualStrings("hi", recorder.text.items);
+        }
+        task.cancel(testing.io) catch |err| if (err != error.Canceled) return err;
+        try testing.expectEqual(case.requests, requests);
+    }
+}
+
+test "an abort cancels the Retry-After wait even if the rejected response body stalls" {
+    const Wait = struct {
+        var abort: Abort = .{};
+        var canceled: bool = false;
+        var connections: usize = 0;
+
+        fn connect(userdata: ?*anyopaque, address: *const std.Io.net.IpAddress, options: std.Io.net.IpAddress.ConnectOptions) std.Io.net.IpAddress.ConnectError!std.Io.net.Socket {
+            connections += 1;
+            return testing.io.vtable.netConnectIp(userdata, address, options);
+        }
+
+        fn sleep(userdata: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+            if (timeout != .duration or timeout.duration.raw.nanoseconds != std.time.ns_per_s) return testing.io.vtable.sleep(userdata, timeout);
+            abort.set(testing.io);
+            testing.io.vtable.sleep(userdata, timeout) catch |err| {
+                canceled = true;
+                return err;
+            };
+        }
+    };
+    Wait.abort.reset();
+    Wait.canceled = false;
+    Wait.connections = 0;
+    var vtable = testing.io.vtable.*;
+    vtable.sleep = Wait.sleep;
+    vtable.netConnectIp = Wait.connect;
+    var io = testing.io;
+    io.vtable = &vtable;
+
+    var server: TestServer = undefined;
+    try server.start("HTTP/1.1 429 Limited\r\nRetry-After: 1\r\ncontent-length: 4\r\n\r\n", true);
+    defer server.deinit();
+    var chat = try Http.init(testing.allocator, io, .{ .url = server.url(), .token = null, .idle_timeout = .fromSeconds(3) });
+    defer chat.deinit();
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    var diagnostics: Diagnostics = .{};
+    const request: provider.Request = .{ .system = "", .messages = &.{.{ .user = "hi" }}, .tools = &.{}, .model = &test_model };
+    try testing.expectError(error.Aborted, chat.asProvider().stream(request, recorder.sink(), &Wait.abort, &diagnostics));
+    try testing.expect(Wait.canceled);
+    try testing.expectEqual(1, Wait.connections);
+}
+
+/// Serves `responses` in order, one per connection, and keeps each request.
+fn serveKept(server: *std.Io.net.Server, responses: []const []const u8, requests: *std.ArrayList([]u8)) !void {
+    while (true) {
+        const connection = try server.accept(testing.io);
+        defer connection.close(testing.io);
+        var read_buffer: [4096]u8 = undefined;
+        var reader = connection.reader(testing.io, &read_buffer);
+        var request: std.ArrayList(u8) = .empty;
+        defer request.deinit(testing.allocator);
+        try readRequest(&reader.interface, &request);
+        try requests.append(testing.allocator, try request.toOwnedSlice(testing.allocator));
+        const at = requests.items.len - 1;
+        try reply(connection, if (at < responses.len) responses[at] else "unexpected request\r\n\r\n");
+    }
+}
+
+fn rejection(comptime status: []const u8, comptime body: []const u8) []const u8 {
+    return std.fmt.comptimePrint("HTTP/1.1 {s}\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {d}\r\n\r\n{s}", .{ status, body.len, body });
+}
+
+test "a stored reply that the server refuses is sent once more as the full history, with one rate limit wait in all" {
+    const stored = stream_head ++
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"hi\"}\n\n" ++
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"store\":true,\"previous_response_id\":null}}\n\n";
+    const success = stream_head ++
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"ok\"}\n\n" ++
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+    const gone = "{\"error\":{\"message\":\"gone\",\"type\":\"invalid_request_error\",\"param\":\"previous_response_id\",\"code\":\"previous_response_not_found\"}}";
+    const unknown = rejection("400 Bad Request", gone);
+    const limited = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nconnection: close\r\ncontent-length: 0\r\n\r\n";
+    // `full` is the request that carries the full history, if any.
+    const cases = [_]struct { second: []const u8, third: []const u8 = "", fourth: []const u8 = "", requests: usize, full: ?usize = null, err: ?[]const u8 = null }{
+        .{ .second = unknown, .third = success, .requests = 3, .full = 2 },
+        .{ .second = rejection("404 Not Found", gone), .third = success, .requests = 3, .full = 2 },
+        .{ .second = unknown, .third = unknown, .requests = 3, .full = 2, .err = "HTTP 400: gone" },
+        .{ .second = limited, .third = unknown, .fourth = success, .requests = 4, .full = 3 },
+        .{ .second = unknown, .third = limited, .fourth = success, .requests = 4, .full = 2 },
+        .{ .second = limited, .third = unknown, .fourth = limited, .requests = 4, .full = 3, .err = "HTTP 429 (retry after 0s): " },
+        .{ .second = rejection("429 Too Many Requests", gone), .requests = 2, .err = "HTTP 429: gone" },
+        .{ .second = rejection("500 Internal Server Error", gone), .requests = 2, .err = "HTTP 500: gone" },
+        .{ .second = rejection("400 Bad Request", "{\"error\":{\"message\":\"Bad input\",\"param\":\"input\"}}"), .requests = 2, .err = "HTTP 400: Bad input" },
+        .{ .second = stream_head ++ "data: {\"type\":\"error\",\"code\":\"previous_response_not_found\",\"message\":\"gone\",\"param\":\"previous_response_id\"}\n\n", .requests = 2, .err = "gone" },
+    };
+    for (cases) |case| {
+        var server = try listen();
+        defer server.deinit(testing.io);
+        var requests: std.ArrayList([]u8) = .empty;
+        defer {
+            for (requests.items) |request| testing.allocator.free(request);
+            requests.deinit(testing.allocator);
+        }
+        var task = try testing.io.concurrent(serveKept, .{ &server, &.{ stored, case.second, case.third, case.fourth }, &requests });
+        defer task.cancel(testing.io) catch {};
+        var url_buffer: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/responses", .{server.socket.address.getPort()});
+        var client = try Http.init(testing.allocator, testing.io, .{ .url = url, .token = "secret" });
+        defer client.deinit();
+        var model = test_model;
+        model.shape = .openai_responses;
+        model.responses = .{ .store = true };
+        var abort: Abort = .{};
+        var diagnostics: Diagnostics = .{};
+
+        var first: Recorder = .{ .gpa = testing.allocator };
+        defer first.deinit();
+        const prompt = [_]provider.Message{.{ .user = "hello" }};
+        try testing.expectEqual(provider.Finish.stop, try client.asProvider().stream(.{ .system = "", .messages = &prompt, .tools = &.{}, .model = &model }, first.sink(), &abort, &diagnostics));
+        var state = first.state.?;
+        try testing.expectEqual(null, std.mem.indexOf(u8, state.json, "secret"));
+        state.model = "fake/model";
+
+        var second: Recorder = .{ .gpa = testing.allocator };
+        defer second.deinit();
+        const history = [_]provider.Message{ prompt[0], .{ .assistant = .{ .text = "hi", .tool_calls = &.{}, .state = state } }, .{ .user = "next" } };
+        const result = client.asProvider().stream(.{ .system = "", .messages = &history, .tools = &.{}, .model = &model }, second.sink(), &abort, &diagnostics);
+        if (case.err) |detail| {
+            try testing.expectError(error.Provider, result);
+            try testing.expectEqualStrings(detail, diagnostics.message());
+        } else {
+            try testing.expectEqual(provider.Finish.stop, try result);
+            try testing.expectEqualStrings("ok", second.text.items);
+        }
+        task.cancel(testing.io) catch |err| if (err != error.Canceled) return err;
+        try testing.expectEqual(case.requests, requests.items.len);
+        try testing.expectEqual(null, std.mem.indexOf(u8, requests.items[1], "\"content\":\"hello\""));
+        for (requests.items[1..], 1..) |request, at| {
+            const full = if (case.full) |first_full| at >= first_full else false;
+            try testing.expectEqual(!full, std.mem.indexOf(u8, request, "\"previous_response_id\":\"resp_1\",") != null);
+        }
+        if (case.full) |at| {
+            try testing.expect(std.mem.indexOf(u8, requests.items[at], "\"input\":[{\"role\":\"user\",\"content\":\"hello\"},{\"role\":\"assistant\",\"content\":\"hi\"},{\"role\":\"user\",\"content\":\"next\"}]") != null);
+        }
+        try testing.expectEqual(null, std.mem.indexOf(u8, diagnostics.message(), "secret"));
+    }
 }
 
 test "a refused connection is an HTTP error with a detail" {
