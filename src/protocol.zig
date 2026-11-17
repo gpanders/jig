@@ -403,6 +403,8 @@ pub const ui = struct {
         args: []const []const u8 = &.{},
         /// Where it runs.
         cwd: []const u8 = "",
+        /// The tool call that started it, for the tag of its denials.
+        call: u64 = 0,
     };
 
     pub const Request = struct {

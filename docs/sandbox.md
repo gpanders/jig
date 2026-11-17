@@ -19,6 +19,12 @@ jig.sandbox = {
 - Commands always get `PATH`, `HOME`, `TMPDIR` and the locale. Every other variable needs `env.allow`, so the key jig uses for the model stays out of commands.
 - `network = "none"` cuts commands off from the network.
 
+When the sandbox denies a command something, the result that the model reads says so, with a hint when a command of `commands` may do it:
+
+```
+[sandbox denied a write to .jj/repo/op_heads by touch; jj may write there]
+```
+
 Denying writes to `jig.paths.config` stops the agent from changing your `init.lua`. Leave it out if you want the agent to help with your config, and read what it changes before you restart.
 
 ## Commands with their own rules

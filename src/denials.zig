@@ -1,0 +1,294 @@
+//! What the kernel sandbox denied commands, by the tool call that started
+//! them. Each call's profile carries a tag (see `sandbox.tagged`), the kernel
+//! logs a denial with the tag, and a `Watch` reads the log.
+
+const std = @import("std");
+const builtin = @import("builtin");
+
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+
+pub const Denial = struct {
+    /// The name of the process that was denied.
+    process: []const u8,
+    /// The Seatbelt operation, such as `file-write-create`.
+    operation: []const u8,
+    /// What it was denied on, such as a path. Can be empty.
+    target: []const u8,
+};
+
+pub const Tagged = struct { call: u64, denial: Denial };
+
+/// The denial in a kernel log message of the sandbox, when the message has
+/// the tag of a call of the core `pid`. The result points into `message`.
+pub fn parse(message: []const u8, pid: std.posix.pid_t) ?Tagged {
+    const start = std.mem.indexOf(u8, message, "Sandbox: ") orelse return null;
+    const newline = std.mem.indexOfScalarPos(u8, message, start, '\n') orelse return null;
+    const call = callOf(std.mem.trim(u8, message[newline + 1 ..], " \n"), pid) orelse return null;
+    const line = message[start + "Sandbox: ".len .. newline];
+    const open = std.mem.indexOfScalar(u8, line, '(') orelse return null;
+    const deny = std.mem.indexOf(u8, line, ") deny(") orelse return null;
+    const after = std.mem.indexOfScalarPos(u8, line, deny + ") deny(".len, ')') orelse return null;
+    const rest = std.mem.trimStart(u8, line[after + 1 ..], " ");
+    const space = std.mem.indexOfScalar(u8, rest, ' ') orelse rest.len;
+    if (space == 0) return null;
+    return .{ .call = call, .denial = .{
+        .process = line[0..open],
+        .operation = rest[0..space],
+        .target = std.mem.trimStart(u8, rest[space..], " "),
+    } };
+}
+
+/// The tag of `call` of the core `pid`, in `buffer`.
+pub fn tag(buffer: []u8, pid: std.posix.pid_t, call: u64) []const u8 {
+    return std.fmt.bufPrint(buffer, "jig-{d}-{d}", .{ pid, call }) catch unreachable;
+}
+
+pub const max_tag = "jig--".len + 20 + 20;
+
+fn callOf(text: []const u8, pid: std.posix.pid_t) ?u64 {
+    var buffer: [max_tag]u8 = undefined;
+    const prefix = std.fmt.bufPrint(&buffer, "jig-{d}-", .{pid}) catch return null;
+    if (!std.mem.startsWith(u8, text, prefix)) return null;
+    return std.fmt.parseInt(u64, text[prefix.len..], 10) catch null;
+}
+
+/// The denials of each call, until the call takes them. Safe from any task.
+pub const Record = struct {
+    gpa: Allocator,
+    io: Io,
+    lock: Io.Mutex = .init,
+    calls: std.ArrayList(Call) = .empty,
+
+    /// A call that is never taken, such as one that was interrupted, makes
+    /// room for newer ones.
+    const max_calls = 64;
+    const max_denials = 32;
+
+    const Call = struct {
+        id: u64,
+        arena: std.heap.ArenaAllocator,
+        denials: std.ArrayList(Denial) = .empty,
+    };
+
+    pub fn init(gpa: Allocator, io: Io) Record {
+        return .{ .gpa = gpa, .io = io };
+    }
+
+    pub fn deinit(self: *Record) void {
+        for (self.calls.items) |*call| call.arena.deinit();
+        self.calls.deinit(self.gpa);
+    }
+
+    /// Keeps `denial` for `call`, once.
+    pub fn add(self: *Record, call: u64, denial: Denial) void {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        const found = for (self.calls.items) |*item| {
+            if (item.id == call) break item;
+        } else found: {
+            if (self.calls.items.len == max_calls) {
+                var oldest = self.calls.orderedRemove(0);
+                oldest.arena.deinit();
+            }
+            self.calls.append(self.gpa, .{ .id = call, .arena = .init(self.gpa) }) catch return;
+            break :found &self.calls.items[self.calls.items.len - 1];
+        };
+        if (found.denials.items.len == max_denials) return;
+        for (found.denials.items) |known| {
+            if (std.mem.eql(u8, known.operation, denial.operation) and std.mem.eql(u8, known.target, denial.target) and std.mem.eql(u8, known.process, denial.process)) return;
+        }
+        const arena = found.arena.allocator();
+        const copy: Denial = .{
+            .process = arena.dupe(u8, denial.process) catch return,
+            .operation = arena.dupe(u8, denial.operation) catch return,
+            .target = arena.dupe(u8, denial.target) catch return,
+        };
+        found.denials.append(arena, copy) catch return;
+    }
+
+    /// Removes the denials of `call` and returns them in `arena`.
+    pub fn take(self: *Record, arena: Allocator, call: u64) Allocator.Error![]const Denial {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        const index = for (self.calls.items, 0..) |item, index| {
+            if (item.id == call) break index;
+        } else return &.{};
+        var found = self.calls.orderedRemove(index);
+        defer found.arena.deinit();
+        const denials = try arena.alloc(Denial, found.denials.items.len);
+        for (found.denials.items, denials) |denial, *copy| copy.* = .{
+            .process = try arena.dupe(u8, denial.process),
+            .operation = try arena.dupe(u8, denial.operation),
+            .target = try arena.dupe(u8, denial.target),
+        };
+        return denials;
+    }
+};
+
+/// Reads the sandbox's denials from the kernel log, with `log stream`, into
+/// a `Record`. Only on macOS.
+pub const Watch = struct {
+    gpa: Allocator,
+    io: Io,
+    pid: std.posix.pid_t,
+    record: Record,
+    process: std.process.Child,
+    stdout: Io.File,
+    reading: ?Io.Future(void) = null,
+    next_call: std.atomic.Value(u64) = .init(1),
+    /// Set after the first line from `log stream`.
+    ready: std.atomic.Value(bool) = .init(false),
+
+    /// How long a call waits after its command ended for denials that are
+    /// still on their way.
+    pub const settle: Io.Duration = .fromMilliseconds(25);
+
+    pub fn start(gpa: Allocator, io: Io) !*Watch {
+        if (!builtin.os.tag.isDarwin()) return error.Unsupported;
+        const pid = std.c.getpid();
+        var buffer: [128]u8 = undefined;
+        const predicate = try std.fmt.bufPrint(&buffer, "sender == \"Sandbox\" AND eventMessage CONTAINS \"jig-{d}-\"", .{pid});
+        var process = try std.process.spawn(io, .{
+            .argv = &.{ "/usr/bin/log", "stream", "--style", "ndjson", "--predicate", predicate },
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .ignore,
+        });
+        errdefer process.kill(io);
+        const stdout = process.stdout.?;
+        process.stdout = null;
+        const self = try gpa.create(Watch);
+        errdefer gpa.destroy(self);
+        self.* = .{ .gpa = gpa, .io = io, .pid = pid, .record = .init(gpa, io), .process = process, .stdout = stdout };
+        self.reading = try io.concurrent(read, .{self});
+        var waited: usize = 0;
+        while (!self.ready.load(.acquire) and waited < 1000) : (waited += 1) {
+            Io.sleep(io, .fromMilliseconds(1), .awake) catch break;
+        }
+        return self;
+    }
+
+    pub fn stop(self: *Watch) void {
+        self.process.kill(self.io);
+        if (self.reading) |*task| task.cancel(self.io);
+        self.stdout.close(self.io);
+        self.record.deinit();
+        self.gpa.destroy(self);
+    }
+
+    /// A number for a new call, for its tag.
+    pub fn nextCall(self: *Watch) u64 {
+        return self.next_call.fetchAdd(1, .monotonic);
+    }
+
+    /// Waits for denials on their way, then removes the denials of `call`
+    /// and returns them in `arena`.
+    pub fn take(self: *Watch, arena: Allocator, call: u64) Allocator.Error![]const Denial {
+        Io.sleep(self.io, settle, .awake) catch {};
+        return self.record.take(arena, call);
+    }
+
+    fn read(self: *Watch) void {
+        var buffer: [16 * 1024]u8 = undefined;
+        var reader = self.stdout.readerStreaming(self.io, &buffer);
+        self.readLog(&reader.interface);
+    }
+
+    fn readLog(self: *Watch, reader: *Io.Reader) void {
+        while (true) {
+            const line = (reader.takeDelimiter('\n') catch |err| switch (err) {
+                error.StreamTooLong => {
+                    _ = reader.discardDelimiterInclusive('\n') catch return;
+                    continue;
+                },
+                else => return,
+            }) orelse return;
+            self.ready.store(true, .release);
+            self.hear(line);
+        }
+    }
+
+    fn hear(self: *Watch, line: []const u8) void {
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const Entry = struct { eventMessage: []const u8 = "" };
+        const entry = std.json.parseFromSliceLeaky(Entry, arena_state.allocator(), line, .{ .ignore_unknown_fields = true }) catch return;
+        const found = parse(entry.eventMessage, self.pid) orelse return;
+        self.record.add(found.call, found.denial);
+    }
+};
+
+const testing = std.testing;
+
+test "a log message of the sandbox gives the process, the operation, the target and the call of its tag" {
+    const found = parse("Sandbox: touch(28385) deny(1) file-write-create /tmp/a b/x\njig-77-12", 77).?;
+    try testing.expectEqual(@as(u64, 12), found.call);
+    try testing.expectEqualStrings("touch", found.denial.process);
+    try testing.expectEqualStrings("file-write-create", found.denial.operation);
+    try testing.expectEqualStrings("/tmp/a b/x", found.denial.target);
+
+    const merged = parse("3 duplicate reports for Sandbox: git(1) deny(1) file-read-data /x\njig-77-4", 77).?;
+    try testing.expectEqual(@as(u64, 4), merged.call);
+    try testing.expectEqualStrings("git", merged.denial.process);
+
+    // Another core, no tag, and no denial.
+    try testing.expectEqual(null, parse("Sandbox: touch(1) deny(1) file-write-create /x\njig-78-12", 77));
+    try testing.expectEqual(null, parse("Sandbox: touch(1) deny(1) file-write-create /x\njig-777-12", 77));
+    try testing.expectEqual(null, parse("Sandbox: touch(1) deny(1) file-write-create /x", 77));
+    try testing.expectEqual(null, parse("Sandbox: touch(1) allow file-write-create /x\njig-77-1", 77));
+}
+
+test "an oversized log line does not hide the next denial" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const line = "{\"eventMessage\":\"Sandbox: touch(1) deny(1) file-write-create /x\\njig-77-12\"}\n";
+    var data: [128 + 1 + line.len]u8 = undefined;
+    @memset(data[0..128], 'x');
+    @memcpy(data[128..], "\n" ++ line);
+    try tmp.dir.writeFile(io, .{ .sub_path = "log", .data = &data });
+    const file = try tmp.dir.openFile(io, "log", .{});
+    defer file.close(io);
+    var buffer: [line.len]u8 = undefined;
+    var reader = file.readerStreaming(io, &buffer);
+    var watch: Watch = .{
+        .gpa = testing.allocator,
+        .io = io,
+        .pid = 77,
+        .record = .init(testing.allocator, io),
+        .process = undefined,
+        .stdout = file,
+    };
+    defer watch.record.deinit();
+    watch.readLog(&reader.interface);
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const found = try watch.record.take(arena.allocator(), 12);
+    try testing.expectEqual(1, found.len);
+    try testing.expectEqualStrings("/x", found[0].target);
+}
+
+test "a record keeps each denial of a call once, and a call takes its own" {
+    var record: Record = .init(testing.allocator, testing.io);
+    defer record.deinit();
+    const denial: Denial = .{ .process = "touch", .operation = "file-write-create", .target = "/x" };
+    record.add(1, denial);
+    record.add(1, denial);
+    record.add(2, .{ .process = "cat", .operation = "file-read-data", .target = "/y" });
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const first = try record.take(arena, 1);
+    try testing.expectEqual(@as(usize, 1), first.len);
+    try testing.expectEqualStrings("/x", first[0].target);
+    try testing.expectEqual(@as(usize, 0), (try record.take(arena, 1)).len);
+    try testing.expectEqualStrings("cat", (try record.take(arena, 2))[0].process);
+
+    // Calls that no one takes make room for newer ones.
+    for (0..Record.max_calls + 1) |call| record.add(100 + call, denial);
+    try testing.expectEqual(@as(usize, 0), (try record.take(arena, 100)).len);
+    try testing.expectEqual(@as(usize, 1), (try record.take(arena, 101)).len);
+}

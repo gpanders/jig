@@ -2,6 +2,7 @@
 //! the environment variables of its commands.
 
 const std = @import("std");
+const denials = @import("denials.zig");
 const builtin = @import("builtin");
 
 const Allocator = std.mem.Allocator;
@@ -106,7 +107,9 @@ pub const Policy = struct {
     /// The Seatbelt profile that gives a process the limits of the policy.
     pub fn profile(self: *const Policy, arena: Allocator) Allocator.Error![:0]const u8 {
         var out: std.ArrayList(u8) = .empty;
-        try out.appendSlice(arena, "(version 1)\n(allow default)\n(deny file-write*)\n");
+        try out.appendSlice(arena, "(version 1)\n(allow default)\n(deny file-write*" ++ logged ++ ")\n");
+        // Every process opens these, and a denial of them says nothing.
+        try out.appendSlice(arena, "(deny file-write* (literal \"/dev/dtracehelper\") (literal \"/dev/tty\") (with no-log))\n");
         for (self.write) |rule| try profileRule(arena, &out, rule, "file-write*");
         for (self.read) |rule| try profileRule(arena, &out, rule, "file-read*");
         // A rename of a directory above a write deny would move what it
@@ -130,15 +133,15 @@ pub const Policy = struct {
         for (above.items) |dir| {
             try out.appendSlice(arena, "(deny file-write-unlink (literal ");
             try quote(arena, &out, dir);
-            try out.appendSlice(arena, "))\n");
+            try out.appendSlice(arena, ")" ++ logged ++ ")\n");
         }
         if (self.network == .none) {
-            try out.appendSlice(arena, "(deny network*)\n");
+            try out.appendSlice(arena, "(deny network*" ++ logged ++ ")\n");
         }
         for (self.hidden_sockets) |dir| {
             try out.appendSlice(arena, "(deny network-outbound (remote unix-socket (subpath ");
             try quote(arena, &out, dir);
-            try out.appendSlice(arena, ")))\n");
+            try out.appendSlice(arena, "))" ++ logged ++ ")\n");
         }
         if (self.shims) |dir| {
             try out.appendSlice(arena, "(allow process-exec (with no-sandbox) (subpath ");
@@ -157,7 +160,7 @@ pub const Policy = struct {
         try list(arena, &out, "- Reads are not allowed below: ", self.read, .deny);
         try list(arena, &out, "- But reads are allowed below: ", self.read, .allow);
         try out.print(arena, "- Network: {s}.\n", .{if (self.network == .open) "allowed" else "not allowed"});
-        try out.appendSlice(arena, "- \"Operation not permitted\" from a command is the sandbox. Do not try to go around it; tell the user what you need.\n");
+        try out.appendSlice(arena, "- \"Operation not permitted\" from a command is the sandbox, and the result of the command lists what the sandbox denied. Do not try to go around it; tell the user what you need.\n");
         return out.items;
     }
 
@@ -182,12 +185,39 @@ pub const Sandbox = struct {
     cwd: []const u8,
     /// The jig program, on a system where it can put a command in a kernel sandbox.
     launcher: ?[:0]const u8 = null,
+    /// What every command runs under, once `tagged`.
     profile: [:0]const u8 = "",
+    /// What the kernel denied each call, where the system tells.
+    watch: ?*denials.Watch = null,
+    hints: ?Hints = null,
 
     /// Whether the tools may have `access` to `path`. `path` can be relative.
     pub fn permits(self: *const Sandbox, io: Io, arena: Allocator, access: Access, path: []const u8) !bool {
         return self.policy.allows(access, try resolve(io, arena, self.cwd, path));
     }
+};
+
+/// The variable that tells a shim the tool call that started its command.
+pub const call_variable = "JIG_CALL";
+
+/// Logs a denial with the tag of the call, which `tagged` defines.
+const logged = " (with message jig-call)";
+
+/// `profile` for the call with `tag`, which the kernel logs with each denial
+/// (see `denials`). A profile runs only once it is tagged.
+pub fn tagged(arena: Allocator, profile: []const u8, tag: []const u8) Allocator.Error![:0]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, "(define jig-call ");
+    try quote(arena, &out, tag);
+    try out.appendSlice(arena, ")\n");
+    try out.appendSlice(arena, profile);
+    return out.toOwnedSliceSentinel(arena, 0);
+}
+
+/// Names the commands whose own rules allow what the base denies.
+pub const Hints = struct {
+    ctx: *anyopaque,
+    may: *const fn (ctx: *anyopaque, arena: Allocator, access: Access, path: []const u8) Allocator.Error![]const []const u8,
 };
 
 /// Whether this system has a kernel sandbox that jig can use.
@@ -467,8 +497,8 @@ fn profileRule(arena: Allocator, out: *std.ArrayList(u8), rule: Rule, operation:
     if (fixedLength(pattern) == pattern.len) {
         try out.appendSlice(arena, "(subpath ");
         try quote(arena, out, pattern);
-        try out.appendSlice(arena, "))\n");
-        return;
+        try out.appendSlice(arena, ")");
+        return endRule(arena, out, rule.effect);
     }
     try out.appendSlice(arena, "(regex #\"^");
     var index: usize = 0;
@@ -490,7 +520,12 @@ fn profileRule(arena: Allocator, out: *std.ArrayList(u8), rule: Rule, operation:
             index += 1;
         }
     }
-    try out.appendSlice(arena, "(/.*)?$\"))\n");
+    try out.appendSlice(arena, "(/.*)?$\")");
+    return endRule(arena, out, rule.effect);
+}
+
+fn endRule(arena: Allocator, out: *std.ArrayList(u8), effect: Effect) Allocator.Error!void {
+    try out.appendSlice(arena, if (effect == .deny) logged ++ ")\n" else ")\n");
 }
 
 fn quote(arena: Allocator, out: *std.ArrayList(u8), text: []const u8) Allocator.Error!void {
@@ -678,7 +713,7 @@ test "the profile lets the shims start outside the sandbox and keeps the sandbox
     const profile = try policy.profile(testing.allocator);
     defer testing.allocator.free(profile);
     try testing.expect(std.mem.indexOf(u8, profile, "(allow process-exec (with no-sandbox) (subpath \"/run/jig/1/bin\"))") != null);
-    try testing.expect(std.mem.indexOf(u8, profile, "(deny network-outbound (remote unix-socket (subpath \"/run/jig/1\")))") != null);
+    try testing.expect(std.mem.indexOf(u8, profile, "(deny network-outbound (remote unix-socket (subpath \"/run/jig/1\")) (with message jig-call))") != null);
     const plain: Policy = .{};
     const without = try plain.profile(testing.allocator);
     defer testing.allocator.free(without);
@@ -824,20 +859,22 @@ test "the profile lists the rules in their order, stops a rename above a write d
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     try testing.expectEqualStrings(
+        \\(define jig-call "jig-1-2")
         \\(version 1)
         \\(allow default)
-        \\(deny file-write*)
+        \\(deny file-write* (with message jig-call))
+        \\(deny file-write* (literal "/dev/dtracehelper") (literal "/dev/tty") (with no-log))
         \\(allow file-write* (subpath "/work"))
-        \\(deny file-write* (regex #"^/work/(.*/)?\.env(/.*)?$"))
-        \\(deny file-write* (subpath "/home/me/.config/jig"))
-        \\(deny file-read* (subpath "/home/me/a \\b"))
-        \\(deny file-write-unlink (literal "/work"))
-        \\(deny file-write-unlink (literal "/home/me/.config"))
-        \\(deny file-write-unlink (literal "/home/me"))
-        \\(deny file-write-unlink (literal "/home"))
-        \\(deny network*)
+        \\(deny file-write* (regex #"^/work/(.*/)?\.env(/.*)?$") (with message jig-call))
+        \\(deny file-write* (subpath "/home/me/.config/jig") (with message jig-call))
+        \\(deny file-read* (subpath "/home/me/a \\b") (with message jig-call))
+        \\(deny file-write-unlink (literal "/work") (with message jig-call))
+        \\(deny file-write-unlink (literal "/home/me/.config") (with message jig-call))
+        \\(deny file-write-unlink (literal "/home/me") (with message jig-call))
+        \\(deny file-write-unlink (literal "/home") (with message jig-call))
+        \\(deny network* (with message jig-call))
         \\
-    , try policy.profile(arena_state.allocator()));
+    , try tagged(arena_state.allocator(), try policy.profile(arena_state.allocator()), "jig-1-2"));
 }
 
 test "the text for the model names where it can write, what is closed, and the network" {
@@ -855,6 +892,7 @@ test "the text for the model names where it can write, what is closed, and the n
         "- Reads are not allowed below: /home/me/.ssh\n",
         "- Network: not allowed.\n",
         "Operation not permitted",
+        "lists what the sandbox denied",
     }) |part| {
         errdefer std.debug.print("{s}", .{text});
         try testing.expect(std.mem.indexOf(u8, text, part) != null);

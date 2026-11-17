@@ -21,6 +21,7 @@ const skills = @import("skills.zig");
 const system_prompt = @import("prompt.zig");
 const docs = @import("docs.zig");
 const shims = @import("shims.zig");
+const denials = @import("denials.zig");
 const tui = @import("tui.zig");
 const vaxis = @import("vaxis");
 
@@ -541,6 +542,7 @@ pub fn main(init: std.process.Init) !void {
         .specs = if (settings.sandbox) |spec| try arena.dupe(sandbox.Spec, &.{spec}) else &.{},
         .judge = if (host) |found| found.judge() else null,
     }, &notices, &shim_set);
+    defer if (limits) |found| if (found.watch) |watch| watch.stop();
     const context_files = try context.find(io, arena, config_dir, cwd, settings.context);
     const found_skills = try skills.find(io, arena, try skills.expand(arena, init.environ_map, cwd, settings.skills));
     for (found_skills.notices) |text| try notices.append(arena, .{ .kind = .err, .text = text });
@@ -682,7 +684,18 @@ fn sandboxFor(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, inpu
             try notices.append(arena, .{ .kind = .err, .text = try std.fmt.allocPrint(arena, "the commands of the sandbox get no rules of their own: cannot make their shims in {s}: {t}", .{ dir, err }) });
         }
     }
-    return .{ .policy = policy, .cwd = inputs.cwd, .launcher = try arena.dupeSentinel(u8, inputs.exe, 0), .profile = try policy.profile(arena) };
+    const watch = denials.Watch.start(gpa, io) catch |err| watch: {
+        try notices.append(arena, .{ .kind = .err, .text = try std.fmt.allocPrint(arena, "the results of commands do not say what the sandbox denied: cannot read the system log: {t}", .{err}) });
+        break :watch null;
+    };
+    return .{
+        .policy = policy,
+        .cwd = inputs.cwd,
+        .launcher = try arena.dupeSentinel(u8, inputs.exe, 0),
+        .profile = try policy.profile(arena),
+        .watch = watch,
+        .hints = if (shim_set.*) |set| @as(*shims.Policies, @ptrCast(@alignCast(set.decider.ctx))).hints() else null,
+    };
 }
 
 /// The environment of commands: the variables that the policy lets through,
@@ -861,6 +874,7 @@ test {
     _ = @import("ui/overlay.zig");
     _ = @import("agent.zig");
     _ = @import("child.zig");
+    _ = @import("denials.zig");
     _ = @import("config.zig");
     _ = @import("auth.zig");
     _ = @import("ui/content.zig");

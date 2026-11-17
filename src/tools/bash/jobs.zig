@@ -36,6 +36,7 @@ pub const Jobs = struct {
         /// Null while the job runs.
         status: ?Status,
         elapsed_ms: u64,
+        call: u64,
     };
 
     pub const Status = union(enum) {
@@ -64,7 +65,8 @@ pub const Jobs = struct {
     /// Takes over the process group `pid`, whose leader runs `command`, and
     /// the read end of its output. `seen` is the output that was read before.
     /// Returns the number of the job.
-    pub fn adopt(self: *Jobs, command: []const u8, pid: std.posix.pid_t, output: Io.File, seen: []const u8, started: Io.Timestamp) !u32 {
+    /// `call` names the denials of the job's sandbox.
+    pub fn adopt(self: *Jobs, command: []const u8, pid: std.posix.pid_t, output: Io.File, seen: []const u8, started: Io.Timestamp, call: u64) !u32 {
         const job = try self.gpa.create(Job);
         errdefer self.gpa.destroy(job);
         job.* = .{
@@ -74,6 +76,7 @@ pub const Jobs = struct {
             .pid = pid,
             .output = output,
             .started = started,
+            .call = call,
         };
         errdefer self.gpa.free(job.command);
         try job.kept.appendSlice(self.gpa, seen);
@@ -125,6 +128,7 @@ pub const Jobs = struct {
             .omitted = lost + new.len - shown.len,
             .status = job.status,
             .elapsed_ms = @intCast(@divTrunc(@max(end.nanoseconds, 0), std.time.ns_per_ms)),
+            .call = job.call,
         };
     }
 
@@ -156,6 +160,7 @@ const Job = struct {
     pid: std.posix.pid_t,
     output: Io.File,
     started: Io.Timestamp,
+    call: u64,
     task: Io.Future(void) = undefined,
     /// The end of the output, at most `max_kept` bytes.
     kept: std.ArrayList(u8) = .empty,

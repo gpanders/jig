@@ -9,6 +9,7 @@ const builtin = @import("builtin");
 
 const protocol = @import("protocol.zig");
 const sandbox = @import("sandbox.zig");
+const denials = @import("denials.zig");
 const wire = @import("wire.zig");
 
 const Allocator = std.mem.Allocator;
@@ -248,9 +249,9 @@ pub const Policies = struct {
         switch (decision) {
             .deny => |reason| return .{ .verdict = .deny, .reason = reason },
             .function => return denied(arena, "the function for {s} answered with a function", .{command.name}),
-            .rules => |rules| return self.allowed(arena, command.name, rules),
+            .rules => |rules| return self.allowed(arena, command.name, rules, request.call),
             .ask => |rules| {
-                var checked = try self.allowed(arena, command.name, rules);
+                var checked = try self.allowed(arena, command.name, rules, request.call);
                 if (checked.verdict == .deny) return checked;
                 if (mode == .query) {
                     checked.verdict = .ask;
@@ -270,7 +271,7 @@ pub const Policies = struct {
     }
 
     /// The command `name` with `rules` joined into the base.
-    fn allowed(self: *const Policies, arena: Allocator, name: []const u8, rules: sandbox.Spec) Allocator.Error!Checked {
+    fn allowed(self: *const Policies, arena: Allocator, name: []const u8, rules: sandbox.Spec, call: u64) Allocator.Error!Checked {
         const path = try find(self.io, arena, self.env.get("PATH") orelse "", name, self.bin) orelse
             return denied(arena, "{s}: command not found", .{name});
         var problems: std.ArrayList([]const u8) = .empty;
@@ -283,7 +284,30 @@ pub const Policies = struct {
             if (!policy.passes(variable) or self.base_policy.passes(variable)) continue;
             try env.append(arena, try std.fmt.allocPrint(arena, "{s}={s}", .{ variable, value }));
         }
-        return .{ .verdict = .allow, .path = path, .profile = try policy.profile(arena), .env = env.items };
+        var tag_buffer: [denials.max_tag]u8 = undefined;
+        const profile = try sandbox.tagged(arena, try policy.profile(arena), denials.tag(&tag_buffer, std.c.getpid(), call));
+        return .{ .verdict = .allow, .path = path, .profile = profile, .env = env.items };
+    }
+
+    /// Names the commands whose rules allow what the base denies.
+    pub fn hints(self: *Policies) sandbox.Hints {
+        return .{ .ctx = self, .may = may };
+    }
+
+    fn may(ctx: *anyopaque, arena: Allocator, access: sandbox.Access, path: []const u8) Allocator.Error![]const []const u8 {
+        const self: *Policies = @ptrCast(@alignCast(ctx));
+        var names: std.ArrayList([]const u8) = .empty;
+        for (self.commands) |command| {
+            // A function decides only at a run, so it has no rules to look at.
+            const rules = switch (command.decision) {
+                .rules, .ask => |rules| rules,
+                .deny, .function => continue,
+            };
+            var problems: std.ArrayList([]const u8) = .empty;
+            const policy = try sandbox.buildFor(self.io, arena, self.base, rules, self.places, &problems);
+            if (policy.allows(access, path)) try names.append(arena, command.name);
+        }
+        return names.items;
     }
 };
 
@@ -415,7 +439,8 @@ fn runOrFail(io: Io, arena: Allocator, image: []const u8, args: []const []const 
     var writer = stream.writer(io, &out_buffer);
     var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const cwd = cwd_buffer[0..try std.process.currentPath(io, &cwd_buffer)];
-    try wire.writeRequest(&writer.interface, .{ .id = 1, .method = .{ .sandbox_check = .{ .command = name, .args = args, .cwd = cwd } } });
+    const call = std.fmt.parseInt(u64, env.get(sandbox.call_variable) orelse "0", 10) catch 0;
+    try wire.writeRequest(&writer.interface, .{ .id = 1, .method = .{ .sandbox_check = .{ .command = name, .args = args, .cwd = cwd, .call = call } } });
     try writer.interface.flush();
 
     var in_buffer: [64 * 1024]u8 = undefined;

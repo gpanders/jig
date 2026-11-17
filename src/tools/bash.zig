@@ -4,6 +4,7 @@ const tools = @import("../tools.zig");
 const Abort = @import("../abort.zig").Abort;
 const schema = @import("schema.zig");
 const sandbox = @import("../sandbox.zig");
+const denials = @import("../denials.zig");
 const Jobs = @import("bash/jobs.zig").Jobs;
 const Registry = @import("../registry.zig").Registry;
 
@@ -181,7 +182,7 @@ fn findBash(io: std.Io, arena: std.mem.Allocator, path_env: []const u8) ![:0]con
 /// Starts `bash -c command` as the leader of a new session, so it has no
 /// controlling terminal and its pid is its process group id.
 // std.process.spawn has no setsid option; replace this with std once it does.
-fn spawnSession(ctx: tools.Context, arena: std.mem.Allocator, command: []const u8, cwd: []const u8, output: std.posix.fd_t) !std.posix.pid_t {
+fn spawnSession(ctx: tools.Context, arena: std.mem.Allocator, command: []const u8, cwd: []const u8, output: std.posix.fd_t, call: u64) !std.posix.pid_t {
     const shell = try findBash(ctx.io, arena, ctx.environ.getPosix("PATH") orelse "/usr/bin:/bin");
     const script = try arena.dupeSentinel(u8, command, 0);
     var exe = shell;
@@ -195,7 +196,20 @@ fn spawnSession(ctx: tools.Context, arena: std.mem.Allocator, command: []const u
         argv_buffer[0..3].* = .{ "bash", "-c", script };
     }
     const argv = &argv_buffer;
-    const envp = ctx.environ.block.slice.ptr;
+    var envp = ctx.environ.block.slice.ptr;
+    var profile_text: []const u8 = "";
+    if (launcher != null) {
+        var tag_buffer: [denials.max_tag]u8 = undefined;
+        const limits = ctx.sandbox.?;
+        const pid = if (limits.watch) |watch| watch.pid else std.c.getpid();
+        profile_text = try sandbox.tagged(arena, limits.profile, denials.tag(&tag_buffer, pid, call));
+        // A command with rules of its own tags its denials with the same call.
+        const given = ctx.environ.block.slice;
+        const with_call = try arena.allocSentinel(?[*:0]const u8, given.len + 1, null);
+        @memcpy(with_call[0..given.len], given);
+        with_call[given.len] = try std.fmt.allocPrintSentinel(arena, "{s}={d}", .{ sandbox.call_variable, call }, 0);
+        envp = with_call.ptr;
+    }
     var dir = std.Io.Dir.cwd().openDir(ctx.io, cwd, .{}) catch |err| return tools.pathError(ctx, arena, cwd, err);
     defer dir.close(ctx.io);
     const null_file = try std.Io.Dir.cwd().openFile(ctx.io, "/dev/null", .{});
@@ -246,7 +260,7 @@ fn spawnSession(ctx: tools.Context, arena: std.mem.Allocator, command: []const u
             ends[0].close(ctx.io);
             ends[0].handle = -1;
             // A launcher that fails early closes its end, and says why in the output.
-            ends[1].writeStreamingAll(ctx.io, ctx.sandbox.?.profile) catch {};
+            ends[1].writeStreamingAll(ctx.io, profile_text) catch {};
         }
         return pid;
     }
@@ -368,10 +382,13 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
 
     const seconds = @as(f64, @floatFromInt(report.elapsed_ms)) / std.time.ms_per_s;
     var line_buffer: [256]u8 = undefined;
-    const status = if (report.status) |ended|
+    const line = if (report.status) |ended|
         try std.fmt.allocPrint(arena, "[{s}]", .{statusLine(&line_buffer, id, ended, seconds)})
     else
         try std.fmt.allocPrint(arena, "[job {d} is running, elapsed {d:.2}s]", .{ id, seconds });
+    const watch = if (ctx.sandbox) |limits| limits.watch else null;
+    const denied = if (watch) |found| try found.record.take(arena, report.call) else &.{};
+    const status = try std.mem.concat(arena, u8, &.{ try explain(ctx, arena, denied), line });
     return .{
         .text = try shape(arena, report.text, report.text.len + report.omitted, status),
         .job = .{
@@ -379,6 +396,45 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
             .state = if (report.status) |ended| .{ .ended = ended } else .running,
         },
     };
+}
+
+/// At most this many denials show, so that a command that is denied in a
+/// loop does not fill the result.
+const max_explained = 8;
+
+/// A line for each thing that the sandbox denied, for the model.
+fn explain(ctx: tools.Context, arena: std.mem.Allocator, denied: []const denials.Denial) std.mem.Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    const render: tools.RenderContext = .{ .cwd = if (ctx.sandbox) |limits| limits.cwd else "" };
+    for (denied[0..@min(denied.len, max_explained)]) |denial| {
+        const access: ?sandbox.Access = if (std.mem.startsWith(u8, denial.operation, "file-write"))
+            .write
+        else if (std.mem.startsWith(u8, denial.operation, "file-read"))
+            .read
+        else
+            null;
+        const what = if (access) |given| switch (given) {
+            .write => "a write to",
+            .read => "a read of",
+        } else if (std.mem.startsWith(u8, denial.operation, "network"))
+            "a connection to"
+        else
+            denial.operation;
+        const target = render.path(denial.target);
+        try out.print(arena, "[sandbox denied {s}{s}{s} by {s}", .{ what, if (target.len == 0) "" else " ", target, denial.process });
+        const hints = if (ctx.sandbox) |limits| limits.hints else null;
+        if (access != null and hints != null and denial.target.len > 0) {
+            const names = try hints.?.may(hints.?.ctx, arena, access.?, denial.target);
+            if (names.len > 0) {
+                try out.print(arena, "; {s} may {s} there", .{ try std.mem.join(arena, ", ", names), if (access.? == .write) "write" else "read" });
+            }
+        }
+        try out.appendSlice(arena, "]\n");
+    }
+    if (denied.len > max_explained) {
+        try out.print(arena, "[sandbox denied {d} more]\n", .{denied.len - max_explained});
+    }
+    return out.items;
 }
 
 fn statusLine(buffer: []u8, id: u32, status: Jobs.Status, seconds: f64) []const u8 {
@@ -391,21 +447,23 @@ fn statusLine(buffer: []u8, id: u32, status: Jobs.Status, seconds: f64) []const 
 
 /// A pipe for the output of a command: one for stdout and stderr keeps their
 /// order and keeps all child output off the terminal.
-const Spawned = struct { pid: std.posix.pid_t, output: std.Io.File };
+const Spawned = struct { pid: std.posix.pid_t, output: std.Io.File, call: u64 };
 
 fn spawn(ctx: tools.Context, arena: std.mem.Allocator, command: []const u8, cwd: []const u8) !Spawned {
+    const watch = if (ctx.sandbox) |limits| limits.watch else null;
+    const call = if (watch) |found| found.nextCall() else 0;
     const fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     const output: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
     errdefer output.close(ctx.io);
     const write_end: std.Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
     defer write_end.close(ctx.io);
-    const pid = try spawnSession(ctx, arena, command, cwd, write_end.handle);
-    return .{ .pid = pid, .output = output };
+    const pid = try spawnSession(ctx, arena, command, cwd, write_end.handle, call);
+    return .{ .pid = pid, .output = output, .call = call };
 }
 
 fn startJob(ctx: tools.Context, arena: std.mem.Allocator, jobs: *Jobs, command: []const u8, cwd: []const u8) !Output {
     const spawned = try spawn(ctx, arena, command, cwd);
-    const id = jobs.adopt(command, spawned.pid, spawned.output, "", std.Io.Clock.awake.now(ctx.io)) catch |err| {
+    const id = jobs.adopt(command, spawned.pid, spawned.output, "", std.Io.Clock.awake.now(ctx.io), spawned.call) catch |err| {
         std.posix.kill(-spawned.pid, .KILL) catch {};
         spawned.output.close(ctx.io);
         return err;
@@ -492,7 +550,7 @@ fn runCommand(ctx: tools.Context, arena: std.mem.Allocator, command: []const u8,
                 select.cancelDiscard();
                 waiting = false;
                 const seen = tail.buffer[tail.length -| tools.max_output_bytes..tail.length];
-                const id = try ctx.jobs.?.adopt(command, pid, stdout, seen, start);
+                const id = try ctx.jobs.?.adopt(command, pid, stdout, seen, start, spawned.call);
                 handed = true;
                 const seconds = @as(f64, @floatFromInt(start.untilNow(ctx.io, .awake).nanoseconds)) / std.time.ns_per_s;
                 const status = try std.fmt.allocPrint(arena, "[moved to the background as job {d} after {d:.2}s; read more with action output and job {d}]", .{ id, seconds, id });
@@ -515,12 +573,15 @@ fn runCommand(ctx: tools.Context, arena: std.mem.Allocator, command: []const u8,
         .signal => |signal| 128 + @as(u32, @intCast(@backingInt(signal))),
         else => 1,
     };
-    const status = switch (killed) {
+    const ended = switch (killed) {
         .aborted => try std.fmt.allocPrint(arena, "[aborted by user, elapsed {d:.2}s]", .{seconds}),
         .stopped => try std.fmt.allocPrint(arena, "[stopped by user, elapsed {d:.2}s]", .{seconds}),
         .timed_out => try std.fmt.allocPrint(arena, "[timed out after {d}s, killed, elapsed {d:.2}s]", .{ timeout_seconds, seconds }),
         .none => try std.fmt.allocPrint(arena, "[exit code {d}, elapsed {d:.2}s]", .{ code, seconds }),
     };
+    const watch = if (ctx.sandbox) |limits| limits.watch else null;
+    const denied = if (watch) |found| try found.take(arena, spawned.call) else &.{};
+    const status = try std.mem.concat(arena, u8, &.{ try explain(ctx, arena, denied), ended });
     return .{
         .text = try shape(arena, tail.buffer[tail.length -| tools.max_output_bytes..tail.length], tail.total, status),
         .details = .{
@@ -933,6 +994,48 @@ test "bash runs its command inside the sandbox" {
     try testing.expect(std.mem.indexOf(u8, result.text, "bash 0\n") != null);
     try testing.expect(std.mem.indexOf(u8, result.text, "version 1") == null);
     _ = try expectStatus(result.text, "[exit code 0, elapsed ");
+}
+
+test "the result of a command says what the sandbox denied it, and which command may do it" {
+    if (!sandbox.supported) {
+        return error.SkipZigTest;
+    }
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const arena = dir.arena();
+    const io = testing.io;
+    const built = testing.environ.getAlloc(arena, "JIG_EXE") catch return error.SkipZigTest;
+    const exe = try std.Io.Dir.cwd().realPathFileAlloc(io, built, arena);
+    _ = try dir.write("secret/s.txt", "x");
+
+    var problems: std.ArrayList([]const u8) = .empty;
+    const policy = try sandbox.build(io, arena, &.{.{
+        .write = .{ .allow = &.{"open"} },
+        .read = .{ .deny = &.{"secret"} },
+    }}, .{ .cwd = dir.root }, &problems);
+    const Hints = struct {
+        fn may(_: *anyopaque, a: std.mem.Allocator, access: sandbox.Access, path: []const u8) std.mem.Allocator.Error![]const []const u8 {
+            if (access == .write and std.mem.endsWith(u8, path, "/closed")) return a.dupe([]const u8, &.{"jj"});
+            return &.{};
+        }
+    };
+    const watch = try denials.Watch.start(testing.allocator, io);
+    defer watch.stop();
+    var limits: sandbox.Sandbox = .{ .cwd = dir.root, .policy = policy, .launcher = exe, .profile = try policy.profile(arena), .watch = watch };
+    limits.hints = .{ .ctx = &limits, .may = Hints.may };
+    dir.sandbox = &limits;
+
+    const result = bash(&dir, "touch closed; cat secret/s.txt; true", 20);
+    errdefer std.debug.print("{s}\n", .{result.text});
+    try testing.expect(std.mem.indexOf(u8, result.text, "[sandbox denied a write to closed by touch; jj may write there]\n") != null);
+    try testing.expect(std.mem.indexOf(u8, result.text, "[sandbox denied a read of secret/s.txt by cat]\n") != null);
+    // The noise of every process stays out.
+    try testing.expect(std.mem.indexOf(u8, result.text, "/dev/") == null);
+    _ = try expectStatus(result.text, "[exit code 0, elapsed ");
+
+    // Each call hears only its own denials.
+    const clean = bash(&dir, "echo ok", 20);
+    try testing.expect(std.mem.indexOf(u8, clean.text, "sandbox denied") == null);
 }
 
 test "bash says why a command did not start when the sandbox profile is bad" {
