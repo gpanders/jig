@@ -19,90 +19,115 @@ const net = std.Io.net;
 /// The name of the socket in the directory of a core's shims.
 const socket_name = "core.sock";
 
+/// The longest line, its newline included, that the core reads from a shim.
+pub const max_line = 1024 * 1024;
+
 pub const Check = protocol.ui.SandboxCheck;
 pub const Checked = protocol.core.Checked;
 
-pub const Error = Allocator.Error || error{Busy};
+/// A flag that is set when no one waits for an answer any more.
+pub const Abandoned = std.atomic.Value(bool);
 
 /// Decides what a command gets. Called from any task, once for each run.
 /// The answer is in `arena`.
 pub const Decider = struct {
     ctx: *anyopaque,
-    decide: *const fn (ctx: *anyopaque, arena: Allocator, check: Check) Error!Checked,
+    decide: *const fn (ctx: *anyopaque, arena: Allocator, check: Check, abandoned: *const Abandoned) Allocator.Error!Checked,
 };
 
 /// Runs the entries of `jig.sandbox.commands` that are functions.
 pub const Judge = struct {
     ctx: *anyopaque,
     /// What the function `function` decides for `check`, in `arena`, and
-    /// never another function. With `wait` false, null when the config is
-    /// busy.
-    decide: *const fn (ctx: *anyopaque, arena: Allocator, function: u32, check: Check, wait: bool) Allocator.Error!?sandbox.Decision,
+    /// never another function. Null when the wait for the config is
+    /// abandoned or canceled first.
+    decide: *const fn (ctx: *anyopaque, arena: Allocator, function: u32, check: Check, abandoned: *const Abandoned) Allocator.Error!?sandbox.Decision,
 };
 
 /// Asks the user whether a command may run, and waits for the answer.
 pub const Asker = struct {
     ctx: *anyopaque,
-    /// True when the user allows it. A question that no one answers is a no.
-    ask: *const fn (ctx: *anyopaque, question: []const u8) bool,
+    /// True when the user allows it. A question that no one answers is a
+    /// no, and so is a question that is `abandoned` before the answer.
+    ask: *const fn (ctx: *anyopaque, question: []const u8, abandoned: *const Abandoned) bool,
 };
+
+/// A private directory and its copy of the program that launches commands.
+pub const Runtime = struct {
+    root: []const u8,
+    launcher: [:0]const u8,
+
+    pub fn create(io: Io, gpa: Allocator, arena: Allocator, env: *const std.process.Environ.Map, program: []const u8) !Runtime {
+        const root = try rootPath(io, arena, env);
+        const parent = std.fs.path.dirname(root).?;
+        _ = try Io.Dir.cwd().createDirPathStatus(io, parent, .fromMode(0o700));
+        removeStale(io, gpa, parent);
+        try Io.Dir.cwd().deleteTree(io, root);
+        try Io.Dir.cwd().createDir(io, root, .fromMode(0o700));
+        errdefer removeRoot(io, root);
+        const launcher = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ root, sandbox.launcher_name }, 0);
+        try clone(io, gpa, program, launcher);
+        return .{ .root = root, .launcher = launcher };
+    }
+};
+
+pub fn removeRoot(io: Io, root: []const u8) void {
+    Io.Dir.cwd().deleteTree(io, root) catch {};
+}
 
 /// The shims of one core, and the socket that answers them.
 pub const Shims = struct {
     gpa: Allocator,
     io: Io,
-    /// `$TMPDIR/jig-<uid>/<pid>`, a real path.
-    root: []const u8,
-    /// The directory of the shims, in `root`.
+    /// The directory of the shims.
     bin: []const u8,
     server: net.Server,
     decider: Decider,
     accepting: ?Io.Future(void) = null,
     answering: Io.Group = .init,
+    stopped: bool = false,
 
-    /// Makes the shims for `names` as copies of `program` in the directory
-    /// `at` (see `rootPath`), and answers them with `decider` until
-    /// `destroy`. Removes the directories that cores which ended left behind.
-    pub fn create(gpa: Allocator, io: Io, at: []const u8, program: []const u8, names: []const []const u8, decider: Decider) !*Shims {
-        const parent = std.fs.path.dirname(at).?;
-        _ = try Io.Dir.cwd().createDirPathStatus(io, parent, .fromMode(0o700));
-        removeStale(io, gpa, parent);
-
-        const root = try gpa.dupe(u8, at);
-        errdefer gpa.free(root);
-        Io.Dir.cwd().deleteTree(io, root) catch {};
-        try Io.Dir.cwd().createDir(io, root, .fromMode(0o700));
-        errdefer Io.Dir.cwd().deleteTree(io, root) catch {};
-        const bin = try std.fs.path.join(gpa, &.{ root, "bin" });
-        errdefer gpa.free(bin);
+    /// Copies the pinned program for each shim in `bin` and answers the shims
+    /// with `decider` until `stop`. The caller owns the runtime directory.
+    pub fn create(gpa: Allocator, io: Io, runtime: Runtime, bin: []const u8, names: []const []const u8, decider: Decider) !*Shims {
         try Io.Dir.cwd().createDir(io, bin, .fromMode(0o700));
+        errdefer removeRoot(io, bin);
         for (names) |name| {
             const shim = try std.fs.path.join(gpa, &.{ bin, name });
             defer gpa.free(shim);
-            try clone(io, gpa, program, shim);
+            try clone(io, gpa, runtime.launcher, shim);
         }
 
-        const socket = try std.fs.path.join(gpa, &.{ root, socket_name });
+        const socket = try std.fs.path.join(gpa, &.{ runtime.root, socket_name });
         defer gpa.free(socket);
+        errdefer Io.Dir.cwd().deleteFile(io, socket) catch {};
         const address = try net.UnixAddress.init(socket);
         var server = try address.listen(io, .{});
         errdefer server.deinit(io);
+        return serve(gpa, io, bin, server, decider);
+    }
 
+    fn serve(gpa: Allocator, io: Io, bin: []const u8, server: net.Server, decider: Decider) !*Shims {
         const self = try gpa.create(Shims);
         errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa, .io = io, .root = root, .bin = bin, .server = server, .decider = decider };
+        self.* = .{ .gpa = gpa, .io = io, .bin = bin, .server = server, .decider = decider };
         self.accepting = try io.concurrent(accept, .{self});
         return self;
     }
 
+    /// Stops listening and ends the checks that wait, which a cancel ends.
+    /// The decider must stay usable until then. Leaves the socket file. Can
+    /// be called more than once.
+    pub fn stop(self: *Shims) void {
+        if (self.stopped) return;
+        self.stopped = true;
+        if (self.accepting) |*task| task.cancel(self.io);
+        self.server.deinit(self.io);
+        self.answering.cancel(self.io);
+    }
+
     pub fn destroy(self: *Shims) void {
-        const io = self.io;
-        if (self.accepting) |*task| task.cancel(io);
-        self.answering.cancel(io);
-        self.server.deinit(io);
-        Io.Dir.cwd().deleteTree(io, self.root) catch {};
-        self.gpa.free(self.bin);
-        self.gpa.free(self.root);
+        self.stop();
         self.gpa.destroy(self);
     }
 
@@ -123,25 +148,52 @@ pub const Shims = struct {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var in_buffer: [64 * 1024]u8 = undefined;
+        var in_buffer: [4096]u8 = undefined;
         var reader = stream.reader(self.io, &in_buffer);
-        var out_buffer: [64 * 1024]u8 = undefined;
-        var writer = stream.writer(self.io, &out_buffer);
-        while (true) {
-            const line = (reader.interface.takeDelimiter('\n') catch return) orelse return;
-            const request = wire.readRequest(arena, line, nowhere) catch return;
-            const outcome: protocol.core.Response.Outcome = switch (request.method) {
-                .sandbox_check => |check| if (self.decider.decide(self.decider.ctx, arena, check)) |checked|
+        const line = readLine(arena, &reader.interface) catch return;
+        const request = wire.readRequest(arena, line, nowhere) catch return;
+        var abandoned: Abandoned = .init(false);
+        const outcome: protocol.core.Response.Outcome = switch (request.method) {
+            .sandbox_check => |check| outcome: {
+                // Without a watch, a dialog could wait for a shim that is gone.
+                var watching = self.io.concurrent(watch, .{ &reader, &abandoned }) catch break :outcome .{ .err = .{ .code = .busy } };
+                defer watching.cancel(self.io);
+                break :outcome if (self.decider.decide(self.decider.ctx, arena, check, &abandoned)) |checked|
                     .{ .result = .{ .sandbox_check = checked } }
                 else |_|
-                    .{ .err = .{ .code = .busy } },
-                else => .{ .err = .{ .code = .unsupported, .message = "the socket of the core offers sandbox_check only" } },
-            };
-            wire.writeMessage(&writer.interface, .{ .response = .{ .id = request.id, .outcome = outcome } }) catch return;
-            writer.interface.flush() catch return;
-        }
+                    .{ .err = .{ .code = .busy } };
+            },
+            else => .{ .err = .{ .code = .unsupported, .message = "the socket of the core offers sandbox_check only" } },
+        };
+        if (abandoned.load(.acquire)) return;
+        var out_buffer: [4096]u8 = undefined;
+        var writer = stream.writer(self.io, &out_buffer);
+        wire.writeMessage(&writer.interface, .{ .response = .{ .id = request.id, .outcome = outcome } }) catch return;
+        writer.interface.flush() catch return;
+    }
+
+    /// Sets `abandoned` when the shim closes its end or sends more: it was
+    /// killed, it timed out, or it is no shim.
+    fn watch(reader: *net.Stream.Reader, abandoned: *Abandoned) void {
+        _ = reader.interface.peekByte() catch |err| switch (err) {
+            error.EndOfStream => {},
+            error.ReadFailed => if (reader.err) |failure| if (failure == error.Canceled) return,
+        };
+        abandoned.store(true, .release);
     }
 };
+
+/// One line from `reader` without its newline, in `arena`.
+fn readLine(arena: Allocator, reader: *Io.Reader) error{ TooLarge, Disconnected, OutOfMemory }![]const u8 {
+    var line: Io.Writer.Allocating = .init(arena);
+    _ = reader.streamDelimiterLimit(&line.writer, '\n', .limited(max_line)) catch |err| return switch (err) {
+        error.StreamTooLong => error.TooLarge,
+        error.ReadFailed => error.Disconnected,
+        error.WriteFailed => error.OutOfMemory,
+    };
+    _ = reader.takeByte() catch return error.Disconnected;
+    return line.written();
+}
 
 /// The sink of a connection that is no UI.
 const nowhere: protocol.Sink(protocol.core.Message) = .{ .ctx = undefined, .sendFn = drop };
@@ -153,7 +205,7 @@ fn drop(_: *anyopaque, _: protocol.core.Message) bool {
 extern "c" fn confstr(name: c_int, buffer: [*]u8, len: usize) usize;
 const darwin_user_temp_dir = 65537;
 
-/// The directory of this core's socket and shims, in `arena`: below
+/// The private runtime directory of this core, in `arena`: below
 /// `$XDG_RUNTIME_DIR` on Linux, and below the per-user `$TMPDIR` on macOS.
 pub fn rootPath(io: Io, arena: Allocator, env: *const std.process.Environ.Map) ![]const u8 {
     const pid = std.c.getpid();
@@ -197,52 +249,26 @@ pub const Policies = struct {
     /// Answers the entries that ask. Without one, such an entry denies.
     asker: ?Asker = null,
 
-    /// `run`: the command is about to run, so a decision may wait for the
-    /// config and ask the user. `query`: it waits for nothing, and an entry
-    /// that asks answers `ask`.
-    pub const Mode = enum { run, query };
-
     pub fn decider(self: *Policies) Decider {
         return .{ .ctx = self, .decide = decide };
     }
 
-    fn decide(ctx: *anyopaque, arena: Allocator, request: Check) Error!Checked {
+    fn decide(ctx: *anyopaque, arena: Allocator, request: Check, abandoned: *const Abandoned) Allocator.Error!Checked {
         const self: *Policies = @ptrCast(@alignCast(ctx));
-        return self.answer(arena, request, .run);
+        return self.answer(arena, request, abandoned);
     }
 
-    /// The answer of a query, in `gpa`, for the core's own requests.
-    pub fn check(ctx: *anyopaque, gpa: Allocator, request: Check) Error!Checked {
-        const self: *Policies = @ptrCast(@alignCast(ctx));
-        var arena_state: std.heap.ArenaAllocator = .init(gpa);
-        defer arena_state.deinit();
-        const checked = try self.answer(arena_state.allocator(), request, .query);
-        const env = try gpa.alloc([]const u8, checked.env.len);
-        var made: usize = 0;
-        errdefer {
-            for (env[0..made]) |pair| gpa.free(pair);
-            gpa.free(env);
-        }
-        for (checked.env, env) |pair, *copy| {
-            copy.* = try gpa.dupe(u8, pair);
-            made += 1;
-        }
-        const path = try gpa.dupe(u8, checked.path);
-        errdefer gpa.free(path);
-        const profile = try gpa.dupe(u8, checked.profile);
-        errdefer gpa.free(profile);
-        return .{ .verdict = checked.verdict, .path = path, .profile = profile, .reason = try gpa.dupe(u8, checked.reason), .env = env };
-    }
-
-    /// What the command of `request` gets, in `arena`.
-    pub fn answer(self: *const Policies, arena: Allocator, request: Check, mode: Mode) Error!Checked {
+    /// What the command of `request` gets, in `arena`. The decision may wait
+    /// for the config and ask the user, until `abandoned` is set.
+    pub fn answer(self: *const Policies, arena: Allocator, request: Check, abandoned: *const Abandoned) Allocator.Error!Checked {
         const command = for (self.commands) |entry| {
             if (std.mem.eql(u8, entry.name, request.command)) break entry;
         } else return denied(arena, "the sandbox has no entry for {s}", .{request.command});
         const decision = switch (command.decision) {
             .function => |function| decision: {
                 const judge = self.judge orelse return denied(arena, "nothing can decide for {s}", .{command.name});
-                break :decision try judge.decide(judge.ctx, arena, function, request, mode == .run) orelse return error.Busy;
+                break :decision try judge.decide(judge.ctx, arena, function, request, abandoned) orelse
+                    return denied(arena, "{s} ended before jig decided", .{command.name});
             },
             else => command.decision,
         };
@@ -251,20 +277,20 @@ pub const Policies = struct {
             .function => return denied(arena, "the function for {s} answered with a function", .{command.name}),
             .rules => |rules| return self.allowed(arena, command.name, rules, request.call),
             .ask => |rules| {
-                var checked = try self.allowed(arena, command.name, rules, request.call);
+                const checked = try self.allowed(arena, command.name, rules, request.call);
                 if (checked.verdict == .deny) return checked;
-                if (mode == .query) {
-                    checked.verdict = .ask;
-                    return checked;
-                }
                 const line = try commandLine(arena, request);
                 const asker = self.asker orelse return denied(arena, "no one can allow {s}", .{line});
+
                 const here = std.mem.eql(u8, std.mem.trimEnd(u8, request.cwd, "/"), std.mem.trimEnd(u8, self.places.cwd, "/"));
                 const question = if (here)
                     try std.fmt.allocPrint(arena, "Run {s}?", .{line})
                 else
                     try std.fmt.allocPrint(arena, "Run {s} in {s}?", .{ line, request.cwd });
-                if (!asker.ask(asker.ctx, question)) return denied(arena, "the user did not allow {s}", .{line});
+                const yes = !abandoned.load(.acquire) and asker.ask(asker.ctx, question, abandoned);
+                // A yes after the command ended allows nothing.
+                if (abandoned.load(.acquire)) return denied(arena, "{s} ended before the user allowed it", .{command.name});
+                if (!yes) return denied(arena, "the user did not allow {s}", .{line});
                 return checked;
             },
         }
@@ -275,9 +301,7 @@ pub const Policies = struct {
         const path = try find(self.io, arena, self.env.get("PATH") orelse "", name, self.bin) orelse
             return denied(arena, "{s}: command not found", .{name});
         var problems: std.ArrayList([]const u8) = .empty;
-        var places = self.places;
-        places.sealed = try std.mem.concat(arena, []const u8, &.{ self.places.sealed, &.{self.root} });
-        var policy = try sandbox.buildFor(self.io, arena, self.base, rules, places, &problems);
+        var policy = try sandbox.buildFor(self.io, arena, self.base, rules, self.places, &problems);
         policy.hidden_sockets = &.{self.root};
         var env: std.ArrayList([]const u8) = .empty;
         for (self.env.keys(), self.env.values()) |variable, value| {
@@ -433,39 +457,26 @@ fn runOrFail(io: Io, arena: Allocator, image: []const u8, args: []const []const 
     }
 
     const socket = try std.fs.path.join(arena, &.{ std.fs.path.dirname(bin).?, socket_name });
-    const stream = try (try net.UnixAddress.init(socket)).connect(io);
-    defer stream.close(io);
-    var out_buffer: [64 * 1024]u8 = undefined;
-    var writer = stream.writer(io, &out_buffer);
     var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const cwd = cwd_buffer[0..try std.process.currentPath(io, &cwd_buffer)];
     const call = std.fmt.parseInt(u64, env.get(sandbox.call_variable) orelse "0", 10) catch 0;
-    try wire.writeRequest(&writer.interface, .{ .id = 1, .method = .{ .sandbox_check = .{ .command = name, .args = args, .cwd = cwd, .call = call } } });
-    try writer.interface.flush();
-
-    var in_buffer: [64 * 1024]u8 = undefined;
-    var reader = stream.reader(io, &in_buffer);
-    const line = (reader.interface.takeDelimiter('\n') catch return error.NoAnswer) orelse return error.NoAnswer;
-    const message = try wire.readMessage(arena, line, .{ .of = checkOf });
-    const checked = switch (message) {
-        .response => |response| switch (response.outcome) {
-            .result => |result| result.sandbox_check,
-            .err => |failure| {
-                try err.print("jig: cannot run {s}: {t}{s}{s}\n", .{ name, failure.code, if (failure.message.len == 0) "" else ": ", failure.message });
-                try err.flush();
-                return 126;
-            },
+    const outcome = ask(io, arena, socket, .{ .command = name, .args = args, .cwd = cwd, .call = call }) catch |failure| {
+        if (failure != error.NoAnswer) return failure;
+        try err.print("jig: cannot run {s}: the core did not answer\n", .{name});
+        try err.flush();
+        return 126;
+    };
+    const checked = switch (outcome) {
+        .result => |result| result.sandbox_check,
+        .err => |failure| {
+            try err.print("jig: cannot run {s}: {t}{s}{s}\n", .{ name, failure.code, if (failure.message.len == 0) "" else ": ", failure.message });
+            try err.flush();
+            return 126;
         },
-        else => return error.NoAnswer,
     };
     switch (checked.verdict) {
         .deny => {
             try err.print("jig: {s}\n", .{checked.reason});
-            try err.flush();
-            return 1;
-        },
-        .ask => {
-            try err.print("jig: {s} runs only when the user allows it\n", .{name});
             try err.flush();
             return 1;
         },
@@ -481,6 +492,30 @@ fn runOrFail(io: Io, arena: Allocator, image: []const u8, args: []const []const 
             return exec(io, arena, checked.path, args, env);
         },
     }
+}
+
+/// Asks the core at `socket` about `check`, and returns the outcome, in
+/// `arena`.
+fn ask(io: Io, arena: Allocator, socket: []const u8, check: Check) !protocol.core.Response.Outcome {
+    const stream = try (try net.UnixAddress.init(socket)).connect(io);
+    defer stream.close(io);
+    var out_buffer: [4096]u8 = undefined;
+    var writer = stream.writer(io, &out_buffer);
+    wire.writeRequest(&writer.interface, .{ .id = 1, .method = .{ .sandbox_check = check } }) catch return error.NoAnswer;
+    writer.interface.flush() catch return error.NoAnswer;
+
+    var in_buffer: [4096]u8 = undefined;
+    var reader = stream.reader(io, &in_buffer);
+    var answer: Io.Writer.Allocating = .init(arena);
+    _ = reader.interface.streamDelimiter(&answer.writer, '\n') catch |err| return switch (err) {
+        error.WriteFailed => error.OutOfMemory,
+        else => error.NoAnswer,
+    };
+    const line = answer.written();
+    return switch (try wire.readMessage(arena, line, .{ .of = checkOf })) {
+        .response => |response| response.outcome,
+        else => error.NoAnswer,
+    };
 }
 
 /// A shim sends one request: `sandbox_check`.
@@ -540,18 +575,18 @@ test "an entry that asks runs only on a yes, and a function decides each run" {
     const Fakes = struct {
         yes: bool = true,
         questions: std.ArrayList([]const u8) = .empty,
-        busy: bool = false,
+        /// Set while the question is open, before the answer.
+        abandon: ?*Abandoned = null,
 
-        fn ask(ctx: *anyopaque, question: []const u8) bool {
+        fn ask(ctx: *anyopaque, question: []const u8, _: *const Abandoned) bool {
             const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.abandon) |flag| flag.store(true, .release);
             self.questions.append(testing.allocator, testing.allocator.dupe(u8, question) catch unreachable) catch unreachable;
             return self.yes;
         }
 
-        fn decide(ctx: *anyopaque, _: Allocator, function: u32, check: Check, wait: bool) Allocator.Error!?sandbox.Decision {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
+        fn decide(_: *anyopaque, _: Allocator, function: u32, check: Check, _: *const Abandoned) Allocator.Error!?sandbox.Decision {
             std.debug.assert(function == 7);
-            if (self.busy and !wait) return null;
             if (check.args.len > 0 and std.mem.eql(u8, check.args[0], "push")) return .{ .ask = .{} };
             return .{ .deny = "only push" };
         }
@@ -577,32 +612,234 @@ test "an entry that asks runs only on a yes, and a function decides each run" {
         .base_policy = &base_policy,
     };
 
+    var live: Abandoned = .init(false);
+    const running = &live;
     const push: Check = .{ .command = "tool", .args = &.{ "push", "a b", "it's" }, .cwd = "/work" };
-    try testing.expectEqualStrings("no one can allow tool push 'a b' 'it'\\''s'", (try policies.answer(arena, push, .run)).reason);
+    try testing.expectEqualStrings("no one can allow tool push 'a b' 'it'\\''s'", (try policies.answer(arena, push, running)).reason);
 
     policies.asker = .{ .ctx = &fakes, .ask = Fakes.ask };
-    const allowed = try policies.answer(arena, push, .run);
+    const allowed = try policies.answer(arena, push, running);
     try testing.expectEqual(.allow, allowed.verdict);
     try testing.expect(std.mem.endsWith(u8, allowed.path, "/tool"));
     try testing.expectEqualStrings("Run tool push 'a b' 'it'\\''s'?", fakes.questions.items[0]);
 
     fakes.yes = false;
-    const refused = try policies.answer(arena, .{ .command = "tool", .cwd = "/elsewhere" }, .run);
+    const refused = try policies.answer(arena, .{ .command = "tool", .cwd = "/elsewhere" }, running);
     try testing.expectEqual(.deny, refused.verdict);
     try testing.expectEqualStrings("the user did not allow tool", refused.reason);
     try testing.expectEqualStrings("Run tool in /elsewhere?", fakes.questions.items[1]);
 
-    // A query asks no one: it says that the user decides.
-    const queried = try policies.answer(arena, push, .query);
-    try testing.expectEqual(.ask, queried.verdict);
-    try testing.expect(std.mem.endsWith(u8, queried.path, "/tool"));
+    // A run that no one waits for asks no one.
+    fakes.yes = true;
+    var gone: Abandoned = .init(true);
+    try testing.expectEqualStrings("tool ended before the user allowed it", (try policies.answer(arena, .{ .command = "tool" }, &gone)).reason);
     try testing.expectEqual(@as(usize, 2), fakes.questions.items.len);
+    var ending: Abandoned = .init(false);
+    fakes.abandon = &ending;
+    try testing.expectEqualStrings("tool ended before the user allowed it", (try policies.answer(arena, .{ .command = "tool" }, &ending)).reason);
+    try testing.expectEqual(@as(usize, 3), fakes.questions.items.len);
+    fakes.abandon = null;
+    fakes.yes = false;
 
-    try testing.expectEqualStrings("nothing can decide for gate", (try policies.answer(arena, .{ .command = "gate" }, .run)).reason);
+    try testing.expectEqualStrings("nothing can decide for gate", (try policies.answer(arena, .{ .command = "gate" }, running)).reason);
     policies.judge = .{ .ctx = &fakes, .decide = Fakes.decide };
-    try testing.expectEqualStrings("only push", (try policies.answer(arena, .{ .command = "gate", .args = &.{"pull"} }, .run)).reason);
+    try testing.expectEqualStrings("only push", (try policies.answer(arena, .{ .command = "gate", .args = &.{"pull"} }, running)).reason);
     // What the function decides holds, also an ask.
-    try testing.expectEqualStrings("the user did not allow gate push", (try policies.answer(arena, .{ .command = "gate", .args = &.{"push"}, .cwd = "/work" }, .run)).reason);
-    fakes.busy = true;
-    try testing.expectError(error.Busy, policies.answer(arena, .{ .command = "gate" }, .query));
+    try testing.expectEqualStrings("the user did not allow gate push", (try policies.answer(arena, .{ .command = "gate", .args = &.{"push"}, .cwd = "/work" }, running)).reason);
+}
+
+/// A core's socket in a test directory, with a decider that records the
+/// checks and allows each with `env`.
+const TestCore = struct {
+    tmp: std.testing.TmpDir,
+    shims: *Shims,
+    socket: []const u8,
+    env: []const []const u8 = &.{},
+    args: std.atomic.Value(usize) = .init(0),
+    calls: std.atomic.Value(usize) = .init(0),
+    /// Whether a check waits until it is abandoned.
+    wait: bool = false,
+    abandoned: Io.Event = .unset,
+
+    fn init(self: *TestCore, arena: Allocator) !void {
+        self.* = .{ .tmp = testing.tmpDir(.{}), .shims = undefined, .socket = undefined };
+        errdefer self.tmp.cleanup();
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const root = try arena.dupe(u8, buffer[0..try self.tmp.dir.realPath(testing.io, &buffer)]);
+        self.socket = try std.fs.path.join(arena, &.{ root, socket_name });
+        const runtime: Runtime = .{ .root = root, .launcher = "" };
+        self.shims = try Shims.create(testing.allocator, testing.io, runtime, try std.fs.path.join(arena, &.{ root, "bin" }), &.{}, .{ .ctx = self, .decide = decide });
+    }
+
+    fn deinit(self: *TestCore) void {
+        self.shims.destroy();
+        self.tmp.cleanup();
+    }
+
+    fn decide(ctx: *anyopaque, _: Allocator, check: Check, abandoned: *const Abandoned) Allocator.Error!Checked {
+        const self: *TestCore = @ptrCast(@alignCast(ctx));
+        var total: usize = 0;
+        for (check.args) |arg| total += arg.len;
+        self.args.store(total, .release);
+        _ = self.calls.fetchAdd(1, .acq_rel);
+        if (self.wait) {
+            while (!abandoned.load(.acquire)) Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch return .{ .verdict = .deny };
+            self.abandoned.set(testing.io);
+        }
+        return .{ .verdict = .allow, .path = "/bin/true", .env = self.env };
+    }
+};
+
+/// Sends `line` to the socket and returns the line that answers it, or null
+/// when the core closes the connection without an answer.
+fn sendRaw(arena: Allocator, socket: []const u8, line: []const u8) !?[]const u8 {
+    const io = testing.io;
+    const stream = try (try net.UnixAddress.init(socket)).connect(io);
+    defer stream.close(io);
+    var out_buffer: [4096]u8 = undefined;
+    var writer = stream.writer(io, &out_buffer);
+    writer.interface.writeAll(line) catch {};
+    writer.interface.flush() catch {};
+    var in_buffer: [4096]u8 = undefined;
+    var reader = stream.reader(io, &in_buffer);
+    var answer: Io.Writer.Allocating = .init(arena);
+    _ = reader.interface.streamDelimiterLimit(&answer.writer, '\n', .limited(4 << 20)) catch return null;
+    _ = reader.interface.takeByte() catch return null;
+    return answer.written();
+}
+
+fn checkLine(arena: Allocator, arg_len: usize) ![]const u8 {
+    const arg = try arena.alloc(u8, arg_len);
+    @memset(arg, 'a');
+    var line: Io.Writer.Allocating = .init(arena);
+    try wire.writeRequest(&line.writer, .{ .id = 1, .method = .{ .sandbox_check = .{ .command = "tool", .args = &.{arg} } } });
+    return line.written();
+}
+
+test "the socket of the core answers a line of up to 1 MiB and closes on a longer one" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var core: TestCore = undefined;
+    try core.init(arena);
+    defer core.deinit();
+
+    const large = (try sendRaw(arena, core.socket, try checkLine(arena, 200 * 1024))).?;
+    try testing.expectEqual(.allow, (try wire.readMessage(arena, large, .{ .of = checkOf })).response.outcome.result.sandbox_check.verdict);
+    try testing.expectEqual(200 * 1024, core.args.load(.acquire));
+
+    try testing.expectEqual(null, try sendRaw(arena, core.socket, try checkLine(arena, max_line)));
+    try testing.expectEqual(1, core.calls.load(.acquire));
+}
+
+test "a line from a shim is at most 1 MiB with its newline" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = try arena.alloc(u8, max_line + 1);
+    @memset(text, 'a');
+    for ([_]struct { usize, bool }{ .{ 200 * 1024, true }, .{ max_line - 1, true }, .{ max_line, false } }) |case| {
+        text[case[0]] = '\n';
+        var reader: Io.Reader = .fixed(text[0 .. case[0] + 1]);
+        if (case[1]) {
+            try testing.expectEqual(case[0], (try readLine(arena, &reader)).len);
+        } else {
+            try testing.expectError(error.TooLarge, readLine(arena, &reader));
+        }
+        text[case[0]] = 'a';
+    }
+    for ([_][]const u8{ "", "{\"id\":1" }) |cut| {
+        var reader: Io.Reader = .fixed(cut);
+        try testing.expectError(error.Disconnected, readLine(arena, &reader));
+    }
+}
+
+test "a check whose shim ends or sends more is abandoned" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var core: TestCore = undefined;
+    try core.init(arena);
+    defer core.deinit();
+    core.wait = true;
+
+    for ([_]bool{ true, false }, 1..) |ends, round| {
+        core.abandoned.reset();
+        const stream = try (try net.UnixAddress.init(core.socket)).connect(testing.io);
+        defer stream.close(testing.io);
+        var buffer: [4096]u8 = undefined;
+        var writer = stream.writer(testing.io, &buffer);
+        try writer.interface.writeAll(try checkLine(arena, 1));
+        try writer.interface.flush();
+        while (core.calls.load(.acquire) < round) try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+        if (ends) {
+            try stream.shutdown(testing.io, .send);
+        } else {
+            try writer.interface.writeAll("x");
+            try writer.interface.flush();
+        }
+        try core.abandoned.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    }
+}
+
+test "stop ends the checks that wait" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    const Waiter = struct {
+        entered: Io.Event = .unset,
+
+        /// Waits as a dialog does, until a cancel ends the wait.
+        fn decide(ctx: *anyopaque, _: Allocator, _: Check, _: *const Abandoned) Allocator.Error!Checked {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.entered.set(testing.io);
+            while (true) Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch return .{ .verdict = .deny };
+        }
+    };
+    var waiter: Waiter = .{};
+    const address = try net.IpAddress.parseIp4("127.0.0.1", 0);
+    const server = try address.listen(io, .{});
+    const set = try Shims.serve(testing.allocator, io, "", server, .{ .ctx = &waiter, .decide = Waiter.decide });
+    defer set.destroy();
+
+    const stream = try server.socket.address.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    var buffer: [4096]u8 = undefined;
+    var writer = stream.writer(io, &buffer);
+    try writer.interface.writeAll(try checkLine(arena, 1));
+    try writer.interface.flush();
+    try waiter.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    set.stop();
+}
+
+test "a shim reports a missing answer" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const socket = try std.fs.path.join(arena, &.{ path_buffer[0..try tmp.dir.realPath(io, &path_buffer)], socket_name });
+    var server = try (try net.UnixAddress.init(socket)).listen(io, .{});
+    defer server.deinit(io);
+
+    const Answer = struct {
+        fn once(listening: *net.Server, line: []const u8) !void {
+            const stream = try listening.accept(testing.io);
+            defer stream.close(testing.io);
+            var in_buffer: [4096]u8 = undefined;
+            var reader = stream.reader(testing.io, &in_buffer);
+            _ = try reader.interface.discardDelimiterInclusive('\n');
+            var out_buffer: [4096]u8 = undefined;
+            var writer = stream.writer(testing.io, &out_buffer);
+            try writer.interface.writeAll(line);
+            try writer.interface.flush();
+        }
+    };
+    var answering = try io.concurrent(Answer.once, .{ &server, "" });
+    const asked = ask(io, arena, socket, .{ .command = "tool" });
+    answering.cancel(io) catch {};
+    try testing.expectError(error.NoAnswer, asked);
 }

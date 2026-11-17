@@ -1,6 +1,6 @@
 # The sandbox
 
-There is no sandbox until you set `jig.sandbox`. Then commands can write only where a rule allows, and they get only the variables you list.
+There is no sandbox until you set `jig.sandbox`. Then commands can write only where a rule allows, and they get only the variables you list. On systems other than macOS, only `read`, `write` and `edit` are limited.
 
 ```lua
 jig.sandbox = {
@@ -13,7 +13,7 @@ jig.sandbox = {
 }
 ```
 
-- With the sandbox on, reads are allowed and writes are not, unless a rule says otherwise.
+- With the sandbox on, reads are allowed and writes are not, unless a rule says otherwise. The credential file of jig is closed to both.
 - A path is absolute, from `~`, or from the working directory. `*` and `?` match inside one part of a path, and `**` matches across parts. A rule also covers everything below the path.
 - When two rules match, the one with the longer path before its first wildcard wins. Of two equal rules, the deny wins.
 - Commands always get `PATH`, `HOME`, `TMPDIR` and the locale. Every other variable needs `env.allow`, so the key jig uses for the model stays out of commands.
@@ -64,8 +64,11 @@ jig.sandbox = {
 ```
 
 - `"ask"` shows a dialog each time the command starts, and the command waits for the answer. A yes runs it with the base, and `{ "ask", rules }` runs it with the rules. A no, or no UI to ask, denies it.
+- When the command ends first, for example at the timeout of `bash`, the dialog closes.
 - A function gets `run.args` (the arguments after the name) and `run.cwd`, and returns what an entry can be. `nil` means the base. An error denies the command, and you see the error.
 - jig calls the function each time the command starts, also when a script or `xargs` starts it. So it sees the real arguments.
+
+Commands start through a copy of jig that the sandbox cannot write, so a new build of jig takes effect at the next restart.
 
 Allowing writes to `jig.paths.config` or `jig.paths.program` lets the agent change code that runs outside the sandbox the next time jig restarts. Do it when you want jig to change itself, and read the change before you restart.
 

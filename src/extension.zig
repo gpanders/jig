@@ -1039,10 +1039,11 @@ pub const Host = struct {
         return .{ .ctx = self, .decide = judgeRun };
     }
 
-    fn judgeRun(ctx: *anyopaque, arena: Allocator, function: u32, check: shims.Check, wait: bool) Allocator.Error!?sandbox.Decision {
+    fn judgeRun(ctx: *anyopaque, arena: Allocator, function: u32, check: shims.Check, abandoned: *const shims.Abandoned) Allocator.Error!?sandbox.Decision {
         const self: *Host = @ptrCast(@alignCast(ctx));
-        const borrowed = self.borrow(wait) orelse return null;
+        const borrowed = self.borrow(abandoned) orelse return null;
         defer self.giveBack(borrowed);
+        if (abandoned.load(.acquire)) return null;
         const state = self.vm.state;
         const top = c.lua_gettop(state);
         defer c.lua_settop(state, top);
@@ -1058,15 +1059,16 @@ pub const Host = struct {
     const Borrowed = enum { lock, lent };
 
     /// Takes the VM for a short call: when no task is in it, or when the task
-    /// in it lent it. Null when `wait` is false and the VM is busy.
-    fn borrow(self: *Host, wait: bool) ?Borrowed {
+    /// in it lent it. Null when the wait is abandoned or canceled first.
+    fn borrow(self: *Host, abandoned: *const shims.Abandoned) ?Borrowed {
         while (true) {
             if (self.lock.tryLock()) return .lock;
-            self.lend_lock.lockUncancelable(self.io);
-            if (self.lent) return .lent;
-            self.lend_lock.unlock(self.io);
-            if (!wait) return null;
-            Io.sleep(self.io, .fromMilliseconds(5), .awake) catch {};
+            if (self.lend_lock.tryLock()) {
+                if (self.lent) return .lent;
+                self.lend_lock.unlock(self.io);
+            }
+            if (abandoned.load(.acquire)) return null;
+            Io.sleep(self.io, .fromMilliseconds(5), .awake) catch return null;
         }
     }
 
@@ -3669,7 +3671,8 @@ test "a function of the sandbox decides each run from its arguments and director
     const arena = t.dir.arena();
     const decide = struct {
         fn decide(j: @import("shims.zig").Judge, a: Allocator, f: u32, args: []const []const u8, cwd: []const u8) !sandbox.Decision {
-            return (try j.decide(j.ctx, a, f, .{ .command = "jj", .args = args, .cwd = cwd }, true)).?;
+            var live: shims.Abandoned = .init(false);
+            return (try j.decide(j.ctx, a, f, .{ .command = "jj", .args = args, .cwd = cwd }, &live)).?;
         }
     }.decide;
 
@@ -3688,10 +3691,14 @@ test "a function of the sandbox decides each run from its arguments and director
     try testing.expectEqual(before + 3, t.host.notices.items.len);
     try testing.expect(std.mem.indexOf(u8, t.lastNotice(), "must be") != null);
 
-    // A query does not wait while the config is busy.
-    t.host.lock.lockUncancelable(testing.io);
-    try testing.expectEqual(null, try judge.decide(judge.ctx, arena, function, .{ .command = "jj" }, false));
-    t.host.lock.unlock(testing.io);
+    // A run that no one waits for gets no decision, also while the VM is busy.
+    var gone: shims.Abandoned = .init(true);
+    {
+        t.host.lock.lockUncancelable(testing.io);
+        defer t.host.lock.unlock(testing.io);
+        try testing.expectEqual(null, try judge.decide(judge.ctx, arena, function, .{ .command = "jj" }, &gone));
+    }
+    try testing.expectEqual(null, try judge.decide(judge.ctx, arena, function, .{ .command = "jj" }, &gone));
 }
 
 test "a function of the sandbox decides while a Lua tool runs the tool that it replaced" {
@@ -3704,7 +3711,8 @@ test "a function of the sandbox decides while a Lua tool runs the tool that it r
         var function: u32 = 0;
         fn execute(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
             const judge = host.judge();
-            const decision = (judge.decide(judge.ctx, arena, function, .{ .command = "jj", .args = &.{"log"} }, true) catch null) orelse
+            var live: shims.Abandoned = .init(false);
+            const decision = (judge.decide(judge.ctx, arena, function, .{ .command = "jj", .args = &.{"log"} }, &live) catch null) orelse
                 return tools.plainResult(arena, "no decision", true);
             return tools.plainResult(arena, decision.deny, false);
         }

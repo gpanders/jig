@@ -140,9 +140,9 @@ fn closeOverlayOf(ctx: *anyopaque, id: u32) void {
     core.closeOverlay(id);
 }
 
-fn confirmFor(ctx: *anyopaque, question: []const u8) bool {
+fn confirmFor(ctx: *anyopaque, question: []const u8, abandoned: *const shims.Abandoned) bool {
     const core: *agent.Agent = @ptrCast(@alignCast(ctx));
-    return core.confirm(question);
+    return core.confirm(question, abandoned);
 }
 
 fn actionsOf(ctx: *anyopaque, arena: std.mem.Allocator) std.mem.Allocator.Error![]const widgets.Hint {
@@ -450,6 +450,9 @@ pub fn main(init: std.process.Init) !void {
 
     var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const exe = exe_buffer[0..try std.process.executablePath(io, &exe_buffer)];
+    if (sandbox.supported and flags.restarted != null) {
+        if (shims.rootPath(io, arena, init.environ_map)) |root| shims.removeRoot(io, root) else |_| {}
+    }
 
     const docs_dir = try docs.dir(io, arena, exe);
     // The settings on `jig` before `init.lua` changes them, and all there is without one.
@@ -573,11 +576,16 @@ pub fn main(init: std.process.Init) !void {
         fail("{s}", .{try explainStart(arena, &loaded, entries, name, err)});
     };
 
+    const runtime: ?shims.Runtime = if (sandbox.supported and settings.sandbox != null)
+        shims.Runtime.create(io, gpa, arena, init.environ_map, exe) catch |err| fail("cannot pin the sandbox launcher: {t}", .{err})
+    else
+        null;
+    defer if (runtime) |staged| shims.removeRoot(io, staged.root);
     var shim_set: ?*shims.Shims = null;
     defer if (shim_set) |set| set.destroy();
     const limits = try sandboxFor(io, gpa, arena, .{
         .cwd = cwd,
-        .exe = exe,
+        .runtime = runtime,
         .environ = init.environ_map,
         .specs = if (settings.sandbox) |spec| try arena.dupe(sandbox.Spec, &.{spec}) else &.{},
         .judge = if (host) |found| found.judge() else null,
@@ -636,7 +644,7 @@ pub fn main(init: std.process.Init) !void {
         .registry = &registry,
         .host = host,
         .bindings = &bindings,
-        .policies = if (shim_set) |set| @ptrCast(@alignCast(set.decider.ctx)) else null,
+        .shim_set = shim_set,
         .notices = notices.items,
         .cwd = cwd,
         .sandbox = if (limits) |*found| found else null,
@@ -652,8 +660,7 @@ pub fn main(init: std.process.Init) !void {
 
 const SandboxInputs = struct {
     cwd: []const u8,
-    /// The path of this program, which runs the commands in the sandbox.
-    exe: []const u8,
+    runtime: ?shims.Runtime,
     environ: *const std.process.Environ.Map,
     /// What `init.lua` asked for. None means no sandbox.
     specs: []const sandbox.Spec,
@@ -676,18 +683,17 @@ fn sandboxFor(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, inpu
     var places: sandbox.Places = .{ .cwd = inputs.cwd, .home = inputs.environ.get("HOME"), .closed = closed };
     var commands: []const sandbox.Command = &.{};
     for (inputs.specs) |spec| commands = try std.mem.concat(arena, sandbox.Command, &.{ commands, spec.commands });
-    const root: ?[]const u8 = if (sandbox.supported and commands.len > 0)
-        try shims.rootPath(io, arena, inputs.environ)
-    else
-        null;
-    if (root) |dir| places.sealed = try arena.dupe([]const u8, &.{dir});
+    // Protect other cores that share the same runtime parent.
+    if (inputs.runtime) |staged| places.sealed = try arena.dupe([]const u8, &.{std.fs.path.dirname(staged.root).?});
     var policy = try sandbox.build(io, arena, inputs.specs, places, &problems);
     for (problems.items) |text| try notices.append(arena, .{ .kind = .err, .text = text });
     if (!sandbox.supported) {
         try notices.append(arena, .{ .kind = .info, .text = "this system has no sandbox for commands yet; the limits hold only for read, write and edit" });
         return .{ .policy = policy, .cwd = inputs.cwd };
     }
-    if (root) |dir| {
+    const staged = inputs.runtime.?;
+    if (commands.len > 0) {
+        const dir = staged.root;
         // A command whose program the sandbox can write would give its rights to what is written there.
         var names: std.ArrayList([]const u8) = .empty;
         for (commands) |command| {
@@ -715,7 +721,7 @@ fn sandboxFor(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, inpu
             .base_policy = base_policy,
             .judge = inputs.judge,
         };
-        if (shims.Shims.create(gpa, io, dir, inputs.exe, names.items, policies.decider())) |set| {
+        if (shims.Shims.create(gpa, io, staged, policies.bin, names.items, policies.decider())) |set| {
             shim_set.* = set;
             policy.shims = set.bin;
             policy.hidden_sockets = try arena.dupe([]const u8, &.{dir});
@@ -723,6 +729,7 @@ fn sandboxFor(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, inpu
             try notices.append(arena, .{ .kind = .err, .text = try std.fmt.allocPrint(arena, "the commands of the sandbox get no rules of their own: cannot make their shims in {s}: {t}", .{ dir, err }) });
         }
     }
+    const profile = try policy.profile(arena);
     const watch = denials.Watch.start(gpa, io) catch |err| watch: {
         try notices.append(arena, .{ .kind = .err, .text = try std.fmt.allocPrint(arena, "the results of commands do not say what the sandbox denied: cannot read the system log: {t}", .{err}) });
         break :watch null;
@@ -730,8 +737,8 @@ fn sandboxFor(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, inpu
     return .{
         .policy = policy,
         .cwd = inputs.cwd,
-        .launcher = try arena.dupeSentinel(u8, inputs.exe, 0),
-        .profile = try policy.profile(arena),
+        .launcher = staged.launcher,
+        .profile = profile,
         .watch = watch,
         .hints = if (shim_set.*) |set| @as(*shims.Policies, @ptrCast(@alignCast(set.decider.ctx))).hints() else null,
     };
@@ -989,8 +996,8 @@ const Core = struct {
     /// The Lua of the user, when there is an `init.lua`.
     host: ?*extension.Host,
     bindings: *actions.Bindings,
-    /// What the commands with rules of their own get, when there are any.
-    policies: ?*shims.Policies = null,
+    /// The shims of the commands with rules of their own, when there are any.
+    shim_set: ?*shims.Shims = null,
     notices: []const protocol.core.Notice,
     cwd: []const u8,
     sandbox: ?*const sandbox.Sandbox = null,
@@ -1007,6 +1014,7 @@ const Core = struct {
 /// Serves the UI on the other side of the standard streams until the input ends.
 fn runCore(init: std.process.Init, options: Core) !void {
     const io = init.io;
+    const policies: ?*shims.Policies = if (options.shim_set) |set| @ptrCast(@alignCast(set.decider.ctx)) else null;
     // Ends the jobs that still run when the core ends, after the agent stops hearing them.
     var jobs: tools.Jobs = .init(init.gpa, io);
     defer jobs.deinit();
@@ -1031,11 +1039,21 @@ fn runCore(init: std.process.Init, options: Core) !void {
         .widgets = if (options.host) |host| host.widgetSource() else .builtin,
         .bindings = options.bindings,
         .caller = if (options.host) |host| host.caller() else null,
-        .checker = if (options.policies) |policies| .{ .ctx = policies, .check = shims.Policies.check } else null,
     });
     defer core.deinit();
-    // Before the core starts, since only a run starts commands.
-    if (options.policies) |policies| policies.asker = .{ .ctx = core, .ask = confirmFor };
+    // Lua finalizers can still run when the host ends, after the core.
+    defer if (options.host) |host| {
+        host.sink = null;
+        host.abort = null;
+        host.selector = null;
+        host.reporter = null;
+        host.actor = null;
+        host.overlayer = null;
+    };
+    if (policies) |found| found.asker = .{ .ctx = core, .ask = confirmFor };
+    defer if (policies) |found| {
+        found.asker = null;
+    };
     if (options.host) |host| {
         host.sink = core.notifier();
         host.abort = &core.abort;
@@ -1060,6 +1078,8 @@ fn runCore(init: std.process.Init, options: Core) !void {
         break :no null;
     } else null;
     defer if (refresh) |*task| task.cancel(io);
+    // Before the core stops, so that no check reaches a core that is gone.
+    defer if (options.shim_set) |set| set.stop();
 
     // The UI waits for this before it sends its next request.
     if (options.restarted) |id| {
@@ -1705,4 +1725,39 @@ test "a TUI that attaches to a core with an earlier session shows the same rows 
         filled += @intFromBool(std.mem.trim(u8, want, " ").len > 0);
     }
     try testing.expect(filled >= 7);
+}
+
+test "a sandbox seals its launcher, and command rules get a checker even when no command has a shim" {
+    if (!sandbox.supported) return error.SkipZigTest;
+    var temp = try tools.TestDir.init();
+    defer temp.deinit();
+    const arena = temp.arena();
+    const io = testing.io;
+    const program = try temp.write("program", "launcher");
+    var environ: std.process.Environ.Map = .init(arena);
+    try environ.put("TMPDIR", temp.root);
+    try environ.put("PATH", "");
+    const runtime = try shims.Runtime.create(io, testing.allocator, arena, &environ, program);
+    defer shims.removeRoot(io, runtime.root);
+
+    const cases = [_]struct { []const sandbox.Command, bool }{
+        .{ &.{}, false },
+        .{ &.{.{ .name = "jig_test_missing_command", .decision = .{ .rules = .{} } }}, true },
+    };
+    for (cases) |case| {
+        var notices: std.ArrayList(protocol.core.Notice) = .empty;
+        var shim_set: ?*shims.Shims = null;
+        defer if (shim_set) |set| set.destroy();
+        const spec: sandbox.Spec = .{ .write = .{ .allow = &.{"/"} }, .commands = case[0] };
+        const limits = (try sandboxFor(io, testing.allocator, arena, .{ .cwd = temp.root, .runtime = runtime, .environ = &environ, .specs = &.{spec} }, &notices, &shim_set)).?;
+        defer if (limits.watch) |watch| watch.stop();
+        try testing.expectEqualStrings(runtime.launcher, limits.launcher.?);
+        try testing.expect(!limits.policy.allows(.write, runtime.launcher));
+        // Where the socket cannot be bound, the attempt shows as a notice.
+        const unbound = for (notices.items) |notice| {
+            if (std.mem.indexOf(u8, notice.text, "cannot make their shims") != null) break true;
+        } else false;
+        try testing.expectEqual(case[1], shim_set != null or unbound);
+        try testing.expectEqual(shim_set != null, limits.hints != null);
+    }
 }

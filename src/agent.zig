@@ -600,8 +600,9 @@ pub const Agent = struct {
 
     /// Asks the user `question` in a dialog and waits for the answer, from
     /// any task but those of the agent. False when the user says no, when no
-    /// UI shows the dialog, and when the run is interrupted.
-    pub fn confirm(self: *Agent, question: []const u8) bool {
+    /// UI shows the dialog, when the run is interrupted, and when `abandoned`
+    /// is set before the answer.
+    pub fn confirm(self: *Agent, question: []const u8, abandoned: ?*const std.atomic.Value(bool)) bool {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const nodes = overlays.confirmNodes(arena_state.allocator(), &.{.{ .text = question }}) catch return false;
@@ -619,15 +620,17 @@ pub const Agent = struct {
         }
         self.openOverlayAs(id, .{ .id = id, .nodes = nodes }, .{ .ctx = self, .deliver = confirmEvent }) catch return false;
         while (true) {
-            {
+            const answer = answer: {
                 self.confirms_lock.lockUncancelable(self.io);
                 defer self.confirms_lock.unlock(self.io);
-                if (self.confirms.get(id).?) |yes| return yes;
-            }
-            if (self.abort.isSet()) {
+                break :answer self.confirms.get(id).?;
+            };
+            // An interrupt or an abandoned question wins over an answer that came with it.
+            if (self.abort.isSet() or if (abandoned) |flag| flag.load(.acquire) else false) {
                 self.closeOverlay(id);
                 return false;
             }
+            if (answer) |yes| return yes;
             std.Io.sleep(self.io, .fromMilliseconds(10), .awake) catch {
                 self.closeOverlay(id);
                 return false;
@@ -2972,15 +2975,15 @@ test "confirm waits for the answer of a dialog: yes is its first item, and anoth
     try harness.init(&.{});
     defer harness.deinit();
     const Asking = struct {
-        fn run(agent: *Agent, answer: *?bool) void {
-            answer.* = agent.confirm("Run jj?");
+        fn run(agent: *Agent, answer: *?bool, abandoned: ?*const std.atomic.Value(bool)) void {
+            answer.* = agent.confirm("Run jj?", abandoned);
         }
     };
 
     const cases = [_]struct { ?u32, bool }{ .{ 0, true }, .{ 1, false }, .{ null, false } };
     for (cases, 1..) |case, round| {
         var answer: ?bool = null;
-        var task = try testing.io.concurrent(Asking.run, .{ harness.agent, &answer });
+        var task = try testing.io.concurrent(Asking.run, .{ harness.agent, &answer, null });
         try harness.log.waitFor(.overlay_open, round);
         const shown = harness.log.events.items[harness.log.events.items.len - 1].overlay_open;
         try testing.expectEqualStrings("Run jj?", shown.nodes[2].text.text);
@@ -2992,7 +2995,7 @@ test "confirm waits for the answer of a dialog: yes is its first item, and anoth
     try testing.expectEqual(@as(usize, 2), harness.log.count(.overlay_close));
 
     var answer: ?bool = null;
-    var task = try testing.io.concurrent(Asking.run, .{ harness.agent, &answer });
+    var task = try testing.io.concurrent(Asking.run, .{ harness.agent, &answer, null });
     try harness.log.waitFor(.overlay_open, 4);
     harness.agent.abort.set(testing.io);
     task.await(testing.io);
@@ -3001,7 +3004,7 @@ test "confirm waits for the answer of a dialog: yes is its first item, and anoth
     harness.agent.abort.reset();
 
     try harness.send(.{ .detach = harness.log.sink() });
-    try testing.expect(!harness.agent.confirm("Run jj?"));
+    try testing.expect(!harness.agent.confirm("Run jj?", null));
 }
 
 test "pick_model opens a list of the models that can be selected, and picking one selects it" {

@@ -13,12 +13,19 @@ pub const Effect = enum { allow, deny };
 pub const Network = enum { open, none };
 
 pub const Rule = struct {
-    /// An absolute path pattern with its fixed part resolved.
+    /// An absolute path pattern with its fixed part resolved, or a literal path for a fixed rule.
     pattern: []const u8,
     effect: Effect,
-    /// Of two rules with fixed parts of the same length, the higher rank
-    /// wins: the rules of a command over the base, and jig's own over both.
+    /// Fixed rules win over all user rules. Command rules win ties with base rules.
     rank: Rank = .base,
+
+    fn prefixLength(self: Rule) usize {
+        return if (self.rank == .fixed) self.pattern.len else fixedLength(self.pattern);
+    }
+
+    fn matchesPath(self: Rule, path: []const u8) bool {
+        return if (self.rank == .fixed) below(self.pattern, path) else matches(self.pattern, path);
+    }
 };
 
 pub const Rank = enum(u2) { base, command, fixed };
@@ -89,7 +96,7 @@ pub const Policy = struct {
     pub fn allows(self: *const Policy, access: Access, path: []const u8) bool {
         var allowed = access == .read;
         for (if (access == .read) self.read else self.write) |rule| {
-            if (matches(rule.pattern, path)) {
+            if (rule.matchesPath(path)) {
                 allowed = rule.effect == .allow;
             }
         }
@@ -117,7 +124,7 @@ pub const Policy = struct {
         var above: std.ArrayList([]const u8) = .empty;
         for (self.write) |rule| {
             if (rule.effect != .deny) continue;
-            const fixed = rule.pattern[0..fixedLength(rule.pattern)];
+            const fixed = rule.pattern[0..rule.prefixLength()];
             // A pattern with a wildcard closes paths inside the directory of its fixed part.
             var parent: ?[]const u8 = if (fixed.len < rule.pattern.len)
                 fixed[0 .. std.mem.lastIndexOfScalar(u8, fixed, '/') orelse 0]
@@ -320,8 +327,6 @@ pub fn buildFor(
     var write: std.ArrayList(Rule) = .empty;
     var env: std.ArrayList([]const u8) = .empty;
     var network: Network = .open;
-    // A deny of the whole path wins over every allow: a wider one has a
-    // shorter fixed part, and an equal one has a lower rank.
     const closed: Spec = .{ .read = .{ .deny = places.closed }, .write = .{ .deny = places.closed } };
     const sealed: Spec = .{ .write = .{ .deny = places.sealed } };
     const own: []const Spec = if (command) |spec| &.{spec} else &.{};
@@ -356,7 +361,8 @@ fn addRules(
     problems: *std.ArrayList([]const u8),
 ) Allocator.Error!void {
     for (patterns) |given| {
-        const pattern = absolute(io, arena, given, places) catch |err| switch (err) {
+        const resolved = if (rank == .fixed) resolve(io, arena, places.cwd, given) else absolute(io, arena, given, places);
+        const pattern = resolved catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 const why = switch (err) {
@@ -381,8 +387,9 @@ fn fixedLength(pattern: []const u8) usize {
 
 /// Sort order of the rules: the rule that decides comes later.
 fn weaker(_: void, a: Rule, b: Rule) bool {
-    const a_fixed = fixedLength(a.pattern);
-    const b_fixed = fixedLength(b.pattern);
+    if ((a.rank == .fixed) != (b.rank == .fixed)) return b.rank == .fixed;
+    const a_fixed = a.prefixLength();
+    const b_fixed = b.prefixLength();
     if (a_fixed != b_fixed) {
         return a_fixed < b_fixed;
     }
@@ -494,7 +501,7 @@ pub fn glob(pattern: []const u8, text: []const u8) bool {
 fn profileRule(arena: Allocator, out: *std.ArrayList(u8), rule: Rule, operation: []const u8) Allocator.Error!void {
     try out.print(arena, "({s} {s} ", .{ @tagName(rule.effect), operation });
     const pattern = rule.pattern;
-    if (fixedLength(pattern) == pattern.len) {
+    if (rule.prefixLength() == pattern.len) {
         try out.appendSlice(arena, "(subpath ");
         try quote(arena, out, pattern);
         try out.appendSlice(arena, ")");
@@ -693,15 +700,16 @@ test "the rules of a command win a tie with the base, a broad grant never lifts 
     defer fixture.deinit();
     const home = try fixture.path("home");
     const base: Spec = .{ .write = .{ .allow = &.{"."}, .deny = &.{ "~/**/.jj", "~/.ssh" } } };
-    const jj: Spec = .{ .write = .{ .allow = &.{ "~/**/.jj", "~" } } };
-    const sealed = try fixture.path("shims");
+    const sealed = try fixture.path("runtime/jig");
+    const shim = try std.fs.path.join(fixture.arena(), &.{ sealed, "bin/jj" });
+    const jj: Spec = .{ .write = .{ .allow = &.{ "~/**/.jj", "~", shim } } };
     const policy = try buildFor(testing.io, fixture.arena(), &.{base}, jj, .{ .cwd = fixture.root, .home = home, .sealed = &.{sealed} }, &fixture.problems);
 
     try testing.expect(policy.allows(.write, try std.fs.path.join(fixture.arena(), &.{ home, "repo/.jj/store" })));
     try testing.expect(!policy.allows(.write, try std.fs.path.join(fixture.arena(), &.{ home, ".ssh/id" })));
     try testing.expect(policy.allows(.write, try std.fs.path.join(fixture.arena(), &.{ home, "notes" })));
-    try testing.expect(!policy.allows(.write, try std.fs.path.join(fixture.arena(), &.{ sealed, "bin/jj" })));
-    try testing.expect(policy.allows(.read, try std.fs.path.join(fixture.arena(), &.{ sealed, "bin/jj" })));
+    try testing.expect(!policy.allows(.write, shim));
+    try testing.expect(policy.allows(.read, shim));
 
     // Without the command the base holds.
     const plain = try build(testing.io, fixture.arena(), &.{base}, .{ .cwd = fixture.root, .home = home }, &fixture.problems);
