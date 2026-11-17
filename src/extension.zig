@@ -837,9 +837,9 @@ pub const Host = struct {
         return items;
     }
 
-    /// Makes `require` look for modules in the `lua` directory below `dir`.
-    pub fn setModuleDir(self: *Host, dir: []const u8) error{OutOfMemory}!void {
-        var request: PathRequest = .{ .dir = dir };
+    /// Makes `require` look for modules in each of `dirs`, the first one winning.
+    pub fn setModuleDirs(self: *Host, dirs: []const []const u8) error{OutOfMemory}!void {
+        var request: PathRequest = .{ .dirs = dirs };
         self.vm.protect(PathRequest, PathRequest.body, &request) catch {
             c.lua_settop(self.vm.state, 0);
             return error.OutOfMemory;
@@ -847,16 +847,21 @@ pub const Host = struct {
     }
 
     const PathRequest = struct {
-        dir: []const u8,
+        dirs: []const []const u8,
 
         fn body(vm: *lua.Vm, self: *PathRequest) void {
             const state = vm.state;
             _ = c.lua_getglobal(state, "package");
-            lua.pushString(state, self.dir);
-            lua.pushString(state, "/lua/?.lua;");
-            lua.pushString(state, self.dir);
-            lua.pushString(state, "/lua/?/init.lua");
-            c.lua_concat(state, 4);
+            var buffer: c.luaL_Buffer = undefined;
+            c.luaL_buffinit(state, &buffer);
+            for (self.dirs, 0..) |dir, index| {
+                if (index > 0) c.luaL_addstring(&buffer, ";");
+                for ([_][]const u8{ "/?.lua;", "/?/init.lua" }) |pattern| {
+                    c.luaL_addlstring(&buffer, dir.ptr, dir.len);
+                    c.luaL_addlstring(&buffer, pattern.ptr, pattern.len);
+                }
+            }
+            c.luaL_pushresult(&buffer);
             c.lua_setfield(state, -2, "path");
         }
     };
@@ -3802,21 +3807,25 @@ test "a Lua tool can have guidelines for the system prompt" {
     try testing.expectEqualStrings("Look a word up before you use it.", t.builder.registry().find("lookup").?.prompt);
 }
 
-test "init.lua loads from a file and requires a module from the lua directory beside it" {
+test "init.lua loads from a file and requires modules from the module directories, the first one winning" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
-    _ = try t.dir.write("lua/words.lua", "return { greeting = 'hi' }");
-    _ = try t.dir.write("lua/pack/init.lua", "return { name = 'pack' }");
+    _ = try t.dir.write("words.lua", "return { greeting = 'hi' }");
+    _ = try t.dir.write("pack/init.lua", "return { name = 'pack' }");
     const init_path = try t.dir.write("init.lua",
         \\local words = require("words")
         \\local pack = require("pack")
         \\jig.tool { name = "greet", execute = function() return words.greeting .. " " .. pack.name end }
     );
-    try t.host.setModuleDir(t.dir.root);
+    _ = try t.dir.write("data/words.lua", "return { greeting = 'hello' }");
+    _ = try t.dir.write("data/local.lua", "return {}");
+    try t.host.setModuleDirs(&.{ try t.dir.path("data"), t.dir.root });
     try t.host.loadFile(init_path);
     try testing.expectEqual(0, t.host.notices.items.len);
-    try testing.expectEqualStrings("hi pack", t.call("greet", "{}").text);
+    try testing.expectEqualStrings("hello pack", t.call("greet", "{}").text);
+    try t.host.loadFile(try t.dir.write("local.lua", "require('local')"));
+    try testing.expectEqual(0, t.host.notices.items.len);
 
     // No file is not an error, and a file that fails names itself.
     try t.host.loadFile(try t.dir.path("missing.lua"));
@@ -3830,7 +3839,7 @@ test "the examples load, and their tools and hooks do what they show" {
     try t.init(.{});
     defer t.deinit();
     // The tests run in the root of the repository.
-    try t.host.setModuleDir("examples");
+    try t.host.setModuleDirs(&.{"examples"});
     try t.host.loadFile("examples/init.lua");
     for (t.host.notices.items) |notice| std.debug.print("{s}\n", .{notice.text});
     try testing.expectEqual(0, t.host.notices.items.len);

@@ -174,6 +174,15 @@ pub fn dir(arena: Allocator, env: *const Environ.Map) error{ OutOfMemory, NoHome
     return std.fs.path.join(arena, &.{ home, ".config", "jig" });
 }
 
+/// The directory of the user's data, for things that belong to one machine.
+pub fn dataDir(arena: Allocator, env: *const Environ.Map) error{ OutOfMemory, NoHome }![]const u8 {
+    if (env.get("XDG_DATA_HOME")) |home| if (home.len > 0) {
+        return std.fs.path.join(arena, &.{ home, "jig" });
+    };
+    const home = env.get("HOME") orelse return error.NoHome;
+    return std.fs.path.join(arena, &.{ home, ".local", "share", "jig" });
+}
+
 /// The config of `input`, with providers and models in the order of their
 /// names. The result lives in `arena`, in `input` and in `env`.
 pub fn build(arena: Allocator, input: Input, env: *const Environ.Map) error{OutOfMemory}!Config {
@@ -732,4 +741,19 @@ test "the config is in the XDG config directory, or below the home directory" {
     _ = fixture.env.swapRemove("HOME");
     _ = fixture.env.swapRemove("XDG_CONFIG_HOME");
     try testing.expectError(error.NoHome, dir(arena, &fixture.env));
+}
+
+test "the data is in the XDG data directory, or below the home directory" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{.{ "HOME", "/home/u" }});
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    try testing.expectEqualStrings("/home/u/.local/share/jig", try dataDir(arena, &fixture.env));
+    try fixture.env.put("XDG_DATA_HOME", "");
+    try testing.expectEqualStrings("/home/u/.local/share/jig", try dataDir(arena, &fixture.env));
+    try fixture.env.put("XDG_DATA_HOME", "/data");
+    try testing.expectEqualStrings("/data/jig", try dataDir(arena, &fixture.env));
+    _ = fixture.env.swapRemove("HOME");
+    _ = fixture.env.swapRemove("XDG_DATA_HOME");
+    try testing.expectError(error.NoHome, dataDir(arena, &fixture.env));
 }

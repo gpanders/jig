@@ -1,5 +1,5 @@
--- An init.lua that loads every example. Copy the `lua` directory next to your
--- own init.lua ($XDG_CONFIG_HOME/jig) and require the ones you want.
+-- An init.lua that loads every example. Copy the ones you want next to your
+-- own init.lua ($XDG_CONFIG_HOME/jig) and require them.
 
 require("sandbox")
 require("providers")

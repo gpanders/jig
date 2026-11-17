@@ -489,8 +489,8 @@ test "the built jig runs init.lua: its defaults, its notices and its hooks work,
 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "jig/lua");
-    try tmp.dir.writeFile(io, .{ .sub_path = "jig/lua/words.lua", .data = "return { ended = 'the run ended' }" });
+    try tmp.dir.createDirPath(io, "jig");
+    try tmp.dir.writeFile(io, .{ .sub_path = "jig/words.lua", .data = "return { ended = 'the run ended' }" });
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
         \\local words = require("words")
         \\jig.model = "fake"

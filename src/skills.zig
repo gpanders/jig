@@ -3,6 +3,7 @@
 //! task needs it.
 
 const std = @import("std");
+const config = @import("config.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -28,11 +29,11 @@ pub fn defaults(arena: Allocator, env: *const std.process.Environ.Map, config_di
     var dirs: std.ArrayList([]const u8) = .empty;
     try dirs.append(arena, ".agents/skills");
     const home = env.get("HOME");
-    const data = env.get("XDG_DATA_HOME") orelse "";
-    if (data.len > 0) {
-        try dirs.append(arena, try std.fs.path.join(arena, &.{ data, "jig", "skills" }));
-    } else if (home) |dir| {
-        try dirs.append(arena, try std.fs.path.join(arena, &.{ dir, ".local", "share", "jig", "skills" }));
+    if (config.dataDir(arena, env)) |dir| {
+        try dirs.append(arena, try std.fs.path.join(arena, &.{ dir, "skills" }));
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NoHome => {},
     }
     if (config_dir) |dir| try dirs.append(arena, try std.fs.path.join(arena, &.{ dir, "skills" }));
     if (home) |dir| try dirs.append(arena, try std.fs.path.join(arena, &.{ dir, ".agents", "skills" }));

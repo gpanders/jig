@@ -8,7 +8,7 @@ This page is for the agent, when the user asks it to change how jig works.
 | --- | --- |
 | config | `jig.paths.config`, usually `~/.config/jig` |
 | entry point | `init.lua` in the config |
-| modules | `lua/` in the config, loaded with `require` |
+| modules | `.lua` files in the config, loaded with `require`; first in `~/.local/share/jig` |
 | Lua API | `types/jig.lua`, next to the docs |
 | examples | `examples/`, in the docs |
 | sessions | `jig.paths.sessions` |
@@ -18,7 +18,7 @@ This page is for the agent, when the user asks it to change how jig works.
 ## Make a change
 
 1. Read `init.lua` and the modules it requires before you change them.
-2. Put new code in a module under `lua/` and `require` it from `init.lua`, so each change stays small and easy to undo.
+2. Put new code in a module beside `init.lua` and `require` it, so each change stays small and easy to undo.
 3. Check names and fields in `types/jig.lua`. Do not guess them.
 4. Tell the user to press ctrl+shift+r. jig restarts with the new config and keeps the conversation.
 

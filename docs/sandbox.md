@@ -69,4 +69,4 @@ jig.sandbox = {
 
 Allowing writes to `jig.paths.config` or `jig.paths.program` lets the agent change code that runs outside the sandbox the next time jig restarts. Do it when you want jig to change itself, and read the change before you restart.
 
-`examples/lua/sandbox.lua` is a fuller policy to start from.
+`examples/sandbox.lua` is a fuller policy to start from.

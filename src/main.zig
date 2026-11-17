@@ -474,7 +474,11 @@ pub fn main(init: std.process.Init) !void {
         const lua_host = try extension.Host.create(gpa, io, &builder, .{});
         host = lua_host;
         lua_host.bindings = &bindings;
-        try lua_host.setModuleDir(config_dir.?);
+        const data_dir: ?[]const u8 = config.dataDir(arena, init.environ_map) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NoHome => null,
+        };
+        try lua_host.setModuleDirs(if (data_dir) |dir| &.{ dir, config_dir.? } else &.{config_dir.?});
         try lua_host.setPaths(.{
             .config = config_dir,
             .sessions = sessions.root(arena, init.environ_map) catch |err| switch (err) {

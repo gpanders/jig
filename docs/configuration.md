@@ -9,10 +9,18 @@ table.insert(jig.context, "CLAUDE.md")
 table.insert(jig.prompt, "Answer in British English.")
 ```
 
-Put modules in `~/.config/jig/lua/` and load them with `require`:
+Put modules beside `init.lua` and load them with `require`:
 
 ```lua
-require("tools.now")   -- ~/.config/jig/lua/tools/now.lua
+require("tools.now")   -- ~/.config/jig/tools/now.lua
+```
+
+`require` looks in `~/.local/share/jig` (or `$XDG_DATA_HOME/jig`) first, outside the config. So an `init.lua` that you share across machines can load a module that only some machines have:
+
+```lua
+if package.searchpath("local", package.path) then
+  require("local")
+end
 ```
 
 ## Model and thinking

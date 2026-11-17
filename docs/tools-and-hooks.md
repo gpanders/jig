@@ -121,4 +121,4 @@ local value = jig.json.decode('{"a":1}')
 local empty = jig.json.encode(jig.json.array())   -- []
 ```
 
-More in `examples/lua/tools` and `examples/lua/hooks`.
+More in `examples/tools` and `examples/hooks`.
