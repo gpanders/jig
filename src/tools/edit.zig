@@ -49,7 +49,13 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     const edits = args.edits.items;
     try tools.permit(ctx, arena, .read, path);
     try tools.permit(ctx, arena, .write, path);
-    const data = std.Io.Dir.cwd().readFileAlloc(ctx.io, path, arena, .limited(tools.max_file_bytes)) catch |err| return tools.pathError(ctx, arena, path, err);
+    var target = tools.Target.init(ctx.io, arena, path) catch |err| return tools.pathError(ctx, arena, path, err);
+    defer target.deinit(ctx.io);
+    try tools.permit(ctx, arena, .read, target.path);
+    try tools.permit(ctx, arena, .write, target.path);
+    target.open(ctx.io) catch |err| return tools.pathError(ctx, arena, path, err);
+    if (target.old == null) return tools.pathError(ctx, arena, path, error.FileNotFound);
+    const data = target.read(ctx.io, arena, .limited(tools.max_file_bytes)) catch |err| return tools.pathError(ctx, arena, path, err);
 
     const starts = try arena.alloc(usize, edits.len);
     for (edits, starts, 1..) |edit, *start, number| {
@@ -97,7 +103,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     }
     content.appendSliceAssumeCapacity(data[cursor..]);
 
-    tools.replaceFile(ctx.io, arena, std.Io.Dir.cwd(), path, content.items) catch |err| return tools.pathError(ctx, arena, path, err);
+    target.replace(ctx.io, content.items) catch |err| return tools.pathError(ctx, arena, path, err);
     return .{
         .text = try std.fmt.allocPrint(arena, "edited {s}: {d} edit(s)", .{ path, edits.len }),
         .hunks = hunks,
@@ -209,7 +215,6 @@ test "edit and write name the path they cannot open" {
 }
 
 /// The edited path and how many edits it makes.
-/// The path of the file.
 pub fn renderCall(
     arena: std.mem.Allocator,
     ctx: tools.RenderContext,

@@ -54,6 +54,10 @@ render_call = function(args) return "a query", args.sql end,
 prompt = "Use `greet` only when the user asks you to say hello.",
 ```
 
+## Built-in file tools
+
+`write` and `edit` replace a file in one step, so a failed write leaves the old file whole. A symlink stays a symlink, and the file keeps its permissions. They refuse a directory, a read-only file and a file with more than one hard link.
+
 ## Replace a built-in tool
 
 A tool with the name of an earlier one takes its place. `ctx.previous` runs the old one.

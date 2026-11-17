@@ -276,36 +276,84 @@ pub fn plainResult(arena: Allocator, text: []const u8, is_error: bool) Result {
     };
 }
 
-/// Replaces a file in one step, so a failed write leaves the old file whole.
-/// A symlink to the file stays a symlink, and an existing file keeps its permissions.
-pub fn replaceFile(io: std.Io, arena: Allocator, dir: std.Io.Dir, sub_path: []const u8, data: []const u8) !void {
-    var target = sub_path;
-    var permissions: ?std.Io.File.Permissions = null;
-    if (dir.statFile(io, sub_path, .{ .follow_symlinks = false })) |entry| {
-        if (entry.kind == .sym_link) {
-            // A dangling link, or a system that cannot resolve it, is written through in place.
-            target = dir.realPathFileAlloc(io, sub_path, arena) catch |err| switch (err) {
-                error.FileNotFound => return dir.writeFile(io, .{ .sub_path = sub_path, .data = data }),
+/// A file that a tool replaces in one step, or creates. A failed replacement
+/// leaves the old file whole, and the new file keeps the permissions of the
+/// old one. A symlink stays a symlink, and the file that it names is replaced
+/// or created, also through links to a file that does not exist yet.
+pub const Target = struct {
+    /// The directory that holds the file, open for the life of the target.
+    dir: std.Io.Dir,
+    name: []const u8,
+    /// The absolute path of the file after links are followed.
+    path: []const u8,
+    /// The permissions of the file to replace, after `open` finds one.
+    old: ?std.Io.File.Permissions = null,
+
+    /// Follows the links in `path` to the file that it names.
+    pub fn init(io: std.Io, arena: Allocator, path: []const u8) !Target {
+        var current = path;
+        for (0..32) |_| {
+            // A trailing separator asks for a directory, which basename would drop.
+            if (current.len > 0 and std.fs.path.isSep(current[current.len - 1])) return error.IsDir;
+            const name = std.fs.path.basename(current);
+            if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.IsDir;
+            const parent = std.fs.path.dirname(current) orelse ".";
+            var dir = try std.Io.Dir.cwd().openDir(io, parent, .{});
+            errdefer dir.close(io);
+            const entry = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => null,
                 else => return err,
             };
-            permissions = (try dir.statFile(io, target, .{})).permissions;
-        } else {
-            permissions = entry.permissions;
+            if (entry == null or entry.?.kind != .sym_link) {
+                var buffer: [std.fs.max_path_bytes]u8 = undefined;
+                const real = buffer[0..try dir.realPath(io, &buffer)];
+                return .{ .dir = dir, .name = name, .path = try std.fs.path.join(arena, &.{ real, name }) };
+            }
+            var buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const link = buffer[0..try dir.readLink(io, name, &buffer)];
+            current = if (std.fs.path.isAbsolute(link)) try arena.dupe(u8, link) else try std.fs.path.join(arena, &.{ parent, link });
+            dir.close(io);
         }
-    } else |err| switch (err) {
-        error.FileNotFound => {},
-        else => return err,
+        return error.SymLinkLoop;
     }
-    var file = try dir.createFileAtomic(io, target, .{ .replace = true });
-    defer file.deinit(io);
-    try file.file.writeStreamingAll(io, data);
-    // Set after creation because the creation mode is masked by the umask.
-    if (permissions) |value| {
-        try file.file.setPermissions(io, value);
+
+    pub fn deinit(self: *Target, io: std.Io) void {
+        self.dir.close(io);
     }
-    try file.file.sync(io);
-    try file.replace(io);
-}
+
+    /// Finds the file to replace, if there is one. Fails when it is not a
+    /// writable regular file with one link.
+    pub fn open(self: *Target, io: std.Io) !void {
+        const entry = self.dir.statFile(io, self.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
+        switch (entry.kind) {
+            .file => {},
+            .directory => return error.IsDir,
+            else => return error.NotRegularFile,
+        }
+        if (entry.permissions.toMode() & 0o222 == 0) return error.AccessDenied;
+        // Replacing one link would split it from the others.
+        if (entry.nlink > 1) return error.MultipleLinks;
+        self.old = entry.permissions;
+    }
+
+    /// The content of the file to replace.
+    pub fn read(self: *Target, io: std.Io, arena: Allocator, limit: std.Io.Limit) ![]u8 {
+        return self.dir.readFileAlloc(io, self.name, arena, limit);
+    }
+
+    pub fn replace(self: *Target, io: std.Io, data: []const u8) !void {
+        var file = try self.dir.createFileAtomic(io, self.name, .{ .replace = true });
+        defer file.deinit(io);
+        try file.file.writeStreamingAll(io, data);
+        // Set after creation because the creation mode is masked by the umask.
+        if (self.old) |permissions| try file.file.setPermissions(io, permissions);
+        try file.file.sync(io);
+        try file.replace(io);
+    }
+};
 
 /// Temporary directory used by the tool tests. Paths handed to the tools are
 /// absolute, so the process working directory does not have to change.
@@ -552,6 +600,96 @@ test "write and edit replace a file in one step and keep its permissions and a s
     try dir.tmp.dir.symLink(io, "missing.txt", "dangling.txt", .{});
     try testing.expect(!dir.call("write", .{ .path = try dir.path("dangling.txt"), .content = "x" }).is_error);
     try testing.expectEqualStrings("x", try dir.read("missing.txt"));
+    try testing.expectEqual(.sym_link, (try dir.tmp.dir.statFile(io, "dangling.txt", .{ .follow_symlinks = false })).kind);
+
+    try dir.tmp.dir.symLink(io, "second.txt", "first.txt", .{});
+    try dir.tmp.dir.symLink(io, "end.txt", "second.txt", .{});
+    try testing.expect(!dir.call("write", .{ .path = try dir.path("first.txt"), .content = "y" }).is_error);
+    try testing.expectEqualStrings("y", try dir.read("end.txt"));
+    try testing.expectEqual(.sym_link, (try dir.tmp.dir.statFile(io, "second.txt", .{ .follow_symlinks = false })).kind);
+}
+
+test "write creates no directory that a later .. in the path cancels" {
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    try dir.tmp.dir.createDir(testing.io, "a", .default_dir);
+
+    try testing.expect(dir.call("write", .{ .path = try dir.path("a/missing/../f.txt"), .content = "x" }).is_error);
+    try testing.expectError(error.FileNotFound, dir.tmp.dir.statFile(testing.io, "a/missing", .{}));
+    try testing.expectError(error.FileNotFound, dir.tmp.dir.statFile(testing.io, "a/f.txt", .{}));
+}
+
+test "write makes no parent directory that the sandbox closes, also when it opens the file" {
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    try dir.tmp.dir.createDir(io_for_tests, "open", .default_dir);
+    var problems: std.ArrayList([]const u8) = .empty;
+    const limits: sandbox.Sandbox = .{
+        .cwd = dir.root,
+        .policy = try sandbox.build(io_for_tests, dir.arena(), &.{.{
+            .write = .{ .allow = &.{ "open", "open/closed/f.txt" }, .deny = &.{"open/closed"} },
+        }}, .{ .cwd = dir.root }, &problems),
+    };
+    dir.sandbox = &limits;
+
+    const missing = try dir.path("open/closed");
+    try testing.expectEqualStrings(
+        try std.fmt.allocPrint(dir.arena(), "{s}: the sandbox does not allow a write here", .{missing}),
+        dir.call("write", .{ .path = try dir.path("open/closed/f.txt"), .content = "x" }).text,
+    );
+    try testing.expectError(error.FileNotFound, dir.tmp.dir.statFile(io_for_tests, "open/closed", .{}));
+}
+
+test "write and edit refuse a path or a link target that ends with a separator" {
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    const io = testing.io;
+    _ = try dir.write("f.txt", "old");
+    try dir.tmp.dir.symLink(io, "f.txt/", "slash.txt", .{});
+    const edits = &.{.{ .old = "old", .new = "new" }};
+
+    const link = try dir.path("slash.txt");
+    try testing.expect(dir.call("write", .{ .path = link, .content = "new" }).is_error);
+    try testing.expect(dir.call("edit", .{ .path = link, .edits = edits }).is_error);
+    try testing.expect(dir.call("edit", .{ .path = try dir.path("f.txt/"), .edits = edits }).is_error);
+    try testing.expectEqualStrings("old", try dir.read("f.txt"));
+}
+
+test "write and edit refuse a file that is not a writable regular file with one link, and change nothing" {
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    const io = testing.io;
+    try testing.expect(!dir.call("bash", .{ .command = "mkfifo pipe", .timeout = @as(u32, 10), .cwd = dir.root }).is_error);
+    try dir.tmp.dir.symLink(io, "pipe", "pipe-link", .{});
+    try dir.tmp.dir.createDir(io, "sub", .default_dir);
+    _ = try dir.write("locked.txt", "old");
+    try dir.tmp.dir.setFilePermissions(io, "locked.txt", .fromMode(0o444), .{});
+    _ = try dir.write("linked.txt", "old");
+    try dir.tmp.dir.hardLink("linked.txt", dir.tmp.dir, "other.txt", io, .{});
+
+    const edits = &.{.{ .old = "old", .new = "new" }};
+    const cases = [_][2][]const u8{
+        .{ "pipe", "NotRegularFile" },
+        .{ "pipe-link", "NotRegularFile" },
+        .{ "sub", "IsDir" },
+        .{ "locked.txt", "AccessDenied" },
+        .{ "linked.txt", "MultipleLinks" },
+    };
+    for (cases) |case| {
+        const path = try dir.path(case[0]);
+        const expected = try std.fmt.allocPrint(dir.arena(), "{s}: {s}", .{ path, case[1] });
+        try testing.expectEqualStrings(expected, dir.call("write", .{ .path = path, .content = "new" }).text);
+        try testing.expectEqualStrings(expected, dir.call("edit", .{ .path = path, .edits = edits }).text);
+    }
+
+    try testing.expectEqual(.named_pipe, (try dir.tmp.dir.statFile(io, "pipe", .{ .follow_symlinks = false })).kind);
+    try testing.expectEqual(.sym_link, (try dir.tmp.dir.statFile(io, "pipe-link", .{ .follow_symlinks = false })).kind);
+    try testing.expectEqual(.directory, (try dir.tmp.dir.statFile(io, "sub", .{})).kind);
+    try testing.expectEqualStrings("old", try dir.read("locked.txt"));
+    try testing.expectEqual(0o444, (try dir.tmp.dir.statFile(io, "locked.txt", .{})).permissions.toMode() & 0o777);
+    try testing.expectEqualStrings("old", try dir.read("linked.txt"));
+    try testing.expectEqualStrings("old", try dir.read("other.txt"));
+    try testing.expectEqual(2, (try dir.tmp.dir.statFile(io, "linked.txt", .{})).nlink);
 }
 
 test "a call with no renderer of its own or bad arguments shows the raw arguments" {

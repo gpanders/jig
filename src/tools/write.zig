@@ -6,7 +6,8 @@ pub const definition = .{
     .name = "write",
     .description =
     \\Write a file. Parent directories are created and an existing file is
-    \\overwritten. The result is the number of bytes written.
+    \\overwritten. Fails for a file that is not a writable regular file with
+    \\one link. The result is the number of bytes written.
     ,
     .prompt =
     \\- Use write for a new file, or to replace all of a file. It replaces what is there.
@@ -33,14 +34,55 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
         return tools.pathError(ctx, arena, path, error.IsDir);
     }
     try tools.permit(ctx, arena, .write, path);
-    // Opening the parent follows a symlinked directory.
-    var dir = std.Io.Dir.cwd().createDirPathOpen(ctx.io, std.fs.path.dirname(path) orelse ".", .{}) catch |err| return tools.pathError(ctx, arena, path, err);
-    defer dir.close(ctx.io);
-    tools.replaceFile(ctx.io, arena, dir, std.fs.path.basename(path), args.content.value) catch |err| return tools.pathError(ctx, arena, path, err);
+    makeParents(ctx, arena, std.fs.path.dirname(path) orelse ".") catch |err| switch (err) {
+        error.SandboxDenied => return err,
+        else => return tools.pathError(ctx, arena, path, err),
+    };
+    var target = tools.Target.init(ctx.io, arena, path) catch |err| return tools.pathError(ctx, arena, path, err);
+    defer target.deinit(ctx.io);
+    try tools.permit(ctx, arena, .write, target.path);
+    target.open(ctx.io) catch |err| return tools.pathError(ctx, arena, path, err);
+    target.replace(ctx.io, args.content.value) catch |err| return tools.pathError(ctx, arena, path, err);
 
     const text = try std.fmt.allocPrint(arena, "wrote {d} bytes to {s}", .{ args.content.value.len, path });
     return .{ .text = text, .bytes = args.content.value.len };
 }
+/// Makes the missing directories of `path` one at a time. Like a path lookup,
+/// it follows symlinked directories and fails when a `..` follows a missing
+/// one, so it makes no directory that the path does not name. Each new
+/// directory must be open to writes in the sandbox.
+fn makeParents(ctx: tools.Context, arena: std.mem.Allocator, path: []const u8) !void {
+    const io = ctx.io;
+    const root_len = if (std.fs.path.isAbsolute(path)) std.fs.path.diskDesignator(path).len + 1 else 0;
+    var dir = if (root_len > 0) try std.Io.Dir.openDirAbsolute(io, path[0..root_len], .{}) else std.Io.Dir.cwd();
+    var owned = root_len > 0;
+    defer if (owned) dir.close(io);
+    var parts = std.mem.tokenizeAny(u8, path[root_len..], if (@import("builtin").os.tag == .windows) "/\\" else "/");
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, ".")) continue;
+        const next = dir.openDir(io, part, .{}) catch |err| switch (err) {
+            error.FileNotFound => blk: {
+                var rest = parts;
+                while (rest.next()) |later| {
+                    if (std.mem.eql(u8, later, "..")) return error.FileNotFound;
+                }
+                var buffer: [std.fs.max_path_bytes]u8 = undefined;
+                const parent = buffer[0..try dir.realPath(io, &buffer)];
+                try tools.permit(ctx, arena, .write, try std.fs.path.join(arena, &.{ parent, part }));
+                dir.createDir(io, part, .default_dir) catch |e| switch (e) {
+                    error.PathAlreadyExists => {},
+                    else => return e,
+                };
+                break :blk try dir.openDir(io, part, .{});
+            },
+            else => return err,
+        };
+        if (owned) dir.close(io);
+        dir = next;
+        owned = true;
+    }
+}
+
 const testing = std.testing;
 
 test "write creates parent directories, follows a symlinked parent, overwrites, rejects a directory path and shows its text when expanded" {
