@@ -2,14 +2,14 @@
 //! job owns the process group of its command and the pipe of its output.
 
 const std = @import("std");
+const content = @import("../../ui/content.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-/// The most output that a job keeps; older output is dropped.
-const max_kept = 1024 * 1024;
 /// The most new output that one read gives back.
 const max_read = 50 * 1024;
+const max_kept = 2 * max_read;
 
 pub const Jobs = struct {
     gpa: Allocator,
@@ -28,6 +28,8 @@ pub const Jobs = struct {
         send: *const fn (ctx: *anyopaque, id: u32, text: []const u8) void,
     };
 
+    pub const incomplete_note = "; output may be incomplete";
+
     pub const Report = struct {
         /// The output since the last read, at most `max_read` bytes of its end.
         text: []const u8,
@@ -35,6 +37,8 @@ pub const Jobs = struct {
         omitted: u64,
         /// Null while the job runs.
         status: ?Status,
+        /// Ended without reading the output pipe to EOF.
+        incomplete: bool,
         elapsed_ms: u64,
         call: u64,
     };
@@ -63,7 +67,8 @@ pub const Jobs = struct {
     }
 
     /// Takes over the process group `pid`, whose leader runs `command`, and
-    /// the read end of its output. `seen` is the output that was read before.
+    /// the read end of its output on success. `seen` is the output that was read before,
+    /// except for an unfinished character at its end, which the next read gives.
     /// Returns the number of the job.
     /// `call` names the denials of the job's sandbox.
     pub fn adopt(self: *Jobs, command: []const u8, pid: std.posix.pid_t, output: Io.File, seen: []const u8, started: Io.Timestamp, call: u64) !u32 {
@@ -71,7 +76,7 @@ pub const Jobs = struct {
         errdefer self.gpa.destroy(job);
         job.* = .{
             .jobs = self,
-            .id = @intCast(self.jobs.items.len + 1),
+            .id = undefined,
             .command = try self.gpa.dupe(u8, command),
             .pid = pid,
             .output = output,
@@ -80,10 +85,18 @@ pub const Jobs = struct {
         };
         errdefer self.gpa.free(job.command);
         try job.kept.appendSlice(self.gpa, seen);
+        errdefer job.kept.deinit(self.gpa);
         job.total = seen.len;
-        job.read_to = seen.len;
-        try self.jobs.append(self.gpa, job);
+        job.read_to = seen.len - content.partialEnd(seen);
+        job.reader = try self.io.concurrent(Job.readAll, .{job});
+        errdefer _ = job.reader.cancel(self.io);
+
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        try self.jobs.ensureUnusedCapacity(self.gpa, 1);
+        job.id = @intCast(self.jobs.items.len + 1);
         job.task = try self.io.concurrent(Job.run, .{job});
+        self.jobs.appendAssumeCapacity(job);
         return job.id;
     }
 
@@ -106,27 +119,38 @@ pub const Jobs = struct {
     }
 
     pub fn exists(self: *Jobs, id: u32) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
         return self.find(id) != null;
     }
 
     /// The output of job `id` since the last read, and how it stands. Null
     /// when there is no such job.
     pub fn read(self: *Jobs, arena: Allocator, id: u32) Allocator.Error!?Report {
-        const job = self.find(id) orelse return null;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        const job = self.find(id) orelse return null;
         // Output that was dropped before anyone read it is lost.
         const start = job.total - job.kept.items.len;
         const from = @max(job.read_to, start);
         const lost = from - job.read_to;
         const new = job.kept.items[from - start ..];
-        const shown = new[new.len -| max_read..];
-        job.read_to = job.total;
+        var skip = new.len -| max_read;
+        if (lost > 0 or skip > 0) {
+            const cut = skip;
+            while (skip < new.len and skip - cut < 3 and new[skip] & 0xC0 == 0x80) skip += 1;
+        }
+        var shown = new[skip..];
+        // A character that the job has not finished writing comes with the next read.
+        const held = if (job.ended == null) content.partialEnd(shown) else 0;
+        shown = shown[0 .. shown.len - held];
+        job.read_to = job.total - held;
         const end = job.ended orelse job.started.untilNow(self.io, .awake);
         return .{
             .text = try arena.dupe(u8, shown),
-            .omitted = lost + new.len - shown.len,
+            .omitted = lost + skip,
             .status = job.status,
+            .incomplete = job.incomplete,
             .elapsed_ms = @intCast(@divTrunc(@max(end.nanoseconds, 0), std.time.ns_per_ms)),
             .call = job.call,
         };
@@ -134,9 +158,9 @@ pub const Jobs = struct {
 
     /// Ends job `id`. Returns false when there is no such job or it ended.
     pub fn stop(self: *Jobs, id: u32) bool {
-        const job = self.find(id) orelse return false;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        const job = self.find(id) orelse return false;
         if (job.status != null) return false;
         job.stopping = true;
         std.posix.kill(-job.pid, .KILL) catch {};
@@ -162,6 +186,8 @@ const Job = struct {
     started: Io.Timestamp,
     call: u64,
     task: Io.Future(void) = undefined,
+    reader: Io.Future(bool) = undefined,
+    drained: Io.Event = .unset,
     /// The end of the output, at most `max_kept` bytes.
     kept: std.ArrayList(u8) = .empty,
     /// Every byte of output so far, also those no longer kept.
@@ -169,6 +195,7 @@ const Job = struct {
     /// Where the last read ended, in the count of `total`.
     read_to: u64 = 0,
     status: ?Jobs.Status = null,
+    incomplete: bool = false,
     /// How long the job ran, once it ended.
     ended: ?Io.Duration = null,
     stopping: bool = false,
@@ -186,16 +213,17 @@ const Job = struct {
         self.total += bytes.len;
         self.kept.appendSlice(jobs.gpa, bytes) catch return;
         if (self.kept.items.len > max_kept) {
-            const drop = self.kept.items.len - max_kept;
-            std.mem.copyForwards(u8, self.kept.items, self.kept.items[drop..]);
-            self.kept.shrinkRetainingCapacity(max_kept);
+            @memmove(self.kept.items[0..max_read], self.kept.items[self.kept.items.len - max_read ..]);
+            self.kept.shrinkRetainingCapacity(max_read);
         }
     }
 
-    fn readAll(self: *Job) void {
+    fn readAll(self: *Job) bool {
+        const io = self.jobs.io;
+        defer self.drained.set(io);
         var buffer: [4096]u8 = undefined;
         while (true) {
-            const size = self.output.readStreaming(self.jobs.io, &.{&buffer}) catch return;
+            const size = self.output.readStreaming(io, &.{&buffer}) catch |err| return err == error.EndOfStream;
             self.append(buffer[0..size]);
         }
     }
@@ -203,21 +231,17 @@ const Job = struct {
     fn run(self: *Job) void {
         const io = self.jobs.io;
         var child: std.process.Child = .{ .id = self.pid, .thread_handle = {}, .stdin = null, .stdout = null, .stderr = null, .request_resource_usage_statistics = false };
-        // The output can stay open after the exit, held by a process that the command started.
-        var reading = io.concurrent(readAll, .{self}) catch {
-            self.readAll();
-            return self.finish(child.wait(io));
-        };
         const term = child.wait(io);
         std.posix.kill(-self.pid, .KILL) catch {};
-        reading.await(io);
-        self.finish(term);
+        self.drained.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } }) catch {};
+        const incomplete = !self.reader.cancel(io);
+        self.output.close(io);
+        self.finish(term, incomplete);
     }
 
-    fn finish(self: *Job, term: std.process.Child.WaitError!std.process.Child.Term) void {
+    fn finish(self: *Job, term: std.process.Child.WaitError!std.process.Child.Term, incomplete: bool) void {
         const jobs = self.jobs;
         const io = jobs.io;
-        self.output.close(io);
         var line_buffer: [256]u8 = undefined;
         var listener: ?Jobs.Ended = null;
         const line = line: {
@@ -232,8 +256,12 @@ const Job = struct {
                 else => .{ .exited = 1 },
             } else |_| .{ .exited = 1 };
             self.status = status;
+            self.incomplete = incomplete;
             const seconds = @as(f64, @floatFromInt(self.ended.?.nanoseconds)) / std.time.ns_per_s;
-            break :line describe(&line_buffer, self.id, self.command, status, seconds);
+            const description = describe(&line_buffer, self.id, self.command, status, seconds);
+            if (!incomplete) break :line description;
+            const suffix = std.fmt.bufPrint(line_buffer[description.len..], Jobs.incomplete_note, .{}) catch break :line description;
+            break :line line_buffer[0 .. description.len + suffix.len];
         };
         const ended = listener orelse return;
         ended.send(ended.ctx, self.id, line);
@@ -243,9 +271,70 @@ const Job = struct {
     }
 };
 
+test "job output compacts without losing readable bytes or changing the omitted count" {
+    const testing = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    var job: Job = .{
+        .jobs = &jobs,
+        .id = 1,
+        .command = "",
+        .pid = 0,
+        .output = undefined,
+        .started = Io.Clock.awake.now(testing.io),
+        .call = 0,
+    };
+    defer job.kept.deinit(testing.allocator);
+    // The fixture has no child process or worker for Jobs.deinit.
+    var entries = [_]*Job{&job};
+    jobs.jobs = .initBuffer(&entries);
+    jobs.jobs.items = &entries;
+
+    for ("abcde") |byte| {
+        var chunk: [max_read / 2]u8 = @splat(byte);
+        job.append(&chunk);
+    }
+    try testing.expect(job.kept.items.len <= 2 * max_read);
+    const first = (try jobs.read(arena.allocator(), 1)).?;
+    try testing.expectEqual(3 * max_read / 2, first.omitted);
+    try testing.expectEqual(max_read, first.text.len);
+    try testing.expect(std.mem.allEqual(u8, first.text[0 .. max_read / 2], 'd'));
+    try testing.expect(std.mem.allEqual(u8, first.text[max_read / 2 ..], 'e'));
+
+    job.append("next");
+    const second = (try jobs.read(arena.allocator(), 1)).?;
+    try testing.expectEqual(0, second.omitted);
+    try testing.expectEqualStrings("next", second.text);
+
+    var chunk: [max_read - 2]u8 = @splat('f');
+    job.append("\u{20AC}");
+    job.append(&chunk);
+    const third = (try jobs.read(arena.allocator(), 1)).?;
+    try testing.expectEqual(3, third.omitted);
+    try testing.expectEqualSlices(u8, &chunk, third.text);
+
+    job.append("a\xe2\x82");
+    const head = (try jobs.read(arena.allocator(), 1)).?;
+    try testing.expectEqual(0, head.omitted);
+    try testing.expectEqualStrings("a", head.text);
+    job.append("\xac");
+    try testing.expectEqualStrings("\u{20AC}", (try jobs.read(arena.allocator(), 1)).?.text);
+    job.append("\xe2");
+    job.ended = .zero;
+    try testing.expectEqualStrings("\xe2", (try jobs.read(arena.allocator(), 1)).?.text);
+}
+
+test "a job line cuts a long command between characters" {
+    var buffer: [256]u8 = undefined;
+    const xs: [79]u8 = @splat('x');
+    const line = describe(&buffer, 1, xs ++ "\u{20AC}", .{ .exited = 0 }, 1);
+    try std.testing.expectEqualStrings("job 1 (`" ++ xs ++ "\u{2026}`) ended with exit code 0 after 1.0s", line);
+}
+
 /// One line about how job `id` ended.
 pub fn describe(buffer: []u8, id: u32, command: []const u8, status: Jobs.Status, seconds: f64) []const u8 {
-    const shown = command[0..@min(command.len, 80)];
+    const shown = command[0..content.cut(command, 80)];
     const ellipsis = if (shown.len < command.len) "\u{2026}" else "";
     return switch (status) {
         .exited => |code| std.fmt.bufPrint(buffer, "job {d} (`{s}{s}`) ended with exit code {d} after {d:.1}s", .{ id, shown, ellipsis, code, seconds }),

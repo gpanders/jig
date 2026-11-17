@@ -14,7 +14,7 @@ pub const definition = .{
     \\Run a command with bash, or work with a background job.
     \\
     \\  action=run (default): runs `command`. `cwd` defaults to the working directory and timeout to 120 seconds. Stdin is empty and stdout and stderr are merged. The process group is killed on timeout or on user interrupt. The `description` is shown to the user and describes the command being run at a high level as one short, simple sentence. The result is the last 2000 lines or 50 KB of output, then a status line with the exit code and elapsed time. A non-zero exit code is a normal result, not an error. With `background=true` the command starts as a job and the call returns at once with its number.
-    \\  action=output: returns what `job` wrote since the last output and its current status.
+    \\  action=output: returns what `job` wrote since the last output and its current status. If the output pipe does not close soon after the command exits, the job ends and the result warns that output may be incomplete.
     \\  action=stop: ends `job`.
     ,
     .prompt =
@@ -383,7 +383,10 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     const seconds = @as(f64, @floatFromInt(report.elapsed_ms)) / std.time.ms_per_s;
     var line_buffer: [256]u8 = undefined;
     const line = if (report.status) |ended|
-        try std.fmt.allocPrint(arena, "[{s}]", .{statusLine(&line_buffer, id, ended, seconds)})
+        try std.fmt.allocPrint(arena, "[{s}{s}]", .{
+            statusLine(&line_buffer, id, ended, seconds),
+            if (report.incomplete) Jobs.incomplete_note else "",
+        })
     else
         try std.fmt.allocPrint(arena, "[job {d} is running, elapsed {d:.2}s]", .{ id, seconds });
     const watch = if (ctx.sandbox) |limits| limits.watch else null;
@@ -447,7 +450,15 @@ fn statusLine(buffer: []u8, id: u32, status: Jobs.Status, seconds: f64) []const 
 
 /// A pipe for the output of a command: one for stdout and stderr keeps their
 /// order and keeps all child output off the terminal.
-const Spawned = struct { pid: std.posix.pid_t, output: std.Io.File, call: u64 };
+const Spawned = struct {
+    pid: std.posix.pid_t,
+    output: std.Io.File,
+    call: u64,
+
+    fn child(self: Spawned) std.process.Child {
+        return .{ .id = self.pid, .thread_handle = {}, .stdin = null, .stdout = null, .stderr = null, .request_resource_usage_statistics = false };
+    }
+};
 
 fn spawn(ctx: tools.Context, arena: std.mem.Allocator, command: []const u8, cwd: []const u8) !Spawned {
     const watch = if (ctx.sandbox) |limits| limits.watch else null;
@@ -465,6 +476,8 @@ fn startJob(ctx: tools.Context, arena: std.mem.Allocator, jobs: *Jobs, command: 
     const spawned = try spawn(ctx, arena, command, cwd);
     const id = jobs.adopt(command, spawned.pid, spawned.output, "", std.Io.Clock.awake.now(ctx.io), spawned.call) catch |err| {
         std.posix.kill(-spawned.pid, .KILL) catch {};
+        var child = spawned.child();
+        child.kill(ctx.io);
         spawned.output.close(ctx.io);
         return err;
     };
@@ -481,7 +494,7 @@ fn runCommand(ctx: tools.Context, arena: std.mem.Allocator, command: []const u8,
     // Both go to the jobs when the command moves to the background.
     var handed = false;
     defer if (!handed) stdout.close(ctx.io);
-    var child: std.process.Child = .{ .id = pid, .thread_handle = {}, .stdin = null, .stdout = null, .stderr = null, .request_resource_usage_statistics = false };
+    var child = spawned.child();
     defer if (!handed and child.id != null) {
         child.kill(ctx.io);
     };
@@ -506,16 +519,16 @@ fn runCommand(ctx: tools.Context, arena: std.mem.Allocator, command: []const u8,
     var killed: Killed = .none;
     var graced = false;
     // Canceling a wait loses the child unreaped, so an error kills the group and lets the wait finish.
-    errdefer {
+    errdefer if (!handed and exited == null) {
         std.posix.kill(-pid, .KILL) catch {};
-        if (waiting and exited == null) {
+        if (waiting) {
             while (select.await()) |done| {
                 if (done == .exited) {
                     break;
                 }
             } else |_| {}
         }
-    }
+    };
     try select.concurrent(.output, Tail.fill, .{ &tail, ctx.io, stdout });
     try select.concurrent(.stop, waitForStop, .{ ctx.io, ctx.abort, timeout });
     try select.concurrent(.exited, std.process.Child.wait, .{ &child, ctx.io });
@@ -546,28 +559,39 @@ fn runCommand(ctx: tools.Context, arena: std.mem.Allocator, command: []const u8,
                 killed = .stopped;
                 std.posix.kill(-pid, .KILL) catch {};
             } else if (std.mem.eql(u8, name, "background") and exited == null and ctx.jobs != null) {
-                // The tasks end without a kill, and the jobs wait on the command from here.
-                select.cancelDiscard();
-                waiting = false;
-                const seen = tail.buffer[tail.length -| tools.max_output_bytes..tail.length];
-                const id = try ctx.jobs.?.adopt(command, pid, stdout, seen, start, spawned.call);
-                handed = true;
-                const seconds = @as(f64, @floatFromInt(start.untilNow(ctx.io, .awake).nanoseconds)) / std.time.ns_per_s;
-                const status = try std.fmt.allocPrint(arena, "[moved to the background as job {d} after {d:.2}s; read more with action output and job {d}]", .{ id, seconds, id });
-                return .{ .text = try shape(arena, seen, tail.total, status), .job = .{ .id = id, .state = .started } };
+                break;
             } else {
                 try select.concurrent(.action, nextAction, .{ ctx.actions.?, ctx.io });
             }
         },
     };
-    select.cancelDiscard();
+    // A wait that won the race with the background action already reaped the child.
+    while (select.cancel()) |pending| switch (pending) {
+        .exited => |result| if (result != error.Canceled) {
+            exited = result;
+        },
+        .output => |result| if (result != error.Canceled) {
+            read = result;
+        },
+        else => {},
+    };
+    waiting = false;
+    const elapsed_ns: u64 = @intCast(start.untilNow(ctx.io, .awake).nanoseconds);
+    const seconds = @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_s;
+    if (exited == null) {
+        child = spawned.child();
+        const seen = tail.buffer[tail.length -| tools.max_output_bytes..tail.length];
+        const id = try ctx.jobs.?.adopt(command, pid, stdout, seen, start, spawned.call);
+        handed = true;
+        const status = try std.fmt.allocPrint(arena, "[moved to the background as job {d} after {d:.2}s; read more with action output and job {d}]", .{ id, seconds, id });
+        const held = tools.content.partialEnd(seen);
+        return .{ .text = try shape(arena, seen[0 .. seen.len - held], tail.total - held, status), .job = .{ .id = id, .state = .started } };
+    }
     const term = try exited.?;
     if (read) |result| {
         try result;
     }
 
-    const elapsed_ns: u64 = @intCast(start.untilNow(ctx.io, .awake).nanoseconds);
-    const seconds = @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_s;
     const code: u32 = switch (term) {
         .exited => |value| value,
         .signal => |signal| 128 + @as(u32, @intCast(@backingInt(signal))),
@@ -577,7 +601,7 @@ fn runCommand(ctx: tools.Context, arena: std.mem.Allocator, command: []const u8,
         .aborted => try std.fmt.allocPrint(arena, "[aborted by user, elapsed {d:.2}s]", .{seconds}),
         .stopped => try std.fmt.allocPrint(arena, "[stopped by user, elapsed {d:.2}s]", .{seconds}),
         .timed_out => try std.fmt.allocPrint(arena, "[timed out after {d}s, killed, elapsed {d:.2}s]", .{ timeout_seconds, seconds }),
-        .none => try std.fmt.allocPrint(arena, "[exit code {d}, elapsed {d:.2}s]", .{ code, seconds }),
+        .none => try std.fmt.allocPrint(arena, "[exit code {d}, elapsed {d:.2}s{s}]", .{ code, seconds, if (read == null) Jobs.incomplete_note else "" }),
     };
     const watch = if (ctx.sandbox) |limits| limits.watch else null;
     const denied = if (watch) |found| try found.take(arena, spawned.call) else &.{};
@@ -665,6 +689,7 @@ test "bash returns soon after the command exits while a background job keeps the
     const wall: f64 = @as(f64, @floatFromInt(started.untilNow(testing.io, .awake).nanoseconds)) / std.time.ns_per_s;
 
     try testing.expectStringStartsWith(result.text, "started\n[exit code 0, elapsed ");
+    try testing.expectStringEndsWith(result.text, "; output may be incomplete]");
     try testing.expect(wall < 2.0);
 }
 
@@ -1079,9 +1104,93 @@ test "a command started in the background returns at once with its job, and outp
     try testing.expect(!first.is_error);
     try testing.expect(std.mem.startsWith(u8, first.text, "one\ntwo\n"));
     try testing.expect(std.mem.indexOf(u8, first.text, "[job 1 ended with exit code 0") != null);
+    try testing.expect(std.mem.indexOf(u8, first.text, "output may be incomplete") == null);
     const again = dir.call("bash", .{ .action = "output", .job = 1 });
     try testing.expect(std.mem.startsWith(u8, again.text, "[job 1 ended with exit code 0"));
     try testing.expectEqualStrings("output of job 1", try tools.content.plain(dir.arena(), (try Registry.builtin.renderCall(dir.arena(), .{}, "bash", "{\"action\":\"output\",\"job\":1}")).summary));
+}
+
+test "failed job startup reaps the command without publishing a job" {
+    const Reap = struct {
+        threadlocal var pid: ?std.posix.pid_t = null;
+
+        fn kill(userdata: ?*anyopaque, child: *std.process.Child) void {
+            pid = child.id;
+            testing.io.vtable.childKill(userdata, child);
+        }
+    };
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    var vtable = testing.io.vtable.*;
+    vtable.childKill = Reap.kill;
+    var ctx = dir.context();
+    ctx.io.vtable = &vtable;
+    var buffer: [1]u8 = undefined;
+    var actions: tools.Actions = .init(&buffer);
+    ctx.actions = &actions;
+
+    for ([_]std.Io.Limit{ .nothing, .limited(1) }) |limit| {
+        var threaded: std.Io.Threaded = .init(testing.allocator, .{ .concurrent_limit = limit });
+        defer threaded.deinit();
+        var jobs: Jobs = .init(testing.allocator, threaded.io());
+        defer jobs.deinit();
+        ctx.jobs = &jobs;
+        for ([_]bool{ false, true }) |move| {
+            Reap.pid = null;
+            if (move) try actions.putOne(ctx.io, actionIndex("background"));
+            const result = if (move)
+                runCommand(ctx, dir.arena(), "exec sleep 30", dir.root, 60)
+            else
+                startJob(ctx, dir.arena(), &jobs, "exec sleep 30", dir.root);
+            try testing.expectError(error.ConcurrencyUnavailable, result);
+            try testing.expect(!jobs.exists(1));
+            var status: c_int = undefined;
+            const pid = Reap.pid orelse return error.ChildNotReaped;
+            try testing.expectEqual(std.posix.E.CHILD, std.posix.errno(std.c.waitpid(pid, &status, std.c.W.NOHANG)));
+        }
+    }
+}
+
+test "a job finishes when its leader exits but another writer holds the pipe open" {
+    const Heard = struct {
+        done: std.Io.Event = .unset,
+        incomplete: bool = false,
+
+        fn send(ctx: *anyopaque, _: u32, text: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.incomplete = std.mem.indexOf(u8, text, "output may be incomplete") != null;
+            self.done.set(testing.io);
+        }
+    };
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    var heard: Heard = .{};
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    dir.jobs = &jobs;
+    jobs.listen(.{ .ctx = &heard, .send = Heard.send });
+
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    const output: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
+    const writer: std.Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
+    defer writer.close(testing.io);
+    var handed = false;
+    defer if (!handed) output.close(testing.io);
+    var child = try std.process.spawn(testing.io, .{
+        .argv = &.{ "/bin/sh", "-c", "echo one" },
+        .pgid = 0,
+        .stdout = .{ .file = writer },
+    });
+    defer if (!handed) child.kill(testing.io);
+    const id = try jobs.adopt("echo one", child.id.?, output, "", std.Io.Clock.awake.now(testing.io), 0);
+    handed = true;
+
+    try heard.done.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+    try testing.expect(heard.incomplete);
+    try testing.expectEqual(0, jobs.running());
+    const result = dir.call("bash", .{ .action = "output", .job = id });
+    try testing.expect(std.mem.startsWith(u8, result.text, "one\n"));
+    try testing.expect(std.mem.indexOf(u8, result.text, "output may be incomplete") != null);
 }
 
 test "stop ends a job, and its output says it was stopped" {
@@ -1119,14 +1228,51 @@ test "the background action moves a running command into a job, with the output 
     var mover = try testing.io.concurrent(actionAfter, .{ &actions, actionIndex("background"), 300 });
     defer mover.await(testing.io);
     const start = std.Io.Clock.awake.now(testing.io);
-    const moved = bash(&dir, "echo a; sleep 1; echo b", 30);
+    const moved = bash(&dir, "printf 'a\\n\\342\\202'; sleep 1; printf '\\254b\\n'", 30);
     try testing.expect(start.untilNow(testing.io, .awake).nanoseconds < 900 * std.time.ns_per_ms);
     try testing.expect(!moved.is_error);
     try testing.expect(std.mem.startsWith(u8, moved.text, "a\n[moved to the background as job 1"));
 
     sleepMs(1500);
     const out = dir.call("bash", .{ .action = "output", .job = 1 });
-    try testing.expect(std.mem.startsWith(u8, out.text, "b\n[job 1 ended with exit code 0"));
+    try testing.expect(std.mem.startsWith(u8, out.text, "\u{20AC}b\n[job 1 ended with exit code 0"));
+}
+
+test "a job reads again the start of a character that the output before it ends with" {
+    const Heard = struct {
+        done: std.Io.Event = .unset,
+
+        fn send(ctx: *anyopaque, _: u32, _: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.done.set(testing.io);
+        }
+    };
+    var heard: Heard = .{};
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    jobs.listen(.{ .ctx = &heard, .send = Heard.send });
+
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    const output: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
+    const writer: std.Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
+    var handed = false;
+    defer if (!handed) output.close(testing.io);
+    try writer.writeStreamingAll(testing.io, "\xacb");
+    var child = std.process.spawn(testing.io, .{ .argv = &.{"/usr/bin/true"}, .pgid = 0 }) catch |err| {
+        writer.close(testing.io);
+        return err;
+    };
+    defer if (!handed) child.kill(testing.io);
+    const id = try jobs.adopt("true", child.id.?, output, "a\xe2\x82", std.Io.Clock.awake.now(testing.io), 0);
+    handed = true;
+    writer.close(testing.io);
+
+    try heard.done.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const report = (try jobs.read(arena.allocator(), id)).?;
+    try testing.expectEqualStrings("\u{20AC}b", report.text);
+    try testing.expectEqual(0, report.omitted);
 }
 
 test "run needs only command, and runs it in the working directory" {

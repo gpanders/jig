@@ -45,6 +45,27 @@ pub fn plain(arena: std.mem.Allocator, content: Content) std.mem.Allocator.Error
     return out.items;
 }
 
+/// The length of the start of a UTF-8 character at the end of `bytes`
+/// that needs more bytes, or 0.
+pub fn partialEnd(bytes: []const u8) usize {
+    var start = bytes.len;
+    while (start > 0 and bytes.len - start < 3) {
+        start -= 1;
+        if (bytes[start] & 0xC0 == 0x80) continue;
+        const len = std.unicode.utf8ByteSequenceLength(bytes[start]) catch return 0;
+        return if (len > bytes.len - start) bytes.len - start else 0;
+    }
+    return 0;
+}
+
+/// `limit`, or less so that `bytes[0..limit]` does not end inside a UTF-8
+/// character that goes on after it.
+pub fn cut(bytes: []const u8, limit: usize) usize {
+    if (limit >= bytes.len) return bytes.len;
+    if (bytes[limit] & 0xC0 != 0x80) return limit;
+    return limit - partialEnd(bytes[0..limit]);
+}
+
 /// Content in one owned text buffer, so it can cross threads and free in one
 /// step. The text is valid UTF-8 and breaks lines with `\n` only. An empty
 /// block draws nothing.
