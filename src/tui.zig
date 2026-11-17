@@ -439,6 +439,10 @@ pub const Tui = struct {
                     self.available = update;
                 },
                 .selection => |selection| try self.select(selection),
+                .models => |list| if (self.session) |*session| {
+                    (protocol.core.Message{ .models = session.models }).deinit(self.gpa);
+                    session.models = list;
+                } else update.deinit(self.gpa),
                 .text_delta,
                 .thinking_delta,
                 .tool_call,
@@ -1542,6 +1546,15 @@ test "ctrl t and ctrl p set the next level and the next model of the session, an
     try testing.expectEqual(sent, harness.sent.requests.items.len);
     try testing.expect(try tui.handle(ctrl('p')));
     try testing.expectEqualStrings("fake/a", last.of(&harness).set_model);
+    try harness.respond(.ok);
+
+    // A new list of models takes the place of the one of the session.
+    const next = try gpa.alloc(protocol.core.Session.Choice, 2);
+    next[0] = .{ .name = try dupe("fake/b") };
+    next[1] = .{ .name = try dupe("fake/c") };
+    try harness.apply(.{ .models = next });
+    try testing.expect(try tui.handle(ctrl('p')));
+    try testing.expectEqualStrings("fake/c", last.of(&harness).set_model);
     try harness.respond(.ok);
 }
 

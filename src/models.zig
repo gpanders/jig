@@ -52,10 +52,16 @@ pub const Entry = struct {
     max_output: u32,
     /// Null when the price is unknown.
     cost: ?Cost = null,
+    /// Stands for a model of a catalog that has not come yet. It cannot
+    /// be selected.
+    pending: bool = false,
+    /// Came from a catalog.
+    remote: bool = false,
 };
 
 /// Where in `list` the model `name` is. `name` is `provider/name`, or the
-/// name alone when only one provider has a model with that name.
+/// name alone when only one provider has a model with that name. Of models
+/// with the same name, one that was given wins over those of catalogs.
 pub fn indexOf(list: []const Entry, name: []const u8) ?usize {
     for (list, 0..) |entry, at| {
         if (name.len == entry.provider.len + 1 + entry.name.len and
@@ -64,12 +70,18 @@ pub fn indexOf(list: []const Entry, name: []const u8) ?usize {
             std.mem.endsWith(u8, name, entry.name)) return at;
     }
     var found: ?usize = null;
+    var given: ?usize = null;
+    var ambiguous = false;
     for (list, 0..) |entry, at| {
         if (!std.mem.eql(u8, entry.name, name)) continue;
-        if (found != null) return null;
+        if (!entry.remote) {
+            if (given != null) return null;
+            given = at;
+        }
+        ambiguous = found != null;
         found = at;
     }
-    return found;
+    return given orelse if (ambiguous) null else found;
 }
 
 /// How many models in `list` have `name` as their name alone.
@@ -82,6 +94,13 @@ pub fn count(list: []const Entry, name: []const u8) usize {
 /// `provider/name`, which names the model among all providers.
 pub fn fullName(gpa: std.mem.Allocator, entry: *const Entry) std.mem.Allocator.Error![]u8 {
     return std.fmt.allocPrint(gpa, "{s}/{s}", .{ entry.provider, entry.name });
+}
+
+/// `provider/name` of each model of `list`, in its order.
+pub fn fullNames(arena: std.mem.Allocator, list: []const Entry) std.mem.Allocator.Error![]const []const u8 {
+    const names = try arena.alloc([]const u8, list.len);
+    for (names, list) |*name, *entry| name.* = try fullName(arena, entry);
+    return names;
 }
 
 /// The level nearest to `level` that the model supports: `level` itself, else
@@ -159,6 +178,27 @@ test "a model is found by provider/name, or by its name alone when one provider 
     try testing.expectEqual(null, indexOf(&list, "vendor/a"));
     try testing.expectEqual(null, indexOf(&list, "gateway/a"));
     try testing.expectEqual(null, indexOf(&list, ""));
+}
+
+test "a name alone that a model of a catalog shares with a given model of another provider is the given model" {
+    const list = [_]Entry{
+        .{ .name = "b", .id = "listed", .provider = "gateway", .remote = true, .max_output = 0 },
+        .{ .name = "b", .id = "given", .provider = "p", .max_output = 0 },
+        .{ .name = "c", .id = "c1", .provider = "gateway", .remote = true, .max_output = 0 },
+        .{ .name = "c", .id = "c2", .provider = "other", .remote = true, .max_output = 0 },
+    };
+    try testing.expectEqual(1, indexOf(&list, "b").?);
+    try testing.expectEqual(0, indexOf(&list, "gateway/b").?);
+    try testing.expectEqual(null, indexOf(&list, "c"));
+}
+
+test "the full names of a list are in its order" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const list = [_]Entry{ .{ .name = "a", .id = "a", .provider = "p", .max_output = 0 }, .{ .name = "b", .id = "b", .provider = "q", .max_output = 0 } };
+    const names = try fullNames(arena_state.allocator(), &list);
+    try testing.expectEqualStrings("p/a", names[0]);
+    try testing.expectEqualStrings("q/b", names[1]);
 }
 
 test "the full name of a model is its provider and its name" {

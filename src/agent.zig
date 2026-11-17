@@ -43,9 +43,13 @@ pub const Agent = struct {
     system_prompt: []const u8,
     registry: *const Registry,
     notices: []const Notice,
+    /// The owner changes it, `full_names` and `selection` together while it
+    /// holds `status_lock`. Other tasks read the three while they hold it.
     models: []const models.Entry,
     /// `provider/name` of each model, which a UI and the session file get.
     full_names: []const []const u8,
+    /// The names of the models that the agent started with, which it frees.
+    own_names: []const []const u8,
     /// The level the user asked for. Only the owner uses it after the start.
     wanted_level: models.Level,
     /// The model and the level of the next request. The owner writes it and
@@ -61,7 +65,7 @@ pub const Agent = struct {
     restart: ?Restart,
     /// The model and the wanted level of the last selection record that this
     /// agent wrote.
-    journaled: ?[2]u16 = null,
+    journaled: ?struct { model: []const u8, wanted: models.Level } = null,
     /// Only the runner uses it.
     history: std.ArrayList(Message) = .empty,
     /// What every request so far used. Only the runner uses it.
@@ -136,6 +140,9 @@ pub const Agent = struct {
         rebound,
         /// The activity that shows may change now.
         tick,
+        /// A new list of models.
+        models: struct { entries: []const models.Entry, full_names: []const []const u8, fallback: []const u8 },
+        catalog: CatalogState,
         /// `trigger` asks for an action by name. The owner owns the name.
         trigger: []const u8,
         /// The owner owns the overlay.
@@ -145,6 +152,13 @@ pub const Agent = struct {
     };
 
     pub const OverlayHandler = overlays.Handler;
+
+    /// Whether a catalog of models downloads that no copy stands in for.
+    pub const CatalogState = union(enum) {
+        idle,
+        /// In percent, when it is known.
+        loading: ?u8,
+    };
 
     const Chore = union(enum) {
         paint,
@@ -234,6 +248,11 @@ pub const Agent = struct {
         return null;
     }
 
+    /// Whether `model` can be selected.
+    fn usable(self: *const Agent, model: *const models.Entry) bool {
+        return !model.pending and self.providerOf(model) != null;
+    }
+
     const Selection = struct {
         /// An index in `models`.
         model: u16,
@@ -298,6 +317,7 @@ pub const Agent = struct {
             .registry = options.registry,
             .models = options.models,
             .full_names = full_names,
+            .own_names = full_names,
             .wanted_level = options.level,
             .selection = .init(Selection.pack(.{
                 .model = @intCast(options.model),
@@ -355,8 +375,18 @@ pub const Agent = struct {
 
     /// The model and the level of the next request. From any task.
     pub fn current(self: *Agent) Current {
+        const now = self.chosen();
+        return .{ .model = now.name, .level = now.selection.level };
+    }
+
+    const Chosen = struct { entry: *const models.Entry, name: []const u8, selection: Selection };
+
+    /// The selection and its model, from any task.
+    fn chosen(self: *Agent) Chosen {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
         const selected: Selection = .unpack(self.selection.load(.acquire));
-        return .{ .model = self.full_names[selected.model], .level = selected.level };
+        return .{ .entry = &self.models[selected.model], .name = self.full_names[selected.model], .selection = selected };
     }
 
     pub const ChooseError = error{ UnknownModel, AmbiguousModel, ProviderUnavailable };
@@ -365,17 +395,36 @@ pub const Agent = struct {
     /// from any task. `current` gives the choice at once, and the UI hears
     /// it. The level is the nearest one that the model supports.
     pub fn choose(self: *Agent, model: ?[]const u8, level: ?models.Level) ChooseError!void {
-        var selected: Selection = .unpack(self.selection.load(.acquire));
-        if (model) |name| {
-            const index = models.indexOf(self.models, name) orelse
-                return if (models.count(self.models, name) > 1) error.AmbiguousModel else error.UnknownModel;
-            if (self.providerOf(&self.models[index]) == null) return error.ProviderUnavailable;
-            selected.model = @intCast(index);
+        {
+            self.status_lock.lockUncancelable(self.io);
+            defer self.status_lock.unlock(self.io);
+            var selected: Selection = .unpack(self.selection.load(.acquire));
+            if (model) |name| {
+                const index = models.indexOf(self.models, name) orelse
+                    return if (models.count(self.models, name) > 1) error.AmbiguousModel else error.UnknownModel;
+                if (self.models[index].pending) return error.UnknownModel;
+                if (self.providerOf(&self.models[index]) == null) return error.ProviderUnavailable;
+                selected.model = @intCast(index);
+            }
+            if (level) |wanted| selected.wanted = wanted;
+            selected.level = models.clamp(&self.models[selected.model], selected.wanted);
+            self.selection.store(selected.pack(), .release);
         }
-        if (level) |wanted| selected.wanted = wanted;
-        selected.level = models.clamp(&self.models[selected.model], selected.wanted);
-        self.selection.store(selected.pack(), .release);
         self.events.putOneUncancelable(self.io, .chosen) catch {};
+    }
+
+    /// Makes `entries` the models that can be selected, from any task. The
+    /// selection keeps its model when `entries` has it, else it becomes
+    /// `fallback`, else the first model that can be used. `full_names` are
+    /// those of `entries`, as `models.fullNames` makes them. All three must
+    /// outlive the agent.
+    pub fn replaceModels(self: *Agent, entries: []const models.Entry, full_names: []const []const u8, fallback: []const u8) void {
+        self.events.putOneUncancelable(self.io, .{ .models = .{ .entries = entries, .full_names = full_names, .fallback = fallback } }) catch {};
+    }
+
+    /// Tells the agent whether a catalog downloads that the user waits for, from any task.
+    pub fn catalogProgress(self: *Agent, state: CatalogState) void {
+        self.events.putOneUncancelable(self.io, .{ .catalog = state }) catch {};
     }
 
     /// Tells the agent that something happened, from any task. The model
@@ -444,7 +493,7 @@ pub const Agent = struct {
             .trigger => |name| self.gpa.free(name),
             .overlay_open => |open| open.overlay.deinit(self.gpa),
             .overlay_update => |overlay| overlay.deinit(self.gpa),
-            .done, .stop, .chosen, .rebound, .tick, .overlay_close => {},
+            .done, .stop, .chosen, .rebound, .tick, .overlay_close, .catalog, .models => {},
         };
         var chores: [1]Chore = undefined;
         while ((self.chores.getUncancelable(self.io, &chores, 0) catch 0) == 1) switch (chores[0]) {
@@ -471,8 +520,7 @@ pub const Agent = struct {
         for (self.history.items) |message| message.deinit(self.gpa);
         self.history.deinit(self.gpa);
         self.gpa.free(self.providers);
-        for (self.full_names) |name| self.gpa.free(name);
-        self.gpa.free(self.full_names);
+        freeNames(self.gpa, self.own_names);
         self.confirms.deinit(self.gpa);
         self.gpa.destroy(self);
     }
@@ -609,15 +657,12 @@ pub const Agent = struct {
     }
 
     /// The models that can be selected, in order, for the picker.
-    fn selectableModels(self: *Agent, buffer: []u16) []u16 {
-        var count: usize = 0;
+    fn selectableModels(self: *Agent, arena: std.mem.Allocator) std.mem.Allocator.Error![]const usize {
+        var list: std.ArrayList(usize) = .empty;
         for (self.models, 0..) |*entry, index| {
-            if (count == buffer.len) break;
-            if (self.providerOf(entry) == null) continue;
-            buffer[count] = @intCast(index);
-            count += 1;
+            if (self.usable(entry)) try list.append(arena, index);
         }
-        return buffer[0..count];
+        return list.items;
     }
 
     fn pickerHandler(self: *Agent) OverlayHandler {
@@ -628,11 +673,17 @@ pub const Agent = struct {
         const self: *Agent = @ptrCast(@alignCast(ctx));
         if (event.kind != .submit) return;
         self.closeOverlay(event.id);
-        var buffer: [256]u16 = undefined;
-        const selectable = self.selectableModels(&buffer);
-        const index = event.index orelse return;
-        if (index >= selectable.len) return;
-        self.choose(self.full_names[selectable[index]], null) catch {};
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const name = name: {
+            self.status_lock.lockUncancelable(self.io);
+            defer self.status_lock.unlock(self.io);
+            const selectable = self.selectableModels(arena_state.allocator()) catch return;
+            const index = event.index orelse return;
+            if (index >= selectable.len) return;
+            break :name self.full_names[selectable[index]];
+        };
+        self.choose(name, null) catch {};
     }
 
     /// Opens the dialog that picks the model, with the one that is selected now.
@@ -640,8 +691,7 @@ pub const Agent = struct {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var buffer: [256]u16 = undefined;
-        const selectable = self.selectableModels(&buffer);
+        const selectable = try self.selectableModels(arena);
         const now: Selection = .unpack(self.selection.load(.acquire));
         const items = try arena.alloc(overlays.Item, selectable.len);
         var selected: u32 = 0;
@@ -678,10 +728,10 @@ pub const Agent = struct {
     }
 
     fn paint(self: *Agent, arena: std.mem.Allocator) std.mem.Allocator.Error!void {
-        const selected: Selection = .unpack(self.selection.load(.acquire));
+        const now = self.chosen();
         var status: widgets.Status = .init(
-            self.full_names[selected.model],
-            if (models.reasons(&self.models[selected.model])) selected.level else null,
+            now.name,
+            if (models.reasons(now.entry)) now.selection.level else null,
             self.cwd,
             self.lastUsage(),
         );
@@ -810,12 +860,28 @@ pub const Agent = struct {
 
             _ = try self.takeWakes();
             // A change of the selection applies from the next request.
-            const selection: Selection = .unpack(self.selection.load(.acquire));
-            const model = &self.models[selection.model];
-            const used = [2]u16{ selection.model, @backingInt(selection.wanted) };
-            if (self.journal) |journal| if (self.journaled == null or !std.mem.eql(u16, &used, &self.journaled.?)) {
-                self.journaled = used;
-                self.keep(journal.selection(self.full_names[selection.model], selection.wanted));
+            var now = self.chosen();
+            if (now.entry.pending) {
+                const wanted = now.name;
+                while (now.entry.pending) {
+                    if (self.abort.isSet()) {
+                        self.sendNotice(.interrupted, "interrupted");
+                        return;
+                    }
+                    std.Io.sleep(self.io, .fromMilliseconds(20), .awake) catch return;
+                    now = self.chosen();
+                }
+                if (!std.mem.eql(u8, now.name, wanted)) {
+                    var buffer: [256]u8 = undefined;
+                    self.sendNotice(.err, std.fmt.bufPrint(&buffer, "the prompt did not run: the model {s} is not available", .{wanted}) catch "the prompt did not run: its model is not available");
+                    return;
+                }
+            }
+            const selection = now.selection;
+            const model = now.entry;
+            if (self.journal) |journal| if (self.journaled == null or !std.mem.eql(u8, now.name, self.journaled.?.model) or selection.wanted != self.journaled.?.wanted) {
+                self.journaled = .{ .model = now.name, .wanted = selection.wanted };
+                self.keep(journal.selection(now.name, selection.wanted));
             };
             var stream: Stream = .{ .agent = self };
             defer stream.deinit();
@@ -838,7 +904,7 @@ pub const Agent = struct {
             );
             // A request that failed or was interrupted was billed too.
             if (stream.usage) |usage| {
-                self.recordUsage(selection.model, usage);
+                self.recordUsage(model, now.name, usage);
             }
             const finish = reply catch |err| {
                 if (self.abort.isSet()) {
@@ -871,7 +937,7 @@ pub const Agent = struct {
                 const calls = try stream.calls.toOwnedSlice(self.gpa);
                 const answer: provider.Assistant = .{ .text = text, .thinking = thinking, .tool_calls = calls };
                 self.history.appendAssumeCapacity(.{ .assistant = answer });
-                if (self.journal) |journal| self.keep(journal.assistant(self.full_names[selection.model], answer));
+                if (self.journal) |journal| self.keep(journal.assistant(now.name, answer));
                 break :calls calls;
             };
 
@@ -952,10 +1018,9 @@ pub const Agent = struct {
     }
 
     /// Adds the usage of one request to the session and tells the UI.
-    fn recordUsage(self: *Agent, index: usize, usage: provider.Usage) void {
-        const model = &self.models[index];
+    fn recordUsage(self: *Agent, model: *const models.Entry, name: []const u8, usage: provider.Usage) void {
         const request_cost: ?f64 = if (model.cost) |prices| models.cost(prices, usage) else null;
-        if (self.journal) |journal| self.keep(journal.usage(self.full_names[index], usage));
+        if (self.journal) |journal| self.keep(journal.usage(name, usage));
         self.session.add(usage);
         self.session_cost = if (self.session_cost != null and request_cost != null) self.session_cost.? + request_cost.? else null;
         self.send(.{ .usage = .{
@@ -1036,6 +1101,11 @@ fn copyActions(gpa: std.mem.Allocator, list: []const actions.Available) std.mem.
     return copy;
 }
 
+fn freeNames(gpa: std.mem.Allocator, names: []const []const u8) void {
+    for (names) |name| gpa.free(name);
+    gpa.free(names);
+}
+
 fn freeActions(gpa: std.mem.Allocator, list: []const actions.Available) void {
     for (list) |action| {
         gpa.free(action.name);
@@ -1066,11 +1136,16 @@ const Owner = struct {
     waiting_for_user: bool = false,
     /// The events that wait for the next prompt of the user.
     held: std.ArrayList(provider.Event) = .empty,
+    /// The notices that came while no UI was attached, for the next one.
+    unseen: std.ArrayList(Notice) = .empty,
     display: widgets.ActivityDisplay = .{},
+    catalog: Agent.CatalogState = .idle,
     /// Sends `tick` when the activity that shows may change.
     timer: ?std.Io.Future(void) = null,
 
     const OpenOverlay = struct { id: u32, handler: Agent.OverlayHandler };
+
+    const max_unseen = 16;
 
     const RunningCall = struct {
         id: []const u8,
@@ -1112,6 +1187,11 @@ const Owner = struct {
                     agent.repaint();
                 },
                 .tick => self.showActivity(),
+                .models => |list| self.replaceModels(list.entries, list.full_names, list.fallback),
+                .catalog => |state| {
+                    self.catalog = state;
+                    self.showActivity();
+                },
                 .trigger => |name| {
                     defer agent.gpa.free(name);
                     _ = self.runAction(name);
@@ -1134,12 +1214,17 @@ const Owner = struct {
         if (self.timer) |*timer| timer.cancel(agent.io);
         for (self.held.items) |event| event.deinit(agent.gpa);
         self.held.deinit(agent.gpa);
+        for (self.unseen.items) |notice| agent.gpa.free(notice.text);
+        self.unseen.deinit(agent.gpa);
     }
 
     /// Shows what the core does now, after the delays of `ActivityDisplay`.
     fn showActivity(self: *Owner) void {
         const agent = self.agent;
-        const wanted: ?widgets.Activity = if (self.running) .{ .text = "Working" } else null;
+        const wanted: ?widgets.Activity = switch (self.catalog) {
+            .loading => |progress| .{ .text = "Downloading model catalog", .progress = progress },
+            .idle => if (self.running) .{ .text = "Working" } else null,
+        };
         const now = std.Io.Clock.awake.now(agent.io).toMilliseconds();
         const before = self.display.shown;
         const next = self.display.update(now, wanted);
@@ -1359,6 +1444,8 @@ const Owner = struct {
                     };
                 }
                 for (self.agent.notices) |notice| self.sendNotice(notice.kind, notice.text);
+                for (self.unseen.items) |notice| self.send(.{ .notice = notice });
+                self.unseen.clearRetainingCapacity();
                 self.sendBindings();
                 self.sendActions();
             },
@@ -1370,7 +1457,7 @@ const Owner = struct {
                 }
                 if (self.agent.restart) |restart| {
                     const current = self.selection();
-                    const err = restart.run(restart.ctx, id, self.agent.models[current.model].name, current.wanted);
+                    const err = restart.run(restart.ctx, id, self.agent.full_names[current.model], current.wanted);
                     var buffer: [128]u8 = undefined;
                     self.sendNotice(.err, std.fmt.bufPrint(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
                 }
@@ -1427,7 +1514,54 @@ const Owner = struct {
     }
 
     fn selectable(self: *Owner, index: usize) bool {
-        return self.agent.providerOf(&self.agent.models[index]) != null;
+        return self.agent.usable(&self.agent.models[index]);
+    }
+
+    /// Takes the place of the models with `entries`, as `Agent.replaceModels` says.
+    fn replaceModels(self: *Owner, entries: []const models.Entry, full_names: []const []const u8, fallback: []const u8) void {
+        const agent = self.agent;
+        if (entries.len > std.math.maxInt(u16)) return self.sendNotice(.err, "the new list has too many models");
+        const old_name, const kept, const selected = swap: {
+            agent.status_lock.lockUncancelable(agent.io);
+            defer agent.status_lock.unlock(agent.io);
+            const now = self.selection();
+            const old_name = agent.full_names[now.model];
+            // A model whose catalog has not come yet keeps waiting.
+            const kept = for (full_names, entries, 0..) |name, *entry, at| {
+                if (std.mem.eql(u8, name, old_name)) break if (agent.providerOf(entry) != null) at else null;
+            } else null;
+            const given = if (models.indexOf(entries, fallback)) |at| if (agent.usable(&entries[at])) at else null else null;
+            const index = kept orelse given orelse for (entries, 0..) |*entry, at| {
+                if (agent.usable(entry)) break at;
+            } else break :swap .{ old_name, kept, null };
+            const selected: Agent.Selection = .{ .model = @intCast(index), .level = models.clamp(&entries[index], now.wanted), .wanted = now.wanted };
+            agent.models = entries;
+            agent.full_names = full_names;
+            agent.selection.store(selected.pack(), .release);
+            break :swap .{ old_name, kept, selected };
+        };
+        const now = selected orelse return self.sendNotice(.err, "the new list of models has none that can be used");
+        if (kept == null) {
+            var buffer: [512]u8 = undefined;
+            self.sendNotice(.err, std.fmt.bufPrint(&buffer, "the model {s} is not known any more; using {s}", .{ old_name, full_names[now.model] }) catch "the model is not known any more");
+        }
+        self.closePicker();
+        if (self.choices()) |list| self.send(.{ .models = list }) else |_| {}
+        self.announce(now);
+    }
+
+    /// Closes the picker, whose items are positions in the list of models.
+    fn closePicker(self: *Owner) void {
+        var index: usize = 0;
+        while (index < self.open_overlays.items.len) {
+            const open = self.open_overlays.items[index];
+            if (open.handler.deliver != Agent.pickerEvent) {
+                index += 1;
+                continue;
+            }
+            _ = self.open_overlays.orderedRemove(index);
+            self.send(.{ .overlay_close = open.id });
+        }
     }
 
     /// Selects a model, at the level nearest to the one the user asked for.
@@ -1749,12 +1883,15 @@ const Owner = struct {
         self.send(.{ .response = .{ .id = id, .outcome = .{ .err = .{ .code = code } } } });
     }
 
-    /// Sends a message to the attached UI, or drops it when none is attached.
+    /// Sends a message to the attached UI. Without one, it keeps a few
+    /// notices for the next UI and drops the rest.
     fn send(self: *Owner, message: protocol.core.Message) void {
         if (self.ui) |ui| {
             if (ui.send(message)) {
                 return;
             }
+        } else if (message == .notice and self.unseen.items.len < max_unseen) {
+            if (self.unseen.append(self.agent.gpa, message.notice)) return else |_| {}
         }
         message.deinit(self.agent.gpa);
     }
@@ -2462,7 +2599,8 @@ test "restart of an idle core runs the hook with the id of the request and the s
     try testing.expectEqual(.restart_failed, try harness.ask(.restart));
 
     try testing.expectEqual(id, restart.asked.?);
-    try testing.expectEqualStrings("plain", restart.model);
+    // The full name, because the name alone can be in more than one provider.
+    try testing.expectEqualStrings("fake/plain", restart.model);
     try testing.expectEqual(models.default_level, restart.level.?);
     harness.log.collect();
     const events = harness.log.events.items;
@@ -3436,6 +3574,187 @@ const choices = [_]models.Entry{
         .max_output = 0,
     },
 };
+
+const catalog_models = [_]models.Entry{
+    .{ .name = "a", .id = "a", .provider = "fake", .max_output = 0 },
+    .{ .name = "b", .id = "b", .provider = "fake", .levels = .init(.{ .off = null, .low = null, .medium = null, .high = "high", .max = null }), .max_output = 0 },
+};
+
+/// Gives the agent `entries`, with their names in `arena`, which must
+/// outlive the agent.
+fn replaceWith(arena: std.mem.Allocator, agent: *Agent, entries: []const models.Entry, fallback: []const u8) !void {
+    agent.replaceModels(entries, try models.fullNames(arena, entries), fallback);
+}
+
+/// The names in the last list of models that the UI got.
+fn lastModels(harness: *Harness, arena: std.mem.Allocator) ![]const []const u8 {
+    try harness.log.waitFor(.models, 1);
+    var names: std.ArrayList([]const u8) = .empty;
+    var index = harness.log.events.items.len;
+    while (index > 0) {
+        index -= 1;
+        switch (harness.log.events.items[index]) {
+            .models => |list| {
+                for (list) |choice| try names.append(arena, choice.name);
+                return names.items;
+            },
+            else => {},
+        }
+    }
+    unreachable;
+}
+
+fn noticeTexts(harness: *Harness, arena: std.mem.Allocator) ![]const []const u8 {
+    var texts: std.ArrayList([]const u8) = .empty;
+    for (harness.log.events.items) |event| if (event == .notice) try texts.append(arena, event.notice.text);
+    return texts.items;
+}
+
+test "a new list of models keeps the selection by its full name, and the UI hears the models that it can select" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try harness.initModels(&.{.{ .text = &.{"hi"} }}, &catalog_models, .high);
+    defer harness.deinit();
+    try testing.expectEqual(.ok, try harness.ask(.{ .set_model = try testing.allocator.dupe(u8, "b") }));
+
+    const next = [_]models.Entry{
+        .{ .name = "c", .id = "c", .provider = "fake", .max_output = 0 },
+        .{ .name = "later", .id = "later", .provider = "fake", .pending = true, .max_output = 0 },
+        catalog_models[0],
+        catalog_models[1],
+    };
+    try replaceWith(arena, harness.agent, &next, "fake/a");
+    const names = try lastModels(&harness, arena);
+    try testing.expectEqual(3, names.len);
+    try testing.expectEqualStrings("fake/c", names[0]);
+    try testing.expectEqualStrings("fake/b", names[2]);
+    try testing.expectEqualStrings("fake/b", harness.agent.current().model);
+    try testing.expectEqual(models.Level.high, harness.agent.current().level);
+    try testing.expectError(error.UnknownModel, harness.agent.choose("later", null));
+
+    try harness.run("go");
+    try testing.expectEqualStrings("b", harness.request(0).model);
+}
+
+const late_pending: models.Entry = .{ .name = "late", .id = "late", .provider = "fake", .pending = true, .max_output = 0 };
+const late_came: models.Entry = .{ .name = "late", .id = "vendor/late", .provider = "fake", .max_output = 0 };
+
+test "a prompt for a model that is still to come waits for it, also through a list where it still waits, and runs with it once it came" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const waiting = [_]models.Entry{ catalog_models[0], late_pending };
+    var options = testOptions(&.{});
+    options.models = &waiting;
+    options.model = 1;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{.{ .text = &.{"hi"} }}, options);
+    defer harness.deinit();
+
+    try harness.submit("go");
+    // Another catalog came first.
+    const other = [_]models.Entry{ catalog_models[0], catalog_models[1], late_pending };
+    try replaceWith(arena, harness.agent, &other, "fake/a");
+    _ = try lastModels(&harness, arena);
+    try testing.io.sleep(.fromMilliseconds(100), .awake);
+    harness.log.collect();
+    try testing.expectEqual(0, harness.log.count(.agent_end));
+    try testing.expectEqualStrings("fake/late", harness.agent.current().model);
+
+    const came = [_]models.Entry{ catalog_models[0], catalog_models[1], late_came };
+    try replaceWith(arena, harness.agent, &came, "fake/a");
+    try harness.log.waitFor(.agent_end, 1);
+    try testing.expectEqualStrings("vendor/late", harness.request(0).id);
+    try testing.expectEqual(0, (try noticeTexts(&harness, arena)).len);
+}
+
+test "a prompt for a model that did not come ends with a notice, and the default model is selected" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const waiting = [_]models.Entry{ catalog_models[0], late_pending };
+    var options = testOptions(&.{});
+    options.models = &waiting;
+    options.model = 1;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{.{ .text = &.{"hi"} }}, options);
+    defer harness.deinit();
+
+    try harness.submit("go");
+    try replaceWith(arena, harness.agent, catalog_models[0..1], "fake/a");
+    try harness.log.waitFor(.agent_end, 1);
+    const texts = try noticeTexts(&harness, arena);
+    try testing.expectEqual(2, texts.len);
+    try testing.expectEqualStrings("the model fake/late is not known any more; using fake/a", texts[0]);
+    try testing.expectEqualStrings("the prompt did not run: the model fake/late is not available", texts[1]);
+    try testing.expectEqual(0, harness.script.requests.items.len);
+    try testing.expectEqualStrings("fake/a", harness.agent.current().model);
+}
+
+test "a new list of models closes the open picker, whose positions are of the old list" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try harness.initModels(&.{}, &catalog_models, .high);
+    defer harness.deinit();
+    try testing.expectEqual(.ok, try harness.ask(.pick_model));
+    try harness.log.waitFor(.overlay_open, 1);
+    const id = for (harness.log.events.items) |event| {
+        if (event == .overlay_open) break event.overlay_open.id;
+    } else unreachable;
+
+    const next = [_]models.Entry{ .{ .name = "c", .id = "c", .provider = "fake", .max_output = 0 }, catalog_models[0], catalog_models[1] };
+    try replaceWith(arena, harness.agent, &next, "fake/a");
+    try harness.log.waitFor(.overlay_close, 1);
+    for (harness.log.events.items) |event| if (event == .overlay_close) try testing.expectEqual(id, event.overlay_close);
+    try testing.expectEqual(.unknown_action, try harness.ask(.{ .overlay_event = .{ .id = id, .kind = .submit, .index = 0 } }));
+}
+
+test "notices that come while no UI is attached reach the next UI that attaches" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const waiting = [_]models.Entry{ catalog_models[0], late_pending };
+    var options = testOptions(&.{});
+    options.models = &waiting;
+    options.model = 1;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{}, options);
+    defer harness.deinit();
+    try harness.send(.{ .detach = harness.log.sink() });
+    try harness.log.waitFor(.response, 1);
+    const notify = harness.agent.notifier();
+    notify.send(notify.ctx, .err, "the catalog could not be fetched");
+    try replaceWith(arena, harness.agent, catalog_models[0..1], "fake/a");
+    // The notices are on their way before the next UI asks.
+    try testing.io.sleep(.fromMilliseconds(50), .awake);
+
+    var next: EventLog = .{ .skip = helpers.isState };
+    defer next.deinit();
+    try harness.send(.{ .attach = .{ .sink = next.sink() } });
+    try next.waitFor(.notice, 2);
+    var texts: std.ArrayList([]const u8) = .empty;
+    for (next.events.items) |event| if (event == .notice) try texts.append(arena, event.notice.text);
+    try testing.expectEqualStrings("the catalog could not be fetched", texts.items[0]);
+    try testing.expectEqualStrings("the model fake/late is not known any more; using fake/a", texts.items[1]);
+}
+
+test "the editor shows that a catalog downloads" {
+    var options = testOptions(&.{});
+    options.widgets = .{ .footerFn = noFooter, .editorFn = statusEditor };
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{}, options);
+    defer harness.deinit();
+    harness.log.skip = null;
+
+    harness.agent.catalogProgress(.{ .loading = 40 });
+    try expectWidget(&harness.log, widgets.editor, "Downloading model catalog");
+    harness.agent.catalogProgress(.idle);
+    try expectWidget(&harness.log, widgets.editor, "idle");
+}
 
 fn expectSelection(harness: *Harness, model: []const u8, level: ?models.Level) !void {
     const selected = harness.selection().?;

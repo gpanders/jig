@@ -40,6 +40,8 @@ pub const Scripted = struct {
         messages: []const provider.Message,
         tools: []const []const u8,
         model: []const u8,
+        /// The name the provider knows the model by.
+        id: []const u8,
         level: @import("models.zig").Level,
     };
 
@@ -104,6 +106,7 @@ pub const Scripted = struct {
             .messages = messages,
             .tools = names,
             .model = try arena.dupe(u8, request.model.name),
+            .id = try arena.dupe(u8, request.model.id),
             .level = request.level,
         });
     }

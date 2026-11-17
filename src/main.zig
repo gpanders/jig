@@ -8,6 +8,7 @@ const overlays = @import("ui/overlay.zig");
 const Child = @import("child.zig").Child;
 const auth = @import("auth.zig");
 const config = @import("config.zig");
+const catalog = @import("catalog.zig");
 const extension = @import("extension.zig");
 const models = @import("models.zig");
 const protocol = @import("protocol.zig");
@@ -256,6 +257,34 @@ pub fn startModel(loaded: *const config.Config, entries: []const models.Entry, n
     return index;
 }
 
+/// A model that stands for `name` until the catalog of its provider comes:
+/// `provider/name` of a provider in `waiting`, or a name alone when one
+/// provider waits. Null when the config has the model, or no usable
+/// provider waits for it.
+pub fn pendingModel(loaded: *const config.Config, waiting: []const []const u8, name: []const u8) ?models.Entry {
+    if (models.indexOf(loaded.models, name) != null) return null;
+    const max_output = (config.Model{ .name = "", .id = "" }).max_output;
+    for (loaded.unavailable) |provider| if (prefixed(name, provider.name)) return null;
+    for (loaded.providers) |provider| if (prefixed(name, provider.name)) {
+        for (waiting) |candidate| if (std.mem.eql(u8, candidate, provider.name)) {
+            const rest = name[provider.name.len + 1 ..];
+            return .{ .name = rest, .id = rest, .provider = provider.name, .pending = true, .max_output = max_output };
+        };
+        return null;
+    };
+    var found: ?[]const u8 = null;
+    for (waiting) |provider| {
+        if (loaded.provider(provider) == null) continue;
+        if (found != null) return null;
+        found = provider;
+    }
+    return .{ .name = name, .id = name, .provider = found orelse return null, .pending = true, .max_output = max_output };
+}
+
+fn prefixed(name: []const u8, provider: []const u8) bool {
+    return name.len > provider.len + 1 and std.mem.startsWith(u8, name, provider) and name[provider.len] == '/';
+}
+
 /// Says why the model `name` cannot start a session.
 fn explainStart(arena: std.mem.Allocator, loaded: *const config.Config, entries: []const models.Entry, name: []const u8, err: StartError) ![]const u8 {
     switch (err) {
@@ -462,13 +491,17 @@ pub fn main(init: std.process.Init) !void {
     const registry = builder.registry();
 
     const known = try credentialsFor(io, arena, init.environ_map, settings.auth);
+    var notices: std.ArrayList(protocol.core.Notice) = .empty;
+    var catalogs: Catalogs = undefined;
+    try catalogs.init(gpa, io, arena, init.environ_map, host, &settings, known.credentials, &notices);
+    defer catalogs.deinit();
     var loaded = try config.build(arena, .{
-        .providers = settings.providers,
+        .providers = catalogs.merged,
         .credentials = known.credentials,
         .model = settings.model,
         .level = settings.thinking,
     }, init.environ_map);
-    var notices: std.ArrayList(protocol.core.Notice) = .empty;
+    catalogs.loaded = &loaded;
     if (known.notice) |text| try notices.append(arena, .{ .kind = .err, .text = text });
     if (host) |lua_host| for (lua_host.notices.items) |notice| {
         try notices.append(arena, .{ .kind = switch (notice.level) {
@@ -513,6 +546,7 @@ pub fn main(init: std.process.Init) !void {
     if (earlier) |earlier_session| {
         if (earlier_session.selection) |selection| {
             level = selection.level;
+            if (flags.model == null) try catalogs.addPending(arena, &loaded, selection.model);
             if (models.indexOf(loaded.models, selection.model) != null or isFake(selection.model)) {
                 name = try arena.dupe(u8, selection.model);
             } else {
@@ -524,7 +558,9 @@ pub fn main(init: std.process.Init) !void {
     }
     name = flags.model orelse name;
     level = flags.level orelse level;
+    try catalogs.addPending(arena, &loaded, name);
     const entries = try entriesFor(arena, &loaded, name);
+    catalogs.fake = entries.len > loaded.models.len;
     const model = startModel(&loaded, entries, name) catch |err| {
         if (earlier) |earlier_session| {
             for (earlier_session.history) |message| message.deinit(gpa);
@@ -590,6 +626,7 @@ pub fn main(init: std.process.Init) !void {
     try runCore(init, .{
         .restart = replacer.hook(),
         .restarted = flags.restarted,
+        .catalogs = if (catalogs.states.len > 0) &catalogs else null,
         .models = entries,
         .model = model,
         .level = level,
@@ -732,10 +769,216 @@ const Replacer = struct {
     }
 };
 
+/// The providers with a catalog: their models from the copy at the start,
+/// and then from the server, while the core runs.
+const Catalogs = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    host: ?*extension.Host,
+    /// As `init.lua` gave them, without the models of their catalogs.
+    given: []const config.ProviderEntry,
+    /// The providers with the models of the copies, for `config.build`.
+    merged: []config.ProviderEntry,
+    credentials: []const config.Credential,
+    model: []const u8,
+    level: models.Level,
+    /// For each entry of `given` with a catalog.
+    states: []State,
+    /// Set before the core starts.
+    loaded: *const config.Config = undefined,
+    /// The models that stand for those that have not come yet.
+    pending: std.ArrayList(models.Entry) = .empty,
+    /// The fake model comes after the others.
+    fake: bool = false,
+    /// Holds each list of models that the agent gets, until the agent ends.
+    /// Only the task that refreshes uses it.
+    kept: std.heap.ArenaAllocator,
+
+    const State = struct {
+        /// An index in `given`.
+        index: usize,
+        /// Null without a place for the copy.
+        path: ?[]const u8,
+        etag: ?[]const u8 = null,
+        /// Null until a copy or the server gave them.
+        remote: ?[]const config.Model = null,
+        /// The models came from a copy at the start.
+        copied: bool = false,
+    };
+
+    const timeout: std.Io.Duration = .fromSeconds(30);
+
+    /// Reads the copy of each catalog. Problems go to `notices`.
+    fn init(self: *Catalogs, gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, host: ?*extension.Host, settings: *const extension.Host.Settings, credentials: []const config.Credential, notices: *std.ArrayList(protocol.core.Notice)) !void {
+        self.* = .{
+            .gpa = gpa,
+            .io = io,
+            .env = env,
+            .host = host,
+            .given = settings.providers,
+            .merged = try arena.dupe(config.ProviderEntry, settings.providers),
+            .credentials = credentials,
+            .model = settings.model,
+            .level = settings.thinking,
+            .states = &.{},
+            .kept = .init(gpa),
+        };
+        var states: std.ArrayList(State) = .empty;
+        for (self.given, self.merged, 0..) |entry, *merged, index| {
+            const source = entry.catalog orelse continue;
+            if (std.mem.indexOfAny(u8, entry.name, "/\\") != null or std.mem.indexOf(u8, entry.name, "..") != null) {
+                try notices.append(arena, .{ .kind = .err, .text = try std.fmt.allocPrint(arena, "the catalog of {s} is not used: the name of its provider cannot name a file", .{entry.name}) });
+                continue;
+            }
+            var state: State = .{ .index = index, .path = catalog.cachePath(arena, env, entry.name) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.NoHome => null,
+            } };
+            if (state.path) |path| if (try catalog.load(io, arena, path)) |cached| {
+                var reason: []const u8 = "";
+                if (self.parse(arena, source.parse, cached.body, &reason)) |parsed| {
+                    if (parsed.cut) try notices.append(arena, .{ .kind = .err, .text = try cutText(arena, entry.name) });
+                    state.remote = parsed.list;
+                    state.etag = cached.etag;
+                    state.copied = true;
+                    merged.models = try catalog.merge(arena, entry.models, parsed.list);
+                } else |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Invalid => try notices.append(arena, .{ .kind = .err, .text = try std.fmt.allocPrint(arena, "the copy of the catalog of {s} cannot be read: {s}", .{ entry.name, reason }) }),
+                }
+            };
+            try states.append(arena, state);
+        }
+        self.states = states.items;
+    }
+
+    fn deinit(self: *Catalogs) void {
+        self.kept.deinit();
+    }
+
+    /// The names of the providers whose catalog has no copy.
+    fn waiting(self: *const Catalogs, arena: std.mem.Allocator) ![]const []const u8 {
+        var names: std.ArrayList([]const u8) = .empty;
+        for (self.states) |state| if (state.remote == null) try names.append(arena, self.given[state.index].name);
+        return names.items;
+    }
+
+    /// Adds a model that stands for `name` to `loaded` when the catalog of
+    /// its provider has not come yet.
+    fn addPending(self: *Catalogs, arena: std.mem.Allocator, loaded: *config.Config, name: []const u8) !void {
+        const entry = pendingModel(loaded, try self.waiting(arena), name) orelse return;
+        try self.pending.append(arena, entry);
+        loaded.models = try std.mem.concat(arena, models.Entry, &.{ loaded.models, &.{entry} });
+    }
+
+    /// The models of a catalog, at most `catalog.max_models` of them.
+    const Parsed = struct { list: []const config.Model, cut: bool };
+
+    fn parse(self: *Catalogs, arena: std.mem.Allocator, function: ?i32, body: []const u8, reason: *[]const u8) error{ Invalid, OutOfMemory }!Parsed {
+        const list = if (function != null and self.host != null)
+            try self.host.?.parseCatalog(arena, function.?, body, reason)
+        else
+            try catalog.parseOpenAi(arena, body, reason);
+        return .{ .list = list[0..@min(list.len, catalog.max_models)], .cut = list.len > catalog.max_models };
+    }
+
+    fn cutText(arena: std.mem.Allocator, name: []const u8) ![]const u8 {
+        return std.fmt.allocPrint(arena, "the catalog of {s} has more than {d} models; jig keeps the first {d}", .{ name, catalog.max_models, catalog.max_models });
+    }
+
+    /// Asks each server for its catalog, first those without a copy, and
+    /// gives the agent each new list of models.
+    fn run(self: *Catalogs, core: *agent.Agent) void {
+        var client: std.http.Client = .{ .allocator = self.gpa, .io = self.io };
+        defer client.deinit();
+        for ([_]bool{ false, true }) |copied| for (self.states) |*state| {
+            if (state.copied != copied) continue;
+            self.refresh(core, &client, state) catch |err| switch (err) {
+                error.Canceled => return,
+                error.OutOfMemory => return self.abandon(core, "out of memory"),
+            };
+        };
+    }
+
+    /// Ends the wait for each catalog that has not come, because none will.
+    fn abandon(self: *Catalogs, core: *agent.Agent, reason: []const u8) void {
+        const notify = core.notifier();
+        var buffer: [256]u8 = undefined;
+        for (self.pending.items) |entry| {
+            notify.send(notify.ctx, .err, std.fmt.bufPrint(&buffer, "the catalog of {s} could not be fetched: {s}; it has no models yet", .{ entry.provider, reason }) catch "a catalog could not be fetched");
+        }
+        self.give(core, null) catch {};
+    }
+
+    fn refresh(self: *Catalogs, core: *agent.Agent, client: *std.http.Client, state: *State) error{ OutOfMemory, Canceled }!void {
+        const name = self.given[state.index].name;
+        const request = (self.loaded.provider(name) orelse return).catalog.?;
+        var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch_state.deinit();
+        const scratch = scratch_state.allocator();
+        const notify = core.notifier();
+        const first = state.remote == null;
+        const after = if (first) "it has no models yet" else "using the copy";
+        if (first) core.catalogProgress(.{ .loading = null });
+        defer if (first) core.catalogProgress(.idle);
+
+        var reason: []const u8 = "";
+        const fetched = catalog.fetch(self.io, client, scratch, request, state.etag, if (first) .{ .ctx = core, .report = report } else null, timeout, &reason) catch |err| switch (err) {
+            error.Failed => {
+                notify.send(notify.ctx, .err, try std.fmt.allocPrint(scratch, "the catalog of {s} could not be fetched: {s}; {s}", .{ name, reason, after }));
+                return if (first) self.give(core, name) else {};
+            },
+            else => |e| return e,
+        };
+        const got = switch (fetched) {
+            .not_modified => return,
+            .new => |got| got,
+        };
+        const parsed = self.parse(self.kept.allocator(), request.parse, got.body, &reason) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Invalid => {
+                notify.send(notify.ctx, .err, try std.fmt.allocPrint(scratch, "the catalog of {s} cannot be read: {s}; {s}", .{ name, reason, after }));
+                return if (first) self.give(core, name) else {};
+            },
+        };
+        if (parsed.cut) notify.send(notify.ctx, .err, try cutText(scratch, name));
+        state.remote = parsed.list;
+        if (state.path) |path| catalog.save(self.io, scratch, path, got) catch |err| {
+            notify.send(notify.ctx, .err, try std.fmt.allocPrint(scratch, "cannot keep a copy of the catalog of {s}: {t}", .{ name, err }));
+        };
+        try self.give(core, name);
+    }
+
+    fn report(ctx: *anyopaque, percent: u8) void {
+        const core: *agent.Agent = @ptrCast(@alignCast(ctx));
+        core.catalogProgress(.{ .loading = percent });
+    }
+
+    /// Gives the agent the models of all catalogs so far. The catalog of
+    /// `done` waits no more, and none does when it is null.
+    fn give(self: *Catalogs, core: *agent.Agent, done: ?[]const u8) error{OutOfMemory}!void {
+        const arena = self.kept.allocator();
+        var index: usize = 0;
+        while (index < self.pending.items.len) {
+            if (done == null or std.mem.eql(u8, self.pending.items[index].provider, done.?)) _ = self.pending.orderedRemove(index) else index += 1;
+        }
+        const entries = try arena.dupe(config.ProviderEntry, self.given);
+        for (self.states) |state| if (state.remote) |list| {
+            entries[state.index].models = try catalog.merge(arena, self.given[state.index].models, list);
+        };
+        const built = try config.build(arena, .{ .providers = entries, .credentials = self.credentials, .model = self.model, .level = self.level }, self.env);
+        const list = try std.mem.concat(arena, models.Entry, &.{ built.models, self.pending.items, if (self.fake) &.{fake_model} else &.{} });
+        core.replaceModels(list, try models.fullNames(arena, list), self.model);
+    }
+};
+
 /// What a core starts with.
 const Core = struct {
     restart: agent.Agent.Restart,
     restarted: ?protocol.RequestId,
+    /// Refreshes the models while the core runs.
+    catalogs: ?*Catalogs = null,
     models: []const models.Entry,
     model: usize,
     level: models.Level,
@@ -810,6 +1053,11 @@ fn runCore(init: std.process.Init, options: Core) !void {
 
     try core.start();
     defer core.stop();
+    var refresh: ?std.Io.Future(void) = if (options.catalogs) |catalogs| io.concurrent(Catalogs.run, .{ catalogs, core }) catch |err| no: {
+        catalogs.abandon(core, @errorName(err));
+        break :no null;
+    } else null;
+    defer if (refresh) |*task| task.cancel(io);
 
     // The UI waits for this before it sends its next request.
     if (options.restarted) |id| {
@@ -877,6 +1125,7 @@ test {
     _ = @import("denials.zig");
     _ = @import("config.zig");
     _ = @import("auth.zig");
+    _ = @import("catalog.zig");
     _ = @import("ui/content.zig");
     _ = @import("editor.zig");
     _ = @import("extension.zig");
@@ -1056,6 +1305,242 @@ test "a model of a provider that lacks a variable is an error that names the var
     try loaded.env.put("CLOUDFLARE_ACCOUNT_ID", "1");
     loaded.config = try config.build(loaded.arena_state.allocator(), .{}, &loaded.env);
     try testing.expectEqualStrings("@cf/moonshotai/kimi-k2.6", try loaded.start("workers-ai/kimi-k2.6"));
+}
+
+test "a model of a catalog that has not come yet stands in for itself, by its full name or by its name when one catalog waits" {
+    var loaded: Loaded = undefined;
+    try loaded.init(&.{}, .{ .providers = &.{
+        .{ .name = "gw", .url = "https://gw.example/", .catalog = .{ .url = "models" } },
+        .{ .name = "other", .url = "https://other.example/", .catalog = .{ .url = "models" }, .models = &.{.{ .name = "known", .id = "k" }} },
+        .{ .name = "away", .url = "https://${AWAY_HOST}/", .catalog = .{ .url = "models" } },
+    } });
+    defer loaded.deinit();
+    const waiting = [_][]const u8{ "gw", "away" };
+    const late = pendingModel(&loaded.config, &waiting, "gw/org/big").?;
+    try testing.expectEqualStrings("org/big", late.name);
+    try testing.expectEqualStrings("org/big", late.id);
+    try testing.expectEqualStrings("gw", late.provider);
+    try testing.expect(late.pending);
+    // The provider that cannot be used does not wait.
+    try testing.expectEqualStrings("gw", pendingModel(&loaded.config, &waiting, "big").?.provider);
+    try testing.expectEqual(null, pendingModel(&loaded.config, &waiting, "away/big"));
+    try testing.expectEqual(null, pendingModel(&loaded.config, &waiting, "other/new"));
+    try testing.expectEqual(null, pendingModel(&loaded.config, &waiting, "known"));
+    try testing.expectEqual(null, pendingModel(&loaded.config, &.{ "gw", "other" }, "big"));
+}
+
+test "the models of a catalog reach the agent while it runs, and their copy stands in for them at the next start" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("XDG_CACHE_HOME", try tmp.dir.realPathFileAlloc(testing.io, ".", arena));
+    const body = "{\"data\":[{\"id\":\"m1\"}]}";
+    var server: catalog.TestServer = undefined;
+    try server.start(std.fmt.comptimePrint("HTTP/1.1 200 OK\r\netag: \"v1\"\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}", .{ body.len, body }));
+    defer server.deinit();
+    const settings: extension.Host.Settings = .{
+        .providers = &.{.{ .name = "mock", .url = server.url(), .catalog = .{ .url = "models" } }},
+        .model = "mock/m1",
+    };
+    var notices: std.ArrayList(protocol.core.Notice) = .empty;
+
+    var catalogs: Catalogs = undefined;
+    try catalogs.init(testing.allocator, testing.io, arena, &env, null, &settings, &.{}, &notices);
+    defer catalogs.deinit();
+    var loaded = try config.build(arena, .{ .providers = catalogs.merged, .model = settings.model }, &env);
+    catalogs.loaded = &loaded;
+    try catalogs.addPending(arena, &loaded, "mock/m1");
+    try testing.expect(loaded.models[0].pending);
+
+    var script: @import("testing.zig").Scripted = .init(&.{});
+    defer script.deinit();
+    const core = try agent.Agent.init(testing.allocator, testing.io, .{
+        .environ = testing.environ,
+        .providers = &.{.{ .name = "mock", .provider = script.asProvider() }},
+        .system_prompt = "",
+        .models = loaded.models,
+        .model = 0,
+        .cwd = "/work",
+    });
+    defer core.deinit();
+    try core.start();
+    catalogs.run(core);
+    try testing.expect(std.mem.startsWith(u8, try server.received(), "GET /v1/models HTTP/1.1\r\n"));
+    var tries: usize = 0;
+    while (core.choose("mock/m1", null)) |_| break else |_| {
+        tries += 1;
+        if (tries == 500) return error.Timeout;
+        try testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
+
+    var again: Catalogs = undefined;
+    try again.init(testing.allocator, testing.io, arena, &env, null, &settings, &.{}, &notices);
+    defer again.deinit();
+    try testing.expectEqualStrings("m1", again.merged[0].models[0].id);
+    try testing.expectEqualStrings("\"v1\"", again.states[0].etag.?);
+    try testing.expectEqual(0, notices.items.len);
+}
+
+/// A refresh of the catalog of the provider `mock` against a local server,
+/// with an agent that waits for `mock/late` when there is no copy.
+const CatalogTest = struct {
+    tmp: std.testing.TmpDir,
+    arena_state: std.heap.ArenaAllocator,
+    env: std.process.Environ.Map,
+    server: catalog.TestServer,
+    settings: extension.Host.Settings,
+    notices: std.ArrayList(protocol.core.Notice) = .empty,
+    catalogs: Catalogs,
+    loaded: config.Config,
+    script: @import("testing.zig").Scripted,
+    log: @import("testing.zig").EventLog(protocol.core.Message),
+    core: *agent.Agent,
+
+    const given = [_]config.Model{.{ .name = "s1", .id = "s1" }};
+
+    /// `copy` is what the cache holds before the start.
+    fn init(self: *CatalogTest, response: []const u8, copy: ?catalog.Cached) !void {
+        self.tmp = testing.tmpDir(.{});
+        self.arena_state = .init(testing.allocator);
+        const arena = self.arena_state.allocator();
+        self.env = .init(testing.allocator);
+        try self.env.put("XDG_CACHE_HOME", try self.tmp.dir.realPathFileAlloc(testing.io, ".", arena));
+        if (copy) |cached| try catalog.save(testing.io, arena, try catalog.cachePath(arena, &self.env, "mock"), cached);
+        try self.server.start(response);
+        self.settings = .{
+            .providers = try arena.dupe(config.ProviderEntry, &.{.{ .name = "mock", .url = self.server.url(), .catalog = .{ .url = "models" }, .models = &given }}),
+            .model = "mock/s1",
+        };
+        self.notices = .empty;
+        try self.catalogs.init(testing.allocator, testing.io, arena, &self.env, null, &self.settings, &.{}, &self.notices);
+        self.loaded = try config.build(arena, .{ .providers = self.catalogs.merged, .model = self.settings.model }, &self.env);
+        self.catalogs.loaded = &self.loaded;
+        const name = if (copy == null) "mock/late" else "mock/s1";
+        try self.catalogs.addPending(arena, &self.loaded, name);
+        self.script = .init(&.{});
+        self.log = .{ .skip = @import("testing.zig").isState };
+        self.core = try agent.Agent.init(testing.allocator, testing.io, .{
+            .environ = testing.environ,
+            .providers = &.{.{ .name = "mock", .provider = self.script.asProvider() }},
+            .system_prompt = "",
+            .models = self.loaded.models,
+            .model = models.indexOf(self.loaded.models, name).?,
+            .cwd = "/work",
+        });
+        try self.core.start();
+        _ = self.core.sink().send(.{ .id = 0, .method = .{ .attach = .{ .sink = self.log.sink() } } });
+        try self.log.waitFor(.response, 1);
+    }
+
+    fn deinit(self: *CatalogTest) void {
+        self.core.deinit();
+        self.log.deinit();
+        self.script.deinit();
+        self.catalogs.deinit();
+        self.server.deinit();
+        self.env.deinit();
+        self.arena_state.deinit();
+        self.tmp.cleanup();
+    }
+
+    /// The notices of the UI once `count` came.
+    fn noticesAfterRun(self: *CatalogTest, count: usize) ![]const []const u8 {
+        self.catalogs.run(self.core);
+        if (count == 0) try testing.io.sleep(.fromMilliseconds(50), .awake) else try self.log.waitFor(.notice, count);
+        self.log.collect();
+        var texts: std.ArrayList([]const u8) = .empty;
+        for (self.log.events.items) |event| if (event == .notice) try texts.append(self.arena_state.allocator(), event.notice.text);
+        return texts.items;
+    }
+};
+
+const failing_head = "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+const listed_copy: catalog.Cached = .{ .body = "{\"data\":[{\"id\":\"m1\"}]}", .etag = "\"v1\"" };
+
+test "a catalog that cannot be fetched without a copy ends the wait for its model, and with a copy keeps the copy" {
+    {
+        var t: CatalogTest = undefined;
+        try t.init(failing_head, null);
+        defer t.deinit();
+        const texts = try t.noticesAfterRun(2);
+        try testing.expectEqualStrings("the catalog of mock could not be fetched: HTTP 500; it has no models yet", texts[0]);
+        try testing.expectEqualStrings("the model mock/late is not known any more; using mock/s1", texts[1]);
+        try testing.expectEqualStrings("mock/s1", t.core.current().model);
+    }
+    {
+        var t: CatalogTest = undefined;
+        try t.init(failing_head, listed_copy);
+        defer t.deinit();
+        const texts = try t.noticesAfterRun(1);
+        try testing.expectEqual(1, texts.len);
+        try testing.expectEqualStrings("the catalog of mock could not be fetched: HTTP 500; using the copy", texts[0]);
+        try t.core.choose("mock/m1", null);
+    }
+}
+
+test "a catalog whose body cannot be read, or a 304 without a copy, ends the wait for its model" {
+    {
+        var t: CatalogTest = undefined;
+        try t.init("HTTP/1.1 200 OK\r\ncontent-length: 8\r\nconnection: close\r\n\r\nnot json", null);
+        defer t.deinit();
+        const texts = try t.noticesAfterRun(2);
+        try testing.expectEqualStrings("the catalog of mock cannot be read: it is not a list of models in the OpenAI form; it has no models yet", texts[0]);
+    }
+    {
+        var t: CatalogTest = undefined;
+        try t.init("HTTP/1.1 304 Not Modified\r\nconnection: close\r\n\r\n", null);
+        defer t.deinit();
+        const texts = try t.noticesAfterRun(2);
+        try testing.expectEqualStrings("the catalog of mock could not be fetched: HTTP 304 without a copy; it has no models yet", texts[0]);
+        try testing.expectEqualStrings("mock/s1", t.core.current().model);
+    }
+}
+
+test "a catalog whose copy is current changes nothing" {
+    var t: CatalogTest = undefined;
+    try t.init("HTTP/1.1 304 Not Modified\r\nconnection: close\r\n\r\n", listed_copy);
+    defer t.deinit();
+    try testing.expectEqual(0, (try t.noticesAfterRun(0)).len);
+    try testing.expect(std.mem.indexOf(u8, try t.server.received(), "\r\nif-none-match: \"v1\"\r\n") != null);
+    try testing.expectEqual(0, t.log.count(.models));
+    try t.core.choose("mock/m1", null);
+}
+
+test "a catalog keeps at most its first models, with a notice" {
+    var t: CatalogTest = undefined;
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    try body.appendSlice(testing.allocator, "{\"data\":[");
+    for (0..catalog.max_models + 10) |index| try body.print(testing.allocator, "{s}{{\"id\":\"m{d}\"}}", .{ if (index == 0) "" else ",", index });
+    try body.appendSlice(testing.allocator, "]}");
+    try t.init(failing_head, .{ .body = body.items });
+    defer t.deinit();
+    try testing.expectEqualStrings("the catalog of mock has more than 4096 models; jig keeps the first 4096", t.notices.items[0].text);
+    try testing.expectEqual(catalog.max_models + 1, t.catalogs.merged[0].models.len);
+}
+
+test "a provider whose name would leave the directory of the copies gets no catalog" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("XDG_CACHE_HOME", "/cache");
+    const settings: extension.Host.Settings = .{ .providers = &.{
+        .{ .name = "../up", .url = "https://up.example/", .catalog = .{ .url = "models" } },
+        .{ .name = "a\\b", .url = "https://ab.example/", .catalog = .{ .url = "models" } },
+    } };
+    var notices: std.ArrayList(protocol.core.Notice) = .empty;
+    var catalogs: Catalogs = undefined;
+    try catalogs.init(testing.allocator, testing.io, arena, &env, null, &settings, &.{}, &notices);
+    defer catalogs.deinit();
+    try testing.expectEqual(0, catalogs.states.len);
+    try testing.expectEqual(2, notices.items.len);
+    try testing.expectEqualStrings("the catalog of ../up is not used: the name of its provider cannot name a file", notices.items[0].text);
 }
 
 test "a model with the name fake that the config has is the one that starts" {

@@ -306,6 +306,9 @@ pub const core = struct {
         /// run keep the selection they started with. Arrives before the
         /// response to the request that changed it.
         selection: Selection,
+        /// The models that can be selected changed. They take the place of
+        /// the `models` of the session.
+        models: []const Session.Choice,
         /// A provider request ended and reported what it used. A request that
         /// failed or was interrupted can report usage too.
         usage: UsageReport,
@@ -370,6 +373,13 @@ pub const core = struct {
                     gpa.free(event.text);
                 },
                 .selection => |selection| gpa.free(selection.model),
+                .models => |list| {
+                    for (list) |choice| {
+                        gpa.free(choice.name);
+                        gpa.free(choice.levels);
+                    }
+                    gpa.free(list);
+                },
                 .widget => |widget| widget.deinit(gpa),
                 .overlay_open, .overlay_update => |overlay| overlay.deinit(gpa),
                 .overlay_close => {},

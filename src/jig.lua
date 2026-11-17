@@ -100,7 +100,13 @@ function jig.notify(text, level) end
 ---@field headers? table<string, string> A value is expanded as `url` is.
 ---@field credential_header? jig.CredentialHeader Where the credential goes. The default is an `Authorization: Bearer` header. A header in `headers` with the same name wins.
 ---@field chat_completions? jig.ChatCompletionsOptions
----@field models? table<string, jig.Model> The models by name.
+---@field models? table<string, jig.Model> The models by name. One here takes the place of a model of the catalog with the same name.
+---@field catalog? jig.Catalog Where more models come from.
+
+---@class jig.Catalog A list of models on a server. jig keeps a copy, uses it at the start, and asks the server for a new one in the background.
+---@field url string Resolved against the url of the provider and expanded as it is. A url with the origin of the provider gets its headers and its credential.
+---@field headers? table<string, string> Sent with the request, expanded as the headers of the provider.
+---@field parse? fun(doc: any): table<string, jig.Model> Makes the models of the decoded body. The default reads `{ data = { { id = ... } } }`, the form of OpenAI `GET /models`.
 
 ---@class jig.CredentialHeader
 ---@field name string

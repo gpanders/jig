@@ -39,6 +39,8 @@ pub const Model = struct {
     max_output: u32 = 16 * 1024,
     /// In USD per million tokens. Null when the price is unknown.
     cost: ?models.Cost = null,
+    /// Came from a catalog.
+    remote: bool = false,
 };
 
 /// A provider as it is given.
@@ -57,6 +59,19 @@ pub const ProviderEntry = struct {
     credential_header: ?CredentialHeader = null,
     chat_completions: models.ChatCompletionsOptions = .{},
     models: []const Model = &.{},
+    /// Where more models come from.
+    catalog: ?Catalog = null,
+};
+
+/// A list of models that a server keeps.
+pub const Catalog = struct {
+    /// Resolved against the url of the provider and expanded as a model url is.
+    url: []const u8,
+    /// Sent with the request, expanded as provider headers are.
+    headers: []const Header = &.{},
+    /// A Lua function that makes models of the decoded body. Null reads the
+    /// OpenAI form `{"data":[{"id":...}]}`.
+    parse: ?i32 = null,
 };
 
 /// The providers and models that jig has without an `init.lua`.
@@ -98,6 +113,18 @@ pub const Provider = struct {
     credential_header: ?CredentialHeader,
     session_header: ?[]const u8,
     headers: []const Header,
+    catalog: ?CatalogRequest = null,
+
+    /// How the catalog of a provider is asked for. A url with the origin of
+    /// the provider gets its headers and its credential, another url only
+    /// the headers of the catalog.
+    pub const CatalogRequest = struct {
+        url: []const u8,
+        /// The header that carries the credential. Null sends none.
+        credential: ?Header,
+        headers: []const Header,
+        parse: ?i32,
+    };
 };
 
 pub const CredentialHeader = models.CredentialHeader;
@@ -172,6 +199,7 @@ pub fn build(arena: Allocator, input: Input, env: *const Environ.Map) error{OutO
                 .context_window = model.context_window,
                 .max_output = model.max_output,
                 .cost = model.cost,
+                .remote = model.remote,
             };
             inline for (comptime std.enums.values(models.Level)) |level| {
                 known.levels.set(level, @field(model.levels, @tagName(level)));
@@ -191,6 +219,7 @@ pub fn build(arena: Allocator, input: Input, env: *const Environ.Map) error{OutO
                 error.NotSet => try std.fmt.allocPrint(arena, "{s} is not set", .{missing}),
                 error.BadUrl => if (missing.len > 0) try std.fmt.allocPrint(arena, "the url of its model {s} is not valid", .{missing}) else "its url is not valid",
                 error.NoCredential => credential.problem.?,
+                error.BadCatalogUrl => "the url of its catalog is not valid",
             };
             try unavailable.append(arena, .{ .name = entry.name, .reason = reason });
             try notices.append(arena, try std.fmt.allocPrint(arena, "the provider {s} is not available: {s}", .{ entry.name, reason }));
@@ -223,7 +252,7 @@ fn merge(comptime T: type, base: T, over: T) T {
     return merged;
 }
 
-const ResolveError = error{ OutOfMemory, NotSet, BadUrl, NoCredential };
+const ResolveError = error{ OutOfMemory, NotSet, BadUrl, BadCatalogUrl, NoCredential };
 
 /// The provider `entry`, and the url of each of its `models` in `known`.
 /// With `error.NotSet`, `missing` is the name of the variable; with
@@ -256,6 +285,25 @@ fn resolve(
             },
         };
     }
+    var catalog: ?Provider.CatalogRequest = null;
+    if (entry.catalog) |source| {
+        const catalog_url = resolveUrl(arena, base, try expand(arena, source.url, env, missing)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.BadUrl => return error.BadCatalogUrl,
+        };
+        const same = sameOrigin(base, std.Uri.parse(catalog_url) catch return error.BadCatalogUrl);
+        var sent: std.ArrayList(Header) = .empty;
+        if (same) try sent.appendSlice(arena, headers);
+        for (source.headers) |header| {
+            try sent.append(arena, .{ .name = header.name, .value = try expand(arena, header.value, env, missing) });
+        }
+        const placement = entry.credential_header orelse CredentialHeader{ .name = "authorization", .scheme = "Bearer" };
+        var with: ?Header = null;
+        if (same and !hasHeader(sent.items, placement.name)) if (credential.token) |value| {
+            with = .{ .name = placement.name, .value = if (placement.scheme) |scheme| try std.fmt.allocPrint(arena, "{s} {s}", .{ scheme, value }) else value };
+        };
+        catalog = .{ .url = catalog_url, .credential = with, .headers = sent.items, .parse = source.parse };
+    }
     return .{
         .name = entry.name,
         .shape = entry.shape,
@@ -264,7 +312,28 @@ fn resolve(
         .credential_header = entry.credential_header,
         .session_header = entry.session_header,
         .headers = headers,
+        .catalog = catalog,
     };
+}
+
+fn sameOrigin(a: std.Uri, b: std.Uri) bool {
+    if (!std.ascii.eqlIgnoreCase(a.scheme, b.scheme)) return false;
+    var buffers: [2][256]u8 = undefined;
+    const host_a = (a.host orelse return false).toRaw(&buffers[0]) catch return false;
+    const host_b = (b.host orelse return false).toRaw(&buffers[1]) catch return false;
+    return std.ascii.eqlIgnoreCase(host_a, host_b) and portOf(a) == portOf(b);
+}
+
+fn portOf(uri: std.Uri) ?u16 {
+    return uri.port orelse if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) 443 else if (std.ascii.eqlIgnoreCase(uri.scheme, "http")) 80 else null;
+}
+
+/// Whether a header in `headers` has the name `name`, in any case.
+fn hasHeader(headers: []const Header, name: []const u8) bool {
+    for (headers) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, name)) return true;
+    }
+    return false;
 }
 
 /// `reference` resolved against `base`, as a browser resolves a link.
@@ -574,6 +643,59 @@ test "a provider can name the header that carries its credential" {
     try testing.expectEqualStrings("cf-aig-authorization", gateway.credential_header.?.name);
     try testing.expectEqualStrings("secret", gateway.token.?);
     try testing.expectEqual(null, built.provider("plain").?.credential_header);
+}
+
+test "a model of a catalog stays marked as one" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{});
+    defer fixture.deinit();
+    const built = try fixture.build(.{ .providers = &.{.{ .name = "p", .url = "https://p.example/", .models = &.{ .{ .name = "a", .id = "a", .remote = true }, .{ .name = "b", .id = "b" } } }} });
+    try testing.expect(built.models[0].remote);
+    try testing.expect(!built.models[1].remote);
+}
+
+test "a catalog url is resolved against its provider, and only a url of the same origin gets the headers and the credential of the provider" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{.{ "ORG", "o1" }});
+    defer fixture.deinit();
+    const headers = [_]Header{.{ .name = "x-org", .value = "${ORG}" }};
+    const built = try fixture.build(.{
+        .providers = &.{
+            .{ .name = "same", .url = "https://gw.example/v1/chat/completions", .headers = &headers, .catalog = .{ .url = "../models", .headers = &.{.{ .name = "x-list", .value = "all" }}, .parse = 7 } },
+            .{ .name = "named", .url = "https://gw.example:443/v1/", .credential_header = .{ .name = "x-key" }, .catalog = .{ .url = "https://GW.example/v1/models" } },
+            .{ .name = "other", .url = "https://gw.example/v1/", .headers = &headers, .catalog = .{ .url = "https://list.example/${ORG}.json", .headers = &.{.{ .name = "x-list", .value = "all" }} } },
+            .{ .name = "port", .url = "https://gw.example/v1/", .catalog = .{ .url = "https://gw.example:8443/models" } },
+            .{ .name = "plain", .url = "https://gw.example/v1/" },
+        },
+        .credentials = &.{
+            .{ .provider = "same", .token = "secret" },
+            .{ .provider = "named", .token = "secret" },
+            .{ .provider = "other", .token = "secret" },
+            .{ .provider = "port", .token = "secret" },
+        },
+    });
+
+    const same = built.provider("same").?.catalog.?;
+    try testing.expectEqualStrings("https://gw.example/v1/models", same.url);
+    try testing.expectEqualStrings("authorization", same.credential.?.name);
+    try testing.expectEqualStrings("Bearer secret", same.credential.?.value);
+    try testing.expectEqual(2, same.headers.len);
+    try testing.expectEqualStrings("o1", same.headers[0].value);
+    try testing.expectEqualStrings("x-list", same.headers[1].name);
+    try testing.expectEqual(7, same.parse.?);
+
+    const named = built.provider("named").?.catalog.?;
+    try testing.expectEqualStrings("x-key", named.credential.?.name);
+    try testing.expectEqualStrings("secret", named.credential.?.value);
+
+    const other = built.provider("other").?.catalog.?;
+    try testing.expectEqualStrings("https://list.example/o1.json", other.url);
+    try testing.expectEqual(null, other.credential);
+    try testing.expectEqual(1, other.headers.len);
+    try testing.expectEqualStrings("x-list", other.headers[0].name);
+
+    try testing.expectEqual(null, built.provider("port").?.catalog.?.credential);
+    try testing.expectEqual(null, built.provider("plain").?.catalog);
 }
 
 test "the config is in the XDG config directory, or below the home directory" {

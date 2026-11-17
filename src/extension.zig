@@ -83,6 +83,8 @@ pub const Host = struct {
     builder: *registry.Registry.Builder,
     /// Holds what the registrations need for as long as the host lives.
     kept: std.heap.ArenaAllocator,
+    /// The `parse` functions of catalogs that the last `readSettings` read.
+    parse_refs: std.ArrayList(c_int) = .empty,
     /// Holds what one entry into the VM needs.
     scratch: std.heap.ArenaAllocator,
     /// What Lua code and failed loads told the user before `sink` was set.
@@ -194,6 +196,7 @@ pub const Host = struct {
         var waits = self.waits.valueIterator();
         while (waits.next()) |wait| if (wait.reason) |reason| self.gpa.free(reason);
         self.waits.deinit(self.gpa);
+        self.parse_refs.deinit(self.gpa);
         self.vm.destroy();
         self.kept.deinit();
         self.scratch.deinit();
@@ -378,6 +381,22 @@ pub const Host = struct {
                     c.lua_rawset(state, -3);
                 }
                 c.lua_setfield(state, -2, "models");
+                if (entry.catalog) |catalog| {
+                    c.lua_createtable(state, 0, 3);
+                    setString(state, "url", catalog.url);
+                    c.lua_createtable(state, 0, @intCast(catalog.headers.len));
+                    for (catalog.headers) |header| {
+                        lua.pushString(state, header.name);
+                        lua.pushString(state, header.value);
+                        c.lua_rawset(state, -3);
+                    }
+                    c.lua_setfield(state, -2, "headers");
+                    if (catalog.parse) |parse| {
+                        _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, parse);
+                        c.lua_setfield(state, -2, "parse");
+                    }
+                    c.lua_setfield(state, -2, "catalog");
+                }
                 c.lua_rawset(state, -3);
             }
         }
@@ -435,10 +454,17 @@ pub const Host = struct {
     /// What `init.lua` made of the settings on `jig`. A value that cannot
     /// be read gives a notice and its default, except a sandbox, which then
     /// has no rules of the user: a mistake in it must not turn the sandbox off.
+    /// The catalog `parse` functions of the result stay valid until the next read.
     pub fn readSettings(self: *Host, arena: Allocator, defaults: Settings) error{OutOfMemory}!Settings {
         self.enter(null);
         defer self.leave();
+        for (self.parse_refs.items) |ref| c.luaL_unref(self.vm.state, c.LUA_REGISTRYINDEX, ref);
+        self.parse_refs.clearRetainingCapacity();
         var read: Settings = defaults;
+        // A ref that is not kept here stays held until the VM ends.
+        defer for (read.providers) |entry| if (entry.catalog) |catalog| if (catalog.parse) |ref| {
+            self.parse_refs.append(self.gpa, ref) catch {};
+        };
         read.model = try arena.dupe(u8, self.start_model);
         read.thinking = self.start_thinking;
         inline for (comptime std.meta.fieldNames(Settings)) |name| {
@@ -487,19 +513,7 @@ pub const Host = struct {
     fn readSandbox(state: State, arena: Allocator, index: c_int) sandbox.Spec {
         if (c.lua_type(state, index) != c.LUA_TTABLE) lua.raise(state, "jig.sandbox must be a table", .{});
         // The rules without `commands`, which is a table by name.
-        c.lua_createtable(state, 0, 4);
-        const rules = c.lua_gettop(state);
-        c.lua_pushnil(state);
-        while (c.lua_next(state, index) != 0) {
-            const commands = c.lua_type(state, -2) == c.LUA_TSTRING and std.mem.eql(u8, lua.string(state, -2).?, "commands");
-            if (commands) {
-                c.lua_settop(state, -2);
-                continue;
-            }
-            c.lua_pushvalue(state, -2);
-            c.lua_rotate(state, -2, 1);
-            c.lua_rawset(state, rules);
-        }
+        const rules = copyWithout(state, index, "commands");
         var spec = readAt(state, arena, rules, sandbox.Spec, "jig.sandbox");
         c.lua_settop(state, -2);
         switch (c.lua_getfield(state, index, "commands")) {
@@ -603,21 +617,18 @@ pub const Host = struct {
             const name = keyAt(state, arena, at - 1, "jig.providers");
             const who = std.fmt.allocPrint(arena, "jig.providers.{s}", .{name}) catch outOfMemory(state);
             if (c.lua_type(state, at) != c.LUA_TTABLE) lua.raise(state, "{s} must be a table", .{who});
-            const fields = readAt(state, arena, at, Fields, who);
-            var headers: []config.Header = &.{};
-            if (fields.headers) |given| {
-                headers = arena.alloc(config.Header, given.map.count()) catch outOfMemory(state);
-                for (headers, given.map.keys(), given.map.values()) |*header, key, value| header.* = .{ .name = key, .value = value };
-            }
+            const catalog = readCatalog(state, arena, at, who);
+            const fields = readAt(state, arena, copyWithout(state, at, "catalog"), Fields, who);
             providers.append(arena, .{
                 .name = name,
                 .shape = fields.shape,
                 .url = fields.url,
                 .session_header = fields.session_header,
-                .headers = headers,
+                .headers = headersOf(state, arena, fields.headers),
                 .credential_header = fields.credential_header,
                 .chat_completions = fields.chat_completions,
                 .models = readModels(state, arena, at, who),
+                .catalog = catalog,
             }) catch outOfMemory(state);
             c.lua_settop(state, at - 1);
         }
@@ -625,6 +636,13 @@ pub const Host = struct {
     }
 
     fn readModels(state: State, arena: Allocator, owner: c_int, provider_who: []const u8) []const config.Model {
+        const table_who = std.fmt.allocPrint(arena, "{s}.models", .{provider_who}) catch outOfMemory(state);
+        if (c.lua_getfield(state, owner, "models") == c.LUA_TNIL) return &.{};
+        return readModelTable(state, arena, c.lua_gettop(state), table_who);
+    }
+
+    /// The table of models by name at `table`.
+    fn readModelTable(state: State, arena: Allocator, table: c_int, table_who: []const u8) []const config.Model {
         const Fields = struct {
             id: ?[]const u8 = null,
             url: ?[]const u8 = null,
@@ -634,11 +652,7 @@ pub const Host = struct {
             max_output: u32 = (config.Model{ .name = "", .id = "" }).max_output,
             cost: ?models.Cost = null,
         };
-        const table_who = std.fmt.allocPrint(arena, "{s}.models", .{provider_who}) catch outOfMemory(state);
-        const kind = c.lua_getfield(state, owner, "models");
-        const table = c.lua_gettop(state);
-        if (kind == c.LUA_TNIL) return &.{};
-        if (kind != c.LUA_TTABLE) lua.raise(state, "{s} must be a table of models by name", .{table_who});
+        if (c.lua_type(state, table) != c.LUA_TTABLE) lua.raise(state, "{s} must be a table of models by name", .{table_who});
         var list: std.ArrayList(config.Model) = .empty;
         c.lua_pushnil(state);
         while (c.lua_next(state, table) != 0) {
@@ -661,6 +675,123 @@ pub const Host = struct {
         }
         return list.items;
     }
+
+    fn readCatalog(state: State, arena: Allocator, provider_at: c_int, provider_who: []const u8) ?config.Catalog {
+        const who = std.fmt.allocPrint(arena, "{s}.catalog", .{provider_who}) catch outOfMemory(state);
+        const kind = c.lua_getfield(state, provider_at, "catalog");
+        const at = c.lua_gettop(state);
+        defer c.lua_settop(state, at - 1);
+        if (kind == c.LUA_TNIL) return null;
+        if (kind != c.LUA_TTABLE) lua.raise(state, "{s} must be a table", .{who});
+        const Fields = struct { url: []const u8, headers: ?std.json.ArrayHashMap([]const u8) = null };
+        const fields = readAt(state, arena, copyWithout(state, at, "parse"), Fields, who);
+        const parse: ?i32 = switch (c.lua_getfield(state, at, "parse")) {
+            c.LUA_TNIL => null,
+            c.LUA_TFUNCTION => c.luaL_ref(state, c.LUA_REGISTRYINDEX),
+            else => lua.raise(state, "{s}: parse must be a function", .{who}),
+        };
+        return .{ .url = fields.url, .headers = headersOf(state, arena, fields.headers), .parse = parse };
+    }
+
+    fn headersOf(state: State, arena: Allocator, given: ?std.json.ArrayHashMap([]const u8)) []const config.Header {
+        const map = (given orelse return &.{}).map;
+        const headers = arena.alloc(config.Header, map.count()) catch outOfMemory(state);
+        for (headers, map.keys(), map.values()) |*header, key, value| header.* = .{ .name = key, .value = value };
+        return headers;
+    }
+
+    /// A shallow copy of the table at `index` without the field `key`, on
+    /// top of the stack. Returns its index.
+    fn copyWithout(state: State, index: c_int, key: []const u8) c_int {
+        c.lua_createtable(state, 0, 4);
+        const copy = c.lua_gettop(state);
+        c.lua_pushnil(state);
+        while (c.lua_next(state, index) != 0) {
+            if (c.lua_type(state, -2) == c.LUA_TSTRING and std.mem.eql(u8, lua.string(state, -2).?, key)) {
+                c.lua_settop(state, -2);
+                continue;
+            }
+            c.lua_pushvalue(state, -2);
+            c.lua_rotate(state, -2, 1);
+            c.lua_rawset(state, copy);
+        }
+        return copy;
+    }
+
+    /// The models that the function `function` makes of the decoded `body`
+    /// of a catalog, from any task. With `error.Invalid`, `reason` tells why.
+    pub fn parseCatalog(self: *Host, arena: Allocator, function: i32, body: []const u8, reason: *[]const u8) error{ Invalid, OutOfMemory }![]const config.Model {
+        // Each level of nesting takes native stack when Lua gets the value.
+        if (depth(body) > max_catalog_depth) {
+            reason.* = std.fmt.comptimePrint("it is nested deeper than {d} levels", .{max_catalog_depth});
+            return error.Invalid;
+        }
+        const value = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                reason.* = "it is not JSON";
+                return error.Invalid;
+            },
+        };
+        self.enter(null);
+        defer self.leave();
+        defer c.lua_settop(self.vm.state, 0);
+        var run: CatalogRun = .{ .arena = arena, .function = function, .value = value };
+        self.vm.protect(CatalogRun, CatalogRun.body, &run) catch {
+            reason.* = try arena.dupe(u8, self.vm.takeMessage());
+            return error.Invalid;
+        };
+        return run.models;
+    }
+
+    const max_catalog_depth = 64;
+
+    /// How deep the arrays and objects of the JSON `text` nest.
+    fn depth(text: []const u8) usize {
+        var deepest: usize = 0;
+        var now: usize = 0;
+        var in_string = false;
+        var escaped = false;
+        for (text) |byte| {
+            if (in_string) {
+                if (escaped) {
+                    escaped = false;
+                } else if (byte == '\\') {
+                    escaped = true;
+                } else if (byte == '"') {
+                    in_string = false;
+                }
+                continue;
+            }
+            switch (byte) {
+                '"' => in_string = true,
+                '[', '{' => {
+                    now += 1;
+                    deepest = @max(deepest, now);
+                },
+                ']', '}' => now -|= 1,
+                else => {},
+            }
+        }
+        return deepest;
+    }
+
+    const CatalogRun = struct {
+        arena: Allocator,
+        function: i32,
+        value: std.json.Value,
+        models: []const config.Model = &.{},
+
+        fn body(vm: *lua.Vm, self: *CatalogRun) void {
+            const state = vm.state;
+            _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
+            lua.pushJson(state, self.value);
+            if (c.lua_pcallk(state, 1, 1, 0, 0, null) != c.LUA_OK) {
+                lua.raise(state, "catalog.parse: {s}", .{lua.string(state, -1) orelse "an error that is no text"});
+            }
+            self.models = readModelTable(state, self.arena, c.lua_gettop(state), "catalog.parse()");
+        }
+    };
 
     /// The table of auth sources at `index`, in no order.
     fn readSources(state: State, arena: Allocator, index: c_int) []const auth.Source {
@@ -3170,6 +3301,68 @@ test "jig.providers starts with the providers that the core gives, and Lua adds,
     try testing.expectEqualStrings("small", built.models[models.indexOf(built.models, "small").?].id);
     try testing.expectEqual(4096, built.models[models.indexOf(built.models, "local/big").?].max_output);
     try testing.expectEqual(null, models.indexOf(built.models, "old"));
+}
+
+test "a provider can have a catalog, whose parse function makes models of the decoded body and survives a round trip" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const arena = t.dir.arena();
+    try t.host.setSettings(.{});
+    try t.loadClean(
+        \\jig.providers.gw = {
+        \\  url = "https://gw.example/v1/",
+        \\  catalog = {
+        \\    url = "models",
+        \\    headers = { ["x-list"] = "all" },
+        \\    parse = function(doc)
+        \\      local out = {}
+        \\      for _, m in ipairs(doc.models) do out[m.name] = { id = m.slug, context_window = m.window } end
+        \\      return out
+        \\    end,
+        \\  },
+        \\}
+        \\jig.providers.plain = { url = "https://p.example/", catalog = { url = "https://list.example/m.json" } }
+    );
+    const read = try t.host.readSettings(arena, .{});
+    try testing.expectEqual(0, t.host.notices.items.len);
+    var gw: config.ProviderEntry = undefined;
+    var plain: config.ProviderEntry = undefined;
+    for (read.providers) |entry| {
+        if (std.mem.eql(u8, entry.name, "gw")) gw = entry else plain = entry;
+    }
+    try testing.expectEqualStrings("models", gw.catalog.?.url);
+    try testing.expectEqualStrings("x-list", gw.catalog.?.headers[0].name);
+    try testing.expectEqualStrings("all", gw.catalog.?.headers[0].value);
+    try testing.expectEqualStrings("https://list.example/m.json", plain.catalog.?.url);
+    try testing.expectEqual(null, plain.catalog.?.parse);
+
+    var reason: []const u8 = "";
+    const parsed = try t.host.parseCatalog(arena, gw.catalog.?.parse.?, "{\"models\":[{\"name\":\"a\",\"slug\":\"org/a\",\"window\":8192}]}", &reason);
+    try testing.expectEqual(1, parsed.len);
+    try testing.expectEqualStrings("a", parsed[0].name);
+    try testing.expectEqualStrings("org/a", parsed[0].id);
+    try testing.expectEqual(8192, parsed[0].context_window);
+    try testing.expectError(error.Invalid, t.host.parseCatalog(arena, gw.catalog.?.parse.?, "{\"other\":1}", &reason));
+    try testing.expect(reason.len > 0);
+    try testing.expectError(error.Invalid, t.host.parseCatalog(arena, gw.catalog.?.parse.?, "not json", &reason));
+
+    const deep = try arena.alloc(u8, 200);
+    @memset(deep[0..100], '[');
+    @memset(deep[100..], ']');
+    try testing.expectError(error.Invalid, t.host.parseCatalog(arena, gw.catalog.?.parse.?, deep, &reason));
+    try testing.expectEqualStrings("it is nested deeper than 64 levels", reason);
+    const quoted = try std.fmt.allocPrint(arena, "{{\"models\":[{{\"name\":\"{s}\\\"{s}\",\"slug\":\"s\"}}]}}", .{ deep[0..100], deep[0..100] });
+    try testing.expectEqual(1, (try t.host.parseCatalog(arena, gw.catalog.?.parse.?, quoted, &reason)).len);
+
+    try t.host.setSettings(read);
+    try t.loadClean("assert(type(jig.providers.gw.catalog.parse) == 'function' and jig.providers.gw.catalog.headers['x-list'] == 'all')");
+    const again = try t.host.readSettings(arena, .{});
+    for (again.providers) |entry| if (std.mem.eql(u8, entry.name, "gw")) {
+        try testing.expectEqual(1, (try t.host.parseCatalog(arena, entry.catalog.?.parse.?, "{\"models\":[{\"name\":\"b\"}]}", &reason)).len);
+        // The reference of the first read was given back, so the second one took its place.
+        try testing.expectEqual(gw.catalog.?.parse.?, entry.catalog.?.parse.?);
+    };
 }
 
 test "jig.auth starts with the sources that the core gives, and Lua adds and changes them" {

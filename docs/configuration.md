@@ -60,6 +60,38 @@ jig.providers["my-gateway"] = {
 
 `chat_completions = { include_usage = true }`, on a provider or a model, asks the server to send usage with the stream.
 
+### Catalogs
+
+A provider can get its models from a server. Without `parse`, jig reads the form of OpenAI `GET /models`, which most servers serve.
+
+```lua
+jig.providers["local-llm"] = {
+  url = "http://localhost:8080/v1/chat/completions",
+  catalog = { url = "../models" },
+}
+```
+
+`parse` gets the decoded body and returns models as `models` holds them:
+
+```lua
+jig.providers["my-gateway"].catalog = {
+  url = "https://models.example/list.json",
+  parse = function(doc)
+    local found = {}
+    for _, m in ipairs(doc.models) do
+      found[m.name] = { id = m.slug, context_window = m.context }
+    end
+    return found
+  end,
+}
+```
+
+- A catalog url with the origin of the provider gets its headers and its key. Another url gets only `catalog.headers`. jig does not follow a redirect.
+- A model in `models` takes the place of a model of the catalog with the same name. The name alone of a model that is in `models` of one provider and in the catalog of another is the one in `models`.
+- jig keeps the first 4096 models of a catalog. A provider whose name has `/`, `\` or `..` gets no catalog.
+- jig keeps a copy in `~/.cache/jig/catalogs/` (or below `$XDG_CACHE_HOME`) and uses it at the start. It asks the server for a new one in the background.
+- Without a copy, a prompt waits until the catalog comes, and the editor shows the download.
+
 ## Keys for providers
 
 `jig.auth` says where the key of each provider comes from. jig tries the command, then `jig auth login`, then the variable.
