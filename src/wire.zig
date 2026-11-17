@@ -135,27 +135,44 @@ pub const Methods = struct {
 };
 
 /// Reads one response or notification from a line without its line break.
-/// `methods` gives the method of a response's request. The caller owns the
-/// message.
+/// `methods` gives the method of a response's request; a response to no
+/// request is invalid. A response whose error or result does not fit its
+/// method fails the request with `unreadable`. The caller owns the message.
 pub fn readMessage(gpa: Allocator, line: []const u8, methods: Methods) ReadError!Message {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const envelope = try parse(Envelope, arena, line);
+    const value = try parse(std.json.Value, arena, line);
+    if (value != .object) return error.Invalid;
+    const envelope = try fromValue(Envelope, arena, value);
     const method = envelope.method orelse {
         const id = envelope.id orelse return error.Invalid;
-        if (envelope.@"error" != .null) {
-            const err = try fromValue(struct { code: []const u8, message: []const u8 = "" }, arena, envelope.@"error");
-            const code = std.meta.stringToEnum(protocol.core.Response.Error.Code, err.code) orelse return error.Invalid;
-            return .{ .response = .{ .id = id, .outcome = .{ .err = .{ .code = code, .message = try gpa.dupe(u8, err.message) } } } };
-        }
         const of = methods.of(methods.ctx, id) orelse return error.Invalid;
+        const unreadable: Message = .{ .response = .{ .id = id, .outcome = .{ .err = .{ .code = .unreadable } } } };
+        const result_value = value.object.get("result");
+        if (value.object.get("error")) |error_value| {
+            if (result_value != null) return unreadable;
+            const failure = fromValue(struct { code: []const u8, message: []const u8 = "" }, arena, error_value) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Invalid => return unreadable,
+            };
+            const code = std.meta.stringToEnum(protocol.core.Response.Error.Code, failure.code) orelse return unreadable;
+            return .{ .response = .{ .id = id, .outcome = .{ .err = .{ .code = code, .message = try gpa.dupe(u8, failure.message) } } } };
+        }
+        const given = result_value orelse return unreadable;
         const result: Result = switch (of) {
             inline else => |tag| result: {
                 const Value = @FieldType(Result, @tagName(tag));
-                if (Value == void) break :result @unionInit(Result, @tagName(tag), {});
-                break :result @unionInit(Result, @tagName(tag), try own(gpa, Value, try fromValue(Value, arena, envelope.result)));
+                if (Value == void) {
+                    if (given != .null) return unreadable;
+                    break :result @unionInit(Result, @tagName(tag), {});
+                }
+                const read = fromValue(Value, arena, given) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Invalid => return unreadable,
+                };
+                break :result @unionInit(Result, @tagName(tag), try own(gpa, Value, read));
             },
         };
         return .{ .response = .{ .id = id, .outcome = .{ .result = result } } };
@@ -179,8 +196,6 @@ const Envelope = struct {
     id: ?protocol.RequestId = null,
     method: ?[]const u8 = null,
     params: std.json.Value = .null,
-    result: std.json.Value = .null,
-    @"error": std.json.Value = .null,
 };
 
 const parse_options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
@@ -201,7 +216,7 @@ fn fromValue(comptime T: type, arena: Allocator, value: std.json.Value) ReadErro
 
 /// A copy of `value` in which `gpa` owns every slice, so that the `deinit`
 /// of a message can free each one.
-fn own(gpa: Allocator, comptime T: type, value: T) Allocator.Error!T {
+pub fn own(gpa: Allocator, comptime T: type, value: T) Allocator.Error!T {
     switch (@typeInfo(T)) {
         .void, .bool, .int, .float, .@"enum" => return value,
         .optional => |optional| return if (value) |inner| try own(gpa, optional.child, inner) else null,
@@ -312,7 +327,7 @@ test "every message is one line and reads back as the same message" {
         .{ .response = .{ .id = 2, .outcome = .{ .result = .submit } } },
         .{ .response = .{ .id = 12, .outcome = .{ .result = .{ .sandbox_check = .{ .verdict = .allow, .path = "/usr/bin/jj", .profile = "(version 1)", .env = &.{"JJ_EDITOR=vi"} } } } } },
         .{ .response = .{ .id = 13, .outcome = .{ .result = .{ .sandbox_check = .{ .verdict = .deny, .reason = tricky } } } } },
-        .{ .response = .{ .id = 0, .outcome = .{ .err = .{ .code = .already_attached } } } },
+        .{ .response = .{ .id = 3, .outcome = .{ .err = .{ .code = .already_attached } } } },
         .{ .response = .{ .id = 1, .outcome = .{ .err = .{ .code = .busy, .message = tricky } } } },
         .replay_start,
         .{ .user_message = tricky },
@@ -407,7 +422,7 @@ test "every request is one line and reads back as the same request, with the cha
             .sandbox_check => |check| try testing.expectEqualDeep(request.method.sandbox_check, check),
             .overlay_event => |event| try testing.expectEqualDeep(request.method.overlay_event, event),
             .set_thinking => |level| try testing.expectEqual(request.method.set_thinking, level),
-            .interrupt, .restart, .pick_model => {},
+            .interrupt, .pick_model, .restart => {},
         }
     }
 }
@@ -484,13 +499,9 @@ test "a line that is not a message is invalid and leaks nothing" {
         "{\"method\":\"text_delta\",\"params\":5}",
         "{\"method\":\"notice\",\"params\":{\"kind\":\"loud\",\"text\":\"hi\"}}",
         "{\"method\":\"tool_call\",\"params\":{\"id\":\"a\"}}",
-        "{\"id\":1}",
-        "{\"id\":1,\"result\":{\"kind\":\"nope\"}}",
-        "{\"id\":1,\"result\":{\"model\":\"m\"}}",
         "{\"id\":-1,\"result\":null}",
         "{\"id\":99,\"result\":null}",
-        "{\"id\":1,\"error\":{\"code\":\"loud\"}}",
-        "{\"id\":1,\"error\":{\"message\":\"no code\"}}",
+        "{\"id\":99,\"error\":{\"code\":\"busy\"}}",
         "{\"method\":\"text_delta\",\"params\":\"cut",
     };
     for (bad_messages) |line| {
@@ -528,10 +539,54 @@ test "a failed allocation while a message is read leaks nothing" {
         .{ .tool_result = .{ .call_id = "call-1", .is_error = false, .summary = block, .expanded = block } },
         .{ .response = .{ .id = 1, .outcome = .{ .result = .{ .attach = .{ .model = "m", .level = .low, .cwd = "/w" } } } } },
         .{ .response = .{ .id = 12, .outcome = .{ .result = .{ .sandbox_check = .{ .verdict = .allow, .path = "/p", .env = &.{"A=b"} } } } } },
-        .{ .response = .{ .id = 5, .outcome = .{ .err = .{ .code = .busy, .message = "later" } } } },
+        .{ .response = .{ .id = 2, .outcome = .{ .err = .{ .code = .busy, .message = "later" } } } },
     };
     for (messages) |message| {
         const line = try oneLine(try encodeMessage(arena, message));
         try testing.checkAllAllocationFailures(testing.allocator, readAndFree, .{line});
     }
+}
+
+/// The methods of requests that wait, by their id. A response takes its
+/// request away.
+const Waiting = struct {
+    methods: [11]?std.meta.Tag(Request.Method) = .{ .submit, .attach, .interrupt, .restart, .restart, .submit, .submit, .attach, .restart, .submit, .submit },
+
+    fn of(ctx: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(Request.Method) {
+        const self: *Waiting = @ptrCast(@alignCast(ctx.?));
+        if (id >= self.methods.len) return null;
+        defer self.methods[id] = null;
+        return self.methods[id];
+    }
+};
+
+test "a response answers its request once, and a result that cannot be read fails the request" {
+    var waiting: Waiting = .{};
+    const waiting_methods = waiting.methods;
+    const methods: Methods = .{ .ctx = &waiting, .of = Waiting.of };
+    const lines = [_][]const u8{
+        "{\"id\":0,\"error\":{\"code\":\"busy\"}}",
+        "{\"id\":1,\"result\":{\"model\":\"m\"}}",
+        "{\"id\":2}",
+        "{\"id\":3,\"result\":true}",
+        "{\"id\":4,\"result\":null}",
+        "{\"id\":5,\"error\":{\"code\":\"loud\"}}",
+        "{\"id\":6,\"error\":{\"message\":\"no code\"}}",
+        "{\"id\":7,\"result\":{\"model\":\"m\",\"cwd\":\"/\"},\"error\":{\"code\":\"busy\"}}",
+        "{\"id\":8,\"error\":null}",
+        "{\"id\":9,\"result\":null}",
+        "{\"id\":10,\"result\":null,\"error\":null}",
+    };
+    const codes = [_]?protocol.core.Response.Error.Code{ .busy, .unreadable, .unreadable, .unreadable, null, .unreadable, .unreadable, .unreadable, .unreadable, null, .unreadable };
+    for (lines, codes, 0..) |line, code, id| {
+        const message = try readMessage(testing.allocator, line, methods);
+        defer message.deinit(testing.allocator);
+        try testing.expectEqual(id, message.response.id);
+        if (code) |expected| {
+            try testing.expectEqual(expected, message.response.outcome.err.code);
+        } else {
+            try testing.expectEqual(waiting_methods[id].?, std.meta.activeTag(message.response.outcome.result));
+        }
+    }
+    for (lines) |line| try testing.expectError(error.Invalid, readMessage(testing.allocator, line, methods));
 }

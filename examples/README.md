@@ -1,7 +1,6 @@
 # Examples
 
-Small Lua extensions that show the patterns of the `jig` table. A test loads
-all of them (`src/extension.zig`), so they work with the jig of this commit.
+Small Lua extensions that show how to use the `jig` table.
 
 To use one, copy it to your config directory (`$XDG_CONFIG_HOME/jig`, or
 `~/.config/jig`) and `require` it from your `init.lua`, as
@@ -12,6 +11,8 @@ tree) to the `workspace.library` of the Lua language server.
 | File | Shows |
 | --- | --- |
 | [sandbox.lua](sandbox.lua) | Turning the sandbox on, with a policy to start from. |
+| [footer.lua](footer.lua) | Adding the cache hit rate to the footer. |
+| [providers.lua](providers.lua) | Adding a provider and a command that reads its key. |
 | [tools/now.lua](tools/now.lua) | The smallest tool. |
 | [tools/todo.lua](tools/todo.lua) | Arguments, state kept between calls, `render_call` and `render_result`. |
 | [tools/strict_bash.lua](tools/strict_bash.lua) | Replacing a built-in tool and running it through `ctx.previous`. |

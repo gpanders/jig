@@ -188,7 +188,7 @@ pub const core = struct {
 
     /// The answer to one request: what its method returns, or why it
     /// failed. The core answers each request once, in the order it received
-    /// them.
+    /// them. A UI matches a response to its request by the id.
     pub const Response = struct {
         id: RequestId,
         outcome: Outcome,
@@ -253,6 +253,8 @@ pub const core = struct {
                 unknown_action,
                 /// The method is not offered here.
                 unsupported,
+                /// The UI could not read the result. The core never sends it.
+                unreadable,
             };
         };
 
@@ -270,13 +272,16 @@ pub const core = struct {
 
     pub const Message = union(enum) {
         response: Response,
-        /// A replay follows: the conversation of the session so far, as the
-        /// notifications that showed it the first time. A UI clears what it
-        /// shows of the conversation.
+        /// A replay follows: the conversation so far, as the notifications
+        /// that showed it the first time, also the run that goes on now, then
+        /// the prompts that wait, and `agent_start` while a run goes on. A UI
+        /// clears what it shows of the conversation and of the queue.
         replay_start,
         replay_end,
         /// A prompt of the user, in a replay.
         user_message: []const u8,
+        /// A prompt that waits to run, in a replay, in queue order.
+        queued_prompt: []const u8,
         text_delta: []const u8,
         thinking_delta: []const u8,
         /// A call the model made: the name of the tool, and its arguments as
@@ -332,7 +337,8 @@ pub const core = struct {
         /// The first queued prompt started running.
         prompt_start,
         /// An interrupt took the first `count` queued prompts off the queue. `text`
-        /// joins them in queue order with blank lines.
+        /// joins them in queue order with blank lines. A `count` of 0 after an
+        /// attach returns the prompts of an interrupt while no UI was attached.
         prompts_returned: struct { count: usize, text: []const u8 },
         /// The agent picked work up. Sent when a run starts, not when a prompt
         /// was submitted, so queued prompts do not flicker the UI.
@@ -343,7 +349,7 @@ pub const core = struct {
         pub fn deinit(self: Message, gpa: std.mem.Allocator) void {
             switch (self) {
                 .response => |response| response.deinit(gpa),
-                .user_message => |text| gpa.free(text),
+                .user_message, .queued_prompt => |text| gpa.free(text),
                 .text_delta => |text| gpa.free(text),
                 .thinking_delta => |text| gpa.free(text),
                 .tool_call => |call| {
@@ -422,7 +428,7 @@ pub const ui = struct {
         pub const Method = union(enum) {
             /// The core sends its messages to `sink` from now on. `version`
             /// is the protocol version of the UI. With `replay`, the core
-            /// sends the conversation of its session after the response.
+            /// sends a replay after the response.
             attach: struct { sink: Sink(core.Message), version: u32 = version, replay: bool = false },
             /// Answered on this sink. When it is the attached sink, the response is
             /// the last message the core sends to it.

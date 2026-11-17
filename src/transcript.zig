@@ -82,7 +82,7 @@ pub const Transcript = struct {
             .notice => |notice| {
                 self.items.append(self.gpa, .{ .notice = notice }) catch self.gpa.free(notice.text);
             },
-            .response, .selection, .models, .usage, .widget, .bindings, .actions, .overlay_open, .overlay_update, .overlay_close, .replay_start, .replay_end, .user_message, .prompt_start, .prompts_returned, .agent_start, .agent_end => event.deinit(self.gpa),
+            .response, .selection, .models, .usage, .widget, .bindings, .actions, .overlay_open, .overlay_update, .overlay_close, .replay_start, .replay_end, .user_message, .queued_prompt, .prompt_start, .prompts_returned, .agent_start, .agent_end => event.deinit(self.gpa),
         }
     }
 

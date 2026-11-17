@@ -13,6 +13,7 @@ const actions = @import("ui/actions.zig");
 const overlays = @import("ui/overlay.zig");
 const keys = @import("ui/keys.zig");
 const sessions = @import("session.zig");
+const wire = @import("wire.zig");
 const Block = protocol.core.Block;
 const Notice = protocol.core.Notice;
 const Request = protocol.ui.Request;
@@ -96,7 +97,7 @@ pub const Agent = struct {
     widgets: widgets.Source,
     /// Guards `reported`.
     status_lock: std.Io.Mutex = .init,
-    /// The last usage report. Null until a request reported usage. The owner writes it.
+    /// The last usage report. Null until a request reported usage. The owner updates it.
     reported: ?protocol.core.UsageReport = null,
     /// The actions of the core that can run now. The owner writes it.
     /// Guarded by `status_lock`.
@@ -109,12 +110,11 @@ pub const Agent = struct {
     own_bindings: ?*actions.Bindings = null,
     /// Runs the functions that keys are bound to.
     caller: ?actions.Caller,
-    checker: ?Checker,
-    /// What the helper does: make the footer, or run the function of a key.
-    /// The helper is a task of its own, because both can wait long.
-    chores: std.Io.Queue(Chore),
-    chores_buffer: [16]Chore = undefined,
-    /// A paint waits in `chores`. The helper reads the status after it took
+    /// What the helper does: make the footer, run the function of a key, or
+    /// tell an overlay what the user did. The helper is a task of its own,
+    /// because these can wait long.
+    work: WorkQueue = .{},
+    /// A paint waits in `work`. The helper reads the status after it took
     /// the paint, so one is enough.
     paint_queued: std.atomic.Value(bool) = .init(false),
     helper_task: ?std.Io.Future(void) = null,
@@ -149,6 +149,8 @@ pub const Agent = struct {
         overlay_open: struct { overlay: overlays.Overlay, handler: OverlayHandler },
         overlay_update: overlays.Overlay,
         overlay_close: u32,
+        /// The runner and the helper are done, so the owner ends.
+        end,
     };
 
     pub const OverlayHandler = overlays.Handler;
@@ -160,12 +162,63 @@ pub const Agent = struct {
         loading: ?u8,
     };
 
-    const Chore = union(enum) {
+    const Work = union(enum) {
         paint,
         /// The helper owns `args_json`.
         call: struct { function: i32, args_json: []const u8 },
         /// The helper owns the event.
         deliver: struct { handler: OverlayHandler, event: overlays.Event },
+
+        fn deinit(self: Work, gpa: std.mem.Allocator) void {
+            switch (self) {
+                .call => |call| gpa.free(call.args_json),
+                .deliver => |deliver| deliver.event.deinit(gpa),
+                .paint => {},
+            }
+        }
+    };
+
+    /// The work of the helper, in order. It grows, so that the owner never
+    /// waits for the helper.
+    const WorkQueue = struct {
+        mutex: std.Io.Mutex = .init,
+        ready: std.Io.Condition = .init,
+        items: std.Deque(Work) = .empty,
+        closed: bool = false,
+
+        /// False when the queue closed or memory ran out. Then `work` is not
+        /// taken.
+        fn put(self: *WorkQueue, gpa: std.mem.Allocator, io: std.Io, work: Work) bool {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            if (self.closed) return false;
+            self.items.pushBack(gpa, work) catch return false;
+            self.ready.signal(io);
+            return true;
+        }
+
+        /// Waits for the next work. Null once the queue closed and is empty.
+        fn take(self: *WorkQueue, io: std.Io) ?Work {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            while (true) {
+                if (self.items.popFront()) |work| return work;
+                if (self.closed) return null;
+                self.ready.waitUncancelable(io, &self.mutex);
+            }
+        }
+
+        fn close(self: *WorkQueue, io: std.Io) void {
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+            self.closed = true;
+            self.ready.signal(io);
+        }
+
+        fn deinit(self: *WorkQueue, gpa: std.mem.Allocator) void {
+            while (self.items.popFront()) |work| work.deinit(gpa);
+            self.items.deinit(gpa);
+        }
     };
 
     pub const Options = struct {
@@ -214,17 +267,6 @@ pub const Agent = struct {
         bindings: ?*actions.Bindings = null,
         /// Runs the functions that keys are bound to.
         caller: ?actions.Caller = null,
-        /// Answers `sandbox_check`. Null when no command has rules of its own.
-        checker: ?Checker = null,
-    };
-
-    /// Says whether a command that has its own rules in the sandbox would run,
-    /// and how. Callable from any task, and it waits for nothing: a command
-    /// that the user must allow answers `ask`, and `Busy` means that the
-    /// config could not decide now. The result is in `gpa`.
-    pub const Checker = struct {
-        ctx: *anyopaque,
-        check: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, request: protocol.ui.SandboxCheck) error{ OutOfMemory, Busy }!protocol.core.Checked,
     };
 
     /// How the program of the core takes the place of the core. `run` gets
@@ -342,8 +384,6 @@ pub const Agent = struct {
             .bindings = options.bindings orelse own_bindings.?,
             .own_bindings = own_bindings,
             .caller = options.caller,
-            .checker = options.checker,
-            .chores = .init(&self.chores_buffer),
         };
         self.bindings.changed = .{ .ctx = self, .notify = rebound };
         return self;
@@ -353,11 +393,39 @@ pub const Agent = struct {
     /// the prompts they submit. No UI is attached yet.
     pub fn start(self: *Agent) !void {
         errdefer self.stop();
-        if (self.jobs) |jobs| jobs.listen(.{ .ctx = self, .send = jobEnded });
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        if (self.readEarlier(arena) catch null) |file| {
+            self.status_lock.lockUncancelable(self.io);
+            defer self.status_lock.unlock(self.io);
+            self.reported = self.reportOf(file);
+        }
         self.helper_task = try self.io.concurrent(helperMain, .{self});
         self.runner_task = try self.io.concurrent(runnerMain, .{self});
         self.owner_task = try self.io.concurrent(Owner.main, .{self});
         self.forwarder_task = try self.io.concurrent(forwarderMain, .{self});
+        if (self.jobs) |jobs| jobs.listen(.{ .ctx = self, .send = jobEnded });
+    }
+
+    fn readEarlier(self: *Agent, arena: std.mem.Allocator) anyerror!?sessions.File {
+        const journal = self.session_file orelse return null;
+        return try sessions.read(arena, try journal.snapshot(arena), self.models);
+    }
+
+    fn reportOf(self: *Agent, file: sessions.File) ?protocol.core.UsageReport {
+        const last = file.last_request orelse return null;
+        const used = sessions.tokens(last);
+        const entry = if (models.indexOf(self.models, last.model)) |index| &self.models[index] else null;
+        const prices = if (entry) |known| known.cost else null;
+        return .{
+            .request = used,
+            .request_cost = if (prices) |known| models.cost(known, used) else null,
+            .session = file.usage,
+            .session_cost = file.cost,
+            .context_tokens = used.total(),
+            .context_window = if (entry) |known| known.context_window else 0,
+        };
     }
 
     /// What the runner runs: a prompt of the user, events, or both.
@@ -463,35 +531,36 @@ pub const Agent = struct {
     /// Ends the running prompt, stops the tasks and frees the prompts that
     /// wait. An attached UI must not block forever meanwhile.
     pub fn stop(self: *Agent) void {
+        // While the owner runs, so that a report on its way can still reach it.
+        if (self.forwarder_task != null) {
+            if (self.jobs) |jobs| jobs.listen(null);
+        }
         self.inbox.close(self.io);
-        self.chores.close(self.io);
         if (self.forwarder_task) |*task| {
             task.await(self.io);
             self.forwarder_task = null;
         }
-        // After the last request, so the owner handles none after the stop.
-        if (self.owner_task) |*task| {
-            self.events.putOneUncancelable(self.io, .stop) catch unreachable;
-            task.await(self.io);
-            self.owner_task = null;
-        }
+        // The owner takes what the runner and the helper send until both are done.
+        if (self.owner_task != null) self.events.putOneUncancelable(self.io, .stop) catch unreachable;
         self.prompts.close(self.io);
         if (self.runner_task) |*task| {
             task.await(self.io);
             self.runner_task = null;
         }
-        // Last, because a footer can wait for Lua code that only the end of the run stops.
+        self.work.close(self.io);
         if (self.helper_task) |*task| {
             task.await(self.io);
             self.helper_task = null;
         }
+        if (self.owner_task) |*task| {
+            self.events.putOneUncancelable(self.io, .end) catch unreachable;
+            task.await(self.io);
+            self.owner_task = null;
+        }
     }
 
     pub fn deinit(self: *Agent) void {
-        // Before the owner stops, so a report on its way can still reach it.
-        if (self.jobs) |jobs| jobs.listen(null);
         self.stop();
-        // A footer that was made after the owner stopped.
         var unread: [1]Event = undefined;
         while ((self.events.getUncancelable(self.io, &unread, 0) catch 0) == 1) switch (unread[0]) {
             .message => |message| message.deinit(self.gpa),
@@ -500,14 +569,9 @@ pub const Agent = struct {
             .trigger => |name| self.gpa.free(name),
             .overlay_open => |open| open.overlay.deinit(self.gpa),
             .overlay_update => |overlay| overlay.deinit(self.gpa),
-            .done, .stop, .chosen, .rebound, .tick, .overlay_close, .catalog, .models => {},
+            .done, .stop, .end, .chosen, .rebound, .tick, .overlay_close, .catalog, .models => {},
         };
-        var chores: [1]Chore = undefined;
-        while ((self.chores.getUncancelable(self.io, &chores, 0) catch 0) == 1) switch (chores[0]) {
-            .call => |call| self.gpa.free(call.args_json),
-            .deliver => |deliver| deliver.event.deinit(self.gpa),
-            .paint => {},
-        };
+        self.work.deinit(self.gpa);
         self.bindings.changed = null;
         if (self.own_bindings) |own| {
             own.deinit();
@@ -543,8 +607,7 @@ pub const Agent = struct {
     /// Has the footer made again, soon. Never waits.
     fn repaint(self: *Agent) void {
         if (self.paint_queued.swap(true, .acq_rel)) return;
-        const put = self.chores.putUncancelable(self.io, &.{.paint}, 0) catch 0;
-        if (put == 0) self.paint_queued.store(false, .release);
+        if (!self.work.put(self.gpa, self.io, .paint)) self.paint_queued.store(false, .release);
     }
 
     fn rebound(ctx: *anyopaque) void {
@@ -588,8 +651,8 @@ pub const Agent = struct {
 
     /// Opens an overlay above the others and returns its id, from any task.
     /// Copies `overlay`, whose id does not count. `handler` hears what the
-    /// user does in it; without an attached UI, at once that it was
-    /// cancelled.
+    /// user does in it, in order; without an attached UI or once the agent
+    /// stops, at once that it was cancelled.
     pub fn openOverlay(self: *Agent, overlay: overlays.Overlay, handler: OverlayHandler) std.mem.Allocator.Error!u32 {
         const id = self.next_overlay.fetchAdd(1, .monotonic);
         try self.openOverlayAs(id, overlay, handler);
@@ -603,6 +666,11 @@ pub const Agent = struct {
             copy.deinit(self.gpa);
             return error.OutOfMemory;
         };
+    }
+
+    /// Whether the owner handles the events of an overlay itself, at once.
+    fn native(handler: OverlayHandler) bool {
+        return handler.deliver == confirmEvent or handler.deliver == pickerEvent;
     }
 
     /// Asks the user `question` in a dialog and waits for the answer, from
@@ -645,10 +713,10 @@ pub const Agent = struct {
         }
     }
 
+    /// Runs on the owner, which closes the dialog on a submit.
     fn confirmEvent(ctx: *anyopaque, event: overlays.Event) void {
         const self: *Agent = @ptrCast(@alignCast(ctx));
         const yes = event.kind == .submit and event.index == 0;
-        if (event.kind == .submit) self.closeOverlay(event.id);
         self.confirms_lock.lockUncancelable(self.io);
         defer self.confirms_lock.unlock(self.io);
         if (self.confirms.getPtr(event.id)) |answer| answer.* = yes;
@@ -679,48 +747,16 @@ pub const Agent = struct {
         return .{ .ctx = self, .deliver = pickerEvent };
     }
 
-    fn pickerEvent(ctx: *anyopaque, event: overlays.Event) void {
-        const self: *Agent = @ptrCast(@alignCast(ctx));
-        if (event.kind != .submit) return;
-        self.closeOverlay(event.id);
-        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
-        defer arena_state.deinit();
-        const name = name: {
-            self.status_lock.lockUncancelable(self.io);
-            defer self.status_lock.unlock(self.io);
-            const selectable = self.selectableModels(arena_state.allocator()) catch return;
-            const index = event.index orelse return;
-            if (index >= selectable.len) return;
-            break :name self.full_names[selectable[index]];
-        };
-        self.choose(name, null) catch {};
-    }
+    /// Marks the picker, whose events the owner handles itself.
+    fn pickerEvent(_: *anyopaque, _: overlays.Event) void {}
 
-    /// Opens the dialog that picks the model, with the one that is selected now.
-    fn openPicker(self: *Agent) std.mem.Allocator.Error!void {
-        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        const selectable = try self.selectableModels(arena);
-        const now: Selection = .unpack(self.selection.load(.acquire));
-        const items = try arena.alloc(overlays.Item, selectable.len);
-        var selected: u32 = 0;
-        for (selectable, items, 0..) |index, *item, position| {
-            item.* = .{ .label = self.full_names[index] };
-            if (index == now.model) selected = @intCast(position);
-        }
-        _ = try self.openOverlay(.{ .id = 0, .nodes = try overlays.selectNodes(arena, "Model", items, selected) }, self.pickerHandler());
-    }
-
-    /// Makes the footer whenever something that it shows changed, and runs
-    /// the functions of keys. A task of its own, because both can wait long
-    /// and the owner must not.
+    /// Does the work that can wait long, so that the owner does not.
     fn helperMain(self: *Agent) void {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
-        while (self.chores.getOneUncancelable(self.io)) |chore| {
+        while (self.work.take(self.io)) |work| {
             _ = arena_state.reset(.retain_capacity);
-            switch (chore) {
+            switch (work) {
                 .paint => {
                     self.paint_queued.store(false, .release);
                     self.paint(arena_state.allocator()) catch {};
@@ -734,7 +770,7 @@ pub const Agent = struct {
                     deliver.handler.deliver(deliver.handler.ctx, deliver.event);
                 },
             }
-        } else |_| {}
+        }
     }
 
     fn paint(self: *Agent, arena: std.mem.Allocator) std.mem.Allocator.Error!void {
@@ -816,7 +852,6 @@ pub const Agent = struct {
         };
     }
 
-    /// Runs one prompt and takes ownership of it.
     /// Adds an event to the history. Frees it when it cannot.
     fn hear(self: *Agent, event: provider.Event) !void {
         self.history.append(self.gpa, .{ .event = event }) catch |err| {
@@ -843,6 +878,7 @@ pub const Agent = struct {
         }
     }
 
+    /// Takes ownership of the prompt and events.
     fn runInner(self: *Agent, input: Input) !void {
         defer self.gpa.free(input.events);
         for (input.events, 0..) |event, index| {
@@ -917,6 +953,7 @@ pub const Agent = struct {
                 self.recordUsage(model, now.name, usage);
             }
             const finish = reply catch |err| {
+                self.dropShown(&stream);
                 if (self.abort.isSet()) {
                     self.sendNotice(.interrupted, "interrupted");
                     return;
@@ -931,6 +968,7 @@ pub const Agent = struct {
 
             // A partial answer is not part of the history: it may hold incomplete tool calls.
             if (self.abort.isSet()) {
+                self.dropShown(&stream);
                 self.sendNotice(.interrupted, "interrupted");
                 return;
             }
@@ -1072,6 +1110,19 @@ pub const Agent = struct {
         };
     }
 
+    /// Tells the UI that the calls that a dropped reply showed do not run.
+    /// Neither the history nor the journal has them.
+    fn dropShown(self: *Agent, stream: *const Stream) void {
+        for (stream.calls.items) |call| {
+            const id = self.gpa.dupe(u8, call.id) catch continue;
+            const text = self.gpa.dupe(u8, "not run") catch {
+                self.gpa.free(id);
+                continue;
+            };
+            self.send(.{ .tool_result = .{ .call_id = id, .is_error = true, .summary = .{ .text = text }, .expanded = .{} } });
+        }
+    }
+
     /// Records the result and sends it to the UI. `text` is what the model sees.
     fn showResult(self: *Agent, call_id: []const u8, text: []const u8, result: tools.Result) !void {
         const id = try self.gpa.dupe(u8, call_id);
@@ -1149,6 +1200,8 @@ const Owner = struct {
     held: std.ArrayList(provider.Event) = .empty,
     /// The notices that came while no UI was attached, for the next one.
     unseen: std.ArrayList(Notice) = .empty,
+    /// Prompts that an interrupt returned while no UI was attached, for the next one.
+    returned: ?[]const u8 = null,
     display: widgets.ActivityDisplay = .{},
     catalog: Agent.CatalogState = .idle,
     /// Sends `tick` when the activity that shows may change.
@@ -1174,19 +1227,25 @@ const Owner = struct {
         var self: Owner = .{ .agent = agent, .queued = .initBuffer(&buffer) };
         defer for (self.kept) |kept| if (kept) |widget| widget.deinit(agent.gpa);
         defer self.open_overlays.deinit(agent.gpa);
-        self.report(self.earlier() catch null);
-        while (!self.stopping or self.running) {
+        // The first footer, which a UI that attaches gets.
+        agent.repaint();
+        while (true) {
             switch (agent.events.getOneUncancelable(agent.io) catch unreachable) {
                 .request => |request| self.handle(request),
                 .message => |message| {
                     self.observe(message);
-                    self.send(message);
+                    if (message == .notice and self.ui == null) {
+                        self.keepUnseen(message.notice);
+                    } else {
+                        self.send(message);
+                    }
                 },
                 .done => {
                     self.forgetCall();
                     self.finish();
                 },
                 .stop => self.stop(),
+                .end => break,
                 .wake => |event| self.wake(event),
                 .chosen => {
                     const selected = self.selection();
@@ -1227,6 +1286,7 @@ const Owner = struct {
         self.held.deinit(agent.gpa);
         for (self.unseen.items) |notice| agent.gpa.free(notice.text);
         self.unseen.deinit(agent.gpa);
+        if (self.returned) |text| agent.gpa.free(text);
     }
 
     /// Shows what the core does now, after the delays of `ActivityDisplay`.
@@ -1308,21 +1368,32 @@ const Owner = struct {
     /// was cancelled when no UI can show it.
     fn openOverlay(self: *Owner, overlay: overlays.Overlay, handler: Agent.OverlayHandler) void {
         const gpa = self.agent.gpa;
-        if (self.ui == null or !overlays.valid(overlay.nodes)) {
-            defer overlay.deinit(gpa);
-            return self.deliver(handler, .{ .id = overlay.id, .kind = .cancel });
+        show: {
+            const ui = self.ui orelse break :show;
+            if (self.stopping or !overlays.valid(overlay.nodes)) break :show;
+            self.open_overlays.append(gpa, .{ .id = overlay.id, .handler = handler }) catch break :show;
+            if (ui.send(.{ .overlay_open = overlay })) return;
+            _ = self.open_overlays.pop();
         }
-        self.open_overlays.append(gpa, .{ .id = overlay.id, .handler = handler }) catch {
-            defer overlay.deinit(gpa);
-            return self.deliver(handler, .{ .id = overlay.id, .kind = .cancel });
-        };
-        self.send(.{ .overlay_open = overlay });
+        overlay.deinit(gpa);
+        self.deliver(handler, .{ .id = overlay.id, .kind = .cancel });
     }
 
-    /// Has the helper give `event`, which the owner owns, to `handler`.
+    /// Gives `event`, which the owner owns, to `handler`: the event of a
+    /// dialog of the agent at once, because the helper can wait for a command
+    /// that waits for a confirmation, and any other through the helper.
     fn deliver(self: *Owner, handler: Agent.OverlayHandler, event: overlays.Event) void {
         const agent = self.agent;
-        agent.chores.putOneUncancelable(agent.io, .{ .deliver = .{ .handler = handler, .event = event } }) catch event.deinit(agent.gpa);
+        if (Agent.native(handler)) {
+            defer event.deinit(agent.gpa);
+            handler.deliver(handler.ctx, event);
+            if (event.kind == .submit and handler.deliver == Agent.confirmEvent) if (self.overlayIndex(event.id)) |index| {
+                _ = self.open_overlays.orderedRemove(index);
+                self.send(.{ .overlay_close = event.id });
+            };
+            return;
+        }
+        if (!agent.work.put(agent.gpa, agent.io, .{ .deliver = .{ .handler = handler, .event = event } })) event.deinit(agent.gpa);
     }
 
     /// Cancels every open overlay, because no UI shows them.
@@ -1430,8 +1501,7 @@ const Owner = struct {
             .function => |function| {
                 if (agent.caller == null) return self.fail(id, .unknown_action);
                 const args = agent.gpa.dupe(u8, binding.args_json) catch return self.fail(id, .busy);
-                const put = agent.chores.putUncancelable(agent.io, &.{.{ .call = .{ .function = function, .args_json = args } }}, 0) catch 0;
-                if (put == 0) {
+                if (!agent.work.put(agent.gpa, agent.io, .{ .call = .{ .function = function, .args_json = args } })) {
                     agent.gpa.free(args);
                     return self.fail(id, .busy);
                 }
@@ -1448,11 +1518,10 @@ const Owner = struct {
                 if (!self.attach(id, ui.sink, ui.version)) {
                     return;
                 }
-                if (ui.replay) {
-                    self.replay() catch |err| {
-                        var buffer: [128]u8 = undefined;
-                        self.sendNotice(.err, std.fmt.bufPrint(&buffer, "cannot show the earlier conversation: {t}", .{err}) catch unreachable);
-                    };
+                if (ui.replay) self.replay();
+                if (self.returned) |text| {
+                    self.returned = null;
+                    self.send(.{ .prompts_returned = .{ .count = 0, .text = text } });
                 }
                 for (self.agent.notices) |notice| self.sendNotice(notice.kind, notice.text);
                 for (self.unseen.items) |notice| self.send(.{ .notice = notice });
@@ -1482,19 +1551,19 @@ const Owner = struct {
                     return self.fail(id, .unknown_action);
                 };
                 const handler = self.open_overlays.items[index].handler;
+                if (handler.deliver == Agent.pickerEvent) return self.pick(id, index, event);
                 if (event.kind == .cancel) _ = self.open_overlays.orderedRemove(index);
                 self.answer(id, .overlay_event);
                 self.deliver(handler, event);
             },
             .pick_model => {
-                self.agent.openPicker() catch {};
                 self.answer(id, .pick_model);
+                self.openPicker() catch {};
             },
-            .sandbox_check => |check| {
-                defer request.deinit(self.agent.gpa);
-                const checker = self.agent.checker orelse return self.fail(id, .unsupported);
-                const checked = checker.check(checker.ctx, self.agent.gpa, check) catch return self.fail(id, .busy);
-                self.answer(id, .{ .sandbox_check = checked });
+            // Only the shims ask, on the socket of the core.
+            .sandbox_check => {
+                request.deinit(self.agent.gpa);
+                self.fail(id, .unsupported);
             },
             .submit => |prompt| self.submit(id, prompt),
             .interrupt => {
@@ -1561,6 +1630,42 @@ const Owner = struct {
         self.announce(now);
     }
 
+    /// Opens the dialog that picks the model, with the one that is selected
+    /// now. Its items are positions in the models that can be selected now,
+    /// and a new list of models closes it.
+    fn openPicker(self: *Owner) std.mem.Allocator.Error!void {
+        const agent = self.agent;
+        var arena_state: std.heap.ArenaAllocator = .init(agent.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const shown = try agent.selectableModels(arena);
+        const now = self.selection();
+        const items = try arena.alloc(overlays.Item, shown.len);
+        var selected: u32 = 0;
+        for (shown, items, 0..) |index, *item, position| {
+            item.* = .{ .label = agent.full_names[index] };
+            if (index == now.model) selected = @intCast(position);
+        }
+        const overlay: overlays.Overlay = .{ .id = agent.next_overlay.fetchAdd(1, .monotonic), .nodes = try overlays.selectNodes(arena, "Model", items, selected) };
+        self.openOverlay(try overlay.dupe(agent.gpa), agent.pickerHandler());
+    }
+
+    /// Selects what the user picked in the open picker at `index`, which
+    /// shows the models as they are now.
+    fn pick(self: *Owner, id: protocol.RequestId, index: usize, event: overlays.Event) void {
+        const agent = self.agent;
+        defer event.deinit(agent.gpa);
+        _ = self.open_overlays.orderedRemove(index);
+        if (event.kind != .submit) return self.answer(id, .overlay_event);
+        self.send(.{ .overlay_close = event.id });
+        var arena_state: std.heap.ArenaAllocator = .init(agent.gpa);
+        defer arena_state.deinit();
+        const shown = agent.selectableModels(arena_state.allocator()) catch return self.fail(id, .busy);
+        const position = event.index orelse return self.answer(id, .overlay_event);
+        if (position >= shown.len) return self.answer(id, .overlay_event);
+        self.selectModel(id, .overlay_event, shown[position]);
+    }
+
     /// Closes the picker, whose items are positions in the list of models.
     fn closePicker(self: *Owner) void {
         var index: usize = 0;
@@ -1603,32 +1708,6 @@ const Owner = struct {
         agent.repaint();
     }
 
-    /// What the session file tells that the session used. Null without a
-    /// request in it.
-    fn earlier(self: *Owner) !?protocol.core.UsageReport {
-        const journal = self.agent.session_file orelse return null;
-        var arena_state: std.heap.ArenaAllocator = .init(self.agent.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        const file = try sessions.read(arena, try journal.snapshot(arena), self.agent.models);
-        return self.reportOf(file);
-    }
-
-    fn reportOf(self: *Owner, file: sessions.File) ?protocol.core.UsageReport {
-        const last = file.last_request orelse return null;
-        const used = sessions.tokens(last);
-        const entry = if (models.indexOf(self.agent.models, last.model)) |index| &self.agent.models[index] else null;
-        const prices = if (entry) |known| known.cost else null;
-        return .{
-            .request = used,
-            .request_cost = if (prices) |known| models.cost(known, used) else null,
-            .session = file.usage,
-            .session_cost = file.cost,
-            .context_tokens = used.total(),
-            .context_window = if (entry) |known| known.context_window else 0,
-        };
-    }
-
     fn announce(self: *Owner, selected: Agent.Selection) void {
         self.agent.repaint();
         const entry = &self.agent.models[selected.model];
@@ -1636,56 +1715,52 @@ const Owner = struct {
         self.send(.{ .selection = .{ .model = model, .level = if (models.reasons(entry)) selected.level else null } });
     }
 
-    /// Sends the conversation of the session file to the attached UI.
-    fn replay(self: *Owner) !void {
-        const journal = self.agent.session_file orelse return;
+    /// Sends the attached UI the conversation of the session file, the
+    /// prompts that wait, and whether a run goes on.
+    fn replay(self: *Owner) void {
+        self.send(.replay_start);
+        defer self.send(.replay_end);
+        self.replayFile() catch |err| {
+            var text: [128]u8 = undefined;
+            self.sendNotice(.err, std.fmt.bufPrint(&text, "cannot show the earlier conversation: {t}", .{err}) catch unreachable);
+        };
         const gpa = self.agent.gpa;
+        if (self.agent.lastUsage()) |used| self.send(.{ .usage = used });
+        for (self.queued.items) |prompt| self.send(.{ .queued_prompt = gpa.dupe(u8, prompt) catch continue });
+        if (self.running) self.send(.agent_start);
+    }
+
+    fn replayFile(self: *Owner) !void {
+        const agent = self.agent;
+        const gpa = agent.gpa;
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const file = try sessions.read(arena, try journal.snapshot(arena), self.agent.models);
-
-        self.send(.replay_start);
-        defer self.send(.replay_end);
+        const file = (try agent.readEarlier(arena)) orelse return;
         for (file.path) |record| switch (record) {
             .user => |user| self.send(.{ .user_message = try gpa.dupe(u8, user.text) }),
             .assistant => |assistant| {
-                if (assistant.thinking.len > 0) {
-                    self.send(.{ .thinking_delta = try gpa.dupe(u8, assistant.thinking) });
-                }
-                if (assistant.text.len > 0) {
-                    self.send(.{ .text_delta = try gpa.dupe(u8, assistant.text) });
-                }
+                if (assistant.thinking.len > 0) self.send(.{ .thinking_delta = try gpa.dupe(u8, assistant.thinking) });
+                if (assistant.text.len > 0) self.send(.{ .text_delta = try gpa.dupe(u8, assistant.text) });
                 for (assistant.calls) |call| {
-                    const shown = try self.agent.registry.renderCall(arena, .{ .cwd = self.agent.cwd }, call.name, call.args);
-                    const call_id = try gpa.dupe(u8, call.id);
-                    errdefer gpa.free(call_id);
-                    const name = try gpa.dupe(u8, call.name);
-                    errdefer gpa.free(name);
-                    const summary: protocol.core.Block = try .init(gpa, shown.summary);
-                    errdefer summary.deinit(gpa);
-                    self.send(.{ .tool_call = .{ .id = call_id, .name = name, .summary = summary, .expanded = try .init(gpa, shown.expanded) } });
+                    const rendered = try agent.registry.renderCall(arena, .{ .cwd = agent.cwd }, call.name, call.args);
+                    self.send(.{ .tool_call = try wire.own(gpa, @FieldType(protocol.core.Message, "tool_call"), .{
+                        .id = call.id,
+                        .name = call.name,
+                        .summary = try .init(arena, rendered.summary),
+                        .expanded = try .init(arena, rendered.expanded),
+                    }) });
                 }
             },
-            .tool_result => |result| {
-                const call_id = try gpa.dupe(u8, result.call_id);
-                errdefer gpa.free(call_id);
-                const summary = try result.summary.dupe(gpa);
-                errdefer summary.deinit(gpa);
-                self.send(.{ .tool_result = .{
-                    .call_id = call_id,
-                    .is_error = result.is_error,
-                    .summary = summary,
-                    .expanded = try result.expanded.dupe(gpa),
-                } });
-            },
-            .event => |event| {
-                const shown = try (provider.Event{ .source = event.source, .text = event.text }).dupe(gpa);
-                self.send(.{ .event = .{ .source = shown.source, .text = shown.text } });
-            },
+            .tool_result => |result| self.send(.{ .tool_result = try wire.own(gpa, @FieldType(protocol.core.Message, "tool_result"), .{
+                .call_id = result.call_id,
+                .is_error = result.is_error,
+                .summary = result.summary,
+                .expanded = result.expanded,
+            }) }),
+            .event => |event| self.send(.{ .event = try wire.own(gpa, @FieldType(protocol.core.Message, "event"), .{ .source = event.source, .text = event.text }) }),
             .selection, .usage => {},
         };
-        if (self.reportOf(file)) |used| self.send(.{ .usage = used });
     }
 
     /// Returns whether the UI is attached now.
@@ -1773,7 +1848,6 @@ const Owner = struct {
         _ = ui.send(.{ .response = .{ .id = id, .outcome = .{ .result = .detach } } });
     }
 
-    /// Runs or queues a prompt and takes ownership of it.
     /// Shows an event to the user, and lets the model hear it as `raise` says.
     fn wake(self: *Owner, event: provider.Event) void {
         const gpa = self.agent.gpa;
@@ -1851,11 +1925,15 @@ const Owner = struct {
         self.send(.agent_end);
     }
 
+    /// Ends the run and the waits of the helper. The owner goes on until
+    /// the runner and the helper are done, because both can still send to it.
     fn stop(self: *Owner) void {
+        const agent = self.agent;
         self.stopping = true;
-        for (self.queued.items) |prompt| self.agent.gpa.free(prompt);
+        for (self.queued.items) |prompt| agent.gpa.free(prompt);
         self.queued.clearRetainingCapacity();
-        self.agent.abort.set(self.agent.io);
+        self.cancelOverlays();
+        agent.abort.set(agent.io);
     }
 
     /// Sends the text of every queued prompt back and takes them off the queue.
@@ -1895,16 +1973,39 @@ const Owner = struct {
     }
 
     /// Sends a message to the attached UI. Without one, it keeps a few
-    /// notices for the next UI and drops the rest.
+    /// notices and the returned prompts for the next UI, and drops the rest.
     fn send(self: *Owner, message: protocol.core.Message) void {
         if (self.ui) |ui| {
             if (ui.send(message)) {
                 return;
             }
-        } else if (message == .notice and self.unseen.items.len < max_unseen) {
-            if (self.unseen.append(self.agent.gpa, message.notice)) return else |_| {}
+        } else switch (message) {
+            .notice => |notice| return self.keepUnseen(notice),
+            .prompts_returned => |returned| {
+                const gpa = self.agent.gpa;
+                const old = self.returned orelse {
+                    self.returned = returned.text;
+                    return;
+                };
+                self.returned = std.mem.join(gpa, "\n\n", &.{ old, returned.text }) catch {
+                    gpa.free(returned.text);
+                    return;
+                };
+                gpa.free(old);
+                gpa.free(returned.text);
+                return;
+            },
+            else => {},
         }
         message.deinit(self.agent.gpa);
+    }
+
+    /// Keeps a notice, which it owns, for the next UI, or frees it.
+    fn keepUnseen(self: *Owner, notice: Notice) void {
+        if (self.unseen.items.len < max_unseen) {
+            if (self.unseen.append(self.agent.gpa, notice)) return else |_| {}
+        }
+        self.agent.gpa.free(notice.text);
     }
 
     fn sendNotice(self: *Owner, kind: Notice.Kind, text: []const u8) void {
@@ -2009,7 +2110,7 @@ fn named(streamer: provider.Provider) Agent.NamedProvider {
 
 fn testOptions(providers: []const Agent.NamedProvider) Agent.Options {
     return .{
-        .environ = testing.environ,
+        .environ = .empty,
         .providers = providers,
         .system_prompt = "system",
         .models = (&test_model)[0..1],
@@ -2120,7 +2221,7 @@ test "the footer tells the session to a UI, again when the usage or the selectio
 }
 
 /// What a request got: done, or the code of its error.
-const Answered = enum { ok, already_attached, incompatible, refused, unknown_model, busy, restart_failed, unknown_action, unsupported };
+const Answered = enum { ok, already_attached, incompatible, refused, unknown_model, busy, restart_failed, unknown_action, unsupported, unreadable };
 
 /// A started agent with a scripted provider and an attached message log. Do
 /// not move it after `init`.
@@ -2591,23 +2692,6 @@ test "an attach that asks for a replay gets the conversation of the session agai
     try testing.expectEqual(30, again[7].usage.context_tokens);
 }
 
-test "an attach that asks for a replay from a core without a session file gets none" {
-    var harness: Harness = undefined;
-    try harness.init(&.{.{ .text = &.{"pong"} }});
-    defer harness.deinit();
-    try harness.run("ping");
-    try harness.send(.{ .detach = harness.log.sink() });
-    var second: EventLog = .{ .skip = helpers.isState };
-    defer second.deinit();
-
-    try harness.send(.{ .attach = .{ .sink = second.sink(), .replay = true } });
-    try second.waitFor(.response, 1);
-    try harness.send(.{ .detach = second.sink() });
-    try second.waitFor(.response, 2);
-
-    try testing.expectEqual(2, second.events.items.len);
-}
-
 /// A restart hook that records the call and fails.
 const FailingRestart = struct {
     asked: ?protocol.RequestId = null,
@@ -2676,6 +2760,19 @@ test "restart of a core that cannot restart fails" {
     try harness.init(&.{});
     defer harness.deinit();
     try testing.expectEqual(.restart_failed, try harness.ask(.restart));
+}
+
+/// The message of the last response.
+fn lastFailure(harness: *Harness) []const u8 {
+    var index = harness.log.events.items.len;
+    while (index > 0) {
+        index -= 1;
+        switch (harness.log.events.items[index]) {
+            .response => |response| return response.outcome.err.message,
+            else => {},
+        }
+    }
+    unreachable;
 }
 
 test "a second attach is answered on its own sink and leaves the first UI attached" {
@@ -2995,7 +3092,14 @@ test "an overlay goes to the UI, what the user does in it goes to its handler, a
     try testing.expectEqual(@as(usize, 2), heard.events.items.len);
 }
 
-test "an overlay fails closed: without a UI, with widgets that are no tree, and when the UI detaches, it is cancelled" {
+test "an overlay is cancelled if it cannot be displayed or the UI detaches" {
+    const Reject = struct {
+        fn send(ctx: *anyopaque, message: protocol.core.Message) bool {
+            if (message == .overlay_open) return false;
+            const log: *EventLog = @ptrCast(@alignCast(ctx));
+            return log.sink().send(message);
+        }
+    };
     var heard: Heard = .{};
     defer heard.deinit();
     var harness: Harness = undefined;
@@ -3008,7 +3112,7 @@ test "an overlay fails closed: without a UI, with widgets that are no tree, and 
 
     const open = try harness.agent.openOverlay(.{ .id = 0, .nodes = &picked_nodes }, heard.handler());
     try harness.log.waitFor(.overlay_open, 1);
-    try harness.send(.{ .detach = harness.log.sink() });
+    try testing.expectEqual(.ok, try harness.ask(.{ .detach = harness.log.sink() }));
     const detached = try heard.waitFor(2);
     try testing.expectEqual(open, detached.id);
     try testing.expectEqual(.cancel, detached.kind);
@@ -3018,6 +3122,13 @@ test "an overlay fails closed: without a UI, with widgets that are no tree, and 
     try testing.expectEqual(alone, unseen.id);
     try testing.expectEqual(.cancel, unseen.kind);
     try testing.expectEqual(@as(usize, 1), harness.log.count(.overlay_open));
+
+    try testing.expectEqual(.ok, try harness.ask(.{ .attach = .{ .sink = .{ .ctx = &harness.log, .sendFn = Reject.send } } }));
+    const rejected = try harness.agent.openOverlay(.{ .id = 0, .nodes = &picked_nodes }, heard.handler());
+    const cancelled = try heard.waitFor(4);
+    try testing.expectEqual(rejected, cancelled.id);
+    try testing.expectEqual(.cancel, cancelled.kind);
+    try testing.expectEqual(.unknown_action, try harness.ask(.{ .overlay_event = .{ .id = rejected, .kind = .submit } }));
 }
 
 test "confirm waits for the answer of a dialog: yes is its first item, and another item, a cancel, an interrupt or no UI is a no" {
@@ -3052,6 +3163,54 @@ test "confirm waits for the answer of a dialog: yes is its first item, and anoth
     try testing.expectEqual(false, answer.?);
     try harness.log.waitFor(.overlay_close, 3);
     harness.agent.abort.reset();
+
+    // A dialog that no one waits for any more closes, and a late yes allows nothing.
+    var gone: std.atomic.Value(bool) = .init(false);
+    var abandoned = try testing.io.concurrent(Asking.run, .{ harness.agent, &answer, &gone });
+    try harness.log.waitFor(.overlay_open, 5);
+    const late = harness.log.events.items[harness.log.events.items.len - 1].overlay_open.id;
+    gone.store(true, .release);
+    abandoned.await(testing.io);
+    try testing.expectEqual(false, answer.?);
+    try harness.log.waitFor(.overlay_close, 4);
+    try testing.expectEqual(.unknown_action, try harness.ask(.{ .overlay_event = .{ .id = late, .kind = .submit, .widget = 3, .index = 0 } }));
+
+    // The answer does not wait for the helper.
+    const Stuck = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        fn call(ctx: *anyopaque, _: i32, _: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.entered.set(testing.io);
+            self.release.waitUncancelable(testing.io);
+        }
+    };
+    const Answering = struct {
+        answer: bool = false,
+        done: std.Io.Event = .unset,
+        fn run(self: *@This(), agent: *Agent) void {
+            self.answer = agent.confirm("Run jj?", null);
+            self.done.set(testing.io);
+        }
+    };
+    var stuck: Stuck = .{};
+    defer stuck.release.set(testing.io);
+    harness.agent.caller = .{ .ctx = &stuck, .call = Stuck.call };
+    try testing.expect(harness.agent.work.put(testing.allocator, testing.io, .{ .call = .{ .function = 1, .args_json = try testing.allocator.dupe(u8, "") } }));
+    try stuck.entered.waitTimeout(testing.io, within);
+    var answering: Answering = .{};
+    var blocked = try testing.io.concurrent(Answering.run, .{ &answering, harness.agent });
+    defer {
+        stuck.release.set(testing.io);
+        blocked.await(testing.io);
+    }
+    try harness.log.waitFor(.overlay_open, 6);
+    const shown = harness.log.events.items[harness.log.events.items.len - 1].overlay_open;
+    try testing.expectEqual(.ok, try harness.ask(.{ .overlay_event = .{ .id = shown.id, .kind = .submit, .widget = 3, .index = 0 } }));
+    try harness.log.waitFor(.overlay_close, 5);
+    try answering.done.waitTimeout(testing.io, within);
+    try testing.expect(answering.answer);
+    stuck.release.set(testing.io);
 
     try harness.send(.{ .detach = harness.log.sink() });
     try testing.expect(!harness.agent.confirm("Run jj?", null));
@@ -3522,8 +3681,9 @@ test "an interrupt that the provider does not report drops the reply and its cal
     harness.script.release();
     try harness.log.waitFor(.agent_end, 1);
 
-    try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .text_delta, .tool_call, .response, .notice, .agent_end }, try harness.log.tags(arena));
-    try testing.expectEqual(Notice.Kind.interrupted, harness.log.events.items[6].notice.kind);
+    try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .text_delta, .tool_call, .response, .tool_result, .notice, .agent_end }, try harness.log.tags(arena));
+    try testing.expect(harness.log.events.items[6].tool_result.is_error);
+    try testing.expectEqual(Notice.Kind.interrupted, harness.log.events.items[7].notice.kind);
     try testing.expectError(error.FileNotFound, dir.read("out.txt"));
 
     try harness.run("second");
@@ -3779,6 +3939,183 @@ test "a new list of models closes the open picker, whose positions are of the ol
     for (harness.log.events.items) |event| if (event == .overlay_close) try testing.expectEqual(id, event.overlay_close);
     try testing.expectEqual(.unknown_action, try harness.ask(.{ .overlay_event = .{ .id = id, .kind = .submit, .index = 0 } }));
 }
+
+test "a UI that attaches after an interrupt without a UI gets the notice of the interrupt once, and the returned prompts" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try harness.init(&.{.{ .text = &.{"par"}, .wait_for_abort = true }});
+    defer harness.deinit();
+    try harness.submit("one");
+    try harness.log.waitFor(.text_delta, 1);
+    try harness.submit("two");
+    try harness.send(.{ .detach = harness.log.sink() });
+    try harness.log.waitFor(.response, 3);
+    try harness.interrupt();
+    // The run ends before the next UI asks.
+    try testing.io.sleep(.fromMilliseconds(100), .awake);
+
+    var second: EventLog = .{ .skip = helpers.isState };
+    defer second.deinit();
+    try harness.send(.{ .attach = .{ .sink = second.sink(), .replay = true } });
+    try second.waitFor(.prompts_returned, 1);
+
+    try second.waitFor(.notice, 1);
+    try testing.expectEqualSlices(Tag, &.{
+        .response, .replay_start, .replay_end, .prompts_returned, .notice,
+    }, try second.tags(arena));
+    const got = second.events.items;
+    try testing.expectEqual(0, got[3].prompts_returned.count);
+    try testing.expectEqualStrings("two", got[3].prompts_returned.text);
+    try testing.expectEqual(.interrupted, got[4].notice.kind);
+}
+
+test "the calls of a reply that failed show as not run" {
+    var harness: Harness = undefined;
+    try harness.init(&.{.{ .calls = &.{toolCall("call-1", "nope", "{}")}, .fail = error.Provider }});
+    defer harness.deinit();
+    try harness.run("go");
+
+    const result = for (harness.log.events.items) |event| {
+        if (event == .tool_result) break event.tool_result;
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("call-1", result.call_id);
+    try testing.expect(result.is_error);
+    try testing.expectEqualStrings("not run", result.summary.text);
+}
+
+/// A function of a key that holds the helper until `go` is set.
+const Holding = struct {
+    entered: std.Io.Event = .unset,
+    go: std.Io.Event = .unset,
+
+    fn caller(self: *Holding) actions.Caller {
+        return .{ .ctx = self, .call = call };
+    }
+
+    fn call(ctx: *anyopaque, _: i32, _: []const u8) void {
+        const self: *Holding = @ptrCast(@alignCast(ctx));
+        self.entered.set(testing.io);
+        self.go.waitUncancelable(testing.io);
+    }
+};
+
+test "a pick selects the model that the picker showed, also when a new list of models comes before the pick takes effect" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var holding: Holding = .{};
+    var options = testOptions(&.{});
+    options.models = &catalog_models;
+    options.caller = holding.caller();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{}, options);
+    defer harness.deinit();
+    defer holding.go.set(testing.io);
+    try testing.expectEqual(.ok, try harness.ask(.pick_model));
+    try harness.log.waitFor(.overlay_open, 1);
+    const picker = harness.log.events.items[harness.log.events.items.len - 1].overlay_open;
+    try testing.expectEqualStrings("fake/b", picker.nodes[1].items[1].label);
+
+    // The helper is busy with the function of a key.
+    try harness.agent.bindings.bind(keys.parse("f5") catch unreachable, .{ .function = 1 }, "");
+    const all = try harness.agent.bindings.snapshot(arena);
+    try testing.expectEqual(.ok, try harness.ask(.{ .press = all[all.len - 1].id }));
+    try holding.entered.wait(testing.io);
+
+    try testing.expectEqual(.ok, try harness.ask(.{ .overlay_event = .{ .id = picker.id, .kind = .submit, .widget = 1, .index = 1 } }));
+    const next = [_]models.Entry{ .{ .name = "c", .id = "c", .provider = "fake", .max_output = 0 }, catalog_models[0], catalog_models[1] };
+    try replaceWith(arena, harness.agent, &next, "fake/c");
+    _ = try lastModels(&harness, arena);
+    holding.go.set(testing.io);
+    try harness.log.waitFor(.selection, 2);
+    try testing.io.sleep(.fromMilliseconds(50), .awake);
+
+    try testing.expectEqualStrings("fake/b", harness.agent.current().model);
+}
+
+const within: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
+
+/// Binds a key to a function and presses it, so that the helper holds.
+fn holdHelper(harness: *Harness, holding: *Holding) !u32 {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    try harness.agent.bindings.bind(keys.parse("f5") catch unreachable, .{ .function = 1 }, "");
+    const all = try harness.agent.bindings.snapshot(arena_state.allocator());
+    const key = all[all.len - 1].id;
+    try testing.expectEqual(.ok, try harness.ask(.{ .press = key }));
+    try holding.entered.waitTimeout(testing.io, within);
+    return key;
+}
+
+/// A function of a key that holds the helper until `go` is set, then raises an event.
+const Late = struct {
+    holding: Holding = .{},
+    agent: ?*Agent = null,
+
+    fn caller(self: *Late) actions.Caller {
+        return .{ .ctx = self, .call = call };
+    }
+
+    fn call(ctx: *anyopaque, function: i32, args_json: []const u8) void {
+        const self: *Late = @ptrCast(@alignCast(ctx));
+        Holding.call(&self.holding, function, args_json);
+        self.agent.?.raise("test", "late");
+    }
+};
+
+test "a stop cancels the open overlays, and the owner takes what the helper sends until the helper is done" {
+    var heard: Heard = .{};
+    defer heard.deinit();
+    var late: Late = .{};
+    var options = testOptions(&.{});
+    options.caller = late.caller();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{}, options);
+    defer harness.deinit();
+    late.agent = harness.agent;
+    defer late.holding.go.set(testing.io);
+
+    const open = try harness.agent.openOverlay(.{ .id = 0, .nodes = &picked_nodes }, heard.handler());
+    try harness.log.waitFor(.overlay_open, 1);
+    _ = try holdHelper(&harness, &late.holding);
+    var stopping = try testing.io.concurrent(Agent.stop, .{harness.agent});
+    var stopped = false;
+    defer if (!stopped) {
+        late.holding.go.set(testing.io);
+        stopping.await(testing.io);
+    };
+    try testing.expect(harness.agent.abort.wait(testing.io, within));
+    late.holding.go.set(testing.io);
+    stopping.await(testing.io);
+    stopped = true;
+
+    harness.log.collect();
+    try testing.expectEqual(1, harness.log.count(.event));
+    try testing.expectEqual(1, heard.events.items.len);
+    try testing.expectEqual(open, heard.events.items[0].id);
+    try testing.expectEqual(.cancel, heard.events.items[0].kind);
+}
+
+/// Renders a call as Lua code can: it posts to the owner and waits for the answer.
+const Rendering = struct {
+    var agent: ?*Agent = null;
+    var heard: Heard = .{};
+    var answered = false;
+    var usage: ?protocol.core.UsageReport = null;
+
+    fn show(_: *const tools.Tool, _: tools.RenderContext, arena: std.mem.Allocator, _: []const u8) std.mem.Allocator.Error!tools.RenderedCall {
+        if (agent) |owner| {
+            usage = owner.lastUsage();
+            const notify = owner.notifier();
+            notify.send(notify.ctx, .info, "rendered");
+            _ = try owner.openOverlay(.{ .id = 0, .nodes = &.{ .{ .kind = .column, .children = 2 }, .{ .kind = .text } } }, heard.handler());
+            answered = if (heard.waitFor(1)) |_| true else |_| false;
+        }
+        return .{ .summary = try tools.content.text(arena, "shown") };
+    }
+};
 
 test "notices that come while no UI is attached reach the next UI that attaches" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

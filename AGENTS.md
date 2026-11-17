@@ -24,6 +24,13 @@ Avoid comments unless it unambiguously improves clarity or reduces confusion. Mo
 
 Doc comments are comments on public interfaces (functions, APIs, types, etc). Doc comments must describe BEHAVIOR and INTERFACES only, NOT implementation details. Use generic examples (if at all) in doc comments, do not couple doc comments to the implementation.
 
+## Concurrency
+
+- Give shared conversation state one writer. Route updates from other tasks through that owner.
+- Do not let the owner block on its own queue or on a task that needs the owner to make progress.
+- Complete each accepted request exactly once by ID. Fail pending requests when the connection closes.
+- On shutdown, stop accepting new work and cancel pending waits. Keep the tasks that settle those waits running until the callers finish. Join callers before freeing state they can access.
+
 ## Docs
 
 Ensure docs and examples are kept up to date with source changes. Reviews should include documentation reviews that check for stale or out of date content, as well as style reviewers that check for verbosity, opportunities for simplification, and correctness of examples.

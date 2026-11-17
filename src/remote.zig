@@ -12,7 +12,17 @@ const Message = protocol.core.Message;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-pub const ReadError = error{ ReadFailed, OutOfMemory };
+pub const ReadError = error{
+    ReadFailed,
+    OutOfMemory,
+    /// The other end sent a line that is not a message.
+    Untrusted,
+};
+
+pub const ServeError = ReadError || error{
+    /// The core refused a request, so the UI would wait for its response.
+    Refused,
+};
 
 /// The end in the process of the core. Do not move it after `sink`.
 pub const CoreEnd = struct {
@@ -38,8 +48,9 @@ pub const CoreEnd = struct {
 
     /// Gives each request from `in` to `core` until `in` ends. An `attach`
     /// or a `detach` gets `sink()` as its sink. Reports a line that is not a
-    /// request, and a request that `core` refuses, and goes on.
-    pub fn serve(self: *CoreEnd, in: *Io.Reader, core: protocol.Sink(Request)) ReadError!void {
+    /// request and goes on. Reports a request that `core` refuses and stops
+    /// with `Refused`, because its response would never come.
+    pub fn serve(self: *CoreEnd, in: *Io.Reader, core: protocol.Sink(Request)) ServeError!void {
         var line: Io.Writer.Allocating = .init(self.gpa);
         defer line.deinit();
         while (try nextLine(in, &line)) |text| {
@@ -56,6 +67,7 @@ pub const CoreEnd = struct {
             if (!core.send(request)) {
                 request.deinit(self.gpa);
                 self.report("the core refused the request", text);
+                return error.Refused;
             }
         }
     }
@@ -73,8 +85,12 @@ pub const UiEnd = struct {
     io: Io,
     /// Gets each request for the core as one line.
     out: *Io.Writer,
-    /// The method of each request that waits for its response.
+    /// The method of each request that waits for its response. A restart
+    /// result clears it, because the core that would answer the rest is gone.
     waiting: std.AutoHashMapUnmanaged(protocol.RequestId, std.meta.Tag(Request.Method)) = .empty,
+    /// `pump` stopped, so no response can come any more.
+    closed: bool = false,
+    /// Guards `waiting` and `closed`.
     lock: Io.Mutex = .init,
 
     pub fn deinit(self: *UiEnd) void {
@@ -82,7 +98,8 @@ pub const UiEnd = struct {
     }
 
     /// Where the UI sends its requests. A request is on its way to the core
-    /// when `send` returns. Use it from one task at a time.
+    /// when `send` returns, and then gets exactly one response. Refuses
+    /// requests once `pump` stopped. Use it from one task at a time.
     pub fn sink(self: *UiEnd) protocol.Sink(Request) {
         return .{ .ctx = self, .sendFn = send };
     }
@@ -92,17 +109,28 @@ pub const UiEnd = struct {
         {
             self.lock.lockUncancelable(self.io);
             defer self.lock.unlock(self.io);
+            if (self.closed) return false;
             self.waiting.put(self.gpa, request.id, request.method) catch return false;
         }
-        wire.writeRequest(self.out, request) catch return false;
-        self.out.flush() catch return false;
-        request.deinit(self.gpa);
-        return true;
+        written: {
+            wire.writeRequest(self.out, request) catch break :written;
+            self.out.flush() catch break :written;
+            request.deinit(self.gpa);
+            return true;
+        }
+        _ = methodOf(self, request.id);
+        return false;
     }
 
     /// Gives each message from `in` to `ui` until `in` ends or `ui` refuses
-    /// a message. A line that is not a message becomes an error notice.
+    /// a message. Stops with `Untrusted` at a line that is not a message,
+    /// because the lines after it cannot be trusted either.
     pub fn pump(self: *UiEnd, in: *Io.Reader, ui: protocol.Sink(Message)) ReadError!void {
+        defer {
+            self.lock.lockUncancelable(self.io);
+            defer self.lock.unlock(self.io);
+            self.closed = true;
+        }
         var line: Io.Writer.Allocating = .init(self.gpa);
         defer line.deinit();
         while (try nextLine(in, &line)) |text| {
@@ -111,11 +139,13 @@ pub const UiEnd = struct {
             }
             const message = wire.readMessage(self.gpa, text, .{ .ctx = self, .of = methodOf }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                error.Invalid => Message{ .notice = .{
-                    .kind = .err,
-                    .text = try self.gpa.dupe(u8, "the core sent a line that this UI cannot read"),
-                } },
+                error.Invalid => return error.Untrusted,
             };
+            if (message == .response and message.response.outcome == .result and message.response.outcome.result == .restart) {
+                self.lock.lockUncancelable(self.io);
+                defer self.lock.unlock(self.io);
+                self.waiting.clearRetainingCapacity();
+            }
             if (!ui.send(message)) {
                 message.deinit(self.gpa);
                 return;
@@ -238,13 +268,13 @@ fn refuseRequest(_: *anyopaque, _: Request) bool {
     return false;
 }
 
-test "a request that the core refuses is freed and reported" {
+test "a request that the core refuses is freed and reported, and ends the connection" {
     var fixture: CoreFixture = undefined;
     fixture.init();
     defer fixture.deinit();
 
     var in: Io.Reader = .fixed("{\"id\":1,\"method\":\"submit\",\"params\":\"hi\"}\n");
-    try fixture.end.serve(&in, .{ .ctx = undefined, .sendFn = refuseRequest });
+    try testing.expectError(error.Refused, fixture.end.serve(&in, .{ .ctx = undefined, .sendFn = refuseRequest }));
 
     try testing.expectEqualStrings(
         "jig: the core refused the request: {\"id\":1,\"method\":\"submit\",\"params\":\"hi\"}\n",
@@ -278,7 +308,7 @@ test "the UI's end writes each request as one line and frees it" {
     try testing.expectEqualStrings("{\"id\":4,\"method\":\"submit\",\"params\":\"hi\"}\n", out.written());
 }
 
-test "the UI's end gives each message to the UI, and an error notice for a line it cannot read" {
+test "the UI's end gives each message to the UI, and stops at a line it cannot read" {
     var out: Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     var end: UiEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out.writer };
@@ -290,18 +320,72 @@ test "the UI's end gives each message to the UI, and an error notice for a line 
     try testing.expect(end.sink().send(.{ .id = 3, .method = .interrupt }));
     var in: Io.Reader = .fixed(
         \\{"method":"text_delta","params":"hi"}
-        \\{"method":"from_a_newer_core"}
         \\{"id":3,"result":null}
+        \\{"method":"from_a_newer_core"}
+        \\{"method":"text_delta","params":"later"}
         \\
     );
-    try end.pump(&in, messages.sink());
+    try testing.expectError(error.Untrusted, end.pump(&in, messages.sink()));
 
     messages.collect();
     const got = messages.events.items;
-    try testing.expectEqual(3, got.len);
+    try testing.expectEqual(2, got.len);
     try testing.expectEqualStrings("hi", got[0].text_delta);
-    try testing.expectEqual(.err, got[1].notice.kind);
-    try testing.expectEqual(protocol.core.Response{ .id = 3, .outcome = .{ .result = .interrupt } }, got[2].response);
+    try testing.expectEqual(protocol.core.Response{ .id = 3, .outcome = .{ .result = .interrupt } }, got[1].response);
+}
+
+test "a restart result ends the wait for the requests that the old core did not answer" {
+    var out: Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var end: UiEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out.writer };
+    defer end.deinit();
+    var messages: Messages = .{};
+    defer messages.deinit();
+    try testing.expect(end.sink().send(.{ .id = 1, .method = .interrupt }));
+    try testing.expect(end.sink().send(.{ .id = 2, .method = .restart }));
+    try testing.expect(end.sink().send(.{ .id = 3, .method = .restart }));
+
+    // A result that is not one fails only its request.
+    var in: Io.Reader = .fixed(
+        \\{"id":2,"result":true}
+        \\{"id":3,"result":null}
+        \\{"id":1,"result":null}
+        \\
+    );
+    try testing.expectError(error.Untrusted, end.pump(&in, messages.sink()));
+
+    messages.collect();
+    const got = messages.events.items;
+    try testing.expectEqual(2, got.len);
+    try testing.expectEqual(protocol.core.Response.Error.Code.unreadable, got[0].response.outcome.err.code);
+    try testing.expectEqual(protocol.core.Response{ .id = 3, .outcome = .{ .result = .restart } }, got[1].response);
+    try testing.expectEqual(0, end.waiting.count());
+}
+
+test "after the UI's end stops reading, it refuses requests before it writes them" {
+    var out: Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var end: UiEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out.writer };
+    defer end.deinit();
+    var messages: Messages = .{};
+    defer messages.deinit();
+
+    var in: Io.Reader = .fixed("not a message\n");
+    try testing.expectError(error.Untrusted, end.pump(&in, messages.sink()));
+
+    try testing.expect(!end.sink().send(.{ .id = 1, .method = .interrupt }));
+    try testing.expectEqualStrings("", out.written());
+    try testing.expectEqual(0, end.waiting.count());
+}
+
+test "a request that cannot be written waits for no response" {
+    var out: Io.Writer = .failing;
+    var end: UiEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out };
+    defer end.deinit();
+
+    try testing.expect(!end.sink().send(.{ .id = 1, .method = .interrupt }));
+
+    try testing.expectEqual(0, end.waiting.count());
 }
 
 fn refuseMessage(_: *anyopaque, _: Message) bool {
@@ -345,7 +429,7 @@ pub const TestLink = struct {
     core_out: Io.File.Writer,
     core_log: Io.Writer.Allocating,
     core_end: CoreEnd,
-    serving: ?Io.Future(ReadError!void),
+    serving: ?Io.Future(ServeError!void),
     ui_in: Io.File.Reader,
     ui_out: Io.File.Writer,
     ui_end: UiEnd,
@@ -358,7 +442,7 @@ pub const TestLink = struct {
         const io = testing.io;
         self.script = .init(steps);
         self.agent = try Agent.init(testing.allocator, io, .{
-            .environ = testing.environ,
+            .environ = .empty,
             .providers = &.{.{ .name = "fake", .provider = self.script.asProvider() }},
             .system_prompt = "system",
             .models = (&test_model)[0..1],
@@ -379,7 +463,7 @@ pub const TestLink = struct {
     }
 
     /// Ends the input of the core and waits until the core's end stops.
-    pub fn hangUp(self: *TestLink) ReadError!void {
+    pub fn hangUp(self: *TestLink) ServeError!void {
         var serving = self.serving orelse return;
         self.serving = null;
         self.to_core.write.close(testing.io);

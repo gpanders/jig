@@ -8,7 +8,7 @@ This page is for the agent, when the user asks it to change how jig works.
 | --- | --- |
 | config | `jig.paths.config`, usually `~/.config/jig` |
 | entry point | `init.lua` in the config |
-| modules | `.lua` files in the config, loaded with `require`; first in `~/.local/share/jig` |
+| modules | `.lua` files beside `init.lua`, loaded with `require` |
 | Lua API | `types/jig.lua`, next to the docs |
 | examples | `examples/`, in the docs |
 | sessions | `jig.paths.sessions` |
