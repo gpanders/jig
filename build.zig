@@ -12,6 +12,13 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "vaxis", .module = vaxis.module("vaxis") }},
     });
+    // The tests also know where the installed jig is, which they start as a child process.
+    const test_module = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "vaxis", .module = vaxis.module("vaxis") }},
+    });
 
     const lua = b.dependency("lua", .{});
     const lua_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
@@ -29,8 +36,10 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     lua_headers.addIncludePath(lua.path("src"));
-    root_module.addImport("lua_c", lua_headers.createModule());
-    root_module.linkLibrary(lua_library);
+    for ([_]*std.Build.Module{ root_module, test_module }) |module| {
+        module.addImport("lua_c", lua_headers.createModule());
+        module.linkLibrary(lua_library);
+    }
 
     const exe = b.addExecutable(.{ .name = "jig", .root_module = root_module });
     // A copy of jig runs outside the sandbox as a shim, so dyld must not load
@@ -62,18 +71,20 @@ pub fn build(b: *std.Build) void {
     b.installDirectory(.{ .source_dir = b.path("docs"), .install_dir = .prefix, .install_subdir = "share/jig/doc" });
     b.installDirectory(.{ .source_dir = b.path("examples"), .install_dir = .prefix, .install_subdir = "share/jig/doc/examples" });
 
-    const run = b.addRunArtifact(exe);
+    const jig: std.Build.LazyPath = .{ .relative = .{ .base = .install_bin, .sub_path = "jig" } };
+    const run = b.addRunFile(jig);
     run.step.dependOn(b.getInstallStep());
     run.addPassthruArgs();
     b.step("run", "Run jig").dependOn(&run.step);
 
-    const tests = b.addTest(.{ .root_module = root_module, .filters = test_filters });
+    const test_options = b.addOptions();
+    test_options.addOptionPath("jig_exe", jig);
+    test_options.step.dependOn(b.getInstallStep());
+    test_module.addImport("test_options", test_options.createModule());
+    const tests = b.addTest(.{ .root_module = test_module, .filters = test_filters });
     const test_step = b.step("test", "Run tests");
     const run_tests = b.addRunArtifact(tests);
-    // Some tests start the installed jig as a child process.
-    run_tests.step.dependOn(b.getInstallStep());
     run_tests.setCwd(b.path("."));
-    run_tests.setEnvironmentVariable("JIG_EXE", "zig-out/bin/jig");
     // Tests read the docs and the examples, so a change to them runs the tests again.
     for ([_][]const u8{ "docs", "examples" }) |dir| addFileInputs(b, run_tests, dir);
     test_step.dependOn(&run_tests.step);

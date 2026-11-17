@@ -422,7 +422,7 @@ pub const TestDir = struct {
     }
 
     pub fn context(self: *TestDir) Context {
-        return .{ .io = io, .environ = std.testing.environ, .abort = &self.abort, .sandbox = self.sandbox, .actions = self.actions, .jobs = self.jobs };
+        return .{ .io = io, .environ = .empty, .abort = &self.abort, .sandbox = self.sandbox, .actions = self.actions, .jobs = self.jobs };
     }
 };
 

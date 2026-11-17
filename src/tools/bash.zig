@@ -984,8 +984,7 @@ test "bash runs its command inside the sandbox" {
     defer dir.deinit();
     const arena = dir.arena();
     const io = testing.io;
-    const built = testing.environ.getAlloc(arena, "JIG_EXE") catch return error.SkipZigTest;
-    const exe = try std.Io.Dir.cwd().realPathFileAlloc(io, built, arena);
+    const exe = try std.Io.Dir.cwd().realPathFileAlloc(io, @import("test_options").jig_exe, arena);
     _ = try dir.write("open/fixed/keep.txt", "kept");
     _ = try dir.write("closed/keep.txt", "kept");
     _ = try dir.write("secret/s.txt", "TOPSECRET");
@@ -1029,8 +1028,7 @@ test "the result of a command says what the sandbox denied it, and which command
     defer dir.deinit();
     const arena = dir.arena();
     const io = testing.io;
-    const built = testing.environ.getAlloc(arena, "JIG_EXE") catch return error.SkipZigTest;
-    const exe = try std.Io.Dir.cwd().realPathFileAlloc(io, built, arena);
+    const exe = try std.Io.Dir.cwd().realPathFileAlloc(io, @import("test_options").jig_exe, arena);
     _ = try dir.write("secret/s.txt", "x");
 
     var problems: std.ArrayList([]const u8) = .empty;
@@ -1070,8 +1068,7 @@ test "bash says why a command did not start when the sandbox profile is bad" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     const arena = dir.arena();
-    const built = testing.environ.getAlloc(arena, "JIG_EXE") catch return error.SkipZigTest;
-    const exe = try std.Io.Dir.cwd().realPathFileAlloc(testing.io, built, arena);
+    const exe = try std.Io.Dir.cwd().realPathFileAlloc(testing.io, @import("test_options").jig_exe, arena);
     const limits: sandbox.Sandbox = .{ .cwd = dir.root, .policy = .{}, .launcher = exe, .profile = "(version 1)(nonsense)" };
     dir.sandbox = &limits;
 
