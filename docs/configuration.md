@@ -37,7 +37,28 @@ jig.providers["local-llm"] = {
 jig.model = "local-llm/qwen"
 ```
 
-A provider holds no key. `${NAME}` in `url` or `headers` is the variable `NAME`.
+A provider holds no key. In `url` and `headers`, `${NAME}` is the variable `NAME`, and `${NAME:-text}` is `text` when `NAME` is not set or empty.
+
+The key goes in `Authorization: Bearer`. `credential_header` puts it in another header:
+
+```lua
+credential_header = { name = "x-gateway-key" }                    -- the key alone
+credential_header = { name = "authorization", scheme = "Bearer" } -- "Bearer <key>"
+```
+
+A gateway serves several APIs under one URL. Each model can have its own `url`, resolved against the provider's as a link is:
+
+```lua
+jig.providers["my-gateway"] = {
+  url = "https://gateway.example/${GATEWAY_ID:-default}/",
+  credential_header = { name = "x-gateway-key", scheme = "Bearer" },
+  models = {
+    llama = { id = "llama-4", url = "llama/v1/chat/completions" },
+  },
+}
+```
+
+`chat_completions = { include_usage = true }`, on a provider or a model, asks the server to send usage with the stream.
 
 ## Keys for providers
 

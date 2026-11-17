@@ -22,13 +22,12 @@ const finish_reasons: std.StaticStringMap(provider.Finish) = .initComptime(.{
 });
 
 pub const Options = struct {
-    /// The chat completions endpoint.
+    /// The chat completions endpoint of a model without a url of its own.
     url: []const u8,
     /// Null for a server that takes none.
     token: ?[]const u8,
-    /// Asks the server to send usage with the stream. Some servers send it
-    /// without being asked.
-    include_usage: bool = false,
+    /// Where the token goes. Null for an `Authorization: Bearer` header.
+    credential_header: ?models.CredentialHeader = null,
     /// Sent with every request, after the headers the client sets itself.
     headers: []const std.http.Header = &.{},
     /// How long the server may send nothing before the request fails.
@@ -95,20 +94,38 @@ pub const ChatCompletions = struct {
     fn receive(self: *ChatCompletions, request: provider.Request, out: provider.StreamSink, diagnostics: *Diagnostics, progress: *Progress) provider.StreamError!provider.Finish {
         var body: std.Io.Writer.Allocating = .init(self.gpa);
         defer body.deinit();
-        writeBody(&body.writer, self.options, request) catch return error.OutOfMemory;
-        const authorization: ?[]const u8 = if (self.options.token) |token| try std.fmt.allocPrint(self.gpa, "Bearer {s}", .{token}) else null;
-        defer if (authorization) |value| self.gpa.free(value);
+        writeBody(&body.writer, request) catch return error.OutOfMemory;
+        const uri: std.Uri = if (request.model.url.len > 0)
+            std.Uri.parse(request.model.url) catch return diagnostics.fail("the url of {s} is not valid", .{request.model.name})
+        else
+            self.uri;
+        var headers: std.ArrayList(std.http.Header) = .empty;
+        defer headers.deinit(self.gpa);
+        try headers.appendSlice(self.gpa, self.headers);
+        var credential: ?[]const u8 = null;
+        defer if (credential) |value| self.gpa.free(value);
+        if (self.options.token) |token| {
+            const placement = self.options.credential_header orelse models.CredentialHeader{ .name = "authorization", .scheme = "Bearer" };
+            // A header of the provider with that name takes the place of the credential.
+            const given = for (self.headers) |header| {
+                if (std.ascii.eqlIgnoreCase(header.name, placement.name)) break true;
+            } else false;
+            if (!given) {
+                credential = if (placement.scheme) |scheme| try std.fmt.allocPrint(self.gpa, "{s} {s}", .{ scheme, token }) else try self.gpa.dupe(u8, token);
+                try headers.append(self.gpa, .{ .name = placement.name, .value = credential.? });
+            }
+        }
 
         var req: std.http.Client.Request = undefined;
         var response: std.http.Client.Response = undefined;
         // std does not check a pooled connection before reuse, and the server may have closed it.
-        self.send(&req, &response, body.written(), authorization) catch |err| switch (err) {
+        self.send(&req, &response, uri, body.written(), headers.items) catch |err| switch (err) {
             error.HttpConnectionClosing,
             error.ConnectionResetByPeer,
             error.BrokenPipe,
             error.SocketUnconnected,
             => {
-                self.send(&req, &response, body.written(), authorization) catch |again| return diagnostics.httpError(again);
+                self.send(&req, &response, uri, body.written(), headers.items) catch |again| return diagnostics.httpError(again);
             },
             else => return diagnostics.httpError(err),
         };
@@ -162,15 +179,15 @@ pub const ChatCompletions = struct {
 
     /// Sends the request and reads the response head. On failure, `req` is
     /// freed and its connection is not reused.
-    fn send(self: *ChatCompletions, req: *std.http.Client.Request, response: *std.http.Client.Response, body: []u8, authorization: ?[]const u8) anyerror!void {
-        req.* = try self.client.request(.POST, self.uri, .{
+    fn send(self: *ChatCompletions, req: *std.http.Client.Request, response: *std.http.Client.Response, uri: std.Uri, body: []u8, headers: []const std.http.Header) anyerror!void {
+        req.* = try self.client.request(.POST, uri, .{
             .redirect_behavior = .unhandled,
             .headers = .{
-                .authorization = if (authorization) |value| .{ .override = value } else .omit,
+                .authorization = .omit,
                 .content_type = .{ .override = "application/json" },
                 .accept_encoding = .{ .override = "identity" },
             },
-            .extra_headers = self.headers,
+            .extra_headers = headers,
         });
         req.sendBodyComplete(body) catch |err| return drop(req, err);
         response.* = req.receiveHead(&.{}) catch |err| return drop(req, err);
@@ -226,14 +243,14 @@ fn bodyError(req: *std.http.Client.Request, response: *std.http.Client.Response)
 }
 
 /// Writes the JSON body of a streaming chat completions request.
-fn writeBody(writer: *std.Io.Writer, options: Options, request: provider.Request) std.Io.Writer.Error!void {
+fn writeBody(writer: *std.Io.Writer, request: provider.Request) std.Io.Writer.Error!void {
     var json: std.json.Stringify = .{ .writer = writer };
     try json.beginObject();
     try json.objectField("model");
     try json.write(request.model.id);
     try json.objectField("stream");
     try json.write(true);
-    if (options.include_usage) {
+    if (request.model.chat_completions.include_usage orelse false) {
         try json.objectField("stream_options");
         try json.write(.{ .include_usage = true });
     }
@@ -577,7 +594,7 @@ test "the body holds the model, the system prompt, each message and the tools" {
         .{ .event = .{ .source = "bash", .text = "job 1 \"x\" ended" } },
     };
     var body: std.Io.Writer.Allocating = .init(arena);
-    try writeBody(&body.writer, .{ .url = "", .token = "" }, .{ .system = "be brief", .messages = &messages, .tools = &tools.definitions, .model = &test_model });
+    try writeBody(&body.writer, .{ .system = "be brief", .messages = &messages, .tools = &tools.definitions, .model = &test_model });
 
     const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, body.written(), .{});
     const object = root.object;
@@ -755,7 +772,7 @@ test "comments, other fields and blank lines are skipped" {
 
 fn bodyOf(arena: Allocator, model: *const models.Entry, level: models.Level) !std.json.ObjectMap {
     var body: std.Io.Writer.Allocating = .init(arena);
-    try writeBody(&body.writer, .{ .url = "", .token = "" }, .{ .system = "", .messages = &.{}, .tools = &.{}, .model = model, .level = level });
+    try writeBody(&body.writer, .{ .system = "", .messages = &.{}, .tools = &.{}, .model = model, .level = level });
     return (try std.json.parseFromSliceLeaky(std.json.Value, arena, body.written(), .{})).object;
 }
 
@@ -794,14 +811,14 @@ test "the body asks for usage only when the provider needs to be asked" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const request: provider.Request = .{ .system = "", .messages = &.{}, .tools = &.{}, .model = &test_model };
-
     var quiet: std.Io.Writer.Allocating = .init(arena);
-    try writeBody(&quiet.writer, .{ .url = "", .token = "" }, request);
+    try writeBody(&quiet.writer, .{ .system = "", .messages = &.{}, .tools = &.{}, .model = &test_model });
     try testing.expect(std.mem.indexOf(u8, quiet.written(), "stream_options") == null);
 
+    var asking = test_model;
+    asking.chat_completions.include_usage = true;
     var asked: std.Io.Writer.Allocating = .init(arena);
-    try writeBody(&asked.writer, .{ .url = "", .token = "", .include_usage = true }, request);
+    try writeBody(&asked.writer, .{ .system = "", .messages = &.{}, .tools = &.{}, .model = &asking });
     const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, asked.written(), .{});
     try testing.expect(root.object.get("stream_options").?.object.get("include_usage").?.bool);
 }
@@ -1055,6 +1072,29 @@ test "a streamed reply reaches the sink and the request carries the token and th
     try testing.expect(std.mem.startsWith(u8, request, "POST /chat HTTP/1.1\r\n"));
     try testing.expect(std.mem.indexOf(u8, request, "\r\nauthorization: Bearer secret\r\n") != null);
     try testing.expect(std.mem.endsWith(u8, request, "\"reasoning_effort\":\"none\",\"max_completion_tokens\":4096,\"messages\":[{\"role\":\"system\",\"content\":\"\"},{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[]}"));
+}
+
+test "a model with a url of its own is asked there" {
+    var server: TestServer = undefined;
+    try server.start(stream_head ++
+        \\data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}
+        \\
+        \\
+    , false);
+    defer server.deinit();
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    var abort: Abort = .{};
+    var diagnostics: Diagnostics = .{};
+
+    var chat = try ChatCompletions.init(testing.allocator, testing.io, .{ .url = "http://127.0.0.1:1/unused", .token = null });
+    defer chat.deinit();
+    var model = test_model;
+    model.url = server.url();
+    const messages = [_]provider.Message{.{ .user = "hi" }};
+    _ = try chat.asProvider().stream(.{ .system = "", .messages = &messages, .tools = &.{}, .model = &model }, recorder.sink(), &abort, &diagnostics);
+    try testing.expectEqualStrings("hi", recorder.text.items);
+    try testing.expect(std.mem.startsWith(u8, try server.received(), "POST /chat HTTP/1.1\r\n"));
 }
 
 test "a request without a token carries no authorization header" {

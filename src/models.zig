@@ -9,12 +9,27 @@ pub const Level = enum { off, low, medium, high, max };
 /// The level a session starts with when the user picks none.
 pub const default_level: Level = .medium;
 
+/// The header that carries the credential of a provider.
+pub const CredentialHeader = struct {
+    name: []const u8,
+    /// Comes before the credential, with a space between them, as `Bearer`
+    /// does. Null sends the credential alone.
+    scheme: ?[]const u8 = null,
+};
+
 /// Prices in USD per million tokens.
 pub const Cost = struct {
     input: f64 = 0,
     output: f64 = 0,
     cache_read: f64 = 0,
     cache_write: f64 = 0,
+};
+
+/// Options of the chat completions API. Null leaves a field to the server.
+pub const ChatCompletionsOptions = struct {
+    /// Asks the server to send usage with the stream. Some servers send it
+    /// without being asked.
+    include_usage: ?bool = null,
 };
 
 pub const Entry = struct {
@@ -24,6 +39,10 @@ pub const Entry = struct {
     id: []const u8,
     /// The name of the provider that serves the model.
     provider: []const u8,
+    /// Where the model is asked. Empty for the url of its provider, and for
+    /// a model of a provider that cannot be used.
+    url: []const u8 = "",
+    chat_completions: ChatCompletionsOptions = .{},
     /// What the provider calls each level. Null for a level the model does
     /// not support.
     levels: std.EnumArray(Level, ?[]const u8) = .initFill(null),

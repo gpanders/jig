@@ -357,6 +357,13 @@ pub const Host = struct {
                 setString(state, "shape", @tagName(entry.shape));
                 setString(state, "url", entry.url);
                 if (entry.session_header) |header| setString(state, "session_header", header);
+                if (entry.credential_header) |placement| {
+                    c.lua_createtable(state, 0, 2);
+                    setString(state, "name", placement.name);
+                    if (placement.scheme) |scheme| setString(state, "scheme", scheme);
+                    c.lua_setfield(state, -2, "credential_header");
+                }
+                pushOptions(state, "chat_completions", entry.chat_completions);
                 c.lua_createtable(state, 0, @intCast(entry.headers.len));
                 for (entry.headers) |header| {
                     lua.pushString(state, header.name);
@@ -378,6 +385,8 @@ pub const Host = struct {
         fn pushModel(state: State, model: config.Model) void {
             c.lua_createtable(state, 0, 5);
             setString(state, "id", model.id);
+            if (model.url) |url| setString(state, "url", url);
+            pushOptions(state, "chat_completions", model.chat_completions);
             c.lua_createtable(state, 0, 0);
             inline for (comptime std.meta.fieldNames(config.Levels)) |level| {
                 if (@field(model.levels, level)) |value| setString(state, level, value);
@@ -395,6 +404,23 @@ pub const Host = struct {
                 }
                 c.lua_setfield(state, -2, "cost");
             }
+        }
+
+        /// Sets the field `name` of the table on top to `options`, unless
+        /// none of its fields is set.
+        fn pushOptions(state: State, comptime name: [:0]const u8, options: anytype) void {
+            const fields = comptime std.meta.fieldNames(@TypeOf(options));
+            inline for (fields) |field| {
+                if (@field(options, field) != null) break;
+            } else return;
+            c.lua_createtable(state, 0, fields.len);
+            inline for (fields) |field| {
+                if (@field(options, field)) |value| {
+                    c.lua_pushboolean(state, @intFromBool(value));
+                    c.lua_setfield(state, -2, field);
+                }
+            }
+            c.lua_setfield(state, -2, name);
         }
 
         fn pushList(state: State, items: []const []const u8) void {
@@ -566,6 +592,8 @@ pub const Host = struct {
             url: []const u8,
             session_header: ?[]const u8 = null,
             headers: ?std.json.ArrayHashMap([]const u8) = null,
+            credential_header: ?models.CredentialHeader = null,
+            chat_completions: models.ChatCompletionsOptions = .{},
             models: ?std.json.Value = null,
         };
         var providers: std.ArrayList(config.ProviderEntry) = .empty;
@@ -587,6 +615,8 @@ pub const Host = struct {
                 .url = fields.url,
                 .session_header = fields.session_header,
                 .headers = headers,
+                .credential_header = fields.credential_header,
+                .chat_completions = fields.chat_completions,
                 .models = readModels(state, arena, at, who),
             }) catch outOfMemory(state);
             c.lua_settop(state, at - 1);
@@ -597,6 +627,8 @@ pub const Host = struct {
     fn readModels(state: State, arena: Allocator, owner: c_int, provider_who: []const u8) []const config.Model {
         const Fields = struct {
             id: ?[]const u8 = null,
+            url: ?[]const u8 = null,
+            chat_completions: models.ChatCompletionsOptions = .{},
             levels: config.Levels = .{},
             context_window: u32 = 0,
             max_output: u32 = (config.Model{ .name = "", .id = "" }).max_output,
@@ -618,6 +650,8 @@ pub const Host = struct {
             list.append(arena, .{
                 .name = name,
                 .id = fields.id orelse name,
+                .url = fields.url,
+                .chat_completions = fields.chat_completions,
                 .levels = fields.levels,
                 .context_window = fields.context_window,
                 .max_output = fields.max_output,
@@ -3061,8 +3095,9 @@ test "jig.providers starts with the providers that the core gives, and Lua adds,
                 .name = "cloud",
                 .url = "https://cloud.example/v1",
                 .session_header = "x-session",
+                .chat_completions = .{ .include_usage = true },
                 .models = &.{
-                    .{ .name = "big", .id = "vendor/big", .levels = .{ .high = "high" }, .context_window = 1_048_576, .cost = .{ .input = 0.3, .output = 1.2 } },
+                    .{ .name = "big", .id = "vendor/big", .url = "big/chat", .levels = .{ .high = "high" }, .context_window = 1_048_576, .cost = .{ .input = 0.3, .output = 1.2 } },
                     .{ .name = "old", .id = "vendor/old" },
                 },
             },
@@ -3077,6 +3112,8 @@ test "jig.providers starts with the providers that the core gives, and Lua adds,
         \\local big = cloud.models.big
         \\assert(big.id == "vendor/big" and big.levels.high == "high" and big.levels.low == nil)
         \\assert(big.context_window == 1048576 and big.cost.input == 0.3 and big.max_output > 0)
+        \\assert(big.url == "big/chat" and cloud.chat_completions.include_usage == true and big.chat_completions == nil)
+        \\big.chat_completions = { include_usage = false }
         \\assert(jig.model == "cloud/big" and jig.thinking == "medium")
         \\cloud.models.old = nil
         \\cloud.models.small = { context_window = 8192 }
@@ -3108,6 +3145,9 @@ test "jig.providers starts with the providers that the core gives, and Lua adds,
     try testing.expectEqual(3, built.models.len);
     const cloud_big = built.models[models.indexOf(built.models, "cloud/big").?];
     try testing.expectEqualStrings("vendor/big", cloud_big.id);
+    try testing.expectEqualStrings("https://cloud.example/big/chat", cloud_big.url);
+    try testing.expectEqual(false, cloud_big.chat_completions.include_usage.?);
+    try testing.expectEqual(true, built.models[models.indexOf(built.models, "small").?].chat_completions.include_usage.?);
     try testing.expectEqual(models.Cost{ .input = 0.3, .output = 1.2 }, cloud_big.cost.?);
     try testing.expectEqual(1_048_576, cloud_big.context_window);
     // A model without an id is known to its provider by its name.
@@ -3239,6 +3279,8 @@ test "a provider or a model that the core cannot read gives a notice that names 
         .{ "jig.providers.mine = { url = 'x', token = 't' }", "jig.providers.mine: unknown field token" },
         .{ "jig.providers.mine = { url = 'x', models = { m = { context_window = 'big' } } }", "jig.providers.mine.models.m: a field has a value of the wrong type" },
         .{ "jig.providers.mine = { url = 'x', models = { 'm' } }", "jig.providers.mine.models: a name must be a string" },
+        .{ "jig.providers.mine = { url = 'x', chat_completions = { include_usgae = true } }", "jig.providers.mine: a table in it has a field that jig does not know" },
+        .{ "jig.providers.mine = { url = 'x', models = { m = { chat_completions = { include_usage = 1 } } } }", "jig.providers.mine.models.m: a field has a value of the wrong type" },
     };
     for (cases) |case| {
         try t.host.setSettings(defaults);

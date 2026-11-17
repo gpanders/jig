@@ -581,7 +581,7 @@ pub fn main(init: std.process.Init) !void {
             if (provider.session_header) |header| {
                 try headers.append(arena, .{ .name = header, .value = affinity });
             }
-            client.* = try .init(gpa, io, .{ .url = provider.url, .token = provider.token, .headers = headers.items });
+            client.* = try .init(gpa, io, .{ .url = provider.url, .token = provider.token, .credential_header = provider.credential_header, .headers = headers.items });
             opened += 1;
             try table.append(arena, .{ .name = provider.name, .provider = client.asProvider() });
         },

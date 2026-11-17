@@ -81,8 +81,13 @@ function jig.notify(text, level) end
 ---@field cache_read? number
 ---@field cache_write? number
 
+---@class jig.ChatCompletionsOptions Options of the chat completions API. A field that is left out is left to the server.
+---@field include_usage? boolean Asks the server to send usage with the stream.
+
 ---@class jig.Model
 ---@field id? string The name the provider knows the model by. The default is the name of the model.
+---@field url? string Where the model is asked, resolved against the url of its provider as a link is: `"v1/chat/completions"` goes below a url that ends in "/". Expanded as that url is. The query of the provider's url does not carry over. The default is the url of the provider.
+---@field chat_completions? jig.ChatCompletionsOptions Wins over the options of the provider, field by field.
 ---@field levels? jig.Levels
 ---@field context_window? integer In tokens.
 ---@field max_output? integer The most tokens one reply may hold.
@@ -90,10 +95,16 @@ function jig.notify(text, level) end
 
 ---@class jig.Provider
 ---@field shape? "chat_completions"
----@field url string `${NAME}` stands for the environment variable NAME.
+---@field url string `${NAME}` stands for the environment variable NAME, and `${NAME:-text}` for `text` when NAME is not set or empty.
 ---@field session_header? string The header that carries the id of the session.
----@field headers? table<string, string> `${NAME}` in a value stands for the environment variable NAME.
+---@field headers? table<string, string> A value is expanded as `url` is.
+---@field credential_header? jig.CredentialHeader Where the credential goes. The default is an `Authorization: Bearer` header. A header in `headers` with the same name wins.
+---@field chat_completions? jig.ChatCompletionsOptions
 ---@field models? table<string, jig.Model> The models by name.
+
+---@class jig.CredentialHeader
+---@field name string
+---@field scheme? string Comes before the credential, with a space, as "Bearer" does.
 
 ---@class jig.SandboxPaths
 ---@field allow? string[] Path patterns to open.

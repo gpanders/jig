@@ -26,6 +26,11 @@ pub const Model = struct {
     name: []const u8,
     /// The name the provider knows the model by.
     id: []const u8,
+    /// Where the model is asked, resolved against the url of its provider.
+    /// Null for the url of the provider. Expanded as that url is.
+    url: ?[]const u8 = null,
+    /// Wins over the options of the provider, field by field.
+    chat_completions: models.ChatCompletionsOptions = .{},
     levels: Levels = .{},
     /// In tokens. Zero when unknown.
     context_window: u32 = 0,
@@ -40,13 +45,17 @@ pub const Model = struct {
 pub const ProviderEntry = struct {
     name: []const u8,
     shape: Shape = .chat_completions,
-    /// `${NAME}` stands for the environment variable NAME.
+    /// `${NAME}` stands for the environment variable NAME, and
+    /// `${NAME:-text}` for `text` when NAME is not set or empty.
     url: []const u8,
     /// The header that carries the id of the session.
     session_header: ?[]const u8 = null,
-    /// Sent with every request. `${NAME}` in a value stands for the
-    /// environment variable NAME.
+    /// Sent with every request. A value is expanded as `url` is.
     headers: []const Header = &.{},
+    /// Where the credential goes. Null for an `Authorization: Bearer`
+    /// header. A header in `headers` with the same name wins.
+    credential_header: ?CredentialHeader = null,
+    chat_completions: models.ChatCompletionsOptions = .{},
     models: []const Model = &.{},
 };
 
@@ -85,9 +94,13 @@ pub const Provider = struct {
     url: []const u8,
     /// Null when the provider takes none.
     token: ?[]const u8,
+    /// Null for an `Authorization: Bearer` header.
+    credential_header: ?CredentialHeader,
     session_header: ?[]const u8,
     headers: []const Header,
 };
+
+pub const CredentialHeader = models.CredentialHeader;
 
 pub const Config = struct {
     model: []const u8,
@@ -149,11 +162,13 @@ pub fn build(arena: Allocator, input: Input, env: *const Environ.Map) error{OutO
         }
         const sorted = try arena.dupe(Model, entry.models);
         std.mem.sort(Model, sorted, {}, byName(Model));
+        const first = entries.items.len;
         for (sorted) |model| {
             var known: models.Entry = .{
                 .name = model.name,
                 .id = model.id,
                 .provider = entry.name,
+                .chat_completions = merge(models.ChatCompletionsOptions, entry.chat_completions, model.chat_completions),
                 .context_window = model.context_window,
                 .max_output = model.max_output,
                 .cost = model.cost,
@@ -168,13 +183,13 @@ pub fn build(arena: Allocator, input: Input, env: *const Environ.Map) error{OutO
             if (std.mem.eql(u8, candidate.provider, entry.name)) break candidate;
         } else .{ .provider = entry.name };
         var missing: []const u8 = undefined;
-        if (resolve(arena, entry, credential, env, &missing)) |provider| {
+        if (resolve(arena, entry, sorted, entries.items[first..], credential, env, &missing)) |provider| {
             try usable.append(arena, provider);
         } else |err| {
             const reason = switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.NotSet => try std.fmt.allocPrint(arena, "{s} is not set", .{missing}),
-                error.BadUrl => "its url is not valid",
+                error.BadUrl => if (missing.len > 0) try std.fmt.allocPrint(arena, "the url of its model {s} is not valid", .{missing}) else "its url is not valid",
                 error.NoCredential => credential.problem.?,
             };
             try unavailable.append(arena, .{ .name = entry.name, .reason = reason });
@@ -199,29 +214,70 @@ fn byName(comptime T: type) fn (void, T, T) bool {
     }.lessThan;
 }
 
+/// `over` with each null field taken from `base`.
+fn merge(comptime T: type, base: T, over: T) T {
+    var merged = over;
+    inline for (comptime std.meta.fieldNames(T)) |name| {
+        if (@field(merged, name) == null) @field(merged, name) = @field(base, name);
+    }
+    return merged;
+}
+
 const ResolveError = error{ OutOfMemory, NotSet, BadUrl, NoCredential };
 
-/// With `error.NotSet`, `missing` is the name of the variable.
-fn resolve(arena: Allocator, entry: ProviderEntry, credential: Credential, env: *const Environ.Map, missing: *[]const u8) ResolveError!Provider {
+/// The provider `entry`, and the url of each of its `models` in `known`.
+/// With `error.NotSet`, `missing` is the name of the variable; with
+/// `error.BadUrl`, the name of the model, or empty for the provider.
+fn resolve(
+    arena: Allocator,
+    entry: ProviderEntry,
+    given: []const Model,
+    known: []models.Entry,
+    credential: Credential,
+    env: *const Environ.Map,
+    missing: *[]const u8,
+) ResolveError!Provider {
     if (credential.problem != null) return error.NoCredential;
+    missing.* = "";
     const url = try expand(arena, entry.url, env, missing);
-    _ = std.Uri.parse(url) catch return error.BadUrl;
+    const base = std.Uri.parse(url) catch return error.BadUrl;
     const headers = try arena.alloc(Header, entry.headers.len);
     for (headers, entry.headers) |*header, source| {
         header.* = .{ .name = source.name, .value = try expand(arena, source.value, env, missing) };
+    }
+    for (given, known) |model, *slot| {
+        const reference = model.url orelse continue;
+        const expanded = try expand(arena, reference, env, missing);
+        slot.url = resolveUrl(arena, base, expanded) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.BadUrl => {
+                missing.* = model.name;
+                return error.BadUrl;
+            },
+        };
     }
     return .{
         .name = entry.name,
         .shape = entry.shape,
         .url = url,
         .token = credential.token,
+        .credential_header = entry.credential_header,
         .session_header = entry.session_header,
         .headers = headers,
     };
 }
 
+/// `reference` resolved against `base`, as a browser resolves a link.
+fn resolveUrl(arena: Allocator, base: std.Uri, reference: []const u8) error{ OutOfMemory, BadUrl }![]const u8 {
+    var buffer = try arena.alloc(u8, reference.len * 2 + base.path.percent_encoded.len + 1);
+    @memcpy(buffer[0..reference.len], reference);
+    const resolved = base.resolveInPlace(reference.len, &buffer) catch return error.BadUrl;
+    return std.fmt.allocPrint(arena, "{f}", .{resolved});
+}
+
 /// `text` with the value of the environment variable NAME in the place of
-/// each `${NAME}`. With `error.NotSet`, `missing` is the name of the variable.
+/// each `${NAME}`. `${NAME:-text}` gives `text` when NAME is not set or
+/// empty. With `error.NotSet`, `missing` is the name of the variable.
 pub fn expand(arena: Allocator, text: []const u8, env: *const Environ.Map, missing: *[]const u8) error{ OutOfMemory, NotSet }![]const u8 {
     if (std.mem.indexOf(u8, text, "${") == null) {
         return text;
@@ -230,12 +286,20 @@ pub fn expand(arena: Allocator, text: []const u8, env: *const Environ.Map, missi
     var rest = text;
     while (std.mem.indexOf(u8, rest, "${")) |start| {
         const end = std.mem.indexOfScalarPos(u8, rest, start, '}') orelse break;
-        const name = rest[start + 2 .. end];
         try out.appendSlice(arena, rest[0..start]);
-        try out.appendSlice(arena, env.get(name) orelse {
+        const inner = rest[start + 2 .. end];
+        const split = std.mem.indexOf(u8, inner, ":-");
+        const name = inner[0 .. split orelse inner.len];
+        const fallback = if (split) |at| inner[at + 2 ..] else null;
+        const value = env.get(name);
+        if (value != null and (fallback == null or value.?.len > 0)) {
+            try out.appendSlice(arena, value.?);
+        } else if (fallback) |text_instead| {
+            try out.appendSlice(arena, text_instead);
+        } else {
             missing.* = name;
             return error.NotSet;
-        });
+        }
         rest = rest[end + 1 ..];
     }
     try out.appendSlice(arena, rest);
@@ -412,6 +476,66 @@ test "a variable is replaced wherever it is named, and text without one stays as
     try testing.expectEqualStrings("$A {A}", try expand(arena, "$A {A}", &fixture.env, &missing));
     try testing.expectError(error.NotSet, expand(arena, "${A}${B}", &fixture.env, &missing));
     try testing.expectEqualStrings("B", missing);
+}
+
+test "a variable that is not set or empty gives its fallback" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{ .{ "A", "1" }, .{ "EMPTY", "" } });
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    var missing: []const u8 = "";
+    try testing.expectEqualStrings("1/default/x", try expand(arena, "${A:-2}/${B:-default}/${EMPTY:-x}", &fixture.env, &missing));
+    try testing.expectEqualStrings("/", try expand(arena, "${B:-}/", &fixture.env, &missing));
+}
+
+test "a model's url is resolved against the url of its provider, and its options win over those of the provider" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{.{ "ACCOUNT", "a1" }});
+    defer fixture.deinit();
+    const built = try fixture.build(.{ .providers = &.{.{
+        .name = "gateway",
+        .url = "https://gateway.example/v1/${ACCOUNT}/${GATEWAY:-default}/",
+        .chat_completions = .{ .include_usage = true },
+        .models = &.{
+            .{ .name = "a", .id = "a", .url = "workers-ai/v1/chat/completions", .chat_completions = .{ .include_usage = false } },
+            .{ .name = "b", .id = "b", .url = "https://other.example/${ACCOUNT}/chat" },
+            .{ .name = "c", .id = "c" },
+        },
+    }} });
+    try testing.expectEqual(0, built.notices.len);
+    try testing.expectEqualStrings("https://gateway.example/v1/a1/default/", built.provider("gateway").?.url);
+    try testing.expectEqualStrings("https://gateway.example/v1/a1/default/workers-ai/v1/chat/completions", built.models[0].url);
+    try testing.expectEqual(false, built.models[0].chat_completions.include_usage.?);
+    try testing.expectEqualStrings("https://other.example/a1/chat", built.models[1].url);
+    try testing.expectEqual(true, built.models[1].chat_completions.include_usage.?);
+    try testing.expectEqualStrings("", built.models[2].url);
+}
+
+test "a model url with a variable that is not set makes its provider unavailable" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{});
+    defer fixture.deinit();
+    const built = try fixture.build(.{ .providers = &.{
+        .{ .name = "unset", .url = "https://unset.example/", .models = &.{.{ .name = "u", .id = "u", .url = "${NOT_SET}/chat" }} },
+    } });
+    try testing.expectEqualStrings("NOT_SET is not set", built.whyNot("unset").?);
+}
+
+test "a provider can name the header that carries its credential" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{});
+    defer fixture.deinit();
+    const built = try fixture.build(.{
+        .providers = &.{
+            .{ .name = "gateway", .url = "https://gateway.example/", .credential_header = .{ .name = "cf-aig-authorization", .scheme = "Bearer" } },
+            .{ .name = "plain", .url = "https://plain.example/" },
+        },
+        .credentials = &.{ .{ .provider = "gateway", .token = "secret" }, .{ .provider = "plain", .token = "secret" } },
+    });
+    const gateway = built.provider("gateway").?;
+    try testing.expectEqualStrings("cf-aig-authorization", gateway.credential_header.?.name);
+    try testing.expectEqualStrings("secret", gateway.token.?);
+    try testing.expectEqual(null, built.provider("plain").?.credential_header);
 }
 
 test "the config is in the XDG config directory, or below the home directory" {
