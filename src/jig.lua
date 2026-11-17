@@ -114,7 +114,7 @@ function jig.notify(text, level) end
 ---@alias jig.SandboxDecision
 ---| jig.Sandbox # Rules that join the base. Of two equally long rules, the command's wins.
 ---| "deny" # The command does not run.
----| { [1]: "deny", [2]: string } # The command does not run, and the model gets the reason.
+---| { [1]: "deny", [2]: { reason?: string } } # The command does not run, and the model gets the reason.
 ---| "ask" # The command runs with the base when the user allows it.
 ---| { [1]: "ask", [2]: jig.Sandbox } # The command runs with these rules when the user allows it.
 

@@ -35,7 +35,7 @@ jig.sandbox = {
   commands = {
     jj = { write = { allow = { "~/**/.jj" } }, env = { allow = { "JJ_EDITOR" } } },
     curl = "deny",
-    timeout = { "deny", "use the timeout of bash" }, -- the reason goes to the model
+    timeout = { "deny", { reason = "use the timeout of bash" } }, -- the reason goes to the model
   },
 }
 ```

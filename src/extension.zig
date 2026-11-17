@@ -513,7 +513,7 @@ pub const Host = struct {
             c.LUA_TNIL => if (!entry) return .{ .rules = .{} },
             c.LUA_TSTRING => {
                 const word = lua.string(state, index).?;
-                if (std.mem.eql(u8, word, "deny")) return .{ .deny = std.fmt.allocPrint(arena, "the sandbox does not run {s}", .{name}) catch outOfMemory(state) };
+                if (std.mem.eql(u8, word, "deny")) return .{ .deny = plainDeny(state, arena, name) };
                 if (std.mem.eql(u8, word, "ask")) return .{ .ask = .{} };
             },
             c.LUA_TFUNCTION => if (entry) {
@@ -524,9 +524,14 @@ pub const Host = struct {
                 const first = if (c.lua_rawgeti(state, index, 1) == c.LUA_TSTRING) lua.string(state, -1).? else "";
                 c.lua_settop(state, -2);
                 if (std.mem.eql(u8, first, "deny")) {
-                    if (c.lua_rawgeti(state, index, 2) != c.LUA_TSTRING) lua.raise(state, "{s}: a deny needs a reason after it", .{who});
                     defer c.lua_settop(state, -2);
-                    return .{ .deny = arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state) };
+                    const Deny = struct { reason: ?[]const u8 = null };
+                    const given: Deny = switch (c.lua_rawgeti(state, index, 2)) {
+                        c.LUA_TNIL => .{},
+                        c.LUA_TTABLE => readAt(state, arena, c.lua_gettop(state), Deny, who),
+                        else => lua.raise(state, "{s}: a deny takes a table such as {{ reason = \"...\" }} after it", .{who}),
+                    };
+                    return .{ .deny = given.reason orelse plainDeny(state, arena, name) };
                 }
                 if (std.mem.eql(u8, first, "ask")) {
                     defer c.lua_settop(state, -2);
@@ -540,7 +545,11 @@ pub const Host = struct {
             },
             else => {},
         }
-        lua.raise(state, "{s} must be a table of rules, \"deny\", {{ \"deny\", reason }}, \"ask\", {{ \"ask\", rules }} or a function", .{who});
+        lua.raise(state, "{s} must be a table of rules, \"deny\", {{ \"deny\", {{ reason = ... }} }}, \"ask\", {{ \"ask\", rules }} or a function", .{who});
+    }
+
+    fn plainDeny(state: State, arena: Allocator, name: []const u8) []const u8 {
+        return std.fmt.allocPrint(arena, "the sandbox does not run {s}", .{name}) catch outOfMemory(state);
     }
 
     fn readRules(state: State, arena: Allocator, index: c_int, who: []const u8) sandbox.Spec {
@@ -3290,7 +3299,9 @@ test "jig.sandbox.commands gives each command its rules or a deny with a reason,
         \\  commands = {
         \\    jj = { write = { allow = { "~/**/.jj" } }, env = { allow = { "JJ_EDITOR" } } },
         \\    curl = "deny",
-        \\    timeout = { "deny", "use the timeout of bash" },
+        \\    timeout = { "deny", { reason = "use the timeout of bash" } },
+        \\    wget = { "deny" },
+        \\    xh = { "deny", {} },
         \\  },
         \\}
     );
@@ -3298,13 +3309,16 @@ test "jig.sandbox.commands gives each command its rules or a deny with a reason,
     const spec = read.sandbox.?;
     try testing.expectEqualStrings(".", spec.write.allow[0]);
     const commands = spec.commands;
-    try testing.expectEqual(@as(usize, 3), commands.len);
+    try testing.expectEqual(@as(usize, 5), commands.len);
     try testing.expectEqualStrings("curl", commands[0].name);
     try testing.expectEqualStrings("the sandbox does not run curl", commands[0].decision.deny);
     try testing.expectEqualStrings("jj", commands[1].name);
     try testing.expectEqualStrings("~/**/.jj", commands[1].decision.rules.write.allow[0]);
     try testing.expectEqualStrings("JJ_EDITOR", commands[1].decision.rules.env.allow[0]);
     try testing.expectEqualStrings("use the timeout of bash", commands[2].decision.deny);
+    // Without a reason, a deny gives the reason of a plain "deny".
+    try testing.expectEqualStrings("the sandbox does not run wget", commands[3].decision.deny);
+    try testing.expectEqualStrings("the sandbox does not run xh", commands[4].decision.deny);
 }
 
 test "a command of the sandbox can ask the user, with or without rules of its own, or be a function" {
@@ -3335,7 +3349,7 @@ test "a function of the sandbox decides each run from its arguments and director
         \\jig.sandbox = {
         \\  commands = {
         \\    jj = function(run)
-        \\      if run.cwd == "/elsewhere" then return { "deny", "not here" } end
+        \\      if run.cwd == "/elsewhere" then return { "deny", { reason = "not here" } } end
         \\      if run.args[1] == "git" and run.args[2] == "push" then return { "ask", { write = { allow = { "/w/.jj" } } } } end
         \\      if run.args[1] == "log" then return nil end
         \\      if run.args[1] == "bad" then return 3 end
@@ -3395,7 +3409,7 @@ test "a function of the sandbox decides while a Lua tool runs the tool that it r
     Inner.host = t.host;
     try t.builder.register(.{ .name = "inner", .description = "", .parameters_json = "{}", .execute = Inner.execute });
     try t.loadClean(
-        \\jig.sandbox = { commands = { jj = function(run) return { "deny", "no " .. run.args[1] } end } }
+        \\jig.sandbox = { commands = { jj = function(run) return { "deny", { reason = "no " .. run.args[1] } } end } }
         \\jig.tool { name = "inner", execute = function(args, ctx) return "[" .. ctx.previous.execute(args) .. "]" end }
     );
     Inner.function = (try t.host.readSettings(t.dir.arena(), .{})).sandbox.?.commands[0].decision.function;
@@ -3407,11 +3421,12 @@ test "a command of the sandbox that jig cannot read gives a notice, and the sand
     try t.init(.{});
     defer t.deinit();
     const wrong = [_]struct { []const u8, []const u8 }{
-        .{ "jig.sandbox = { commands = { jj = 3 } }", "jig.sandbox.commands.jj must be a table of rules, \"deny\", { \"deny\", reason }, \"ask\", { \"ask\", rules } or a function" },
-        .{ "jig.sandbox = { commands = { jj = \"host\" } }", "jig.sandbox.commands.jj must be a table of rules, \"deny\", { \"deny\", reason }, \"ask\", { \"ask\", rules } or a function" },
+        .{ "jig.sandbox = { commands = { jj = 3 } }", "jig.sandbox.commands.jj must be a table of rules, \"deny\", { \"deny\", { reason = ... } }, \"ask\", { \"ask\", rules } or a function" },
+        .{ "jig.sandbox = { commands = { jj = \"host\" } }", "jig.sandbox.commands.jj must be a table of rules, \"deny\", { \"deny\", { reason = ... } }, \"ask\", { \"ask\", rules } or a function" },
         .{ "jig.sandbox = { commands = { jj = { \"ask\", 3 } } }", "jig.sandbox.commands.jj: an ask takes a table of rules after it" },
         .{ "jig.sandbox = { commands = { jj = { \"ask\", { commands = {} } } } }", "jig.sandbox.commands.jj: a command has no commands of its own" },
-        .{ "jig.sandbox = { commands = { jj = { \"deny\" } } }", "jig.sandbox.commands.jj: a deny needs a reason after it" },
+        .{ "jig.sandbox = { commands = { jj = { \"deny\", \"why\" } } }", "jig.sandbox.commands.jj: a deny takes a table such as { reason = \"...\" } after it" },
+        .{ "jig.sandbox = { commands = { jj = { \"deny\", { why = \"no\" } } } }", "jig.sandbox.commands.jj: unknown field why" },
         .{ "jig.sandbox = { commands = { [\"/bin/jj\"] = \"deny\" } }", "jig.sandbox.commands: /bin/jj is not the name of a command" },
         .{ "jig.sandbox = { commands = \"jj\" }", "jig.sandbox.commands must be a table of commands by name" },
         .{ "jig.sandbox = { commands = { jj = { commands = { git = \"deny\" } } } }", "jig.sandbox.commands.jj: a command has no commands of its own" },

@@ -645,7 +645,7 @@ test "the built jig gives a command its own rules through a shim, denies one wit
         \\  write = {{ allow = {{ "{0s}" }}, deny = {{ "{0s}/guarded" }} }},
         \\  commands = {{
         \\    touch = {{ write = {{ allow = {{ "{0s}/guarded" }} }} }},
-        \\    mkdir = {{ "deny", "use the write tool" }},
+        \\    mkdir = {{ "deny", {{ reason = "use the write tool" }} }},
         \\  }},
         \\}}
     , .{work}) });
