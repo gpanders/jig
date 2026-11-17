@@ -330,22 +330,23 @@ const Fixture = struct {
 
 const config = @This();
 const cloudflare = [_][2][]const u8{ .{ "CLOUDFLARE_ACCOUNT_ID", "acct" }, .{ "CLOUDFLARE_API_TOKEN", "secret" } };
+const builtin_credentials = [_]Credential{
+    .{ .provider = "workers-ai", .token = "secret" },
+    .{ .provider = "cloudflare-ai-gateway", .token = "secret" },
+};
 
-test "the built-in config gives the three Workers AI models and their provider" {
+test "the built-in config gives the Workers AI models and their provider" {
     var fixture: Fixture = undefined;
     try fixture.init(&cloudflare);
     defer fixture.deinit();
-    const built = try fixture.build(.{ .credentials = &.{.{ .provider = "workers-ai", .token = "secret" }} });
+    const built = try fixture.build(.{ .credentials = &builtin_credentials });
 
     try testing.expectEqualStrings("workers-ai/deepseek-v4.1-flash", built.model);
     try testing.expectEqual(models.Level.medium, built.level);
     try testing.expectEqual(0, built.notices.len);
-    try testing.expectEqual(3, built.models.len);
 
-    const deepseek = built.models[0];
-    try testing.expectEqualStrings("deepseek-v4.1-flash", deepseek.name);
+    const deepseek = built.models[models.indexOf(built.models, "workers-ai/deepseek-v4.1-flash").?];
     try testing.expectEqualStrings("@cf/deepseek-ai/deepseek-v4.1-flash-1017", deepseek.id);
-    try testing.expectEqualStrings("workers-ai", deepseek.provider);
     try testing.expectEqual(1_048_576, deepseek.context_window);
     try testing.expectEqual(16 * 1024, deepseek.max_output);
     try testing.expectEqual(models.Cost{ .input = 0.30, .output = 1.20, .cache_read = 0.006 }, deepseek.cost.?);
@@ -353,28 +354,62 @@ test "the built-in config gives the three Workers AI models and their provider" 
     try testing.expectEqual(null, deepseek.levels.get(.medium));
     try testing.expectEqualStrings("max", deepseek.levels.get(.max).?);
 
-    const kimi = built.models[2];
-    try testing.expectEqualStrings("kimi-k2.6", kimi.name);
+    const kimi = built.models[models.indexOf(built.models, "workers-ai/kimi-k2.6").?];
     try testing.expectEqualStrings("@cf/moonshotai/kimi-k2.6", kimi.id);
     try testing.expectEqual(262_144, kimi.context_window);
     try testing.expectEqual(models.Cost{ .input = 0.95, .output = 4.00, .cache_read = 0.16 }, kimi.cost.?);
     try testing.expectEqual(null, kimi.levels.get(.low));
     try testing.expectEqualStrings("high", kimi.levels.get(.high).?);
 
-    const oss = built.models[1];
-    try testing.expectEqualStrings("gpt-oss-120b", oss.name);
+    const oss = built.models[models.indexOf(built.models, "workers-ai/gpt-oss-120b").?];
     try testing.expectEqualStrings("@cf/openai/gpt-oss-120b", oss.id);
     try testing.expectEqual(128_000, oss.context_window);
     try testing.expectEqual(models.Cost{ .input = 0.35, .output = 0.75, .cache_read = 0.35 }, oss.cost.?);
     try testing.expectEqual(null, oss.levels.get(.off));
     try testing.expectEqualStrings("medium", oss.levels.get(.medium).?);
 
-    try testing.expectEqual(1, built.providers.len);
     const provider = built.provider("workers-ai").?;
     try testing.expectEqual(Shape.chat_completions, provider.shape);
     try testing.expectEqualStrings("https://api.cloudflare.com/client/v4/accounts/acct/ai/v1/chat/completions", provider.url);
     try testing.expectEqualStrings("secret", provider.token.?);
     try testing.expectEqualStrings("x-session-affinity", provider.session_header.?);
+}
+
+test "the built-in AI Gateway provider names the gateway, takes its id from a variable, and asks every model through chat completions" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&cloudflare);
+    defer fixture.deinit();
+    const built = try fixture.build(.{ .credentials = &builtin_credentials });
+    const gateway = built.provider("cloudflare-ai-gateway").?;
+    try testing.expectEqualStrings("https://api.cloudflare.com/client/v4/accounts/acct/ai/v1/chat/completions", gateway.url);
+    try testing.expectEqualStrings("x-session-affinity", gateway.session_header.?);
+    try testing.expectEqualStrings("secret", gateway.token.?);
+    try testing.expectEqualStrings("cf-aig-gateway-id", gateway.headers[0].name);
+    try testing.expectEqualStrings("default", gateway.headers[0].value);
+
+    // The same models as Workers AI, so a bare name needs its provider.
+    const kimi = built.models[models.indexOf(built.models, "cloudflare-ai-gateway/kimi-k2.6").?];
+    try testing.expectEqualStrings("@cf/moonshotai/kimi-k2.6", kimi.id);
+    try testing.expectEqualStrings("", kimi.url);
+    try testing.expectEqualStrings("high", kimi.levels.get(.high).?);
+    try testing.expectEqual(models.Cost{ .input = 0.95, .output = 4.00, .cache_read = 0.16 }, kimi.cost.?);
+    try testing.expectEqual(null, models.indexOf(built.models, "kimi-k2.6"));
+    for ([_][]const u8{ "deepseek-v4.1-flash", "gpt-oss-120b" }) |name| {
+        try testing.expectEqual(2, models.count(built.models, name));
+    }
+
+    const opus = built.models[models.indexOf(built.models, "claude-opus-5.5").?];
+    try testing.expectEqualStrings("anthropic/claude-opus-5.5", opus.id);
+    try testing.expectEqual(1_000_000, opus.context_window);
+    try testing.expectEqual(models.Cost{ .input = 4, .output = 20, .cache_read = 0.2, .cache_write = 5 }, opus.cost.?);
+    try testing.expect(opus.chat_completions.include_usage.?);
+    const sol = built.models[models.indexOf(built.models, "gpt-6.1-sol").?];
+    try testing.expectEqualStrings("openai/gpt-6.1-sol", sol.id);
+    try testing.expectEqualStrings("high", sol.levels.get(.high).?);
+
+    try fixture.env.put("CLOUDFLARE_GATEWAY_ID", "mine");
+    const named = try fixture.build(.{ .credentials = &builtin_credentials });
+    try testing.expectEqualStrings("mine", named.provider("cloudflare-ai-gateway").?.headers[0].value);
 }
 
 test "the providers and their models are in the order of their names, and two providers can have a model with the same name" {
@@ -435,6 +470,7 @@ test "a variable that is not set and a credential with a problem make their prov
     };
     const built = try fixture.build(.{ .providers = providers, .credentials = &.{
         .{ .provider = "workers-ai", .problem = "CLOUDFLARE_API_TOKEN is not set" },
+        .{ .provider = "cloudflare-ai-gateway", .problem = "CLOUDFLARE_API_TOKEN is not set" },
     } });
     try testing.expectEqual(1, built.providers.len);
     try testing.expectEqual(null, built.provider("local").?.token);
@@ -442,11 +478,13 @@ test "a variable that is not set and a credential with a problem make their prov
     try testing.expectEqual(null, built.whyNot("local"));
     try testing.expectEqualStrings("CLOUDFLARE_API_TOKEN is not set", built.whyNot("workers-ai").?);
     try testing.expectEqualStrings("FAR_HOST is not set", built.whyNot("far").?);
-    try testing.expectEqual(2, built.notices.len);
-    try testing.expectEqualStrings("the provider far is not available: FAR_HOST is not set", built.notices[0]);
-    try testing.expectEqualStrings("the provider workers-ai is not available: CLOUDFLARE_API_TOKEN is not set", built.notices[1]);
+    try testing.expectEqual(3, built.notices.len);
+    try testing.expectEqualStrings("the provider cloudflare-ai-gateway is not available: CLOUDFLARE_API_TOKEN is not set", built.notices[0]);
+    try testing.expectEqualStrings("the provider far is not available: FAR_HOST is not set", built.notices[1]);
+    try testing.expectEqualStrings("the provider workers-ai is not available: CLOUDFLARE_API_TOKEN is not set", built.notices[2]);
     // The models stay known.
-    try testing.expectEqual(5, built.models.len);
+    try testing.expect(models.indexOf(built.models, "workers-ai/kimi-k2.6") != null);
+    try testing.expect(models.indexOf(built.models, "far/big") != null);
 }
 
 test "a provider with the name fake and a provider with a bad url are left out with a notice" {

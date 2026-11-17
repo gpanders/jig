@@ -23,6 +23,7 @@ pub const Source = struct {
 /// The sources that jig starts with.
 pub const default_sources = [_]Source{
     .{ .provider = "workers-ai", .env = "CLOUDFLARE_API_TOKEN" },
+    .{ .provider = "cloudflare-ai-gateway", .env = "CLOUDFLARE_API_TOKEN" },
 };
 
 /// One entry of the credential file.
@@ -280,6 +281,17 @@ test "a command wins over the file, the file wins over the variable, and a provi
     try expectProblem(credentials, "empty", "EMPTY is not set; set it or run `jig auth login empty`");
     try expectProblem(credentials, "nothing", "it has no credential; run `jig auth login nothing`");
     try expectProblem(credentials, "expired", "its OAuth token expired; run `jig auth login expired`");
+}
+
+test "both Cloudflare providers take CLOUDFLARE_API_TOKEN by default" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var env: Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("CLOUDFLARE_API_TOKEN", "cf");
+    const credentials = try resolve(testing.io, arena_state.allocator(), .{ .env = &env, .now_ms = 0 });
+    try expectToken(credentials, "workers-ai", "cf");
+    try expectToken(credentials, "cloudflare-ai-gateway", "cf");
 }
 
 test "a command that fails, prints nothing or takes too long gives a problem and no token" {

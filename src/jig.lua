@@ -165,7 +165,7 @@ jig.providers = {}
 
 ---Where the credentials of providers come from, by provider name.
 ---@type table<string, jig.Auth>
-jig.auth = { ["workers-ai"] = { env = "CLOUDFLARE_API_TOKEN" } }
+jig.auth = { ["workers-ai"] = { env = "CLOUDFLARE_API_TOKEN" }, ["cloudflare-ai-gateway"] = { env = "CLOUDFLARE_API_TOKEN" } }
 
 ---The model: "provider/name", or the name alone when one provider has a
 ---model with that name. In init.lua, what a new session starts with. Once

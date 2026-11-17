@@ -18,7 +18,16 @@ jig auth login workers-ai     # asks for the key, keeps it in a file only you ca
 jig
 ```
 
-Or set `CLOUDFLARE_API_TOKEN` in place of `jig auth login`. To use another provider, see [Configuration](configuration.md).
+Or set `CLOUDFLARE_API_TOKEN` in place of `jig auth login`.
+
+jig also has Cloudflare AI Gateway, as `cloudflare-ai-gateway`, with the same models and some of Anthropic and OpenAI. It takes the same variables, and `CLOUDFLARE_GATEWAY_ID` when the gateway is not `default`. It keeps its own key, so run `jig auth login cloudflare-ai-gateway` too, or set `CLOUDFLARE_API_TOKEN`. For Anthropic and OpenAI models, the gateway uses a key stored in it under `default`, or else bills your Cloudflare credits.
+
+```sh
+jig --model cloudflare-ai-gateway/kimi-k2.6
+jig --model claude-opus-5.5
+```
+
+To use another provider, see [Configuration](configuration.md).
 
 ## Flags
 
@@ -27,7 +36,7 @@ jig                         # a new session
 jig -c                      # go on with the last session in this directory
 jig --session <id>          # go on with one session
 jig --no-session            # keep nothing
-jig --model kimi-k2.6       # start with this model
+jig --model claude-opus-5.5 # start with this model
 jig --thinking high         # off, low, medium, high or max
 jig --no-init               # skip init.lua
 ```

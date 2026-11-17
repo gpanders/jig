@@ -19,7 +19,7 @@ require("tools.now")   -- ~/.config/jig/lua/tools/now.lua
 
 ```lua
 jig.model = "workers-ai/deepseek-v4.1-flash"   -- provider/name
-jig.model = "kimi-k2.6"                        -- the name alone, when one provider has it
+jig.model = "claude-opus-5.5"                  -- the name alone, when one provider has it
 jig.thinking = "medium"                        -- off, low, medium, high, max
 ```
 
