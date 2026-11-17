@@ -346,6 +346,7 @@ const Drawer = struct {
     fn node(self: *Drawer, index: usize, width: u16, height: u16) Allocator.Error!Drawn {
         const arena = self.ctx.arena;
         const nodes = self.open.overlay().nodes;
+        if (width == 0) return .{ .surface = .empty(self.owner), .next = overlays.subtree(nodes, index).? };
         const this = nodes[index];
         switch (this.kind) {
             .text => {

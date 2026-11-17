@@ -933,6 +933,24 @@ test "the prompt wraps by the width method of the screen" {
     try testing.expectEqualStrings("a", draw_state.fixture.screen.readCell(6, 7).?.char.grapheme);
 }
 
+test "a nested overlay draws on a narrow screen" {
+    var draw_state: Draw = undefined;
+    try draw_state.init(12, 10);
+    defer draw_state.deinit();
+    var set: overlay_view.Overlays = .init(testing.allocator);
+    defer set.deinit();
+    draw_state.view.overlays = &set;
+    const overlay: @import("../ui/overlay.zig").Overlay = .{ .id = 1, .nodes = &.{
+        .{ .kind = .box, .children = 1 },
+        .{ .kind = .box, .children = 1 },
+        .{ .kind = .box, .children = 1 },
+        .{ .kind = .box, .children = 1 },
+        .{ .kind = .field },
+    } };
+    try set.show(.{ .overlay_open = try overlay.dupe(testing.allocator) });
+    try draw_state.redraw();
+}
+
 test "a screen with more than 65535 cells draws" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
