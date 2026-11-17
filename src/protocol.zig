@@ -163,11 +163,26 @@ pub const core = struct {
         /// How much the model reasons. Null for a model without reasoning.
         level: ?Level = null,
         cwd: []const u8,
+        /// The models that can be selected, in the order to cycle through them.
+        models: []const Choice = &.{},
+
+        pub const Choice = struct {
+            /// `provider/name`.
+            name: []const u8,
+            /// The levels that it supports, in order. Empty for a model
+            /// without reasoning.
+            levels: []const Level = &.{},
+        };
 
         pub fn deinit(self: Session, gpa: std.mem.Allocator) void {
             gpa.free(self.id);
             gpa.free(self.model);
             gpa.free(self.cwd);
+            for (self.models) |choice| {
+                gpa.free(choice.name);
+                gpa.free(choice.levels);
+            }
+            gpa.free(self.models);
         }
     };
 
@@ -192,9 +207,8 @@ pub const core = struct {
             detach,
             submit,
             interrupt,
-            select_model,
-            cycle_model,
-            cycle_level,
+            set_model,
+            set_thinking,
             press,
             overlay_event,
             pick_model,
@@ -226,7 +240,7 @@ pub const core = struct {
                 incompatible,
                 /// To `submit`: the core had no room for the prompt.
                 refused,
-                /// To `select_model`: no model with this name can be selected.
+                /// To `set_model`: no model with this name can be selected.
                 unknown_model,
                 /// To `restart`: a prompt runs or waits. To another method:
                 /// the core cannot take it now.
@@ -396,15 +410,13 @@ pub const ui = struct {
             submit: []const u8,
             /// The user wants the running prompt to stop and the queued prompts back.
             interrupt,
-            /// Selects the model with this name and the nearest reasoning level
-            /// that it supports.
-            select_model: []const u8,
-            /// Selects the next model that can be selected, and the first one
-            /// after the last.
-            cycle_model,
-            /// Selects the next reasoning level that the model supports, and
-            /// the first one after the last.
-            cycle_level,
+            /// Selects the model with this name, `provider/name` or the name
+            /// alone when one provider has it, at the level nearest to the one
+            /// the user asked for.
+            set_model: []const u8,
+            /// The level the user asks for. The model reasons at the nearest
+            /// level that it supports, and the next model starts at it too.
+            set_thinking: core.Level,
             /// The user pressed the key of the binding with this id, whose
             /// action the core runs.
             press: u32,
@@ -423,7 +435,9 @@ pub const ui = struct {
 
         pub fn deinit(self: Request, gpa: std.mem.Allocator) void {
             switch (self.method) {
-                .submit, .select_model => |text| gpa.free(text),
+                .submit,
+                .set_model,
+                => |text| gpa.free(text),
                 .overlay_event => |event| event.deinit(gpa),
                 .sandbox_check => |check| {
                     gpa.free(check.command);
@@ -431,7 +445,14 @@ pub const ui = struct {
                     gpa.free(check.args);
                     gpa.free(check.cwd);
                 },
-                .attach, .detach, .interrupt, .cycle_model, .cycle_level, .restart, .press, .pick_model => {},
+                .attach,
+                .detach,
+                .interrupt,
+                .set_thinking,
+                .restart,
+                .press,
+                .pick_model,
+                => {},
             }
         }
     };

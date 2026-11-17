@@ -37,7 +37,7 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
             try json.objectField("params");
             try json.write(.{ .version = attach.version, .replay = attach.replay });
         },
-        .submit, .select_model => |text| {
+        .submit, .set_model => |text| {
             try json.objectField("params");
             try json.write(text);
         },
@@ -53,7 +53,11 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
             try json.objectField("params");
             try json.write(check);
         },
-        .detach, .interrupt, .cycle_model, .cycle_level, .restart, .pick_model => {},
+        .set_thinking => |level| {
+            try json.objectField("params");
+            try json.write(level);
+        },
+        .detach, .interrupt, .restart, .pick_model => {},
     }
     try json.endObject();
     try writer.writeByte('\n');
@@ -76,14 +80,13 @@ pub fn readRequest(gpa: Allocator, line: []const u8, channel: protocol.Sink(Mess
         },
         .detach => .{ .detach = channel },
         .submit => .{ .submit = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)) },
-        .select_model => .{ .select_model = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)) },
+        .set_model => .{ .set_model = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)) },
+        .set_thinking => .{ .set_thinking = try fromValue(protocol.core.Level, arena, envelope.params) },
         .press => .{ .press = try fromValue(u32, arena, envelope.params) },
         .overlay_event => .{ .overlay_event = try (try fromValue(@import("ui/overlay.zig").Event, arena, envelope.params)).dupe(gpa) },
         .pick_model => .pick_model,
         .sandbox_check => .{ .sandbox_check = try own(gpa, protocol.ui.SandboxCheck, try fromValue(protocol.ui.SandboxCheck, arena, envelope.params)) },
         .interrupt => .interrupt,
-        .cycle_model => .cycle_model,
-        .cycle_level => .cycle_level,
         .restart => .restart,
     };
     return .{ .id = id, .method = method };
@@ -305,7 +308,7 @@ test "every message is one line and reads back as the same message" {
     };
     const messages = [_]Message{
         .{ .response = .{ .id = 7, .outcome = .{ .result = .{ .attach = .{ .model = "kimi", .level = .high, .cwd = "/work dir" } } } } },
-        .{ .response = .{ .id = 8, .outcome = .{ .result = .{ .attach = .{ .model = "plain", .level = null, .cwd = "/" } } } } },
+        .{ .response = .{ .id = 8, .outcome = .{ .result = .{ .attach = .{ .model = "plain", .level = null, .cwd = "/", .models = &.{ .{ .name = "fake/plain" }, .{ .name = "fake/wide", .levels = &.{ .off, .high } } } } } } } },
         .{ .response = .{ .id = 2, .outcome = .{ .result = .submit } } },
         .{ .response = .{ .id = 12, .outcome = .{ .result = .{ .sandbox_check = .{ .verdict = .allow, .path = "/usr/bin/jj", .profile = "(version 1)", .env = &.{"JJ_EDITOR=vi"} } } } } },
         .{ .response = .{ .id = 13, .outcome = .{ .result = .{ .sandbox_check = .{ .verdict = .deny, .reason = tricky } } } } },
@@ -377,13 +380,13 @@ test "every request is one line and reads back as the same request, with the cha
         .{ .id = 2, .method = .{ .submit = tricky } },
         .{ .id = 3, .method = .{ .submit = "" } },
         .{ .id = 4, .method = .interrupt },
-        .{ .id = 5, .method = .{ .select_model = "kimi-k2.6" } },
-        .{ .id = 6, .method = .cycle_model },
+        .{ .id = 5, .method = .{ .set_model = "kimi-k2.6" } },
+        .{ .id = 15, .method = .{ .set_thinking = .high } },
         .{ .id = 7, .method = .{ .press = 4_000_000_000 } },
         .{ .id = 8, .method = .{ .overlay_event = .{ .id = 4, .kind = .submit, .widget = 2, .index = 1, .text = tricky } } },
         .{ .id = 10, .method = .pick_model },
         .{ .id = 11, .method = .{ .sandbox_check = .{ .command = "jj", .args = &.{ "log", tricky }, .cwd = "/work dir" } } },
-        .{ .id = std.math.maxInt(protocol.RequestId), .method = .cycle_level },
+        .{ .id = std.math.maxInt(protocol.RequestId), .method = .pick_model },
     };
     for (requests) |request| {
         const line = try oneLine(try encodeRequest(arena, request));
@@ -399,11 +402,12 @@ test "every request is one line and reads back as the same request, with the cha
             },
             .detach => |sink| try testing.expect(sink.eql(test_channel)),
             .submit => |text| try testing.expectEqualStrings(request.method.submit, text),
-            .select_model => |name| try testing.expectEqualStrings(request.method.select_model, name),
+            .set_model => |name| try testing.expectEqualStrings(request.method.set_model, name),
             .press => |id| try testing.expectEqual(@as(u32, 4_000_000_000), id),
             .sandbox_check => |check| try testing.expectEqualDeep(request.method.sandbox_check, check),
             .overlay_event => |event| try testing.expectEqualDeep(request.method.overlay_event, event),
-            .interrupt, .cycle_model, .cycle_level, .restart, .pick_model => {},
+            .set_thinking => |level| try testing.expectEqual(request.method.set_thinking, level),
+            .interrupt, .restart, .pick_model => {},
         }
     }
 }

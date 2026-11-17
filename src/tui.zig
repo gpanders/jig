@@ -509,7 +509,7 @@ pub const Tui = struct {
                     try self.attach(self.core);
                 },
                 .sandbox_check => |checked| checked.deinit(self.gpa),
-                .detach, .interrupt, .select_model, .cycle_model, .cycle_level, .press, .overlay_event, .pick_model => {},
+                .detach, .interrupt, .set_model, .set_thinking, .press, .overlay_event, .pick_model => {},
             },
         }
     }
@@ -826,6 +826,34 @@ pub const Tui = struct {
         }
     }
 
+    /// Selects the model after the current one, and the first after the last.
+    fn cycleModel(self: *Tui) !void {
+        const session = self.session orelse return;
+        const choices = session.models;
+        if (choices.len < 2) return;
+        const at = for (choices, 0..) |choice, index| {
+            if (std.mem.eql(u8, choice.name, session.model)) break index;
+        } else choices.len - 1;
+        const name = try self.gpa.dupe(u8, choices[(at + 1) % choices.len].name);
+        if (!self.canRequest() or !self.request(.{ .set_model = name }, null)) {
+            self.gpa.free(name);
+            try self.notify(busy);
+        }
+    }
+
+    /// Selects the level after the current one that the model supports, and
+    /// the first after the last.
+    fn cycleLevel(self: *Tui) !void {
+        const session = self.session orelse return;
+        const current = session.level orelse return;
+        const levels = for (session.models) |choice| {
+            if (std.mem.eql(u8, choice.name, session.model)) break choice.levels;
+        } else return;
+        if (levels.len < 2) return;
+        const at = std.mem.indexOfScalar(protocol.core.Level, levels, current) orelse levels.len - 1;
+        try self.ask(.{ .set_thinking = levels[(at + 1) % levels.len] });
+    }
+
     fn runUiAction(self: *Tui, name: []const u8) !KeyResult {
         const Name = enum { submit, newline, clear_prompt, quit, page_up, page_down, toggle_expanded, toggle_thinking, cycle_model, cycle_level, pick_model, restart };
         switch (std.meta.stringToEnum(Name, name) orelse return .passed) {
@@ -838,8 +866,8 @@ pub const Tui = struct {
             .newline => try self.editor.newline(),
             .toggle_expanded => self.transcript.toggleExpanded(),
             .toggle_thinking => self.transcript.toggleThinking(),
-            .cycle_level => try self.ask(.cycle_level),
-            .cycle_model => try self.ask(.cycle_model),
+            .cycle_level => try self.cycleLevel(),
+            .cycle_model => try self.cycleModel(),
             .pick_model => try self.ask(.pick_model),
             .restart => {
                 const id = self.next_id;
@@ -1329,7 +1357,7 @@ test "bindings from the core take the place of the ones before, a newer binding 
     const tui = harness.tui;
 
     const list = try testing.allocator.alloc(protocol.core.Binding, 4);
-    list[0] = .{ .id = 50, .key = try dupe("ctrl+g"), .action = try dupe("cycle_model") };
+    list[0] = .{ .id = 50, .key = try dupe("ctrl+g"), .action = try dupe("pick_model") };
     list[1] = .{ .id = 51, .key = try dupe("ctrl+g"), .action = try dupe("mine.go") };
     list[2] = .{ .id = 52, .key = try dupe("f5"), .action = try dupe("") };
     list[3] = .{ .id = 53, .key = try dupe("ctrl+k"), .action = try dupe("mine.go") };
@@ -1341,7 +1369,7 @@ test "bindings from the core take the place of the ones before, a newer binding 
     try testing.expectEqualStrings("x", tui.editor.slice());
 
     try testing.expect(try tui.handle(ctrl('g')));
-    try testing.expectEqual(@as(usize, 1), harness.sent.count(.cycle_model));
+    try testing.expectEqual(@as(usize, 1), harness.sent.count(.pick_model));
     try harness.respond(.ok);
     try harness.allow(&.{"mine.go"});
     try testing.expect(try tui.handle(ctrl('g')));
@@ -1479,18 +1507,42 @@ test "a widget with a spinner arms the spinner timer, and the spinner stops when
     try testing.expect(!harness.tui.view.spinning);
 }
 
-test "ctrl t and ctrl p ask the core for the next level and the next model" {
+test "ctrl t and ctrl p set the next level and the next model of the session, and wrap around" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
+    const tui = harness.tui;
+    const gpa = testing.allocator;
+    const choices = try gpa.alloc(protocol.core.Session.Choice, 2);
+    choices[0] = .{ .name = try dupe("fake/a"), .levels = try gpa.dupe(protocol.core.Level, &.{ .low, .high }) };
+    choices[1] = .{ .name = try dupe("fake/b") };
+    tui.session.?.models = choices;
+    try harness.apply(.{ .selection = .{ .model = try dupe("fake/a"), .level = .low } });
+    const last = struct {
+        fn of(h: *Harness) protocol.ui.Request.Method {
+            return h.sent.requests.items[h.sent.requests.items.len - 1].method;
+        }
+    };
 
-    try testing.expect(try harness.tui.handle(.{ .key_press = .{ .codepoint = 't', .mods = .{ .ctrl = true } } }));
-    try testing.expectEqual(@as(usize, 1), harness.sent.count(.cycle_level));
+    try testing.expect(try tui.handle(ctrl('t')));
+    try testing.expectEqual(protocol.core.Level.high, last.of(&harness).set_thinking);
     try harness.respond(.ok);
-    try testing.expect(try harness.tui.handle(.{ .key_press = .{ .codepoint = 'p', .mods = .{ .ctrl = true } } }));
-    try testing.expectEqual(@as(usize, 1), harness.sent.count(.cycle_model));
+    try harness.apply(.{ .selection = .{ .model = try dupe("fake/a"), .level = .high } });
+    try testing.expect(try tui.handle(ctrl('t')));
+    try testing.expectEqual(protocol.core.Level.low, last.of(&harness).set_thinking);
     try harness.respond(.ok);
-    try testing.expectEqual(@as(usize, 0), harness.tui.transcript.items.items.len);
+
+    try testing.expect(try tui.handle(ctrl('p')));
+    try testing.expectEqualStrings("fake/b", last.of(&harness).set_model);
+    try harness.respond(.ok);
+    try harness.apply(.{ .selection = .{ .model = try dupe("fake/b"), .level = null } });
+    // A model without reasoning has no level to step to.
+    const sent = harness.sent.requests.items.len;
+    try testing.expect(try tui.handle(ctrl('t')));
+    try testing.expectEqual(sent, harness.sent.requests.items.len);
+    try testing.expect(try tui.handle(ctrl('p')));
+    try testing.expectEqualStrings("fake/a", last.of(&harness).set_model);
+    try harness.respond(.ok);
 }
 
 test "a new selection shows as a notice" {

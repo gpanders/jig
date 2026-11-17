@@ -1307,34 +1307,19 @@ const Owner = struct {
                     self.agent.abort.set(self.agent.io);
                 }
             },
-            .select_model => |name| {
+            .set_model => |name| {
                 defer self.agent.gpa.free(name);
                 const index = models.indexOf(self.agent.models, name) orelse return self.fail(id, .unknown_model);
                 if (!self.selectable(index)) {
                     return self.fail(id, .unknown_model);
                 }
-                self.selectModel(id, request.method, index);
+                self.selectModel(id, .set_model, index);
             },
-            .cycle_model => {
-                const count = self.agent.models.len;
-                var index: usize = self.selection().model;
-                // The selected model can be selected, so the search ends there at the latest.
-                for (0..count) |_| {
-                    index = (index + 1) % count;
-                    if (self.selectable(index)) {
-                        break;
-                    }
-                }
-                self.selectModel(id, request.method, index);
-            },
-            .cycle_level => {
+            .set_thinking => |level| {
                 const current = self.selection();
-                const level = models.nextLevel(&self.agent.models[current.model], current.level);
-                // A model with one level keeps what the user asked for, for the next model.
-                if (level != current.level) {
-                    self.agent.wanted_level = level;
-                }
-                self.select(id, .cycle_level, .{ .model = current.model, .level = level, .wanted = self.agent.wanted_level });
+                self.agent.wanted_level = level;
+                const entry = &self.agent.models[current.model];
+                self.select(id, .set_thinking, .{ .model = current.model, .level = models.clamp(entry, level), .wanted = level });
             },
         }
     }
@@ -1497,7 +1482,40 @@ const Owner = struct {
             return .{ .model = "", .cwd = "" };
         };
         const id = gpa.dupe(u8, self.agent.session_id) catch "";
-        return .{ .id = id, .model = model, .level = if (models.reasons(entry)) selected.level else null, .cwd = cwd };
+        return .{
+            .id = id,
+            .model = model,
+            .level = if (models.reasons(entry)) selected.level else null,
+            .cwd = cwd,
+            .models = self.choices() catch &.{},
+        };
+    }
+
+    /// The models that can be selected, with their levels, in `gpa`.
+    fn choices(self: *Owner) std.mem.Allocator.Error![]const protocol.core.Session.Choice {
+        const gpa = self.agent.gpa;
+        var list: std.ArrayList(protocol.core.Session.Choice) = .empty;
+        errdefer {
+            for (list.items) |choice| {
+                gpa.free(choice.name);
+                gpa.free(choice.levels);
+            }
+            list.deinit(gpa);
+        }
+        for (self.agent.models, 0..) |*entry, index| {
+            if (!self.selectable(index)) continue;
+            var levels: std.ArrayList(models.Level) = .empty;
+            defer levels.deinit(gpa);
+            if (models.reasons(entry)) {
+                for (std.enums.values(models.Level)) |level| {
+                    if (entry.levels.get(level) != null) try levels.append(gpa, level);
+                }
+            }
+            const name = try gpa.dupe(u8, self.agent.full_names[index]);
+            errdefer gpa.free(name);
+            try list.append(gpa, .{ .name = name, .levels = try levels.toOwnedSlice(gpa) });
+        }
+        return list.toOwnedSlice(gpa);
     }
 
     fn detach(self: *Owner, id: protocol.RequestId, ui: UiSink) void {
@@ -1826,7 +1844,7 @@ test "the footer tells the session to a UI, again when the usage or the selectio
     try expectFooter(&harness.log, "fake/wide high /work 7");
     try testing.expectEqual(@as(u64, 7), harness.agent.lastUsage().?.session.input);
 
-    _ = try harness.ask(.cycle_model);
+    _ = try harness.ask(.{ .set_model = try testing.allocator.dupe(u8, "plain") });
     try expectFooter(&harness.log, "fake/plain null /work 7");
     try harness.agent.choose("narrow", .low);
     try expectFooter(&harness.log, "fake/narrow low /work 7");
@@ -2335,7 +2353,7 @@ test "restart of an idle core runs the hook with the id of the request and the s
 
     // The model that was selected last and the level that the user asked
     // for, also when no prompt used them.
-    _ = try harness.ask(.{ .select_model = try testing.allocator.dupe(u8, "plain") });
+    _ = try harness.ask(.{ .set_model = try testing.allocator.dupe(u8, "plain") });
     const id = harness.next_id;
     try testing.expectEqual(.restart_failed, try harness.ask(.restart));
 
@@ -3301,35 +3319,40 @@ test "attach answers with the reasoning level of a model that reasons" {
     try testing.expectEqual(models.Level.high, session.level.?);
 }
 
-test "cycling the level steps through the levels of the model and wraps around" {
+test "set_thinking selects the level, or the nearest one that the model supports" {
     var harness: Harness = undefined;
     try harness.initModels(&.{}, &choices, .high);
     defer harness.deinit();
 
-    try testing.expectEqual(.ok, try harness.ask(.cycle_level));
+    try testing.expectEqual(.ok, try harness.ask(.{ .set_thinking = .off }));
     try expectSelection(&harness, "fake/wide", .off);
-    _ = try harness.ask(.cycle_level);
+    _ = try harness.ask(.{ .set_thinking = .low });
     try expectSelection(&harness, "fake/wide", .low);
-    _ = try harness.ask(.cycle_level);
+    // Wide has no medium, so it reasons at high.
+    _ = try harness.ask(.{ .set_thinking = .medium });
     try expectSelection(&harness, "fake/wide", .high);
 }
 
-test "cycling the model skips a model without a provider and wraps around" {
+test "the session lists the models that can be selected, with their levels, for a UI to cycle through" {
     var harness: Harness = undefined;
-    try harness.initModels(&.{.{ .text = &.{"a"} }}, &choices, .high);
+    try harness.initModels(&.{}, &choices, .high);
     defer harness.deinit();
+    var log: EventLog = .{ .skip = helpers.isState };
+    defer log.deinit();
 
-    try testing.expectEqual(.ok, try harness.ask(.cycle_model));
-    try expectSelection(&harness, "fake/plain", null);
-    _ = try harness.ask(.cycle_model);
-    try expectSelection(&harness, "fake/narrow", .medium);
-
-    try harness.run("go");
-    try testing.expectEqualStrings("narrow", harness.request(0).model);
-    try testing.expectEqual(models.Level.medium, harness.request(0).level);
-
-    _ = try harness.ask(.cycle_model);
-    try expectSelection(&harness, "fake/wide", .high);
+    try harness.send(.{ .detach = harness.log.sink() });
+    try harness.log.waitFor(.response, 1);
+    try harness.send(.{ .attach = .{ .sink = log.sink() } });
+    try log.waitFor(.response, 1);
+    const listed = log.events.items[0].response.outcome.result.attach.models;
+    try testing.expectEqual(@as(usize, 3), listed.len);
+    try testing.expectEqualStrings("fake/wide", listed[0].name);
+    try testing.expectEqualSlices(models.Level, &.{ .off, .low, .high }, listed[0].levels);
+    // The model without a provider is not there.
+    try testing.expectEqualStrings("fake/plain", listed[1].name);
+    try testing.expectEqual(@as(usize, 0), listed[1].levels.len);
+    try testing.expectEqualStrings("fake/narrow", listed[2].name);
+    try testing.expectEqualSlices(models.Level, &.{ .low, .medium }, listed[2].levels);
 }
 
 test "a model without reasoning stays off, and the level the user chose comes back with the next model" {
@@ -3337,10 +3360,9 @@ test "a model without reasoning stays off, and the level the user chose comes ba
     try harness.initModels(&.{}, &choices, .low);
     defer harness.deinit();
 
-    _ = try harness.ask(.cycle_model);
-    _ = try harness.ask(.cycle_level);
+    _ = try harness.ask(.{ .set_model = try testing.allocator.dupe(u8, "plain") });
     try expectSelection(&harness, "fake/plain", null);
-    _ = try harness.ask(.cycle_model);
+    _ = try harness.ask(.{ .set_model = try testing.allocator.dupe(u8, "narrow") });
     try expectSelection(&harness, "fake/narrow", .low);
 }
 
@@ -3349,16 +3371,16 @@ test "a model is selected by its full name or its name alone, and an unknown nam
     try harness.initModels(&.{}, &choices, .high);
     defer harness.deinit();
 
-    try testing.expectEqual(.ok, try harness.ask(.{ .select_model = try testing.allocator.dupe(u8, "narrow") }));
+    try testing.expectEqual(.ok, try harness.ask(.{ .set_model = try testing.allocator.dupe(u8, "narrow") }));
     try expectSelection(&harness, "fake/narrow", .medium);
 
-    try testing.expectEqual(.ok, try harness.ask(.{ .select_model = try testing.allocator.dupe(u8, "fake/plain") }));
+    try testing.expectEqual(.ok, try harness.ask(.{ .set_model = try testing.allocator.dupe(u8, "fake/plain") }));
     try expectSelection(&harness, "fake/plain", null);
-    try testing.expectEqual(.ok, try harness.ask(.{ .select_model = try testing.allocator.dupe(u8, "narrow") }));
+    try testing.expectEqual(.ok, try harness.ask(.{ .set_model = try testing.allocator.dupe(u8, "narrow") }));
 
-    try testing.expectEqual(.unknown_model, try harness.ask(.{ .select_model = try testing.allocator.dupe(u8, "nope") }));
-    try testing.expectEqual(.unknown_model, try harness.ask(.{ .select_model = try testing.allocator.dupe(u8, "away/narrow") }));
-    try testing.expectEqual(.unknown_model, try harness.ask(.{ .select_model = try testing.allocator.dupe(u8, "away") }));
+    try testing.expectEqual(.unknown_model, try harness.ask(.{ .set_model = try testing.allocator.dupe(u8, "nope") }));
+    try testing.expectEqual(.unknown_model, try harness.ask(.{ .set_model = try testing.allocator.dupe(u8, "away/narrow") }));
+    try testing.expectEqual(.unknown_model, try harness.ask(.{ .set_model = try testing.allocator.dupe(u8, "away") }));
     try testing.expectEqual(@as(usize, 3), harness.log.count(.selection));
     try expectSelection(&harness, "fake/narrow", .medium);
 }
@@ -3388,7 +3410,7 @@ test "a choice from outside the owner selects like a UI: the UI hears it, and th
     try testing.expectEqual(models.Level.low, harness.request(0).level);
 
     // The level that was chosen comes back with a model that has it.
-    _ = try harness.ask(.cycle_model);
+    _ = try harness.ask(.{ .set_model = try testing.allocator.dupe(u8, "wide") });
     try expectSelection(&harness, "fake/wide", .low);
 }
 
@@ -3402,9 +3424,8 @@ test "a change during a request applies from the next request of the same prompt
 
     try harness.submit("go");
     try harness.log.waitFor(.text_delta, 1);
-    _ = try harness.ask(.cycle_level);
-    _ = try harness.ask(.cycle_model);
-    _ = try harness.ask(.cycle_model);
+    _ = try harness.ask(.{ .set_thinking = .off });
+    _ = try harness.ask(.{ .set_model = try testing.allocator.dupe(u8, "narrow") });
     harness.script.release();
     try harness.log.waitFor(.agent_end, 1);
 
