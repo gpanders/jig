@@ -208,7 +208,7 @@ pub const Agent = struct {
 
     /// How the program of the core takes the place of the core. `run` gets
     /// the id of the `restart` request, which the new core must answer with
-    /// `ok`, and the model and the level that the user selected, which the
+    /// a result, and the model and the level that the user selected, which the
     /// new core must start with. It returns only when it failed, with the
     /// reason.
     pub const Restart = struct {
@@ -1231,19 +1231,19 @@ const Owner = struct {
         var arena_state: std.heap.ArenaAllocator = .init(agent.gpa);
         defer arena_state.deinit();
         const binding = (agent.bindings.get(arena_state.allocator(), binding_id) catch null) orelse
-            return self.respond(id, .unknown_action);
+            return self.fail(id, .unknown_action);
         switch (binding.action) {
             .function => |function| {
-                if (agent.caller == null) return self.respond(id, .unknown_action);
-                const args = agent.gpa.dupe(u8, binding.args_json) catch return self.respond(id, .busy);
+                if (agent.caller == null) return self.fail(id, .unknown_action);
+                const args = agent.gpa.dupe(u8, binding.args_json) catch return self.fail(id, .busy);
                 const put = agent.chores.putUncancelable(agent.io, &.{.{ .call = .{ .function = function, .args_json = args } }}, 0) catch 0;
                 if (put == 0) {
                     agent.gpa.free(args);
-                    return self.respond(id, .busy);
+                    return self.fail(id, .busy);
                 }
-                self.respond(id, .ok);
+                self.answer(id, .press);
             },
-            .name => |name| self.respond(id, if (!actions.isUiAction(name) and self.runAction(name)) .ok else .unknown_action),
+            .name => |name| if (!actions.isUiAction(name) and self.runAction(name)) self.answer(id, .press) else self.fail(id, .unknown_action),
         }
     }
 
@@ -1268,7 +1268,7 @@ const Owner = struct {
                 // A new core cannot go on with a prompt that runs, nor with a job.
                 const jobs_run = if (self.agent.jobs) |jobs| jobs.running() > 0 else false;
                 if (self.running or self.queued.items.len > 0 or jobs_run) {
-                    return self.respond(id, .busy);
+                    return self.fail(id, .busy);
                 }
                 if (self.agent.restart) |restart| {
                     const current = self.selection();
@@ -1276,44 +1276,44 @@ const Owner = struct {
                     var buffer: [128]u8 = undefined;
                     self.sendNotice(.err, std.fmt.bufPrint(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
                 }
-                self.respond(id, .restart_failed);
+                self.fail(id, .restart_failed);
             },
             .detach => |ui| self.detach(id, ui),
             .press => |binding| self.press(id, binding),
             .overlay_event => |event| {
                 const index = self.overlayIndex(event.id) orelse {
                     event.deinit(self.agent.gpa);
-                    return self.respond(id, .unknown_action);
+                    return self.fail(id, .unknown_action);
                 };
                 const handler = self.open_overlays.items[index].handler;
                 if (event.kind == .cancel) _ = self.open_overlays.orderedRemove(index);
-                self.respond(id, .ok);
+                self.answer(id, .overlay_event);
                 self.deliver(handler, event);
             },
             .pick_model => {
                 self.agent.openPicker() catch {};
-                self.respond(id, .ok);
+                self.answer(id, .pick_model);
             },
             .sandbox_check => |check| {
                 defer request.deinit(self.agent.gpa);
-                const checker = self.agent.checker orelse return self.respond(id, .unsupported);
-                const checked = checker.check(checker.ctx, self.agent.gpa, check) catch return self.respond(id, .busy);
-                self.respond(id, .{ .checked = checked });
+                const checker = self.agent.checker orelse return self.fail(id, .unsupported);
+                const checked = checker.check(checker.ctx, self.agent.gpa, check) catch return self.fail(id, .busy);
+                self.answer(id, .{ .sandbox_check = checked });
             },
             .submit => |prompt| self.submit(id, prompt),
             .interrupt => {
-                self.respond(id, .ok);
+                self.answer(id, .interrupt);
                 if (self.running) {
                     self.agent.abort.set(self.agent.io);
                 }
             },
             .select_model => |name| {
                 defer self.agent.gpa.free(name);
-                const index = models.indexOf(self.agent.models, name) orelse return self.respond(id, .unknown_model);
+                const index = models.indexOf(self.agent.models, name) orelse return self.fail(id, .unknown_model);
                 if (!self.selectable(index)) {
-                    return self.respond(id, .unknown_model);
+                    return self.fail(id, .unknown_model);
                 }
-                self.selectModel(id, index);
+                self.selectModel(id, request.method, index);
             },
             .cycle_model => {
                 const count = self.agent.models.len;
@@ -1325,7 +1325,7 @@ const Owner = struct {
                         break;
                     }
                 }
-                self.selectModel(id, index);
+                self.selectModel(id, request.method, index);
             },
             .cycle_level => {
                 const current = self.selection();
@@ -1334,7 +1334,7 @@ const Owner = struct {
                 if (level != current.level) {
                     self.agent.wanted_level = level;
                 }
-                self.select(id, .{ .model = current.model, .level = level, .wanted = self.agent.wanted_level });
+                self.select(id, .cycle_level, .{ .model = current.model, .level = level, .wanted = self.agent.wanted_level });
             },
         }
     }
@@ -1348,8 +1348,8 @@ const Owner = struct {
     }
 
     /// Selects a model, at the level nearest to the one the user asked for.
-    fn selectModel(self: *Owner, id: protocol.RequestId, index: usize) void {
-        self.select(id, .{
+    fn selectModel(self: *Owner, id: protocol.RequestId, method: std.meta.Tag(Request.Method), index: usize) void {
+        self.select(id, method, .{
             .model = @intCast(index),
             .level = models.clamp(&self.agent.models[index], self.agent.wanted_level),
             .wanted = self.agent.wanted_level,
@@ -1358,9 +1358,9 @@ const Owner = struct {
 
     /// Makes `selected` the selection of the next request, tells the UI and
     /// then answers the request that asked for it.
-    fn select(self: *Owner, id: protocol.RequestId, selected: Agent.Selection) void {
+    fn select(self: *Owner, id: protocol.RequestId, method: std.meta.Tag(Request.Method), selected: Agent.Selection) void {
         self.agent.selection.store(selected.pack(), .release);
-        defer self.respond(id, .ok);
+        defer self.answer(id, .done(method));
         self.announce(selected);
     }
 
@@ -1461,17 +1461,17 @@ const Owner = struct {
     /// Returns whether the UI is attached now.
     fn attach(self: *Owner, id: protocol.RequestId, ui: UiSink, version: u32) bool {
         if (version != protocol.version) {
-            _ = ui.send(.{ .response = .{ .id = id, .result = .incompatible } });
+            _ = ui.send(.{ .response = .{ .id = id, .outcome = .{ .err = .{ .code = .incompatible } } } });
             return false;
         }
         if (self.ui != null) {
-            _ = ui.send(.{ .response = .{ .id = id, .result = .already_attached } });
+            _ = ui.send(.{ .response = .{ .id = id, .outcome = .{ .err = .{ .code = .already_attached } } } });
             return false;
         }
         const message: protocol.core.Message = .{
             .response = .{
                 .id = id,
-                .result = .{ .attached = self.session() },
+                .outcome = .{ .result = .{ .attach = self.session() } },
             },
         };
         if (!ui.send(message)) {
@@ -1507,7 +1507,7 @@ const Owner = struct {
                 self.cancelOverlays();
             }
         }
-        _ = ui.send(.{ .response = .{ .id = id, .result = .ok } });
+        _ = ui.send(.{ .response = .{ .id = id, .outcome = .{ .result = .detach } } });
     }
 
     /// Runs or queues a prompt and takes ownership of it.
@@ -1547,15 +1547,15 @@ const Owner = struct {
     fn submit(self: *Owner, id: protocol.RequestId, prompt: []const u8) void {
         self.waiting_for_user = false;
         if (!self.running) {
-            self.respond(id, .queued);
+            self.answer(id, .submit);
             self.send(.agent_start);
             return self.startPrompt(prompt);
         }
         self.queued.appendBounded(prompt) catch {
             self.agent.gpa.free(prompt);
-            return self.respond(id, .refused);
+            return self.fail(id, .refused);
         };
-        self.respond(id, .queued);
+        self.answer(id, .submit);
     }
 
     fn startPrompt(self: *Owner, prompt: []const u8) void {
@@ -1620,8 +1620,13 @@ const Owner = struct {
         self.send(.{ .prompts_returned = .{ .count = taken.len, .text = text } });
     }
 
-    fn respond(self: *Owner, id: protocol.RequestId, result: protocol.core.Response.Result) void {
-        self.send(.{ .response = .{ .id = id, .result = result } });
+    /// Answers the request `id` with what its method returns.
+    fn answer(self: *Owner, id: protocol.RequestId, result: protocol.core.Response.Result) void {
+        self.send(.{ .response = .{ .id = id, .outcome = .{ .result = result } } });
+    }
+
+    fn fail(self: *Owner, id: protocol.RequestId, code: protocol.core.Response.Error.Code) void {
+        self.send(.{ .response = .{ .id = id, .outcome = .{ .err = .{ .code = code } } } });
     }
 
     /// Sends a message to the attached UI, or drops it when none is attached.
@@ -1835,6 +1840,9 @@ test "the footer tells the session to a UI, again when the usage or the selectio
     try expectFooter(&next, "fake/narrow low /work 7");
 }
 
+/// What a request got: done, or the code of its error.
+const Answered = enum { ok, already_attached, incompatible, refused, unknown_model, busy, restart_failed, unknown_action, unsupported };
+
 /// A started agent with a scripted provider and an attached message log. Do
 /// not move it after `init`.
 const Harness = struct {
@@ -1899,8 +1907,8 @@ const Harness = struct {
         try self.log.waitFor(.response, answered + 1);
     }
 
-    /// Sends a request and returns the answer to it.
-    fn ask(self: *Harness, method: protocol.ui.Request.Method) !protocol.core.Response.Result {
+    /// Sends a request and returns whether it was done, or why it failed.
+    fn ask(self: *Harness, method: protocol.ui.Request.Method) !Answered {
         self.log.collect();
         const answered = self.log.count(.response);
         const id = self.next_id;
@@ -1911,7 +1919,10 @@ const Harness = struct {
             index -= 1;
             switch (self.log.events.items[index]) {
                 .response => |response| if (response.id == id) {
-                    return response.result;
+                    return switch (response.outcome) {
+                        .result => .ok,
+                        .err => |err| std.meta.stringToEnum(Answered, @tagName(err.code)).?,
+                    };
                 },
                 else => {},
             }
@@ -2028,7 +2039,7 @@ test "a text reply streams between agent_start and agent_end" {
     try harness.run("ping");
 
     try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .text_delta, .text_delta, .agent_end }, try harness.log.tags(arena));
-    try testing.expectEqual(protocol.core.Response{ .id = 1, .result = .queued }, harness.log.events.items[0].response);
+    try testing.expectEqual(protocol.core.Response{ .id = 1, .outcome = .{ .result = .submit } }, harness.log.events.items[0].response);
     try testing.expectEqualStrings("pong", try harness.log.text(arena));
 }
 
@@ -2046,9 +2057,9 @@ test "attach answers with the model and the working directory" {
     try log.waitFor(.response, 1);
     const response = log.events.items[0].response;
     try testing.expectEqual(7, response.id);
-    try testing.expectEqualStrings("fake/model", response.result.attached.model);
-    try testing.expectEqual(null, response.result.attached.level);
-    try testing.expectEqualStrings("/work", response.result.attached.cwd);
+    try testing.expectEqualStrings("fake/model", response.outcome.result.attach.model);
+    try testing.expectEqual(null, response.outcome.result.attach.level);
+    try testing.expectEqualStrings("/work", response.outcome.result.attach.cwd);
 }
 
 test "an attach with another protocol version is answered incompatible and does not attach" {
@@ -2062,11 +2073,11 @@ test "an attach with another protocol version is answered incompatible and does 
 
     try testing.expect(agent.sink().send(.{ .id = 3, .method = .{ .attach = .{ .sink = log.sink(), .version = protocol.version + 1 } } }));
     try log.waitFor(.response, 1);
-    try testing.expectEqual(protocol.core.Response{ .id = 3, .result = .incompatible }, log.events.items[0].response);
+    try testing.expectEqual(protocol.core.Response{ .id = 3, .outcome = .{ .err = .{ .code = .incompatible } } }, log.events.items[0].response);
 
     try testing.expect(agent.sink().send(.{ .id = 4, .method = .{ .attach = .{ .sink = log.sink() } } }));
     try log.waitFor(.response, 2);
-    try testing.expectEqualStrings("fake/model", log.events.items[1].response.result.attached.model);
+    try testing.expectEqualStrings("fake/model", log.events.items[1].response.outcome.result.attach.model);
 }
 
 const session_id = "20260102T030405-0123abcd";
@@ -2207,7 +2218,7 @@ test "the attach response carries the id of the session" {
 
     try testing.expect(agent.sink().send(.{ .id = 7, .method = .{ .attach = .{ .sink = log.sink() } } }));
     try log.waitFor(.response, 1);
-    try testing.expectEqualStrings(session_id, log.events.items[0].response.result.attached.id);
+    try testing.expectEqualStrings(session_id, log.events.items[0].response.outcome.result.attach.id);
 }
 
 test "an attach that asks for a replay gets the conversation of the session again, in order" {
@@ -2305,7 +2316,7 @@ test "restart while a prompt runs is busy, and the prompt goes on" {
 
     try harness.submit("ping");
     try harness.log.waitFor(.text_delta, 1);
-    try testing.expectEqual(.busy, std.meta.activeTag(try harness.ask(.restart)));
+    try testing.expectEqual(.busy, try harness.ask(.restart));
     harness.script.release();
     try harness.log.waitFor(.agent_end, 1);
 
@@ -2326,7 +2337,7 @@ test "restart of an idle core runs the hook with the id of the request and the s
     // for, also when no prompt used them.
     _ = try harness.ask(.{ .select_model = try testing.allocator.dupe(u8, "plain") });
     const id = harness.next_id;
-    try testing.expectEqual(.restart_failed, std.meta.activeTag(try harness.ask(.restart)));
+    try testing.expectEqual(.restart_failed, try harness.ask(.restart));
 
     try testing.expectEqual(id, restart.asked.?);
     try testing.expectEqualStrings("plain", restart.model);
@@ -2340,7 +2351,7 @@ test "restart of a core that cannot restart fails" {
     var harness: Harness = undefined;
     try harness.init(&.{});
     defer harness.deinit();
-    try testing.expectEqual(.restart_failed, std.meta.activeTag(try harness.ask(.restart)));
+    try testing.expectEqual(.restart_failed, try harness.ask(.restart));
 }
 
 test "a second attach is answered on its own sink and leaves the first UI attached" {
@@ -2357,7 +2368,7 @@ test "a second attach is answered on its own sink and leaves the first UI attach
     try harness.run("ping");
 
     second.collect();
-    try testing.expectEqual(protocol.core.Response{ .id = 1, .result = .already_attached }, second.events.items[0].response);
+    try testing.expectEqual(protocol.core.Response{ .id = 1, .outcome = .{ .err = .{ .code = .already_attached } } }, second.events.items[0].response);
     try testing.expectEqual(1, second.events.items.len);
     try testing.expectEqualStrings("pong", try harness.log.text(arena_state.allocator()));
 }
@@ -2383,7 +2394,7 @@ test "the detach response is the last message to the sink, and the running promp
 
     harness.log.collect();
     try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .text_delta, .response }, try harness.log.tags(arena));
-    try testing.expectEqual(protocol.core.Response{ .id = 2, .result = .ok }, harness.log.events.items[4].response);
+    try testing.expectEqual(protocol.core.Response{ .id = 2, .outcome = .{ .result = .detach } }, harness.log.events.items[4].response);
 }
 
 test "a detach from a UI that is not attached is answered and leaves the attached UI" {
@@ -2399,7 +2410,7 @@ test "a detach from a UI that is not attached is answered and leaves the attache
     try other.waitFor(.response, 1);
     try harness.run("ping");
 
-    try testing.expectEqual(protocol.core.Response{ .id = 1, .result = .ok }, other.events.items[0].response);
+    try testing.expectEqual(protocol.core.Response{ .id = 1, .outcome = .{ .result = .detach } }, other.events.items[0].response);
     try testing.expectEqualStrings("pong", try harness.log.text(arena_state.allocator()));
 }
 
@@ -3122,7 +3133,7 @@ test "an interrupt while streaming keeps the partial answer out of the history" 
     try harness.log.waitFor(.agent_end, 1);
 
     try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .text_delta, .response, .notice, .agent_end }, try harness.log.tags(arena));
-    try testing.expectEqual(protocol.core.Response{ .id = 2, .result = .ok }, harness.log.events.items[4].response);
+    try testing.expectEqual(protocol.core.Response{ .id = 2, .outcome = .{ .result = .interrupt } }, harness.log.events.items[4].response);
     try testing.expectEqual(Notice.Kind.interrupted, harness.log.events.items[5].notice.kind);
 
     try harness.run("second");
@@ -3285,7 +3296,7 @@ test "attach answers with the reasoning level of a model that reasons" {
     try harness.send(.{ .attach = .{ .sink = log.sink() } });
     try log.waitFor(.response, 1);
 
-    const session = log.events.items[0].response.result.attached;
+    const session = log.events.items[0].response.outcome.result.attach;
     try testing.expectEqualStrings("fake/wide", session.model);
     try testing.expectEqual(models.Level.high, session.level.?);
 }
@@ -3526,7 +3537,7 @@ test "a prompt queued during a run is answered and runs next in the same busy pe
     try harness.log.waitFor(.agent_end, 1);
 
     try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .text_delta, .response, .prompt_start, .text_delta, .agent_end }, try harness.log.tags(arena));
-    try testing.expectEqual(protocol.core.Response{ .id = 2, .result = .queued }, harness.log.events.items[4].response);
+    try testing.expectEqual(protocol.core.Response{ .id = 2, .outcome = .{ .result = .submit } }, harness.log.events.items[4].response);
     try expectMessages(&.{
         .{ .user = "first" },
         .{ .assistant = .{ .text = "one", .tool_calls = &.{} } },
@@ -3545,9 +3556,9 @@ test "a full queue refuses a prompt" {
     try harness.submit("refused");
     const events = harness.log.events.items;
     var queued: usize = 0;
-    for (events) |message| queued += @intFromBool(message == .response and message.response.result == .queued);
+    for (events) |message| queued += @intFromBool(message == .response and message.response.outcome == .result and message.response.outcome.result == .submit);
     try testing.expectEqual(max_queued + 1, queued);
-    try testing.expect(events[events.len - 1].response.result == .refused);
+    try testing.expect(events[events.len - 1].response.outcome.err.code == .refused);
 }
 
 test "an interrupt returns the queued prompts in order and runs none of them" {

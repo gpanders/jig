@@ -472,37 +472,44 @@ pub const Tui = struct {
         if (restarted) {
             self.restart_id = null;
         }
-        switch (response.result) {
-            .attached => |session| {
-                self.core_answered = true;
-                if (self.session) |old| {
-                    old.deinit(self.gpa);
+        switch (response.outcome) {
+            .err => |err| {
+                defer self.gpa.free(err.message);
+                // A prompt that the core did not take goes back to the editor.
+                if (sent.prompt) |prompt| {
+                    defer self.gpa.free(prompt);
+                    try self.restore(prompt);
                 }
-                self.session = session;
+                switch (err.code) {
+                    .already_attached => return error.AlreadyAttached,
+                    .incompatible => return error.IncompatibleCore,
+                    .refused => try self.notify("too many queued prompts; try again later"),
+                    .busy => try self.notify(if (restarted) "the agent is busy; restart when it is idle" else busy),
+                    // The core sent a notice with the reason.
+                    .restart_failed => {},
+                    // The action or the overlay ended before the key reached the core.
+                    .unknown_action, .unknown_model, .unsupported => {},
+                }
             },
-            .already_attached => return error.AlreadyAttached,
-            .incompatible => return error.IncompatibleCore,
-            .unknown_model => {},
-            // The action ended before the key reached the core.
-            .unknown_action => {},
-            .checked => |checked| checked.deinit(self.gpa),
-            .unsupported => {},
-            .busy => try self.notify("the agent is busy; restart when it is idle"),
-            // The core sent a notice with the reason.
-            .restart_failed => {},
-            .queued => self.queued.append(self.gpa, sent.prompt.?) catch |err| {
-                self.gpa.free(sent.prompt.?);
-                return err;
-            },
-            .refused => {
-                defer self.gpa.free(sent.prompt.?);
-                try self.restore(sent.prompt.?);
-                try self.notify("too many queued prompts; try again later");
-            },
-            .ok => if (restarted) {
-                try self.note(.info, "restarted");
-                // The new core has no UI yet. The TUI shows the conversation already.
-                try self.attach(self.core);
+            .result => |result| switch (result) {
+                .attach => |session| {
+                    self.core_answered = true;
+                    if (self.session) |old| {
+                        old.deinit(self.gpa);
+                    }
+                    self.session = session;
+                },
+                .submit => self.queued.append(self.gpa, sent.prompt.?) catch |err| {
+                    self.gpa.free(sent.prompt.?);
+                    return err;
+                },
+                .restart => if (restarted) {
+                    try self.note(.info, "restarted");
+                    // The new core has no UI yet. The TUI shows the conversation already.
+                    try self.attach(self.core);
+                },
+                .sandbox_check => |checked| checked.deinit(self.gpa),
+                .detach, .interrupt, .select_model, .cycle_model, .cycle_level, .press, .overlay_event, .pick_model => {},
             },
         }
     }
@@ -1156,7 +1163,7 @@ const Harness = struct {
         self.tui = try Tui.init(testing.allocator, testing.io);
         self.tui.width = 80;
         try self.tui.attach(self.sent.sink());
-        try self.respond(.{ .attached = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") } });
+        try self.respond(.{ .attach = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") } });
         try self.apply(try defaultBindings());
     }
 
@@ -1189,10 +1196,23 @@ const Harness = struct {
     }
 
     /// Answers the oldest request without a response.
-    fn respond(self: *Harness, result: protocol.core.Response.Result) !void {
-        const id = self.sent.requests.items[self.answered].id;
+    const Reply = union(enum) {
+        /// The method of the request was done.
+        ok,
+        attach: protocol.core.Session,
+        err: protocol.core.Response.Error.Code,
+    };
+
+    /// Answers the oldest request without a response.
+    fn respond(self: *Harness, reply: Reply) !void {
+        const sent = self.sent.requests.items[self.answered];
         self.answered += 1;
-        try self.apply(.{ .response = .{ .id = id, .result = result } });
+        const outcome: protocol.core.Response.Outcome = switch (reply) {
+            .ok => .{ .result = .done(sent.method) },
+            .attach => |session| .{ .result = .{ .attach = session } },
+            .err => |code| .{ .err = .{ .code = code } },
+        };
+        try self.apply(.{ .response = .{ .id = sent.id, .outcome = outcome } });
     }
 
     fn key(self: *Harness, codepoint: u21) !void {
@@ -1519,14 +1539,14 @@ test "a prompt submitted during a run waits dim below the transcript and then ru
 
     try tui.editor.insert("first");
     try harness.key(vaxis.Key.enter);
-    try harness.respond(.queued);
+    try harness.respond(.ok);
     try harness.apply(.agent_start);
     try harness.apply(.prompt_start);
     try harness.apply(.{ .text_delta = try dupe("one") });
     try tui.editor.insert("second");
     try harness.key(vaxis.Key.enter);
     try testing.expectEqual(@as(usize, 0), tui.queued.items.len);
-    try harness.respond(.queued);
+    try harness.respond(.ok);
 
     try harness.expectSubmitted(&.{ "first", "second" });
     try testing.expect(tui.editor.isEmpty());
@@ -1567,7 +1587,7 @@ test "a prompt that the core has no room for goes back to the editor with a noti
     try harness.key(vaxis.Key.enter);
     try testing.expect(tui.editor.isEmpty());
     try tui.editor.insert("draft");
-    try harness.respond(.refused);
+    try harness.respond(.{ .err = .refused });
     try testing.expectEqualStrings("go\n\ndraft", tui.editor.slice());
     try testing.expectEqualStrings("too many queued prompts; try again later", tui.transcript.items.items[1].notice.text);
     try testing.expectEqual(@as(usize, 0), tui.queued.items.len);
@@ -1584,7 +1604,7 @@ test "an interrupt puts the returned prompts before the draft in the editor" {
     for ([_][]const u8{ "second", "  ", "third" }) |prompt| {
         try tui.editor.insert(prompt);
         try harness.key(vaxis.Key.enter);
-        try harness.respond(.queued);
+        try harness.respond(.ok);
     }
     try tui.editor.insert("draft");
     try harness.key(vaxis.Key.escape);
@@ -1635,7 +1655,7 @@ test "an attach that finds another UI attached ends the TUI" {
     try tui.attach(sent.sink());
 
     const id = sent.requests.items[0].id;
-    try testing.expectError(error.AlreadyAttached, tui.handle(.{ .core = .{ .response = .{ .id = id, .result = .already_attached } } }));
+    try testing.expectError(error.AlreadyAttached, tui.handle(.{ .core = .{ .response = .{ .id = id, .outcome = .{ .err = .{ .code = .already_attached } } } } }));
 }
 
 test "a TUI with inbox_capacity - 1 unanswered requests keeps the prompt and refuses an interrupt, and detach still fits" {
@@ -1660,7 +1680,7 @@ test "a TUI with inbox_capacity - 1 unanswered requests keeps the prompt and ref
     try testing.expectEqualStrings("the agent is busy; try again", tui.transcript.items.items[0].notice.text);
     try testing.expectEqualStrings("the agent is busy; try again", tui.transcript.items.items[1].notice.text);
 
-    try tui.loop.queue.push(.{ .core = .{ .response = .{ .id = tui.next_id, .result = .ok } } });
+    try tui.loop.queue.push(.{ .core = .{ .response = .{ .id = tui.next_id, .outcome = .{ .result = .detach } } } });
     tui.detach();
     try testing.expectEqual(1, harness.sent.count(.detach));
 }
@@ -1673,7 +1693,7 @@ test "when the core ends, a notice shows its last output, the waiting prompts go
     try harness.apply(.agent_start);
     try tui.editor.insert("one");
     try harness.key(vaxis.Key.enter);
-    try harness.respond(.queued);
+    try harness.respond(.ok);
     try tui.editor.insert("two");
     try harness.key(vaxis.Key.enter);
     try tui.editor.insert("draft");
@@ -1692,7 +1712,7 @@ test "when the core ends, a notice shows its last output, the waiting prompts go
     try tui.attach(next.sink());
     try testing.expectEqual(1, next.count(.attach));
     const session: protocol.core.Session = .{ .model = try dupe("next"), .cwd = try dupe("/tmp") };
-    try testing.expect(try tui.handle(.{ .core = .{ .response = .{ .id = next.requests.items[0].id, .result = .{ .attached = session } } } }));
+    try testing.expect(try tui.handle(.{ .core = .{ .response = .{ .id = next.requests.items[0].id, .outcome = .{ .result = .{ .attach = session } } } } }));
     try testing.expectEqualStrings("next", tui.session.?.model);
 }
 
@@ -1763,7 +1783,7 @@ test "ctrl shift r asks the core to restart, holds other requests until the answ
     const requests = harness.sent.requests.items;
     try testing.expect(requests[0].method.attach.replay);
     try testing.expect(!requests[requests.len - 1].method.attach.replay);
-    try harness.respond(.{ .attached = .{ .model = try dupe("next"), .cwd = try dupe("/tmp") } });
+    try harness.respond(.{ .attach = .{ .model = try dupe("next"), .cwd = try dupe("/tmp") } });
     try testing.expectEqualStrings("next", tui.session.?.model);
 
     try harness.key(vaxis.Key.enter);
@@ -1777,10 +1797,10 @@ test "a restart that the core refuses shows why, and requests go on" {
     const tui = harness.tui;
 
     try testing.expect(try tui.handle(restart_key));
-    try harness.respond(.busy);
+    try harness.respond(.{ .err = .busy });
     try testing.expectEqualStrings("the agent is busy; restart when it is idle", tui.transcript.items.items[0].notice.text);
     try testing.expect(try tui.handle(restart_key));
-    try harness.respond(.restart_failed);
+    try harness.respond(.{ .err = .restart_failed });
 
     try testing.expectEqual(2, harness.sent.count(.restart));
     try testing.expectEqual(1, harness.sent.count(.attach));
@@ -1817,7 +1837,7 @@ test "detach frees the core messages that arrive before its response" {
     const tui = harness.tui;
 
     try tui.loop.queue.push(.{ .core = .{ .text_delta = try dupe("late") } });
-    try tui.loop.queue.push(.{ .core = .{ .response = .{ .id = tui.next_id, .result = .ok } } });
+    try tui.loop.queue.push(.{ .core = .{ .response = .{ .id = tui.next_id, .outcome = .{ .result = .detach } } } });
     try tui.loop.queue.push(.{ .core = .{ .text_delta = try dupe("after") } });
     tui.detach();
 
@@ -1917,7 +1937,7 @@ test "while a call offers an action, its key presses it, and otherwise the key g
     try testing.expect(try harness.tui.handle(background_key));
     try harness.respond(.ok);
     try testing.expect(try harness.tui.handle(stop_key));
-    try harness.respond(.unknown_action);
+    try harness.respond(.{ .err = .unknown_action });
     try testing.expectEqualStrings("one Xtwo", harness.tui.editor.slice());
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "bash.background", "bash.stop" }), try harness.pressed(arena_state.allocator()));
     try testing.expectEqual(@as(usize, 0), harness.tui.transcript.items.items.len);

@@ -789,7 +789,7 @@ fn runCore(init: std.process.Init, options: Core) !void {
 
     // The UI waits for this before it sends its next request.
     if (options.restarted) |id| {
-        _ = end.sink().send(.{ .response = .{ .id = id, .result = .ok } });
+        _ = end.sink().send(.{ .response = .{ .id = id, .outcome = .{ .result = .restart } } });
     }
     try end.serve(&in.interface, core.sink());
 }

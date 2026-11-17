@@ -171,42 +171,87 @@ pub const core = struct {
         }
     };
 
-    /// The answer to one request. The core answers each request once, in the
-    /// order it received them.
+    /// The answer to one request: what its method returns, or why it
+    /// failed. The core answers each request once, in the order it received
+    /// them.
     pub const Response = struct {
         id: RequestId,
-        result: Result,
+        outcome: Outcome,
 
-        pub const Result = union(enum) {
-            /// To `attach`: what the core works with.
-            attached: Session,
-            /// To `attach`: another UI is attached.
-            already_attached,
-            /// To `attach`: the UI has another protocol version than the core.
-            incompatible,
-            /// To `submit`: the prompt waits to run, after the prompts queued
-            /// before it.
-            queued,
-            /// To `submit`: the core had no room for the prompt.
-            refused,
-            /// To `select_model`: no model with this name can be selected.
-            unknown_model,
-            /// To `restart`: a prompt runs or waits.
-            busy,
-            /// To `restart`: the core could not restart and goes on. A notice
-            /// before the response tells why.
-            restart_failed,
-            /// To `sandbox_check`: whether the command runs, and how.
-            checked: Checked,
-            /// To a method that this connection does not offer.
-            unsupported,
-            /// To `press`: the binding is gone, or its action cannot run now.
-            unknown_action,
-            /// To `detach`, `interrupt`, a change of the selection, to
-            /// `restart` from the core that took the place of the old one,
-            /// and to `press` once the action ran or was passed on.
-            ok,
+        pub const Outcome = union(enum) {
+            result: Result,
+            err: Error,
         };
+
+        /// What each method returns, by the method. A method that returns
+        /// nothing answers that it was done: for `submit`, that the prompt
+        /// waits to run after the prompts queued before it.
+        pub const Result = union(std.meta.Tag(ui.Request.Method)) {
+            /// What the core works with.
+            attach: Session,
+            detach,
+            submit,
+            interrupt,
+            select_model,
+            cycle_model,
+            cycle_level,
+            press,
+            overlay_event,
+            pick_model,
+            /// Whether the command runs, and how.
+            sandbox_check: Checked,
+            /// From the core that took the place of the old one.
+            restart,
+
+            /// The result of a method that returns nothing.
+            pub fn done(method: std.meta.Tag(ui.Request.Method)) Result {
+                switch (method) {
+                    inline else => |tag| {
+                        if (@FieldType(Result, @tagName(tag)) != void) unreachable;
+                        return @unionInit(Result, @tagName(tag), {});
+                    },
+                }
+            }
+        };
+
+        pub const Error = struct {
+            code: Code,
+            /// For a person. Can be empty.
+            message: []const u8 = "",
+
+            pub const Code = enum {
+                /// To `attach`: another UI is attached.
+                already_attached,
+                /// To `attach`: the UI has another protocol version than the core.
+                incompatible,
+                /// To `submit`: the core had no room for the prompt.
+                refused,
+                /// To `select_model`: no model with this name can be selected.
+                unknown_model,
+                /// To `restart`: a prompt runs or waits. To another method:
+                /// the core cannot take it now.
+                busy,
+                /// To `restart`: the core could not restart and goes on. A
+                /// notice before the response tells why.
+                restart_failed,
+                /// To `press`: the binding is gone, or its action cannot run
+                /// now. To `overlay_event`: the overlay is not open.
+                unknown_action,
+                /// The method is not offered here.
+                unsupported,
+            };
+        };
+
+        pub fn deinit(self: Response, gpa: std.mem.Allocator) void {
+            switch (self.outcome) {
+                .result => |result| switch (result) {
+                    .attach => |session| session.deinit(gpa),
+                    .sandbox_check => |checked| checked.deinit(gpa),
+                    else => {},
+                },
+                .err => |err| gpa.free(err.message),
+            }
+        }
     };
 
     pub const Message = union(enum) {
@@ -272,11 +317,7 @@ pub const core = struct {
 
         pub fn deinit(self: Message, gpa: std.mem.Allocator) void {
             switch (self) {
-                .response => |response| switch (response.result) {
-                    .attached => |session| session.deinit(gpa),
-                    .checked => |checked| checked.deinit(gpa),
-                    .already_attached, .incompatible, .queued, .refused, .unknown_model, .busy, .restart_failed, .unknown_action, .unsupported, .ok => {},
-                },
+                .response => |response| response.deinit(gpa),
                 .user_message => |text| gpa.free(text),
                 .text_delta => |text| gpa.free(text),
                 .thinking_delta => |text| gpa.free(text),
@@ -376,7 +417,7 @@ pub const ui = struct {
             sandbox_check: SandboxCheck,
             /// The core's program takes the place of the core, as it is on
             /// disk now, and goes on with the session. The UI sends nothing
-            /// until the response. After `ok` no UI is attached.
+            /// until the response. After a result no UI is attached.
             restart,
         };
 

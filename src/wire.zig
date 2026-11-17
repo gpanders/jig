@@ -1,8 +1,10 @@
 //! The protocol as JSON lines, for a core and a UI in two processes. Each
 //! message is one JSON object on one line.
 //!
-//! A request is `{"id":1,"method":"submit","params":"text"}`, a response is
-//! `{"id":1,"result":{"kind":"queued"}}` and a notification is
+//! A request is `{"id":1,"method":"submit","params":"text"}`. Its response
+//! holds what the method returns, `{"id":1,"result":null}` for a method that
+//! returns nothing, or why it failed:
+//! `{"id":1,"error":{"code":"refused","message":""}}`. A notification is
 //! `{"method":"text_delta","params":"text"}`. A reader ignores a field it
 //! does not know, so a message can get new fields.
 
@@ -95,22 +97,18 @@ pub fn writeMessage(writer: *std.Io.Writer, message: Message) std.Io.Writer.Erro
         .response => |response| {
             try json.objectField("id");
             try json.write(response.id);
-            try json.objectField("result");
-            try json.beginObject();
-            try json.objectField("kind");
-            try json.write(@tagName(response.result));
-            switch (response.result) {
-                .attached => |session| inline for (comptime std.meta.fieldNames(protocol.core.Session)) |name| {
-                    try json.objectField(name);
-                    try json.write(@field(session, name));
+            switch (response.outcome) {
+                .result => |result| switch (result) {
+                    inline else => |value| {
+                        try json.objectField("result");
+                        if (@TypeOf(value) == void) try json.write(null) else try json.write(value);
+                    },
                 },
-                .checked => |checked| inline for (comptime std.meta.fieldNames(protocol.core.Checked)) |name| {
-                    try json.objectField(name);
-                    try json.write(@field(checked, name));
+                .err => |err| {
+                    try json.objectField("error");
+                    try json.write(.{ .code = @tagName(err.code), .message = err.message });
                 },
-                inline else => |payload| comptime std.debug.assert(@TypeOf(payload) == void),
             }
-            try json.endObject();
         },
         inline else => |payload, tag| {
             try json.objectField("method");
@@ -125,9 +123,18 @@ pub fn writeMessage(writer: *std.Io.Writer, message: Message) std.Io.Writer.Erro
     try writer.writeByte('\n');
 }
 
+/// The method of each request that waits for its response, so that a
+/// reader can decode what the method returns.
+pub const Methods = struct {
+    ctx: ?*anyopaque = null,
+    /// The method of the request `id`. Null when no request has that id.
+    of: *const fn (ctx: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(Request.Method),
+};
+
 /// Reads one response or notification from a line without its line break.
-/// The caller owns the message.
-pub fn readMessage(gpa: Allocator, line: []const u8) ReadError!Message {
+/// `methods` gives the method of a response's request. The caller owns the
+/// message.
+pub fn readMessage(gpa: Allocator, line: []const u8, methods: Methods) ReadError!Message {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -135,14 +142,20 @@ pub fn readMessage(gpa: Allocator, line: []const u8) ReadError!Message {
     const envelope = try parse(Envelope, arena, line);
     const method = envelope.method orelse {
         const id = envelope.id orelse return error.Invalid;
-        const kind = (try fromValue(struct { kind: []const u8 }, arena, envelope.result)).kind;
-        const tag = std.meta.stringToEnum(std.meta.Tag(Result), kind) orelse return error.Invalid;
-        const result: Result = switch (tag) {
-            .attached => .{ .attached = try own(gpa, protocol.core.Session, try fromValue(protocol.core.Session, arena, envelope.result)) },
-            .checked => .{ .checked = try own(gpa, protocol.core.Checked, try fromValue(protocol.core.Checked, arena, envelope.result)) },
-            inline else => |void_tag| @unionInit(Result, @tagName(void_tag), {}),
+        if (envelope.@"error" != .null) {
+            const err = try fromValue(struct { code: []const u8, message: []const u8 = "" }, arena, envelope.@"error");
+            const code = std.meta.stringToEnum(protocol.core.Response.Error.Code, err.code) orelse return error.Invalid;
+            return .{ .response = .{ .id = id, .outcome = .{ .err = .{ .code = code, .message = try gpa.dupe(u8, err.message) } } } };
+        }
+        const of = methods.of(methods.ctx, id) orelse return error.Invalid;
+        const result: Result = switch (of) {
+            inline else => |tag| result: {
+                const Value = @FieldType(Result, @tagName(tag));
+                if (Value == void) break :result @unionInit(Result, @tagName(tag), {});
+                break :result @unionInit(Result, @tagName(tag), try own(gpa, Value, try fromValue(Value, arena, envelope.result)));
+            },
         };
-        return .{ .response = .{ .id = id, .result = result } };
+        return .{ .response = .{ .id = id, .outcome = .{ .result = result } } };
     };
     const tag = std.meta.stringToEnum(std.meta.Tag(Message), method) orelse return error.Invalid;
     switch (tag) {
@@ -164,6 +177,7 @@ const Envelope = struct {
     method: ?[]const u8 = null,
     params: std.json.Value = .null,
     result: std.json.Value = .null,
+    @"error": std.json.Value = .null,
 };
 
 const parse_options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
@@ -234,6 +248,19 @@ fn release(gpa: Allocator, comptime T: type, value: T) void {
 
 const testing = std.testing;
 
+/// The methods that the requests of the tests have, by their id.
+fn testMethodOf(_: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(Request.Method) {
+    return switch (id) {
+        1, 3, 7, 8 => .attach,
+        2 => .submit,
+        12, 13 => .sandbox_check,
+        std.math.maxInt(protocol.RequestId) => .interrupt,
+        else => null,
+    };
+}
+
+const test_methods: Methods = .{ .of = testMethodOf };
+
 fn encodeMessage(arena: Allocator, message: Message) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     try writeMessage(&out.writer, message);
@@ -277,23 +304,17 @@ test "every message is one line and reads back as the same message" {
         },
     };
     const messages = [_]Message{
-        .{ .response = .{ .id = 7, .result = .{ .attached = .{ .model = "kimi", .level = .high, .cwd = "/work dir" } } } },
-        .{ .response = .{ .id = 8, .result = .{ .attached = .{ .model = "plain", .level = null, .cwd = "/" } } } },
-        .{ .response = .{ .id = 0, .result = .already_attached } },
-        .{ .response = .{ .id = 1, .result = .incompatible } },
-        .{ .response = .{ .id = 2, .result = .queued } },
-        .{ .response = .{ .id = 3, .result = .refused } },
-        .{ .response = .{ .id = 4, .result = .unknown_model } },
-        .{ .response = .{ .id = 5, .result = .busy } },
-        .{ .response = .{ .id = 6, .result = .restart_failed } },
-        .{ .response = .{ .id = 10, .result = .unknown_action } },
-        .{ .response = .{ .id = 12, .result = .{ .checked = .{ .verdict = .allow, .path = "/usr/bin/jj", .profile = "(version 1)", .env = &.{"JJ_EDITOR=vi"} } } } },
-        .{ .response = .{ .id = 13, .result = .{ .checked = .{ .verdict = .deny, .reason = tricky } } } },
-        .{ .response = .{ .id = 14, .result = .unsupported } },
+        .{ .response = .{ .id = 7, .outcome = .{ .result = .{ .attach = .{ .model = "kimi", .level = .high, .cwd = "/work dir" } } } } },
+        .{ .response = .{ .id = 8, .outcome = .{ .result = .{ .attach = .{ .model = "plain", .level = null, .cwd = "/" } } } } },
+        .{ .response = .{ .id = 2, .outcome = .{ .result = .submit } } },
+        .{ .response = .{ .id = 12, .outcome = .{ .result = .{ .sandbox_check = .{ .verdict = .allow, .path = "/usr/bin/jj", .profile = "(version 1)", .env = &.{"JJ_EDITOR=vi"} } } } } },
+        .{ .response = .{ .id = 13, .outcome = .{ .result = .{ .sandbox_check = .{ .verdict = .deny, .reason = tricky } } } } },
+        .{ .response = .{ .id = 0, .outcome = .{ .err = .{ .code = .already_attached } } } },
+        .{ .response = .{ .id = 1, .outcome = .{ .err = .{ .code = .busy, .message = tricky } } } },
         .replay_start,
         .{ .user_message = tricky },
         .replay_end,
-        .{ .response = .{ .id = std.math.maxInt(protocol.RequestId), .result = .ok } },
+        .{ .response = .{ .id = std.math.maxInt(protocol.RequestId), .outcome = .{ .result = .interrupt } } },
         .{ .text_delta = tricky },
         .{ .text_delta = "" },
         .{ .thinking_delta = "hm" },
@@ -336,7 +357,7 @@ test "every message is one line and reads back as the same message" {
     };
     for (messages) |message| {
         const line = try oneLine(try encodeMessage(arena, message));
-        const read = try readMessage(testing.allocator, line);
+        const read = try readMessage(testing.allocator, line, test_methods);
         defer read.deinit(testing.allocator);
         try testing.expectEqualDeep(message, read);
     }
@@ -401,8 +422,12 @@ test "the lines have the documented form" {
         try encodeRequest(arena, .{ .id = 2, .method = .interrupt }),
     );
     try testing.expectEqualStrings(
-        "{\"id\":1,\"result\":{\"kind\":\"queued\"}}\n",
-        try encodeMessage(arena, .{ .response = .{ .id = 1, .result = .queued } }),
+        "{\"id\":1,\"result\":null}\n",
+        try encodeMessage(arena, .{ .response = .{ .id = 1, .outcome = .{ .result = .submit } } }),
+    );
+    try testing.expectEqualStrings(
+        "{\"id\":2,\"error\":{\"code\":\"refused\",\"message\":\"\"}}\n",
+        try encodeMessage(arena, .{ .response = .{ .id = 2, .outcome = .{ .err = .{ .code = .refused } } } }),
     );
     try testing.expectEqualStrings(
         "{\"method\":\"text_delta\",\"params\":\"hi\"}\n",
@@ -418,18 +443,20 @@ test "a field that the reader does not know is ignored" {
     const message = try readMessage(
         testing.allocator,
         \\{"method":"notice","later":[1,2],"params":{"kind":"info","text":"hi","color":"blue"}}
-        ,
+    ,
+        test_methods,
     );
     defer message.deinit(testing.allocator);
     try testing.expectEqualStrings("hi", message.notice.text);
 
     const response = try readMessage(
         testing.allocator,
-        \\{"id":3,"result":{"kind":"attached","model":"m","level":null,"cwd":"/","theme":"dark"},"took_ms":4}
-        ,
+        \\{"id":3,"result":{"model":"m","level":null,"cwd":"/","theme":"dark"},"took_ms":4}
+    ,
+        test_methods,
     );
     defer response.deinit(testing.allocator);
-    try testing.expectEqualStrings("m", response.response.result.attached.model);
+    try testing.expectEqualStrings("m", response.response.outcome.result.attach.model);
 
     const request = try readRequest(
         testing.allocator,
@@ -455,12 +482,15 @@ test "a line that is not a message is invalid and leaks nothing" {
         "{\"method\":\"tool_call\",\"params\":{\"id\":\"a\"}}",
         "{\"id\":1}",
         "{\"id\":1,\"result\":{\"kind\":\"nope\"}}",
-        "{\"id\":1,\"result\":{\"kind\":\"attached\"}}",
-        "{\"id\":-1,\"result\":{\"kind\":\"ok\"}}",
+        "{\"id\":1,\"result\":{\"model\":\"m\"}}",
+        "{\"id\":-1,\"result\":null}",
+        "{\"id\":99,\"result\":null}",
+        "{\"id\":1,\"error\":{\"code\":\"loud\"}}",
+        "{\"id\":1,\"error\":{\"message\":\"no code\"}}",
         "{\"method\":\"text_delta\",\"params\":\"cut",
     };
     for (bad_messages) |line| {
-        try testing.expectError(error.Invalid, readMessage(testing.allocator, line));
+        try testing.expectError(error.Invalid, readMessage(testing.allocator, line, test_methods));
     }
 
     const bad_requests = [_][]const u8{
@@ -480,7 +510,7 @@ test "a line that is not a message is invalid and leaks nothing" {
 }
 
 fn readAndFree(gpa: Allocator, line: []const u8) !void {
-    const message = try readMessage(gpa, line);
+    const message = try readMessage(gpa, line, test_methods);
     message.deinit(gpa);
 }
 
@@ -492,7 +522,9 @@ test "a failed allocation while a message is read leaks nothing" {
     const block: protocol.core.Block = .{ .text = "ab", .runs = &.{.{ .start = 0, .len = 2, .style = .{} }} };
     const messages = [_]Message{
         .{ .tool_result = .{ .call_id = "call-1", .is_error = false, .summary = block, .expanded = block } },
-        .{ .response = .{ .id = 1, .result = .{ .attached = .{ .model = "m", .level = .low, .cwd = "/w" } } } },
+        .{ .response = .{ .id = 1, .outcome = .{ .result = .{ .attach = .{ .model = "m", .level = .low, .cwd = "/w" } } } } },
+        .{ .response = .{ .id = 12, .outcome = .{ .result = .{ .sandbox_check = .{ .verdict = .allow, .path = "/p", .env = &.{"A=b"} } } } } },
+        .{ .response = .{ .id = 5, .outcome = .{ .err = .{ .code = .busy, .message = "later" } } } },
     };
     for (messages) |message| {
         const line = try oneLine(try encodeMessage(arena, message));

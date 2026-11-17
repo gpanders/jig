@@ -85,7 +85,7 @@ pub const Child = struct {
         };
         self.in = stdout.readerStreaming(io, &self.in_buffer);
         self.out = stdin.writerStreaming(io, &self.out_buffer);
-        self.end = .{ .gpa = gpa, .out = &self.out.interface };
+        self.end = .{ .gpa = gpa, .io = io, .out = &self.out.interface };
         errdefer {
             stdin.close(io);
             self.process.kill(io);
@@ -122,6 +122,7 @@ pub const Child = struct {
         self.reading.await(io);
         self.stdout.close(io);
         self.stderr.close(io);
+        self.end.deinit();
         self.gpa.destroy(self);
     }
 
@@ -277,7 +278,7 @@ test "the built jig with --embed is a core that answers a prompt and ends with i
     const core = child.sink();
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
     try messages.waitFor(.response, 1);
-    try testing.expectEqualStrings("fake/fake", messages.events.items[0].response.result.attached.model);
+    try testing.expectEqualStrings("fake/fake", messages.events.items[0].response.outcome.result.attach.model);
 
     try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
     try messages.waitFor(.agent_end, 1);
@@ -333,7 +334,7 @@ test "a new core goes on with the session file of an earlier core" {
         const core = child.sink();
         try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
         try messages.waitFor(.response, 1);
-        const session = messages.events.items[0].response.result.attached;
+        const session = messages.events.items[0].response.outcome.result.attach;
         try testing.expectEqual(sessions.id_len, session.id.len);
         // The second core has no model flag: the session names the model.
         try testing.expectEqualStrings("fake/fake", session.model);
@@ -383,19 +384,19 @@ test "the built jig restarts into a new core that goes on with the session and s
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
     try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
     try messages.waitFor(.agent_end, 1);
-    const first = messages.events.items[0].response.result.attached;
+    const first = messages.events.items[0].response.outcome.result.attach;
 
     try testing.expect(core.send(.{ .id = 2, .method = .restart }));
     try messages.waitFor(.response, 3);
     messages.collect();
     const before = messages.events.items.len;
-    try testing.expectEqual(protocol.core.Response{ .id = 2, .result = .ok }, messages.events.items[before - 1].response);
+    try testing.expectEqual(protocol.core.Response{ .id = 2, .outcome = .{ .result = .restart } }, messages.events.items[before - 1].response);
 
     try testing.expect(core.send(.{ .id = 3, .method = .{ .attach = .{ .sink = messages.sink(), .replay = true } } }));
     try messages.waitFor(.replay_end, 1);
     const after = messages.events.items[before..];
-    try testing.expectEqualStrings(first.id, after[0].response.result.attached.id);
-    try testing.expectEqualStrings("fake/fake", after[0].response.result.attached.model);
+    try testing.expectEqualStrings(first.id, after[0].response.outcome.result.attach.id);
+    try testing.expectEqualStrings("fake/fake", after[0].response.outcome.result.attach.model);
     try testing.expectEqual(.replay_start, std.meta.activeTag(after[1]));
     try testing.expectEqualStrings("ping", after[2].user_message);
     try testing.expectEqualStrings("pong", after[3].text_delta);
@@ -428,7 +429,7 @@ test "the built jig tells a UI which provider cannot be used, and works with ano
 
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
     try messages.waitFor(.notice, 1);
-    try testing.expectEqualStrings("fake/fake", messages.events.items[0].response.result.attached.model);
+    try testing.expectEqualStrings("fake/fake", messages.events.items[0].response.outcome.result.attach.model);
     try testing.expectEqualStrings("the provider workers-ai is not available: CLOUDFLARE_ACCOUNT_ID is not set", messages.events.items[1].notice.text);
     try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
     try messages.waitFor(.agent_end, 1);
@@ -466,12 +467,12 @@ test "a core that restarts before the first prompt keeps the model that it start
         try messages.waitFor(.response, 2);
         messages.collect();
         const before = messages.events.items.len;
-        try testing.expectEqual(protocol.core.Response{ .id = 1, .result = .ok }, messages.events.items[before - 1].response);
+        try testing.expectEqual(protocol.core.Response{ .id = 1, .outcome = .{ .result = .restart } }, messages.events.items[before - 1].response);
 
         try testing.expect(core.send(.{ .id = 2, .method = .{ .attach = .{ .sink = messages.sink() } } }));
         try messages.waitFor(.response, 3);
         messages.collect();
-        try testing.expectEqualStrings("fake/fake", messages.events.items[before].response.result.attached.model);
+        try testing.expectEqualStrings("fake/fake", messages.events.items[before].response.outcome.result.attach.model);
         try testing.expect(core.send(.{ .id = 3, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
         try messages.waitFor(.agent_end, 1);
     }
@@ -515,7 +516,7 @@ test "the built jig runs init.lua: its defaults, its notices and its hooks work,
 
         try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
         try messages.waitFor(.notice, 2);
-        try testing.expectEqualStrings("fake/fake", messages.events.items[0].response.result.attached.model);
+        try testing.expectEqualStrings("fake/fake", messages.events.items[0].response.outcome.result.attach.model);
         try testing.expectEqualStrings("loaded", messages.events.items[1].notice.text);
         try testing.expectEqual(.info, messages.events.items[1].notice.kind);
         try testing.expectEqualStrings("init.lua:7: the rest is skipped", messages.events.items[2].notice.text);

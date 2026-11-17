@@ -111,14 +111,14 @@ pub const Shims = struct {
         while (true) {
             const line = (reader.interface.takeDelimiter('\n') catch return) orelse return;
             const request = wire.readRequest(arena, line, nowhere) catch return;
-            const result: protocol.core.Response.Result = switch (request.method) {
+            const outcome: protocol.core.Response.Outcome = switch (request.method) {
                 .sandbox_check => |check| if (self.decider.decide(self.decider.ctx, arena, check)) |checked|
-                    .{ .checked = checked }
+                    .{ .result = .{ .sandbox_check = checked } }
                 else |_|
-                    .busy,
-                else => .unsupported,
+                    .{ .err = .{ .code = .busy } },
+                else => .{ .err = .{ .code = .unsupported, .message = "the socket of the core offers sandbox_check only" } },
             };
-            wire.writeMessage(&writer.interface, .{ .response = .{ .id = request.id, .result = result } }) catch return;
+            wire.writeMessage(&writer.interface, .{ .response = .{ .id = request.id, .outcome = outcome } }) catch return;
             writer.interface.flush() catch return;
         }
     }
@@ -341,11 +341,15 @@ fn runOrFail(io: Io, arena: Allocator, image: []const u8, args: []const []const 
     var in_buffer: [64 * 1024]u8 = undefined;
     var reader = stream.reader(io, &in_buffer);
     const line = (reader.interface.takeDelimiter('\n') catch return error.NoAnswer) orelse return error.NoAnswer;
-    const message = try wire.readMessage(arena, line);
+    const message = try wire.readMessage(arena, line, .{ .of = checkOf });
     const checked = switch (message) {
-        .response => |response| switch (response.result) {
-            .checked => |checked| checked,
-            else => return error.NoAnswer,
+        .response => |response| switch (response.outcome) {
+            .result => |result| result.sandbox_check,
+            .err => |failure| {
+                try err.print("jig: cannot run {s}: {t}{s}{s}\n", .{ name, failure.code, if (failure.message.len == 0) "" else ": ", failure.message });
+                try err.flush();
+                return 126;
+            },
         },
         else => return error.NoAnswer,
     };
@@ -367,6 +371,11 @@ fn runOrFail(io: Io, arena: Allocator, image: []const u8, args: []const []const 
             return exec(io, arena, checked.path, args, env);
         },
     }
+}
+
+/// A shim sends one request: `sandbox_check`.
+fn checkOf(_: ?*anyopaque, _: protocol.RequestId) ?std.meta.Tag(protocol.ui.Request.Method) {
+    return .sandbox_check;
 }
 
 fn putAll(env: *std.process.Environ.Map, pairs: []const []const u8) !void {
