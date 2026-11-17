@@ -63,8 +63,12 @@ jig.providers["my-gateway"] = {
 
 - `chat_completions`, the default: the OpenAI chat completions API.
 - `anthropic_messages`: the Anthropic Messages API. jig sends `anthropic-version`, and a level other than `off` asks for adaptive thinking with the level's value as the effort.
+- `openai_responses`: the OpenAI Responses API. The level's value is the reasoning effort, and jig asks for a summary of the reasoning.
 
-`chat_completions = { include_usage = true }`, on a provider or a model, asks the server to send usage with the stream.
+Options for one shape go on a provider or a model, the model's fields winning:
+
+- `chat_completions = { include_usage = true }` asks the server to send usage with the stream.
+- `responses = { store = true }` lets the server keep each reply. The default is `false`: jig then asks for the reasoning encrypted and sends it back in the next request.
 
 ### Catalogs
 

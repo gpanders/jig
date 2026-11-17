@@ -54,13 +54,7 @@ pub fn writeBody(writer: *std.Io.Writer, request: provider.Request) std.Io.Write
             try json.objectField("role");
             try json.write("user");
             try json.objectField("content");
-            try json.beginWriteRaw();
-            try writer.writeByte('"');
-            for ([_][]const u8{ "<event source=\"", event.source, "\">", event.text, "</event>" }) |part| {
-                try std.json.Stringify.encodeJsonStringChars(part, .{}, writer);
-            }
-            try writer.writeByte('"');
-            json.endWriteRaw();
+            try http.writeString(&json, &.{ "<event source=\"", event.source, "\">", event.text, "</event>" });
             try json.endObject();
         },
         .tool_result => |result| try json.write(.{ .role = "tool", .tool_call_id = result.call_id, .content = result.text }),
@@ -148,8 +142,7 @@ pub const Parser = struct {
     finish: ?provider.Finish = null,
     /// The largest usage a chunk carried. A server can send running totals,
     /// and a chunk of zeros before the last totals.
-    usage: provider.Usage = .{},
-    usage_reported: bool = false,
+    usage: http.UsageReport = .{},
     diagnostics: *Diagnostics,
 
     const Call = struct {
@@ -201,8 +194,8 @@ pub const Parser = struct {
                 .output = usage.completion_tokens,
                 .cache_read = cached,
             };
-            if (seen.total() > self.usage.total()) {
-                self.usage = seen;
+            if (seen.total() > self.usage.counts.total()) {
+                self.usage.counts = seen;
             }
         }
         if (chunk.choices.len == 0) {
@@ -249,21 +242,11 @@ pub const Parser = struct {
         }
     }
 
-    /// Hands the usage to the sink, the first time it is called and only
-    /// when the server reported some.
-    pub fn reportUsage(self: *Parser, out: provider.StreamSink) void {
-        if (self.usage_reported or self.usage.total() == 0) {
-            return;
-        }
-        self.usage_reported = true;
-        out.reportUsage(self.usage);
-    }
-
     /// Hands the usage and the finished tool calls to the sink and returns
     /// how the reply ended.
     pub fn end(self: *Parser, out: provider.StreamSink) provider.StreamError!provider.Finish {
         // A reply that ended badly was billed too.
-        self.reportUsage(out);
+        self.usage.report(out);
         const finish = self.finish orelse return self.diagnostics.fail("the stream ended before the reply finished", .{});
         for (self.calls.items) |call| {
             const args = if (call.args.items.len > 0) call.args.items else "{}";
@@ -283,21 +266,6 @@ const test_model: models.Entry = .{
     .levels = .init(.{ .off = "none", .low = "low", .medium = null, .high = "high", .max = "max" }),
     .max_output = 4096,
 };
-
-/// Feeds `events` line by line and returns how the reply ended.
-fn replay(recorder: *Recorder, events: []const u8) provider.StreamError!provider.Finish {
-    var diagnostics: Diagnostics = .{};
-    var parser: Parser = .init(testing.allocator, &diagnostics);
-    defer parser.deinit();
-    const out = recorder.sink();
-    var lines = std.mem.splitScalar(u8, events, '\n');
-    while (lines.next()) |text| {
-        if (try parser.line(text, out)) {
-            break;
-        }
-    }
-    return parser.end(out);
-}
 
 test "the body holds the model, the system prompt, each message and the tools" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -363,7 +331,7 @@ test "a recorded text reply reaches the sink and ends with stop" {
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
 
-    try testing.expectEqual(provider.Finish.stop, try replay(&recorder, @embedFile("testdata/workers_ai_text.sse")));
+    try testing.expectEqual(provider.Finish.stop, try http.replay(Parser, &recorder, @embedFile("testdata/workers_ai_text.sse")));
     try testing.expectEqualStrings("Hello there, friend!", recorder.text.items);
     try testing.expectEqualStrings("", recorder.thinking.items);
 }
@@ -372,7 +340,7 @@ test "recorded parallel tool call fragments join by index and reach the sink whe
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
 
-    try testing.expectEqual(provider.Finish.tool_calls, try replay(&recorder, @embedFile("testdata/workers_ai_tools.sse")));
+    try testing.expectEqual(provider.Finish.tool_calls, try http.replay(Parser, &recorder, @embedFile("testdata/workers_ai_tools.sse")));
     try testing.expectEqual(@as(usize, 2), recorder.calls.items.len);
     try testing.expectEqualStrings("chatcmpl-tool-9a7d87ebf664f0ee", recorder.calls.items[0].id);
     try testing.expectEqualStrings("bash", recorder.calls.items[0].name);
@@ -386,7 +354,7 @@ test "recorded reasoning reaches the thinking sink once" {
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
 
-    _ = try replay(&recorder, @embedFile("testdata/workers_ai_reasoning.sse"));
+    _ = try http.replay(Parser, &recorder, @embedFile("testdata/workers_ai_reasoning.sse"));
     try testing.expect(std.mem.startsWith(u8, recorder.thinking.items, "We need answer only number."));
     try testing.expectEqualStrings("391", recorder.text.items);
 }
@@ -433,7 +401,7 @@ test "recorded replies of the other Workers AI models give the same text, calls,
     for (cases) |case| {
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
-        try testing.expectEqual(case.finish, try replay(&recorder, case.events));
+        try testing.expectEqual(case.finish, try http.replay(Parser, &recorder, case.events));
         try testing.expectEqualStrings(case.text, recorder.text.items);
         try testing.expect(std.mem.startsWith(u8, recorder.thinking.items, case.thinking));
         try testing.expectEqual(case.thinking.len == 0, recorder.thinking.items.len == 0);
@@ -475,7 +443,7 @@ test "comments, other fields and blank lines are skipped" {
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
 
-    const finish = try replay(&recorder,
+    const finish = try http.replay(Parser, &recorder,
         \\: keep-alive
         \\event: message
         \\id: 7
@@ -551,7 +519,7 @@ test "each recorded reply reports its usage once" {
     for (cases) |case| {
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
-        _ = try replay(&recorder, case.events);
+        _ = try http.replay(Parser, &recorder, case.events);
         try testing.expectEqual(@as(usize, 1), recorder.usage_reports);
         try testing.expectEqual(provider.Usage{ .input = case.input, .output = case.output }, recorder.usage.?);
     }
@@ -560,7 +528,7 @@ test "each recorded reply reports its usage once" {
 test "a chunk with smaller totals does not replace the usage" {
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
-    _ = try replay(&recorder,
+    _ = try http.replay(Parser, &recorder,
         \\data: {"choices":[{"delta":{"content":"a"}}],"usage":{"prompt_tokens":7,"completion_tokens":3}}
         \\data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":0}}
         \\data: [DONE]
@@ -571,7 +539,7 @@ test "a chunk with smaller totals does not replace the usage" {
 test "usage that arrives in a last chunk without choices is reported" {
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
-    const finish = try replay(&recorder,
+    const finish = try http.replay(Parser, &recorder,
         \\data: {"choices":[{"delta":{"content":"a"}}],"usage":null}
         \\data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":null}
         \\data: {"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":2,"prompt_tokens_details":null}}
@@ -584,7 +552,7 @@ test "usage that arrives in a last chunk without choices is reported" {
 test "cached prompt tokens are reported apart from the other input" {
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
-    _ = try replay(&recorder,
+    _ = try http.replay(Parser, &recorder,
         \\data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":40}}}
         \\data: [DONE]
     );
@@ -594,7 +562,7 @@ test "cached prompt tokens are reported apart from the other input" {
 test "a stream without usage reports none" {
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
-    _ = try replay(&recorder,
+    _ = try http.replay(Parser, &recorder,
         \\data: {"choices":[{"delta":{"content":"a"},"finish_reason":"stop"}]}
         \\data: {"choices":[],"usage":{"prompt_tokens":0,"completion_tokens":0}}
         \\data: [DONE]
@@ -605,7 +573,7 @@ test "a stream without usage reports none" {
 test "a stream that ends before the reply finished still reports its usage" {
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
-    try testing.expectError(error.Provider, replay(&recorder,
+    try testing.expectError(error.Provider, http.replay(Parser, &recorder,
         \\data: {"choices":[{"delta":{"content":"a"}}],"usage":{"prompt_tokens":4,"completion_tokens":1}}
     ));
     try testing.expectEqual(@as(usize, 1), recorder.usage_reports);
@@ -616,7 +584,7 @@ test "a stream that ends before the reply finished is an error" {
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
 
-    try testing.expectError(error.Provider, replay(&recorder,
+    try testing.expectError(error.Provider, http.replay(Parser, &recorder,
         \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-a","function":{"name":"read","arguments":"{"}}]}}]}
     ));
     try testing.expectEqual(@as(usize, 0), recorder.calls.items.len);

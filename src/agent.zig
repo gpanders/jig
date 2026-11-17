@@ -883,7 +883,7 @@ pub const Agent = struct {
                 self.journaled = .{ .model = now.name, .wanted = selection.wanted };
                 self.keep(journal.selection(now.name, selection.wanted));
             };
-            var stream: Stream = .{ .agent = self };
+            var stream: Stream = .{ .agent = self, .model = now.name };
             defer stream.deinit();
             var diagnostics: provider.Diagnostics = .{};
             // What a hook puts in the prompt lives until the request ends.
@@ -1910,6 +1910,8 @@ const Stream = struct {
     thinking: std.ArrayList(u8) = .empty,
     calls: std.ArrayList(ToolCall) = .empty,
     usage: ?provider.Usage = null,
+    /// The full name of the model that is asked.
+    model: []const u8,
     state: ?provider.State = null,
     /// Part of the reply was dropped.
     out_of_memory: bool = false,
@@ -1920,7 +1922,7 @@ const Stream = struct {
         self.thinking.deinit(gpa);
         for (self.calls.items) |call| call.deinit(gpa);
         self.calls.deinit(gpa);
-        if (self.state) |state| gpa.free(state.json);
+        if (self.state) |state| state.deinit(gpa);
     }
 
     fn sink(self: *Stream) provider.StreamSink {
@@ -1934,7 +1936,7 @@ const Stream = struct {
 
     fn onState(ctx: *anyopaque, state: provider.State) void {
         const self: *Stream = @ptrCast(@alignCast(ctx));
-        self.state = .{ .shape = state.shape, .json = self.agent.gpa.dupe(u8, state.json) catch return self.lose() };
+        self.state = (provider.State{ .shape = state.shape, .model = self.model, .json = state.json }).dupe(self.agent.gpa) catch return self.lose();
     }
 
     fn onText(ctx: *anyopaque, delta: []const u8) void {
@@ -3540,7 +3542,7 @@ test "thinking and the state of the provider go back to the model with their rep
     );
     const sent = harness.request(1).messages;
     try testing.expectEqualStrings("hm", sent[1].assistant.thinking);
-    try testing.expectEqualDeep(provider.State{ .shape = .anthropic_messages, .json = "[1]" }, sent[1].assistant.state.?);
+    try testing.expectEqualDeep(provider.State{ .shape = .anthropic_messages, .model = "fake/model", .json = "[1]" }, sent[1].assistant.state.?);
 
     try harness.run("second");
     try testing.expectEqualStrings("hm", harness.request(2).messages[1].assistant.thinking);

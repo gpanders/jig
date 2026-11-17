@@ -309,8 +309,8 @@ fn appendOwned(gpa: Allocator, history: *std.ArrayList(Message), message: Messag
             errdefer gpa.free(text);
             const thinking = try gpa.dupe(u8, assistant.thinking);
             errdefer gpa.free(thinking);
-            const state: ?provider.State = if (assistant.state) |state| .{ .shape = state.shape, .json = try gpa.dupe(u8, state.json) } else null;
-            errdefer if (state) |owned| gpa.free(owned.json);
+            const state: ?provider.State = if (assistant.state) |state| try state.dupe(gpa) else null;
+            errdefer if (state) |owned| owned.deinit(gpa);
             const calls = try gpa.alloc(provider.ToolCall, assistant.tool_calls.len);
             var done: usize = 0;
             errdefer {
@@ -629,7 +629,7 @@ test "a session that was written loads with the same history, selection and tota
     try journal.selection("kimi-k2.6", .high);
     try journal.user("read \"a\"\nplease");
     try journal.usage("kimi-k2.6", .{ .input = 1_000_000, .output = 10, .cache_read = 5 });
-    try journal.assistant("kimi-k2.6", .{ .text = "ok", .thinking = "hm", .tool_calls = &.{call}, .state = .{ .shape = .anthropic_messages, .json = "[{\"type\":\"thinking\"}]" } });
+    try journal.assistant("kimi-k2.6", .{ .text = "ok", .thinking = "hm", .tool_calls = &.{call}, .state = .{ .shape = .anthropic_messages, .model = "p/m", .json = "[{\"type\":\"thinking\"}]" } });
     try journal.toolResult("call-1", false, "content", .{ .text = "1 line" }, .{ .text = "content", .runs = &.{.{ .start = 0, .len = 7, .style = .{ .bold = true } }} });
     try journal.selection("gpt-oss-120b", .low);
     try journal.usage("gpt-oss-120b", .{ .input = 2_000_000 });
@@ -645,7 +645,7 @@ test "a session that was written loads with the same history, selection and tota
     try testing.expectEqualStrings(test_id, loaded.id);
     try expectHistory(&.{
         .{ .user = "read \"a\"\nplease" },
-        .{ .assistant = .{ .text = "ok", .thinking = "hm", .tool_calls = &.{call}, .state = .{ .shape = .anthropic_messages, .json = "[{\"type\":\"thinking\"}]" } } },
+        .{ .assistant = .{ .text = "ok", .thinking = "hm", .tool_calls = &.{call}, .state = .{ .shape = .anthropic_messages, .model = "p/m", .json = "[{\"type\":\"thinking\"}]" } } },
         .{ .tool_result = .{ .call_id = "call-1", .text = "content" } },
         .{ .assistant = .{ .text = "done", .tool_calls = &.{} } },
         .{ .event = .{ .source = "bash", .text = "job 1 ended" } },
@@ -814,6 +814,21 @@ test "text that is not a session file of this version is refused" {
 fn parseAndFree(gpa: Allocator, text: []const u8) !void {
     const loaded = try parse(gpa, text, &test_entries);
     loaded.deinit(gpa);
+}
+
+test "a state written without its model loads with no model, so no model reads it" {
+    const text =
+        \\{"type":"session","version":1,"id":"20260102T030405-0123abcd","cwd":"/work","time":1}
+        \\{"type":"user","id":0,"parent":null,"time":2,"text":"a"}
+        \\{"type":"assistant","id":1,"parent":0,"time":3,"model":"fake","text":"b","state":{"shape":"anthropic_messages","json":"[1]"}}
+        \\
+    ;
+    const loaded = try parse(testing.allocator, text, &test_entries);
+    defer loaded.deinit(testing.allocator);
+    const state = loaded.history[1].assistant.state.?;
+    try testing.expectEqualStrings("", state.model);
+    try testing.expectEqualStrings("[1]", state.json);
+    for (test_entries) |entry| try testing.expect(!entry.isNamed(state.model));
 }
 
 test "a failed allocation while a session loads leaks nothing" {

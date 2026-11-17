@@ -30,6 +30,8 @@ pub const Model = struct {
     shape: ?models.Shape = null,
     /// Wins over the options of the provider, field by field.
     chat_completions: models.ChatCompletionsOptions = .{},
+    /// Wins over the options of the provider, field by field.
+    responses: models.ResponsesOptions = .{},
     levels: Levels = .{},
     /// In tokens. Zero when unknown.
     context_window: u32 = 0,
@@ -58,6 +60,7 @@ pub const ProviderEntry = struct {
     /// header. A header in `headers` with the same name wins.
     credential_header: ?CredentialHeader = null,
     chat_completions: models.ChatCompletionsOptions = .{},
+    responses: models.ResponsesOptions = .{},
     models: []const Model = &.{},
     /// Where more models come from.
     catalog: ?Catalog = null,
@@ -196,6 +199,7 @@ pub fn build(arena: Allocator, input: Input, env: *const Environ.Map) error{OutO
                 .provider = entry.name,
                 .shape = model.shape orelse entry.shape,
                 .chat_completions = merge(models.ChatCompletionsOptions, entry.chat_completions, model.chat_completions),
+                .responses = merge(models.ResponsesOptions, entry.responses, model.responses),
                 .context_window = model.context_window,
                 .max_output = model.max_output,
                 .cost = model.cost,
@@ -443,7 +447,7 @@ test "the built-in config gives the Workers AI models and their provider" {
     try testing.expectEqualStrings("x-session-affinity", provider.session_header.?);
 }
 
-test "the built-in AI Gateway provider names the gateway, takes its id from a variable, and asks Anthropic models through the Messages API" {
+test "the built-in AI Gateway provider names the gateway, takes its id from a variable, and asks Anthropic and OpenAI models through their own APIs" {
     var fixture: Fixture = undefined;
     try fixture.init(&cloudflare);
     defer fixture.deinit();
@@ -483,6 +487,8 @@ test "the built-in AI Gateway provider names the gateway, takes its id from a va
     const sol = built.models[models.indexOf(built.models, "gpt-6.1-sol").?];
     try testing.expectEqualStrings("openai/gpt-6.1-sol", sol.id);
     try testing.expectEqualStrings("high", sol.levels.get(.high).?);
+    try testing.expectEqual(models.Shape.openai_responses, sol.shape);
+    try testing.expectEqualStrings("https://api.cloudflare.com/client/v4/accounts/acct/ai/v1/responses", sol.url);
 
     try fixture.env.put("CLOUDFLARE_GATEWAY_ID", "mine");
     const named = try fixture.build(.{ .credentials = &builtin_credentials });
@@ -611,10 +617,11 @@ test "a model's url is resolved against the url of its provider, and its options
         .name = "gateway",
         .url = "https://gateway.example/v1/${ACCOUNT}/${GATEWAY:-default}/",
         .chat_completions = .{ .include_usage = true },
+        .responses = .{ .store = true },
         .models = &.{
             .{ .name = "a", .id = "a", .url = "workers-ai/v1/chat/completions", .chat_completions = .{ .include_usage = false } },
             .{ .name = "anthropic", .id = "claude", .url = "anthropic/v1/messages", .shape = .anthropic_messages },
-            .{ .name = "b", .id = "b", .url = "https://other.example/${ACCOUNT}/chat" },
+            .{ .name = "b", .id = "b", .url = "https://other.example/${ACCOUNT}/chat", .responses = .{ .store = false } },
             .{ .name = "c", .id = "c" },
         },
     }} });
@@ -627,6 +634,8 @@ test "a model's url is resolved against the url of its provider, and its options
     try testing.expectEqualStrings("https://gateway.example/v1/a1/default/anthropic/v1/messages", built.models[1].url);
     try testing.expectEqualStrings("https://other.example/a1/chat", built.models[2].url);
     try testing.expectEqual(true, built.models[2].chat_completions.include_usage.?);
+    try testing.expectEqual(false, built.models[2].responses.store.?);
+    try testing.expectEqual(true, built.models[3].responses.store.?);
     try testing.expectEqualStrings("", built.models[3].url);
 }
 

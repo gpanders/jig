@@ -52,7 +52,7 @@ pub fn writeBody(writer: *std.Io.Writer, request: provider.Request) std.Io.Write
     var last: ?usize = null;
     var newest_reply: ?usize = null;
     for (request.messages, 0..) |message, at| {
-        if (!hasContent(message)) continue;
+        if (!hasContent(message, request.model)) continue;
         last = at;
         if (message == .assistant) newest_reply = at;
     }
@@ -60,7 +60,7 @@ pub fn writeBody(writer: *std.Io.Writer, request: provider.Request) std.Io.Write
     try json.beginArray();
     var role: ?enum { user, assistant } = null;
     for (request.messages, 0..) |message, at| {
-        if (!hasContent(message)) continue;
+        if (!hasContent(message, request.model)) continue;
         const wanted: @TypeOf(role) = if (message == .assistant) .assistant else .user;
         if (role != wanted) {
             if (role != null) {
@@ -74,7 +74,7 @@ pub fn writeBody(writer: *std.Io.Writer, request: provider.Request) std.Io.Write
             try json.objectField("content");
             try json.beginArray();
         }
-        try writeBlocks(&json, message, at == last or at == newest_reply);
+        try writeBlocks(&json, message, request.model, at == last or at == newest_reply);
     }
     if (role != null) {
         try json.endArray();
@@ -100,25 +100,16 @@ pub fn writeBody(writer: *std.Io.Writer, request: provider.Request) std.Io.Write
 
 const ephemeral = .{ .type = "ephemeral" };
 
-/// The blocks of state that this API gave, without the brackets of their array.
-fn ownBlocks(assistant: provider.Assistant) []const u8 {
-    const state = assistant.state orelse return "";
-    if (state.shape != .anthropic_messages) return "";
-    const array = std.mem.trim(u8, state.json, " \n");
-    if (array.len < 2) return "";
-    return std.mem.trim(u8, array[1 .. array.len - 1], " \n");
-}
-
-fn hasContent(message: provider.Message) bool {
+fn hasContent(message: provider.Message, model: *const models.Entry) bool {
     return switch (message) {
         .user => |text| text.len > 0,
-        .assistant => |assistant| assistant.text.len > 0 or assistant.tool_calls.len > 0 or ownBlocks(assistant).len > 0,
+        .assistant => |assistant| assistant.text.len > 0 or assistant.tool_calls.len > 0 or http.stateItems(assistant, model).len > 0,
         .tool_result, .event => true,
     };
 }
 
 /// Writes the content blocks of `message`. With `cache`, its last block is a cache breakpoint.
-fn writeBlocks(json: *std.json.Stringify, message: provider.Message, cache: bool) std.Io.Writer.Error!void {
+fn writeBlocks(json: *std.json.Stringify, message: provider.Message, model: *const models.Entry, cache: bool) std.Io.Writer.Error!void {
     switch (message) {
         .user => |text| try writeText(json, &.{text}, cache),
         // The format has no role for an event, so it goes as marked user text.
@@ -135,7 +126,7 @@ fn writeBlocks(json: *std.json.Stringify, message: provider.Message, cache: bool
             try json.endObject();
         },
         .assistant => |assistant| {
-            const blocks = ownBlocks(assistant);
+            const blocks = http.stateItems(assistant, model);
             if (blocks.len > 0) {
                 try json.beginWriteRaw();
                 try json.writer.writeAll(blocks);
@@ -153,7 +144,7 @@ fn writeBlocks(json: *std.json.Stringify, message: provider.Message, cache: bool
                 try json.objectField("name");
                 try json.write(call.name);
                 try json.objectField("input");
-                try json.print("{s}", .{if (isObject(call.args_json)) call.args_json else "{}"});
+                try json.print("{s}", .{if (http.isObject(call.args_json)) call.args_json else "{}"});
                 try cacheControl(json, cache and count == assistant.tool_calls.len);
                 try json.endObject();
             }
@@ -172,29 +163,13 @@ fn writeId(json: *std.json.Stringify, id: []const u8) std.Io.Writer.Error!void {
     json.endWriteRaw();
 }
 
-/// Whether `text` is one JSON object. History from another API or a hook may hold any text.
-fn isObject(text: []const u8) bool {
-    var buffer: [512]u8 = undefined;
-    var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
-    var scanner: std.json.Scanner = .initCompleteInput(fixed.allocator(), text);
-    defer scanner.deinit();
-    if ((scanner.next() catch return false) != .object_begin) return false;
-    while (true) {
-        if ((scanner.next() catch return false) == .end_of_document) return true;
-    }
-}
-
 /// Writes a text block of the parts joined.
 fn writeText(json: *std.json.Stringify, parts: []const []const u8, cache: bool) std.Io.Writer.Error!void {
     try json.beginObject();
     try json.objectField("type");
     try json.write("text");
     try json.objectField("text");
-    try json.beginWriteRaw();
-    try json.writer.writeByte('"');
-    for (parts) |part| try std.json.Stringify.encodeJsonStringChars(part, .{}, json.writer);
-    try json.writer.writeByte('"');
-    json.endWriteRaw();
+    try http.writeString(json, parts);
     try cacheControl(json, cache);
     try json.endObject();
 }
@@ -245,8 +220,7 @@ pub const Parser = struct {
     blocks: std.ArrayList(Block) = .empty,
     finish: ?provider.Finish = null,
     stopped: bool = false,
-    usage: provider.Usage = .{},
-    usage_reported: bool = false,
+    usage: http.UsageReport = .{},
     diagnostics: *Diagnostics,
 
     const Block = struct {
@@ -365,27 +339,17 @@ pub const Parser = struct {
     /// Counts arrive as running totals, so each one replaces the last.
     fn addUsage(self: *Parser, usage: ?Usage) void {
         const seen = usage orelse return;
-        if (seen.input_tokens) |count| self.usage.input = count;
-        if (seen.output_tokens) |count| self.usage.output = count;
-        if (seen.cache_read_input_tokens) |count| self.usage.cache_read = count;
-        if (seen.cache_creation_input_tokens) |count| self.usage.cache_write = count;
-    }
-
-    /// Hands the usage to the sink, the first time it is called and only
-    /// when the server reported some.
-    pub fn reportUsage(self: *Parser, out: provider.StreamSink) void {
-        if (self.usage_reported or self.usage.total() == 0) {
-            return;
-        }
-        self.usage_reported = true;
-        out.reportUsage(self.usage);
+        if (seen.input_tokens) |count| self.usage.counts.input = count;
+        if (seen.output_tokens) |count| self.usage.counts.output = count;
+        if (seen.cache_read_input_tokens) |count| self.usage.counts.cache_read = count;
+        if (seen.cache_creation_input_tokens) |count| self.usage.counts.cache_write = count;
     }
 
     /// Hands the usage, the thinking blocks as state and the tool calls to
     /// the sink and returns how the reply ended.
     pub fn end(self: *Parser, out: provider.StreamSink) provider.StreamError!provider.Finish {
         // A reply that ended badly was billed too.
-        self.reportUsage(out);
+        self.usage.report(out);
         if (!self.stopped) return self.diagnostics.fail("the stream ended before the reply finished", .{});
         const finish = self.finish orelse return self.diagnostics.fail("the reply ended without a stop reason", .{});
 
@@ -428,33 +392,7 @@ const test_model: models.Entry = .{
     .max_output = 4096,
 };
 
-/// Feeds `events` line by line and returns how the reply ended.
-fn replay(recorder: *Recorder, events: []const u8) provider.StreamError!provider.Finish {
-    var diagnostics: Diagnostics = .{};
-    var parser: Parser = .init(testing.allocator, &diagnostics);
-    defer parser.deinit();
-    const out = recorder.sink();
-    var lines = std.mem.splitScalar(u8, events, '\n');
-    while (lines.next()) |text| {
-        if (try parser.line(text, out)) {
-            break;
-        }
-    }
-    return parser.end(out);
-}
-
-fn bodyOf(arena: Allocator, request: provider.Request) !std.json.ObjectMap {
-    var body: std.Io.Writer.Allocating = .init(arena);
-    try writeBody(&body.writer, request);
-    return (try std.json.parseFromSliceLeaky(std.json.Value, arena, body.written(), .{})).object;
-}
-
-fn expectJson(expected: []const u8, actual: std.json.Value) !void {
-    var buffer: [4096]u8 = undefined;
-    var writer: std.Io.Writer = .fixed(&buffer);
-    try std.json.Stringify.value(actual, .{}, &writer);
-    try testing.expectEqualStrings(expected, writer.buffered());
-}
+const expectJson = http.expectJson;
 
 test "the body holds the model, the system prompt with a cache breakpoint, the messages in turns and the tools" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -465,7 +403,7 @@ test "the body holds the model, the system prompt with a cache breakpoint, the m
         .{ .id = "toolu_1", .name = "read", .args_json = "{\"path\":\"a\"}" },
         .{ .id = "toolu_2", .name = "read", .args_json = "{\"path\":\"b\"}" },
     };
-    const state: provider.State = .{ .shape = .anthropic_messages, .json = "[{\"type\":\"thinking\",\"thinking\":\"hm\",\"signature\":\"sig\"}]" };
+    const state: provider.State = .{ .shape = .anthropic_messages, .model = "fake/claude", .json = "[{\"type\":\"thinking\",\"thinking\":\"hm\",\"signature\":\"sig\"}]" };
     const messages = [_]provider.Message{
         .{ .user = "read them" },
         .{ .assistant = .{ .text = "", .thinking = "hm", .tool_calls = &calls, .state = state } },
@@ -473,7 +411,7 @@ test "the body holds the model, the system prompt with a cache breakpoint, the m
         .{ .tool_result = .{ .call_id = "toolu_2", .text = "B" } },
         .{ .event = .{ .source = "bash", .text = "job 1 \"x\" ended" } },
     };
-    const body = try bodyOf(arena, .{ .system = "be brief", .messages = &messages, .tools = &tools.definitions, .model = &test_model });
+    const body = try http.bodyOf(@This(), arena, .{ .system = "be brief", .messages = &messages, .tools = &tools.definitions, .model = &test_model });
 
     try testing.expectEqualStrings("claude-test", body.get("model").?.string);
     try testing.expect(body.get("stream").?.bool);
@@ -520,7 +458,7 @@ test "the body leaves out an empty system prompt, empty text and a reply without
         .{ .user = "b" },
         .{ .assistant = .{ .text = "c", .tool_calls = &.{} } },
     };
-    const body = try bodyOf(arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
+    const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
     try testing.expect(body.get("system") == null);
     try expectJson(
         "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"text\",\"text\":\"b\"}]}," ++
@@ -529,19 +467,24 @@ test "the body leaves out an empty system prompt, empty text and a reply without
     );
 }
 
-test "the state of another shape does not go back" {
+test "the state of another shape or another model does not go back" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
+    const thinking = "[{\"type\":\"thinking\",\"thinking\":\"hm\",\"signature\":\"sig\"}]";
     const messages = [_]provider.Message{
         .{ .user = "a" },
-        .{ .assistant = .{ .text = "b", .tool_calls = &.{}, .state = .{ .shape = .chat_completions, .json = "[{\"type\":\"reasoning\"}]" } } },
+        .{ .assistant = .{ .text = "b", .tool_calls = &.{}, .state = .{ .shape = .chat_completions, .model = "fake/claude", .json = "[{\"type\":\"reasoning\"}]" } } },
+        .{ .user = "c" },
+        .{ .assistant = .{ .text = "d", .tool_calls = &.{}, .state = .{ .shape = .anthropic_messages, .model = "other/claude", .json = thinking } } },
     };
-    const body = try bodyOf(arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
+    const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
+    const sent = body.get("messages").?.array.items;
+    try expectJson("{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"b\"}]}", sent[1]);
     try expectJson(
-        "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"b\",\"cache_control\":{\"type\":\"ephemeral\"}}]}",
-        body.get("messages").?.array.items[1],
+        "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"d\",\"cache_control\":{\"type\":\"ephemeral\"}}]}",
+        sent[3],
     );
 }
 
@@ -551,12 +494,12 @@ test "a reasoning level asks for adaptive thinking with the effort that the mode
     const arena = arena_state.allocator();
 
     for ([_]models.Level{ .low, .medium, .high, .max }) |level| {
-        const body = try bodyOf(arena, .{ .system = "", .messages = &.{}, .tools = &.{}, .model = &test_model, .level = level });
+        const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &.{}, .tools = &.{}, .model = &test_model, .level = level });
         try expectJson("{\"type\":\"adaptive\"}", body.get("thinking").?);
         try testing.expectEqualStrings(test_model.levels.get(level).?, body.get("output_config").?.object.get("effort").?.string);
     }
     const plain: models.Entry = .{ .name = "p", .id = "p", .provider = "fake", .shape = .anthropic_messages, .max_output = 0 };
-    const body = try bodyOf(arena, .{ .system = "", .messages = &.{}, .tools = &.{}, .model = &plain, .level = .high });
+    const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &.{}, .tools = &.{}, .model = &plain, .level = .high });
     try testing.expect(body.get("thinking") == null);
     // The API needs a limit.
     try testing.expect(body.get("max_tokens").?.integer > 0);
@@ -566,7 +509,7 @@ test "a text reply reaches the sink with its usage, cache reads and writes apart
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
 
-    try testing.expectEqual(provider.Finish.stop, try replay(&recorder, @embedFile("testdata/anthropic_text.sse")));
+    try testing.expectEqual(provider.Finish.stop, try http.replay(Parser, &recorder, @embedFile("testdata/anthropic_text.sse")));
     try testing.expectEqualStrings("Hello there!", recorder.text.items);
     try testing.expectEqual(@as(usize, 1), recorder.usage_reports);
     try testing.expectEqual(provider.Usage{ .input = 25, .output = 15, .cache_read = 2000, .cache_write = 100 }, recorder.usage.?);
@@ -577,7 +520,7 @@ test "tool input fragments join for each call, and a call without input gets an 
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
 
-    try testing.expectEqual(provider.Finish.tool_calls, try replay(&recorder, @embedFile("testdata/anthropic_tools.sse")));
+    try testing.expectEqual(provider.Finish.tool_calls, try http.replay(Parser, &recorder, @embedFile("testdata/anthropic_tools.sse")));
     try testing.expectEqualStrings("Reading both.", recorder.text.items);
     try testing.expectEqual(@as(usize, 2), recorder.calls.items.len);
     try testing.expectEqualStrings("toolu_01A", recorder.calls.items[0].id);
@@ -592,7 +535,7 @@ test "thinking reaches the sink, and the signed and redacted blocks become the s
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
 
-    try testing.expectEqual(provider.Finish.stop, try replay(&recorder, @embedFile("testdata/anthropic_thinking.sse")));
+    try testing.expectEqual(provider.Finish.stop, try http.replay(Parser, &recorder, @embedFile("testdata/anthropic_thinking.sse")));
     try testing.expectEqualStrings("17 * 23 is 391.", recorder.thinking.items);
     try testing.expectEqualStrings("391", recorder.text.items);
     const state = recorder.state.?;
@@ -606,8 +549,10 @@ test "thinking reaches the sink, and the signed and redacted blocks become the s
     // The state goes back as it came.
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    const messages = [_]provider.Message{ .{ .user = "a" }, .{ .assistant = .{ .text = "391", .tool_calls = &.{}, .state = state } } };
-    const body = try bodyOf(arena_state.allocator(), .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
+    var kept = state;
+    kept.model = "fake/claude";
+    const messages = [_]provider.Message{ .{ .user = "a" }, .{ .assistant = .{ .text = "391", .tool_calls = &.{}, .state = kept } } };
+    const body = try http.bodyOf(@This(), arena_state.allocator(), .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
     const content = body.get("messages").?.array.items[1].object.get("content").?.array.items;
     try testing.expectEqual(@as(usize, 3), content.len);
     try testing.expectEqualStrings("EqQBCgIYAhIM1gbcDa9GJwZA2b3h", content[0].object.get("signature").?.string);
@@ -645,7 +590,7 @@ test "each stop reason maps to how the reply ended, and another one is named" {
 test "a stream that ends before the message stops is an error that still reports usage" {
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
-    try testing.expectError(error.Provider, replay(&recorder,
+    try testing.expectError(error.Provider, http.replay(Parser, &recorder,
         \\data: {"type":"message_start","message":{"usage":{"input_tokens":4,"output_tokens":1}}}
         \\data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"read","input":{}}}
     ));
@@ -673,7 +618,7 @@ test "an error event, a delta for an unknown block and an event that is not JSON
 test "tool input that is not JSON is an error" {
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
-    try testing.expectError(error.Provider, replay(&recorder,
+    try testing.expectError(error.Provider, http.replay(Parser, &recorder,
         \\data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"read","input":{}}}
         \\data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}
         \\data: {"type":"content_block_stop","index":0}
@@ -692,7 +637,7 @@ test "tool input that is not a JSON object goes as an empty object" {
         .{ .id = "d", .name = "read", .args_json = "{\"path\":\"x\"} " },
     };
     const messages = [_]provider.Message{ .{ .user = "a" }, .{ .assistant = .{ .text = "", .tool_calls = &calls } } };
-    const body = try bodyOf(arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
+    const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
     const content = body.get("messages").?.array.items[1].object.get("content").?.array.items;
     for (content[0..3]) |block| try expectJson("{}", block.object.get("input").?);
     try expectJson("{\"path\":\"x\"}", content[3].object.get("input").?);
@@ -713,7 +658,7 @@ test "tool ids that the API does not take are made valid the same way in calls a
         .{ .tool_result = .{ .call_id = "functions.read:0", .text = "A" } },
         .{ .tool_result = .{ .call_id = "", .text = "B" } },
     };
-    const body = try bodyOf(arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
+    const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
     const sent = body.get("messages").?.array.items;
     const uses = sent[1].object.get("content").?.array.items;
     const results = sent[2].object.get("content").?.array.items;
@@ -726,7 +671,7 @@ test "tool ids that the API does not take are made valid the same way in calls a
 test "thinking that was cut off before its signature is not kept" {
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
-    try testing.expectEqual(provider.Finish.length, try replay(&recorder,
+    try testing.expectEqual(provider.Finish.length, try http.replay(Parser, &recorder,
         \\data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
         \\data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"long"}}
         \\data: {"type":"content_block_stop","index":0}

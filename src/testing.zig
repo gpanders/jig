@@ -123,7 +123,7 @@ pub const Scripted = struct {
                     .text = try arena.dupe(u8, assistant.text),
                     .thinking = try arena.dupe(u8, assistant.thinking),
                     .tool_calls = calls,
-                    .state = if (assistant.state) |state| .{ .shape = state.shape, .json = try arena.dupe(u8, state.json) } else null,
+                    .state = if (assistant.state) |state| try state.dupe(arena) else null,
                 } };
             },
             .tool_result => |result| .{ .tool_result = .{

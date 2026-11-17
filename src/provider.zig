@@ -36,8 +36,21 @@ pub const Assistant = struct {
 /// such as signed reasoning. Only an API of the same shape reads it.
 pub const State = struct {
     shape: models.Shape,
+    /// The full name of the model that gave it. Another model does not read it.
+    model: []const u8 = "",
     /// A JSON value.
     json: []const u8,
+
+    pub fn dupe(self: State, gpa: std.mem.Allocator) std.mem.Allocator.Error!State {
+        const model = try gpa.dupe(u8, self.model);
+        errdefer gpa.free(model);
+        return .{ .shape = self.shape, .model = model, .json = try gpa.dupe(u8, self.json) };
+    }
+
+    pub fn deinit(self: State, gpa: std.mem.Allocator) void {
+        gpa.free(self.model);
+        gpa.free(self.json);
+    }
 };
 
 pub const ToolResult = struct {
@@ -76,7 +89,7 @@ pub const Message = union(enum) {
             .assistant => |assistant| {
                 gpa.free(assistant.text);
                 gpa.free(assistant.thinking);
-                if (assistant.state) |state| gpa.free(state.json);
+                if (assistant.state) |state| state.deinit(gpa);
                 for (assistant.tool_calls) |call| call.deinit(gpa);
                 gpa.free(assistant.tool_calls);
             },

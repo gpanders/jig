@@ -6,6 +6,7 @@ const provider = @import("../provider.zig");
 const Abort = @import("../abort.zig").Abort;
 const chat_completions = @import("chat_completions.zig");
 const anthropic_messages = @import("anthropic_messages.zig");
+const openai_responses = @import("openai_responses.zig");
 
 const Allocator = std.mem.Allocator;
 const Diagnostics = provider.Diagnostics;
@@ -142,7 +143,7 @@ pub const Http = struct {
         var parser: api.Parser = .init(self.gpa, diagnostics);
         defer parser.deinit();
         // A reply that fails or is aborted part way was billed too.
-        defer parser.reportUsage(out);
+        defer parser.usage.report(out);
         var line: std.Io.Writer.Allocating = .init(self.gpa);
         defer line.deinit();
         while (true) {
@@ -215,6 +216,7 @@ fn Api(comptime shape: models.Shape) type {
     return switch (shape) {
         .chat_completions => chat_completions,
         .anthropic_messages => anthropic_messages,
+        .openai_responses => openai_responses,
     };
 }
 
@@ -252,6 +254,53 @@ fn bodyError(req: *std.http.Client.Request, response: *std.http.Client.Response)
     return response.bodyErr() orelse req.connection.?.getReadError().?;
 }
 
+/// The items of the state array of `assistant`, without its brackets, when
+/// `model` gave the state; else empty.
+pub fn stateItems(assistant: provider.Assistant, model: *const models.Entry) []const u8 {
+    const state = assistant.state orelse return "";
+    if (state.shape != model.shape or !model.isNamed(state.model)) return "";
+    const array = std.mem.trim(u8, state.json, " \n");
+    if (array.len < 2) return "";
+    return std.mem.trim(u8, array[1 .. array.len - 1], " \n");
+}
+
+/// Writes the parts joined as one JSON string.
+pub fn writeString(json: *std.json.Stringify, parts: []const []const u8) std.Io.Writer.Error!void {
+    try json.beginWriteRaw();
+    try json.writer.writeByte('"');
+    for (parts) |part| try std.json.Stringify.encodeJsonStringChars(part, .{}, json.writer);
+    try json.writer.writeByte('"');
+    json.endWriteRaw();
+}
+
+/// The usage of one reply, which the sink gets once.
+pub const UsageReport = struct {
+    counts: provider.Usage = .{},
+    reported: bool = false,
+
+    /// Hands the counts to the sink, the first time it is called and only
+    /// when the server reported some.
+    pub fn report(self: *UsageReport, out: provider.StreamSink) void {
+        if (self.reported or self.counts.total() == 0) {
+            return;
+        }
+        self.reported = true;
+        out.reportUsage(self.counts);
+    }
+};
+
+/// Whether `text` is one JSON object. History from another API or a hook may hold any text.
+pub fn isObject(text: []const u8) bool {
+    var buffer: [512]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+    var scanner: std.json.Scanner = .initCompleteInput(fixed.allocator(), text);
+    defer scanner.deinit();
+    if ((scanner.next() catch return false) != .object_begin) return false;
+    while (true) {
+        if ((scanner.next() catch return false) == .end_of_document) return true;
+    }
+}
+
 /// The message of an Anthropic or OpenAI `{"error":{"message":...}}`, a Cloudflare
 /// `{"errors":[{"message":...}]}` error, or the error as JSON text.
 pub fn errorMessage(arena: Allocator, value: std.json.Value) Allocator.Error![]const u8 {
@@ -278,6 +327,35 @@ const test_model: models.Entry = .{
     .max_output = 4096,
 };
 
+/// Feeds `events` to a new parser line by line and returns how the reply ended.
+pub fn replay(comptime Parser: type, recorder: *Recorder, events: []const u8) provider.StreamError!provider.Finish {
+    var diagnostics: Diagnostics = .{};
+    var parser: Parser = .init(testing.allocator, &diagnostics);
+    defer parser.deinit();
+    const out = recorder.sink();
+    var lines = std.mem.splitScalar(u8, events, '\n');
+    while (lines.next()) |text| {
+        if (try parser.line(text, out)) {
+            break;
+        }
+    }
+    return parser.end(out);
+}
+
+/// The body that the shape `api` writes for `request`, parsed.
+pub fn bodyOf(comptime api: type, arena: Allocator, request: provider.Request) !std.json.ObjectMap {
+    var body: std.Io.Writer.Allocating = .init(arena);
+    try api.writeBody(&body.writer, request);
+    return (try std.json.parseFromSliceLeaky(std.json.Value, arena, body.written(), .{})).object;
+}
+
+pub fn expectJson(expected: []const u8, actual: std.json.Value) !void {
+    var buffer: [4096]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try std.json.Stringify.value(actual, .{}, &writer);
+    try testing.expectEqualStrings(expected, writer.buffered());
+}
+
 /// Records what a stream sends to its sink.
 pub const Recorder = struct {
     gpa: Allocator,
@@ -295,7 +373,7 @@ pub const Recorder = struct {
         self.thinking.deinit(self.gpa);
         for (self.calls.items) |call| call.deinit(self.gpa);
         self.calls.deinit(self.gpa);
-        if (self.state) |state| self.gpa.free(state.json);
+        if (self.state) |state| state.deinit(self.gpa);
     }
 
     pub fn sink(self: *Recorder) provider.StreamSink {
@@ -304,7 +382,7 @@ pub const Recorder = struct {
 
     fn onState(ctx: *anyopaque, state: provider.State) void {
         const self: *Recorder = @ptrCast(@alignCast(ctx));
-        self.state = .{ .shape = state.shape, .json = self.gpa.dupe(u8, state.json) catch unreachable };
+        self.state = state.dupe(self.gpa) catch unreachable;
     }
 
     fn onUsage(ctx: *anyopaque, usage: provider.Usage) void {

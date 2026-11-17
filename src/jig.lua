@@ -29,6 +29,7 @@ function jig.tool(tool) end
 
 ---@class jig.ProviderState Data that an API gave with a reply, such as signed reasoning.
 ---@field shape jig.Shape The API that reads it.
+---@field model string The full name of the model that gave it. Another model does not read it.
 ---@field json string
 
 ---@class jig.Message
@@ -89,11 +90,15 @@ function jig.notify(text, level) end
 ---@class jig.ChatCompletionsOptions Options of the chat completions API. A field that is left out is left to the server.
 ---@field include_usage? boolean Asks the server to send usage with the stream.
 
+---@class jig.ResponsesOptions Options of the OpenAI Responses API.
+---@field store? boolean Lets the server keep the reply. The default is false: the reasoning goes back encrypted in each request.
+
 ---@class jig.Model
 ---@field id? string The name the provider knows the model by. The default is the name of the model.
 ---@field url? string Where the model is asked, resolved against the url of its provider as a link is: `"v1/chat/completions"` goes below a url that ends in "/". Expanded as that url is. The query of the provider's url does not carry over. The default is the url of the provider.
 ---@field shape? jig.Shape The default is the shape of the provider.
 ---@field chat_completions? jig.ChatCompletionsOptions Wins over the options of the provider, field by field.
+---@field responses? jig.ResponsesOptions Wins over the options of the provider, field by field.
 ---@field levels? jig.Levels
 ---@field context_window? integer In tokens.
 ---@field max_output? integer The most tokens one reply may hold.
@@ -102,6 +107,7 @@ function jig.notify(text, level) end
 ---@alias jig.Shape
 ---| "chat_completions" # The OpenAI chat completions API.
 ---| "anthropic_messages" # The Anthropic Messages API. The credential goes in an `x-api-key` header.
+---| "openai_responses" # The OpenAI Responses API.
 
 ---@class jig.Provider
 ---@field shape? jig.Shape The shape of a model without one of its own. The default is "chat_completions".
@@ -110,6 +116,7 @@ function jig.notify(text, level) end
 ---@field headers? table<string, string> A value is expanded as `url` is.
 ---@field credential_header? jig.CredentialHeader Where the credential goes. The default is an `Authorization: Bearer` header, or the header of the shape. A header in `headers` with the same name wins.
 ---@field chat_completions? jig.ChatCompletionsOptions
+---@field responses? jig.ResponsesOptions
 ---@field models? table<string, jig.Model> The models by name. One here takes the place of a model of the catalog with the same name.
 ---@field catalog? jig.Catalog Where more models come from.
 

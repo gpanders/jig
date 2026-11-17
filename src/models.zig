@@ -10,7 +10,7 @@ pub const Level = enum { off, low, medium, high, max };
 pub const default_level: Level = .medium;
 
 /// The API that a model is asked through.
-pub const Shape = enum { chat_completions, anthropic_messages };
+pub const Shape = enum { chat_completions, anthropic_messages, openai_responses };
 
 /// The header that carries the credential of a provider.
 pub const CredentialHeader = struct {
@@ -24,7 +24,7 @@ pub const CredentialHeader = struct {
 pub fn defaultCredentialHeader(shape: Shape) CredentialHeader {
     return switch (shape) {
         .anthropic_messages => .{ .name = "x-api-key" },
-        .chat_completions => .{ .name = "authorization", .scheme = "Bearer" },
+        .chat_completions, .openai_responses => .{ .name = "authorization", .scheme = "Bearer" },
     };
 }
 
@@ -43,6 +43,13 @@ pub const ChatCompletionsOptions = struct {
     include_usage: ?bool = null,
 };
 
+/// Options of the OpenAI Responses API. Null leaves a field to jig.
+pub const ResponsesOptions = struct {
+    /// Lets the server keep the reply. Without it, which is the default,
+    /// the reasoning goes back encrypted in each request.
+    store: ?bool = null,
+};
+
 pub const Entry = struct {
     /// The short name that a user types and a UI shows.
     name: []const u8,
@@ -55,6 +62,7 @@ pub const Entry = struct {
     url: []const u8 = "",
     shape: Shape = .chat_completions,
     chat_completions: ChatCompletionsOptions = .{},
+    responses: ResponsesOptions = .{},
     /// What the provider calls each level. Null for a level the model does
     /// not support.
     levels: std.EnumArray(Level, ?[]const u8) = .initFill(null),
@@ -69,6 +77,14 @@ pub const Entry = struct {
     pending: bool = false,
     /// Came from a catalog.
     remote: bool = false,
+
+    /// Whether `name` is the full name of the model, `provider/name`.
+    pub fn isNamed(self: Entry, name: []const u8) bool {
+        return name.len == self.provider.len + 1 + self.name.len and
+            std.mem.startsWith(u8, name, self.provider) and
+            name[self.provider.len] == '/' and
+            std.mem.endsWith(u8, name, self.name);
+    }
 };
 
 /// Where in `list` the model `name` is. `name` is `provider/name`, or the
@@ -76,10 +92,7 @@ pub const Entry = struct {
 /// with the same name, one that was given wins over those of catalogs.
 pub fn indexOf(list: []const Entry, name: []const u8) ?usize {
     for (list, 0..) |entry, at| {
-        if (name.len == entry.provider.len + 1 + entry.name.len and
-            std.mem.startsWith(u8, name, entry.provider) and
-            name[entry.provider.len] == '/' and
-            std.mem.endsWith(u8, name, entry.name)) return at;
+        if (entry.isNamed(name)) return at;
     }
     var found: ?usize = null;
     var given: ?usize = null;
