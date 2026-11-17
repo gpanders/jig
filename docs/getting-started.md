@@ -41,7 +41,7 @@ jig --thinking high         # off, low, medium, high or max
 jig --no-init               # skip init.lua
 ```
 
-Sessions are kept in `~/.local/state/jig/sessions`.
+Sessions are kept in `~/.local/state/jig/sessions`. If jig stops in the middle of a call, the call's result is `result unknown: the core stopped`, and jig does not run it again.
 
 ## Keys
 

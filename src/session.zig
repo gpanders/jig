@@ -14,6 +14,9 @@ const provider = @import("provider.zig");
 const Message = provider.Message;
 
 const Allocator = std.mem.Allocator;
+const Permissions = Io.File.Permissions;
+const private_file: Permissions = if (@hasDecl(Permissions, "fromMode")) .fromMode(0o600) else .default_file;
+const private_dir: Permissions = if (@hasDecl(Permissions, "fromMode")) .fromMode(0o700) else .default_dir;
 const Io = std.Io;
 
 pub const version = 1;
@@ -21,14 +24,14 @@ pub const version = 1;
 /// The length of a session id.
 pub const id_len = "20260102T030405-0123abcd".len;
 
-const extension = ".jsonl";
+pub const extension = ".jsonl";
 
 /// The text of the result that a call gets when the core stopped before the
-/// call had one.
-pub const not_run = "not run: the core stopped";
+/// call had one. The call may have run.
+pub const result_unknown = "result unknown: the core stopped";
 
 const Header = struct {
-    type: []const u8 = "session",
+    type: []const u8,
     version: u32,
     id: []const u8,
     cwd: []const u8,
@@ -103,6 +106,12 @@ pub const ParseError = error{
     OutOfMemory,
 };
 
+/// Where a session file is not valid.
+pub const Damage = struct {
+    /// The first line that is not valid, counted from 1.
+    line: usize = 0,
+};
+
 /// What a session file holds.
 pub const Loaded = struct {
     id: []const u8,
@@ -174,20 +183,24 @@ const Node = struct { parent: ?u32, record: Record };
 /// line that has no line break, because it was cut. Prices come from
 /// `entries`.
 pub fn read(arena: Allocator, text: []const u8, entries: []const models.Entry) ParseError!File {
+    return readLines(arena, text, entries, null);
+}
+
+fn readLines(arena: Allocator, text: []const u8, entries: []const models.Entry, damage: ?*Damage) ParseError!File {
+    var line_number: usize = 0;
+    errdefer if (damage) |found| {
+        found.line = line_number;
+    };
     var nodes: std.ArrayList(Node) = .empty;
     var header: ?Header = null;
     var valid_len: usize = 0;
     while (std.mem.indexOfScalarPos(u8, text, valid_len, '\n')) |end| {
         const line = text[valid_len..end];
         valid_len = end + 1;
+        line_number += 1;
         if (header == null) {
             header = try parseLine(Header, arena, line);
-            if (!std.mem.eql(u8, header.?.type, "session")) {
-                return error.Invalid;
-            }
-            if (header.?.version != version) {
-                return error.UnsupportedVersion;
-            }
+            try checkHeader(header.?);
             continue;
         }
         const kind = (try parseLine(struct { type: []const u8 }, arena, line)).type;
@@ -206,6 +219,7 @@ pub fn read(arena: Allocator, text: []const u8, entries: []const models.Entry) P
         };
         try nodes.append(arena, node);
     }
+    line_number += 1;
     const head = header orelse return error.Invalid;
 
     var usage: provider.Usage = .{};
@@ -240,6 +254,44 @@ pub fn read(arena: Allocator, text: []const u8, entries: []const models.Entry) P
     };
 }
 
+fn checkHeader(header: Header) ParseError!void {
+    if (!std.mem.eql(u8, header.type, "session")) {
+        return error.Invalid;
+    }
+    if (header.version != version) {
+        return error.UnsupportedVersion;
+    }
+}
+
+/// The line of a record in its file.
+fn lineOf(id: u32) usize {
+    return @as(usize, id) + 2;
+}
+
+/// Checks that the results at the end of the conversation answer the calls
+/// before them in order, so that the calls left without one are known.
+fn checkLastResults(path: []const Record, damage: ?*Damage) ParseError!void {
+    var calls: []const Assistant.Call = &.{};
+    var first = path.len;
+    while (first > 0) : (first -= 1) switch (path[first - 1]) {
+        .tool_result, .usage, .selection => {},
+        .assistant => |record| {
+            calls = record.calls;
+            break;
+        },
+        else => break,
+    };
+    var answered: usize = 0;
+    for (path[first..]) |record| if (record == .tool_result) {
+        const result = record.tool_result;
+        if (answered >= calls.len or !std.mem.eql(u8, calls[answered].id, result.call_id)) {
+            if (damage) |found| found.line = lineOf(result.id);
+            return error.Invalid;
+        }
+        answered += 1;
+    };
+}
+
 /// The token counts of a usage record.
 pub fn tokens(record: Usage) provider.Usage {
     return .{ .input = record.input, .output = record.output, .cache_read = record.cache_read, .cache_write = record.cache_write };
@@ -248,10 +300,15 @@ pub fn tokens(record: Usage) provider.Usage {
 /// Reads the text of a session file into what a core needs to go on with
 /// it. The caller owns the result.
 pub fn parse(gpa: Allocator, text: []const u8, entries: []const models.Entry) ParseError!Loaded {
+    return parseLines(gpa, text, entries, null);
+}
+
+fn parseLines(gpa: Allocator, text: []const u8, entries: []const models.Entry, damage: ?*Damage) ParseError!Loaded {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const file = try read(arena, text, entries);
+    const file = try readLines(arena, text, entries, damage);
+    try checkLastResults(file.path, damage);
 
     var history: std.ArrayList(Message) = .empty;
     errdefer {
@@ -345,7 +402,7 @@ fn addMissingResults(gpa: Allocator, history: *std.ArrayList(Message)) Allocator
         return;
     }
     for (calls[results..]) |call| {
-        try appendOwned(gpa, history, .{ .tool_result = .{ .call_id = call.id, .text = not_run } });
+        try appendOwned(gpa, history, .{ .tool_result = .{ .call_id = call.id, .text = result_unknown } });
     }
 }
 
@@ -377,24 +434,28 @@ pub const Journal = struct {
     /// the journal after this.
     pub fn create(self: *Journal, io: Io, dir: Io.Dir, id: []const u8, cwd: []const u8) !void {
         var name_buffer: [id_len + extension.len]u8 = undefined;
-        const file = try dir.createFile(io, try fileName(&name_buffer, id), .{ .exclusive = true, .read = true });
+        const file = try dir.createFile(io, try fileName(&name_buffer, id), .{ .exclusive = true, .read = true, .lock = .exclusive, .lock_nonblocking = true, .permissions = private_file });
         errdefer file.close(io);
         self.start(io, file, 0, null);
-        try self.write(Header{ .version = version, .id = id, .cwd = cwd, .time = self.now() });
+        try self.write(Header{ .type = "session", .version = version, .id = id, .cwd = cwd, .time = self.now() });
     }
 
-    /// Reads the session with this id in `dir` and goes on at its end. The
-    /// caller owns the result. Do not move the journal after this.
-    pub fn open(self: *Journal, gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8, entries: []const models.Entry) !Loaded {
+    /// Resumes the session and holds its exclusive lock until `close`.
+    /// Returns `error.WouldBlock` if another writer holds the lock.
+    /// Repairs only a last line that was cut. When the file is not valid,
+    /// leaves it as it is and sets `damage`. The caller owns the result. Do
+    /// not move the open journal.
+    pub fn open(self: *Journal, gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8, entries: []const models.Entry, damage: ?*Damage) !Loaded {
         var name_buffer: [id_len + extension.len]u8 = undefined;
         const name = try fileName(&name_buffer, id);
-        const text = try dir.readFileAlloc(io, name, gpa, .limited(1 << 30));
-        defer gpa.free(text);
-        const loaded = try parse(gpa, text, entries);
-        errdefer loaded.deinit(gpa);
-
-        const file = try dir.openFile(io, name, .{ .mode = .read_write });
+        const file = try dir.openFile(io, name, .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true });
         errdefer file.close(io);
+        var buffer: [4096]u8 = undefined;
+        var reader = file.reader(io, &buffer);
+        const text = try reader.interface.allocRemaining(gpa, .limited(1 << 30));
+        defer gpa.free(text);
+        const loaded = try parseLines(gpa, text, entries, damage);
+        errdefer loaded.deinit(gpa);
         // A line that was cut must not become the start of the next record.
         // A whole file stays as it is, so that reading it is not a use of it.
         if (loaded.valid_len != text.len) {
@@ -402,8 +463,7 @@ pub const Journal = struct {
         }
         self.start(io, file, loaded.valid_len, loaded.leaf);
         for (loaded.history[loaded.history.len - loaded.added ..]) |message| {
-            const plain: content.Block = .{ .text = not_run };
-            try self.toolResult(message.tool_result.call_id, true, not_run, plain, plain);
+            try self.toolResult(message.tool_result.call_id, true, result_unknown, .{ .text = "interrupted" }, .{ .text = result_unknown });
         }
         return loaded;
     }
@@ -442,7 +502,7 @@ pub const Journal = struct {
         return self.record(User{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .text = text });
     }
 
-    /// `model` is the short name of the model that wrote the reply.
+    /// `model` is the name of the model that wrote the reply.
     pub fn assistant(self: *Journal, model: []const u8, reply: provider.Assistant) Error!void {
         return self.record(.{
             .type = "assistant",
@@ -565,7 +625,7 @@ pub fn openDir(io: Io, root_path: []const u8, cwd: []const u8) !Io.Dir {
     const real = real_buffer[0..try Io.Dir.cwd().realPathFile(io, cwd, &real_buffer)];
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buffer, "{s}{c}{s}", .{ root_path, std.fs.path.sep, dirName(real) });
-    try Io.Dir.cwd().createDirPath(io, path);
+    _ = try Io.Dir.cwd().createDirPathStatus(io, path, private_dir);
     const dir = try Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
     errdefer dir.close(io);
     // So that a person can find the directory of a project.
@@ -574,8 +634,8 @@ pub fn openDir(io: Io, root_path: []const u8, cwd: []const u8) !Io.Dir {
 }
 
 /// The id of the session in `dir` that was written to last, or null when
-/// `dir` has none.
-pub fn lastUsed(io: Io, dir: Io.Dir) !?[id_len]u8 {
+/// `dir` has none. Skips a session with no record.
+pub fn lastUsed(gpa: Allocator, io: Io, dir: Io.Dir) !?[id_len]u8 {
     var best: ?[id_len]u8 = null;
     var best_time: i96 = undefined;
     var entries = dir.iterate();
@@ -584,14 +644,39 @@ pub fn lastUsed(io: Io, dir: Io.Dir) !?[id_len]u8 {
             continue;
         }
         const id = entry.name[0..id_len];
-        const time = (try dir.statFile(io, entry.name, .{})).mtime.nanoseconds;
+        const stat = try dir.statFile(io, entry.name, .{});
+        const time = stat.mtime.nanoseconds;
         // Of two sessions with the same time, the one that started later.
-        if (best == null or time > best_time or (time == best_time and std.mem.order(u8, id, &best.?) == .gt)) {
-            best = id.*;
-            best_time = time;
+        if (best) |previous| {
+            if (time < best_time or (time == best_time and std.mem.order(u8, id, &previous) != .gt)) continue;
         }
+        if (stat.size <= max_header_len and isEmpty(gpa, io, dir, entry.name)) continue;
+        best = id.*;
+        best_time = time;
     }
     return best;
+}
+
+/// The longest header that `Journal.create` writes: JSON escapes a byte of
+/// the cwd as at most 6 bytes.
+const max_header_len = "{\"type\":\"session\",\"version\":4294967295,\"id\":\"\",\"cwd\":\"\",\"time\":-9223372036854775808}\n".len +
+    id_len + 6 * std.fs.max_path_bytes;
+
+/// Whether the session file holds only a valid header. A file that is in
+/// use, cannot be read, or is not valid is not empty, so that opening it
+/// says why.
+fn isEmpty(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8) bool {
+    const file = dir.openFile(io, name, .{ .lock = .shared, .lock_nonblocking = true }) catch return false;
+    defer file.close(io);
+    var buffer: [4096]u8 = undefined;
+    var reader = file.reader(io, &buffer);
+    const text = reader.interface.allocRemaining(gpa, .limited(max_header_len + 1)) catch return false;
+    defer gpa.free(text);
+    if (text.len == 0 or text.len > max_header_len or std.mem.indexOfScalar(u8, text, '\n') != text.len - 1) return false;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    checkHeader(parseLine(Header, arena.allocator(), text[0 .. text.len - 1]) catch return false) catch return false;
+    return true;
 }
 
 const testing = std.testing;
@@ -638,7 +723,7 @@ test "a session that was written loads with the same history, selection and tota
     journal.close();
 
     var reopened: Journal = undefined;
-    const loaded = try reopened.open(testing.allocator, testing.io, tmp.dir, test_id, &test_entries);
+    const loaded = try reopened.open(testing.allocator, testing.io, tmp.dir, test_id, &test_entries, null);
     defer loaded.deinit(testing.allocator);
     defer reopened.close();
 
@@ -670,7 +755,7 @@ test "a session goes on after it was opened again, and its records keep one chai
 
     {
         var again: Journal = undefined;
-        const loaded = try again.open(testing.allocator, testing.io, tmp.dir, test_id, &test_entries);
+        const loaded = try again.open(testing.allocator, testing.io, tmp.dir, test_id, &test_entries, null);
         defer loaded.deinit(testing.allocator);
         defer again.close();
         try again.user("two");
@@ -690,6 +775,38 @@ test "a session goes on after it was opened again, and its records keep one chai
     try testing.expectEqual(null, loaded.selection);
 }
 
+test "a new session is private and allows only one writer" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = buffer[0..try tmp.dir.realPath(io, &buffer)];
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const session_root = try std.fmt.bufPrint(&root_buffer, "{s}/sessions", .{cwd});
+    const dir = try openDir(io, session_root, cwd);
+    defer dir.close(io);
+    var first: Journal = undefined;
+    var second: Journal = undefined;
+    {
+        try first.create(io, dir, test_id, cwd);
+        defer first.close();
+        try first.user("one");
+        if (second.open(testing.allocator, io, dir, test_id, &test_entries, null)) |loaded| {
+            defer loaded.deinit(testing.allocator);
+            defer second.close();
+            return error.SessionOpenedTwice;
+        } else |err| try testing.expectEqual(error.WouldBlock, err);
+        if (@hasDecl(Io.File.Permissions, "toMode")) {
+            try testing.expectEqual(0o600, (try first.file.stat(io)).permissions.toMode() & 0o777);
+            try testing.expectEqual(0o700, (try dir.stat(io)).permissions.toMode() & 0o777);
+        }
+    }
+    const loaded = try second.open(testing.allocator, io, dir, test_id, &test_entries, null);
+    defer loaded.deinit(testing.allocator);
+    defer second.close();
+    try expectHistory(&.{.{ .user = "one" }}, loaded.history);
+}
+
 test "a file that ends inside a line loads without that line, and the next record starts a new line" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -703,7 +820,7 @@ test "a file that ends inside a line loads without that line, and the next recor
 
     {
         var again: Journal = undefined;
-        const loaded = try again.open(testing.allocator, testing.io, tmp.dir, test_id, &test_entries);
+        const loaded = try again.open(testing.allocator, testing.io, tmp.dir, test_id, &test_entries, null);
         defer loaded.deinit(testing.allocator);
         defer again.close();
         try expectHistory(&.{.{ .user = "one" }}, loaded.history);
@@ -730,8 +847,8 @@ test "a file that ends after tool calls gives each call without a result one, an
         .{ .user = "go" },
         .{ .assistant = .{ .text = "", .tool_calls = &calls } },
         .{ .tool_result = .{ .call_id = "call-1", .text = "content" } },
-        .{ .tool_result = .{ .call_id = "call-2", .text = not_run } },
-        .{ .tool_result = .{ .call_id = "call-3", .text = not_run } },
+        .{ .tool_result = .{ .call_id = "call-2", .text = "result unknown: the core stopped" } },
+        .{ .tool_result = .{ .call_id = "call-3", .text = "result unknown: the core stopped" } },
     };
 
     var journal: Journal = undefined;
@@ -743,7 +860,7 @@ test "a file that ends after tool calls gives each call without a result one, an
 
     {
         var again: Journal = undefined;
-        const loaded = try again.open(testing.allocator, testing.io, tmp.dir, test_id, &test_entries);
+        const loaded = try again.open(testing.allocator, testing.io, tmp.dir, test_id, &test_entries, null);
         defer loaded.deinit(testing.allocator);
         defer again.close();
         try expectHistory(&expected, loaded.history);
@@ -756,6 +873,43 @@ test "a file that ends after tool calls gives each call without a result one, an
     defer loaded.deinit(testing.allocator);
     try expectHistory(&expected, loaded.history);
     try testing.expectEqual(0, loaded.added);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const file = try read(arena_state.allocator(), text, &test_entries);
+    const written = file.path[file.path.len - 1].tool_result;
+    try testing.expect(written.is_error);
+    try testing.expectEqualStrings("interrupted", written.summary.text);
+}
+
+test "a complete record that is not valid stops the open, names its line, and leaves the file as it was" {
+    const header = "{\"type\":\"session\",\"version\":1,\"id\":\"" ++ test_id ++ "\",\"cwd\":\"/work\",\"time\":1}\n";
+    const user = "{\"type\":\"user\",\"id\":0,\"parent\":null,\"time\":2,\"text\":\"one\"}\n";
+    const calls = "{\"type\":\"assistant\",\"id\":1,\"parent\":0,\"time\":3,\"model\":\"fake\",\"text\":\"\",\"calls\":[{\"id\":\"c1\",\"name\":\"bash\",\"args\":\"{}\"},{\"id\":\"c2\",\"name\":\"bash\",\"args\":\"{}\"}]}\n";
+    const usage = "{\"type\":\"usage\",\"id\":2,\"parent\":1,\"time\":3,\"model\":\"fake\",\"input\":1,\"output\":1,\"cache_read\":0,\"cache_write\":0}\n";
+    const cases = [_]struct { usize, []const u8 }{
+        .{ 3, header ++ user ++ "not json\n" ++ "{\"type\":\"user\",\"id\":2,\"parent\":1,\"time\":3,\"text\":\"cu" },
+        .{ 1, "{\"version\":1,\"id\":\"" ++ test_id ++ "\",\"cwd\":\"/work\",\"time\":1}\n" ++ user },
+        .{ 3, header ++ user ++ "{\"type\":\"user\",\"id\":1,\"parent\":0,\"time\":3,\"text\":\"cut\"\n" },
+        .{ 3, header ++ user ++ "{\"type\":\"tool_result\",\"id\":1,\"parent\":0,\"time\":3,\"call_id\":\"c1\",\"is_error\":false,\"text\":\"\",\"expanded\":{}}\n" },
+        .{ 5, header ++ user ++ calls ++ usage ++ "{\"type\":\"tool_result\",\"id\":3,\"parent\":2,\"time\":3,\"call_id\":\"c2\",\"is_error\":false,\"text\":\"\",\"expanded\":{}}\n" },
+        .{ 6, header ++ user ++ calls ++ usage ++
+            "{\"type\":\"tool_result\",\"id\":3,\"parent\":2,\"time\":3,\"call_id\":\"c1\",\"is_error\":false,\"text\":\"\",\"expanded\":{}}\n" ++
+            "{\"type\":\"tool_result\",\"id\":4,\"parent\":3,\"time\":3,\"call_id\":\"c1\",\"is_error\":false,\"text\":\"\",\"expanded\":{}}\n" },
+    };
+    for (cases) |case| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = test_id ++ extension, .data = case[1] });
+
+        var journal: Journal = undefined;
+        var damage: Damage = .{};
+        try testing.expectError(error.Invalid, journal.open(testing.allocator, testing.io, tmp.dir, test_id, &test_entries, &damage));
+        try testing.expectEqual(case[0], damage.line);
+        const after = try readSession(tmp.dir, testing.allocator);
+        defer testing.allocator.free(after);
+        try testing.expectEqualStrings(case[1], after);
+    }
 }
 
 test "the conversation is the path from the last record, and the usage counts every branch" {
@@ -894,10 +1048,11 @@ test "two paths to one directory give the same session directory, and another di
     {
         const dir = try openDir(io, sessions, project);
         defer dir.close(io);
-        try testing.expectEqual(null, try lastUsed(io, dir));
+        try testing.expectEqual(null, try lastUsed(testing.allocator, io, dir));
         // Files written one after the other can have the same time, so each one gets its own.
         for ([_][]const u8{ "20260102T030405-0123abcd", "20260102T030406-00000000", "20260101T235959-ffffffff" }, 1..) |id, second| {
             try journal.create(io, dir, id, project);
+            try journal.user("hi");
             journal.close();
             try setModified(io, dir, id, @intCast(second));
         }
@@ -905,19 +1060,69 @@ test "two paths to one directory give the same session directory, and another di
     {
         const dir = try openDir(io, sessions, try std.fs.path.join(arena, &.{ base, "link" }));
         defer dir.close(io);
-        try testing.expectEqualStrings("20260101T235959-ffffffff", &(try lastUsed(io, dir)).?);
+        try testing.expectEqualStrings("20260101T235959-ffffffff", &(try lastUsed(testing.allocator, io, dir)).?);
 
         // A session that was started earlier and used later is the one to go on with.
-        const loaded = try journal.open(testing.allocator, io, dir, "20260102T030405-0123abcd", &test_entries);
+        const loaded = try journal.open(testing.allocator, io, dir, "20260102T030405-0123abcd", &test_entries, null);
         loaded.deinit(testing.allocator);
         try journal.user("more");
         journal.close();
-        try testing.expectEqualStrings("20260102T030405-0123abcd", &(try lastUsed(io, dir)).?);
+        try testing.expectEqualStrings("20260102T030405-0123abcd", &(try lastUsed(testing.allocator, io, dir)).?);
     }
     {
         const dir = try openDir(io, sessions, try std.fs.path.join(arena, &.{ base, "other" }));
         defer dir.close(io);
-        try testing.expectEqual(null, try lastUsed(io, dir));
+        try testing.expectEqual(null, try lastUsed(testing.allocator, io, dir));
+
+        try journal.create(io, dir, "20260103T000000-00000000", project);
+        journal.close();
+        try testing.expectEqual(null, try lastUsed(testing.allocator, io, dir));
+        try journal.create(io, dir, "20260102T000000-00000000", project);
+        try journal.user("hi");
+        journal.close();
+        try setModified(io, dir, "20260102T000000-00000000", 1);
+        try setModified(io, dir, "20260103T000000-00000000", 3);
+        try testing.expectEqualStrings("20260102T000000-00000000", &(try lastUsed(testing.allocator, io, dir)).?);
+        const empty = try journal.open(testing.allocator, io, dir, "20260103T000000-00000000", &test_entries, null);
+        empty.deinit(testing.allocator);
+        journal.close();
+        try setModified(io, dir, "20260103T000000-00000000", 3);
+
+        // A damaged session is not skipped, so that opening it says what is wrong.
+        const newer = "20260102T120000-00000000";
+        const long_cwd: [max_header_len]u8 = @splat('w');
+        const long_header = "{\"type\":\"session\",\"version\":1,\"id\":\"" ++ newer ++ "\",\"cwd\":\"/" ++ long_cwd ++ "\",\"time\":1}\n";
+        for ([_][]const u8{
+            "{\"type\":\"session\"}\nnot json\n",
+            "not json\n",
+            "{\"type\":\"session\",\"version\":2,\"id\":\"" ++ newer ++ "\",\"cwd\":\"/w\",\"time\":1}\n",
+            "{\"version\":1,\"id\":\"" ++ newer ++ "\",\"cwd\":\"/w\",\"time\":1}\n",
+            long_header,
+        }) |data| {
+            try dir.writeFile(io, .{ .sub_path = newer ++ extension, .data = data });
+            try setModified(io, dir, newer, 2);
+            try testing.expectEqualStrings(newer, &(try lastUsed(testing.allocator, io, dir)).?);
+            try dir.deleteFile(io, newer ++ extension);
+        }
+
+        // A header that a journal writes for the longest cwd is still only a header.
+        const escaped_cwd: [std.fs.max_path_bytes - 1]u8 = @splat(1);
+        try journal.create(io, dir, newer, &escaped_cwd);
+        journal.close();
+        try setModified(io, dir, newer, 2);
+        try testing.expectEqualStrings("20260102T000000-00000000", &(try lastUsed(testing.allocator, io, dir)).?);
+        try dir.deleteFile(io, newer ++ extension);
+
+        // A session that another core writes is not skipped, so that opening it says so.
+        for ([_]bool{ false, true }) |has_record| {
+            var held: Journal = undefined;
+            try held.create(io, dir, newer, project);
+            defer dir.deleteFile(io, newer ++ extension) catch {};
+            defer held.close();
+            if (has_record) try held.user("hi");
+            try setModified(io, dir, newer, 2);
+            try testing.expectEqualStrings(newer, &(try lastUsed(testing.allocator, io, dir)).?);
+        }
     }
 
     const name = dirName(project);

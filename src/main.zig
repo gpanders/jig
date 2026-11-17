@@ -531,13 +531,28 @@ pub fn main(init: std.process.Init) !void {
             .new => null,
             .id => |id| id,
             .last_used => id: {
-                const last = sessions.lastUsed(io, dir) catch |err| fail("cannot read the sessions of this directory: {t}", .{err});
+                const last = sessions.lastUsed(gpa, io, dir) catch |err| fail("cannot read the sessions of this directory: {t}", .{err});
                 new_id = last orelse fail("this directory has no session to continue", .{});
                 break :id &new_id;
             },
         };
         if (wanted) |id| {
-            earlier = journal.open(gpa, io, dir, id, loaded.models) catch |err| fail("cannot continue session {s}: {t}", .{ id, err });
+            var damage: sessions.Damage = .{};
+            earlier = journal.open(gpa, io, dir, id, loaded.models, &damage) catch |err| switch (err) {
+                error.WouldBlock => fail("session {s} is already in use", .{id}),
+                error.Invalid, error.UnsupportedVersion => {
+                    const name = try std.fmt.allocPrint(arena, "{s}{s}", .{ id, sessions.extension });
+                    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+                    const path = if (dir.realPath(io, &path_buffer)) |len| try std.fs.path.join(arena, &.{ path_buffer[0..len], name }) else |_| name;
+                    fail("cannot continue session {s}: line {d} of {s} is {s}; jig did not change the file", .{
+                        id,
+                        damage.line,
+                        path,
+                        if (err == error.Invalid) "not valid" else "from a newer jig",
+                    });
+                },
+                else => fail("cannot continue session {s}: {t}", .{ id, err }),
+            };
             session_id = try arena.dupe(u8, id);
         } else {
             new_id = sessions.newId(io);
@@ -1709,7 +1724,7 @@ test "a TUI that attaches to a core with an earlier session shows the same rows 
         break :before try shownRows(arena, core, "tools");
     };
 
-    const loaded = try journal.open(testing.allocator, testing.io, state.dir, id, &.{});
+    const loaded = try journal.open(testing.allocator, testing.io, state.dir, id, &.{}, null);
     defer journal.close();
     testing.allocator.free(loaded.id);
     testing.allocator.free(loaded.selection.?.model);
