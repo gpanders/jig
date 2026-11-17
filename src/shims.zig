@@ -7,7 +7,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+const protocol = @import("protocol.zig");
 const sandbox = @import("sandbox.zig");
+const wire = @import("wire.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -16,34 +18,14 @@ const net = std.Io.net;
 /// The name of the socket in the directory of a core's shims.
 const socket_name = "core.sock";
 
-/// What a shim asks.
-pub const Request = struct {
-    /// The name of the command: the name of the shim.
-    command: []const u8,
-    /// The arguments after the name.
-    args: []const []const u8 = &.{},
-    cwd: []const u8 = "",
-};
-
-/// What the core answers.
-pub const Answer = struct {
-    kind: Kind,
-    /// The real program.
-    path: []const u8 = "",
-    /// The Seatbelt profile of a command that runs in its own sandbox.
-    profile: []const u8 = "",
-    /// Why a command does not run.
-    reason: []const u8 = "",
-    /// `NAME=value`: the variables that the command gets besides the caller's.
-    env: []const []const u8 = &.{},
-
-    pub const Kind = enum { sandbox, deny };
-};
+pub const Check = protocol.ui.SandboxCheck;
+pub const Checked = protocol.core.Checked;
 
 /// Decides what a command gets. Called from any task, once for each run.
+/// The answer is in `arena`.
 pub const Decider = struct {
     ctx: *anyopaque,
-    decide: *const fn (ctx: *anyopaque, arena: Allocator, request: Request) Allocator.Error!Answer,
+    decide: *const fn (ctx: *anyopaque, arena: Allocator, check: Check) Allocator.Error!Checked,
 };
 
 /// The shims of one core, and the socket that answers them.
@@ -122,26 +104,56 @@ pub const Shims = struct {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        var in_buffer: [4096]u8 = undefined;
+        var in_buffer: [64 * 1024]u8 = undefined;
         var reader = stream.reader(self.io, &in_buffer);
-        var out_buffer: [4096]u8 = undefined;
+        var out_buffer: [64 * 1024]u8 = undefined;
         var writer = stream.writer(self.io, &out_buffer);
-        const line = reader.interface.takeDelimiterExclusive('\n') catch return;
-        const request = std.json.parseFromSliceLeaky(Request, arena, line, .{ .ignore_unknown_fields = true }) catch return;
-        const decided = self.decider.decide(self.decider.ctx, arena, request) catch
-            Answer{ .kind = .deny, .reason = "jig ran out of memory" };
-        var json: std.json.Stringify = .{ .writer = &writer.interface };
-        json.write(decided) catch return;
-        writer.interface.writeByte('\n') catch return;
-        writer.interface.flush() catch return;
+        while (true) {
+            const line = (reader.interface.takeDelimiter('\n') catch return) orelse return;
+            const request = wire.readRequest(arena, line, nowhere) catch return;
+            const result: protocol.core.Response.Result = switch (request.method) {
+                .sandbox_check => |check| if (self.decider.decide(self.decider.ctx, arena, check)) |checked|
+                    .{ .checked = checked }
+                else |_|
+                    .busy,
+                else => .unsupported,
+            };
+            wire.writeMessage(&writer.interface, .{ .response = .{ .id = request.id, .result = result } }) catch return;
+            writer.interface.flush() catch return;
+        }
     }
 };
 
-/// The directory of the shims of this core, below `temp`, in `arena`.
-pub fn rootPath(io: Io, arena: Allocator, temp: []const u8) ![]const u8 {
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const real_temp = buffer[0..try Io.Dir.cwd().realPathFile(io, temp, &buffer)];
-    return std.fmt.allocPrint(arena, "{s}/jig-{d}/{d}", .{ real_temp, std.c.getuid(), std.c.getpid() });
+/// The sink of a connection that is no UI.
+const nowhere: protocol.Sink(protocol.core.Message) = .{ .ctx = undefined, .sendFn = drop };
+
+fn drop(_: *anyopaque, _: protocol.core.Message) bool {
+    return false;
+}
+
+extern "c" fn confstr(name: c_int, buffer: [*]u8, len: usize) usize;
+const darwin_user_temp_dir = 65537;
+
+/// The directory of this core's socket and shims, in `arena`: below
+/// `$XDG_RUNTIME_DIR` on Linux, and below the per-user `$TMPDIR` on macOS.
+pub fn rootPath(io: Io, arena: Allocator, env: *const std.process.Environ.Map) ![]const u8 {
+    const pid = std.c.getpid();
+    if (builtin.os.tag.isDarwin()) {
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const temp = if (env.get("TMPDIR")) |dir| if (dir.len > 0) dir else null else null;
+        const base = temp orelse base: {
+            const len = confstr(darwin_user_temp_dir, &buffer, buffer.len);
+            if (len == 0 or len > buffer.len) return error.NoTempDir;
+            break :base buffer[0 .. len - 1];
+        };
+        var real_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const real = real_buffer[0..try Io.Dir.cwd().realPathFile(io, base, &real_buffer)];
+        return std.fmt.allocPrint(arena, "{s}/jig/{d}", .{ real, pid });
+    }
+    if (env.get("XDG_RUNTIME_DIR")) |dir| if (dir.len > 0) {
+        return std.fmt.allocPrint(arena, "{s}/jig/{d}", .{ dir, pid });
+    };
+    return std.fmt.allocPrint(arena, "/tmp/jig-{d}/{d}", .{ std.c.getuid(), pid });
 }
 
 /// What each command of the sandbox gets: the base with its rules joined in,
@@ -166,19 +178,42 @@ pub const Policies = struct {
         return .{ .ctx = self, .decide = decide };
     }
 
-    fn decide(ctx: *anyopaque, arena: Allocator, request: Request) Allocator.Error!Answer {
+    fn decide(ctx: *anyopaque, arena: Allocator, request: Check) Allocator.Error!Checked {
         const self: *Policies = @ptrCast(@alignCast(ctx));
         return self.answer(arena, request);
     }
 
+    /// The same answer, in `gpa`, for the core's own requests.
+    pub fn check(ctx: *anyopaque, gpa: Allocator, request: Check) Allocator.Error!Checked {
+        const self: *Policies = @ptrCast(@alignCast(ctx));
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const checked = try self.answer(arena_state.allocator(), request);
+        const env = try gpa.alloc([]const u8, checked.env.len);
+        var made: usize = 0;
+        errdefer {
+            for (env[0..made]) |pair| gpa.free(pair);
+            gpa.free(env);
+        }
+        for (checked.env, env) |pair, *copy| {
+            copy.* = try gpa.dupe(u8, pair);
+            made += 1;
+        }
+        const path = try gpa.dupe(u8, checked.path);
+        errdefer gpa.free(path);
+        const profile = try gpa.dupe(u8, checked.profile);
+        errdefer gpa.free(profile);
+        return .{ .verdict = checked.verdict, .path = path, .profile = profile, .reason = try gpa.dupe(u8, checked.reason), .env = env };
+    }
+
     /// What the command of `request` gets, in `arena`.
-    pub fn answer(self: *const Policies, arena: Allocator, request: Request) Allocator.Error!Answer {
+    pub fn answer(self: *const Policies, arena: Allocator, request: Check) Allocator.Error!Checked {
         const command = for (self.commands) |entry| {
             if (std.mem.eql(u8, entry.name, request.command)) break entry;
-        } else return .{ .kind = .deny, .reason = try std.fmt.allocPrint(arena, "the sandbox has no entry for {s}", .{request.command}) };
-        if (command.decision == .deny) return .{ .kind = .deny, .reason = command.decision.deny };
+        } else return .{ .verdict = .deny, .reason = try std.fmt.allocPrint(arena, "the sandbox has no entry for {s}", .{request.command}) };
+        if (command.decision == .deny) return .{ .verdict = .deny, .reason = command.decision.deny };
         const path = try find(self.io, arena, self.env.get("PATH") orelse "", command.name, self.bin) orelse
-            return .{ .kind = .deny, .reason = try std.fmt.allocPrint(arena, "{s}: command not found", .{command.name}) };
+            return .{ .verdict = .deny, .reason = try std.fmt.allocPrint(arena, "{s}: command not found", .{command.name}) };
         switch (command.decision) {
             .deny => unreachable,
             .rules => |rules| {
@@ -192,7 +227,7 @@ pub const Policies = struct {
                     if (!policy.passes(name) or self.base_policy.passes(name)) continue;
                     try env.append(arena, try std.fmt.allocPrint(arena, "{s}={s}", .{ name, value }));
                 }
-                return .{ .kind = .sandbox, .path = path, .profile = try policy.profile(arena), .env = env.items };
+                return .{ .verdict = .allow, .path = path, .profile = try policy.profile(arena), .env = env.items };
             },
         }
     }
@@ -296,35 +331,40 @@ fn runOrFail(io: Io, arena: Allocator, image: []const u8, args: []const []const 
     const socket = try std.fs.path.join(arena, &.{ std.fs.path.dirname(bin).?, socket_name });
     const stream = try (try net.UnixAddress.init(socket)).connect(io);
     defer stream.close(io);
-    var out_buffer: [4096]u8 = undefined;
+    var out_buffer: [64 * 1024]u8 = undefined;
     var writer = stream.writer(io, &out_buffer);
     var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const cwd = cwd_buffer[0..try std.process.currentPath(io, &cwd_buffer)];
-    var json: std.json.Stringify = .{ .writer = &writer.interface };
-    try json.write(Request{ .command = name, .args = args, .cwd = cwd });
-    try writer.interface.writeByte('\n');
+    try wire.writeRequest(&writer.interface, .{ .id = 1, .method = .{ .sandbox_check = .{ .command = name, .args = args, .cwd = cwd } } });
     try writer.interface.flush();
 
     var in_buffer: [64 * 1024]u8 = undefined;
     var reader = stream.reader(io, &in_buffer);
-    const line = reader.interface.takeDelimiterExclusive('\n') catch return error.NoAnswer;
-    const decided = try std.json.parseFromSliceLeaky(Answer, arena, line, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
-    switch (decided.kind) {
+    const line = (reader.interface.takeDelimiter('\n') catch return error.NoAnswer) orelse return error.NoAnswer;
+    const message = try wire.readMessage(arena, line);
+    const checked = switch (message) {
+        .response => |response| switch (response.result) {
+            .checked => |checked| checked,
+            else => return error.NoAnswer,
+        },
+        else => return error.NoAnswer,
+    };
+    switch (checked.verdict) {
         .deny => {
-            try err.print("jig: {s}\n", .{decided.reason});
+            try err.print("jig: {s}\n", .{checked.reason});
             try err.flush();
             return 1;
         },
-        .sandbox => {
-            try putAll(env, decided.env);
+        .allow => {
+            try putAll(env, checked.env);
             var detail: []const u8 = "";
-            const profile = try arena.dupeSentinel(u8, decided.profile, 0);
+            const profile = try arena.dupeSentinel(u8, checked.profile, 0);
             sandbox.enter(profile, &detail) catch |failure| {
                 try err.print("jig: cannot apply the sandbox of {s}: {s}{s}{t}\n", .{ name, detail, if (detail.len == 0) "" else ": ", failure });
                 try err.flush();
                 return 126;
             };
-            return exec(io, arena, decided.path, args, env);
+            return exec(io, arena, checked.path, args, env);
         },
     }
 }

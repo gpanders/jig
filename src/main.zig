@@ -589,6 +589,7 @@ pub fn main(init: std.process.Init) !void {
         .registry = &registry,
         .host = host,
         .bindings = &bindings,
+        .checker = if (shim_set) |set| .{ .ctx = set.decider.ctx, .check = shims.Policies.check } else null,
         .notices = notices.items,
         .cwd = cwd,
         .sandbox = if (limits) |*found| found else null,
@@ -627,7 +628,7 @@ fn sandboxFor(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, inpu
     var commands: []const sandbox.Command = &.{};
     for (inputs.specs) |spec| commands = try std.mem.concat(arena, sandbox.Command, &.{ commands, spec.commands });
     const root: ?[]const u8 = if (sandbox.supported and commands.len > 0)
-        try shims.rootPath(io, arena, inputs.environ.get("TMPDIR") orelse "/tmp")
+        try shims.rootPath(io, arena, inputs.environ)
     else
         null;
     if (root) |dir| places.sealed = try arena.dupe([]const u8, &.{dir});
@@ -721,6 +722,8 @@ const Core = struct {
     /// The Lua of the user, when there is an `init.lua`.
     host: ?*extension.Host,
     bindings: *actions.Bindings,
+    /// Answers `sandbox_check`, when commands have rules of their own.
+    checker: ?agent.Agent.Checker = null,
     notices: []const protocol.core.Notice,
     cwd: []const u8,
     sandbox: ?*const sandbox.Sandbox = null,
@@ -761,6 +764,7 @@ fn runCore(init: std.process.Init, options: Core) !void {
         .widgets = if (options.host) |host| host.widgetSource() else .builtin,
         .bindings = options.bindings,
         .caller = if (options.host) |host| host.caller() else null,
+        .checker = options.checker,
     });
     defer core.deinit();
     if (options.host) |host| {

@@ -660,7 +660,7 @@ test "the built jig gives a command its own rules through a shim, denies one wit
     const core = child.sink();
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
     const script = try std.fmt.allocPrint(arena,
-        \\$ touch {0s}/guarded/a; echo touch=$?; mkdir {0s}/new; echo mkdir=$?; printf x | tee {0s}/guarded/b > /dev/null; echo tee=$?
+        \\$ touch {0s}/guarded/a; echo touch=$?; mkdir {0s}/new; echo mkdir=$?; printf x | tee {0s}/guarded/b > /dev/null; echo tee=$?; echo '{{"id":1,"method":"pick_model"}}' | nc -U "$(dirname "$(dirname "$(command -v touch)")")/core.sock"; echo nc=$?
     , .{work});
     try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, script) } }));
     try messages.waitFor(.agent_end, 1);
@@ -678,6 +678,9 @@ test "the built jig gives a command its own rules through a shim, denies one wit
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "work/new", .{}));
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "work/guarded/b", .{}));
     try testing.expect(std.mem.indexOf(u8, output, "tee=1") != null);
+    // The socket of the core is next to the shims, and no sandboxed process reaches it.
+    try testing.expect(std.mem.indexOf(u8, output, "nc=0") == null);
+    try testing.expect(std.mem.indexOf(u8, output, "nc=1") != null);
 }
 
 test "the built jig holds the tools to the sandbox policy of init.lua and tells the model about it" {

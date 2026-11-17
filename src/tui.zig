@@ -485,6 +485,8 @@ pub const Tui = struct {
             .unknown_model => {},
             // The action ended before the key reached the core.
             .unknown_action => {},
+            .checked => |checked| checked.deinit(self.gpa),
+            .unsupported => {},
             .busy => try self.notify("the agent is busy; restart when it is idle"),
             // The core sent a notice with the reason.
             .restart_failed => {},

@@ -47,6 +47,10 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
             try json.objectField("params");
             try json.write(event);
         },
+        .sandbox_check => |check| {
+            try json.objectField("params");
+            try json.write(check);
+        },
         .detach, .interrupt, .cycle_model, .cycle_level, .restart, .pick_model => {},
     }
     try json.endObject();
@@ -74,6 +78,7 @@ pub fn readRequest(gpa: Allocator, line: []const u8, channel: protocol.Sink(Mess
         .press => .{ .press = try fromValue(u32, arena, envelope.params) },
         .overlay_event => .{ .overlay_event = try (try fromValue(@import("ui/overlay.zig").Event, arena, envelope.params)).dupe(gpa) },
         .pick_model => .pick_model,
+        .sandbox_check => .{ .sandbox_check = try own(gpa, protocol.ui.SandboxCheck, try fromValue(protocol.ui.SandboxCheck, arena, envelope.params)) },
         .interrupt => .interrupt,
         .cycle_model => .cycle_model,
         .cycle_level => .cycle_level,
@@ -98,6 +103,10 @@ pub fn writeMessage(writer: *std.Io.Writer, message: Message) std.Io.Writer.Erro
                 .attached => |session| inline for (comptime std.meta.fieldNames(protocol.core.Session)) |name| {
                     try json.objectField(name);
                     try json.write(@field(session, name));
+                },
+                .checked => |checked| inline for (comptime std.meta.fieldNames(protocol.core.Checked)) |name| {
+                    try json.objectField(name);
+                    try json.write(@field(checked, name));
                 },
                 inline else => |payload| comptime std.debug.assert(@TypeOf(payload) == void),
             }
@@ -130,6 +139,7 @@ pub fn readMessage(gpa: Allocator, line: []const u8) ReadError!Message {
         const tag = std.meta.stringToEnum(std.meta.Tag(Result), kind) orelse return error.Invalid;
         const result: Result = switch (tag) {
             .attached => .{ .attached = try own(gpa, protocol.core.Session, try fromValue(protocol.core.Session, arena, envelope.result)) },
+            .checked => .{ .checked = try own(gpa, protocol.core.Checked, try fromValue(protocol.core.Checked, arena, envelope.result)) },
             inline else => |void_tag| @unionInit(Result, @tagName(void_tag), {}),
         };
         return .{ .response = .{ .id = id, .result = result } };
@@ -277,6 +287,9 @@ test "every message is one line and reads back as the same message" {
         .{ .response = .{ .id = 5, .result = .busy } },
         .{ .response = .{ .id = 6, .result = .restart_failed } },
         .{ .response = .{ .id = 10, .result = .unknown_action } },
+        .{ .response = .{ .id = 12, .result = .{ .checked = .{ .verdict = .allow, .path = "/usr/bin/jj", .profile = "(version 1)", .env = &.{"JJ_EDITOR=vi"} } } } },
+        .{ .response = .{ .id = 13, .result = .{ .checked = .{ .verdict = .deny, .reason = tricky } } } },
+        .{ .response = .{ .id = 14, .result = .unsupported } },
         .replay_start,
         .{ .user_message = tricky },
         .replay_end,
@@ -348,6 +361,7 @@ test "every request is one line and reads back as the same request, with the cha
         .{ .id = 7, .method = .{ .press = 4_000_000_000 } },
         .{ .id = 8, .method = .{ .overlay_event = .{ .id = 4, .kind = .submit, .widget = 2, .index = 1, .text = tricky } } },
         .{ .id = 10, .method = .pick_model },
+        .{ .id = 11, .method = .{ .sandbox_check = .{ .command = "jj", .args = &.{ "log", tricky }, .cwd = "/work dir" } } },
         .{ .id = std.math.maxInt(protocol.RequestId), .method = .cycle_level },
     };
     for (requests) |request| {
@@ -366,6 +380,7 @@ test "every request is one line and reads back as the same request, with the cha
             .submit => |text| try testing.expectEqualStrings(request.method.submit, text),
             .select_model => |name| try testing.expectEqualStrings(request.method.select_model, name),
             .press => |id| try testing.expectEqual(@as(u32, 4_000_000_000), id),
+            .sandbox_check => |check| try testing.expectEqualDeep(request.method.sandbox_check, check),
             .overlay_event => |event| try testing.expectEqualDeep(request.method.overlay_event, event),
             .interrupt, .cycle_model, .cycle_level, .restart, .pick_model => {},
         }

@@ -133,6 +133,29 @@ pub const core = struct {
         level: ?Level,
     };
 
+    /// Whether a command that has its own rules in the sandbox runs, and how.
+    pub const Checked = struct {
+        verdict: Verdict,
+        /// The real program.
+        path: []const u8 = "",
+        /// The Seatbelt profile that the command runs under.
+        profile: []const u8 = "",
+        /// Why the command does not run.
+        reason: []const u8 = "",
+        /// `NAME=value`: the variables that the command gets besides the caller's.
+        env: []const []const u8 = &.{},
+
+        pub const Verdict = enum { allow, deny };
+
+        pub fn deinit(self: Checked, gpa: std.mem.Allocator) void {
+            gpa.free(self.path);
+            gpa.free(self.profile);
+            gpa.free(self.reason);
+            for (self.env) |pair| gpa.free(pair);
+            gpa.free(self.env);
+        }
+    };
+
     pub const Session = struct {
         /// The id of the session file. Empty when the core keeps none.
         id: []const u8 = "",
@@ -173,6 +196,10 @@ pub const core = struct {
             /// To `restart`: the core could not restart and goes on. A notice
             /// before the response tells why.
             restart_failed,
+            /// To `sandbox_check`: whether the command runs, and how.
+            checked: Checked,
+            /// To a method that this connection does not offer.
+            unsupported,
             /// To `press`: the binding is gone, or its action cannot run now.
             unknown_action,
             /// To `detach`, `interrupt`, a change of the selection, to
@@ -247,7 +274,8 @@ pub const core = struct {
             switch (self) {
                 .response => |response| switch (response.result) {
                     .attached => |session| session.deinit(gpa),
-                    .already_attached, .incompatible, .queued, .refused, .unknown_model, .busy, .restart_failed, .unknown_action, .ok => {},
+                    .checked => |checked| checked.deinit(gpa),
+                    .already_attached, .incompatible, .queued, .refused, .unknown_model, .busy, .restart_failed, .unknown_action, .unsupported, .ok => {},
                 },
                 .user_message => |text| gpa.free(text),
                 .text_delta => |text| gpa.free(text),
@@ -302,6 +330,15 @@ pub const core = struct {
 
 /// What a UI sends to the core.
 pub const ui = struct {
+    /// A command that is about to run through its shim.
+    pub const SandboxCheck = struct {
+        command: []const u8,
+        /// The arguments after the name.
+        args: []const []const u8 = &.{},
+        /// Where it runs.
+        cwd: []const u8 = "",
+    };
+
     pub const Request = struct {
         id: RequestId,
         method: Method,
@@ -334,6 +371,9 @@ pub const ui = struct {
             overlay_event: @import("ui/overlay.zig").Event,
             /// Opens the dialog that picks the model.
             pick_model,
+            /// Whether a command that has its own rules in the sandbox may
+            /// run, and under which profile. Shims send it.
+            sandbox_check: SandboxCheck,
             /// The core's program takes the place of the core, as it is on
             /// disk now, and goes on with the session. The UI sends nothing
             /// until the response. After `ok` no UI is attached.
@@ -344,6 +384,12 @@ pub const ui = struct {
             switch (self.method) {
                 .submit, .select_model => |text| gpa.free(text),
                 .overlay_event => |event| event.deinit(gpa),
+                .sandbox_check => |check| {
+                    gpa.free(check.command);
+                    for (check.args) |arg| gpa.free(arg);
+                    gpa.free(check.args);
+                    gpa.free(check.cwd);
+                },
                 .attach, .detach, .interrupt, .cycle_model, .cycle_level, .restart, .press, .pick_model => {},
             }
         }

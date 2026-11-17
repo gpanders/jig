@@ -105,6 +105,7 @@ pub const Agent = struct {
     own_bindings: ?*actions.Bindings = null,
     /// Runs the functions that keys are bound to.
     caller: ?actions.Caller,
+    checker: ?Checker,
     /// What the helper does: make the footer, or run the function of a key.
     /// The helper is a task of its own, because both can wait long.
     chores: std.Io.Queue(Chore),
@@ -194,6 +195,15 @@ pub const Agent = struct {
         bindings: ?*actions.Bindings = null,
         /// Runs the functions that keys are bound to.
         caller: ?actions.Caller = null,
+        /// Answers `sandbox_check`. Null when no command has rules of its own.
+        checker: ?Checker = null,
+    };
+
+    /// Decides whether a command that has its own rules in the sandbox runs,
+    /// and how. Callable from any task. The result is in `gpa`.
+    pub const Checker = struct {
+        ctx: *anyopaque,
+        check: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, request: protocol.ui.SandboxCheck) std.mem.Allocator.Error!protocol.core.Checked,
     };
 
     /// How the program of the core takes the place of the core. `run` gets
@@ -305,6 +315,7 @@ pub const Agent = struct {
             .bindings = options.bindings orelse own_bindings.?,
             .own_bindings = own_bindings,
             .caller = options.caller,
+            .checker = options.checker,
             .chores = .init(&self.chores_buffer),
         };
         self.bindings.changed = .{ .ctx = self, .notify = rebound };
@@ -1282,6 +1293,12 @@ const Owner = struct {
             .pick_model => {
                 self.agent.openPicker() catch {};
                 self.respond(id, .ok);
+            },
+            .sandbox_check => |check| {
+                defer request.deinit(self.agent.gpa);
+                const checker = self.agent.checker orelse return self.respond(id, .unsupported);
+                const checked = checker.check(checker.ctx, self.agent.gpa, check) catch return self.respond(id, .busy);
+                self.respond(id, .{ .checked = checked });
             },
             .submit => |prompt| self.submit(id, prompt),
             .interrupt => {
