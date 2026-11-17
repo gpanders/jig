@@ -27,11 +27,16 @@ function jig.tool(tool) end
 ---@field name string
 ---@field args_json string
 
+---@class jig.ProviderState Data that an API gave with a reply, such as signed reasoning.
+---@field shape jig.Shape The API that reads it.
+---@field json string
+
 ---@class jig.Message
 ---@field role "user"|"assistant"|"tool_result"|"event"
 ---@field text string
 ---@field thinking? string Only for an assistant.
 ---@field tool_calls? jig.ToolCall[] Only for an assistant.
+---@field state? jig.ProviderState Only for an assistant. Keep it as it is: the API needs it back.
 ---@field call_id? string Only for a tool result.
 ---@field source? string Only for an event: what raised it.
 
@@ -68,7 +73,7 @@ function jig.on(event, hook) end
 ---@param level? "info"|"error" The default is "info".
 function jig.notify(text, level) end
 
----@class jig.Levels What the provider calls each reasoning level. A level that is left out is not supported.
+---@class jig.Levels What the provider calls each reasoning level. A level that is left out is not supported. For "anthropic_messages", a level other than `off` is the effort of adaptive thinking, and the value of `off` is not sent.
 ---@field off? string
 ---@field low? string
 ---@field medium? string
@@ -87,18 +92,23 @@ function jig.notify(text, level) end
 ---@class jig.Model
 ---@field id? string The name the provider knows the model by. The default is the name of the model.
 ---@field url? string Where the model is asked, resolved against the url of its provider as a link is: `"v1/chat/completions"` goes below a url that ends in "/". Expanded as that url is. The query of the provider's url does not carry over. The default is the url of the provider.
+---@field shape? jig.Shape The default is the shape of the provider.
 ---@field chat_completions? jig.ChatCompletionsOptions Wins over the options of the provider, field by field.
 ---@field levels? jig.Levels
 ---@field context_window? integer In tokens.
 ---@field max_output? integer The most tokens one reply may hold.
 ---@field cost? jig.Cost
 
+---@alias jig.Shape
+---| "chat_completions" # The OpenAI chat completions API.
+---| "anthropic_messages" # The Anthropic Messages API. The credential goes in an `x-api-key` header.
+
 ---@class jig.Provider
----@field shape? "chat_completions"
+---@field shape? jig.Shape The shape of a model without one of its own. The default is "chat_completions".
 ---@field url string `${NAME}` stands for the environment variable NAME, and `${NAME:-text}` for `text` when NAME is not set or empty.
 ---@field session_header? string The header that carries the id of the session.
 ---@field headers? table<string, string> A value is expanded as `url` is.
----@field credential_header? jig.CredentialHeader Where the credential goes. The default is an `Authorization: Bearer` header. A header in `headers` with the same name wins.
+---@field credential_header? jig.CredentialHeader Where the credential goes. The default is an `Authorization: Bearer` header, or the header of the shape. A header in `headers` with the same name wins.
 ---@field chat_completions? jig.ChatCompletionsOptions
 ---@field models? table<string, jig.Model> The models by name. One here takes the place of a model of the catalog with the same name.
 ---@field catalog? jig.Catalog Where more models come from.

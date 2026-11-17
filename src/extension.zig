@@ -405,6 +405,7 @@ pub const Host = struct {
             c.lua_createtable(state, 0, 5);
             setString(state, "id", model.id);
             if (model.url) |url| setString(state, "url", url);
+            if (model.shape) |shape| setString(state, "shape", @tagName(shape));
             pushOptions(state, "chat_completions", model.chat_completions);
             c.lua_createtable(state, 0, 0);
             inline for (comptime std.meta.fieldNames(config.Levels)) |level| {
@@ -602,7 +603,7 @@ pub const Host = struct {
     fn readProviders(state: State, arena: Allocator, index: c_int) []const config.ProviderEntry {
         if (c.lua_type(state, index) != c.LUA_TTABLE) lua.raise(state, "jig.providers must be a table of providers by name", .{});
         const Fields = struct {
-            shape: config.Shape = .chat_completions,
+            shape: models.Shape = .chat_completions,
             url: []const u8,
             session_header: ?[]const u8 = null,
             headers: ?std.json.ArrayHashMap([]const u8) = null,
@@ -646,6 +647,7 @@ pub const Host = struct {
         const Fields = struct {
             id: ?[]const u8 = null,
             url: ?[]const u8 = null,
+            shape: ?models.Shape = null,
             chat_completions: models.ChatCompletionsOptions = .{},
             levels: config.Levels = .{},
             context_window: u32 = 0,
@@ -665,6 +667,7 @@ pub const Host = struct {
                 .name = name,
                 .id = fields.id orelse name,
                 .url = fields.url,
+                .shape = fields.shape,
                 .chat_completions = fields.chat_completions,
                 .levels = fields.levels,
                 .context_window = fields.context_window,
@@ -2487,6 +2490,12 @@ const HookRun = struct {
                 setString(state, "role", "assistant");
                 setString(state, "text", assistant.text);
                 setString(state, "thinking", assistant.thinking);
+                if (assistant.state) |saved| {
+                    c.lua_createtable(state, 0, 2);
+                    setString(state, "shape", @tagName(saved.shape));
+                    setString(state, "json", saved.json);
+                    c.lua_setfield(state, -2, "state");
+                }
                 c.lua_createtable(state, @intCast(@min(assistant.tool_calls.len, std.math.maxInt(c_int))), 0);
                 for (assistant.tool_calls, 1..) |call, position| {
                     c.lua_createtable(state, 0, 3);
@@ -2555,10 +2564,21 @@ const HookRun = struct {
             }
         }
         c.lua_settop(state, message);
+        var saved: ?provider.State = null;
+        if (c.lua_getfield(state, message, "state") == c.LUA_TTABLE) {
+            const table = c.lua_gettop(state);
+            const shape = stringField(state, self.arena, table, "the state of a message", "shape", true).?;
+            saved = .{
+                .shape = std.meta.stringToEnum(models.Shape, shape) orelse lua.raise(state, "message {d} has state of the unknown shape {s}", .{ position, shape }),
+                .json = stringField(state, self.arena, table, "the state of a message", "json", true).?,
+            };
+        }
+        c.lua_settop(state, message);
         return .{ .assistant = .{
             .text = stringField(state, self.arena, message, who, "text", false) orelse "",
             .thinking = stringField(state, self.arena, message, who, "thinking", false) orelse "",
             .tool_calls = calls,
+            .state = saved,
         } };
     }
 
@@ -3132,6 +3152,7 @@ test "Lua hooks change a request, block a call, change a result and hear that a 
         \\  local last = prompt.messages[#prompt.messages]
         \\  assert(prompt.messages[2].tool_calls[1].name == "read")
         \\  table.insert(prompt.messages, { role = "user", text = "after " .. last.role .. " " .. last.call_id })
+        \\  assert(prompt.messages[2].state.shape == "anthropic_messages" and prompt.messages[2].state.json == "[1]")
         \\  return { system = prompt.system .. " Be kind.", messages = prompt.messages }
         \\end)
         \\jig.on("tool_call", function(call)
@@ -3151,7 +3172,7 @@ test "Lua hooks change a request, block a call, change a result and hear that a 
     const calls = [_]provider.ToolCall{.{ .id = "c1", .name = "read", .args_json = "{}" }};
     const messages = [_]provider.Message{
         .{ .user = "go" },
-        .{ .assistant = .{ .text = "reading", .thinking = "hm", .tool_calls = &calls } },
+        .{ .assistant = .{ .text = "reading", .thinking = "hm", .tool_calls = &calls, .state = .{ .shape = .anthropic_messages, .json = "[1]" } } },
         .{ .tool_result = .{ .call_id = "c1", .text = "content" } },
     };
     const prompt = made.beforeRequest(arena, .{ .system = "system.", .messages = &messages }, null);
@@ -3160,6 +3181,7 @@ test "Lua hooks change a request, block a call, change a result and hear that a 
     try testing.expectEqualStrings("go", prompt.messages[0].user);
     try testing.expectEqualStrings("reading", prompt.messages[1].assistant.text);
     try testing.expectEqualStrings("hm", prompt.messages[1].assistant.thinking);
+    try testing.expectEqualDeep(provider.State{ .shape = .anthropic_messages, .json = "[1]" }, prompt.messages[1].assistant.state.?);
     try testing.expectEqualStrings("c1", prompt.messages[1].assistant.tool_calls[0].id);
     try testing.expectEqualStrings("{}", prompt.messages[1].assistant.tool_calls[0].args_json);
     try testing.expectEqualStrings("content", prompt.messages[2].tool_result.text);
@@ -3245,7 +3267,7 @@ test "jig.providers starts with the providers that the core gives, and Lua adds,
                 .chat_completions = .{ .include_usage = true },
                 .models = &.{
                     .{ .name = "big", .id = "vendor/big", .url = "big/chat", .levels = .{ .high = "high" }, .context_window = 1_048_576, .cost = .{ .input = 0.3, .output = 1.2 } },
-                    .{ .name = "old", .id = "vendor/old" },
+                    .{ .name = "old", .id = "vendor/old", .shape = .anthropic_messages },
                 },
             },
             .{ .name = "gone", .url = "https://gone.example/v1" },
@@ -3260,7 +3282,9 @@ test "jig.providers starts with the providers that the core gives, and Lua adds,
         \\assert(big.id == "vendor/big" and big.levels.high == "high" and big.levels.low == nil)
         \\assert(big.context_window == 1048576 and big.cost.input == 0.3 and big.max_output > 0)
         \\assert(big.url == "big/chat" and cloud.chat_completions.include_usage == true and big.chat_completions == nil)
+        \\assert(big.shape == nil and cloud.models.old.shape == "anthropic_messages")
         \\big.chat_completions = { include_usage = false }
+        \\big.shape = "anthropic_messages"
         \\assert(jig.model == "cloud/big" and jig.thinking == "medium")
         \\cloud.models.old = nil
         \\cloud.models.small = { context_window = 8192 }
@@ -3294,6 +3318,8 @@ test "jig.providers starts with the providers that the core gives, and Lua adds,
     try testing.expectEqualStrings("vendor/big", cloud_big.id);
     try testing.expectEqualStrings("https://cloud.example/big/chat", cloud_big.url);
     try testing.expectEqual(false, cloud_big.chat_completions.include_usage.?);
+    try testing.expectEqual(models.Shape.anthropic_messages, cloud_big.shape);
+    try testing.expectEqual(models.Shape.chat_completions, built.models[models.indexOf(built.models, "small").?].shape);
     try testing.expectEqual(true, built.models[models.indexOf(built.models, "small").?].chat_completions.include_usage.?);
     try testing.expectEqual(models.Cost{ .input = 0.3, .output = 1.2 }, cloud_big.cost.?);
     try testing.expectEqual(1_048_576, cloud_big.context_window);

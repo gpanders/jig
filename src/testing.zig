@@ -25,6 +25,7 @@ pub const Scripted = struct {
         text: []const []const u8 = &.{},
         calls: []const provider.ToolCall = &.{},
         usage: ?provider.Usage = null,
+        state: ?provider.State = null,
         /// After the deltas, wait for `release`.
         hold: bool = false,
         /// After the deltas, wait for the abort signal and fail with `error.Aborted`.
@@ -81,6 +82,7 @@ pub const Scripted = struct {
         for (step.text) |delta| out.textDelta(delta);
         for (step.calls) |call| out.toolCall(call);
         if (step.usage) |usage| out.reportUsage(usage);
+        if (step.state) |state| out.keepState(state);
         if (step.hold) {
             self.released.waitUncancelable(io);
         }
@@ -121,6 +123,7 @@ pub const Scripted = struct {
                     .text = try arena.dupe(u8, assistant.text),
                     .thinking = try arena.dupe(u8, assistant.thinking),
                     .tool_calls = calls,
+                    .state = if (assistant.state) |state| .{ .shape = state.shape, .json = try arena.dupe(u8, state.json) } else null,
                 } };
             },
             .tool_result => |result| .{ .tool_result = .{

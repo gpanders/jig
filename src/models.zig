@@ -9,6 +9,9 @@ pub const Level = enum { off, low, medium, high, max };
 /// The level a session starts with when the user picks none.
 pub const default_level: Level = .medium;
 
+/// The API that a model is asked through.
+pub const Shape = enum { chat_completions, anthropic_messages };
+
 /// The header that carries the credential of a provider.
 pub const CredentialHeader = struct {
     name: []const u8,
@@ -16,6 +19,14 @@ pub const CredentialHeader = struct {
     /// does. Null sends the credential alone.
     scheme: ?[]const u8 = null,
 };
+
+/// Where the API `shape` takes a credential by default.
+pub fn defaultCredentialHeader(shape: Shape) CredentialHeader {
+    return switch (shape) {
+        .anthropic_messages => .{ .name = "x-api-key" },
+        .chat_completions => .{ .name = "authorization", .scheme = "Bearer" },
+    };
+}
 
 /// Prices in USD per million tokens.
 pub const Cost = struct {
@@ -42,6 +53,7 @@ pub const Entry = struct {
     /// Where the model is asked. Empty for the url of its provider, and for
     /// a model of a provider that cannot be used.
     url: []const u8 = "",
+    shape: Shape = .chat_completions,
     chat_completions: ChatCompletionsOptions = .{},
     /// What the provider calls each level. Null for a level the model does
     /// not support.

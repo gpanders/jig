@@ -605,23 +605,21 @@ pub fn main(init: std.process.Init) !void {
     if (entries.len > loaded.models.len) {
         try table.append(arena, .{ .name = config.fake_provider, .provider = fake.asProvider() });
     }
-    const clients = try arena.alloc(providers.chat_completions.ChatCompletions, loaded.providers.len);
+    const clients = try arena.alloc(providers.http.Http, loaded.providers.len);
     var opened: usize = 0;
     defer for (clients[0..opened]) |*client| client.deinit();
-    for (loaded.providers, clients) |provider, *client| switch (provider.shape) {
-        .chat_completions => {
-            var headers: std.ArrayList(std.http.Header) = .empty;
-            for (provider.headers) |header| {
-                try headers.append(arena, .{ .name = header.name, .value = header.value });
-            }
-            if (provider.session_header) |header| {
-                try headers.append(arena, .{ .name = header, .value = affinity });
-            }
-            client.* = try .init(gpa, io, .{ .url = provider.url, .token = provider.token, .credential_header = provider.credential_header, .headers = headers.items });
-            opened += 1;
-            try table.append(arena, .{ .name = provider.name, .provider = client.asProvider() });
-        },
-    };
+    for (loaded.providers, clients) |provider, *client| {
+        var headers: std.ArrayList(std.http.Header) = .empty;
+        for (provider.headers) |header| {
+            try headers.append(arena, .{ .name = header.name, .value = header.value });
+        }
+        if (provider.session_header) |header| {
+            try headers.append(arena, .{ .name = header, .value = affinity });
+        }
+        client.* = try .init(gpa, io, .{ .url = provider.url, .token = provider.token, .credential_header = provider.credential_header, .headers = headers.items });
+        opened += 1;
+        try table.append(arena, .{ .name = provider.name, .provider = client.asProvider() });
+    }
 
     try runCore(init, .{
         .restart = replacer.hook(),

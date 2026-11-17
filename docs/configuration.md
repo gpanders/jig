@@ -39,7 +39,7 @@ jig.model = "local-llm/qwen"
 
 A provider holds no key. In `url` and `headers`, `${NAME}` is the variable `NAME`, and `${NAME:-text}` is `text` when `NAME` is not set or empty.
 
-The key goes in `Authorization: Bearer`. `credential_header` puts it in another header:
+The key goes in `Authorization: Bearer`, or in `x-api-key` for the Anthropic API. `credential_header` puts it in another header:
 
 ```lua
 credential_header = { name = "x-gateway-key" }                    -- the key alone
@@ -54,9 +54,15 @@ jig.providers["my-gateway"] = {
   credential_header = { name = "x-gateway-key", scheme = "Bearer" },
   models = {
     llama = { id = "llama-4", url = "llama/v1/chat/completions" },
+    claude = { id = "claude-opus-5.5", url = "anthropic/v1/messages", shape = "anthropic_messages" },
   },
 }
 ```
+
+`shape` names the API, on a provider or a model, the model's winning:
+
+- `chat_completions`, the default: the OpenAI chat completions API.
+- `anthropic_messages`: the Anthropic Messages API. jig sends `anthropic-version`, and a level other than `off` asks for adaptive thinking with the level's value as the effort.
 
 `chat_completions = { include_usage = true }`, on a provider or a model, asks the server to send usage with the stream.
 

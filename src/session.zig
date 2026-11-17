@@ -54,6 +54,7 @@ pub const Assistant = struct {
     text: []const u8,
     thinking: []const u8 = "",
     calls: []const Call = &.{},
+    state: ?provider.State = null,
 
     pub const Call = struct { id: []const u8, name: []const u8, args: []const u8 };
 };
@@ -263,7 +264,7 @@ pub fn parse(gpa: Allocator, text: []const u8, entries: []const models.Entry) Pa
         .assistant => |record| {
             const calls = try arena.alloc(provider.ToolCall, record.calls.len);
             for (calls, record.calls) |*call, saved| call.* = .{ .id = saved.id, .name = saved.name, .args_json = saved.args };
-            try appendOwned(gpa, &history, .{ .assistant = .{ .text = record.text, .thinking = record.thinking, .tool_calls = calls } });
+            try appendOwned(gpa, &history, .{ .assistant = .{ .text = record.text, .thinking = record.thinking, .tool_calls = calls, .state = record.state } });
         },
         .tool_result => |record| try appendOwned(gpa, &history, .{ .tool_result = .{ .call_id = record.call_id, .text = record.text } }),
         .event => |record| try appendOwned(gpa, &history, .{ .event = .{ .source = record.source, .text = record.text } }),
@@ -308,6 +309,8 @@ fn appendOwned(gpa: Allocator, history: *std.ArrayList(Message), message: Messag
             errdefer gpa.free(text);
             const thinking = try gpa.dupe(u8, assistant.thinking);
             errdefer gpa.free(thinking);
+            const state: ?provider.State = if (assistant.state) |state| .{ .shape = state.shape, .json = try gpa.dupe(u8, state.json) } else null;
+            errdefer if (state) |owned| gpa.free(owned.json);
             const calls = try gpa.alloc(provider.ToolCall, assistant.tool_calls.len);
             var done: usize = 0;
             errdefer {
@@ -317,7 +320,7 @@ fn appendOwned(gpa: Allocator, history: *std.ArrayList(Message), message: Messag
             while (done < calls.len) : (done += 1) {
                 calls[done] = try assistant.tool_calls[done].dupe(gpa);
             }
-            break :copy .{ .assistant = .{ .text = text, .thinking = thinking, .tool_calls = calls } };
+            break :copy .{ .assistant = .{ .text = text, .thinking = thinking, .tool_calls = calls, .state = state } };
         },
         .tool_result => |result| copy: {
             const call_id = try gpa.dupe(u8, result.call_id);
@@ -450,6 +453,7 @@ pub const Journal = struct {
             .text = reply.text,
             .thinking = reply.thinking,
             .calls = Calls{ .made = reply.tool_calls },
+            .state = reply.state,
         });
     }
 
@@ -625,7 +629,7 @@ test "a session that was written loads with the same history, selection and tota
     try journal.selection("kimi-k2.6", .high);
     try journal.user("read \"a\"\nplease");
     try journal.usage("kimi-k2.6", .{ .input = 1_000_000, .output = 10, .cache_read = 5 });
-    try journal.assistant("kimi-k2.6", .{ .text = "ok", .thinking = "hm", .tool_calls = &.{call} });
+    try journal.assistant("kimi-k2.6", .{ .text = "ok", .thinking = "hm", .tool_calls = &.{call}, .state = .{ .shape = .anthropic_messages, .json = "[{\"type\":\"thinking\"}]" } });
     try journal.toolResult("call-1", false, "content", .{ .text = "1 line" }, .{ .text = "content", .runs = &.{.{ .start = 0, .len = 7, .style = .{ .bold = true } }} });
     try journal.selection("gpt-oss-120b", .low);
     try journal.usage("gpt-oss-120b", .{ .input = 2_000_000 });
@@ -641,7 +645,7 @@ test "a session that was written loads with the same history, selection and tota
     try testing.expectEqualStrings(test_id, loaded.id);
     try expectHistory(&.{
         .{ .user = "read \"a\"\nplease" },
-        .{ .assistant = .{ .text = "ok", .thinking = "hm", .tool_calls = &.{call} } },
+        .{ .assistant = .{ .text = "ok", .thinking = "hm", .tool_calls = &.{call}, .state = .{ .shape = .anthropic_messages, .json = "[{\"type\":\"thinking\"}]" } } },
         .{ .tool_result = .{ .call_id = "call-1", .text = "content" } },
         .{ .assistant = .{ .text = "done", .tool_calls = &.{} } },
         .{ .event = .{ .source = "bash", .text = "job 1 ended" } },

@@ -935,7 +935,8 @@ pub const Agent = struct {
                 const thinking = try stream.thinking.toOwnedSlice(self.gpa);
                 errdefer self.gpa.free(thinking);
                 const calls = try stream.calls.toOwnedSlice(self.gpa);
-                const answer: provider.Assistant = .{ .text = text, .thinking = thinking, .tool_calls = calls };
+                const answer: provider.Assistant = .{ .text = text, .thinking = thinking, .tool_calls = calls, .state = stream.state };
+                stream.state = null;
                 self.history.appendAssumeCapacity(.{ .assistant = answer });
                 if (self.journal) |journal| self.keep(journal.assistant(now.name, answer));
                 break :calls calls;
@@ -1909,6 +1910,7 @@ const Stream = struct {
     thinking: std.ArrayList(u8) = .empty,
     calls: std.ArrayList(ToolCall) = .empty,
     usage: ?provider.Usage = null,
+    state: ?provider.State = null,
     /// Part of the reply was dropped.
     out_of_memory: bool = false,
 
@@ -1918,15 +1920,21 @@ const Stream = struct {
         self.thinking.deinit(gpa);
         for (self.calls.items) |call| call.deinit(gpa);
         self.calls.deinit(gpa);
+        if (self.state) |state| gpa.free(state.json);
     }
 
     fn sink(self: *Stream) provider.StreamSink {
-        return .{ .ctx = self, .text_delta = onText, .thinking_delta = onThinking, .tool_call = onCall, .usage = onUsage };
+        return .{ .ctx = self, .text_delta = onText, .thinking_delta = onThinking, .tool_call = onCall, .usage = onUsage, .state = onState };
     }
 
     fn onUsage(ctx: *anyopaque, usage: provider.Usage) void {
         const self: *Stream = @ptrCast(@alignCast(ctx));
         self.usage = usage;
+    }
+
+    fn onState(ctx: *anyopaque, state: provider.State) void {
+        const self: *Stream = @ptrCast(@alignCast(ctx));
+        self.state = .{ .shape = state.shape, .json = self.agent.gpa.dupe(u8, state.json) catch return self.lose() };
     }
 
     fn onText(ctx: *anyopaque, delta: []const u8) void {
@@ -2359,7 +2367,7 @@ test "the agent records the conversation, the usage and the selection in its jou
     options.level = .high;
     var harness: Harness = undefined;
     try harness.initOptions(&.{
-        .{ .thinking = &.{"hm"}, .calls = &.{toolCall("call-1", "nope", "{}")}, .usage = .{ .input = 10, .output = 2 }, .finish = .tool_calls },
+        .{ .thinking = &.{"hm"}, .state = .{ .shape = .anthropic_messages, .json = "[1]" }, .calls = &.{toolCall("call-1", "nope", "{}")}, .usage = .{ .input = 10, .output = 2 }, .finish = .tool_calls },
         .{ .text = &.{"done"}, .usage = .{ .input = 20, .cache_read = 10 } },
     }, options);
     defer harness.deinit();
@@ -2372,6 +2380,7 @@ test "the agent records the conversation, the usage and the selection in its jou
     try testing.expectEqual(4, loaded.history.len);
     try testing.expectEqualDeep(harness.agent.history.items, loaded.history);
     try testing.expectEqualStrings("hm", loaded.history[1].assistant.thinking);
+    try testing.expectEqualStrings("[1]", loaded.history[1].assistant.state.?.json);
     try testing.expectEqual(0, loaded.added);
     try testing.expectEqualStrings("fake/model", loaded.selection.?.model);
     try testing.expectEqual(models.Level.high, loaded.selection.?.level);
@@ -3511,13 +3520,13 @@ test "an interrupt during a tool call keeps its own result and skips the calls a
     }, messages[3..]);
 }
 
-test "thinking is shown and goes back to the model with its reply" {
+test "thinking and the state of the provider go back to the model with their reply" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
     try harness.init(&.{
-        .{ .thinking = &.{ "h", "m" }, .calls = &.{toolCall("call-1", "nope", "{}")}, .finish = .tool_calls },
+        .{ .thinking = &.{ "h", "m" }, .state = .{ .shape = .anthropic_messages, .json = "[1]" }, .calls = &.{toolCall("call-1", "nope", "{}")}, .finish = .tool_calls },
         .{ .text = &.{"answer"} },
         .{ .text = &.{"two"} },
     });
@@ -3531,10 +3540,13 @@ test "thinking is shown and goes back to the model with its reply" {
     );
     const sent = harness.request(1).messages;
     try testing.expectEqualStrings("hm", sent[1].assistant.thinking);
+    try testing.expectEqualDeep(provider.State{ .shape = .anthropic_messages, .json = "[1]" }, sent[1].assistant.state.?);
 
     try harness.run("second");
     try testing.expectEqualStrings("hm", harness.request(2).messages[1].assistant.thinking);
+    try testing.expectEqualStrings("[1]", harness.request(2).messages[1].assistant.state.?.json);
     try testing.expectEqualStrings("", harness.request(2).messages[3].assistant.thinking);
+    try testing.expectEqual(null, harness.request(2).messages[3].assistant.state);
 }
 
 test "each request names the model and a reasoning level that the model supports" {

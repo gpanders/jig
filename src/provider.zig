@@ -29,6 +29,15 @@ pub const Assistant = struct {
     /// while they continue the same turn.
     thinking: []const u8 = "",
     tool_calls: []const ToolCall,
+    state: ?State = null,
+};
+
+/// Data that an API gave with a reply and needs back in later requests,
+/// such as signed reasoning. Only an API of the same shape reads it.
+pub const State = struct {
+    shape: models.Shape,
+    /// A JSON value.
+    json: []const u8,
 };
 
 pub const ToolResult = struct {
@@ -67,6 +76,7 @@ pub const Message = union(enum) {
             .assistant => |assistant| {
                 gpa.free(assistant.text);
                 gpa.free(assistant.thinking);
+                if (assistant.state) |state| gpa.free(state.json);
                 for (assistant.tool_calls) |call| call.deinit(gpa);
                 gpa.free(assistant.tool_calls);
             },
@@ -135,6 +145,8 @@ pub const StreamSink = struct {
     /// Called at most once, and only when the provider reported usage. A
     /// reply that failed or was aborted can still report it.
     usage: *const fn (ctx: *anyopaque, usage: Usage) void,
+    /// Called at most once, before the reply ends.
+    state: *const fn (ctx: *anyopaque, state: State) void,
 
     pub fn textDelta(self: StreamSink, delta: []const u8) void {
         self.text_delta(self.ctx, delta);
@@ -150,6 +162,10 @@ pub const StreamSink = struct {
 
     pub fn reportUsage(self: StreamSink, usage: Usage) void {
         self.usage(self.ctx, usage);
+    }
+
+    pub fn keepState(self: StreamSink, state: State) void {
+        self.state(self.ctx, state);
     }
 };
 

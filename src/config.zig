@@ -6,9 +6,6 @@ const models = @import("models.zig");
 const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
 
-/// The API that a provider speaks.
-pub const Shape = enum { chat_completions };
-
 pub const Header = struct { name: []const u8, value: []const u8 };
 
 /// What the provider calls each reasoning level. Null for a level the model
@@ -29,6 +26,8 @@ pub const Model = struct {
     /// Where the model is asked, resolved against the url of its provider.
     /// Null for the url of the provider. Expanded as that url is.
     url: ?[]const u8 = null,
+    /// Null for the shape of the provider.
+    shape: ?models.Shape = null,
     /// Wins over the options of the provider, field by field.
     chat_completions: models.ChatCompletionsOptions = .{},
     levels: Levels = .{},
@@ -46,7 +45,8 @@ pub const Model = struct {
 /// A provider as it is given.
 pub const ProviderEntry = struct {
     name: []const u8,
-    shape: Shape = .chat_completions,
+    /// The shape of a model without one of its own.
+    shape: models.Shape = .chat_completions,
     /// `${NAME}` stands for the environment variable NAME, and
     /// `${NAME:-text}` for `text` when NAME is not set or empty.
     url: []const u8,
@@ -105,7 +105,6 @@ pub const fake_provider = "fake";
 /// A provider that can be used.
 pub const Provider = struct {
     name: []const u8,
-    shape: Shape,
     url: []const u8,
     /// Null when the provider takes none.
     token: ?[]const u8,
@@ -195,6 +194,7 @@ pub fn build(arena: Allocator, input: Input, env: *const Environ.Map) error{OutO
                 .name = model.name,
                 .id = model.id,
                 .provider = entry.name,
+                .shape = model.shape orelse entry.shape,
                 .chat_completions = merge(models.ChatCompletionsOptions, entry.chat_completions, model.chat_completions),
                 .context_window = model.context_window,
                 .max_output = model.max_output,
@@ -306,7 +306,6 @@ fn resolve(
     }
     return .{
         .name = entry.name,
-        .shape = entry.shape,
         .url = url,
         .token = credential.token,
         .credential_header = entry.credential_header,
@@ -437,14 +436,14 @@ test "the built-in config gives the Workers AI models and their provider" {
     try testing.expectEqual(null, oss.levels.get(.off));
     try testing.expectEqualStrings("medium", oss.levels.get(.medium).?);
 
+    try testing.expectEqual(models.Shape.chat_completions, oss.shape);
     const provider = built.provider("workers-ai").?;
-    try testing.expectEqual(Shape.chat_completions, provider.shape);
     try testing.expectEqualStrings("https://api.cloudflare.com/client/v4/accounts/acct/ai/v1/chat/completions", provider.url);
     try testing.expectEqualStrings("secret", provider.token.?);
     try testing.expectEqualStrings("x-session-affinity", provider.session_header.?);
 }
 
-test "the built-in AI Gateway provider names the gateway, takes its id from a variable, and asks every model through chat completions" {
+test "the built-in AI Gateway provider names the gateway, takes its id from a variable, and asks Anthropic models through the Messages API" {
     var fixture: Fixture = undefined;
     try fixture.init(&cloudflare);
     defer fixture.deinit();
@@ -452,7 +451,10 @@ test "the built-in AI Gateway provider names the gateway, takes its id from a va
     const gateway = built.provider("cloudflare-ai-gateway").?;
     try testing.expectEqualStrings("https://api.cloudflare.com/client/v4/accounts/acct/ai/v1/chat/completions", gateway.url);
     try testing.expectEqualStrings("x-session-affinity", gateway.session_header.?);
+    // The Messages API would send the credential in x-api-key.
     try testing.expectEqualStrings("secret", gateway.token.?);
+    try testing.expectEqualStrings("authorization", gateway.credential_header.?.name);
+    try testing.expectEqualStrings("Bearer", gateway.credential_header.?.scheme.?);
     try testing.expectEqualStrings("cf-aig-gateway-id", gateway.headers[0].name);
     try testing.expectEqualStrings("default", gateway.headers[0].value);
 
@@ -471,7 +473,13 @@ test "the built-in AI Gateway provider names the gateway, takes its id from a va
     try testing.expectEqualStrings("anthropic/claude-opus-5.5", opus.id);
     try testing.expectEqual(1_000_000, opus.context_window);
     try testing.expectEqual(models.Cost{ .input = 4, .output = 20, .cache_read = 0.2, .cache_write = 5 }, opus.cost.?);
-    try testing.expect(opus.chat_completions.include_usage.?);
+    try testing.expectEqual(models.Shape.anthropic_messages, opus.shape);
+    try testing.expectEqualStrings("https://api.cloudflare.com/client/v4/accounts/acct/ai/v1/messages", opus.url);
+    try testing.expectEqualStrings("high", opus.levels.get(.high).?);
+    try testing.expectEqualStrings("max", opus.levels.get(.max).?);
+    // Adaptive thinking at high effort needs room.
+    try testing.expectEqual(64_000, opus.max_output);
+    try testing.expectEqual(models.Shape.chat_completions, kimi.shape);
     const sol = built.models[models.indexOf(built.models, "gpt-6.1-sol").?];
     try testing.expectEqualStrings("openai/gpt-6.1-sol", sol.id);
     try testing.expectEqualStrings("high", sol.levels.get(.high).?);
@@ -605,6 +613,7 @@ test "a model's url is resolved against the url of its provider, and its options
         .chat_completions = .{ .include_usage = true },
         .models = &.{
             .{ .name = "a", .id = "a", .url = "workers-ai/v1/chat/completions", .chat_completions = .{ .include_usage = false } },
+            .{ .name = "anthropic", .id = "claude", .url = "anthropic/v1/messages", .shape = .anthropic_messages },
             .{ .name = "b", .id = "b", .url = "https://other.example/${ACCOUNT}/chat" },
             .{ .name = "c", .id = "c" },
         },
@@ -613,9 +622,12 @@ test "a model's url is resolved against the url of its provider, and its options
     try testing.expectEqualStrings("https://gateway.example/v1/a1/default/", built.provider("gateway").?.url);
     try testing.expectEqualStrings("https://gateway.example/v1/a1/default/workers-ai/v1/chat/completions", built.models[0].url);
     try testing.expectEqual(false, built.models[0].chat_completions.include_usage.?);
-    try testing.expectEqualStrings("https://other.example/a1/chat", built.models[1].url);
-    try testing.expectEqual(true, built.models[1].chat_completions.include_usage.?);
-    try testing.expectEqualStrings("", built.models[2].url);
+    try testing.expectEqual(models.Shape.chat_completions, built.models[0].shape);
+    try testing.expectEqual(models.Shape.anthropic_messages, built.models[1].shape);
+    try testing.expectEqualStrings("https://gateway.example/v1/a1/default/anthropic/v1/messages", built.models[1].url);
+    try testing.expectEqualStrings("https://other.example/a1/chat", built.models[2].url);
+    try testing.expectEqual(true, built.models[2].chat_completions.include_usage.?);
+    try testing.expectEqualStrings("", built.models[3].url);
 }
 
 test "a model url with a variable that is not set makes its provider unavailable" {
