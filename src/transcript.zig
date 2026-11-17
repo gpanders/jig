@@ -10,8 +10,11 @@ pub const ToolResult = struct {
     /// The name of the tool.
     name: []const u8,
     state: State = .running,
-    /// The arguments, as the tool shows them.
+    /// The arguments, as the tool shows them in one line.
     call: protocol.core.Block,
+    /// The arguments as the open call shows them. When it is empty, the open
+    /// call shows the whole of `call`.
+    call_expanded: protocol.core.Block = .{},
     summary: protocol.core.Block = .{},
     /// When the call started to run, in Unix milliseconds. Null until it starts.
     started_ms: ?i64 = null,
@@ -53,7 +56,8 @@ pub const Transcript = struct {
             .tool_call => |call| self.items.append(self.gpa, .{ .tool = .{
                 .id = call.id,
                 .name = call.name,
-                .call = call.call,
+                .call = call.summary,
+                .call_expanded = call.expanded,
                 .open = self.expanded_all,
             } }) catch event.deinit(self.gpa),
             .tool_start => |start| {
@@ -148,6 +152,7 @@ pub const Transcript = struct {
                     gpa.free(tool.name);
                     freeActions(gpa, tool.actions);
                     tool.call.deinit(gpa);
+                    tool.call_expanded.deinit(gpa);
                     tool.summary.deinit(gpa);
                     tool.expanded.deinit(gpa);
                 },
@@ -172,7 +177,7 @@ fn freeActions(gpa: std.mem.Allocator, actions: []const protocol.core.Action) vo
 const testing = std.testing;
 
 fn makeCall(gpa: std.mem.Allocator, id: []const u8) !protocol.core.Message {
-    return .{ .tool_call = .{ .id = try gpa.dupe(u8, id), .name = try gpa.dupe(u8, "bash"), .call = try .init(gpa, &.{.{ .text = id }}) } };
+    return .{ .tool_call = .{ .id = try gpa.dupe(u8, id), .name = try gpa.dupe(u8, "bash"), .summary = try .init(gpa, &.{.{ .text = id }}) } };
 }
 
 fn makeResult(gpa: std.mem.Allocator, id: []const u8, summary: []const u8, expanded: []const u8, is_error: bool) !protocol.core.Message {

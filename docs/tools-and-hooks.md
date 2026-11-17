@@ -40,6 +40,12 @@ render_call = function(args, ctx) return args.name end,        -- after the tool
 render_result = function(text) return "greeted", text end,     -- a summary, then the full text
 ```
 
+Both can return a second value, which shows once the call is open. A call to `bash` with a `description` shows the description, and the command once open:
+
+```lua
+render_call = function(args) return "a query", args.sql end,
+```
+
 ## Guidelines for the model
 
 `prompt` is Markdown that goes in the system prompt while the tool exists.

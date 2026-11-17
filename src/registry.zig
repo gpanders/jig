@@ -88,15 +88,26 @@ pub const Registry = struct {
 
     /// How a UI shows the arguments of a call: the tool's own form, or the
     /// raw arguments when the tool is unknown or has none.
-    pub fn renderCall(self: *const Registry, arena: Allocator, render: tools.Render, name: []const u8, args_json: []const u8) Allocator.Error!tools.content.Content {
+    pub fn renderCall(
+        self: *const Registry,
+        arena: Allocator,
+        ctx: tools.RenderContext,
+        name: []const u8,
+        args_json: []const u8,
+    ) Allocator.Error!tools.RenderedCall {
         if (self.find(name)) |tool| if (tool.render_call) |show| {
-            return show(tool, render, arena, args_json);
+            return show(tool, ctx, arena, args_json);
         };
-        return tools.content.text(arena, args_json);
+        return .{ .summary = try tools.content.text(arena, args_json) };
     }
 
     /// What the next request tells the model, after each hook saw `prompt`.
-    pub fn beforeRequest(self: *const Registry, arena: Allocator, prompt: Prompt, notify: ?tools.Notify) Prompt {
+    pub fn beforeRequest(
+        self: *const Registry,
+        arena: Allocator,
+        prompt: Prompt,
+        notify: ?tools.Notify,
+    ) Prompt {
         var current = prompt;
         for (self.hooks) |hook| {
             const change = hook.before_request orelse continue;
@@ -117,7 +128,12 @@ pub const Registry = struct {
         }
     }
 
-    fn failed(notify: ?tools.Notify, hook: Hook, comptime function: []const u8, err: anyerror) void {
+    fn failed(
+        notify: ?tools.Notify,
+        hook: Hook,
+        comptime function: []const u8,
+        err: anyerror,
+    ) void {
         const sink = notify orelse return;
         var buffer: [256]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&buffer);
@@ -226,8 +242,8 @@ test "a registered tool is listed after the built-in ones and runs" {
     // A tool without a form of its own, and an unknown tool, show the raw arguments.
     const shown = try registry.renderCall(dir.arena(), .{}, "shout", "{\"a\":1}");
     const plain = try registry.renderCall(dir.arena(), .{}, "nope", "{\"a\":1}");
-    try testing.expectEqualStrings("{\"a\":1}", shown[0].text);
-    try testing.expectEqualStrings("{\"a\":1}", plain[0].text);
+    try testing.expectEqualStrings("{\"a\":1}", shown.summary[0].text);
+    try testing.expectEqualStrings("{\"a\":1}", plain.summary[0].text);
     // The constant registry does not change.
     try testing.expectEqual(4, Registry.builtin.tools.len);
 }

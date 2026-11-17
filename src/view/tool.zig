@@ -40,8 +40,8 @@ pub fn layout(arena: std.mem.Allocator, block: Block, theme: *const Theme) std.m
     return try text(arena, try segmentsOf(arena, block, theme), .{}, true);
 }
 
-/// A tool call: one row while it is collapsed, and the call in full and its
-/// result behind a gutter once it is open. A failed call that is collapsed
+/// A tool call: one row while it is collapsed, and the expanded call and its
+/// result behind a gutter once it is open, also while it runs. A failed call that is collapsed
 /// also shows the first line of its error. A running call shows how long it
 /// has run at `now_ms`, in Unix milliseconds.
 pub fn widget(arena: std.mem.Allocator, tool: *const transcripts.ToolResult, theme: *const Theme, now_ms: i64) std.mem.Allocator.Error!vxfw.Widget {
@@ -49,8 +49,10 @@ pub fn widget(arena: std.mem.Allocator, tool: *const transcripts.ToolResult, the
     header.* = .{ .tool = tool, .theme = theme, .now_ms = now_ms };
     var body: std.ArrayList(vxfw.Widget) = .empty;
     if (tool.open) {
-        // The row shows only the first line of a long call.
-        if (std.mem.indexOfScalar(u8, tool.call.text, '\n') != null or tool.call.text.len > 60) {
+        if (tool.call_expanded.runs.len > 0) {
+            if (try layout(arena, tool.call_expanded, theme)) |call| try body.append(arena, call);
+        } else if (std.mem.indexOfScalar(u8, tool.call.text, '\n') != null or tool.call.text.len > 60) {
+            // The row shows only the first line of a long call.
             if (try layout(arena, tool.call, theme)) |call| try body.append(arena, call);
         }
         if (try layout(arena, tool.expanded, theme)) |expanded| try body.append(arena, expanded);
@@ -67,7 +69,7 @@ pub fn widget(arena: std.mem.Allocator, tool: *const transcripts.ToolResult, the
     const column = try arena.create(Column);
     column.* = .{ .children = body.items };
     const gutter = try arena.create(Prefixed);
-    gutter.* = .{ .prefix = "  \u{2502} ", .style = theme.decoration, .child = column.widget() };
+    gutter.* = .{ .prefix = "  │ ", .style = theme.decoration, .child = column.widget() };
     const whole = try arena.create(Column);
     whole.* = .{ .children = try arena.dupe(vxfw.Widget, &.{ header.widget(), gutter.widget() }) };
     return whole.widget();
@@ -96,20 +98,44 @@ const Header = struct {
         const theme = self.theme;
         var segments: std.ArrayList(vaxis.Segment) = .empty;
         const mark: vaxis.Segment = switch (tool.state) {
-            .running => .{ .text = "\u{2022}", .style = theme.running },
-            .ok => .{ .text = "\u{2713}", .style = theme.done },
-            .failed => .{ .text = "\u{2717}", .style = theme.failed },
+            .running => .{ .text = "•", .style = theme.running },
+            .ok => .{ .text = "✓", .style = theme.done },
+            .failed => .{ .text = "✗", .style = theme.failed },
         };
-        try segments.appendSlice(arena, &.{ mark, .{ .text = " " }, .{ .text = tool.name, .style = theme.tool_name }, .{ .text = "  " } });
+        try segments.appendSlice(arena, &.{
+            mark,
+            .{ .text = " " },
+            .{ .text = tool.name, .style = theme.tool_name },
+            .{ .text = "  " },
+        });
         var used: usize = 0;
         for (segments.items) |segment| used += ctx.stringWidth(segment.text);
 
         const summary = if (tool.state == .running and tool.started_ms != null)
-            try arena.dupe(vaxis.Segment, &.{.{ .text = try elapsed(arena, self.now_ms - tool.started_ms.?), .style = theme.role(.muted) }})
+            try arena.dupe(vaxis.Segment, &.{
+                .{
+                    .text = try elapsed(arena, self.now_ms - tool.started_ms.?),
+                    .style = theme.role(.muted),
+                },
+            })
         else
             try segmentsOf(arena, try oneLine(arena, tool.summary), theme);
         var summary_width: usize = 0;
         for (summary) |segment| summary_width += ctx.stringWidth(segment.text);
+
+        const expander = expander: {
+            const segment: vaxis.Segment = if (tool.call_expanded.runs.len > 0)
+                .{ .text = if (tool.open) " ▾" else " ▸", .style = theme.decoration }
+            else
+                .{
+                    .text = "",
+                };
+
+            used += ctx.stringWidth(segment.text);
+
+            break :expander segment;
+        };
+
         const room = @as(usize, width) -| used -| if (summary_width > 0) summary_width + 2 else 0;
 
         var call_width: usize = 0;
@@ -118,12 +144,15 @@ const Header = struct {
         for (try segmentsOf(arena, call, theme)) |segment| {
             const fitted = fit(ctx, segment.text, room -| call_width);
             if (fitted.len == 0) break;
-            try segments.append(arena, .{ .text = fitted, .style = segment.style, .link = segment.link });
+            try segments.append(arena, .{
+                .text = fitted,
+                .style = segment.style,
+                .link = segment.link,
+            });
             call_width += ctx.stringWidth(fitted);
         }
         const cut = call.text.len < tool.call.text.len or call_width < ctx.stringWidth(call.text);
         if (cut and room > 0) {
-            // The ellipsis takes the last column of the room.
             while (call_width + 1 > room and segments.items.len > call_start) {
                 const last = &segments.items[segments.items.len - 1];
                 const last_width = ctx.stringWidth(last.text);
@@ -136,9 +165,12 @@ const Header = struct {
                     call_width -= last_width - ctx.stringWidth(last.text);
                 }
             }
-            try segments.append(arena, .{ .text = "\u{2026}", .style = theme.decoration });
+            try segments.append(arena, .{ .text = "…", .style = theme.decoration });
             call_width += 1;
         }
+
+        try segments.append(arena, expander);
+
         if (summary_width > 0 and used + call_width + 2 + summary_width <= width) {
             const gap = width - used - call_width - summary_width;
             const spaces = try arena.alloc(u8, gap);
@@ -146,6 +178,7 @@ const Header = struct {
             try segments.append(arena, .{ .text = spaces });
             try segments.appendSlice(arena, summary);
         }
+
         const rich = try arena.create(vxfw.RichText);
         rich.* = .{ .text = segments.items, .softwrap = false, .width_basis = .parent };
         return rich.widget().draw(ctx.withConstraints(.{ .width = width, .height = 1 }, .{ .width = width, .height = 1 }));

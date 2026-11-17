@@ -492,13 +492,17 @@ test "read reports a binary file" {
 }
 
 /// The paths with their line ranges.
-pub fn renderCall(arena: std.mem.Allocator, render: tools.Render, args: Args) std.mem.Allocator.Error!tools.content.Content {
+pub fn renderCall(
+    arena: std.mem.Allocator,
+    ctx: tools.RenderContext,
+    args: Args,
+) std.mem.Allocator.Error!tools.content.Content {
     var out: std.ArrayList(u8) = .empty;
     for (args.files.items, 0..) |file, index| {
         if (index > 0) {
             try out.appendSlice(arena, ", ");
         }
-        try out.appendSlice(arena, render.path(file.path.value));
+        try out.appendSlice(arena, ctx.path(file.path.value));
         if (file.start) |start| {
             try out.print(arena, ":{d}", .{start.value});
             if (file.end) |end| {
@@ -510,7 +514,7 @@ pub fn renderCall(arena: std.mem.Allocator, render: tools.Render, args: Args) st
 }
 
 /// How much was read.
-pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!tools.Rendered {
+pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!tools.RenderedResult {
     const details = output.details;
     const lines = try std.fmt.allocPrint(arena, "{d} line{s}", .{ details.lines, if (details.lines == 1) "" else "s" });
     const line = if (details.files > 1) try std.fmt.allocPrint(arena, "{d} files, {s}", .{ details.files, lines }) else lines;

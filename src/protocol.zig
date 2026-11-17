@@ -281,7 +281,15 @@ pub const core = struct {
         thinking_delta: []const u8,
         /// A call the model made: the name of the tool, and its arguments as
         /// a UI shows them.
-        tool_call: struct { id: []const u8, name: []const u8, call: Block },
+        tool_call: struct {
+            id: []const u8,
+            name: []const u8,
+            /// One short line after the name of the tool.
+            summary: Block,
+            /// What a UI shows once the call is open. When it is empty, the
+            /// open call shows the whole summary.
+            expanded: Block = .{},
+        },
         /// A call started to run. `started_ms` is the wall-clock time, in
         /// Unix milliseconds. `actions` are the actions of the call, named
         /// `tool.action`.
@@ -338,7 +346,8 @@ pub const core = struct {
                 .tool_call => |call| {
                     gpa.free(call.id);
                     gpa.free(call.name);
-                    call.call.deinit(gpa);
+                    call.summary.deinit(gpa);
+                    call.expanded.deinit(gpa);
                 },
                 .tool_start => |start| {
                     gpa.free(start.call_id);

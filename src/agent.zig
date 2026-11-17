@@ -1419,7 +1419,9 @@ const Owner = struct {
                     errdefer gpa.free(call_id);
                     const name = try gpa.dupe(u8, call.name);
                     errdefer gpa.free(name);
-                    self.send(.{ .tool_call = .{ .id = call_id, .name = name, .call = try .init(gpa, shown) } });
+                    const summary: protocol.core.Block = try .init(gpa, shown.summary);
+                    errdefer summary.deinit(gpa);
+                    self.send(.{ .tool_call = .{ .id = call_id, .name = name, .summary = summary, .expanded = try .init(gpa, shown.expanded) } });
                 }
             },
             .tool_result => |result| {
@@ -1730,7 +1732,9 @@ const Stream = struct {
         errdefer gpa.free(id);
         const name = try gpa.dupe(u8, call.name);
         errdefer gpa.free(name);
-        self.agent.send(.{ .tool_call = .{ .id = id, .name = name, .call = try .init(gpa, shown) } });
+        const summary: protocol.core.Block = try .init(gpa, shown.summary);
+        errdefer summary.deinit(gpa);
+        self.agent.send(.{ .tool_call = .{ .id = id, .name = name, .summary = summary, .expanded = try .init(gpa, shown.expanded) } });
     }
 };
 

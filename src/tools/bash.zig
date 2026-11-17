@@ -11,21 +11,17 @@ pub const definition = .{
     .name = "bash",
     .description =
     \\Run a command with bash, or work with a background job.
-    \\action=run (the default) runs command, the only argument it needs: cwd
-    \\defaults to the working directory and timeout to 120 seconds. Stdin is
-    \\empty and stdout and stderr are merged. The process group is killed on
-    \\timeout or on user interrupt. The result is the last 2000 lines or 50 KB
-    \\of output, then a status line with the exit code and elapsed time. A
-    \\non-zero exit code is a normal result, not an error. With background true
-    \\the command starts as a job and the call returns at once with its number.
-    \\action=output gives what job wrote since the last output and its current status.
-    \\action=stop ends job.
+    \\
+    \\  action=run (default): runs `command`. `cwd` defaults to the working directory and timeout to 120 seconds. Stdin is empty and stdout and stderr are merged. The process group is killed on timeout or on user interrupt. The `description` is shown to the user and describes the command being run at a high level as one short, simple sentence. The result is the last 2000 lines or 50 KB of output, then a status line with the exit code and elapsed time. A non-zero exit code is a normal result, not an error. With `background=true` the command starts as a job and the call returns at once with its number.
+    \\  action=output: returns what `job` wrote since the last output and its current status.
+    \\  action=stop: ends `job`.
     ,
     .prompt =
     \\- Use bash for commands. Commands run in cwd (default: session working directory).
-    \\- Commands are killed when their timeout expires (default: 120 seconds).
-    \\- Filter command output with tools like grep, head, tail, or sed to only keep relevant output in context.
-    \\- Run long commands with background=true, and check on it with action=output. An event arrives when a job ends.
+    \\- Bash commands are killed when their timeout expires (default: 120 seconds).
+    \\- Give bash commands a `description` to display a human friendly summary to the user.
+    \\- Filter bash command output with tools like grep, head, tail, or sed to only keep relevant output in context.
+    \\- Run long bash commands with `background=true`, and check on it with `action=output`. An event arrives when a job ends.
     ,
     .Args = Args,
     .execute = execute,
@@ -43,6 +39,7 @@ pub const Args = struct {
     timeout: ?schema.Integer(.{ .description = "For run: seconds before the process group is killed. Default: 120. A background job has none.", .min = 1, .max = 1800 }) = null,
     cwd: ?schema.String(.{ .description = "For run: the working directory of the command. Default: the working directory of the session." }) = null,
     background: ?schema.Boolean(.{ .description = "For run: start the command as a background job and return at once." }) = null,
+    description: ?schema.String(.{ .description = "Brief description of the command." }) = null,
     job: ?schema.Integer(.{ .description = "For output and stop: the number of the job.", .min = 1, .max = std.math.maxInt(u32) }) = null,
 };
 
@@ -341,16 +338,34 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
         const timeout = if (args.timeout) |given| given.value else default_timeout;
         return runCommand(ctx, arena, command, cwd, timeout);
     }
-    const id: u32 = @intCast((args.job orelse return invalid(ctx, if (mode == .output) "output needs job" else "stop needs job")).value);
-    const jobs = ctx.jobs orelse return invalid(ctx, "background jobs are not available here");
+
+    const id: u32 = if (args.job) |job| @intCast(job.value) else {
+        return invalid(ctx, if (mode == .output) "output needs job" else "stop needs job");
+    };
+
+    const jobs = ctx.jobs orelse {
+        return invalid(ctx, "background jobs are not available here");
+    };
+
     if (mode == .stop) {
         if (jobs.stop(id)) {
-            return .{ .text = try std.fmt.allocPrint(arena, "stopped job {d}", .{id}), .job = .{ .id = id, .state = .{ .ended = .stopped } } };
+            return .{
+                .text = try std.fmt.allocPrint(arena, "stopped job {d}", .{id}),
+                .job = .{ .id = id, .state = .{ .ended = .stopped } },
+            };
         }
-        if (!jobs.exists(id)) return invalid(ctx, try std.fmt.allocPrint(arena, "there is no job {d}", .{id}));
+
+        if (!jobs.exists(id)) {
+            return invalid(ctx, try std.fmt.allocPrint(arena, "there is no job {d}", .{id}));
+        }
+
         return invalid(ctx, try std.fmt.allocPrint(arena, "job {d} is not running", .{id}));
     }
-    const report = try jobs.read(arena, id) orelse return invalid(ctx, try std.fmt.allocPrint(arena, "there is no job {d}", .{id}));
+
+    const report = try jobs.read(arena, id) orelse {
+        return invalid(ctx, try std.fmt.allocPrint(arena, "there is no job {d}", .{id}));
+    };
+
     const seconds = @as(f64, @floatFromInt(report.elapsed_ms)) / std.time.ms_per_s;
     var line_buffer: [256]u8 = undefined;
     const status = if (report.status) |ended|
@@ -359,7 +374,10 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
         try std.fmt.allocPrint(arena, "[job {d} is running, elapsed {d:.2}s]", .{ id, seconds });
     return .{
         .text = try shape(arena, report.text, report.text.len + report.omitted, status),
-        .job = .{ .id = id, .state = if (report.status) |ended| .{ .ended = ended } else .running },
+        .job = .{
+            .id = id,
+            .state = if (report.status) |ended| .{ .ended = ended } else .running,
+        },
     };
 }
 
@@ -806,31 +824,46 @@ test "a timeout or an interrupt stops the command, its children and a held outpu
     }
 }
 
-/// The command and its working directory.
-/// The command, and the directory when it is not the one of the session.
-pub fn renderCall(arena: std.mem.Allocator, render: tools.Render, args: Args) std.mem.Allocator.Error!tools.content.Content {
+/// The description of the command when it has one, and the command once the
+/// call is open; else the command. With the command, the directory when it is
+/// not the one of the session.
+pub fn renderCall(
+    arena: std.mem.Allocator,
+    ctx: tools.RenderContext,
+    args: Args,
+) std.mem.Allocator.Error!tools.RenderedCall {
     const mode = if (args.action) |action| action.value else .run;
     if (mode != .run) {
         const verb = if (mode == .output) "output of job" else "stop job";
         const job = if (args.job) |given| given.value else 0;
-        return tools.content.text(arena, try std.fmt.allocPrint(arena, "{s} {d}", .{ verb, job }));
+        return .{ .summary = try tools.content.text(arena, try std.fmt.allocPrint(arena, "{s} {d}", .{ verb, job })) };
     }
+
     const command = if (args.command) |given| given.value else "";
     var spans: std.ArrayList(tools.content.Span) = .empty;
     try spans.append(arena, .{ .text = command });
     if (args.cwd) |given| {
         const cwd = std.mem.trimEnd(u8, given.value, "/");
-        const here = cwd.len == 0 or std.mem.eql(u8, cwd, ".") or std.mem.eql(u8, cwd, std.mem.trimEnd(u8, render.cwd, "/"));
-        if (!here) try spans.append(arena, .{ .text = try std.fmt.allocPrint(arena, "  in {s}", .{given.value}), .style = .{ .role = .muted } });
+        const here = cwd.len == 0 or std.mem.eql(u8, cwd, ".") or std.mem.eql(u8, cwd, std.mem.trimEnd(u8, ctx.cwd, "/"));
+        if (!here) {
+            try spans.append(arena, .{
+                .text = try std.fmt.allocPrint(arena, "  in {s}", .{ctx.path(cwd)}),
+                .style = .{ .role = .muted },
+            });
+        }
     }
     if (args.background != null and args.background.?.value) {
         try spans.append(arena, .{ .text = "  in the background", .style = .{ .role = .muted } });
     }
-    return spans.items;
+    if (args.description) |given| if (std.mem.trim(u8, given.value, " \n").len > 0) {
+        try spans.insert(arena, 0, .{ .text = "$ " });
+        return .{ .summary = try tools.content.text(arena, given.value), .expanded = spans.items };
+    };
+    return .{ .summary = spans.items };
 }
 
 /// The time it took, the exit status when it is not 0, or why the command was stopped.
-pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!tools.Rendered {
+pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!tools.RenderedResult {
     if (output.job) |job| {
         const summary = switch (job.state) {
             .started => try tools.content.role(arena, try std.fmt.allocPrint(arena, "job {d}", .{job.id}), .accent),
@@ -945,7 +978,7 @@ test "a command started in the background returns at once with its job, and outp
     try testing.expect(std.mem.indexOf(u8, first.text, "[job 1 ended with exit code 0") != null);
     const again = dir.call("bash", .{ .action = "output", .job = 1 });
     try testing.expect(std.mem.startsWith(u8, again.text, "[job 1 ended with exit code 0"));
-    try testing.expectEqualStrings("output of job 1", try tools.content.plain(dir.arena(), try Registry.builtin.renderCall(dir.arena(), .{}, "bash", "{\"action\":\"output\",\"job\":1}")));
+    try testing.expectEqualStrings("output of job 1", try tools.content.plain(dir.arena(), (try Registry.builtin.renderCall(dir.arena(), .{}, "bash", "{\"action\":\"output\",\"job\":1}")).summary));
 }
 
 test "stop ends a job, and its output says it was stopped" {

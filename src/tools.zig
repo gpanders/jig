@@ -58,20 +58,28 @@ pub const Result = struct {
     expanded: content.Content = &.{},
 };
 
-/// How a UI shows a result: one short line beside the call, and what the
-/// user sees once the call is open.
-pub const Rendered = struct {
+/// How a UI shows a call: `summary` is one line after the name of the tool,
+/// and `expanded` is what it shows above the result once the call is open.
+/// When `expanded` is empty, the open call shows the whole summary.
+pub const RenderedCall = struct {
+    summary: content.Content,
+    expanded: content.Content = &.{},
+};
+
+/// How a UI shows a result: `summary` is a short note at the right of the
+/// call's line, and `expanded` is what it shows once the call is open.
+pub const RenderedResult = struct {
     summary: content.Content = &.{},
     expanded: content.Content = &.{},
 };
 
 /// What a renderer knows besides the arguments of the call.
-pub const Render = struct {
+pub const RenderContext = struct {
     /// The working directory of the session.
     cwd: []const u8 = "",
 
     /// `path` from the working directory when it is below it, else as given.
-    pub fn path(self: Render, given: []const u8) []const u8 {
+    pub fn path(self: RenderContext, given: []const u8) []const u8 {
         const cwd = std.mem.trimEnd(u8, self.cwd, "/");
         if (cwd.len == 0 or !std.mem.startsWith(u8, given, cwd)) return given;
         const rest = given[cwd.len..];
@@ -104,9 +112,8 @@ pub const Tool = struct {
     /// Runs the call. `tool` is this tool. Every allocation goes to `arena`,
     /// and the result points into it.
     execute: *const fn (tool: *const Tool, ctx: Context, arena: Allocator, args_json: []const u8) Result,
-    /// How a UI shows the arguments of a call, after the name of the tool.
-    /// Null shows the raw arguments.
-    render_call: ?*const fn (tool: *const Tool, render: Render, arena: Allocator, args_json: []const u8) Allocator.Error!content.Content = null,
+    /// How a UI shows the arguments of a call. Null shows the raw arguments.
+    render_call: ?*const fn (tool: *const Tool, ctx: RenderContext, arena: Allocator, args_json: []const u8) Allocator.Error!RenderedCall = null,
     /// What the user can ask a running call of this tool to do.
     actions: []const Action = &.{},
     /// The tool that this one took the place of. A registry sets it.
@@ -132,11 +139,12 @@ fn Builtin(comptime module: type) type {
             return executeTool(module, ctx, arena, args_json);
         }
 
-        fn show(_: *const Tool, render: Render, arena: Allocator, args_json: []const u8) Allocator.Error!content.Content {
+        fn show(_: *const Tool, ctx: RenderContext, arena: Allocator, args_json: []const u8) Allocator.Error!RenderedCall {
             if (std.json.parseFromSliceLeaky(module.definition.Args, arena, args_json, .{ .ignore_unknown_fields = true })) |args| {
-                return module.renderCall(arena, render, args);
+                const shown = try module.renderCall(arena, ctx, args);
+                return if (@TypeOf(shown) == RenderedCall) shown else .{ .summary = shown };
             } else |_| {}
-            return content.text(arena, args_json);
+            return .{ .summary = try content.text(arena, args_json) };
         }
     };
 }
@@ -178,7 +186,7 @@ fn executeTool(comptime module: type, ctx: Context, arena: Allocator, args_json:
     };
 
     // Content only reaches the UI, so a renderer that runs out of memory shows nothing.
-    const shown: Rendered = module.renderResult(arena, output) catch .{};
+    const shown: RenderedResult = module.renderResult(arena, output) catch .{};
     return .{ .text = output.text, .summary = shown.summary, .expanded = shown.expanded };
 }
 
@@ -552,8 +560,24 @@ test "a call with no renderer of its own or bad arguments shows the raw argument
     const arena = arena_state.allocator();
 
     for ([_][2][]const u8{ .{ "grep", "{}" }, .{ "bash", "{bad" } }) |call| {
-        const shown = try Registry.builtin.renderCall(arena, .{}, call[0], call[1]);
+        const shown = (try Registry.builtin.renderCall(arena, .{}, call[0], call[1])).summary;
         try testing.expectEqualStrings(call[1], try content.plain(arena, shown));
+    }
+}
+
+test "a bash call with a description shows the description, and the command once open" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const described = try Registry.builtin.renderCall(arena, .{ .cwd = "/work" }, "bash", "{\"command\":\"zig build test\",\"cwd\":\"sub\",\"description\":\"Run the tests\"}");
+    try testing.expectEqualStrings("Run the tests", try content.plain(arena, described.summary));
+    try testing.expectEqualStrings("$ zig build test  in sub", try content.plain(arena, described.expanded));
+
+    for ([_][]const u8{ "{\"command\":\"ls\"}", "{\"command\":\"ls\",\"description\":\" \"}" }) |args| {
+        const plain = try Registry.builtin.renderCall(arena, .{ .cwd = "/work" }, "bash", args);
+        try testing.expectEqualStrings("ls", try content.plain(arena, plain.summary));
+        try testing.expectEqual(0, plain.expanded.len);
     }
 }
 
@@ -587,7 +611,7 @@ test "each tool's call line sums up its arguments" {
         .{ "bash", "{\"command\":\"echo hi\",\"timeout\":10,\"cwd\":\"/tmp\"}", "echo hi  in /tmp" },
     };
     for (calls) |call| {
-        const shown = try Registry.builtin.renderCall(arena, .{ .cwd = "/work" }, call[0], call[1]);
+        const shown = (try Registry.builtin.renderCall(arena, .{ .cwd = "/work" }, call[0], call[1])).summary;
         try testing.expectEqualStrings(call[2], try content.plain(arena, shown));
         // Only the directory stands back from the command.
         if (shown.len > 1) {

@@ -305,7 +305,15 @@ const Draw = struct {
         self.transcript.items.append(testing.allocator, .{ .thinking = .fromOwnedSlice(copy) }) catch unreachable;
     }
 
-    fn tool(self: *Draw, name: []const u8, params: []const u8, state: transcripts.State, summary: []const u8, expanded: []const u8, open: bool) void {
+    fn tool(
+        self: *Draw,
+        name: []const u8,
+        params: []const u8,
+        state: transcripts.State,
+        summary: []const u8,
+        expanded: []const u8,
+        open: bool,
+    ) void {
         const item: transcripts.ToolResult = .{
             .id = testing.allocator.dupe(u8, "call") catch unreachable,
             .name = testing.allocator.dupe(u8, name) catch unreachable,
@@ -724,6 +732,35 @@ test "an expanded tool shows every line of its output" {
         }
     }
     try testing.expectEqual(@as(usize, 5), seen);
+}
+
+test "an open call shows its expanded call above its output, also while it runs" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    for ([_]transcripts.State{ .running, .ok }) |state| {
+        var draw_state: Draw = undefined;
+        try draw_state.init(20, 40);
+        defer draw_state.deinit();
+        draw_state.tool("bash", "Count to two", state, "", "1\n2", true);
+        const items = draw_state.transcript.items.items;
+        items[items.len - 1].tool.call_expanded = try content.Block.init(testing.allocator, &.{.{ .text = "seq 2" }});
+
+        try draw_state.redraw();
+
+        var rows: std.ArrayList([]const u8) = .empty;
+        var row: u16 = 0;
+        while (row < 20) : (row += 1) {
+            const line = std.mem.trim(u8, try draw_state.fixture.row(row, arena), " ");
+            if (line.len > 0) try rows.append(arena, line);
+        }
+        const all = try std.mem.join(arena, "\n", rows.items);
+        const command = std.mem.indexOf(u8, all, "seq 2") orelse return error.TestExpectedCommand;
+        const output = std.mem.indexOf(u8, all, "\u{2502} 1") orelse return error.TestExpectedOutput;
+        try testing.expect(command < output);
+        try testing.expect(std.mem.indexOf(u8, all, "Count to two") != null);
+    }
 }
 
 test "a notice stays on one line and ends in an ellipsis" {

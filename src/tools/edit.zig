@@ -210,12 +210,16 @@ test "edit and write name the path they cannot open" {
 
 /// The edited path and how many edits it makes.
 /// The path of the file.
-pub fn renderCall(arena: std.mem.Allocator, render: tools.Render, args: Args) std.mem.Allocator.Error!tools.content.Content {
-    return tools.content.text(arena, render.path(args.path.value));
+pub fn renderCall(
+    arena: std.mem.Allocator,
+    ctx: tools.RenderContext,
+    args: Args,
+) std.mem.Allocator.Error!tools.content.Content {
+    return tools.content.text(arena, ctx.path(args.path.value));
 }
 
 /// How many edits, and once expanded each edit as numbered removed and added lines.
-pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!tools.Rendered {
+pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!tools.RenderedResult {
     var spans: std.ArrayList(tools.content.Span) = .empty;
     for (output.hunks) |hunk| {
         if (spans.items.len > 0) {

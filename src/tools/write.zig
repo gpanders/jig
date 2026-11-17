@@ -68,12 +68,12 @@ test "write creates parent directories, follows a symlinked parent, overwrites, 
 }
 
 /// The path being written.
-pub fn renderCall(arena: std.mem.Allocator, render: tools.Render, args: Args) std.mem.Allocator.Error!tools.content.Content {
-    return tools.content.text(arena, render.path(args.path.value));
+pub fn renderCall(arena: std.mem.Allocator, ctx: tools.RenderContext, args: Args) std.mem.Allocator.Error!tools.content.Content {
+    return tools.content.text(arena, ctx.path(args.path.value));
 }
 
 /// How many bytes were written, and the text the model sees once expanded.
-pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!tools.Rendered {
+pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!tools.RenderedResult {
     return .{
         .summary = try tools.content.role(arena, try std.fmt.allocPrint(arena, "{d} byte{s}", .{ output.bytes, if (output.bytes == 1) "" else "s" }), .muted),
         .expanded = try tools.content.text(arena, output.text),

@@ -937,7 +937,7 @@ const ToolRun = struct {
     arena: Allocator,
     args_json: []const u8,
     text: []const u8 = "",
-    shown: ?tools.Rendered = null,
+    shown: ?tools.RenderedResult = null,
     /// A failure that is not a Lua error.
     problem: ?[]const u8 = null,
 
@@ -1035,10 +1035,11 @@ fn runPrevious(state_or_null: ?State) callconv(.c) c_int {
 
 const CallShow = struct {
     lua_tool: *const LuaTool,
-    render: tools.Render,
+    ctx: tools.RenderContext,
     arena: Allocator,
     args_json: []const u8,
     text: ?[]const u8 = null,
+    expanded: ?[]const u8 = null,
 
     fn body(vm: *lua.Vm, self: *CallShow) void {
         const state = vm.state;
@@ -1046,18 +1047,24 @@ const CallShow = struct {
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.lua_tool.render_call.?);
         lua.pushJson(state, args);
         c.lua_createtable(state, 0, 1);
-        lua.pushString(state, self.render.cwd);
+        lua.pushString(state, self.ctx.cwd);
         c.lua_setfield(state, -2, "cwd");
-        c.lua_callk(state, 2, 1, 0, null);
-        const text = lua.string(state, -1) orelse return;
+        c.lua_callk(state, 2, 2, 0, null);
+        const text = lua.string(state, -2) orelse return;
         self.text = self.arena.dupe(u8, text) catch null;
+        if (lua.string(state, -1)) |expanded| self.expanded = self.arena.dupe(u8, expanded) catch null;
     }
 };
 
-fn showCall(self: *const tools.Tool, render: tools.Render, arena: Allocator, args_json: []const u8) Allocator.Error!tools.content.Content {
+fn showCall(
+    self: *const tools.Tool,
+    ctx: tools.RenderContext,
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!tools.RenderedCall {
     const lua_tool: *const LuaTool = @ptrCast(@alignCast(self.ctx.?));
     const host = lua_tool.host;
-    var show: CallShow = .{ .lua_tool = lua_tool, .render = render, .arena = arena, .args_json = args_json };
+    var show: CallShow = .{ .lua_tool = lua_tool, .ctx = ctx, .arena = arena, .args_json = args_json };
     // A call shows from more than one task, and none of them waits for a tool that runs.
     if (host.lock.tryLock()) {
         defer host.lock.unlock(host.io);
@@ -1066,7 +1073,10 @@ fn showCall(self: *const tools.Tool, render: tools.Render, arena: Allocator, arg
         host.vm.protect(CallShow, CallShow.body, &show) catch {};
         c.lua_settop(host.vm.state, 0);
     }
-    return tools.content.text(arena, show.text orelse args_json);
+    return .{
+        .summary = try tools.content.text(arena, show.text orelse args_json),
+        .expanded = if (show.expanded) |expanded| try tools.content.text(arena, expanded) else &.{},
+    };
 }
 
 const usage_fields = .{ "input", "output", "cache_read", "cache_write" };
@@ -2744,7 +2754,7 @@ test "a Lua tool that replaces read runs in its stead and can run the tool it re
     try testing.expectEqual(0, c.lua_gettop(t.host.vm.state));
 }
 
-test "render_call and render_result set what a UI shows, and a tool without them shows its raw arguments and text" {
+test "render_call and render_result set what a UI shows collapsed and open, and a tool without them shows its raw arguments and text" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -2756,6 +2766,7 @@ test "render_call and render_result set what a UI shows, and a tool without them
         \\  render_result = function(text) return "2 lines", "all: " .. text end,
         \\}
         \\jig.tool { name = "plain", execute = function() return "a\nb" end }
+        \\jig.tool { name = "both", execute = function() return "" end, render_call = function(args) return "a query", "SELECT " .. args.q end }
         \\jig.tool { name = "short", execute = function() return "x" end, render_result = function(text) return "1 line" end }
         \\jig.tool { name = "broken", execute = function() return "ok" end, render_call = function() error("no") end, render_result = function() error("no") end }
     );
@@ -2763,9 +2774,13 @@ test "render_call and render_result set what a UI shows, and a tool without them
     const arena = t.dir.arena();
     const shown = try made.renderCall(arena, .{ .cwd = "/work" }, "fetch", "{\"url\":\"https://example.com\"}");
     try testing.expectEqual(0, t.host.notices.items.len);
-    try testing.expectEqualStrings("https://example.com from /work", shown[0].text);
-    try testing.expectEqualStrings("{}", (try made.renderCall(arena, .{}, "plain", "{}"))[0].text);
-    try testing.expectEqualStrings("{\"a\":1}", (try made.renderCall(arena, .{}, "broken", "{\"a\":1}"))[0].text);
+    try testing.expectEqualStrings("https://example.com from /work", shown.summary[0].text);
+    try testing.expectEqual(@as(usize, 0), shown.expanded.len);
+    try testing.expectEqualStrings("{}", (try made.renderCall(arena, .{}, "plain", "{}")).summary[0].text);
+    const both = try made.renderCall(arena, .{}, "both", "{\"q\":\"1\"}");
+    try testing.expectEqualStrings("a query", both.summary[0].text);
+    try testing.expectEqualStrings("SELECT 1", both.expanded[0].text);
+    try testing.expectEqualStrings("{\"a\":1}", (try made.renderCall(arena, .{}, "broken", "{\"a\":1}")).summary[0].text);
 
     const result = t.call("fetch", "{}");
     try testing.expectEqualStrings("line 1\nline 2", result.text);
@@ -2783,7 +2798,7 @@ test "render_call and render_result set what a UI shows, and a tool without them
 
     // While a tool runs, a call shows without a wait, as its name and arguments.
     t.host.lock.lockUncancelable(testing.io);
-    try testing.expectEqualStrings("{\"url\":\"u\"}", (try made.renderCall(arena, .{}, "fetch", "{\"url\":\"u\"}"))[0].text);
+    try testing.expectEqualStrings("{\"url\":\"u\"}", (try made.renderCall(arena, .{}, "fetch", "{\"url\":\"u\"}")).summary[0].text);
     t.host.lock.unlock(testing.io);
 }
 
@@ -3323,7 +3338,7 @@ test "the examples load, and their tools and hooks do what they show" {
     const listed = t.call("todo", "{\"action\":\"list\"}");
     try testing.expectEqualStrings("[x] 1 write the docs\n[ ] 2 ship it", listed.text);
     try testing.expectEqualStrings("1 open", listed.summary[0].text);
-    try testing.expectEqualStrings("add: ship it", (try made.renderCall(arena, .{}, "todo", "{\"action\":\"add\",\"text\":\"ship it\"}"))[0].text);
+    try testing.expectEqualStrings("add: ship it", (try made.renderCall(arena, .{}, "todo", "{\"action\":\"add\",\"text\":\"ship it\"}")).summary[0].text);
     try testing.expect(t.call("todo", "{\"action\":\"done\",\"id\":9}").is_error);
 
     // A tool that takes the place of bash and runs the built-in one.
