@@ -138,6 +138,11 @@ fn closeOverlayOf(ctx: *anyopaque, id: u32) void {
     core.closeOverlay(id);
 }
 
+fn confirmFor(ctx: *anyopaque, question: []const u8) bool {
+    const core: *agent.Agent = @ptrCast(@alignCast(ctx));
+    return core.confirm(question);
+}
+
 fn actionsOf(ctx: *anyopaque, arena: std.mem.Allocator) std.mem.Allocator.Error![]const widgets.Hint {
     const core: *agent.Agent = @ptrCast(@alignCast(ctx));
     return core.actionList(arena);
@@ -534,6 +539,7 @@ pub fn main(init: std.process.Init) !void {
         .exe = exe,
         .environ = init.environ_map,
         .specs = if (settings.sandbox) |spec| try arena.dupe(sandbox.Spec, &.{spec}) else &.{},
+        .judge = if (host) |found| found.judge() else null,
     }, &notices, &shim_set);
     const context_files = try context.find(io, arena, config_dir, cwd, settings.context);
     const found_skills = try skills.find(io, arena, try skills.expand(arena, init.environ_map, cwd, settings.skills));
@@ -589,7 +595,7 @@ pub fn main(init: std.process.Init) !void {
         .registry = &registry,
         .host = host,
         .bindings = &bindings,
-        .checker = if (shim_set) |set| .{ .ctx = set.decider.ctx, .check = shims.Policies.check } else null,
+        .policies = if (shim_set) |set| @ptrCast(@alignCast(set.decider.ctx)) else null,
         .notices = notices.items,
         .cwd = cwd,
         .sandbox = if (limits) |*found| found else null,
@@ -610,6 +616,8 @@ const SandboxInputs = struct {
     environ: *const std.process.Environ.Map,
     /// What `init.lua` asked for. None means no sandbox.
     specs: []const sandbox.Spec,
+    /// Runs the entries of the commands that are functions.
+    judge: ?shims.Judge = null,
 };
 
 /// The limits of the agent, from `init.lua` alone, or null when it set none.
@@ -664,6 +672,7 @@ fn sandboxFor(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, inpu
             .bin = try std.fs.path.join(arena, &.{ dir, "bin" }),
             .env = inputs.environ,
             .base_policy = base_policy,
+            .judge = inputs.judge,
         };
         if (shims.Shims.create(gpa, io, dir, inputs.exe, names.items, policies.decider())) |set| {
             shim_set.* = set;
@@ -722,8 +731,8 @@ const Core = struct {
     /// The Lua of the user, when there is an `init.lua`.
     host: ?*extension.Host,
     bindings: *actions.Bindings,
-    /// Answers `sandbox_check`, when commands have rules of their own.
-    checker: ?agent.Agent.Checker = null,
+    /// What the commands with rules of their own get, when there are any.
+    policies: ?*shims.Policies = null,
     notices: []const protocol.core.Notice,
     cwd: []const u8,
     sandbox: ?*const sandbox.Sandbox = null,
@@ -764,9 +773,11 @@ fn runCore(init: std.process.Init, options: Core) !void {
         .widgets = if (options.host) |host| host.widgetSource() else .builtin,
         .bindings = options.bindings,
         .caller = if (options.host) |host| host.caller() else null,
-        .checker = options.checker,
+        .checker = if (options.policies) |policies| .{ .ctx = policies, .check = shims.Policies.check } else null,
     });
     defer core.deinit();
+    // Before the core starts, since only a run starts commands.
+    if (options.policies) |policies| policies.asker = .{ .ctx = core, .ask = confirmFor };
     if (options.host) |host| {
         host.sink = core.notifier();
         host.abort = &core.abort;

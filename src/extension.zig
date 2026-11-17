@@ -10,6 +10,7 @@ const protocol = @import("protocol.zig");
 const provider = @import("provider.zig");
 const registry = @import("registry.zig");
 const sandbox = @import("sandbox.zig");
+const shims = @import("shims.zig");
 const tools = @import("tools.zig");
 const widgets = @import("ui/widgets.zig");
 const overlays = @import("ui/overlay.zig");
@@ -116,6 +117,11 @@ pub const Host = struct {
     running: ?*const Running = null,
     /// A Lua tool runs the tool that it replaced, so the task has the lock.
     nested: bool = false,
+    /// The task in the VM waits for a tool that is not Lua, so short calls of
+    /// other tasks may run in the VM. `lend_lock` guards it, and such a call
+    /// holds `lend_lock` while it runs.
+    lent: bool = false,
+    lend_lock: Io.Mutex = .init,
     /// Code that shows a call can run on the task that sends to the UI,
     /// which must not wait on itself. So `jig.notify` does nothing there.
     showing: bool = false,
@@ -489,29 +495,7 @@ pub const Host = struct {
                 lua.raise(state, "jig.sandbox.commands: {s} is not the name of a command", .{name});
             }
             const who = std.fmt.allocPrint(arena, "jig.sandbox.commands.{s}", .{name}) catch outOfMemory(state);
-            const decision: sandbox.Decision = switch (c.lua_type(state, -1)) {
-                c.LUA_TSTRING => decision: {
-                    const word = lua.string(state, -1).?;
-                    if (std.mem.eql(u8, word, "deny")) break :decision .{ .deny = std.fmt.allocPrint(arena, "the sandbox does not run {s}", .{name}) catch outOfMemory(state) };
-                    lua.raise(state, "{s} must be a table of rules, \"deny\" or {{ \"deny\", reason }}", .{who});
-                },
-                c.LUA_TTABLE => decision: {
-                    if (c.lua_rawgeti(state, -1, 1) == c.LUA_TSTRING and std.mem.eql(u8, lua.string(state, -1).?, "deny")) {
-                        c.lua_settop(state, -2);
-                        const reason = if (c.lua_rawgeti(state, -1, 2) == c.LUA_TSTRING)
-                            arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state)
-                        else
-                            lua.raise(state, "{s}: a deny needs a reason after it", .{who});
-                        c.lua_settop(state, -2);
-                        break :decision .{ .deny = reason };
-                    }
-                    c.lua_settop(state, -2);
-                    if (c.lua_getfield(state, -1, "commands") != c.LUA_TNIL) lua.raise(state, "{s}: a command has no commands of its own", .{who});
-                    c.lua_settop(state, -2);
-                    break :decision .{ .rules = readAt(state, arena, c.lua_absindex(state, -1), sandbox.Spec, who) };
-                },
-                else => lua.raise(state, "{s} must be a table of rules, \"deny\" or {{ \"deny\", reason }}", .{who}),
-            };
+            const decision = readDecision(state, arena, c.lua_gettop(state), name, who, true);
             commands.append(arena, .{ .name = name, .decision = decision }) catch outOfMemory(state);
         }
         std.mem.sort(sandbox.Command, commands.items, {}, struct {
@@ -520,6 +504,49 @@ pub const Host = struct {
             }
         }.lessThan);
         return commands.items;
+    }
+
+    /// The decision for the command `name` at `index`, which a function of
+    /// the sandbox returned when `entry` is false.
+    fn readDecision(state: State, arena: Allocator, index: c_int, name: []const u8, who: []const u8, entry: bool) sandbox.Decision {
+        switch (c.lua_type(state, index)) {
+            c.LUA_TNIL => if (!entry) return .{ .rules = .{} },
+            c.LUA_TSTRING => {
+                const word = lua.string(state, index).?;
+                if (std.mem.eql(u8, word, "deny")) return .{ .deny = std.fmt.allocPrint(arena, "the sandbox does not run {s}", .{name}) catch outOfMemory(state) };
+                if (std.mem.eql(u8, word, "ask")) return .{ .ask = .{} };
+            },
+            c.LUA_TFUNCTION => if (entry) {
+                c.lua_pushvalue(state, index);
+                return .{ .function = @intCast(c.luaL_ref(state, c.LUA_REGISTRYINDEX)) };
+            },
+            c.LUA_TTABLE => {
+                const first = if (c.lua_rawgeti(state, index, 1) == c.LUA_TSTRING) lua.string(state, -1).? else "";
+                c.lua_settop(state, -2);
+                if (std.mem.eql(u8, first, "deny")) {
+                    if (c.lua_rawgeti(state, index, 2) != c.LUA_TSTRING) lua.raise(state, "{s}: a deny needs a reason after it", .{who});
+                    defer c.lua_settop(state, -2);
+                    return .{ .deny = arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state) };
+                }
+                if (std.mem.eql(u8, first, "ask")) {
+                    defer c.lua_settop(state, -2);
+                    return switch (c.lua_rawgeti(state, index, 2)) {
+                        c.LUA_TNIL => .{ .ask = .{} },
+                        c.LUA_TTABLE => .{ .ask = readRules(state, arena, c.lua_gettop(state), who) },
+                        else => lua.raise(state, "{s}: an ask takes a table of rules after it", .{who}),
+                    };
+                }
+                return .{ .rules = readRules(state, arena, index, who) };
+            },
+            else => {},
+        }
+        lua.raise(state, "{s} must be a table of rules, \"deny\", {{ \"deny\", reason }}, \"ask\", {{ \"ask\", rules }} or a function", .{who});
+    }
+
+    fn readRules(state: State, arena: Allocator, index: c_int, who: []const u8) sandbox.Spec {
+        if (c.lua_getfield(state, index, "commands") != c.LUA_TNIL) lua.raise(state, "{s}: a command has no commands of its own", .{who});
+        c.lua_settop(state, -2);
+        return readAt(state, arena, index, sandbox.Spec, who);
     }
 
     /// The table of providers at `index`, in no order.
@@ -818,6 +845,58 @@ pub const Host = struct {
         try self.notices.append(arena, .{ .level = level, .text = try std.fmt.allocPrint(arena, format, args) });
     }
 
+    /// Runs the entries of `jig.sandbox.commands` that are functions, from
+    /// any task.
+    pub fn judge(self: *Host) shims.Judge {
+        return .{ .ctx = self, .decide = judgeRun };
+    }
+
+    fn judgeRun(ctx: *anyopaque, arena: Allocator, function: u32, check: shims.Check, wait: bool) Allocator.Error!?sandbox.Decision {
+        const self: *Host = @ptrCast(@alignCast(ctx));
+        const borrowed = self.borrow(wait) orelse return null;
+        defer self.giveBack(borrowed);
+        const state = self.vm.state;
+        const top = c.lua_gettop(state);
+        defer c.lua_settop(state, top);
+        var run: SandboxRun = .{ .arena = arena, .function = function, .check = check };
+        self.vm.protect(SandboxRun, SandboxRun.body, &run) catch {
+            const message = self.vm.takeMessage();
+            self.tell(.err, message);
+            return .{ .deny = try arena.dupe(u8, message) };
+        };
+        return run.decision;
+    }
+
+    const Borrowed = enum { lock, lent };
+
+    /// Takes the VM for a short call: when no task is in it, or when the task
+    /// in it lent it. Null when `wait` is false and the VM is busy.
+    fn borrow(self: *Host, wait: bool) ?Borrowed {
+        while (true) {
+            if (self.lock.tryLock()) return .lock;
+            self.lend_lock.lockUncancelable(self.io);
+            if (self.lent) return .lent;
+            self.lend_lock.unlock(self.io);
+            if (!wait) return null;
+            Io.sleep(self.io, .fromMilliseconds(5), .awake) catch {};
+        }
+    }
+
+    fn giveBack(self: *Host, borrowed: Borrowed) void {
+        switch (borrowed) {
+            .lock => self.lock.unlock(self.io),
+            .lent => self.lend_lock.unlock(self.io),
+        }
+    }
+
+    /// Lends the VM while the task in it waits outside of it, or takes it
+    /// back, waiting for a call that runs in it.
+    fn lend(self: *Host, lending: bool) void {
+        self.lend_lock.lockUncancelable(self.io);
+        defer self.lend_lock.unlock(self.io);
+        self.lent = lending;
+    }
+
     fn enter(self: *Host, abort: ?*const Abort) void {
         self.lock.lockUncancelable(self.io);
         _ = self.scratch.reset(.retain_capacity);
@@ -1024,7 +1103,11 @@ fn runPrevious(state_or_null: ?State) callconv(.c) c_int {
     const args = encode(state, running.arena, 1, "previous.execute");
 
     host.nested = true;
+    // A tool that is not Lua stays out of the VM while it runs.
+    const lends = previous.execute != runTool;
+    if (lends) host.lend(true);
     const result = previous.execute(previous, running.ctx, running.arena, args);
+    if (lends) host.lend(false);
     host.nested = false;
     lua.pushString(state, result.text);
     if (result.is_error) {
@@ -1032,6 +1115,35 @@ fn runPrevious(state_or_null: ?State) callconv(.c) c_int {
     }
     return 1;
 }
+
+/// Runs an entry of `jig.sandbox.commands` that is a function, with the run
+/// as `{ args, cwd }`.
+const SandboxRun = struct {
+    arena: Allocator,
+    function: u32,
+    check: shims.Check,
+    decision: sandbox.Decision = undefined,
+
+    fn body(vm: *lua.Vm, self: *SandboxRun) void {
+        const state = vm.state;
+        const who = std.fmt.allocPrint(self.arena, "jig.sandbox.commands.{s}", .{self.check.command}) catch outOfMemory(state);
+        _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
+        c.lua_createtable(state, 0, 2);
+        c.lua_createtable(state, @intCast(self.check.args.len), 0);
+        for (self.check.args, 1..) |arg, index| {
+            lua.pushString(state, arg);
+            c.lua_rawseti(state, -2, @intCast(index));
+        }
+        c.lua_setfield(state, -2, "args");
+        lua.pushString(state, self.check.cwd);
+        c.lua_setfield(state, -2, "cwd");
+        if (c.lua_pcallk(state, 1, 1, 0, 0, null) != c.LUA_OK) {
+            lua.raise(state, "{s}: {s}", .{ who, lua.string(state, -1) orelse "an error that is no text" });
+        }
+        const returned = std.fmt.allocPrint(self.arena, "{s}()", .{who}) catch outOfMemory(state);
+        self.decision = Host.readDecision(state, self.arena, c.lua_gettop(state), self.check.command, returned, false);
+    }
+};
 
 const CallShow = struct {
     lua_tool: *const LuaTool,
@@ -3195,13 +3307,110 @@ test "jig.sandbox.commands gives each command its rules or a deny with a reason,
     try testing.expectEqualStrings("use the timeout of bash", commands[2].decision.deny);
 }
 
+test "a command of the sandbox can ask the user, with or without rules of its own, or be a function" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.loadClean(
+        \\jig.sandbox = {
+        \\  commands = {
+        \\    gh = "ask",
+        \\    git = { "ask", { env = { allow = { "GIT_EDITOR" } } } },
+        \\    jj = function(run) return "deny" end,
+        \\  },
+        \\}
+    );
+    const commands = (try t.host.readSettings(t.dir.arena(), .{})).sandbox.?.commands;
+    try testing.expectEqual(@as(usize, 3), commands.len);
+    try testing.expectEqual(@as(usize, 0), commands[0].decision.ask.env.allow.len);
+    try testing.expectEqualStrings("GIT_EDITOR", commands[1].decision.ask.env.allow[0]);
+    try testing.expect(commands[2].decision == .function);
+}
+
+test "a function of the sandbox decides each run from its arguments and directory" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.loadClean(
+        \\jig.sandbox = {
+        \\  commands = {
+        \\    jj = function(run)
+        \\      if run.cwd == "/elsewhere" then return { "deny", "not here" } end
+        \\      if run.args[1] == "git" and run.args[2] == "push" then return { "ask", { write = { allow = { "/w/.jj" } } } } end
+        \\      if run.args[1] == "log" then return nil end
+        \\      if run.args[1] == "bad" then return 3 end
+        \\      if run.args[1] == "fail" then error("broken") end
+        \\      if run.args[1] == "again" then return function() end end
+        \\      return { write = { allow = { "/w/.jj" } } }
+        \\    end,
+        \\  },
+        \\}
+    );
+    const commands = (try t.host.readSettings(t.dir.arena(), .{})).sandbox.?.commands;
+    const function = commands[0].decision.function;
+    const judge = t.host.judge();
+    const arena = t.dir.arena();
+    const decide = struct {
+        fn decide(j: @import("shims.zig").Judge, a: Allocator, f: u32, args: []const []const u8, cwd: []const u8) !sandbox.Decision {
+            return (try j.decide(j.ctx, a, f, .{ .command = "jj", .args = args, .cwd = cwd }, true)).?;
+        }
+    }.decide;
+
+    try testing.expectEqualStrings("/w/.jj", (try decide(judge, arena, function, &.{"new"}, "/w")).rules.write.allow[0]);
+    try testing.expectEqualStrings("/w/.jj", (try decide(judge, arena, function, &.{ "git", "push" }, "/w")).ask.write.allow[0]);
+    try testing.expectEqual(@as(usize, 0), (try decide(judge, arena, function, &.{"log"}, "/w")).rules.write.allow.len);
+    try testing.expectEqualStrings("not here", (try decide(judge, arena, function, &.{"new"}, "/elsewhere")).deny);
+    try testing.expectEqual(0, c.lua_gettop(t.host.vm.state));
+
+    const before = t.host.notices.items.len;
+    for ([_][]const u8{ "bad", "fail", "again" }) |arg| {
+        const reason = (try decide(judge, arena, function, &.{arg}, "/w")).deny;
+        try testing.expect(std.mem.startsWith(u8, reason, "jig.sandbox.commands.jj"));
+    }
+    // The user hears of each mistake too, not only the model.
+    try testing.expectEqual(before + 3, t.host.notices.items.len);
+    try testing.expect(std.mem.indexOf(u8, t.lastNotice(), "must be") != null);
+
+    // A query does not wait while the config is busy.
+    t.host.lock.lockUncancelable(testing.io);
+    try testing.expectEqual(null, try judge.decide(judge.ctx, arena, function, .{ .command = "jj" }, false));
+    t.host.lock.unlock(testing.io);
+}
+
+test "a function of the sandbox decides while a Lua tool runs the tool that it replaced" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    // As bash does when a command of the sandbox runs: it waits for the decision.
+    const Inner = struct {
+        var host: *Host = undefined;
+        var function: u32 = 0;
+        fn execute(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+            const judge = host.judge();
+            const decision = (judge.decide(judge.ctx, arena, function, .{ .command = "jj", .args = &.{"log"} }, true) catch null) orelse
+                return tools.plainResult(arena, "no decision", true);
+            return tools.plainResult(arena, decision.deny, false);
+        }
+    };
+    Inner.host = t.host;
+    try t.builder.register(.{ .name = "inner", .description = "", .parameters_json = "{}", .execute = Inner.execute });
+    try t.loadClean(
+        \\jig.sandbox = { commands = { jj = function(run) return { "deny", "no " .. run.args[1] } end } }
+        \\jig.tool { name = "inner", execute = function(args, ctx) return "[" .. ctx.previous.execute(args) .. "]" end }
+    );
+    Inner.function = (try t.host.readSettings(t.dir.arena(), .{})).sandbox.?.commands[0].decision.function;
+    try testing.expectEqualStrings("[no log]", t.call("inner", "{}").text);
+}
+
 test "a command of the sandbox that jig cannot read gives a notice, and the sandbox has no rules" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
     const wrong = [_]struct { []const u8, []const u8 }{
-        .{ "jig.sandbox = { commands = { jj = 3 } }", "jig.sandbox.commands.jj must be a table of rules, \"deny\" or { \"deny\", reason }" },
-        .{ "jig.sandbox = { commands = { jj = \"host\" } }", "jig.sandbox.commands.jj must be a table of rules, \"deny\" or { \"deny\", reason }" },
+        .{ "jig.sandbox = { commands = { jj = 3 } }", "jig.sandbox.commands.jj must be a table of rules, \"deny\", { \"deny\", reason }, \"ask\", { \"ask\", rules } or a function" },
+        .{ "jig.sandbox = { commands = { jj = \"host\" } }", "jig.sandbox.commands.jj must be a table of rules, \"deny\", { \"deny\", reason }, \"ask\", { \"ask\", rules } or a function" },
+        .{ "jig.sandbox = { commands = { jj = { \"ask\", 3 } } }", "jig.sandbox.commands.jj: an ask takes a table of rules after it" },
+        .{ "jig.sandbox = { commands = { jj = { \"ask\", { commands = {} } } } }", "jig.sandbox.commands.jj: a command has no commands of its own" },
         .{ "jig.sandbox = { commands = { jj = { \"deny\" } } }", "jig.sandbox.commands.jj: a deny needs a reason after it" },
         .{ "jig.sandbox = { commands = { [\"/bin/jj\"] = \"deny\" } }", "jig.sandbox.commands: /bin/jj is not the name of a command" },
         .{ "jig.sandbox = { commands = \"jj\" }", "jig.sandbox.commands must be a table of commands by name" },

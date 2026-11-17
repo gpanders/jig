@@ -109,7 +109,14 @@ function jig.notify(text, level) end
 ---@field write? jig.SandboxPaths
 ---@field network? "open"|"none"
 ---@field env? { allow?: string[] } With the sandbox on, the names of the only variables that commands get, with `*`, besides PATH, HOME, TMPDIR and the locale (LANG and the POSIX LC_ variables), which they always get.
----@field commands? table<string, jig.Sandbox|"deny"|{ [1]: "deny", [2]: string }> Rules of single commands, by name: rules that join the base (of two equally long rules, the command's wins), or "deny" with a reason for the model.
+---@field commands? table<string, jig.SandboxDecision|fun(run: { args: string[], cwd: string }): jig.SandboxDecision?> Rules of single commands, by name. A function decides each time the command starts, from its arguments and directory, and nil means the base.
+
+---@alias jig.SandboxDecision
+---| jig.Sandbox # Rules that join the base. Of two equally long rules, the command's wins.
+---| "deny" # The command does not run.
+---| { [1]: "deny", [2]: string } # The command does not run, and the model gets the reason.
+---| "ask" # The command runs with the base when the user allows it.
+---| { [1]: "ask", [2]: jig.Sandbox } # The command runs with these rules when the user allows it.
 
 -- Settings that are data. jig sets them to the defaults before init.lua
 -- runs and reads them after, so plain Lua changes them.

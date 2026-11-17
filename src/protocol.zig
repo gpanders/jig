@@ -145,7 +145,9 @@ pub const core = struct {
         /// `NAME=value`: the variables that the command gets besides the caller's.
         env: []const []const u8 = &.{},
 
-        pub const Verdict = enum { allow, deny };
+        /// `ask`: the command runs as `path`, `profile` and `env` say only
+        /// when the user allows it.
+        pub const Verdict = enum { allow, deny, ask };
 
         pub fn deinit(self: Checked, gpa: std.mem.Allocator) void {
             gpa.free(self.path);

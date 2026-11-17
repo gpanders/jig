@@ -54,6 +54,11 @@ pub const Decision = union(enum) {
     rules: Spec,
     /// Does not run, and the reason goes to the caller.
     deny: []const u8,
+    /// Runs with these rules joined in when the user allows it.
+    ask: Spec,
+    /// The config decides at each run. The number names the decision to
+    /// whoever reads the config.
+    function: u32,
 };
 
 /// Where the relative and the `~` patterns start.

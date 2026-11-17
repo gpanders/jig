@@ -40,6 +40,27 @@ jig.sandbox = {
 - A command with its own rules runs through a copy of jig placed first on `PATH`. A call by full path, such as `/usr/bin/curl`, skips it.
 - When the sandbox could write a command's program, the command gets no rules of its own, and jig says so.
 
+## Ask, or decide each run
+
+```lua
+local jj = { write = { allow = { "~/**/.jj" } } }
+
+jig.sandbox = {
+  write = { allow = { "." }, deny = { "~/**/.jj" } },
+  commands = {
+    gh = "ask",
+    jj = function(run)
+      if run.args[1] == "git" and run.args[2] == "push" then return { "ask", jj } end
+      return jj
+    end,
+  },
+}
+```
+
+- `"ask"` shows a dialog each time the command starts, and the command waits for the answer. A yes runs it with the base, and `{ "ask", rules }` runs it with the rules. A no, or no UI to ask, denies it.
+- A function gets `run.args` (the arguments after the name) and `run.cwd`, and returns what an entry can be. `nil` means the base. An error denies the command, and you see the error.
+- jig calls the function each time the command starts, also when a script or `xargs` starts it. So it sees the real arguments.
+
 Allowing writes to `jig.paths.config` or `jig.paths.program` lets the agent change code that runs outside the sandbox the next time jig restarts. Do it when you want jig to change itself, and read the change before you restart.
 
 `examples/lua/sandbox.lua` is a fuller policy to start from.

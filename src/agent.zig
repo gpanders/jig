@@ -115,6 +115,9 @@ pub const Agent = struct {
     paint_queued: std.atomic.Value(bool) = .init(false),
     helper_task: ?std.Io.Future(void) = null,
     next_overlay: std.atomic.Value(u32) = .init(1),
+    /// The dialogs of `confirm` by id, and their answer once the user gave it.
+    confirms: std.AutoHashMapUnmanaged(u32, ?bool) = .empty,
+    confirms_lock: std.Io.Mutex = .init,
     runner_task: ?std.Io.Future(void) = null,
     owner_task: ?std.Io.Future(void) = null,
     forwarder_task: ?std.Io.Future(void) = null,
@@ -199,11 +202,13 @@ pub const Agent = struct {
         checker: ?Checker = null,
     };
 
-    /// Decides whether a command that has its own rules in the sandbox runs,
-    /// and how. Callable from any task. The result is in `gpa`.
+    /// Says whether a command that has its own rules in the sandbox would run,
+    /// and how. Callable from any task, and it waits for nothing: a command
+    /// that the user must allow answers `ask`, and `Busy` means that the
+    /// config could not decide now. The result is in `gpa`.
     pub const Checker = struct {
         ctx: *anyopaque,
-        check: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, request: protocol.ui.SandboxCheck) std.mem.Allocator.Error!protocol.core.Checked,
+        check: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, request: protocol.ui.SandboxCheck) error{ OutOfMemory, Busy }!protocol.core.Checked,
     };
 
     /// How the program of the core takes the place of the core. `run` gets
@@ -466,6 +471,7 @@ pub const Agent = struct {
         self.gpa.free(self.providers);
         for (self.full_names) |name| self.gpa.free(name);
         self.gpa.free(self.full_names);
+        self.confirms.deinit(self.gpa);
         self.gpa.destroy(self);
     }
 
@@ -528,13 +534,64 @@ pub const Agent = struct {
     /// user does in it; without an attached UI, at once that it was
     /// cancelled.
     pub fn openOverlay(self: *Agent, overlay: overlays.Overlay, handler: OverlayHandler) std.mem.Allocator.Error!u32 {
+        const id = self.next_overlay.fetchAdd(1, .monotonic);
+        try self.openOverlayAs(id, overlay, handler);
+        return id;
+    }
+
+    fn openOverlayAs(self: *Agent, id: u32, overlay: overlays.Overlay, handler: OverlayHandler) std.mem.Allocator.Error!void {
         var copy = try overlay.dupe(self.gpa);
-        copy.id = self.next_overlay.fetchAdd(1, .monotonic);
+        copy.id = id;
         self.events.putOneUncancelable(self.io, .{ .overlay_open = .{ .overlay = copy, .handler = handler } }) catch {
             copy.deinit(self.gpa);
             return error.OutOfMemory;
         };
-        return copy.id;
+    }
+
+    /// Asks the user `question` in a dialog and waits for the answer, from
+    /// any task but those of the agent. False when the user says no, when no
+    /// UI shows the dialog, and when the run is interrupted.
+    pub fn confirm(self: *Agent, question: []const u8) bool {
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const nodes = overlays.confirmNodes(arena_state.allocator(), &.{.{ .text = question }}) catch return false;
+        const id = self.next_overlay.fetchAdd(1, .monotonic);
+        {
+            self.confirms_lock.lockUncancelable(self.io);
+            defer self.confirms_lock.unlock(self.io);
+            self.confirms.put(self.gpa, id, null) catch return false;
+        }
+        // The answer of a dialog that no one waits for any more is dropped.
+        defer {
+            self.confirms_lock.lockUncancelable(self.io);
+            defer self.confirms_lock.unlock(self.io);
+            _ = self.confirms.remove(id);
+        }
+        self.openOverlayAs(id, .{ .id = id, .nodes = nodes }, .{ .ctx = self, .deliver = confirmEvent }) catch return false;
+        while (true) {
+            {
+                self.confirms_lock.lockUncancelable(self.io);
+                defer self.confirms_lock.unlock(self.io);
+                if (self.confirms.get(id).?) |yes| return yes;
+            }
+            if (self.abort.isSet()) {
+                self.closeOverlay(id);
+                return false;
+            }
+            std.Io.sleep(self.io, .fromMilliseconds(10), .awake) catch {
+                self.closeOverlay(id);
+                return false;
+            };
+        }
+    }
+
+    fn confirmEvent(ctx: *anyopaque, event: overlays.Event) void {
+        const self: *Agent = @ptrCast(@alignCast(ctx));
+        const yes = event.kind == .submit and event.index == 0;
+        if (event.kind == .submit) self.closeOverlay(event.id);
+        self.confirms_lock.lockUncancelable(self.io);
+        defer self.confirms_lock.unlock(self.io);
+        if (self.confirms.getPtr(event.id)) |answer| answer.* = yes;
     }
 
     /// Gives the open overlay `id` the widgets of `overlay`, from any task.
@@ -2716,6 +2773,43 @@ test "an overlay fails closed: without a UI, with widgets that are no tree, and 
     try testing.expectEqual(alone, unseen.id);
     try testing.expectEqual(.cancel, unseen.kind);
     try testing.expectEqual(@as(usize, 1), harness.log.count(.overlay_open));
+}
+
+test "confirm waits for the answer of a dialog: yes is its first item, and another item, a cancel, an interrupt or no UI is a no" {
+    var harness: Harness = undefined;
+    try harness.init(&.{});
+    defer harness.deinit();
+    const Asking = struct {
+        fn run(agent: *Agent, answer: *?bool) void {
+            answer.* = agent.confirm("Run jj?");
+        }
+    };
+
+    const cases = [_]struct { ?u32, bool }{ .{ 0, true }, .{ 1, false }, .{ null, false } };
+    for (cases, 1..) |case, round| {
+        var answer: ?bool = null;
+        var task = try testing.io.concurrent(Asking.run, .{ harness.agent, &answer });
+        try harness.log.waitFor(.overlay_open, round);
+        const shown = harness.log.events.items[harness.log.events.items.len - 1].overlay_open;
+        try testing.expectEqualStrings("Run jj?", shown.nodes[2].text.text);
+        const event: overlays.Event = if (case[0]) |index| .{ .id = shown.id, .kind = .submit, .widget = 3, .index = index } else .{ .id = shown.id, .kind = .cancel };
+        try testing.expectEqual(.ok, try harness.ask(.{ .overlay_event = event }));
+        task.await(testing.io);
+        try testing.expectEqual(case[1], answer.?);
+    }
+    try testing.expectEqual(@as(usize, 2), harness.log.count(.overlay_close));
+
+    var answer: ?bool = null;
+    var task = try testing.io.concurrent(Asking.run, .{ harness.agent, &answer });
+    try harness.log.waitFor(.overlay_open, 4);
+    harness.agent.abort.set(testing.io);
+    task.await(testing.io);
+    try testing.expectEqual(false, answer.?);
+    try harness.log.waitFor(.overlay_close, 3);
+    harness.agent.abort.reset();
+
+    try harness.send(.{ .detach = harness.log.sink() });
+    try testing.expect(!harness.agent.confirm("Run jj?"));
 }
 
 test "pick_model opens a list of the models that can be selected, and picking one selects it" {

@@ -21,11 +21,29 @@ const socket_name = "core.sock";
 pub const Check = protocol.ui.SandboxCheck;
 pub const Checked = protocol.core.Checked;
 
+pub const Error = Allocator.Error || error{Busy};
+
 /// Decides what a command gets. Called from any task, once for each run.
 /// The answer is in `arena`.
 pub const Decider = struct {
     ctx: *anyopaque,
-    decide: *const fn (ctx: *anyopaque, arena: Allocator, check: Check) Allocator.Error!Checked,
+    decide: *const fn (ctx: *anyopaque, arena: Allocator, check: Check) Error!Checked,
+};
+
+/// Runs the entries of `jig.sandbox.commands` that are functions.
+pub const Judge = struct {
+    ctx: *anyopaque,
+    /// What the function `function` decides for `check`, in `arena`, and
+    /// never another function. With `wait` false, null when the config is
+    /// busy.
+    decide: *const fn (ctx: *anyopaque, arena: Allocator, function: u32, check: Check, wait: bool) Allocator.Error!?sandbox.Decision,
+};
+
+/// Asks the user whether a command may run, and waits for the answer.
+pub const Asker = struct {
+    ctx: *anyopaque,
+    /// True when the user allows it. A question that no one answers is a no.
+    ask: *const fn (ctx: *anyopaque, question: []const u8) bool,
 };
 
 /// The shims of one core, and the socket that answers them.
@@ -173,22 +191,31 @@ pub const Policies = struct {
     env: *const std.process.Environ.Map,
     /// The variables of the base, which every command gets already.
     base_policy: *const sandbox.Policy,
+    /// Runs the entries that are functions. Without one, such an entry denies.
+    judge: ?Judge = null,
+    /// Answers the entries that ask. Without one, such an entry denies.
+    asker: ?Asker = null,
+
+    /// `run`: the command is about to run, so a decision may wait for the
+    /// config and ask the user. `query`: it waits for nothing, and an entry
+    /// that asks answers `ask`.
+    pub const Mode = enum { run, query };
 
     pub fn decider(self: *Policies) Decider {
         return .{ .ctx = self, .decide = decide };
     }
 
-    fn decide(ctx: *anyopaque, arena: Allocator, request: Check) Allocator.Error!Checked {
+    fn decide(ctx: *anyopaque, arena: Allocator, request: Check) Error!Checked {
         const self: *Policies = @ptrCast(@alignCast(ctx));
-        return self.answer(arena, request);
+        return self.answer(arena, request, .run);
     }
 
-    /// The same answer, in `gpa`, for the core's own requests.
-    pub fn check(ctx: *anyopaque, gpa: Allocator, request: Check) Allocator.Error!Checked {
+    /// The answer of a query, in `gpa`, for the core's own requests.
+    pub fn check(ctx: *anyopaque, gpa: Allocator, request: Check) Error!Checked {
         const self: *Policies = @ptrCast(@alignCast(ctx));
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
-        const checked = try self.answer(arena_state.allocator(), request);
+        const checked = try self.answer(arena_state.allocator(), request, .query);
         const env = try gpa.alloc([]const u8, checked.env.len);
         var made: usize = 0;
         errdefer {
@@ -207,31 +234,84 @@ pub const Policies = struct {
     }
 
     /// What the command of `request` gets, in `arena`.
-    pub fn answer(self: *const Policies, arena: Allocator, request: Check) Allocator.Error!Checked {
+    pub fn answer(self: *const Policies, arena: Allocator, request: Check, mode: Mode) Error!Checked {
         const command = for (self.commands) |entry| {
             if (std.mem.eql(u8, entry.name, request.command)) break entry;
-        } else return .{ .verdict = .deny, .reason = try std.fmt.allocPrint(arena, "the sandbox has no entry for {s}", .{request.command}) };
-        if (command.decision == .deny) return .{ .verdict = .deny, .reason = command.decision.deny };
-        const path = try find(self.io, arena, self.env.get("PATH") orelse "", command.name, self.bin) orelse
-            return .{ .verdict = .deny, .reason = try std.fmt.allocPrint(arena, "{s}: command not found", .{command.name}) };
-        switch (command.decision) {
-            .deny => unreachable,
-            .rules => |rules| {
-                var problems: std.ArrayList([]const u8) = .empty;
-                var places = self.places;
-                places.sealed = try std.mem.concat(arena, []const u8, &.{ self.places.sealed, &.{self.root} });
-                var policy = try sandbox.buildFor(self.io, arena, self.base, rules, places, &problems);
-                policy.hidden_sockets = &.{self.root};
-                var env: std.ArrayList([]const u8) = .empty;
-                for (self.env.keys(), self.env.values()) |name, value| {
-                    if (!policy.passes(name) or self.base_policy.passes(name)) continue;
-                    try env.append(arena, try std.fmt.allocPrint(arena, "{s}={s}", .{ name, value }));
+        } else return denied(arena, "the sandbox has no entry for {s}", .{request.command});
+        const decision = switch (command.decision) {
+            .function => |function| decision: {
+                const judge = self.judge orelse return denied(arena, "nothing can decide for {s}", .{command.name});
+                break :decision try judge.decide(judge.ctx, arena, function, request, mode == .run) orelse return error.Busy;
+            },
+            else => command.decision,
+        };
+        switch (decision) {
+            .deny => |reason| return .{ .verdict = .deny, .reason = reason },
+            .function => return denied(arena, "the function for {s} answered with a function", .{command.name}),
+            .rules => |rules| return self.allowed(arena, command.name, rules),
+            .ask => |rules| {
+                var checked = try self.allowed(arena, command.name, rules);
+                if (checked.verdict == .deny) return checked;
+                if (mode == .query) {
+                    checked.verdict = .ask;
+                    return checked;
                 }
-                return .{ .verdict = .allow, .path = path, .profile = try policy.profile(arena), .env = env.items };
+                const line = try commandLine(arena, request);
+                const asker = self.asker orelse return denied(arena, "no one can allow {s}", .{line});
+                const here = std.mem.eql(u8, std.mem.trimEnd(u8, request.cwd, "/"), std.mem.trimEnd(u8, self.places.cwd, "/"));
+                const question = if (here)
+                    try std.fmt.allocPrint(arena, "Run {s}?", .{line})
+                else
+                    try std.fmt.allocPrint(arena, "Run {s} in {s}?", .{ line, request.cwd });
+                if (!asker.ask(asker.ctx, question)) return denied(arena, "the user did not allow {s}", .{line});
+                return checked;
             },
         }
     }
+
+    /// The command `name` with `rules` joined into the base.
+    fn allowed(self: *const Policies, arena: Allocator, name: []const u8, rules: sandbox.Spec) Allocator.Error!Checked {
+        const path = try find(self.io, arena, self.env.get("PATH") orelse "", name, self.bin) orelse
+            return denied(arena, "{s}: command not found", .{name});
+        var problems: std.ArrayList([]const u8) = .empty;
+        var places = self.places;
+        places.sealed = try std.mem.concat(arena, []const u8, &.{ self.places.sealed, &.{self.root} });
+        var policy = try sandbox.buildFor(self.io, arena, self.base, rules, places, &problems);
+        policy.hidden_sockets = &.{self.root};
+        var env: std.ArrayList([]const u8) = .empty;
+        for (self.env.keys(), self.env.values()) |variable, value| {
+            if (!policy.passes(variable) or self.base_policy.passes(variable)) continue;
+            try env.append(arena, try std.fmt.allocPrint(arena, "{s}={s}", .{ variable, value }));
+        }
+        return .{ .verdict = .allow, .path = path, .profile = try policy.profile(arena), .env = env.items };
+    }
 };
+
+fn denied(arena: Allocator, comptime format: []const u8, args: anytype) Allocator.Error!Checked {
+    return .{ .verdict = .deny, .reason = try std.fmt.allocPrint(arena, format, args) };
+}
+
+/// The command and its arguments as a shell would read them.
+fn commandLine(arena: Allocator, request: Check) Allocator.Error![]const u8 {
+    var line: std.ArrayList(u8) = .empty;
+    try line.appendSlice(arena, request.command);
+    for (request.args) |arg| {
+        try line.append(arena, ' ');
+        const plain = arg.len > 0 and for (arg) |char| {
+            if (!std.ascii.isAlphanumeric(char) and std.mem.indexOfScalar(u8, "-_./=:,+@%", char) == null) break false;
+        } else true;
+        if (plain) {
+            try line.appendSlice(arena, arg);
+            continue;
+        }
+        try line.append(arena, '\'');
+        for (arg) |char| {
+            if (char == '\'') try line.appendSlice(arena, "'\\''") else try line.append(arena, char);
+        }
+        try line.append(arena, '\'');
+    }
+    return line.items;
+}
 
 /// Removes the directories of cores that are no longer running.
 fn removeStale(io: Io, gpa: Allocator, parent: []const u8) void {
@@ -359,6 +439,11 @@ fn runOrFail(io: Io, arena: Allocator, image: []const u8, args: []const []const 
             try err.flush();
             return 1;
         },
+        .ask => {
+            try err.print("jig: {s} runs only when the user allows it\n", .{name});
+            try err.flush();
+            return 1;
+        },
         .allow => {
             try putAll(env, checked.env);
             var detail: []const u8 = "";
@@ -411,4 +496,88 @@ test "find takes the first program in PATH outside the directory to skip" {
     try testing.expectEqualStrings(try std.fs.path.join(arena, &.{ root, "a/tool" }), (try find(testing.io, arena, path, "tool", shims)).?);
     try testing.expectEqualStrings(try std.fs.path.join(arena, &.{ shims, "tool" }), (try find(testing.io, arena, path, "tool", null)).?);
     try testing.expectEqual(null, try find(testing.io, arena, path, "missing", shims));
+}
+
+test "an entry that asks runs only on a yes, and a function decides each run" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "tool", "gate" }) |name| {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = "", .flags = .{ .permissions = .executable_file } });
+    }
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buffer[0..try tmp.dir.realPath(testing.io, &buffer)];
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("PATH", dir);
+
+    const Fakes = struct {
+        yes: bool = true,
+        questions: std.ArrayList([]const u8) = .empty,
+        busy: bool = false,
+
+        fn ask(ctx: *anyopaque, question: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.questions.append(testing.allocator, testing.allocator.dupe(u8, question) catch unreachable) catch unreachable;
+            return self.yes;
+        }
+
+        fn decide(ctx: *anyopaque, _: Allocator, function: u32, check: Check, wait: bool) Allocator.Error!?sandbox.Decision {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            std.debug.assert(function == 7);
+            if (self.busy and !wait) return null;
+            if (check.args.len > 0 and std.mem.eql(u8, check.args[0], "push")) return .{ .ask = .{} };
+            return .{ .deny = "only push" };
+        }
+    };
+    var fakes: Fakes = .{};
+    defer {
+        for (fakes.questions.items) |question| testing.allocator.free(question);
+        fakes.questions.deinit(testing.allocator);
+    }
+
+    const base: []const sandbox.Spec = &.{.{}};
+    const places: sandbox.Places = .{ .cwd = "/work" };
+    var problems: std.ArrayList([]const u8) = .empty;
+    const base_policy = try sandbox.build(testing.io, arena, base, places, &problems);
+    var policies: Policies = .{
+        .io = testing.io,
+        .base = base,
+        .commands = &.{ .{ .name = "tool", .decision = .{ .ask = .{} } }, .{ .name = "gate", .decision = .{ .function = 7 } } },
+        .places = places,
+        .root = "/nowhere",
+        .bin = "/nowhere/bin",
+        .env = &env,
+        .base_policy = &base_policy,
+    };
+
+    const push: Check = .{ .command = "tool", .args = &.{ "push", "a b", "it's" }, .cwd = "/work" };
+    try testing.expectEqualStrings("no one can allow tool push 'a b' 'it'\\''s'", (try policies.answer(arena, push, .run)).reason);
+
+    policies.asker = .{ .ctx = &fakes, .ask = Fakes.ask };
+    const allowed = try policies.answer(arena, push, .run);
+    try testing.expectEqual(.allow, allowed.verdict);
+    try testing.expect(std.mem.endsWith(u8, allowed.path, "/tool"));
+    try testing.expectEqualStrings("Run tool push 'a b' 'it'\\''s'?", fakes.questions.items[0]);
+
+    fakes.yes = false;
+    const refused = try policies.answer(arena, .{ .command = "tool", .cwd = "/elsewhere" }, .run);
+    try testing.expectEqual(.deny, refused.verdict);
+    try testing.expectEqualStrings("the user did not allow tool", refused.reason);
+    try testing.expectEqualStrings("Run tool in /elsewhere?", fakes.questions.items[1]);
+
+    // A query asks no one: it says that the user decides.
+    const queried = try policies.answer(arena, push, .query);
+    try testing.expectEqual(.ask, queried.verdict);
+    try testing.expect(std.mem.endsWith(u8, queried.path, "/tool"));
+    try testing.expectEqual(@as(usize, 2), fakes.questions.items.len);
+
+    try testing.expectEqualStrings("nothing can decide for gate", (try policies.answer(arena, .{ .command = "gate" }, .run)).reason);
+    policies.judge = .{ .ctx = &fakes, .decide = Fakes.decide };
+    try testing.expectEqualStrings("only push", (try policies.answer(arena, .{ .command = "gate", .args = &.{"pull"} }, .run)).reason);
+    // What the function decides holds, also an ask.
+    try testing.expectEqualStrings("the user did not allow gate push", (try policies.answer(arena, .{ .command = "gate", .args = &.{"push"}, .cwd = "/work" }, .run)).reason);
+    fakes.busy = true;
+    try testing.expectError(error.Busy, policies.answer(arena, .{ .command = "gate" }, .query));
 }
