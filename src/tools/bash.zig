@@ -604,10 +604,13 @@ fn runCommand(ctx: tools.Context, arena: std.mem.Allocator, command: []const u8,
         .none => try std.fmt.allocPrint(arena, "[exit code {d}, elapsed {d:.2}s{s}]", .{ code, seconds, if (read == null) Jobs.incomplete_note else "" }),
     };
     const watch = if (ctx.sandbox) |limits| limits.watch else null;
-    const denied = if (watch) |found| try found.take(arena, spawned.call) else &.{};
+    const shown = tail.buffer[tail.length -| tools.max_output_bytes..tail.length];
+    // What a command prints when the sandbox denies it something.
+    const expected = std.mem.indexOf(u8, shown, "Operation not permitted") != null;
+    const denied = if (watch) |found| try found.take(arena, spawned.call, expected) else &.{};
     const status = try std.mem.concat(arena, u8, &.{ try explain(ctx, arena, denied), ended });
     return .{
-        .text = try shape(arena, tail.buffer[tail.length -| tools.max_output_bytes..tail.length], tail.total, status),
+        .text = try shape(arena, shown, tail.total, status),
         .details = .{
             .exit_code = if (killed == .none) @intCast(code) else null,
             .elapsed_ms = elapsed_ns / std.time.ns_per_ms,
@@ -1047,6 +1050,10 @@ test "the result of a command says what the sandbox denied it, and which command
     var limits: sandbox.Sandbox = .{ .cwd = dir.root, .policy = policy, .launcher = exe, .profile = try policy.profile(arena), .watch = watch };
     limits.hints = .{ .ctx = &limits, .may = Hints.may };
     dir.sandbox = &limits;
+    // The system log can miss a denial in the first moments of the watch.
+    for (0..50) |_| {
+        if (std.mem.indexOf(u8, bash(&dir, "touch warm", 20).text, "sandbox denied") != null) break;
+    } else return error.TestNoDenialHeard;
 
     const result = bash(&dir, "touch closed; cat secret/s.txt; true", 20);
     errdefer std.debug.print("{s}\n", .{result.text});

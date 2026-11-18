@@ -107,6 +107,16 @@ pub const Record = struct {
         found.denials.append(arena, copy) catch return;
     }
 
+    /// Whether a denial of `call` came.
+    pub fn has(self: *Record, call: u64) bool {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        for (self.calls.items) |item| {
+            if (item.id == call) return item.denials.items.len > 0;
+        }
+        return false;
+    }
+
     /// Removes the denials of `call` and returns them in `arena`.
     pub fn take(self: *Record, arena: Allocator, call: u64) Allocator.Error![]const Denial {
         self.lock.lockUncancelable(self.io);
@@ -184,7 +194,19 @@ pub const Watch = struct {
 
     /// Waits for denials on their way, then removes the denials of `call`
     /// and returns them in `arena`.
-    pub fn take(self: *Watch, arena: Allocator, call: u64) Allocator.Error![]const Denial {
+    /// The log is sometimes late by half a second, so a call that knows it
+    /// was denied waits this long for its first denial.
+    pub const expect_limit_ms = 1000;
+
+    /// Waits for denials on their way, then removes the denials of `call`
+    /// and returns them in `arena`. With `expected`, the command said that
+    /// it was denied, so the wait lasts until a denial came, up to
+    /// `expect_limit_ms`.
+    pub fn take(self: *Watch, arena: Allocator, call: u64, expected: bool) Allocator.Error![]const Denial {
+        var waited: usize = 0;
+        while (expected and !self.record.has(call) and waited < expect_limit_ms) : (waited += 5) {
+            Io.sleep(self.io, .fromMilliseconds(5), .awake) catch break;
+        }
         Io.sleep(self.io, settle, .awake) catch {};
         return self.record.take(arena, call);
     }
@@ -281,6 +303,8 @@ test "a record keeps each denial of a call once, and a call takes its own" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    try testing.expect(record.has(1));
+    try testing.expect(!record.has(3));
     const first = try record.take(arena, 1);
     try testing.expectEqual(@as(usize, 1), first.len);
     try testing.expectEqualStrings("/x", first[0].target);
