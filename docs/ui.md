@@ -25,7 +25,7 @@ function jig.ui.footer(ctx)
 end
 ```
 
-`ctx` has `model`, `thinking`, `cwd`, `home` (nil when unknown), `activity` (what the core does, such as `{ text = "Working" }`; nil when idle), `usage` (as `jig.usage()` gives) and `actions` (as `jig.actions` has them). jig calls the function when one of these changes, so it must not depend on anything else.
+`ctx` has `model`, `thinking`, `cwd`, `home` (nil when unknown), `activity` (what the core does, such as `{ text = "Working" }`; nil when idle), `usage` (as `jig.usage()` gives), `actions` (as `jig.actions` has them) and `now` (Unix time in seconds, with a fraction). jig calls the function when one of the others changes, so it must not depend on anything else.
 
 ## The editor borders
 

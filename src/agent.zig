@@ -848,6 +848,7 @@ pub const Agent = struct {
         );
         status.actions = try self.actionList(arena);
         status.home = self.home;
+        status.now_ms = @intCast(@divTrunc(std.Io.Clock.real.now(self.io).nanoseconds, std.time.ns_per_ms));
         {
             self.status_lock.lockUncancelable(self.io);
             defer self.status_lock.unlock(self.io);

@@ -46,6 +46,8 @@ pub const Status = struct {
     actions: []const Hint = &.{},
     /// What the core does, such as a run, or null when it is idle.
     activity: ?Activity = null,
+    /// When the widgets are made, in Unix milliseconds.
+    now_ms: i64 = 0,
 
     pub const Context = struct {
         /// How many tokens the conversation holds.

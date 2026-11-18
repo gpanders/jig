@@ -12,6 +12,7 @@ jig = {}
 ---@field data any? The data of the result, through JSON, or nil.
 
 ---@class jig.ToolContext
+---@field now number Unix time in seconds, with a fraction, when the call starts.
 ---@field activity fun(text: string) Shows `text` in place of "Working" until the run ends. Does nothing in a subagent.
 ---@field tools table<string, fun(args: table?): jig.ToolResult> The tools that this call may run, by name. One that it may not run, or that does not exist, is nil. The name of this tool gives the tool that it took the place of, which runs as part of this call without the hooks. Another call runs through the hooks, shows nothing in a UI, and does not raise an error when the tool fails.
 
@@ -285,6 +286,7 @@ function jig.usage() end
 ---@field activity? { text: string, progress?: integer } What the core does, such as "Working" during a run, with the progress in percent when it is known. Nil when it is idle. A short activity does not show at all, and a shown one stays a moment.
 ---@field usage jig.Usage What `jig.usage` gives.
 ---@field actions jig.Action[] The actions that can run now, as `jig.actions` has them, in the order to show them: those of the running call, `recall`, then `interrupt`.
+---@field now number Unix time in seconds, with a fraction, when the function is called.
 
 ---@class jig.Borders
 ---@field top? jig.Segment[]

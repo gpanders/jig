@@ -1322,7 +1322,7 @@ const ToolRun = struct {
         };
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.lua_tool.execute);
         lua.pushJson(state, args);
-        c.lua_createtable(state, 0, 2);
+        c.lua_createtable(state, 0, 3);
         c.lua_createtable(state, 0, 0);
         c.lua_createtable(state, 0, 1);
         c.lua_pushlightuserdata(state, self.host);
@@ -1334,6 +1334,7 @@ const ToolRun = struct {
         c.lua_pushlightuserdata(state, self.host);
         c.lua_pushcclosure(state, setActivity, 1);
         c.lua_setfield(state, -2, "activity");
+        pushNow(state, @intCast(@divTrunc(Io.Clock.real.now(self.host.io).nanoseconds, std.time.ns_per_ms)));
         c.lua_callk(state, 2, 2, 0, null);
         if (c.lua_type(state, -1) != c.LUA_TNIL) {
             self.data_json = encode(state, arena, -1, "execute");
@@ -1431,6 +1432,12 @@ fn runInVm(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_j
         } else |_| host.tell(.err, renderFailure(arena, self.name, "render_result", host.vm.takeMessage()));
     }
     return result;
+}
+
+/// Sets `now` of the table on top of the stack: Unix time in seconds.
+fn pushNow(state: State, ms: i64) void {
+    c.lua_pushnumber(state, @as(f64, @floatFromInt(ms)) / std.time.ms_per_s);
+    c.lua_setfield(state, -2, "now");
 }
 
 /// `ctx.activity(text)`: sets the text of the activity of the run, when the
@@ -1751,7 +1758,8 @@ fn statusOf(state: State, arena: Allocator, comptime who: []const u8) widgets.St
 
 /// Pushes the `ctx` that the functions of `jig.ui` get.
 fn pushContext(state: State, status: widgets.Status) void {
-    c.lua_createtable(state, 0, 6);
+    c.lua_createtable(state, 0, 7);
+    pushNow(state, status.now_ms);
     setString(state, "model", status.model);
     if (status.level) |level| setString(state, "thinking", @tagName(level));
     setString(state, "cwd", status.cwd);
@@ -4880,6 +4888,18 @@ test "a jig.ui.footer of init.lua makes the footer, of rows of segments that are
     const styled = rows[1][0][1];
     try testing.expectEqual(tools.content.Role.accent, styled.style.role);
     try testing.expect(styled.style.bold and !styled.style.italic);
+}
+
+test "the ctx of a widget and of a tool tells the time" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.loadClean(
+        \\function jig.ui.footer(ctx) return { { tostring(ctx.now) } } end
+        \\jig.tool { name = "clock", execute = function(_, ctx) return tostring(ctx.now > 1.7e9) end }
+    );
+    try expectFooter(&t, &.{&.{"1700000000.5"}}, .{ .model = "m", .cwd = "/", .now_ms = 1_700_000_000_500 });
+    try testing.expectEqualStrings("true", t.call("clock", "{}").text);
 }
 
 test "a footer that fails keeps the footer and gives one notice for each message" {
