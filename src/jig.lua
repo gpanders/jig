@@ -228,14 +228,17 @@ jig.providers = {}
 jig.auth = { ["workers-ai"] = { env = "CLOUDFLARE_API_TOKEN" }, ["cloudflare-ai-gateway"] = { env = "CLOUDFLARE_API_TOKEN" } }
 
 ---The model: "provider/name", or the name alone when one provider has a
----model with that name. In init.lua, what a new session starts with. Once
----the core runs, the model of the next request: writing it selects a model
+---model with that name. In init.lua, what a new session starts with; when
+---it is empty or cannot be used, the session starts with the first model
+---that can be used, by provider and name. Once the core runs, the model of
+---the next request, empty when none can be used: writing it selects a model
 ---as the UI does, and an unknown model is an error.
 ---@type string
 jig.model = ""
 
 ---The reasoning level, like `jig.model`. A model that lacks the level uses
----the nearest one it has, and reading gives that one.
+---the nearest one it has, and reading gives that one. Once the core runs,
+---writing it is an error when no model can be used.
 ---@type "off"|"low"|"medium"|"high"|"max"
 jig.thinking = "medium"
 
@@ -269,7 +272,7 @@ jig.prompt = {}
 function jig.usage() end
 
 ---@class jig.UiContext What the functions of `jig.ui` can show of the session.
----@field model string "provider/name".
+---@field model string "provider/name". Empty when no model can be used.
 ---@field thinking? "off"|"low"|"medium"|"high"|"max" The reasoning level. Nil for a model without reasoning.
 ---@field cwd string The working directory.
 ---@field activity? { text: string, progress?: integer } What the core does, such as "Working" during a run, with the progress in percent when it is known. Nil when it is idle. A short activity does not show at all, and a shown one stays a moment.

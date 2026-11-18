@@ -243,8 +243,9 @@ pub const Agent = struct {
         /// The models a UI can select. Must outlive the agent.
         models: []const models.Entry,
         /// The index in `models` of the model to start with. Its provider
-        /// must be set.
-        model: usize,
+        /// must be set. Null when no model can be used: the agent refuses
+        /// prompts until a new list of models brings one.
+        model: ?usize,
         /// The reasoning level to start with. The agent uses the nearest
         /// level that the model supports.
         level: models.Level = models.default_level,
@@ -281,11 +282,11 @@ pub const Agent = struct {
     /// How the program of the core takes the place of the core. `run` gets
     /// the id of the `restart` request, which the new core must answer with
     /// a result, and the model and the level that the user selected, which the
-    /// new core must start with. It returns only when it failed, with the
-    /// reason.
+    /// new core must start with. The model is null when none can be used. It
+    /// returns only when it failed, with the reason.
     pub const Restart = struct {
         ctx: *anyopaque,
-        run: *const fn (ctx: *anyopaque, id: protocol.RequestId, model: []const u8, level: models.Level) anyerror,
+        run: *const fn (ctx: *anyopaque, id: protocol.RequestId, model: ?[]const u8, level: models.Level) anyerror,
     };
 
     pub const NamedProvider = struct { name: []const u8, provider: provider.Provider };
@@ -305,7 +306,7 @@ pub const Agent = struct {
     }
 
     const Selection = struct {
-        /// An index in `models`.
+        /// An index in `models`, or `none`.
         model: u16,
         /// A level that the model supports.
         level: models.Level,
@@ -326,6 +327,13 @@ pub const Agent = struct {
 
         fn toLevel(bits: u8) models.Level {
             return @fromBackingInt(@intCast(bits));
+        }
+
+        /// Stands for no model, which only a start without a usable one has.
+        const none = std.math.maxInt(u16);
+
+        fn isNone(self: Selection) bool {
+            return self.model == none;
         }
     };
 
@@ -370,11 +378,11 @@ pub const Agent = struct {
             .full_names = full_names,
             .own_names = full_names,
             .wanted_level = options.level,
-            .selection = .init(Selection.pack(.{
-                .model = @intCast(options.model),
-                .level = models.clamp(&options.models[options.model], options.level),
+            .selection = .init(Selection.pack(if (options.model) |index| .{
+                .model = @intCast(index),
+                .level = models.clamp(&options.models[index], options.level),
                 .wanted = options.level,
-            })),
+            } else .{ .model = Selection.none, .level = options.level, .wanted = options.level })),
             .cwd = options.cwd,
             .session_id = options.session_id,
             .session_file = options.journal,
@@ -456,28 +464,34 @@ pub const Agent = struct {
     };
 
     pub const Current = struct {
-        /// `provider/name`. Lives as long as the agent.
+        /// `provider/name`, empty when no model can be used. Lives as long
+        /// as the agent.
         model: []const u8,
         level: models.Level,
     };
 
     /// The model and the level of the next request. From any task.
     pub fn current(self: *Agent) Current {
-        const now = self.chosen();
+        const now = self.chosen() orelse {
+            const selected: Selection = .unpack(self.selection.load(.acquire));
+            return .{ .model = "", .level = selected.level };
+        };
         return .{ .model = now.name, .level = now.selection.level };
     }
 
     const Chosen = struct { entry: *const models.Entry, name: []const u8, selection: Selection };
 
-    /// The selection and its model, from any task.
-    fn chosen(self: *Agent) Chosen {
+    /// The selection and its model, from any task. Null when no model can
+    /// be used, which a run never sees.
+    fn chosen(self: *Agent) ?Chosen {
         self.status_lock.lockUncancelable(self.io);
         defer self.status_lock.unlock(self.io);
         const selected: Selection = .unpack(self.selection.load(.acquire));
+        if (selected.isNone()) return null;
         return .{ .entry = &self.models[selected.model], .name = self.full_names[selected.model], .selection = selected };
     }
 
-    pub const ChooseError = error{ UnknownModel, AmbiguousModel, ProviderUnavailable };
+    pub const ChooseError = error{ UnknownModel, AmbiguousModel, ProviderUnavailable, NoModel };
 
     /// Selects `model`, the level the user wants, or both, as a UI does,
     /// from any task. `current` gives the choice at once, and the UI hears
@@ -494,6 +508,7 @@ pub const Agent = struct {
                 if (self.providerOf(&self.models[index]) == null) return error.ProviderUnavailable;
                 selected.model = @intCast(index);
             }
+            if (selected.isNone()) return error.NoModel;
             if (level) |wanted| selected.wanted = wanted;
             selected.level = models.clamp(&self.models[selected.model], selected.wanted);
             self.selection.store(selected.pack(), .release);
@@ -518,7 +533,7 @@ pub const Agent = struct {
     /// Tells the agent that something happened, from any task. The model
     /// hears it as an event: at once when the agent is idle, before its next
     /// request when a run goes on, and with the next prompt after the user
-    /// interrupted. Copies `source` and `text`, with U+FFFD in place of
+    /// interrupted or while no model can be used. Copies `source` and `text`, with U+FFFD in place of
     /// bytes that are not UTF-8.
     pub fn raise(self: *Agent, source: []const u8, text: []const u8) void {
         const event = self.textEvent(source, text) catch return;
@@ -794,9 +809,10 @@ pub const Agent = struct {
 
     fn paint(self: *Agent, arena: std.mem.Allocator) std.mem.Allocator.Error!void {
         const now = self.chosen();
+        const level: ?models.Level = if (now) |known| if (models.reasons(known.entry)) known.selection.level else null else null;
         var status: widgets.Status = .init(
-            now.name,
-            if (models.reasons(now.entry)) now.selection.level else null,
+            if (now) |known| known.name else "",
+            level,
             self.cwd,
             self.lastUsage(),
         );
@@ -943,7 +959,7 @@ pub const Agent = struct {
     /// The model and level of a subagent: those of its definition, or else
     /// those of the session.
     fn modelOf(self: *Agent, definition: *const subagents.Definition) ?Chosen {
-        var now = self.chosen();
+        var now = self.chosen().?;
         if (definition.model) |name| {
             self.status_lock.lockUncancelable(self.io);
             defer self.status_lock.unlock(self.io);
@@ -1012,7 +1028,7 @@ const Run = struct {
     }
 
     fn chosen(self: *Run) Agent.Chosen {
-        return self.model orelse self.agent.chosen();
+        return self.model orelse self.agent.chosen().?;
     }
 
     /// Tells the user, or keeps the problem of a subagent for its result.
@@ -1810,6 +1826,7 @@ const Owner = struct {
             buffer[count] = action;
             count += 1;
         };
+        if (self.selection().isNone()) return buffer[0..count];
         buffer[count] = if (self.running) actions.interrupt else actions.compact;
         count += 1;
         return buffer[0..count];
@@ -1875,7 +1892,7 @@ const Owner = struct {
             return true;
         }
         if (std.mem.eql(u8, name, actions.compact.name)) {
-            if (self.running or self.stopping) return false;
+            if (self.running or self.stopping or self.selection().isNone()) return false;
             return self.startCompact(args_json);
         }
         const call = self.call orelse return false;
@@ -1934,7 +1951,7 @@ const Owner = struct {
                 }
                 if (self.agent.restart) |restart| {
                     const current = self.selection();
-                    const err = restart.run(restart.ctx, id, self.agent.full_names[current.model], current.wanted);
+                    const err = restart.run(restart.ctx, id, if (current.isNone()) null else self.agent.full_names[current.model], current.wanted);
                     var buffer: [128]u8 = undefined;
                     self.sendNotice(.err, std.fmt.bufPrint(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
                 }
@@ -1979,6 +1996,7 @@ const Owner = struct {
             },
             .set_thinking => |level| {
                 const current = self.selection();
+                if (current.isNone()) return self.fail(id, .no_model);
                 self.agent.wanted_level = level;
                 const entry = &self.agent.models[current.model];
                 self.select(id, .set_thinking, .{ .model = current.model, .level = models.clamp(entry, level), .wanted = level });
@@ -2002,7 +2020,7 @@ const Owner = struct {
             agent.status_lock.lockUncancelable(agent.io);
             defer agent.status_lock.unlock(agent.io);
             const now = self.selection();
-            const old_name = agent.full_names[now.model];
+            const old_name = if (now.isNone()) "" else agent.full_names[now.model];
             // A model whose catalog has not come yet keeps waiting.
             const kept = for (full_names, entries, 0..) |name, *entry, at| {
                 if (std.mem.eql(u8, name, old_name)) break if (agent.providerOf(entry) != null) at else null;
@@ -2018,13 +2036,14 @@ const Owner = struct {
             break :swap .{ old_name, kept, selected };
         };
         const now = selected orelse return self.sendNotice(.err, "the new list of models has none that can be used");
-        if (kept == null) {
+        if (kept == null and old_name.len > 0) {
             var buffer: [512]u8 = undefined;
             self.sendNotice(.err, std.fmt.bufPrint(&buffer, "the model {s} is not known any more; using {s}", .{ old_name, full_names[now.model] }) catch "the model is not known any more");
         }
         self.closePicker();
         if (self.choices()) |list| self.send(.{ .models = list }) else |_| {}
         self.announce(now);
+        self.publish();
     }
 
     /// Opens the dialog that picks the model, with the one that is selected
@@ -2107,6 +2126,7 @@ const Owner = struct {
 
     fn announce(self: *Owner, selected: Agent.Selection) void {
         self.agent.repaint();
+        if (selected.isNone()) return;
         const entry = &self.agent.models[selected.model];
         const model = self.agent.gpa.dupe(u8, self.agent.full_names[selected.model]) catch return;
         self.send(.{ .selection = .{ .model = model, .level = if (models.reasons(entry)) selected.level else null } });
@@ -2196,8 +2216,9 @@ const Owner = struct {
     fn session(self: *Owner) protocol.core.Session {
         const gpa = self.agent.gpa;
         const selected = self.selection();
-        const entry = &self.agent.models[selected.model];
-        const model = gpa.dupe(u8, self.agent.full_names[selected.model]) catch return .{ .model = "", .cwd = "" };
+        const entry: ?*const models.Entry = if (selected.isNone()) null else &self.agent.models[selected.model];
+        const name = if (selected.isNone()) "" else self.agent.full_names[selected.model];
+        const model = gpa.dupe(u8, name) catch return .{ .model = "", .cwd = "" };
         const cwd = gpa.dupe(u8, self.agent.cwd) catch {
             gpa.free(model);
             return .{ .model = "", .cwd = "" };
@@ -2206,7 +2227,7 @@ const Owner = struct {
         return .{
             .id = id,
             .model = model,
-            .level = if (models.reasons(entry)) selected.level else null,
+            .level = if (entry) |known| if (models.reasons(known)) selected.level else null else null,
             .cwd = cwd,
             .models = self.choices() catch &.{},
         };
@@ -2261,7 +2282,7 @@ const Owner = struct {
             if (put == 1) return;
         }
         self.held.append(gpa, event) catch return event.deinit(gpa);
-        if (!self.running and !self.waiting_for_user) {
+        if (!self.running and !self.waiting_for_user and !self.selection().isNone()) {
             self.send(.agent_start);
             self.startRun(null);
         }
@@ -2301,6 +2322,10 @@ const Owner = struct {
     }
 
     fn submit(self: *Owner, id: protocol.RequestId, prompt: []const u8) void {
+        if (self.selection().isNone()) {
+            self.agent.gpa.free(prompt);
+            return self.fail(id, .no_model);
+        }
         self.waiting_for_user = false;
         if (!self.running) {
             self.answer(id, .submit);
@@ -2681,7 +2706,7 @@ test "the footer tells the session to a UI, again when the usage or the selectio
 }
 
 /// What a request got: done, or the code of its error.
-const Answered = enum { ok, already_attached, incompatible, refused, unknown_model, busy, restart_failed, unknown_action, unsupported, unreadable };
+const Answered = enum { ok, already_attached, incompatible, refused, unknown_model, no_model, busy, restart_failed, unknown_action, unsupported, unreadable };
 
 /// A started agent with a scripted provider and an attached message log. Do
 /// not move it after `init`.
@@ -3154,16 +3179,21 @@ test "an attach that asks for a replay gets the conversation of the session agai
 }
 
 /// A restart hook that records the call and fails.
+fn hasAction(hints: []const widgets.Hint, name: []const u8) bool {
+    for (hints) |hint| if (std.mem.eql(u8, hint.name, name)) return true;
+    return false;
+}
+
 const FailingRestart = struct {
     asked: ?protocol.RequestId = null,
-    model: []const u8 = "",
+    model: ?[]const u8 = null,
     level: ?models.Level = null,
 
     fn hook(self: *FailingRestart) Agent.Restart {
         return .{ .ctx = self, .run = run };
     }
 
-    fn run(ctx: *anyopaque, id: protocol.RequestId, model: []const u8, level: models.Level) anyerror {
+    fn run(ctx: *anyopaque, id: protocol.RequestId, model: ?[]const u8, level: models.Level) anyerror {
         const self: *FailingRestart = @ptrCast(@alignCast(ctx));
         self.asked = id;
         self.model = model;
@@ -3209,7 +3239,7 @@ test "restart of an idle core runs the hook with the id of the request and the s
 
     try testing.expectEqual(id, restart.asked.?);
     // The full name, because the name alone can be in more than one provider.
-    try testing.expectEqualStrings("fake/plain", restart.model);
+    try testing.expectEqualStrings("fake/plain", restart.model.?);
     try testing.expectEqual(models.default_level, restart.level.?);
     harness.log.collect();
     const events = harness.log.events.items;
@@ -4549,6 +4579,44 @@ test "a new list of models keeps the selection by its full name, and the UI hear
     try testing.expectEqual(models.Level.high, harness.agent.current().level);
     try testing.expectError(error.UnknownModel, harness.agent.choose("later", null));
 
+    try harness.run("go");
+    try testing.expectEqualStrings("b", harness.request(0).model);
+}
+
+test "a core without a model refuses prompts, levels and compaction until a list of models brings one, and restarts without one" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var restart: FailingRestart = .{};
+    var options = testOptions(&.{});
+    options.models = &.{};
+    options.model = null;
+    options.restart = restart.hook();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{.{ .text = &.{"hi"} }}, options);
+    defer harness.deinit();
+
+    try testing.expectEqualStrings("", harness.agent.current().model);
+    try testing.expectEqual(.no_model, try harness.ask(.{ .submit = try testing.allocator.dupe(u8, "go") }));
+    try testing.expectEqual(.no_model, try harness.ask(.{ .set_thinking = .high }));
+    try testing.expectError(error.NoModel, harness.agent.choose(null, .high));
+    try testing.expect(!harness.agent.trigger(actions.compact.name));
+    try testing.expectEqual(.restart_failed, try harness.ask(.restart));
+    try testing.expect(restart.asked != null);
+    try testing.expectEqual(null, restart.model);
+    harness.log.collect();
+    for (harness.log.events.items) |event| event.deinit(testing.allocator);
+    harness.log.events.clearRetainingCapacity();
+
+    try replaceWith(arena, harness.agent, &catalog_models, "fake/b");
+    _ = try lastModels(&harness, arena);
+    try testing.expectEqualStrings("fake/b", harness.agent.current().model);
+    try testing.expectEqual(0, (try noticeTexts(&harness, arena)).len);
+    var tries: usize = 0;
+    while (!hasAction(try harness.agent.actionList(arena), actions.compact.name)) : (tries += 1) {
+        if (tries == 500) return error.Timeout;
+        try testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
     try harness.run("go");
     try testing.expectEqualStrings("b", harness.request(0).model);
 }

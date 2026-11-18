@@ -144,12 +144,13 @@ pub const Host = struct {
         set: *const fn (ctx: *anyopaque, model: ?[]const u8, level: ?models.Level) Error!void,
 
         pub const Current = struct {
-            /// `provider/name`. Lives as long as the core.
+            /// `provider/name`, empty when no model can be used. Lives as
+            /// long as the core.
             model: []const u8,
             level: models.Level,
         };
 
-        pub const Error = error{ UnknownModel, AmbiguousModel, ProviderUnavailable };
+        pub const Error = error{ UnknownModel, AmbiguousModel, ProviderUnavailable, NoModel };
     };
 
     /// The actions of the core that can run now.
@@ -2967,6 +2968,7 @@ fn jigNewIndex(state_or_null: ?State) callconv(.c) c_int {
             error.UnknownModel => lua.raise(state, "jig.model: unknown model {s}", .{name}),
             error.AmbiguousModel => lua.raise(state, "jig.model: the model {s} is in more than one provider; name it as provider/name", .{name}),
             error.ProviderUnavailable => lua.raise(state, "jig.model: the provider of {s} is not available", .{name}),
+            error.NoModel => lua.raise(state, "jig.thinking: no model can be used yet", .{}),
         }
     };
     return 0;

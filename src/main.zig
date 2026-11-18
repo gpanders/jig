@@ -37,7 +37,7 @@ fn panicHandler(message: []const u8, ret_addr: ?usize) noreturn {
 }
 
 pub const FlagError = error{ MissingModel, MissingLevel, UnknownLevel, MissingSession, UnknownArgument };
-pub const StartError = error{ UnknownModel, AmbiguousModel, ProviderUnavailable };
+const StartError = error{ UnknownModel, AmbiguousModel, ProviderUnavailable };
 
 /// The model of jig's scripted provider. It is known only when a session
 /// starts with it.
@@ -247,9 +247,26 @@ pub fn entriesFor(arena: std.mem.Allocator, loaded: *const config.Config, name: 
     return std.mem.concat(arena, models.Entry, &.{ loaded.models, &.{fake_model} });
 }
 
-/// Where in `entries` the model to start with is. It is an error when its
-/// provider cannot be used.
-pub fn startModel(loaded: *const config.Config, entries: []const models.Entry, name: []const u8) StartError!usize {
+/// The model that a core starts with, as an index in `entries`.
+pub const Start = struct {
+    /// Null when no model can be used.
+    model: ?usize,
+    /// Why `name` cannot be used.
+    notice: ?[]const u8 = null,
+};
+
+/// The model `name`, or the first model that can be used when `name` is
+/// empty or cannot be used.
+pub fn startModel(arena: std.mem.Allocator, loaded: *const config.Config, entries: []const models.Entry, name: []const u8) !Start {
+    if (name.len > 0) {
+        if (findModel(loaded, entries, name)) |index| return .{ .model = index } else |err| {
+            return .{ .model = firstUsable(loaded, entries), .notice = try explainStart(arena, loaded, entries, name, err) };
+        }
+    }
+    return .{ .model = firstUsable(loaded, entries) };
+}
+
+fn findModel(loaded: *const config.Config, entries: []const models.Entry, name: []const u8) StartError!usize {
     const index = models.indexOf(entries, name) orelse
         return if (models.count(entries, name) > 1) error.AmbiguousModel else error.UnknownModel;
     const provider = entries[index].provider;
@@ -259,12 +276,19 @@ pub fn startModel(loaded: *const config.Config, entries: []const models.Entry, n
     return index;
 }
 
+fn firstUsable(loaded: *const config.Config, entries: []const models.Entry) ?usize {
+    for (entries, 0..) |entry, index| {
+        if (!entry.pending and loaded.provider(entry.provider) != null) return index;
+    }
+    return null;
+}
+
 /// A model that stands for `name` until the catalog of its provider comes:
 /// `provider/name` of a provider in `waiting`, or a name alone when one
 /// provider waits. Null when the config has the model, or no usable
 /// provider waits for it.
 pub fn pendingModel(loaded: *const config.Config, waiting: []const []const u8, name: []const u8) ?models.Entry {
-    if (models.indexOf(loaded.models, name) != null) return null;
+    if (name.len == 0 or models.indexOf(loaded.models, name) != null) return null;
     const max_output = (config.Model{ .name = "", .id = "" }).max_output;
     for (loaded.unavailable) |provider| if (prefixed(name, provider.name)) return null;
     for (loaded.providers) |provider| if (prefixed(name, provider.name)) {
@@ -422,6 +446,11 @@ pub fn main(init: std.process.Init) !void {
         else => fail("{s}", .{explain(err)}),
     };
 
+    if (!flags.embed) {
+        if (try runUi(init, args)) |failure| fail("{s}", .{failure});
+        return;
+    }
+
     const config_dir: ?[]const u8 = config.dir(arena, init.environ_map) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NoHome => null,
@@ -432,21 +461,6 @@ pub fn main(init: std.process.Init) !void {
         error.FileNotFound => null,
         else => fail("cannot read {s}: {t}", .{ path, err }),
     } else null;
-
-    if (!flags.embed) {
-        // An error shows here, before the screen changes. The model of an
-        // earlier session is known only to the core, and so is what
-        // `init.lua` adds, because only the core runs it.
-        if (init_source == null and (flags.session == .new or flags.session == .none)) {
-            const found = try credentialsFor(io, arena, init.environ_map, &auth.default_sources);
-            var loaded = try config.build(arena, .{ .credentials = found.credentials }, init.environ_map);
-            const name = flags.model orelse loaded.model;
-            const entries = try entriesFor(arena, &loaded, name);
-            _ = startModel(&loaded, entries, name) catch |err| fail("{s}", .{try explainStart(arena, &loaded, entries, name, err)});
-        }
-        if (try runUi(init, args)) |failure| fail("{s}", .{failure});
-        return;
-    }
 
     var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const exe = exe_buffer[0..try std.process.executablePath(io, &exe_buffer)];
@@ -463,7 +477,6 @@ pub fn main(init: std.process.Init) !void {
         .agents = try subagents.defaults(arena, init.environ_map, config_dir),
         .providers = config.builtin_providers,
         .auth = &auth.default_sources,
-        .model = config.builtin_model,
         .thinking = models.default_level,
     };
     var settings = defaults;
@@ -581,7 +594,7 @@ pub fn main(init: std.process.Init) !void {
             if (models.indexOf(loaded.models, selection.model) != null or isFake(selection.model)) {
                 name = try arena.dupe(u8, selection.model);
             } else {
-                try notices.append(arena, .{ .kind = .err, .text = try std.fmt.allocPrint(arena, "the model {s} of the session is not known; using {s}", .{ selection.model, name }) });
+                try notices.append(arena, .{ .kind = .err, .text = try std.fmt.allocPrint(arena, "the model {s} of the session is not known", .{selection.model}) });
             }
             gpa.free(selection.model);
         }
@@ -592,13 +605,14 @@ pub fn main(init: std.process.Init) !void {
     try catalogs.addPending(arena, &loaded, name);
     const entries = try entriesFor(arena, &loaded, name);
     catalogs.fake = entries.len > loaded.models.len;
-    const model = startModel(&loaded, entries, name) catch |err| {
-        if (earlier) |earlier_session| {
-            for (earlier_session.history) |message| message.deinit(gpa);
-            gpa.free(earlier_session.history);
-        }
-        fail("{s}", .{try explainStart(arena, &loaded, entries, name, err)});
-    };
+    const started = try startModel(arena, &loaded, entries, name);
+    if (started.notice) |text| try notices.append(arena, .{ .kind = .err, .text = text });
+    const catalog_waits = for (try catalogs.waiting(arena)) |provider| {
+        if (loaded.provider(provider) != null) break true;
+    } else false;
+    if (started.model == null and !catalog_waits) {
+        try notices.append(arena, .{ .kind = .err, .text = "no model can be used; give a provider its key, or add a provider in init.lua" });
+    }
 
     const runtime: ?shims.Runtime = if (sandbox.supported and settings.sandbox != null)
         shims.Runtime.create(io, gpa, arena, init.environ_map, exe) catch |err| fail("cannot pin the sandbox launcher: {t}", .{err})
@@ -669,7 +683,7 @@ pub fn main(init: std.process.Init) !void {
         .restarted = flags.restarted,
         .catalogs = if (catalogs.states.len > 0) &catalogs else null,
         .models = entries,
-        .model = model,
+        .model = started.model,
         .level = level,
         .providers = table.items,
         .registry = &registry,
@@ -824,9 +838,10 @@ const Replacer = struct {
         return .{ .ctx = self, .run = run };
     }
 
-    fn run(ctx: *anyopaque, id: protocol.RequestId, model: []const u8, level: models.Level) anyerror {
+    fn run(ctx: *anyopaque, id: protocol.RequestId, model: ?[]const u8, level: models.Level) anyerror {
         const self: *Replacer = @ptrCast(@alignCast(ctx));
-        const args = try coreArgs(self.arena, self.exe, self.args, self.session_id, .{ .model = model, .level = level });
+        const selected: ?Selected = if (model) |name| .{ .model = name, .level = level } else null;
+        const args = try coreArgs(self.arena, self.exe, self.args, self.session_id, selected);
         const request = try std.fmt.allocPrint(self.arena, "{d}", .{id});
         const argv = try std.mem.concat(self.arena, []const u8, &.{ args, &.{ "--restarted", request } });
         return std.process.replace(self.io, .{ .argv = argv });
@@ -1044,7 +1059,7 @@ const Core = struct {
     /// Refreshes the models while the core runs.
     catalogs: ?*Catalogs = null,
     models: []const models.Entry,
-    model: usize,
+    model: ?usize,
     level: models.Level,
     providers: []const agent.Agent.NamedProvider,
     registry: *const Registry,
@@ -1383,12 +1398,13 @@ const Loaded = struct {
         self.arena_state.deinit();
     }
 
-    /// The result of a start with the model `name`, as a user reads it.
-    fn start(self: *Loaded, name: []const u8) ![]const u8 {
+    /// The id of the model that a start with `name` selects, empty for
+    /// none, and why `name` cannot be used, empty when it can.
+    fn start(self: *Loaded, name: []const u8) !struct { id: []const u8, notice: []const u8 } {
         const arena = self.arena_state.allocator();
         const entries = try entriesFor(arena, &self.config, name);
-        const index = startModel(&self.config, entries, name) catch |err| return explainStart(arena, &self.config, entries, name, err);
-        return entries[index].id;
+        const started = try startModel(arena, &self.config, entries, name);
+        return .{ .id = if (started.model) |index| entries[index].id else "", .notice = started.notice orelse "" };
     }
 };
 
@@ -1396,40 +1412,63 @@ test "fake is a model only when a session starts with it, and it needs no variab
     var loaded: Loaded = undefined;
     try loaded.init(&.{}, .{});
     defer loaded.deinit();
-    try testing.expectEqualStrings("fake", try loaded.start("fake"));
+    try testing.expectEqualStrings("fake", (try loaded.start("fake")).id);
     try testing.expectEqual(null, models.indexOf(try entriesFor(loaded.arena_state.allocator(), &loaded.config, "kimi-k2.6"), "fake"));
 }
 
-test "an unknown model is an error that lists the known ones" {
+test "an unknown model gives a notice that lists the known ones, and the first model that can be used starts" {
     var loaded: Loaded = undefined;
     try loaded.init(&.{}, .{ .providers = &.{.{ .name = "local", .url = "http://localhost/v1", .models = &.{ .{ .name = "a", .id = "a" }, .{ .name = "b", .id = "b" } } }} });
     defer loaded.deinit();
-    try testing.expectEqualStrings("unknown model gpt; known models: local/a, local/b", try loaded.start("gpt"));
+    const started = try loaded.start("gpt");
+    try testing.expectEqualStrings("unknown model gpt; known models: local/a, local/b", started.notice);
+    try testing.expectEqualStrings("a", started.id);
 }
 
-test "a name that two providers have is an error that lists the full names, and a full name starts the model" {
+test "without a model to start with, the first model that can be used starts, and none when no model can be used" {
+    var loaded: Loaded = undefined;
+    try loaded.init(&.{}, .{ .providers = &.{
+        .{ .name = "away", .url = "https://${AWAY_HOST}/v1", .models = &.{.{ .name = "a", .id = "away-a" }} },
+        .{ .name = "local", .url = "http://localhost/v1", .models = &.{.{ .name = "b", .id = "local-b" }} },
+    } });
+    defer loaded.deinit();
+    const started = try loaded.start("");
+    try testing.expectEqualStrings("local-b", started.id);
+    try testing.expectEqualStrings("", started.notice);
+
+    loaded.config = try config.build(loaded.arena_state.allocator(), .{ .providers = &.{} }, &loaded.env);
+    const none = try loaded.start("");
+    try testing.expectEqualStrings("", none.id);
+    try testing.expectEqualStrings("", none.notice);
+}
+
+test "a name that two providers have gives a notice that lists the full names, and a full name starts the model" {
     var loaded: Loaded = undefined;
     try loaded.init(&.{}, .{ .providers = &.{
         .{ .name = "local", .url = "http://localhost/v1", .models = &.{.{ .name = "kimi", .id = "local-kimi" }} },
         .{ .name = "gateway", .url = "http://localhost/v2", .models = &.{.{ .name = "kimi", .id = "gateway-kimi" }} },
     } });
     defer loaded.deinit();
-    try testing.expectEqualStrings("the model kimi is in more than one provider; name one of gateway/kimi, local/kimi", try loaded.start("kimi"));
-    try testing.expectEqualStrings("local-kimi", try loaded.start("local/kimi"));
-    try testing.expectEqualStrings("gateway-kimi", try loaded.start("gateway/kimi"));
+    try testing.expectEqualStrings("the model kimi is in more than one provider; name one of gateway/kimi, local/kimi", (try loaded.start("kimi")).notice);
+    try testing.expectEqualStrings("local-kimi", (try loaded.start("local/kimi")).id);
+    try testing.expectEqualStrings("gateway-kimi", (try loaded.start("gateway/kimi")).id);
 }
 
-test "a model of a provider that lacks a variable is an error that names the variable" {
+test "a model of a provider that lacks a variable or a key gives a notice that says which, and the core starts without a model" {
     var loaded: Loaded = undefined;
     try loaded.init(&.{.{ "CLOUDFLARE_API_TOKEN", "t" }}, .{});
     defer loaded.deinit();
-    try testing.expectEqualStrings(
-        "the model workers-ai/kimi-k2.6 cannot be used: the provider workers-ai is not available: CLOUDFLARE_ACCOUNT_ID is not set",
-        try loaded.start("workers-ai/kimi-k2.6"),
-    );
+    const unset = try loaded.start("workers-ai/kimi-k2.6");
+    try testing.expectEqualStrings("the model workers-ai/kimi-k2.6 cannot be used: the provider workers-ai is not available: CLOUDFLARE_ACCOUNT_ID is not set", unset.notice);
+    try testing.expectEqualStrings("", unset.id);
+
+    const arena = loaded.arena_state.allocator();
+    loaded.config = try config.build(arena, .{ .credentials = &.{.{ .provider = "workers-ai", .problem = "CLOUDFLARE_API_TOKEN is not set", .missing = true }} }, &loaded.env);
+    try testing.expectEqualStrings("the model workers-ai/kimi-k2.6 cannot be used: the provider workers-ai is not available: CLOUDFLARE_API_TOKEN is not set", (try loaded.start("workers-ai/kimi-k2.6")).notice);
+
     try loaded.env.put("CLOUDFLARE_ACCOUNT_ID", "1");
-    loaded.config = try config.build(loaded.arena_state.allocator(), .{}, &loaded.env);
-    try testing.expectEqualStrings("@cf/moonshotai/kimi-k2.6", try loaded.start("workers-ai/kimi-k2.6"));
+    loaded.config = try config.build(arena, .{}, &loaded.env);
+    try testing.expectEqualStrings("@cf/moonshotai/kimi-k2.6", (try loaded.start("workers-ai/kimi-k2.6")).id);
 }
 
 test "a model of a catalog that has not come yet stands in for itself, by its full name or by its name when one catalog waits" {
@@ -1452,6 +1491,7 @@ test "a model of a catalog that has not come yet stands in for itself, by its fu
     try testing.expectEqual(null, pendingModel(&loaded.config, &waiting, "other/new"));
     try testing.expectEqual(null, pendingModel(&loaded.config, &waiting, "known"));
     try testing.expectEqual(null, pendingModel(&loaded.config, &.{ "gw", "other" }, "big"));
+    try testing.expectEqual(null, pendingModel(&loaded.config, &.{"gw"}, ""));
 }
 
 test "the models of a catalog reach the agent while it runs, and their copy stands in for them at the next start" {
@@ -1672,7 +1712,7 @@ test "a model with the name fake that the config has is the one that starts" {
     var loaded: Loaded = undefined;
     try loaded.init(&.{}, .{ .providers = &.{.{ .name = "local", .url = "http://localhost/v1", .models = &.{.{ .name = "fake", .id = "mine" }} }} });
     defer loaded.deinit();
-    try testing.expectEqualStrings("mine", try loaded.start("fake"));
+    try testing.expectEqualStrings("mine", (try loaded.start("fake")).id);
 }
 
 test "the tools prompt shows every tool call as done and then the answer" {

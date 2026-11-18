@@ -592,6 +592,7 @@ pub const Tui = struct {
                     .already_attached => return error.AlreadyAttached,
                     .incompatible => return error.IncompatibleCore,
                     .refused => try self.notify("too many queued prompts; try again later"),
+                    .no_model => try self.notify("no model can be used yet"),
                     .busy => try self.notify(if (restarted) "the agent is busy; restart when it is idle" else busy),
                     // The core sent a notice with the reason.
                     .restart_failed => {},
@@ -1957,7 +1958,7 @@ test "a prompt submitted during a run waits dim below the transcript and then ru
     try testing.expectEqualStrings("second", tui.transcript.items.items[2].user);
 }
 
-test "a prompt that the core has no room for goes back to the editor with a notice" {
+test "a prompt that the core has no room or no model for goes back to the editor with a notice" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
@@ -1977,6 +1978,13 @@ test "a prompt that the core has no room for goes back to the editor with a noti
     try testing.expectEqualStrings("go\n\ndraft", tui.editor.slice());
     try testing.expectEqualStrings("too many queued prompts; try again later", tui.transcript.items.items[1].notice.text);
     try testing.expectEqual(@as(usize, 0), tui.queued.items.len);
+
+    tui.editor.clear();
+    try tui.editor.insert("again");
+    try harness.key(vaxis.Key.enter);
+    try harness.respond(.{ .err = .no_model });
+    try testing.expectEqualStrings("again", tui.editor.slice());
+    try testing.expectEqualStrings("no model can be used yet", tui.transcript.items.items[2].notice.text);
 }
 
 test "an interrupt puts the returned prompts before the draft in the editor" {

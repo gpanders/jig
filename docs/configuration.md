@@ -31,7 +31,9 @@ jig.model = "claude-opus-5.5"                  -- the name alone, when one provi
 jig.thinking = "medium"                        -- off, low, medium, high, max
 ```
 
-Once jig runs, writing `jig.model` switches the model, as ctrl+l does. Reading it gives the current one.
+jig has no default model. Without one, it starts with the first model that can be used, in order of provider and model name. When the model named by `--model`, the session or `jig.model` cannot be used, jig says why and does the same. When no model can be used, jig takes no prompt until a catalog brings one.
+
+Once jig runs, writing `jig.model` switches the model, as ctrl+l does. Reading it gives the current one, or `""` when no model can be used.
 
 ## Providers
 
@@ -101,7 +103,7 @@ jig.providers["my-gateway"].catalog = {
 - A catalog gets the key and the headers of its provider only when it is at the same origin. Elsewhere it gets `catalog.headers`.
 - A model of the catalog at another origin than its provider is left out.
 - A model in `models` wins over one of the catalog with the same name.
-- jig keeps a copy in `~/.cache/jig/catalogs/` and gets a new one in the background. Without a copy, the first prompt waits for it.
+- jig keeps a copy in `~/.cache/jig/catalogs/` and gets a new one in the background. Without a copy, the first prompt to one of its models waits for it.
 
 ## Keys for providers
 

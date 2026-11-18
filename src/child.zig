@@ -467,10 +467,37 @@ test "a core that cannot start reports why" {
     var ending: Ending = .{};
     defer ending.deinit();
 
-    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--embed", "--no-session", "--no-init", "--model", "nope" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
+    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--embed", "--no-init", "--session", "nope" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
     defer child.stop();
 
-    try testing.expect(std.mem.startsWith(u8, try ending.wait(), "unknown model"));
+    try testing.expect(std.mem.startsWith(u8, try ending.wait(), "cannot continue session nope"));
+}
+
+test "the built jig starts when the provider of its model has no key, says why, and refuses prompts" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const exe = try builtJig();
+    defer testing.allocator.free(exe);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const environ = try testEnviron(arena_state.allocator(), tmp.dir);
+
+    var messages: Messages = .{ .skip = helpers.isState };
+    defer messages.deinit();
+    var ending: Ending = .{};
+    defer ending.deinit();
+    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--embed", "--no-session", "--no-init", "--model", "workers-ai/kimi-k2.6" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
+    defer child.stop();
+    const core = child.sink();
+
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
+    try messages.waitFor(.notice, 2);
+    try testing.expectEqualStrings("", messages.events.items[0].response.outcome.result.attach.model);
+    try testing.expectEqualStrings("the model workers-ai/kimi-k2.6 cannot be used: the provider workers-ai is not available: CLOUDFLARE_API_TOKEN is not set; set it or run `jig auth login workers-ai`", messages.events.items[1].notice.text);
+    try testing.expectEqualStrings("no model can be used; give a provider its key, or add a provider in init.lua", messages.events.items[2].notice.text);
+    try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
+    try messages.waitFor(.response, 2);
+    try testing.expectEqual(protocol.core.Response.Error.Code.no_model, messages.events.items[3].response.outcome.err.code);
 }
 
 test "a child whose reader cannot start is stopped before start fails" {

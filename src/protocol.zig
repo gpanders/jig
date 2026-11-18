@@ -159,6 +159,8 @@ pub const core = struct {
     pub const Session = struct {
         /// The id of the session file. Empty when the core keeps none.
         id: []const u8 = "",
+        /// `provider/name`. Empty until a model can be used; a `selection`
+        /// tells when one is.
         model: []const u8,
         /// How much the model reasons. Null for a model without reasoning.
         level: ?Level = null,
@@ -242,6 +244,8 @@ pub const core = struct {
                 refused,
                 /// To `set_model`: no model with this name can be selected.
                 unknown_model,
+                /// To `submit` and `set_thinking`: no model can be used yet.
+                no_model,
                 /// To `restart`: a prompt runs or waits. To another method:
                 /// the core cannot take it now.
                 busy,

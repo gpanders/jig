@@ -26,7 +26,7 @@ The UI runs these itself: `submit`, `newline`, `clear_prompt`, `quit`, `page_up`
 These run only at times:
 
 - `interrupt`, while a run goes on.
-- `compact`, while no run goes on. It takes what the summary must keep as `instructions`: `jig.bind("ctrl+k", "compact", { instructions = "Keep the test names." })`. See [compaction](configuration.md#compaction).
+- `compact`, while no run goes on and a model can be used. It takes what the summary must keep as `instructions`: `jig.bind("ctrl+k", "compact", { instructions = "Keep the test names." })`. See [compaction](configuration.md#compaction).
 - The actions of a running tool call, named after the tool: `bash.stop`, `bash.background`.
 
 `jig.actions` lists the ones that can run now:

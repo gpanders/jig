@@ -83,9 +83,6 @@ pub const Catalog = struct {
 /// The providers and models that jig has without an `init.lua`.
 pub const builtin_providers: []const ProviderEntry = @import("providers.zon");
 
-/// The model that a new session starts with, without an `init.lua`.
-pub const builtin_model = "workers-ai/deepseek-v4.1-flash";
-
 /// The credential of a provider, or why it has none.
 pub const Credential = struct {
     provider: []const u8,
@@ -102,8 +99,8 @@ pub const Input = struct {
     providers: []const ProviderEntry = builtin_providers,
     /// A provider without one sends no token.
     credentials: []const Credential = &.{},
-    /// The model that a new session starts with.
-    model: []const u8 = builtin_model,
+    /// The model that a new session starts with. Empty for none.
+    model: []const u8 = "",
     /// The reasoning level that a new session starts with.
     level: models.Level = models.default_level,
 };
@@ -527,13 +524,13 @@ const builtin_credentials = [_]Credential{
     .{ .provider = "cloudflare-ai-gateway", .token = "secret" },
 };
 
-test "the built-in config gives the Workers AI models and their provider" {
+test "the built-in config gives the Workers AI models and their provider, and no model to start with" {
     var fixture: Fixture = undefined;
     try fixture.init(&cloudflare);
     defer fixture.deinit();
     const built = try fixture.build(.{ .credentials = &builtin_credentials });
 
-    try testing.expectEqualStrings("workers-ai/deepseek-v4.1-flash", built.model);
+    try testing.expectEqualStrings("", built.model);
     try testing.expectEqual(models.Level.medium, built.level);
     try testing.expectEqual(0, built.notices.len);
 
