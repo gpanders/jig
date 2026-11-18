@@ -42,11 +42,13 @@ render_call = function(args, ctx) return args.name or "" end,  -- after the tool
 render_result = function(text) return "greeted", text end,     -- a summary, then the full text
 ```
 
-Both can return a second value, which shows once the call is open. A call to `bash` with a `description` shows the description, and the command once open:
+Both can return a second value, which shows once the call is open:
 
 ```lua
 render_call = function(args) return "a query", args.sql end,
 ```
+
+`examples/tools/described_bash.lua` has bash show a description of each command, and the command once open.
 
 What they return is all that shows. Without a second value, the open call shows nothing more. When the first value of `render_result` is nil, the call shows no summary. When the first value of `render_call` is nil, the UI shows nothing of the call, its result or the calls of a subagent that it starts, though the model, hooks and the session still see them. Return `args.name or ""` rather than `args.name` to show a call that lacks the argument. To hide every call:
 

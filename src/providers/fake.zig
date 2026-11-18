@@ -92,13 +92,10 @@ pub const Fake = struct {
         return .tool_calls;
     }
 
-    /// Runs `text` with bash in `cwd`. What follows ` -- ` is the description of the call.
+    /// Runs `text` with bash in `cwd`.
     fn command(self: *Fake, out: provider.StreamSink, text: []const u8) provider.StreamError!provider.Finish {
         var buffer: [16 * 1024]u8 = undefined;
-        const split = std.mem.indexOf(u8, text, " -- ");
-        const run = if (split) |at| text[0..at] else text;
-        const description = if (split) |at| text[at + " -- ".len ..] else null;
-        const args = std.fmt.bufPrint(&buffer, "{f}", .{std.json.fmt(.{ .command = run, .timeout = 60, .cwd = self.cwd, .description = description }, .{ .emit_null_optional_fields = false })}) catch return error.Provider;
+        const args = std.fmt.bufPrint(&buffer, "{f}", .{std.json.fmt(.{ .command = text, .timeout = 60, .cwd = self.cwd }, .{})}) catch return error.Provider;
         out.toolCall(.{ .id = "call-command", .name = "bash", .args_json = args });
         return .tool_calls;
     }

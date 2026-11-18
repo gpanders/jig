@@ -748,22 +748,15 @@ test "a read of a SKILL.md shows as skill and the name of its directory" {
     try testing.expectEqualStrings("README.md", try content.plain(arena, file.summary));
 }
 
-test "a bash call with a description shows the description, and the command once open" {
+test "a bash call shows the command, and ignores a description" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const described = (try Registry.builtin.renderCall(arena, .{ .cwd = "/work" }, "bash", "{\"command\":\"zig build test\",\"cwd\":\"sub\",\"description\":\"Run the tests\"}")).?;
-    try testing.expectEqualStrings("Run the tests", try content.plain(arena, described.summary));
-    try testing.expectEqualStrings("$ zig build test  in sub", try content.plain(arena, described.expanded));
-    try testing.expect(!described.expanded[0].style.bold);
-    try testing.expectEqualStrings("zig build test", described.expanded[1].text);
-    try testing.expect(described.expanded[1].style.bold);
-
-    for ([_][]const u8{ "{\"command\":\"ls\"}", "{\"command\":\"ls\",\"description\":\" \"}" }) |args| {
-        const plain = (try Registry.builtin.renderCall(arena, .{ .cwd = "/work" }, "bash", args)).?;
-        try testing.expectEqualStrings("ls", try content.plain(arena, plain.summary));
-        try testing.expectEqual(0, plain.expanded.len);
+    for ([_][]const u8{ "{\"command\":\"ls\",\"cwd\":\"sub\"}", "{\"command\":\"ls\",\"cwd\":\"sub\",\"description\":\"List files\"}" }) |args| {
+        const call = (try Registry.builtin.renderCall(arena, .{ .cwd = "/work" }, "bash", args)).?;
+        try testing.expectEqualStrings("ls  in sub", try content.plain(arena, call.summary));
+        try testing.expectEqual(0, call.expanded.len);
     }
 }
 

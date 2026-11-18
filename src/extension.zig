@@ -4549,6 +4549,15 @@ test "the examples load, and their tools and hooks do what they show" {
     const failed_pipe = t.call("bash", try std.fmt.allocPrint(arena, "{{\"command\":\"false | true\",\"timeout\":10,\"cwd\":\"{s}\"}}", .{t.dir.root}));
     try testing.expect(std.mem.indexOf(u8, failed_pipe.text, "[exit code 1,") != null);
 
+    // A tool that extends bash with a description that the call shows.
+    try testing.expect(std.mem.indexOf(u8, made.find("bash").?.parameters_json, "\"description\":{") != null);
+    const described_pipe = t.call("bash", try std.fmt.allocPrint(arena, "{{\"command\":\"false | true\",\"timeout\":10,\"cwd\":\"{s}\",\"description\":\"Fail a pipe\"}}", .{t.dir.root}));
+    try testing.expect(std.mem.indexOf(u8, described_pipe.text, "[exit code 1,") != null);
+    const described = (try made.renderCall(arena, .{}, "bash", "{\"command\":\"ls\",\"description\":\"List files\"}")).?;
+    try testing.expectEqualStrings("List files", try tools.content.plain(arena, described.summary));
+    try testing.expectEqualStrings("$ ls", try tools.content.plain(arena, described.expanded));
+    try testing.expectEqualStrings("ls", try tools.content.plain(arena, (try made.renderCall(arena, .{}, "bash", "{\"command\":\"ls\"}")).?.summary));
+
     // A hook that refuses a call and says why.
     const pushed = t.call("bash", try std.fmt.allocPrint(arena, "{{\"command\":\"git push --force\",\"timeout\":10,\"cwd\":\"{s}\"}}", .{t.dir.root}));
     try testing.expect(pushed.is_error);

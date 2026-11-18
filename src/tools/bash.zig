@@ -13,14 +13,13 @@ pub const definition = .{
     .description =
     \\Run a command with bash, or work with a background job.
     \\
-    \\  action=run (default): runs `command`. `cwd` defaults to the working directory and timeout to 120 seconds. Stdin is empty and stdout and stderr are merged. The process group is killed on timeout or on user interrupt. The `description` is shown to the user and describes the command being run at a high level as one short, simple sentence. The result is the last 2000 lines or 50 KB of output, then a status line with the exit code and elapsed time. A non-zero exit code is a normal result, not an error. With `background=true` the command starts as a job and the call returns at once with its number.
+    \\  action=run (default): runs `command`. `cwd` defaults to the working directory and timeout to 120 seconds. Stdin is empty and stdout and stderr are merged. The process group is killed on timeout or on user interrupt. The result is the last 2000 lines or 50 KB of output, then a status line with the exit code and elapsed time. A non-zero exit code is a normal result, not an error. With `background=true` the command starts as a job and the call returns at once with its number.
     \\  action=output: returns what `job` wrote since the last output and its current status. If the output pipe does not close soon after the command exits, the job ends and the result warns that output may be incomplete.
     \\  action=stop: ends `job`.
     ,
     .prompt =
     \\- Use bash for commands. Commands run in cwd (default: session working directory).
     \\- Bash commands are killed when their timeout expires (default: 120 seconds).
-    \\- Give bash commands a `description` to display a human friendly summary to the user.
     \\- Filter bash command output with tools like grep, head, tail, or sed to only keep relevant output in context.
     \\- Run long bash commands with `background=true`, and check on it with `action=output`. An event arrives when a job ends.
     ,
@@ -40,7 +39,6 @@ pub const Args = struct {
     timeout: ?schema.Integer(.{ .description = "For run: seconds before the process group is killed. Default: 120. A background job has none.", .min = 1, .max = 1800 }) = null,
     cwd: ?schema.String(.{ .description = "For run: the working directory of the command. Default: the working directory of the session." }) = null,
     background: ?schema.Boolean(.{ .description = "For run: start the command as a background job and return at once." }) = null,
-    description: ?schema.String(.{ .description = "Brief description of the command." }) = null,
     job: ?schema.Integer(.{ .description = "For output and stop: the number of the job.", .min = 1, .max = std.math.maxInt(u32) }) = null,
 };
 
@@ -964,9 +962,7 @@ test "a timeout or an interrupt stops the command, its children and a held outpu
     }
 }
 
-/// The description of the command when it has one, and the command once the
-/// call is open; else the command. With the command, the directory when it is
-/// not the one of the session.
+/// The command, with the directory when it is not the one of the session.
 pub fn renderCall(
     arena: std.mem.Allocator,
     ctx: tools.RenderContext,
@@ -995,11 +991,6 @@ pub fn renderCall(
     if (args.background != null and args.background.?.value) {
         try spans.append(arena, .{ .text = "  in the background", .style = .{ .role = .muted } });
     }
-    if (args.description) |given| if (std.mem.trim(u8, given.value, " \n").len > 0) {
-        spans.items[0].style.bold = true;
-        try spans.insert(arena, 0, .{ .text = "$ " });
-        return .{ .summary = try tools.content.text(arena, given.value), .expanded = spans.items };
-    };
     return .{ .summary = spans.items };
 }
 

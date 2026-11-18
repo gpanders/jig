@@ -8,6 +8,7 @@ require("footer")
 require("tools.now")
 require("tools.todo")
 require("tools.strict_bash")
+require("tools.described_bash")
 
 require("hooks.guard")
 require("hooks.redact")

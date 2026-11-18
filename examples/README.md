@@ -15,6 +15,7 @@ editor, see "Language server" in the configuration docs.
 | [tools/now.lua](tools/now.lua) | The smallest tool. |
 | [tools/todo.lua](tools/todo.lua) | Arguments, state kept between calls, data for `render_result`, and `render_call`. |
 | [tools/strict_bash.lua](tools/strict_bash.lua) | Replacing a built-in tool and running it through `ctx.tools`. |
+| [tools/described_bash.lua](tools/described_bash.lua) | Extending a built-in tool's schema and prompt, and a `render_call` with a second value. |
 | [hooks/guard.lua](hooks/guard.lua) | A `tool_call` hook that refuses some commands and tells the model why. |
 | [hooks/redact.lua](hooks/redact.lua) | A `tool_result` hook that changes what the model reads. |
 | [hooks/timing.lua](hooks/timing.lua) | Two hooks that share state, and `jig.notify`. |
