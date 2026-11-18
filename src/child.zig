@@ -886,7 +886,8 @@ test "the built jig sends its footer to a UI, and a jig.ui.footer of init.lua ad
         defer child.stop();
         try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
         const footer = try waitForFooter(&messages, case[1]);
-        try testing.expect(std.mem.startsWith(u8, footer.rows[0][0].text, "/"));
+        // HOME is the directory that the child runs in.
+        try testing.expectEqualStrings("~", footer.rows[0][0].text);
         try testing.expectEqualStrings("fake/fake", footer.rows[1][1].text);
         if (case[1] == 3) {
             try testing.expectEqualStrings("mine", footer.rows[2][0].text);

@@ -1563,6 +1563,7 @@ fn statusOf(state: State, arena: Allocator, comptime who: []const u8) widgets.St
     var status: widgets.Status = .{
         .model = stringField(state, arena, 1, who, "model", true).?,
         .cwd = stringField(state, arena, 1, who, "cwd", true).?,
+        .home = stringField(state, arena, 1, who, "home", false),
     };
     if (stringField(state, arena, 1, who, "thinking", false)) |name| {
         status.level = std.meta.stringToEnum(models.Level, name) orelse lua.raise(state, who ++ ".thinking: unknown level {s}", .{name});
@@ -1631,6 +1632,7 @@ fn pushContext(state: State, status: widgets.Status) void {
     setString(state, "model", status.model);
     if (status.level) |level| setString(state, "thinking", @tagName(level));
     setString(state, "cwd", status.cwd);
+    if (status.home) |home| setString(state, "home", home);
     if (status.activity) |activity| {
         c.lua_createtable(state, 0, 2);
         setString(state, "text", activity.text);
@@ -4272,7 +4274,7 @@ fn expectSameRows(expected: []const widgets.Row, rows: []const widgets.Row) !voi
 }
 
 /// Statuses that show every part of the widgets of jig.
-fn sampleStatuses() [4]widgets.Status {
+fn sampleStatuses() [5]widgets.Status {
     var acting = footer_status;
     acting.activity = .{ .text = "Working", .progress = 45 };
     acting.actions = &.{
@@ -4280,7 +4282,7 @@ fn sampleStatuses() [4]widgets.Status {
         .{ .name = "bash.background", .label = "run in background" },
         .{ .name = "interrupt", .label = "interrupt", .key = "esc" },
     };
-    return .{ footer_status, acting, .{ .model = "m", .cwd = "/" }, .{ .model = "m", .cwd = "/", .usage = .{ .output = 3 }, .cost = null } };
+    return .{ footer_status, acting, .{ .model = "m", .cwd = "/" }, .{ .model = "m", .cwd = "/", .usage = .{ .output = 3 }, .cost = null }, .{ .model = "m", .cwd = "/home/u/src", .home = "/home/u/" } };
 }
 
 test "jig.ui.footer and jig.ui.editor start as the widgets of jig, with the same rows, segments and roles" {
@@ -4332,7 +4334,9 @@ test "Lua code can make the widgets of jig from what jig gives it" {
         \\    used[#used + 1] = role and { text, { role = role } } or text
         \\  end
         \\  local model = ctx.thinking and ctx.model .. " • " .. ctx.thinking or ctx.model
-        \\  local mine = { { { ctx.cwd } }, { used, { model } } }
+        \\  local cwd, home = ctx.cwd, ctx.home and (ctx.home:gsub("/+$", ""))
+        \\  if home and home ~= "" and (cwd == home or cwd:sub(1, #home + 1) == home .. "/") then cwd = "~" .. cwd:sub(#home + 1) end
+        \\  local mine = { { { cwd } }, { used, { model } } }
         \\  assert(same(mine, footer(ctx)), jig.json.encode(mine))
         \\  return mine
         \\end

@@ -62,6 +62,8 @@ pub const Agent = struct {
     /// the runner reads it.
     selection: std.atomic.Value(u32),
     cwd: []const u8,
+    /// The home directory of the user, for a UI. Null when it is unknown.
+    home: ?[]const u8,
     session_id: []const u8,
     /// The session file, for the owner to read. Never changes.
     session_file: ?*const sessions.Journal,
@@ -250,6 +252,8 @@ pub const Agent = struct {
         /// level that the model supports.
         level: models.Level = models.default_level,
         cwd: []const u8,
+        /// The home directory of the user. Must outlive the agent.
+        home: ?[]const u8 = null,
         /// The id of the session, for a UI. Must outlive the agent.
         session_id: []const u8 = "",
         /// Gets a record of each message, of the usage of each request and
@@ -384,6 +388,7 @@ pub const Agent = struct {
                 .wanted = options.level,
             } else .{ .model = Selection.none, .level = options.level, .wanted = options.level })),
             .cwd = options.cwd,
+            .home = options.home,
             .session_id = options.session_id,
             .session_file = options.journal,
             .session_dir = options.session_dir,
@@ -817,6 +822,7 @@ pub const Agent = struct {
             self.lastUsage(),
         );
         status.actions = try self.actionList(arena);
+        status.home = self.home;
         {
             self.status_lock.lockUncancelable(self.io);
             defer self.status_lock.unlock(self.io);

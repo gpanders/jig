@@ -692,6 +692,7 @@ pub fn main(init: std.process.Init) !void {
         .shim_set = shim_set,
         .notices = notices.items,
         .cwd = cwd,
+        .home = init.environ_map.get("HOME"),
         .sandbox = if (limits) |*found| found else null,
         .environ = if (limits) |*found| try commandEnviron(arena, init.environ_map, &found.policy, if (shim_set) |set| set.bin else null) else init.minimal.environ,
         .system = prompt,
@@ -1070,6 +1071,7 @@ const Core = struct {
     shim_set: ?*shims.Shims = null,
     notices: []const protocol.core.Notice,
     cwd: []const u8,
+    home: ?[]const u8 = null,
     sandbox: ?*const sandbox.Sandbox = null,
     /// The environment of the commands.
     environ: std.process.Environ,
@@ -1106,6 +1108,7 @@ fn runCore(init: std.process.Init, options: Core) !void {
         .model = options.model,
         .level = options.level,
         .cwd = options.cwd,
+        .home = options.home,
         .session_id = options.session_id,
         .journal = options.journal,
         .session_dir = options.session_dir,

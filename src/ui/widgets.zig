@@ -34,6 +34,8 @@ pub const Status = struct {
     /// Null for a model without reasoning.
     level: ?models.Level = null,
     cwd: []const u8,
+    /// The home directory of the user. Null when it is unknown.
+    home: ?[]const u8 = null,
     /// The tokens of the session.
     usage: provider.Usage = .{},
     /// In USD. Null when the price of any request is unknown.
@@ -166,7 +168,7 @@ pub const ActivityDisplay = struct {
 /// Shows the working directory first, then usage, cost, context, and model.
 /// Omits unknown values and zero usage or cost.
 pub fn defaultFooter(arena: Allocator, status: Status) Allocator.Error![]const Row {
-    const first = try arena.dupe(content.Content, &.{try content.text(arena, status.cwd)});
+    const first = try arena.dupe(content.Content, &.{try content.text(arena, try tildePath(arena, status.cwd, status.home))});
 
     var used: std.ArrayList(content.Span) = try .initCapacity(arena, 3);
     var out: std.Io.Writer.Allocating = .init(arena);
@@ -189,6 +191,16 @@ pub fn defaultFooter(arena: Allocator, status: Status) Allocator.Error![]const R
         status.model;
     const second = try arena.dupe(content.Content, &.{ used.items, try content.text(arena, model) });
     return arena.dupe(Row, &.{ first, second });
+}
+
+/// `path` with `~` in place of the home directory at its start.
+fn tildePath(arena: Allocator, path: []const u8, home: ?[]const u8) Allocator.Error![]const u8 {
+    const prefix = std.mem.trimEnd(u8, home orelse return path, "/");
+    if (prefix.len == 0 or !std.mem.startsWith(u8, path, prefix)) return path;
+    const rest = path[prefix.len..];
+    if (rest.len == 0) return "~";
+    if (rest[0] != '/') return path;
+    return std.mem.concat(arena, u8, &.{ "~", rest });
 }
 
 /// Shows activity and available key actions on the top border.
@@ -307,6 +319,20 @@ test "the footer of jig shows the directory, then what the session used and how 
     status.cost = 0;
     status.context = sample.context;
     try expectRows(&.{ &.{"/work"}, &.{ "4.3%/1M", "fake/model" } }, status);
+}
+
+test "the footer of jig shows the home directory as ~" {
+    const cases = [_]struct { ?[]const u8, []const u8, []const u8 }{
+        .{ "/home/u", "/home/u", "~" },
+        .{ "/home/u", "/home/u/src/jig", "~/src/jig" },
+        .{ "/home/u/", "/home/u/src", "~/src" },
+        .{ "/work", "/workspace", "/workspace" },
+        .{ null, "/home/u", "/home/u" },
+        .{ "", "/home/u", "/home/u" },
+    };
+    for (cases) |case| {
+        try expectRows(&.{ &.{case[2]}, &.{ "", "fake/model" } }, .{ .model = "fake/model", .cwd = case[1], .home = case[0] });
+    }
 }
 
 fn expectEditor(top: []const []const u8, status: Status) !void {
