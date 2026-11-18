@@ -30,6 +30,9 @@ pub const Context = struct {
     detail: ?*?[]const u8 = null,
     /// Tells the user something about the call.
     notify: ?Notify = null,
+    /// Sets the text of the activity that a UI shows while the run goes on.
+    /// Null when the call cannot.
+    activity: ?Activity = null,
     /// What the call may touch. Null sets no limit.
     sandbox: ?*const sandbox.Sandbox = null,
     /// What the user asks of this call while it runs. Null when nothing can ask.
@@ -67,6 +70,12 @@ pub const Tools = struct {
 pub const Actions = std.Io.Queue(u8);
 
 /// Takes one line of text for the user. It copies what it keeps.
+/// Sets the text of the activity of a run, on any task.
+pub const Activity = struct {
+    ctx: *anyopaque,
+    set: *const fn (ctx: *anyopaque, text: []const u8) void,
+};
+
 pub const Notify = struct {
     ctx: *anyopaque,
     send: *const fn (ctx: *anyopaque, level: Level, text: []const u8) void,

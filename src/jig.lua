@@ -12,6 +12,7 @@ jig = {}
 ---@field data any? The data of the result, through JSON, or nil.
 
 ---@class jig.ToolContext
+---@field activity fun(text: string) Shows `text` in place of "Working" until the run ends. Does nothing in a subagent.
 ---@field tools table<string, fun(args: table?): jig.ToolResult> The tools that this call may run, by name. One that it may not run, or that does not exist, is nil. The name of this tool gives the tool that it took the place of, which runs as part of this call without the hooks. Another call runs through the hooks, shows nothing in a UI, and does not raise an error when the tool fails.
 
 ---@class jig.Tool

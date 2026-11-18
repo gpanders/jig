@@ -1322,7 +1322,7 @@ const ToolRun = struct {
         };
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.lua_tool.execute);
         lua.pushJson(state, args);
-        c.lua_createtable(state, 0, 1);
+        c.lua_createtable(state, 0, 2);
         c.lua_createtable(state, 0, 0);
         c.lua_createtable(state, 0, 1);
         c.lua_pushlightuserdata(state, self.host);
@@ -1331,6 +1331,9 @@ const ToolRun = struct {
         c.lua_setfield(state, -2, "__index");
         _ = c.lua_setmetatable(state, -2);
         c.lua_setfield(state, -2, "tools");
+        c.lua_pushlightuserdata(state, self.host);
+        c.lua_pushcclosure(state, setActivity, 1);
+        c.lua_setfield(state, -2, "activity");
         c.lua_callk(state, 2, 2, 0, null);
         if (c.lua_type(state, -1) != c.LUA_TNIL) {
             self.data_json = encode(state, arena, -1, "execute");
@@ -1428,6 +1431,18 @@ fn runInVm(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_j
         } else |_| host.tell(.err, renderFailure(arena, self.name, "render_result", host.vm.takeMessage()));
     }
     return result;
+}
+
+/// `ctx.activity(text)`: sets the text of the activity of the run, when the
+/// run has one.
+fn setActivity(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    var len: usize = 0;
+    const text = c.luaL_checklstring(state, 1, &len);
+    const running = host.running orelse lua.raise(state, "ctx.activity works only while the tool runs", .{});
+    if (running.ctx.activity) |activity| activity.set(activity.ctx, text[0..len]);
+    return 0;
 }
 
 /// The most calls of `ctx.tools` that run inside each other.
@@ -3416,6 +3431,31 @@ test "ctx.tools runs the tools that the call may use through the hooks, hidden, 
     try testing.expectEqualStrings("hello\n", try t.dir.read("a.txt"));
     _ = try t.dir.write("a.txt", "hello again\n");
     try testing.expectEqualStrings("[1 file you read changed since you read it: a.txt. Read it again before you edit it.]", (try known.check(testing.io, t.dir.arena())) orelse "");
+}
+
+test "ctx.activity sets the text of the activity of the run, and does nothing when the run has none" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const Recorder = struct {
+        text: []const u8 = "",
+        fn set(ctx: *anyopaque, text: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.text = testing.allocator.dupe(u8, text) catch "";
+        }
+    };
+    try t.loadClean(
+        \\jig.tool { name = "busy", execute = function(_, ctx) ctx.activity("Reading tests") return "ok" end }
+    );
+    const made = t.builder.registry();
+    var recorder: Recorder = .{};
+    defer testing.allocator.free(recorder.text);
+    var ctx = t.dir.context();
+    ctx.activity = .{ .ctx = &recorder, .set = Recorder.set };
+    try testing.expectEqualStrings("ok", made.call(ctx, t.dir.arena(), "busy", "{}").text);
+    try testing.expectEqualStrings("Reading tests", recorder.text);
+
+    try testing.expectEqualStrings("ok", t.call("busy", "{}").text);
 }
 
 test "jig.tools describes a registered tool with a fresh schema on each access, so a replacement can extend it" {

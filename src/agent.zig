@@ -148,6 +148,8 @@ pub const Agent = struct {
         rebound,
         /// The activity that shows may change now.
         tick,
+        /// A tool set the text of the activity of the run. The owner owns it.
+        activity: []const u8,
         /// The runner started or ended a compaction.
         compacting: bool,
         /// A new list of models.
@@ -629,7 +631,7 @@ pub const Agent = struct {
             .message => |message| message.deinit(self.gpa),
             .request => |request| request.deinit(self.gpa),
             .wake => |event| event.deinit(self.gpa),
-            .trigger => |name| self.gpa.free(name),
+            .trigger, .activity => |text| self.gpa.free(text),
             .overlay_open => |open| open.overlay.deinit(self.gpa),
             .overlay_update => |overlay| overlay.deinit(self.gpa),
             .done, .stop, .end, .chosen, .rebound, .tick, .overlay_close, .catalog, .models, .compacting, .take => {},
@@ -892,6 +894,17 @@ pub const Agent = struct {
         // A provider detail can hold server text that is not UTF-8, or end inside a code point.
         const copy = std.fmt.allocPrint(self.gpa, "{f}", .{std.unicode.fmtUtf8(text)}) catch return;
         self.send(.{ .notice = .{ .kind = kind, .text = copy } });
+    }
+
+    /// Sets the text of the activity of the run, on any task.
+    fn activitySetter(self: *Agent) tools.Activity {
+        return .{ .ctx = self, .set = setActivity };
+    }
+
+    fn setActivity(ctx: *anyopaque, text: []const u8) void {
+        const self: *Agent = @ptrCast(@alignCast(ctx));
+        const copy = self.gpa.dupe(u8, text) catch return;
+        self.events.putOne(self.io, .{ .activity = copy }) catch self.gpa.free(copy);
     }
 
     /// Takes a line for the user from a hook, a tool or an extension, on any task.
@@ -1363,7 +1376,7 @@ const Run = struct {
 
     fn context(self: *Run, call_id: []const u8, queue: ?*tools.Actions) tools.Context {
         const agent = self.agent;
-        return .{ .io = agent.io, .environ = agent.environ, .abort = &agent.abort, .notify = agent.notifier(), .sandbox = agent.sandbox, .actions = queue, .jobs = agent.jobs, .call_id = call_id, .hidden = self.hides(call_id), .tools = .{ .registry = agent.registry, .ctx = self, .allows = allows }, .known = &self.known };
+        return .{ .io = agent.io, .environ = agent.environ, .abort = &agent.abort, .notify = agent.notifier(), .activity = if (self.parent == null) agent.activitySetter() else null, .sandbox = agent.sandbox, .actions = queue, .jobs = agent.jobs, .call_id = call_id, .hidden = self.hides(call_id), .tools = .{ .registry = agent.registry, .ctx = self, .allows = allows }, .known = &self.known };
     }
 
     fn allows(ctx: ?*const anyopaque, name: []const u8) bool {
@@ -1714,6 +1727,8 @@ const Owner = struct {
     /// Prompts that an interrupt returned while no UI was attached, for the next one.
     returned: ?[]const u8 = null,
     display: widgets.ActivityDisplay = .{},
+    /// The text of the activity of the run, as a tool set it. Null for "Working".
+    activity_text: ?[]const u8 = null,
     catalog: Agent.CatalogState = .idle,
     /// Sends `tick` when the activity that shows may change.
     timer: ?std.Io.Future(void) = null,
@@ -1774,6 +1789,10 @@ const Owner = struct {
                     agent.repaint();
                 },
                 .tick => self.showActivity(),
+                .activity => |text| {
+                    self.setActivityText(if (self.running) text else null);
+                    if (!self.running) agent.gpa.free(text);
+                },
                 .compacting => |now| {
                     self.compacting = now;
                     self.showActivity();
@@ -1808,6 +1827,14 @@ const Owner = struct {
         for (self.unseen.items) |notice| agent.gpa.free(notice.text);
         self.unseen.deinit(agent.gpa);
         if (self.returned) |text| agent.gpa.free(text);
+        if (self.activity_text) |text| agent.gpa.free(text);
+    }
+
+    /// Takes ownership of `text`, and shows it in place of "Working".
+    fn setActivityText(self: *Owner, text: ?[]const u8) void {
+        if (self.activity_text) |old| self.agent.gpa.free(old);
+        self.activity_text = text;
+        self.showActivity();
     }
 
     /// Shows what the core does now, after the delays of `ActivityDisplay`.
@@ -1815,7 +1842,7 @@ const Owner = struct {
         const agent = self.agent;
         const wanted: ?widgets.Activity = switch (self.catalog) {
             .loading => |progress| .{ .text = "Downloading model catalog", .progress = progress },
-            .idle => if (self.compacting) .{ .text = "Compacting" } else if (self.running) .{ .text = "Working" } else null,
+            .idle => if (self.compacting) .{ .text = "Compacting" } else if (self.running) .{ .text = self.activity_text orelse "Working" } else null,
         };
         const now = std.Io.Clock.awake.now(agent.io).toMilliseconds();
         const before = self.display.shown;
@@ -2414,6 +2441,7 @@ const Owner = struct {
     /// Gives the runner `prompts` with the events that wait.
     fn startRun(self: *Owner, prompts: Agent.Prompts) void {
         const gpa = self.agent.gpa;
+        self.setActivityText(null);
         const events = self.held.toOwnedSlice(gpa) catch blk: {
             for (self.held.items) |event| event.deinit(gpa);
             self.held.clearRetainingCapacity();
@@ -2472,6 +2500,7 @@ const Owner = struct {
 
     fn finish(self: *Owner) void {
         self.running = false;
+        self.setActivityText(null);
         defer self.showActivity();
         defer self.publish();
         if (self.agent.abort.isSet()) {
@@ -5611,6 +5640,51 @@ const Blocker = struct {
         return builder.registry();
     }
 };
+
+/// A tool that sets the activity text, then waits like `Blocker`.
+const Stating = struct {
+    entered: std.Io.Event = .unset,
+    go: std.Io.Event = .unset,
+
+    fn execute(tool: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
+        const self: *Stating = @ptrCast(@alignCast(tool.ctx.?));
+        if (ctx.activity) |activity| activity.set(activity.ctx, "Reading tests");
+        self.entered.set(testing.io);
+        self.go.waitUncancelable(testing.io);
+        return tools.plainResult(arena, "ok", false);
+    }
+};
+
+test "a tool sets the activity text of the run, which the next run does not keep" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var stating: Stating = .{};
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    try builder.register(.{ .name = "status", .description = "", .parameters_json = "{\"type\":\"object\"}", .ctx = &stating, .execute = Stating.execute });
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.widgets = .{ .footerFn = noFooter, .editorFn = statusEditor };
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{toolCall("call-1", "status", "{}")}, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+        .{ .text = &.{"partial"}, .wait_for_abort = true },
+    }, options);
+    defer harness.deinit();
+    defer stating.go.set(testing.io);
+    harness.log.skip = null;
+
+    try harness.submit("go");
+    try stating.entered.waitTimeout(testing.io, within);
+    try expectWidget(&harness.log, widgets.editor, "Reading tests");
+    stating.go.set(testing.io);
+    try expectWidget(&harness.log, widgets.editor, "idle");
+
+    try harness.submit("again");
+    try expectWidget(&harness.log, widgets.editor, "Working");
+    try testing.expect(harness.agent.trigger("interrupt"));
+}
 
 test "prompts submitted during a call join the next request of the same run, in order" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
