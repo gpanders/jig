@@ -42,6 +42,8 @@ pub const Theme = struct {
     notice_info: vaxis.Style,
     /// The border of the prompt.
     editor_border: vaxis.Style,
+    /// The spinner of an activity, over the style around it.
+    spinner: vaxis.Style,
     /// The footer under the prompt.
     footer: vaxis.Style,
 
@@ -101,5 +103,6 @@ pub const default: Theme = .{
     .notice_interrupted = .{ .fg = color(3) },
     .notice_info = .{ .dim = true },
     .editor_border = .{ .fg = color(5) },
+    .spinner = .{},
     .footer = .{ .fg = color(4) },
 };

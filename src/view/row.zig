@@ -94,7 +94,7 @@ fn pieceOf(ctx: vxfw.DrawContext, theme: *const Theme, block: Block, spinner: []
     for (block.runs) |run| {
         const style = merge(base, styleOf(theme, run.style));
         if (run.style.spinner) {
-            text.appendAssumeCapacity(.{ .text = spinner, .style = style });
+            text.appendAssumeCapacity(.{ .text = spinner, .style = merge(style, theme.spinner) });
             width += 1;
             continue;
         }
@@ -107,4 +107,25 @@ fn pieceOf(ctx: vxfw.DrawContext, theme: *const Theme, block: Block, spinner: []
         if (line.len < whole.len) break;
     }
     return .{ .text = text.items, .width = @intCast(@min(width, std.math.maxInt(u16))) };
+}
+
+const testing = std.testing;
+
+test "a spinner span takes the spinner style of the theme over the style of the row" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+    var theme = @import("theme.zig").default;
+    theme.spinner = .{ .fg = .{ .index = 2 } };
+    const working: Block = try .init(arena, &.{ .{ .text = "", .style = .{ .spinner = true } }, .{ .text = " Working" } });
+    const ctx: vxfw.DrawContext = .{ .arena = arena, .min = .{}, .max = .{ .width = 20, .height = 1 }, .cell_size = .{} };
+    const owner: vxfw.Widget = .{ .userdata = undefined, .drawFn = undefined };
+
+    const surface = try row(ctx, owner, &theme, 20, &.{working}, .{ .spinner = "x", .style = .{ .fg = .{ .index = 5 } } });
+    const drawn = surface.children[0].surface;
+
+    try testing.expectEqualStrings("x", drawn.readCell(0, 0).char.grapheme);
+    try testing.expectEqual(vaxis.Color{ .index = 2 }, drawn.readCell(0, 0).style.fg);
+    try testing.expectEqual(vaxis.Color{ .index = 5 }, drawn.readCell(2, 0).style.fg);
 }
