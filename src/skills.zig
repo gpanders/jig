@@ -63,7 +63,8 @@ pub fn expand(arena: Allocator, env: *const std.process.Environ.Map, cwd: []cons
 }
 
 /// The skills in `dirs`, highest priority first. Of two skills with one
-/// name, the one in the earlier directory is kept, and a notice says so.
+/// name, the one in the earlier directory is kept, and a notice says so
+/// unless both are one file.
 pub fn find(io: Io, arena: Allocator, dirs: []const []const u8) Allocator.Error!Found {
     var skills: std.ArrayList(Skill) = .empty;
     var also: std.ArrayList(std.ArrayList([]const u8)) = .empty;
@@ -89,7 +90,7 @@ pub fn find(io: Io, arena: Allocator, dirs: []const []const u8) Allocator.Error!
                 if (std.mem.eql(u8, other.name, skill.name)) break index;
             } else null;
             if (known) |index| {
-                try also.items[index].append(arena, path);
+                if (!try samePlace(io, arena, skills.items[index].path, path)) try also.items[index].append(arena, path);
             } else {
                 try skills.append(arena, skill);
                 try also.append(arena, .empty);
@@ -105,6 +106,21 @@ pub fn find(io: Io, arena: Allocator, dirs: []const []const u8) Allocator.Error!
     }
     std.mem.sort(Skill, skills.items, {}, byName);
     return .{ .skills = skills.items, .notices = notices.items };
+}
+
+/// Whether the paths `a` and `b` name the same file.
+pub fn samePlace(io: Io, arena: Allocator, a: []const u8, b: []const u8) Allocator.Error!bool {
+    if (std.mem.eql(u8, a, b)) return true;
+    const real_a = try realPath(io, arena, a) orelse return false;
+    const real_b = try realPath(io, arena, b) orelse return false;
+    return std.mem.eql(u8, real_a, real_b);
+}
+
+fn realPath(io: Io, arena: Allocator, path: []const u8) Allocator.Error!?[]const u8 {
+    return Io.Dir.cwd().realPathFileAlloc(io, path, arena) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
 }
 
 fn lessThan(_: void, a: []const u8, b: []const u8) bool {
@@ -211,7 +227,7 @@ test "the front matter gives the name and the description, quoted, plain or as a
     try testing.expectEqual(null, none.name);
 }
 
-test "a skill in a place of higher priority wins over one of the same name, with a notice, and the list is by name" {
+test "a skill in a place of higher priority wins over one of the same name, with a notice unless both are one file, and the list is by name" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -233,7 +249,8 @@ test "a skill in a place of higher priority wins over one of the same name, with
     const project = try std.fs.path.join(arena, &.{ root, "project" });
     const global = try std.fs.path.join(arena, &.{ root, "global" });
 
-    const found = try find(io, arena, &.{ project, try std.fs.path.join(arena, &.{ root, "missing" }), global });
+    const again = try std.fs.path.join(arena, &.{ root, "project", "..", "project" });
+    const found = try find(io, arena, &.{ project, try std.fs.path.join(arena, &.{ root, "missing" }), global, project, again });
     try testing.expectEqual(2, found.skills.len);
     try testing.expectEqualStrings("pdf", found.skills[0].name);
     try testing.expectEqualStrings("PDF files.", found.skills[0].description);

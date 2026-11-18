@@ -139,7 +139,8 @@ pub const Found = struct {
 
 /// The agents in the Markdown files of `dirs`, highest priority first, and
 /// `general`. Of two agents with one name, the one in the earlier directory
-/// is kept, and a notice says so. A file can replace `general`.
+/// is kept, and a notice says so unless both are one file. A file can
+/// replace `general`.
 pub fn find(io: Io, arena: Allocator, dirs: []const []const u8) Allocator.Error!Found {
     var definitions: std.ArrayList(Definition) = .empty;
     var notices: std.ArrayList([]const u8) = .empty;
@@ -164,6 +165,7 @@ pub fn find(io: Io, arena: Allocator, dirs: []const []const u8) Allocator.Error!
                 if (std.mem.eql(u8, other.name, definition.name)) break other;
             } else null;
             if (known) |other| {
+                if (try skills.samePlace(io, arena, other.path, path)) continue;
                 try notices.append(arena, try std.fmt.allocPrint(arena, "the agent {s} is in more than one place; using {s}, not {s}", .{ other.name, other.path, path }));
                 continue;
             }
@@ -287,7 +289,7 @@ test "an agent file gives its name, description, tools, model, level and prompt"
     try testing.expectEqual(1, notices.items.len);
 }
 
-test "an agent in a place of higher priority wins, general is there unless a file replaces it, and the list is by name" {
+test "an agent in a place of higher priority wins, with a notice unless both are one file, general is there unless a file replaces it, and the list is by name" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -310,6 +312,8 @@ test "an agent in a place of higher priority wins, general is there unless a fil
         try std.fs.path.join(arena, &.{ root, "project" }),
         try std.fs.path.join(arena, &.{ root, "missing" }),
         try std.fs.path.join(arena, &.{ root, "global" }),
+        try std.fs.path.join(arena, &.{ root, "project" }),
+        try std.fs.path.join(arena, &.{ root, "global", "..", "project" }),
     };
     const found = try find(io, arena, dirs);
     try testing.expectEqual(3, found.definitions.len);
