@@ -2169,7 +2169,7 @@ const Owner = struct {
                     const rendered = try agent.registry.renderCall(arena, .{ .cwd = agent.cwd }, call.name, call.args);
                     self.send(.{ .tool_call = try wire.own(gpa, @FieldType(protocol.core.Message, "tool_call"), .{
                         .id = call.id,
-                        .name = call.name,
+                        .name = rendered.name orelse call.name,
                         .summary = try .init(arena, rendered.summary),
                         .expanded = try .init(arena, rendered.expanded),
                     }) });
@@ -2579,7 +2579,7 @@ const Stream = struct {
         errdefer gpa.free(id);
         const parent: ?[]const u8 = if (self.run.parent) |call_id| try gpa.dupe(u8, call_id) else null;
         errdefer if (parent) |owned| gpa.free(owned);
-        const name = try gpa.dupe(u8, call.name);
+        const name = try gpa.dupe(u8, shown.name orelse call.name);
         errdefer gpa.free(name);
         const summary: protocol.core.Block = try .init(gpa, shown.summary);
         errdefer summary.deinit(gpa);

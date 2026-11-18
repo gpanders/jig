@@ -351,12 +351,17 @@ test "read shows line numbers aligned and muted once expanded" {
     try testing.expectEqual(tools.content.Role.muted, result.expanded[result.expanded.len - 1].style.role);
 }
 
-/// The path, and the lines asked for.
+/// The path and the lines asked for. A skill's SKILL.md shows as the skill.
 pub fn renderCall(
     arena: std.mem.Allocator,
     ctx: tools.RenderContext,
     args: Args,
-) std.mem.Allocator.Error!tools.content.Content {
+) std.mem.Allocator.Error!tools.RenderedCall {
+    if (std.mem.eql(u8, std.fs.path.basename(args.path.value), "SKILL.md")) {
+        if (std.fs.path.dirname(args.path.value)) |dir| {
+            return .{ .name = "skill", .summary = try tools.content.text(arena, std.fs.path.basename(dir)) };
+        }
+    }
     const path = ctx.path(args.path.value);
     const first = if (args.offset) |offset| offset.value else 1;
     const range = if (args.limit) |limit|
@@ -364,11 +369,11 @@ pub fn renderCall(
     else if (args.offset != null)
         try std.fmt.allocPrint(arena, "  from line {d}", .{first})
     else
-        return tools.content.text(arena, path);
-    return tools.content.spans(arena, &.{
+        return .{ .summary = try tools.content.text(arena, path) };
+    return .{ .summary = try tools.content.spans(arena, &.{
         .{ .text = path },
         .{ .text = range, .style = .{ .role = .muted } },
-    });
+    }) };
 }
 
 /// How many lines were read, and the lines with their numbers aligned.

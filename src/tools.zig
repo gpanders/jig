@@ -64,6 +64,8 @@ pub const Result = struct {
 /// and `expanded` is what it shows above the result once the call is open.
 /// When `expanded` is empty, the open call shows the whole summary.
 pub const RenderedCall = struct {
+    /// What a UI shows in place of the name of the tool. Null for the name.
+    name: ?[]const u8 = null,
     summary: content.Content,
     expanded: content.Content = &.{},
 };
@@ -703,6 +705,20 @@ test "a call with no renderer of its own or bad arguments shows the raw argument
         const shown = (try Registry.builtin.renderCall(arena, .{}, call[0], call[1])).summary;
         try testing.expectEqualStrings(call[1], try content.plain(arena, shown));
     }
+}
+
+test "a read of a SKILL.md shows as skill and the name of its directory" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const skill = try Registry.builtin.renderCall(arena, .{ .cwd = "/work" }, "read", "{\"path\":\"/home/u/.agents/skills/pdf/SKILL.md\"}");
+    try testing.expectEqualStrings("skill", skill.name.?);
+    try testing.expectEqualStrings("pdf", try content.plain(arena, skill.summary));
+
+    const file = try Registry.builtin.renderCall(arena, .{ .cwd = "/work" }, "read", "{\"path\":\"/work/README.md\"}");
+    try testing.expectEqual(null, file.name);
+    try testing.expectEqualStrings("README.md", try content.plain(arena, file.summary));
 }
 
 test "a bash call with a description shows the description, and the command once open" {
