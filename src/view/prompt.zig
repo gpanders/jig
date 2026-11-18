@@ -56,6 +56,7 @@ pub fn draw(self: *const Prompt, ctx: vxfw.DrawContext) std.mem.Allocator.Error!
         surface.cursor = .{
             .row = @intCast(cursor_row - self.editor.scroll),
             .col = @intCast(ctx.stringWidth(text[line.start..self.editor.cursor])),
+            .shape = .beam_blink,
         };
     }
     return surface;
@@ -96,6 +97,7 @@ test "the prompt draws the visible rows and places the cursor" {
     try testing.expectEqualStrings("9", surface.readCell(2, 7).char.grapheme);
     try testing.expectEqual(@as(u16, 7), surface.cursor.?.row);
     try testing.expectEqual(@as(u16, 3), surface.cursor.?.col);
+    try testing.expectEqual(vaxis.Cell.CursorShape.beam_blink, surface.cursor.?.shape);
 }
 
 test "a row that fills the width at the end of the text moves the cursor to a new row" {
