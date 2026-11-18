@@ -38,6 +38,10 @@ pub const Theme = struct {
     notice_error: vaxis.Style,
     notice_interrupted: vaxis.Style,
     notice_info: vaxis.Style,
+    /// The border of the prompt.
+    editor_border: vaxis.Style,
+    /// The footer under the prompt.
+    footer: vaxis.Style,
 
     pub fn role(self: *const Theme, which: Role) vaxis.Style {
         return self.roles.get(which);
@@ -46,6 +50,19 @@ pub const Theme = struct {
 
 fn color(index: u8) vaxis.Color {
     return .{ .index = index };
+}
+
+/// `over` on top of `base`: its color where it has one, and its attributes added.
+pub fn merge(base: vaxis.Style, over: vaxis.Style) vaxis.Style {
+    var out = base;
+    if (over.fg != .default) out.fg = over.fg;
+    if (over.bg != .default) out.bg = over.bg;
+    if (over.ul_style != .off) out.ul_style = over.ul_style;
+    out.bold = base.bold or over.bold;
+    out.italic = base.italic or over.italic;
+    out.dim = base.dim or over.dim;
+    out.strikethrough = base.strikethrough or over.strikethrough;
+    return out;
 }
 
 /// Uses only the first 16 colors of the terminal's palette, so it follows the
@@ -80,4 +97,6 @@ pub const default: Theme = .{
     .notice_error = .{ .fg = color(1) },
     .notice_interrupted = .{ .fg = color(3) },
     .notice_info = .{ .dim = true },
+    .editor_border = .{ .fg = color(5) },
+    .footer = .{ .fg = color(4) },
 };

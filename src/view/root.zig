@@ -107,7 +107,7 @@ pub const View = struct {
         ));
         self.follow = self.atBottom(list, self.builder.transcript.items.items.len, self.list.scroll.top, list_rows);
         const spin = try self.spinner.draw(ctx.withConstraints(.{ .width = 1, .height = 1 }, .{ .width = 1, .height = 1 }));
-        const border: row_view.Frame = .{ .fill = "─", .pad = 1, .spinner = spin.buffer[0].char.grapheme };
+        const border: row_view.Frame = .{ .fill = "─", .pad = 1, .spinner = spin.buffer[0].char.grapheme, .style = theme.editor_border };
 
         var children: std.ArrayList(vxfw.SubSurface) = .empty;
         try children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = list });
@@ -141,7 +141,7 @@ pub const View = struct {
             const segments = if (index < self.footer_rows.len) self.footer_rows[index] else &.{};
             try children.append(ctx.arena, .{
                 .origin = .{ .row = @intCast(bottom_row + 1 + index), .col = 0 },
-                .surface = try row_view.row(ctx, self.widget(), theme, size.width, segments, .{ .spinner = border.spinner }),
+                .surface = try row_view.row(ctx, self.widget(), theme, size.width, segments, .{ .spinner = border.spinner, .style = theme.footer }),
             });
         }
 
@@ -568,6 +568,8 @@ test "the status rows show borders, the spinner and the footer" {
     try testing.expectEqualStrings(try rule(arena, 40), try draw_state.fixture.row(8, arena));
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(7, arena), "hi"));
     try testing.expectEqualStrings(try rule(arena, 40), try draw_state.fixture.row(6, arena));
+    try testing.expectEqual(theme.footer.fg, draw_state.fixture.style(0, 9).fg);
+    try testing.expectEqual(theme.editor_border.fg, draw_state.fixture.style(0, 8).fg);
 }
 
 test "the borders of the prompt show their segments over a line with one cell of it at each end, and a spinner span animates" {
@@ -586,6 +588,7 @@ test "the borders of the prompt show their segments over a line with one cell of
     // Without the timer the spinner shows nothing.
     try draw_state.redraw();
     try testing.expectEqualStrings("─   Working ──────────── esc interrupt ─", try draw_state.fixture.row(6, arena));
+    try testing.expectEqual(theme.editor_border.fg, draw_state.fixture.style(4, 6).fg);
     try testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ try rule(arena, 36), "[x]─" }), try draw_state.fixture.row(8, arena));
 
     _ = draw_state.view.setSpinning(true);
@@ -695,7 +698,7 @@ test "a span of the footer has the look of its role, and a segment shows its fir
     try testing.expectEqualStrings("left          $1 95%", try draw_state.fixture.row(9, arena));
     try testing.expectEqual(theme.role(.err).fg, draw_state.fixture.style(19, 9).fg);
     try testing.expect(draw_state.fixture.style(19, 9).bold);
-    try testing.expectEqual(vaxis.Color.default, draw_state.fixture.style(15, 9).fg);
+    try testing.expectEqual(theme.footer.fg, draw_state.fixture.style(15, 9).fg);
 }
 
 test "a footer too narrow for its segments leaves out the last ones and cuts the first" {

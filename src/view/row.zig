@@ -9,6 +9,7 @@ const vxfw = vaxis.vxfw;
 const Block = @import("../ui/content.zig").Block;
 const Theme = @import("theme.zig").Theme;
 const styleOf = @import("tool.zig").styleOf;
+const merge = @import("theme.zig").merge;
 
 /// The least room between two segments.
 const gap = 2;
@@ -22,6 +23,8 @@ pub const Frame = struct {
     pad: u16 = 0,
     /// What a spinner span shows now, one cell wide.
     spinner: []const u8 = " ",
+    /// The look of the fill and of the segments that bring no color.
+    style: vaxis.Style = .{},
 };
 
 const Piece = struct {
@@ -41,7 +44,7 @@ pub fn row(ctx: vxfw.DrawContext, owner: vxfw.Widget, theme: *const Theme, full:
     var pieces: std.ArrayList(Piece) = try .initCapacity(arena, segments.len);
     var total: usize = 0;
     for (segments) |segment| {
-        const piece = try pieceOf(ctx, theme, segment, frame.spinner);
+        const piece = try pieceOf(ctx, theme, segment, frame.spinner, frame.style);
         pieces.appendAssumeCapacity(piece);
         total += piece.width;
     }
@@ -74,7 +77,7 @@ pub fn row(ctx: vxfw.DrawContext, owner: vxfw.Widget, theme: *const Theme, full:
     };
     if (frame.fill) |fill| {
         surface.buffer = (try vxfw.Surface.init(arena, owner, surface.size)).buffer;
-        @memset(surface.buffer, .{ .char = .{ .grapheme = fill, .width = 1 } });
+        @memset(surface.buffer, .{ .char = .{ .grapheme = fill, .width = 1 }, .style = frame.style });
     }
     return surface;
 }
@@ -85,19 +88,20 @@ fn draw(ctx: vxfw.DrawContext, text: []const vaxis.Segment, width: u16) std.mem.
     return rich.widget().draw(ctx.withConstraints(.{ .width = width, .height = 1 }, .{ .width = width, .height = 1 }));
 }
 
-fn pieceOf(ctx: vxfw.DrawContext, theme: *const Theme, block: Block, spinner: []const u8) std.mem.Allocator.Error!Piece {
+fn pieceOf(ctx: vxfw.DrawContext, theme: *const Theme, block: Block, spinner: []const u8, base: vaxis.Style) std.mem.Allocator.Error!Piece {
     var text: std.ArrayList(vaxis.Segment) = try .initCapacity(ctx.arena, block.runs.len);
     var width: usize = 0;
     for (block.runs) |run| {
+        const style = merge(base, styleOf(theme, run.style));
         if (run.style.spinner) {
-            text.appendAssumeCapacity(.{ .text = spinner, .style = styleOf(theme, run.style) });
+            text.appendAssumeCapacity(.{ .text = spinner, .style = style });
             width += 1;
             continue;
         }
         const whole = block.slice(run);
         const line = whole[0 .. std.mem.indexOfScalar(u8, whole, '\n') orelse whole.len];
         if (line.len > 0) {
-            text.appendAssumeCapacity(.{ .text = line, .style = styleOf(theme, run.style) });
+            text.appendAssumeCapacity(.{ .text = line, .style = style });
             width += ctx.stringWidth(line);
         }
         if (line.len < whole.len) break;

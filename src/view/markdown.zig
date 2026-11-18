@@ -11,6 +11,7 @@ const Block = markdown.Block;
 const Inline = markdown.Inline;
 const Theme = @import("theme.zig").Theme;
 const view_tool = @import("tool.zig");
+const merge = @import("theme.zig").merge;
 
 const testing = std.testing;
 const cellAt = @import("testing.zig").cellAt;
@@ -99,19 +100,6 @@ fn blockWidget(arena: Allocator, block: Block, ctx: Context) Allocator.Error!vxf
             return drawn.widget();
         },
     }
-}
-
-/// `over` on top of `base`: its color where it has one, and its attributes added.
-fn merge(base: vaxis.Style, over: vaxis.Style) vaxis.Style {
-    var out = base;
-    if (over.fg != .default) out.fg = over.fg;
-    if (over.bg != .default) out.bg = over.bg;
-    if (over.ul_style != .off) out.ul_style = over.ul_style;
-    out.bold = base.bold or over.bold;
-    out.italic = base.italic or over.italic;
-    out.dim = base.dim or over.dim;
-    out.strikethrough = base.strikethrough or over.strikethrough;
-    return out;
 }
 
 fn inlineText(arena: Allocator, content: []const Inline, style: vaxis.Style, theme: *const Theme) Allocator.Error!vxfw.Widget {
