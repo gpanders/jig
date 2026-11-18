@@ -27,7 +27,7 @@ end
 
 `ctx` has `model`, `thinking`, `cwd`, `home` (nil when unknown), `activity` (what the core does, such as `{ text = "Working" }`; nil when idle), `usage` (as `jig.usage()` gives), `actions` (as `jig.actions` has them) and `now` (Unix time in seconds, with a fraction). jig calls the function when one of the others changes, so it must not depend on anything else.
 
-A widget that shows the time returns a second value, `{ expires = time }`, with a time such as `ctx.now + 1`. jig calls it again then, after 0.1 s at the soonest.
+A widget that shows the time returns a second value, `{ expires = time }`, with a time such as `ctx.now + 1`. jig calls it again then, after 0.1 s at the soonest. `examples/timer.lua` shows how long the run has gone on that way.
 
 ## The editor borders
 

@@ -11,6 +11,7 @@ editor, see "Language server" in the configuration docs.
 | --- | --- |
 | [sandbox.lua](sandbox.lua) | Turning the sandbox on, with a policy to start from. |
 | [footer.lua](footer.lua) | Adding the cache hit rate to the footer. |
+| [timer.lua](timer.lua) | A widget that shows how long the run has gone on, and says when it goes stale. |
 | [providers.lua](providers.lua) | Adding a provider and a command that reads its key. |
 | [tools/now.lua](tools/now.lua) | The smallest tool. |
 | [tools/todo.lua](tools/todo.lua) | Arguments, state kept between calls, data for `render_result`, and `render_call`. |

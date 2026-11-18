@@ -4659,6 +4659,17 @@ test "the examples load, and their tools and hooks do what they show" {
     try testing.expect(std.mem.startsWith(u8, t.lastNotice(), "the prompt took "));
     // A footer with the cache hit rate between the usage and the model.
     try expectFooter(&t, &.{ &.{"/work"}, &.{ "↑12k ↓1.2k R8.3k $0.012 95.4%/1M", "cache 40%", "fake/model • high" } }, footer_status);
+
+    // A widget that counts the time of the run.
+    var running = footer_status;
+    running.activity = .{ .text = "Working" };
+    running.now_ms = 1_000_000;
+    try testing.expectEqual(@as(?i64, 1_001_000), t.host.editor(arena, running).?.expires_ms);
+    running.now_ms = 1_083_500;
+    const timed = t.host.editor(arena, running).?;
+    try testing.expectEqualStrings("  Working 1:23 ", try tools.content.plain(arena, timed.content[0][0]));
+    try testing.expectEqual(@as(?i64, 1_084_000), timed.expires_ms);
+    try testing.expectEqual(null, t.host.editor(arena, footer_status).?.expires_ms);
     try expectFooter(&t, &.{ &.{"/"}, &.{ "", "m" } }, .{ .model = "m", .cwd = "/" });
 }
 
