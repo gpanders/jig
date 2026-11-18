@@ -398,6 +398,7 @@ pub const Agent = struct {
                 .history = .fromOwnedSlice(options.history),
                 .journal = options.journal,
                 .system_prompt = options.system_prompt,
+                .known = .init(gpa, options.cwd),
             },
             .compaction = options.compaction,
             .session = options.usage,
@@ -954,6 +955,7 @@ pub const Agent = struct {
             .parent = call_id,
             .quiet = hidden,
             .allowed = definition.tools,
+            .known = .init(self.gpa, self.cwd),
         };
         defer run.deinit();
         const out_of_memory = "the subagent ran out of memory";
@@ -1031,12 +1033,16 @@ const Run = struct {
     hidden: []const []const u8 = &.{},
     /// Whether the UI shows nothing of the run.
     quiet: bool = false,
+    /// The files whose contents the model of the run knows. Only the calls of
+    /// the run change it, one at a time.
+    known: tools.Known,
 
     fn deinit(self: *Run) void {
         const gpa = self.agent.gpa;
         for (self.history.items) |message| message.deinit(gpa);
         self.history.deinit(gpa);
         self.problem.deinit(gpa);
+        self.known.deinit();
     }
 
     fn chosen(self: *Run) Agent.Chosen {
@@ -1312,7 +1318,7 @@ const Run = struct {
 
     fn context(self: *Run, call_id: []const u8, queue: ?*tools.Actions) tools.Context {
         const agent = self.agent;
-        return .{ .io = agent.io, .environ = agent.environ, .abort = &agent.abort, .notify = agent.notifier(), .sandbox = agent.sandbox, .actions = queue, .jobs = agent.jobs, .call_id = call_id, .hidden = self.hides(call_id), .tools = .{ .registry = agent.registry, .ctx = self, .allows = allows } };
+        return .{ .io = agent.io, .environ = agent.environ, .abort = &agent.abort, .notify = agent.notifier(), .sandbox = agent.sandbox, .actions = queue, .jobs = agent.jobs, .call_id = call_id, .hidden = self.hides(call_id), .tools = .{ .registry = agent.registry, .ctx = self, .allows = allows }, .known = &self.known };
     }
 
     fn allows(ctx: ?*const anyopaque, name: []const u8) bool {
@@ -1334,7 +1340,7 @@ const Run = struct {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const result = if (self.mayUse(call.name))
-            agent.registry.call(self.context(call.id, queue), arena, call.name, call.args_json)
+            try self.noteChanges(arena, agent.registry.call(self.context(call.id, queue), arena, call.name, call.args_json))
         else
             tools.plainResult(arena, "not run: this agent cannot use the tool", true);
         try self.recordResult(call.id, result);
@@ -1352,7 +1358,10 @@ const Run = struct {
 
             fn work(slot: *@This()) void {
                 const run = slot.run;
-                slot.result = run.agent.registry.call(run.context(slot.call.id, null), slot.arena.allocator(), slot.call.name, slot.call.args_json);
+                var ctx = run.context(slot.call.id, null);
+                // Calls that run at the same time must not change what the run's model knows.
+                ctx.known = null;
+                slot.result = run.agent.registry.call(ctx, slot.arena.allocator(), slot.call.name, slot.call.args_json);
             }
         };
         const slots = try gpa.alloc(Slot, calls.len);
@@ -1365,7 +1374,17 @@ const Run = struct {
             group.concurrent(agent.io, Slot.work, .{slot}) catch slot.work();
         }
         group.await(agent.io) catch {};
-        for (slots) |slot| try self.recordResult(slot.call.id, slot.result);
+        for (slots) |*slot| try self.recordResult(slot.call.id, try self.noteChanges(slot.arena.allocator(), slot.result));
+    }
+
+    /// `result` with a note at the end of its text, for the model, when files
+    /// that the model read changed since it read them.
+    fn noteChanges(self: *Run, arena: std.mem.Allocator, result: tools.Result) !tools.Result {
+        const note = try self.known.check(self.agent.io, arena) orelse return result;
+        var noted = result;
+        const gap = if (result.text.len == 0) "" else if (std.mem.endsWith(u8, result.text, "\n")) "\n" else "\n\n";
+        noted.text = try std.mem.concat(arena, u8, &.{ result.text, gap, note });
+        return noted;
     }
 
     /// The id that a UI knows a call by. The calls of a subagent are under
@@ -4238,6 +4257,84 @@ test "calls in one reply run in order and each gets its own result" {
         .{ .tool_result = .{ .call_id = "call-a", .text = try std.fmt.allocPrint(arena, "wrote 5 bytes to {s}", .{path}) } },
         .{ .tool_result = .{ .call_id = "call-b", .text = try std.fmt.allocPrint(arena, "wrote 7 bytes to {s}", .{path}) } },
     }, harness.request(1).messages);
+}
+
+/// The text of the result of `call_id` in `messages`.
+fn resultText(messages: []const Message, call_id: []const u8) []const u8 {
+    for (messages) |message| switch (message) {
+        .tool_result => |result| if (std.mem.eql(u8, result.call_id, call_id)) return result.text,
+        else => {},
+    };
+    return "";
+}
+
+test "a result tells the model which files that it read changed or are gone since it read them" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    var paths: [4][]const u8 = undefined;
+    var reads: [4]ToolCall = undefined;
+    for (&paths, &reads, [_][]const u8{ "a.txt", "b.txt", "c.txt", "d.txt" }, [_][]const u8{ "r1", "r2", "r3", "r4" }) |*path, *call, name, id| {
+        path.* = try dir.write(name, "old\n");
+        call.* = toolCall(id, "read", try std.json.Stringify.valueAlloc(arena, .{ .path = path.* }, .{}));
+    }
+    const edit = try std.json.Stringify.valueAlloc(arena, .{ .path = paths[3], .edits = &.{.{ .old = "old", .new = "new" }} }, .{});
+    const change = try std.json.Stringify.valueAlloc(arena, .{ .command = "echo more >> a.txt; rm c.txt", .timeout = 10, .cwd = dir.root }, .{});
+    const nothing = try std.json.Stringify.valueAlloc(arena, .{ .command = "echo more >> a.txt", .timeout = 10, .cwd = dir.root }, .{});
+
+    var harness: Harness = undefined;
+    try harness.init(&.{
+        .{ .calls = &reads, .finish = .tool_calls },
+        .{ .calls = &.{ toolCall("e", "edit", edit), toolCall("b1", "bash", change) }, .finish = .tool_calls },
+        .{ .calls = &.{toolCall("b2", "bash", nothing)}, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+    });
+    defer harness.deinit();
+
+    try harness.run("go");
+
+    const messages = harness.request(3).messages;
+    try testing.expect(std.mem.endsWith(u8, resultText(messages, "b1"), try std.fmt.allocPrint(arena, "\n\n[2 files you read changed since you read them: {s}, {s}. Read them again before you edit them.]", .{ paths[0], paths[2] })));
+    for ([_][]const u8{ "r1", "r2", "r3", "r4", "e", "b2" }) |id| {
+        try testing.expect(std.mem.indexOf(u8, resultText(messages, id), "changed since") == null);
+    }
+    for (harness.log.events.items) |event| {
+        if (event == .tool_result) try testing.expect(std.mem.indexOf(u8, event.tool_result.expanded.text, "changed since") == null);
+    }
+}
+
+test "the result of a subagent tells the parent which files that it read the subagent changed" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const path = try dir.write("a.txt", "old\n");
+    const read = try std.json.Stringify.valueAlloc(arena, .{ .path = path }, .{});
+    const edit = try std.json.Stringify.valueAlloc(arena, .{ .path = path, .edits = &.{.{ .old = "old", .new = "new" }} }, .{});
+    var kinds: subagents.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{ toolCall("r", "read", read), toolCall("a", "agent", "{\"description\":\"d\",\"prompt\":\"p\"}") }, .finish = .tool_calls },
+        .{ .calls = &.{toolCall("e", "edit", edit)}, .finish = .tool_calls },
+        .{ .text = &.{"edited"} },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.agent.spawner();
+
+    try harness.run("go");
+
+    try testing.expect(std.mem.indexOf(u8, resultText(harness.request(2).messages, "e"), "changed since") == null);
+    try testing.expectEqualStrings(
+        try std.fmt.allocPrint(arena, "edited\n\n[1 file you read changed since you read it: {s}. Read it again before you edit it.]", .{path}),
+        resultText(harness.request(3).messages, "a"),
+    );
 }
 
 /// Tells whether the call may run `echo` and `agent` itself.

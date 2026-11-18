@@ -55,6 +55,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     try tools.permit(ctx, arena, .write, target.path);
     target.open(ctx.io) catch |err| return tools.pathError(ctx, arena, path, err);
     target.replace(ctx.io, args.content.value) catch |err| return tools.pathError(ctx, arena, path, err);
+    if (ctx.known) |known| known.recordNow(ctx.io, path) catch {};
 
     const text = try std.fmt.allocPrint(arena, "wrote {d} bytes to {s}", .{ args.content.value.len, path });
     return .{ .text = text, .path = path, .bytes = args.content.value.len };

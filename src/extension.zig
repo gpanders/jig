@@ -3400,11 +3400,16 @@ test "ctx.tools runs the tools that the call may use through the hooks, hidden, 
         \\end }
     );
     const made = t.builder.registry();
+    var known: tools.Known = .init(testing.allocator, t.dir.root);
+    defer known.deinit();
     var ctx = t.dir.context();
     ctx.tools = .{ .registry = &made, .allows = Native.allows };
+    ctx.known = &known;
     const result = made.call(ctx, t.dir.arena(), "probe", try std.fmt.allocPrint(t.dir.arena(), "{{\"path\":\"{s}\"}}", .{path}));
     try testing.expectEqualStrings("ok", result.text);
     try testing.expectEqualStrings("hello\n", try t.dir.read("a.txt"));
+    _ = try t.dir.write("a.txt", "hello again\n");
+    try testing.expectEqualStrings("[1 file you read changed since you read it: a.txt. Read it again before you edit it.]", (try known.check(testing.io, t.dir.arena())) orelse "");
 }
 
 test "jig.tools describes a registered tool with a fresh schema on each access, so a replacement can extend it" {

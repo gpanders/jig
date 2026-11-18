@@ -82,6 +82,8 @@ prompt = "Use `greet` only when the user asks you to say hello.",
 
 `write` and `edit` replace a file in one step, so a failed write leaves the old file whole. A symlink stays a symlink, and the file keeps its permissions. They refuse a directory, a read-only file and a file with more than one hard link.
 
+When a file that the model read changes or goes away, the next call result ends with a note that names the file, so that the model reads it again before it edits it. The model's own `write` and `edit` calls, also those through `ctx.tools`, are not changes.
+
 ## Run other tools
 
 `ctx.tools.read(args)` runs `read` and returns `{ text, is_error, data }`. It does not raise an error when the tool fails, so check `is_error`. The call runs through the hooks, and a UI does not show it. `ctx.tools` has only the tools that the call may use, so in a subagent limited to `read`, `ctx.tools.bash` is nil.

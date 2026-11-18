@@ -13,6 +13,7 @@ pub const content = @import("ui/content.zig");
 const Registry = @import("registry.zig").Registry;
 const sandbox = @import("sandbox.zig");
 pub const Jobs = @import("tools/bash/jobs.zig").Jobs;
+pub const Known = @import("tools/known.zig").Known;
 
 /// The most lines and bytes of text that one call returns by default.
 pub const max_output_lines = 2000;
@@ -41,6 +42,8 @@ pub const Context = struct {
     hidden: bool = false,
     /// The tools that the call may run itself. Null when it may run none.
     tools: ?Tools = null,
+    /// The files whose contents the model knows. Null when nothing keeps them.
+    known: ?*Known = null,
 };
 
 /// The tools that a call may run itself, through the hooks of `registry`.

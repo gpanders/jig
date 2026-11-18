@@ -122,6 +122,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     content.appendSliceAssumeCapacity(data[cursor..]);
 
     target.replace(ctx.io, content.items) catch |err| return tools.pathError(ctx, arena, path, err);
+    if (ctx.known) |known| known.recordNow(ctx.io, path) catch {};
     return .{
         .text = try std.fmt.allocPrint(arena, "edited {s}: {d} edit(s)", .{ path, edits.len }),
         .path = path,
