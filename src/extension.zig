@@ -969,18 +969,18 @@ pub const Host = struct {
     /// The rows of the footer that `jig.ui.footer` makes of `status`, in
     /// `arena`. Waits for the Lua VM. Returns null on failure and reports
     /// the error if it differs from the last one.
-    pub fn footer(self: *Host, arena: Allocator, status: widgets.Status) ?[]const widgets.Row {
+    pub fn footer(self: *Host, arena: Allocator, status: widgets.Status) ?widgets.Made([]const widgets.Row) {
         var run: WidgetRun = .{ .arena = arena, .status = status, .kind = .footer };
         if (!self.makeWidget(&run)) return null;
-        return run.rows;
+        return .{ .content = run.rows, .expires_ms = run.expires_ms };
     }
 
     /// The top and the bottom border of the editor that `jig.ui.editor`
     /// makes of `status`, like `footer`.
-    pub fn editor(self: *Host, arena: Allocator, status: widgets.Status) ?[2]widgets.Row {
+    pub fn editor(self: *Host, arena: Allocator, status: widgets.Status) ?widgets.Made([2]widgets.Row) {
         var run: WidgetRun = .{ .arena = arena, .status = status, .kind = .editor };
         if (!self.makeWidget(&run)) return null;
-        return run.borders;
+        return .{ .content = run.borders, .expires_ms = run.expires_ms };
     }
 
     fn makeWidget(self: *Host, run: *WidgetRun) bool {
@@ -1112,12 +1112,12 @@ pub const Host = struct {
         return .{ .ctx = self, .footerFn = footerOf, .editorFn = editorOf };
     }
 
-    fn footerOf(ctx: ?*anyopaque, arena: Allocator, status: widgets.Status) ?[]const widgets.Row {
+    fn footerOf(ctx: ?*anyopaque, arena: Allocator, status: widgets.Status) ?widgets.Made([]const widgets.Row) {
         const self: *Host = @ptrCast(@alignCast(ctx.?));
         return self.footer(arena, status);
     }
 
-    fn editorOf(ctx: ?*anyopaque, arena: Allocator, status: widgets.Status) ?[2]widgets.Row {
+    fn editorOf(ctx: ?*anyopaque, arena: Allocator, status: widgets.Status) ?widgets.Made([2]widgets.Row) {
         const self: *Host = @ptrCast(@alignCast(ctx.?));
         return self.editor(arena, status);
     }
@@ -2517,6 +2517,7 @@ const WidgetRun = struct {
     kind: Kind,
     rows: []const widgets.Row = &.{},
     borders: [2]widgets.Row = .{ &.{}, &.{} },
+    expires_ms: ?i64 = null,
 
     const Kind = enum {
         footer,
@@ -2539,7 +2540,20 @@ const WidgetRun = struct {
             lua.raise(state, "{s} must be a function", .{who});
         }
         pushContext(state, self.status);
-        c.lua_callk(state, 1, 1, 0, null);
+        c.lua_callk(state, 1, 2, 0, null);
+        switch (c.lua_type(state, -1)) {
+            c.LUA_TNIL => {},
+            c.LUA_TTABLE => {
+                switch (c.lua_getfield(state, -1, "expires")) {
+                    c.LUA_TNIL => {},
+                    c.LUA_TNUMBER => self.expires_ms = @intFromFloat(std.math.clamp(c.lua_tonumberx(state, -1, null) * std.time.ms_per_s, 0, 1e15)),
+                    else => lua.raise(state, "{s}: expires must be a number", .{who}),
+                }
+                c.lua_settop(state, -2);
+            },
+            else => lua.raise(state, "{s}: the second value must be a table", .{who}),
+        }
+        c.lua_settop(state, -2);
         if (c.lua_type(state, -1) != c.LUA_TTABLE) {
             lua.raise(state, "{s} must return {s}", .{ who, switch (self.kind) {
                 .footer => "a list of rows",
@@ -4650,10 +4664,10 @@ test "the examples load, and their tools and hooks do what they show" {
 
 fn expectFooter(t: *TestHost, expected: []const []const []const u8, status: widgets.Status) !void {
     const arena = t.dir.arena();
-    const rows = t.host.footer(arena, status) orelse {
+    const rows = (t.host.footer(arena, status) orelse {
         std.debug.print("no footer: {s}\n", .{t.lastNotice()});
         return error.TestUnexpectedResult;
-    };
+    }).content;
     try testing.expectEqual(expected.len, rows.len);
     for (expected, rows) |expected_row, row| {
         try testing.expectEqual(expected_row.len, row.len);
@@ -4705,8 +4719,8 @@ test "jig.ui.footer and jig.ui.editor start as the widgets of jig, with the same
     const arena = t.dir.arena();
 
     for (sampleStatuses()) |status| {
-        try expectSameRows(try widgets.defaultFooter(arena, status), t.host.footer(arena, status).?);
-        try expectSameRows(&try widgets.defaultEditor(arena, status), &t.host.editor(arena, status).?);
+        try expectSameRows(try widgets.defaultFooter(arena, status), t.host.footer(arena, status).?.content);
+        try expectSameRows(&try widgets.defaultEditor(arena, status), &t.host.editor(arena, status).?.content);
     }
     try expectFooter(&t, &.{ &.{"/work"}, &.{ "↑12k ↓1.2k R8.3k $0.012 95.4%/1M", "fake/model • high" } }, sampleStatuses()[1]);
 }
@@ -4778,12 +4792,12 @@ test "Lua code can make the widgets of jig from what jig gives it" {
             std.debug.print("no footer: {s}\n", .{t.lastNotice()});
             return error.TestUnexpectedResult;
         };
-        try expectSameRows(try widgets.defaultFooter(arena, status), footer);
+        try expectSameRows(try widgets.defaultFooter(arena, status), footer.content);
         const borders = t.host.editor(arena, status) orelse {
             std.debug.print("no editor: {s}\n", .{t.lastNotice()});
             return error.TestUnexpectedResult;
         };
-        try expectSameRows(&try widgets.defaultEditor(arena, status), &borders);
+        try expectSameRows(&try widgets.defaultEditor(arena, status), &borders.content);
     }
 }
 
@@ -4801,7 +4815,7 @@ test "a spinner joins with text into a segment, and a segment that .. made joins
         \\assert(not pcall(function() return spinner .. true end))
         \\function jig.ui.editor() return { top = { longer } } end
     );
-    const borders = t.host.editor(t.dir.arena(), .{ .model = "m", .cwd = "/" }).?;
+    const borders = t.host.editor(t.dir.arena(), .{ .model = "m", .cwd = "/" }).?.content;
     try testing.expectEqual(@as(usize, 5), borders[0][0].len);
     try testing.expect(borders[0][0][1].style.spinner);
     try testing.expect(borders[0][0][3].style.bold);
@@ -4884,7 +4898,7 @@ test "a jig.ui.footer of init.lua makes the footer, of rows of segments that are
         \\end
     );
     try expectFooter(&t, &.{ &.{ "/work", "middle" }, &.{ "ab3", "/work" } }, .{ .model = "m", .cwd = "/work" });
-    const rows = t.host.footer(t.dir.arena(), .{ .model = "m", .cwd = "/work" }).?;
+    const rows = t.host.footer(t.dir.arena(), .{ .model = "m", .cwd = "/work" }).?.content;
     const styled = rows[1][0][1];
     try testing.expectEqual(tools.content.Role.accent, styled.style.role);
     try testing.expect(styled.style.bold and !styled.style.italic);
@@ -4900,6 +4914,25 @@ test "the ctx of a widget and of a tool tells the time" {
     );
     try expectFooter(&t, &.{&.{"1700000000.5"}}, .{ .model = "m", .cwd = "/", .now_ms = 1_700_000_000_500 });
     try testing.expectEqualStrings("true", t.call("clock", "{}").text);
+}
+
+test "a widget says when it expires with a second value" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.loadClean(
+        \\local footer = jig.ui.footer
+        \\function jig.ui.footer(ctx) return footer(ctx), { expires = ctx.now + 1.5 } end
+        \\local editor = jig.ui.editor
+        \\function jig.ui.editor(ctx) return editor(ctx), ctx.model == "bad" and { expires = "soon" } or nil end
+    );
+    const status: widgets.Status = .{ .model = "m", .cwd = "/", .now_ms = 1_700_000_000_000 };
+    try testing.expectEqual(@as(?i64, 1_700_000_001_500), t.host.footer(t.dir.arena(), status).?.expires_ms);
+    try testing.expectEqual(null, t.host.editor(t.dir.arena(), status).?.expires_ms);
+    var bad = status;
+    bad.model = "bad";
+    try testing.expectEqual(null, t.host.editor(t.dir.arena(), bad));
+    try testing.expectEqualStrings("jig.ui.editor: expires must be a number", t.lastNotice());
 }
 
 test "a footer that fails keeps the footer and gives one notice for each message" {

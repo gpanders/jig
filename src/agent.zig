@@ -123,6 +123,9 @@ pub const Agent = struct {
     /// A paint waits in `work`. The helper reads the status after it took
     /// the paint, so one is enough.
     paint_queued: std.atomic.Value(bool) = .init(false),
+    /// The paint that a widget that expires asks for. Only the helper
+    /// touches it.
+    refresh: ?std.Io.Future(void) = null,
     helper_task: ?std.Io.Future(void) = null,
     next_overlay: std.atomic.Value(u32) = .init(1),
     /// The dialogs of `confirm` by id, and their answer once the user gave it.
@@ -818,6 +821,7 @@ pub const Agent = struct {
     fn helperMain(self: *Agent) void {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
+        defer if (self.refresh) |*task| task.cancel(self.io);
         while (self.work.take(self.io)) |work| {
             _ = arena_state.reset(.retain_capacity);
             switch (work) {
@@ -854,8 +858,24 @@ pub const Agent = struct {
             defer self.status_lock.unlock(self.io);
             status.activity = self.activity;
         }
-        if (self.widgets.footer(arena, status)) |rows| try self.postWidget(widgets.footer, rows);
-        if (self.widgets.editor(arena, status)) |borders| try self.postWidget(widgets.editor, &borders);
+        var expires: ?i64 = null;
+        if (self.widgets.footer(arena, status)) |made| {
+            try self.postWidget(widgets.footer, made.content);
+            expires = made.expires_ms;
+        }
+        if (self.widgets.editor(arena, status)) |made| {
+            try self.postWidget(widgets.editor, &made.content);
+            if (made.expires_ms) |at| expires = @min(at, expires orelse at);
+        }
+        if (self.refresh) |*task| task.cancel(self.io);
+        self.refresh = null;
+        const at = expires orelse return;
+        self.refresh = self.io.concurrent(repaintAfter, .{ self, @max(at - status.now_ms, min_refresh_ms) }) catch null;
+    }
+
+    fn repaintAfter(self: *Agent, delay_ms: i64) void {
+        self.io.sleep(.fromMilliseconds(delay_ms), .awake) catch return;
+        self.repaint();
     }
 
     fn postWidget(self: *Agent, name: []const u8, rows: []const widgets.Row) std.mem.Allocator.Error!void {
@@ -1698,6 +1718,9 @@ fn freeActions(gpa: std.mem.Allocator, list: []const actions.Available) void {
     }
     gpa.free(list);
 }
+
+/// The least time between two paints that widgets ask for.
+const min_refresh_ms = 100;
 
 /// The widgets that the owner keeps for a UI that attaches.
 const kept_names = [_][]const u8{ widgets.footer, widgets.editor };
@@ -2793,25 +2816,46 @@ fn testOptions(providers: []const Agent.NamedProvider) Agent.Options {
     };
 }
 
-fn noFooter(_: ?*anyopaque, _: std.mem.Allocator, _: widgets.Status) ?[]const widgets.Row {
+fn noFooter(_: ?*anyopaque, _: std.mem.Allocator, _: widgets.Status) ?widgets.Made([]const widgets.Row) {
     return null;
 }
 
-fn noEditor(_: ?*anyopaque, _: std.mem.Allocator, _: widgets.Status) ?[2]widgets.Row {
+fn noEditor(_: ?*anyopaque, _: std.mem.Allocator, _: widgets.Status) ?widgets.Made([2]widgets.Row) {
     return null;
 }
 
 /// A top border of one segment that tells the activity.
-fn statusEditor(_: ?*anyopaque, arena: std.mem.Allocator, status: widgets.Status) ?[2]widgets.Row {
+fn statusEditor(_: ?*anyopaque, arena: std.mem.Allocator, status: widgets.Status) ?widgets.Made([2]widgets.Row) {
     const segment = tools.content.text(arena, if (status.activity) |activity| activity.text else "idle") catch return null;
-    return .{ arena.dupe(tools.content.Content, &.{segment}) catch return null, &.{} };
+    return .{ .content = .{ arena.dupe(tools.content.Content, &.{segment}) catch return null, &.{} } };
 }
 
 /// A footer of one segment that tells the status.
-fn statusFooter(_: ?*anyopaque, arena: std.mem.Allocator, status: widgets.Status) ?[]const widgets.Row {
+fn statusFooter(_: ?*anyopaque, arena: std.mem.Allocator, status: widgets.Status) ?widgets.Made([]const widgets.Row) {
     const text = std.fmt.allocPrint(arena, "{s} {?t} {s} {d}", .{ status.model, status.level, status.cwd, status.usage.input }) catch return null;
     const segment = tools.content.text(arena, text) catch return null;
-    return arena.dupe(widgets.Row, &.{arena.dupe(tools.content.Content, &.{segment}) catch return null}) catch null;
+    return .{ .content = arena.dupe(widgets.Row, &.{arena.dupe(tools.content.Content, &.{segment}) catch return null}) catch return null };
+}
+
+/// A footer that counts its paints, and expires at once for the first two.
+fn countingFooter(ctx: ?*anyopaque, arena: std.mem.Allocator, status: widgets.Status) ?widgets.Made([]const widgets.Row) {
+    const count: *usize = @ptrCast(@alignCast(ctx.?));
+    count.* += 1;
+    const segment = tools.content.text(arena, std.fmt.allocPrint(arena, "{d}", .{count.*}) catch return null) catch return null;
+    const rows = arena.dupe(widgets.Row, &.{arena.dupe(tools.content.Content, &.{segment}) catch return null}) catch return null;
+    return .{ .content = rows, .expires_ms = if (count.* < 3) status.now_ms else null };
+}
+
+test "a widget that expires is made again, though nothing changed" {
+    var count: usize = 0;
+    var options = testOptions(&.{});
+    options.widgets = .{ .ctx = &count, .footerFn = countingFooter, .editorFn = noEditor };
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{}, options);
+    defer harness.deinit();
+    harness.log.skip = null;
+
+    try expectFooter(&harness.log, "3");
 }
 
 /// Waits until the last footer that `log` got is one segment with `text`.

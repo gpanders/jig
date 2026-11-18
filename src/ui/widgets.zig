@@ -69,32 +69,42 @@ pub const Status = struct {
     }
 };
 
+/// What a widget shows, and when it goes stale.
+pub fn Made(comptime T: type) type {
+    return struct {
+        content: T,
+        /// When to make it again although the status stays the same, in
+        /// Unix milliseconds. Null for never.
+        expires_ms: ?i64 = null,
+    };
+}
+
 /// Who makes the content of the widgets.
 pub const Source = struct {
     ctx: ?*anyopaque = null,
     /// The rows of the footer for `status`, in `arena`. Null keeps the footer
     /// that a UI shows. May take long, and is called from one task at a time.
-    footerFn: *const fn (ctx: ?*anyopaque, arena: Allocator, status: Status) ?[]const Row,
+    footerFn: *const fn (ctx: ?*anyopaque, arena: Allocator, status: Status) ?Made([]const Row),
     /// The top and the bottom border of the editor for `status`, like `footerFn`.
-    editorFn: *const fn (ctx: ?*anyopaque, arena: Allocator, status: Status) ?[2]Row,
+    editorFn: *const fn (ctx: ?*anyopaque, arena: Allocator, status: Status) ?Made([2]Row),
 
     /// Makes the widgets of jig.
     pub const builtin: Source = .{ .footerFn = builtinFooter, .editorFn = builtinEditor };
 
-    pub fn footer(self: Source, arena: Allocator, status: Status) ?[]const Row {
+    pub fn footer(self: Source, arena: Allocator, status: Status) ?Made([]const Row) {
         return self.footerFn(self.ctx, arena, status);
     }
 
-    pub fn editor(self: Source, arena: Allocator, status: Status) ?[2]Row {
+    pub fn editor(self: Source, arena: Allocator, status: Status) ?Made([2]Row) {
         return self.editorFn(self.ctx, arena, status);
     }
 
-    fn builtinFooter(_: ?*anyopaque, arena: Allocator, status: Status) ?[]const Row {
-        return defaultFooter(arena, status) catch null;
+    fn builtinFooter(_: ?*anyopaque, arena: Allocator, status: Status) ?Made([]const Row) {
+        return .{ .content = defaultFooter(arena, status) catch return null };
     }
 
-    fn builtinEditor(_: ?*anyopaque, arena: Allocator, status: Status) ?[2]Row {
-        return defaultEditor(arena, status) catch null;
+    fn builtinEditor(_: ?*anyopaque, arena: Allocator, status: Status) ?Made([2]Row) {
+        return .{ .content = defaultEditor(arena, status) catch return null };
     }
 };
 

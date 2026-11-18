@@ -295,8 +295,11 @@ function jig.usage() end
 -- The functions of `jig.ui` that make widgets return segments, which the UI
 -- lays out: a terminal spreads the segments of a row evenly over it, so two
 -- segments sit at the left and the right edge, and an empty segment keeps
--- its place. jig calls them whenever a field of `ctx` changes, so they must
--- depend on nothing else and change nothing. Each one starts as the one of
+-- its place. jig calls them whenever a field of `ctx` other than `now`
+-- changes, so they must depend on nothing else and change nothing. One that
+-- shows the time returns a second value, `{ expires = time }`, with a time
+-- such as `ctx.now`, and jig calls it again then, after 0.1 s at the
+-- soonest. Each one starts as the one of
 -- jig, which returns every segment as a list of spans. Assign a function to
 -- replace one, and call the old one to add to it.
 jig.ui = {}
@@ -305,6 +308,7 @@ jig.ui = {}
 ---working directory, then the usage with the model at the right.
 ---@param ctx jig.UiContext
 ---@return jig.Segment[][]
+---@return jig.Expiry?
 function jig.ui.footer(ctx) end
 
 ---The borders of the editor, each a list of segments. A terminal fills a
@@ -315,7 +319,11 @@ function jig.ui.footer(ctx) end
 ---progress is known, and the keys of the actions at the right.
 ---@param ctx jig.UiContext
 ---@return jig.Borders
+---@return jig.Expiry?
 function jig.ui.editor(ctx) end
+
+---@class jig.Expiry
+---@field expires? number When to call the function again, in Unix time in seconds.
 
 ---@class jig.Item An item of a list: a string, or a table.
 ---@field label string
