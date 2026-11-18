@@ -22,9 +22,7 @@ jig.tool {
 
   execute = function(args, ctx)
     local changed = { command = "set -o pipefail\n" .. args.command, timeout = args.timeout, cwd = args.cwd }
-    local result = ctx.tools.bash(changed)
-    if result.is_error then error(result.text, 0) end
-    return result.text, result.data
+    return ctx.tools.bash(changed)
   end,
 
   -- Show the command as the model wrote it.

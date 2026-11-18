@@ -448,7 +448,7 @@ fn call(tool: *const Tool, ctx: tools.Context, arena: Allocator, args_json: []co
     const failed = if (result.object.get("isError")) |flag| flag == .bool and flag.bool else false;
     var output = tools.plainResult(arena, resultText(arena, result) catch return tools.fail(arena, "out of memory", .{}), failed);
     if (result.object.get("structuredContent")) |structured| {
-        output.data_json = std.json.Stringify.valueAlloc(arena, structured, .{}) catch "";
+        output.details_json = std.json.Stringify.valueAlloc(arena, structured, .{}) catch "";
     }
     return output;
 }
@@ -687,7 +687,7 @@ test "a server's tools come after its handshake, named after the server, and a c
     const found = listed[0].execute(listed[0], context, arena, "{\"q\":\"cats\"}");
     try testing.expect(!found.is_error);
     try testing.expectEqualStrings("found cats\n[image left out]", found.text);
-    try testing.expectEqualStrings("{\"q\":\"cats\"}", found.data_json);
+    try testing.expectEqualStrings("{\"q\":\"cats\"}", found.details_json);
     try testing.expect(listed[0].execute(listed[0], context, arena, "{\"q\":\"bad\"}").is_error);
 
     try testing.expectEqualStrings(

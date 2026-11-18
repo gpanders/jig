@@ -14,7 +14,7 @@ editor, see "Language server" in the configuration docs.
 | [timer.lua](timer.lua) | A widget that shows how long the run has gone on, and says when it goes stale. |
 | [providers.lua](providers.lua) | Adding a provider and a command that reads its key. |
 | [tools/now.lua](tools/now.lua) | The smallest tool. |
-| [tools/todo.lua](tools/todo.lua) | Arguments, state kept between calls, data for `render_result`, and `render_call`. |
+| [tools/todo.lua](tools/todo.lua) | Arguments, state kept between calls, a failure without an error, details for `render_result`, and `render_call`. |
 | [tools/strict_bash.lua](tools/strict_bash.lua) | Replacing a built-in tool and running it through `ctx.tools`. |
 | [tools/described_bash.lua](tools/described_bash.lua) | Extending a built-in tool's schema and prompt, and a `render_call` with a second value. |
 | [hooks/guard.lua](hooks/guard.lua) | A `tool_call` hook that refuses some commands and tells the model why. |

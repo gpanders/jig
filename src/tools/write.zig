@@ -108,7 +108,7 @@ test "write creates parent directories, follows a symlinked parent, overwrites, 
     try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "wrote 2 bytes to {s}", .{path}), created.text);
     try testing.expectEqualStrings(created.text, try tools.content.plain(dir.arena(), created.expanded));
     try testing.expectEqualStrings("2 bytes", try tools.content.plain(dir.arena(), created.summary));
-    try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "{{\"path\":\"{s}\",\"bytes\":2}}", .{path}), created.data_json);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "{{\"path\":\"{s}\",\"bytes\":2}}", .{path}), created.details_json);
     try testing.expectEqualStrings("hi", try dir.read("a/b/c.txt"));
 
     const overwritten = dir.call("write", .{ .path = path, .content = "yo" });

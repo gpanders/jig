@@ -14,7 +14,7 @@ jig.tool {
 }
 ```
 
-The model sees `description`. What `execute` returns is what the model reads. An error becomes a failed result, and the model reads the message.
+The model sees `description`. What `execute` returns is what the model reads. To fail, it returns nil and a message, as `io.open` does. An error is a failed result too, with a traceback, for a tool that broke.
 
 ## Arguments
 
@@ -58,16 +58,17 @@ render_call = function() end,
 
 A tool without `render_call` shows its raw arguments, and one without `render_result` shows the text once open. When either raises an error, jig shows the call as if the tool had none, and tells the user.
 
-## Data
+## Failures and details
 
-`execute` can return data after the text. The model does not see it. It can be any value that `jig.json.encode` takes, and `render_result` gets it back through JSON, or nil when there is none.
+`execute` returns the text, the message of a failure, and details: `text`, `nil, message` or `text, nil, details`. The model does not see the details. They can be any value that `jig.json.encode` takes, and `render_result` gets them back through JSON, or nil when there are none.
 
 ```lua
 execute = function(args)
-  local rows = query(args.sql)
-  return format(rows), { count = #rows }
+  local rows, err = query(args.sql)
+  if not rows then return nil, err end
+  return format(rows), nil, { count = #rows }
 end,
-render_result = function(text, data) return data.count .. " rows", text end,
+render_result = function(text, details) return details.count .. " rows", text end,
 ```
 
 ## Guidelines for the model
@@ -86,7 +87,7 @@ When a file that the model read changes or goes away, the next call result ends 
 
 ## Run other tools
 
-`ctx.tools.read(args)` runs `read` and returns `{ text, is_error, data }`. It does not raise an error when the tool fails, so check `is_error`. The call runs through the hooks, and a UI does not show it. `ctx.tools` has only the tools that the call may use, so in a subagent limited to `read`, `ctx.tools.bash` is nil.
+`ctx.tools.read(args)` runs `read` and returns what `execute` does: `text, nil, details`, or `nil, message, details` when the tool fails. It does not raise an error, so `assert(ctx.tools.read(args))` raises one when you want that. The call runs through the hooks, and a UI does not show it. `ctx.tools` has only the tools that the call may use, so in a subagent limited to `read`, `ctx.tools.bash` is nil.
 
 ## Say what the agent does
 
@@ -109,9 +110,7 @@ jig.tool {
   actions = bash.actions,
   execute = function(args, ctx)
     args.reason = nil
-    local result = ctx.tools.bash(args)
-    if result.is_error then error(result.text, 0) end
-    return result.text, result.data
+    return ctx.tools.bash(args)
   end,
 }
 ```

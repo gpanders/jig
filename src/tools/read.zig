@@ -211,7 +211,7 @@ test "read returns the lines with their numbers" {
     const result = dir.call("read", .{ .path = path });
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings("1│ one\n2│ two\n3│ three\n", result.text);
-    try testing.expectEqualStrings("{\"content\":\"one\\ntwo\\nthree\\n\",\"offset\":1,\"last\":3,\"truncated\":false}", result.data_json);
+    try testing.expectEqualStrings("{\"content\":\"one\\ntwo\\nthree\\n\",\"offset\":1,\"last\":3,\"truncated\":false}", result.details_json);
     try testing.expectEqualStrings("3 lines", try tools.content.plain(dir.arena(), result.summary));
     try testing.expectEqual(tools.content.Role.muted, result.summary[0].style.role);
 }
@@ -224,11 +224,11 @@ test "read returns limit lines from offset and says where to continue" {
     const middle = dir.call("read", .{ .path = path, .offset = @as(u32, 2), .limit = @as(u32, 2) });
     try testing.expect(!middle.is_error);
     try testing.expectEqualStrings("2│ bb\n3│ ccc\n[continue with offset=4]\n", middle.text);
-    try testing.expectEqualStrings("{\"content\":\"bb\\nccc\\n\",\"offset\":2,\"last\":3,\"truncated\":true}", middle.data_json);
+    try testing.expectEqualStrings("{\"content\":\"bb\\nccc\\n\",\"offset\":2,\"last\":3,\"truncated\":true}", middle.details_json);
 
     const end = dir.call("read", .{ .path = path, .offset = @as(u32, 4), .limit = @as(u32, 2) });
     try testing.expectEqualStrings("4│ dddd\n5│ eeeee\n", end.text);
-    try testing.expectEqualStrings("{\"content\":\"dddd\\neeeee\\n\",\"offset\":4,\"last\":5,\"truncated\":false}", end.data_json);
+    try testing.expectEqualStrings("{\"content\":\"dddd\\neeeee\\n\",\"offset\":4,\"last\":5,\"truncated\":false}", end.details_json);
 }
 
 test "read returns a last line without a newline" {
@@ -239,7 +239,7 @@ test "read returns a last line without a newline" {
     const result = dir.call("read", .{ .path = path });
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings("1│ hello\n2│ world\n", result.text);
-    try testing.expectEqualStrings("{\"content\":\"hello\\nworld\",\"offset\":1,\"last\":2,\"truncated\":false}", result.data_json);
+    try testing.expectEqualStrings("{\"content\":\"hello\\nworld\",\"offset\":1,\"last\":2,\"truncated\":false}", result.details_json);
 }
 
 test "read says when a file is empty" {
@@ -250,7 +250,7 @@ test "read says when a file is empty" {
     const result = dir.call("read", .{ .path = path });
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings("[empty file]\n", result.text);
-    try testing.expectEqualStrings("{\"content\":\"\",\"offset\":1,\"last\":0,\"truncated\":false}", result.data_json);
+    try testing.expectEqualStrings("{\"content\":\"\",\"offset\":1,\"last\":0,\"truncated\":false}", result.details_json);
 }
 
 test "read returns 2000 lines by default" {
@@ -312,7 +312,7 @@ test "read cuts a last line without a line to continue from" {
     const result = dir.call("read", .{ .path = path });
     try testing.expect(!result.is_error);
     try testing.expectStringEndsWith(result.text, "x\n[line 1 was cut]\n");
-    const data = try std.json.parseFromSliceLeaky(struct { content: []const u8, truncated: bool }, dir.arena(), result.data_json, .{ .ignore_unknown_fields = true });
+    const data = try std.json.parseFromSliceLeaky(struct { content: []const u8, truncated: bool }, dir.arena(), result.details_json, .{ .ignore_unknown_fields = true });
     try testing.expect(data.truncated);
     try testing.expectEqual(result.text.len - "1│ ".len - "\n[line 1 was cut]\n".len, data.content.len);
     try testing.expectEqual(data.content.len, std.mem.countScalar(u8, data.content, 'x'));
@@ -366,7 +366,7 @@ test "read fails for a missing file" {
     const result = dir.call("read", .{ .path = path });
     try testing.expect(result.is_error);
     try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "{s}: FileNotFound", .{path}), result.text);
-    try testing.expectEqualStrings("", result.data_json);
+    try testing.expectEqualStrings("", result.details_json);
 }
 
 test "read fails for a binary file" {

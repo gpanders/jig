@@ -27,8 +27,8 @@ local function run(args)
     return string.format("added %d: %s", #items, args.text or "")
   elseif args.action == "done" then
     local item = items[args.id or 0]
-    -- An error is a failed result, and the model reads the message.
-    if not item then error("no step " .. tostring(args.id), 0) end
+    -- A failed result: nil and the message that the model reads.
+    if not item then return nil, "no step " .. tostring(args.id) end
     item.done = true
     return string.format("done %d: %s", args.id, item.text)
   end
@@ -49,9 +49,11 @@ jig.tool {
     required = { "action" },
   },
 
-  -- The text for the model, and data that only render_result sees.
+  -- The text for the model, or nil and a message, and details that only
+  -- render_result sees.
   execute = function(args)
-    return run(args), { open = open() }
+    local text, err = run(args)
+    return text, err, { open = open() }
   end,
 
   -- What the UI shows after the name of the tool, instead of the raw JSON.
@@ -63,7 +65,7 @@ jig.tool {
 
   -- The short summary beside the call, and the whole text once the user opens
   -- the call.
-  render_result = function(text, data)
-    return string.format("%d open", data.open), text
+  render_result = function(text, details)
+    return string.format("%d open", details.open), text
   end,
 }

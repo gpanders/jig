@@ -727,7 +727,7 @@ test "bash reports a zero exit code and shows the whole output when expanded" {
     try testing.expectStringEndsWith(try tools.content.plain(dir.arena(), result.summary), "s");
     try testing.expectEqual(tools.content.Role.muted, result.summary[0].style.role);
     try testing.expectEqualStrings(result.text, try tools.content.plain(dir.arena(), result.expanded));
-    try testing.expectEqualStrings("{\"output\":\"hi\\n\",\"code\":0}", result.data_json);
+    try testing.expectEqualStrings("{\"output\":\"hi\\n\",\"code\":0}", result.details_json);
 }
 
 test "bash returns soon after the command exits while a background job keeps the output open" {
@@ -749,7 +749,7 @@ test "bash reports a non-zero exit code as a normal result" {
 
     const result = bash(&dir, "exit 3", 10);
     try testing.expect(!result.is_error);
-    try testing.expectEqualStrings("{\"output\":\"\",\"code\":3}", result.data_json);
+    try testing.expectEqualStrings("{\"output\":\"\",\"code\":3}", result.details_json);
     const elapsed = try expectStatus(result.text, "[exit code 3, elapsed ");
     try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "exit 3, {d:.2}s", .{elapsed}), try tools.content.plain(dir.arena(), result.summary));
     try testing.expectEqual(tools.content.Role.err, result.summary[0].style.role);
@@ -943,7 +943,7 @@ test "a timeout or an interrupt stops the command, its children and a held outpu
         const summary = try std.fmt.allocPrint(run.dir.arena(), "{s} {d:.2}s", .{ if (interrupt) "aborted after" else "timed out after", elapsed });
         try testing.expectEqualStrings(summary, try tools.content.plain(run.dir.arena(), run.result.summary));
         try testing.expectEqual(tools.content.Role.warning, run.result.summary[0].style.role);
-        try testing.expect(std.mem.endsWith(u8, run.result.data_json, if (interrupt) ",\"killed\":\"aborted\"}" else ",\"killed\":\"timed_out\"}"));
+        try testing.expect(std.mem.endsWith(u8, run.result.details_json, if (interrupt) ",\"killed\":\"aborted\"}" else ",\"killed\":\"timed_out\"}"));
 
         if (index % commands.len != 3) {
             continue;
@@ -1145,7 +1145,7 @@ test "a command started in the background returns at once with its job, and outp
     try testing.expect(!started.is_error);
     try testing.expect(std.mem.indexOf(u8, started.text, "job 1") != null);
     try testing.expectEqualStrings("job 1", try tools.content.plain(dir.arena(), started.summary));
-    try testing.expectEqualStrings("{\"job\":1}", started.data_json);
+    try testing.expectEqualStrings("{\"job\":1}", started.details_json);
 
     sleepMs(1200);
     const first = dir.call("bash", .{ .action = "output", .job = 1 });
@@ -1153,7 +1153,7 @@ test "a command started in the background returns at once with its job, and outp
     try testing.expect(std.mem.startsWith(u8, first.text, "one\ntwo\n"));
     try testing.expect(std.mem.indexOf(u8, first.text, "[job 1 ended with exit code 0") != null);
     try testing.expect(std.mem.indexOf(u8, first.text, "output may be incomplete") == null);
-    try testing.expectEqualStrings("{\"output\":\"one\\ntwo\\n\",\"code\":0,\"job\":1,\"running\":false}", first.data_json);
+    try testing.expectEqualStrings("{\"output\":\"one\\ntwo\\n\",\"code\":0,\"job\":1,\"running\":false}", first.details_json);
     const again = dir.call("bash", .{ .action = "output", .job = 1 });
     try testing.expect(std.mem.startsWith(u8, again.text, "[job 1 ended with exit code 0"));
     try testing.expectEqualStrings("output of job 1", try tools.content.plain(dir.arena(), (try Registry.builtin.renderCall(dir.arena(), .{}, "bash", "{\"action\":\"output\",\"job\":1}")).?.summary));
@@ -1253,7 +1253,7 @@ test "stop ends a job, and its output says it was stopped" {
     const stopped = dir.call("bash", .{ .action = "stop", .job = 1 });
     try testing.expect(!stopped.is_error);
     try testing.expectEqualStrings("stopped job 1", stopped.text);
-    try testing.expectEqualStrings("{\"killed\":\"stopped\",\"job\":1,\"running\":false}", stopped.data_json);
+    try testing.expectEqualStrings("{\"killed\":\"stopped\",\"job\":1,\"running\":false}", stopped.details_json);
     // The job ends once its command is gone, which a busy machine can take a while for.
     var out = dir.call("bash", .{ .action = "output", .job = 1 });
     for (0..1000) |_| {
@@ -1282,7 +1282,7 @@ test "the background action moves a running command into a job, with the output 
     try testing.expect(start.untilNow(testing.io, .awake).nanoseconds < 900 * std.time.ns_per_ms);
     try testing.expect(!moved.is_error);
     try testing.expect(std.mem.startsWith(u8, moved.text, "a\n[moved to the background as job 1"));
-    try testing.expectEqualStrings("{\"output\":\"a\\n\",\"job\":1}", moved.data_json);
+    try testing.expectEqualStrings("{\"output\":\"a\\n\",\"job\":1}", moved.details_json);
 
     sleepMs(1500);
     const out = dir.call("bash", .{ .action = "output", .job = 1 });

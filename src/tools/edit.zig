@@ -163,7 +163,7 @@ test "the edit result counts the added and removed lines and shows each edit as 
     const result = dir.call("edit", .{ .path = path, .edits = edits });
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings("+3/-2", try tools.content.plain(dir.arena(), result.summary));
-    try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "{{\"path\":\"{s}\",\"added\":3,\"removed\":2}}", .{path}), result.data_json);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "{{\"path\":\"{s}\",\"added\":3,\"removed\":2}}", .{path}), result.details_json);
     try testing.expectEqual(.added, result.summary[0].style.role);
     try testing.expectEqual(.removed, result.summary[result.summary.len - 1].style.role);
     try testing.expectEqualStrings(

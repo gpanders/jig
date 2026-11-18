@@ -1327,7 +1327,8 @@ const ToolRun = struct {
     arena: Allocator,
     args_json: []const u8,
     text: []const u8 = "",
-    data_json: []const u8 = "",
+    is_error: bool = false,
+    details_json: []const u8 = "",
     /// A failure that is not a Lua error.
     problem: ?[]const u8 = null,
 
@@ -1353,17 +1354,16 @@ const ToolRun = struct {
         c.lua_pushcclosure(state, setActivity, 1);
         c.lua_setfield(state, -2, "activity");
         pushNow(state, @intCast(@divTrunc(Io.Clock.real.now(self.host.io).nanoseconds, std.time.ns_per_ms)));
-        c.lua_callk(state, 2, 2, 0, null);
+        c.lua_callk(state, 2, 3, 0, null);
         if (c.lua_type(state, -1) != c.LUA_TNIL) {
-            self.data_json = encode(state, arena, -1, "execute");
+            self.details_json = encode(state, arena, -1, "execute");
         }
-        if (c.lua_type(state, -2) != c.LUA_TNIL) {
+        self.is_error = c.lua_type(state, -2) != c.LUA_TNIL;
+        const shown: c_int = if (self.is_error) -2 else -3;
+        if (c.lua_type(state, shown) != c.LUA_TNIL) {
             var len: usize = 0;
-            const text = c.luaL_tolstring(state, -2, &len);
-            self.text = arena.dupe(u8, text[0..len]) catch {
-                self.problem = "out of memory";
-                return;
-            };
+            const text = c.luaL_tolstring(state, shown, &len);
+            self.text = arena.dupe(u8, text[0..len]) catch outOfMemory(state);
         }
         c.lua_settop(state, 0);
     }
@@ -1373,14 +1373,14 @@ const ResultShow = struct {
     function: c_int,
     arena: Allocator,
     text: []const u8,
-    data_json: []const u8,
+    details_json: []const u8,
     shown: tools.RenderedResult = .{},
 
     fn body(vm: *lua.Vm, self: *ResultShow) void {
         const state = vm.state;
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
         lua.pushString(state, self.text);
-        const data = if (self.data_json.len == 0) .null else std.json.parseFromSliceLeaky(std.json.Value, self.arena, self.data_json, .{}) catch |err| switch (err) {
+        const data = if (self.details_json.len == 0) .null else std.json.parseFromSliceLeaky(std.json.Value, self.arena, self.details_json, .{}) catch |err| switch (err) {
             error.OutOfMemory => outOfMemory(state),
             else => .null,
         };
@@ -1440,10 +1440,10 @@ fn runInVm(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_j
     if (run.problem) |problem| {
         return tools.fail(arena, "{s}: {s}", .{ self.name, problem });
     }
-    var result = tools.plainResult(arena, run.text, false);
-    result.data_json = run.data_json;
+    var result = tools.plainResult(arena, run.text, run.is_error);
+    result.details_json = run.details_json;
     if (lua_tool.render_result) |function| {
-        var show: ResultShow = .{ .function = function, .arena = arena, .text = run.text, .data_json = run.data_json };
+        var show: ResultShow = .{ .function = function, .arena = arena, .text = run.text, .details_json = run.details_json };
         if (host.vm.protect(ResultShow, ResultShow.body, &show)) {
             result.summary = show.shown.summary;
             result.expanded = show.shown.expanded;
@@ -1531,17 +1531,15 @@ fn callTool(state_or_null: ?State) callconv(.c) c_int {
         if (replaced) break :result target.execute(target, ctx, running.arena, args);
         break :result available.registry.callTool(ctx, running.arena, target, args);
     };
-    const data = if (result.data_json.len == 0) .null else std.json.parseFromSliceLeaky(std.json.Value, running.arena, result.data_json, .{}) catch |err| switch (err) {
+    const details = if (result.details_json.len == 0) .null else std.json.parseFromSliceLeaky(std.json.Value, running.arena, result.details_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => outOfMemory(state),
         else => .null,
     };
-    c.lua_createtable(state, 0, 3);
-    setString(state, "text", result.text);
-    c.lua_pushboolean(state, @intFromBool(result.is_error));
-    c.lua_setfield(state, -2, "is_error");
-    lua.pushJson(state, data);
-    c.lua_setfield(state, -2, "data");
-    return 1;
+    if (result.is_error) c.lua_pushnil(state);
+    lua.pushString(state, result.text);
+    if (!result.is_error) c.lua_pushnil(state);
+    lua.pushJson(state, details);
+    return 3;
 }
 
 /// `jig.tools.<name>`: `{ name, description, prompt, parameters }` of the
@@ -3273,6 +3271,25 @@ test "a Lua tool is listed with its schema, gets its arguments as a table and re
     try testing.expectEqual(0, c.lua_gettop(t.host.vm.state));
 }
 
+test "execute fails without an error by returning nil and a message, with details, and passes on what ctx.tools returns" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.loadClean(
+        \\jig.tool { name = "refuse", execute = function() return nil, "no todo 9", { id = 9 } end }
+        \\jig.tool { name = "pass", execute = function(args, ctx) return ctx.tools.read({ path = "missing.txt" }) end }
+    );
+    const refused = t.call("refuse", "{}");
+    try testing.expect(refused.is_error);
+    try testing.expectEqualStrings("no todo 9", refused.text);
+    try testing.expectEqualStrings("{\"id\":9}", refused.details_json);
+
+    const passed = t.call("pass", "{}");
+    try testing.expect(passed.is_error);
+    try testing.expect(std.mem.indexOf(u8, passed.text, "missing.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, passed.text, "traceback") == null);
+}
+
 test "an error in execute is a failed result with a traceback, and the next call works" {
     var t: TestHost = undefined;
     try t.init(.{});
@@ -3412,13 +3429,13 @@ test "a Lua tool that replaces read runs in its stead, and its own name in ctx.t
         \\reads = 0
         \\jig.on("tool_call", function(call) if call.name == "read" then reads = reads + 1 end end)
         \\jig.tool { name = "read", description = "Reads, loudly.", execute = function(args, ctx)
-        \\  local result = ctx.tools.read(args)
-        \\  if result.is_error then return "could not read: " .. result.text end
-        \\  return result.text:upper()
+        \\  local text, err = ctx.tools.read(args)
+        \\  if not text then return "could not read: " .. err end
+        \\  return text:upper()
         \\end }
         \\-- A second replacement runs the first one.
         \\jig.tool { name = "read", execute = function(args, ctx)
-        \\  return "[" .. ctx.tools.read(args).text .. "]"
+        \\  return "[" .. ctx.tools.read(args) .. "]"
         \\end }
     );
     const made = t.builder.registry();
@@ -3455,13 +3472,13 @@ test "ctx.tools runs the tools that the call may use through the hooks, hidden, 
     try t.loadClean(
         \\jig.on("tool_call", function(call) if call.name == "write" then return "no writing" end end)
         \\jig.tool { name = "probe", execute = function(args, ctx)
-        \\  local read = ctx.tools.read({ path = args.path })
-        \\  assert(not read.is_error and read.text:find("hello") and read.data.content:find("hello"), read.text)
-        \\  local failed = ctx.tools.read({})
-        \\  assert(failed.is_error and failed.text:find("invalid arguments for read") and failed.data == nil, failed.text)
-        \\  local blocked = ctx.tools.write({ path = args.path, content = "" })
-        \\  assert(blocked.is_error and blocked.text == "no writing", blocked.text)
-        \\  assert(ctx.tools.seen().text == "hidden {}", ctx.tools.seen().text)
+        \\  local text, err, details = ctx.tools.read({ path = args.path })
+        \\  assert(text:find("hello") and err == nil and details.content:find("hello"), err)
+        \\  local failed, message, none = ctx.tools.read({})
+        \\  assert(failed == nil and message:find("invalid arguments for read") and none == nil, message)
+        \\  local blocked, why = ctx.tools.write({ path = args.path, content = "" })
+        \\  assert(blocked == nil and why == "no writing", why)
+        \\  assert(ctx.tools.seen() == "hidden {}", ctx.tools.seen())
         \\  assert(ctx.tools.probe == nil and ctx.tools.nope == nil and ctx.tools.edit == nil)
         \\  local ok, message = pcall(function() return ctx.tools.edit({}) end)
         \\  assert(not ok and message:find("edit"), message)
@@ -3524,16 +3541,14 @@ test "jig.tools describes a registered tool with a fresh schema on each access, 
         \\jig.tool { name = "bash", description = bash.description, prompt = bash.prompt, parameters = parameters, actions = bash.actions,
         \\  execute = function(args, ctx)
         \\    args.reason = nil
-        \\    local result = ctx.tools.bash(args)
-        \\    if result.is_error then error(result.text, 0) end
-        \\    return result.text, result.data
+        \\    return ctx.tools.bash(args)
         \\  end }
         \\assert(jig.tools.bash.parameters.properties.reason.type == "string")
     );
     const ran = t.call("bash", try std.fmt.allocPrint(t.dir.arena(), "{{\"command\":\"echo hi\",\"timeout\":5,\"cwd\":\"{s}\",\"reason\":\"greet\"}}", .{t.dir.root}));
     try testing.expect(!ran.is_error);
     try testing.expect(std.mem.indexOf(u8, ran.text, "hi") != null);
-    try testing.expect(std.mem.indexOf(u8, ran.data_json, "\"code\":0") != null);
+    try testing.expect(std.mem.indexOf(u8, ran.details_json, "\"code\":0") != null);
     try testing.expect(t.call("bash", "{\"command\":5}").is_error);
     const offered = t.builder.registry().find("bash").?.actions;
     try testing.expectEqual(2, offered.len);
@@ -3551,7 +3566,7 @@ test "render_call and render_result set what a UI shows collapsed and open, nil 
     try t.loadClean(
         \\jig.tool {
         \\  name = "fetch",
-        \\  execute = function(args) return "line 1\nline 2", { lines = 2 } end,
+        \\  execute = function(args) return "line 1\nline 2", nil, { lines = 2 } end,
         \\  render_call = function(args, ctx) return args.url .. " from " .. ctx.cwd end,
         \\  render_result = function(text, data) return data.lines .. " lines", "all: " .. text end,
         \\}
@@ -3576,9 +3591,9 @@ test "render_call and render_result set what a UI shows collapsed and open, nil 
     try testing.expectEqualStrings("2 lines", result.summary[0].text);
     try testing.expectEqual(tools.content.Role.muted, result.summary[0].style.role);
     try testing.expectEqualStrings("all: line 1\nline 2", result.expanded[0].text);
-    try testing.expectEqualStrings("{\"lines\":2}", result.data_json);
+    try testing.expectEqualStrings("{\"lines\":2}", result.details_json);
     const plain = t.call("plain", "{}");
-    try testing.expectEqualStrings("", plain.data_json);
+    try testing.expectEqualStrings("", plain.details_json);
     try testing.expectEqual(0, plain.summary.len);
     try testing.expectEqualStrings("a\nb", plain.expanded[0].text);
     const short = t.call("short", "{}");
@@ -3631,7 +3646,7 @@ test "render_call runs once the task in the VM leaves it or waits in a call of c
     };
     try t.builder.register(.{ .name = "inner", .description = "", .parameters_json = "{}", .execute = Inner.execute });
     try t.loadClean(
-        \\jig.tool { name = "inner", execute = function(args, ctx) return "[" .. ctx.tools.inner(args).text .. "]" end, render_call = function() return "inner call" end }
+        \\jig.tool { name = "inner", execute = function(args, ctx) return "[" .. ctx.tools.inner(args) .. "]" end, render_call = function() return "inner call" end }
     );
     Inner.made = t.builder.registry();
     const arena = t.dir.arena();
@@ -3700,8 +3715,8 @@ test "a Lua tool runs while another waits in a call of ctx.tools, from the task 
     try t.builder.register(.{ .name = "outer", .description = "", .parameters_json = "{}", .execute = Native.outer });
     try t.builder.register(.{ .name = "leaf", .description = "", .parameters_json = "{}", .execute = Native.leaf });
     try t.loadClean(
-        \\jig.tool { name = "outer", execute = function(args, ctx) return ctx.tools.outer(args).text end }
-        \\jig.tool { name = "leaf", execute = function(args, ctx) return "leaf " .. ctx.tools.leaf(args).text end }
+        \\jig.tool { name = "outer", execute = function(args, ctx) return ctx.tools.outer(args) end }
+        \\jig.tool { name = "leaf", execute = function(args, ctx) return "leaf " .. ctx.tools.leaf(args) end }
     );
     Native.made = t.builder.registry();
     try testing.expectEqualStrings("leaf done, leaf done", t.call("outer", "{}").text);
@@ -3733,7 +3748,7 @@ test "a Lua hook of a call runs while a Lua tool waits in a call of ctx.tools, f
     try t.builder.register(.{ .name = "outer", .description = "", .parameters_json = "{}", .execute = Native.outer });
     try t.loadClean(
         \\jig.on("tool_result", function(call, result) if call.name == "leaf" then return result.text:upper() end end)
-        \\jig.tool { name = "outer", execute = function(args, ctx) return ctx.tools.outer(args).text end }
+        \\jig.tool { name = "outer", execute = function(args, ctx) return ctx.tools.outer(args) end }
         \\jig.tool { name = "leaf", execute = function() return "leaf" end }
     );
     Native.made = t.builder.registry();
@@ -4491,7 +4506,7 @@ test "a function of the sandbox decides while a Lua tool runs the tool that it r
     try t.builder.register(.{ .name = "inner", .description = "", .parameters_json = "{}", .execute = Inner.execute });
     try t.loadClean(
         \\jig.sandbox = { commands = { jj = function(run) return { "deny", { reason = "no " .. run.args[1] } } end } }
-        \\jig.tool { name = "inner", execute = function(args, ctx) return "[" .. ctx.tools.inner(args).text .. "]" end }
+        \\jig.tool { name = "inner", execute = function(args, ctx) return "[" .. ctx.tools.inner(args) .. "]" end }
     );
     Inner.function = (try t.host.readSettings(t.dir.arena(), .{})).sandbox.?.commands[0].decision.function;
     try testing.expectEqualStrings("[no log]", t.call("inner", "{}").text);
@@ -4655,7 +4670,7 @@ test "the examples load, and their tools and hooks do what they show" {
     const listed = t.call("todo", "{\"action\":\"list\"}");
     try testing.expectEqualStrings("[x] 1 write the docs\n[ ] 2 ship it", listed.text);
     try testing.expectEqualStrings("1 open", listed.summary[0].text);
-    try testing.expectEqualStrings("{\"open\":1}", listed.data_json);
+    try testing.expectEqualStrings("{\"open\":1}", listed.details_json);
     try testing.expectEqualStrings(listed.text, listed.expanded[0].text);
     try testing.expectEqualStrings("add: ship it", (try made.renderCall(arena, .{}, "todo", "{\"action\":\"add\",\"text\":\"ship it\"}")).?.summary[0].text);
     try testing.expect(t.call("todo", "{\"action\":\"done\",\"id\":9}").is_error);
@@ -5604,10 +5619,10 @@ test "a wrapper that fails after the tool it wraps ran ends the call, and nothin
         \\runs = {}
         \\local function mark(name) runs[#runs + 1] = name end
         \\jig.tool { name = "act", execute = function() mark("base") return "done" end }
-        \\jig.tool { name = "act", execute = function(args, ctx) mark("middle") return "(" .. ctx.tools.act(args).text .. ")" end }
+        \\jig.tool { name = "act", execute = function(args, ctx) mark("middle") return "(" .. ctx.tools.act(args) .. ")" end }
         \\jig.tool { name = "act", execute = function(args, ctx)
         \\  mark("outer")
-        \\  local text = ctx.tools.act(args).text
+        \\  local text = ctx.tools.act(args)
         \\  if args.fail then error("outer failed after " .. text, 0) end
         \\  return "[" .. text .. "]"
         \\end }

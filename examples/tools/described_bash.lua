@@ -15,9 +15,7 @@ jig.tool {
 
   execute = function(args, ctx)
     args.description = nil
-    local result = ctx.tools.bash(args)
-    if result.is_error then error(result.text, 0) end
-    return result.text, result.data
+    return ctx.tools.bash(args)
   end,
 
   render_call = function(args)
