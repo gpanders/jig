@@ -713,6 +713,9 @@ test "a bash call with a description shows the description, and the command once
     const described = try Registry.builtin.renderCall(arena, .{ .cwd = "/work" }, "bash", "{\"command\":\"zig build test\",\"cwd\":\"sub\",\"description\":\"Run the tests\"}");
     try testing.expectEqualStrings("Run the tests", try content.plain(arena, described.summary));
     try testing.expectEqualStrings("$ zig build test  in sub", try content.plain(arena, described.expanded));
+    try testing.expect(!described.expanded[0].style.bold);
+    try testing.expectEqualStrings("zig build test", described.expanded[1].text);
+    try testing.expect(described.expanded[1].style.bold);
 
     for ([_][]const u8{ "{\"command\":\"ls\"}", "{\"command\":\"ls\",\"description\":\" \"}" }) |args| {
         const plain = try Registry.builtin.renderCall(arena, .{ .cwd = "/work" }, "bash", args);

@@ -945,6 +945,7 @@ pub fn renderCall(
         try spans.append(arena, .{ .text = "  in the background", .style = .{ .role = .muted } });
     }
     if (args.description) |given| if (std.mem.trim(u8, given.value, " \n").len > 0) {
+        spans.items[0].style.bold = true;
         try spans.insert(arena, 0, .{ .text = "$ " });
         return .{ .summary = try tools.content.text(arena, given.value), .expanded = spans.items };
     };
