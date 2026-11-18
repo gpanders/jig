@@ -57,7 +57,42 @@ pub const Output = struct {
     details: Details = .{ .exit_code = null, .elapsed_ms = 0, .killed = .none },
     /// The job that the call started, read or stopped.
     job: ?JobView = null,
+    /// The output of the command as the text holds it, without notes.
+    output: ?[]const u8 = null,
 };
+
+/// What `resultData` gives for a call. Fields that do not apply are null.
+pub const Data = struct {
+    output: ?[]const u8 = null,
+    code: ?i32 = null,
+    killed: ?Killed = null,
+    job: ?u32 = null,
+    running: ?bool = null,
+};
+
+/// The output and the exit code, or why the command was stopped, and the
+/// job that the call started, read or stopped.
+pub fn resultData(output: Output) Data {
+    const job = output.job orelse return .{
+        .output = output.output,
+        .code = output.details.exit_code,
+        .killed = if (output.details.killed == .none) null else output.details.killed,
+    };
+    var result: Data = .{ .output = output.output, .job = job.id };
+    switch (job.state) {
+        .started => {},
+        .running => result.running = true,
+        .ended => |status| {
+            result.running = false;
+            switch (status) {
+                .exited => |code| result.code = @intCast(code),
+                .signal => |signal| result.code = @intCast(128 + signal),
+                .stopped => result.killed = .stopped,
+            }
+        },
+    }
+    return result;
+}
 
 pub const JobView = struct {
     id: u32,
@@ -315,7 +350,13 @@ fn invalid(ctx: tools.Context, text: []const u8) error{InvalidArguments} {
 
 /// The text for the model: the last lines of `data`, the end of `total`
 /// bytes of output, with terminal escapes removed, then `status`.
-fn shape(arena: std.mem.Allocator, available: []const u8, total: u64, status: []const u8) ![]const u8 {
+const Shaped = struct {
+    text: []const u8,
+    /// The part of `text` that is output.
+    output: []const u8,
+};
+
+fn shape(arena: std.mem.Allocator, available: []const u8, total: u64, status: []const u8) !Shaped {
     var data = available;
     const newline = data.len > 0 and data[data.len - 1] == '\n';
     if (newline) {
@@ -332,11 +373,13 @@ fn shape(arena: std.mem.Allocator, available: []const u8, total: u64, status: []
         }
         try text.appendSlice(arena, "]\n");
     }
+    const start = text.items.len;
     if (output.len > 0) {
         try text.print(arena, "{s}\n", .{output});
     }
+    const end = if (output.len > 0) start + output.len + @intFromBool(newline) else start;
     try text.appendSlice(arena, status);
-    return text.items;
+    return .{ .text = text.items, .output = text.items[start..end] };
 }
 
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
@@ -392,8 +435,10 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     const watch = if (ctx.sandbox) |limits| limits.watch else null;
     const denied = if (watch) |found| try found.record.take(arena, report.call) else &.{};
     const status = try std.mem.concat(arena, u8, &.{ try explain(ctx, arena, denied), line });
+    const shaped = try shape(arena, report.text, report.text.len + report.omitted, status);
     return .{
-        .text = try shape(arena, report.text, report.text.len + report.omitted, status),
+        .text = shaped.text,
+        .output = shaped.output,
         .job = .{
             .id = id,
             .state = if (report.status) |ended| .{ .ended = ended } else .running,
@@ -585,7 +630,8 @@ fn runCommand(ctx: tools.Context, arena: std.mem.Allocator, command: []const u8,
         handed = true;
         const status = try std.fmt.allocPrint(arena, "[moved to the background as job {d} after {d:.2}s; read more with action output and job {d}]", .{ id, seconds, id });
         const held = tools.content.partialEnd(seen);
-        return .{ .text = try shape(arena, seen[0 .. seen.len - held], tail.total - held, status), .job = .{ .id = id, .state = .started } };
+        const shaped = try shape(arena, seen[0 .. seen.len - held], tail.total - held, status);
+        return .{ .text = shaped.text, .output = shaped.output, .job = .{ .id = id, .state = .started } };
     }
     const term = try exited.?;
     if (read) |result| {
@@ -609,8 +655,10 @@ fn runCommand(ctx: tools.Context, arena: std.mem.Allocator, command: []const u8,
     const expected = std.mem.indexOf(u8, shown, "Operation not permitted") != null;
     const denied = if (watch) |found| try found.take(arena, spawned.call, expected) else &.{};
     const status = try std.mem.concat(arena, u8, &.{ try explain(ctx, arena, denied), ended });
+    const shaped = try shape(arena, shown, tail.total, status);
     return .{
-        .text = try shape(arena, shown, tail.total, status),
+        .text = shaped.text,
+        .output = shaped.output,
         .details = .{
             .exit_code = if (killed == .none) @intCast(code) else null,
             .elapsed_ms = elapsed_ns / std.time.ns_per_ms,
@@ -681,6 +729,7 @@ test "bash reports a zero exit code and shows the whole output when expanded" {
     try testing.expectStringEndsWith(try tools.content.plain(dir.arena(), result.summary), "s");
     try testing.expectEqual(tools.content.Role.muted, result.summary[0].style.role);
     try testing.expectEqualStrings(result.text, try tools.content.plain(dir.arena(), result.expanded));
+    try testing.expectEqualStrings("{\"output\":\"hi\\n\",\"code\":0}", result.data_json);
 }
 
 test "bash returns soon after the command exits while a background job keeps the output open" {
@@ -702,6 +751,7 @@ test "bash reports a non-zero exit code as a normal result" {
 
     const result = bash(&dir, "exit 3", 10);
     try testing.expect(!result.is_error);
+    try testing.expectEqualStrings("{\"output\":\"\",\"code\":3}", result.data_json);
     const elapsed = try expectStatus(result.text, "[exit code 3, elapsed ");
     try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "exit 3, {d:.2}s", .{elapsed}), try tools.content.plain(dir.arena(), result.summary));
     try testing.expectEqual(tools.content.Role.err, result.summary[0].style.role);
@@ -895,6 +945,7 @@ test "a timeout or an interrupt stops the command, its children and a held outpu
         const summary = try std.fmt.allocPrint(run.dir.arena(), "{s} {d:.2}s", .{ if (interrupt) "aborted after" else "timed out after", elapsed });
         try testing.expectEqualStrings(summary, try tools.content.plain(run.dir.arena(), run.result.summary));
         try testing.expectEqual(tools.content.Role.warning, run.result.summary[0].style.role);
+        try testing.expect(std.mem.endsWith(u8, run.result.data_json, if (interrupt) ",\"killed\":\"aborted\"}" else ",\"killed\":\"timed_out\"}"));
 
         if (index % commands.len != 3) {
             continue;
@@ -1103,6 +1154,7 @@ test "a command started in the background returns at once with its job, and outp
     try testing.expect(!started.is_error);
     try testing.expect(std.mem.indexOf(u8, started.text, "job 1") != null);
     try testing.expectEqualStrings("job 1", try tools.content.plain(dir.arena(), started.summary));
+    try testing.expectEqualStrings("{\"job\":1}", started.data_json);
 
     sleepMs(1200);
     const first = dir.call("bash", .{ .action = "output", .job = 1 });
@@ -1110,6 +1162,7 @@ test "a command started in the background returns at once with its job, and outp
     try testing.expect(std.mem.startsWith(u8, first.text, "one\ntwo\n"));
     try testing.expect(std.mem.indexOf(u8, first.text, "[job 1 ended with exit code 0") != null);
     try testing.expect(std.mem.indexOf(u8, first.text, "output may be incomplete") == null);
+    try testing.expectEqualStrings("{\"output\":\"one\\ntwo\\n\",\"code\":0,\"job\":1,\"running\":false}", first.data_json);
     const again = dir.call("bash", .{ .action = "output", .job = 1 });
     try testing.expect(std.mem.startsWith(u8, again.text, "[job 1 ended with exit code 0"));
     try testing.expectEqualStrings("output of job 1", try tools.content.plain(dir.arena(), (try Registry.builtin.renderCall(dir.arena(), .{}, "bash", "{\"action\":\"output\",\"job\":1}")).?.summary));
@@ -1209,6 +1262,7 @@ test "stop ends a job, and its output says it was stopped" {
     const stopped = dir.call("bash", .{ .action = "stop", .job = 1 });
     try testing.expect(!stopped.is_error);
     try testing.expectEqualStrings("stopped job 1", stopped.text);
+    try testing.expectEqualStrings("{\"killed\":\"stopped\",\"job\":1,\"running\":false}", stopped.data_json);
     // The job ends once its command is gone, which a busy machine can take a while for.
     var out = dir.call("bash", .{ .action = "output", .job = 1 });
     for (0..1000) |_| {
@@ -1237,6 +1291,7 @@ test "the background action moves a running command into a job, with the output 
     try testing.expect(start.untilNow(testing.io, .awake).nanoseconds < 900 * std.time.ns_per_ms);
     try testing.expect(!moved.is_error);
     try testing.expect(std.mem.startsWith(u8, moved.text, "a\n[moved to the background as job 1"));
+    try testing.expectEqualStrings("{\"output\":\"a\\n\",\"job\":1}", moved.data_json);
 
     sleepMs(1500);
     const out = dir.call("bash", .{ .action = "output", .job = 1 });

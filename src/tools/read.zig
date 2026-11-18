@@ -35,6 +35,41 @@ pub const Details = struct {
     first: usize,
     /// The number of the last line read, one less than `first` when none was.
     last: usize,
+    /// Whether the last line read ends with a newline in the file.
+    newline: bool,
+    /// Whether lines remain after the last one read, or it was cut.
+    truncated: bool,
+};
+
+/// What `resultData` gives for a read.
+pub const Data = struct {
+    /// The lines read, without their numbers.
+    content: Lines,
+    offset: usize,
+    last: usize,
+    truncated: bool,
+};
+
+/// The lines of an output without their numbers, as one JSON string.
+pub const Lines = struct {
+    output: Output,
+
+    pub fn jsonStringify(self: Lines, jws: anytype) !void {
+        const text = self.output.text;
+        const details = self.output.details;
+        try jws.beginWriteRaw();
+        try jws.writer.writeByte('"');
+        var at: usize = 0;
+        for (details.first..details.last + 1) |number| {
+            const start = at + std.fmt.count("{d}│ ", .{number});
+            const newline = std.mem.indexOfScalarPos(u8, text, start, '\n') orelse text.len;
+            const end = if (number < details.last or details.newline) newline + 1 else newline;
+            try std.json.Stringify.encodeJsonStringChars(text[start..end], jws.options, jws.writer);
+            at = newline + 1;
+        }
+        try jws.writer.writeByte('"');
+        jws.endWriteRaw();
+    }
 };
 
 pub const Output = struct {
@@ -73,6 +108,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     }
     var out: std.ArrayList(u8) = .empty;
     var cut = false;
+    var newline = false;
     while (line < end) : (line += 1) {
         const next = (peekLine(in) catch break) orelse break;
         const room = reserve(line);
@@ -85,6 +121,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
             cut = true;
         }
         try out.print(arena, "{d}│ {s}\n", .{ line, text });
+        newline = next.newline and !cut;
         takeLine(in, next) catch break;
         if (cut) {
             line += 1;
@@ -111,7 +148,14 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     } else if (more) {
         try out.print(arena, "[continue with offset={d}]\n", .{line});
     }
-    return .{ .text = out.items, .details = .{ .first = first, .last = last } };
+    return .{ .text = out.items, .details = .{ .first = first, .last = last, .newline = newline, .truncated = cut or more } };
+}
+
+/// The lines read without their numbers, where they start and end, and
+/// whether the file goes on past them.
+pub fn resultData(output: Output) Data {
+    const details = output.details;
+    return .{ .content = .{ .output = output }, .offset = details.first, .last = details.last, .truncated = details.truncated };
 }
 
 /// Room for the prefix of `line` and the longest note that can follow it.
@@ -166,6 +210,7 @@ test "read returns the lines with their numbers" {
     const result = dir.call("read", .{ .path = path });
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings("1│ one\n2│ two\n3│ three\n", result.text);
+    try testing.expectEqualStrings("{\"content\":\"one\\ntwo\\nthree\\n\",\"offset\":1,\"last\":3,\"truncated\":false}", result.data_json);
     try testing.expectEqualStrings("3 lines", try tools.content.plain(dir.arena(), result.summary));
     try testing.expectEqual(tools.content.Role.muted, result.summary[0].style.role);
 }
@@ -178,9 +223,11 @@ test "read returns limit lines from offset and says where to continue" {
     const middle = dir.call("read", .{ .path = path, .offset = @as(u32, 2), .limit = @as(u32, 2) });
     try testing.expect(!middle.is_error);
     try testing.expectEqualStrings("2│ bb\n3│ ccc\n[continue with offset=4]\n", middle.text);
+    try testing.expectEqualStrings("{\"content\":\"bb\\nccc\\n\",\"offset\":2,\"last\":3,\"truncated\":true}", middle.data_json);
 
     const end = dir.call("read", .{ .path = path, .offset = @as(u32, 4), .limit = @as(u32, 2) });
     try testing.expectEqualStrings("4│ dddd\n5│ eeeee\n", end.text);
+    try testing.expectEqualStrings("{\"content\":\"dddd\\neeeee\\n\",\"offset\":4,\"last\":5,\"truncated\":false}", end.data_json);
 }
 
 test "read returns a last line without a newline" {
@@ -191,6 +238,7 @@ test "read returns a last line without a newline" {
     const result = dir.call("read", .{ .path = path });
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings("1│ hello\n2│ world\n", result.text);
+    try testing.expectEqualStrings("{\"content\":\"hello\\nworld\",\"offset\":1,\"last\":2,\"truncated\":false}", result.data_json);
 }
 
 test "read says when a file is empty" {
@@ -201,6 +249,7 @@ test "read says when a file is empty" {
     const result = dir.call("read", .{ .path = path });
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings("[empty file]\n", result.text);
+    try testing.expectEqualStrings("{\"content\":\"\",\"offset\":1,\"last\":0,\"truncated\":false}", result.data_json);
 }
 
 test "read returns 2000 lines by default" {
@@ -262,6 +311,10 @@ test "read cuts a last line without a line to continue from" {
     const result = dir.call("read", .{ .path = path });
     try testing.expect(!result.is_error);
     try testing.expectStringEndsWith(result.text, "x\n[line 1 was cut]\n");
+    const data = try std.json.parseFromSliceLeaky(struct { content: []const u8, truncated: bool }, dir.arena(), result.data_json, .{ .ignore_unknown_fields = true });
+    try testing.expect(data.truncated);
+    try testing.expectEqual(result.text.len - "1│ ".len - "\n[line 1 was cut]\n".len, data.content.len);
+    try testing.expectEqual(data.content.len, std.mem.countScalar(u8, data.content, 'x'));
 }
 
 test "read output stays within the cap with long line numbers" {
@@ -312,6 +365,7 @@ test "read fails for a missing file" {
     const result = dir.call("read", .{ .path = path });
     try testing.expect(result.is_error);
     try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "{s}: FileNotFound", .{path}), result.text);
+    try testing.expectEqualStrings("", result.data_json);
 }
 
 test "read fails for a binary file" {

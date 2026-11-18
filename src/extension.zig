@@ -1303,6 +1303,7 @@ const ToolRun = struct {
     arena: Allocator,
     args_json: []const u8,
     text: []const u8 = "",
+    data_json: []const u8 = "",
     /// A failure that is not a Lua error.
     problem: ?[]const u8 = null,
 
@@ -1324,10 +1325,13 @@ const ToolRun = struct {
             c.lua_setfield(state, -2, "execute");
             c.lua_setfield(state, -2, "previous");
         }
-        c.lua_callk(state, 2, 1, 0, null);
+        c.lua_callk(state, 2, 2, 0, null);
         if (c.lua_type(state, -1) != c.LUA_TNIL) {
+            self.data_json = encode(state, arena, -1, "execute");
+        }
+        if (c.lua_type(state, -2) != c.LUA_TNIL) {
             var len: usize = 0;
-            const text = c.luaL_tolstring(state, -1, &len);
+            const text = c.luaL_tolstring(state, -2, &len);
             self.text = arena.dupe(u8, text[0..len]) catch {
                 self.problem = "out of memory";
                 return;
@@ -1341,13 +1345,19 @@ const ResultShow = struct {
     function: c_int,
     arena: Allocator,
     text: []const u8,
+    data_json: []const u8,
     shown: tools.RenderedResult = .{},
 
     fn body(vm: *lua.Vm, self: *ResultShow) void {
         const state = vm.state;
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
         lua.pushString(state, self.text);
-        c.lua_callk(state, 1, 2, 0, null);
+        const data = if (self.data_json.len == 0) .null else std.json.parseFromSliceLeaky(std.json.Value, self.arena, self.data_json, .{}) catch |err| switch (err) {
+            error.OutOfMemory => outOfMemory(state),
+            else => .null,
+        };
+        lua.pushJson(state, data);
+        c.lua_callk(state, 2, 2, 0, null);
         const who = "render_result";
         if (returnedText(state, self.arena, -2, who)) |summary| {
             self.shown.summary = tools.content.role(self.arena, summary, .muted) catch outOfMemory(state);
@@ -1403,8 +1413,9 @@ fn runInVm(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_j
         return tools.fail(arena, "{s}: {s}", .{ self.name, problem });
     }
     var result = tools.plainResult(arena, run.text, false);
+    result.data_json = run.data_json;
     if (lua_tool.render_result) |function| {
-        var show: ResultShow = .{ .function = function, .arena = arena, .text = run.text };
+        var show: ResultShow = .{ .function = function, .arena = arena, .text = run.text, .data_json = run.data_json };
         if (host.vm.protect(ResultShow, ResultShow.body, &show)) {
             result.summary = show.shown.summary;
             result.expanded = show.shown.expanded;
@@ -3280,13 +3291,13 @@ test "render_call and render_result set what a UI shows collapsed and open, nil 
     try t.loadClean(
         \\jig.tool {
         \\  name = "fetch",
-        \\  execute = function(args) return "line 1\nline 2" end,
+        \\  execute = function(args) return "line 1\nline 2", { lines = 2 } end,
         \\  render_call = function(args, ctx) return args.url .. " from " .. ctx.cwd end,
-        \\  render_result = function(text) return "2 lines", "all: " .. text end,
+        \\  render_result = function(text, data) return data.lines .. " lines", "all: " .. text end,
         \\}
         \\jig.tool { name = "plain", execute = function() return "a\nb" end }
         \\jig.tool { name = "both", execute = function() return "" end, render_call = function(args) return "a query", "SELECT " .. args.q end }
-        \\jig.tool { name = "short", execute = function() return "x" end, render_result = function(text) return "1 line" end }
+        \\jig.tool { name = "short", execute = function() return "x" end, render_result = function(text, data) return data == nil and "1 line" end }
         \\jig.tool { name = "quiet", execute = function() return "y" end, render_call = function() end, render_result = function() end }
     );
     const made = t.builder.registry();
@@ -3305,7 +3316,9 @@ test "render_call and render_result set what a UI shows collapsed and open, nil 
     try testing.expectEqualStrings("2 lines", result.summary[0].text);
     try testing.expectEqual(tools.content.Role.muted, result.summary[0].style.role);
     try testing.expectEqualStrings("all: line 1\nline 2", result.expanded[0].text);
+    try testing.expectEqualStrings("{\"lines\":2}", result.data_json);
     const plain = t.call("plain", "{}");
+    try testing.expectEqualStrings("", plain.data_json);
     try testing.expectEqual(0, plain.summary.len);
     try testing.expectEqualStrings("a\nb", plain.expanded[0].text);
     const short = t.call("short", "{}");
@@ -4374,6 +4387,7 @@ test "the examples load, and their tools and hooks do what they show" {
     const listed = t.call("todo", "{\"action\":\"list\"}");
     try testing.expectEqualStrings("[x] 1 write the docs\n[ ] 2 ship it", listed.text);
     try testing.expectEqualStrings("1 open", listed.summary[0].text);
+    try testing.expectEqualStrings("{\"open\":1}", listed.data_json);
     try testing.expectEqualStrings(listed.text, listed.expanded[0].text);
     try testing.expectEqualStrings("add: ship it", (try made.renderCall(arena, .{}, "todo", "{\"action\":\"add\",\"text\":\"ship it\"}")).?.summary[0].text);
     try testing.expect(t.call("todo", "{\"action\":\"done\",\"id\":9}").is_error);

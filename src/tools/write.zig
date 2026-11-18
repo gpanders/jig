@@ -25,8 +25,20 @@ pub const Args = struct {
 pub const Output = struct {
     /// The text the model sees.
     text: []const u8,
+    path: []const u8,
     bytes: usize,
 };
+
+/// What `resultData` gives for a write.
+pub const Data = struct {
+    path: []const u8,
+    bytes: usize,
+};
+
+/// The path written and how many bytes it holds.
+pub fn resultData(output: Output) Data {
+    return .{ .path = output.path, .bytes = output.bytes };
+}
 
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
     const path = args.path.value;
@@ -45,7 +57,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     target.replace(ctx.io, args.content.value) catch |err| return tools.pathError(ctx, arena, path, err);
 
     const text = try std.fmt.allocPrint(arena, "wrote {d} bytes to {s}", .{ args.content.value.len, path });
-    return .{ .text = text, .bytes = args.content.value.len };
+    return .{ .text = text, .path = path, .bytes = args.content.value.len };
 }
 /// Makes the missing directories of `path` one at a time. Like a path lookup,
 /// it follows symlinked directories and fails when a `..` follows a missing
@@ -95,6 +107,7 @@ test "write creates parent directories, follows a symlinked parent, overwrites, 
     try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "wrote 2 bytes to {s}", .{path}), created.text);
     try testing.expectEqualStrings(created.text, try tools.content.plain(dir.arena(), created.expanded));
     try testing.expectEqualStrings("2 bytes", try tools.content.plain(dir.arena(), created.summary));
+    try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "{{\"path\":\"{s}\",\"bytes\":2}}", .{path}), created.data_json);
     try testing.expectEqualStrings("hi", try dir.read("a/b/c.txt"));
 
     const overwritten = dir.call("write", .{ .path = path, .content = "yo" });

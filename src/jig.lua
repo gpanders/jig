@@ -14,9 +14,9 @@ jig = {}
 ---@field description? string What the model reads about the tool.
 ---@field prompt? string Guidelines for the model, in Markdown, that the system prompt holds while the tool is registered.
 ---@field parameters? table The JSON schema of the arguments.
----@field execute fun(args: table, ctx: jig.ToolContext): string? Returns the text for the model. An error becomes a failed result.
+---@field execute fun(args: table, ctx: jig.ToolContext): string?, any? Returns the text for the model, and data that the model does not see: any value that `jig.json.encode` takes. An error becomes a failed result.
 ---@field render_call? fun(args: table, ctx: { cwd: string }): string?, string? How a UI shows the arguments of a call, after the name of the tool, and what it shows above the result once the call is open. A nil first value shows nothing of the call, its result or the calls of a subagent that it starts. `ctx.cwd` is the working directory of the session.
----@field render_result? fun(text: string): string?, string? A short summary that a UI shows beside the call, and what it shows once the call is open. Each shows nothing when nil.
+---@field render_result? fun(text: string, data: any?): string?, string? A short summary that a UI shows beside the call, and what it shows once the call is open. Each shows nothing when nil. `data` is the data from `execute`, through JSON, or nil.
 
 ---Adds a tool that the model can call. Only available during init.
 ---@param tool jig.Tool

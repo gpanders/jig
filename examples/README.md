@@ -13,7 +13,7 @@ editor, see "Language server" in the configuration docs.
 | [footer.lua](footer.lua) | Adding the cache hit rate to the footer. |
 | [providers.lua](providers.lua) | Adding a provider and a command that reads its key. |
 | [tools/now.lua](tools/now.lua) | The smallest tool. |
-| [tools/todo.lua](tools/todo.lua) | Arguments, state kept between calls, `render_call` and `render_result`. |
+| [tools/todo.lua](tools/todo.lua) | Arguments, state kept between calls, data for `render_result`, and `render_call`. |
 | [tools/strict_bash.lua](tools/strict_bash.lua) | Replacing a built-in tool and running it through `ctx.previous`. |
 | [hooks/guard.lua](hooks/guard.lua) | A `tool_call` hook that refuses some commands and tells the model why. |
 | [hooks/redact.lua](hooks/redact.lua) | A `tool_result` hook that changes what the model reads. |

@@ -446,7 +446,11 @@ fn call(tool: *const Tool, ctx: tools.Context, arena: Allocator, args_json: []co
         else => return tools.fail(arena, "{s}", .{if (diagnostics.len > 0) diagnostics.message() else @errorName(err)}),
     };
     const failed = if (result.object.get("isError")) |flag| flag == .bool and flag.bool else false;
-    return tools.plainResult(arena, resultText(arena, result) catch return tools.fail(arena, "out of memory", .{}), failed);
+    var output = tools.plainResult(arena, resultText(arena, result) catch return tools.fail(arena, "out of memory", .{}), failed);
+    if (result.object.get("structuredContent")) |structured| {
+        output.data_json = std.json.Stringify.valueAlloc(arena, structured, .{}) catch "";
+    }
+    return output;
 }
 
 /// The text of a `tools/call` result for a model.
@@ -601,7 +605,7 @@ const FakeServer = struct {
                     try Io.sleep(testing.io, .fromSeconds(10), .awake);
                 }
                 try request.respond(
-                    try std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"found {s}\"}},{{\"type\":\"image\",\"data\":\"\",\"mimeType\":\"image/png\"}}],\"isError\":{}}}}}", .{ id, q, std.mem.eql(u8, q, "bad") }),
+                    try std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"found {s}\"}},{{\"type\":\"image\",\"data\":\"\",\"mimeType\":\"image/png\"}}],\"structuredContent\":{{\"q\":\"{s}\"}},\"isError\":{}}}}}", .{ id, q, q, std.mem.eql(u8, q, "bad") }),
                     .{ .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} },
                 );
             } else {
@@ -683,6 +687,7 @@ test "a server's tools come after its handshake, named after the server, and a c
     const found = listed[0].execute(listed[0], context, arena, "{\"q\":\"cats\"}");
     try testing.expect(!found.is_error);
     try testing.expectEqualStrings("found cats\n[image left out]", found.text);
+    try testing.expectEqualStrings("{\"q\":\"cats\"}", found.data_json);
     try testing.expect(listed[0].execute(listed[0], context, arena, "{\"q\":\"bad\"}").is_error);
 
     try testing.expectEqualStrings(

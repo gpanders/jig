@@ -56,6 +56,18 @@ render_call = function() end,
 
 A tool without `render_call` shows its raw arguments, and one without `render_result` shows the text once open. When either raises an error, jig shows the call as if the tool had none, and tells the user.
 
+## Data
+
+`execute` can return data after the text. The model does not see it. It can be any value that `jig.json.encode` takes, and `render_result` gets it back through JSON, or nil when there is none.
+
+```lua
+execute = function(args)
+  local rows = query(args.sql)
+  return format(rows), { count = #rows }
+end,
+render_result = function(text, data) return data.count .. " rows", text end,
+```
+
 ## Guidelines for the model
 
 `prompt` is Markdown that goes in the system prompt while the tool exists.

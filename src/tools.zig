@@ -54,10 +54,12 @@ pub const Notify = struct {
 };
 
 /// One call's outcome. `text` is what the model sees. `summary` and
-/// `expanded` are what a UI shows, and never go to the model.
+/// `expanded` are what a UI shows, and `data_json` is the outcome as JSON
+/// for code, empty when there is none. None of them go to the model.
 pub const Result = struct {
     text: []const u8,
     is_error: bool = false,
+    data_json: []const u8 = "",
     summary: content.Content = &.{},
     expanded: content.Content = &.{},
 };
@@ -194,7 +196,11 @@ fn executeTool(comptime module: type, ctx: Context, arena: Allocator, args_json:
 
     // Content only reaches the UI, so a renderer that runs out of memory shows nothing.
     const shown: RenderedResult = module.renderResult(arena, output) catch .{};
-    return .{ .text = output.text, .summary = shown.summary, .expanded = shown.expanded };
+    const data_json = if (@hasDecl(module, "resultData"))
+        std.json.Stringify.valueAlloc(arena, module.resultData(output), .{ .emit_null_optional_fields = false }) catch ""
+    else
+        "";
+    return .{ .text = output.text, .data_json = data_json, .summary = shown.summary, .expanded = shown.expanded };
 }
 
 /// Names the first argument at `path` that does not match its schema type `T`.

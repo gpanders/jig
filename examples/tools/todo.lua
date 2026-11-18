@@ -13,6 +13,28 @@ local function list()
   return #lines > 0 and table.concat(lines, "\n") or "the list is empty"
 end
 
+local function open()
+  local count = 0
+  for _, item in ipairs(items) do
+    if not item.done then count = count + 1 end
+  end
+  return count
+end
+
+local function run(args)
+  if args.action == "add" then
+    items[#items + 1] = { text = args.text or "", done = false }
+    return string.format("added %d: %s", #items, args.text or "")
+  elseif args.action == "done" then
+    local item = items[args.id or 0]
+    -- An error is a failed result, and the model reads the message.
+    if not item then error("no step " .. tostring(args.id), 0) end
+    item.done = true
+    return string.format("done %d: %s", args.id, item.text)
+  end
+  return list()
+end
+
 jig.tool {
   name = "todo",
   description = "Keep a list of steps for the current task. Add a step, mark one done, or list them.",
@@ -27,18 +49,9 @@ jig.tool {
     required = { "action" },
   },
 
+  -- The text for the model, and data that only render_result sees.
   execute = function(args)
-    if args.action == "add" then
-      items[#items + 1] = { text = args.text or "", done = false }
-      return string.format("added %d: %s", #items, args.text or "")
-    elseif args.action == "done" then
-      local item = items[args.id or 0]
-      -- An error is a failed result, and the model reads the message.
-      if not item then error("no step " .. tostring(args.id), 0) end
-      item.done = true
-      return string.format("done %d: %s", args.id, item.text)
-    end
-    return list()
+    return run(args), { open = open() }
   end,
 
   -- What the UI shows after the name of the tool, instead of the raw JSON.
@@ -50,11 +63,7 @@ jig.tool {
 
   -- The short summary beside the call, and the whole text once the user opens
   -- the call.
-  render_result = function(text)
-    local open = 0
-    for _, item in ipairs(items) do
-      if not item.done then open = open + 1 end
-    end
-    return string.format("%d open", open), text
+  render_result = function(text, data)
+    return string.format("%d open", data.open), text
   end,
 }
