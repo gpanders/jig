@@ -26,17 +26,22 @@ pub const Found = struct {
 /// priority first: the project's `.agents/skills`, then the data directory,
 /// the config directory and `~/.agents/skills`.
 pub fn defaults(arena: Allocator, env: *const std.process.Environ.Map, config_dir: ?[]const u8) Allocator.Error![]const []const u8 {
+    return places(arena, env, config_dir, "skills");
+}
+
+/// The directories named `leaf` in the places that `defaults` lists.
+pub fn places(arena: Allocator, env: *const std.process.Environ.Map, config_dir: ?[]const u8, leaf: []const u8) Allocator.Error![]const []const u8 {
     var dirs: std.ArrayList([]const u8) = .empty;
-    try dirs.append(arena, ".agents/skills");
+    try dirs.append(arena, try std.fs.path.join(arena, &.{ ".agents", leaf }));
     const home = env.get("HOME");
     if (config.dataDir(arena, env)) |dir| {
-        try dirs.append(arena, try std.fs.path.join(arena, &.{ dir, "skills" }));
+        try dirs.append(arena, try std.fs.path.join(arena, &.{ dir, leaf }));
     } else |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NoHome => {},
     }
-    if (config_dir) |dir| try dirs.append(arena, try std.fs.path.join(arena, &.{ dir, "skills" }));
-    if (home) |dir| try dirs.append(arena, try std.fs.path.join(arena, &.{ dir, ".agents", "skills" }));
+    if (config_dir) |dir| try dirs.append(arena, try std.fs.path.join(arena, &.{ dir, leaf }));
+    if (home) |dir| try dirs.append(arena, try std.fs.path.join(arena, &.{ dir, ".agents", leaf }));
     return dirs.items;
 }
 
@@ -78,7 +83,7 @@ pub fn find(io: Io, arena: Allocator, dirs: []const []const u8) Allocator.Error!
                 error.OutOfMemory => return error.OutOfMemory,
                 else => continue,
             };
-            const front = frontMatter(text);
+            const front = frontMatter(Front, text);
             const skill: Skill = .{ .name = front.name orelse entry, .description = front.description orelse "", .path = path };
             const known = for (skills.items, 0..) |other, index| {
                 if (std.mem.eql(u8, other.name, skill.name)) break index;
@@ -112,10 +117,11 @@ fn byName(_: void, a: Skill, b: Skill) bool {
 
 const Front = struct { name: ?[]const u8 = null, description: ?[]const u8 = null };
 
-/// `name` and `description` of the YAML front matter: plain or quoted
-/// values, and blocks that start with `>` or `|` on the next lines.
-fn frontMatter(text: []const u8) Front {
-    var front: Front = .{};
+/// The fields of `Front`, each an optional string, from the YAML front
+/// matter: plain or quoted values, and blocks that start with `>` or `|`
+/// on the next lines.
+pub fn frontMatter(comptime Fields: type, text: []const u8) Fields {
+    var front: Fields = .{};
     var lines = std.mem.splitScalar(u8, text, '\n');
     const first = lines.next() orelse return front;
     if (!std.mem.eql(u8, std.mem.trimEnd(u8, first, " \r"), "---")) return front;
@@ -135,7 +141,7 @@ fn frontMatter(text: []const u8) Front {
         block = null;
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
         const key = std.mem.trim(u8, line[0..colon], " ");
-        const slot: *?[]const u8 = if (std.mem.eql(u8, key, "name")) &front.name else if (std.mem.eql(u8, key, "description")) &front.description else continue;
+        const slot = fieldOf(Fields, &front, key) orelse continue;
         const value = std.mem.trim(u8, line[colon + 1 ..], " ");
         if (value.len > 0 and (value[0] == '>' or value[0] == '|')) {
             block = slot;
@@ -146,6 +152,24 @@ fn frontMatter(text: []const u8) Front {
     }
     if (block) |slot| slot.* = if (block_start == 0) "" else text[block_start..block_end];
     return front;
+}
+
+fn fieldOf(comptime Fields: type, front: *Fields, key: []const u8) ?*?[]const u8 {
+    inline for (@typeInfo(Fields).@"struct".field_names) |name| {
+        if (std.mem.eql(u8, key, name)) return &@field(front, name);
+    }
+    return null;
+}
+
+/// The text after the front matter, or all of it without one.
+pub fn body(text: []const u8) []const u8 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    const first = lines.next() orelse return text;
+    if (!std.mem.eql(u8, std.mem.trimEnd(u8, first, " \r"), "---")) return text;
+    while (lines.next()) |line| {
+        if (std.mem.eql(u8, std.mem.trimEnd(u8, line, " \r"), "---")) return text[lines.index orelse text.len ..];
+    }
+    return "";
 }
 
 fn unquote(value: []const u8) []const u8 {
@@ -171,19 +195,19 @@ pub fn section(arena: Allocator, skills: []const Skill) Allocator.Error![]const 
 const testing = std.testing;
 
 test "the front matter gives the name and the description, quoted, plain or as a block" {
-    const plain = frontMatter("---\nname: pdf\ndescription: Read and write PDF files.\n---\n# PDF\n");
+    const plain = frontMatter(Front, "---\nname: pdf\ndescription: Read and write PDF files.\n---\n# PDF\n");
     try testing.expectEqualStrings("pdf", plain.name.?);
     try testing.expectEqualStrings("Read and write PDF files.", plain.description.?);
 
-    const quoted = frontMatter("---\r\nname: \"zig\"\r\ndescription: 'Zig: build and test'\r\nlicense: MIT\r\n---\r\n");
+    const quoted = frontMatter(Front, "---\r\nname: \"zig\"\r\ndescription: 'Zig: build and test'\r\nlicense: MIT\r\n---\r\n");
     try testing.expectEqualStrings("zig", quoted.name.?);
     try testing.expectEqualStrings("Zig: build and test", quoted.description.?);
 
-    const folded = frontMatter("---\ndescription: >\n  Long text\n  on two lines.\nname: long\n---\n");
+    const folded = frontMatter(Front, "---\ndescription: >\n  Long text\n  on two lines.\nname: long\n---\n");
     try testing.expectEqualStrings("long", folded.name.?);
     try testing.expectEqualStrings("  Long text\n  on two lines.", folded.description.?);
 
-    const none = frontMatter("# No front matter\n");
+    const none = frontMatter(Front, "# No front matter\n");
     try testing.expectEqual(null, none.name);
 }
 

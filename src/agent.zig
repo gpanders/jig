@@ -15,6 +15,7 @@ const keys = @import("ui/keys.zig");
 const sessions = @import("session.zig");
 const compaction = @import("compaction.zig");
 const wire = @import("wire.zig");
+const subagents = @import("subagents.zig");
 const Block = protocol.core.Block;
 const Notice = protocol.core.Notice;
 const Request = protocol.ui.Request;
@@ -62,25 +63,19 @@ pub const Agent = struct {
     selection: std.atomic.Value(u32),
     cwd: []const u8,
     session_id: []const u8,
-    /// Where the runner records the conversation. Null without a session
-    /// file, and after a write to it failed.
-    journal: ?*sessions.Journal,
     /// The session file, for the owner to read. Never changes.
     session_file: ?*const sessions.Journal,
+    /// Where the files of subagents go. Null when the session is not recorded.
+    session_dir: ?std.Io.Dir,
     restart: ?Restart,
-    /// The model and the wanted level of the last selection record that this
-    /// agent wrote.
-    journaled: ?struct { model: []const u8, wanted: models.Level } = null,
-    /// Only the runner uses it.
-    history: std.ArrayList(Message) = .empty,
+    /// The conversation with the user. Only the runner uses it after the start.
+    conversation: Run,
     compaction: compaction.Settings,
-    /// The tokens of the last request, which a request with the history
-    /// as it is now has at least. Only the runner uses it after the start.
-    context_tokens: u64 = 0,
-    /// What every request so far used. Only the runner uses it.
+    /// What every request so far used. `usage_lock` guards it and the cost.
     session: provider.Usage = .{},
     /// Null once a request used a model without a price.
     session_cost: ?f64 = 0,
+    usage_lock: std.Io.Mutex = .init,
     /// Ends the running prompt. The owner clears it only before it gives the
     /// runner a prompt, when nothing waits on it.
     abort: Abort = .{},
@@ -259,6 +254,9 @@ pub const Agent = struct {
         /// Gets a record of each message, of the usage of each request and
         /// of each selection that a request used. Must outlive the agent.
         journal: ?*sessions.Journal = null,
+        /// The directory of the session files. The files of subagents go
+        /// below it. Must outlive the agent.
+        session_dir: ?std.Io.Dir = null,
         /// An earlier conversation to go on with. `init` takes ownership of
         /// the slice and its messages; the agent's allocator must own them.
         history: []Message = &.{},
@@ -379,10 +377,15 @@ pub const Agent = struct {
             })),
             .cwd = options.cwd,
             .session_id = options.session_id,
-            .journal = options.journal,
             .session_file = options.journal,
+            .session_dir = options.session_dir,
             .restart = options.restart,
-            .history = .fromOwnedSlice(options.history),
+            .conversation = .{
+                .agent = self,
+                .history = .fromOwnedSlice(options.history),
+                .journal = options.journal,
+                .system_prompt = options.system_prompt,
+            },
             .compaction = options.compaction,
             .session = options.usage,
             .session_cost = options.cost,
@@ -412,7 +415,7 @@ pub const Agent = struct {
             self.status_lock.lockUncancelable(self.io);
             defer self.status_lock.unlock(self.io);
             self.reported = self.reportOf(file);
-            if (self.reported) |report| self.context_tokens = report.context_tokens;
+            if (self.reported) |report| self.conversation.context_tokens = report.context_tokens;
         }
         self.helper_task = try self.io.concurrent(helperMain, .{self});
         self.runner_task = try self.io.concurrent(runnerMain, .{self});
@@ -605,8 +608,7 @@ pub const Agent = struct {
             if (got == 0) break;
             for (buffer[0..got]) |event| event.deinit(self.gpa);
         }
-        for (self.history.items) |message| message.deinit(self.gpa);
-        self.history.deinit(self.gpa);
+        self.conversation.deinit();
         self.gpa.free(self.providers);
         freeNames(self.gpa, self.own_names);
         self.confirms.deinit(self.gpa);
@@ -860,343 +862,100 @@ pub const Agent = struct {
         }, text);
     }
 
-    /// Takes the result of a write to the journal. After a write failed, the
-    /// file would have a hole, so the agent stops writing to it.
-    fn keep(self: *Agent, written: sessions.Journal.Error!void) void {
-        written catch {
-            self.journal = null;
-            self.sendNotice(.err, "cannot write the session file; the session is not recorded from here on");
-        };
-    }
-
-    /// Adds an event to the history. Frees it when it cannot.
-    fn hear(self: *Agent, event: provider.Event) !void {
-        self.history.append(self.gpa, .{ .event = event }) catch |err| {
-            event.deinit(self.gpa);
-            return err;
-        };
-        if (self.journal) |journal| self.keep(journal.event(event.source, event.text));
-    }
-
-    /// Takes in the events that came during the run. Returns how many.
-    fn takeWakes(self: *Agent) !usize {
-        var count: usize = 0;
-        var buffer: [8]provider.Event = undefined;
-        while (true) {
-            const got = self.wakes.getUncancelable(self.io, &buffer, 0) catch 0;
-            if (got == 0) return count;
-            for (buffer[0..got], 0..) |event, index| {
-                self.hear(event) catch |err| {
-                    for (buffer[index + 1 .. got]) |rest| rest.deinit(self.gpa);
-                    return err;
-                };
-            }
-            count += got;
-        }
-    }
-
     /// Takes ownership of the prompt and events.
     fn runInner(self: *Agent, input: Input) !void {
+        const run = &self.conversation;
         defer self.gpa.free(input.events);
         if (input.compact) |extra| {
             defer self.gpa.free(extra);
-            _ = try self.compact(self.chosen(), extra, .manual);
+            _ = try run.compact(run.chosen(), extra, .manual);
             if (self.abort.isSet()) self.sendNotice(.interrupted, "interrupted");
             return;
         }
         for (input.events, 0..) |event, index| {
-            self.hear(event) catch |err| {
+            run.hear(event) catch |err| {
                 for (input.events[index + 1 ..]) |rest| rest.deinit(self.gpa);
                 if (input.prompt) |prompt| self.gpa.free(prompt);
                 return err;
             };
         }
-        if (input.prompt) |prompt| {
-            self.history.append(self.gpa, .{ .user = prompt }) catch |err| {
-                self.gpa.free(prompt);
-                return err;
-            };
-            if (self.journal) |journal| self.keep(journal.user(prompt));
-        }
-
-        var requests: usize = 0;
-        // A compaction that failed is not tried again by itself in this run.
-        var compacted_failed = false;
-        var overflowed = false;
-        while (true) {
-            if (requests == max_requests) {
-                self.sendNotice(.err, "request limit reached, the run ended");
-                return;
-            }
-            requests += 1;
-
-            _ = try self.takeWakes();
-            // A change of the selection applies from the next request.
-            var now = self.chosen();
-            if (now.entry.pending) {
-                const wanted = now.name;
-                while (now.entry.pending) {
-                    if (self.abort.isSet()) {
-                        self.sendNotice(.interrupted, "interrupted");
-                        return;
-                    }
-                    std.Io.sleep(self.io, .fromMilliseconds(20), .awake) catch return;
-                    now = self.chosen();
-                }
-                if (!std.mem.eql(u8, now.name, wanted)) {
-                    var buffer: [256]u8 = undefined;
-                    self.sendNotice(.err, std.fmt.bufPrint(&buffer, "the prompt did not run: the model {s} is not available", .{wanted}) catch "the prompt did not run: its model is not available");
-                    return;
-                }
-            }
-            const selection = now.selection;
-            const model = now.entry;
-            if (self.journal) |journal| if (self.journaled == null or !std.mem.eql(u8, now.name, self.journaled.?.model) or selection.wanted != self.journaled.?.wanted) {
-                self.journaled = .{ .model = now.name, .wanted = selection.wanted };
-                self.keep(journal.selection(now.name, selection.wanted));
-            };
-            if (self.compaction.auto and !compacted_failed and compaction.overLimit(self.compaction, model, self.context_tokens)) {
-                compacted_failed = !try self.compact(now, "", .auto);
-                if (self.abort.isSet()) {
-                    self.sendNotice(.interrupted, "interrupted");
-                    return;
-                }
-            }
-            // The first prompt waits for the tools of servers that still connect.
-            self.registry.settle(&self.abort, tools_wait);
-            var stream: Stream = .{ .agent = self, .model = now.name };
-            defer stream.deinit();
-            var diagnostics: provider.Diagnostics = .{};
-            // What a hook puts in the prompt lives until the request ends.
-            var prompt_arena = std.heap.ArenaAllocator.init(self.gpa);
-            defer prompt_arena.deinit();
-            const shown = self.registry.beforeRequest(prompt_arena.allocator(), .{ .system = self.system_prompt, .messages = self.history.items }, self.notifier());
-            const reply = self.providerOf(model).?.stream(
-                .{
-                    .system = shown.system,
-                    .messages = shown.messages,
-                    .tools = try self.registry.definitionsNow(prompt_arena.allocator()),
-                    .model = model,
-                    .level = selection.level,
-                },
-                stream.sink(),
-                &self.abort,
-                &diagnostics,
-            );
-            // A request that failed or was interrupted was billed too.
-            if (stream.usage) |usage| {
-                self.recordUsage(model, now.name, usage);
-            }
-            const finish = reply catch |err| {
-                self.dropShown(&stream);
-                if (self.abort.isSet()) {
-                    self.sendNotice(.interrupted, "interrupted");
-                    return;
-                }
-                if (err == error.OutOfMemory) {
-                    return error.OutOfMemory;
-                }
-                const detail = diagnostics.message();
-                self.sendNotice(.err, if (detail.len == 0) "provider error" else detail);
-                if (err == error.ContextOverflow and !overflowed) {
-                    overflowed = true;
-                    if (try self.compact(now, "", .overflow)) continue;
-                    if (self.abort.isSet()) self.sendNotice(.interrupted, "interrupted");
-                }
-                return;
-            };
-
-            // A partial answer is not part of the history: it may hold incomplete tool calls.
-            if (self.abort.isSet()) {
-                self.dropShown(&stream);
-                self.sendNotice(.interrupted, "interrupted");
-                return;
-            }
-            if (stream.out_of_memory) {
-                return error.OutOfMemory;
-            }
-
-            const calls = calls: {
-                try self.history.ensureUnusedCapacity(self.gpa, 1);
-                const text = try stream.text.toOwnedSlice(self.gpa);
-                errdefer self.gpa.free(text);
-                const thinking = try stream.thinking.toOwnedSlice(self.gpa);
-                errdefer self.gpa.free(thinking);
-                const calls = try stream.calls.toOwnedSlice(self.gpa);
-                const answer: provider.Assistant = .{ .text = text, .thinking = thinking, .tool_calls = calls, .state = stream.state };
-                stream.state = null;
-                self.history.appendAssumeCapacity(.{ .assistant = answer });
-                if (self.journal) |journal| self.keep(journal.assistant(now.name, answer));
-                break :calls calls;
-            };
-
-            if (finish == .filtered or finish == .other) {
-                for (calls) |call| try self.recordPlain(call.id, "not run: the reply ended early");
-                if (finish == .filtered) {
-                    self.sendNotice(.err, "the provider's content filter stopped the reply");
-                } else if (diagnostics.message().len == 0) {
-                    self.sendNotice(.err, "the reply ended early");
-                } else {
-                    const prefix = "the reply ended early: ";
-                    var buffer: [prefix.len + diagnostics.buffer.len]u8 = undefined;
-                    self.sendNotice(.err, std.fmt.bufPrint(&buffer, prefix ++ "{s}", .{diagnostics.message()}) catch unreachable);
-                }
-                return;
-            }
-
-            if (calls.len == 0) {
-                if (finish == .length) {
-                    self.sendNotice(.err, "the reply reached the token limit");
-                }
-                // An event that came during the last reply gets an answer of its own.
-                if (try self.takeWakes() > 0) continue;
-                return;
-            }
-
-            if (finish == .length) {
-                for (calls) |call| try self.recordPlain(call.id, "the output was truncated; re-issue the call");
-                continue;
-            }
-
-            for (calls, 0..) |call, index| {
-                // The flag can be set between two calls, so it is checked before each one.
-                if (self.abort.isSet()) {
-                    try self.skipRemaining(calls[index..]);
-                    self.sendNotice(.interrupted, "interrupted");
-                    return;
-                }
-                // An action that came after its call ended is not for this one.
-                var stale: [4]u8 = undefined;
-                _ = self.actions.getUncancelable(self.io, &stale, 0) catch 0;
-                self.sendStart(call) catch {};
-                var arena_state = std.heap.ArenaAllocator.init(self.gpa);
-                defer arena_state.deinit();
-                const result = self.registry.call(
-                    .{ .io = self.io, .environ = self.environ, .abort = &self.abort, .notify = self.notifier(), .sandbox = self.sandbox, .actions = &self.actions, .jobs = self.jobs },
-                    arena_state.allocator(),
-                    call.name,
-                    call.args_json,
-                );
-                // A tool reports an interrupt in its own result, and work it finished still happened.
-                try self.recordResult(call.id, result);
-                if (self.abort.isSet()) {
-                    try self.skipRemaining(calls[index + 1 ..]);
-                    self.sendNotice(.interrupted, "interrupted");
-                    return;
-                }
-            }
-        }
-    }
-
-    /// Tells the UI that a call starts to run, and what it can be asked to do.
-    fn sendStart(self: *Agent, call: ToolCall) !void {
-        const gpa = self.gpa;
-        const declared: []const tools.Action = if (self.registry.find(call.name)) |tool| tool.actions else &.{};
-        const offered = try gpa.alloc(tools.Action, declared.len);
-        var done: usize = 0;
-        errdefer freeActions(gpa, offered[0..done]);
-        for (declared, offered) |source, *action| {
-            const name = try std.fmt.allocPrint(gpa, "{s}.{s}", .{ call.name, source.name });
-            errdefer gpa.free(name);
-            action.* = .{ .name = name, .label = try gpa.dupe(u8, source.label) };
-            done += 1;
-        }
-        const id = try gpa.dupe(u8, call.id);
-        const now = std.Io.Clock.real.now(self.io);
-        self.send(.{ .tool_start = .{ .call_id = id, .started_ms = @intCast(@divTrunc(now.nanoseconds, std.time.ns_per_ms)), .actions = offered } });
-    }
-
-    /// Adds the usage of one request to the session and tells the UI.
-    fn recordUsage(self: *Agent, model: *const models.Entry, name: []const u8, usage: provider.Usage) void {
-        self.context_tokens = usage.total();
-        self.reportUsage(model, name, usage, self.context_tokens, model.context_window);
+        if (input.prompt) |prompt| try run.addPrompt(prompt);
+        try run.loop();
     }
 
     /// Adds the usage of one request to the session, and tells the UI with
-    /// the context of the conversation.
-    fn reportUsage(self: *Agent, model: *const models.Entry, name: []const u8, usage: provider.Usage, context_tokens: u64, context_window: u32) void {
+    /// the context of the conversation. From any task.
+    fn reportUsage(self: *Agent, journal: ?*sessions.Journal, model: *const models.Entry, name: []const u8, usage: provider.Usage, context_tokens: u64, context_window: u32) void {
         const request_cost: ?f64 = if (model.cost) |prices| models.cost(prices, usage) else null;
-        if (self.journal) |journal| self.keep(journal.usage(name, usage));
+        if (journal) |file| self.conversation.keep(file.usage(name, usage));
+        self.usage_lock.lockUncancelable(self.io);
         self.session.add(usage);
         self.session_cost = if (self.session_cost != null and request_cost != null) self.session_cost.? + request_cost.? else null;
+        const session = self.session;
+        const session_cost = self.session_cost;
+        self.usage_lock.unlock(self.io);
         self.send(.{ .usage = .{
             .request = usage,
             .request_cost = request_cost,
-            .session = self.session,
-            .session_cost = self.session_cost,
+            .session = session,
+            .session_cost = session_cost,
             .context_tokens = context_tokens,
             .context_window = context_window,
         } });
     }
 
-    const Reason = enum { manual, auto, overflow };
+    /// Starts the subagents that the `agent` tool asks for.
+    pub fn spawner(self: *Agent) subagents.Spawner {
+        return .{ .ctx = self, .run = spawn };
+    }
 
-    /// Puts a summary in the place of the older part of the history.
-    /// Returns whether it did. `extra` is what the user asks of the summary.
-    fn compact(self: *Agent, now: Chosen, extra: []const u8, reason: Reason) !bool {
-        const limits = compaction.limits(self.compaction, now.entry);
-        const at = compaction.cut(self.history.items, limits.keep_recent) orelse {
-            self.sendNotice(if (reason == .manual) .info else .err, "nothing to compact: the conversation is not longer than what compaction keeps");
-            return false;
+    fn spawn(ctx: *anyopaque, arena: std.mem.Allocator, call_id: []const u8, definition: *const subagents.Definition, task: []const u8) tools.Result {
+        const self: *Agent = @ptrCast(@alignCast(ctx));
+        const model = self.modelOf(definition) orelse {
+            const text = std.fmt.allocPrint(arena, "not run: the model {s} of the agent {s} is not available", .{ definition.model.?, definition.name }) catch "not run: the model of the agent is not available";
+            return tools.plainResult(arena, text, true);
         };
-        const writer = self.summaryWriter(now) orelse {
-            var buffer: [256]u8 = undefined;
-            self.sendNotice(.err, std.fmt.bufPrint(&buffer, "cannot compact: the model {s} is not available", .{self.compaction.model.?}) catch "cannot compact: its model is not available");
-            return false;
+        var journal: sessions.Journal = undefined;
+        const recorded = if (self.session_dir) |dir| recorded: {
+            journal.createAgent(self.io, dir, self.session_id, call_id, self.cwd) catch {
+                self.sendNotice(.err, "cannot write the session file of a subagent; its run is not recorded");
+                break :recorded false;
+            };
+            break :recorded true;
+        } else false;
+        defer if (recorded) journal.close();
+        var run: Run = .{
+            .agent = self,
+            .journal = if (recorded) &journal else null,
+            .system_prompt = definition.system,
+            .model = model,
+            .parent = call_id,
+            .allowed = definition.tools,
         };
+        defer run.deinit();
+        const out_of_memory = "the subagent ran out of memory";
+        const prompt = self.gpa.dupe(u8, task) catch return tools.plainResult(arena, out_of_memory, true);
+        run.addPrompt(prompt) catch return tools.plainResult(arena, out_of_memory, true);
+        run.loop() catch return tools.plainResult(arena, out_of_memory, true);
+        return subagentResult(arena, &run, self.abort.isSet());
+    }
 
-        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        const messages = try arena.alloc(Message, at + 1);
-        @memcpy(messages[0..at], self.history.items[0..at]);
-        messages[at] = .{ .user = try compaction.request(arena, self.compaction, extra) };
-        const shown = self.registry.beforeRequest(arena, .{ .system = self.system_prompt, .messages = messages }, self.notifier());
-
-        self.events.putOneUncancelable(self.io, .{ .compacting = true }) catch unreachable;
-        defer self.events.putOneUncancelable(self.io, .{ .compacting = false }) catch unreachable;
-        var summary: Summary = .{ .gpa = self.gpa };
-        defer summary.deinit();
-        var diagnostics: provider.Diagnostics = .{};
-        const reply = self.providerOf(writer.entry).?.stream(
-            .{ .system = shown.system, .messages = shown.messages, .tools = try self.registry.definitionsNow(arena), .model = writer.entry, .level = writer.level },
-            summary.sink(),
-            &self.abort,
-            &diagnostics,
-        );
-
-        const before = if (self.context_tokens > 0) self.context_tokens else compaction.estimateAll(self.history.items);
-        const text = std.mem.trim(u8, summary.text.items, &std.ascii.whitespace);
-        const ok = if (reply) |_| !summary.out_of_memory and text.len > 0 and !self.abort.isSet() else |_| false;
-        const after = if (ok)
-            before -| compaction.estimateAll(self.history.items[0..at]) + compaction.estimate(.{ .summary = text }) + compaction.summary_intro.len / 4
-        else
-            before;
-        if (summary.usage) |usage| {
-            self.reportUsage(writer.entry, writer.name, usage, after, now.entry.context_window);
+    /// The model and level of a subagent: those of its definition, or else
+    /// those of the session.
+    fn modelOf(self: *Agent, definition: *const subagents.Definition) ?Chosen {
+        var now = self.chosen();
+        if (definition.model) |name| {
+            self.status_lock.lockUncancelable(self.io);
+            defer self.status_lock.unlock(self.io);
+            const index = models.indexOf(self.models, name) orelse return null;
+            if (!self.usable(&self.models[index])) return null;
+            now = .{ .entry = &self.models[index], .name = self.full_names[index], .selection = .{ .model = @intCast(index), .level = models.clamp(&self.models[index], now.selection.wanted), .wanted = now.selection.wanted } };
         }
-        if (!ok) {
-            if (self.abort.isSet()) return false;
-            if (reply) |_| {} else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
-            if (summary.out_of_memory) return error.OutOfMemory;
-            const detail = diagnostics.message();
-            const why = if (reply) |_|
-                (if (summary.calls > 0) "the model called a tool instead of writing a summary" else "the model wrote no summary")
-            else |_| if (detail.len == 0) "provider error" else detail;
-            var buffer: [64 + diagnostics.buffer.len]u8 = undefined;
-            self.sendNotice(.err, std.fmt.bufPrint(&buffer, "compaction failed: {s}", .{why}) catch "compaction failed");
-            return false;
+        if (definition.thinking) |level| {
+            now.selection.wanted = level;
+            now.selection.level = models.clamp(now.entry, level);
         }
-
-        try self.history.ensureUnusedCapacity(self.gpa, 1);
-        const owned = try self.gpa.dupe(u8, text);
-        for (self.history.items[0..at]) |message| message.deinit(self.gpa);
-        self.history.replaceRangeAssumeCapacity(0, at, &.{.{ .summary = owned }});
-        if (self.journal) |journal| self.keep(journal.compaction(owned, self.history.items.len - 1, before, after, writer.name));
-        self.context_tokens = after;
-        var buffer: [64]u8 = undefined;
-        self.sendNotice(.info, compaction.describe(&buffer, before, after));
-        return true;
+        return now;
     }
 
     const Writer = struct { entry: *const models.Entry, name: []const u8, level: models.Level };
@@ -1220,28 +979,484 @@ pub const Agent = struct {
             .level = models.clamp(entry, self.compaction.thinking orelse now.selection.wanted),
         };
     }
+};
 
-    fn skipRemaining(self: *Agent, calls: []const ToolCall) !void {
+/// A conversation with a model and the loop that runs it: the conversation
+/// with the user, or the task of a subagent. A subagent's run shows its
+/// calls under the call that started it, and keeps its problems for its
+/// result instead of telling the user.
+const Run = struct {
+    agent: *Agent,
+    history: std.ArrayList(Message) = .empty,
+    /// Null when the run is not recorded, or after a write to it failed.
+    journal: ?*sessions.Journal = null,
+    /// The selection that the journal has last.
+    journaled: ?struct { model: []const u8, wanted: models.Level } = null,
+    /// The context of the last request, or a guess after a compaction.
+    context_tokens: u64 = 0,
+    system_prompt: []const u8,
+    /// The model of a subagent. Null follows the selection of the agent.
+    model: ?Agent.Chosen = null,
+    /// The call that started this run. Null for the conversation with the user.
+    parent: ?[]const u8 = null,
+    /// The tools the run can use. Null for all of them.
+    allowed: ?[]const []const u8 = null,
+    /// The last problem of a subagent's run, for its result.
+    problem: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *Run) void {
+        const gpa = self.agent.gpa;
+        for (self.history.items) |message| message.deinit(gpa);
+        self.history.deinit(gpa);
+        self.problem.deinit(gpa);
+    }
+
+    fn chosen(self: *Run) Agent.Chosen {
+        return self.model orelse self.agent.chosen();
+    }
+
+    /// Tells the user, or keeps the problem of a subagent for its result.
+    fn say(self: *Run, kind: Notice.Kind, text: []const u8) void {
+        if (self.parent == null) return self.agent.sendNotice(kind, text);
+        if (kind != .err) return;
+        self.problem.clearRetainingCapacity();
+        self.problem.appendSlice(self.agent.gpa, text) catch {};
+    }
+
+    /// Takes the result of a write to the journal. After a write failed, the
+    /// file would have a hole, so the run stops writing to it.
+    fn keep(self: *Run, written: sessions.Journal.Error!void) void {
+        written catch {
+            self.journal = null;
+            self.agent.sendNotice(.err, "cannot write the session file; the session is not recorded from here on");
+        };
+    }
+
+    /// Adds an event to the history. Frees it when it cannot.
+    fn hear(self: *Run, event: provider.Event) !void {
+        self.history.append(self.agent.gpa, .{ .event = event }) catch |err| {
+            event.deinit(self.agent.gpa);
+            return err;
+        };
+        if (self.journal) |journal| self.keep(journal.event(event.source, event.text));
+    }
+
+    /// Adds a prompt of the user and takes ownership of it.
+    fn addPrompt(self: *Run, prompt: []const u8) !void {
+        self.history.append(self.agent.gpa, .{ .user = prompt }) catch |err| {
+            self.agent.gpa.free(prompt);
+            return err;
+        };
+        if (self.journal) |journal| self.keep(journal.user(prompt));
+    }
+
+    /// Takes in the events that came during the run. Returns how many. Only
+    /// the conversation with the user hears them.
+    fn takeWakes(self: *Run) !usize {
+        if (self.parent != null) return 0;
+        const agent = self.agent;
+        var count: usize = 0;
+        var buffer: [8]provider.Event = undefined;
+        while (true) {
+            const got = agent.wakes.getUncancelable(agent.io, &buffer, 0) catch 0;
+            if (got == 0) return count;
+            for (buffer[0..got], 0..) |event, index| {
+                self.hear(event) catch |err| {
+                    for (buffer[index + 1 .. got]) |rest| rest.deinit(agent.gpa);
+                    return err;
+                };
+            }
+            count += got;
+        }
+    }
+
+    fn mayUse(self: *const Run, name: []const u8) bool {
+        return self.parent == null or subagents.mayUse(self.allowed, name);
+    }
+
+    /// The definitions of the tools that the run can use now, in `arena`.
+    fn definitions(self: *const Run, arena: std.mem.Allocator) ![]const tools.Definition {
+        const all = try self.agent.registry.definitionsNow(arena);
+        if (self.parent == null) return all;
+        var kept: std.ArrayList(tools.Definition) = try .initCapacity(arena, all.len);
+        for (all) |definition| {
+            if (self.mayUse(definition.name)) kept.appendAssumeCapacity(definition);
+        }
+        return kept.items;
+    }
+
+    /// Asks the model until it answers without a call, the user interrupts,
+    /// or something fails.
+    fn loop(self: *Run) !void {
+        const agent = self.agent;
+        const gpa = agent.gpa;
+        var requests: usize = 0;
+        // A compaction that failed is not tried again by itself in this run.
+        var compacted_failed = false;
+        var overflowed = false;
+        while (true) {
+            if (requests == max_requests) {
+                self.say(.err, "request limit reached, the run ended");
+                return;
+            }
+            requests += 1;
+
+            _ = try self.takeWakes();
+            // A change of the selection applies from the next request.
+            var now = self.chosen();
+            if (now.entry.pending) {
+                const wanted = now.name;
+                while (now.entry.pending) {
+                    if (agent.abort.isSet()) {
+                        self.say(.interrupted, "interrupted");
+                        return;
+                    }
+                    std.Io.sleep(agent.io, .fromMilliseconds(20), .awake) catch return;
+                    now = self.chosen();
+                }
+                if (!std.mem.eql(u8, now.name, wanted)) {
+                    var buffer: [256]u8 = undefined;
+                    self.say(.err, std.fmt.bufPrint(&buffer, "the prompt did not run: the model {s} is not available", .{wanted}) catch "the prompt did not run: its model is not available");
+                    return;
+                }
+            }
+            const selection = now.selection;
+            const model = now.entry;
+            if (self.journal) |journal| if (self.journaled == null or !std.mem.eql(u8, now.name, self.journaled.?.model) or selection.wanted != self.journaled.?.wanted) {
+                self.journaled = .{ .model = now.name, .wanted = selection.wanted };
+                self.keep(journal.selection(now.name, selection.wanted));
+            };
+            if (agent.compaction.auto and !compacted_failed and compaction.overLimit(agent.compaction, model, self.context_tokens)) {
+                compacted_failed = !try self.compact(now, "", .auto);
+                if (agent.abort.isSet()) {
+                    self.say(.interrupted, "interrupted");
+                    return;
+                }
+            }
+            // The first prompt waits for the tools of servers that still connect.
+            agent.registry.settle(&agent.abort, tools_wait);
+            var stream: Stream = .{ .run = self, .model = now.name };
+            defer stream.deinit();
+            var diagnostics: provider.Diagnostics = .{};
+            // What a hook puts in the prompt lives until the request ends.
+            var prompt_arena = std.heap.ArenaAllocator.init(gpa);
+            defer prompt_arena.deinit();
+            const shown = agent.registry.beforeRequest(prompt_arena.allocator(), .{ .system = self.system_prompt, .messages = self.history.items }, agent.notifier());
+            const reply = agent.providerOf(model).?.stream(
+                .{
+                    .system = shown.system,
+                    .messages = shown.messages,
+                    .tools = try self.definitions(prompt_arena.allocator()),
+                    .model = model,
+                    .level = selection.level,
+                },
+                stream.sink(),
+                &agent.abort,
+                &diagnostics,
+            );
+            // A request that failed or was interrupted was billed too.
+            if (stream.usage) |usage| {
+                self.recordUsage(model, now.name, usage);
+            }
+            const finish = reply catch |err| {
+                self.dropShown(&stream);
+                if (agent.abort.isSet()) {
+                    self.say(.interrupted, "interrupted");
+                    return;
+                }
+                if (err == error.OutOfMemory) {
+                    return error.OutOfMemory;
+                }
+                const detail = diagnostics.message();
+                self.say(.err, if (detail.len == 0) "provider error" else detail);
+                if (err == error.ContextOverflow and !overflowed) {
+                    overflowed = true;
+                    if (try self.compact(now, "", .overflow)) continue;
+                    if (agent.abort.isSet()) self.say(.interrupted, "interrupted");
+                }
+                return;
+            };
+
+            // A partial answer is not part of the history: it may hold incomplete tool calls.
+            if (agent.abort.isSet()) {
+                self.dropShown(&stream);
+                self.say(.interrupted, "interrupted");
+                return;
+            }
+            if (stream.out_of_memory) {
+                return error.OutOfMemory;
+            }
+
+            const calls = calls: {
+                try self.history.ensureUnusedCapacity(gpa, 1);
+                const text = try stream.text.toOwnedSlice(gpa);
+                errdefer gpa.free(text);
+                const thinking = try stream.thinking.toOwnedSlice(gpa);
+                errdefer gpa.free(thinking);
+                const calls = try stream.calls.toOwnedSlice(gpa);
+                const answer: provider.Assistant = .{ .text = text, .thinking = thinking, .tool_calls = calls, .state = stream.state };
+                stream.state = null;
+                self.history.appendAssumeCapacity(.{ .assistant = answer });
+                if (self.journal) |journal| self.keep(journal.assistant(now.name, answer));
+                break :calls calls;
+            };
+
+            if (finish == .filtered or finish == .other) {
+                for (calls) |call| try self.recordPlain(call.id, "not run: the reply ended early");
+                if (finish == .filtered) {
+                    self.say(.err, "the provider's content filter stopped the reply");
+                } else if (diagnostics.message().len == 0) {
+                    self.say(.err, "the reply ended early");
+                } else {
+                    const prefix = "the reply ended early: ";
+                    var buffer: [prefix.len + diagnostics.buffer.len]u8 = undefined;
+                    self.say(.err, std.fmt.bufPrint(&buffer, prefix ++ "{s}", .{diagnostics.message()}) catch unreachable);
+                }
+                return;
+            }
+
+            if (calls.len == 0) {
+                if (finish == .length) {
+                    self.say(.err, "the reply reached the token limit");
+                }
+                // An event that came during the last reply gets an answer of its own.
+                if (try self.takeWakes() > 0) continue;
+                return;
+            }
+
+            if (finish == .length) {
+                for (calls) |call| try self.recordPlain(call.id, "the output was truncated; re-issue the call");
+                continue;
+            }
+
+            var index: usize = 0;
+            while (index < calls.len) {
+                // The flag can be set between two calls, so it is checked before each one.
+                if (agent.abort.isSet()) {
+                    try self.skipRemaining(calls[index..]);
+                    self.say(.interrupted, "interrupted");
+                    return;
+                }
+                const count = together(calls[index..]);
+                if (count > 1) {
+                    try self.callAll(calls[index..][0..count]);
+                } else {
+                    try self.callOne(calls[index]);
+                }
+                index += count;
+                // A tool reports an interrupt in its own result, and work it finished still happened.
+                if (agent.abort.isSet()) {
+                    try self.skipRemaining(calls[index..]);
+                    self.say(.interrupted, "interrupted");
+                    return;
+                }
+            }
+        }
+    }
+
+    /// How many calls at the start of `calls` run at the same time: the
+    /// subagents that follow each other, or else one call.
+    fn together(calls: []const ToolCall) usize {
+        var count: usize = 0;
+        while (count < calls.len and std.mem.eql(u8, calls[count].name, subagents.tool_name)) count += 1;
+        return @max(count, 1);
+    }
+
+    fn context(self: *Run, call_id: []const u8, queue: ?*tools.Actions) tools.Context {
+        const agent = self.agent;
+        return .{ .io = agent.io, .environ = agent.environ, .abort = &agent.abort, .notify = agent.notifier(), .sandbox = agent.sandbox, .actions = queue, .jobs = agent.jobs, .call_id = call_id };
+    }
+
+    fn callOne(self: *Run, call: ToolCall) !void {
+        const agent = self.agent;
+        // Only the conversation with the user gets the actions of a running call.
+        const queue: ?*tools.Actions = if (self.parent == null) &agent.actions else null;
+        if (queue) |found| {
+            // An action that came after its call ended is not for this one.
+            var stale: [4]u8 = undefined;
+            _ = found.getUncancelable(agent.io, &stale, 0) catch 0;
+        }
+        self.sendStart(call) catch {};
+        var arena_state = std.heap.ArenaAllocator.init(agent.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const result = if (self.mayUse(call.name))
+            agent.registry.call(self.context(call.id, queue), arena, call.name, call.args_json)
+        else
+            tools.plainResult(arena, "not run: this agent cannot use the tool", true);
+        try self.recordResult(call.id, result);
+    }
+
+    /// Runs the calls at the same time, and records their results in order.
+    fn callAll(self: *Run, calls: []const ToolCall) !void {
+        const agent = self.agent;
+        const gpa = agent.gpa;
+        const Slot = struct {
+            run: *Run,
+            call: ToolCall,
+            arena: std.heap.ArenaAllocator,
+            result: tools.Result = undefined,
+
+            fn work(slot: *@This()) void {
+                const run = slot.run;
+                slot.result = run.agent.registry.call(run.context(slot.call.id, null), slot.arena.allocator(), slot.call.name, slot.call.args_json);
+            }
+        };
+        const slots = try gpa.alloc(Slot, calls.len);
+        defer gpa.free(slots);
+        for (slots, calls) |*slot, call| slot.* = .{ .run = self, .call = call, .arena = .init(gpa) };
+        defer for (slots) |*slot| slot.arena.deinit();
+        var group: std.Io.Group = .init;
+        for (slots) |*slot| {
+            self.sendStart(slot.call) catch {};
+            group.concurrent(agent.io, Slot.work, .{slot}) catch slot.work();
+        }
+        group.await(agent.io) catch {};
+        for (slots) |slot| try self.recordResult(slot.call.id, slot.result);
+    }
+
+    /// The id that a UI knows a call by. The calls of a subagent are under
+    /// its own call, so that two runs cannot give one id.
+    fn uiId(self: *const Run, call_id: []const u8) ![]u8 {
+        const gpa = self.agent.gpa;
+        const parent = self.parent orelse return gpa.dupe(u8, call_id);
+        return std.fmt.allocPrint(gpa, "{s}/{s}", .{ parent, call_id });
+    }
+
+    /// Tells the UI that a call starts to run, and what it can be asked to do.
+    fn sendStart(self: *Run, call: ToolCall) !void {
+        const agent = self.agent;
+        const gpa = agent.gpa;
+        const declared: []const tools.Action = if (self.parent != null)
+            &.{}
+        else if (agent.registry.find(call.name)) |tool| tool.actions else &.{};
+        const offered = try gpa.alloc(tools.Action, declared.len);
+        var done: usize = 0;
+        errdefer freeActions(gpa, offered[0..done]);
+        for (declared, offered) |source, *action| {
+            const name = try std.fmt.allocPrint(gpa, "{s}.{s}", .{ call.name, source.name });
+            errdefer gpa.free(name);
+            action.* = .{ .name = name, .label = try gpa.dupe(u8, source.label) };
+            done += 1;
+        }
+        const id = try self.uiId(call.id);
+        const now = std.Io.Clock.real.now(agent.io);
+        agent.send(.{ .tool_start = .{ .call_id = id, .started_ms = @intCast(@divTrunc(now.nanoseconds, std.time.ns_per_ms)), .actions = offered } });
+    }
+
+    /// Adds the usage of one request to the session and tells the UI.
+    fn recordUsage(self: *Run, model: *const models.Entry, name: []const u8, usage: provider.Usage) void {
+        self.context_tokens = usage.total();
+        self.reportUsage(model, name, usage, self.context_tokens);
+    }
+
+    /// Adds the usage of one request to the session. The UI shows the
+    /// context of the conversation with the user, so a subagent leaves it as
+    /// it is.
+    fn reportUsage(self: *Run, model: *const models.Entry, name: []const u8, usage: provider.Usage, context_tokens: u64) void {
+        const agent = self.agent;
+        if (self.parent == null) return agent.reportUsage(self.journal, model, name, usage, context_tokens, model.context_window);
+        const main = &agent.conversation;
+        agent.reportUsage(null, model, name, usage, main.context_tokens, main.chosen().entry.context_window);
+        if (self.journal) |journal| self.keep(journal.usage(name, usage));
+    }
+
+    const Reason = enum { manual, auto, overflow };
+
+    /// Puts a summary in the place of the older part of the history.
+    /// Returns whether it did. `extra` is what the user asks of the summary.
+    fn compact(self: *Run, now: Agent.Chosen, extra: []const u8, reason: Reason) !bool {
+        const agent = self.agent;
+        const gpa = agent.gpa;
+        const limits = compaction.limits(agent.compaction, now.entry);
+        const at = compaction.cut(self.history.items, limits.keep_recent) orelse {
+            self.say(if (reason == .manual) .info else .err, "nothing to compact: the conversation is not longer than what compaction keeps");
+            return false;
+        };
+        const writer = agent.summaryWriter(now) orelse {
+            var buffer: [256]u8 = undefined;
+            self.say(.err, std.fmt.bufPrint(&buffer, "cannot compact: the model {s} is not available", .{agent.compaction.model.?}) catch "cannot compact: its model is not available");
+            return false;
+        };
+
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const messages = try arena.alloc(Message, at + 1);
+        @memcpy(messages[0..at], self.history.items[0..at]);
+        messages[at] = .{ .user = try compaction.request(arena, agent.compaction, extra) };
+        const shown = agent.registry.beforeRequest(arena, .{ .system = self.system_prompt, .messages = messages }, agent.notifier());
+
+        const shows = self.parent == null;
+        if (shows) agent.events.putOneUncancelable(agent.io, .{ .compacting = true }) catch unreachable;
+        defer if (shows) agent.events.putOneUncancelable(agent.io, .{ .compacting = false }) catch unreachable;
+        var summary: Summary = .{ .gpa = gpa };
+        defer summary.deinit();
+        var diagnostics: provider.Diagnostics = .{};
+        const reply = agent.providerOf(writer.entry).?.stream(
+            .{ .system = shown.system, .messages = shown.messages, .tools = try self.definitions(arena), .model = writer.entry, .level = writer.level },
+            summary.sink(),
+            &agent.abort,
+            &diagnostics,
+        );
+
+        const before = if (self.context_tokens > 0) self.context_tokens else compaction.estimateAll(self.history.items);
+        const text = std.mem.trim(u8, summary.text.items, &std.ascii.whitespace);
+        const ok = if (reply) |_| !summary.out_of_memory and text.len > 0 and !agent.abort.isSet() else |_| false;
+        const after = if (ok)
+            before -| compaction.estimateAll(self.history.items[0..at]) + compaction.estimate(.{ .summary = text }) + compaction.summary_intro.len / 4
+        else
+            before;
+        if (summary.usage) |usage| {
+            if (ok) self.context_tokens = after;
+            self.reportUsage(writer.entry, writer.name, usage, self.context_tokens);
+        }
+        if (!ok) {
+            if (agent.abort.isSet()) return false;
+            if (reply) |_| {} else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (summary.out_of_memory) return error.OutOfMemory;
+            const detail = diagnostics.message();
+            const why = if (reply) |_|
+                (if (summary.calls > 0) "the model called a tool instead of writing a summary" else "the model wrote no summary")
+            else |_| if (detail.len == 0) "provider error" else detail;
+            var buffer: [64 + diagnostics.buffer.len]u8 = undefined;
+            self.say(.err, std.fmt.bufPrint(&buffer, "compaction failed: {s}", .{why}) catch "compaction failed");
+            return false;
+        }
+
+        try self.history.ensureUnusedCapacity(gpa, 1);
+        const owned = try gpa.dupe(u8, text);
+        for (self.history.items[0..at]) |message| message.deinit(gpa);
+        self.history.replaceRangeAssumeCapacity(0, at, &.{.{ .summary = owned }});
+        if (self.journal) |journal| self.keep(journal.compaction(owned, self.history.items.len - 1, before, after, writer.name));
+        self.context_tokens = after;
+        var buffer: [64]u8 = undefined;
+        self.say(.info, compaction.describe(&buffer, before, after));
+        return true;
+    }
+
+    fn skipRemaining(self: *Run, calls: []const ToolCall) !void {
         const skip = "not run: aborted by user";
         for (calls) |call| try self.recordPlain(call.id, skip);
     }
 
     /// Records a failed result that the agent wrote itself.
-    fn recordPlain(self: *Agent, call_id: []const u8, text: []const u8) !void {
-        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+    fn recordPlain(self: *Run, call_id: []const u8, text: []const u8) !void {
+        var arena_state = std.heap.ArenaAllocator.init(self.agent.gpa);
         defer arena_state.deinit();
         try self.recordResult(call_id, tools.plainResult(arena_state.allocator(), text, true));
     }
 
-    fn recordResult(self: *Agent, call_id: []const u8, result: tools.Result) !void {
-        try self.history.ensureUnusedCapacity(self.gpa, 1);
-        const id = try self.gpa.dupe(u8, call_id);
-        errdefer self.gpa.free(id);
+    fn recordResult(self: *Run, call_id: []const u8, result: tools.Result) !void {
+        const gpa = self.agent.gpa;
+        try self.history.ensureUnusedCapacity(gpa, 1);
+        const id = try gpa.dupe(u8, call_id);
+        errdefer gpa.free(id);
         // Tool output can hold any bytes, and the request JSON needs UTF-8.
         const text = if (std.unicode.utf8ValidateSlice(result.text))
-            try self.gpa.dupe(u8, result.text)
+            try gpa.dupe(u8, result.text)
         else
-            try std.fmt.allocPrint(self.gpa, "{f}", .{std.unicode.fmtUtf8(result.text)});
+            try std.fmt.allocPrint(gpa, "{f}", .{std.unicode.fmtUtf8(result.text)});
         self.history.appendAssumeCapacity(.{ .tool_result = .{ .call_id = id, .text = text } });
         // A call without a result breaks every later request, so a failure here only hides the result from the UI.
         self.showResult(call_id, text, result) catch {
@@ -1251,26 +1466,28 @@ pub const Agent = struct {
 
     /// Tells the UI that the calls that a dropped reply showed do not run.
     /// Neither the history nor the journal has them.
-    fn dropShown(self: *Agent, stream: *const Stream) void {
+    fn dropShown(self: *Run, stream: *const Stream) void {
+        const gpa = self.agent.gpa;
         for (stream.calls.items) |call| {
-            const id = self.gpa.dupe(u8, call.id) catch continue;
-            const text = self.gpa.dupe(u8, "not run") catch {
-                self.gpa.free(id);
+            const id = self.uiId(call.id) catch continue;
+            const text = gpa.dupe(u8, "not run") catch {
+                gpa.free(id);
                 continue;
             };
-            self.send(.{ .tool_result = .{ .call_id = id, .is_error = true, .summary = .{ .text = text }, .expanded = .{} } });
+            self.agent.send(.{ .tool_result = .{ .call_id = id, .is_error = true, .summary = .{ .text = text }, .expanded = .{} } });
         }
     }
 
     /// Records the result and sends it to the UI. `text` is what the model sees.
-    fn showResult(self: *Agent, call_id: []const u8, text: []const u8, result: tools.Result) !void {
-        const id = try self.gpa.dupe(u8, call_id);
-        errdefer self.gpa.free(id);
-        const summary: Block = try .init(self.gpa, result.summary);
-        errdefer summary.deinit(self.gpa);
-        const expanded: Block = try .init(self.gpa, result.expanded);
+    fn showResult(self: *Run, call_id: []const u8, text: []const u8, result: tools.Result) !void {
+        const gpa = self.agent.gpa;
+        const id = try self.uiId(call_id);
+        errdefer gpa.free(id);
+        const summary: Block = try .init(gpa, result.summary);
+        errdefer summary.deinit(gpa);
+        const expanded: Block = try .init(gpa, result.expanded);
         if (self.journal) |journal| self.keep(journal.toolResult(call_id, result.is_error, text, summary, expanded));
-        self.send(.{
+        self.agent.send(.{
             .tool_result = .{
                 .call_id = id,
                 .is_error = result.is_error,
@@ -1280,6 +1497,37 @@ pub const Agent = struct {
         });
     }
 };
+
+/// The result of a subagent's call: its last reply, and a line when it did
+/// not end by itself.
+fn subagentResult(arena: std.mem.Allocator, run: *const Run, interrupted: bool) tools.Result {
+    var reply: []const u8 = "";
+    var index = run.history.items.len;
+    while (index > 0) {
+        index -= 1;
+        switch (run.history.items[index]) {
+            .assistant => |said| if (std.mem.trim(u8, said.text, &std.ascii.whitespace).len > 0) {
+                reply = std.mem.trim(u8, said.text, &std.ascii.whitespace);
+                break;
+            },
+            else => {},
+        }
+    }
+    // The run frees its history and its problem when it ends.
+    reply = arena.dupe(u8, reply) catch "";
+    const ending: []const u8 = if (interrupted)
+        "the user interrupted the subagent"
+    else if (run.problem.items.len > 0)
+        arena.dupe(u8, run.problem.items) catch "the subagent failed"
+    else
+        "";
+    if (ending.len == 0) return tools.plainResult(arena, if (reply.len > 0) reply else "(the subagent gave no reply)", false);
+    const text = if (reply.len > 0)
+        std.fmt.allocPrint(arena, "{s}\n\n[{s}]", .{ reply, ending }) catch reply
+    else
+        std.fmt.allocPrint(arena, "[{s}]", .{ending}) catch ending;
+    return tools.plainResult(arena, text, reply.len == 0);
+}
 
 fn sameActions(a: []const actions.Available, b: []const actions.Available) bool {
     if (a.len != b.len) return false;
@@ -2224,7 +2472,7 @@ const Summary = struct {
 };
 
 const Stream = struct {
-    agent: *Agent,
+    run: *Run,
     text: std.ArrayList(u8) = .empty,
     thinking: std.ArrayList(u8) = .empty,
     calls: std.ArrayList(ToolCall) = .empty,
@@ -2236,7 +2484,7 @@ const Stream = struct {
     out_of_memory: bool = false,
 
     fn deinit(self: *Stream) void {
-        const gpa = self.agent.gpa;
+        const gpa = self.run.agent.gpa;
         self.text.deinit(gpa);
         self.thinking.deinit(gpa);
         for (self.calls.items) |call| call.deinit(gpa);
@@ -2255,28 +2503,30 @@ const Stream = struct {
 
     fn onState(ctx: *anyopaque, state: provider.State) void {
         const self: *Stream = @ptrCast(@alignCast(ctx));
-        self.state = (provider.State{ .shape = state.shape, .model = self.model, .json = state.json }).dupe(self.agent.gpa) catch return self.lose();
+        self.state = (provider.State{ .shape = state.shape, .model = self.model, .json = state.json }).dupe(self.run.agent.gpa) catch return self.lose();
     }
 
     fn onText(ctx: *anyopaque, delta: []const u8) void {
         const self: *Stream = @ptrCast(@alignCast(ctx));
-        const gpa = self.agent.gpa;
+        const gpa = self.run.agent.gpa;
         self.text.appendSlice(gpa, delta) catch return self.lose();
+        if (self.run.parent != null) return;
         const copy = gpa.dupe(u8, delta) catch return;
-        self.agent.send(.{ .text_delta = copy });
+        self.run.agent.send(.{ .text_delta = copy });
     }
 
     fn onThinking(ctx: *anyopaque, delta: []const u8) void {
         const self: *Stream = @ptrCast(@alignCast(ctx));
-        const gpa = self.agent.gpa;
+        const gpa = self.run.agent.gpa;
         self.thinking.appendSlice(gpa, delta) catch return self.lose();
+        if (self.run.parent != null) return;
         const copy = gpa.dupe(u8, delta) catch return;
-        self.agent.send(.{ .thinking_delta = copy });
+        self.run.agent.send(.{ .thinking_delta = copy });
     }
 
     fn onCall(ctx: *anyopaque, call: ToolCall) void {
         const self: *Stream = @ptrCast(@alignCast(ctx));
-        const gpa = self.agent.gpa;
+        const gpa = self.run.agent.gpa;
         const owned = call.dupe(gpa) catch return self.lose();
         self.calls.append(gpa, owned) catch {
             owned.deinit(gpa);
@@ -2290,17 +2540,19 @@ const Stream = struct {
     }
 
     fn show(self: *Stream, call: ToolCall) !void {
-        const gpa = self.agent.gpa;
+        const gpa = self.run.agent.gpa;
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
-        const shown = try self.agent.registry.renderCall(arena_state.allocator(), .{ .cwd = self.agent.cwd }, call.name, call.args_json);
-        const id = try gpa.dupe(u8, call.id);
+        const shown = try self.run.agent.registry.renderCall(arena_state.allocator(), .{ .cwd = self.run.agent.cwd }, call.name, call.args_json);
+        const id = try self.run.uiId(call.id);
         errdefer gpa.free(id);
+        const parent: ?[]const u8 = if (self.run.parent) |call_id| try gpa.dupe(u8, call_id) else null;
+        errdefer if (parent) |owned| gpa.free(owned);
         const name = try gpa.dupe(u8, call.name);
         errdefer gpa.free(name);
         const summary: protocol.core.Block = try .init(gpa, shown.summary);
         errdefer summary.deinit(gpa);
-        self.agent.send(.{ .tool_call = .{ .id = id, .name = name, .summary = summary, .expanded = try .init(gpa, shown.expanded) } });
+        self.run.agent.send(.{ .tool_call = .{ .id = id, .parent = parent, .name = name, .summary = summary, .expanded = try .init(gpa, shown.expanded) } });
     }
 };
 
@@ -2700,7 +2952,7 @@ test "the agent records the conversation, the usage and the selection in its jou
     const loaded = try loadSession(tmp.dir);
     defer loaded.deinit(testing.allocator);
     try testing.expectEqual(4, loaded.history.len);
-    try testing.expectEqualDeep(harness.agent.history.items, loaded.history);
+    try testing.expectEqualDeep(harness.agent.conversation.history.items, loaded.history);
     try testing.expectEqualStrings("hm", loaded.history[1].assistant.thinking);
     try testing.expectEqualStrings("[1]", loaded.history[1].assistant.state.?.json);
     try testing.expectEqual(0, loaded.added);
@@ -3716,6 +3968,133 @@ test "calls in one reply run in order and each gets its own result" {
     }, harness.request(1).messages);
 }
 
+/// A registry with `echo` and the `agent` tool of `kinds`, whose one agent
+/// has the system prompt "sub system".
+fn subagentRegistry(arena: std.mem.Allocator, kinds: *subagents.Agents) !Registry {
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{ .name = "echo", .description = "Echoes.", .parameters_json = "{\"type\":\"object\"}", .execute = echoTool });
+    try builder.register(kinds.tool());
+    var general = subagents.general;
+    general.system = "sub system";
+    kinds.definitions = try arena.dupe(subagents.Definition, &.{general});
+    return builder.registry();
+}
+
+test "a subagent runs with a fresh context, its own prompt and no agent tool, shows its calls under its own, and its last reply is the result" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: subagents.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{toolCall("call-1", "agent", "{\"description\":\"look\",\"prompt\":\"find x\"}")}, .finish = .tool_calls },
+        .{ .text = &.{"let me see"}, .calls = &.{ toolCall("sub-1", "echo", "{}"), toolCall("sub-2", "agent", "{\"description\":\"d\",\"prompt\":\"p\"}") }, .finish = .tool_calls },
+        .{ .text = &.{"x is here"} },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.agent.spawner();
+
+    try harness.run("go");
+
+    const sub = harness.request(1);
+    try testing.expectEqualStrings("sub system", sub.system);
+    try expectMessages(&.{.{ .user = "find x" }}, sub.messages);
+    for (sub.tools) |name| try testing.expect(!std.mem.eql(u8, name, "agent"));
+    try expectMessages(&.{
+        .{ .user = "find x" },
+        .{ .assistant = .{ .text = "let me see", .tool_calls = &.{ toolCall("sub-1", "echo", "{}"), toolCall("sub-2", "agent", "{\"description\":\"d\",\"prompt\":\"p\"}") } } },
+        .{ .tool_result = .{ .call_id = "sub-1", .text = "echo got {}" } },
+        .{ .tool_result = .{ .call_id = "sub-2", .text = "not run: this agent cannot use the tool" } },
+    }, harness.request(2).messages);
+    const back = harness.request(3).messages;
+    try testing.expectEqualStrings("x is here", back[back.len - 1].tool_result.text);
+
+    // Only the reply of the conversation with the user streams to the UI.
+    try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .tool_call, .tool_start, .tool_call, .tool_call, .tool_start, .tool_result, .tool_start, .tool_result, .tool_result, .text_delta, .agent_end }, try harness.log.tags(arena));
+    const shown = harness.log.events.items[5].tool_call;
+    try testing.expectEqualStrings("call-1/sub-1", shown.id);
+    try testing.expectEqualStrings("call-1", shown.parent.?);
+    try testing.expectEqualStrings("call-1/sub-1", harness.log.events.items[8].tool_result.call_id);
+    try testing.expectEqualStrings("call-1", harness.log.events.items[11].tool_result.call_id);
+}
+
+test "the agent calls of one reply run at the same time, and each result goes to its call" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: subagents.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{
+            toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"same\"}"),
+            toolCall("b", "agent", "{\"description\":\"two\",\"prompt\":\"same\"}"),
+            toolCall("c", "echo", "{}"),
+        }, .finish = .tool_calls },
+        .{ .text = &.{"answer"}, .hold = true },
+        .{ .text = &.{"answer"}, .hold = true },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.agent.spawner();
+
+    try harness.submit("go");
+    // Both subagents asked before either one answered.
+    for (0..5000) |_| {
+        if (harness.script.count() == 3) break;
+        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+    } else return error.Timeout;
+    harness.script.release();
+    try harness.log.waitFor(.agent_end, 1);
+
+    try expectMessages(&.{
+        .{ .user = "go" },
+        .{ .assistant = .{ .text = "", .tool_calls = &.{
+            toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"same\"}"),
+            toolCall("b", "agent", "{\"description\":\"two\",\"prompt\":\"same\"}"),
+            toolCall("c", "echo", "{}"),
+        } } },
+        .{ .tool_result = .{ .call_id = "a", .text = "answer" } },
+        .{ .tool_result = .{ .call_id = "b", .text = "answer" } },
+        .{ .tool_result = .{ .call_id = "c", .text = "echo got {}" } },
+    }, harness.request(3).messages);
+}
+
+test "a subagent that the user interrupts returns what it said with a line, and the run ends" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: subagents.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{toolCall("call-1", "agent", "{\"description\":\"look\",\"prompt\":\"find x\"}")}, .finish = .tool_calls },
+        .{ .text = &.{"half"}, .wait_for_abort = true },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.agent.spawner();
+
+    try harness.submit("go");
+    for (0..5000) |_| {
+        if (harness.script.count() == 2) break;
+        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+    } else return error.Timeout;
+    try harness.interrupt();
+    try harness.log.waitFor(.agent_end, 1);
+
+    const history = harness.agent.conversation.history.items;
+    try testing.expectEqualStrings("[the user interrupted the subagent]", history[history.len - 1].tool_result.text);
+    try testing.expectEqual(1, harness.log.count(.notice));
+}
+
 test "invalid UTF-8 in a tool result reaches the model and the UI as U+FFFD" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -3810,7 +4189,7 @@ test "a failed allocation ends the run with the error or keeps the whole reply, 
             try testing.expectEqual(error.OutOfMemory, err);
             continue;
         };
-        const history = agent.history.items;
+        const history = agent.conversation.history.items;
         try testing.expectEqual(4, history.len);
         try expectMessages(&.{.{ .assistant = .{ .text = "ab", .tool_calls = &.{toolCall("call-1", "nope", "{}")} } }}, history[1..2]);
         try expectMessages(&.{.{ .assistant = .{ .text = "done", .tool_calls = &.{} } }}, history[3..]);

@@ -35,6 +35,8 @@ pub const Context = struct {
     actions: ?*Actions = null,
     /// Where commands go on in the background. Null when they cannot.
     jobs: ?*Jobs = null,
+    /// The id of the call. Empty when the caller is not a model.
+    call_id: []const u8 = "",
 };
 
 /// What the user asks of the running call, each as its index in the

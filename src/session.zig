@@ -471,6 +471,29 @@ pub const Journal = struct {
         try self.write(Header{ .type = "session", .version = version, .id = id, .cwd = cwd, .time = self.now() });
     }
 
+    /// Makes the file of a subagent's run in `dir`, the directory of the
+    /// session `session_id`: `<session id>/agents/<call id>.jsonl`. A byte of
+    /// the call id that is not a letter, a digit, `-` or `_` becomes `_`. Do
+    /// not move the journal after this.
+    pub fn createAgent(self: *Journal, io: Io, dir: Io.Dir, session_id: []const u8, call_id: []const u8, cwd: []const u8) !void {
+        var name_buffer: [id_len + extension.len]u8 = undefined;
+        const session = (try fileName(&name_buffer, session_id))[0..id_len];
+        var path_buffer: [id_len + "/agents/".len + 128 + extension.len]u8 = undefined;
+        var path: std.ArrayList(u8) = .initBuffer(&path_buffer);
+        path.appendSliceAssumeCapacity(session);
+        path.appendSliceAssumeCapacity("/agents");
+        try dir.createDirPath(io, path.items);
+        path.appendAssumeCapacity('/');
+        for (call_id[0..@min(call_id.len, 128)]) |byte| {
+            path.appendAssumeCapacity(if (std.ascii.isAlphanumeric(byte) or byte == '-' or byte == '_') byte else '_');
+        }
+        path.appendSliceAssumeCapacity(extension);
+        const file = try dir.createFile(io, path.items, .{ .exclusive = true, .read = true, .permissions = private_file });
+        errdefer file.close(io);
+        self.start(io, file, 0, null);
+        try self.write(Header{ .type = "session", .version = version, .id = call_id, .cwd = cwd, .time = self.now() });
+    }
+
     /// Resumes the session and holds its exclusive lock until `close`.
     /// Returns `error.WouldBlock` if another writer holds the lock.
     /// Repairs only a last line that was cut. When the file is not valid,
@@ -891,6 +914,21 @@ test "a new session is private and allows only one writer" {
     defer loaded.deinit(testing.allocator);
     defer second.close();
     try expectHistory(&.{.{ .user = "one" }}, loaded.history);
+}
+
+test "the file of a subagent goes below its session, named after its call" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var journal: Journal = undefined;
+    try journal.createAgent(io, tmp.dir, test_id, "toolu/01:a", "/work");
+    try journal.user("find x");
+    journal.close();
+
+    const text = try tmp.dir.readFileAlloc(io, test_id ++ "/agents/toolu_01_a.jsonl", testing.allocator, .limited(4096));
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "\"id\":\"toolu/01:a\"") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "find x") != null);
 }
 
 test "a file that ends inside a line loads without that line, and the next record starts a new line" {

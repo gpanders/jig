@@ -43,8 +43,17 @@ pub fn layout(arena: std.mem.Allocator, block: Block, theme: *const Theme) std.m
 /// A tool call: one row while it is collapsed, and the expanded call and its
 /// result behind a gutter once it is open, also while it runs. A failed call that is collapsed
 /// also shows the first line of its error. A running call shows how long it
-/// has run at `now_ms`, in Unix milliseconds.
+/// has run at `now_ms`, in Unix milliseconds. A call of a subagent is
+/// indented under the call that started the subagent.
 pub fn widget(arena: std.mem.Allocator, tool: *const transcripts.ToolResult, theme: *const Theme, now_ms: i64) std.mem.Allocator.Error!vxfw.Widget {
+    const own = try callWidget(arena, tool, theme, now_ms);
+    if (tool.parent == null) return own;
+    const indented = try arena.create(Prefixed);
+    indented.* = .{ .prefix = "    ", .style = theme.decoration, .child = own };
+    return indented.widget();
+}
+
+fn callWidget(arena: std.mem.Allocator, tool: *const transcripts.ToolResult, theme: *const Theme, now_ms: i64) std.mem.Allocator.Error!vxfw.Widget {
     const header = try arena.create(Header);
     header.* = .{ .tool = tool, .theme = theme, .now_ms = now_ms };
     var body: std.ArrayList(vxfw.Widget) = .empty;

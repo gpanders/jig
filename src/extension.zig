@@ -311,6 +311,8 @@ pub const Host = struct {
         context: []const []const u8 = &.{},
         /// The places of skills, highest priority first.
         skills: []const []const u8 = &.{},
+        /// The places of agents, highest priority first.
+        agents: []const []const u8 = &.{},
         /// Null: no sandbox.
         sandbox: ?sandbox.Spec = null,
         /// Sections of the system prompt, in order.
@@ -348,6 +350,8 @@ pub const Host = struct {
             c.lua_setfield(state, -2, "context");
             pushList(state, self.settings.skills);
             c.lua_setfield(state, -2, "skills");
+            pushList(state, self.settings.agents);
+            c.lua_setfield(state, -2, "agents");
             pushList(state, self.settings.prompt);
             c.lua_setfield(state, -2, "prompt");
             pushProviders(state, self.settings.providers);

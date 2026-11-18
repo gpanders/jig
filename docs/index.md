@@ -3,7 +3,7 @@
 jig is a coding agent for the terminal. You change it with Lua in `~/.config/jig/init.lua`.
 
 - [Getting started](getting-started.md): install, the first run, the keys.
-- [Configuration](configuration.md): models, providers, keys for providers, context files, skills, the system prompt.
+- [Configuration](configuration.md): models, providers, keys for providers, context files, skills, agents, the system prompt.
 - [Tools and hooks](tools-and-hooks.md): add tools for the model, and change what happens in a run.
 - [Keys and actions](keys.md): bind keys, and run actions from Lua.
 - [The UI](ui.md): the footer, the editor borders, and dialogs.

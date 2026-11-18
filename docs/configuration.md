@@ -183,6 +183,33 @@ The system prompt lists each skill's name and description. The model reads `SKIL
 table.insert(jig.skills, 1, "~/work/skills")
 ```
 
+## Agents
+
+The model can hand a task to a subagent with the `agent` tool. A subagent starts with an empty conversation and the prompt the model gives it, runs until it answers, and its last reply is the result of the call. Its calls show under the `agent` call. It cannot start another subagent. Several `agent` calls in one reply run at the same time. Esc interrupts them with the rest of the run.
+
+jig has one agent, `general`, with the tools of the session. An agent is a Markdown file:
+
+```markdown
+---
+name: reviewer
+description: Reviews a change for bugs.
+tools: read, bash
+model: claude-sonnet-5.5
+thinking: high
+---
+You review changes. Read the diff and the files it touches, and list the bugs you find.
+```
+
+The body is the start of its system prompt, in the place of jig's own. `description` tells the model when to use the agent. Without `name`, the file name names it. Without `tools`, `model` or `thinking`, it has those of the session. A file named `general` replaces the built-in one. The system prompt lists each agent's name and description.
+
+jig looks in `.agents/agents` in the project, `~/.local/share/jig/agents`, `~/.config/jig/agents` and `~/.agents/agents`, first match wins.
+
+```lua
+table.insert(jig.agents, 1, "~/work/agents")
+```
+
+Each subagent's conversation goes to `<session id>/agents/<call id>.jsonl` beside the session file.
+
 ## The system prompt
 
 `jig.prompt` is a list of extra sections. It starts with one that tells the model where these docs are.

@@ -19,6 +19,8 @@ pub const Scripted = struct {
     steps: []const Step,
     requests: std.ArrayList(Request) = .empty,
     released: std.Io.Event = .unset,
+    /// Requests can come from several tasks at once.
+    lock: std.Io.Mutex = .init,
 
     pub const Step = struct {
         thinking: []const []const u8 = &.{},
@@ -58,6 +60,13 @@ pub const Scripted = struct {
         return .{ .ctx = self, .streamFn = stream };
     }
 
+    /// How many requests came so far, from any task.
+    pub fn count(self: *Scripted) usize {
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        return self.requests.items.len;
+    }
+
     /// Lets every step that holds continue.
     pub fn release(self: *Scripted) void {
         self.released.set(io);
@@ -71,8 +80,13 @@ pub const Scripted = struct {
         diagnostics: *provider.Diagnostics,
     ) provider.StreamError!provider.Finish {
         const self: *Scripted = @ptrCast(@alignCast(ctx));
+        self.lock.lockUncancelable(io);
         const index = self.requests.items.len;
-        try self.record(request);
+        self.record(request) catch |err| {
+            self.lock.unlock(io);
+            return err;
+        };
+        self.lock.unlock(io);
         if (index >= self.steps.len) {
             return diagnostics.fail("the script has no step for this request", .{});
         }

@@ -20,6 +20,7 @@ const sessions = @import("session.zig");
 const sandbox = @import("sandbox.zig");
 const context = @import("context.zig");
 const skills = @import("skills.zig");
+const subagents = @import("subagents.zig");
 const system_prompt = @import("prompt.zig");
 const docs = @import("docs.zig");
 const shims = @import("shims.zig");
@@ -459,6 +460,7 @@ pub fn main(init: std.process.Init) !void {
         .prompt = if (docs_dir) |path| try arena.dupe([]const u8, &.{try docs.section(arena, path)}) else &.{},
         .context = &context.default_names,
         .skills = try skills.defaults(arena, init.environ_map, config_dir),
+        .agents = try subagents.defaults(arena, init.environ_map, config_dir),
         .providers = config.builtin_providers,
         .auth = &auth.default_sources,
         .model = config.builtin_model,
@@ -468,6 +470,8 @@ pub fn main(init: std.process.Init) !void {
 
     // The VM starts only for a user who has an `init.lua`.
     var builder: Registry.Builder = try .init(arena);
+    var agent_kinds: subagents.Agents = .{};
+    try builder.register(agent_kinds.tool());
     var bindings: actions.Bindings = try .init(gpa, io);
     defer bindings.deinit();
     var host: ?*extension.Host = null;
@@ -525,10 +529,12 @@ pub fn main(init: std.process.Init) !void {
     var earlier: ?sessions.Loaded = null;
     var new_id: [sessions.id_len]u8 = undefined;
     var session_id: []const u8 = "";
+    var session_dir: ?std.Io.Dir = null;
+    defer if (session_dir) |dir| dir.close(io);
     if (flags.session != .none) {
         const root = sessions.root(arena, init.environ_map) catch |err| fail("cannot find the directory for sessions: {t}", .{err});
         const dir = sessions.openDir(io, root, cwd) catch |err| fail("cannot open the directory for sessions below {s}: {t}", .{ root, err });
-        defer dir.close(io);
+        session_dir = dir;
         const wanted: ?[]const u8 = switch (flags.session) {
             .none => unreachable,
             .new => null,
@@ -613,14 +619,21 @@ pub fn main(init: std.process.Init) !void {
     const found_skills = try skills.find(io, arena, try skills.expand(arena, init.environ_map, cwd, settings.skills));
     for (found_skills.notices) |text| try notices.append(arena, .{ .kind = .err, .text = text });
 
-    const prompt = try system_prompt.build(arena, .{
+    const found_agents = try subagents.find(io, arena, try skills.expand(arena, init.environ_map, cwd, settings.agents));
+    for (found_agents.notices) |text| try notices.append(arena, .{ .kind = .err, .text = text });
+
+    const parts: system_prompt.Parts = .{
         .context = try context.section(arena, context_files),
         .skills = try skills.section(arena, found_skills.skills),
         .tools = registry.tools,
         .sections = settings.prompt,
         .sandbox = if (limits) |found| try found.policy.describe(arena) else "",
         .cwd = cwd,
-    });
+    };
+    var with_agents = parts;
+    with_agents.sections = try std.mem.concat(arena, []const u8, &.{ settings.prompt, &.{try subagents.section(arena, found_agents.definitions)} });
+    const prompt = try system_prompt.build(arena, with_agents);
+    agent_kinds.definitions = try subagentPrompts(arena, parts, found_agents.definitions);
     var replacer: Replacer = .{ .io = io, .arena = arena, .exe = exe, .args = args, .session_id = session_id };
 
     // Requests with the same id reach the instance that holds the prompt
@@ -675,7 +688,29 @@ pub fn main(init: std.process.Init) !void {
         .cost = if (earlier) |earlier_session| earlier_session.cost else 0,
         .compaction = settings.compaction,
         .servers = servers,
+        .session_dir = session_dir,
+        .agents = &agent_kinds,
     });
+}
+
+/// `definitions` with the system prompt of each: `parts` with the prompt of
+/// the agent as its base, and only the tools that the agent can use.
+fn subagentPrompts(arena: std.mem.Allocator, parts: system_prompt.Parts, definitions: []const subagents.Definition) ![]const subagents.Definition {
+    const made = try arena.dupe(subagents.Definition, definitions);
+    for (made) |*definition| {
+        var own = parts;
+        own.base = if (definition.prompt.len > 0)
+            definition.prompt
+        else
+            try std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ system_prompt.base, subagents.general_prompt });
+        var usable: std.ArrayList(*const tools.Tool) = .empty;
+        for (parts.tools) |tool| {
+            if (subagents.mayUse(definition.tools, tool.name)) try usable.append(arena, tool);
+        }
+        own.tools = usable.items;
+        definition.system = try system_prompt.build(arena, own);
+    }
+    return made;
 }
 
 const SandboxInputs = struct {
@@ -1032,6 +1067,10 @@ const Core = struct {
     compaction: @import("compaction.zig").Settings = .{},
     /// The MCP servers, which connect once the core runs.
     servers: ?*mcp.Servers = null,
+    /// The directory of the session files. Null when the session is not recorded.
+    session_dir: ?std.Io.Dir = null,
+    /// What the `agent` tool starts, once the core runs.
+    agents: ?*subagents.Agents = null,
 };
 
 /// Serves the UI on the other side of the standard streams until the input ends.
@@ -1054,6 +1093,7 @@ fn runCore(init: std.process.Init, options: Core) !void {
         .cwd = options.cwd,
         .session_id = options.session_id,
         .journal = options.journal,
+        .session_dir = options.session_dir,
         .history = options.history,
         .usage = options.usage,
         .cost = options.cost,
@@ -1095,6 +1135,10 @@ fn runCore(init: std.process.Init, options: Core) !void {
     var log = std.Io.File.stderr().writerStreaming(io, &log_buffer);
     var end: remote.CoreEnd = .{ .gpa = init.gpa, .out = &out.interface, .log = &log.interface };
 
+    if (options.agents) |kinds| kinds.spawner = core.spawner();
+    defer if (options.agents) |kinds| {
+        kinds.spawner = null;
+    };
     try core.start();
     defer core.stop();
     if (options.servers) |servers| servers.start(core.notifier());
@@ -1228,6 +1272,7 @@ test {
     _ = @import("shims.zig");
     _ = @import("context.zig");
     _ = @import("skills.zig");
+    _ = @import("subagents.zig");
     _ = @import("view/markdown.zig");
     _ = @import("tui.zig");
     _ = @import("view/row.zig");

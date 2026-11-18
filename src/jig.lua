@@ -173,6 +173,13 @@ jig.context = { "AGENTS.md" }
 ---@type string[]
 jig.skills = {}
 
+---Places of agents, highest priority first, as for `jig.skills`. Each
+---Markdown file in them is an agent that the agent tool can start. Starts
+---as the project's .agents/agents, ~/.local/share/jig/agents,
+---~/.config/jig/agents and ~/.agents/agents.
+---@type string[]
+jig.agents = {}
+
 ---@class jig.Compaction
 ---@field auto boolean Compact by itself when the context of the last request is above the context window less `reserve`.
 ---@field reserve integer Tokens kept free below the context window.

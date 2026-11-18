@@ -288,6 +288,9 @@ pub const core = struct {
         /// a UI shows them.
         tool_call: struct {
             id: []const u8,
+            /// The call of a subagent whose run made this call. Null for a
+            /// call of the conversation with the user.
+            parent: ?[]const u8 = null,
             name: []const u8,
             /// One short line after the name of the tool.
             summary: Block,
@@ -354,6 +357,7 @@ pub const core = struct {
                 .thinking_delta => |text| gpa.free(text),
                 .tool_call => |call| {
                     gpa.free(call.id);
+                    if (call.parent) |parent| gpa.free(parent);
                     gpa.free(call.name);
                     call.summary.deinit(gpa);
                     call.expanded.deinit(gpa);

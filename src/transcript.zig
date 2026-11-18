@@ -7,6 +7,9 @@ pub const State = enum { running, ok, failed };
 
 pub const ToolResult = struct {
     id: []const u8,
+    /// The call of the subagent that made this call. Null for a call of
+    /// the conversation with the user.
+    parent: ?[]const u8 = null,
     /// The name of the tool.
     name: []const u8,
     state: State = .running,
@@ -53,8 +56,9 @@ pub const Transcript = struct {
         switch (event) {
             .text_delta => |text| self.appendText(.assistant, text),
             .thinking_delta => |text| self.appendText(.thinking, text),
-            .tool_call => |call| self.items.append(self.gpa, .{ .tool = .{
+            .tool_call => |call| self.items.insert(self.gpa, self.placeOf(call.parent), .{ .tool = .{
                 .id = call.id,
+                .parent = call.parent,
                 .name = call.name,
                 .call = call.summary,
                 .call_expanded = call.expanded,
@@ -84,6 +88,27 @@ pub const Transcript = struct {
             },
             .response, .selection, .models, .usage, .widget, .bindings, .actions, .overlay_open, .overlay_update, .overlay_close, .replay_start, .replay_end, .user_message, .queued_prompt, .prompt_start, .prompts_returned, .agent_start, .agent_end => event.deinit(self.gpa),
         }
+    }
+
+    /// Where a call goes: after the calls that its parent made so far, or
+    /// at the end.
+    fn placeOf(self: *const Transcript, parent: ?[]const u8) usize {
+        const items = self.items.items;
+        const id = parent orelse return items.len;
+        var index = items.len;
+        while (index > 0) {
+            index -= 1;
+            switch (items[index]) {
+                .tool => |tool| if (std.mem.eql(u8, tool.id, id)) break,
+                else => {},
+            }
+        } else return items.len;
+        index += 1;
+        while (index < items.len) : (index += 1) switch (items[index]) {
+            .tool => |tool| if (tool.parent == null or !std.mem.eql(u8, tool.parent.?, id)) break,
+            else => break,
+        };
+        return index;
     }
 
     fn appendText(self: *Transcript, comptime tag: std.meta.Tag(Item), text: []const u8) void {
@@ -149,6 +174,7 @@ pub const Transcript = struct {
                 .assistant, .thinking => |text| gpa.free(text.allocatedSlice()),
                 .tool => |tool| {
                     gpa.free(tool.id);
+                    if (tool.parent) |parent| gpa.free(parent);
                     gpa.free(tool.name);
                     freeActions(gpa, tool.actions);
                     tool.call.deinit(gpa);
@@ -199,6 +225,35 @@ test "text deltas join one assistant item" {
 
     try testing.expectEqual(@as(usize, 1), transcript.items.items.len);
     try testing.expectEqualStrings("pong", transcript.items.items[0].assistant.items);
+}
+
+test "the calls of a subagent go after its call and the calls it made before, and other items go at the end" {
+    const gpa = testing.allocator;
+    var transcript = Transcript.init(gpa);
+    defer transcript.deinit();
+
+    transcript.apply(try makeCall(gpa, "a"));
+    transcript.apply(try makeCall(gpa, "b"));
+    var first = try makeCall(gpa, "a/1");
+    first.tool_call.parent = try gpa.dupe(u8, "a");
+    transcript.apply(first);
+    var second = try makeCall(gpa, "a/2");
+    second.tool_call.parent = try gpa.dupe(u8, "a");
+    transcript.apply(second);
+    var lost = try makeCall(gpa, "x/1");
+    lost.tool_call.parent = try gpa.dupe(u8, "x");
+    transcript.apply(lost);
+    transcript.apply(.{ .text_delta = try gpa.dupe(u8, "done") });
+
+    const items = transcript.items.items;
+    try testing.expectEqual(6, items.len);
+    try testing.expectEqualStrings("a", items[0].tool.id);
+    try testing.expectEqualStrings("a/1", items[1].tool.id);
+    try testing.expectEqualStrings("a", items[1].tool.parent.?);
+    try testing.expectEqualStrings("a/2", items[2].tool.id);
+    try testing.expectEqualStrings("b", items[3].tool.id);
+    try testing.expectEqualStrings("x/1", items[4].tool.id);
+    try testing.expectEqualStrings("done", items[5].assistant.items);
 }
 
 test "thinking deltas join their own item" {
