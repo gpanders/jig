@@ -27,7 +27,9 @@ const array_key = "jig.json.array";
 
 pub const Vm = struct {
     gpa: Allocator,
+    /// The thread that runs Lua code now.
     state: State,
+    main: State,
     /// The most bytes the VM may hold.
     limit: usize,
     used: usize = 0,
@@ -42,8 +44,9 @@ pub const Vm = struct {
     pub fn create(gpa: Allocator, limit: usize) error{OutOfMemory}!*Vm {
         const self = try gpa.create(Vm);
         errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa, .state = undefined, .limit = limit };
+        self.* = .{ .gpa = gpa, .state = undefined, .main = undefined, .limit = limit };
         self.state = c.lua_newstate(alloc, self, 0) orelse return error.OutOfMemory;
+        self.main = self.state;
         errdefer c.lua_close(self.state);
         c.lua_sethook(self.state, checkAbort, c.LUA_MASKCOUNT, instructions_per_check);
         self.protect(Vm, setUp, self) catch return error.OutOfMemory;
@@ -51,8 +54,27 @@ pub const Vm = struct {
     }
 
     pub fn destroy(self: *Vm) void {
-        c.lua_close(self.state);
+        c.lua_close(self.main);
         self.gpa.destroy(self);
+    }
+
+    /// A thread of the VM: a stack of its own, which lives until `release`.
+    /// Its code stops on `abort` too.
+    pub const Thread = struct { state: State, ref: c_int };
+
+    pub fn newThread(self: *Vm) Error!Thread {
+        var thread: Thread = undefined;
+        try self.protect(Thread, makeThread, &thread);
+        return thread;
+    }
+
+    fn makeThread(self: *Vm, thread: *Thread) void {
+        thread.state = c.lua_newthread(self.state).?;
+        thread.ref = c.luaL_ref(self.state, c.LUA_REGISTRYINDEX);
+    }
+
+    pub fn release(self: *Vm, thread: Thread) void {
+        c.luaL_unref(self.state, c.LUA_REGISTRYINDEX, thread.ref);
     }
 
     fn setUp(self: *Vm, _: *Vm) void {

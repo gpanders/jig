@@ -116,16 +116,8 @@ pub const Host = struct {
     abort: ?*const Abort = null,
     /// One task at a time is in the VM.
     lock: Io.Mutex = .init,
-    /// The tool call that runs now.
+    /// The Lua tool call that runs now.
     running: ?*const Running = null,
-    /// How many tasks in a Lua tool wait outside of the VM for a tool that
-    /// is not Lua. While one waits, other tasks may run in the VM one at a
-    /// time, and they leave before it takes the VM back. `lend_lock` guards
-    /// it and `guest`.
-    lent: u32 = 0,
-    /// A task runs in the VM that the last of them lent.
-    guest: bool = false,
-    lend_lock: Io.Mutex = .init,
     failure_buffer: [256]u8 = undefined,
     failure: []const u8 = "",
     /// Hash of the last failure for each widget. Zero after a successful render.
@@ -1151,8 +1143,15 @@ pub const Host = struct {
 
     fn judgeRun(ctx: *anyopaque, arena: Allocator, function: u32, check: shims.Check, abandoned: *const shims.Abandoned) Allocator.Error!?sandbox.Decision {
         const self: *Host = @ptrCast(@alignCast(ctx));
-        const borrowed = self.borrow(abandoned) orelse return null;
-        defer self.giveBack(borrowed);
+        while (!self.lock.tryLock()) {
+            if (abandoned.load(.acquire)) return null;
+            Io.sleep(self.io, .fromMilliseconds(5), .awake) catch {
+                self.io.recancel();
+                return null;
+            };
+        }
+        self.entered(null);
+        defer self.leave();
         if (abandoned.load(.acquire)) return null;
         const state = self.vm.state;
         const top = c.lua_gettop(state);
@@ -1166,72 +1165,12 @@ pub const Host = struct {
         return run.decision;
     }
 
-    const Borrowed = enum { lock, lent };
-
-    /// Takes the VM: when no task is in it, or when the task in it lent it
-    /// and no other task runs in it. Null when the wait is abandoned or
-    /// canceled first.
-    fn borrow(self: *Host, abandoned: *const shims.Abandoned) ?Borrowed {
-        while (true) {
-            if (self.lock.tryLock()) return .lock;
-            if (self.visit()) return .lent;
-            if (abandoned.load(.acquire)) return null;
-            Io.sleep(self.io, .fromMilliseconds(5), .awake) catch {
-                self.io.recancel();
-                return null;
-            };
-        }
-    }
-
-    fn visit(self: *Host) bool {
-        self.lend_lock.lockUncancelable(self.io);
-        defer self.lend_lock.unlock(self.io);
-        if (self.lent == 0 or self.guest) return false;
-        self.guest = true;
-        return true;
-    }
-
-    fn giveBack(self: *Host, borrowed: Borrowed) void {
-        switch (borrowed) {
-            .lock => self.lock.unlock(self.io),
-            .lent => {
-                self.lend_lock.lockUncancelable(self.io);
-                defer self.lend_lock.unlock(self.io);
-                self.guest = false;
-            },
-        }
-    }
-
-    /// Lends the VM while the task in it waits outside of it. Returns what
-    /// `takeBack` takes.
-    fn lend(self: *Host) u32 {
-        self.lend_lock.lockUncancelable(self.io);
-        defer self.lend_lock.unlock(self.io);
-        self.lent += 1;
-        self.guest = false;
-        return self.lent;
-    }
-
-    /// Takes back the VM that `lend` lent, once the tasks that run in it
-    /// leave.
-    fn takeBack(self: *Host, level: u32) void {
-        const protection = self.io.swapCancelProtection(.blocked);
-        defer _ = self.io.swapCancelProtection(protection);
-        while (!self.returned(level)) Io.sleep(self.io, .fromMilliseconds(5), .awake) catch {};
-    }
-
-    fn returned(self: *Host, level: u32) bool {
-        self.lend_lock.lockUncancelable(self.io);
-        defer self.lend_lock.unlock(self.io);
-        if (self.lent != level or self.guest) return false;
-        self.lent -= 1;
-        // Only the first lender holds the lock; each later one was a guest.
-        self.guest = self.lent > 0;
-        return true;
-    }
-
     fn enter(self: *Host, abort: ?*const Abort) void {
         self.lock.lockUncancelable(self.io);
+        self.entered(abort);
+    }
+
+    fn entered(self: *Host, abort: ?*const Abort) void {
         _ = self.scratch.reset(.retain_capacity);
         self.vm.abort = abort;
     }
@@ -1434,19 +1373,17 @@ fn renderFailure(arena: Allocator, name: []const u8, comptime function: []const 
 fn runTool(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
     const lua_tool: *const LuaTool = @ptrCast(@alignCast(self.ctx.?));
     const host = lua_tool.host;
-    const protection = host.io.swapCancelProtection(.blocked);
-    const never: shims.Abandoned = .init(false);
-    const borrowed = host.borrow(&never) orelse unreachable;
-    _ = host.io.swapCancelProtection(protection);
-    defer host.giveBack(borrowed);
-    if (borrowed == .lock) _ = host.scratch.reset(.retain_capacity);
-    const abort = host.vm.abort;
-    host.vm.abort = ctx.abort;
-    defer host.vm.abort = abort;
+    host.enter(ctx.abort);
+    defer host.leave();
+    const thread = host.vm.newThread() catch return tools.fail(arena, "{s}: {s}", .{ self.name, host.vm.takeMessage() });
+    defer host.vm.release(thread);
+    host.vm.state = thread.state;
+    defer host.vm.state = host.vm.main;
     return runInVm(self, ctx, arena, args_json);
 }
 
-/// Runs the Lua tool `self` in the VM that the task holds.
+/// Runs the Lua tool `self` on the thread that runs now, in the VM that the
+/// task holds.
 fn runInVm(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
     const lua_tool: *const LuaTool = @ptrCast(@alignCast(self.ctx.?));
     const host = lua_tool.host;
@@ -1488,9 +1425,20 @@ fn runPrevious(state_or_null: ?State) callconv(.c) c_int {
     const result = if (previous.execute == runTool)
         runInVm(previous, running.ctx, running.arena, args)
     else result: {
-        // A tool that is not Lua stays out of the VM while it runs.
-        const level = host.lend();
-        defer host.takeBack(level);
+        // Other tasks may run Lua code while a tool that is not Lua runs.
+        const thread = host.vm.state;
+        const abort = host.vm.abort;
+        const interrupted = host.vm.interrupted;
+        host.vm.state = host.vm.main;
+        host.running = null;
+        host.leave();
+        defer {
+            host.lock.lockUncancelable(host.io);
+            host.vm.state = thread;
+            host.running = running;
+            host.vm.abort = abort;
+            host.vm.interrupted = interrupted;
+        }
         break :result previous.execute(previous, running.ctx, running.arena, args);
     };
     lua.pushString(state, result.text);
@@ -1565,9 +1513,12 @@ fn showCall(
     const host = lua_tool.host;
     const args = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch return try rawCall(arena, args_json);
     var show: CallShow = .{ .function = lua_tool.render_call.?, .ctx = ctx, .arena = arena, .args = args };
-    const never: shims.Abandoned = .init(false);
-    const borrowed = host.borrow(&never) orelse return try rawCall(arena, args_json);
-    defer host.giveBack(borrowed);
+    host.lock.lock(host.io) catch {
+        host.io.recancel();
+        return try rawCall(arena, args_json);
+    };
+    host.entered(null);
+    defer host.leave();
     host.vm.protect(CallShow, CallShow.body, &show) catch {
         host.tell(.err, renderFailure(arena, self.name, "render_call", host.vm.takeMessage()));
         return try rawCall(arena, args_json);
@@ -3394,7 +3345,7 @@ test "a render function that fails shows as a tool without one, with a notice" {
     try testing.expectEqual(4, t.host.notices.items.len);
 }
 
-test "render_call runs once the task in the VM leaves it or lends it" {
+test "render_call runs once the task in the VM leaves it or waits in previous.execute" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -3451,17 +3402,14 @@ test "a render that waits for the VM gives up when its task is canceled, and the
     try testing.expectError(error.Canceled, task.cancel(testing.io));
 }
 
-test "a Lua tool runs while the VM is lent, from the task that lent it or another, and the VM stays lent until the lender takes it back" {
+test "a Lua tool runs while another waits in previous.execute, from the task that waits or another" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
     const Native = struct {
         var made: registry.Registry = undefined;
-        var host: *Host = undefined;
         fn outer(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
             const here = made.call(ctx, arena, "leaf", "{}");
-            const gone: shims.Abandoned = .init(true);
-            host.giveBack(host.borrow(&gone) orelse return tools.plainResult(arena, "not lent", true));
             var task = ctx.io.concurrent(elsewhere, .{ctx}) catch return tools.plainResult(arena, "no task", true);
             const there = task.await(ctx.io);
             return tools.plainResult(arena, std.fmt.allocPrint(arena, "{s}, {s}", .{ here.text, there }) catch "", false);
@@ -3483,8 +3431,42 @@ test "a Lua tool runs while the VM is lent, from the task that lent it or anothe
         \\jig.tool { name = "leaf", execute = function(args, ctx) return "leaf " .. ctx.previous.execute(args) end }
     );
     Native.made = t.builder.registry();
-    Native.host = t.host;
     try testing.expectEqualStrings("leaf done, leaf done", t.call("outer", "{}").text);
+}
+
+test "a Lua hook of a call runs while a Lua tool waits in previous.execute, from the task that waits or another" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const Native = struct {
+        var made: registry.Registry = undefined;
+        var task: Io.Future(void) = undefined;
+        var done: std.atomic.Value(bool) = .init(false);
+        fn outer(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+            task = ctx.io.concurrent(elsewhere, .{ctx}) catch return tools.plainResult(arena, "no task", true);
+            var waited: usize = 0;
+            while (!done.load(.acquire)) : (waited += 1) {
+                if (waited == 2000) return tools.plainResult(arena, "the hook of another task waits", true);
+                Io.sleep(ctx.io, .fromMilliseconds(1), .awake) catch {};
+            }
+            return made.call(ctx, arena, "leaf", "{}");
+        }
+        fn elsewhere(ctx: tools.Context) void {
+            var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena_state.deinit();
+            if (std.mem.eql(u8, made.call(ctx, arena_state.allocator(), "leaf", "{}").text, "LEAF")) done.store(true, .release);
+        }
+    };
+    try t.builder.register(.{ .name = "outer", .description = "", .parameters_json = "{}", .execute = Native.outer });
+    try t.loadClean(
+        \\jig.on("tool_result", function(call, result) if call.name == "leaf" then return result.text:upper() end end)
+        \\jig.tool { name = "outer", execute = function(args, ctx) return ctx.previous.execute(args) end }
+        \\jig.tool { name = "leaf", execute = function() return "leaf" end }
+    );
+    Native.made = t.builder.registry();
+    const result = t.call("outer", "{}");
+    Native.task.await(testing.io);
+    try testing.expectEqualStrings("LEAF", result.text);
 }
 
 const Notices = struct {
