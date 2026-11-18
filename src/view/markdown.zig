@@ -17,13 +17,22 @@ const testing = std.testing;
 const cellAt = @import("testing.zig").cellAt;
 
 /// The blocks, one blank row apart. `base` is the style of plain text.
-pub fn widget(arena: Allocator, blocks: []const Block, theme: *const Theme, base: vaxis.Style) Allocator.Error!vxfw.Widget {
-    return column(arena, blocks, .{ .theme = theme, .base = base }, true);
+pub fn widget(arena: Allocator, blocks: []const Block, theme: *const Theme, base: vaxis.Style, breaks: Breaks) Allocator.Error!vxfw.Widget {
+    return column(arena, blocks, .{ .theme = theme, .base = base, .breaks = breaks }, true);
 }
+
+/// How a soft break, a single newline in a paragraph, shows.
+pub const Breaks = enum {
+    /// As a space, so the paragraph wraps at the width.
+    join,
+    /// As a line break, as the text was typed.
+    keep,
+};
 
 const Context = struct {
     theme: *const Theme,
     base: vaxis.Style,
+    breaks: Breaks = .join,
     /// How many lists hold this one.
     depth: usize = 0,
 };
@@ -46,10 +55,10 @@ fn blank(arena: Allocator) Allocator.Error!vxfw.Widget {
 fn blockWidget(arena: Allocator, block: Block, ctx: Context) Allocator.Error!vxfw.Widget {
     const theme = ctx.theme;
     switch (block) {
-        .paragraph => |content| return inlineText(arena, content, ctx.base, theme),
+        .paragraph => |content| return inlineText(arena, content, ctx.base, ctx),
         .heading => |heading| {
             const style = if (heading.level <= 2) merge(ctx.base, theme.heading) else merge(ctx.base, .{ .bold = true });
-            return inlineText(arena, heading.content, style, theme);
+            return inlineText(arena, heading.content, style, ctx);
         },
         .code => |code| {
             const text = std.mem.trimEnd(u8, code.text, "\n");
@@ -102,24 +111,24 @@ fn blockWidget(arena: Allocator, block: Block, ctx: Context) Allocator.Error!vxf
     }
 }
 
-fn inlineText(arena: Allocator, content: []const Inline, style: vaxis.Style, theme: *const Theme) Allocator.Error!vxfw.Widget {
+fn inlineText(arena: Allocator, content: []const Inline, style: vaxis.Style, ctx: Context) Allocator.Error!vxfw.Widget {
     var segments: std.ArrayList(vaxis.Segment) = .empty;
-    try appendInlines(arena, &segments, content, style, .{}, theme);
+    try appendInlines(arena, &segments, content, style, .{}, ctx);
     if (segments.items.len == 0) try segments.append(arena, .{ .text = " " });
     return view_tool.text(arena, segments.items, .{}, true);
 }
 
-/// The segments of `content` in `style`. A soft break is a space, so the
-/// terminal wraps the paragraph at its own width.
-pub fn appendInlines(arena: Allocator, segments: *std.ArrayList(vaxis.Segment), content: []const Inline, style: vaxis.Style, link: vaxis.Cell.Hyperlink, theme: *const Theme) Allocator.Error!void {
+/// The segments of `content` in `style`.
+fn appendInlines(arena: Allocator, segments: *std.ArrayList(vaxis.Segment), content: []const Inline, style: vaxis.Style, link: vaxis.Cell.Hyperlink, ctx: Context) Allocator.Error!void {
+    const theme = ctx.theme;
     for (content) |piece| switch (piece) {
         .text => |text| try segments.append(arena, .{ .text = text, .style = style, .link = link }),
         .code => |code| try segments.append(arena, .{ .text = code, .style = merge(style, theme.code), .link = link }),
-        .emphasis => |inner| try appendInlines(arena, segments, inner, merge(style, theme.emphasis), link, theme),
-        .strong => |inner| try appendInlines(arena, segments, inner, merge(style, theme.strong), link, theme),
-        .strike => |inner| try appendInlines(arena, segments, inner, merge(style, theme.strike), link, theme),
-        .link => |target| try appendInlines(arena, segments, target.content, merge(style, theme.link), .{ .uri = target.url }, theme),
-        .soft_break => try segments.append(arena, .{ .text = " ", .style = style }),
+        .emphasis => |inner| try appendInlines(arena, segments, inner, merge(style, theme.emphasis), link, ctx),
+        .strong => |inner| try appendInlines(arena, segments, inner, merge(style, theme.strong), link, ctx),
+        .strike => |inner| try appendInlines(arena, segments, inner, merge(style, theme.strike), link, ctx),
+        .link => |target| try appendInlines(arena, segments, target.content, merge(style, theme.link), .{ .uri = target.url }, ctx),
+        .soft_break => try segments.append(arena, .{ .text = if (ctx.breaks == .keep) "\n" else " ", .style = style }),
         .hard_break => try segments.append(arena, .{ .text = "\n", .style = style }),
     };
 }
@@ -158,7 +167,7 @@ const Table = struct {
 
     fn cellSegments(self: *const Table, arena: Allocator, cell: []const Inline, style: vaxis.Style) Allocator.Error![]vaxis.Segment {
         var segments: std.ArrayList(vaxis.Segment) = .empty;
-        try appendInlines(arena, &segments, cell, style, .{}, self.ctx.theme);
+        try appendInlines(arena, &segments, cell, style, .{}, self.ctx);
         // A cell stays on one line.
         for (segments.items) |*segment| {
             if (std.mem.eql(u8, segment.text, "\n")) segment.text = " ";
@@ -311,7 +320,7 @@ fn rowText(arena: Allocator, surface: vxfw.Surface, row: u16) ![]const u8 {
 const default_theme = &@import("theme.zig").default;
 
 fn drawText(arena: Allocator, text: []const u8, width: u16) !vxfw.Surface {
-    return (try widget(arena, try markdown.parse(arena, text), default_theme, .{})).draw(testContext(arena, width));
+    return (try widget(arena, try markdown.parse(arena, text), default_theme, .{}, .join)).draw(testContext(arena, width));
 }
 
 test "markup shows as styles, not as its characters" {

@@ -332,7 +332,7 @@ const Draw = struct {
     }
 };
 
-test "a prompt is bold behind its mark and a reply behind its own" {
+test "a prompt is plain behind its mark and a reply behind its own" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -348,7 +348,7 @@ test "a prompt is bold behind its mark and a reply behind its own" {
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "\u{25cf} hi"));
     try testing.expectEqual(theme.user_mark.fg, draw_state.fixture.style(0, 0).fg);
     try testing.expectEqual(vaxis.Color.default, draw_state.fixture.style(2, 0).bg);
-    try testing.expect(draw_state.fixture.style(2, 0).bold);
+    try testing.expect(!draw_state.fixture.style(2, 0).bold);
 
     // The reply starts after a separator row.
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "\u{25cf} pong"));

@@ -1784,7 +1784,7 @@ test "the tools prompt shows every tool call as done and then the answer" {
         }
         try testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, row, " "), want.suffix));
         if (want.user) {
-            try testing.expect(screen.style(2, line).bold);
+            try testing.expect(!screen.style(2, line).bold);
             try testing.expectEqual(vaxis.Color.default, screen.style(0, line).bg);
         }
         found += 1;

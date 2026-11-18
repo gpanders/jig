@@ -287,16 +287,16 @@ fn contentWidget(
         .user => |text| return try markWidget(
             arena,
             theme.user_mark,
-            try textWidget(arena, text, theme.user, true),
+            try markdownWidget(arena, text, null, theme.user, .keep),
         ),
         .assistant => |text| return try markWidget(
             arena,
             theme.assistant_mark,
-            try markdownWidget(arena, text.items, parse, .{}),
+            try markdownWidget(arena, text.items, parse, .{}, .join),
         ),
         .thinking => |text| {
             const body = if (show_thinking)
-                try markdownWidget(arena, text.items, parse, theme.thinking)
+                try markdownWidget(arena, text.items, parse, theme.thinking, .join)
             else
                 try textWidget(arena, "Thinking...", theme.thinking, true);
             return try indentWidget(arena, body);
@@ -346,12 +346,13 @@ fn markdownWidget(
     text: []const u8,
     parse: ?*view_markdown.Parse,
     base: vaxis.Style,
+    breaks: view_markdown.Breaks,
 ) std.mem.Allocator.Error!vxfw.Widget {
     const blocks = if (parse) |kept|
         try kept.blocks(arena, text)
     else
         try markdown.parse(arena, text);
-    return view_markdown.widget(arena, blocks, theme, base);
+    return view_markdown.widget(arena, blocks, theme, base, breaks);
 }
 
 fn textWidget(
@@ -397,7 +398,7 @@ test "items after the first start with a blank separator row" {
     try testing.expectEqual(@as(i17, 1), second_surface.children[0].origin.row);
 }
 
-test "a prompt is bold behind its mark and a reply behind its own" {
+test "a prompt is Markdown behind its mark that keeps its line breaks, and a reply is behind its own" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -417,10 +418,18 @@ test "a prompt is bold behind its mark and a reply behind its own" {
     try testing.expect(cellAt(prompt_surface, 0, 1) == null);
     try testing.expectEqualStrings("h", cellAt(prompt_surface, 2, 0).?.char.grapheme);
     try testing.expectEqualStrings("i", cellAt(prompt_surface, 3, 0).?.char.grapheme);
-    try testing.expect(cellAt(prompt_surface, 2, 0).?.style.bold);
+    try testing.expect(!cellAt(prompt_surface, 2, 0).?.style.bold);
     try testing.expectEqual(vaxis.Color.default, cellAt(prompt_surface, 2, 0).?.style.bg);
     try testing.expectEqualStrings("t", cellAt(prompt_surface, 2, 1).?.char.grapheme);
     try testing.expectEqualStrings("e", cellAt(prompt_surface, 6, 1).?.char.grapheme);
+
+    try owned.items.append(testing.allocator, .{ .user = try testing.allocator.dupe(u8, "**a** `b`") });
+    const styled: Item = .{ .transcript = &owned, .index = 2, .separator = false };
+    const styled_surface = try styled.widget().draw(context(arena, 10));
+    try testing.expectEqualStrings("a", cellAt(styled_surface, 2, 0).?.char.grapheme);
+    try testing.expect(cellAt(styled_surface, 2, 0).?.style.bold);
+    try testing.expectEqualStrings("b", cellAt(styled_surface, 4, 0).?.char.grapheme);
+    try testing.expectEqual(theme.code.fg, cellAt(styled_surface, 4, 0).?.style.fg);
 
     const reply: Item = .{ .transcript = &owned, .index = 1, .separator = true };
     const reply_surface = try reply.widget().draw(context(arena, 10));

@@ -79,7 +79,7 @@ pub const default: Theme = .{
         .warning = .{ .fg = color(3) },
         .err = .{ .fg = color(1) },
     }),
-    .user = .{ .bold = true },
+    .user = .{},
     .user_mark = .{ .fg = color(3) },
     .assistant_mark = .{ .fg = color(4) },
     .thinking = .{ .dim = true, .italic = true },
