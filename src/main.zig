@@ -13,6 +13,7 @@ const extension = @import("extension.zig");
 const models = @import("models.zig");
 const protocol = @import("protocol.zig");
 const Registry = @import("registry.zig").Registry;
+const mcp = @import("mcp.zig");
 const providers = @import("providers.zig");
 const remote = @import("remote.zig");
 const sessions = @import("session.zig");
@@ -494,7 +495,10 @@ pub fn main(init: std.process.Init) !void {
         lua_host.freezeRegistration();
         settings = try lua_host.readSettings(arena, defaults);
     }
-    const registry = builder.registry();
+    var registry = builder.registry();
+    const servers: ?*mcp.Servers = if (settings.mcp.len > 0) try mcp.Servers.init(gpa, io, settings.mcp, init.environ_map) else null;
+    defer if (servers) |found| found.deinit();
+    if (servers) |found| registry.dynamic = found.dynamic();
 
     const known = try credentialsFor(io, arena, init.environ_map, settings.auth);
     var notices: std.ArrayList(protocol.core.Notice) = .empty;
@@ -670,6 +674,7 @@ pub fn main(init: std.process.Init) !void {
         .usage = if (earlier) |earlier_session| earlier_session.usage else .{},
         .cost = if (earlier) |earlier_session| earlier_session.cost else 0,
         .compaction = settings.compaction,
+        .servers = servers,
     });
 }
 
@@ -1025,6 +1030,8 @@ const Core = struct {
     usage: @import("provider.zig").Usage,
     cost: ?f64,
     compaction: @import("compaction.zig").Settings = .{},
+    /// The MCP servers, which connect once the core runs.
+    servers: ?*mcp.Servers = null,
 };
 
 /// Serves the UI on the other side of the standard streams until the input ends.
@@ -1090,6 +1097,9 @@ fn runCore(init: std.process.Init, options: Core) !void {
 
     try core.start();
     defer core.stop();
+    if (options.servers) |servers| servers.start(core.notifier());
+    // Before the core stops, so that no server tells a core that is gone.
+    defer if (options.servers) |servers| servers.stop();
     var refresh: ?std.Io.Future(void) = if (options.catalogs) |catalogs| io.concurrent(Catalogs.run, .{ catalogs, core }) catch |err| no: {
         catalogs.abandon(core, @errorName(err));
         break :no null;
@@ -1204,6 +1214,7 @@ test {
     _ = @import("protocol.zig");
     _ = @import("provider.zig");
     _ = @import("registry.zig");
+    _ = @import("mcp.zig");
     _ = @import("remote.zig");
     _ = @import("sandbox.zig");
     _ = @import("session.zig");

@@ -186,6 +186,16 @@ jig.skills = {}
 ---@type jig.Compaction
 jig.compaction = { auto = true, reserve = 16384, keep_recent = 20000 }
 
+---@class jig.McpServer A Model Context Protocol server that jig reaches over HTTP. Its tools are named `<server>__<tool>`.
+---@field url string Expanded as the url of a provider.
+---@field headers? table<string, string> Sent with every request. A value is expanded as `url` is.
+---@field tools? string[] The names of the tools to keep, as the server names them. The default keeps all.
+
+---MCP servers by name. jig connects to each in the background when it
+---starts; the first prompt waits up to 30 seconds for those that still connect.
+---@type table<string, jig.McpServer>
+jig.mcp = {}
+
 ---The sandbox, or nil for none, the default. With a table and no rule, a
 ---read is allowed and a write is not, except to /dev/null. A write deny also
 ---stops a rename of each directory above it. A table that jig cannot read

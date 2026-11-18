@@ -7,6 +7,18 @@ const tools = @import("tools.zig");
 
 const Allocator = std.mem.Allocator;
 const Tool = tools.Tool;
+const Abort = @import("abort.zig").Abort;
+
+/// Tools that come while the core runs, such as those of MCP servers. Each
+/// tool lives as long as the registry.
+pub const Dynamic = struct {
+    ctx: *anyopaque,
+    /// The tools there are now, in `arena`.
+    list: *const fn (ctx: *anyopaque, arena: Allocator) Allocator.Error![]const *const Tool,
+    /// Waits until the tools that are still coming have come, `timeout` is
+    /// over, or `abort` is set.
+    settle: *const fn (ctx: *anyopaque, abort: *Abort, timeout: std.Io.Duration) void,
+};
 
 /// A call that a model or other code makes.
 pub const Call = struct { name: []const u8, args_json: []const u8 };
@@ -46,6 +58,8 @@ pub const Registry = struct {
     definitions: []const tools.Definition,
     /// In the order they run.
     hooks: []const Hook = &.{},
+    /// Listed after `tools`. A tool in `tools` with the same name wins.
+    dynamic: ?Dynamic = null,
 
     /// The built-in tools and no hook.
     pub const builtin: Registry = .{ .tools = &tools.builtin, .definitions = &tools.definitions };
@@ -56,7 +70,43 @@ pub const Registry = struct {
                 return tool;
             }
         }
+        const more = self.dynamic orelse return null;
+        var buffer: [16 * 1024]u8 = undefined;
+        var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+        const listed = more.list(more.ctx, fixed.allocator()) catch return null;
+        for (listed) |tool| {
+            if (std.mem.eql(u8, tool.name, name)) return tool;
+        }
         return null;
+    }
+
+    /// The definitions of the tools there are now, in `arena`.
+    pub fn definitionsNow(self: *const Registry, arena: Allocator) Allocator.Error![]const tools.Definition {
+        const more = self.dynamic orelse return self.definitions;
+        const listed = try more.list(more.ctx, arena);
+        if (listed.len == 0) return self.definitions;
+        const all = try arena.alloc(tools.Definition, self.definitions.len + listed.len);
+        @memcpy(all[0..self.definitions.len], self.definitions);
+        var count = self.definitions.len;
+        for (listed) |tool| {
+            if (self.findStatic(tool.name)) continue;
+            all[count] = .{ .name = tool.name, .description = tool.description, .parameters_json = tool.parameters_json };
+            count += 1;
+        }
+        return all[0..count];
+    }
+
+    fn findStatic(self: *const Registry, name: []const u8) bool {
+        for (self.tools) |tool| {
+            if (std.mem.eql(u8, tool.name, name)) return true;
+        }
+        return false;
+    }
+
+    /// Waits for tools that are still coming, as `Dynamic.settle` does.
+    pub fn settle(self: *const Registry, abort: *Abort, timeout: std.Io.Duration) void {
+        const more = self.dynamic orelse return;
+        more.settle(more.ctx, abort, timeout);
     }
 
     /// Runs the tool `name` for any caller, through the hooks. Every
@@ -486,4 +536,42 @@ test "a tool_call hook that fails blocks the call, and a tool_result hook that f
     };
     try testing.expectEqual(want.len, notices.texts.items.len);
     for (want, notices.texts.items) |expected, text| try testing.expectEqualStrings(expected, text);
+}
+
+const Coming = struct {
+    tools: []const *const Tool,
+    settled: bool = false,
+
+    fn dynamic(self: *Coming) Dynamic {
+        return .{ .ctx = self, .list = list, .settle = settle };
+    }
+
+    fn list(ctx: *anyopaque, _: Allocator) Allocator.Error![]const *const Tool {
+        const self: *Coming = @ptrCast(@alignCast(ctx));
+        return self.tools;
+    }
+
+    fn settle(ctx: *anyopaque, _: *Abort, _: std.Io.Duration) void {
+        const self: *Coming = @ptrCast(@alignCast(ctx));
+        self.settled = true;
+    }
+};
+
+test "tools that come while the core runs are listed after the others, run, and do not take the place of one with their name" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const remote: Tool = .{ .name = "work__search", .description = "Finds.", .parameters_json = "{}", .execute = shout };
+    const clash: Tool = .{ .name = "read", .description = "Not the read tool.", .parameters_json = "{}", .execute = shout };
+    var coming: Coming = .{ .tools = &.{ &remote, &clash } };
+    var registry = Registry.builtin;
+    registry.dynamic = coming.dynamic();
+
+    const definitions = try registry.definitionsNow(dir.arena());
+    try testing.expectEqual(5, definitions.len);
+    try testing.expectEqualStrings("work__search", definitions[4].name);
+    try testing.expectEqualStrings("work__search!{}", registry.call(dir.context(), dir.arena(), "work__search", "{}").text);
+    try testing.expect(registry.find("read") != &clash);
+    var abort: Abort = .{};
+    registry.settle(&abort, .fromSeconds(1));
+    try testing.expect(coming.settled);
 }

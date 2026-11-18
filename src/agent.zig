@@ -29,6 +29,9 @@ pub const max_requests = 50;
 /// How many prompts can wait while the agent is busy.
 pub const max_queued = 8;
 
+/// How long a request waits for the tools of servers that still connect.
+const tools_wait: std.Io.Duration = .fromSeconds(30);
+
 pub const Agent = struct {
     // Three tasks run the agent, and none of them holds a lock. The owner holds
     // the attached UI and the queued prompts, and only it sends to the UI. The
@@ -959,6 +962,8 @@ pub const Agent = struct {
                     return;
                 }
             }
+            // The first prompt waits for the tools of servers that still connect.
+            self.registry.settle(&self.abort, tools_wait);
             var stream: Stream = .{ .agent = self, .model = now.name };
             defer stream.deinit();
             var diagnostics: provider.Diagnostics = .{};
@@ -970,7 +975,7 @@ pub const Agent = struct {
                 .{
                     .system = shown.system,
                     .messages = shown.messages,
-                    .tools = self.registry.definitions,
+                    .tools = try self.registry.definitionsNow(prompt_arena.allocator()),
                     .model = model,
                     .level = selection.level,
                 },
@@ -1154,7 +1159,7 @@ pub const Agent = struct {
         defer summary.deinit();
         var diagnostics: provider.Diagnostics = .{};
         const reply = self.providerOf(writer.entry).?.stream(
-            .{ .system = shown.system, .messages = shown.messages, .tools = self.registry.definitions, .model = writer.entry, .level = writer.level },
+            .{ .system = shown.system, .messages = shown.messages, .tools = try self.registry.definitionsNow(arena), .model = writer.entry, .level = writer.level },
             summary.sink(),
             &self.abort,
             &diagnostics,

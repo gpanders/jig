@@ -117,6 +117,23 @@ jig auth login local-llm    # keep a key in ~/.local/state/jig/auth.json
 jig auth logout local-llm
 ```
 
+## MCP servers
+
+jig takes the tools of Model Context Protocol servers that it reaches over HTTP. The tool `search` of the server `work` is the tool `work__search`.
+
+```lua
+
+jig.mcp["work"] = {
+  url = "http://localhost:8800/mcp",
+  headers = { authorization = "Bearer ${WORK_TOKEN}" },   -- expanded as a provider url
+  tools = { "search", "open_ticket" },                    -- default: all of them
+}
+```
+
+jig connects to each server in the background when it starts. The first prompt waits up to 30 seconds for a server that still connects. A server that cannot be reached gives a notice, and the others go on. A call goes through the hooks as any call does, so a `tool_call` hook can ask before it runs.
+
+Servers that run as a command, and servers that need OAuth, come later.
+
 ## Compaction
 
 When the context of the last request is above the context window less `reserve`, jig asks the model for a summary of the older part of the conversation before the next request. The summary takes the place of that part, and the last `keep_recent` tokens stay as they were. jig also compacts once when a provider refuses a request because it is too long, and when you run the `compact` action ([keys](keys.md#actions)).

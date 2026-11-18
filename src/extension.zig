@@ -6,6 +6,7 @@ const auth = @import("auth.zig");
 const compaction = @import("compaction.zig");
 const config = @import("config.zig");
 const lua = @import("lua.zig");
+const mcp = @import("mcp.zig");
 const models = @import("models.zig");
 const protocol = @import("protocol.zig");
 const provider = @import("provider.zig");
@@ -322,6 +323,8 @@ pub const Host = struct {
         /// The reasoning level that a new session starts with.
         thinking: models.Level = models.default_level,
         compaction: compaction.Settings = .{},
+        /// The MCP servers, sorted by name.
+        mcp: []const mcp.Server = &.{},
     };
 
     /// Puts `defaults` on `jig`, so that `init.lua` sees them and can change them.
@@ -360,6 +363,8 @@ pub const Host = struct {
             c.lua_setfield(state, -2, "auth");
             pushCompaction(state, self.settings.compaction);
             c.lua_setfield(state, -2, "compaction");
+            c.lua_createtable(state, 0, 0);
+            c.lua_setfield(state, -2, "mcp");
             c.lua_settop(state, 0);
         }
 
@@ -540,6 +545,7 @@ pub const Host = struct {
                     []const auth.Source => field.* = if (kind == c.LUA_TNIL) &.{} else readSources(state, self.arena, index),
                     []const []const u8 => field.* = readList(state, self.arena, index, kind) orelse
                         lua.raise(state, who ++ " must be a list of strings", .{}),
+                    []const mcp.Server => field.* = if (kind == c.LUA_TNIL) &.{} else readServers(state, self.arena, index),
                     compaction.Settings => field.* = switch (kind) {
                         c.LUA_TNIL => .{},
                         c.LUA_TTABLE => readAt(state, self.arena, index, compaction.Settings, who),
@@ -638,6 +644,40 @@ pub const Host = struct {
         if (c.lua_getfield(state, index, "commands") != c.LUA_TNIL) lua.raise(state, "{s}: a command has no commands of its own", .{who});
         c.lua_settop(state, -2);
         return readAt(state, arena, index, sandbox.Spec, who);
+    }
+
+    /// The table of MCP servers at `index`, sorted by name.
+    fn readServers(state: State, arena: Allocator, index: c_int) []const mcp.Server {
+        if (c.lua_type(state, index) != c.LUA_TTABLE) lua.raise(state, "jig.mcp must be a table of servers by name", .{});
+        const Fields = struct {
+            url: ?[]const u8 = null,
+            command: ?std.json.Value = null,
+            headers: ?std.json.ArrayHashMap([]const u8) = null,
+            tools: ?[]const []const u8 = null,
+        };
+        var servers: std.ArrayList(mcp.Server) = .empty;
+        c.lua_pushnil(state);
+        while (c.lua_next(state, index) != 0) : (c.lua_settop(state, -2)) {
+            const at = c.lua_gettop(state);
+            const name = keyAt(state, arena, at - 1, "jig.mcp");
+            const who = std.fmt.allocPrint(arena, "jig.mcp.{s}", .{name}) catch outOfMemory(state);
+            if (name.len == 0) lua.raise(state, "jig.mcp: a server needs a name", .{});
+            if (c.lua_type(state, at) != c.LUA_TTABLE) lua.raise(state, "{s} must be a table", .{who});
+            const fields = readAt(state, arena, at, Fields, who);
+            if (fields.command != null) lua.raise(state, "{s}: jig speaks to MCP servers over HTTP only for now; give a url", .{who});
+            servers.append(arena, .{
+                .name = name,
+                .url = fields.url orelse lua.raise(state, "{s} needs a url", .{who}),
+                .headers = headersOf(state, arena, fields.headers),
+                .tools = fields.tools,
+            }) catch outOfMemory(state);
+        }
+        std.mem.sort(mcp.Server, servers.items, {}, struct {
+            fn lessThan(_: void, a: mcp.Server, b: mcp.Server) bool {
+                return std.mem.order(u8, a.name, b.name) == .lt;
+            }
+        }.lessThan);
+        return servers.items;
     }
 
     /// The table of providers at `index`, in no order.
@@ -3830,6 +3870,39 @@ test "jig.compaction starts with its defaults, a model can set its own limits, a
     const model = read.providers[0].models[0];
     try testing.expectEqual(models.CompactionLimits{ .reserve = 400000 }, model.compaction);
     try testing.expectEqual(0, t.host.notices.items.len);
+}
+
+test "jig.mcp gives the servers sorted by name, and a server without a url, or with a command, gives a notice" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const arena = t.dir.arena();
+    try t.host.setSettings(.{});
+    try t.loadClean(
+        \\assert(next(jig.mcp) == nil)
+        \\jig.mcp.work = { url = "http://localhost:8800/mcp", headers = { authorization = "Bearer ${WORK_TOKEN}" }, tools = { "search" } }
+        \\jig.mcp.docs = { url = "https://example.com/mcp" }
+    );
+    const read = try t.host.readSettings(arena, .{});
+    try testing.expectEqual(2, read.mcp.len);
+    try testing.expectEqualStrings("docs", read.mcp[0].name);
+    try testing.expectEqual(null, read.mcp[0].tools);
+    try testing.expectEqualStrings("work", read.mcp[1].name);
+    try testing.expectEqualStrings("http://localhost:8800/mcp", read.mcp[1].url);
+    try testing.expectEqualStrings("authorization", read.mcp[1].headers[0].name);
+    try testing.expectEqualStrings("Bearer ${WORK_TOKEN}", read.mcp[1].headers[0].value);
+    try testing.expectEqualStrings("search", read.mcp[1].tools.?[0]);
+
+    for ([_][2][]const u8{
+        .{ "jig.mcp.x = { headers = {} }", "jig.mcp.x needs a url" },
+        .{ "jig.mcp.x = { command = { \"srv\" } }", "jig.mcp.x: jig speaks to MCP servers over HTTP only for now" },
+    }) |case| {
+        try t.host.setSettings(.{});
+        try t.loadClean(case[0]);
+        const failed = try t.host.readSettings(arena, .{});
+        try testing.expectEqual(0, failed.mcp.len);
+        try testing.expect(std.mem.indexOf(u8, t.lastNotice(), case[1]) != null);
+    }
 }
 
 test "jig.compaction with a field that jig does not know gives a notice and the defaults" {
