@@ -142,15 +142,16 @@ pub const Registry = struct {
         return result;
     }
 
-    /// How a UI shows the arguments of a call: the tool's own form, or the
-    /// raw arguments when the tool is unknown or has none.
+    /// How a UI shows a call: the tool's own form, which is null when it
+    /// shows nothing of the call, or the raw arguments when the tool is
+    /// unknown or has none.
     pub fn renderCall(
         self: *const Registry,
         arena: Allocator,
         ctx: tools.RenderContext,
         name: []const u8,
         args_json: []const u8,
-    ) Allocator.Error!tools.RenderedCall {
+    ) Allocator.Error!?tools.RenderedCall {
         if (self.find(name)) |tool| if (tool.render_call) |show| {
             return show(tool, ctx, arena, args_json);
         };
@@ -298,8 +299,8 @@ test "a registered tool is listed after the built-in ones and runs" {
     try testing.expectEqualStrings("Shouts.", registry.definitions[4].description);
     try testing.expectEqualStrings("shout!{}", registry.call(dir.context(), dir.arena(), "shout", "{}").text);
     // A tool without a form of its own, and an unknown tool, show the raw arguments.
-    const shown = try registry.renderCall(dir.arena(), .{}, "shout", "{\"a\":1}");
-    const plain = try registry.renderCall(dir.arena(), .{}, "nope", "{\"a\":1}");
+    const shown = (try registry.renderCall(dir.arena(), .{}, "shout", "{\"a\":1}")).?;
+    const plain = (try registry.renderCall(dir.arena(), .{}, "nope", "{\"a\":1}")).?;
     try testing.expectEqualStrings("{\"a\":1}", shown.summary[0].text);
     try testing.expectEqualStrings("{\"a\":1}", plain.summary[0].text);
     // The constant registry does not change.

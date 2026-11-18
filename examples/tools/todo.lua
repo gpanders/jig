@@ -48,13 +48,13 @@ jig.tool {
     return "list"
   end,
 
-  -- The short summary beside the call. The UI shows the whole text once the
-  -- user opens the call, because no second value is returned.
-  render_result = function()
+  -- The short summary beside the call, and the whole text once the user opens
+  -- the call.
+  render_result = function(text)
     local open = 0
     for _, item in ipairs(items) do
       if not item.done then open = open + 1 end
     end
-    return string.format("%d open", open)
+    return string.format("%d open", open), text
   end,
 }

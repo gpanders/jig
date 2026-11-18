@@ -27,6 +27,6 @@ jig.tool {
 
   -- Show the command as the model wrote it.
   render_call = function(args)
-    return args.command
+    return args.command or ""
   end,
 }

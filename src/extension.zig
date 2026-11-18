@@ -118,16 +118,14 @@ pub const Host = struct {
     lock: Io.Mutex = .init,
     /// The tool call that runs now.
     running: ?*const Running = null,
-    /// A Lua tool runs the tool that it replaced, so the task has the lock.
-    nested: bool = false,
-    /// The task in the VM waits for a tool that is not Lua, so short calls of
-    /// other tasks may run in the VM. `lend_lock` guards it, and such a call
-    /// holds `lend_lock` while it runs.
-    lent: bool = false,
+    /// How many tasks in a Lua tool wait outside of the VM for a tool that
+    /// is not Lua. While one waits, other tasks may run in the VM one at a
+    /// time, and they leave before it takes the VM back. `lend_lock` guards
+    /// it and `guest`.
+    lent: u32 = 0,
+    /// A task runs in the VM that the last of them lent.
+    guest: bool = false,
     lend_lock: Io.Mutex = .init,
-    /// Code that shows a call can run on the task that sends to the UI,
-    /// which must not wait on itself. So `jig.notify` does nothing there.
-    showing: bool = false,
     failure_buffer: [256]u8 = undefined,
     failure: []const u8 = "",
     /// Hash of the last failure for each widget. Zero after a successful render.
@@ -1170,33 +1168,66 @@ pub const Host = struct {
 
     const Borrowed = enum { lock, lent };
 
-    /// Takes the VM for a short call: when no task is in it, or when the task
-    /// in it lent it. Null when the wait is abandoned or canceled first.
+    /// Takes the VM: when no task is in it, or when the task in it lent it
+    /// and no other task runs in it. Null when the wait is abandoned or
+    /// canceled first.
     fn borrow(self: *Host, abandoned: *const shims.Abandoned) ?Borrowed {
         while (true) {
             if (self.lock.tryLock()) return .lock;
-            if (self.lend_lock.tryLock()) {
-                if (self.lent) return .lent;
-                self.lend_lock.unlock(self.io);
-            }
+            if (self.visit()) return .lent;
             if (abandoned.load(.acquire)) return null;
-            Io.sleep(self.io, .fromMilliseconds(5), .awake) catch return null;
+            Io.sleep(self.io, .fromMilliseconds(5), .awake) catch {
+                self.io.recancel();
+                return null;
+            };
         }
+    }
+
+    fn visit(self: *Host) bool {
+        self.lend_lock.lockUncancelable(self.io);
+        defer self.lend_lock.unlock(self.io);
+        if (self.lent == 0 or self.guest) return false;
+        self.guest = true;
+        return true;
     }
 
     fn giveBack(self: *Host, borrowed: Borrowed) void {
         switch (borrowed) {
             .lock => self.lock.unlock(self.io),
-            .lent => self.lend_lock.unlock(self.io),
+            .lent => {
+                self.lend_lock.lockUncancelable(self.io);
+                defer self.lend_lock.unlock(self.io);
+                self.guest = false;
+            },
         }
     }
 
-    /// Lends the VM while the task in it waits outside of it, or takes it
-    /// back, waiting for a call that runs in it.
-    fn lend(self: *Host, lending: bool) void {
+    /// Lends the VM while the task in it waits outside of it. Returns what
+    /// `takeBack` takes.
+    fn lend(self: *Host) u32 {
         self.lend_lock.lockUncancelable(self.io);
         defer self.lend_lock.unlock(self.io);
-        self.lent = lending;
+        self.lent += 1;
+        self.guest = false;
+        return self.lent;
+    }
+
+    /// Takes back the VM that `lend` lent, once the tasks that run in it
+    /// leave.
+    fn takeBack(self: *Host, level: u32) void {
+        const protection = self.io.swapCancelProtection(.blocked);
+        defer _ = self.io.swapCancelProtection(protection);
+        while (!self.returned(level)) Io.sleep(self.io, .fromMilliseconds(5), .awake) catch {};
+    }
+
+    fn returned(self: *Host, level: u32) bool {
+        self.lend_lock.lockUncancelable(self.io);
+        defer self.lend_lock.unlock(self.io);
+        if (self.lent != level or self.guest) return false;
+        self.lent -= 1;
+        // Only the first lender holds the lock; each later one was a guest.
+        self.guest = self.lent > 0;
+        return true;
     }
 
     fn enter(self: *Host, abort: ?*const Abort) void {
@@ -1333,7 +1364,6 @@ const ToolRun = struct {
     arena: Allocator,
     args_json: []const u8,
     text: []const u8 = "",
-    shown: ?tools.RenderedResult = null,
     /// A failure that is not a Lua error.
     problem: ?[]const u8 = null,
 
@@ -1365,29 +1395,63 @@ const ToolRun = struct {
             };
         }
         c.lua_settop(state, 0);
-
-        const render = self.lua_tool.render_result orelse return;
-        _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, render);
-        lua.pushString(state, self.text);
-        // A result that cannot show itself shows as plain text.
-        vm.call(1, 2) catch return c.lua_settop(state, 0);
-        const summary = lua.string(state, -2) orelse return;
-        const expanded = lua.string(state, -1) orelse self.text;
-        self.shown = .{
-            .summary = tools.content.role(arena, arena.dupe(u8, summary) catch return, .muted) catch return,
-            .expanded = tools.content.text(arena, arena.dupe(u8, expanded) catch return) catch return,
-        };
     }
 };
+
+const ResultShow = struct {
+    function: c_int,
+    arena: Allocator,
+    text: []const u8,
+    shown: tools.RenderedResult = .{},
+
+    fn body(vm: *lua.Vm, self: *ResultShow) void {
+        const state = vm.state;
+        _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
+        lua.pushString(state, self.text);
+        c.lua_callk(state, 1, 2, 0, null);
+        const who = "render_result";
+        if (returnedText(state, self.arena, -2, who)) |summary| {
+            self.shown.summary = tools.content.role(self.arena, summary, .muted) catch outOfMemory(state);
+        }
+        if (returnedText(state, self.arena, -1, who)) |expanded| {
+            self.shown.expanded = tools.content.text(self.arena, expanded) catch outOfMemory(state);
+        }
+    }
+};
+
+/// A copy of the string that a render function returned at `index`, or
+/// null for nil. Raises for another type.
+fn returnedText(state: State, arena: Allocator, index: c_int, comptime who: []const u8) ?[]const u8 {
+    if (c.lua_type(state, index) == c.LUA_TNIL) return null;
+    const text = lua.string(state, index) orelse lua.raise(state, who ++ " must return strings or nil", .{});
+    return arena.dupe(u8, text) catch outOfMemory(state);
+}
+
+fn renderFailure(arena: Allocator, name: []const u8, comptime function: []const u8, message: []const u8) []const u8 {
+    return std.fmt.allocPrint(arena, "the tool {s} failed in " ++ function ++ ": {s}", .{ name, message }) catch "a tool failed in " ++ function;
+}
 
 fn runTool(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
     const lua_tool: *const LuaTool = @ptrCast(@alignCast(self.ctx.?));
     const host = lua_tool.host;
-    const nested = host.nested;
-    if (!nested) host.enter(ctx.abort);
-    defer if (!nested) host.leave();
-    host.nested = false;
-    defer host.nested = nested;
+    const protection = host.io.swapCancelProtection(.blocked);
+    const never: shims.Abandoned = .init(false);
+    const borrowed = host.borrow(&never) orelse unreachable;
+    _ = host.io.swapCancelProtection(protection);
+    defer host.giveBack(borrowed);
+    if (borrowed == .lock) _ = host.scratch.reset(.retain_capacity);
+    const abort = host.vm.abort;
+    host.vm.abort = ctx.abort;
+    defer host.vm.abort = abort;
+    return runInVm(self, ctx, arena, args_json);
+}
+
+/// Runs the Lua tool `self` in the VM that the task holds.
+fn runInVm(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
+    const lua_tool: *const LuaTool = @ptrCast(@alignCast(self.ctx.?));
+    const host = lua_tool.host;
+    const top = c.lua_gettop(host.vm.state);
+    defer c.lua_settop(host.vm.state, top);
     const running: Host.Running = .{ .ctx = ctx, .arena = arena };
     const outer = host.running;
     host.running = &running;
@@ -1398,14 +1462,16 @@ fn runTool(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_j
         // The model gets the traceback too: it may have written the tool.
         return tools.fail(arena, "{s}", .{host.vm.takeError()});
     };
-    c.lua_settop(host.vm.state, 0);
     if (run.problem) |problem| {
         return tools.fail(arena, "{s}: {s}", .{ self.name, problem });
     }
     var result = tools.plainResult(arena, run.text, false);
-    if (run.shown) |shown| {
-        result.summary = shown.summary;
-        result.expanded = shown.expanded;
+    if (lua_tool.render_result) |function| {
+        var show: ResultShow = .{ .function = function, .arena = arena, .text = run.text };
+        if (host.vm.protect(ResultShow, ResultShow.body, &show)) {
+            result.summary = show.shown.summary;
+            result.expanded = show.shown.expanded;
+        } else |_| host.tell(.err, renderFailure(arena, self.name, "render_result", host.vm.takeMessage()));
     }
     return result;
 }
@@ -1419,13 +1485,14 @@ fn runPrevious(state_or_null: ?State) callconv(.c) c_int {
     const running = host.running orelse lua.raise(state, "previous.execute works only while the tool runs", .{});
     const args = encode(state, running.arena, 1, "previous.execute");
 
-    host.nested = true;
-    // A tool that is not Lua stays out of the VM while it runs.
-    const lends = previous.execute != runTool;
-    if (lends) host.lend(true);
-    const result = previous.execute(previous, running.ctx, running.arena, args);
-    if (lends) host.lend(false);
-    host.nested = false;
+    const result = if (previous.execute == runTool)
+        runInVm(previous, running.ctx, running.arena, args)
+    else result: {
+        // A tool that is not Lua stays out of the VM while it runs.
+        const level = host.lend();
+        defer host.takeBack(level);
+        break :result previous.execute(previous, running.ctx, running.arena, args);
+    };
     lua.pushString(state, result.text);
     if (result.is_error) {
         _ = c.lua_error(state);
@@ -1463,25 +1530,28 @@ const SandboxRun = struct {
 };
 
 const CallShow = struct {
-    lua_tool: *const LuaTool,
+    function: c_int,
     ctx: tools.RenderContext,
     arena: Allocator,
-    args_json: []const u8,
-    text: ?[]const u8 = null,
-    expanded: ?[]const u8 = null,
+    args: std.json.Value,
+    /// Null when the call shows nothing.
+    shown: ?tools.RenderedCall = null,
 
     fn body(vm: *lua.Vm, self: *CallShow) void {
         const state = vm.state;
-        const args = std.json.parseFromSliceLeaky(std.json.Value, self.arena, self.args_json, .{}) catch return;
-        _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.lua_tool.render_call.?);
-        lua.pushJson(state, args);
+        _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
+        lua.pushJson(state, self.args);
         c.lua_createtable(state, 0, 1);
         lua.pushString(state, self.ctx.cwd);
         c.lua_setfield(state, -2, "cwd");
         c.lua_callk(state, 2, 2, 0, null);
-        const text = lua.string(state, -2) orelse return;
-        self.text = self.arena.dupe(u8, text) catch null;
-        if (lua.string(state, -1)) |expanded| self.expanded = self.arena.dupe(u8, expanded) catch null;
+        const who = "render_call";
+        const summary = returnedText(state, self.arena, -2, who) orelse return;
+        const expanded = returnedText(state, self.arena, -1, who);
+        self.shown = .{
+            .summary = tools.content.text(self.arena, summary) catch outOfMemory(state),
+            .expanded = if (expanded) |text| tools.content.text(self.arena, text) catch outOfMemory(state) else &.{},
+        };
     }
 };
 
@@ -1490,22 +1560,23 @@ fn showCall(
     ctx: tools.RenderContext,
     arena: Allocator,
     args_json: []const u8,
-) Allocator.Error!tools.RenderedCall {
+) Allocator.Error!?tools.RenderedCall {
     const lua_tool: *const LuaTool = @ptrCast(@alignCast(self.ctx.?));
     const host = lua_tool.host;
-    var show: CallShow = .{ .lua_tool = lua_tool, .ctx = ctx, .arena = arena, .args_json = args_json };
-    // A call shows from more than one task, and none of them waits for a tool that runs.
-    if (host.lock.tryLock()) {
-        defer host.lock.unlock(host.io);
-        host.showing = true;
-        defer host.showing = false;
-        host.vm.protect(CallShow, CallShow.body, &show) catch {};
-        c.lua_settop(host.vm.state, 0);
-    }
-    return .{
-        .summary = try tools.content.text(arena, show.text orelse args_json),
-        .expanded = if (show.expanded) |expanded| try tools.content.text(arena, expanded) else &.{},
+    const args = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch return try rawCall(arena, args_json);
+    var show: CallShow = .{ .function = lua_tool.render_call.?, .ctx = ctx, .arena = arena, .args = args };
+    const never: shims.Abandoned = .init(false);
+    const borrowed = host.borrow(&never) orelse return try rawCall(arena, args_json);
+    defer host.giveBack(borrowed);
+    host.vm.protect(CallShow, CallShow.body, &show) catch {
+        host.tell(.err, renderFailure(arena, self.name, "render_call", host.vm.takeMessage()));
+        return try rawCall(arena, args_json);
     };
+    return show.shown;
+}
+
+fn rawCall(arena: Allocator, args_json: []const u8) Allocator.Error!tools.RenderedCall {
+    return .{ .summary = try tools.content.text(arena, args_json) };
 }
 
 const usage_fields = .{ "input", "output", "cache_read", "cache_write" };
@@ -2867,9 +2938,6 @@ fn notify(state_or_null: ?State) callconv(.c) c_int {
         0 => .info,
         else => .err,
     };
-    if (host.showing) {
-        return 0;
-    }
     if (host.sink) |sink| {
         sink.send(sink.ctx, level, text);
     } else {
@@ -3254,7 +3322,7 @@ test "a Lua tool that replaces read runs in its stead and can run the tool it re
     try testing.expectEqual(0, c.lua_gettop(t.host.vm.state));
 }
 
-test "render_call and render_result set what a UI shows collapsed and open, and a tool without them shows its raw arguments and text" {
+test "render_call and render_result set what a UI shows collapsed and open, nil shows nothing, and a tool without them shows its raw arguments and text" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -3262,25 +3330,24 @@ test "render_call and render_result set what a UI shows collapsed and open, and 
         \\jig.tool {
         \\  name = "fetch",
         \\  execute = function(args) return "line 1\nline 2" end,
-        \\  render_call = function(args, ctx) jig.notify("not shown") return args.url .. " from " .. ctx.cwd end,
+        \\  render_call = function(args, ctx) return args.url .. " from " .. ctx.cwd end,
         \\  render_result = function(text) return "2 lines", "all: " .. text end,
         \\}
         \\jig.tool { name = "plain", execute = function() return "a\nb" end }
         \\jig.tool { name = "both", execute = function() return "" end, render_call = function(args) return "a query", "SELECT " .. args.q end }
         \\jig.tool { name = "short", execute = function() return "x" end, render_result = function(text) return "1 line" end }
-        \\jig.tool { name = "broken", execute = function() return "ok" end, render_call = function() error("no") end, render_result = function() error("no") end }
+        \\jig.tool { name = "quiet", execute = function() return "y" end, render_call = function() end, render_result = function() end }
     );
     const made = t.builder.registry();
     const arena = t.dir.arena();
-    const shown = try made.renderCall(arena, .{ .cwd = "/work" }, "fetch", "{\"url\":\"https://example.com\"}");
-    try testing.expectEqual(0, t.host.notices.items.len);
+    const shown = (try made.renderCall(arena, .{ .cwd = "/work" }, "fetch", "{\"url\":\"https://example.com\"}")).?;
     try testing.expectEqualStrings("https://example.com from /work", shown.summary[0].text);
     try testing.expectEqual(@as(usize, 0), shown.expanded.len);
-    try testing.expectEqualStrings("{}", (try made.renderCall(arena, .{}, "plain", "{}")).summary[0].text);
-    const both = try made.renderCall(arena, .{}, "both", "{\"q\":\"1\"}");
+    try testing.expectEqualStrings("{}", (try made.renderCall(arena, .{}, "plain", "{}")).?.summary[0].text);
+    const both = (try made.renderCall(arena, .{}, "both", "{\"q\":\"1\"}")).?;
     try testing.expectEqualStrings("a query", both.summary[0].text);
     try testing.expectEqualStrings("SELECT 1", both.expanded[0].text);
-    try testing.expectEqualStrings("{\"a\":1}", (try made.renderCall(arena, .{}, "broken", "{\"a\":1}")).summary[0].text);
+    try testing.expectEqual(null, try made.renderCall(arena, .{}, "quiet", "{}"));
 
     const result = t.call("fetch", "{}");
     try testing.expectEqualStrings("line 1\nline 2", result.text);
@@ -3290,16 +3357,134 @@ test "render_call and render_result set what a UI shows collapsed and open, and 
     const plain = t.call("plain", "{}");
     try testing.expectEqual(0, plain.summary.len);
     try testing.expectEqualStrings("a\nb", plain.expanded[0].text);
-    // Without a second value, the result shows its own text once open.
-    try testing.expectEqualStrings("x", t.call("short", "{}").expanded[0].text);
+    const short = t.call("short", "{}");
+    try testing.expectEqualStrings("1 line", short.summary[0].text);
+    try testing.expectEqual(0, short.expanded.len);
+    const quiet = t.call("quiet", "{}");
+    try testing.expectEqualStrings("y", quiet.text);
+    try testing.expectEqual(0, quiet.summary.len);
+    try testing.expectEqual(0, quiet.expanded.len);
+    try testing.expectEqual(0, t.host.notices.items.len);
+}
+
+test "a render function that fails shows as a tool without one, with a notice" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.loadClean(
+        \\jig.tool { name = "broken", execute = function() return "ok" end, render_call = function() error("no call") end, render_result = function() error("no result") end }
+        \\jig.tool { name = "odd", execute = function() return "ok" end, render_call = function() return {} end, render_result = function() return "fine", {} end }
+    );
+    const made = t.builder.registry();
+    const arena = t.dir.arena();
+    try testing.expectEqualStrings("{\"a\":1}", (try made.renderCall(arena, .{}, "broken", "{\"a\":1}")).?.summary[0].text);
+    try testing.expect(std.mem.startsWith(u8, t.lastNotice(), "the tool broken failed in render_call: "));
+    try testing.expect(std.mem.endsWith(u8, t.lastNotice(), "no call"));
     const broken = t.call("broken", "{}");
     try testing.expect(!broken.is_error);
+    try testing.expectEqual(0, broken.summary.len);
     try testing.expectEqualStrings("ok", broken.expanded[0].text);
+    try testing.expect(std.mem.startsWith(u8, t.lastNotice(), "the tool broken failed in render_result: "));
+    try testing.expect(std.mem.endsWith(u8, t.lastNotice(), "no result"));
 
-    // While a tool runs, a call shows without a wait, as its name and arguments.
+    try testing.expectEqualStrings("{}", (try made.renderCall(arena, .{}, "odd", "{}")).?.summary[0].text);
+    try testing.expect(std.mem.startsWith(u8, t.lastNotice(), "the tool odd failed in render_call: "));
+    try testing.expectEqualStrings("ok", t.call("odd", "{}").expanded[0].text);
+    try testing.expect(std.mem.startsWith(u8, t.lastNotice(), "the tool odd failed in render_result: "));
+    try testing.expectEqual(4, t.host.notices.items.len);
+}
+
+test "render_call runs once the task in the VM leaves it or lends it" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const Inner = struct {
+        var made: registry.Registry = undefined;
+        fn execute(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+            const shown = (made.renderCall(arena, .{}, "inner", "{}") catch null) orelse return tools.plainResult(arena, "nothing", true);
+            return tools.plainResult(arena, shown.summary[0].text, false);
+        }
+    };
+    try t.builder.register(.{ .name = "inner", .description = "", .parameters_json = "{}", .execute = Inner.execute });
+    try t.loadClean(
+        \\jig.tool { name = "inner", execute = function(args, ctx) return "[" .. ctx.previous.execute(args) .. "]" end, render_call = function() return "inner call" end }
+    );
+    Inner.made = t.builder.registry();
+    const arena = t.dir.arena();
+
+    const Holder = struct {
+        fn hold(host: *Host, held: *std.atomic.Value(bool)) void {
+            host.lock.lockUncancelable(testing.io);
+            held.store(true, .release);
+            Io.sleep(testing.io, .fromMilliseconds(50), .awake) catch {};
+            host.lock.unlock(testing.io);
+        }
+    };
+    var held: std.atomic.Value(bool) = .init(false);
+    var holder = try testing.io.concurrent(Holder.hold, .{ t.host, &held });
+    defer holder.await(testing.io);
+    while (!held.load(.acquire)) try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+    try testing.expectEqualStrings("inner call", (try Inner.made.renderCall(arena, .{}, "inner", "{}")).?.summary[0].text);
+
+    try testing.expectEqualStrings("[inner call]", t.call("inner", "{}").text);
+}
+
+test "a render that waits for the VM gives up when its task is canceled, and the task stays canceled" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.loadClean(
+        \\jig.tool { name = "shown", execute = function() return "" end, render_call = function() return "shown" end }
+    );
+    const made = t.builder.registry();
+    const Rendering = struct {
+        fn run(from: *const registry.Registry) Io.Cancelable!void {
+            var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena_state.deinit();
+            _ = from.renderCall(arena_state.allocator(), .{}, "shown", "{}") catch {};
+            try Io.sleep(testing.io, .fromSeconds(5), .awake);
+        }
+    };
     t.host.lock.lockUncancelable(testing.io);
-    try testing.expectEqualStrings("{\"url\":\"u\"}", (try made.renderCall(arena, .{}, "fetch", "{\"url\":\"u\"}")).summary[0].text);
-    t.host.lock.unlock(testing.io);
+    defer t.host.lock.unlock(testing.io);
+    var task = try testing.io.concurrent(Rendering.run, .{&made});
+    try testing.expectError(error.Canceled, task.cancel(testing.io));
+}
+
+test "a Lua tool runs while the VM is lent, from the task that lent it or another, and the VM stays lent until the lender takes it back" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const Native = struct {
+        var made: registry.Registry = undefined;
+        var host: *Host = undefined;
+        fn outer(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+            const here = made.call(ctx, arena, "leaf", "{}");
+            const gone: shims.Abandoned = .init(true);
+            host.giveBack(host.borrow(&gone) orelse return tools.plainResult(arena, "not lent", true));
+            var task = ctx.io.concurrent(elsewhere, .{ctx}) catch return tools.plainResult(arena, "no task", true);
+            const there = task.await(ctx.io);
+            return tools.plainResult(arena, std.fmt.allocPrint(arena, "{s}, {s}", .{ here.text, there }) catch "", false);
+        }
+        fn elsewhere(ctx: tools.Context) []const u8 {
+            var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena_state.deinit();
+            const text = made.call(ctx, arena_state.allocator(), "leaf", "{}").text;
+            return if (std.mem.eql(u8, text, "leaf done")) "leaf done" else "failed";
+        }
+        fn leaf(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+            return tools.plainResult(arena, "done", false);
+        }
+    };
+    try t.builder.register(.{ .name = "outer", .description = "", .parameters_json = "{}", .execute = Native.outer });
+    try t.builder.register(.{ .name = "leaf", .description = "", .parameters_json = "{}", .execute = Native.leaf });
+    try t.loadClean(
+        \\jig.tool { name = "outer", execute = function(args, ctx) return ctx.previous.execute(args) end }
+        \\jig.tool { name = "leaf", execute = function(args, ctx) return "leaf " .. ctx.previous.execute(args) end }
+    );
+    Native.made = t.builder.registry();
+    Native.host = t.host;
+    try testing.expectEqualStrings("leaf done, leaf done", t.call("outer", "{}").text);
 }
 
 const Notices = struct {
@@ -4207,7 +4392,8 @@ test "the examples load, and their tools and hooks do what they show" {
     const listed = t.call("todo", "{\"action\":\"list\"}");
     try testing.expectEqualStrings("[x] 1 write the docs\n[ ] 2 ship it", listed.text);
     try testing.expectEqualStrings("1 open", listed.summary[0].text);
-    try testing.expectEqualStrings("add: ship it", (try made.renderCall(arena, .{}, "todo", "{\"action\":\"add\",\"text\":\"ship it\"}")).summary[0].text);
+    try testing.expectEqualStrings(listed.text, listed.expanded[0].text);
+    try testing.expectEqualStrings("add: ship it", (try made.renderCall(arena, .{}, "todo", "{\"action\":\"add\",\"text\":\"ship it\"}")).?.summary[0].text);
     try testing.expect(t.call("todo", "{\"action\":\"done\",\"id\":9}").is_error);
 
     // A tool that takes the place of bash and runs the built-in one.

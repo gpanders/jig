@@ -37,6 +37,8 @@ pub const Context = struct {
     jobs: ?*Jobs = null,
     /// The id of the call. Empty when the caller is not a model.
     call_id: []const u8 = "",
+    /// Whether a UI shows nothing of the call.
+    hidden: bool = false,
 };
 
 /// What the user asks of the running call, each as its index in the
@@ -116,8 +118,9 @@ pub const Tool = struct {
     /// Runs the call. `tool` is this tool. Every allocation goes to `arena`,
     /// and the result points into it.
     execute: *const fn (tool: *const Tool, ctx: Context, arena: Allocator, args_json: []const u8) Result,
-    /// How a UI shows the arguments of a call. Null shows the raw arguments.
-    render_call: ?*const fn (tool: *const Tool, ctx: RenderContext, arena: Allocator, args_json: []const u8) Allocator.Error!RenderedCall = null,
+    /// How a UI shows a call, or null when it shows nothing of the call: no
+    /// arguments and no result. Without it, a UI shows the raw arguments.
+    render_call: ?*const fn (tool: *const Tool, ctx: RenderContext, arena: Allocator, args_json: []const u8) Allocator.Error!?RenderedCall = null,
     /// What the user can ask a running call of this tool to do.
     actions: []const Action = &.{},
     /// The tool that this one took the place of. A registry sets it.
@@ -143,7 +146,7 @@ fn Builtin(comptime module: type) type {
             return executeTool(module, ctx, arena, args_json);
         }
 
-        fn show(_: *const Tool, ctx: RenderContext, arena: Allocator, args_json: []const u8) Allocator.Error!RenderedCall {
+        fn show(_: *const Tool, ctx: RenderContext, arena: Allocator, args_json: []const u8) Allocator.Error!?RenderedCall {
             if (std.json.parseFromSliceLeaky(module.definition.Args, arena, args_json, .{ .ignore_unknown_fields = true })) |args| {
                 const shown = try module.renderCall(arena, ctx, args);
                 return if (@TypeOf(shown) == RenderedCall) shown else .{ .summary = shown };
@@ -702,7 +705,7 @@ test "a call with no renderer of its own or bad arguments shows the raw argument
     const arena = arena_state.allocator();
 
     for ([_][2][]const u8{ .{ "grep", "{}" }, .{ "bash", "{bad" } }) |call| {
-        const shown = (try Registry.builtin.renderCall(arena, .{}, call[0], call[1])).summary;
+        const shown = (try Registry.builtin.renderCall(arena, .{}, call[0], call[1])).?.summary;
         try testing.expectEqualStrings(call[1], try content.plain(arena, shown));
     }
 }
@@ -712,11 +715,11 @@ test "a read of a SKILL.md shows as skill and the name of its directory" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const skill = try Registry.builtin.renderCall(arena, .{ .cwd = "/work" }, "read", "{\"path\":\"/home/u/.agents/skills/pdf/SKILL.md\"}");
+    const skill = (try Registry.builtin.renderCall(arena, .{ .cwd = "/work" }, "read", "{\"path\":\"/home/u/.agents/skills/pdf/SKILL.md\"}")).?;
     try testing.expectEqualStrings("skill", skill.name.?);
     try testing.expectEqualStrings("pdf", try content.plain(arena, skill.summary));
 
-    const file = try Registry.builtin.renderCall(arena, .{ .cwd = "/work" }, "read", "{\"path\":\"/work/README.md\"}");
+    const file = (try Registry.builtin.renderCall(arena, .{ .cwd = "/work" }, "read", "{\"path\":\"/work/README.md\"}")).?;
     try testing.expectEqual(null, file.name);
     try testing.expectEqualStrings("README.md", try content.plain(arena, file.summary));
 }
@@ -726,7 +729,7 @@ test "a bash call with a description shows the description, and the command once
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const described = try Registry.builtin.renderCall(arena, .{ .cwd = "/work" }, "bash", "{\"command\":\"zig build test\",\"cwd\":\"sub\",\"description\":\"Run the tests\"}");
+    const described = (try Registry.builtin.renderCall(arena, .{ .cwd = "/work" }, "bash", "{\"command\":\"zig build test\",\"cwd\":\"sub\",\"description\":\"Run the tests\"}")).?;
     try testing.expectEqualStrings("Run the tests", try content.plain(arena, described.summary));
     try testing.expectEqualStrings("$ zig build test  in sub", try content.plain(arena, described.expanded));
     try testing.expect(!described.expanded[0].style.bold);
@@ -734,7 +737,7 @@ test "a bash call with a description shows the description, and the command once
     try testing.expect(described.expanded[1].style.bold);
 
     for ([_][]const u8{ "{\"command\":\"ls\"}", "{\"command\":\"ls\",\"description\":\" \"}" }) |args| {
-        const plain = try Registry.builtin.renderCall(arena, .{ .cwd = "/work" }, "bash", args);
+        const plain = (try Registry.builtin.renderCall(arena, .{ .cwd = "/work" }, "bash", args)).?;
         try testing.expectEqualStrings("ls", try content.plain(arena, plain.summary));
         try testing.expectEqual(0, plain.expanded.len);
     }
@@ -772,7 +775,7 @@ test "each tool's call line sums up its arguments" {
         .{ "bash", "{\"command\":\"echo hi\",\"timeout\":10,\"cwd\":\"/tmp\"}", "echo hi  in /tmp" },
     };
     for (calls) |call| {
-        const shown = (try Registry.builtin.renderCall(arena, .{ .cwd = "/work" }, call[0], call[1])).summary;
+        const shown = (try Registry.builtin.renderCall(arena, .{ .cwd = "/work" }, call[0], call[1])).?.summary;
         try testing.expectEqualStrings(call[2], try content.plain(arena, shown));
         // Only the directory stands back from the command.
         if (shown.len > 1) {

@@ -67,9 +67,30 @@ pub const Assistant = struct {
         shown: ?Shown = null,
     };
 
-    /// What a UI showed of a call.
-    pub const Shown = struct {
-        /// What it showed in place of the name of the tool. Null for the name.
+    /// What a UI showed of a call: nothing, or a view of it. In the file,
+    /// `false` for nothing.
+    pub const Shown = union(enum) {
+        nothing,
+        view: View,
+
+        pub fn jsonParse(allocator: Allocator, source: anytype, options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!Shown {
+            if (try source.peekNextTokenType() == .false) {
+                _ = try source.next();
+                return .nothing;
+            }
+            return .{ .view = try std.json.innerParse(View, allocator, source, options) };
+        }
+
+        pub fn jsonStringify(self: Shown, json: anytype) !void {
+            switch (self) {
+                .nothing => try json.write(false),
+                .view => |view| try json.write(view),
+            }
+        }
+    };
+
+    pub const View = struct {
+        /// What a UI showed in place of the name of the tool. Null for the name.
         name: ?[]const u8 = null,
         summary: content.Block,
         expanded: content.Block = .{},
@@ -1283,8 +1304,9 @@ test "a snapshot of the journal holds what was written, and reads as records wit
     defer journal.close();
     try journal.user("go");
     try journal.usage("fake", .{ .input = 3 });
-    try journal.assistant("fake", .{ .text = "", .tool_calls = &.{ helpers.toolCall("call-1", "read", "{}"), helpers.toolCall("call-2", "read", "{}") } }, &.{
-        .{ .name = "Read", .summary = .{ .text = "a file" }, .expanded = .{ .text = "all of it" } },
+    try journal.assistant("fake", .{ .text = "", .tool_calls = &.{ helpers.toolCall("call-1", "read", "{}"), helpers.toolCall("call-2", "read", "{}"), helpers.toolCall("call-3", "read", "{}") } }, &.{
+        .{ .view = .{ .name = "Read", .summary = .{ .text = "a file" }, .expanded = .{ .text = "all of it" } } },
+        .nothing,
     });
     try journal.toolResult("call-1", true, "no", .{ .text = "short" }, .{ .text = "long" });
     try journal.usage("fake", .{ .input = 9, .output = 1 });
@@ -1294,10 +1316,11 @@ test "a snapshot of the journal holds what was written, and reads as records wit
     try testing.expectEqualStrings("go", file.path[0].user.text);
     const calls = file.path[2].assistant.calls;
     try testing.expectEqualStrings("read", calls[0].name);
-    try testing.expectEqualStrings("Read", calls[0].shown.?.name.?);
-    try testing.expectEqualStrings("a file", calls[0].shown.?.summary.text);
-    try testing.expectEqualStrings("all of it", calls[0].shown.?.expanded.text);
-    try testing.expectEqual(null, calls[1].shown);
+    try testing.expectEqualStrings("Read", calls[0].shown.?.view.name.?);
+    try testing.expectEqualStrings("a file", calls[0].shown.?.view.summary.text);
+    try testing.expectEqualStrings("all of it", calls[0].shown.?.view.expanded.text);
+    try testing.expectEqual(.nothing, calls[1].shown.?);
+    try testing.expectEqual(null, calls[2].shown);
     try testing.expect(file.path[3].tool_result.is_error);
     try testing.expectEqualStrings("short", file.path[3].tool_result.summary.text);
     try testing.expectEqualStrings("long", file.path[3].tool_result.expanded.text);

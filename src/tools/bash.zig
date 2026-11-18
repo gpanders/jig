@@ -1112,7 +1112,7 @@ test "a command started in the background returns at once with its job, and outp
     try testing.expect(std.mem.indexOf(u8, first.text, "output may be incomplete") == null);
     const again = dir.call("bash", .{ .action = "output", .job = 1 });
     try testing.expect(std.mem.startsWith(u8, again.text, "[job 1 ended with exit code 0"));
-    try testing.expectEqualStrings("output of job 1", try tools.content.plain(dir.arena(), (try Registry.builtin.renderCall(dir.arena(), .{}, "bash", "{\"action\":\"output\",\"job\":1}")).summary));
+    try testing.expectEqualStrings("output of job 1", try tools.content.plain(dir.arena(), (try Registry.builtin.renderCall(dir.arena(), .{}, "bash", "{\"action\":\"output\",\"job\":1}")).?.summary));
 }
 
 test "failed job startup reaps the command without publishing a job" {

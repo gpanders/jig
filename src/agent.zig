@@ -931,7 +931,7 @@ pub const Agent = struct {
         return .{ .ctx = self, .run = spawn };
     }
 
-    fn spawn(ctx: *anyopaque, arena: std.mem.Allocator, call_id: []const u8, definition: *const subagents.Definition, task: []const u8) tools.Result {
+    fn spawn(ctx: *anyopaque, arena: std.mem.Allocator, call_id: []const u8, hidden: bool, definition: *const subagents.Definition, task: []const u8) tools.Result {
         const self: *Agent = @ptrCast(@alignCast(ctx));
         const model = self.modelOf(definition) orelse {
             const text = std.fmt.allocPrint(arena, "not run: the model {s} of the agent {s} is not available", .{ definition.model.?, definition.name }) catch "not run: the model of the agent is not available";
@@ -952,6 +952,7 @@ pub const Agent = struct {
             .system_prompt = definition.system,
             .model = model,
             .parent = call_id,
+            .quiet = hidden,
             .allowed = definition.tools,
         };
         defer run.deinit();
@@ -1025,6 +1026,11 @@ const Run = struct {
     allowed: ?[]const []const u8 = null,
     /// The last problem of a subagent's run, for its result.
     problem: std.ArrayList(u8) = .empty,
+    /// The ids of the calls of the reply that runs now that the UI shows
+    /// nothing of.
+    hidden: []const []const u8 = &.{},
+    /// Whether the UI shows nothing of the run.
+    quiet: bool = false,
 
     fn deinit(self: *Run) void {
         const gpa = self.agent.gpa;
@@ -1222,6 +1228,8 @@ const Run = struct {
                 if (self.journal) |journal| self.keep(journal.assistant(now.name, answer, stream.shown.items));
                 break :calls calls;
             };
+            self.hidden = try hiddenCalls(stream.arena.allocator(), calls, stream.shown.items);
+            defer self.hidden = &.{};
 
             if (finish == .filtered or finish == .other) {
                 for (calls) |call| try self.recordPlain(call.id, "not run: the reply ended early");
@@ -1276,6 +1284,24 @@ const Run = struct {
         }
     }
 
+    fn hiddenCalls(arena: std.mem.Allocator, calls: []const ToolCall, shown: []const ?sessions.Assistant.Shown) ![]const []const u8 {
+        var hidden: std.ArrayList([]const u8) = .empty;
+        for (calls, 0..) |call, index| if (showsNothing(shown, index)) try hidden.append(arena, call.id);
+        return hidden.items;
+    }
+
+    fn showsNothing(shown: []const ?sessions.Assistant.Shown, index: usize) bool {
+        if (index >= shown.len) return false;
+        const known = shown[index] orelse return false;
+        return known == .nothing;
+    }
+
+    fn hides(self: *const Run, call_id: []const u8) bool {
+        if (self.quiet) return true;
+        for (self.hidden) |id| if (std.mem.eql(u8, id, call_id)) return true;
+        return false;
+    }
+
     /// How many calls at the start of `calls` run at the same time: the
     /// subagents that follow each other, or else one call.
     fn together(calls: []const ToolCall) usize {
@@ -1286,7 +1312,7 @@ const Run = struct {
 
     fn context(self: *Run, call_id: []const u8, queue: ?*tools.Actions) tools.Context {
         const agent = self.agent;
-        return .{ .io = agent.io, .environ = agent.environ, .abort = &agent.abort, .notify = agent.notifier(), .sandbox = agent.sandbox, .actions = queue, .jobs = agent.jobs, .call_id = call_id };
+        return .{ .io = agent.io, .environ = agent.environ, .abort = &agent.abort, .notify = agent.notifier(), .sandbox = agent.sandbox, .actions = queue, .jobs = agent.jobs, .call_id = call_id, .hidden = self.hides(call_id) };
     }
 
     fn callOne(self: *Run, call: ToolCall) !void {
@@ -1347,6 +1373,7 @@ const Run = struct {
 
     /// Tells the UI that a call starts to run, and what it can be asked to do.
     fn sendStart(self: *Run, call: ToolCall) !void {
+        if (self.hides(call.id)) return;
         const agent = self.agent;
         const gpa = agent.gpa;
         const declared: []const tools.Action = if (self.parent != null)
@@ -1489,8 +1516,10 @@ const Run = struct {
     /// Tells the UI that the calls that a dropped reply showed do not run.
     /// Neither the history nor the journal has them.
     fn dropShown(self: *Run, stream: *const Stream) void {
+        if (self.quiet) return;
         const gpa = self.agent.gpa;
-        for (stream.calls.items) |call| {
+        for (stream.calls.items, 0..) |call, index| {
+            if (showsNothing(stream.shown.items, index)) continue;
             const id = self.uiId(call.id) catch continue;
             const text = gpa.dupe(u8, "not run") catch {
                 gpa.free(id);
@@ -1509,14 +1538,16 @@ const Run = struct {
         errdefer summary.deinit(gpa);
         const expanded: Block = try .init(gpa, result.expanded);
         if (self.journal) |journal| self.keep(journal.toolResult(call_id, result.is_error, text, summary, expanded));
-        self.agent.send(.{
+        const message: protocol.core.Message = .{
             .tool_result = .{
                 .call_id = id,
                 .is_error = result.is_error,
                 .summary = summary,
                 .expanded = expanded,
             },
-        });
+        };
+        if (self.hides(call_id)) return message.deinit(gpa);
+        self.agent.send(message);
     }
 };
 
@@ -2160,13 +2191,21 @@ const Owner = struct {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const file = (try agent.readEarlier(arena)) orelse return;
+        var hidden: std.ArrayList([]const u8) = .empty;
         for (file.path) |record| switch (record) {
             .user => |user| self.send(.{ .user_message = try gpa.dupe(u8, user.text) }),
             .assistant => |assistant| {
                 if (assistant.thinking.len > 0) self.send(.{ .thinking_delta = try gpa.dupe(u8, assistant.thinking) });
                 if (assistant.text.len > 0) self.send(.{ .text_delta = try gpa.dupe(u8, assistant.text) });
                 for (assistant.calls) |call| {
-                    const shown = call.shown orelse try renderCall(arena, agent, call.name, call.args);
+                    const raw: sessions.Assistant.Shown = .{ .view = .{ .summary = .{ .text = call.args } } };
+                    const shown = switch (call.shown orelse raw) {
+                        .view => |view| view,
+                        .nothing => {
+                            try hidden.append(arena, call.id);
+                            continue;
+                        },
+                    };
                     self.send(.{ .tool_call = try wire.own(gpa, @FieldType(protocol.core.Message, "tool_call"), .{
                         .id = call.id,
                         .name = shown.name orelse call.name,
@@ -2175,12 +2214,16 @@ const Owner = struct {
                     }) });
                 }
             },
-            .tool_result => |result| self.send(.{ .tool_result = try wire.own(gpa, @FieldType(protocol.core.Message, "tool_result"), .{
-                .call_id = result.call_id,
-                .is_error = result.is_error,
-                .summary = result.summary,
-                .expanded = result.expanded,
-            }) }),
+            .tool_result => |result| {
+                for (hidden.items) |id| {
+                    if (std.mem.eql(u8, id, result.call_id)) break;
+                } else self.send(.{ .tool_result = try wire.own(gpa, @FieldType(protocol.core.Message, "tool_result"), .{
+                    .call_id = result.call_id,
+                    .is_error = result.is_error,
+                    .summary = result.summary,
+                    .expanded = result.expanded,
+                }) });
+            },
             .event => |event| self.send(.{ .event = try wire.own(gpa, @FieldType(protocol.core.Message, "event"), .{ .source = event.source, .text = event.text }) }),
             .compaction => |done| {
                 var buffer: [64]u8 = undefined;
@@ -2569,14 +2612,18 @@ const Stream = struct {
         };
         const shown = renderCall(self.arena.allocator(), self.run.agent, call.name, call.args_json) catch null;
         self.shown.append(self.arena.allocator(), shown) catch return self.lose();
-        if (shown) |rendered| self.show(call, rendered) catch {};
+        if (self.run.quiet) return;
+        if (shown) |rendered| switch (rendered) {
+            .view => |view| self.show(call, view) catch {},
+            .nothing => {},
+        };
     }
 
     fn lose(self: *Stream) void {
         self.out_of_memory = true;
     }
 
-    fn show(self: *Stream, call: ToolCall, shown: sessions.Assistant.Shown) !void {
+    fn show(self: *Stream, call: ToolCall, shown: sessions.Assistant.View) !void {
         const gpa = self.run.agent.gpa;
         const id = try self.run.uiId(call.id);
         errdefer gpa.free(id);
@@ -2592,13 +2639,13 @@ const Stream = struct {
 
 /// How a UI shows a call of the tool `name`.
 fn renderCall(arena: std.mem.Allocator, agent: *const Agent, name: []const u8, args_json: []const u8) !sessions.Assistant.Shown {
-    const rendered = try agent.registry.renderCall(arena, .{ .cwd = agent.cwd }, name, args_json);
+    const rendered = try agent.registry.renderCall(arena, .{ .cwd = agent.cwd }, name, args_json) orelse return .nothing;
     const renamed = if (rendered.name) |shown| !std.mem.eql(u8, shown, name) else false;
-    return .{
+    return .{ .view = .{
         .name = if (renamed) rendered.name else null,
         .summary = try .init(arena, rendered.summary),
         .expanded = try .init(arena, rendered.expanded),
-    };
+    } };
 }
 
 const testing = std.testing;
@@ -3155,7 +3202,7 @@ test "the attach response carries the id of the session" {
 const Counting = struct {
     var renders: usize = 0;
 
-    fn show(_: *const tools.Tool, _: tools.RenderContext, arena: std.mem.Allocator, _: []const u8) std.mem.Allocator.Error!tools.RenderedCall {
+    fn show(_: *const tools.Tool, _: tools.RenderContext, arena: std.mem.Allocator, _: []const u8) std.mem.Allocator.Error!?tools.RenderedCall {
         renders += 1;
         return .{
             .name = "Counted",
@@ -3221,7 +3268,7 @@ test "an attach that asks for a replay gets the conversation of the session agai
     try testing.expectEqual(30, again[7].usage.context_tokens);
 }
 
-test "a call that the session file holds without how it was shown replays as the registry shows it" {
+test "a call that the session file holds without how it was shown replays with its raw arguments" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var journal: sessions.Journal = undefined;
@@ -3244,6 +3291,128 @@ test "a call that the session file holds without how it was shown replays as the
     const call = second.events.items[3].tool_call;
     try testing.expectEqualStrings("nope", call.name);
     try testing.expectEqualStrings("{\"a\":1}", call.summary.text);
+}
+
+test "a call that a tool shows as nothing reaches the model and the session file, and the UI gets none of it, live or on replay" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var journal: sessions.Journal = undefined;
+    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    defer journal.close();
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{ .name = "quiet", .description = "", .parameters_json = "{}", .execute = echoTool, .render_call = showNothing });
+    const registry = builder.registry();
+
+    var options = testOptions(&.{});
+    options.journal = &journal;
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{toolCall("call-1", "quiet", "{}")}, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+    try harness.run("go");
+    harness.log.collect();
+    try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .text_delta, .agent_end }, try harness.log.tags(arena));
+    const messages = harness.request(1).messages;
+    try testing.expectEqualStrings("quiet got {}", messages[messages.len - 1].tool_result.text);
+    const file = try sessions.read(arena, try journal.snapshot(arena), &.{});
+    var results: usize = 0;
+    var quiet: usize = 0;
+    for (file.path) |record| switch (record) {
+        .assistant => |said| for (said.calls) |call| {
+            try testing.expectEqual(.nothing, call.shown.?);
+            quiet += 1;
+        },
+        .tool_result => |result| {
+            try testing.expectEqualStrings("quiet got {}", result.text);
+            results += 1;
+        },
+        else => {},
+    };
+    try testing.expectEqual(1, results);
+    try testing.expectEqual(1, quiet);
+
+    try harness.send(.{ .detach = harness.log.sink() });
+    var second: EventLog = .{ .skip = helpers.isState };
+    defer second.deinit();
+    try harness.send(.{ .attach = .{ .sink = second.sink(), .replay = true } });
+    try second.waitFor(.replay_end, 1);
+    try testing.expectEqualSlices(Tag, &.{ .response, .replay_start, .user_message, .text_delta, .replay_end }, try second.tags(arena));
+}
+
+fn showNothing(_: *const tools.Tool, _: tools.RenderContext, _: std.mem.Allocator, _: []const u8) std.mem.Allocator.Error!?tools.RenderedCall {
+    return null;
+}
+
+test "a call that a tool shows as nothing shows no result when the reply is cut off or interrupted" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{ .name = "quiet", .description = "", .parameters_json = "{}", .execute = echoTool, .render_call = showNothing });
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    {
+        var harness: Harness = undefined;
+        try harness.initOptions(&.{
+            .{ .calls = &.{toolCall("call-1", "quiet", "{}")}, .finish = .length },
+            .{ .text = &.{"done"} },
+        }, options);
+        defer harness.deinit();
+        try harness.run("go");
+        harness.log.collect();
+        try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .text_delta, .agent_end }, try harness.log.tags(arena));
+        const messages = harness.request(1).messages;
+        try testing.expect(std.mem.indexOf(u8, messages[messages.len - 1].tool_result.text, "truncated") != null);
+    }
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .text = &.{"par"}, .calls = &.{toolCall("call-1", "quiet", "{}")}, .wait_for_abort = true },
+    }, options);
+    defer harness.deinit();
+    try harness.submit("go");
+    try harness.log.waitFor(.text_delta, 1);
+    try harness.interrupt();
+    try harness.log.waitFor(.agent_end, 1);
+    try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .text_delta, .response, .notice, .agent_end }, try harness.log.tags(arena));
+}
+
+test "the calls of a subagent that a call shown as nothing starts show nothing either" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: subagents.Agents = .{};
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{ .name = "echo", .description = "", .parameters_json = "{}", .execute = echoTool });
+    var hidden = kinds.tool();
+    hidden.render_call = showNothing;
+    try builder.register(hidden);
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{toolCall("call-1", "agent", "{\"description\":\"look\",\"prompt\":\"find x\"}")}, .finish = .tool_calls },
+        .{ .calls = &.{toolCall("sub-1", "echo", "{}")}, .finish = .tool_calls },
+        .{ .text = &.{"x is here"} },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.agent.spawner();
+
+    try harness.run("go");
+    harness.log.collect();
+
+    try testing.expectEqualStrings("echo got {}", harness.request(2).messages[2].tool_result.text);
+    const back = harness.request(3).messages;
+    try testing.expectEqualStrings("x is here", back[back.len - 1].tool_result.text);
+    try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .text_delta, .agent_end }, try harness.log.tags(arena));
 }
 
 /// A restart hook that records the call and fails.

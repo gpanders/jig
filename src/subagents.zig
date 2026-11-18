@@ -44,10 +44,12 @@ pub const general_prompt =
     \\what it needs: the answer, what you changed, and what is still open.
 ;
 
-/// Runs a subagent until it answers. The result points into `arena`.
+/// Runs a subagent until it answers. A UI shows nothing of its run when it
+/// shows nothing of the call `call_id`, which `hidden` tells. The result
+/// points into `arena`.
 pub const Spawner = struct {
     ctx: *anyopaque,
-    run: *const fn (ctx: *anyopaque, arena: Allocator, call_id: []const u8, definition: *const Definition, task: []const u8) tools.Result,
+    run: *const fn (ctx: *anyopaque, arena: Allocator, call_id: []const u8, hidden: bool, definition: *const Definition, task: []const u8) tools.Result,
 };
 
 /// The definitions that the `agent` tool can start. `spawner` is set
@@ -110,10 +112,10 @@ fn execute(self_tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, a
         return tools.plainResult(arena, text, true);
     };
     const spawner = self.spawner orelse return tools.plainResult(arena, "subagents cannot run here", true);
-    return spawner.run(spawner.ctx, arena, ctx.call_id, definition, args.prompt.value);
+    return spawner.run(spawner.ctx, arena, ctx.call_id, ctx.hidden, definition, args.prompt.value);
 }
 
-fn render(_: *const tools.Tool, _: tools.RenderContext, arena: Allocator, args_json: []const u8) Allocator.Error!tools.RenderedCall {
+fn render(_: *const tools.Tool, _: tools.RenderContext, arena: Allocator, args_json: []const u8) Allocator.Error!?tools.RenderedCall {
     const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{ .ignore_unknown_fields = true }) catch
         return .{ .summary = try tools.content.text(arena, args_json) };
     const name = if (args.agent) |agent| agent.value else general.name;
