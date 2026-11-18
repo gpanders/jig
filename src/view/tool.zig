@@ -60,7 +60,7 @@ fn callWidget(arena: std.mem.Allocator, tool: *const transcripts.ToolResult, the
     if (tool.open) {
         if (tool.call_expanded.runs.len > 0) {
             if (try layout(arena, tool.call_expanded, theme)) |call| try body.append(arena, call);
-        } else if (std.mem.indexOfScalar(u8, tool.call.text, '\n') != null or tool.call.text.len > 60) {
+        } else if (longCall(tool)) {
             // The row shows only the first line of a long call.
             if (try layout(arena, tool.call, theme)) |call| try body.append(arena, call);
         }
@@ -82,6 +82,15 @@ fn callWidget(arena: std.mem.Allocator, tool: *const transcripts.ToolResult, the
     const whole = try arena.create(Column);
     whole.* = .{ .children = try arena.dupe(vxfw.Widget, &.{ header.widget(), gutter.widget() }) };
     return whole.widget();
+}
+
+fn longCall(tool: *const transcripts.ToolResult) bool {
+    return std.mem.indexOfScalar(u8, tool.call.text, '\n') != null or tool.call.text.len > 60;
+}
+
+/// Whether opening the call shows more than its row.
+fn expandable(tool: *const transcripts.ToolResult) bool {
+    return tool.call_expanded.runs.len > 0 or longCall(tool) or tool.expanded.runs.len > 0;
 }
 
 /// The row of a tool call: a mark for its state, its name, the first line of
@@ -133,7 +142,7 @@ const Header = struct {
         for (summary) |segment| summary_width += ctx.stringWidth(segment.text);
 
         const expander = expander: {
-            const segment: vaxis.Segment = if (tool.call_expanded.runs.len > 0)
+            const segment: vaxis.Segment = if (expandable(tool))
                 .{ .text = if (tool.open) " ▾" else " ▸", .style = theme.decoration }
             else
                 .{
@@ -481,7 +490,7 @@ test "a collapsed call is one row: the mark of its state, the name, the call and
     const done = try TestTool.init(arena, .ok, "echo hi", &.{.{ .text = "1.23s", .style = .{ .role = .muted } }}, "hi", false);
     const surface = try done.draw(arena, 30);
     try testing.expectEqual(@as(u16, 1), surface.size.height);
-    try testing.expectEqualStrings("\u{2713} bash  echo hi          1.23s", try rowText(arena, surface, 0));
+    try testing.expectEqualStrings("\u{2713} bash  echo hi \u{25b8}        1.23s", try rowText(arena, surface, 0));
     try testing.expectEqual(default_theme.done.fg, cellAt(surface, 0, 0).?.style.fg);
     try testing.expect(cellAt(surface, 2, 0).?.style.bold);
     try testing.expect(!cellAt(surface, 8, 0).?.style.bold);
@@ -528,7 +537,7 @@ test "a call too long for its row ends in an ellipsis and keeps the summary" {
 
     // A call of more lines shows its first line and an ellipsis.
     const lines = try TestTool.init(arena, .ok, "cd src\nls", &.{}, "", false);
-    try testing.expectEqualStrings("\u{2713} bash  cd src\u{2026}", try rowText(arena, try lines.draw(arena, 25), 0));
+    try testing.expectEqualStrings("\u{2713} bash  cd src\u{2026} \u{25b8}", try rowText(arena, try lines.draw(arena, 25), 0));
 }
 
 test "an open call shows its whole call and its result behind a gutter" {
@@ -540,6 +549,7 @@ test "an open call shows its whole call and its result behind a gutter" {
     const short = try TestTool.init(arena, .ok, "seq 2", &.{}, "1\n2", true);
     const surface = try short.draw(arena, 20);
     try testing.expectEqual(@as(u16, 3), surface.size.height);
+    try testing.expectEqualStrings("\u{2713} bash  seq 2 \u{25be}", try rowText(arena, surface, 0));
     try testing.expectEqualStrings("  \u{2502} 1", try rowText(arena, surface, 1));
     try testing.expectEqualStrings("  \u{2502} 2", try rowText(arena, surface, 2));
     try testing.expect(cellAt(surface, 2, 1).?.style.dim);
@@ -560,7 +570,7 @@ test "a failed call shows the first line of its error while collapsed" {
     const failed = try TestTool.init(arena, .failed, "cat x", &.{}, "x: FileNotFound\ntrace", false);
     const surface = try failed.draw(arena, 30);
     try testing.expectEqual(@as(u16, 2), surface.size.height);
-    try testing.expectEqualStrings("\u{2717} bash  cat x", try rowText(arena, surface, 0));
+    try testing.expectEqualStrings("\u{2717} bash  cat x \u{25b8}", try rowText(arena, surface, 0));
     try testing.expectEqual(default_theme.failed.fg, cellAt(surface, 0, 0).?.style.fg);
     try testing.expectEqualStrings("  \u{2502} x: FileNotFound", try rowText(arena, surface, 1));
     try testing.expectEqual(default_theme.role(.err).fg, cellAt(surface, 4, 1).?.style.fg);
