@@ -184,6 +184,11 @@ pub fn dataDir(arena: Allocator, env: *const Environ.Map) error{ OutOfMemory, No
     return std.fs.path.join(arena, &.{ home, ".local", "share", "jig" });
 }
 
+/// The directory of the user's Lua modules in the data directory.
+pub fn modulesDir(arena: Allocator, env: *const Environ.Map) error{ OutOfMemory, NoHome }![]const u8 {
+    return std.fs.path.join(arena, &.{ try dataDir(arena, env), "lua" });
+}
+
 /// The config of `input`, with providers and models in the order of their
 /// names. The result lives in `arena`, in `input` and in `env`.
 pub fn build(arena: Allocator, input: Input, env: *const Environ.Map) error{OutOfMemory}!Config {
@@ -906,7 +911,9 @@ test "the data is in the XDG data directory, or below the home directory" {
     try testing.expectEqualStrings("/home/u/.local/share/jig", try dataDir(arena, &fixture.env));
     try fixture.env.put("XDG_DATA_HOME", "/data");
     try testing.expectEqualStrings("/data/jig", try dataDir(arena, &fixture.env));
+    try testing.expectEqualStrings("/data/jig/lua", try modulesDir(arena, &fixture.env));
     _ = fixture.env.swapRemove("HOME");
     _ = fixture.env.swapRemove("XDG_DATA_HOME");
     try testing.expectError(error.NoHome, dataDir(arena, &fixture.env));
+    try testing.expectError(error.NoHome, modulesDir(arena, &fixture.env));
 }

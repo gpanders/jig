@@ -5,8 +5,7 @@ Small Lua extensions that show how to use the `jig` table.
 To use one, copy it to your config directory (`$XDG_CONFIG_HOME/jig`, or
 `~/.config/jig`) and `require` it from your `init.lua`, as
 [init.lua](init.lua) does. For completion and types in your
-editor, add `<prefix>/share/jig/types` (`zig-out/share/jig/types` in a build
-tree) to the `workspace.library` of the Lua language server.
+editor, see "Language server" in the configuration docs.
 
 | File | Shows |
 | --- | --- |

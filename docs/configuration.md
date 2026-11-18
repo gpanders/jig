@@ -15,7 +15,7 @@ Put modules beside `init.lua` and load them with `require`:
 require("tools.now")   -- ~/.config/jig/tools/now.lua
 ```
 
-`require` looks in `~/.local/share/jig` (or `$XDG_DATA_HOME/jig`) first, outside the config. So an `init.lua` that you share across machines can load a module that only some machines have:
+`require` looks in `~/.local/share/jig/lua` (or `$XDG_DATA_HOME/jig/lua`) first, outside the config. So an `init.lua` that you share across machines can load a module that only some machines have:
 
 ```lua
 if package.searchpath("local", package.path) then
@@ -224,8 +224,11 @@ table.insert(jig.prompt, "Run `zig build test` before you say a change works.")
 
 ## Language server
 
-For completion and checks in `init.lua`, point the Lua language server at the types, with the full path. In `~/.config/jig/.luarc.json`:
+For completion and checks in `init.lua`, point the Lua language server at the types and at your modules in the data directory, with full paths. In `~/.config/jig/.luarc.json`:
 
 ```json
-{ "workspace.library": ["/home/you/.local/share/jig/types"] }
+{
+  "runtime.version": "Lua 5.5",
+  "workspace.library": ["/home/you/.local/share/jig/types", "/home/you/.local/share/jig/lua"]
+}
 ```
