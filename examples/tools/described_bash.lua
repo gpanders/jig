@@ -11,6 +11,7 @@ jig.tool {
   description = bash.description,
   prompt = bash.prompt,
   parameters = parameters,
+  actions = bash.actions,
 
   execute = function(args, ctx)
     args.description = nil
@@ -20,6 +21,8 @@ jig.tool {
   end,
 
   render_call = function(args)
+    if args.action == "output" then return "output of job " .. tostring(args.job) end
+    if args.action == "stop" then return "stop job " .. tostring(args.job) end
     local command = args.command or ""
     if args.description and args.description ~= "" then
       return args.description, "$ " .. command

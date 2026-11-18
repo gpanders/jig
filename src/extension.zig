@@ -1283,6 +1283,23 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         }
         break :parameters encode(state, arena, -1, who);
     };
+    const offered = offered: {
+        const kind = c.lua_getfield(state, 1, "actions");
+        defer c.lua_settop(state, -2);
+        if (kind == c.LUA_TNIL) break :offered &.{};
+        const bad = who ++ ": actions must be a list of {{ name, label }}";
+        if (kind != c.LUA_TTABLE) lua.raise(state, bad, .{});
+        const list = arena.alloc(tools.Action, c.lua_rawlen(state, -1)) catch outOfMemory(state);
+        for (list, 1..) |*action, index| {
+            if (c.lua_rawgeti(state, -1, @intCast(index)) != c.LUA_TTABLE) lua.raise(state, bad, .{});
+            defer c.lua_settop(state, -2);
+            action.* = .{
+                .name = stringField(state, arena, -1, who ++ ".actions", "name", true).?,
+                .label = stringField(state, arena, -1, who ++ ".actions", "label", true).?,
+            };
+        }
+        break :offered list;
+    };
     const kept = arena.create(LuaTool) catch outOfMemory(state);
     kept.* = .{
         .host = host,
@@ -1295,6 +1312,7 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         .description = description,
         .parameters_json = parameters,
         .prompt = guidelines,
+        .actions = offered,
         .ctx = kept,
         .execute = runTool,
         .render_call = if (kept.render_call != null) showCall else null,
@@ -1546,11 +1564,19 @@ fn describeTool(state_or_null: ?State) callconv(.c) c_int {
         error.OutOfMemory => outOfMemory(state),
         else => .null,
     };
-    c.lua_createtable(state, 0, 4);
+    c.lua_createtable(state, 0, 5);
     setString(state, "name", described.name);
     setString(state, "description", described.description);
     pushList(state, described.prompt);
     c.lua_setfield(state, -2, "prompt");
+    c.lua_createtable(state, @intCast(described.actions.len), 0);
+    for (described.actions, 1..) |action, index| {
+        c.lua_createtable(state, 0, 2);
+        setString(state, "name", action.name);
+        setString(state, "label", action.label);
+        c.lua_rawseti(state, -2, @intCast(index));
+    }
+    c.lua_setfield(state, -2, "actions");
     lua.pushJson(state, parameters);
     c.lua_setfield(state, -2, "parameters");
     return 1;
@@ -3494,7 +3520,8 @@ test "jig.tools describes a registered tool with a fresh schema on each access, 
         \\local parameters = bash.parameters
         \\parameters.properties.reason = { type = "string" }
         \\assert(jig.tools.bash.parameters.properties.reason == nil)
-        \\jig.tool { name = "bash", description = bash.description, prompt = bash.prompt, parameters = parameters,
+        \\assert(bash.actions[1].name == "stop" and bash.actions[2].label == "run in background")
+        \\jig.tool { name = "bash", description = bash.description, prompt = bash.prompt, parameters = parameters, actions = bash.actions,
         \\  execute = function(args, ctx)
         \\    args.reason = nil
         \\    local result = ctx.tools.bash(args)
@@ -3508,6 +3535,13 @@ test "jig.tools describes a registered tool with a fresh schema on each access, 
     try testing.expect(std.mem.indexOf(u8, ran.text, "hi") != null);
     try testing.expect(std.mem.indexOf(u8, ran.data_json, "\"code\":0") != null);
     try testing.expect(t.call("bash", "{\"command\":5}").is_error);
+    const offered = t.builder.registry().find("bash").?.actions;
+    try testing.expectEqual(2, offered.len);
+    try testing.expectEqualStrings("background", offered[1].name);
+    try testing.expectEqualStrings("run in background", offered[1].label);
+
+    try t.load("jig.tool { name = \"bad\", actions = { \"stop\" }, execute = function() return \"\" end }");
+    try testing.expectEqualStrings("init.lua:1: jig.tool: actions must be a list of { name, label }", t.lastNotice());
 }
 
 test "render_call and render_result set what a UI shows collapsed and open, nil shows nothing, and a tool without them shows its raw arguments and text" {
@@ -4641,6 +4675,8 @@ test "the examples load, and their tools and hooks do what they show" {
     try testing.expectEqualStrings("List files", try tools.content.plain(arena, described.summary));
     try testing.expectEqualStrings("$ ls", try tools.content.plain(arena, described.expanded));
     try testing.expectEqualStrings("ls", try tools.content.plain(arena, (try made.renderCall(arena, .{}, "bash", "{\"command\":\"ls\"}")).?.summary));
+    try testing.expectEqualStrings("output of job 3", try tools.content.plain(arena, (try made.renderCall(arena, .{}, "bash", "{\"action\":\"output\",\"job\":3}")).?.summary));
+    try testing.expectEqual(2, made.find("bash").?.actions.len);
 
     // A hook that refuses a call and says why.
     const pushed = t.call("bash", try std.fmt.allocPrint(arena, "{{\"command\":\"git push --force\",\"timeout\":10,\"cwd\":\"{s}\"}}", .{t.dir.root}));

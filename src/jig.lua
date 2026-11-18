@@ -21,6 +21,7 @@ jig = {}
 ---@field description? string What the model reads about the tool.
 ---@field prompt? string[] Guidelines for the model, each a line of Markdown that the system prompt shows as a bullet while the tool is registered.
 ---@field parameters? table The JSON schema of the arguments.
+---@field actions? jig.ToolAction[] What the user can do to a running call, as keys and hints. The tool's own name runs the actions of the tool it took the place of, in the same order, so a replacement that runs it through `ctx.tools` passes its actions on.
 ---@field execute fun(args: table, ctx: jig.ToolContext): string?, any? Returns the text for the model, and data that the model does not see: any value that `jig.json.encode` takes. An error becomes a failed result.
 ---@field render_call? fun(args: table, ctx: { cwd: string }): string?, string? How a UI shows the arguments of a call, after the name of the tool, and what it shows above the result once the call is open. A nil first value shows nothing of the call, its result or the calls of a subagent that it starts. `ctx.cwd` is the working directory of the session.
 ---@field render_result? fun(text: string, data: any?): string?, string? A short summary that a UI shows beside the call, and what it shows once the call is open. Each shows nothing when nil. `data` is the data from `execute`, through JSON, or nil.
@@ -464,6 +465,11 @@ jig.paths = {}
 ---@field description string
 ---@field prompt string[]
 ---@field parameters table The JSON schema of the arguments.
+---@field actions jig.ToolAction[]
+
+---@class jig.ToolAction
+---@field name string Such as "background". Bound as the tool's name, a dot and this, such as "bash.background".
+---@field label string What a person reads, such as "run in background".
 
 ---The tools that are registered now, built-in or not, by name, or nil. Each access gives a fresh table, which you can change.
 ---@type table<string, jig.ToolInfo>
