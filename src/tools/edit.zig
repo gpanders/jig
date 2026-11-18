@@ -131,7 +131,7 @@ test "edit replaces text that occurs once" {
     try testing.expectEqualStrings("hello there", try dir.read("f.txt"));
 }
 
-test "the edit result counts the edits and shows each one as numbered removed and added lines" {
+test "the edit result counts the added and removed lines and shows each edit as numbered removed and added lines" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     const path = try dir.write("f.txt", "one\ntwo\r\nthree\n");
@@ -142,7 +142,9 @@ test "the edit result counts the edits and shows each one as numbered removed an
     };
     const result = dir.call("edit", .{ .path = path, .edits = edits });
     try testing.expect(!result.is_error);
-    try testing.expectEqualStrings("2 edits", try tools.content.plain(dir.arena(), result.summary));
+    try testing.expectEqualStrings("+3/-2", try tools.content.plain(dir.arena(), result.summary));
+    try testing.expectEqual(.added, result.summary[0].style.role);
+    try testing.expectEqual(.removed, result.summary[result.summary.len - 1].style.role);
     try testing.expectEqualStrings(
         "2 - two\n2 + 2\n3 + 2b\n\n3 - three\n3 + 3",
         try tools.content.plain(dir.arena(), result.expanded),
@@ -223,21 +225,35 @@ pub fn renderCall(
     return tools.content.text(arena, ctx.path(args.path.value));
 }
 
-/// How many edits, and once expanded each edit as numbered removed and added lines.
+/// How many lines the edits add and remove, and once expanded each edit as
+/// numbered removed and added lines.
 pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!tools.RenderedResult {
     var spans: std.ArrayList(tools.content.Span) = .empty;
+    var added: usize = 0;
+    var removed: usize = 0;
     for (output.hunks) |hunk| {
         if (spans.items.len > 0) {
             try spans.append(arena, .{ .text = "\n\n" });
         }
         try appendLines(arena, &spans, hunk.line, "-", hunk.old, .removed);
         try appendLines(arena, &spans, hunk.line, "+", hunk.new, .added);
+        added += lineCount(hunk.new);
+        removed += lineCount(hunk.old);
     }
-    const count = output.hunks.len;
     return .{
-        .summary = try tools.content.role(arena, try std.fmt.allocPrint(arena, "{d} edit{s}", .{ count, if (count == 1) "" else "s" }), .muted),
+        .summary = try tools.content.spans(arena, &.{
+            .{ .text = try std.fmt.allocPrint(arena, "+{d}", .{added}), .style = .{ .role = .added } },
+            .{ .text = "/", .style = .{ .role = .muted } },
+            .{ .text = try std.fmt.allocPrint(arena, "-{d}", .{removed}), .style = .{ .role = .removed } },
+        }),
         .expanded = spans.items,
     };
+}
+
+fn lineCount(text: []const u8) usize {
+    if (text.len == 0) return 0;
+    const body = std.mem.cutSuffix(u8, text, "\n") orelse text;
+    return std.mem.countScalar(u8, body, '\n') + 1;
 }
 
 /// Each line of `text` as its number from `first`, the sign and the line.

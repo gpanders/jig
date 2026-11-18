@@ -1770,7 +1770,7 @@ test "the tools prompt shows every tool call as done and then the answer" {
         .{ .prefix = "\u{25cf} running the tools " },
         .{ .prefix = "\u{2713} write  ", .suffix = "2 bytes" },
         .{ .prefix = "\u{2713} read  ", .suffix = "1 line" },
-        .{ .prefix = "\u{2713} edit  ", .suffix = "1 edit" },
+        .{ .prefix = "\u{2713} edit  ", .suffix = "+1/-1" },
         .{ .prefix = "\u{2713} bash  cat fake.txt ", .suffix = "s" },
         .{ .prefix = "\u{25cf} done " },
     };
