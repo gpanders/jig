@@ -4,7 +4,7 @@
 local bash = jig.tools.bash
 local parameters = bash.parameters
 parameters.properties.description = { type = "string", description = "What the command does, in a few words, for the user." }
-table.insert(bash.prompt, "- Give each bash command a short `description` for the user.")
+table.insert(bash.prompt, "Give each bash command a short `description` for the user.")
 
 jig.tool {
   name = "bash",

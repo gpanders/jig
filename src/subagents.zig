@@ -87,15 +87,9 @@ const description =
 ;
 
 const guidelines: []const []const u8 = &.{
-    \\- Hand a task to a subagent when it needs many reads or searches whose
-    \\  output you do not need to keep, or when parts of the work do not
-    \\  depend on each other. Call agent several times in one reply to run
-    \\  them at the same time.
-    ,
-    \\- Say in the prompt all that the subagent needs: the goal, the files
-    \\  and what to return.
-    ,
-    "- The section Agents lists the agents you can start.",
+    "Hand a task to a subagent when it needs many reads or searches whose output you do not need to keep, or when parts of the work do not depend on each other. Call agent several times in one reply to run them at the same time.",
+    "Say in the prompt all that the subagent needs: the goal, the files and what to return.",
+    "The section Agents lists the agents you can start.",
 };
 
 pub const Args = struct {

@@ -12,9 +12,9 @@ pub const definition = .{
     \\fails.
     ,
     .prompt = &.{
-        "- Read the file first, and copy old from what you read, without the line numbers.",
-        "- Give old enough lines that it occurs once.",
-        "- Put all the changes to one file in one call.",
+        "Read the file first, and copy old from what you read, without the line numbers.",
+        "Give old enough lines that it occurs once.",
+        "Put all the changes to one file in one call.",
     },
     .Args = Args,
     .execute = execute,

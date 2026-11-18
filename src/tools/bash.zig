@@ -18,10 +18,10 @@ pub const definition = .{
     \\  action=stop: ends `job`.
     ,
     .prompt = &.{
-        "- Use bash for commands. Commands run in cwd (default: session working directory).",
-        "- Bash commands are killed when their timeout expires (default: 120 seconds).",
-        "- Filter bash command output with tools like grep, head, tail, or sed to only keep relevant output in context.",
-        "- Run long bash commands with `background=true`, and check on it with `action=output`. An event arrives when a job ends.",
+        "Use bash for commands. Commands run in cwd (default: session working directory).",
+        "Bash commands are killed when their timeout expires (default: 120 seconds).",
+        "Filter bash command output with tools like grep, head, tail, or sed to only keep relevant output in context.",
+        "Run long bash commands with `background=true`, and check on it with `action=output`. An event arrives when a job ends.",
     },
     .Args = Args,
     .execute = execute,

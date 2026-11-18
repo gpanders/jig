@@ -72,7 +72,7 @@ render_result = function(text, data) return data.count .. " rows", text end,
 
 ## Guidelines for the model
 
-`prompt` is a list of lines of Markdown that go in the system prompt while the tool exists.
+`prompt` is a list of guidelines, each a line of Markdown that the system prompt shows as a bullet while the tool exists.
 
 ```lua
 prompt = { "Use `greet` only when the user asks you to say hello." },
@@ -100,7 +100,7 @@ A tool with the name of an earlier one takes its place. Its own name in `ctx.too
 local bash = jig.tools.bash
 local parameters = bash.parameters
 parameters.properties.reason = { type = "string", description = "Why the command runs." }
-table.insert(bash.prompt, "- Give each bash command a short `reason`.")
+table.insert(bash.prompt, "Give each bash command a short `reason`.")
 jig.tool {
   name = "bash",
   description = bash.description,

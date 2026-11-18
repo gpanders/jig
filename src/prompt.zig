@@ -34,13 +34,17 @@ pub fn build(arena: Allocator, parts: Parts) Allocator.Error![]const u8 {
     try add(arena, &out, parts.context);
     var heading = false;
     for (parts.tools) |tool| {
-        const guidelines = std.mem.trim(u8, try std.mem.join(arena, "\n", tool.prompt), " \n");
-        if (guidelines.len == 0) continue;
+        var list: std.ArrayList(u8) = .empty;
+        for (tool.prompt) |line| {
+            const item = std.mem.trim(u8, line, " \n");
+            if (item.len > 0) try list.print(arena, "- {s}\n", .{item});
+        }
+        if (list.items.len == 0) continue;
         if (!heading) {
             try add(arena, &out, "# Tools");
             heading = true;
         }
-        try add(arena, &out, try std.fmt.allocPrint(arena, "## {s}\n\n{s}", .{ tool.name, guidelines }));
+        try add(arena, &out, try std.fmt.allocPrint(arena, "## {s}\n\n{s}", .{ tool.name, list.items }));
     }
     try add(arena, &out, parts.skills);
     for (parts.sections) |section| try add(arena, &out, section);
@@ -69,7 +73,7 @@ test "the prompt has the base, the context files, the guidelines of each tool th
 
     const first: tools.Tool = .{ .name = "first", .description = "", .parameters_json = "{}", .execute = noop, .prompt = &.{"Use it first.\n"} };
     const quiet: tools.Tool = .{ .name = "quiet", .description = "", .parameters_json = "{}", .execute = noop };
-    const second: tools.Tool = .{ .name = "second", .description = "", .parameters_json = "{}", .execute = noop, .prompt = &.{ "- one", "- two" } };
+    const second: tools.Tool = .{ .name = "second", .description = "", .parameters_json = "{}", .execute = noop, .prompt = &.{ "one", "", "two" } };
     const text = try build(arena, .{
         .base = "You help.\n",
         .context = "# Context files\n\n<file path=\"/w/AGENTS.md\">\nRules.\n</file>",
@@ -92,7 +96,7 @@ test "the prompt has the base, the context files, the guidelines of each tool th
         \\
         \\## first
         \\
-        \\Use it first.
+        \\- Use it first.
         \\
         \\## second
         \\
@@ -121,7 +125,7 @@ test "a session without tool guidelines, sections or sandbox has the base and th
     try testing.expectEqualStrings("You help.\n\nWorking directory: /work", text);
 }
 
-test "the built-in tools have their guidelines, one per line" {
+test "the built-in tools have their guidelines, one bullet each" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
 

@@ -4553,12 +4553,12 @@ test "a Lua tool can have guidelines for the system prompt" {
     try t.init(.{});
     defer t.deinit();
     try t.loadClean(
-        \\jig.tool { name = "lookup", prompt = { "- Look a word up before you use it.", "- Say where it came from." }, execute = function() return "" end }
+        \\jig.tool { name = "lookup", prompt = { "Look a word up before you use it.", "Say where it came from." }, execute = function() return "" end }
         \\local lookup = jig.tools.lookup
-        \\table.insert(lookup.prompt, "- Quote it.")
+        \\table.insert(lookup.prompt, "Quote it.")
         \\jig.tool { name = "lookup", prompt = lookup.prompt, execute = function() return "" end }
     );
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ "- Look a word up before you use it.", "- Say where it came from.", "- Quote it." }), t.builder.registry().find("lookup").?.prompt);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "Look a word up before you use it.", "Say where it came from.", "Quote it." }), t.builder.registry().find("lookup").?.prompt);
     try t.load("jig.tool { name = \"bad\", prompt = \"Look it up.\", execute = function() return \"\" end }");
     try testing.expectEqualStrings("init.lua:1: jig.tool: prompt must be a list of strings", t.lastNotice());
     try t.load("jig.tool { name = \"bad\", prompt = { \"fine\", 5 }, execute = function() return \"\" end }");
@@ -4634,7 +4634,7 @@ test "the examples load, and their tools and hooks do what they show" {
     // A tool that extends bash with a description that the call shows.
     try testing.expect(std.mem.indexOf(u8, made.find("bash").?.parameters_json, "\"description\":{") != null);
     const bash_prompt = made.find("bash").?.prompt;
-    try testing.expectEqualStrings("- Give each bash command a short `description` for the user.", bash_prompt[bash_prompt.len - 1]);
+    try testing.expectEqualStrings("Give each bash command a short `description` for the user.", bash_prompt[bash_prompt.len - 1]);
     const described_pipe = t.call("bash", try std.fmt.allocPrint(arena, "{{\"command\":\"false | true\",\"timeout\":10,\"cwd\":\"{s}\",\"description\":\"Fail a pipe\"}}", .{t.dir.root}));
     try testing.expect(std.mem.indexOf(u8, described_pipe.text, "[exit code 1,") != null);
     const described = (try made.renderCall(arena, .{}, "bash", "{\"command\":\"ls\",\"description\":\"List files\"}")).?;

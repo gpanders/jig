@@ -10,8 +10,8 @@ pub const definition = .{
     \\one link. The result is the number of bytes written.
     ,
     .prompt = &.{
-        "- Use write for a new file, or to replace all of a file. It replaces what is there.",
-        "- Parent directories are made for you.",
+        "Use write for a new file, or to replace all of a file. It replaces what is there.",
+        "Parent directories are made for you.",
     },
     .Args = Args,
     .execute = execute,

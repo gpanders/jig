@@ -16,9 +16,9 @@ pub const definition = .{
         \\past the last line, fails the call.
     , .{ default_limit, tools.max_output_bytes / 1024 }),
     .prompt = &.{
-        "- Read a file before you change it, so that you know what is there.",
-        "- Read several files with several calls in one reply.",
-        "- For a large file, read the lines you need with offset and limit.",
+        "Read a file before you change it, so that you know what is there.",
+        "Read several files with several calls in one reply.",
+        "For a large file, read the lines you need with offset and limit.",
     },
     .Args = Args,
     .execute = execute,
