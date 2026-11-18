@@ -159,13 +159,12 @@ pub const Watch = struct {
         const pid = std.c.getpid();
         var buffer: [128]u8 = undefined;
         const predicate = try std.fmt.bufPrint(&buffer, "sender == \"Sandbox\" AND eventMessage CONTAINS \"jig-{d}-\"", .{pid});
-        var process = try std.process.spawn(io, .{
-            .argv = &.{ "/usr/bin/log", "stream", "--style", "ndjson", "--predicate", predicate },
-            .stdin = .ignore,
-            .stdout = .pipe,
-            .stderr = .ignore,
-        });
-        errdefer process.kill(io);
+        var process = try spawnLog(io, predicate);
+        errdefer {
+            process.stdin.?.close(io);
+            process.stdin = null;
+            _ = process.wait(io) catch {};
+        }
         const stdout = process.stdout.?;
         process.stdout = null;
         const self = try gpa.create(Watch);
@@ -180,7 +179,9 @@ pub const Watch = struct {
     }
 
     pub fn stop(self: *Watch) void {
-        self.process.kill(self.io);
+        if (self.process.stdin) |stdin| stdin.close(self.io);
+        self.process.stdin = null;
+        _ = self.process.wait(self.io) catch {};
         if (self.reading) |*task| task.cancel(self.io);
         self.stdout.close(self.io);
         self.record.deinit();
@@ -241,7 +242,42 @@ pub const Watch = struct {
     }
 };
 
+/// Starts `log stream` with `predicate`, its lines on the stdout of the child.
+/// Closing the stdin of the child ends it.
+fn spawnLog(io: Io, predicate: []const u8) !std.process.Child {
+    // The shell ends `log stream` once its input closes, which also happens
+    // when this process dies without stopping it.
+    const script = "/usr/bin/log stream --style ndjson --predicate \"$1\" & read -r line; kill $!";
+    return std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", script, "sh", predicate },
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+}
+
 const testing = std.testing;
+
+test "log stream ends once nothing holds the other end of its input, as when the process that started it dies" {
+    if (!builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const io = testing.io;
+    var process = try spawnLog(io, "eventMessage CONTAINS \"jig-test-input-closed\"");
+    process.stdout.?.close(io);
+    process.stdout = null;
+    process.stdin.?.close(io);
+    process.stdin = null;
+    defer process.kill(io);
+
+    var waited: usize = 0;
+    while (waited < 2000) : (waited += 50) {
+        const found = try std.process.run(testing.allocator, io, .{ .argv = &.{ "/usr/bin/pgrep", "-f", "jig-test-input-closed" } });
+        testing.allocator.free(found.stderr);
+        testing.allocator.free(found.stdout);
+        if (found.stdout.len == 0) return;
+        try Io.sleep(io, .fromMilliseconds(50), .awake);
+    }
+    return error.TestUnexpectedResult;
+}
 
 test "a log message of the sandbox gives the process, the operation, the target and the call of its tag" {
     const found = parse("Sandbox: touch(28385) deny(1) file-write-create /tmp/a b/x\njig-77-12", 77).?;
