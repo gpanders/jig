@@ -23,6 +23,8 @@ if package.searchpath("local", package.path) then
 end
 ```
 
+Lua in jig has no `io` library, no `dofile` or `loadfile`, and no `os.execute`, `os.remove`, `os.rename`, `os.tmpname` or `os.exit`. Files and commands go through tools, which the sandbox limits.
+
 ## Model and thinking
 
 ```lua

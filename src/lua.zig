@@ -79,16 +79,19 @@ pub const Vm = struct {
 
     fn setUp(self: *Vm, _: *Vm) void {
         const state = self.state;
-        c.luaL_openselectedlibs(state, ~@as(c_int, 0), 0);
+        // Files and processes go through the tools of jig, which the sandbox limits and jig follows.
+        c.luaL_openselectedlibs(state, ~@as(c_int, c.LUA_IOLIBK), 0);
         _ = c.luaL_newmetatable(state, array_key);
         c.lua_settop(state, 0);
-        const no_c_modules =
+        const limits =
             \\package.loadlib = nil
             \\package.cpath = ""
             \\package.searchers[4] = nil
             \\package.searchers[3] = nil
+            \\dofile, loadfile = nil, nil
+            \\os.execute, os.remove, os.rename, os.tmpname, os.exit = nil, nil, nil, nil, nil
         ;
-        if (c.luaL_loadbufferx(state, no_c_modules, no_c_modules.len, "=jig", null) != c.LUA_OK) {
+        if (c.luaL_loadbufferx(state, limits, limits.len, "=jig", null) != c.LUA_OK) {
             _ = c.lua_error(state);
         }
         c.lua_callk(state, 0, 0, 0, null);
@@ -433,13 +436,16 @@ test "an error carries a traceback after its first line" {
     try testing.expect(std.mem.indexOf(u8, full, "inner") != null);
 }
 
-test "the standard libraries are there, and C modules cannot be loaded" {
+test "the standard libraries are there without files and processes, and C modules cannot be loaded" {
     const vm = try Vm.create(testing.allocator, 16 * megabyte);
     defer vm.destroy();
     try vm.run(
         \\assert(string.rep("a", 3) == "aaa")
         \\assert(type(os.time()) == "number")
-        \\assert(io.open ~= nil)
+        \\assert(os.date and os.clock and os.difftime and os.getenv)
+        \\assert(io == nil and package.loaded.io == nil)
+        \\assert(not (os.execute or os.remove or os.rename or os.tmpname or os.exit))
+        \\assert(dofile == nil and loadfile == nil)
         \\assert(package.loadlib == nil)
         \\assert(package.cpath == "")
         \\assert(#package.searchers == 2)
