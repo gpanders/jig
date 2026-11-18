@@ -6,8 +6,13 @@
 ---@class jig
 jig = {}
 
+---@class jig.ToolResult
+---@field text string What the model would read.
+---@field is_error boolean Whether the tool failed.
+---@field data any? The data of the result, through JSON, or nil.
+
 ---@class jig.ToolContext
----@field previous? { execute: fun(args: table): string } The tool that this one took the place of. `execute` raises an error when that tool fails.
+---@field tools table<string, fun(args: table?): jig.ToolResult> The tools that this call may run, by name. One that it may not run, or that does not exist, is nil. The name of this tool gives the tool that it took the place of, which runs as part of this call without the hooks. Another call runs through the hooks, shows nothing in a UI, and does not raise an error when the tool fails.
 
 ---@class jig.Tool
 ---@field name string A tool with the name of an earlier one takes its place.
@@ -442,6 +447,16 @@ function jig.bindings() end
 ---The places of jig, for sandbox rules that keep the agent out of them.
 ---@type jig.Paths
 jig.paths = {}
+
+---@class jig.ToolInfo
+---@field name string
+---@field description string
+---@field prompt string
+---@field parameters table The JSON schema of the arguments.
+
+---The tools that are registered now, built-in or not, by name, or nil. Each access gives a fresh table, which you can change.
+---@type table<string, jig.ToolInfo>
+jig.tools = {}
 
 jig.json = {}
 

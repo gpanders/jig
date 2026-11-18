@@ -39,6 +39,24 @@ pub const Context = struct {
     call_id: []const u8 = "",
     /// Whether a UI shows nothing of the call.
     hidden: bool = false,
+    /// The tools that the call may run itself. Null when it may run none.
+    tools: ?Tools = null,
+};
+
+/// The tools that a call may run itself, through the hooks of `registry`.
+pub const Tools = struct {
+    registry: *const Registry,
+    ctx: ?*const anyopaque = null,
+    /// Whether the call may run the tool `name`. Null allows every tool.
+    allows: ?*const fn (ctx: ?*const anyopaque, name: []const u8) bool = null,
+    /// How many calls run the call through tools of their own.
+    depth: u8 = 0,
+
+    /// The tool `name`, or null when there is none or the call may not run it.
+    pub fn find(self: Tools, name: []const u8) ?*const Tool {
+        if (self.allows) |allows| if (!allows(self.ctx, name)) return null;
+        return self.registry.find(name);
+    }
 };
 
 /// What the user asks of the running call, each as its index in the

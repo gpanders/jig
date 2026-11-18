@@ -1312,7 +1312,12 @@ const Run = struct {
 
     fn context(self: *Run, call_id: []const u8, queue: ?*tools.Actions) tools.Context {
         const agent = self.agent;
-        return .{ .io = agent.io, .environ = agent.environ, .abort = &agent.abort, .notify = agent.notifier(), .sandbox = agent.sandbox, .actions = queue, .jobs = agent.jobs, .call_id = call_id, .hidden = self.hides(call_id) };
+        return .{ .io = agent.io, .environ = agent.environ, .abort = &agent.abort, .notify = agent.notifier(), .sandbox = agent.sandbox, .actions = queue, .jobs = agent.jobs, .call_id = call_id, .hidden = self.hides(call_id), .tools = .{ .registry = agent.registry, .ctx = self, .allows = allows } };
+    }
+
+    fn allows(ctx: ?*const anyopaque, name: []const u8) bool {
+        const self: *const Run = @ptrCast(@alignCast(ctx.?));
+        return self.mayUse(name);
     }
 
     fn callOne(self: *Run, call: ToolCall) !void {
@@ -4235,11 +4240,20 @@ test "calls in one reply run in order and each gets its own result" {
     }, harness.request(1).messages);
 }
 
-/// A registry with `echo` and the `agent` tool of `kinds`, whose one agent
-/// has the system prompt "sub system".
+/// Tells whether the call may run `echo` and `agent` itself.
+fn reachTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
+    const available = ctx.tools.?;
+    const echo = if (available.find("echo") != null) "yes" else "no";
+    const agent = if (available.find("agent") != null) "yes" else "no";
+    return tools.plainResult(arena, std.fmt.allocPrint(arena, "echo {s}, agent {s}", .{ echo, agent }) catch "", false);
+}
+
+/// A registry with `echo`, `reach` and the `agent` tool of `kinds`, whose
+/// one agent has the system prompt "sub system".
 fn subagentRegistry(arena: std.mem.Allocator, kinds: *subagents.Agents) !Registry {
     var builder: Registry.Builder = try .init(arena);
     try builder.register(.{ .name = "echo", .description = "Echoes.", .parameters_json = "{\"type\":\"object\"}", .execute = echoTool });
+    try builder.register(.{ .name = "reach", .description = "Reaches.", .parameters_json = "{\"type\":\"object\"}", .execute = reachTool });
     try builder.register(kinds.tool());
     var general = subagents.general;
     general.system = "sub system";
@@ -4247,7 +4261,7 @@ fn subagentRegistry(arena: std.mem.Allocator, kinds: *subagents.Agents) !Registr
     return builder.registry();
 }
 
-test "a subagent runs with a fresh context, its own prompt and no agent tool, shows its calls under its own, and its last reply is the result" {
+test "a subagent runs with a fresh context, its own prompt and no agent tool, even through a tool, shows its calls under its own, and its last reply is the result" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -4258,7 +4272,7 @@ test "a subagent runs with a fresh context, its own prompt and no agent tool, sh
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{ .calls = &.{toolCall("call-1", "agent", "{\"description\":\"look\",\"prompt\":\"find x\"}")}, .finish = .tool_calls },
-        .{ .text = &.{"let me see"}, .calls = &.{ toolCall("sub-1", "echo", "{}"), toolCall("sub-2", "agent", "{\"description\":\"d\",\"prompt\":\"p\"}") }, .finish = .tool_calls },
+        .{ .text = &.{"let me see"}, .calls = &.{ toolCall("sub-1", "reach", "{}"), toolCall("sub-2", "agent", "{\"description\":\"d\",\"prompt\":\"p\"}") }, .finish = .tool_calls },
         .{ .text = &.{"x is here"} },
         .{ .text = &.{"done"} },
     }, options);
@@ -4273,8 +4287,8 @@ test "a subagent runs with a fresh context, its own prompt and no agent tool, sh
     for (sub.tools) |name| try testing.expect(!std.mem.eql(u8, name, "agent"));
     try expectMessages(&.{
         .{ .user = "find x" },
-        .{ .assistant = .{ .text = "let me see", .tool_calls = &.{ toolCall("sub-1", "echo", "{}"), toolCall("sub-2", "agent", "{\"description\":\"d\",\"prompt\":\"p\"}") } } },
-        .{ .tool_result = .{ .call_id = "sub-1", .text = "echo got {}" } },
+        .{ .assistant = .{ .text = "let me see", .tool_calls = &.{ toolCall("sub-1", "reach", "{}"), toolCall("sub-2", "agent", "{\"description\":\"d\",\"prompt\":\"p\"}") } } },
+        .{ .tool_result = .{ .call_id = "sub-1", .text = "echo yes, agent no" } },
         .{ .tool_result = .{ .call_id = "sub-2", .text = "not run: this agent cannot use the tool" } },
     }, harness.request(2).messages);
     const back = harness.request(3).messages;

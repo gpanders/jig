@@ -516,6 +516,10 @@ pub fn main(init: std.process.Init) !void {
     const servers: ?*mcp.Servers = if (settings.mcp.len > 0) try mcp.Servers.init(gpa, io, settings.mcp, init.environ_map) else null;
     defer if (servers) |found| found.deinit();
     if (servers) |found| registry.dynamic = found.dynamic();
+    if (host) |lua_host| lua_host.tool_registry = &registry;
+    defer if (host) |lua_host| {
+        lua_host.tool_registry = null;
+    };
 
     const known = try credentialsFor(io, arena, init.environ_map, settings.auth);
     var notices: std.ArrayList(protocol.core.Notice) = .empty;

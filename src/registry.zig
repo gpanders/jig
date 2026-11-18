@@ -112,6 +112,15 @@ pub const Registry = struct {
     /// Runs the tool `name` for any caller, through the hooks. Every
     /// allocation goes to `arena`, and the result points into it.
     pub fn call(self: *const Registry, ctx: tools.Context, arena: Allocator, name: []const u8, args_json: []const u8) tools.Result {
+        return self.run(ctx, arena, name, self.find(name), args_json);
+    }
+
+    /// Runs `tool` through the hooks, as `call` runs the tool of its name.
+    pub fn callTool(self: *const Registry, ctx: tools.Context, arena: Allocator, tool: *const Tool, args_json: []const u8) tools.Result {
+        return self.run(ctx, arena, tool.name, tool, args_json);
+    }
+
+    fn run(self: *const Registry, ctx: tools.Context, arena: Allocator, name: []const u8, found: ?*const Tool, args_json: []const u8) tools.Result {
         const made: Call = .{ .name = name, .args_json = args_json };
         for (self.hooks) |hook| {
             const check = hook.tool_call orelse continue;
@@ -125,7 +134,7 @@ pub const Registry = struct {
         }
         // The user can interrupt while a hook waits for an answer.
         if (ctx.abort.isSet()) return tools.plainResult(arena, "not run: aborted by user", true);
-        var result = if (self.find(name)) |tool|
+        var result = if (found) |tool|
             tool.execute(tool, ctx, arena, args_json)
         else
             tools.fail(arena, "unknown tool: {s}", .{name});

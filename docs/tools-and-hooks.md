@@ -80,18 +80,28 @@ prompt = "Use `greet` only when the user asks you to say hello.",
 
 `write` and `edit` replace a file in one step, so a failed write leaves the old file whole. A symlink stays a symlink, and the file keeps its permissions. They refuse a directory, a read-only file and a file with more than one hard link.
 
+## Run other tools
+
+`ctx.tools.read(args)` runs `read` and returns `{ text, is_error, data }`. It does not raise an error when the tool fails, so check `is_error`. The call runs through the hooks, and a UI does not show it. `ctx.tools` has only the tools that the call may use, so in a subagent limited to `read`, `ctx.tools.bash` is nil.
+
 ## Replace a built-in tool
 
-A tool with the name of an earlier one takes its place. `ctx.previous` runs the old one.
+A tool with the name of an earlier one takes its place. Its own name in `ctx.tools` runs the old one as part of the same call, so the hooks do not run for it again. `jig.tools.bash` describes the tool registered as `bash` now, with `name`, `description`, `prompt` and `parameters`, or is nil. Each access gives fresh tables, so you can extend the schema:
 
 ```lua
+local bash = jig.tools.bash
+local parameters = bash.parameters
+parameters.properties.reason = { type = "string", description = "Why the command runs." }
 jig.tool {
   name = "bash",
-  description = "Run a shell command.",
-  parameters = { type = "object", properties = { command = { type = "string" } }, required = { "command" } },
+  description = bash.description,
+  prompt = bash.prompt,
+  parameters = parameters,
   execute = function(args, ctx)
-    if args.command:find("sudo") then error("no sudo", 0) end
-    return ctx.previous.execute(args)
+    args.reason = nil
+    local result = ctx.tools.bash(args)
+    if result.is_error then error(result.text, 0) end
+    return result.text, result.data
   end,
 }
 ```

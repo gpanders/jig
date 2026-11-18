@@ -206,7 +206,7 @@ test "every name of the Lua API in the docs is in jig.lua" {
     const names = try declared(arena, try Io.Dir.cwd().readFileAlloc(io, "src/jig.lua", arena, .limited(1 << 20)));
     try testing.expect(names.len > 20);
     // Their fields are known only when jig runs.
-    const open = [_][]const u8{ "jig.actions.", "jig.paths." };
+    const open = [_][]const u8{ "jig.actions.", "jig.paths.", "jig.tools." };
 
     var docs = try Io.Dir.cwd().openDir(io, "docs", .{ .iterate = true });
     defer docs.close(io);
