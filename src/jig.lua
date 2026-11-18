@@ -221,7 +221,9 @@ jig.providers = {}
 ---@field command? string A command whose output is the credential, such as `pass show cloud`. It runs once per core, outside the sandbox.
 ---@field env? string The variable that holds the credential.
 
----Where the credentials of providers come from, by provider name.
+---Where the credentials of providers come from, by provider name. A provider
+---with neither an entry here nor a key in the credential file sends no
+---credential.
 ---@type table<string, jig.Auth>
 jig.auth = { ["workers-ai"] = { env = "CLOUDFLARE_API_TOKEN" }, ["cloudflare-ai-gateway"] = { env = "CLOUDFLARE_API_TOKEN" } }
 

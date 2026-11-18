@@ -105,7 +105,7 @@ jig.providers["my-gateway"].catalog = {
 
 ## Keys for providers
 
-`jig.auth` says where the key of each provider comes from. jig tries the command, then `jig auth login`, then the variable.
+`jig.auth` says where the key of each provider comes from. jig tries the command, then `jig auth login`, then the variable. A provider with neither an entry in `jig.auth` nor a key from `jig auth login` sends no key.
 
 ```lua
 jig.auth["local-llm"] = { command = "pass show local-llm" }
