@@ -282,12 +282,12 @@ fn shout(tool: *const Tool, ctx: tools.Context, arena: Allocator, args_json: []c
     return tools.plainResult(arena, std.fmt.allocPrint(arena, "{s}!{s}", .{ tool.name, args_json }) catch "", false);
 }
 
-test "the built-in registry has the four tools and runs them" {
+test "the built-in registry has the five tools and runs them" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     const path = try dir.write("a.txt", "hello\n");
 
-    try testing.expectEqual(4, Registry.builtin.tools.len);
+    try testing.expectEqual(5, Registry.builtin.tools.len);
     try testing.expectEqualStrings("read", Registry.builtin.definitions[0].name);
     try testing.expectEqual(null, Registry.builtin.find("nope"));
     const result = Registry.builtin.call(dir.context(), dir.arena(), "read", try std.fmt.allocPrint(dir.arena(), "{{\"path\":\"{s}\"}}", .{path}));
@@ -303,9 +303,9 @@ test "a registered tool is listed after the built-in ones and runs" {
     try builder.register(.{ .name = "shout", .description = "Shouts.", .parameters_json = "{\"type\":\"object\"}", .execute = shout });
     const registry = builder.registry();
 
-    try testing.expectEqual(5, registry.definitions.len);
-    try testing.expectEqualStrings("shout", registry.definitions[4].name);
-    try testing.expectEqualStrings("Shouts.", registry.definitions[4].description);
+    try testing.expectEqual(6, registry.definitions.len);
+    try testing.expectEqualStrings("shout", registry.definitions[5].name);
+    try testing.expectEqualStrings("Shouts.", registry.definitions[5].description);
     try testing.expectEqualStrings("shout!{}", registry.call(dir.context(), dir.arena(), "shout", "{}").text);
     // A tool without a form of its own, and an unknown tool, show the raw arguments.
     const shown = (try registry.renderCall(dir.arena(), .{}, "shout", "{\"a\":1}")).?;
@@ -313,7 +313,7 @@ test "a registered tool is listed after the built-in ones and runs" {
     try testing.expectEqualStrings("{\"a\":1}", shown.summary[0].text);
     try testing.expectEqualStrings("{\"a\":1}", plain.summary[0].text);
     // The constant registry does not change.
-    try testing.expectEqual(4, Registry.builtin.tools.len);
+    try testing.expectEqual(5, Registry.builtin.tools.len);
 }
 
 fn countingRead(tool: *const Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
@@ -336,7 +336,7 @@ test "a tool that replaces read keeps its place, runs in its stead and can run t
     try builder.register(.{ .name = "read", .description = "Reads and counts twice.", .parameters_json = "{}", .ctx = &count, .execute = countingRead });
     const registry = builder.registry();
 
-    try testing.expectEqual(4, registry.tools.len);
+    try testing.expectEqual(5, registry.tools.len);
     try testing.expectEqualStrings("read", registry.definitions[0].name);
     try testing.expectEqualStrings("Reads and counts twice.", registry.definitions[0].description);
     const result = registry.call(dir.context(), dir.arena(), "read", args);
@@ -577,8 +577,8 @@ test "tools that come while the core runs are listed after the others, run, and 
     registry.dynamic = coming.dynamic();
 
     const definitions = try registry.definitionsNow(dir.arena());
-    try testing.expectEqual(5, definitions.len);
-    try testing.expectEqualStrings("work__search", definitions[4].name);
+    try testing.expectEqual(6, definitions.len);
+    try testing.expectEqualStrings("work__search", definitions[5].name);
     try testing.expectEqualStrings("work__search!{}", registry.call(dir.context(), dir.arena(), "work__search", "{}").text);
     try testing.expect(registry.find("read") != &clash);
     var abort: Abort = .{};

@@ -10,36 +10,26 @@ const Registry = @import("../registry.zig").Registry;
 
 pub const definition = .{
     .name = "bash",
-    .description =
-    \\Run a command with bash, or work with a background job.
-    \\
-    \\  action=run (default): runs `command`. `cwd` defaults to the working directory and timeout to 120 seconds. Stdin is empty and stdout and stderr are merged. The process group is killed on timeout or on user interrupt. The result is the last 2000 lines or 50 KB of output, then a status line with the exit code and elapsed time. A non-zero exit code is a normal result, not an error. With `background=true` the command starts as a job and the call returns at once with its number.
-    \\  action=output: returns what `job` wrote since the last output and its current status. If the output pipe does not close soon after the command exits, the job ends and the result warns that output may be incomplete.
-    \\  action=stop: ends `job`.
-    ,
+    .description = "Run a command with bash. `cwd` defaults to the working directory and timeout to 120 seconds. Stdin is empty and stdout and stderr are merged. The process group is killed on timeout or on user interrupt. The result is the last 2000 lines or 50 KB of output, then a status line with the exit code and elapsed time. A non-zero exit code is a normal result, not an error. With `background=true` the command starts as a job and the call returns at once with its number.",
     .prompt = &.{
         "Use bash for commands. Commands run in cwd (default: session working directory).",
         "Bash commands are killed when their timeout expires (default: 120 seconds).",
         "Filter bash command output with tools like grep, head, tail, or sed to only keep relevant output in context.",
-        "Run long bash commands with `background=true`, and check on it with `action=output`. An event arrives when a job ends.",
+        "Run long bash commands with `background=true`, and check on them with job. An event arrives when a job ends.",
     },
     .Args = Args,
     .execute = execute,
     .actions = &[_]tools.Action{ .{ .name = "stop", .label = "stop" }, .{ .name = "background", .label = "run in background" } },
 };
 
-pub const Mode = enum { run, output, stop };
-
 /// Seconds that a command runs when the call gives no timeout.
 const default_timeout = 120;
 
 pub const Args = struct {
-    action: ?schema.Enum(Mode, .{ .description = "run (the default) runs command; output reads a background job; stop ends one." }) = null,
-    command: ?schema.String(.{ .description = "For run: the command to run with bash." }) = null,
-    timeout: ?schema.Integer(.{ .description = "For run: seconds before the process group is killed. Default: 120. A background job has none.", .min = 1, .max = 1800 }) = null,
-    cwd: ?schema.String(.{ .description = "For run: the working directory of the command. Default: the working directory of the session." }) = null,
-    background: ?schema.Boolean(.{ .description = "For run: start the command as a background job and return at once." }) = null,
-    job: ?schema.Integer(.{ .description = "For output and stop: the number of the job.", .min = 1, .max = std.math.maxInt(u32) }) = null,
+    command: schema.String(.{ .description = "The command to run with bash." }),
+    timeout: ?schema.Integer(.{ .description = "Seconds before the process group is killed. Default: 120. A background job has none.", .min = 1, .max = 1800 }) = null,
+    cwd: ?schema.String(.{ .description = "The working directory of the command. Default: the working directory of the session." }) = null,
+    background: ?schema.Boolean(.{ .description = "Start the command as a background job and return at once." }) = null,
 };
 
 pub const Details = struct {
@@ -341,20 +331,20 @@ fn spawnSession(ctx: tools.Context, arena: std.mem.Allocator, command: []const u
 }
 
 /// Fails the call with `text` as the reason.
-fn invalid(ctx: tools.Context, text: []const u8) error{InvalidArguments} {
+pub fn invalid(ctx: tools.Context, text: []const u8) error{InvalidArguments} {
     if (ctx.detail) |slot| slot.* = text;
     return error.InvalidArguments;
 }
 
 /// The text for the model: the last lines of `data`, the end of `total`
 /// bytes of output, with terminal escapes removed, then `status`.
-const Shaped = struct {
+pub const Shaped = struct {
     text: []const u8,
     /// The part of `text` that is output.
     output: []const u8,
 };
 
-fn shape(arena: std.mem.Allocator, available: []const u8, total: u64, status: []const u8) !Shaped {
+pub fn shape(arena: std.mem.Allocator, available: []const u8, total: u64, status: []const u8) !Shaped {
     var data = available;
     const newline = data.len > 0 and data[data.len - 1] == '\n';
     if (newline) {
@@ -381,67 +371,15 @@ fn shape(arena: std.mem.Allocator, available: []const u8, total: u64, status: []
 }
 
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
-    const mode = if (args.action) |action| action.value else .run;
-    if (mode == .run) {
-        const command = (args.command orelse return invalid(ctx, "run needs command")).value;
-        // The core runs in the working directory of the session.
-        const cwd = if (args.cwd) |given| given.value else ".";
-        if (args.background != null and args.background.?.value) {
-            const jobs = ctx.jobs orelse return invalid(ctx, "background jobs are not available here");
-            return startJob(ctx, arena, jobs, command, cwd);
-        }
-        const timeout = if (args.timeout) |given| given.value else default_timeout;
-        return runCommand(ctx, arena, command, cwd, timeout);
+    const command = args.command.value;
+    // The core runs in the working directory of the session.
+    const cwd = if (args.cwd) |given| given.value else ".";
+    if (args.background != null and args.background.?.value) {
+        const jobs = ctx.jobs orelse return invalid(ctx, "background jobs are not available here");
+        return startJob(ctx, arena, jobs, command, cwd);
     }
-
-    const id: u32 = if (args.job) |job| @intCast(job.value) else {
-        return invalid(ctx, if (mode == .output) "output needs job" else "stop needs job");
-    };
-
-    const jobs = ctx.jobs orelse {
-        return invalid(ctx, "background jobs are not available here");
-    };
-
-    if (mode == .stop) {
-        if (jobs.stop(id)) {
-            return .{
-                .text = try std.fmt.allocPrint(arena, "stopped job {d}", .{id}),
-                .job = .{ .id = id, .state = .{ .ended = .stopped } },
-            };
-        }
-
-        if (!jobs.exists(id)) {
-            return invalid(ctx, try std.fmt.allocPrint(arena, "there is no job {d}", .{id}));
-        }
-
-        return invalid(ctx, try std.fmt.allocPrint(arena, "job {d} is not running", .{id}));
-    }
-
-    const report = try jobs.read(arena, id) orelse {
-        return invalid(ctx, try std.fmt.allocPrint(arena, "there is no job {d}", .{id}));
-    };
-
-    const seconds = @as(f64, @floatFromInt(report.elapsed_ms)) / std.time.ms_per_s;
-    var line_buffer: [256]u8 = undefined;
-    const line = if (report.status) |ended|
-        try std.fmt.allocPrint(arena, "[{s}{s}]", .{
-            statusLine(&line_buffer, id, ended, seconds),
-            if (report.incomplete) Jobs.incomplete_note else "",
-        })
-    else
-        try std.fmt.allocPrint(arena, "[job {d} is running, elapsed {d:.2}s]", .{ id, seconds });
-    const watch = if (ctx.sandbox) |limits| limits.watch else null;
-    const denied = if (watch) |found| try found.record.take(arena, report.call) else &.{};
-    const status = try std.mem.concat(arena, u8, &.{ try explain(ctx, arena, denied), line });
-    const shaped = try shape(arena, report.text, report.text.len + report.omitted, status);
-    return .{
-        .text = shaped.text,
-        .output = shaped.output,
-        .job = .{
-            .id = id,
-            .state = if (report.status) |ended| .{ .ended = ended } else .running,
-        },
-    };
+    const timeout = if (args.timeout) |given| given.value else default_timeout;
+    return runCommand(ctx, arena, command, cwd, timeout);
 }
 
 /// At most this many denials show, so that a command that is denied in a
@@ -449,7 +387,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
 const max_explained = 8;
 
 /// A line for each thing that the sandbox denied, for the model.
-fn explain(ctx: tools.Context, arena: std.mem.Allocator, denied: []const denials.Denial) std.mem.Allocator.Error![]const u8 {
+pub fn explain(ctx: tools.Context, arena: std.mem.Allocator, denied: []const denials.Denial) std.mem.Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     const render: tools.RenderContext = .{ .cwd = if (ctx.sandbox) |limits| limits.cwd else "" };
     for (denied[0..@min(denied.len, max_explained)]) |denial| {
@@ -483,7 +421,7 @@ fn explain(ctx: tools.Context, arena: std.mem.Allocator, denied: []const denials
     return out.items;
 }
 
-fn statusLine(buffer: []u8, id: u32, status: Jobs.Status, seconds: f64) []const u8 {
+pub fn statusLine(buffer: []u8, id: u32, status: Jobs.Status, seconds: f64) []const u8 {
     return switch (status) {
         .exited => |code| std.fmt.bufPrint(buffer, "job {d} ended with exit code {d}, elapsed {d:.2}s", .{ id, code, seconds }),
         .signal => |signal| std.fmt.bufPrint(buffer, "job {d} was killed by signal {d}, elapsed {d:.2}s", .{ id, signal, seconds }),
@@ -968,14 +906,7 @@ pub fn renderCall(
     ctx: tools.RenderContext,
     args: Args,
 ) std.mem.Allocator.Error!tools.RenderedCall {
-    const mode = if (args.action) |action| action.value else .run;
-    if (mode != .run) {
-        const verb = if (mode == .output) "output of job" else "stop job";
-        const job = if (args.job) |given| given.value else 0;
-        return .{ .summary = try tools.content.text(arena, try std.fmt.allocPrint(arena, "{s} {d}", .{ verb, job })) };
-    }
-
-    const command = if (args.command) |given| given.value else "";
+    const command = args.command.value;
     var spans: std.ArrayList(tools.content.Span) = .empty;
     try spans.append(arena, .{ .text = command });
     if (args.cwd) |given| {
@@ -1148,15 +1079,15 @@ test "a command started in the background returns at once with its job, and outp
     try testing.expectEqualStrings("{\"job\":1}", started.details_json);
 
     sleepMs(1200);
-    const first = dir.call("bash", .{ .action = "output", .job = 1 });
+    const first = dir.call("job", .{ .action = "output", .id = 1 });
     try testing.expect(!first.is_error);
     try testing.expect(std.mem.startsWith(u8, first.text, "one\ntwo\n"));
     try testing.expect(std.mem.indexOf(u8, first.text, "[job 1 ended with exit code 0") != null);
     try testing.expect(std.mem.indexOf(u8, first.text, "output may be incomplete") == null);
     try testing.expectEqualStrings("{\"output\":\"one\\ntwo\\n\",\"code\":0,\"job\":1,\"running\":false}", first.details_json);
-    const again = dir.call("bash", .{ .action = "output", .job = 1 });
+    const again = dir.call("job", .{ .action = "output", .id = 1 });
     try testing.expect(std.mem.startsWith(u8, again.text, "[job 1 ended with exit code 0"));
-    try testing.expectEqualStrings("output of job 1", try tools.content.plain(dir.arena(), (try Registry.builtin.renderCall(dir.arena(), .{}, "bash", "{\"action\":\"output\",\"job\":1}")).?.summary));
+    try testing.expectEqualStrings("output of job 1", try tools.content.plain(dir.arena(), (try Registry.builtin.renderCall(dir.arena(), .{}, "job", "{\"action\":\"output\",\"id\":1}")).?.summary));
 }
 
 test "failed job startup reaps the command without publishing a job" {
@@ -1237,7 +1168,7 @@ test "a job finishes when its leader exits but another writer holds the pipe ope
     try heard.done.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
     try testing.expect(heard.incomplete);
     try testing.expectEqual(0, jobs.running());
-    const result = dir.call("bash", .{ .action = "output", .job = id });
+    const result = dir.call("job", .{ .action = "output", .id = id });
     try testing.expect(std.mem.startsWith(u8, result.text, "one\n"));
     try testing.expect(std.mem.indexOf(u8, result.text, "output may be incomplete") != null);
 }
@@ -1250,19 +1181,19 @@ test "stop ends a job, and its output says it was stopped" {
     dir.jobs = &jobs;
 
     _ = dir.call("bash", .{ .command = "sleep 30", .cwd = dir.root, .background = true });
-    const stopped = dir.call("bash", .{ .action = "stop", .job = 1 });
+    const stopped = dir.call("job", .{ .action = "stop", .id = 1 });
     try testing.expect(!stopped.is_error);
     try testing.expectEqualStrings("stopped job 1", stopped.text);
     try testing.expectEqualStrings("{\"killed\":\"stopped\",\"job\":1,\"running\":false}", stopped.details_json);
     // The job ends once its command is gone, which a busy machine can take a while for.
-    var out = dir.call("bash", .{ .action = "output", .job = 1 });
+    var out = dir.call("job", .{ .action = "output", .id = 1 });
     for (0..1000) |_| {
         if (std.mem.indexOf(u8, out.text, "[job 1 was stopped after") != null) break;
         sleepMs(10);
-        out = dir.call("bash", .{ .action = "output", .job = 1 });
+        out = dir.call("job", .{ .action = "output", .id = 1 });
     }
     try testing.expect(std.mem.indexOf(u8, out.text, "[job 1 was stopped after") != null);
-    try testing.expectEqualStrings("job 1 is not running", dir.call("bash", .{ .action = "stop", .job = 1 }).text);
+    try testing.expectEqualStrings("job 1 is not running", dir.call("job", .{ .action = "stop", .id = 1 }).text);
 }
 
 test "the background action moves a running command into a job, with the output so far" {
@@ -1285,7 +1216,7 @@ test "the background action moves a running command into a job, with the output 
     try testing.expectEqualStrings("{\"output\":\"a\\n\",\"job\":1}", moved.details_json);
 
     sleepMs(1500);
-    const out = dir.call("bash", .{ .action = "output", .job = 1 });
+    const out = dir.call("job", .{ .action = "output", .id = 1 });
     try testing.expect(std.mem.startsWith(u8, out.text, "\u{20AC}b\n[job 1 ended with exit code 0"));
 }
 
@@ -1338,27 +1269,27 @@ test "run needs only command, and runs it in the working directory" {
     _ = try expectStatus(result.text, "[exit code 0, elapsed ");
 }
 
-test "each mode checks its own arguments" {
+test "bash and job check their arguments, and need jobs for a job" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
-    const cases = [_]struct { []const u8, []const u8 }{
-        .{ "{\"cwd\":\".\",\"timeout\":5}", "run needs command" },
-        .{ "{\"action\":\"output\"}", "output needs job" },
-        .{ "{\"action\":\"stop\"}", "stop needs job" },
-        .{ "{\"command\":\"true\",\"cwd\":\".\",\"background\":true}", "background jobs are not available here" },
-        .{ "{\"action\":\"output\",\"job\":1}", "background jobs are not available here" },
+    const cases = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "bash", "{\"cwd\":\".\",\"timeout\":5}", "invalid arguments for bash: missing command" },
+        .{ "job", "{\"action\":\"output\"}", "invalid arguments for job: missing id" },
+        .{ "job", "{\"id\":1}", "invalid arguments for job: missing action" },
+        .{ "bash", "{\"command\":\"true\",\"cwd\":\".\",\"background\":true}", "background jobs are not available here" },
+        .{ "job", "{\"action\":\"output\",\"id\":1}", "background jobs are not available here" },
     };
     for (cases) |case| {
-        const result = dir.callJson("bash", case[0]);
-        errdefer std.debug.print("{s}: {s}\n", .{ case[0], result.text });
+        const result = dir.callJson(case[0], case[1]);
+        errdefer std.debug.print("{s}: {s}\n", .{ case[1], result.text });
         try testing.expect(result.is_error);
-        try testing.expectEqualStrings(case[1], result.text);
+        try testing.expectEqualStrings(case[2], result.text);
     }
 
     var jobs: Jobs = .init(testing.allocator, testing.io);
     defer jobs.deinit();
     dir.jobs = &jobs;
-    try testing.expectEqualStrings("there is no job 9", dir.call("bash", .{ .action = "output", .job = 9 }).text);
+    try testing.expectEqualStrings("there is no job 9", dir.call("job", .{ .action = "output", .id = 9 }).text);
 }
 
 test "ending the jobs ends the commands that still run, and each job that ends is reported once" {

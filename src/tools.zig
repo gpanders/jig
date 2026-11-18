@@ -8,6 +8,7 @@ pub const read = @import("tools/read.zig");
 pub const write = @import("tools/write.zig");
 pub const edit = @import("tools/edit.zig");
 pub const bash = @import("tools/bash.zig");
+pub const job = @import("tools/job.zig");
 pub const schema = @import("tools/schema.zig");
 pub const content = @import("ui/content.zig");
 const Registry = @import("registry.zig").Registry;
@@ -160,7 +161,7 @@ pub const Tool = struct {
 };
 
 /// The tool modules. Order sets the schema order.
-pub const modules = .{ read, write, edit, bash };
+pub const modules = .{ read, write, edit, bash, job };
 
 fn Builtin(comptime module: type) type {
     return struct {
@@ -505,8 +506,8 @@ test "each schema lists the tool's arguments and requires those without a defaul
 }
 
 test "the definitions name the tools" {
-    try testing.expectEqual(@as(usize, 4), definitions.len);
-    const names = [_][]const u8{ "read", "write", "edit", "bash" };
+    try testing.expectEqual(@as(usize, 5), definitions.len);
+    const names = [_][]const u8{ "read", "write", "edit", "bash", "job" };
     for (definitions, names) |definition, name| {
         try testing.expectEqualStrings(name, definition.name);
         try testing.expect(definition.description.len > 0);

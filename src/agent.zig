@@ -3798,8 +3798,8 @@ test "a registered tool is in the request, runs, and its result reaches the UI a
     try harness.run("go");
 
     const listed = harness.request(0).tools;
-    try testing.expectEqual(5, listed.len);
-    try testing.expectEqualStrings("echo", listed[4]);
+    try testing.expectEqual(6, listed.len);
+    try testing.expectEqualStrings("echo", listed[5]);
     try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .tool_call, .tool_start, .tool_result, .text_delta, .agent_end }, try harness.log.tags(arena));
     // The call starts after the reply, with the time it started and its actions.
     const started = harness.log.events.items[4].tool_start;

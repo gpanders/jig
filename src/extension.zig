@@ -3253,14 +3253,14 @@ test "a Lua tool is listed with its schema, gets its arguments as a table and re
         \\jig.tool { name = "quiet", execute = function() end }
     );
     const made = t.builder.registry();
-    try testing.expectEqual(6, made.definitions.len);
-    const greet = made.definitions[4];
+    try testing.expectEqual(7, made.definitions.len);
+    const greet = made.definitions[5];
     try testing.expectEqualStrings("greet", greet.name);
     try testing.expectEqualStrings("Greets.", greet.description);
     const schema = try std.json.parseFromSliceLeaky(std.json.Value, t.dir.arena(), greet.parameters_json, .{});
     try testing.expectEqualStrings("string", schema.object.get("properties").?.object.get("who").?.object.get("type").?.string);
     try testing.expectEqualStrings("who", schema.object.get("required").?.array.items[0].string);
-    try testing.expectEqualStrings("{\"type\":\"object\",\"properties\":{}}", made.definitions[5].parameters_json);
+    try testing.expectEqualStrings("{\"type\":\"object\",\"properties\":{}}", made.definitions[6].parameters_json);
 
     const result = t.call("greet", "{\"who\":\"you\",\"list\":[1,2,3]}");
     try testing.expect(!result.is_error);
@@ -3350,7 +3350,7 @@ test "a wrong argument to a jig function is an error that names the function and
     }
     try t.load("jig.on('nope', function() end)");
     try testing.expect(std.mem.indexOf(u8, t.lastNotice(), "invalid option 'nope'") != null);
-    try testing.expectEqual(4, t.builder.registry().tools.len);
+    try testing.expectEqual(5, t.builder.registry().tools.len);
 }
 
 test "a tool that never ends stops soon after the interrupt, and the next call works" {
@@ -3439,7 +3439,7 @@ test "a Lua tool that replaces read runs in its stead, and its own name in ctx.t
         \\end }
     );
     const made = t.builder.registry();
-    try testing.expectEqual(4, made.tools.len);
+    try testing.expectEqual(5, made.tools.len);
     try testing.expectEqualStrings("read", made.definitions[0].name);
 
     const result = t.call("read", try std.fmt.allocPrint(t.dir.arena(), "{{\"path\":\"{s}\"}}", .{path}));
@@ -4690,7 +4690,6 @@ test "the examples load, and their tools and hooks do what they show" {
     try testing.expectEqualStrings("List files", try tools.content.plain(arena, described.summary));
     try testing.expectEqualStrings("$ ls", try tools.content.plain(arena, described.expanded));
     try testing.expectEqualStrings("ls", try tools.content.plain(arena, (try made.renderCall(arena, .{}, "bash", "{\"command\":\"ls\"}")).?.summary));
-    try testing.expectEqualStrings("output of job 3", try tools.content.plain(arena, (try made.renderCall(arena, .{}, "bash", "{\"action\":\"output\",\"job\":3}")).?.summary));
     try testing.expectEqual(2, made.find("bash").?.actions.len);
 
     // A hook that refuses a call and says why.
@@ -5716,8 +5715,8 @@ test "in a run, a Lua tool is in the request, its result reaches the model, and 
 
     const first = script.requests.items[0];
     try testing.expectEqualStrings("system (lua)", first.system);
-    try testing.expectEqual(5, first.tools.len);
-    try testing.expectEqualStrings("add", first.tools[4]);
+    try testing.expectEqual(6, first.tools.len);
+    try testing.expectEqualStrings("add", first.tools[5]);
     const second = script.requests.items[1];
     try testing.expectEqualStrings("5", second.messages[2].tool_result.text);
 

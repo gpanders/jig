@@ -155,7 +155,11 @@ test "the built-in tools have their guidelines, one bullet each" {
         \\- Use bash for commands. Commands run in cwd (default: session working directory).
         \\- Bash commands are killed when their timeout expires (default: 120 seconds).
         \\- Filter bash command output with tools like grep, head, tail, or sed to only keep relevant output in context.
-        \\- Run long bash commands with `background=true`, and check on it with `action=output`. An event arrives when a job ends.
+        \\- Run long bash commands with `background=true`, and check on them with job. An event arrives when a job ends.
+        \\
+        \\## job
+        \\
+        \\- Use job to read what a background command wrote since the last time, or to stop it.
         \\
         \\Working directory: /work
     , text);
