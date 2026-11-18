@@ -214,6 +214,8 @@ pub const Tui = struct {
     ctx: vxfw.EventContext,
     /// True when an event changed what the next frame shows.
     dirty: bool = true,
+    /// True between the start and the end of a replay, which draws no frames.
+    replaying: bool = false,
     /// Terminal columns, from the last resize.
     width: u16 = 0,
     session: ?protocol.core.Session = null,
@@ -431,13 +433,18 @@ pub const Tui = struct {
                 }
             }
 
-            if (!self.dirty) {
+            if (!self.wantsFrame()) {
                 continue;
             }
 
             try self.draw(self.vx.window());
             try self.vx.render(self.tty.writer());
         }
+    }
+
+    /// Whether the next frame shows something new. A replay shows only its end.
+    pub fn wantsFrame(self: *const Tui) bool {
+        return self.dirty and !self.replaying;
     }
 
     /// Applies one event. Returns false when the user quits or the core ended;
@@ -500,6 +507,7 @@ pub const Tui = struct {
                     try self.restore(returned.text);
                 },
                 .replay_start => {
+                    self.replaying = true;
                     // The cache and the last frame point into the items.
                     self.view.last = null;
                     self.view.cache.deinit();
@@ -510,6 +518,7 @@ pub const Tui = struct {
                     self.view.working = false;
                 },
                 .replay_end => {
+                    self.replaying = false;
                     if (self.ended_notice) |text| {
                         self.ended_notice = null;
                         self.transcript.items.append(self.gpa, .{ .notice = .{ .kind = .err, .text = text } }) catch |err| {
@@ -554,6 +563,7 @@ pub const Tui = struct {
                 => self.transcript.apply(update),
             },
             .core_ended => |output| {
+                self.replaying = false;
                 if (self.end_reason) |old| self.gpa.free(old);
                 self.end_reason = output;
                 self.outcome = if (self.core_answered) .core_ended else .core_failed;
@@ -2121,6 +2131,17 @@ test "when the core ends, a notice shows its last output, the waiting prompts go
     try testing.expectEqualStrings("one\n\ntwo\n\ndraft", tui.editor.slice());
 }
 
+test "a core that ends during a replay draws again" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+
+    try harness.apply(.replay_start);
+    try testing.expect(!try harness.tui.handle(.{ .core_ended = try dupe("") }));
+
+    try testing.expect(harness.tui.wantsFrame());
+}
+
 test "a core that ends without output is reported without a colon" {
     var harness: Harness = undefined;
     try harness.init();
@@ -2226,7 +2247,11 @@ test "a replay takes the place of the transcript and shows each prompt" {
     try harness.apply(.{ .user_message = try dupe("go") });
     try harness.apply(.{ .text_delta = try dupe("done") });
     try harness.apply(.{ .user_message = try dupe("more") });
+    try testing.expect(!tui.wantsFrame());
+    try harness.key(vaxis.Key.down);
+    try testing.expect(!tui.wantsFrame());
     try harness.apply(.replay_end);
+    try testing.expect(tui.wantsFrame());
 
     const items = tui.transcript.items.items;
     try testing.expectEqual(3, items.len);
