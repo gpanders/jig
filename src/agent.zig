@@ -36,10 +36,11 @@ const tools_wait: std.Io.Duration = .fromSeconds(30);
 pub const Agent = struct {
     // Three tasks run the agent, and none of them holds a lock. The owner holds
     // the attached UI and the queued prompts, and only it sends to the UI. The
-    // runner runs one prompt at a time and sends through the owner. The
-    // forwarder moves requests from the inbox to the owner, so the runner's
-    // messages cannot take the room that requests need. The UI never waits on
-    // the agent, so the waits cannot form a cycle.
+    // runner runs one prompt at a time, sends through the owner and waits for
+    // it to hand over the queued prompts. The forwarder moves requests from the
+    // inbox to the owner, so the runner's messages cannot take the room that
+    // requests need. Neither the owner nor the UI waits on the agent's other
+    // tasks, so the waits cannot form a cycle.
     gpa: std.mem.Allocator,
     io: std.Io,
     environ: std.process.Environ,
@@ -139,6 +140,8 @@ pub const Agent = struct {
         stop,
         /// Something happened that the model should hear. The owner owns it.
         wake: provider.Event,
+        /// The runner asks for the prompts that wait, and waits for the answer.
+        take: *Take,
         /// `choose` changed the selection.
         chosen,
         /// The key bindings changed.
@@ -161,6 +164,22 @@ pub const Agent = struct {
     };
 
     pub const OverlayHandler = overlays.Handler;
+
+    /// Prompts of the user, in order.
+    const Prompts = struct {
+        buffer: [max_queued][]const u8 = undefined,
+        len: usize = 0,
+
+        fn items(self: *const Prompts) []const []const u8 {
+            return self.buffer[0..self.len];
+        }
+    };
+
+    /// The owner gives the taker the prompts and then sets `done`.
+    const Take = struct {
+        prompts: Prompts = .{},
+        done: std.Io.Event = .unset,
+    };
 
     /// Whether a catalog of models downloads that no copy stands in for.
     pub const CatalogState = union(enum) {
@@ -431,6 +450,7 @@ pub const Agent = struct {
             self.reported = self.reportOf(file);
             if (self.reported) |report| self.conversation.context_tokens = report.context_tokens;
         }
+        self.conversation.steered = true;
         self.helper_task = try self.io.concurrent(helperMain, .{self});
         self.runner_task = try self.io.concurrent(runnerMain, .{self});
         self.owner_task = try self.io.concurrent(Owner.main, .{self});
@@ -461,8 +481,9 @@ pub const Agent = struct {
     /// What the runner runs: a prompt of the user, events, or both; or a
     /// compaction.
     const Input = struct {
-        prompt: ?[]const u8,
-        /// Before the prompt. The runner owns them and the slice.
+        /// The runner owns them.
+        prompts: Prompts = .{},
+        /// Before the prompts. The runner owns them and the slice.
         events: []const provider.Event = &.{},
         /// What the user asks of a compaction, which runs instead of a
         /// prompt. The runner owns it.
@@ -582,8 +603,9 @@ pub const Agent = struct {
             self.forwarder_task = null;
         }
         // The owner takes what the runner and the helper send until both are done.
-        if (self.owner_task != null) self.events.putOneUncancelable(self.io, .stop) catch unreachable;
-        self.prompts.close(self.io);
+        if (self.owner_task != null) {
+            self.events.putOneUncancelable(self.io, .stop) catch unreachable;
+        } else self.prompts.close(self.io);
         if (self.runner_task) |*task| {
             task.await(self.io);
             self.runner_task = null;
@@ -610,7 +632,7 @@ pub const Agent = struct {
             .trigger => |name| self.gpa.free(name),
             .overlay_open => |open| open.overlay.deinit(self.gpa),
             .overlay_update => |overlay| overlay.deinit(self.gpa),
-            .done, .stop, .end, .chosen, .rebound, .tick, .overlay_close, .catalog, .models, .compacting => {},
+            .done, .stop, .end, .chosen, .rebound, .tick, .overlay_close, .catalog, .models, .compacting, .take => {},
         };
         self.work.deinit(self.gpa);
         self.bindings.changed = null;
@@ -898,11 +920,11 @@ pub const Agent = struct {
         for (input.events, 0..) |event, index| {
             run.hear(event) catch |err| {
                 for (input.events[index + 1 ..]) |rest| rest.deinit(self.gpa);
-                if (input.prompt) |prompt| self.gpa.free(prompt);
+                for (input.prompts.items()) |prompt| self.gpa.free(prompt);
                 return err;
             };
         }
-        if (input.prompt) |prompt| try run.addPrompt(prompt);
+        try run.addPrompts(input.prompts.items());
         try run.loop();
     }
 
@@ -1036,6 +1058,8 @@ const Run = struct {
     /// The files whose contents the model of the run knows. Only the calls of
     /// the run change it, one at a time.
     known: tools.Known,
+    /// Whether the prompts that the user submits during the run join it.
+    steered: bool = false,
 
     fn deinit(self: *Run) void {
         const gpa = self.agent.gpa;
@@ -1082,6 +1106,26 @@ const Run = struct {
             return err;
         };
         if (self.journal) |journal| self.keep(journal.user(prompt));
+    }
+
+    /// Adds prompts of the user in order and takes ownership of them.
+    fn addPrompts(self: *Run, prompts: []const []const u8) !void {
+        for (prompts, 0..) |prompt, index| {
+            self.addPrompt(prompt) catch |err| {
+                for (prompts[index + 1 ..]) |rest| self.agent.gpa.free(rest);
+                return err;
+            };
+        }
+    }
+
+    /// Takes in the prompts that the user submitted during the run.
+    fn takePrompts(self: *Run) !void {
+        if (!self.steered) return;
+        const agent = self.agent;
+        var take: Agent.Take = .{};
+        agent.events.putOneUncancelable(agent.io, .{ .take = &take }) catch unreachable;
+        take.done.waitUncancelable(agent.io);
+        try self.addPrompts(take.prompts.items());
     }
 
     /// Takes in the events that came during the run. Returns how many. Only
@@ -1169,6 +1213,7 @@ const Run = struct {
             }
             // The first prompt waits for the tools of servers that still connect.
             agent.registry.settle(&agent.abort, tools_wait);
+            try self.takePrompts();
             var stream: Stream = .{ .run = self, .model = now.name, .arena = .init(gpa) };
             defer stream.deinit();
             var diagnostics: provider.Diagnostics = .{};
@@ -1714,6 +1759,11 @@ const Owner = struct {
                 .stop => self.stop(),
                 .end => break,
                 .wake => |event| self.wake(event),
+                .take => |take| {
+                    // After an interrupt, the prompts go back to the user.
+                    if (!agent.abort.isSet()) take.prompts = self.takeQueued();
+                    take.done.set(agent.io);
+                },
                 .chosen => {
                     const selected = self.selection();
                     self.agent.wanted_level = selected.wanted;
@@ -2357,12 +2407,12 @@ const Owner = struct {
         self.held.append(gpa, event) catch return event.deinit(gpa);
         if (!self.running and !self.waiting_for_user and !self.selection().isNone()) {
             self.send(.agent_start);
-            self.startRun(null);
+            self.startRun(.{});
         }
     }
 
-    /// Gives the runner `prompt` with the events that wait.
-    fn startRun(self: *Owner, prompt: ?[]const u8) void {
+    /// Gives the runner `prompts` with the events that wait.
+    fn startRun(self: *Owner, prompts: Agent.Prompts) void {
         const gpa = self.agent.gpa;
         const events = self.held.toOwnedSlice(gpa) catch blk: {
             for (self.held.items) |event| event.deinit(gpa);
@@ -2370,8 +2420,8 @@ const Owner = struct {
             break :blk &.{};
         };
         self.agent.abort.reset();
-        // The queue is empty while no prompt runs, and it closes only after the owner returns.
-        self.agent.prompts.putOneUncancelable(self.agent.io, .{ .prompt = prompt, .events = events }) catch unreachable;
+        // The queue is empty while no prompt runs, and only the owner closes it, when it stops.
+        self.agent.prompts.putOneUncancelable(self.agent.io, .{ .prompts = prompts, .events = events }) catch unreachable;
         self.running = true;
         self.publish();
         self.showActivity();
@@ -2387,7 +2437,7 @@ const Owner = struct {
         const extra = agent.gpa.dupe(u8, args.instructions) catch return false;
         agent.abort.reset();
         self.send(.agent_start);
-        agent.prompts.putOneUncancelable(agent.io, .{ .prompt = null, .compact = extra }) catch unreachable;
+        agent.prompts.putOneUncancelable(agent.io, .{ .compact = extra }) catch unreachable;
         self.running = true;
         self.publish();
         self.showActivity();
@@ -2400,21 +2450,24 @@ const Owner = struct {
             return self.fail(id, .no_model);
         }
         self.waiting_for_user = false;
-        if (!self.running) {
-            self.answer(id, .submit);
-            self.send(.agent_start);
-            return self.startPrompt(prompt);
-        }
         self.queued.appendBounded(prompt) catch {
             self.agent.gpa.free(prompt);
             return self.fail(id, .refused);
         };
         self.answer(id, .submit);
+        if (!self.running) {
+            self.send(.agent_start);
+            self.startRun(self.takeQueued());
+        }
     }
 
-    fn startPrompt(self: *Owner, prompt: []const u8) void {
-        self.send(.prompt_start);
-        self.startRun(prompt);
+    /// Takes every queued prompt off the queue, and tells the UI that each starts.
+    fn takeQueued(self: *Owner) Agent.Prompts {
+        var taken: Agent.Prompts = .{ .len = self.queued.items.len };
+        @memcpy(taken.buffer[0..taken.len], self.queued.items);
+        self.queued.clearRetainingCapacity();
+        for (taken.items()) |_| self.send(.prompt_start);
+        return taken;
     }
 
     fn finish(self: *Owner) void {
@@ -2433,10 +2486,10 @@ const Owner = struct {
             for (buffer[0..got]) |event| self.held.append(self.agent.gpa, event) catch event.deinit(self.agent.gpa);
         }
         if (self.queued.items.len > 0) {
-            return self.startPrompt(self.queued.orderedRemove(0));
+            return self.startRun(self.takeQueued());
         }
         if (self.held.items.len > 0 and !self.waiting_for_user and !self.stopping) {
-            return self.startRun(null);
+            return self.startRun(.{});
         }
         self.send(.agent_end);
     }
@@ -2450,6 +2503,7 @@ const Owner = struct {
         self.queued.clearRetainingCapacity();
         self.cancelOverlays();
         agent.abort.set(agent.io);
+        agent.prompts.close(agent.io);
     }
 
     /// Sends the text of every queued prompt back and takes them off the queue.
@@ -4562,8 +4616,10 @@ test "a failed allocation ends the run with the error or keeps the whole reply, 
         defer agent.deinit();
 
         agent.out = log.sink();
-        const prompt = gpa.dupe(u8, "go") catch continue;
-        agent.runInner(.{ .prompt = prompt }) catch |err| {
+        var input: Agent.Input = .{};
+        input.prompts.buffer[0] = gpa.dupe(u8, "go") catch continue;
+        input.prompts.len = 1;
+        agent.runInner(input) catch |err| {
             try testing.expectEqual(error.OutOfMemory, err);
             continue;
         };
@@ -5508,7 +5564,7 @@ test "an interrupted request and a failed request still report their usage" {
     try testing.expectEqual(provider.Usage{ .input = 70, .output = 7 }, reports[1].session);
 }
 
-test "a prompt queued during a run is answered and runs next in the same busy period" {
+test "prompts queued during the last reply of a run start one run together in the same busy period" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -5522,16 +5578,117 @@ test "a prompt queued during a run is answered and runs next in the same busy pe
     try harness.submit("first");
     try harness.log.waitFor(.text_delta, 1);
     try harness.submit("second");
+    try harness.submit("third");
     harness.script.release();
     try harness.log.waitFor(.agent_end, 1);
 
-    try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .text_delta, .response, .prompt_start, .text_delta, .agent_end }, try harness.log.tags(arena));
+    try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .text_delta, .response, .response, .prompt_start, .prompt_start, .text_delta, .agent_end }, try harness.log.tags(arena));
     try testing.expectEqual(protocol.core.Response{ .id = 2, .outcome = .{ .result = .submit } }, harness.log.events.items[4].response);
+    try testing.expectEqual(2, harness.script.requests.items.len);
     try expectMessages(&.{
         .{ .user = "first" },
         .{ .assistant = .{ .text = "one", .tool_calls = &.{} } },
         .{ .user = "second" },
+        .{ .user = "third" },
     }, harness.request(1).messages);
+}
+
+/// A tool that holds its call until `go` is set.
+const Blocker = struct {
+    entered: std.Io.Event = .unset,
+    go: std.Io.Event = .unset,
+
+    fn execute(tool: *const tools.Tool, _: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
+        const self: *Blocker = @ptrCast(@alignCast(tool.ctx.?));
+        self.entered.set(testing.io);
+        self.go.waitUncancelable(testing.io);
+        return tools.plainResult(arena, "blocked", false);
+    }
+
+    fn registry(self: *Blocker, arena: std.mem.Allocator) !Registry {
+        var builder: Registry.Builder = try .init(arena);
+        try builder.register(.{ .name = "block", .description = "Blocks.", .parameters_json = "{\"type\":\"object\"}", .ctx = self, .execute = execute });
+        return builder.registry();
+    }
+};
+
+test "prompts submitted during a call join the next request of the same run, in order" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var journal: sessions.Journal = undefined;
+    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    defer journal.close();
+    var blocker: Blocker = .{};
+    const registry = try blocker.registry(arena);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.journal = &journal;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{toolCall("call-1", "block", "{}")}, .finish = .tool_calls },
+        .{ .text = &.{"steered"} },
+    }, options);
+    defer harness.deinit();
+    defer blocker.go.set(testing.io);
+
+    try harness.submit("go");
+    try blocker.entered.waitTimeout(testing.io, within);
+    try harness.submit("left");
+    try harness.submit("right");
+    blocker.go.set(testing.io);
+    try harness.log.waitFor(.agent_end, 1);
+
+    try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .tool_call, .tool_start, .response, .response, .tool_result, .prompt_start, .prompt_start, .text_delta, .agent_end }, try harness.log.tags(arena));
+    try testing.expectEqual(2, harness.script.requests.items.len);
+    const sent = harness.request(1).messages;
+    try testing.expectEqual(5, sent.len);
+    try testing.expectEqualStrings("blocked", sent[2].tool_result.text);
+    try testing.expectEqualStrings("left", sent[3].user);
+    try testing.expectEqualStrings("right", sent[4].user);
+
+    harness.agent.stop();
+    const text = try tmp.dir.readFileAlloc(testing.io, session_id ++ ".jsonl", arena, .limited(1 << 20));
+    const file = try sessions.read(arena, text, (&test_model)[0..1]);
+    try testing.expectEqual(7, file.path.len);
+    try testing.expectEqualStrings("go", file.path[0].user.text);
+    try testing.expect(file.path[1] == .selection);
+    try testing.expect(file.path[3] == .tool_result);
+    try testing.expectEqualStrings("left", file.path[4].user.text);
+    try testing.expectEqualStrings("right", file.path[5].user.text);
+    try testing.expectEqualStrings("steered", file.path[6].assistant.text);
+}
+
+test "an interrupt during a call returns the prompts that wait for its next request" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var blocker: Blocker = .{};
+    const registry = try blocker.registry(arena);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{.{ .calls = &.{toolCall("call-1", "block", "{}")}, .finish = .tool_calls }}, options);
+    defer harness.deinit();
+    defer blocker.go.set(testing.io);
+
+    try harness.submit("go");
+    try blocker.entered.waitTimeout(testing.io, within);
+    try harness.submit("left");
+    try harness.submit("right");
+    try harness.interrupt();
+    blocker.go.set(testing.io);
+    try harness.log.waitFor(.agent_end, 1);
+
+    try testing.expectEqual(1, harness.log.count(.prompt_start));
+    try testing.expectEqual(1, harness.script.requests.items.len);
+    const returned = for (harness.log.events.items) |event| {
+        if (event == .prompts_returned) break event.prompts_returned;
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqual(2, returned.count);
+    try testing.expectEqualStrings("left\n\nright", returned.text);
 }
 
 test "a full queue refuses a prompt" {

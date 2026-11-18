@@ -54,4 +54,4 @@ Sessions are kept in `~/.local/state/jig/sessions`. If jig stops in the middle o
 
 With `--no-session`, a restart loses the conversation. When the core stops by itself, jig starts a new one that goes on from the session file.
 
-A prompt you send during a run waits until the run ends. To change the keys, see [Keys and actions](keys.md).
+A prompt you send during a run waits in a queue. The model gets it with the results of its tool calls, or, when its reply has none, the prompt starts the next run. Esc stops the run and puts the waiting prompts back in the editor. To change the keys, see [Keys and actions](keys.md).
