@@ -1215,7 +1215,6 @@ test {
     _ = @import("skills.zig");
     _ = @import("view/markdown.zig");
     _ = @import("tui.zig");
-    _ = @import("view/block.zig");
     _ = @import("view/row.zig");
     _ = @import("view/overlay.zig");
     _ = @import("view/prompt.zig");
@@ -1664,13 +1663,13 @@ test "the tools prompt shows every tool call as done and then the answer" {
     try ui.draw(screen.win);
 
     const expected = [_]struct { prefix: []const u8, suffix: []const u8 = "", user: bool = false }{
-        .{ .prefix = " tools ", .user = true },
-        .{ .prefix = "running the tools " },
+        .{ .prefix = "\u{25cf} tools ", .user = true },
+        .{ .prefix = "\u{25cf} running the tools " },
         .{ .prefix = "\u{2713} write  ", .suffix = "2 bytes" },
         .{ .prefix = "\u{2713} read  ", .suffix = "1 line" },
         .{ .prefix = "\u{2713} edit  ", .suffix = "1 edit" },
         .{ .prefix = "\u{2713} bash  cat fake.txt ", .suffix = "s" },
-        .{ .prefix = "done " },
+        .{ .prefix = "\u{25cf} done " },
     };
     var found: usize = 0;
     var line: u16 = 0;
@@ -1682,7 +1681,8 @@ test "the tools prompt shows every tool call as done and then the answer" {
         }
         try testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, row, " "), want.suffix));
         if (want.user) {
-            try testing.expectEqual(vaxis.Color{ .index = 8 }, screen.style(0, line).bg);
+            try testing.expect(screen.style(2, line).bold);
+            try testing.expectEqual(vaxis.Color.default, screen.style(0, line).bg);
         }
         found += 1;
     }

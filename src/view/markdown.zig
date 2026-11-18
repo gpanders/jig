@@ -53,8 +53,8 @@ fn blockWidget(arena: Allocator, block: Block, ctx: Context) Allocator.Error!vxf
         .code => |code| {
             const text = std.mem.trimEnd(u8, code.text, "\n");
             const body = try view_tool.text(arena, try arena.dupe(vaxis.Segment, &.{.{ .text = if (text.len == 0) " " else text, .style = merge(ctx.base, theme.code_block) }}), .{}, true);
-            const indented = try arena.create(view_tool.Prefixed);
-            indented.* = .{ .prefix = "  ", .child = body };
+            const indented = try arena.create(vxfw.Padding);
+            indented.* = .{ .child = body, .padding = .{ .left = 2 } };
             if (code.info.len == 0) return indented.widget();
             const label = try view_tool.text(arena, try arena.dupe(vaxis.Segment, &.{.{ .text = code.info, .style = theme.decoration }}), .{}, false);
             const both = try arena.create(view_tool.Column);
@@ -81,10 +81,7 @@ fn blockWidget(arena: Allocator, block: Block, ctx: Context) Allocator.Error!vxf
                     bullets[ctx.depth % bullets.len];
                 const content = if (item.len == 0) try blank(arena) else try column(arena, item, inner, !list.tight);
                 const prefixed = try arena.create(view_tool.Prefixed);
-                const width = std.unicode.utf8CountCodepoints(marker) catch marker.len;
-                const rest = try arena.alloc(u8, width);
-                @memset(rest, ' ');
-                prefixed.* = .{ .prefix = marker, .rest = rest, .style = theme.decoration, .child = content };
+                prefixed.* = .{ .prefix = marker, .repeat = false, .style = theme.decoration, .child = content };
                 try items.append(arena, prefixed.widget());
             }
             const out = try arena.create(view_tool.Column);

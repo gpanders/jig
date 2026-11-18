@@ -6,7 +6,6 @@ const vaxis = @import("vaxis");
 
 const vxfw = vaxis.vxfw;
 
-const block = @import("block.zig");
 const transcripts = @import("../transcript.zig");
 const view_tool = @import("tool.zig");
 const view_markdown = @import("markdown.zig");
@@ -38,7 +37,13 @@ pub const Builder = struct {
         const items = self.transcript.items.items;
         // Tool calls in a row stay together.
         const both_tools = index > 0 and items[index] == .tool and items[index - 1] == .tool;
-        item.* = .{ .transcript = self.transcript, .index = index, .separator = index > 0 and !both_tools, .cache = self.cache, .now_ms = self.now_ms };
+        item.* = .{
+            .transcript = self.transcript,
+            .index = index,
+            .separator = index > 0 and !both_tools,
+            .cache = self.cache,
+            .now_ms = self.now_ms,
+        };
         return item.widget();
     }
 };
@@ -72,7 +77,13 @@ pub const Cache = struct {
         /// How many whole seconds a running call has run.
         seconds: ?i64 = null,
 
-        fn of(item: transcripts.Transcript.Item, show_thinking: bool, width: u16, width_method: vaxis.gwidth.Method, now_ms: i64) Key {
+        fn of(
+            item: transcripts.Transcript.Item,
+            show_thinking: bool,
+            width: u16,
+            width_method: vaxis.gwidth.Method,
+            now_ms: i64,
+        ) Key {
             var key: Key = .{ .width = width, .width_method = width_method };
             switch (item) {
                 .user => |text| key.texts[0] = text,
@@ -88,7 +99,9 @@ pub const Cache = struct {
                     key.open = tool.open;
                     key.state = tool.state;
                     if (tool.state == .running) {
-                        if (tool.started_ms) |started| key.seconds = @divFloor(now_ms - started, std.time.ms_per_s);
+                        if (tool.started_ms) |started| {
+                            key.seconds = @divFloor(now_ms - started, std.time.ms_per_s);
+                        }
                     }
                 },
             }
@@ -124,8 +137,19 @@ pub const Cache = struct {
         }
     }
 
-    fn draw(self: *Cache, item: *const Item, ctx: vxfw.DrawContext, width: u16) std.mem.Allocator.Error!vxfw.Surface {
-        const key: Key = .of(item.item(), item.transcript.show_thinking, width, self.width_method, item.now_ms);
+    fn draw(
+        self: *Cache,
+        item: *const Item,
+        ctx: vxfw.DrawContext,
+        width: u16,
+    ) std.mem.Allocator.Error!vxfw.Surface {
+        const key: Key = .of(
+            item.item(),
+            item.transcript.show_thinking,
+            width,
+            self.width_method,
+            item.now_ms,
+        );
         const entry = for (self.entries.items) |*entry| {
             if (entry.index != item.index) {
                 continue;
@@ -137,7 +161,14 @@ pub const Cache = struct {
             _ = entry.arena.reset(.retain_capacity);
             break entry;
         } else blk: {
-            try self.entries.append(self.gpa, .{ .index = item.index, .key = null, .arena = .init(self.gpa), .surface = undefined, .used = false, .parse = .init(self.gpa) });
+            try self.entries.append(self.gpa, .{
+                .index = item.index,
+                .key = null,
+                .arena = .init(self.gpa),
+                .surface = undefined,
+                .used = false,
+                .parse = .init(self.gpa),
+            });
             break :blk &self.entries.items[self.entries.items.len - 1];
         };
         entry.key = null;
@@ -178,7 +209,11 @@ const Item = struct {
         };
     }
 
-    fn typeErasedEventHandler(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
+    fn typeErasedEventHandler(
+        ptr: *anyopaque,
+        ctx: *vxfw.EventContext,
+        event: vxfw.Event,
+    ) anyerror!void {
         const self: *Item = @ptrCast(@alignCast(ptr));
         switch (event) {
             .mouse => |mouse| {
@@ -194,7 +229,10 @@ const Item = struct {
         }
     }
 
-    fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+    fn typeErasedDrawFn(
+        ptr: *anyopaque,
+        ctx: vxfw.DrawContext,
+    ) std.mem.Allocator.Error!vxfw.Surface {
         const self: *const Item = @ptrCast(@alignCast(ptr));
         return self.draw(ctx);
     }
@@ -207,8 +245,18 @@ const Item = struct {
         return self.layout(ctx, width);
     }
 
-    fn layout(self: *const Item, ctx: vxfw.DrawContext, width: u16) std.mem.Allocator.Error!vxfw.Surface {
-        const content = try contentWidget(&self.transcript.items.items[self.index], self.transcript.show_thinking, ctx.arena, self.parse, self.now_ms) orelse return vxfw.Surface.empty(self.widget());
+    fn layout(
+        self: *const Item,
+        ctx: vxfw.DrawContext,
+        width: u16,
+    ) std.mem.Allocator.Error!vxfw.Surface {
+        const content = try contentWidget(
+            &self.transcript.items.items[self.index],
+            self.transcript.show_thinking,
+            ctx.arena,
+            self.parse,
+            self.now_ms,
+        ) orelse return vxfw.Surface.empty(self.widget());
         const surface = try content.draw(ctx.withConstraints(
             .{ .width = width, .height = 0 },
             .{ .width = width, .height = null },
@@ -228,17 +276,30 @@ const Item = struct {
 
 /// The widget of an item. It points into the item, so it is drawn while
 /// the transcript does not change.
-fn contentWidget(item: *const transcripts.Transcript.Item, show_thinking: bool, arena: std.mem.Allocator, parse: ?*view_markdown.Parse, now_ms: i64) std.mem.Allocator.Error!?vxfw.Widget {
+fn contentWidget(
+    item: *const transcripts.Transcript.Item,
+    show_thinking: bool,
+    arena: std.mem.Allocator,
+    parse: ?*view_markdown.Parse,
+    now_ms: i64,
+) std.mem.Allocator.Error!?vxfw.Widget {
     switch (item.*) {
-        .user => |text| {
-            const padded = try arena.create(block.Block);
-            padded.* = .{ .style = theme.user, .child = try textWidget(arena, text, theme.user, true) };
-            return padded.widget();
-        },
-        .assistant => |text| return try markdownWidget(arena, text.items, parse, .{}),
+        .user => |text| return try markWidget(
+            arena,
+            theme.user_mark,
+            try textWidget(arena, text, theme.user, true),
+        ),
+        .assistant => |text| return try markWidget(
+            arena,
+            theme.assistant_mark,
+            try markdownWidget(arena, text.items, parse, .{}),
+        ),
         .thinking => |text| {
-            if (!show_thinking) return try textWidget(arena, "Thinking...", theme.thinking, true);
-            return try markdownWidget(arena, text.items, parse, theme.thinking);
+            const body = if (show_thinking)
+                try markdownWidget(arena, text.items, parse, theme.thinking)
+            else
+                try textWidget(arena, "Thinking...", theme.thinking, true);
+            return try indentWidget(arena, body);
         },
         .notice => |notice| {
             const style: vaxis.Style = switch (notice.kind) {
@@ -246,7 +307,10 @@ fn contentWidget(item: *const transcripts.Transcript.Item, show_thinking: bool, 
                 .interrupted => theme.notice_interrupted,
                 .info => theme.notice_info,
             };
-            return try textWidget(arena, std.mem.sliceTo(notice.text, '\n'), style, false);
+            return try indentWidget(
+                arena,
+                try textWidget(arena, std.mem.sliceTo(notice.text, '\n'), style, false),
+            );
         },
         .tool => |*tool| return try view_tool.widget(arena, tool, theme, now_ms),
         .event => |event| {
@@ -261,12 +325,41 @@ fn contentWidget(item: *const transcripts.Transcript.Item, show_thinking: bool, 
     }
 }
 
-fn markdownWidget(arena: std.mem.Allocator, text: []const u8, parse: ?*view_markdown.Parse, base: vaxis.Style) std.mem.Allocator.Error!vxfw.Widget {
-    const blocks = if (parse) |kept| try kept.blocks(arena, text) else try markdown.parse(arena, text);
+fn markWidget(
+    arena: std.mem.Allocator,
+    style: vaxis.Style,
+    child: vxfw.Widget,
+) std.mem.Allocator.Error!vxfw.Widget {
+    const marked = try arena.create(view_tool.Prefixed);
+    marked.* = .{ .prefix = "\u{25cf} ", .repeat = false, .style = style, .child = child };
+    return marked.widget();
+}
+
+fn indentWidget(arena: std.mem.Allocator, child: vxfw.Widget) std.mem.Allocator.Error!vxfw.Widget {
+    const padding = try arena.create(vxfw.Padding);
+    padding.* = .{ .child = child, .padding = .{ .left = 2 } };
+    return padding.widget();
+}
+
+fn markdownWidget(
+    arena: std.mem.Allocator,
+    text: []const u8,
+    parse: ?*view_markdown.Parse,
+    base: vaxis.Style,
+) std.mem.Allocator.Error!vxfw.Widget {
+    const blocks = if (parse) |kept|
+        try kept.blocks(arena, text)
+    else
+        try markdown.parse(arena, text);
     return view_markdown.widget(arena, blocks, theme, base);
 }
 
-fn textWidget(arena: std.mem.Allocator, text: []const u8, style: vaxis.Style, softwrap: bool) std.mem.Allocator.Error!vxfw.Widget {
+fn textWidget(
+    arena: std.mem.Allocator,
+    text: []const u8,
+    style: vaxis.Style,
+    softwrap: bool,
+) std.mem.Allocator.Error!vxfw.Widget {
     const segments = try arena.dupe(vaxis.Segment, &.{.{ .text = text, .style = style }});
     return view_tool.text(arena, segments, style, softwrap);
 }
@@ -302,6 +395,40 @@ test "items after the first start with a blank separator row" {
     try testing.expectEqual(@as(u16, 1), first_surface.size.height);
     try testing.expectEqual(@as(u16, 2), second_surface.size.height);
     try testing.expectEqual(@as(i17, 1), second_surface.children[0].origin.row);
+}
+
+test "a prompt is bold behind its mark and a reply behind its own" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var owned = transcripts.Transcript.init(testing.allocator);
+    defer owned.deinit();
+    try owned.items.append(testing.allocator, .{ .user = try testing.allocator.dupe(u8, "hi\nthere") });
+    try owned.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, "pong")) });
+
+    const prompt: Item = .{ .transcript = &owned, .index = 0, .separator = false };
+    const prompt_surface = try prompt.widget().draw(context(arena, 10));
+    try testing.expectEqual(@as(u16, 2), prompt_surface.size.height);
+    try testing.expectEqualStrings("\u{25cf}", cellAt(prompt_surface, 0, 0).?.char.grapheme);
+    try testing.expectEqual(theme.user_mark.fg, cellAt(prompt_surface, 0, 0).?.style.fg);
+    // The mark is at the start of the message only.
+    try testing.expect(cellAt(prompt_surface, 0, 1) == null);
+    try testing.expectEqualStrings("h", cellAt(prompt_surface, 2, 0).?.char.grapheme);
+    try testing.expectEqualStrings("i", cellAt(prompt_surface, 3, 0).?.char.grapheme);
+    try testing.expect(cellAt(prompt_surface, 2, 0).?.style.bold);
+    try testing.expectEqual(vaxis.Color.default, cellAt(prompt_surface, 2, 0).?.style.bg);
+    try testing.expectEqualStrings("t", cellAt(prompt_surface, 2, 1).?.char.grapheme);
+    try testing.expectEqualStrings("e", cellAt(prompt_surface, 6, 1).?.char.grapheme);
+
+    const reply: Item = .{ .transcript = &owned, .index = 1, .separator = true };
+    const reply_surface = try reply.widget().draw(context(arena, 10));
+    // The separator, then the reply behind its dot.
+    try testing.expectEqual(@as(u16, 2), reply_surface.size.height);
+    try testing.expectEqual(theme.assistant_mark.fg, cellAt(reply_surface, 0, 1).?.style.fg);
+    try testing.expectEqualStrings("p", cellAt(reply_surface, 2, 1).?.char.grapheme);
+    try testing.expect(!cellAt(reply_surface, 2, 1).?.style.bold);
 }
 
 test "tool calls in a row have no blank row between them" {
@@ -357,8 +484,8 @@ test "a cached item is laid out again only when it changes" {
     try testing.expectEqual(first.children.ptr, (try reply.widget().draw(context(arena, 10))).children.ptr);
 
     try owned.items.items[0].assistant.appendSlice(testing.allocator, " two");
-    try testing.expectEqualStrings("t", cellAt(try reply.widget().draw(context(arena, 10)), 4, 0).?.char.grapheme);
-    try testing.expectEqualStrings("t", cellAt(try reply.widget().draw(context(arena, 4)), 0, 1).?.char.grapheme);
+    try testing.expectEqualStrings("t", cellAt(try reply.widget().draw(context(arena, 10)), 6, 0).?.char.grapheme);
+    try testing.expectEqualStrings("t", cellAt(try reply.widget().draw(context(arena, 6)), 2, 1).?.char.grapheme);
 
     // Rows: the separator and the call, then the output once open.
     try testing.expectEqual(@as(u16, 2), (try tool.widget().draw(context(arena, 20))).size.height);
@@ -436,7 +563,7 @@ test "hidden thinking is one italic label, and comes back when shown" {
     const hidden = try item.widget().draw(context(arena, 20));
     try testing.expectEqual(@as(u16, 1), hidden.size.height);
     var label: std.ArrayList(u8) = .empty;
-    for (0.."Thinking...".len) |col| {
+    for (2..2 + "Thinking...".len) |col| {
         const cell = cellAt(hidden, @intCast(col), 0).?;
         try testing.expect(cell.style.italic);
         try label.appendSlice(arena, cell.char.grapheme);
@@ -446,7 +573,7 @@ test "hidden thinking is one italic label, and comes back when shown" {
     owned.toggleThinking();
     const shown = try item.widget().draw(context(arena, 20));
     try testing.expectEqual(@as(u16, 2), shown.size.height);
-    try testing.expectEqualStrings("f", cellAt(shown, 0, 0).?.char.grapheme);
+    try testing.expectEqualStrings("f", cellAt(shown, 2, 0).?.char.grapheme);
 }
 
 test "a notice that only informs is dim" {
@@ -461,7 +588,7 @@ test "a notice that only informs is dim" {
         .notice = .{ .kind = .info, .text = try testing.allocator.dupe(u8, "kimi") },
     });
     const item: Item = .{ .transcript = &owned, .index = 0, .separator = false };
-    const cell = cellAt(try item.widget().draw(context(arena, 10)), 0, 0).?;
+    const cell = cellAt(try item.widget().draw(context(arena, 10)), 2, 0).?;
     try testing.expect(cell.style.dim);
     try testing.expectEqual(vaxis.Color.default, cell.style.fg);
 }
@@ -483,9 +610,7 @@ test "a notice stays on one line" {
     const surface = try widget.widget().draw(context(arena, 10));
 
     try testing.expectEqual(@as(u16, 1), surface.size.height);
-    const text = surface.children[0].surface;
-    try testing.expectEqual(@as(u16, 1), text.size.height);
-    try testing.expectEqual(@as(u8, 1), text.readCell(0, 0).style.fg.index);
+    try testing.expectEqual(@as(u8, 1), cellAt(surface, 2, 0).?.style.fg.index);
 }
 
 test "a long reply and an expanded long tool result draw every line" {
@@ -515,7 +640,7 @@ test "a long reply and an expanded long tool result draw every line" {
     reply.* = .{ .transcript = &owned, .index = 0, .separator = false };
     const reply_surface = try reply.widget().draw(context(arena, 300));
     try testing.expectEqual(@as(u16, 1000), reply_surface.size.height);
-    try testing.expectEqualStrings("z", cellAt(reply_surface, 0, 999).?.char.grapheme);
+    try testing.expectEqualStrings("z", cellAt(reply_surface, 2, 999).?.char.grapheme);
 
     const tool = try arena.create(Item);
     tool.* = .{ .transcript = &owned, .index = 1, .separator = false };
@@ -544,7 +669,8 @@ test "a long line without newlines draws every character" {
         reply.* = .{ .transcript = &owned, .index = index, .separator = false };
         const surface = try reply.widget().draw(context(arena, 300));
         var count: usize = 0;
-        for (0..surface.size.height) |row| for (0..300) |col| {
+        // The first two columns are the dot and its space.
+        for (0..surface.size.height) |row| for (2..300) |col| {
             const grapheme = cellAt(surface, @intCast(col), @intCast(row)).?.char.grapheme;
             if (std.mem.eql(u8, grapheme, char)) {
                 count += 1;
@@ -564,7 +690,7 @@ test "lines that cross a chunk boundary stay whole" {
 
     var text: std.ArrayList(u8) = .empty;
     for (0..100) |_| {
-        try text.appendNTimes(arena, 'x', 299);
+        try text.appendNTimes(arena, 'x', 297);
         try text.appendSlice(arena, "  \n");
     }
     var owned = transcripts.Transcript.init(testing.allocator);
@@ -592,5 +718,5 @@ test "an item taller than the row limit is cut at the limit" {
     const prompt = try arena.create(Item);
     prompt.* = .{ .transcript = &owned, .index = 1, .separator = true };
     const surface = try prompt.widget().draw(context(arena, 4));
-    try testing.expectEqual(@as(u16, std.math.maxInt(u16)), surface.size.height);
+    try testing.expectEqual(@as(u16, std.math.maxInt(u16) - 2), surface.size.height);
 }

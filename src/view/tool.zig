@@ -222,12 +222,13 @@ fn fit(ctx: vxfw.DrawContext, text_in: []const u8, columns: usize) []const u8 {
     return text_in[0..end];
 }
 
-/// A child drawn right of a prefix that repeats on each of its rows.
+/// A child drawn right of a prefix, which either repeats on each row or sits
+/// on the first row only.
 pub const Prefixed = struct {
     prefix: []const u8,
     style: vaxis.Style = .{},
-    /// The prefix of every row after the first. Null repeats `prefix`.
-    rest: ?[]const u8 = null,
+    /// Whether the prefix repeats on each row.
+    repeat: bool = true,
     child: vxfw.Widget,
 
     pub fn widget(self: *const Prefixed) vxfw.Widget {
@@ -250,23 +251,29 @@ pub const Prefixed = struct {
         if (height == 0) {
             return vxfw.Surface.empty(self.widget());
         }
-        const gutter = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = @max(columns, 1), .height = height });
-        for (0..height) |row| {
-            const prefix = if (row == 0) self.prefix else self.rest orelse self.prefix;
-            var col: u16 = 0;
-            var iterator = ctx.graphemeIterator(prefix);
-            while (iterator.next()) |grapheme| {
-                if (col >= columns) break;
-                const bytes = grapheme.bytes(prefix);
-                const cell_width: u8 = @intCast(@max(ctx.stringWidth(bytes), 1));
-                gutter.writeCell(col, @intCast(row), .{ .char = .{ .grapheme = bytes, .width = cell_width }, .style = self.style });
-                col += cell_width;
+        const gutter_height: u16 = if (self.repeat) height else 1;
+        const gutter_width = @max(columns, 1);
+        // A surface holds at most 65535 cells, so a tall gutter is drawn in bands.
+        const band_rows: u16 = @max(1, std.math.maxInt(u16) / gutter_width);
+        const bands: usize = std.math.divCeil(u16, gutter_height, band_rows) catch unreachable;
+        const children = try ctx.arena.alloc(vxfw.SubSurface, bands + 1);
+        for (children[0..bands], 0..) |*band, index| {
+            const row: u16 = @intCast(index * band_rows);
+            const gutter = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = gutter_width, .height = @min(band_rows, gutter_height - row) });
+            for (0..gutter.size.height) |offset| {
+                var col: u16 = 0;
+                var iterator = ctx.graphemeIterator(self.prefix);
+                while (iterator.next()) |grapheme| {
+                    if (col >= columns) break;
+                    const bytes = grapheme.bytes(self.prefix);
+                    const cell_width: u8 = @intCast(@max(ctx.stringWidth(bytes), 1));
+                    gutter.writeCell(col, @intCast(offset), .{ .char = .{ .grapheme = bytes, .width = cell_width }, .style = self.style });
+                    col += cell_width;
+                }
             }
+            band.* = .{ .origin = .{ .row = row, .col = 0 }, .surface = gutter };
         }
-        const children = try ctx.arena.dupe(vxfw.SubSurface, &.{
-            .{ .origin = .{ .row = 0, .col = 0 }, .surface = gutter },
-            .{ .origin = .{ .row = 0, .col = columns }, .surface = child },
-        });
+        children[bands] = .{ .origin = .{ .row = 0, .col = columns }, .surface = child };
         return .{ .size = .{ .width = width, .height = height }, .widget = self.widget(), .buffer = &.{}, .children = children };
     }
 };
@@ -278,7 +285,12 @@ const chunk_lines = 32;
 const chunk_bytes = 8 * 1024;
 
 /// The segments as one column of text that fills the width it is given.
-pub fn text(arena: std.mem.Allocator, segments: []const vaxis.Segment, base: vaxis.Style, softwrap: bool) std.mem.Allocator.Error!vxfw.Widget {
+pub fn text(
+    arena: std.mem.Allocator,
+    segments: []const vaxis.Segment,
+    base: vaxis.Style,
+    softwrap: bool,
+) std.mem.Allocator.Error!vxfw.Widget {
     var chunks: std.ArrayList(vxfw.Widget) = .empty;
     var current: std.ArrayList(vaxis.Segment) = .empty;
     var lines: usize = 0;
@@ -561,4 +573,24 @@ test "an empty column draws nothing" {
 
     const column: Column = .{ .children = &.{} };
     try testing.expectEqual(@as(u16, 0), (try column.draw(context(arena))).size.height);
+}
+
+test "a gutter taller than one surface is drawn in bands" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    // Two cells for each of 40_000 rows is more cells than a surface holds.
+    var lines: std.ArrayList(u8) = .empty;
+    for (0..40_000) |_| try lines.appendSlice(arena, "a\n");
+    const body = try text(arena, &.{.{ .text = lines.items }}, .{}, true);
+    const gutter = try arena.create(Prefixed);
+    gutter.* = .{ .prefix = "\u{2502} ", .child = body };
+
+    var ctx = context(arena);
+    ctx.max.width = 10;
+    const surface = try gutter.widget().draw(ctx);
+    try testing.expectEqual(@as(u16, 40_000), surface.size.height);
+    try testing.expectEqualStrings("\u{2502}", cellAt(surface, 0, 39_999).?.char.grapheme);
 }

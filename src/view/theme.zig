@@ -9,8 +9,12 @@ const Role = @import("../ui/content.zig").Role;
 pub const Theme = struct {
     /// The style of each role that content can have.
     roles: std.EnumArray(Role, vaxis.Style),
-    /// A prompt of the user. Its background sets it apart from the rest.
+    /// The text of a prompt of the user.
     user: vaxis.Style,
+    /// The dot that marks a prompt of the user.
+    user_mark: vaxis.Style,
+    /// The dot that marks a reply of the model.
+    assistant_mark: vaxis.Style,
     /// Text that the model wrote while it reasoned.
     thinking: vaxis.Style,
     heading: vaxis.Style,
@@ -56,7 +60,9 @@ pub const default: Theme = .{
         .warning = .{ .fg = color(3) },
         .err = .{ .fg = color(1) },
     }),
-    .user = .{ .bg = color(8) },
+    .user = .{ .bold = true },
+    .user_mark = .{ .fg = color(3) },
+    .assistant_mark = .{ .fg = color(4) },
     .thinking = .{ .dim = true, .italic = true },
     .heading = .{ .bold = true, .fg = color(4) },
     .code = .{ .fg = color(6) },

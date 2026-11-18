@@ -1946,7 +1946,9 @@ test "a prompt submitted during a run waits dim below the transcript and then ru
     var line: u16 = 0;
     while (!std.mem.startsWith(u8, try screen.row(line, arena_state.allocator()), "second")) line += 1;
     try testing.expect(screen.style(0, line).dim);
-    try testing.expectEqualStrings("one", std.mem.trimEnd(u8, try screen.row(line - 1, arena_state.allocator()), " "));
+    var reply: u16 = 0;
+    while (!std.mem.startsWith(u8, try screen.row(reply, arena_state.allocator()), "\u{25cf} one")) reply += 1;
+    try testing.expect(reply < line);
 
     try harness.apply(.prompt_start);
     try harness.apply(.{ .text_delta = try dupe("two") });
@@ -2430,18 +2432,18 @@ test "the wheel scrolls the transcript" {
     var screen: Fixture = undefined;
     try screen.init(12, 40);
     defer screen.deinit();
-    // The transcript shows eight rows above the prompt.
+    // The transcript shows seven rows above the padding and the prompt.
     try tui.draw(screen.win);
-    try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "8 "));
+    try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "  9 "));
 
     try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 1, .button = .wheel_up, .mods = .{}, .type = .press } }));
     try testing.expect(tui.dirty);
     try tui.draw(screen.win);
-    try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "5 "));
+    try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "  6 "));
 
     try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 1, .button = .wheel_down, .mods = .{}, .type = .press } }));
     try tui.draw(screen.win);
-    try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "8 "));
+    try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "  9 "));
 }
 
 test "while a call offers an action, its key presses it, and otherwise the key goes to the editor" {
