@@ -125,9 +125,15 @@ fn resolveOne(io: Io, arena: Allocator, options: Options, provider: []const u8, 
     };
     if (source.env) |name| {
         if (options.env.get(name)) |value| if (value.len > 0) return .{ .provider = provider, .token = value };
-        return problem(arena, provider, "{s} is not set; set it or run `jig auth login {s}`", .{ name, provider });
+        return absent(arena, provider, "{s} is not set; set it or run `jig auth login {s}`", .{ name, provider });
     }
-    return problem(arena, provider, "it has no credential; run `jig auth login {s}`", .{provider});
+    return absent(arena, provider, "it has no credential; run `jig auth login {s}`", .{provider});
+}
+
+fn absent(arena: Allocator, provider: []const u8, comptime format: []const u8, args: anytype) Allocator.Error!config.Credential {
+    var credential = try problem(arena, provider, format, args);
+    credential.missing = true;
+    return credential;
 }
 
 fn problem(arena: Allocator, provider: []const u8, comptime format: []const u8, args: anytype) Allocator.Error!config.Credential {
@@ -236,15 +242,16 @@ fn expectToken(credentials: []const config.Credential, provider: []const u8, tok
     return error.NoProvider;
 }
 
-fn expectProblem(credentials: []const config.Credential, provider: []const u8, text: []const u8) !void {
+fn expectProblem(credentials: []const config.Credential, provider: []const u8, text: []const u8, missing: bool) !void {
     for (credentials) |credential| if (std.mem.eql(u8, credential.provider, provider)) {
         try testing.expectEqual(null, credential.token);
+        try testing.expectEqual(missing, credential.missing);
         return testing.expectEqualStrings(text, credential.problem.?);
     };
     return error.NoProvider;
 }
 
-test "a command wins over the file, the file wins over the variable, and a provider with only a file entry has it" {
+test "a command wins over the file, the file wins over the variable, a provider with only a file entry has it, and a key that is not there is missing" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -277,10 +284,10 @@ test "a command wins over the file, the file wins over the variable, and a provi
     try expectToken(credentials, "filed", "from-file");
     try expectToken(credentials, "env", "from-env");
     try expectToken(credentials, "only-file", "access");
-    try expectProblem(credentials, "unset", "NOT_SET is not set; set it or run `jig auth login unset`");
-    try expectProblem(credentials, "empty", "EMPTY is not set; set it or run `jig auth login empty`");
-    try expectProblem(credentials, "nothing", "it has no credential; run `jig auth login nothing`");
-    try expectProblem(credentials, "expired", "its OAuth token expired; run `jig auth login expired`");
+    try expectProblem(credentials, "unset", "NOT_SET is not set; set it or run `jig auth login unset`", true);
+    try expectProblem(credentials, "empty", "EMPTY is not set; set it or run `jig auth login empty`", true);
+    try expectProblem(credentials, "nothing", "it has no credential; run `jig auth login nothing`", true);
+    try expectProblem(credentials, "expired", "its OAuth token expired; run `jig auth login expired`", false);
 }
 
 test "both Cloudflare providers take CLOUDFLARE_API_TOKEN by default" {
@@ -312,9 +319,9 @@ test "a command that fails, prints nothing or takes too long gives a problem and
         .timeout = .fromMilliseconds(300),
         .now_ms = 0,
     });
-    try expectProblem(credentials, "failed", "its auth command failed: no such item");
-    try expectProblem(credentials, "silent", "its auth command printed nothing");
-    try expectProblem(credentials, "slow", "its auth command did not end within 0.3 seconds");
+    try expectProblem(credentials, "failed", "its auth command failed: no such item", false);
+    try expectProblem(credentials, "silent", "its auth command printed nothing", false);
+    try expectProblem(credentials, "slow", "its auth command did not end within 0.3 seconds", false);
 }
 
 test "the credential file is private, survives a round trip, and no file is no entries" {

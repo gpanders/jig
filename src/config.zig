@@ -92,6 +92,9 @@ pub const Credential = struct {
     token: ?[]const u8 = null,
     /// Why there is no token. The provider cannot be used.
     problem: ?[]const u8 = null,
+    /// The credential is not there, rather than broken, so the provider
+    /// is left out without a notice.
+    missing: bool = false,
 };
 
 /// What the config is built from.
@@ -261,6 +264,7 @@ pub fn build(arena: Allocator, input: Input, env: *const Environ.Map) error{OutO
                 error.BadScheme => "the scheme of its credential header is not valid",
             };
             try unavailable.append(arena, .{ .name = entry.name, .reason = reason });
+            if (err == error.NoCredential and credential.missing) continue;
             try notices.append(arena, try std.fmt.allocPrint(arena, "the provider {s} is not available: {s}", .{ entry.name, reason }));
         }
     }
@@ -661,7 +665,7 @@ test "the providers and their models are in the order of their names, and two pr
     try testing.expectEqual(null, built.provider("gateway").?.token);
 }
 
-test "a variable that is not set and a credential with a problem make their provider unavailable with a notice, and the others still work" {
+test "a variable that is not set and a credential with a problem make their provider unavailable with a notice, a missing credential without one, and the others still work" {
     var fixture: Fixture = undefined;
     try fixture.init(&.{.{ "CLOUDFLARE_ACCOUNT_ID", "acct" }});
     defer fixture.deinit();
@@ -670,8 +674,8 @@ test "a variable that is not set and a credential with a problem make their prov
         .{ .name = "far", .url = "https://${FAR_HOST}/v1", .models = &.{.{ .name = "big", .id = "b" }} },
     };
     const built = try fixture.build(.{ .providers = providers, .credentials = &.{
-        .{ .provider = "workers-ai", .problem = "CLOUDFLARE_API_TOKEN is not set" },
-        .{ .provider = "cloudflare-ai-gateway", .problem = "CLOUDFLARE_API_TOKEN is not set" },
+        .{ .provider = "workers-ai", .problem = "CLOUDFLARE_API_TOKEN is not set", .missing = true },
+        .{ .provider = "cloudflare-ai-gateway", .problem = "its auth command failed" },
     } });
     try testing.expectEqual(1, built.providers.len);
     try testing.expectEqual(null, built.provider("local").?.token);
@@ -679,10 +683,9 @@ test "a variable that is not set and a credential with a problem make their prov
     try testing.expectEqual(null, built.whyNot("local"));
     try testing.expectEqualStrings("CLOUDFLARE_API_TOKEN is not set", built.whyNot("workers-ai").?);
     try testing.expectEqualStrings("FAR_HOST is not set", built.whyNot("far").?);
-    try testing.expectEqual(3, built.notices.len);
-    try testing.expectEqualStrings("the provider cloudflare-ai-gateway is not available: CLOUDFLARE_API_TOKEN is not set", built.notices[0]);
+    try testing.expectEqual(2, built.notices.len);
+    try testing.expectEqualStrings("the provider cloudflare-ai-gateway is not available: its auth command failed", built.notices[0]);
     try testing.expectEqualStrings("the provider far is not available: FAR_HOST is not set", built.notices[1]);
-    try testing.expectEqualStrings("the provider workers-ai is not available: CLOUDFLARE_API_TOKEN is not set", built.notices[2]);
     // The models stay known.
     try testing.expect(models.indexOf(built.models, "workers-ai/kimi-k2.6") != null);
     try testing.expect(models.indexOf(built.models, "far/big") != null);

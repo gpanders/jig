@@ -223,7 +223,7 @@ jig.providers = {}
 
 ---Where the credentials of providers come from, by provider name. A provider
 ---with neither an entry here nor a key in the credential file sends no
----credential.
+---credential. A provider whose credential is missing is left out.
 ---@type table<string, jig.Auth>
 jig.auth = { ["workers-ai"] = { env = "CLOUDFLARE_API_TOKEN" }, ["cloudflare-ai-gateway"] = { env = "CLOUDFLARE_API_TOKEN" } }
 
