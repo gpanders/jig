@@ -1,8 +1,8 @@
 //! Actions and the keys bound to them.
 //!
 //! An action of the UI runs in the UI. An action of the core can run only at
-//! times: `interrupt` while a run goes on, and the actions of the running
-//! call, named `tool.action`.
+//! times: `interrupt` while a run goes on, `compact` while none does, and the
+//! actions of the running call, named `tool.action`.
 
 const std = @import("std");
 
@@ -33,6 +33,8 @@ pub const Available = struct {
 };
 
 pub const interrupt: Available = .{ .name = "interrupt", .label = "interrupt" };
+/// Takes `{ instructions = "..." }` as its arguments.
+pub const compact: Available = .{ .name = "compact", .label = "compact" };
 
 /// The key bindings of jig, oldest first, so that a newer one is tried first.
 pub const defaults = [_]struct { []const u8, []const u8 }{

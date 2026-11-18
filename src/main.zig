@@ -669,6 +669,7 @@ pub fn main(init: std.process.Init) !void {
         .history = if (earlier) |earlier_session| earlier_session.history else &.{},
         .usage = if (earlier) |earlier_session| earlier_session.usage else .{},
         .cost = if (earlier) |earlier_session| earlier_session.cost else 0,
+        .compaction = settings.compaction,
     });
 }
 
@@ -1023,6 +1024,7 @@ const Core = struct {
     history: []@import("provider.zig").Message,
     usage: @import("provider.zig").Usage,
     cost: ?f64,
+    compaction: @import("compaction.zig").Settings = .{},
 };
 
 /// Serves the UI on the other side of the standard streams until the input ends.
@@ -1053,6 +1055,7 @@ fn runCore(init: std.process.Init, options: Core) !void {
         .widgets = if (options.host) |host| host.widgetSource() else .builtin,
         .bindings = options.bindings,
         .caller = if (options.host) |host| host.caller() else null,
+        .compaction = options.compaction,
     });
     defer core.deinit();
     // Lua finalizers can still run when the host ends, after the core.
@@ -1189,6 +1192,7 @@ test {
     _ = @import("agent.zig");
     _ = @import("child.zig");
     _ = @import("denials.zig");
+    _ = @import("compaction.zig");
     _ = @import("config.zig");
     _ = @import("auth.zig");
     _ = @import("catalog.zig");

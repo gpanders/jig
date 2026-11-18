@@ -164,7 +164,8 @@ pub const Http = struct {
             if (api == openai_responses) if (value) |parsed| chain.reject(status, parsed);
             const message = if (value) |parsed| try errorMessage(arena, parsed) else raw;
             if (retry_after) |seconds| return diagnostics.fail("HTTP 429 (retry after {d}s): {s}", .{ seconds, message });
-            return diagnostics.fail("HTTP {d}: {s}", .{ @backingInt(status), message });
+            const failure = diagnostics.fail("HTTP {d}: {s}", .{ @backingInt(status), message });
+            return if (contextOverflow(status, raw)) error.ContextOverflow else failure;
         }
 
         var parser: api.Parser = .init(self.gpa, diagnostics);
@@ -255,6 +256,24 @@ fn eventError(err: sse.Error, req: *std.http.Client.Request, response: *std.http
         error.OutOfMemory => error.OutOfMemory,
         error.EventTooLong => diagnostics.fail("an event is longer than {d} bytes", .{sse.max_event_bytes}),
     };
+}
+
+/// Whether an error response says that the request has more context than
+/// the model takes. The APIs say it in their own words.
+fn contextOverflow(status: std.http.Status, body: []const u8) bool {
+    if (status != .bad_request and status != .payload_too_large) return false;
+    const phrases = [_][]const u8{
+        "context_length_exceeded",
+        "prompt is too long",
+        "maximum context length",
+        "context window",
+        "input is too long",
+        "exceeds the context",
+    };
+    for (phrases) |phrase| {
+        if (std.ascii.findIgnoreCase(body, phrase) != null) return true;
+    }
+    return false;
 }
 
 fn retryAfter(head: std.http.Client.Response.Head) ?u64 {
@@ -852,6 +871,24 @@ test "an error status gives the message from the error body" {
 
     try testing.expectError(error.Provider, ask(&recorder, server.url(), &abort, &diagnostics));
     try testing.expect(std.mem.startsWith(u8, diagnostics.message(), "HTTP 400: AiError: No such model: No such model @cf/nope/nope"));
+}
+
+test "a refusal of a context that is too long is a context overflow, with the message of the server" {
+    const bodies = [_][]const u8{
+        "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 210000 tokens > 200000 maximum\"}}",
+        "{\"error\":{\"message\":\"Your input exceeds the context window of this model.\",\"code\":\"context_length_exceeded\"}}",
+    };
+    inline for (bodies) |body| {
+        var server: TestServer = undefined;
+        try server.start(std.fmt.comptimePrint("HTTP/1.1 400 Bad Request\r\ncontent-length: {d}\r\n\r\n", .{body.len}) ++ body, false);
+        defer server.deinit();
+        var recorder: Recorder = .{ .gpa = testing.allocator };
+        defer recorder.deinit();
+        var abort: Abort = .{};
+        var diagnostics: Diagnostics = .{};
+        try testing.expectError(error.ContextOverflow, ask(&recorder, server.url(), &abort, &diagnostics));
+        try testing.expect(std.mem.startsWith(u8, diagnostics.message(), "HTTP 400: "));
+    }
 }
 
 test "an abort ends a stream that the server keeps open" {

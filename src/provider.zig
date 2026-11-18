@@ -82,10 +82,12 @@ pub const Message = union(enum) {
     assistant: Assistant,
     tool_result: ToolResult,
     event: Event,
+    /// Stands for the part of the conversation before it, which was compacted.
+    summary: []const u8,
 
     pub fn deinit(self: Message, gpa: std.mem.Allocator) void {
         switch (self) {
-            .user => |text| gpa.free(text),
+            .user, .summary => |text| gpa.free(text),
             .assistant => |assistant| {
                 gpa.free(assistant.text);
                 gpa.free(assistant.thinking);
@@ -101,6 +103,12 @@ pub const Message = union(enum) {
         }
     }
 };
+
+/// The parts of the text that a model reads for a summary, which every API
+/// shape sends as a user message.
+pub fn summaryParts(text: []const u8) [4][]const u8 {
+    return .{ @import("compaction.zig").summary_intro, "<summary>\n", text, "\n</summary>" };
+}
 
 pub const Request = struct {
     system: []const u8,
@@ -182,7 +190,9 @@ pub const StreamSink = struct {
     }
 };
 
-pub const StreamError = error{ Aborted, Http, Provider, OutOfMemory };
+/// `ContextOverflow`: the provider refused the request because its context is
+/// larger than the model takes.
+pub const StreamError = error{ Aborted, Http, Provider, ContextOverflow, OutOfMemory };
 
 /// Explains why a stream failed or ended early. Text beyond the buffer is cut off.
 pub const Diagnostics = struct {

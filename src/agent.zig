@@ -13,6 +13,7 @@ const actions = @import("ui/actions.zig");
 const overlays = @import("ui/overlay.zig");
 const keys = @import("ui/keys.zig");
 const sessions = @import("session.zig");
+const compaction = @import("compaction.zig");
 const wire = @import("wire.zig");
 const Block = protocol.core.Block;
 const Notice = protocol.core.Notice;
@@ -69,6 +70,10 @@ pub const Agent = struct {
     journaled: ?struct { model: []const u8, wanted: models.Level } = null,
     /// Only the runner uses it.
     history: std.ArrayList(Message) = .empty,
+    compaction: compaction.Settings,
+    /// The tokens of the last request, which a request with the history
+    /// as it is now has at least. Only the runner uses it after the start.
+    context_tokens: u64 = 0,
     /// What every request so far used. Only the runner uses it.
     session: provider.Usage = .{},
     /// Null once a request used a model without a price.
@@ -140,6 +145,8 @@ pub const Agent = struct {
         rebound,
         /// The activity that shows may change now.
         tick,
+        /// The runner started or ended a compaction.
+        compacting: bool,
         /// A new list of models.
         models: struct { entries: []const models.Entry, full_names: []const []const u8, fallback: []const u8 },
         catalog: CatalogState,
@@ -267,6 +274,7 @@ pub const Agent = struct {
         bindings: ?*actions.Bindings = null,
         /// Runs the functions that keys are bound to.
         caller: ?actions.Caller = null,
+        compaction: compaction.Settings = .{},
     };
 
     /// How the program of the core takes the place of the core. `run` gets
@@ -372,6 +380,7 @@ pub const Agent = struct {
             .session_file = options.journal,
             .restart = options.restart,
             .history = .fromOwnedSlice(options.history),
+            .compaction = options.compaction,
             .session = options.usage,
             .session_cost = options.cost,
             .out = .{ .ctx = self, .sendFn = post },
@@ -400,6 +409,7 @@ pub const Agent = struct {
             self.status_lock.lockUncancelable(self.io);
             defer self.status_lock.unlock(self.io);
             self.reported = self.reportOf(file);
+            if (self.reported) |report| self.context_tokens = report.context_tokens;
         }
         self.helper_task = try self.io.concurrent(helperMain, .{self});
         self.runner_task = try self.io.concurrent(runnerMain, .{self});
@@ -428,11 +438,15 @@ pub const Agent = struct {
         };
     }
 
-    /// What the runner runs: a prompt of the user, events, or both.
+    /// What the runner runs: a prompt of the user, events, or both; or a
+    /// compaction.
     const Input = struct {
         prompt: ?[]const u8,
         /// Before the prompt. The runner owns them and the slice.
         events: []const provider.Event = &.{},
+        /// What the user asks of a compaction, which runs instead of a
+        /// prompt. The runner owns it.
+        compact: ?[]const u8 = null,
     };
 
     pub const Current = struct {
@@ -569,7 +583,7 @@ pub const Agent = struct {
             .trigger => |name| self.gpa.free(name),
             .overlay_open => |open| open.overlay.deinit(self.gpa),
             .overlay_update => |overlay| overlay.deinit(self.gpa),
-            .done, .stop, .end, .chosen, .rebound, .tick, .overlay_close, .catalog, .models => {},
+            .done, .stop, .end, .chosen, .rebound, .tick, .overlay_close, .catalog, .models, .compacting => {},
         };
         self.work.deinit(self.gpa);
         self.bindings.changed = null;
@@ -881,6 +895,12 @@ pub const Agent = struct {
     /// Takes ownership of the prompt and events.
     fn runInner(self: *Agent, input: Input) !void {
         defer self.gpa.free(input.events);
+        if (input.compact) |extra| {
+            defer self.gpa.free(extra);
+            _ = try self.compact(self.chosen(), extra, .manual);
+            if (self.abort.isSet()) self.sendNotice(.interrupted, "interrupted");
+            return;
+        }
         for (input.events, 0..) |event, index| {
             self.hear(event) catch |err| {
                 for (input.events[index + 1 ..]) |rest| rest.deinit(self.gpa);
@@ -897,6 +917,9 @@ pub const Agent = struct {
         }
 
         var requests: usize = 0;
+        // A compaction that failed is not tried again by itself in this run.
+        var compacted_failed = false;
+        var overflowed = false;
         while (true) {
             if (requests == max_requests) {
                 self.sendNotice(.err, "request limit reached, the run ended");
@@ -929,6 +952,13 @@ pub const Agent = struct {
                 self.journaled = .{ .model = now.name, .wanted = selection.wanted };
                 self.keep(journal.selection(now.name, selection.wanted));
             };
+            if (self.compaction.auto and !compacted_failed and compaction.overLimit(self.compaction, model, self.context_tokens)) {
+                compacted_failed = !try self.compact(now, "", .auto);
+                if (self.abort.isSet()) {
+                    self.sendNotice(.interrupted, "interrupted");
+                    return;
+                }
+            }
             var stream: Stream = .{ .agent = self, .model = now.name };
             defer stream.deinit();
             var diagnostics: provider.Diagnostics = .{};
@@ -963,6 +993,11 @@ pub const Agent = struct {
                 }
                 const detail = diagnostics.message();
                 self.sendNotice(.err, if (detail.len == 0) "provider error" else detail);
+                if (err == error.ContextOverflow and !overflowed) {
+                    overflowed = true;
+                    if (try self.compact(now, "", .overflow)) continue;
+                    if (self.abort.isSet()) self.sendNotice(.interrupted, "interrupted");
+                }
                 return;
             };
 
@@ -1068,6 +1103,13 @@ pub const Agent = struct {
 
     /// Adds the usage of one request to the session and tells the UI.
     fn recordUsage(self: *Agent, model: *const models.Entry, name: []const u8, usage: provider.Usage) void {
+        self.context_tokens = usage.total();
+        self.reportUsage(model, name, usage, self.context_tokens, model.context_window);
+    }
+
+    /// Adds the usage of one request to the session, and tells the UI with
+    /// the context of the conversation.
+    fn reportUsage(self: *Agent, model: *const models.Entry, name: []const u8, usage: provider.Usage, context_tokens: u64, context_window: u32) void {
         const request_cost: ?f64 = if (model.cost) |prices| models.cost(prices, usage) else null;
         if (self.journal) |journal| self.keep(journal.usage(name, usage));
         self.session.add(usage);
@@ -1077,9 +1119,101 @@ pub const Agent = struct {
             .request_cost = request_cost,
             .session = self.session,
             .session_cost = self.session_cost,
-            .context_tokens = usage.total(),
-            .context_window = model.context_window,
+            .context_tokens = context_tokens,
+            .context_window = context_window,
         } });
+    }
+
+    const Reason = enum { manual, auto, overflow };
+
+    /// Puts a summary in the place of the older part of the history.
+    /// Returns whether it did. `extra` is what the user asks of the summary.
+    fn compact(self: *Agent, now: Chosen, extra: []const u8, reason: Reason) !bool {
+        const limits = compaction.limits(self.compaction, now.entry);
+        const at = compaction.cut(self.history.items, limits.keep_recent) orelse {
+            self.sendNotice(if (reason == .manual) .info else .err, "nothing to compact: the conversation is not longer than what compaction keeps");
+            return false;
+        };
+        const writer = self.summaryWriter(now) orelse {
+            var buffer: [256]u8 = undefined;
+            self.sendNotice(.err, std.fmt.bufPrint(&buffer, "cannot compact: the model {s} is not available", .{self.compaction.model.?}) catch "cannot compact: its model is not available");
+            return false;
+        };
+
+        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const messages = try arena.alloc(Message, at + 1);
+        @memcpy(messages[0..at], self.history.items[0..at]);
+        messages[at] = .{ .user = try compaction.request(arena, self.compaction, extra) };
+        const shown = self.registry.beforeRequest(arena, .{ .system = self.system_prompt, .messages = messages }, self.notifier());
+
+        self.events.putOneUncancelable(self.io, .{ .compacting = true }) catch unreachable;
+        defer self.events.putOneUncancelable(self.io, .{ .compacting = false }) catch unreachable;
+        var summary: Summary = .{ .gpa = self.gpa };
+        defer summary.deinit();
+        var diagnostics: provider.Diagnostics = .{};
+        const reply = self.providerOf(writer.entry).?.stream(
+            .{ .system = shown.system, .messages = shown.messages, .tools = self.registry.definitions, .model = writer.entry, .level = writer.level },
+            summary.sink(),
+            &self.abort,
+            &diagnostics,
+        );
+
+        const before = if (self.context_tokens > 0) self.context_tokens else compaction.estimateAll(self.history.items);
+        const text = std.mem.trim(u8, summary.text.items, &std.ascii.whitespace);
+        const ok = if (reply) |_| !summary.out_of_memory and text.len > 0 and !self.abort.isSet() else |_| false;
+        const after = if (ok)
+            before -| compaction.estimateAll(self.history.items[0..at]) + compaction.estimate(.{ .summary = text }) + compaction.summary_intro.len / 4
+        else
+            before;
+        if (summary.usage) |usage| {
+            self.reportUsage(writer.entry, writer.name, usage, after, now.entry.context_window);
+        }
+        if (!ok) {
+            if (self.abort.isSet()) return false;
+            if (reply) |_| {} else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (summary.out_of_memory) return error.OutOfMemory;
+            const detail = diagnostics.message();
+            const why = if (reply) |_|
+                (if (summary.calls > 0) "the model called a tool instead of writing a summary" else "the model wrote no summary")
+            else |_| if (detail.len == 0) "provider error" else detail;
+            var buffer: [64 + diagnostics.buffer.len]u8 = undefined;
+            self.sendNotice(.err, std.fmt.bufPrint(&buffer, "compaction failed: {s}", .{why}) catch "compaction failed");
+            return false;
+        }
+
+        try self.history.ensureUnusedCapacity(self.gpa, 1);
+        const owned = try self.gpa.dupe(u8, text);
+        for (self.history.items[0..at]) |message| message.deinit(self.gpa);
+        self.history.replaceRangeAssumeCapacity(0, at, &.{.{ .summary = owned }});
+        if (self.journal) |journal| self.keep(journal.compaction(owned, self.history.items.len - 1, before, after, writer.name));
+        self.context_tokens = after;
+        var buffer: [64]u8 = undefined;
+        self.sendNotice(.info, compaction.describe(&buffer, before, after));
+        return true;
+    }
+
+    const Writer = struct { entry: *const models.Entry, name: []const u8, level: models.Level };
+
+    /// The model that writes a summary, and its level. Null when the model
+    /// of `jig.compaction` cannot be used.
+    fn summaryWriter(self: *Agent, now: Chosen) ?Writer {
+        const name = self.compaction.model orelse return .{
+            .entry = now.entry,
+            .name = now.name,
+            .level = if (self.compaction.thinking) |level| models.clamp(now.entry, level) else now.selection.level,
+        };
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        const index = models.indexOf(self.models, name) orelse return null;
+        const entry = &self.models[index];
+        if (!self.usable(entry)) return null;
+        return .{
+            .entry = entry,
+            .name = self.full_names[index],
+            .level = models.clamp(entry, self.compaction.thinking orelse now.selection.wanted),
+        };
     }
 
     fn skipRemaining(self: *Agent, calls: []const ToolCall) !void {
@@ -1187,6 +1321,8 @@ const Owner = struct {
     queued: std.ArrayList([]const u8),
     /// The runner has a prompt.
     running: bool = false,
+    /// The runner writes a summary.
+    compacting: bool = false,
     stopping: bool = false,
     /// The call that runs, as the UI was told, and the names of its actions.
     call: ?RunningCall = null,
@@ -1227,6 +1363,7 @@ const Owner = struct {
         var self: Owner = .{ .agent = agent, .queued = .initBuffer(&buffer) };
         defer for (self.kept) |kept| if (kept) |widget| widget.deinit(agent.gpa);
         defer self.open_overlays.deinit(agent.gpa);
+        self.publish();
         // The first footer, which a UI that attaches gets.
         agent.repaint();
         while (true) {
@@ -1257,6 +1394,10 @@ const Owner = struct {
                     agent.repaint();
                 },
                 .tick => self.showActivity(),
+                .compacting => |now| {
+                    self.compacting = now;
+                    self.showActivity();
+                },
                 .models => |list| self.replaceModels(list.entries, list.full_names, list.fallback),
                 .catalog => |state| {
                     self.catalog = state;
@@ -1264,7 +1405,7 @@ const Owner = struct {
                 },
                 .trigger => |name| {
                     defer agent.gpa.free(name);
-                    _ = self.runAction(name);
+                    _ = self.runAction(name, "");
                 },
                 .overlay_open => |open| self.openOverlay(open.overlay, open.handler),
                 .overlay_update => |overlay| {
@@ -1294,7 +1435,7 @@ const Owner = struct {
         const agent = self.agent;
         const wanted: ?widgets.Activity = switch (self.catalog) {
             .loading => |progress| .{ .text = "Downloading model catalog", .progress = progress },
-            .idle => if (self.running) .{ .text = "Working" } else null,
+            .idle => if (self.compacting) .{ .text = "Compacting" } else if (self.running) .{ .text = "Working" } else null,
         };
         const now = std.Io.Clock.awake.now(agent.io).toMilliseconds();
         const before = self.display.shown;
@@ -1416,10 +1557,8 @@ const Owner = struct {
             buffer[count] = action;
             count += 1;
         };
-        if (self.running) {
-            buffer[count] = actions.interrupt;
-            count += 1;
-        }
+        buffer[count] = if (self.running) actions.interrupt else actions.compact;
+        count += 1;
         return buffer[0..count];
     }
 
@@ -1473,13 +1612,18 @@ const Owner = struct {
         self.send(.{ .bindings = list });
     }
 
-    /// Runs the action `name` of the core. Returns false when it cannot run now.
-    fn runAction(self: *Owner, name: []const u8) bool {
+    /// Runs the action `name` of the core with the arguments `args_json`,
+    /// which may be empty. Returns false when it cannot run now.
+    fn runAction(self: *Owner, name: []const u8, args_json: []const u8) bool {
         const agent = self.agent;
         if (std.mem.eql(u8, name, actions.interrupt.name)) {
             if (!self.running) return false;
             agent.abort.set(agent.io);
             return true;
+        }
+        if (std.mem.eql(u8, name, actions.compact.name)) {
+            if (self.running or self.stopping) return false;
+            return self.startCompact(args_json);
         }
         const call = self.call orelse return false;
         for (call.actions, 0..) |action, index| {
@@ -1507,7 +1651,7 @@ const Owner = struct {
                 }
                 self.answer(id, .press);
             },
-            .name => |name| if (!actions.isUiAction(name) and self.runAction(name)) self.answer(id, .press) else self.fail(id, .unknown_action),
+            .name => |name| if (!actions.isUiAction(name) and self.runAction(name, binding.args_json)) self.answer(id, .press) else self.fail(id, .unknown_action),
         }
     }
 
@@ -1759,6 +1903,10 @@ const Owner = struct {
                 .expanded = result.expanded,
             }) }),
             .event => |event| self.send(.{ .event = try wire.own(gpa, @FieldType(protocol.core.Message, "event"), .{ .source = event.source, .text = event.text }) }),
+            .compaction => |done| {
+                var buffer: [64]u8 = undefined;
+                self.sendNotice(.info, compaction.describe(&buffer, done.tokens_before, done.tokens_after));
+            },
             .selection, .usage => {},
         };
     }
@@ -1880,6 +2028,23 @@ const Owner = struct {
         self.running = true;
         self.publish();
         self.showActivity();
+    }
+
+    /// Gives the runner a compaction, with what `args_json` asks of it.
+    fn startCompact(self: *Owner, args_json: []const u8) bool {
+        const agent = self.agent;
+        const Args = struct { instructions: []const u8 = "" };
+        var arena_state: std.heap.ArenaAllocator = .init(agent.gpa);
+        defer arena_state.deinit();
+        const args: Args = if (args_json.len == 0) .{} else std.json.parseFromSliceLeaky(Args, arena_state.allocator(), args_json, .{ .ignore_unknown_fields = true }) catch .{};
+        const extra = agent.gpa.dupe(u8, args.instructions) catch return false;
+        agent.abort.reset();
+        self.send(.agent_start);
+        agent.prompts.putOneUncancelable(agent.io, .{ .prompt = null, .compact = extra }) catch unreachable;
+        self.running = true;
+        self.publish();
+        self.showActivity();
+        return true;
     }
 
     fn submit(self: *Owner, id: protocol.RequestId, prompt: []const u8) void {
@@ -2015,6 +2180,44 @@ const Owner = struct {
 };
 
 /// Collects the streamed answer and forwards every delta toward the UI.
+/// Takes the reply that holds a summary. Nothing of it goes to the UI.
+const Summary = struct {
+    gpa: std.mem.Allocator,
+    text: std.ArrayList(u8) = .empty,
+    calls: usize = 0,
+    usage: ?provider.Usage = null,
+    out_of_memory: bool = false,
+
+    fn deinit(self: *Summary) void {
+        self.text.deinit(self.gpa);
+    }
+
+    fn sink(self: *Summary) provider.StreamSink {
+        return .{ .ctx = self, .text_delta = textDelta, .thinking_delta = ignore, .tool_call = takeCall, .usage = reportUsage, .state = dropState };
+    }
+
+    fn textDelta(ctx: *anyopaque, delta: []const u8) void {
+        const self: *Summary = @ptrCast(@alignCast(ctx));
+        self.text.appendSlice(self.gpa, delta) catch {
+            self.out_of_memory = true;
+        };
+    }
+
+    fn ignore(_: *anyopaque, _: []const u8) void {}
+
+    fn takeCall(ctx: *anyopaque, _: ToolCall) void {
+        const self: *Summary = @ptrCast(@alignCast(ctx));
+        self.calls += 1;
+    }
+
+    fn reportUsage(ctx: *anyopaque, used: provider.Usage) void {
+        const self: *Summary = @ptrCast(@alignCast(ctx));
+        self.usage = used;
+    }
+
+    fn dropState(_: *anyopaque, _: provider.State) void {}
+};
+
 const Stream = struct {
     agent: *Agent,
     text: std.ArrayList(u8) = .empty,
@@ -2384,6 +2587,7 @@ fn expectMessages(expected: []const Message, actual: []const Message) !void {
         try testing.expectEqual(std.meta.activeTag(want), std.meta.activeTag(got));
         switch (want) {
             .user => |text| try testing.expectEqualStrings(text, got.user),
+            .summary => |text| try testing.expectEqualStrings(text, got.summary),
             .event => |event| {
                 try testing.expectEqualStrings(event.source, got.event.source);
                 try testing.expectEqualStrings(event.text, got.event.text);
@@ -2983,7 +3187,7 @@ test "while a call runs, its actions and interrupt can run, named after the tool
     try harness.agent.bindings.bind(keys.parse("alt+s") catch unreachable, .{ .name = "waiter.stop" }, "");
     const stop = try bindingOf(&harness, "waiter.stop");
 
-    try expectActions(&harness, &.{});
+    try expectActions(&harness, &.{"compact"});
     try testing.expectEqual(.unknown_action, try harness.ask(.{ .press = stop }));
     try testing.expect(!harness.agent.trigger("waiter.stop"));
 
@@ -3007,20 +3211,120 @@ test "while a call runs, its actions and interrupt can run, named after the tool
     try harness.log.waitFor(.agent_end, 1);
     try testing.expectEqualStrings("got background", harness.request(1).messages[2].tool_result.text);
     try testing.expectEqualStrings("got stop", harness.request(2).messages[4].tool_result.text);
-    try expectActions(&harness, &.{});
+    try expectActions(&harness, &.{"compact"});
 }
 
-test "interrupt can run while a run goes on, and its trigger interrupts it" {
+const small_window: models.Entry = .{ .name = "model", .id = "provider/model", .provider = "fake", .max_output = 0, .context_window = 1000 };
+
+fn compactingOptions() Agent.Options {
+    var options = testOptions(&.{});
+    options.models = (&small_window)[0..1];
+    options.compaction = .{ .reserve = 200, .keep_recent = 1 };
+    return options;
+}
+
+fn hasNotice(harness: *Harness, prefix: []const u8) bool {
+    for (harness.log.events.items) |event| {
+        if (event == .notice and std.mem.startsWith(u8, event.notice.text, prefix)) return true;
+    }
+    return false;
+}
+
+test "a run compacts before a request when the last request was above the limit, and the summary stands for what it replaced" {
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .text = &.{"answer"}, .usage = .{ .input = 900 } },
+        .{ .text = &.{"the summary"}, .usage = .{ .input = 300 } },
+        .{ .text = &.{"done"} },
+    }, compactingOptions());
+    defer harness.deinit();
+
+    try harness.run("first");
+    try harness.run("second");
+
+    const asked = harness.request(1);
+    try testing.expectEqualStrings("system", asked.system);
+    try expectMessages(&.{ .{ .user = "first" }, .{ .assistant = .{ .text = "answer", .tool_calls = &.{} } }, .{ .user = asked.messages[2].user } }, asked.messages);
+    try testing.expect(std.mem.startsWith(u8, asked.messages[2].user, compaction.default_prompt));
+    try expectMessages(&.{ .{ .summary = "the summary" }, .{ .user = "second" } }, harness.request(2).messages);
+    try testing.expect(hasNotice(&harness, "compacted 1k to 1k tokens"));
+    // The summary is no reply: the UI never sees its text.
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const shown = try harness.log.text(arena_state.allocator());
+    try testing.expect(std.mem.indexOf(u8, shown, "the summary") == null);
+}
+
+test "the compact action summarizes with what its binding asks, and the next prompt goes on from the summary" {
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .text = &.{"answer"} },
+        .{ .text = &.{"short"} },
+        .{ .text = &.{"done"} },
+    }, compactingOptions());
+    defer harness.deinit();
+    try harness.agent.bindings.bind(keys.parse("ctrl+k") catch unreachable, .{ .name = "compact" }, "{\"instructions\":\"keep the names\"}");
+    const key = try bindingOf(&harness, "compact");
+
+    try harness.run("first");
+    try expectActions(&harness, &.{"compact"});
+    const ends = harness.log.count(.agent_end);
+    try testing.expectEqual(.ok, try harness.ask(.{ .press = key }));
+    try harness.log.waitFor(.agent_end, ends + 1);
+    const asked = harness.request(1).messages;
+    try testing.expectEqual(2, asked.len);
+    try testing.expect(std.mem.endsWith(u8, asked[1].user, "\n\nAlso: keep the names"));
+
+    try harness.run("next");
+    try expectMessages(&.{ .{ .summary = "short" }, .{ .assistant = .{ .text = "answer", .tool_calls = &.{} } }, .{ .user = "next" } }, harness.request(2).messages);
+}
+
+test "a request that the provider refused for its size compacts once and goes again" {
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .text = &.{"answer"} },
+        .{ .fail = error.ContextOverflow, .detail = "HTTP 400: prompt is too long" },
+        .{ .text = &.{"the summary"} },
+        .{ .text = &.{"done"} },
+    }, compactingOptions());
+    defer harness.deinit();
+
+    try harness.run("first");
+    try harness.run("second");
+    try testing.expect(hasNotice(&harness, "HTTP 400: prompt is too long"));
+    try testing.expect(hasNotice(&harness, "compacted"));
+    try expectMessages(&.{ .{ .summary = "the summary" }, .{ .user = "second" } }, harness.request(3).messages);
+}
+
+test "a summary that is a tool call fails, leaves the history as it was, and is not tried again in the run" {
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .text = &.{"answer"}, .usage = .{ .input = 900 } },
+        .{ .calls = &.{toolCall("call-1", "read", "{}")}, .finish = .tool_calls },
+        .{ .calls = &.{toolCall("call-2", "nope", "{}")}, .finish = .tool_calls, .usage = .{ .input = 900 } },
+        .{ .text = &.{"done"} },
+    }, compactingOptions());
+    defer harness.deinit();
+
+    try harness.run("first");
+    try harness.run("second");
+    try testing.expect(hasNotice(&harness, "compaction failed: the model called a tool instead of writing a summary"));
+    try testing.expectEqual(4, harness.script.requests.items.len);
+    try testing.expectEqualStrings("first", harness.request(2).messages[0].user);
+}
+
+test "interrupt can run while a run goes on, and its trigger interrupts it; compact can run while none does" {
     var harness: Harness = undefined;
     try harness.init(&.{.{ .text = &.{"partial"}, .wait_for_abort = true }});
     defer harness.deinit();
 
-    try expectActions(&harness, &.{});
+    try expectActions(&harness, &.{"compact"});
     try harness.submit("go");
     try expectActions(&harness, &.{"interrupt"});
+    try testing.expect(!harness.agent.trigger("compact"));
     try testing.expect(harness.agent.trigger("interrupt"));
     try harness.log.waitFor(.agent_end, 1);
-    try expectActions(&harness, &.{});
+    try expectActions(&harness, &.{"compact"});
     try testing.expect(!harness.agent.trigger("interrupt"));
 }
 

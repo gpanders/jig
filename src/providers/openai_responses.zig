@@ -228,6 +228,7 @@ fn writeItems(scratch: Allocator, json: *std.json.Stringify, message: provider.M
         .user => |text| if (text.len > 0) try writeMessage(json, "user", &.{text}, ""),
         // The format has no role for an event, so it goes as a marked user message.
         .event => |event| try writeMessage(json, "user", &.{ "<event source=\"", event.source, "\">", event.text, "</event>" }, ""),
+        .summary => |text| try writeMessage(json, "user", &provider.summaryParts(text), ""),
         .tool_result => |result| try json.write(.{ .type = "function_call_output", .call_id = result.call_id, .output = result.text }),
         .assistant => |assistant| try writeReply(scratch, json, assistant, model),
     }

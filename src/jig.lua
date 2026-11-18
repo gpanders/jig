@@ -33,7 +33,7 @@ function jig.tool(tool) end
 ---@field json string
 
 ---@class jig.Message
----@field role "user"|"assistant"|"tool_result"|"event"
+---@field role "user"|"assistant"|"tool_result"|"event"|"summary" A summary stands for the part of the conversation before it, which was compacted.
 ---@field text string
 ---@field thinking? string Only for an assistant.
 ---@field tool_calls? jig.ToolCall[] Only for an assistant.
@@ -107,6 +107,7 @@ function jig.notify(text, level) end
 ---@field levels? jig.Levels
 ---@field context_window? integer In tokens.
 ---@field max_output? integer The most tokens one reply may hold.
+---@field compaction? { reserve?: integer, keep_recent?: integer } Wins over `jig.compaction` for this model, field by field.
 ---@field cost? jig.Cost
 
 ---@alias jig.Shape
@@ -171,6 +172,19 @@ jig.context = { "AGENTS.md" }
 ---and ~/.agents/skills.
 ---@type string[]
 jig.skills = {}
+
+---@class jig.Compaction
+---@field auto boolean Compact by itself when the context of the last request is above the context window less `reserve`.
+---@field reserve integer Tokens kept free below the context window.
+---@field keep_recent integer Tokens at the end of the conversation that stay word for word.
+---@field model? string The model that writes the summary. The default is the model of the session.
+---@field thinking? "off"|"low"|"medium"|"high"|"max" The level of `model`. The default is the level of the session.
+---@field prompt? string Replaces the instructions that ask for the summary.
+
+---When and how a summary takes the place of the older part of the
+---conversation. A model can set its own `reserve` and `keep_recent`.
+---@type jig.Compaction
+jig.compaction = { auto = true, reserve = 16384, keep_recent = 20000 }
 
 ---The sandbox, or nil for none, the default. With a table and no rule, a
 ---read is allowed and a write is not, except to /dev/null. A write deny also
@@ -379,8 +393,9 @@ jig.actions = {}
 ---The action is the name of an action of the UI ("submit", "newline",
 ---"clear_prompt", "quit", "page_up", "page_down", "toggle_expanded",
 ---"toggle_thinking", "cycle_model", "cycle_level", "pick_model", "restart"), of the core
----("interrupt"), or of a tool ("bash.stop", "bash.background"); or a
----function, which gets `args` and always handles its key.
+---("interrupt", and "compact", which takes `{ instructions = "..." }`), or of a
+---tool ("bash.stop", "bash.background"); or a function, which gets `args`
+---and always handles its key.
 ---@param key string
 ---@param action string|fun(args: table?)
 ---@param args? table

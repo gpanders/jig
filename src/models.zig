@@ -50,6 +50,13 @@ pub const ResponsesOptions = struct {
     store: ?bool = null,
 };
 
+/// When a conversation is compacted for one model. Null leaves a field to
+/// `jig.compaction`.
+pub const CompactionLimits = struct {
+    reserve: ?u32 = null,
+    keep_recent: ?u32 = null,
+};
+
 pub const Entry = struct {
     /// The short name that a user types and a UI shows.
     name: []const u8,
@@ -70,6 +77,7 @@ pub const Entry = struct {
     context_window: u32 = 0,
     /// The most tokens one reply may hold.
     max_output: u32,
+    compaction: CompactionLimits = .{},
     /// Null when the price is unknown.
     cost: ?Cost = null,
     /// Stands for a model of a catalog that has not come yet. It cannot

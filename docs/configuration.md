@@ -117,6 +117,29 @@ jig auth login local-llm    # keep a key in ~/.local/state/jig/auth.json
 jig auth logout local-llm
 ```
 
+## Compaction
+
+When the context of the last request is above the context window less `reserve`, jig asks the model for a summary of the older part of the conversation before the next request. The summary takes the place of that part, and the last `keep_recent` tokens stay as they were. jig also compacts once when a provider refuses a request because it is too long, and when you run the `compact` action ([keys](keys.md#actions)).
+
+```lua
+jig.compaction = {
+  auto = true,                    -- false: only when asked
+  reserve = 32000,                -- default 16384
+  keep_recent = 10000,            -- default 20000
+  model = "workers-ai/kimi-k2.6", -- default: the model of the session
+  thinking = "low",               -- default: the level of the session
+  prompt = "Summarize the work so far as a list.",   -- default: jig's own
+}
+```
+
+A model can set its own limits, which win over `jig.compaction`:
+
+```lua
+jig.providers["cloudflare-ai-gateway"].models["claude-opus-5.5"].compaction = { reserve = 400000 }
+```
+
+The session file keeps the whole conversation, so a UI still shows all of it, with a line where it was compacted.
+
 ## Context files
 
 jig reads each file named in `jig.context` (default: `AGENTS.md`) from the config directory and from every directory from `/` down to the working directory, and puts them in the system prompt.

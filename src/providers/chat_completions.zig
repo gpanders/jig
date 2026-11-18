@@ -57,6 +57,14 @@ pub fn writeBody(writer: *std.Io.Writer, request: provider.Request) std.Io.Write
             try http.writeString(&json, &.{ "<event source=\"", event.source, "\">", event.text, "</event>" });
             try json.endObject();
         },
+        .summary => |text| {
+            try json.beginObject();
+            try json.objectField("role");
+            try json.write("user");
+            try json.objectField("content");
+            try http.writeString(&json, &provider.summaryParts(text));
+            try json.endObject();
+        },
         .tool_result => |result| try json.write(.{ .role = "tool", .tool_call_id = result.call_id, .content = result.text }),
         .assistant => |assistant| {
             try json.beginObject();

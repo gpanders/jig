@@ -40,6 +40,7 @@ pub const Model = struct {
     /// The most tokens one reply may hold. The server default can be too
     /// small for a tool call that writes a file.
     max_output: u32 = 16 * 1024,
+    compaction: models.CompactionLimits = .{},
     /// In USD per million tokens. Null when the price is unknown.
     cost: ?models.Cost = null,
     /// Came from a catalog.
@@ -211,6 +212,7 @@ pub fn build(arena: Allocator, input: Input, env: *const Environ.Map) error{OutO
                 .responses = merge(models.ResponsesOptions, entry.responses, model.responses),
                 .context_window = model.context_window,
                 .max_output = model.max_output,
+                .compaction = model.compaction,
                 .cost = model.cost,
                 .remote = model.remote,
             };

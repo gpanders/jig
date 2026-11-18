@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const auth = @import("auth.zig");
+const compaction = @import("compaction.zig");
 const config = @import("config.zig");
 const lua = @import("lua.zig");
 const models = @import("models.zig");
@@ -320,6 +321,7 @@ pub const Host = struct {
         model: []const u8 = "",
         /// The reasoning level that a new session starts with.
         thinking: models.Level = models.default_level,
+        compaction: compaction.Settings = .{},
     };
 
     /// Puts `defaults` on `jig`, so that `init.lua` sees them and can change them.
@@ -356,7 +358,22 @@ pub const Host = struct {
                 c.lua_rawset(state, -3);
             }
             c.lua_setfield(state, -2, "auth");
+            pushCompaction(state, self.settings.compaction);
+            c.lua_setfield(state, -2, "compaction");
             c.lua_settop(state, 0);
+        }
+
+        fn pushCompaction(state: State, settings: compaction.Settings) void {
+            c.lua_createtable(state, 0, 6);
+            c.lua_pushboolean(state, @intFromBool(settings.auto));
+            c.lua_setfield(state, -2, "auto");
+            c.lua_pushinteger(state, settings.reserve);
+            c.lua_setfield(state, -2, "reserve");
+            c.lua_pushinteger(state, settings.keep_recent);
+            c.lua_setfield(state, -2, "keep_recent");
+            if (settings.model) |model| setString(state, "model", model);
+            if (settings.thinking) |level| setString(state, "thinking", @tagName(level));
+            if (settings.prompt) |prompt| setString(state, "prompt", prompt);
         }
 
         fn pushProviders(state: State, providers: []const config.ProviderEntry) void {
@@ -425,6 +442,16 @@ pub const Host = struct {
             c.lua_setfield(state, -2, "context_window");
             c.lua_pushinteger(state, model.max_output);
             c.lua_setfield(state, -2, "max_output");
+            if (model.compaction.reserve != null or model.compaction.keep_recent != null) {
+                c.lua_createtable(state, 0, 2);
+                inline for (comptime std.meta.fieldNames(models.CompactionLimits)) |name| {
+                    if (@field(model.compaction, name)) |value| {
+                        c.lua_pushinteger(state, value);
+                        c.lua_setfield(state, -2, name);
+                    }
+                }
+                c.lua_setfield(state, -2, "compaction");
+            }
             if (model.cost) |cost| {
                 c.lua_createtable(state, 0, 4);
                 inline for (comptime std.meta.fieldNames(models.Cost)) |name| {
@@ -513,6 +540,11 @@ pub const Host = struct {
                     []const auth.Source => field.* = if (kind == c.LUA_TNIL) &.{} else readSources(state, self.arena, index),
                     []const []const u8 => field.* = readList(state, self.arena, index, kind) orelse
                         lua.raise(state, who ++ " must be a list of strings", .{}),
+                    compaction.Settings => field.* = switch (kind) {
+                        c.LUA_TNIL => .{},
+                        c.LUA_TTABLE => readAt(state, self.arena, index, compaction.Settings, who),
+                        else => lua.raise(state, who ++ " must be a table", .{}),
+                    },
                     else => comptime unreachable,
                 }
             }
@@ -664,6 +696,7 @@ pub const Host = struct {
             levels: config.Levels = .{},
             context_window: u32 = 0,
             max_output: u32 = (config.Model{ .name = "", .id = "" }).max_output,
+            compaction: models.CompactionLimits = .{},
             cost: ?models.Cost = null,
         };
         if (c.lua_type(state, table) != c.LUA_TTABLE) lua.raise(state, "{s} must be a table of models by name", .{table_who});
@@ -685,6 +718,7 @@ pub const Host = struct {
                 .levels = fields.levels,
                 .context_window = fields.context_window,
                 .max_output = fields.max_output,
+                .compaction = fields.compaction,
                 .cost = fields.cost,
             }) catch outOfMemory(state);
             c.lua_settop(state, at - 1);
@@ -2552,6 +2586,10 @@ const HookRun = struct {
                 setString(state, "role", "user");
                 setString(state, "text", text);
             },
+            .summary => |text| {
+                setString(state, "role", "summary");
+                setString(state, "text", text);
+            },
             .assistant => |assistant| {
                 setString(state, "role", "assistant");
                 setString(state, "text", assistant.text);
@@ -2596,6 +2634,9 @@ const HookRun = struct {
         const role = stringField(state, self.arena, message, who, "role", true).?;
         if (std.mem.eql(u8, role, "user")) {
             return .{ .user = textField(state, self.arena, message, who, "text", true).? };
+        }
+        if (std.mem.eql(u8, role, "summary")) {
+            return .{ .summary = textField(state, self.arena, message, who, "text", true).? };
         }
         if (std.mem.eql(u8, role, "tool_result")) {
             return .{ .tool_result = .{
@@ -3768,6 +3809,38 @@ test "the settings on jig start with the defaults that the core gives, and the c
     try testing.expectEqualStrings("# Project\n\nKeep it small.", read.prompt[0]);
     try testing.expectEqualStrings("Answer in English.", read.prompt[1]);
     try testing.expectEqual(0, t.host.notices.items.len);
+}
+
+test "jig.compaction starts with its defaults, a model can set its own limits, and the core reads both" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const arena = t.dir.arena();
+    try t.host.setSettings(.{});
+    try t.loadClean(
+        \\assert(jig.compaction.auto == true and jig.compaction.reserve == 16384 and jig.compaction.keep_recent == 20000)
+        \\jig.compaction.keep_recent = 5000
+        \\jig.compaction.model = "small"
+        \\jig.compaction.thinking = "low"
+        \\jig.providers.p = { url = "https://example.com/", models = { big = { context_window = 1000000, compaction = { reserve = 400000 } } } }
+    );
+    const read = try t.host.readSettings(arena, .{});
+    try testing.expectEqual(compaction.Settings{ .keep_recent = 5000, .model = read.compaction.model, .thinking = .low }, read.compaction);
+    try testing.expectEqualStrings("small", read.compaction.model.?);
+    const model = read.providers[0].models[0];
+    try testing.expectEqual(models.CompactionLimits{ .reserve = 400000 }, model.compaction);
+    try testing.expectEqual(0, t.host.notices.items.len);
+}
+
+test "jig.compaction with a field that jig does not know gives a notice and the defaults" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.host.setSettings(.{});
+    try t.loadClean("jig.compaction.reserv = 5");
+    const read = try t.host.readSettings(t.dir.arena(), .{});
+    try testing.expectEqual(compaction.Settings{}, read.compaction);
+    try testing.expectEqual(1, t.host.notices.items.len);
 }
 
 test "jig.sandbox.commands gives each command its rules or a deny with a reason, sorted by name" {

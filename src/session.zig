@@ -150,6 +150,24 @@ pub const Event = struct {
     text: []const u8,
 };
 
+/// A summary took the place of the conversation before the last `kept`
+/// messages.
+pub const Compaction = struct {
+    type: []const u8 = "compaction",
+    id: u32,
+    parent: ?u32,
+    time: i64,
+    summary: []const u8,
+    /// How many messages at the end of the conversation stay after the summary.
+    kept: u32,
+    /// The tokens of the context before it was compacted, and a guess at
+    /// them after.
+    tokens_before: u64,
+    tokens_after: u64,
+    /// The full name of the model that wrote the summary.
+    model: []const u8,
+};
+
 pub const Record = union(enum) {
     user: User,
     event: Event,
@@ -157,6 +175,7 @@ pub const Record = union(enum) {
     tool_result: ToolResult,
     selection: Selection,
     usage: Usage,
+    compaction: Compaction,
 };
 
 /// A session file as its records.
@@ -325,6 +344,7 @@ fn parseLines(gpa: Allocator, text: []const u8, entries: []const models.Entry, d
         },
         .tool_result => |record| try appendOwned(gpa, &history, .{ .tool_result = .{ .call_id = record.call_id, .text = record.text } }),
         .event => |record| try appendOwned(gpa, &history, .{ .event = .{ .source = record.source, .text = record.text } }),
+        .compaction => |record| try compact(gpa, &history, record),
         .selection => |record| selection = record,
         .usage => {},
     };
@@ -385,7 +405,18 @@ fn appendOwned(gpa: Allocator, history: *std.ArrayList(Message), message: Messag
             break :copy .{ .tool_result = .{ .call_id = call_id, .text = try gpa.dupe(u8, result.text) } };
         },
         .event => |event| .{ .event = try event.dupe(gpa) },
+        .summary => |text| .{ .summary = try gpa.dupe(u8, text) },
     });
+}
+
+/// Puts the summary of `record` in the place of all but the last messages of `history`.
+fn compact(gpa: Allocator, history: *std.ArrayList(Message), record: Compaction) ParseError!void {
+    if (record.kept > history.items.len) return error.Invalid;
+    try history.ensureUnusedCapacity(gpa, 1);
+    const summary = try gpa.dupe(u8, record.summary);
+    const dropped = history.items.len - record.kept;
+    for (history.items[0..dropped]) |message| message.deinit(gpa);
+    history.replaceRangeAssumeCapacity(0, dropped, &.{.{ .summary = summary }});
 }
 
 /// A request with a call that has no result fails. When the conversation ends
@@ -533,6 +564,19 @@ pub const Journal = struct {
     /// `level` is the level the user asked for.
     pub fn selection(self: *Journal, model: []const u8, level: models.Level) Error!void {
         return self.record(Selection{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .model = model, .level = level });
+    }
+
+    pub fn compaction(self: *Journal, summary: []const u8, kept: usize, tokens_before: u64, tokens_after: u64, model: []const u8) Error!void {
+        return self.record(Compaction{
+            .id = self.next_id,
+            .parent = self.leaf,
+            .time = self.now(),
+            .summary = summary,
+            .kept = @intCast(kept),
+            .tokens_before = tokens_before,
+            .tokens_after = tokens_after,
+            .model = model,
+        });
     }
 
     pub fn usage(self: *Journal, model: []const u8, used: provider.Usage) Error!void {
@@ -773,6 +817,48 @@ test "a session goes on after it was opened again, and its records keep one chai
     try testing.expectEqual(2, loaded.leaf.?);
     try testing.expect(std.mem.indexOf(u8, text, "\"id\":2,\"parent\":1,") != null);
     try testing.expectEqual(null, loaded.selection);
+}
+
+test "a compaction puts its summary in the place of all but the messages it kept, and a later one replaces it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var journal: Journal = undefined;
+    try journal.create(testing.io, tmp.dir, test_id, "/work");
+    try journal.user("one");
+    try journal.assistant("fake", .{ .text = "first", .tool_calls = &.{} });
+    try journal.user("two");
+    try journal.compaction("about one", 1, 900, 30, "p/m");
+    try journal.assistant("fake", .{ .text = "second", .tool_calls = &.{} });
+    {
+        const text = try readSession(tmp.dir, testing.allocator);
+        defer testing.allocator.free(text);
+        const loaded = try parse(testing.allocator, text, &test_entries);
+        defer loaded.deinit(testing.allocator);
+        try expectHistory(&.{
+            .{ .summary = "about one" },
+            .{ .user = "two" },
+            .{ .assistant = .{ .text = "second", .tool_calls = &.{} } },
+        }, loaded.history);
+    }
+    try journal.compaction("about all", 0, 400, 10, "p/m");
+    journal.close();
+
+    const text = try readSession(tmp.dir, testing.allocator);
+    defer testing.allocator.free(text);
+    const loaded = try parse(testing.allocator, text, &test_entries);
+    defer loaded.deinit(testing.allocator);
+    try expectHistory(&.{.{ .summary = "about all" }}, loaded.history);
+}
+
+test "a compaction that keeps more messages than the conversation has is not valid" {
+    const text =
+        \\{"type":"session","version":1,"id":"20260102T030405-0123abcd","cwd":"/","time":0}
+        \\{"type":"user","id":0,"parent":null,"time":0,"text":"one"}
+        \\{"type":"compaction","id":1,"parent":0,"time":0,"summary":"s","kept":2,"tokens_before":1,"tokens_after":1,"model":"m"}
+        \\
+    ;
+    try testing.expectError(error.Invalid, parse(testing.allocator, text, &test_entries));
 }
 
 test "a new session is private and allows only one writer" {
