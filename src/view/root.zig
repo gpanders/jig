@@ -112,14 +112,12 @@ pub const View = struct {
         var children: std.ArrayList(vxfw.SubSurface) = .empty;
         try children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = list });
         for (self.queued[self.queued.len - queued_rows ..], list_rows..) |prompt, row| {
-            const text: *vxfw.Text = try ctx.arena.create(vxfw.Text);
-            text.* = .{
-                .text = prompt[0 .. std.mem.indexOfScalar(u8, prompt, '\n') orelse prompt.len],
-                .style = .{ .dim = true },
-                .softwrap = false,
-                .overflow = .clip,
-                .width_basis = .parent,
-            };
+            const segments = try ctx.arena.dupe(vaxis.Segment, &.{
+                .{ .text = "\u{21b3} ", .style = theme.queued },
+                .{ .text = prompt[0 .. std.mem.indexOfScalar(u8, prompt, '\n') orelse prompt.len], .style = theme.queued },
+            });
+            const text: *vxfw.RichText = try ctx.arena.create(vxfw.RichText);
+            text.* = .{ .text = segments, .softwrap = false, .overflow = .clip, .width_basis = .parent };
             try children.append(ctx.arena, .{
                 .origin = .{ .row = @intCast(row), .col = 0 },
                 .surface = try text.draw(rowContext(ctx, size.width, 1)),
@@ -549,6 +547,25 @@ fn footerRows(arena: std.mem.Allocator, rows: []const []const []const u8) ![]con
         made.* = segments;
     }
     return out;
+}
+
+test "a queued prompt shows its first line behind a mark in the gutter, in the queued style" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var draw_state: Draw = undefined;
+    try draw_state.init(10, 40);
+    defer draw_state.deinit();
+    draw_state.view.queued = &.{ "first\nmore", "second" };
+
+    try draw_state.redraw();
+
+    var line: u16 = 0;
+    while (!std.mem.startsWith(u8, try draw_state.fixture.row(line, arena), "\u{21b3} first ")) line += 1;
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(line + 1, arena), "\u{21b3} second "));
+    try testing.expectEqual(theme.queued.fg, draw_state.fixture.style(0, line + 1).fg);
+    try testing.expectEqual(theme.queued.fg, draw_state.fixture.style(2, line + 1).fg);
 }
 
 test "the status rows show borders, the spinner and the footer" {

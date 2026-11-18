@@ -17,6 +17,8 @@ pub const Theme = struct {
     assistant_mark: vaxis.Style,
     /// Text that the model wrote while it reasoned.
     thinking: vaxis.Style,
+    /// A prompt that waits for its turn, and its mark.
+    queued: vaxis.Style,
     heading: vaxis.Style,
     /// Code inside a line of text.
     code: vaxis.Style,
@@ -81,6 +83,7 @@ pub const default: Theme = .{
     .user_mark = .{ .fg = color(3) },
     .assistant_mark = .{ .fg = color(4) },
     .thinking = .{ .dim = true, .italic = true },
+    .queued = .{ .fg = color(4) },
     .heading = .{ .bold = true, .fg = color(4) },
     .code = .{ .fg = color(6) },
     .code_block = .{},

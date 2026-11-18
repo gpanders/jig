@@ -1924,7 +1924,7 @@ test "shift tab hides and shows thinking" {
     try testing.expect(tui.editor.isEmpty());
 }
 
-test "a prompt submitted during a run waits dim below the transcript and then runs" {
+test "a prompt submitted during a run waits below the transcript and then runs" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var harness: Harness = undefined;
@@ -1955,8 +1955,8 @@ test "a prompt submitted during a run waits dim below the transcript and then ru
     defer screen.deinit();
     try tui.draw(screen.win);
     var line: u16 = 0;
-    while (!std.mem.startsWith(u8, try screen.row(line, arena_state.allocator()), "second")) line += 1;
-    try testing.expect(screen.style(0, line).dim);
+    while (!std.mem.startsWith(u8, try screen.row(line, arena_state.allocator()), "\u{21b3} second")) line += 1;
+    try testing.expectEqual(@import("view/theme.zig").default.queued.fg, screen.style(2, line).fg);
     var reply: u16 = 0;
     while (!std.mem.startsWith(u8, try screen.row(reply, arena_state.allocator()), "\u{25cf} one")) reply += 1;
     try testing.expect(reply < line);
