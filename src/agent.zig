@@ -4138,7 +4138,7 @@ test "invalid UTF-8 in a tool result reaches the model and the UI as U+FFFD" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     const path = try dir.write("latin1.txt", "caf\xe9\n");
-    const args = try std.json.Stringify.valueAlloc(arena, .{ .files = &.{.{ .path = path }} }, .{});
+    const args = try std.json.Stringify.valueAlloc(arena, .{ .path = path }, .{});
 
     var harness: Harness = undefined;
     try harness.init(&.{

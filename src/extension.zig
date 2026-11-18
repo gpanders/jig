@@ -3242,12 +3242,12 @@ test "a Lua tool that replaces read runs in its stead and can run the tool it re
     try testing.expectEqual(4, made.tools.len);
     try testing.expectEqualStrings("read", made.definitions[0].name);
 
-    const result = t.call("read", try std.fmt.allocPrint(t.dir.arena(), "{{\"files\":[{{\"path\":\"{s}\"}}]}}", .{path}));
+    const result = t.call("read", try std.fmt.allocPrint(t.dir.arena(), "{{\"path\":\"{s}\"}}", .{path}));
     try testing.expect(!result.is_error);
     try testing.expect(std.mem.startsWith(u8, result.text, "["));
     try testing.expect(std.mem.indexOf(u8, result.text, "HELLO") != null);
 
-    // The replaced tool fails for arguments without files, and its text is the Lua error.
+    // The replaced tool fails for arguments without a path, and its text is the Lua error.
     const failed = t.call("read", "{}");
     try testing.expect(!failed.is_error);
     try testing.expect(std.mem.startsWith(u8, failed.text, "[could not read: invalid arguments for read"));

@@ -280,7 +280,7 @@ test "the built-in registry has the four tools and runs them" {
     try testing.expectEqual(4, Registry.builtin.tools.len);
     try testing.expectEqualStrings("read", Registry.builtin.definitions[0].name);
     try testing.expectEqual(null, Registry.builtin.find("nope"));
-    const result = Registry.builtin.call(dir.context(), dir.arena(), "read", try std.fmt.allocPrint(dir.arena(), "{{\"files\":[{{\"path\":\"{s}\"}}]}}", .{path}));
+    const result = Registry.builtin.call(dir.context(), dir.arena(), "read", try std.fmt.allocPrint(dir.arena(), "{{\"path\":\"{s}\"}}", .{path}));
     try testing.expect(!result.is_error);
     try testing.expect(std.mem.indexOf(u8, result.text, "hello") != null);
     try testing.expect(Registry.builtin.call(dir.context(), dir.arena(), "nope", "{}").is_error);
@@ -318,7 +318,7 @@ test "a tool that replaces read keeps its place, runs in its stead and can run t
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     const path = try dir.write("a.txt", "hello\n");
-    const args = try std.fmt.allocPrint(dir.arena(), "{{\"files\":[{{\"path\":\"{s}\"}}]}}", .{path});
+    const args = try std.fmt.allocPrint(dir.arena(), "{{\"path\":\"{s}\"}}", .{path});
     var count: usize = 0;
 
     var builder: Registry.Builder = try .init(dir.arena());

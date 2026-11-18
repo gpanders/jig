@@ -14,7 +14,7 @@ const Registry = @import("registry.zig").Registry;
 const sandbox = @import("sandbox.zig");
 pub const Jobs = @import("tools/bash/jobs.zig").Jobs;
 
-/// The most lines and bytes of text that one call returns.
+/// The most lines and bytes of text that one call returns by default.
 pub const max_output_lines = 2000;
 pub const max_output_bytes = 50 * 1024;
 /// The largest file that edit changes.
@@ -432,7 +432,7 @@ const testing = std.testing;
 
 test "the read schema matches its expected JSON" {
     try testing.expectEqualStrings(
-        "{\"type\":\"object\",\"properties\":{\"files\":{\"type\":\"array\",\"description\":\"Files to read.\",\"items\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path, relative to the working directory or absolute.\"},\"start\":{\"type\":\"integer\",\"description\":\"First line, 1-based and inclusive.\",\"minimum\":1},\"end\":{\"type\":\"integer\",\"description\":\"Last line, 1-based and inclusive.\",\"minimum\":1}},\"required\":[\"path\"]},\"minItems\":1}},\"required\":[\"files\"]}",
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path, relative to the working directory or absolute.\"},\"offset\":{\"type\":\"integer\",\"description\":\"The first line to read, 1-based.\",\"minimum\":1},\"limit\":{\"type\":\"integer\",\"description\":\"How many lines to read. Default: 2000.\",\"minimum\":1}},\"required\":[\"path\"]}",
         definitions[0].parameters_json,
     );
 }
@@ -483,10 +483,10 @@ test "bad calls are error results" {
     try testing.expect(dir.callJson("read", "{").is_error);
     const calls = [_][3][]const u8{
         .{ "read", "[]", "invalid arguments for read: the arguments must be an object" },
-        .{ "read", "{}", "invalid arguments for read: missing files" },
-        .{ "read", "{\"files\":\"x\"}", "invalid arguments for read: files must be an array of at least 1 item(s)" },
-        .{ "read", "{\"files\":[]}", "invalid arguments for read: files must be an array of at least 1 item(s)" },
-        .{ "read", "{\"files\":[{\"path\":\"a\"},{\"path\":\"b\",\"start\":0}]}", "invalid arguments for read: files[1].start must be an integer of at least 1" },
+        .{ "read", "{}", "invalid arguments for read: missing path" },
+        .{ "read", "{\"path\":[\"a\"]}", "invalid arguments for read: path must be a string" },
+        .{ "read", "{\"path\":\"a\",\"offset\":0}", "invalid arguments for read: offset must be an integer of at least 1" },
+        .{ "read", "{\"path\":\"a\",\"limit\":0}", "invalid arguments for read: limit must be an integer of at least 1" },
         .{ "write", "{\"path\":\"a.txt\"}", "invalid arguments for write: missing content" },
         .{ "write", "{\"path\":5,\"content\":\"x\"}", "invalid arguments for write: path must be a string" },
         .{ "edit", "{\"path\":\"a\",\"edits\":[{\"old\":\"\",\"new\":\"x\"}]}", "invalid arguments for edit: edits[0].old must be a string of at least 1 character(s)" },
@@ -507,7 +507,7 @@ test "read, write and edit accept paths relative to the working directory" {
     const wrote = dir.call("write", .{ .path = relative, .content = "abc" });
     try testing.expect(!wrote.is_error);
 
-    const read_back = dir.call("read", .{ .files = &.{.{ .path = relative }} });
+    const read_back = dir.call("read", .{ .path = relative });
     try testing.expect(!read_back.is_error);
     try testing.expect(std.mem.indexOf(u8, read_back.text, "1│ abc") != null);
 
@@ -539,7 +539,7 @@ test "read, write and edit refuse a path that the sandbox closes, also through a
 
     try testing.expect(!dir.call("write", .{ .path = try dir.path("open/new.txt"), .content = "x" }).is_error);
     try testing.expect(!dir.call("edit", .{ .path = try dir.path("open/a.txt"), .edits = edits }).is_error);
-    try testing.expect(!dir.call("read", .{ .files = &.{.{ .path = try dir.path("closed/b.txt") }} }).is_error);
+    try testing.expect(!dir.call("read", .{ .path = try dir.path("closed/b.txt") }).is_error);
 
     for ([_][]const u8{ "closed/new.txt", "open/link/new.txt", "open/dangling", "open/../closed/new.txt" }) |sub| {
         const path = try dir.path(sub);
@@ -559,10 +559,10 @@ test "read, write and edit refuse a path that the sandbox closes, also through a
         dir.call("edit", .{ .path = secret, .edits = edits }).text,
     );
 
-    const shown = dir.call("read", .{ .files = &.{ .{ .path = secret }, .{ .path = try dir.path("open/a.txt") } } });
-    try testing.expect(std.mem.indexOf(u8, shown.text, "error=\"the sandbox does not allow a read here\"") != null);
-    try testing.expect(std.mem.indexOf(u8, shown.text, "abc") == null);
-    try testing.expect(std.mem.indexOf(u8, shown.text, "1│ Abc") != null);
+    const refused = dir.call("read", .{ .path = secret });
+    try testing.expect(refused.is_error);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "{s}: the sandbox does not allow a read here", .{secret}), refused.text);
+    try testing.expectEqualStrings("1│ Abc\n", dir.call("read", .{ .path = try dir.path("open/a.txt") }).text);
 }
 
 const io_for_tests = std.testing.io;
@@ -741,10 +741,12 @@ test "each tool's call line sums up its arguments" {
     const arena = arena_state.allocator();
 
     const calls = [_][3][]const u8{
-        .{ "read", "{\"files\":[{\"path\":\"a.txt\",\"start\":2,\"end\":3},{\"path\":\"b.txt\"}]}", "a.txt:2-3, b.txt" },
+        .{ "read", "{\"path\":\"a.txt\",\"offset\":2,\"limit\":3}", "a.txt  lines 2-4" },
         .{ "write", "{\"path\":\"a.txt\",\"content\":\"SECRET\"}", "a.txt" },
         .{ "edit", "{\"path\":\"a.txt\",\"edits\":[{\"old\":\"a\",\"new\":\"b\"}]}", "a.txt" },
-        .{ "read", "{\"files\":[{\"path\":\"/work/src/a.txt\"},{\"path\":\"/workshop/b.txt\"}]}", "src/a.txt, /workshop/b.txt" },
+        .{ "read", "{\"path\":\"/work/src/a.txt\"}", "src/a.txt" },
+        .{ "read", "{\"path\":\"/workshop/b.txt\",\"offset\":10}", "/workshop/b.txt  from line 10" },
+        .{ "read", "{\"path\":\"b.txt\",\"limit\":5}", "b.txt  lines 1-5" },
         .{ "write", "{\"path\":\"/work/a.txt\",\"content\":\"x\"}", "a.txt" },
         .{ "edit", "{\"path\":\"/work/a.txt\",\"edits\":[{\"old\":\"a\",\"new\":\"b\"}]}", "a.txt" },
         .{ "bash", "{\"command\":\"echo hi\",\"timeout\":10,\"cwd\":\".\"}", "echo hi" },
