@@ -1157,7 +1157,7 @@ const Run = struct {
             }
             // The first prompt waits for the tools of servers that still connect.
             agent.registry.settle(&agent.abort, tools_wait);
-            var stream: Stream = .{ .run = self, .model = now.name };
+            var stream: Stream = .{ .run = self, .model = now.name, .arena = .init(gpa) };
             defer stream.deinit();
             var diagnostics: provider.Diagnostics = .{};
             // What a hook puts in the prompt lives until the request ends.
@@ -1219,7 +1219,7 @@ const Run = struct {
                 const answer: provider.Assistant = .{ .text = text, .thinking = thinking, .tool_calls = calls, .state = stream.state };
                 stream.state = null;
                 self.history.appendAssumeCapacity(.{ .assistant = answer });
-                if (self.journal) |journal| self.keep(journal.assistant(now.name, answer));
+                if (self.journal) |journal| self.keep(journal.assistant(now.name, answer, stream.shown.items));
                 break :calls calls;
             };
 
@@ -2166,12 +2166,12 @@ const Owner = struct {
                 if (assistant.thinking.len > 0) self.send(.{ .thinking_delta = try gpa.dupe(u8, assistant.thinking) });
                 if (assistant.text.len > 0) self.send(.{ .text_delta = try gpa.dupe(u8, assistant.text) });
                 for (assistant.calls) |call| {
-                    const rendered = try agent.registry.renderCall(arena, .{ .cwd = agent.cwd }, call.name, call.args);
+                    const shown = call.shown orelse try renderCall(arena, agent, call.name, call.args);
                     self.send(.{ .tool_call = try wire.own(gpa, @FieldType(protocol.core.Message, "tool_call"), .{
                         .id = call.id,
-                        .name = rendered.name orelse call.name,
-                        .summary = try .init(arena, rendered.summary),
-                        .expanded = try .init(arena, rendered.expanded),
+                        .name = shown.name orelse call.name,
+                        .summary = shown.summary,
+                        .expanded = shown.expanded,
                     }) });
                 }
             },
@@ -2507,6 +2507,9 @@ const Stream = struct {
     text: std.ArrayList(u8) = .empty,
     thinking: std.ArrayList(u8) = .empty,
     calls: std.ArrayList(ToolCall) = .empty,
+    /// What the UI was shown of each call of `calls`. `arena` owns it.
+    shown: std.ArrayList(?sessions.Assistant.Shown) = .empty,
+    arena: std.heap.ArenaAllocator,
     usage: ?provider.Usage = null,
     /// The full name of the model that is asked.
     model: []const u8,
@@ -2521,6 +2524,7 @@ const Stream = struct {
         for (self.calls.items) |call| call.deinit(gpa);
         self.calls.deinit(gpa);
         if (self.state) |state| state.deinit(gpa);
+        self.arena.deinit();
     }
 
     fn sink(self: *Stream) provider.StreamSink {
@@ -2563,29 +2567,39 @@ const Stream = struct {
             owned.deinit(gpa);
             return self.lose();
         };
-        self.show(call) catch {};
+        const shown = renderCall(self.arena.allocator(), self.run.agent, call.name, call.args_json) catch null;
+        self.shown.append(self.arena.allocator(), shown) catch return self.lose();
+        if (shown) |rendered| self.show(call, rendered) catch {};
     }
 
     fn lose(self: *Stream) void {
         self.out_of_memory = true;
     }
 
-    fn show(self: *Stream, call: ToolCall) !void {
+    fn show(self: *Stream, call: ToolCall, shown: sessions.Assistant.Shown) !void {
         const gpa = self.run.agent.gpa;
-        var arena_state = std.heap.ArenaAllocator.init(gpa);
-        defer arena_state.deinit();
-        const shown = try self.run.agent.registry.renderCall(arena_state.allocator(), .{ .cwd = self.run.agent.cwd }, call.name, call.args_json);
         const id = try self.run.uiId(call.id);
         errdefer gpa.free(id);
         const parent: ?[]const u8 = if (self.run.parent) |call_id| try gpa.dupe(u8, call_id) else null;
         errdefer if (parent) |owned| gpa.free(owned);
         const name = try gpa.dupe(u8, shown.name orelse call.name);
         errdefer gpa.free(name);
-        const summary: protocol.core.Block = try .init(gpa, shown.summary);
+        const summary = try shown.summary.dupe(gpa);
         errdefer summary.deinit(gpa);
-        self.run.agent.send(.{ .tool_call = .{ .id = id, .parent = parent, .name = name, .summary = summary, .expanded = try .init(gpa, shown.expanded) } });
+        self.run.agent.send(.{ .tool_call = .{ .id = id, .parent = parent, .name = name, .summary = summary, .expanded = try shown.expanded.dupe(gpa) } });
     }
 };
+
+/// How a UI shows a call of the tool `name`.
+fn renderCall(arena: std.mem.Allocator, agent: *const Agent, name: []const u8, args_json: []const u8) !sessions.Assistant.Shown {
+    const rendered = try agent.registry.renderCall(arena, .{ .cwd = agent.cwd }, name, args_json);
+    const renamed = if (rendered.name) |shown| !std.mem.eql(u8, shown, name) else false;
+    return .{
+        .name = if (renamed) rendered.name else null,
+        .summary = try .init(arena, rendered.summary),
+        .expanded = try .init(arena, rendered.expanded),
+    };
+}
 
 const testing = std.testing;
 const helpers = @import("testing.zig");
@@ -3137,6 +3151,20 @@ test "the attach response carries the id of the session" {
     try testing.expectEqualStrings(session_id, log.events.items[0].response.outcome.result.attach.id);
 }
 
+/// Renders each call of the tool differently from the one before.
+const Counting = struct {
+    var renders: usize = 0;
+
+    fn show(_: *const tools.Tool, _: tools.RenderContext, arena: std.mem.Allocator, _: []const u8) std.mem.Allocator.Error!tools.RenderedCall {
+        renders += 1;
+        return .{
+            .name = "Counted",
+            .summary = try tools.content.text(arena, try std.fmt.allocPrint(arena, "render {d}", .{renders})),
+            .expanded = try tools.content.text(arena, "details"),
+        };
+    }
+};
+
 test "an attach that asks for a replay gets the conversation of the session again, in order" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -3146,12 +3174,17 @@ test "an attach that asks for a replay gets the conversation of the session agai
     var journal: sessions.Journal = undefined;
     try journal.create(testing.io, tmp.dir, session_id, "/work");
     defer journal.close();
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{ .name = "count", .description = "", .parameters_json = "{}", .execute = echoTool, .render_call = Counting.show });
+    const registry = builder.registry();
+    Counting.renders = 0;
 
     var options = testOptions(&.{});
     options.journal = &journal;
+    options.registry = &registry;
     var harness: Harness = undefined;
     try harness.initOptions(&.{
-        .{ .thinking = &.{"hm"}, .calls = &.{toolCall("call-1", "nope", "{}")}, .usage = .{ .input = 10, .output = 2 }, .finish = .tool_calls },
+        .{ .thinking = &.{"hm"}, .calls = &.{toolCall("call-1", "count", "{}")}, .usage = .{ .input = 10, .output = 2 }, .finish = .tool_calls },
         .{ .text = &.{ "do", "ne" }, .usage = .{ .input = 20, .cache_read = 10 } },
     }, options);
     defer harness.deinit();
@@ -3160,8 +3193,11 @@ test "an attach that asks for a replay gets the conversation of the session agai
     try testing.expectEqual(0, harness.log.count(.replay_start));
     const live = harness.log.events.items;
     var shown: ?usize = null;
-    for (live, 0..) |event, index| if (event == .tool_result) {
-        shown = index;
+    var called: ?usize = null;
+    for (live, 0..) |event, index| switch (event) {
+        .tool_result => shown = index,
+        .tool_call => called = index,
+        else => {},
     };
 
     try harness.send(.{ .detach = harness.log.sink() });
@@ -3176,12 +3212,38 @@ test "an attach that asks for a replay gets the conversation of the session agai
     const again = second.events.items;
     try testing.expectEqualStrings("go", again[2].user_message);
     try testing.expectEqualStrings("hm", again[3].thinking_delta);
-    try testing.expectEqualStrings("call-1", again[4].tool_call.id);
+    try testing.expectEqualStrings("render 1", live[called.?].tool_call.summary.text);
+    try testing.expectEqualDeep(live[called.?].tool_call, again[4].tool_call);
     try testing.expectEqualDeep(live[shown.?].tool_result, again[5].tool_result);
     try testing.expectEqualStrings("done", again[6].text_delta);
     try testing.expectEqual(provider.Usage{ .input = 30, .output = 2, .cache_read = 10 }, again[7].usage.session);
     try testing.expectEqual(provider.Usage{ .input = 20, .cache_read = 10 }, again[7].usage.request);
     try testing.expectEqual(30, again[7].usage.context_tokens);
+}
+
+test "a call that the session file holds without how it was shown replays as the registry shows it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var journal: sessions.Journal = undefined;
+    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    defer journal.close();
+    try journal.user("go");
+    try journal.assistant("fake", .{ .text = "", .tool_calls = &.{toolCall("call-1", "nope", "{\"a\":1}")} }, &.{});
+
+    var options = testOptions(&.{});
+    options.journal = &journal;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{}, options);
+    defer harness.deinit();
+    try harness.send(.{ .detach = harness.log.sink() });
+    var second: EventLog = .{ .skip = helpers.isState };
+    defer second.deinit();
+    try harness.send(.{ .attach = .{ .sink = second.sink(), .replay = true } });
+    try second.waitFor(.replay_end, 1);
+
+    const call = second.events.items[3].tool_call;
+    try testing.expectEqualStrings("nope", call.name);
+    try testing.expectEqualStrings("{\"a\":1}", call.summary.text);
 }
 
 /// A restart hook that records the call and fails.

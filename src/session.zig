@@ -59,7 +59,21 @@ pub const Assistant = struct {
     calls: []const Call = &.{},
     state: ?provider.State = null,
 
-    pub const Call = struct { id: []const u8, name: []const u8, args: []const u8 };
+    pub const Call = struct {
+        id: []const u8,
+        name: []const u8,
+        args: []const u8,
+        /// Null when the file does not hold it.
+        shown: ?Shown = null,
+    };
+
+    /// What a UI showed of a call.
+    pub const Shown = struct {
+        /// What it showed in place of the name of the tool. Null for the name.
+        name: ?[]const u8 = null,
+        summary: content.Block,
+        expanded: content.Block = .{},
+    };
 };
 
 pub const ToolResult = struct {
@@ -440,11 +454,13 @@ fn addMissingResults(gpa: Allocator, history: *std.ArrayList(Message)) Allocator
 /// Writes calls in the form of `Assistant.Call`, without a copy.
 const Calls = struct {
     made: []const provider.ToolCall,
+    shown: []const ?Assistant.Shown,
 
     pub fn jsonStringify(self: Calls, json: anytype) !void {
         try json.beginArray();
-        for (self.made) |call| {
-            try json.write(Assistant.Call{ .id = call.id, .name = call.name, .args = call.args_json });
+        for (self.made, 0..) |call, index| {
+            const shown = if (index < self.shown.len) self.shown[index] else null;
+            try json.write(Assistant.Call{ .id = call.id, .name = call.name, .args = call.args_json, .shown = shown });
         }
         try json.endArray();
     }
@@ -556,8 +572,10 @@ pub const Journal = struct {
         return self.record(User{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .text = text });
     }
 
-    /// `model` is the name of the model that wrote the reply.
-    pub fn assistant(self: *Journal, model: []const u8, reply: provider.Assistant) Error!void {
+    /// `model` is the name of the model that wrote the reply. `shown` holds
+    /// what a UI showed of each call, in the order of the calls; a call past
+    /// its end or with null has none.
+    pub fn assistant(self: *Journal, model: []const u8, reply: provider.Assistant, shown: []const ?Assistant.Shown) Error!void {
         return self.record(.{
             .type = "assistant",
             .id = self.next_id,
@@ -566,7 +584,7 @@ pub const Journal = struct {
             .model = model,
             .text = reply.text,
             .thinking = reply.thinking,
-            .calls = Calls{ .made = reply.tool_calls },
+            .calls = Calls{ .made = reply.tool_calls, .shown = shown },
             .state = reply.state,
         });
     }
@@ -781,11 +799,11 @@ test "a session that was written loads with the same history, selection and tota
     try journal.selection("kimi-k2.6", .high);
     try journal.user("read \"a\"\nplease");
     try journal.usage("kimi-k2.6", .{ .input = 1_000_000, .output = 10, .cache_read = 5 });
-    try journal.assistant("kimi-k2.6", .{ .text = "ok", .thinking = "hm", .tool_calls = &.{call}, .state = .{ .shape = .anthropic_messages, .model = "p/m", .json = "[{\"type\":\"thinking\"}]" } });
+    try journal.assistant("kimi-k2.6", .{ .text = "ok", .thinking = "hm", .tool_calls = &.{call}, .state = .{ .shape = .anthropic_messages, .model = "p/m", .json = "[{\"type\":\"thinking\"}]" } }, &.{});
     try journal.toolResult("call-1", false, "content", .{ .text = "1 line" }, .{ .text = "content", .runs = &.{.{ .start = 0, .len = 7, .style = .{ .bold = true } }} });
     try journal.selection("gpt-oss-120b", .low);
     try journal.usage("gpt-oss-120b", .{ .input = 2_000_000 });
-    try journal.assistant("gpt-oss-120b", .{ .text = "done", .tool_calls = &.{} });
+    try journal.assistant("gpt-oss-120b", .{ .text = "done", .tool_calls = &.{} }, &.{});
     try journal.event("bash", "job 1 ended");
     journal.close();
 
@@ -817,7 +835,7 @@ test "a session goes on after it was opened again, and its records keep one chai
     var journal: Journal = undefined;
     try journal.create(testing.io, tmp.dir, test_id, "/work");
     try journal.user("one");
-    try journal.assistant("fake", .{ .text = "first", .tool_calls = &.{} });
+    try journal.assistant("fake", .{ .text = "first", .tool_calls = &.{} }, &.{});
     journal.close();
 
     {
@@ -849,10 +867,10 @@ test "a compaction puts its summary in the place of all but the messages it kept
     var journal: Journal = undefined;
     try journal.create(testing.io, tmp.dir, test_id, "/work");
     try journal.user("one");
-    try journal.assistant("fake", .{ .text = "first", .tool_calls = &.{} });
+    try journal.assistant("fake", .{ .text = "first", .tool_calls = &.{} }, &.{});
     try journal.user("two");
     try journal.compaction("about one", 1, 900, 30, "p/m");
-    try journal.assistant("fake", .{ .text = "second", .tool_calls = &.{} });
+    try journal.assistant("fake", .{ .text = "second", .tool_calls = &.{} }, &.{});
     {
         const text = try readSession(tmp.dir, testing.allocator);
         defer testing.allocator.free(text);
@@ -978,7 +996,7 @@ test "a file that ends after tool calls gives each call without a result one, an
     var journal: Journal = undefined;
     try journal.create(testing.io, tmp.dir, test_id, "/work");
     try journal.user("go");
-    try journal.assistant("fake", .{ .text = "", .tool_calls = &calls });
+    try journal.assistant("fake", .{ .text = "", .tool_calls = &calls }, &.{});
     try journal.toolResult("call-1", false, "content", .{}, .{});
     journal.close();
 
@@ -1265,14 +1283,21 @@ test "a snapshot of the journal holds what was written, and reads as records wit
     defer journal.close();
     try journal.user("go");
     try journal.usage("fake", .{ .input = 3 });
-    try journal.assistant("fake", .{ .text = "", .tool_calls = &.{helpers.toolCall("call-1", "read", "{}")} });
+    try journal.assistant("fake", .{ .text = "", .tool_calls = &.{ helpers.toolCall("call-1", "read", "{}"), helpers.toolCall("call-2", "read", "{}") } }, &.{
+        .{ .name = "Read", .summary = .{ .text = "a file" }, .expanded = .{ .text = "all of it" } },
+    });
     try journal.toolResult("call-1", true, "no", .{ .text = "short" }, .{ .text = "long" });
     try journal.usage("fake", .{ .input = 9, .output = 1 });
 
     const file = try read(arena, try journal.snapshot(arena), &test_entries);
     try testing.expectEqual(5, file.path.len);
     try testing.expectEqualStrings("go", file.path[0].user.text);
-    try testing.expectEqualStrings("read", file.path[2].assistant.calls[0].name);
+    const calls = file.path[2].assistant.calls;
+    try testing.expectEqualStrings("read", calls[0].name);
+    try testing.expectEqualStrings("Read", calls[0].shown.?.name.?);
+    try testing.expectEqualStrings("a file", calls[0].shown.?.summary.text);
+    try testing.expectEqualStrings("all of it", calls[0].shown.?.expanded.text);
+    try testing.expectEqual(null, calls[1].shown);
     try testing.expect(file.path[3].tool_result.is_error);
     try testing.expectEqualStrings("short", file.path[3].tool_result.summary.text);
     try testing.expectEqualStrings("long", file.path[3].tool_result.expanded.text);
