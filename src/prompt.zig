@@ -34,7 +34,7 @@ pub fn build(arena: Allocator, parts: Parts) Allocator.Error![]const u8 {
     try add(arena, &out, parts.context);
     var heading = false;
     for (parts.tools) |tool| {
-        const guidelines = std.mem.trim(u8, tool.prompt, " \n");
+        const guidelines = std.mem.trim(u8, try std.mem.join(arena, "\n", tool.prompt), " \n");
         if (guidelines.len == 0) continue;
         if (!heading) {
             try add(arena, &out, "# Tools");
@@ -67,9 +67,9 @@ test "the prompt has the base, the context files, the guidelines of each tool th
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const first: tools.Tool = .{ .name = "first", .description = "", .parameters_json = "{}", .execute = noop, .prompt = "Use it first.\n" };
+    const first: tools.Tool = .{ .name = "first", .description = "", .parameters_json = "{}", .execute = noop, .prompt = &.{"Use it first.\n"} };
     const quiet: tools.Tool = .{ .name = "quiet", .description = "", .parameters_json = "{}", .execute = noop };
-    const second: tools.Tool = .{ .name = "second", .description = "", .parameters_json = "{}", .execute = noop, .prompt = "- one\n- two" };
+    const second: tools.Tool = .{ .name = "second", .description = "", .parameters_json = "{}", .execute = noop, .prompt = &.{ "- one", "- two" } };
     const text = try build(arena, .{
         .base = "You help.\n",
         .context = "# Context files\n\n<file path=\"/w/AGENTS.md\">\nRules.\n</file>",
@@ -119,6 +119,42 @@ test "a session without tool guidelines, sections or sandbox has the base and th
 
     const text = try build(arena_state.allocator(), .{ .base = "You help.", .cwd = "/work" });
     try testing.expectEqualStrings("You help.\n\nWorking directory: /work", text);
+}
+
+test "the built-in tools have their guidelines, one per line" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+
+    const text = try build(arena_state.allocator(), .{ .base = "", .tools = &tools.builtin, .cwd = "/work" });
+    try testing.expectEqualStrings(
+        \\# Tools
+        \\
+        \\## read
+        \\
+        \\- Read a file before you change it, so that you know what is there.
+        \\- Read several files with several calls in one reply.
+        \\- For a large file, read the lines you need with offset and limit.
+        \\
+        \\## write
+        \\
+        \\- Use write for a new file, or to replace all of a file. It replaces what is there.
+        \\- Parent directories are made for you.
+        \\
+        \\## edit
+        \\
+        \\- Read the file first, and copy old from what you read, without the line numbers.
+        \\- Give old enough lines that it occurs once.
+        \\- Put all the changes to one file in one call.
+        \\
+        \\## bash
+        \\
+        \\- Use bash for commands. Commands run in cwd (default: session working directory).
+        \\- Bash commands are killed when their timeout expires (default: 120 seconds).
+        \\- Filter bash command output with tools like grep, head, tail, or sed to only keep relevant output in context.
+        \\- Run long bash commands with `background=true`, and check on it with `action=output`. An event arrives when a job ends.
+        \\
+        \\Working directory: /work
+    , text);
 }
 
 test "the base names no tool, and each built-in tool has guidelines" {

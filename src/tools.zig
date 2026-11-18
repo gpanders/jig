@@ -134,9 +134,9 @@ pub const Tool = struct {
     description: []const u8,
     /// The JSON schema of the arguments.
     parameters_json: []const u8,
-    /// Guidelines for the model, in Markdown, that the system prompt holds
-    /// for as long as the tool is registered.
-    prompt: []const u8 = "",
+    /// Guidelines for the model, in Markdown, one line each, that the system
+    /// prompt holds for as long as the tool is registered.
+    prompt: []const []const u8 = &.{},
     ctx: ?*anyopaque = null,
     /// Runs the call. `tool` is this tool. Every allocation goes to `arena`,
     /// and the result points into it.

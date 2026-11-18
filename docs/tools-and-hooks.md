@@ -72,10 +72,10 @@ render_result = function(text, data) return data.count .. " rows", text end,
 
 ## Guidelines for the model
 
-`prompt` is Markdown that goes in the system prompt while the tool exists.
+`prompt` is a list of lines of Markdown that go in the system prompt while the tool exists.
 
 ```lua
-prompt = "Use `greet` only when the user asks you to say hello.",
+prompt = { "Use `greet` only when the user asks you to say hello." },
 ```
 
 ## Built-in file tools
@@ -90,12 +90,13 @@ When a file that the model read changes or goes away, the next call result ends 
 
 ## Replace a built-in tool
 
-A tool with the name of an earlier one takes its place. Its own name in `ctx.tools` runs the old one as part of the same call, so the hooks do not run for it again. `jig.tools.bash` describes the tool registered as `bash` now, with `name`, `description`, `prompt` and `parameters`, or is nil. Each access gives fresh tables, so you can extend the schema:
+A tool with the name of an earlier one takes its place. Its own name in `ctx.tools` runs the old one as part of the same call, so the hooks do not run for it again. `jig.tools.bash` describes the tool registered as `bash` now, with `name`, `description`, `prompt` and `parameters`, or is nil. Each access gives fresh tables, so you can extend the schema and the prompt:
 
 ```lua
 local bash = jig.tools.bash
 local parameters = bash.parameters
 parameters.properties.reason = { type = "string", description = "Why the command runs." }
+table.insert(bash.prompt, "- Give each bash command a short `reason`.")
 jig.tool {
   name = "bash",
   description = bash.description,

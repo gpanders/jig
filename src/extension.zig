@@ -487,14 +487,6 @@ pub const Host = struct {
             }
             c.lua_setfield(state, -2, name);
         }
-
-        fn pushList(state: State, items: []const []const u8) void {
-            c.lua_createtable(state, @intCast(items.len), 0);
-            for (items, 1..) |item, index| {
-                lua.pushString(state, item);
-                c.lua_rawseti(state, -2, @intCast(index));
-            }
-        }
     };
 
     /// What `init.lua` made of the settings on `jig`. A value that cannot
@@ -1274,7 +1266,12 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
 
     const name = stringField(state, arena, 1, who, "name", true).?;
     const description = stringField(state, arena, 1, who, "description", false) orelse "";
-    const guidelines = stringField(state, arena, 1, who, "prompt", false) orelse "";
+    const guidelines = guidelines: {
+        const kind = c.lua_getfield(state, 1, "prompt");
+        defer c.lua_settop(state, -2);
+        break :guidelines Host.readList(state, arena, c.lua_gettop(state), kind) orelse
+            lua.raise(state, who ++ ": prompt must be a list of strings", .{});
+    };
     const parameters = parameters: {
         const kind = c.lua_getfield(state, 1, "parameters");
         defer c.lua_settop(state, -2);
@@ -1530,7 +1527,8 @@ fn describeTool(state_or_null: ?State) callconv(.c) c_int {
     c.lua_createtable(state, 0, 4);
     setString(state, "name", described.name);
     setString(state, "description", described.description);
-    setString(state, "prompt", described.prompt);
+    pushList(state, described.prompt);
+    c.lua_setfield(state, -2, "prompt");
     lua.pushJson(state, parameters);
     c.lua_setfield(state, -2, "parameters");
     return 1;
@@ -2674,6 +2672,14 @@ fn setString(state: State, comptime key: [:0]const u8, text: []const u8) void {
     c.lua_setfield(state, -2, key);
 }
 
+fn pushList(state: State, items: []const []const u8) void {
+    c.lua_createtable(state, @intCast(items.len), 0);
+    for (items, 1..) |item, index| {
+        lua.pushString(state, item);
+        c.lua_rawseti(state, -2, @intCast(index));
+    }
+}
+
 fn pushCall(state: State, arena: Allocator, call: registry.Call) void {
     c.lua_createtable(state, 0, 2);
     setString(state, "name", call.name);
@@ -3419,7 +3425,8 @@ test "jig.tools describes a registered tool with a fresh schema on each access, 
     try t.loadClean(
         \\assert(jig.tools.nope == nil)
         \\local bash = jig.tools.bash
-        \\assert(bash.name == "bash" and bash.description:find("bash") and bash.prompt:find("bash"))
+        \\assert(bash.name == "bash" and bash.description:find("bash") and bash.prompt[1]:find("bash"))
+        \\assert(jig.tools.bash.prompt ~= jig.tools.bash.prompt)
         \\assert(bash.parameters.properties.command.type == "string")
         \\assert(jig.tools.bash.parameters ~= jig.tools.bash.parameters)
         \\local parameters = bash.parameters
@@ -4484,9 +4491,17 @@ test "a Lua tool can have guidelines for the system prompt" {
     try t.init(.{});
     defer t.deinit();
     try t.loadClean(
-        \\jig.tool { name = "lookup", prompt = "Look a word up before you use it.", execute = function() return "" end }
+        \\jig.tool { name = "lookup", prompt = { "- Look a word up before you use it.", "- Say where it came from." }, execute = function() return "" end }
+        \\local lookup = jig.tools.lookup
+        \\table.insert(lookup.prompt, "- Quote it.")
+        \\jig.tool { name = "lookup", prompt = lookup.prompt, execute = function() return "" end }
     );
-    try testing.expectEqualStrings("Look a word up before you use it.", t.builder.registry().find("lookup").?.prompt);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "- Look a word up before you use it.", "- Say where it came from.", "- Quote it." }), t.builder.registry().find("lookup").?.prompt);
+    try t.load("jig.tool { name = \"bad\", prompt = \"Look it up.\", execute = function() return \"\" end }");
+    try testing.expectEqualStrings("init.lua:1: jig.tool: prompt must be a list of strings", t.lastNotice());
+    try t.load("jig.tool { name = \"bad\", prompt = { \"fine\", 5 }, execute = function() return \"\" end }");
+    try testing.expectEqualStrings("init.lua:1: jig.tool: prompt must be a list of strings", t.lastNotice());
+    try testing.expectEqual(null, t.builder.registry().find("bad"));
 }
 
 test "init.lua loads from a file and requires modules from the module directories, the first one winning" {
@@ -4556,6 +4571,8 @@ test "the examples load, and their tools and hooks do what they show" {
 
     // A tool that extends bash with a description that the call shows.
     try testing.expect(std.mem.indexOf(u8, made.find("bash").?.parameters_json, "\"description\":{") != null);
+    const bash_prompt = made.find("bash").?.prompt;
+    try testing.expectEqualStrings("- Give each bash command a short `description` for the user.", bash_prompt[bash_prompt.len - 1]);
     const described_pipe = t.call("bash", try std.fmt.allocPrint(arena, "{{\"command\":\"false | true\",\"timeout\":10,\"cwd\":\"{s}\",\"description\":\"Fail a pipe\"}}", .{t.dir.root}));
     try testing.expect(std.mem.indexOf(u8, described_pipe.text, "[exit code 1,") != null);
     const described = (try made.renderCall(arena, .{}, "bash", "{\"command\":\"ls\",\"description\":\"List files\"}")).?;
