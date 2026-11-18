@@ -284,7 +284,7 @@ function jig.usage() end
 ---@field home? string The home directory of the user. Nil when it is unknown.
 ---@field activity? { text: string, progress?: integer } What the core does, such as "Working" during a run, with the progress in percent when it is known. Nil when it is idle. A short activity does not show at all, and a shown one stays a moment.
 ---@field usage jig.Usage What `jig.usage` gives.
----@field actions jig.Action[] The actions that can run now, as `jig.actions` has them, in the order to show them: those of the running call, then `interrupt`.
+---@field actions jig.Action[] The actions that can run now, as `jig.actions` has them, in the order to show them: those of the running call, `recall`, then `interrupt`.
 
 ---@class jig.Borders
 ---@field top? jig.Segment[]
@@ -409,7 +409,7 @@ function jig.ui.spinner() end
 ---@field trigger? fun(): boolean Runs it. Returns false when it cannot run any more. Only in `jig.actions`.
 
 ---The actions of the core that can run now, at their names: `interrupt`
----while a run goes on, and the actions of the running call under the name of
+---while a run goes on, `recall` while prompts are queued, and the actions of the running call under the name of
 ---its tool, such as `jig.actions.bash.background`. Read only.
 ---@type table<string, jig.Action|table<string, jig.Action>>
 jig.actions = {}
@@ -422,7 +422,7 @@ jig.actions = {}
 ---The action is the name of an action of the UI ("submit", "newline",
 ---"clear_prompt", "quit", "page_up", "page_down", "toggle_expanded",
 ---"toggle_thinking", "cycle_model", "cycle_level", "pick_model", "restart"), of the core
----("interrupt", and "compact", which takes `{ instructions = "..." }`), or of a
+---("interrupt", "recall", and "compact", which takes `{ instructions = "..." }`), or of a
 ---tool ("bash.stop", "bash.background"); or a function, which gets `args`
 ---and always handles its key.
 ---@param key string

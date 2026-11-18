@@ -1960,11 +1960,15 @@ const Owner = struct {
     fn availableNow(self: *Owner, buffer: []actions.Available) []const actions.Available {
         var count: usize = 0;
         if (self.call) |call| for (call.actions) |action| {
-            if (count == buffer.len - 1) break;
+            if (count == buffer.len - 2) break;
             buffer[count] = action;
             count += 1;
         };
         if (self.selection().isNone()) return buffer[0..count];
+        if (self.queued.items.len > 0) {
+            buffer[count] = actions.recall;
+            count += 1;
+        }
         buffer[count] = if (self.running) actions.interrupt else actions.compact;
         count += 1;
         return buffer[0..count];
@@ -2027,6 +2031,12 @@ const Owner = struct {
         if (std.mem.eql(u8, name, actions.interrupt.name)) {
             if (!self.running) return false;
             agent.abort.set(agent.io);
+            return true;
+        }
+        if (std.mem.eql(u8, name, actions.recall.name)) {
+            if (self.queued.items.len == 0) return false;
+            self.returnQueued();
+            self.publish();
             return true;
         }
         if (std.mem.eql(u8, name, actions.compact.name)) {
@@ -2482,6 +2492,7 @@ const Owner = struct {
             self.agent.gpa.free(prompt);
             return self.fail(id, .refused);
         };
+        if (self.running) self.publish();
         self.answer(id, .submit);
         if (!self.running) {
             self.send(.agent_start);
@@ -2495,6 +2506,7 @@ const Owner = struct {
         @memcpy(taken.buffer[0..taken.len], self.queued.items);
         self.queued.clearRetainingCapacity();
         for (taken.items()) |_| self.send(.prompt_start);
+        self.publish();
         return taken;
     }
 
@@ -5763,6 +5775,44 @@ test "an interrupt during a call returns the prompts that wait for its next requ
     } else return error.TestUnexpectedResult;
     try testing.expectEqual(2, returned.count);
     try testing.expectEqualStrings("left\n\nright", returned.text);
+}
+
+test "recall gives the prompts that wait back to the editor, and the run goes on" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var blocker: Blocker = .{};
+    const registry = try blocker.registry(arena);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{toolCall("call-1", "block", "{}")}, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+    defer blocker.go.set(testing.io);
+
+    try harness.submit("go");
+    try blocker.entered.waitTimeout(testing.io, within);
+    try testing.expect(!harness.agent.trigger("recall"));
+    try harness.submit("left");
+    try harness.submit("right");
+    try testing.expect(harness.agent.trigger("recall"));
+    try harness.log.waitFor(.prompts_returned, 1);
+    blocker.go.set(testing.io);
+    try harness.log.waitFor(.agent_end, 1);
+
+    try testing.expectEqual(1, harness.log.count(.prompt_start));
+    try testing.expectEqual(0, harness.log.count(.notice));
+    try testing.expectEqual(2, harness.script.requests.items.len);
+    try testing.expectEqualStrings("blocked", harness.request(1).messages[2].tool_result.text);
+    const returned = for (harness.log.events.items) |event| {
+        if (event == .prompts_returned) break event.prompts_returned;
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqual(2, returned.count);
+    try testing.expectEqualStrings("left\n\nright", returned.text);
+    try testing.expect(!harness.agent.trigger("recall"));
 }
 
 test "a full queue refuses a prompt" {

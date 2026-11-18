@@ -33,6 +33,8 @@ pub const Available = struct {
 };
 
 pub const interrupt: Available = .{ .name = "interrupt", .label = "interrupt" };
+/// Gives the prompts that wait back to the editor, while the run goes on.
+pub const recall: Available = .{ .name = "recall", .label = "recall queued" };
 /// Takes `{ instructions = "..." }` as its arguments.
 pub const compact: Available = .{ .name = "compact", .label = "compact" };
 
@@ -42,6 +44,7 @@ pub const defaults = [_]struct { []const u8, []const u8 }{
     .{ "ctrl+c", "clear_prompt" },
     .{ "ctrl+c", "interrupt" },
     .{ "esc", "interrupt" },
+    .{ "alt+up", "recall" },
     .{ "enter", "submit" },
     .{ "shift+enter", "newline" },
     .{ "alt+enter", "newline" },
