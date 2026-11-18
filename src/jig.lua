@@ -100,7 +100,7 @@ function jig.notify(text, level) end
 
 ---@class jig.Model
 ---@field id? string The name the provider knows the model by. The default is the name of the model.
----@field url? string Where the model is asked, resolved against the url of its provider as a link is: `"v1/chat/completions"` goes below a url that ends in "/". Expanded as that url is. The query of the provider's url does not carry over. The default is the url of the provider.
+---@field url? string Where the model is asked, resolved against the url of its provider as a link is: `"/v1/messages"` keeps only its scheme, host and port, and `"v1/messages"` replaces what follows its last "/". Expanded as that url is. The query of the provider's url does not carry over. The default is the url of the provider.
 ---@field shape? jig.Shape The default is the shape of the provider.
 ---@field chat_completions? jig.ChatCompletionsOptions Wins over the options of the provider, field by field.
 ---@field responses? jig.ResponsesOptions Wins over the options of the provider, field by field.
@@ -131,7 +131,7 @@ function jig.notify(text, level) end
 ---@field scheme? string Comes before the credential, with a space, as "Bearer" does. Without it, the header holds the credential alone.
 
 ---@class jig.Catalog A list of models on a server. jig keeps a copy, uses it at the start, and asks the server for a new one in the background.
----@field url string Resolved against the url of the provider and expanded as it is. A url with the origin of the provider gets its headers and its credential.
+---@field url string Resolved against the url of the provider as the url of a model is, and expanded as it is. A url with the origin of the provider gets its headers and its credential.
 ---@field headers? table<string, string> Sent with the request, expanded as the headers of the provider.
 ---@field parse? fun(doc: any): table<string, jig.Model> Makes the models of the decoded body. The default reads `{ data = { { id = ... } } }`, the form of OpenAI `GET /models`.
 

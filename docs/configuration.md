@@ -56,7 +56,7 @@ credential_header = { name = "authorization", scheme = "Bearer" } -- "Bearer <ke
 
 ### Gateways
 
-A gateway serves several APIs under one URL. Each model can have its own `url`, resolved against the provider's as a link is, and its own `shape`:
+A gateway serves several APIs under one URL. Each model can have its own `url` and `shape`. The `url` is resolved against the provider's as a link is: `/v1/messages` keeps only the scheme, host and port of the provider's url, and `v1/messages` replaces what follows the last `/` of its path:
 
 ```lua
 jig.providers["my-gateway"] = {
@@ -78,7 +78,7 @@ After HTTP 429 with a `Retry-After` of at most 30 seconds, jig waits and tries o
 
 ### Catalogs
 
-A provider can get its models from a server. jig reads the form of OpenAI `GET /models` unless `parse` reads another:
+A provider can get its models from a server. Its `url` is resolved as a model's is. jig reads the form of OpenAI `GET /models` unless `parse` reads another:
 
 ```lua
 jig.providers["local-llm"] = {
