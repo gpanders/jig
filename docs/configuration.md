@@ -3,7 +3,7 @@
 jig reads `~/.config/jig/init.lua` (or `$XDG_CONFIG_HOME/jig/init.lua`) when it starts. Settings are plain fields on `jig`. They start with the defaults, so you change them with plain Lua.
 
 ```lua
-jig.model = "workers-ai/kimi-k2.6"
+jig.model = "local-llm/qwen"
 jig.thinking = "high"
 table.insert(jig.context, "CLAUDE.md")
 table.insert(jig.prompt, "Answer in British English.")
@@ -26,9 +26,9 @@ end
 ## Model and thinking
 
 ```lua
-jig.model = "workers-ai/deepseek-v4.1-flash"   -- provider/name
-jig.model = "claude-opus-5.5"                  -- the name alone, when one provider has it
-jig.thinking = "medium"                        -- off, low, medium, high, max
+jig.model = "local-llm/qwen"   -- provider/name
+jig.model = "qwen"             -- the name alone, when one provider has it
+jig.thinking = "medium"        -- off, low, medium, high, max
 ```
 
 jig has no default model. Without one, it starts with the first model that can be used, in order of provider and model name. When the model named by `--model`, the session or `jig.model` cannot be used, jig says why and does the same. When no model can be used, jig takes no prompt until a catalog brings one.
@@ -36,6 +36,15 @@ jig has no default model. Without one, it starts with the first model that can b
 Once jig runs, writing `jig.model` switches the model, as ctrl+l does. Reading it gives the current one, or `""` when no model can be used.
 
 ## Providers
+
+jig comes with these providers. Each takes its key from `jig auth login <provider>`, or else from the variable under Key:
+
+| Provider | Key | Other variables |
+| --- | --- | --- |
+| `cloudflare-ai-gateway` | `CLOUDFLARE_API_TOKEN` | `CLOUDFLARE_ACCOUNT_ID`, and `CLOUDFLARE_GATEWAY_ID` when the gateway is not `default` |
+| `workers-ai` | `CLOUDFLARE_API_TOKEN` | `CLOUDFLARE_ACCOUNT_ID` |
+
+Change one as any table, leave one out with `jig.providers["workers-ai"] = nil`, or add your own:
 
 ```lua
 jig.providers["local-llm"] = {
@@ -111,7 +120,7 @@ jig.providers["my-gateway"].catalog = {
 
 ```lua
 jig.auth["local-llm"] = { command = "pass show local-llm" }
-jig.auth["workers-ai"] = { env = "CLOUDFLARE_API_TOKEN" }
+jig.auth["my-gateway"] = { env = "GATEWAY_KEY" }
 ```
 
 ```sh
@@ -145,7 +154,7 @@ jig.compaction = {
   auto = true,                    -- false: only when asked
   reserve = 32000,                -- default 16384
   keep_recent = 10000,            -- default 20000
-  model = "workers-ai/kimi-k2.6", -- default: the model of the session
+  model = "local-llm/qwen",       -- default: the model of the session
   thinking = "low",               -- default: the level of the session
   prompt = "Summarize the work so far as a list.",   -- default: jig's own
 }
@@ -154,7 +163,7 @@ jig.compaction = {
 A model can set its own limits, which win over `jig.compaction`:
 
 ```lua
-jig.providers["cloudflare-ai-gateway"].models["claude-opus-5.5"].compaction = { reserve = 400000 }
+jig.providers["local-llm"].models.qwen.compaction = { reserve = 40000 }
 ```
 
 The session file keeps the whole conversation, so a UI still shows all of it, with a line where it was compacted.

@@ -10,24 +10,15 @@ This puts `jig` in `~/.local/bin`, and its docs and Lua types in `~/.local/share
 
 ## First run
 
-jig starts with Cloudflare Workers AI. Give it your account and a key:
+Give a provider its key. jig starts with the first model it can use, or with the one you name. With one of the [built-in providers](configuration.md#providers):
 
 ```sh
 export CLOUDFLARE_ACCOUNT_ID=...
 jig auth login workers-ai     # asks for the key, keeps it in a file only you can read
-jig
+jig --model workers-ai/kimi-k2.6
 ```
 
-Or set `CLOUDFLARE_API_TOKEN` in place of `jig auth login`.
-
-`cloudflare-ai-gateway` has the same models, and some of Anthropic and OpenAI. It takes the same variables, and `CLOUDFLARE_GATEWAY_ID` when your gateway is not `default`:
-
-```sh
-jig auth login cloudflare-ai-gateway
-jig --model claude-opus-5.5
-```
-
-To use another provider, see [Configuration](configuration.md).
+A provider also takes its key from a variable; see [Providers](configuration.md#providers). To set the model in `init.lua`, or to add a provider, see [Configuration](configuration.md).
 
 ## Flags
 
@@ -36,7 +27,7 @@ jig                         # a new session
 jig -c                      # go on with the last session in this directory
 jig --session <id>          # go on with one session
 jig --no-session            # keep nothing
-jig --model claude-opus-5.5 # start with this model
+jig --model <name>          # start with this model
 jig --thinking high         # off, low, medium, high or max
 jig --no-init               # skip init.lua
 ```
