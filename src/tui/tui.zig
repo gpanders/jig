@@ -1010,6 +1010,7 @@ pub const Tui = struct {
             },
         };
         self.view.setLook(.of(options, &@import("view/theme.zig").default));
+        self.transcript.grouping = .{ .enabled = options.groups.enabled, .mixed = options.groups.mixed };
     }
 
     fn notify(self: *Tui, text: []const u8) !void {
@@ -2795,6 +2796,14 @@ test "the calls of one reply show as one row, and a click shows each call" {
     try click(tui, 0, 2);
     try tui.draw(screen.win);
     try testing.expectEqualStrings("\u{2713} bash \u{b7} edit \u{25b8}", std.mem.trimEnd(u8, try screen.row(1, arena), " "));
+
+    try tui.useOptions("{\"groups\":{\"format\":\"{count} calls: {tools} ({calls})\"}}");
+    try tui.draw(screen.win);
+    try testing.expectEqualStrings("\u{2713} 2 calls: read \u{d7}2 (a.zig, b.zig) \u{25b8}", std.mem.trimEnd(u8, try screen.row(0, arena), " "));
+    try tui.useOptions("{\"groups\":{\"enabled\":false}}");
+    try tui.draw(screen.win);
+    try testing.expectEqualStrings("\u{2713} read  a.zig \u{25be}", std.mem.trimEnd(u8, try screen.row(0, arena), " "));
+    try testing.expectEqualStrings("\u{2713} read  b.zig \u{25b8}", std.mem.trimEnd(u8, try screen.row(2, arena), " "));
 }
 
 test "the wheel keeps a selection, and a key clears it" {
