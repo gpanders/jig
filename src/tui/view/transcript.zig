@@ -693,7 +693,7 @@ test "an event is a row with its mark, its source and its text" {
     try testing.expect(cellAt(surface, 2, 0).?.style.bold);
 }
 
-test "hidden thinking is one italic label, and comes back when shown" {
+test "thinking is one italic label until it is shown" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -706,9 +706,6 @@ test "hidden thinking is one italic label, and comes back when shown" {
     defer cache.deinit();
     const item: Item = .{ .transcript = &owned, .index = 0, .separator = false, .cache = &cache };
 
-    try testing.expectEqual(@as(u16, 2), (try item.widget().draw(context(arena, 20))).size.height);
-
-    owned.toggleThinking();
     const hidden = try item.widget().draw(context(arena, 20));
     try testing.expectEqual(@as(u16, 1), hidden.size.height);
     var label: std.ArrayList(u8) = .empty;
@@ -723,6 +720,9 @@ test "hidden thinking is one italic label, and comes back when shown" {
     const shown = try item.widget().draw(context(arena, 20));
     try testing.expectEqual(@as(u16, 2), shown.size.height);
     try testing.expectEqualStrings("f", cellAt(shown, 2, 0).?.char.grapheme);
+
+    owned.toggleThinking();
+    try testing.expectEqual(@as(u16, 1), (try item.widget().draw(context(arena, 20))).size.height);
 }
 
 test "a notice that only informs is dim" {

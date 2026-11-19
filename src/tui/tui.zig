@@ -2110,18 +2110,18 @@ test "a new selection shows as a notice" {
     try testing.expectEqualStrings("plain", tui.transcript.items.items[1].notice.text);
 }
 
-test "shift tab hides and shows thinking" {
+test "shift tab shows and hides thinking" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
     const tui = harness.tui;
     const shift_tab: Event = .{ .key_press = .{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } } };
 
-    try testing.expect(tui.transcript.show_thinking);
-    try testing.expect(try tui.handle(shift_tab));
     try testing.expect(!tui.transcript.show_thinking);
     try testing.expect(try tui.handle(shift_tab));
     try testing.expect(tui.transcript.show_thinking);
+    try testing.expect(try tui.handle(shift_tab));
+    try testing.expect(!tui.transcript.show_thinking);
     try testing.expect(tui.editor.isEmpty());
 }
 

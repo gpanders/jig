@@ -35,7 +35,7 @@ pub const Transcript = struct {
     /// later calls follow the same choice.
     expanded_all: bool = false,
     /// Whether a new thinking block starts shown in full or as one short label.
-    show_thinking: bool = true,
+    show_thinking: bool = false,
     /// Whether the agent runs, so the text at the end may still grow.
     running: bool = false,
     /// Events and notices that came while the text at the end grew. They
@@ -329,7 +329,7 @@ test "thinking deltas join their own item" {
     try testing.expectEqualStrings("answer", transcript.items.items[1].assistant.items);
 }
 
-test "a click folds one thinking block, and the key folds every block and those that follow" {
+test "thinking starts folded, a click opens one block, and the key opens every block and those that follow" {
     const gpa = testing.allocator;
     var transcript = Transcript.init(gpa);
     defer transcript.deinit();
@@ -338,19 +338,19 @@ test "a click folds one thinking block, and the key folds every block and those 
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "answer") });
     transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "two") });
     const items = transcript.items.items;
-    try testing.expect(items[0].thinking.open and items[2].thinking.open);
+    try testing.expect(!items[0].thinking.open and !items[2].thinking.open);
 
     transcript.toggleItem(0);
-    try testing.expect(!items[0].thinking.open and items[2].thinking.open);
+    try testing.expect(items[0].thinking.open and !items[2].thinking.open);
 
     transcript.toggleThinking();
-    try testing.expect(!items[0].thinking.open and !items[2].thinking.open);
+    try testing.expect(items[0].thinking.open and items[2].thinking.open);
     transcript.toggleItem(2);
-    try testing.expect(items[2].thinking.open);
+    try testing.expect(!items[2].thinking.open);
 
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "more") });
     transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "three") });
-    try testing.expect(!transcript.items.items[4].thinking.open);
+    try testing.expect(transcript.items.items[4].thinking.open);
 }
 
 test "a tool result finds its call and sets the state" {
