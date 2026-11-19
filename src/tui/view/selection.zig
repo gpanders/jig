@@ -367,6 +367,38 @@ test "a line number marked as a gutter indents the rows that wrap and a selectio
     try testing.expectEqualStrings("aaa bbb\nccc", try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 2, .col = 5 } }));
 }
 
+fn tableWidget(arena: Allocator, text: []const u8) !vxfw.Widget {
+    const view_markdown = @import("markdown.zig");
+    const blocks = try @import("../markdown.zig").parse(arena, text);
+    return view_markdown.widget(arena, blocks, &@import("theme.zig").default, .{}, .join);
+}
+
+test "a cell of a table that fits is a region of its own" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var drawn: Drawn = undefined;
+    try drawn.init(arena, try tableWidget(arena, "| name | size |\n| --- | ---: |\n| a.zig | 12 |"), 3, 20);
+    defer drawn.deinit();
+
+    // "a.zig │   12"
+    try testing.expectEqualStrings("a.zig", try drawn.frame.text(arena, .{ .anchor = .{ .row = 2, .col = 0 }, .head = .{ .row = 2, .col = 4 } }));
+    try testing.expectEqualStrings("a.zig\n12", try drawn.frame.text(arena, .{ .anchor = .{ .row = 2, .col = 0 }, .head = .{ .row = 2, .col = 12 } }));
+}
+
+test "a cell of a table that does not fit wraps after its head and copies as one line" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var drawn: Drawn = undefined;
+    try drawn.init(arena, try tableWidget(arena, "| name | size |\n| --- | --- |\n| a long name | 12 |"), 4, 11);
+    defer drawn.deinit();
+
+    try testing.expectEqualStrings("name: a", std.mem.trimEnd(u8, try drawn.fixture.row(0, arena), " "));
+    try testing.expectEqualStrings("      long", std.mem.trimEnd(u8, try drawn.fixture.row(1, arena), " "));
+    try testing.expectEqualStrings("a long name", try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 6 }, .head = .{ .row = 2, .col = 10 } }));
+}
+
 test "the cells of a selection show in reverse" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

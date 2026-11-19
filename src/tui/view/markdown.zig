@@ -184,7 +184,6 @@ const Table = struct {
     fn draw(self: *const Table, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
         const width = ctx.max.width orelse return vxfw.Surface.empty(self.widget());
         const arena = ctx.arena;
-        const theme = self.ctx.theme;
         const base = self.ctx.base;
         const table = self.table;
         const columns = table.aligns.len;
@@ -204,47 +203,110 @@ const Table = struct {
         var total: usize = 3 * (columns -| 1);
         for (widths) |column_width| total += column_width;
 
-        var segments: std.ArrayList(vaxis.Segment) = .empty;
-        if (total <= width) {
-            for (rows, 0..) |row, index| {
-                if (index > 0) try segments.append(arena, .{ .text = "\n" });
-                for (row, widths, table.aligns, 0..) |cell, column_width, alignment, at| {
-                    if (at > 0) try segments.append(arena, .{ .text = " \u{2502} ", .style = theme.decoration });
-                    const pad = column_width - widthOf(ctx, cell);
-                    const left = switch (alignment) {
-                        .right => pad,
-                        .center => pad / 2,
-                        else => 0,
-                    };
-                    try segments.append(arena, .{ .text = try spaces(arena, left) });
-                    try segments.appendSlice(arena, cell);
-                    // The last column needs no padding after it.
-                    if (at + 1 < columns) try segments.append(arena, .{ .text = try spaces(arena, pad - left) });
+        if (total <= width) return (try self.inColumns(ctx, rows, widths)).draw(ctx);
+        return (try self.byRow(arena, rows)).draw(ctx);
+    }
+
+    /// One row of cells for each row of the table, each cell its own region.
+    fn inColumns(self: *const Table, ctx: vxfw.DrawContext, rows: []const []const []vaxis.Segment, widths: []const usize) Allocator.Error!vxfw.Widget {
+        const arena = ctx.arena;
+        const decoration = self.ctx.theme.decoration;
+        var children: std.ArrayList(vxfw.Widget) = .empty;
+        for (rows, 0..) |row, index| {
+            var placed: std.ArrayList(Placed) = .empty;
+            var col: usize = 0;
+            for (row, widths, self.table.aligns, 0..) |cell, column_width, alignment, at| {
+                if (at > 0) {
+                    try placed.append(arena, .{ .col = col, .width = 3, .child = try plain(arena, &.{.{ .text = " \u{2502} ", .style = decoration }}) });
+                    col += 3;
                 }
-                if (index == 0) {
-                    try segments.append(arena, .{ .text = "\n" });
-                    for (widths, 0..) |column_width, at| {
-                        if (at > 0) try segments.append(arena, .{ .text = "\u{2500}\u{253c}\u{2500}", .style = theme.decoration });
-                        try segments.append(arena, .{ .text = try repeat(arena, "\u{2500}", column_width), .style = theme.decoration });
-                    }
-                }
+                const cell_width = widthOf(ctx, cell);
+                const pad = column_width - cell_width;
+                const left = switch (alignment) {
+                    .right => pad,
+                    .center => pad / 2,
+                    else => 0,
+                };
+                if (cell_width > 0) try placed.append(arena, .{ .col = col + left, .width = cell_width, .child = try view_text.text(arena, cell, .{}, false) });
+                col += column_width;
             }
-        } else {
-            for (rows[1..], 0..) |row, index| {
-                if (index > 0) try segments.append(arena, .{ .text = "\n" });
-                for (row, rows[0], 0..) |cell, head, at| {
-                    if (at > 0) try segments.append(arena, .{ .text = "\n" });
-                    try segments.appendSlice(arena, head);
-                    try segments.append(arena, .{ .text = ": ", .style = theme.decoration });
-                    try segments.appendSlice(arena, cell);
+            try children.append(arena, try cellRow(arena, placed.items));
+            if (index == 0) {
+                var rule: std.ArrayList(vaxis.Segment) = .empty;
+                for (widths, 0..) |column_width, at| {
+                    if (at > 0) try rule.append(arena, .{ .text = "\u{2500}\u{253c}\u{2500}", .style = decoration });
+                    try rule.append(arena, .{ .text = try repeat(arena, "\u{2500}", column_width), .style = decoration });
                 }
-                try segments.append(arena, .{ .text = "\n" });
+                try children.append(arena, try plain(arena, rule.items));
             }
-            if (segments.items.len > 0) _ = segments.pop();
         }
-        return (try view_text.text(arena, segments.items, .{}, total > width)).draw(ctx);
+        const out = try arena.create(view_text.Column);
+        out.* = .{ .children = children.items };
+        return out.widget();
+    }
+
+    /// Each row of the table as lines of "head: cell", a blank row apart.
+    /// The cell wraps after its head.
+    fn byRow(self: *const Table, arena: Allocator, rows: []const []const []vaxis.Segment) Allocator.Error!vxfw.Widget {
+        var children: std.ArrayList(vxfw.Widget) = .empty;
+        for (rows[1..], 0..) |row, index| {
+            if (index > 0) try children.append(arena, try blank(arena));
+            for (row, rows[0]) |cell, head| {
+                const prefix = try arena.alloc(vaxis.Segment, head.len + 1);
+                @memcpy(prefix[0..head.len], head);
+                prefix[head.len] = .{ .text = ": ", .style = self.ctx.theme.decoration };
+                const hanging = try arena.create(view_text.Hanging);
+                hanging.* = .{ .prefix = prefix, .child = try view_text.text(arena, cell, .{}, true) };
+                try children.append(arena, hanging.widget());
+            }
+        }
+        const out = try arena.create(view_text.Column);
+        out.* = .{ .children = children.items };
+        return out.widget();
     }
 };
+
+/// Styled text on one row that is never copied.
+fn plain(arena: Allocator, segments: []const vaxis.Segment) Allocator.Error!vxfw.Widget {
+    const rich = try arena.create(vxfw.RichText);
+    rich.* = .{ .text = segments, .softwrap = false, .overflow = .clip, .width_basis = .parent };
+    return rich.widget();
+}
+
+const Placed = struct {
+    col: usize,
+    width: usize,
+    child: vxfw.Widget,
+};
+
+/// A row of children, each at its own column.
+const CellRow = struct {
+    cells: []const Placed,
+
+    fn widget(self: *const CellRow) vxfw.Widget {
+        return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn };
+    }
+
+    fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
+        const self: *const CellRow = @ptrCast(@alignCast(ptr));
+        const width = ctx.max.width orelse return vxfw.Surface.empty(self.widget());
+        const children = try ctx.arena.alloc(vxfw.SubSurface, self.cells.len);
+        for (children, self.cells) |*child, cell| {
+            const cell_width: u16 = @intCast(@min(cell.width, width -| @min(cell.col, width)));
+            child.* = .{
+                .origin = .{ .row = 0, .col = @intCast(@min(cell.col, width)) },
+                .surface = try cell.child.draw(ctx.withConstraints(.{ .width = cell_width, .height = 1 }, .{ .width = cell_width, .height = 1 })),
+            };
+        }
+        return .{ .size = .{ .width = width, .height = 1 }, .widget = self.widget(), .buffer = &.{}, .children = children };
+    }
+};
+
+fn cellRow(arena: Allocator, cells: []const Placed) Allocator.Error!vxfw.Widget {
+    const out = try arena.create(CellRow);
+    out.* = .{ .cells = cells };
+    return out.widget();
+}
 
 fn spaces(arena: Allocator, count: usize) Allocator.Error![]const u8 {
     const out = try arena.alloc(u8, count);

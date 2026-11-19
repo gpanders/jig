@@ -99,11 +99,11 @@ const Lines = struct {
 
 /// A child right of styled text on its first row, so the rows that wrap
 /// start after the text. It takes at least one row.
-const Hanging = struct {
+pub const Hanging = struct {
     prefix: []const vaxis.Segment,
     child: vxfw.Widget,
 
-    fn widget(self: *const Hanging) vxfw.Widget {
+    pub fn widget(self: *const Hanging) vxfw.Widget {
         return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn };
     }
 
