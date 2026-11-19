@@ -1694,7 +1694,7 @@ fn renderToolCall(state_or_null: ?State) callconv(.c) c_int {
             const args = if (c.lua_type(state, 1) <= c.LUA_TNIL) "{}" else encode(state, arena, 1, who);
             const shown = (found.render_call.?(found, host.renderContext(), arena, args) catch outOfMemory(state)) orelse return 0;
             pushContent(state, shown.summary);
-            pushContent(state, shown.expanded);
+            pushShown(state, shown.expanded);
             return 2;
         },
         .none => {
@@ -1728,14 +1728,14 @@ fn renderToolResult(state_or_null: ?State) callconv(.c) c_int {
             const text = stringField(state, arena, 1, who ++ ": result", "text", true).?;
             const details = if (c.lua_getfield(state, 1, "details") <= c.LUA_TNIL) "" else encode(state, arena, -1, who);
             const shown = found.render_result.?(found, arena, text, details) catch outOfMemory(state);
-            pushContent(state, shown.summary);
-            pushContent(state, shown.expanded);
+            pushShown(state, shown.summary);
+            pushShown(state, shown.expanded);
             return 2;
         },
         .none => {
             const text = stringField(state, arena, 1, who ++ ": result", "text", true).?;
             c.lua_pushnil(state);
-            pushContent(state, tools.content.text(arena, text) catch outOfMemory(state));
+            pushShown(state, tools.content.text(arena, text) catch outOfMemory(state));
             return 2;
         },
     }
@@ -1771,6 +1771,12 @@ fn describeTool(state_or_null: ?State) callconv(.c) c_int {
     lua.pushJson(state, parameters);
     c.lua_setfield(state, -2, "parameters");
     return 1;
+}
+
+/// Pushes text as a list of spans, or nil when it is empty.
+fn pushShown(state: State, text: tools.content.Content) void {
+    if (text.len == 0) return c.lua_pushnil(state);
+    pushContent(state, text);
 }
 
 /// Pushes text as a list of spans.
@@ -3816,7 +3822,9 @@ test "the own name of a tool in ctx.tools renders as the tool it replaced, and a
         \\  name = "read",
         \\  execute = function(ctx, args) return ctx.tools.read.execute(args) end,
         \\  render_call = function(ctx, args)
-        \\    return join(ctx.tools.read.render_call(args), " ", ctx.tools.plain.render_call({ a = 1 }))
+        \\    local summary, open = ctx.tools.read.render_call(args)
+        \\    assert(open == nil, "an open read shows nothing more")
+        \\    return join(summary, " ", ctx.tools.plain.render_call({ a = 1 }))
         \\  end,
         \\}
         \\-- A second replacement renders through the first.

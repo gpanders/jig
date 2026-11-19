@@ -56,13 +56,19 @@ Each value is a string, a span or a list of spans, styled as in [UI](ui.md). A s
 
 `examples/tools/described_bash.lua` has bash show a description of each command, and the command once open.
 
-What they return is all that shows. Without a second value, the open call shows nothing more. When the first value of `render_result` is nil, the call shows no summary. When the first value of `render_call` is nil, the UI shows nothing of the call, its result or the calls of a subagent that it starts, though the model, hooks and the session still see them. Return `args.name or ""` rather than `args.name` to show a call that lacks the argument. To hide every call:
+The UI shows only the values that they return:
+
+- If the second value is nil, the open call shows no more text. The TUI then shows a long first value of `render_call` in full.
+- If the first value of `render_result` is nil, the call shows no summary.
+- If the first value of `render_call` is nil, the UI hides the call, its result and the calls of the subagent that the call starts. The model, the hooks and the session file still get them.
+
+To show a call that has no `name` argument, return `args.name or ""`, not `args.name`. To hide every call:
 
 ```lua
 render_call = function() end,
 ```
 
-A tool without `render_call` shows its raw arguments, and one without `render_result` shows the text once open. A tool that takes the place of another uses the other's for those it lacks. When either raises an error, jig shows the call as if the tool had none, and tells the user.
+If a tool has no `render_call`, the UI shows the raw arguments. If a tool has no `render_result`, the open call shows the result text. If the tool replaced a different tool, the UI uses the functions of that tool in their place. If a render function raises an error, jig shows the call as if the tool had no such function, and tells the user.
 
 ## Failures and details
 
@@ -97,7 +103,7 @@ When a file that the model read changes or goes away, the next call result ends 
 
 `ctx.tools.read.execute(args)` runs `read` and returns what `execute` does: `text, nil, details`, or `nil, message, details` when the tool fails. It does not raise an error, so `assert(ctx.tools.read.execute(args))` raises one when you want that. The call runs through the hooks, and a UI does not show it. It raises an error in a render function.
 
-`ctx.tools.read.render_call(args)` and `ctx.tools.read.render_result({ text = text, details = details })` return what `read` shows, as lists of spans that you can extend. A tool without its own shows the raw arguments, and the text once the call is open.
+`ctx.tools.read.render_call(args)` and `ctx.tools.read.render_result({ text = text, details = details })` return what `read` shows, as lists of spans that you can extend, with nil for a value that shows nothing. A tool without its own gives the raw arguments, and the text once the call is open.
 
 A tool that returns what a call of `ctx.tools` returned, as `return ctx.tools.read.execute(args)` does, passes on the images of that result, such as a screenshot that `read` gives.
 
