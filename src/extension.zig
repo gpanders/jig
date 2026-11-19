@@ -184,8 +184,8 @@ pub const Host = struct {
     /// What the session used so far.
     pub const Reporter = struct {
         ctx: *anyopaque,
-        /// Null until a request reported usage.
-        get: *const fn (ctx: *anyopaque) ?protocol.core.UsageReport,
+        /// Sets the usage, the cost and the context of `status`.
+        fill: *const fn (ctx: *anyopaque, arena: Allocator, status: *widgets.Status) Allocator.Error!void,
     };
 
     pub fn create(gpa: Allocator, io: Io, builder: *registry.Registry.Builder, options: Options) error{OutOfMemory}!*Host {
@@ -1819,6 +1819,23 @@ fn pushUsage(state: State, status: widgets.Status) void {
     c.lua_setfield(state, -2, "cost");
     c.lua_pushinteger(state, status.cost.unpriced);
     c.lua_setfield(state, -2, "unpriced");
+    c.lua_createtable(state, 0, @intCast(@min(status.models.len, std.math.maxInt(c_int))));
+    for (status.models) |model| {
+        c.luaL_checkstack(state, 4, "too many models");
+        c.lua_createtable(state, 0, usage_fields.len + 1);
+        inline for (usage_fields) |name| {
+            c.lua_pushinteger(state, @intCast(@field(model.usage, name)));
+            c.lua_setfield(state, -2, name);
+        }
+        if (model.cost) |cost| {
+            c.lua_pushnumber(state, cost);
+            c.lua_setfield(state, -2, "cost");
+        }
+        lua.pushString(state, model.name);
+        c.lua_insert(state, -2);
+        c.lua_settable(state, -3);
+    }
+    c.lua_setfield(state, -2, "models");
     if (widgets.cacheHit(status.usage)) |part| {
         c.lua_pushnumber(state, part);
         c.lua_setfield(state, -2, "cache_hit");
@@ -1836,8 +1853,9 @@ fn pushUsage(state: State, status: widgets.Status) void {
 fn usage(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
-    const report = if (host.reporter) |reporter| reporter.get(reporter.ctx) else null;
-    pushUsage(state, .init("", null, "", report));
+    var status: widgets.Status = .{ .model = "", .cwd = "" };
+    if (host.reporter) |reporter| reporter.fill(reporter.ctx, host.scratch.allocator(), &status) catch outOfMemory(state);
+    pushUsage(state, status);
     return 1;
 }
 
@@ -5243,47 +5261,51 @@ test "an editor that fails keeps the borders and gives a notice" {
     }
 }
 
-const FixedReport = struct {
-    report: ?protocol.core.UsageReport = null,
+const FixedUsage = struct {
+    status: widgets.Status = .{ .model = "", .cwd = "" },
 
-    fn get(ctx: *anyopaque) ?protocol.core.UsageReport {
-        const self: *FixedReport = @ptrCast(@alignCast(ctx));
-        return self.report;
+    fn fill(ctx: *anyopaque, _: Allocator, status: *widgets.Status) Allocator.Error!void {
+        const self: *FixedUsage = @ptrCast(@alignCast(ctx));
+        status.usage = self.status.usage;
+        status.cost = self.status.cost;
+        status.models = self.status.models;
+        status.context = self.status.context;
     }
 };
 
-test "jig.usage gives the tokens, the cost, the cache hit rate and the context of the session, and zeros before the core runs" {
+test "jig.usage gives the tokens, the cost, the cache hit rate and the context of the session, and of each model, and zeros before the core runs" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
     try t.loadClean(
         \\local usage, count = jig.usage(), 0
         \\for _ in pairs(usage) do count = count + 1 end
-        \\assert(count == 6 and usage.input == 0 and usage.output == 0 and usage.cache_read == 0 and usage.cache_write == 0)
-        \\assert(usage.cost == 0 and usage.unpriced == 0)
+        \\assert(count == 7 and usage.input == 0 and usage.output == 0 and usage.cache_read == 0 and usage.cache_write == 0)
+        \\assert(usage.cost == 0 and usage.unpriced == 0 and next(usage.models) == nil)
     );
 
-    var fixed: FixedReport = .{};
-    t.host.reporter = .{ .ctx = &fixed, .get = FixedReport.get };
+    var fixed: FixedUsage = .{};
+    t.host.reporter = .{ .ctx = &fixed, .fill = FixedUsage.fill };
     try t.loadClean("assert(jig.usage().input == 0 and jig.usage().context == nil)");
-    fixed.report = .{
-        .request = .{},
-        .request_cost = null,
-        .session = .{ .input = 20, .output = 400, .cache_read = 75, .cache_write = 5 },
-        .session_cost = .{ .usd = 0.5 },
-        .context_tokens = 100,
-        .context_window = 1000,
+    fixed.status.usage = .{ .input = 20, .output = 400, .cache_read = 75, .cache_write = 5 };
+    fixed.status.cost = .{ .usd = 0.5, .unpriced = 1 };
+    fixed.status.models = &.{
+        .{ .name = "p/priced", .usage = .{ .input = 20, .output = 300, .cache_read = 75, .cache_write = 5 }, .cost = 0.5 },
+        .{ .name = "p/free", .usage = .{ .output = 100 }, .cost = null },
     };
+    fixed.status.context = .{ .tokens = 100, .window = 1000 };
     try t.loadClean(
         \\local usage = jig.usage()
         \\assert(usage.input == 20 and usage.output == 400 and usage.cache_read == 75 and usage.cache_write == 5)
-        \\assert(usage.cost == 0.5 and usage.cache_hit == 0.75)
+        \\assert(usage.cost == 0.5 and usage.unpriced == 1 and usage.cache_hit == 0.75)
         \\assert(usage.context.tokens == 100 and usage.context.window == 1000)
+        \\local priced, free = usage.models["p/priced"], usage.models["p/free"]
+        \\assert(priced.input == 20 and priced.output == 300 and priced.cost == 0.5)
+        \\assert(free.output == 100 and free.input == 0 and free.cost == nil)
     );
-    fixed.report.?.session_cost = .{ .usd = 0.5, .unpriced = 2 };
-    fixed.report.?.context_window = 0;
-    fixed.report.?.session = .{ .output = 3 };
-    try t.loadClean("local usage = jig.usage() assert(usage.cost == 0.5 and usage.unpriced == 2 and usage.cache_hit == nil and usage.context == nil)");
+    fixed.status.context = null;
+    fixed.status.usage = .{ .output = 3 };
+    try t.loadClean("local usage = jig.usage() assert(usage.cache_hit == nil and usage.context == nil)");
 }
 
 test "a jig.ui.footer of init.lua makes the footer, of rows of segments that are strings or styled spans, and can add to the default" {

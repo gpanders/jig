@@ -279,10 +279,18 @@ jig.prompt = {}
 ---@field output integer Tokens of the replies, with the reasoning.
 ---@field cache_read integer Prompt tokens that a cache gave.
 ---@field cache_write integer Prompt tokens that went into a cache.
----@field cost number In USD, of the requests whose model has a price.
----@field unpriced integer How many requests had a model without a price, which `cost` leaves out.
+---@field cost number In USD, at the prices that the models have now. It leaves out the models without a price.
+---@field unpriced integer How many of the models have no price.
+---@field models table<string, jig.ModelUsage> What each model used, by `provider/name`, also those of subagents.
 ---@field cache_hit? number The part of the prompt tokens that a cache gave, from 0 to 1. Nil without prompt tokens.
 ---@field context? { tokens: integer, window: integer } How many tokens the conversation holds and how many the model can hold. Nil while one of them is unknown.
+
+---@class jig.ModelUsage What one model used in the session.
+---@field input integer
+---@field output integer
+---@field cache_read integer
+---@field cache_write integer
+---@field cost? number In USD. Nil when the model has no price.
 
 ---What the session used so far.
 ---@return jig.Usage

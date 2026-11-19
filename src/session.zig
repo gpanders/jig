@@ -159,11 +159,9 @@ pub const Loaded = struct {
     added: usize,
     /// The last selection of the conversation. Null when the file has none.
     selection: ?struct { model: []const u8, level: models.Level },
-    /// What every request of the file used, also on a branch that the
+    /// What each model used in the file, also on a branch that the
     /// conversation left.
-    usage: provider.Usage,
-    /// At the prices that the models have now.
-    cost: models.Spent,
+    used: models.Used,
     /// The id of the last record. Null when the file has no record.
     leaf: ?u32,
     /// How many bytes of the text are whole lines.
@@ -174,6 +172,8 @@ pub const Loaded = struct {
         for (self.history) |message| message.deinit(gpa);
         gpa.free(self.history);
         if (self.selection) |selection| gpa.free(selection.model);
+        var used = self.used;
+        models.freeUsed(gpa, &used);
     }
 };
 
@@ -220,11 +220,9 @@ pub const File = struct {
     id: []const u8,
     /// The records of the conversation, oldest first.
     path: []const Record,
-    /// What every request of the file used, also on a branch that the
+    /// What each model used in the file, also on a branch that the
     /// conversation left.
-    usage: provider.Usage,
-    /// At the prices that the models have now.
-    cost: models.Spent,
+    used: models.Used,
     /// The usage record that the file got last.
     last_request: ?Usage,
     /// The id of the last record. Null when the file has no record.
@@ -236,13 +234,12 @@ pub const File = struct {
 const Node = struct { parent: ?u32, record: Record };
 
 /// Reads the text of a session file. `arena` owns the result. Drops a last
-/// line that has no line break, because it was cut. Prices come from
-/// `entries`.
-pub fn read(arena: Allocator, text: []const u8, entries: []const models.Entry) ParseError!File {
-    return readLines(arena, text, entries, null);
+/// line that has no line break, because it was cut.
+pub fn read(arena: Allocator, text: []const u8) ParseError!File {
+    return readLines(arena, text, null);
 }
 
-fn readLines(arena: Allocator, text: []const u8, entries: []const models.Entry, damage: ?*Damage) ParseError!File {
+fn readLines(arena: Allocator, text: []const u8, damage: ?*Damage) ParseError!File {
     var line_number: usize = 0;
     errdefer if (damage) |found| {
         found.line = line_number;
@@ -278,15 +275,11 @@ fn readLines(arena: Allocator, text: []const u8, entries: []const models.Entry, 
     line_number += 1;
     const head = header orelse return error.Invalid;
 
-    var usage: provider.Usage = .{};
-    var cost: models.Spent = .{};
+    var used: models.Used = .{};
     var last_request: ?Usage = null;
     for (nodes.items) |node| switch (node.record) {
         .usage => |record| {
-            const used = tokens(record);
-            usage.add(used);
-            const prices = if (models.indexOf(entries, record.model)) |index| entries[index].cost else null;
-            cost.add(if (prices) |known| models.cost(known, used) else null);
+            try models.addUsed(arena, &used, record.model, tokens(record));
             last_request = record;
         },
         else => {},
@@ -302,8 +295,7 @@ fn readLines(arena: Allocator, text: []const u8, entries: []const models.Entry, 
     return .{
         .id = head.id,
         .path = path.items,
-        .usage = usage,
-        .cost = cost,
+        .used = used,
         .last_request = last_request,
         .leaf = if (nodes.items.len == 0) null else @intCast(nodes.items.len - 1),
         .valid_len = valid_len,
@@ -355,15 +347,15 @@ pub fn tokens(record: Usage) provider.Usage {
 
 /// Reads the text of a session file into what a core needs to go on with
 /// it. The caller owns the result.
-pub fn parse(gpa: Allocator, text: []const u8, entries: []const models.Entry) ParseError!Loaded {
-    return parseLines(gpa, text, entries, null);
+pub fn parse(gpa: Allocator, text: []const u8) ParseError!Loaded {
+    return parseLines(gpa, text, null);
 }
 
-fn parseLines(gpa: Allocator, text: []const u8, entries: []const models.Entry, damage: ?*Damage) ParseError!Loaded {
+fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage) ParseError!Loaded {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const file = try readLines(arena, text, entries, damage);
+    const file = try readLines(arena, text, damage);
     try checkLastResults(file.path, damage);
 
     var history: std.ArrayList(Message) = .empty;
@@ -394,13 +386,14 @@ fn parseLines(gpa: Allocator, text: []const u8, entries: []const models.Entry, d
     const model = if (selection) |selected| try gpa.dupe(u8, selected.model) else null;
     errdefer if (model) |name| gpa.free(name);
     const added = history.items.len - complete;
+    var used = try models.cloneUsed(gpa, file.used);
+    errdefer models.freeUsed(gpa, &used);
     return .{
         .id = id,
         .history = try history.toOwnedSlice(gpa),
         .added = added,
         .selection = if (selection) |selected| .{ .model = model.?, .level = selected.level } else null,
-        .usage = file.usage,
-        .cost = file.cost,
+        .used = used,
         .leaf = file.leaf,
         .valid_len = file.valid_len,
     };
@@ -540,7 +533,7 @@ pub const Journal = struct {
     /// Repairs only a last line that was cut. When the file is not valid,
     /// leaves it as it is and sets `damage`. The caller owns the result. Do
     /// not move the open journal.
-    pub fn open(self: *Journal, gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8, entries: []const models.Entry, damage: ?*Damage) !Loaded {
+    pub fn open(self: *Journal, gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8, damage: ?*Damage) !Loaded {
         var name_buffer: [id_len + extension.len]u8 = undefined;
         const name = try fileName(&name_buffer, id);
         const file = try dir.openFile(io, name, .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true });
@@ -549,7 +542,7 @@ pub const Journal = struct {
         var reader = file.reader(io, &buffer);
         const text = try reader.interface.allocRemaining(gpa, .limited(1 << 30));
         defer gpa.free(text);
-        const loaded = try parseLines(gpa, text, entries, damage);
+        const loaded = try parseLines(gpa, text, damage);
         errdefer loaded.deinit(gpa);
         // A line that was cut must not become the start of the next record.
         // A whole file stays as it is, so that reading it is not a use of it.
@@ -835,7 +828,7 @@ test "a session that was written loads with the same history, selection and tota
     journal.close();
 
     var reopened: Journal = undefined;
-    const loaded = try reopened.open(testing.allocator, testing.io, tmp.dir, test_id, &test_entries, null);
+    const loaded = try reopened.open(testing.allocator, testing.io, tmp.dir, test_id, null);
     defer loaded.deinit(testing.allocator);
     defer reopened.close();
 
@@ -850,10 +843,13 @@ test "a session that was written loads with the same history, selection and tota
     try testing.expectEqual(0, loaded.added);
     try testing.expectEqualStrings("gpt-oss-120b", loaded.selection.?.model);
     try testing.expectEqual(models.Level.low, loaded.selection.?.level);
-    try testing.expectEqual(provider.Usage{ .input = 3_000_003, .output = 10, .cache_read = 5 }, loaded.usage);
+    try testing.expectEqual(3, loaded.used.map.count());
+    try testing.expectEqual(provider.Usage{ .input = 1_000_000, .output = 10, .cache_read = 5 }, loaded.used.map.get("kimi-k2.6").?);
+    try testing.expectEqual(provider.Usage{ .input = 3_000_003, .output = 10, .cache_read = 5 }, models.totalOf(loaded.used));
     // kimi: 0.95 + 10 * 4.00 / 1M + 5 * 0.16 / 1M. gpt-oss: 2 * 0.35. A model without a price adds none.
-    try testing.expectApproxEqAbs(@as(f64, 0.95 + 0.00004 + 0.0000008 + 0.70), loaded.cost.usd, 1e-9);
-    try testing.expectEqual(1, loaded.cost.unpriced);
+    const spent: models.Spent = .of(&test_entries, loaded.used);
+    try testing.expectApproxEqAbs(@as(f64, 0.95 + 0.00004 + 0.0000008 + 0.70), spent.usd, 1e-9);
+    try testing.expectEqual(1, spent.unpriced);
 }
 
 test "a session goes on after it was opened again, and its records keep one chain" {
@@ -868,7 +864,7 @@ test "a session goes on after it was opened again, and its records keep one chai
 
     {
         var again: Journal = undefined;
-        const loaded = try again.open(testing.allocator, testing.io, tmp.dir, test_id, &test_entries, null);
+        const loaded = try again.open(testing.allocator, testing.io, tmp.dir, test_id, null);
         defer loaded.deinit(testing.allocator);
         defer again.close();
         try again.user("two");
@@ -876,7 +872,7 @@ test "a session goes on after it was opened again, and its records keep one chai
 
     const text = try readSession(tmp.dir, testing.allocator);
     defer testing.allocator.free(text);
-    const loaded = try parse(testing.allocator, text, &test_entries);
+    const loaded = try parse(testing.allocator, text);
     defer loaded.deinit(testing.allocator);
     try expectHistory(&.{
         .{ .user = "one" },
@@ -902,7 +898,7 @@ test "a compaction puts its summary in the place of all but the messages it kept
     {
         const text = try readSession(tmp.dir, testing.allocator);
         defer testing.allocator.free(text);
-        const loaded = try parse(testing.allocator, text, &test_entries);
+        const loaded = try parse(testing.allocator, text);
         defer loaded.deinit(testing.allocator);
         try expectHistory(&.{
             .{ .summary = "about one" },
@@ -915,7 +911,7 @@ test "a compaction puts its summary in the place of all but the messages it kept
 
     const text = try readSession(tmp.dir, testing.allocator);
     defer testing.allocator.free(text);
-    const loaded = try parse(testing.allocator, text, &test_entries);
+    const loaded = try parse(testing.allocator, text);
     defer loaded.deinit(testing.allocator);
     try expectHistory(&.{.{ .summary = "about all" }}, loaded.history);
 }
@@ -927,7 +923,7 @@ test "a compaction that keeps more messages than the conversation has is not val
         \\{"type":"compaction","id":1,"parent":0,"time":0,"summary":"s","kept":2,"tokens_before":1,"tokens_after":1,"model":"m"}
         \\
     ;
-    try testing.expectError(error.Invalid, parse(testing.allocator, text, &test_entries));
+    try testing.expectError(error.Invalid, parse(testing.allocator, text));
 }
 
 test "a new session is private and allows only one writer" {
@@ -946,7 +942,7 @@ test "a new session is private and allows only one writer" {
         try first.create(io, dir, test_id, cwd);
         defer first.close();
         try first.user("one");
-        if (second.open(testing.allocator, io, dir, test_id, &test_entries, null)) |loaded| {
+        if (second.open(testing.allocator, io, dir, test_id, null)) |loaded| {
             defer loaded.deinit(testing.allocator);
             defer second.close();
             return error.SessionOpenedTwice;
@@ -956,7 +952,7 @@ test "a new session is private and allows only one writer" {
             try testing.expectEqual(0o700, (try dir.stat(io)).permissions.toMode() & 0o777);
         }
     }
-    const loaded = try second.open(testing.allocator, io, dir, test_id, &test_entries, null);
+    const loaded = try second.open(testing.allocator, io, dir, test_id, null);
     defer loaded.deinit(testing.allocator);
     defer second.close();
     try expectHistory(&.{.{ .user = "one" }}, loaded.history);
@@ -990,7 +986,7 @@ test "a file that ends inside a line loads without that line, and the next recor
 
     {
         var again: Journal = undefined;
-        const loaded = try again.open(testing.allocator, testing.io, tmp.dir, test_id, &test_entries, null);
+        const loaded = try again.open(testing.allocator, testing.io, tmp.dir, test_id, null);
         defer loaded.deinit(testing.allocator);
         defer again.close();
         try expectHistory(&.{.{ .user = "one" }}, loaded.history);
@@ -999,7 +995,7 @@ test "a file that ends inside a line loads without that line, and the next recor
 
     const text = try readSession(tmp.dir, testing.allocator);
     defer testing.allocator.free(text);
-    const loaded = try parse(testing.allocator, text, &test_entries);
+    const loaded = try parse(testing.allocator, text);
     defer loaded.deinit(testing.allocator);
     try expectHistory(&.{ .{ .user = "one" }, .{ .user = "two" } }, loaded.history);
     try testing.expectEqual(text.len, loaded.valid_len);
@@ -1030,7 +1026,7 @@ test "a file that ends after tool calls gives each call without a result one, an
 
     {
         var again: Journal = undefined;
-        const loaded = try again.open(testing.allocator, testing.io, tmp.dir, test_id, &test_entries, null);
+        const loaded = try again.open(testing.allocator, testing.io, tmp.dir, test_id, null);
         defer loaded.deinit(testing.allocator);
         defer again.close();
         try expectHistory(&expected, loaded.history);
@@ -1039,14 +1035,14 @@ test "a file that ends after tool calls gives each call without a result one, an
 
     const text = try readSession(tmp.dir, testing.allocator);
     defer testing.allocator.free(text);
-    const loaded = try parse(testing.allocator, text, &test_entries);
+    const loaded = try parse(testing.allocator, text);
     defer loaded.deinit(testing.allocator);
     try expectHistory(&expected, loaded.history);
     try testing.expectEqual(0, loaded.added);
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const file = try read(arena_state.allocator(), text, &test_entries);
+    const file = try read(arena_state.allocator(), text);
     const written = file.path[file.path.len - 1].tool_result;
     try testing.expect(written.is_error);
     try testing.expectEqualStrings("interrupted", written.summary.text);
@@ -1074,7 +1070,7 @@ test "a complete record that is not valid stops the open, names its line, and le
 
         var journal: Journal = undefined;
         var damage: Damage = .{};
-        try testing.expectError(error.Invalid, journal.open(testing.allocator, testing.io, tmp.dir, test_id, &test_entries, &damage));
+        try testing.expectError(error.Invalid, journal.open(testing.allocator, testing.io, tmp.dir, test_id, &damage));
         try testing.expectEqual(case[0], damage.line);
         const after = try readSession(tmp.dir, testing.allocator);
         defer testing.allocator.free(after);
@@ -1094,7 +1090,7 @@ test "the conversation is the path from the last record, and the usage counts ev
         \\{"type":"assistant","id":6,"parent":5,"time":5,"model":"fake","text":"right"}
         \\
     ;
-    const loaded = try parse(testing.allocator, text, &test_entries);
+    const loaded = try parse(testing.allocator, text);
     defer loaded.deinit(testing.allocator);
 
     try expectHistory(&.{
@@ -1103,17 +1099,17 @@ test "the conversation is the path from the last record, and the usage counts ev
         .{ .assistant = .{ .text = "right", .tool_calls = &.{} } },
     }, loaded.history);
     try testing.expectEqual(null, loaded.selection);
-    try testing.expectEqual(provider.Usage{ .input = 12, .output = 3 }, loaded.usage);
+    try testing.expectEqual(provider.Usage{ .input = 12, .output = 3 }, models.totalOf(loaded.used));
     try testing.expectEqual(6, loaded.leaf.?);
 }
 
 test "a file with only a header is an empty session" {
     const text = "{\"type\":\"session\",\"version\":1,\"id\":\"" ++ test_id ++ "\",\"cwd\":\"/work\",\"time\":1}\n";
-    const loaded = try parse(testing.allocator, text, &test_entries);
+    const loaded = try parse(testing.allocator, text);
     defer loaded.deinit(testing.allocator);
     try testing.expectEqual(0, loaded.history.len);
     try testing.expectEqual(null, loaded.leaf);
-    try testing.expectEqual(models.Spent{}, loaded.cost);
+    try testing.expectEqual(0, loaded.used.map.count());
 }
 
 test "text that is not a session file of this version is refused" {
@@ -1131,12 +1127,12 @@ test "text that is not a session file of this version is refused" {
         .{ error.Invalid, header ++ "{\"type\":\"user\",\"id\":0,\"parent\":null,\"time\":2}\n" },
     };
     for (cases) |case| {
-        try testing.expectError(case[0], parse(testing.allocator, case[1], &test_entries));
+        try testing.expectError(case[0], parse(testing.allocator, case[1]));
     }
 }
 
 fn parseAndFree(gpa: Allocator, text: []const u8) !void {
-    const loaded = try parse(gpa, text, &test_entries);
+    const loaded = try parse(gpa, text);
     loaded.deinit(gpa);
 }
 
@@ -1147,7 +1143,7 @@ test "a state written without its model loads with no model, so no model reads i
         \\{"type":"assistant","id":1,"parent":0,"time":3,"model":"fake","text":"b","state":{"shape":"anthropic_messages","json":"[1]"}}
         \\
     ;
-    const loaded = try parse(testing.allocator, text, &test_entries);
+    const loaded = try parse(testing.allocator, text);
     defer loaded.deinit(testing.allocator);
     const state = loaded.history[1].assistant.state.?;
     try testing.expectEqualStrings("", state.model);
@@ -1233,7 +1229,7 @@ test "two paths to one directory give the same session directory, and another di
         try testing.expectEqualStrings("20260101T235959-ffffffff", &(try lastUsed(testing.allocator, io, dir)).?);
 
         // A session that was started earlier and used later is the one to go on with.
-        const loaded = try journal.open(testing.allocator, io, dir, "20260102T030405-0123abcd", &test_entries, null);
+        const loaded = try journal.open(testing.allocator, io, dir, "20260102T030405-0123abcd", null);
         loaded.deinit(testing.allocator);
         try journal.user("more");
         journal.close();
@@ -1253,7 +1249,7 @@ test "two paths to one directory give the same session directory, and another di
         try setModified(io, dir, "20260102T000000-00000000", 1);
         try setModified(io, dir, "20260103T000000-00000000", 3);
         try testing.expectEqualStrings("20260102T000000-00000000", &(try lastUsed(testing.allocator, io, dir)).?);
-        const empty = try journal.open(testing.allocator, io, dir, "20260103T000000-00000000", &test_entries, null);
+        const empty = try journal.open(testing.allocator, io, dir, "20260103T000000-00000000", null);
         empty.deinit(testing.allocator);
         journal.close();
         try setModified(io, dir, "20260103T000000-00000000", 3);
@@ -1318,7 +1314,7 @@ test "a snapshot of the journal holds what was written, and reads as records wit
     try journal.toolResult("call-1", true, "no", &.{}, .{ .text = "short" }, .{ .text = "long" });
     try journal.usage("fake", .{ .input = 9, .output = 1 });
 
-    const file = try read(arena, try journal.snapshot(arena), &test_entries);
+    const file = try read(arena, try journal.snapshot(arena));
     try testing.expectEqual(5, file.path.len);
     try testing.expectEqualStrings("go", file.path[0].user.text);
     const calls = file.path[2].assistant.calls;
@@ -1335,6 +1331,6 @@ test "a snapshot of the journal holds what was written, and reads as records wit
 
     // The journal still writes at its end after a snapshot.
     try journal.user("more");
-    const again = try read(arena, try journal.snapshot(arena), &test_entries);
+    const again = try read(arena, try journal.snapshot(arena));
     try testing.expectEqual(6, again.path.len);
 }

@@ -219,6 +219,20 @@ fn fromValue(comptime T: type, arena: Allocator, value: std.json.Value) ReadErro
 /// A copy of `value` in which `gpa` owns every slice, so that the `deinit`
 /// of a message can free each one.
 pub fn own(gpa: Allocator, comptime T: type, value: T) Allocator.Error!T {
+    if (comptime mapValue(T)) |Value| {
+        var copy: T = .{};
+        errdefer release(gpa, T, copy);
+        try copy.map.ensureTotalCapacity(gpa, value.map.count());
+        for (value.map.keys(), value.map.values()) |key, item| {
+            const owned_key = try gpa.dupe(u8, key);
+            const owned = own(gpa, Value, item) catch |err| {
+                gpa.free(owned_key);
+                return err;
+            };
+            copy.map.putAssumeCapacity(owned_key, owned);
+        }
+        return copy;
+    }
     switch (@typeInfo(T)) {
         .void, .bool, .int, .float, .@"enum" => return value,
         .optional => |optional| return if (value) |inner| try own(gpa, optional.child, inner) else null,
@@ -252,6 +266,15 @@ pub fn own(gpa: Allocator, comptime T: type, value: T) Allocator.Error!T {
 }
 
 fn release(gpa: Allocator, comptime T: type, value: T) void {
+    if (comptime mapValue(T)) |Value| {
+        for (value.map.keys(), value.map.values()) |key, item| {
+            gpa.free(key);
+            release(gpa, Value, item);
+        }
+        var map = value.map;
+        map.deinit(gpa);
+        return;
+    }
     switch (@typeInfo(T)) {
         .void, .bool, .int, .float, .@"enum" => {},
         .optional => |optional| if (value) |inner| release(gpa, optional.child, inner),
@@ -264,6 +287,13 @@ fn release(gpa: Allocator, comptime T: type, value: T) void {
         },
         else => comptime unreachable,
     }
+}
+
+/// The type of the values of `T` when it is a JSON object of names.
+fn mapValue(comptime T: type) ?type {
+    if (@typeInfo(T) != .@"struct" or !@hasField(T, "map")) return null;
+    const Value = @FieldType(@FieldType(T, "map").KV, "value");
+    return if (T == std.json.ArrayHashMap(Value)) Value else null;
 }
 
 const testing = std.testing;
@@ -325,7 +355,7 @@ test "every message is one line and reads back as the same message" {
     };
     const messages = [_]Message{
         .{ .response = .{ .id = 7, .outcome = .{ .result = .{ .attach = .{ .model = "kimi", .level = .high, .cwd = "/work dir", .options = "{\"cursor\":{\"blink\":false}}" } } } } },
-        .{ .response = .{ .id = 8, .outcome = .{ .result = .{ .attach = .{ .model = "plain", .level = null, .cwd = "/", .models = &.{ .{ .name = "fake/plain" }, .{ .name = "fake/wide", .levels = &.{ .off, .high } } } } } } } },
+        .{ .response = .{ .id = 8, .outcome = .{ .result = .{ .attach = .{ .model = "plain", .level = null, .cwd = "/", .models = &.{ .{ .name = "fake/plain" }, .{ .name = "fake/wide", .levels = &.{ .off, .high }, .cost = .{ .input = 1.5, .output = 6 } } } } } } } },
         .{ .response = .{ .id = 2, .outcome = .{ .result = .submit } } },
         .{ .response = .{ .id = 12, .outcome = .{ .result = .{ .sandbox_check = .{ .verdict = .allow, .path = "/usr/bin/jj", .profile = "(version 1)", .env = &.{"JJ_EDITOR=vi"} } } } } },
         .{ .response = .{ .id = 13, .outcome = .{ .result = .{ .sandbox_check = .{ .verdict = .deny, .reason = tricky } } } } },
@@ -348,14 +378,6 @@ test "every message is one line and reads back as the same message" {
         .{ .notice = .{ .kind = .info, .text = "kimi" } },
         .{ .selection = .{ .model = "kimi", .level = .off } },
         .{ .selection = .{ .model = "plain", .level = null } },
-        .{ .usage = .{
-            .request = .{ .input = 1, .output = 2, .cache_read = 3, .cache_write = 4 },
-            .request_cost = 0.0123,
-            .session = .{ .input = 5_000_000_000, .output = 6 },
-            .session_cost = .{ .usd = 0.25, .unpriced = 1 },
-            .context_tokens = 10,
-            .context_window = 1_048_576,
-        } },
         .{ .bindings = &.{ .{ .id = 1, .key = "ctrl+c", .action = "quit" }, .{ .id = 4_000_000_000, .key = "f5", .action = "" } } },
         .{ .bindings = &.{} },
         .{ .actions = &.{ .{ .name = "bash.stop", .label = "stop" }, .{ .name = "interrupt", .label = "interrupt" } } },
@@ -383,6 +405,27 @@ test "every message is one line and reads back as the same message" {
         defer read.deinit(testing.allocator);
         try testing.expectEqualDeep(message, read);
     }
+
+    var session: protocol.core.Used = .{};
+    try session.map.put(arena, "fake/kimi", .{ .input = 5_000_000_000, .output = 6 });
+    try session.map.put(arena, tricky, .{ .cache_read = 7 });
+    const usage: Message = .{ .usage = .{
+        .model = "fake/kimi",
+        .request = .{ .input = 1, .output = 2, .cache_read = 3, .cache_write = 4 },
+        .session = session,
+        .context_tokens = 10,
+        .context_window = 1_048_576,
+    } };
+    const line = try oneLine(try encodeMessage(arena, usage));
+    const read = try readMessage(testing.allocator, line, test_methods);
+    defer read.deinit(testing.allocator);
+    try testing.expectEqualStrings("fake/kimi", read.usage.model);
+    try testing.expectEqual(usage.usage.request, read.usage.request);
+    try testing.expectEqual(@as(u32, 1_048_576), read.usage.context_window);
+    try testing.expectEqual(2, read.usage.session.map.count());
+    try testing.expectEqualStrings(tricky, read.usage.session.map.keys()[1]);
+    try testing.expectEqualSlices(protocol.core.Usage, session.map.values(), read.usage.session.map.values());
+    try testing.checkAllAllocationFailures(testing.allocator, readAndFree, .{line});
 }
 
 test "every request is one line and reads back as the same request, with the channel as its sink" {

@@ -26,15 +26,16 @@ pub const core = struct {
     pub const Block = @import("ui/content.zig").Block;
     pub const Content = @import("ui/content.zig").Content;
     pub const Usage = @import("provider.zig").Usage;
-    pub const Spent = @import("models.zig").Spent;
+    pub const Used = @import("models.zig").Used;
 
-    /// What one provider request used, and the totals since the core started.
+    /// What one provider request used, and what the session used so far.
+    /// A UI prices them with the `cost` of the models.
     pub const UsageReport = struct {
+        /// The model of the request, as `provider/name`.
+        model: []const u8,
         request: Usage,
-        /// In USD. Null when the price of the model is unknown.
-        request_cost: ?f64,
-        session: Usage,
-        session_cost: Spent,
+        /// By model, also those of subagents.
+        session: Used,
         /// How many tokens the conversation holds after this request.
         context_tokens: u64,
         /// How many tokens the model can hold. Zero when unknown.
@@ -184,6 +185,8 @@ pub const core = struct {
             /// The levels that it supports, in order. Empty for a model
             /// without reasoning.
             levels: []const Level = &.{},
+            /// Its prices. Null when they are unknown.
+            cost: ?@import("models.zig").Cost = null,
         };
 
         pub fn deinit(self: Session, gpa: std.mem.Allocator) void {
@@ -425,7 +428,12 @@ pub const core = struct {
                     gpa.free(available);
                 },
                 .prompts_returned => |returned| gpa.free(returned.text),
-                .usage, .replay_start, .replay_end, .prompt_start, .agent_start, .agent_end => {},
+                .usage => |report| {
+                    gpa.free(report.model);
+                    var session = report.session;
+                    @import("models.zig").freeUsed(gpa, &session);
+                },
+                .replay_start, .replay_end, .prompt_start, .agent_start, .agent_end => {},
             }
         }
     };

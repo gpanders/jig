@@ -157,9 +157,9 @@ fn triggerFor(ctx: *anyopaque, name: []const u8) bool {
     return core.trigger(name);
 }
 
-fn usageOf(ctx: *anyopaque) ?protocol.core.UsageReport {
+fn fillUsage(ctx: *anyopaque, arena: std.mem.Allocator, status: *widgets.Status) std.mem.Allocator.Error!void {
     const core: *agent.Agent = @ptrCast(@alignCast(ctx));
-    return core.lastUsage();
+    return core.fillUsage(arena, status);
 }
 
 fn chooseFor(ctx: *anyopaque, model: ?[]const u8, level: ?models.Level) extension.Host.Selector.Error!void {
@@ -565,7 +565,7 @@ pub fn main(init: std.process.Init) !void {
         };
         if (wanted) |id| {
             var damage: sessions.Damage = .{};
-            earlier = journal.open(gpa, io, dir, id, loaded.models, &damage) catch |err| switch (err) {
+            earlier = journal.open(gpa, io, dir, id, &damage) catch |err| switch (err) {
                 error.WouldBlock => fail("session {s} is already in use", .{id}),
                 error.Invalid, error.UnsupportedVersion => {
                     const name = try std.fmt.allocPrint(arena, "{s}{s}", .{ id, sessions.extension });
@@ -705,8 +705,7 @@ pub fn main(init: std.process.Init) !void {
         .session_id = session_id,
         .journal = if (flags.session != .none) &journal else null,
         .history = if (earlier) |earlier_session| earlier_session.history else &.{},
-        .usage = if (earlier) |earlier_session| earlier_session.usage else .{},
-        .cost = if (earlier) |earlier_session| earlier_session.cost else .{},
+        .used = if (earlier) |earlier_session| earlier_session.used else .{},
         .compaction = settings.compaction,
         .servers = servers,
         .session_dir = session_dir,
@@ -1085,8 +1084,7 @@ const Core = struct {
     session_id: []const u8,
     journal: ?*sessions.Journal,
     history: []@import("provider.zig").Message,
-    usage: @import("provider.zig").Usage,
-    cost: models.Spent,
+    used: models.Used,
     compaction: @import("compaction.zig").Settings = .{},
     /// The MCP servers, which connect once the core runs.
     servers: ?*mcp.Servers = null,
@@ -1119,8 +1117,7 @@ fn runCore(init: std.process.Init, options: Core) !void {
         .journal = options.journal,
         .session_dir = options.session_dir,
         .history = options.history,
-        .usage = options.usage,
-        .cost = options.cost,
+        .used = options.used,
         .restart = options.restart,
         .notices = options.notices,
         .widgets = if (options.host) |host| host.widgetSource() else .builtin,
@@ -1146,7 +1143,7 @@ fn runCore(init: std.process.Init, options: Core) !void {
         host.sink = core.notifier();
         host.abort = &core.abort;
         host.selector = .{ .ctx = core, .get = currentOf, .set = chooseFor };
-        host.reporter = .{ .ctx = core, .get = usageOf };
+        host.reporter = .{ .ctx = core, .fill = fillUsage };
         host.actor = .{ .ctx = core, .list = actionsOf, .trigger = triggerFor };
         host.overlayer = .{ .ctx = core, .open = openOverlayOf, .update = updateOverlayOf, .close = closeOverlayOf };
     }
@@ -1867,7 +1864,7 @@ test "a TUI that attaches to a core with an earlier session shows the same rows 
         break :before try shownRows(arena, core, "tools");
     };
 
-    const loaded = try journal.open(testing.allocator, testing.io, state.dir, id, &.{}, null);
+    const loaded = try journal.open(testing.allocator, testing.io, state.dir, id, null);
     defer journal.close();
     testing.allocator.free(loaded.id);
     testing.allocator.free(loaded.selection.?.model);

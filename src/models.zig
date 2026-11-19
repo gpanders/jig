@@ -182,15 +182,50 @@ pub fn nextLevel(entry: *const Entry, level: Level) Level {
     return level;
 }
 
-/// What requests cost, counting those whose model has a price.
+/// What a session used of each model, by `provider/name`.
+pub const Used = std.json.ArrayHashMap(Usage);
+
+/// Adds what the model `name` used to `used`, whose keys `gpa` owns.
+pub fn addUsed(gpa: std.mem.Allocator, used: *Used, name: []const u8, usage: Usage) error{OutOfMemory}!void {
+    if (used.map.getPtr(name)) |known| return known.add(usage);
+    const key = try gpa.dupe(u8, name);
+    errdefer gpa.free(key);
+    try used.map.put(gpa, key, usage);
+}
+
+pub fn cloneUsed(gpa: std.mem.Allocator, used: Used) error{OutOfMemory}!Used {
+    var copy: Used = .{};
+    errdefer freeUsed(gpa, &copy);
+    try copy.map.ensureTotalCapacity(gpa, used.map.count());
+    for (used.map.keys(), used.map.values()) |name, usage| try addUsed(gpa, &copy, name, usage);
+    return copy;
+}
+
+pub fn freeUsed(gpa: std.mem.Allocator, used: *Used) void {
+    for (used.map.keys()) |name| gpa.free(name);
+    used.map.deinit(gpa);
+}
+
+/// What every model of `used` used together.
+pub fn totalOf(used: Used) Usage {
+    var total: Usage = .{};
+    for (used.map.values()) |usage| total.add(usage);
+    return total;
+}
+
+/// What `used` costs at the prices of `entries`.
 pub const Spent = struct {
     usd: f64 = 0,
-    /// The requests whose model has no price.
+    /// The models without a price, whose use `usd` leaves out.
     unpriced: u32 = 0,
 
-    /// Adds a request that cost `usd`, or null when its price is unknown.
-    pub fn add(self: *Spent, usd: ?f64) void {
-        if (usd) |known| self.usd += known else self.unpriced +|= 1;
+    pub fn of(entries: []const Entry, used: Used) Spent {
+        var spent: Spent = .{};
+        for (used.map.keys(), used.map.values()) |name, usage| {
+            const prices = if (indexOf(entries, name)) |index| entries[index].cost else null;
+            if (prices) |known| spent.usd += cost(known, usage) else spent.unpriced += 1;
+        }
+        return spent;
     }
 };
 

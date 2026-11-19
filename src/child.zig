@@ -592,7 +592,7 @@ test "a new core goes on with the session file of an earlier core" {
     const dir = try sessions.openDir(io, try std.fs.path.join(arena, &.{ state, "jig", "sessions" }), state);
     defer dir.close(io);
     const text = try dir.readFileAlloc(io, try std.fmt.allocPrint(arena, "{s}.jsonl", .{id}), arena, .limited(1 << 20));
-    const loaded = try sessions.parse(testing.allocator, text, &.{});
+    const loaded = try sessions.parse(testing.allocator, text);
     defer loaded.deinit(testing.allocator);
     try testing.expectEqual(4, loaded.history.len);
     try testing.expectEqualStrings("ping", loaded.history[2].user);

@@ -4,7 +4,6 @@ const std = @import("std");
 
 const content = @import("content.zig");
 const models = @import("../models.zig");
-const protocol = @import("../protocol.zig");
 const provider = @import("../provider.zig");
 
 const Allocator = std.mem.Allocator;
@@ -39,6 +38,8 @@ pub const Status = struct {
     /// The tokens of the session.
     usage: provider.Usage = .{},
     cost: models.Spent = .{},
+    /// What each model used in the session.
+    models: []const ModelUse = &.{},
     /// Null while the size of the conversation or of the model is unknown.
     context: ?Context = null,
     /// The actions of the core that can run now, in the order to show them.
@@ -54,18 +55,14 @@ pub const Status = struct {
         /// How many tokens the model can hold. Not zero.
         window: u64,
     };
+};
 
-    pub fn init(model: []const u8, level: ?models.Level, cwd: []const u8, report: ?protocol.core.UsageReport) Status {
-        const known = report orelse return .{ .model = model, .level = level, .cwd = cwd };
-        return .{
-            .model = model,
-            .level = level,
-            .cwd = cwd,
-            .usage = known.session,
-            .cost = known.session_cost,
-            .context = if (known.context_window == 0) null else .{ .tokens = known.context_tokens, .window = known.context_window },
-        };
-    }
+pub const ModelUse = struct {
+    /// `provider/name`.
+    name: []const u8,
+    usage: provider.Usage,
+    /// In USD. Null when the model has no price.
+    cost: ?f64,
 };
 
 /// What a widget shows, and when it goes stale.
@@ -428,24 +425,6 @@ test "the footer of jig warns about a context that is nearly full with the role 
         try testing.expectEqual(case[1], used[used.len - 1].style.role);
         try testing.expectEqual(content.Role.normal, used[0].style.role);
     }
-}
-
-test "a status takes the session and the context from a usage report, and no context from a model of unknown size" {
-    var report: protocol.core.UsageReport = .{
-        .request = .{},
-        .request_cost = null,
-        .session = .{ .input = 5 },
-        .session_cost = .{ .usd = 0.5 },
-        .context_tokens = 9,
-        .context_window = 100,
-    };
-    const status: Status = .init("m", .low, "/", report);
-    try testing.expectEqual(@as(u64, 5), status.usage.input);
-    try testing.expectEqual(models.Spent{ .usd = 0.5 }, status.cost);
-    try testing.expectEqual(Status.Context{ .tokens = 9, .window = 100 }, status.context.?);
-    report.context_window = 0;
-    try testing.expectEqual(null, Status.init("m", null, "/", report).context);
-    try testing.expectEqual(provider.Usage{}, Status.init("m", null, "/", null).usage);
 }
 
 test "the cache hit rate is the part of the prompt tokens that a cache gave" {

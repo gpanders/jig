@@ -72,9 +72,10 @@ pub const Agent = struct {
     /// The conversation with the user. Only the runner uses it after the start.
     conversation: Run,
     compaction: compaction.Settings,
-    /// What every request so far used. `usage_lock` guards it and the cost.
-    session: provider.Usage = .{},
-    session_cost: models.Spent = .{},
+    /// What each model used in the session. `usage_lock` guards it and `last`.
+    used: models.Used = .{},
+    /// The last request that reported usage. Null until one did.
+    last: ?Last = null,
     usage_lock: std.Io.Mutex = .init,
     /// Ends the running prompt. The owner clears it only before it gives the
     /// runner a prompt, when nothing waits on it.
@@ -98,10 +99,8 @@ pub const Agent = struct {
     actions_buffer: [4]u8 = undefined,
     /// Makes the content of the widgets.
     widgets: widgets.Source,
-    /// Guards `reported`.
+    /// Guards the models and the fields that name it.
     status_lock: std.Io.Mutex = .init,
-    /// The last usage report. Null until a request reported usage. The owner updates it.
-    reported: ?protocol.core.UsageReport = null,
     /// The actions of the core that can run now. The owner writes it.
     /// Guarded by `status_lock`.
     available: []actions.Available = &.{},
@@ -286,10 +285,9 @@ pub const Agent = struct {
         /// An earlier conversation to go on with. `init` takes ownership of
         /// the slice and its messages; the agent's allocator must own them.
         history: []Message = &.{},
-        /// What the earlier conversation used.
-        usage: provider.Usage = .{},
-        /// What it cost.
-        cost: models.Spent = .{},
+        /// What each model used in the earlier conversation. The agent
+        /// keeps a copy.
+        used: models.Used = .{},
         /// Makes `restart` possible.
         restart: ?Restart = null,
         /// What each UI that attaches must be told. Must outlive the agent.
@@ -389,6 +387,8 @@ pub const Agent = struct {
             created.* = try .init(gpa, io);
             break :own created;
         } else null;
+        var used = try models.cloneUsed(gpa, options.used);
+        errdefer models.freeUsed(gpa, &used);
         self.* = .{
             .gpa = gpa,
             .io = io,
@@ -422,8 +422,7 @@ pub const Agent = struct {
                 .known = .init(gpa, options.cwd),
             },
             .compaction = options.compaction,
-            .session = options.usage,
-            .session_cost = options.cost,
+            .used = used,
             .out = .{ .ctx = self, .sendFn = post },
             .inbox = .init(&self.inbox_buffer),
             .events = .init(&self.events_buffer),
@@ -446,12 +445,14 @@ pub const Agent = struct {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        if (self.readEarlier(arena) catch null) |file| {
-            self.status_lock.lockUncancelable(self.io);
-            defer self.status_lock.unlock(self.io);
-            self.reported = self.reportOf(file);
-            if (self.reported) |report| self.conversation.context_tokens = report.context_tokens;
-        }
+        if (self.readEarlier(arena) catch null) |file| if (file.last_request) |last| {
+            const used = sessions.tokens(last);
+            const window = if (models.indexOf(self.models, last.model)) |index| self.models[index].context_window else 0;
+            self.conversation.context_tokens = used.total();
+            self.usage_lock.lockUncancelable(self.io);
+            defer self.usage_lock.unlock(self.io);
+            self.keepLast(last.model, used, used.total(), window);
+        };
         self.conversation.steered = true;
         self.helper_task = try self.io.concurrent(helperMain, .{self});
         self.runner_task = try self.io.concurrent(runnerMain, .{self});
@@ -462,22 +463,7 @@ pub const Agent = struct {
 
     fn readEarlier(self: *Agent, arena: std.mem.Allocator) anyerror!?sessions.File {
         const journal = self.session_file orelse return null;
-        return try sessions.read(arena, try journal.snapshot(arena), self.models);
-    }
-
-    fn reportOf(self: *Agent, file: sessions.File) ?protocol.core.UsageReport {
-        const last = file.last_request orelse return null;
-        const used = sessions.tokens(last);
-        const entry = if (models.indexOf(self.models, last.model)) |index| &self.models[index] else null;
-        const prices = if (entry) |known| known.cost else null;
-        return .{
-            .request = used,
-            .request_cost = if (prices) |known| models.cost(known, used) else null,
-            .session = file.usage,
-            .session_cost = file.cost,
-            .context_tokens = used.total(),
-            .context_window = if (entry) |known| known.context_window else 0,
-        };
+        return try sessions.read(arena, try journal.snapshot(arena));
     }
 
     /// What the runner runs: a prompt of the user, events, or both; or a
@@ -654,18 +640,64 @@ pub const Agent = struct {
             for (buffer[0..got]) |event| event.deinit(self.gpa);
         }
         self.conversation.deinit();
+        models.freeUsed(self.gpa, &self.used);
+        if (self.last) |last| self.gpa.free(last.model);
         self.gpa.free(self.providers);
         freeNames(self.gpa, self.own_names);
         self.confirms.deinit(self.gpa);
         self.gpa.destroy(self);
     }
 
-    /// What the session used so far, from any task. Null until a request
-    /// reported usage.
-    pub fn lastUsage(self: *Agent) ?protocol.core.UsageReport {
-        self.status_lock.lockUncancelable(self.io);
-        defer self.status_lock.unlock(self.io);
-        return self.reported;
+    const Last = struct {
+        /// `provider/name`, which the agent owns.
+        model: []const u8,
+        request: provider.Usage,
+        /// The size of the conversation with the user, and of its model.
+        context_tokens: u64,
+        context_window: u32,
+    };
+
+    /// Keeps the last request. The caller holds `usage_lock`.
+    fn keepLast(self: *Agent, model: []const u8, request: provider.Usage, context_tokens: u64, context_window: u32) void {
+        const name = self.gpa.dupe(u8, model) catch return;
+        if (self.last) |old| self.gpa.free(old.model);
+        self.last = .{ .model = name, .request = request, .context_tokens = context_tokens, .context_window = context_window };
+    }
+
+    /// Puts what the session used into `status`, priced at the prices that
+    /// the models have now. From any task.
+    pub fn fillUsage(self: *Agent, arena: std.mem.Allocator, status: *widgets.Status) std.mem.Allocator.Error!void {
+        const entries = entries: {
+            self.status_lock.lockUncancelable(self.io);
+            defer self.status_lock.unlock(self.io);
+            break :entries self.models;
+        };
+        self.usage_lock.lockUncancelable(self.io);
+        defer self.usage_lock.unlock(self.io);
+        status.usage = models.totalOf(self.used);
+        status.cost = .of(entries, self.used);
+        const list = try arena.alloc(widgets.ModelUse, self.used.map.count());
+        for (list, self.used.map.keys(), self.used.map.values()) |*item, name, usage| {
+            const prices = if (models.indexOf(entries, name)) |index| entries[index].cost else null;
+            item.* = .{ .name = try arena.dupe(u8, name), .usage = usage, .cost = if (prices) |known| models.cost(known, usage) else null };
+        }
+        status.models = list;
+        const last = self.last orelse return;
+        if (last.context_window > 0) status.context = .{ .tokens = last.context_tokens, .window = last.context_window };
+    }
+
+    /// A report of the last request and of the session so far, from any
+    /// task. Null before the first request, or when memory runs out.
+    fn usageReport(self: *Agent) ?protocol.core.UsageReport {
+        self.usage_lock.lockUncancelable(self.io);
+        defer self.usage_lock.unlock(self.io);
+        const last = self.last orelse return null;
+        var session = models.cloneUsed(self.gpa, self.used) catch return null;
+        const model = self.gpa.dupe(u8, last.model) catch {
+            models.freeUsed(self.gpa, &session);
+            return null;
+        };
+        return .{ .model = model, .request = last.request, .session = session, .context_tokens = last.context_tokens, .context_window = last.context_window };
     }
 
     /// Has the footer made again, soon. Never waits.
@@ -841,12 +873,8 @@ pub const Agent = struct {
     fn paint(self: *Agent, arena: std.mem.Allocator) std.mem.Allocator.Error!void {
         const now = self.chosen();
         const level: ?models.Level = if (now) |known| if (models.reasons(known.entry)) known.selection.level else null else null;
-        var status: widgets.Status = .init(
-            if (now) |known| known.name else "",
-            level,
-            self.cwd,
-            self.lastUsage(),
-        );
+        var status: widgets.Status = .{ .model = if (now) |known| known.name else "", .level = level, .cwd = self.cwd };
+        try self.fillUsage(arena, &status);
         status.actions = try self.actionList(arena);
         status.home = self.home;
         status.now_ms = @intCast(@divTrunc(std.Io.Clock.real.now(self.io).nanoseconds, std.time.ns_per_ms));
@@ -961,23 +989,15 @@ pub const Agent = struct {
 
     /// Adds the usage of one request to the session, and tells the UI with
     /// the context of the conversation. From any task.
-    fn reportUsage(self: *Agent, journal: ?*sessions.Journal, model: *const models.Entry, name: []const u8, usage: provider.Usage, context_tokens: u64, context_window: u32) void {
-        const request_cost: ?f64 = if (model.cost) |prices| models.cost(prices, usage) else null;
+    fn reportUsage(self: *Agent, journal: ?*sessions.Journal, name: []const u8, usage: provider.Usage, context_tokens: u64, context_window: u32) void {
         if (journal) |file| self.conversation.keep(file.usage(name, usage));
-        self.usage_lock.lockUncancelable(self.io);
-        self.session.add(usage);
-        self.session_cost.add(request_cost);
-        const session = self.session;
-        const session_cost = self.session_cost;
-        self.usage_lock.unlock(self.io);
-        self.send(.{ .usage = .{
-            .request = usage,
-            .request_cost = request_cost,
-            .session = session,
-            .session_cost = session_cost,
-            .context_tokens = context_tokens,
-            .context_window = context_window,
-        } });
+        {
+            self.usage_lock.lockUncancelable(self.io);
+            defer self.usage_lock.unlock(self.io);
+            models.addUsed(self.gpa, &self.used, name, usage) catch {};
+            self.keepLast(name, usage, context_tokens, context_window);
+        }
+        if (self.usageReport()) |report| self.send(.{ .usage = report });
     }
 
     /// Starts the subagents that the `agent` tool asks for.
@@ -1497,9 +1517,9 @@ const Run = struct {
     /// it is.
     fn reportUsage(self: *Run, model: *const models.Entry, name: []const u8, usage: provider.Usage, context_tokens: u64) void {
         const agent = self.agent;
-        if (self.parent == null) return agent.reportUsage(self.journal, model, name, usage, context_tokens, model.context_window);
+        if (self.parent == null) return agent.reportUsage(self.journal, name, usage, context_tokens, model.context_window);
         const main = &agent.conversation;
-        agent.reportUsage(null, model, name, usage, main.context_tokens, main.chosen().entry.context_window);
+        agent.reportUsage(null, name, usage, main.context_tokens, main.chosen().entry.context_window);
         if (self.journal) |journal| self.keep(journal.usage(name, usage));
     }
 
@@ -1919,7 +1939,7 @@ const Owner = struct {
                     self.publish();
                 }
             },
-            .usage => |used| self.report(used),
+            .usage => self.agent.repaint(),
             .widget => |widget| for (&self.kept, kept_names) |*kept, name| {
                 if (!std.mem.eql(u8, widget.name, name)) continue;
                 const copy = widget.dupe(self.agent.gpa) catch return;
@@ -2286,17 +2306,6 @@ const Owner = struct {
         self.announce(selected);
     }
 
-    /// Keeps what the session used, for `Agent.lastUsage` and the footer.
-    fn report(self: *Owner, used: ?protocol.core.UsageReport) void {
-        const agent = self.agent;
-        if (used) |known| {
-            agent.status_lock.lockUncancelable(agent.io);
-            agent.reported = known;
-            agent.status_lock.unlock(agent.io);
-        }
-        agent.repaint();
-    }
-
     fn announce(self: *Owner, selected: Agent.Selection) void {
         self.agent.repaint();
         if (selected.isNone()) return;
@@ -2315,7 +2324,7 @@ const Owner = struct {
             self.sendNotice(.err, std.fmt.bufPrint(&text, "cannot show the earlier conversation: {t}", .{err}) catch unreachable);
         };
         const gpa = self.agent.gpa;
-        if (self.agent.lastUsage()) |used| self.send(.{ .usage = used });
+        if (self.agent.usageReport()) |report| self.send(.{ .usage = report });
         for (self.queued.items) |prompt| self.send(.{ .queued_prompt = gpa.dupe(u8, prompt) catch continue });
         if (self.running) self.send(.agent_start);
     }
@@ -2455,7 +2464,7 @@ const Owner = struct {
             }
             const name = try gpa.dupe(u8, self.agent.full_names[index]);
             errdefer gpa.free(name);
-            try list.append(gpa, .{ .name = name, .levels = try levels.toOwnedSlice(gpa) });
+            try list.append(gpa, .{ .name = name, .levels = try levels.toOwnedSlice(gpa), .cost = entry.cost });
         }
         return list.toOwnedSlice(gpa);
     }
@@ -2974,7 +2983,11 @@ test "the footer tells the session to a UI, again when the usage or the selectio
 
     try harness.run("go");
     try expectFooter(&harness.log, "fake/wide high /work 7");
-    try testing.expectEqual(@as(u64, 7), harness.agent.lastUsage().?.session.input);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var status: widgets.Status = .{ .model = "", .cwd = "" };
+    try harness.agent.fillUsage(arena_state.allocator(), &status);
+    try testing.expectEqual(@as(u64, 7), status.usage.input);
 
     _ = try harness.ask(.{ .set_model = try testing.allocator.dupe(u8, "plain") });
     try expectFooter(&harness.log, "fake/plain null /work 7");
@@ -3236,7 +3249,7 @@ const session_id = "20260102T030405-0123abcd";
 fn loadSession(dir: std.Io.Dir) !sessions.Loaded {
     const text = try dir.readFileAlloc(testing.io, session_id ++ ".jsonl", testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(text);
-    return sessions.parse(testing.allocator, text, &.{});
+    return sessions.parse(testing.allocator, text);
 }
 
 test "the agent records the conversation, the usage and the selection in its journal" {
@@ -3268,7 +3281,7 @@ test "the agent records the conversation, the usage and the selection in its jou
     try testing.expectEqual(0, loaded.added);
     try testing.expectEqualStrings("fake/model", loaded.selection.?.model);
     try testing.expectEqual(models.Level.high, loaded.selection.?.level);
-    try testing.expectEqual(provider.Usage{ .input = 30, .output = 2, .cache_read = 10 }, loaded.usage);
+    try testing.expectEqual(provider.Usage{ .input = 30, .output = 2, .cache_read = 10 }, models.totalOf(loaded.used));
 
     const text = try tmp.dir.readFileAlloc(testing.io, session_id ++ ".jsonl", testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(text);
@@ -3375,7 +3388,7 @@ test "a prompt that was interrupted is recorded without the partial answer" {
     try testing.expectEqualDeep(@as([]const Message, &.{.{ .user = "go" }}), loaded.history);
 }
 
-test "an agent that starts with an earlier conversation sends it with the next request and goes on with its totals" {
+test "an agent that starts with an earlier conversation sends it with the next request and goes on with what each model used" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const gpa = testing.allocator;
@@ -3385,8 +3398,10 @@ test "an agent that starts with an earlier conversation sends it with the next r
     history[1] = .{ .assistant = .{ .text = try gpa.dupe(u8, "first"), .thinking = try gpa.dupe(u8, ""), .tool_calls = try gpa.alloc(ToolCall, 0) } };
     var options = testOptions(&.{});
     options.history = history;
-    options.usage = .{ .input = 100, .output = 5 };
-    options.cost = .{ .usd = 1.5, .unpriced = 2 };
+    var earlier: models.Used = .{};
+    try earlier.map.put(arena_state.allocator(), "fake/model", .{ .input = 100, .output = 5 });
+    try earlier.map.put(arena_state.allocator(), "fake/gone", .{ .output = 1 });
+    options.used = earlier;
     options.session_id = session_id;
     var harness: Harness = undefined;
     try harness.initOptions(&.{.{ .text = &.{"second"}, .usage = .{ .input = 7 } }}, options);
@@ -3400,8 +3415,10 @@ test "an agent that starts with an earlier conversation sends it with the next r
         .{ .user = "two" },
     }, harness.request(0).messages);
     const report = (try harness.usage(arena_state.allocator()))[0];
-    try testing.expectEqual(provider.Usage{ .input = 107, .output = 5 }, report.session);
-    try testing.expectEqual(models.Spent{ .usd = 1.5, .unpriced = 3 }, report.session_cost);
+    try testing.expectEqualStrings("fake/model", report.model);
+    try testing.expectEqual(2, report.session.map.count());
+    try testing.expectEqual(provider.Usage{ .input = 107, .output = 5 }, report.session.map.get("fake/model").?);
+    try testing.expectEqual(provider.Usage{ .output = 1 }, report.session.map.get("fake/gone").?);
 }
 
 test "each UI that attaches gets the notices of the core after the response" {
@@ -3512,7 +3529,7 @@ test "an attach that asks for a replay gets the conversation of the session agai
     try testing.expectEqualDeep(live[called.?].tool_call, again[4].tool_call);
     try testing.expectEqualDeep(live[shown.?].tool_result, again[5].tool_result);
     try testing.expectEqualStrings("done", again[6].text_delta);
-    try testing.expectEqual(provider.Usage{ .input = 30, .output = 2, .cache_read = 10 }, again[7].usage.session);
+    try testing.expectEqual(provider.Usage{ .input = 30, .output = 2, .cache_read = 10 }, again[7].usage.session.map.get("fake/model").?);
     try testing.expectEqual(provider.Usage{ .input = 20, .cache_read = 10 }, again[7].usage.request);
     try testing.expectEqual(30, again[7].usage.context_tokens);
 }
@@ -3569,7 +3586,7 @@ test "a call that a tool shows as nothing reaches the model and the session file
     try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .text_delta, .agent_end }, try harness.log.tags(arena));
     const messages = harness.request(1).messages;
     try testing.expectEqualStrings("quiet got {}", messages[messages.len - 1].tool_result.text);
-    const file = try sessions.read(arena, try journal.snapshot(arena), &.{});
+    const file = try sessions.read(arena, try journal.snapshot(arena));
     var results: usize = 0;
     var quiet: usize = 0;
     for (file.path) |record| switch (record) {
@@ -5433,11 +5450,13 @@ const Rendering = struct {
     var agent: ?*Agent = null;
     var heard: Heard = .{};
     var answered = false;
-    var usage: ?protocol.core.UsageReport = null;
+    var usage: provider.Usage = .{};
 
     fn show(_: *const tools.Tool, _: tools.RenderContext, arena: std.mem.Allocator, _: []const u8) std.mem.Allocator.Error!tools.RenderedCall {
         if (agent) |owner| {
-            usage = owner.lastUsage();
+            var status: widgets.Status = .{ .model = "", .cwd = "" };
+            try owner.fillUsage(arena, &status);
+            usage = status.usage;
             const notify = owner.notifier();
             notify.send(notify.ctx, .info, "rendered");
             _ = try owner.openOverlay(.{ .id = 0, .nodes = &.{ .{ .kind = .column, .children = 2 }, .{ .kind = .text } } }, heard.handler());
@@ -5638,7 +5657,7 @@ const priced_model: models.Entry = .{
     .cost = .{ .input = 2, .output = 10, .cache_read = 1 },
 };
 
-test "each request reports its usage and the session totals" {
+test "each request reports its usage and what each model used in the session, which the footer prices" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -5656,21 +5675,29 @@ test "each request reports its usage and the session totals" {
     const reports = try harness.usage(arena);
     try testing.expectEqual(@as(usize, 3), reports.len);
 
+    try testing.expectEqualStrings("fake/priced", reports[0].model);
     try testing.expectEqual(provider.Usage{ .input = 1000, .output = 100 }, reports[0].request);
-    try testing.expectEqual(reports[0].request, reports[0].session);
-    try testing.expectApproxEqAbs(@as(f64, 0.003), reports[0].request_cost.?, 1e-12);
-    try testing.expectApproxEqAbs(@as(f64, 0.003), reports[0].session_cost.usd, 1e-12);
+    try testing.expectEqual(1, reports[0].session.map.count());
+    try testing.expectEqual(reports[0].request, reports[0].session.map.get("fake/priced").?);
     try testing.expectEqual(@as(u64, 1100), reports[0].context_tokens);
     try testing.expectEqual(@as(u32, 2000), reports[0].context_window);
 
     try testing.expectEqual(provider.Usage{ .input = 200, .output = 50, .cache_read = 1000 }, reports[1].request);
-    try testing.expectEqual(provider.Usage{ .input = 1200, .output = 150, .cache_read = 1000 }, reports[1].session);
-    try testing.expectApproxEqAbs(@as(f64, 0.0019), reports[1].request_cost.?, 1e-12);
-    try testing.expectApproxEqAbs(@as(f64, 0.0049), reports[1].session_cost.usd, 1e-12);
+    try testing.expectEqual(provider.Usage{ .input = 1200, .output = 150, .cache_read = 1000 }, reports[1].session.map.get("fake/priced").?);
     try testing.expectEqual(@as(u64, 1250), reports[1].context_tokens);
 
-    try testing.expectEqual(provider.Usage{ .input = 1210, .output = 155, .cache_read = 2250 }, reports[2].session);
+    try testing.expectEqual(provider.Usage{ .input = 1210, .output = 155, .cache_read = 2250 }, reports[2].session.map.get("fake/priced").?);
     try testing.expectEqual(@as(u64, 1265), reports[2].context_tokens);
+
+    var status: widgets.Status = .{ .model = "", .cwd = "" };
+    try harness.agent.fillUsage(arena, &status);
+    try testing.expectEqual(provider.Usage{ .input = 1210, .output = 155, .cache_read = 2250 }, status.usage);
+    // 1210 * 2 + 155 * 10 + 2250 * 1 per million tokens.
+    try testing.expectApproxEqAbs(@as(f64, 0.00622), status.cost.usd, 1e-12);
+    try testing.expectEqual(0, status.cost.unpriced);
+    try testing.expectEqualStrings("fake/priced", status.models[0].name);
+    try testing.expectApproxEqAbs(@as(f64, 0.00622), status.models[0].cost.?, 1e-12);
+    try testing.expectEqual(widgets.Status.Context{ .tokens = 1265, .window = 2000 }, status.context.?);
 }
 
 test "usage arrives after the reply it belongs to and before the tool results" {
@@ -5693,7 +5720,7 @@ test "usage arrives after the reply it belongs to and before the tool results" {
     );
 }
 
-test "a request to a model without a price has no cost, and counts as unpriced in the session" {
+test "a model without a price leaves its use out of the cost until it has a price" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -5703,12 +5730,19 @@ test "a request to a model without a price has no cost, and counts as unpriced i
 
     try harness.run("go");
 
-    const reports = try harness.usage(arena);
-    try testing.expectEqual(@as(usize, 1), reports.len);
-    try testing.expectEqual(provider.Usage{ .input = 7, .output = 2 }, reports[0].session);
-    try testing.expectEqual(null, reports[0].request_cost);
-    try testing.expectEqual(models.Spent{ .unpriced = 1 }, reports[0].session_cost);
-    try testing.expectEqual(@as(u32, 0), reports[0].context_window);
+    var status: widgets.Status = .{ .model = "", .cwd = "" };
+    try harness.agent.fillUsage(arena, &status);
+    try testing.expectEqual(models.Spent{ .unpriced = 1 }, status.cost);
+    try testing.expectEqual(null, status.models[0].cost);
+    try testing.expectEqual(null, status.context);
+
+    var priced = test_model;
+    priced.cost = .{ .input = 1000, .output = 1000 };
+    try replaceWith(arena, harness.agent, try arena.dupe(models.Entry, &.{priced}), "");
+    try harness.log.waitFor(.models, 1);
+    try harness.agent.fillUsage(arena, &status);
+    try testing.expectApproxEqAbs(@as(f64, 0.009), status.cost.usd, 1e-12);
+    try testing.expectEqual(0, status.cost.unpriced);
 }
 
 test "an interrupted request and a failed request still report their usage" {
@@ -5731,7 +5765,7 @@ test "an interrupted request and a failed request still report their usage" {
     const reports = try harness.usage(arena);
     try testing.expectEqual(@as(usize, 2), reports.len);
     try testing.expectEqual(provider.Usage{ .input = 30, .output = 3 }, reports[0].request);
-    try testing.expectEqual(provider.Usage{ .input = 70, .output = 7 }, reports[1].session);
+    try testing.expectEqual(provider.Usage{ .input = 70, .output = 7 }, reports[1].session.map.get("fake/priced").?);
 }
 
 test "prompts queued during the last reply of a run start one run together in the same busy period" {
@@ -5878,7 +5912,7 @@ test "prompts submitted during a call join the next request of the same run, in 
 
     harness.agent.stop();
     const text = try tmp.dir.readFileAlloc(testing.io, session_id ++ ".jsonl", arena, .limited(1 << 20));
-    const file = try sessions.read(arena, text, (&test_model)[0..1]);
+    const file = try sessions.read(arena, text);
     try testing.expectEqual(7, file.path.len);
     try testing.expectEqualStrings("go", file.path[0].user.text);
     try testing.expect(file.path[1] == .selection);
@@ -6050,7 +6084,7 @@ test "an event with bytes that are not UTF-8 reaches the user, the provider and 
     const sent = body.get("messages").?.array.items;
     try testing.expectEqualStrings("<event source=\"ba\u{FFFD}sh\">job \u{FFFD} ended \u{FFFD}</event>", sent[sent.len - 1].object.get("content").?.string);
     const text = try tmp.dir.readFileAlloc(testing.io, session_id ++ ".jsonl", arena, .limited(1 << 20));
-    const file = try sessions.read(arena, text, (&test_model)[0..1]);
+    const file = try sessions.read(arena, text);
     try testing.expectEqualStrings("job \u{FFFD} ended \u{FFFD}", file.path[0].event.text);
 }
 
