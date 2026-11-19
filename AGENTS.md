@@ -16,6 +16,10 @@ Always keep the following design goals and principles in mind when evaluating tr
 
    Jig has a small core that can be extended with Lua scripts. The core and UI communicate over a channel so that the core can run headless. The core sends UI events to attached UIs and the UI is responsible for rendering.
 
+4. UI agnostic core
+
+   The core assumes an abstract UI. It never assumes a terminal, a layout, a footer or a gutter. Only `src/tui/` knows how the TUI looks and behaves. The core sends content and settings that each UI shows in its own way or ignores.
+
 ## Behavior
 
 Write tests that test behavior and interfaces. Write tests first based on the requirements or specification, then prove that the test fails before writing the implementation.
