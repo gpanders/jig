@@ -46,11 +46,13 @@ Sessions are kept in `~/.local/state/jig/sessions`. If jig stops in the middle o
 | ctrl+p | next model |
 | ctrl+t | next thinking level |
 | ctrl+o | open or close all tool calls |
-| shift+tab | show or hide thinking |
+| shift+tab | show or hide all thinking |
 | alt+b | move a running command to the background |
 | alt+x | stop a running command |
 | ctrl+shift+r | restart jig and keep the session |
 | pageup, pagedown | scroll |
+
+A click on a tool call or a thinking block opens or closes it.
 
 With `--no-session`, a restart loses the conversation. When the core stops by itself, jig starts a new one that goes on from the session file.
 

@@ -34,7 +34,7 @@ pub const Transcript = struct {
     /// Whether tool calls start expanded. Toggling every call flips this, so
     /// later calls follow the same choice.
     expanded_all: bool = false,
-    /// Whether a view shows thinking in full or as one short label.
+    /// Whether a new thinking block starts shown in full or as one short label.
     show_thinking: bool = true,
 
     pub fn init(gpa: std.mem.Allocator) Transcript {
@@ -55,7 +55,7 @@ pub const Transcript = struct {
     pub fn apply(self: *Transcript, event: protocol.core.Message) void {
         switch (event) {
             .text_delta => |text| self.appendText(.assistant, text),
-            .thinking_delta => |text| self.appendText(.thinking, text),
+            .thinking_delta => |text| self.appendThinking(text),
             .tool_call => |call| self.items.insert(self.gpa, self.placeOf(call.parent), .{ .tool = .{
                 .id = call.id,
                 .parent = call.parent,
@@ -121,8 +121,23 @@ pub const Transcript = struct {
         @field(last, @tagName(tag)).appendSlice(self.gpa, text) catch {};
     }
 
+    fn appendThinking(self: *Transcript, text: []const u8) void {
+        defer self.gpa.free(text);
+        const items = self.items.items;
+        if (items.len == 0 or items[items.len - 1] != .thinking) {
+            self.items.append(self.gpa, .{ .thinking = .{ .open = self.show_thinking } }) catch return;
+        }
+        const last = &self.items.items[self.items.items.len - 1];
+        last.thinking.text.appendSlice(self.gpa, text) catch {};
+    }
+
+    /// Shows or hides every thinking block, and makes later blocks follow.
     pub fn toggleThinking(self: *Transcript) void {
         self.show_thinking = !self.show_thinking;
+        for (self.items.items) |*item| switch (item.*) {
+            .thinking => |*thinking| thinking.open = self.show_thinking,
+            else => {},
+        };
     }
 
     /// Expands or collapses every tool call, and makes later calls follow.
@@ -141,6 +156,7 @@ pub const Transcript = struct {
         }
         switch (self.items.items[index]) {
             .tool => |*tool| tool.open = !tool.open,
+            .thinking => |*thinking| thinking.open = !thinking.open,
             else => {},
         }
     }
@@ -159,10 +175,16 @@ pub const Transcript = struct {
         return null;
     }
 
+    pub const Thinking = struct {
+        text: std.ArrayList(u8) = .empty,
+        /// Whether it shows in full or as one short label.
+        open: bool,
+    };
+
     pub const Item = union(enum) {
         user: []const u8,
         assistant: std.ArrayList(u8),
-        thinking: std.ArrayList(u8),
+        thinking: Thinking,
         tool: ToolResult,
         notice: protocol.core.Notice,
         /// Something that happened, which the model hears as an event.
@@ -171,7 +193,8 @@ pub const Transcript = struct {
         fn deinit(self: Item, gpa: std.mem.Allocator) void {
             switch (self) {
                 .user => |text| gpa.free(text),
-                .assistant, .thinking => |text| gpa.free(text.allocatedSlice()),
+                .assistant => |text| gpa.free(text.allocatedSlice()),
+                .thinking => |thinking| gpa.free(thinking.text.allocatedSlice()),
                 .tool => |tool| {
                     gpa.free(tool.id);
                     if (tool.parent) |parent| gpa.free(parent);
@@ -263,11 +286,35 @@ test "thinking deltas join their own item" {
 
     transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "th") });
     transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "ink") });
-    try testing.expectEqualStrings("think", transcript.items.items[0].thinking.items);
+    try testing.expectEqualStrings("think", transcript.items.items[0].thinking.text.items);
 
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "answer") });
     try testing.expectEqual(@as(usize, 2), transcript.items.items.len);
     try testing.expectEqualStrings("answer", transcript.items.items[1].assistant.items);
+}
+
+test "a click folds one thinking block, and the key folds every block and those that follow" {
+    const gpa = testing.allocator;
+    var transcript = Transcript.init(gpa);
+    defer transcript.deinit();
+
+    transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "one") });
+    transcript.apply(.{ .text_delta = try gpa.dupe(u8, "answer") });
+    transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "two") });
+    const items = transcript.items.items;
+    try testing.expect(items[0].thinking.open and items[2].thinking.open);
+
+    transcript.toggleItem(0);
+    try testing.expect(!items[0].thinking.open and items[2].thinking.open);
+
+    transcript.toggleThinking();
+    try testing.expect(!items[0].thinking.open and !items[2].thinking.open);
+    transcript.toggleItem(2);
+    try testing.expect(items[2].thinking.open);
+
+    transcript.apply(.{ .text_delta = try gpa.dupe(u8, "more") });
+    transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "three") });
+    try testing.expect(!transcript.items.items[4].thinking.open);
 }
 
 test "a tool result finds its call and sets the state" {

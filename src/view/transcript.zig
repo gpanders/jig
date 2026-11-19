@@ -79,7 +79,6 @@ pub const Cache = struct {
 
         fn of(
             item: transcripts.Transcript.Item,
-            show_thinking: bool,
             width: u16,
             width_method: vaxis.gwidth.Method,
             now_ms: i64,
@@ -88,9 +87,9 @@ pub const Cache = struct {
             switch (item) {
                 .user => |text| key.texts[0] = text,
                 .assistant => |text| key.texts[0] = text.items,
-                .thinking => |text| {
-                    key.texts[0] = text.items;
-                    key.open = show_thinking;
+                .thinking => |thinking| {
+                    key.texts[0] = thinking.text.items;
+                    key.open = thinking.open;
                 },
                 .notice => |notice| key.texts[0] = notice.text,
                 .event => |event| key.texts = .{ event.source, event.text, "" },
@@ -145,7 +144,6 @@ pub const Cache = struct {
     ) std.mem.Allocator.Error!vxfw.Surface {
         const key: Key = .of(
             item.item(),
-            item.transcript.show_thinking,
             width,
             self.width_method,
             item.now_ms,
@@ -252,7 +250,6 @@ const Item = struct {
     ) std.mem.Allocator.Error!vxfw.Surface {
         const content = try contentWidget(
             &self.transcript.items.items[self.index],
-            self.transcript.show_thinking,
             ctx.arena,
             self.parse,
             self.now_ms,
@@ -278,7 +275,6 @@ const Item = struct {
 /// the transcript does not change.
 fn contentWidget(
     item: *const transcripts.Transcript.Item,
-    show_thinking: bool,
     arena: std.mem.Allocator,
     parse: ?*view_markdown.Parse,
     now_ms: i64,
@@ -294,9 +290,9 @@ fn contentWidget(
             theme.assistant_mark,
             try markdownWidget(arena, text.items, parse, .{}, .join),
         ),
-        .thinking => |text| {
-            const body = if (show_thinking)
-                try markdownWidget(arena, text.items, parse, theme.thinking, .join)
+        .thinking => |thinking| {
+            const body = if (thinking.open)
+                try markdownWidget(arena, thinking.text.items, parse, theme.thinking, .join)
             else
                 try textWidget(arena, "Thinking...", theme.thinking, true);
             return try indentWidget(arena, body);

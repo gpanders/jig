@@ -302,7 +302,7 @@ const Draw = struct {
 
     fn thinking(self: *Draw, text: []const u8) void {
         const copy = testing.allocator.dupe(u8, text) catch unreachable;
-        self.transcript.items.append(testing.allocator, .{ .thinking = .fromOwnedSlice(copy) }) catch unreachable;
+        self.transcript.items.append(testing.allocator, .{ .thinking = .{ .text = .fromOwnedSlice(copy), .open = true } }) catch unreachable;
     }
 
     fn tool(
