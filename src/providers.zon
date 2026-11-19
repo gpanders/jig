@@ -25,6 +25,7 @@
                 .id = "@cf/openai/gpt-oss-120b",
                 .levels = .{ .low = "low", .medium = "medium", .high = "high" },
                 .context_window = 128_000,
+                .images = false,
                 // The provider lists no price for cached input.
                 .cost = .{ .input = 0.35, .output = 0.75, .cache_read = 0.35 },
             },
@@ -62,6 +63,7 @@
                 .id = "@cf/openai/gpt-oss-120b",
                 .levels = .{ .low = "low", .medium = "medium", .high = "high" },
                 .context_window = 128_000,
+                .images = false,
                 .cost = .{ .input = 0.35, .output = 0.75, .cache_read = 0.35 },
             },
             .{
