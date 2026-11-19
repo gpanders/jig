@@ -162,8 +162,8 @@ pub const Loaded = struct {
     /// What every request of the file used, also on a branch that the
     /// conversation left.
     usage: provider.Usage,
-    /// In USD. Null when the price of a request is unknown.
-    cost: ?f64,
+    /// At the prices that the models have now.
+    cost: models.Spent,
     /// The id of the last record. Null when the file has no record.
     leaf: ?u32,
     /// How many bytes of the text are whole lines.
@@ -223,8 +223,8 @@ pub const File = struct {
     /// What every request of the file used, also on a branch that the
     /// conversation left.
     usage: provider.Usage,
-    /// In USD. Null when the price of a request is unknown.
-    cost: ?f64,
+    /// At the prices that the models have now.
+    cost: models.Spent,
     /// The usage record that the file got last.
     last_request: ?Usage,
     /// The id of the last record. Null when the file has no record.
@@ -279,14 +279,14 @@ fn readLines(arena: Allocator, text: []const u8, entries: []const models.Entry, 
     const head = header orelse return error.Invalid;
 
     var usage: provider.Usage = .{};
-    var cost: ?f64 = 0;
+    var cost: models.Spent = .{};
     var last_request: ?Usage = null;
     for (nodes.items) |node| switch (node.record) {
         .usage => |record| {
             const used = tokens(record);
             usage.add(used);
             const prices = if (models.indexOf(entries, record.model)) |index| entries[index].cost else null;
-            cost = if (cost != null and prices != null) cost.? + models.cost(prices.?, used) else null;
+            cost.add(if (prices) |known| models.cost(known, used) else null);
             last_request = record;
         },
         else => {},
@@ -829,6 +829,7 @@ test "a session that was written loads with the same history, selection and tota
     try journal.toolResult("call-1", false, "content", &.{.{ .media_type = "image/png", .data = "iVBO" }}, .{ .text = "1 line" }, .{ .text = "content", .runs = &.{.{ .start = 0, .len = 7, .style = .{ .bold = true } }} });
     try journal.selection("gpt-oss-120b", .low);
     try journal.usage("gpt-oss-120b", .{ .input = 2_000_000 });
+    try journal.usage("gone", .{ .input = 3 });
     try journal.assistant("gpt-oss-120b", .{ .text = "done", .tool_calls = &.{} }, &.{});
     try journal.event("bash", "job 1 ended");
     journal.close();
@@ -849,9 +850,10 @@ test "a session that was written loads with the same history, selection and tota
     try testing.expectEqual(0, loaded.added);
     try testing.expectEqualStrings("gpt-oss-120b", loaded.selection.?.model);
     try testing.expectEqual(models.Level.low, loaded.selection.?.level);
-    try testing.expectEqual(provider.Usage{ .input = 3_000_000, .output = 10, .cache_read = 5 }, loaded.usage);
-    // kimi: 0.95 + 10 * 4.00 / 1M + 5 * 0.16 / 1M. gpt-oss: 2 * 0.35.
-    try testing.expectApproxEqAbs(@as(f64, 0.95 + 0.00004 + 0.0000008 + 0.70), loaded.cost.?, 1e-9);
+    try testing.expectEqual(provider.Usage{ .input = 3_000_003, .output = 10, .cache_read = 5 }, loaded.usage);
+    // kimi: 0.95 + 10 * 4.00 / 1M + 5 * 0.16 / 1M. gpt-oss: 2 * 0.35. A model without a price adds none.
+    try testing.expectApproxEqAbs(@as(f64, 0.95 + 0.00004 + 0.0000008 + 0.70), loaded.cost.usd, 1e-9);
+    try testing.expectEqual(1, loaded.cost.unpriced);
 }
 
 test "a session goes on after it was opened again, and its records keep one chain" {
@@ -1111,7 +1113,7 @@ test "a file with only a header is an empty session" {
     defer loaded.deinit(testing.allocator);
     try testing.expectEqual(0, loaded.history.len);
     try testing.expectEqual(null, loaded.leaf);
-    try testing.expectEqual(@as(?f64, 0), loaded.cost);
+    try testing.expectEqual(models.Spent{}, loaded.cost);
 }
 
 test "text that is not a session file of this version is refused" {

@@ -38,8 +38,7 @@ pub const Status = struct {
     home: ?[]const u8 = null,
     /// The tokens of the session.
     usage: provider.Usage = .{},
-    /// In USD. Null when the price of any request is unknown.
-    cost: ?f64 = 0,
+    cost: models.Spent = .{},
     /// Null while the size of the conversation or of the model is unknown.
     context: ?Context = null,
     /// The actions of the core that can run now, in the order to show them.
@@ -252,10 +251,11 @@ fn writeTotals(writer: *std.Io.Writer, status: Status) std.Io.Writer.Error!void 
         try writer.writeAll(field[0]);
         try writeTokens(writer, field[1]);
     }
-    if (status.cost) |cost| if (cost > 0) {
+    if (status.cost.usd > 0) {
         if (!first) try writer.writeByte(' ');
-        try writer.print("${d:.3}", .{cost});
-    };
+        try writer.print("${d:.3}", .{status.cost.usd});
+        if (status.cost.unpriced > 0) try writer.writeByte('+');
+    }
 }
 
 /// The part of the prompt tokens that came from a cache, from 0 to 1. Null
@@ -308,7 +308,7 @@ const sample: Status = .{
     .model = "fake/model",
     .cwd = "/work",
     .usage = .{ .input = 12_000, .output = 1_200, .cache_read = 8_300 },
-    .cost = 0.0123,
+    .cost = .{ .usd = 0.0123 },
     .context = .{ .tokens = 45_000, .window = 1_048_576 },
 };
 
@@ -321,14 +321,18 @@ test "the footer of jig shows the directory, then what the session used and how 
     try expectRows(&.{ &.{"/work"}, &.{ "", "fake/model • high" } }, .{ .model = "fake/model", .level = .high, .cwd = "/work" });
     try expectRows(&.{ &.{"/work"}, &.{ "↑12k ↓1.2k R8.3k $0.012 4.3%/1M", "fake/model" } }, sample);
 
-    // A count of zero, an unknown cost and an unknown context are left out.
+    // A cost without the requests of unknown price is at least that much.
     var status = sample;
+    status.cost.unpriced = 2;
+    try expectRows(&.{ &.{"/work"}, &.{ "↑12k ↓1.2k R8.3k $0.012+ 4.3%/1M", "fake/model" } }, status);
+
+    // A count of zero, an unknown cost and an unknown context are left out.
     status.usage = .{ .output = 7, .cache_write = 2_000_000 };
-    status.cost = null;
+    status.cost = .{ .unpriced = 1 };
     status.context = null;
     try expectRows(&.{ &.{"/work"}, &.{ "↓7 W2M", "fake/model" } }, status);
     status.usage = .{};
-    status.cost = 0;
+    status.cost = .{};
     status.context = sample.context;
     try expectRows(&.{ &.{"/work"}, &.{ "4.3%/1M", "fake/model" } }, status);
 }
@@ -431,13 +435,13 @@ test "a status takes the session and the context from a usage report, and no con
         .request = .{},
         .request_cost = null,
         .session = .{ .input = 5 },
-        .session_cost = 0.5,
+        .session_cost = .{ .usd = 0.5 },
         .context_tokens = 9,
         .context_window = 100,
     };
     const status: Status = .init("m", .low, "/", report);
     try testing.expectEqual(@as(u64, 5), status.usage.input);
-    try testing.expectEqual(@as(?f64, 0.5), status.cost);
+    try testing.expectEqual(models.Spent{ .usd = 0.5 }, status.cost);
     try testing.expectEqual(Status.Context{ .tokens = 9, .window = 100 }, status.context.?);
     report.context_window = 0;
     try testing.expectEqual(null, Status.init("m", null, "/", report).context);

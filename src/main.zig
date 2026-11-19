@@ -706,7 +706,7 @@ pub fn main(init: std.process.Init) !void {
         .journal = if (flags.session != .none) &journal else null,
         .history = if (earlier) |earlier_session| earlier_session.history else &.{},
         .usage = if (earlier) |earlier_session| earlier_session.usage else .{},
-        .cost = if (earlier) |earlier_session| earlier_session.cost else 0,
+        .cost = if (earlier) |earlier_session| earlier_session.cost else .{},
         .compaction = settings.compaction,
         .servers = servers,
         .session_dir = session_dir,
@@ -1086,7 +1086,7 @@ const Core = struct {
     journal: ?*sessions.Journal,
     history: []@import("provider.zig").Message,
     usage: @import("provider.zig").Usage,
-    cost: ?f64,
+    cost: models.Spent,
     compaction: @import("compaction.zig").Settings = .{},
     /// The MCP servers, which connect once the core runs.
     servers: ?*mcp.Servers = null,

@@ -74,8 +74,7 @@ pub const Agent = struct {
     compaction: compaction.Settings,
     /// What every request so far used. `usage_lock` guards it and the cost.
     session: provider.Usage = .{},
-    /// Null once a request used a model without a price.
-    session_cost: ?f64 = 0,
+    session_cost: models.Spent = .{},
     usage_lock: std.Io.Mutex = .init,
     /// Ends the running prompt. The owner clears it only before it gives the
     /// runner a prompt, when nothing waits on it.
@@ -289,8 +288,8 @@ pub const Agent = struct {
         history: []Message = &.{},
         /// What the earlier conversation used.
         usage: provider.Usage = .{},
-        /// What it cost in USD. Null when a price was unknown.
-        cost: ?f64 = 0,
+        /// What it cost.
+        cost: models.Spent = .{},
         /// Makes `restart` possible.
         restart: ?Restart = null,
         /// What each UI that attaches must be told. Must outlive the agent.
@@ -967,7 +966,7 @@ pub const Agent = struct {
         if (journal) |file| self.conversation.keep(file.usage(name, usage));
         self.usage_lock.lockUncancelable(self.io);
         self.session.add(usage);
-        self.session_cost = if (self.session_cost != null and request_cost != null) self.session_cost.? + request_cost.? else null;
+        self.session_cost.add(request_cost);
         const session = self.session;
         const session_cost = self.session_cost;
         self.usage_lock.unlock(self.io);
@@ -3387,7 +3386,7 @@ test "an agent that starts with an earlier conversation sends it with the next r
     var options = testOptions(&.{});
     options.history = history;
     options.usage = .{ .input = 100, .output = 5 };
-    options.cost = null;
+    options.cost = .{ .usd = 1.5, .unpriced = 2 };
     options.session_id = session_id;
     var harness: Harness = undefined;
     try harness.initOptions(&.{.{ .text = &.{"second"}, .usage = .{ .input = 7 } }}, options);
@@ -3402,7 +3401,7 @@ test "an agent that starts with an earlier conversation sends it with the next r
     }, harness.request(0).messages);
     const report = (try harness.usage(arena_state.allocator()))[0];
     try testing.expectEqual(provider.Usage{ .input = 107, .output = 5 }, report.session);
-    try testing.expectEqual(null, report.session_cost);
+    try testing.expectEqual(models.Spent{ .usd = 1.5, .unpriced = 3 }, report.session_cost);
 }
 
 test "each UI that attaches gets the notices of the core after the response" {
@@ -5660,14 +5659,14 @@ test "each request reports its usage and the session totals" {
     try testing.expectEqual(provider.Usage{ .input = 1000, .output = 100 }, reports[0].request);
     try testing.expectEqual(reports[0].request, reports[0].session);
     try testing.expectApproxEqAbs(@as(f64, 0.003), reports[0].request_cost.?, 1e-12);
-    try testing.expectApproxEqAbs(@as(f64, 0.003), reports[0].session_cost.?, 1e-12);
+    try testing.expectApproxEqAbs(@as(f64, 0.003), reports[0].session_cost.usd, 1e-12);
     try testing.expectEqual(@as(u64, 1100), reports[0].context_tokens);
     try testing.expectEqual(@as(u32, 2000), reports[0].context_window);
 
     try testing.expectEqual(provider.Usage{ .input = 200, .output = 50, .cache_read = 1000 }, reports[1].request);
     try testing.expectEqual(provider.Usage{ .input = 1200, .output = 150, .cache_read = 1000 }, reports[1].session);
     try testing.expectApproxEqAbs(@as(f64, 0.0019), reports[1].request_cost.?, 1e-12);
-    try testing.expectApproxEqAbs(@as(f64, 0.0049), reports[1].session_cost.?, 1e-12);
+    try testing.expectApproxEqAbs(@as(f64, 0.0049), reports[1].session_cost.usd, 1e-12);
     try testing.expectEqual(@as(u64, 1250), reports[1].context_tokens);
 
     try testing.expectEqual(provider.Usage{ .input = 1210, .output = 155, .cache_read = 2250 }, reports[2].session);
@@ -5694,7 +5693,7 @@ test "usage arrives after the reply it belongs to and before the tool results" {
     );
 }
 
-test "a model without a price reports usage without a cost" {
+test "a request to a model without a price has no cost, and counts as unpriced in the session" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -5708,7 +5707,7 @@ test "a model without a price reports usage without a cost" {
     try testing.expectEqual(@as(usize, 1), reports.len);
     try testing.expectEqual(provider.Usage{ .input = 7, .output = 2 }, reports[0].session);
     try testing.expectEqual(null, reports[0].request_cost);
-    try testing.expectEqual(null, reports[0].session_cost);
+    try testing.expectEqual(models.Spent{ .unpriced = 1 }, reports[0].session_cost);
     try testing.expectEqual(@as(u32, 0), reports[0].context_window);
 }
 

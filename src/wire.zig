@@ -352,7 +352,7 @@ test "every message is one line and reads back as the same message" {
             .request = .{ .input = 1, .output = 2, .cache_read = 3, .cache_write = 4 },
             .request_cost = 0.0123,
             .session = .{ .input = 5_000_000_000, .output = 6 },
-            .session_cost = null,
+            .session_cost = .{ .usd = 0.25, .unpriced = 1 },
             .context_tokens = 10,
             .context_window = 1_048_576,
         } },

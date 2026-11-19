@@ -1815,10 +1815,10 @@ fn pushUsage(state: State, status: widgets.Status) void {
         c.lua_pushinteger(state, @intCast(@field(status.usage, name)));
         c.lua_setfield(state, -2, name);
     }
-    if (status.cost) |cost| {
-        c.lua_pushnumber(state, cost);
-        c.lua_setfield(state, -2, "cost");
-    }
+    c.lua_pushnumber(state, status.cost.usd);
+    c.lua_setfield(state, -2, "cost");
+    c.lua_pushinteger(state, status.cost.unpriced);
+    c.lua_setfield(state, -2, "unpriced");
     if (widgets.cacheHit(status.usage)) |part| {
         c.lua_pushnumber(state, part);
         c.lua_setfield(state, -2, "cache_hit");
@@ -1868,11 +1868,15 @@ fn statusOf(state: State, arena: Allocator, comptime who: []const u8) widgets.St
         c.LUA_TNIL => {},
         c.LUA_TTABLE => {
             inline for (usage_fields) |name| @field(status.usage, name) = countField(state, -1, who ++ ".usage", name);
-            status.cost = null;
+            status.cost = .{};
             if (c.lua_getfield(state, -1, "cost") != c.LUA_TNIL) {
                 var is_number: c_int = 0;
-                status.cost = c.lua_tonumberx(state, -1, &is_number);
+                status.cost.usd = c.lua_tonumberx(state, -1, &is_number);
                 if (is_number == 0) lua.raise(state, who ++ ".usage.cost must be a number", .{});
+            }
+            c.lua_settop(state, -2);
+            if (c.lua_getfield(state, -1, "unpriced") != c.LUA_TNIL) {
+                status.cost.unpriced = @intCast(@min(std.math.maxInt(u32), countAt(state, -1, who ++ ".usage.unpriced")));
             }
             c.lua_settop(state, -2);
             switch (c.lua_getfield(state, -1, "context")) {
@@ -5061,7 +5065,7 @@ const footer_status: widgets.Status = .{
     .level = .high,
     .cwd = "/work",
     .usage = .{ .input = 12_000, .output = 1_200, .cache_read = 8_300 },
-    .cost = 0.0123,
+    .cost = .{ .usd = 0.0123 },
     .context = .{ .tokens = 1_000_000, .window = 1_048_576 },
 };
 
@@ -5088,7 +5092,7 @@ fn sampleStatuses() [5]widgets.Status {
         .{ .name = "bash.background", .label = "run in background" },
         .{ .name = "interrupt", .label = "interrupt", .key = "esc" },
     };
-    return .{ footer_status, acting, .{ .model = "m", .cwd = "/" }, .{ .model = "m", .cwd = "/", .usage = .{ .output = 3 }, .cost = null }, .{ .model = "m", .cwd = "/home/u/src", .home = "/home/u/" } };
+    return .{ footer_status, acting, .{ .model = "m", .cwd = "/" }, .{ .model = "m", .cwd = "/", .usage = .{ .output = 3 }, .cost = .{ .unpriced = 1 } }, .{ .model = "m", .cwd = "/home/u/src", .home = "/home/u/" } };
 }
 
 test "jig.ui.footer and jig.ui.editor start as the widgets of jig, with the same rows, segments and roles" {
@@ -5130,7 +5134,7 @@ test "Lua code can make the widgets of jig from what jig gives it" {
         \\  for _, count in ipairs({ { "↑", usage.input }, { "↓", usage.output }, { "R", usage.cache_read }, { "W", usage.cache_write } }) do
         \\    if count[2] > 0 then parts[#parts + 1] = count[1] .. tokens(count[2]) end
         \\  end
-        \\  if (usage.cost or 0) > 0 then parts[#parts + 1] = string.format("$%.3f", usage.cost) end
+        \\  if (usage.cost or 0) > 0 then parts[#parts + 1] = string.format("$%.3f", usage.cost) .. (usage.unpriced > 0 and "+" or "") end
         \\  if #parts > 0 then used[1] = table.concat(parts, " ") end
         \\  if usage.context then
         \\    local percent = usage.context.tokens * 100 / usage.context.window
@@ -5255,8 +5259,8 @@ test "jig.usage gives the tokens, the cost, the cache hit rate and the context o
     try t.loadClean(
         \\local usage, count = jig.usage(), 0
         \\for _ in pairs(usage) do count = count + 1 end
-        \\assert(count == 5 and usage.input == 0 and usage.output == 0 and usage.cache_read == 0 and usage.cache_write == 0)
-        \\assert(usage.cost == 0)
+        \\assert(count == 6 and usage.input == 0 and usage.output == 0 and usage.cache_read == 0 and usage.cache_write == 0)
+        \\assert(usage.cost == 0 and usage.unpriced == 0)
     );
 
     var fixed: FixedReport = .{};
@@ -5266,7 +5270,7 @@ test "jig.usage gives the tokens, the cost, the cache hit rate and the context o
         .request = .{},
         .request_cost = null,
         .session = .{ .input = 20, .output = 400, .cache_read = 75, .cache_write = 5 },
-        .session_cost = 0.5,
+        .session_cost = .{ .usd = 0.5 },
         .context_tokens = 100,
         .context_window = 1000,
     };
@@ -5276,10 +5280,10 @@ test "jig.usage gives the tokens, the cost, the cache hit rate and the context o
         \\assert(usage.cost == 0.5 and usage.cache_hit == 0.75)
         \\assert(usage.context.tokens == 100 and usage.context.window == 1000)
     );
-    fixed.report.?.session_cost = null;
+    fixed.report.?.session_cost = .{ .usd = 0.5, .unpriced = 2 };
     fixed.report.?.context_window = 0;
     fixed.report.?.session = .{ .output = 3 };
-    try t.loadClean("local usage = jig.usage() assert(usage.cost == nil and usage.cache_hit == nil and usage.context == nil)");
+    try t.loadClean("local usage = jig.usage() assert(usage.cost == 0.5 and usage.unpriced == 2 and usage.cache_hit == nil and usage.context == nil)");
 }
 
 test "a jig.ui.footer of init.lua makes the footer, of rows of segments that are strings or styled spans, and can add to the default" {

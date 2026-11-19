@@ -26,6 +26,7 @@ pub const core = struct {
     pub const Block = @import("ui/content.zig").Block;
     pub const Content = @import("ui/content.zig").Content;
     pub const Usage = @import("provider.zig").Usage;
+    pub const Spent = @import("models.zig").Spent;
 
     /// What one provider request used, and the totals since the core started.
     pub const UsageReport = struct {
@@ -33,8 +34,7 @@ pub const core = struct {
         /// In USD. Null when the price of the model is unknown.
         request_cost: ?f64,
         session: Usage,
-        /// In USD. Null when the price of any request is unknown.
-        session_cost: ?f64,
+        session_cost: Spent,
         /// How many tokens the conversation holds after this request.
         context_tokens: u64,
         /// How many tokens the model can hold. Zero when unknown.

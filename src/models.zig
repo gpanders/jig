@@ -182,6 +182,18 @@ pub fn nextLevel(entry: *const Entry, level: Level) Level {
     return level;
 }
 
+/// What requests cost, counting those whose model has a price.
+pub const Spent = struct {
+    usd: f64 = 0,
+    /// The requests whose model has no price.
+    unpriced: u32 = 0,
+
+    /// Adds a request that cost `usd`, or null when its price is unknown.
+    pub fn add(self: *Spent, usd: ?f64) void {
+        if (usd) |known| self.usd += known else self.unpriced +|= 1;
+    }
+};
+
 /// What `usage` costs at these prices, in USD.
 pub fn cost(prices: Cost, usage: Usage) f64 {
     const per_million = 1_000_000.0;
