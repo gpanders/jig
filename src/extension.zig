@@ -117,7 +117,7 @@ pub const Host = struct {
     /// One task at a time is in the VM.
     lock: Io.Mutex = .init,
     /// The Lua tool call that runs now.
-    running: ?*const Running = null,
+    running: ?*Running = null,
     /// What `jig.tools` describes once the core runs. Before that, the builder.
     tool_registry: ?*const registry.Registry = null,
     failure_buffer: [256]u8 = undefined,
@@ -125,7 +125,12 @@ pub const Host = struct {
     /// Hash of the last failure for each widget. Zero after a successful render.
     failures: std.EnumArray(WidgetRun.Kind, u64) = .initFill(0),
 
-    const Running = struct { ctx: tools.Context, arena: Allocator };
+    const Running = struct {
+        ctx: tools.Context,
+        arena: Allocator,
+        /// What the last call of `ctx.tools` returned.
+        last: ?tools.Result = null,
+    };
 
     /// The selection of the core: the model and the level of the next
     /// request. Both functions can be called from any task.
@@ -1427,7 +1432,7 @@ fn runInVm(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_j
     const host = lua_tool.host;
     const top = c.lua_gettop(host.vm.state);
     defer c.lua_settop(host.vm.state, top);
-    const running: Host.Running = .{ .ctx = ctx, .arena = arena };
+    var running: Host.Running = .{ .ctx = ctx, .arena = arena };
     const outer = host.running;
     host.running = &running;
     defer host.running = outer;
@@ -1448,6 +1453,12 @@ fn runInVm(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_j
             result.summary = show.shown.summary;
             result.expanded = show.shown.expanded;
         } else |_| host.tell(.err, renderFailure(arena, self.name, "render_result", host.vm.takeMessage()));
+    } else if (running.last) |inner| {
+        // A tool that passes on what it ran shows it as that tool does.
+        if (inner.is_error == run.is_error and std.mem.eql(u8, inner.text, run.text)) {
+            result.summary = inner.summary;
+            result.expanded = inner.expanded;
+        }
     }
     return result;
 }
@@ -1499,7 +1510,8 @@ fn findTool(state_or_null: ?State) callconv(.c) c_int {
 }
 
 /// `ctx.tools.<name>(args)`: runs the tool through the hooks, with nothing
-/// of the call in a UI. Returns `{ text, is_error, data }`.
+/// of the call in a UI. Returns `text, nil, details`, or `nil, text, details`
+/// when the tool failed.
 fn callTool(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
@@ -1531,6 +1543,7 @@ fn callTool(state_or_null: ?State) callconv(.c) c_int {
         if (replaced) break :result target.execute(target, ctx, running.arena, args);
         break :result available.registry.callTool(ctx, running.arena, target, args);
     };
+    running.last = result;
     const details = if (result.details_json.len == 0) .null else std.json.parseFromSliceLeaky(std.json.Value, running.arena, result.details_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => outOfMemory(state),
         else => .null,
@@ -3459,6 +3472,22 @@ test "jig.json makes text from values and values from text, and both ways agree"
         \\assert(#value.list == 3 and value.list[2] == json.null and value.gone == nil)
         \\assert(not pcall(json.encode, { [1.5] = "x" }))
     );
+}
+
+test "a Lua tool without render_result that returns what ctx.tools gave shows it as the tool that gave it" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const path = try t.dir.write("a.txt", "hello\n");
+    try t.loadClean(
+        \\jig.tool { name = "read", execute = function(args, ctx) return ctx.tools.read(args) end }
+        \\jig.tool { name = "loud", execute = function(args, ctx) return ctx.tools.read(args):upper() end }
+    );
+    const args = try std.fmt.allocPrint(t.dir.arena(), "{{\"path\":\"{s}\"}}", .{path});
+    const passed = t.call("read", args);
+    try testing.expect(passed.summary.len > 0);
+    const changed = t.call("loud", args);
+    try testing.expectEqual(@as(usize, 0), changed.summary.len);
 }
 
 test "a Lua tool that replaces read runs in its stead, and its own name in ctx.tools is the tool it replaced, without the hooks again" {

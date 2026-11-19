@@ -19,7 +19,7 @@ jig = {}
 ---@field actions? jig.ToolAction[] What the user can do to a running call, as keys and hints. The tool's own name runs the actions of the tool it took the place of, in the same order, so a replacement that runs it through `ctx.tools` passes its actions on.
 ---@field execute fun(args: table, ctx: jig.ToolContext): string?, string?, any? Returns the text for the model, the message of a failure, which the model reads in place of the text, and details that the model does not see: any value that `jig.json.encode` takes. An error is a failed result with a traceback.
 ---@field render_call? fun(args: table, ctx: { cwd: string }): string?, string? How a UI shows the arguments of a call, after the name of the tool, and what it shows above the result once the call is open. A nil first value shows nothing of the call, its result or the calls of a subagent that it starts. `ctx.cwd` is the working directory of the session.
----@field render_result? fun(text: string, details: any?): string?, string? A short summary that a UI shows beside the call, and what it shows once the call is open. Each shows nothing when nil. `details` are the details from `execute`, through JSON, or nil.
+---@field render_result? fun(text: string, details: any?): string?, string? A short summary that a UI shows beside the call, and what it shows once the call is open. Each shows nothing when nil. `details` are the details from `execute`, through JSON, or nil. Without it, a tool that returns what a call of `ctx.tools` returned shows the result as that tool does.
 
 ---Adds a tool that the model can call. Only available during init.
 ---@param tool jig.Tool
