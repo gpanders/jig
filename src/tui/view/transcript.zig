@@ -12,6 +12,7 @@ const view_text = @import("text.zig");
 const gutters = @import("gutter.zig");
 const view_markdown = @import("markdown.zig");
 const markdown = @import("../markdown.zig");
+const ui_content = @import("../../ui/content.zig");
 const Theme = @import("theme.zig").Theme;
 const theme: *const Theme = &@import("theme.zig").default;
 
@@ -25,8 +26,6 @@ pub const Builder = struct {
     cache: ?*Cache = null,
     /// The time of the frame, in Unix milliseconds, for running calls.
     now_ms: i64 = 0,
-    /// The frame of the spinner, the mark of a running call.
-    spinner: []const u8 = " ",
 
     pub fn source(self: *const Builder) vxfw.ScrollView.Source {
         return .{ .builder = .{ .userdata = self, .buildFn = build } };
@@ -47,7 +46,6 @@ pub const Builder = struct {
             .separator = index > 0 and !both_tools,
             .cache = self.cache,
             .now_ms = self.now_ms,
-            .spinner = self.spinner,
         };
         return item.widget();
     }
@@ -276,8 +274,6 @@ const Item = struct {
     parse: ?*view_markdown.Parse = null,
     /// The time of the frame, in Unix milliseconds.
     now_ms: i64 = 0,
-    /// The frame of the spinner, the mark of a running call.
-    spinner: []const u8 = " ",
 
     fn item(self: *const Item) transcripts.Transcript.Item {
         return self.transcript.items.items[self.index];
@@ -340,7 +336,7 @@ const Item = struct {
         return self.withSpinner(ctx.arena, surface);
     }
 
-    /// A running call with the frame of the spinner as its mark. It goes over
+    /// A running call with the frame of its spinner as its mark. It goes over
     /// the surface, so the call is not laid out again for each frame.
     fn withSpinner(self: *const Item, arena: std.mem.Allocator, surface: vxfw.Surface) std.mem.Allocator.Error!vxfw.Surface {
         const tool = switch (self.item()) {
@@ -349,7 +345,8 @@ const Item = struct {
         };
         if (tool.state != .running or surface.size.height == 0) return surface;
         const cell = try vxfw.Surface.init(arena, self.widget(), .{ .width = 1, .height = 1 });
-        cell.writeCell(0, 0, .{ .char = .{ .grapheme = self.spinner, .width = 1 }, .style = theme.running });
+        const frame = ui_content.frameAt(running_spinner.text, running_spinner.style.spinner.?, self.now_ms);
+        cell.writeCell(0, 0, .{ .char = .{ .grapheme = frame, .width = 1 }, .style = theme.running });
         const children = try arena.alloc(vxfw.SubSurface, 2);
         children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = surface };
         children[1] = .{
@@ -443,6 +440,8 @@ fn contentWidget(
 }
 
 /// The mark of a prompt and of a reply.
+/// The mark of a running tool call.
+pub const running_spinner = ui_content.default_spinner;
 const message_mark = "\u{25b6}";
 
 fn markdownWidget(
@@ -654,13 +653,15 @@ test "a running call shows the frame of the spinner as its mark, and is not laid
     } });
     var cache: Cache = .init(testing.allocator);
     defer cache.deinit();
-    var item: Item = .{ .transcript = &owned, .index = 0, .separator = false, .cache = &cache, .spinner = "\u{28f6}" };
+    var item: Item = .{ .transcript = &owned, .index = 0, .separator = false, .cache = &cache };
+    const spin = running_spinner.style.spinner.?;
 
     const first = try item.widget().draw(context(arena, 30));
-    try testing.expectEqualStrings("\u{28f6}", cellAt(first, 0, 0).?.char.grapheme);
-    item.spinner = "\u{28e7}";
+    try testing.expectEqualStrings(ui_content.frameAt(running_spinner.text, spin, 0), cellAt(first, 0, 0).?.char.grapheme);
+    item.now_ms = spin.interval_ms;
     const next = try item.widget().draw(context(arena, 30));
-    try testing.expectEqualStrings("\u{28e7}", cellAt(next, 0, 0).?.char.grapheme);
+    try testing.expectEqualStrings(ui_content.frameAt(running_spinner.text, spin, spin.interval_ms), cellAt(next, 0, 0).?.char.grapheme);
+    try testing.expect(!std.mem.eql(u8, cellAt(first, 0, 0).?.char.grapheme, cellAt(next, 0, 0).?.char.grapheme));
     try testing.expectEqual(first.children[0].surface.children.ptr, next.children[0].surface.children.ptr);
 }
 

@@ -8,9 +8,11 @@ const protocol = @import("../protocol.zig");
 const actions = @import("../ui/actions.zig");
 const keys = @import("../ui/keys.zig");
 const widgets = @import("../ui/widgets.zig");
+const content = @import("../ui/content.zig");
 const editors = @import("editor.zig");
 const transcripts = @import("transcript.zig");
 const View = @import("view/root.zig").View;
+const transcript_view = @import("view/transcript.zig");
 const ProgramStatus = vaxis.Vaxis.ProgramStatus;
 const Overlays = @import("view/overlay.zig").Overlays;
 
@@ -577,101 +579,108 @@ pub const Tui = struct {
                 self.width = size.cols;
             },
             .paste_start, .paste_end => {},
-            .core => |update| switch (update) {
-                .response => |response| try self.receive(response),
-                // The core reports when it picks work up and when it runs out, so
-                // the spinner follows the run and not the submit.
-                .agent_start => {
-                    self.transcript.apply(update);
-                    self.view.working = true;
-                    self.unseen = false;
-                    if (self.failure) |text| self.gpa.free(text);
-                    self.failure = null;
-                },
-                .agent_end => {
-                    self.transcript.apply(update);
-                    self.view.working = false;
-                    self.unseen = !self.focused and self.failure == null;
-                },
-                .prompt_start => {
-                    const prompt = self.queued.orderedRemove(0);
-                    self.transcript.release();
-                    self.transcript.items.append(self.gpa, .{ .user = prompt }) catch |err| {
-                        self.gpa.free(prompt);
-                        return err;
-                    };
-                    self.view.toBottom();
-                },
-                .prompts_returned => |returned| {
-                    defer self.gpa.free(returned.text);
-                    for (self.queued.items[0..returned.count]) |prompt| self.gpa.free(prompt);
-                    self.queued.replaceRangeAssumeCapacity(0, returned.count, &.{});
-                    try self.restore(returned.text);
-                },
-                .replay_start => {
-                    self.replaying = true;
-                    // The cache and the last frame point into the items.
-                    self.view.last = null;
-                    self.view.cache.deinit();
-                    self.view.cache = .init(self.view.cache.gpa);
-                    self.transcript.clear();
-                    for (self.queued.items) |prompt| self.gpa.free(prompt);
-                    self.queued.clearRetainingCapacity();
-                    self.view.working = false;
-                },
-                .replay_end => {
-                    self.replaying = false;
-                    if (self.ended_notice) |text| {
-                        self.ended_notice = null;
-                        self.transcript.items.append(self.gpa, .{ .notice = .{ .kind = .err, .text = text } }) catch |err| {
-                            self.gpa.free(text);
+            .core => |update| {
+                const tag = std.meta.activeTag(update);
+                switch (update) {
+                    .response => |response| try self.receive(response),
+                    // The core reports when it picks work up and when it runs out, so
+                    // the spinner follows the run and not the submit.
+                    .agent_start => {
+                        self.transcript.apply(update);
+                        self.view.working = true;
+                        self.unseen = false;
+                        if (self.failure) |text| self.gpa.free(text);
+                        self.failure = null;
+                    },
+                    .agent_end => {
+                        self.transcript.apply(update);
+                        self.view.working = false;
+                        self.unseen = !self.focused and self.failure == null;
+                    },
+                    .prompt_start => {
+                        const prompt = self.queued.orderedRemove(0);
+                        self.transcript.release();
+                        self.transcript.items.append(self.gpa, .{ .user = prompt }) catch |err| {
+                            self.gpa.free(prompt);
                             return err;
                         };
-                        try self.note(.info, "the conversation above is what the session file recorded");
-                    }
-                    self.view.toBottom();
-                },
-                .queued_prompt => |prompt| self.queued.append(self.gpa, prompt) catch |err| {
-                    self.gpa.free(prompt);
-                    return err;
-                },
-                .user_message => |prompt| {
-                    self.transcript.release();
-                    self.transcript.items.append(self.gpa, .{ .user = prompt }) catch |err| {
+                        self.view.toBottom();
+                    },
+                    .prompts_returned => |returned| {
+                        defer self.gpa.free(returned.text);
+                        for (self.queued.items[0..returned.count]) |prompt| self.gpa.free(prompt);
+                        self.queued.replaceRangeAssumeCapacity(0, returned.count, &.{});
+                        try self.restore(returned.text);
+                    },
+                    .replay_start => {
+                        self.replaying = true;
+                        // The cache and the last frame point into the items.
+                        self.view.last = null;
+                        self.view.cache.deinit();
+                        self.view.cache = .init(self.view.cache.gpa);
+                        self.transcript.clear();
+                        for (self.queued.items) |prompt| self.gpa.free(prompt);
+                        self.queued.clearRetainingCapacity();
+                        self.view.working = false;
+                    },
+                    .replay_end => {
+                        self.replaying = false;
+                        if (self.ended_notice) |text| {
+                            self.ended_notice = null;
+                            self.transcript.items.append(self.gpa, .{ .notice = .{ .kind = .err, .text = text } }) catch |err| {
+                                self.gpa.free(text);
+                                return err;
+                            };
+                            try self.note(.info, "the conversation above is what the session file recorded");
+                        }
+                        self.view.toBottom();
+                    },
+                    .queued_prompt => |prompt| self.queued.append(self.gpa, prompt) catch |err| {
                         self.gpa.free(prompt);
                         return err;
-                    };
-                },
-                // The footer tells what the session used.
-                .usage => {},
-                .widget => |widget| try self.setWidget(widget),
-                .activity => |activity| self.setActivity(activity),
-                .overlay_open => try self.overlays.show(update),
-                .overlay_update => try self.overlays.update(update),
-                .overlay_close => |id| self.overlays.close(id),
-                .bindings => |list| try self.setBindings(update, list),
-                .actions => {
-                    if (self.available) |old| old.deinit(self.gpa);
-                    self.available = update;
-                },
-                .selection => |selection| try self.select(selection),
-                .models => |list| if (self.session) |*session| {
-                    (protocol.core.Message{ .models = session.models }).deinit(self.gpa);
-                    session.models = list;
-                } else update.deinit(self.gpa),
-                .notice => |notice| {
-                    if (notice.kind == .err and self.view.working and self.failure == null) {
-                        self.failure = try self.gpa.dupe(u8, notice.text[0 .. std.mem.indexOfScalar(u8, notice.text, '\n') orelse notice.text.len]);
-                    }
-                    self.transcript.apply(update);
-                },
-                .text_delta,
-                .thinking_delta,
-                .tool_call,
-                .tool_start,
-                .tool_result,
-                .event,
-                => self.transcript.apply(update),
+                    },
+                    .user_message => |prompt| {
+                        self.transcript.release();
+                        self.transcript.items.append(self.gpa, .{ .user = prompt }) catch |err| {
+                            self.gpa.free(prompt);
+                            return err;
+                        };
+                    },
+                    // The footer tells what the session used.
+                    .usage => {},
+                    .widget => |widget| try self.setWidget(widget),
+                    .activity => |activity| self.setActivity(activity),
+                    .overlay_open => try self.overlays.show(update),
+                    .overlay_update => try self.overlays.update(update),
+                    .overlay_close => |id| self.overlays.close(id),
+                    .bindings => |list| try self.setBindings(update, list),
+                    .actions => {
+                        if (self.available) |old| old.deinit(self.gpa);
+                        self.available = update;
+                    },
+                    .selection => |selection| try self.select(selection),
+                    .models => |list| if (self.session) |*session| {
+                        (protocol.core.Message{ .models = session.models }).deinit(self.gpa);
+                        session.models = list;
+                    } else update.deinit(self.gpa),
+                    .notice => |notice| {
+                        if (notice.kind == .err and self.view.working and self.failure == null) {
+                            self.failure = try self.gpa.dupe(u8, notice.text[0 .. std.mem.indexOfScalar(u8, notice.text, '\n') orelse notice.text.len]);
+                        }
+                        self.transcript.apply(update);
+                    },
+                    .text_delta,
+                    .thinking_delta,
+                    .tool_call,
+                    .tool_start,
+                    .tool_result,
+                    .event,
+                    => self.transcript.apply(update),
+                }
+                switch (tag) {
+                    .tool_call, .tool_result, .agent_start, .agent_end, .replay_end, .widget => try self.animate(),
+                    else => {},
+                }
             },
             .core_ended => |output| {
                 self.replaying = false;
@@ -771,7 +780,7 @@ pub const Tui = struct {
         self.overlays.clear();
         self.view.working = false;
         self.setActivity(null);
-        _ = self.view.setSpinning(false);
+        _ = self.view.animate(null);
 
         var waiting: std.ArrayList(u8) = .empty;
         defer waiting.deinit(self.gpa);
@@ -921,18 +930,34 @@ pub const Tui = struct {
         if (self.editor_borders) |borders| for (borders.rows[0..@min(2, borders.rows.len)], 0..) |row, index| {
             self.view.borders[index] = row;
         };
-        if (self.view.setSpinning(self.showsSpinner())) |tick| try self.timers.arm(tick);
     }
 
-    /// Whether a widget has a spinner, which then animates.
-    fn showsSpinner(self: *const Tui) bool {
+    /// Redraws as often as the fastest spinner that shows needs, or stops.
+    fn animate(self: *Tui) !void {
+        if (self.view.animate(self.spinInterval())) |tick| try self.timers.arm(tick);
+    }
+
+    /// How often the fastest spinner turns: one in a widget, or the mark of a
+    /// call that runs. Null when none shows.
+    fn spinInterval(self: *const Tui) ?u16 {
+        var fastest: ?u16 = null;
         for ([_]?protocol.core.Widget{ self.footer, self.editor_borders }) |kept| {
             const widget = kept orelse continue;
             for (widget.rows) |row| for (row) |segment| for (segment.runs) |piece| {
-                if (piece.style.spinner) return true;
+                const spin = piece.style.spinner orelse continue;
+                fastest = @min(spin.interval_ms, fastest orelse spin.interval_ms);
             };
         }
-        return false;
+        // Outside a run, a call that still shows as running is stale.
+        if (!self.view.working) return fastest;
+        for (self.transcript.items.items) |item| switch (item) {
+            .tool => |tool| if (tool.state == .running) {
+                const ms = transcript_view.running_spinner.style.spinner.?.interval_ms;
+                return @min(ms, fastest orelse ms);
+            },
+            else => {},
+        };
+        return fastest;
     }
 
     /// Shows a new selection in the transcript. Takes ownership of the
@@ -1961,21 +1986,27 @@ fn sendUntilRefused(sink: protocol.Sink(protocol.core.Message)) void {
     }
 }
 
-test "a widget with a spinner arms the spinner timer, and the spinner stops when no widget has one" {
+test "spinners in widgets and running calls redraw at the interval of the fastest, and stop when none shows" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
     try harness.tui.timers.start(&harness.tui.loop.queue);
     const gpa = testing.allocator;
+    const animation = &harness.tui.view.animation;
+    const running_ms = transcript_view.running_spinner.style.spinner.?.interval_ms;
 
     try harness.apply(.agent_start);
-    try testing.expect(harness.tui.view.working);
-    try testing.expect(!harness.tui.view.spinning);
-    try harness.apply(.{ .widget = try .init(gpa, "editor", &.{ &.{&.{ .{ .text = " " }, .{ .text = "", .style = .{ .spinner = true } } }}, &.{} }) });
-    try testing.expect(harness.tui.view.spinning);
+    try testing.expectEqual(@as(?u16, null), animation.interval_ms);
+    try harness.apply(.{ .widget = try .init(gpa, "editor", &.{ &.{&.{ .{ .text = " " }, content.spinner("a\nb", 50) }}, &.{} }) });
+    try testing.expectEqual(@as(?u16, 50), animation.interval_ms);
     try harness.applyUntilTick();
     try harness.apply(.{ .widget = try .init(gpa, "editor", &.{ &.{}, &.{} }) });
-    try testing.expect(!harness.tui.view.spinning);
+    try testing.expectEqual(@as(?u16, null), animation.interval_ms);
+
+    try harness.apply(.{ .tool_call = .{ .id = try dupe("call"), .name = try dupe("bash"), .summary = try .init(gpa, &.{.{ .text = "ls" }}) } });
+    try testing.expectEqual(@as(?u16, running_ms), animation.interval_ms);
+    try harness.apply(.{ .tool_result = .{ .call_id = try dupe("call"), .is_error = false, .summary = try .init(gpa, &.{}), .expanded = try .init(gpa, &.{}) } });
+    try testing.expectEqual(@as(?u16, null), animation.interval_ms);
 }
 
 test "ctrl t and ctrl p set the next level and the next model of the session, and wrap around" {

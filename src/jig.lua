@@ -255,7 +255,7 @@ jig.prompt = {}
 ---@field role? "normal"|"muted"|"accent"|"added"|"removed"|"warning"|"error"|"hint"
 ---@field bold? boolean
 ---@field italic? boolean
----@field spinner? boolean A spinner that the UI animates, in place of the text. `jig.ui.spinner()` makes one.
+---@field spinner? number A spinner in place of the text, with a new frame every `spinner` seconds. Each line of the text is a frame. `jig.ui.spinner()` makes one.
 ---@field gutter? boolean Text at the start of a line that is not part of it, such as a line number. The rows of the line that wrap start after it, and a selection leaves it out.
 
 ---@alias jig.Span string|{ [1]: string, [2]: jig.Attrs? } A piece of text: plain, or `{ "text", { bold = true } }`.
@@ -404,10 +404,12 @@ function jig.ui.confirm(text, fn) end
 ---@return jig.Overlay
 function jig.ui.ask(prompt, opts, fn) end
 
----A span that the UI animates. `..` joins it with text or spans into a
----segment, and a segment that `..` made joins on.
+---A span that the UI animates: `frames` in turn, each for `interval`
+---seconds, 0.05 at the least. Without them, jig's own spinner. `..` joins it
+---with text or spans into a segment, and a segment that `..` made joins on.
+---@param opts? { frames?: string[], interval?: number }
 ---@return jig.Span
-function jig.ui.spinner() end
+function jig.ui.spinner(opts) end
 
 ---@class jig.Action An action that can run now.
 ---@field name string Such as "interrupt", or "bash.background" for an action of a tool.

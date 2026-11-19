@@ -1846,8 +1846,43 @@ fn uiEditor(state_or_null: ?State) callconv(.c) c_int {
 }
 
 fn uiSpinner(state_or_null: ?State) callconv(.c) c_int {
-    pushSpan(state_or_null.?, .{ .text = "", .style = .{ .spinner = true } });
+    const state = state_or_null.?;
+    const default = tools.content.default_spinner;
+    if (c.lua_type(state, 1) <= c.LUA_TNIL) {
+        pushSpan(state, default);
+        return 1;
+    }
+    c.luaL_checktype(state, 1, c.LUA_TTABLE);
+    var spin = default.style.spinner.?;
+    if (c.lua_getfield(state, 1, "interval") != c.LUA_TNIL) spin.interval_ms = spinnerInterval(state, -1, "jig.ui.spinner");
+    c.lua_settop(state, -2);
+    switch (c.lua_getfield(state, 1, "frames")) {
+        c.LUA_TNIL => lua.pushString(state, default.text),
+        c.LUA_TTABLE => {
+            const list = c.lua_gettop(state);
+            const count: c_int = @intCast(c.lua_rawlen(state, list));
+            if (count == 0) lua.raise(state, "jig.ui.spinner: frames must have one at least", .{});
+            c.luaL_checkstack(state, 2 * count, "jig.ui.spinner");
+            var index: c_int = 1;
+            while (index <= count) : (index += 1) {
+                if (index > 1) lua.pushString(state, "\n");
+                if (c.lua_rawgeti(state, list, index) != c.LUA_TSTRING) lua.raise(state, "jig.ui.spinner: frame {d} must be a string", .{index});
+                if (std.mem.indexOfScalar(u8, lua.string(state, -1).?, '\n') != null) lua.raise(state, "jig.ui.spinner: frame {d} has a newline", .{index});
+            }
+            c.lua_concat(state, 2 * count - 1);
+        },
+        else => lua.raise(state, "jig.ui.spinner: frames must be a list of strings", .{}),
+    }
+    pushSpan(state, .{ .text = lua.string(state, -1).?, .style = .{ .spinner = spin } });
     return 1;
+}
+
+/// How often a spinner turns, from a number of seconds at `index`.
+fn spinnerInterval(state: State, index: c_int, who: []const u8) u16 {
+    if (c.lua_type(state, index) != c.LUA_TNUMBER) lua.raise(state, "{s}: the interval of a spinner must be a number", .{who});
+    const seconds = c.lua_tonumberx(state, index, null);
+    if (!(seconds >= 0.05 and seconds <= 60)) lua.raise(state, "{s}: the interval of a spinner must be from 0.05 to 60 seconds", .{who});
+    return @intFromFloat(@round(seconds * std.time.ms_per_s));
 }
 
 /// `..` of a span or a segment: a segment with the spans of both sides.
@@ -1920,10 +1955,14 @@ fn pushSpan(state: State, span: tools.content.Span) void {
     c.lua_rawseti(state, -2, 1);
     c.lua_createtable(state, 0, 3);
     if (span.style.role != .normal) setString(state, "role", roleName(span.style.role));
-    inline for (.{ "bold", "italic", "spinner", "gutter" }) |name| if (@field(span.style, name)) {
+    inline for (.{ "bold", "italic", "gutter" }) |name| if (@field(span.style, name)) {
         c.lua_pushboolean(state, 1);
         c.lua_setfield(state, -2, name);
     };
+    if (span.style.spinner) |spin| {
+        c.lua_pushnumber(state, @as(f64, @floatFromInt(spin.interval_ms)) / std.time.ms_per_s);
+        c.lua_setfield(state, -2, "spinner");
+    }
     c.lua_rawseti(state, -2, 2);
     _ = c.luaL_getmetatable(state, span_meta);
     _ = c.lua_setmetatable(state, -2);
@@ -2668,7 +2707,7 @@ const WidgetRun = struct {
             } else if (std.mem.eql(u8, key, "italic")) {
                 style.italic = c.lua_toboolean(state, -1) != 0;
             } else if (std.mem.eql(u8, key, "spinner")) {
-                style.spinner = c.lua_toboolean(state, -1) != 0;
+                style.spinner = .{ .interval_ms = spinnerInterval(state, -1, who) };
             } else if (std.mem.eql(u8, key, "gutter")) {
                 style.gutter = c.lua_toboolean(state, -1) != 0;
             } else {
@@ -4870,7 +4909,7 @@ test "a spinner joins with text into a segment, and a segment that .. made joins
     defer t.deinit();
     try t.loadClean(
         \\local spinner = jig.ui.spinner()
-        \\assert(spinner[1] == "" and spinner[2].spinner == true)
+        \\assert(spinner[1]:find("\n") and spinner[2].spinner == 0.083)
         \\local segment = " " .. spinner .. " Working"
         \\assert(#segment == 3 and segment[1] == " " and segment[2] == spinner and segment[3] == " Working")
         \\local longer = (segment .. { "!", { bold = true } }) .. "?"
@@ -4880,9 +4919,28 @@ test "a spinner joins with text into a segment, and a segment that .. made joins
     );
     const borders = t.host.editor(t.dir.arena(), .{ .model = "m", .cwd = "/" }).?.content;
     try testing.expectEqual(@as(usize, 5), borders[0][0].len);
-    try testing.expect(borders[0][0][1].style.spinner);
+    try testing.expectEqual(tools.content.default_spinner.style.spinner, borders[0][0][1].style.spinner);
+    try testing.expectEqualStrings(tools.content.default_spinner.text, borders[0][0][1].text);
     try testing.expect(borders[0][0][3].style.bold);
     try testing.expectEqual(@as(usize, 0), borders[1].len);
+}
+
+test "a spinner takes its own frames and interval, which must be sound" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.loadClean(
+        \\local spinner = jig.ui.spinner{ frames = { "a", "b" }, interval = 0.1 }
+        \\assert(spinner[1] == "a\nb" and spinner[2].spinner == 0.1)
+        \\assert(jig.ui.spinner{ interval = 0.5 }[1] == jig.ui.spinner()[1])
+        \\for _, bad in ipairs({ { frames = {} }, { frames = { "a\nb" } }, { frames = { 1 } }, { interval = 0.01 }, { interval = "1" } }) do
+        \\  assert(not pcall(jig.ui.spinner, bad))
+        \\end
+        \\function jig.ui.editor() return { top = { { spinner } } } end
+    );
+    const span = t.host.editor(t.dir.arena(), .{ .model = "m", .cwd = "/" }).?.content[0][0][0];
+    try testing.expectEqualStrings("a\nb", span.text);
+    try testing.expectEqual(@as(u16, 100), span.style.spinner.?.interval_ms);
 }
 
 test "an editor that fails keeps the borders and gives a notice" {

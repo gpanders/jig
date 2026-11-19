@@ -223,7 +223,7 @@ pub fn defaultEditor(arena: Allocator, status: Status) Allocator.Error![2]Row {
             try std.fmt.allocPrint(arena, " {s} ({d}%) ", .{ activity.text, percent })
         else
             try std.fmt.allocPrint(arena, " {s} ", .{activity.text});
-        break :working try content.spans(arena, &.{ .{ .text = " " }, .{ .text = "", .style = .{ .spinner = true } }, .{ .text = text } });
+        break :working try content.spans(arena, &.{ .{ .text = " " }, content.default_spinner, .{ .text = text } });
     } else try content.text(arena, "");
     var hints: std.Io.Writer.Allocating = .init(arena);
     for (status.actions) |action| {
@@ -374,7 +374,7 @@ test "the editor of jig shows a spinner and the activity, and the key and the la
     defer arena_state.deinit();
     const working = (try defaultEditor(arena_state.allocator(), status))[0][0];
     try testing.expectEqual(@as(usize, 3), working.len);
-    try testing.expect(working[1].style.spinner and !working[0].style.spinner);
+    try testing.expect(working[1].style.spinner != null and working[0].style.spinner == null);
     const hints = (try defaultEditor(arena_state.allocator(), status))[0][1];
     for (hints) |span| try testing.expectEqual(content.Role.hint, span.style.role);
 

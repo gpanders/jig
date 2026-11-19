@@ -45,7 +45,7 @@ function jig.ui.editor(ctx)
 end
 ```
 
-`jig.ui.spinner()` is a span that the UI animates. `..` joins it with text.
+`jig.ui.spinner()` is a span that the UI animates. `..` joins it with text. `jig.ui.spinner{ frames = { "◐", "◓", "◑", "◒" }, interval = 0.1 }` shows other frames at another speed.
 
 ## Dialogs
 
