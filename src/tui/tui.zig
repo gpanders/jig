@@ -652,7 +652,7 @@ pub const Tui = struct {
                         };
                     },
                     // The footer tells what the session used.
-                    .usage => {},
+                    .usage => update.deinit(self.gpa),
                     .widget => |widget| try self.setWidget(widget),
                     .activity => |activity| self.setActivity(activity),
                     .overlay_open => try self.overlays.show(update),
@@ -2108,6 +2108,15 @@ test "a new selection shows as a notice" {
     try testing.expectEqualStrings("plain", tui.session.?.model);
     try testing.expectEqual(null, tui.session.?.level);
     try testing.expectEqualStrings("plain", tui.transcript.items.items[1].notice.text);
+}
+
+test "a usage report is freed, since the footer shows the usage" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    var session: protocol.core.Used = .{};
+    try session.map.put(testing.allocator, try dupe("fake/model"), .{ .input = 3 });
+    try harness.apply(.{ .usage = .{ .model = try dupe("fake/model"), .request = .{ .input = 3 }, .session = session, .context_tokens = 3, .context_window = 0 } });
 }
 
 test "shift tab shows and hides thinking" {
