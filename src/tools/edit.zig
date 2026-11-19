@@ -43,11 +43,13 @@ pub const Data = struct {
     path: []const u8,
     added: usize,
     removed: usize,
+    /// The edits in file order.
+    hunks: []const Hunk,
 };
 
-/// The path edited and how many lines the edits add and remove.
-pub fn resultData(output: Output) Data {
-    var result: Data = .{ .path = output.path, .added = 0, .removed = 0 };
+/// The path edited, how many lines the edits add and remove, and the edits.
+pub fn resultData(_: std.mem.Allocator, output: Output) std.mem.Allocator.Error!Data {
+    var result: Data = .{ .path = output.path, .added = 0, .removed = 0, .hunks = output.hunks };
     for (output.hunks) |hunk| {
         result.added += lineCount(hunk.new);
         result.removed += lineCount(hunk.old);
@@ -163,7 +165,7 @@ test "the edit result counts the added and removed lines and shows each edit as 
     const result = dir.call("edit", .{ .path = path, .edits = edits });
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings("+3/-2", try tools.content.plain(dir.arena(), result.summary));
-    try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "{{\"path\":\"{s}\",\"added\":3,\"removed\":2}}", .{path}), result.details_json);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "{{\"path\":\"{s}\",\"added\":3,\"removed\":2,\"hunks\":[{{\"line\":2,\"old\":\"two\\r\\n\",\"new\":\"2\\r\\n2b\\r\\n\"}},{{\"line\":3,\"old\":\"three\\n\",\"new\":\"3\"}}]}}", .{path}), result.details_json);
     try testing.expectEqual(.added, result.summary[0].style.role);
     try testing.expectEqual(.removed, result.summary[result.summary.len - 1].style.role);
     try testing.expectEqualStrings(
@@ -270,15 +272,14 @@ pub fn renderCall(
 
 /// How many lines the edits add and remove, and once expanded each edit as
 /// numbered removed and added lines.
-pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!tools.RenderedResult {
+pub fn renderResult(arena: std.mem.Allocator, _: []const u8, data: Data) std.mem.Allocator.Error!tools.RenderedResult {
     var spans: std.ArrayList(tools.content.Span) = .empty;
-    const counts = resultData(output);
     var last_line: usize = 0;
-    for (output.hunks) |hunk| {
+    for (data.hunks) |hunk| {
         last_line = @max(last_line, hunk.line + @max(lineCount(hunk.old), lineCount(hunk.new)) -| 1);
     }
     const width = std.fmt.count("{d}", .{last_line});
-    for (output.hunks) |hunk| {
+    for (data.hunks) |hunk| {
         if (spans.items.len > 0) {
             try spans.append(arena, .{ .text = "\n\n" });
         }
@@ -287,9 +288,9 @@ pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.
     }
     return .{
         .summary = try tools.content.spans(arena, &.{
-            .{ .text = try std.fmt.allocPrint(arena, "+{d}", .{counts.added}), .style = .{ .role = .added } },
+            .{ .text = try std.fmt.allocPrint(arena, "+{d}", .{data.added}), .style = .{ .role = .added } },
             .{ .text = "/", .style = .{ .role = .muted } },
-            .{ .text = try std.fmt.allocPrint(arena, "-{d}", .{counts.removed}), .style = .{ .role = .removed } },
+            .{ .text = try std.fmt.allocPrint(arena, "-{d}", .{data.removed}), .style = .{ .role = .removed } },
         }),
         .expanded = spans.items,
     };

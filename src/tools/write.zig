@@ -36,7 +36,7 @@ pub const Data = struct {
 };
 
 /// The path written and how many bytes it holds.
-pub fn resultData(output: Output) Data {
+pub fn resultData(_: std.mem.Allocator, output: Output) std.mem.Allocator.Error!Data {
     return .{ .path = output.path, .bytes = output.bytes };
 }
 
@@ -129,9 +129,9 @@ pub fn renderCall(arena: std.mem.Allocator, ctx: tools.RenderContext, args: Args
 }
 
 /// How many bytes were written, and the text the model sees once expanded.
-pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!tools.RenderedResult {
+pub fn renderResult(arena: std.mem.Allocator, text: []const u8, data: Data) std.mem.Allocator.Error!tools.RenderedResult {
     return .{
-        .summary = try tools.content.role(arena, try std.fmt.allocPrint(arena, "{d} byte{s}", .{ output.bytes, if (output.bytes == 1) "" else "s" }), .muted),
-        .expanded = try tools.content.text(arena, output.text),
+        .summary = try tools.content.role(arena, try std.fmt.allocPrint(arena, "{d} byte{s}", .{ data.bytes, if (data.bytes == 1) "" else "s" }), .muted),
+        .expanded = try tools.content.text(arena, text),
     };
 }

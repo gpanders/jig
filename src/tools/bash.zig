@@ -47,26 +47,29 @@ pub const Output = struct {
     job: ?JobView = null,
     /// The output of the command as the text holds it, without notes.
     output: ?[]const u8 = null,
-    /// The text without its status line, which the summary shows.
-    shown: ?[]const u8 = null,
 };
 
 /// What `resultData` gives for a call. Fields that do not apply are null.
 pub const Data = struct {
     output: ?[]const u8 = null,
     code: ?i32 = null,
+    /// The signal that killed a job.
+    signal: ?u32 = null,
     killed: ?Killed = null,
+    /// Seconds that the command ran.
+    elapsed: ?f64 = null,
     job: ?u32 = null,
     running: ?bool = null,
 };
 
-/// The output and the exit code, or why the command was stopped, and the
-/// job that the call started, read or stopped.
-pub fn resultData(output: Output) Data {
+/// The output and the exit code, or why the command was stopped, how long it
+/// ran, and the job that the call started, read or stopped.
+pub fn resultData(_: std.mem.Allocator, output: Output) std.mem.Allocator.Error!Data {
     const job = output.job orelse return .{
         .output = output.output,
         .code = output.details.exit_code,
         .killed = if (output.details.killed == .none) null else output.details.killed,
+        .elapsed = @as(f64, @floatFromInt(output.details.elapsed_ms)) / std.time.ms_per_s,
     };
     var result: Data = .{ .output = output.output, .job = job.id };
     switch (job.state) {
@@ -76,7 +79,10 @@ pub fn resultData(output: Output) Data {
             result.running = false;
             switch (status) {
                 .exited => |code| result.code = @intCast(code),
-                .signal => |signal| result.code = @intCast(128 + signal),
+                .signal => |signal| {
+                    result.code = @intCast(128 + signal);
+                    result.signal = signal;
+                },
                 .stopped => result.killed = .stopped,
             }
         },
@@ -344,8 +350,6 @@ pub const Shaped = struct {
     text: []const u8,
     /// The part of `text` that is output.
     output: []const u8,
-    /// `text` without its status line, for the user.
-    shown: []const u8,
 };
 
 /// The text for the model: a note when output was cut, the output, the
@@ -373,9 +377,8 @@ pub fn shape(arena: std.mem.Allocator, available: []const u8, total: u64, notes:
     }
     const end = if (output.len > 0) start + output.len + @intFromBool(newline) else start;
     try text.appendSlice(arena, notes);
-    const shown = text.items.len;
     try text.appendSlice(arena, status);
-    return .{ .text = text.items, .output = text.items[start..end], .shown = text.items[0..shown] };
+    return .{ .text = text.items, .output = text.items[start..end] };
 }
 
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
@@ -575,7 +578,7 @@ fn runCommand(ctx: tools.Context, arena: std.mem.Allocator, command: []const u8,
         const status = try std.fmt.allocPrint(arena, "[moved to the background as job {d} after {d:.2}s; read more with the job tool]", .{ id, seconds });
         const held = tools.content.partialEnd(seen);
         const shaped = try shape(arena, seen[0 .. seen.len - held], tail.total - held, "", status);
-        return .{ .text = shaped.text, .output = shaped.output, .shown = shaped.shown, .job = .{ .id = id, .state = .started } };
+        return .{ .text = shaped.text, .output = shaped.output, .job = .{ .id = id, .state = .started } };
     }
     const term = try exited.?;
     if (read) |result| {
@@ -602,7 +605,6 @@ fn runCommand(ctx: tools.Context, arena: std.mem.Allocator, command: []const u8,
     return .{
         .text = shaped.text,
         .output = shaped.output,
-        .shown = shaped.shown,
         .details = .{
             .exit_code = if (killed == .none) @intCast(code) else null,
             .elapsed_ms = elapsed_ns / std.time.ns_per_ms,
@@ -673,7 +675,7 @@ test "bash reports a zero exit code and shows the output without its status line
     try testing.expectStringEndsWith(try tools.content.plain(dir.arena(), result.summary), "s");
     try testing.expectEqual(tools.content.Role.muted, result.summary[0].style.role);
     try testing.expectEqualStrings("hi\n", try tools.content.plain(dir.arena(), result.expanded));
-    try testing.expectEqualStrings("{\"output\":\"hi\\n\",\"code\":0}", result.details_json);
+    try testing.expect(std.mem.startsWith(u8, result.details_json, "{\"output\":\"hi\\n\",\"code\":0,\"elapsed\":"));
 }
 
 test "bash returns soon after the command exits while a background job keeps the output open" {
@@ -695,7 +697,7 @@ test "bash reports a non-zero exit code as a normal result" {
 
     const result = bash(&dir, "exit 3", 10);
     try testing.expect(!result.is_error);
-    try testing.expectEqualStrings("{\"output\":\"\",\"code\":3}", result.details_json);
+    try testing.expect(std.mem.startsWith(u8, result.details_json, "{\"output\":\"\",\"code\":3,\"elapsed\":"));
     const elapsed = try expectStatus(result.text, "[exit code 3, elapsed ");
     try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "exit 3, {d:.2}s", .{elapsed}), try tools.content.plain(dir.arena(), result.summary));
     try testing.expectEqual(tools.content.Role.err, result.summary[0].style.role);
@@ -889,7 +891,7 @@ test "a timeout or an interrupt stops the command, its children and a held outpu
         const summary = try std.fmt.allocPrint(run.dir.arena(), "{s} {d:.2}s", .{ if (interrupt) "aborted after" else "timed out after", elapsed });
         try testing.expectEqualStrings(summary, try tools.content.plain(run.dir.arena(), run.result.summary));
         try testing.expectEqual(tools.content.Role.warning, run.result.summary[0].style.role);
-        try testing.expect(std.mem.endsWith(u8, run.result.details_json, if (interrupt) ",\"killed\":\"aborted\"}" else ",\"killed\":\"timed_out\"}"));
+        try testing.expect(std.mem.indexOf(u8, run.result.details_json, if (interrupt) ",\"killed\":\"aborted\"," else ",\"killed\":\"timed_out\",") != null);
 
         if (index % commands.len != 3) {
             continue;
@@ -933,32 +935,42 @@ pub fn renderCall(
     return .{ .summary = spans.items };
 }
 
-/// The time it took, the exit status when it is not 0, or why the command was stopped.
-pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!tools.RenderedResult {
-    if (output.job) |job| {
-        const summary = switch (job.state) {
-            .started => try tools.content.role(arena, try std.fmt.allocPrint(arena, "job {d}", .{job.id}), .accent),
-            .running => try tools.content.role(arena, "running", .muted),
-            .ended => |status| switch (status) {
-                .exited => |code| try tools.content.role(arena, try std.fmt.allocPrint(arena, "exit {d}", .{code}), if (code == 0) .muted else .err),
-                .signal => |signal| try tools.content.role(arena, try std.fmt.allocPrint(arena, "signal {d}", .{signal}), .warning),
-                .stopped => try tools.content.role(arena, "stopped", .warning),
-            },
-        };
-        return .{ .summary = summary, .expanded = try tools.content.text(arena, output.shown orelse output.text) };
+/// The time it took, the exit status when it is not 0, or why the command
+/// was stopped, and the text without its status line.
+pub fn renderResult(arena: std.mem.Allocator, text: []const u8, data: Data) std.mem.Allocator.Error!tools.RenderedResult {
+    const expanded = try tools.content.text(arena, withoutStatus(text));
+    if (data.job) |id| {
+        const active = data.running orelse
+            return .{ .summary = try tools.content.role(arena, try std.fmt.allocPrint(arena, "job {d}", .{id}), .accent), .expanded = expanded };
+        const summary = if (active)
+            try tools.content.role(arena, "running", .muted)
+        else if (data.signal) |signal|
+            try tools.content.role(arena, try std.fmt.allocPrint(arena, "signal {d}", .{signal}), .warning)
+        else if (data.killed == .stopped)
+            try tools.content.role(arena, "stopped", .warning)
+        else
+            try tools.content.role(arena, try std.fmt.allocPrint(arena, "exit {d}", .{data.code orelse 0}), if (data.code orelse 0 == 0) .muted else .err);
+        return .{ .summary = summary, .expanded = expanded };
     }
-    const details = output.details;
-    const seconds = @as(f64, @floatFromInt(details.elapsed_ms)) / std.time.ms_per_s;
-    const summary = switch (details.killed) {
+    const seconds = data.elapsed orelse 0;
+    const summary = switch (data.killed orelse .none) {
         .aborted => try tools.content.role(arena, try std.fmt.allocPrint(arena, "aborted after {d:.2}s", .{seconds}), .warning),
         .stopped => try tools.content.role(arena, try std.fmt.allocPrint(arena, "stopped after {d:.2}s", .{seconds}), .warning),
         .timed_out => try tools.content.role(arena, try std.fmt.allocPrint(arena, "timed out after {d:.2}s", .{seconds}), .warning),
-        .none => if (details.exit_code == 0)
+        .none => if (data.code == 0)
             try tools.content.role(arena, try std.fmt.allocPrint(arena, "{d:.2}s", .{seconds}), .muted)
         else
-            try tools.content.role(arena, try std.fmt.allocPrint(arena, "exit {d}, {d:.2}s", .{ details.exit_code orelse 1, seconds }), .err),
+            try tools.content.role(arena, try std.fmt.allocPrint(arena, "exit {d}, {d:.2}s", .{ data.code orelse 1, seconds }), .err),
     };
-    return .{ .summary = summary, .expanded = try tools.content.text(arena, output.shown orelse output.text) };
+    return .{ .summary = summary, .expanded = expanded };
+}
+
+/// `text` without the status line that ends it, a line in brackets.
+fn withoutStatus(text: []const u8) []const u8 {
+    const start = if (std.mem.lastIndexOfScalar(u8, text, '\n')) |newline| newline + 1 else 0;
+    const last = text[start..];
+    if (last.len < 2 or last[0] != '[' or last[last.len - 1] != ']') return text;
+    return text[0..start];
 }
 
 test "bash runs its command inside the sandbox" {

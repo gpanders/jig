@@ -23,6 +23,7 @@ pub const Args = struct {
     id: schema.Integer(.{ .description = "The number of the job.", .min = 1, .max = std.math.maxInt(u32) }),
 };
 
+pub const Data = bash.Data;
 pub const resultData = bash.resultData;
 pub const renderResult = bash.renderResult;
 
@@ -61,7 +62,6 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !bash.O
     return .{
         .text = shaped.text,
         .output = shaped.output,
-        .shown = shaped.shown,
         .job = .{
             .id = id,
             .state = if (report.status) |ended| .{ .ended = ended } else .running,

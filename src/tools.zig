@@ -164,6 +164,9 @@ pub const Tool = struct {
     /// How a UI shows a call, or null when it shows nothing of the call: no
     /// arguments and no result. Without it, a UI shows the raw arguments.
     render_call: ?*const fn (tool: *const Tool, ctx: RenderContext, arena: Allocator, args_json: []const u8) Allocator.Error!?RenderedCall = null,
+    /// How a UI shows a result of this tool that did not fail, from its text
+    /// and details, or null when only `execute` knows.
+    render_result: ?*const fn (tool: *const Tool, arena: Allocator, text: []const u8, details_json: []const u8) Allocator.Error!RenderedResult = null,
     /// What the user can ask a running call of this tool to do.
     actions: []const Action = &.{},
     /// The tool that this one took the place of. A registry sets it.
@@ -183,6 +186,7 @@ fn Builtin(comptime module: type) type {
             .actions = if (@hasField(@TypeOf(module.definition), "actions")) module.definition.actions else &.{},
             .execute = run,
             .render_call = show,
+            .render_result = showResult,
         };
 
         fn run(_: *const Tool, ctx: Context, arena: Allocator, args_json: []const u8) Result {
@@ -195,6 +199,14 @@ fn Builtin(comptime module: type) type {
                 return if (@TypeOf(shown) == RenderedCall) shown else .{ .summary = shown };
             } else |_| {}
             return .{ .summary = try content.text(arena, args_json) };
+        }
+
+        fn showResult(_: *const Tool, arena: Allocator, text: []const u8, details_json: []const u8) Allocator.Error!RenderedResult {
+            const data = std.json.parseFromSliceLeaky(module.Data, arena, details_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return .{ .expanded = try content.text(arena, text) },
+            };
+            return module.renderResult(arena, text, data);
         }
     };
 }
@@ -235,12 +247,10 @@ fn executeTool(comptime module: type, ctx: Context, arena: Allocator, args_json:
         return fail(arena, "{s}: {s}", .{ tool.name, @errorName(err) });
     };
 
-    // Content only reaches the UI, so a renderer that runs out of memory shows nothing.
-    const shown: RenderedResult = module.renderResult(arena, output) catch .{};
-    const details_json = if (@hasDecl(module, "resultData"))
-        std.json.Stringify.valueAlloc(arena, module.resultData(output), .{ .emit_null_optional_fields = false }) catch ""
-    else
-        "";
+    // Details and content only reach Lua and the UI, so running out of memory leaves them out.
+    const data = module.resultData(arena, output) catch null;
+    const details_json = if (data) |found| std.json.Stringify.valueAlloc(arena, found, .{ .emit_null_optional_fields = false }) catch "" else "";
+    const shown: RenderedResult = if (data) |found| module.renderResult(arena, output.text, found) catch .{} else .{};
     return .{
         .text = output.text,
         .images = if (@hasField(@TypeOf(output), "images")) output.images else &.{},

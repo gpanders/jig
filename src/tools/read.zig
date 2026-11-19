@@ -52,34 +52,12 @@ pub const Details = struct {
 /// an image.
 pub const Data = struct {
     /// The lines read, without their numbers.
-    content: ?Lines = null,
+    content: ?[]const u8 = null,
     offset: ?usize = null,
     last: ?usize = null,
     truncated: ?bool = null,
     media_type: ?[]const u8 = null,
     bytes: ?usize = null,
-};
-
-/// The lines of an output without their numbers, as one JSON string.
-pub const Lines = struct {
-    output: Output,
-
-    pub fn jsonStringify(self: Lines, jws: anytype) !void {
-        const text = self.output.text;
-        const details = self.output.details;
-        try jws.beginWriteRaw();
-        try jws.writer.writeByte('"');
-        var at: usize = 0;
-        for (details.first..details.last + 1) |number| {
-            const start = at + std.fmt.count("{d}│ ", .{number});
-            const newline = std.mem.indexOfScalarPos(u8, text, start, '\n') orelse text.len;
-            const end = if (number < details.last or details.newline) newline + 1 else newline;
-            try std.json.Stringify.encodeJsonStringChars(text[start..end], jws.options, jws.writer);
-            at = newline + 1;
-        }
-        try jws.writer.writeByte('"');
-        jws.endWriteRaw();
-    }
 };
 
 pub const Output = struct {
@@ -201,10 +179,20 @@ fn sizeText(arena: std.mem.Allocator, bytes: usize) std.mem.Allocator.Error![]co
 
 /// The lines read without their numbers, where they start and end, and
 /// whether the file goes on past them.
-pub fn resultData(output: Output) Data {
+pub fn resultData(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!Data {
     const details = output.details;
     if (output.images.len > 0) return .{ .media_type = output.images[0].media_type, .bytes = details.bytes };
-    return .{ .content = .{ .output = output }, .offset = details.first, .last = details.last, .truncated = details.truncated };
+    const text = output.text;
+    var lines: std.ArrayList(u8) = try .initCapacity(arena, text.len);
+    var at: usize = 0;
+    for (details.first..details.last + 1) |number| {
+        const start = at + std.fmt.count("{d}│ ", .{number});
+        const newline = std.mem.indexOfScalarPos(u8, text, start, '\n') orelse text.len;
+        const end = if (number < details.last or details.newline) newline + 1 else newline;
+        lines.appendSliceAssumeCapacity(text[start..end]);
+        at = newline + 1;
+    }
+    return .{ .content = lines.items, .offset = details.first, .last = details.last, .truncated = details.truncated };
 }
 
 /// Room for the prefix of `line` and the longest note that can follow it.
@@ -520,25 +508,28 @@ pub fn renderCall(
 
 /// How many lines were read, and the lines with their numbers aligned. For
 /// an image, its type and size.
-pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!tools.RenderedResult {
-    if (output.images.len > 0) {
-        const about = try std.fmt.allocPrint(arena, "{s}, {s}", .{ output.images[0].media_type, try sizeText(arena, output.details.bytes) });
+pub fn renderResult(arena: std.mem.Allocator, text: []const u8, data: Data) std.mem.Allocator.Error!tools.RenderedResult {
+    if (data.media_type) |media_type| {
+        const about = try std.fmt.allocPrint(arena, "{s}, {s}", .{ media_type, try sizeText(arena, data.bytes orelse 0) });
         return .{ .summary = try tools.content.role(arena, about, .muted) };
     }
-    const details = output.details;
-    const lines = details.last + 1 - details.first;
-    const width = std.fmt.count("{d}", .{details.last});
-    var spans: std.ArrayList(tools.content.Span) = try .initCapacity(arena, 2 * lines + 1);
+    const first = data.offset orelse 1;
+    const last = data.last orelse 0;
+    if (last + 1 < first) return .{ .expanded = try tools.content.text(arena, text) };
+    const lines = last + 1 - first;
+    const width = std.fmt.count("{d}", .{last});
+    var spans: std.ArrayList(tools.content.Span) = .empty;
     var at: usize = 0;
-    for (details.first..details.last + 1) |number| {
+    for (first..last + 1) |number| {
         const start = at + std.fmt.count("{d}│ ", .{number});
-        const end = if (std.mem.indexOfScalarPos(u8, output.text, start, '\n')) |newline| newline + 1 else output.text.len;
-        spans.appendAssumeCapacity(.{ .text = try std.fmt.allocPrint(arena, "{d: >[1]}│ ", .{ number, width }), .style = .{ .role = .muted, .gutter = true } });
-        spans.appendAssumeCapacity(.{ .text = output.text[start..end] });
+        if (start > text.len) return .{ .expanded = try tools.content.text(arena, text) };
+        const end = if (std.mem.indexOfScalarPos(u8, text, start, '\n')) |newline| newline + 1 else text.len;
+        try spans.append(arena, .{ .text = try std.fmt.allocPrint(arena, "{d: >[1]}│ ", .{ number, width }), .style = .{ .role = .muted, .gutter = true } });
+        try spans.append(arena, .{ .text = text[start..end] });
         at = end;
     }
-    if (at < output.text.len) {
-        spans.appendAssumeCapacity(.{ .text = output.text[at..], .style = .{ .role = .muted } });
+    if (at < text.len) {
+        try spans.append(arena, .{ .text = text[at..], .style = .{ .role = .muted } });
     }
     return .{
         .summary = try tools.content.role(arena, try std.fmt.allocPrint(arena, "{d} line{s}", .{ lines, if (lines == 1) "" else "s" }), .muted),
