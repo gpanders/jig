@@ -1267,6 +1267,7 @@ test {
     _ = @import("ui/keys.zig");
     _ = @import("ui/actions.zig");
     _ = @import("ui/overlay.zig");
+    _ = @import("ui/options.zig");
     _ = @import("agent.zig");
     _ = @import("child.zig");
     _ = @import("denials.zig");
@@ -1291,6 +1292,7 @@ test {
     _ = @import("tools.zig");
     _ = @import("tui/transcript.zig");
     _ = @import("tui/markdown.zig");
+    _ = @import("tui/options.zig");
     _ = @import("prompt.zig");
     _ = @import("docs.zig");
     _ = @import("shims.zig");

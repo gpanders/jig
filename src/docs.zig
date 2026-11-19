@@ -190,21 +190,28 @@ fn declared(arena: Allocator, types: []const u8) ![]const []const u8 {
     var names: std.ArrayList([]const u8) = .empty;
     var lines = std.mem.splitScalar(u8, types, '\n');
     while (lines.next()) |line| {
-        const start = if (std.mem.startsWith(u8, line, "function jig.")) "function ".len else if (std.mem.startsWith(u8, line, "jig.")) 0 else continue;
+        const start = if (std.mem.startsWith(u8, line, "function jig."))
+            "function ".len
+        else if (std.mem.startsWith(u8, line, "---@class jig."))
+            "---@class ".len
+        else if (std.mem.startsWith(u8, line, "jig.")) 0 else continue;
         const rest = line[start..];
-        const end = std.mem.indexOfAny(u8, rest, " (") orelse rest.len;
+        const end = std.mem.indexOfAny(u8, rest, " (:") orelse rest.len;
         try names.append(arena, rest[0..end]);
     }
     return names.items;
 }
 
-test "every name of the Lua API in the docs is in jig.lua" {
+test "every name of the Lua API in the docs is in its types" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;
-    const names = try declared(arena, try Io.Dir.cwd().readFileAlloc(io, "src/jig.lua", arena, .limited(1 << 20)));
-    try testing.expect(names.len > 20);
+    var names: std.ArrayList([]const u8) = .empty;
+    for ([_][]const u8{ "src/jig.lua", "src/tui/options.lua" }) |path| {
+        try names.appendSlice(arena, try declared(arena, try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20))));
+    }
+    try testing.expect(names.items.len > 20);
     // Their fields are known only when jig runs.
     const open = [_][]const u8{ "jig.actions.", "jig.paths.", "jig.tools." };
 
@@ -224,13 +231,13 @@ test "every name of the Lua API in the docs is in jig.lua" {
             const name = std.mem.trimEnd(u8, text[at..end], ".");
             if (at > 0 and (std.ascii.isAlphanumeric(text[at - 1]) or text[at - 1] == '/')) continue;
             if (std.mem.endsWith(u8, name, ".lua") or std.mem.endsWith(u8, name, ".md") or std.mem.eql(u8, name, "jig")) continue;
-            const known = for (names) |declared_name| {
+            const known = for (names.items) |declared_name| {
                 if (std.mem.eql(u8, declared_name, name)) break true;
             } else for (open) |prefix| {
                 if (std.mem.startsWith(u8, name, prefix)) break true;
             } else false;
             if (!known) {
-                std.debug.print("{s} names {s}, which jig.lua does not have\n", .{ entry.path, name });
+                std.debug.print("{s} names {s}, which the types do not have\n", .{ entry.path, name });
                 return error.TestUnexpectedResult;
             }
             checked += 1;

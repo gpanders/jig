@@ -67,6 +67,7 @@ pub fn build(b: *std.Build) void {
     }
     // For the Lua language server, which reads init.lua with these definitions.
     b.installFile("src/jig.lua", "share/jig/types/jig.lua");
+    b.installFile("src/tui/options.lua", "share/jig/types/tui.lua");
     // The docs that jig names in its system prompt and that `jig docs` searches.
     b.installDirectory(.{ .source_dir = b.path("docs"), .install_dir = .prefix, .install_subdir = "share/jig/doc" });
     b.installDirectory(.{ .source_dir = b.path("examples"), .install_dir = .prefix, .install_subdir = "share/jig/doc/examples" });

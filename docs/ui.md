@@ -14,6 +14,35 @@ Roles: `normal`, `muted`, `accent`, `added`, `removed`, `warning`, `error`, and 
 
 `gutter = true` marks text at the start of a line that is not part of it, such as a line number in a tool's output: `{ " 12 ", { role = "muted", gutter = true } }`. The rest of the line wraps after it, and a selection with the mouse leaves it out.
 
+## Options
+
+Each UI has options of its own. When a UI attaches, `ui_attach` hooks get its name and its options, and change them in place:
+
+```lua
+jig.on("ui_attach", function(_, ui)
+  if ui.name ~= "tui" then return end
+  local options = ui.options --[[@as jig.ui.TuiOptions]]
+  options.cursor = { style = "block", blink = false }
+  options.marks.user = { "›", { role = "accent", bold = true } }
+  options.marks.running = jig.ui.spinner{ frames = { "⠋", "⠙", "⠹", "⠸" }, interval = 0.08 }
+end)
+```
+
+Each hook sees what the hooks before it changed. An option that the UI does not have gives a notice. So does a value that the UI cannot use, and then the UI keeps all its defaults.
+
+The TUI has these options. `share/jig/types/tui.lua` describes them for the Lua language server.
+
+| Option | Default | |
+| --- | --- | --- |
+| `marks.user`, `marks.assistant` | `▶` | A prompt and a reply |
+| `marks.event` | `◆` | Something that happened, which the model hears |
+| `marks.running` | a spinner | A tool call that runs |
+| `marks.done`, `marks.failed` | `✓`, `✗` | A tool call that ended or failed |
+| `cursor.style` | `"beam"` | `"block"`, `"beam"` or `"underline"` |
+| `cursor.blink` | `true` | |
+
+A mark is a span one cell wide. It has the color of its kind unless it gives a role.
+
 ## The footer
 
 `jig.ui.footer(ctx)` returns rows, and each row is a list of segments. The UI spreads a row's segments over the width: two segments sit at the left and the right edge.

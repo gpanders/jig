@@ -2866,7 +2866,7 @@ fn roleName(role: tools.content.Role) []const u8 {
     return if (role == .err) "error" else @tagName(role);
 }
 
-const events = [_][:0]const u8{ "before_request", "tool_call", "tool_result", "run_end" };
+const events = [_][:0]const u8{ "before_request", "tool_call", "tool_result", "run_end", "ui_attach" };
 
 const LuaHook = struct {
     host: *Host,
@@ -2879,7 +2879,7 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
     const host = Host.of(state);
     const builder = host.builder orelse lua.raise(state, "jig.on: only available during init", .{});
     const arena = host.kept.allocator();
-    const event = c.luaL_checkoption(state, 1, null, &[_:null]?[*:0]const u8{ events[0], events[1], events[2], events[3] });
+    const event = c.luaL_checkoption(state, 1, null, &[_:null]?[*:0]const u8{ events[0], events[1], events[2], events[3], events[4] });
     c.luaL_checktype(state, 2, c.LUA_TFUNCTION);
 
     // The hook has the name of the place that added it.
@@ -2895,7 +2895,8 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
         0 => hook.before_request = beforeRequest,
         1 => hook.tool_call = checkCall,
         2 => hook.tool_result = changeResult,
-        else => hook.run_end = runEnd,
+        3 => hook.run_end = runEnd,
+        else => hook.ui_attach = attachUi,
     }
     builder.hook(hook) catch outOfMemory(state);
     return 0;
@@ -2935,6 +2936,7 @@ const HookRun = struct {
     prompt: ?*registry.Prompt = null,
     call: ?registry.Call = null,
     result: ?*tools.Result = null,
+    ui: ?*registry.Ui = null,
     reason: ?[]const u8 = null,
     /// The overlay whose answer the hook waits for.
     wait: ?u32 = null,
@@ -2980,6 +2982,24 @@ const HookRun = struct {
             c.lua_settop(state, 2);
         }
         prompt.messages = messages;
+    }
+
+    fn attach(vm: *lua.Vm, self: *HookRun) void {
+        const state = vm.state;
+        const ui = self.ui.?;
+        c.lua_createtable(state, 0, 2);
+        setString(state, "name", ui.name);
+        const options = std.json.parseFromSliceLeaky(std.json.Value, self.arena, ui.options_json, .{}) catch |err| switch (err) {
+            error.OutOfMemory => outOfMemory(state),
+            else => std.json.Value{ .object = .empty },
+        };
+        lua.pushJson(state, options);
+        c.lua_setfield(state, 1, "options");
+        self.function(state);
+        c.lua_pushvalue(state, 1);
+        c.lua_callk(state, 2, 0, 0, null);
+        _ = c.lua_getfield(state, 1, "options");
+        ui.options_json = encode(state, self.arena, -1, "ui.options");
     }
 
     fn pushMessage(state: State, message: provider.Message) void {
@@ -3208,6 +3228,11 @@ fn checkCall(ctx: ?*anyopaque, arena: Allocator, call: registry.Call) anyerror!?
 fn changeResult(ctx: ?*anyopaque, arena: Allocator, call: registry.Call, result: *tools.Result) anyerror!void {
     var run: HookRun = .{ .hook = @ptrCast(@alignCast(ctx.?)), .arena = arena, .call = call, .result = result };
     try run.run(HookRun.change);
+}
+
+fn attachUi(ctx: ?*anyopaque, arena: Allocator, ui: *registry.Ui) anyerror!void {
+    var run: HookRun = .{ .hook = @ptrCast(@alignCast(ctx.?)), .arena = arena, .ui = ui };
+    try run.run(HookRun.attach);
 }
 
 fn runEnd(ctx: ?*anyopaque) anyerror!void {
@@ -4091,6 +4116,43 @@ test "Lua hooks change a request, block a call, change a result and hear that a 
     made.runEnd(null);
     try testing.expectEqualStrings("2", t.call("ended", "{}").text);
     try testing.expectEqual(0, c.lua_gettop(t.host.vm.state));
+}
+
+test "ui_attach hooks read the default options of a UI and change them in order, and one that fails changes nothing" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    var notices: Notices = .{};
+    defer notices.deinit();
+    try t.loadClean(
+        \\jig.on("ui_attach", function(_, ui)
+        \\  if ui.name ~= "tui" then return end
+        \\  assert(ui.options.cursor.blink == true)
+        \\  ui.options.cursor.blink = false
+        \\  ui.options.marks.done = { "+", { role = "added" } }
+        \\  ui.options.marks.running = jig.ui.spinner{ frames = { "a", "b" }, interval = 0.25 }
+        \\end)
+        \\jig.on("ui_attach", function(_, ui) ui.options.cursor.style = ui.options.cursor.blink and "block" or "underline" end)
+        \\jig.on("ui_attach", function(_, ui) ui.options = nil error("broken", 0) end)
+    );
+    const made = t.builder.registry();
+    const arena = t.dir.arena();
+    const ui = made.uiAttach(arena, .{
+        .name = "tui",
+        .options_json = "{\"cursor\":{\"style\":\"beam\",\"blink\":true},\"marks\":{\"done\":\"x\"}}",
+    }, notices.sink());
+    try testing.expectEqualStrings("tui", ui.name);
+    const options = try std.json.parseFromSliceLeaky(std.json.Value, arena, ui.options_json, .{});
+    try testing.expect(!options.object.get("cursor").?.object.get("blink").?.bool);
+    try testing.expectEqualStrings("underline", options.object.get("cursor").?.object.get("style").?.string);
+    const done = options.object.get("marks").?.object.get("done").?.array.items;
+    try testing.expectEqualStrings("+", done[0].string);
+    try testing.expectEqualStrings("added", done[1].object.get("role").?.string);
+    const running = options.object.get("marks").?.object.get("running").?.array.items;
+    try testing.expectEqualStrings("a\nb", running[0].string);
+    try testing.expectEqual(0.25, running[1].object.get("spinner").?.float);
+    try testing.expectEqual(1, notices.lines.items.len);
+    try testing.expectEqualStrings("the hook init.lua:9 failed in ui_attach: broken", notices.lines.items[0].text);
 }
 
 test "a Lua hook that fails gives a notice with the place of the hook, and a failed result hook withholds the result" {

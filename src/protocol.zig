@@ -174,6 +174,9 @@ pub const core = struct {
         cwd: []const u8,
         /// The models that can be selected, in the order to cycle through them.
         models: []const Choice = &.{},
+        /// The options of the UI as JSON, after the `ui_attach` hooks. Empty
+        /// when the UI gave none.
+        options: []const u8 = "",
 
         pub const Choice = struct {
             /// `provider/name`.
@@ -187,6 +190,7 @@ pub const core = struct {
             gpa.free(self.id);
             gpa.free(self.model);
             gpa.free(self.cwd);
+            gpa.free(self.options);
             for (self.models) |choice| {
                 gpa.free(choice.name);
                 gpa.free(choice.levels);
@@ -447,8 +451,16 @@ pub const ui = struct {
         pub const Method = union(enum) {
             /// The core sends its messages to `sink` from now on. `version`
             /// is the protocol version of the UI. With `replay`, the core
-            /// sends a replay after the response.
-            attach: struct { sink: Sink(core.Message), version: u32 = version, replay: bool = false },
+            /// sends a replay after the response. `name` names the UI, and
+            /// `options` are its default options as JSON, which `ui_attach`
+            /// hooks change. The request owns both.
+            attach: struct {
+                sink: Sink(core.Message),
+                version: u32 = version,
+                replay: bool = false,
+                name: []const u8 = "",
+                options: []const u8 = "",
+            },
             /// Answered on this sink. When it is the attached sink, the response is
             /// the last message the core sends to it.
             detach: Sink(core.Message),
@@ -491,7 +503,10 @@ pub const ui = struct {
                     gpa.free(check.args);
                     gpa.free(check.cwd);
                 },
-                .attach,
+                .attach => |attach| {
+                    gpa.free(attach.name);
+                    gpa.free(attach.options);
+                },
                 .detach,
                 .interrupt,
                 .set_thinking,

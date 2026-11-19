@@ -35,7 +35,7 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
     switch (request.method) {
         .attach => |attach| {
             try json.objectField("params");
-            try json.write(.{ .version = attach.version, .replay = attach.replay });
+            try json.write(.{ .version = attach.version, .replay = attach.replay, .name = attach.name, .options = attach.options });
         },
         .submit, .set_model => |text| {
             try json.objectField("params");
@@ -75,8 +75,10 @@ pub fn readRequest(gpa: Allocator, line: []const u8, channel: protocol.Sink(Mess
     const tag = std.meta.stringToEnum(std.meta.Tag(Request.Method), envelope.method orelse return error.Invalid) orelse return error.Invalid;
     const method: Request.Method = switch (tag) {
         .attach => attach: {
-            const params = try fromValue(struct { version: u32, replay: bool = false }, arena, envelope.params);
-            break :attach .{ .attach = .{ .sink = channel, .version = params.version, .replay = params.replay } };
+            const params = try fromValue(struct { version: u32, replay: bool = false, name: []const u8 = "", options: []const u8 = "" }, arena, envelope.params);
+            const name = try gpa.dupe(u8, params.name);
+            errdefer gpa.free(name);
+            break :attach .{ .attach = .{ .sink = channel, .version = params.version, .replay = params.replay, .name = name, .options = try gpa.dupe(u8, params.options) } };
         },
         .detach => .{ .detach = channel },
         .submit => .{ .submit = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)) },
@@ -322,7 +324,7 @@ test "every message is one line and reads back as the same message" {
         },
     };
     const messages = [_]Message{
-        .{ .response = .{ .id = 7, .outcome = .{ .result = .{ .attach = .{ .model = "kimi", .level = .high, .cwd = "/work dir" } } } } },
+        .{ .response = .{ .id = 7, .outcome = .{ .result = .{ .attach = .{ .model = "kimi", .level = .high, .cwd = "/work dir", .options = "{\"cursor\":{\"blink\":false}}" } } } } },
         .{ .response = .{ .id = 8, .outcome = .{ .result = .{ .attach = .{ .model = "plain", .level = null, .cwd = "/", .models = &.{ .{ .name = "fake/plain" }, .{ .name = "fake/wide", .levels = &.{ .off, .high } } } } } } } },
         .{ .response = .{ .id = 2, .outcome = .{ .result = .submit } } },
         .{ .response = .{ .id = 12, .outcome = .{ .result = .{ .sandbox_check = .{ .verdict = .allow, .path = "/usr/bin/jj", .profile = "(version 1)", .env = &.{"JJ_EDITOR=vi"} } } } } },
@@ -391,7 +393,7 @@ test "every request is one line and reads back as the same request, with the cha
     // Another sink than the channel: the wire must not carry it.
     const other: protocol.Sink(Message) = .{ .ctx = @ptrFromInt(8), .sendFn = discard };
     const requests = [_]Request{
-        .{ .id = 0, .method = .{ .attach = .{ .sink = other, .version = 41, .replay = true } } },
+        .{ .id = 0, .method = .{ .attach = .{ .sink = other, .version = 41, .replay = true, .name = "tui", .options = tricky } } },
         .{ .id = 9, .method = .restart },
         .{ .id = 1, .method = .{ .detach = other } },
         .{ .id = 2, .method = .{ .submit = tricky } },
@@ -416,6 +418,8 @@ test "every request is one line and reads back as the same request, with the cha
                 try testing.expect(attach.sink.eql(test_channel));
                 try testing.expectEqual(@as(u32, 41), attach.version);
                 try testing.expect(attach.replay);
+                try testing.expectEqualStrings("tui", attach.name);
+                try testing.expectEqualStrings(tricky, attach.options);
             },
             .detach => |sink| try testing.expect(sink.eql(test_channel)),
             .submit => |text| try testing.expectEqualStrings(request.method.submit, text),
@@ -481,10 +485,11 @@ test "a field that the reader does not know is ignored" {
 
     const request = try readRequest(
         testing.allocator,
-        \\{"id":3,"method":"attach","params":{"version":1,"name":"tui"},"trace":true}
+        \\{"id":3,"method":"attach","params":{"version":1,"color":"blue"},"trace":true}
     ,
         test_channel,
     );
+    defer request.deinit(testing.allocator);
     try testing.expectEqual(@as(u32, 1), request.method.attach.version);
     try testing.expect(!request.method.attach.replay);
 }

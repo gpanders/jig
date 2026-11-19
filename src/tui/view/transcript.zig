@@ -15,6 +15,7 @@ const markdown = @import("../markdown.zig");
 const ui_content = @import("../../ui/content.zig");
 const Theme = @import("theme.zig").Theme;
 const theme: *const Theme = &@import("theme.zig").default;
+const Look = @import("../options.zig").Look;
 
 const testing = std.testing;
 const cellAt = @import("testing.zig").cellAt;
@@ -26,6 +27,7 @@ pub const Builder = struct {
     cache: ?*Cache = null,
     /// The time of the frame, in Unix milliseconds, for running calls.
     now_ms: i64 = 0,
+    look: *const Look = &Look.default,
 
     pub fn source(self: *const Builder) vxfw.ScrollView.Source {
         return .{ .builder = .{ .userdata = self, .buildFn = build } };
@@ -46,6 +48,7 @@ pub const Builder = struct {
             .separator = index > 0 and !both_tools,
             .cache = self.cache,
             .now_ms = self.now_ms,
+            .look = self.look,
         };
         return item.widget();
     }
@@ -116,11 +119,17 @@ pub const Cache = struct {
     }
 
     pub fn deinit(self: *Cache) void {
+        self.clear();
+        self.entries.deinit(self.gpa);
+    }
+
+    /// Frees the surfaces of all items.
+    pub fn clear(self: *Cache) void {
         for (self.entries.items) |*entry| {
             entry.arena.deinit();
             entry.parse.deinit();
         }
-        self.entries.deinit(self.gpa);
+        self.entries.clearRetainingCapacity();
     }
 
     /// Frees the surfaces of the items that were not drawn since the last sweep.
@@ -274,6 +283,7 @@ const Item = struct {
     parse: ?*view_markdown.Parse = null,
     /// The time of the frame, in Unix milliseconds.
     now_ms: i64 = 0,
+    look: *const Look = &Look.default,
 
     fn item(self: *const Item) transcripts.Transcript.Item {
         return self.transcript.items.items[self.index];
@@ -345,8 +355,9 @@ const Item = struct {
         };
         if (tool.state != .running or surface.size.height == 0) return surface;
         const cell = try vxfw.Surface.init(arena, self.widget(), .{ .width = 1, .height = 1 });
-        const frame = ui_content.frameAt(running_spinner.text, running_spinner.style.spinner.?, self.now_ms);
-        cell.writeCell(0, 0, .{ .char = .{ .grapheme = frame, .width = 1 }, .style = theme.running });
+        const running = self.look.running;
+        const frame = ui_content.frameAt(running.text, .{ .interval_ms = running.interval_ms }, self.now_ms);
+        cell.writeCell(0, 0, .{ .char = .{ .grapheme = frame, .width = 1 }, .style = running.style });
         const children = try arena.alloc(vxfw.SubSurface, 2);
         children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = surface };
         children[1] = .{
@@ -366,6 +377,7 @@ const Item = struct {
             ctx.arena,
             self.parse,
             self.now_ms,
+            self.look,
         ) orelse return vxfw.Surface.empty(self.widget());
         const surface = try content.draw(ctx.withConstraints(
             .{ .width = width, .height = 0 },
@@ -391,16 +403,17 @@ fn contentWidget(
     arena: std.mem.Allocator,
     parse: ?*view_markdown.Parse,
     now_ms: i64,
+    look: *const Look,
 ) std.mem.Allocator.Error!?vxfw.Widget {
     switch (item.*) {
         .user => |text| return try gutters.gutter(
             arena,
-            .{ .glyph = message_mark, .style = theme.user_mark },
+            look.user,
             try markdownWidget(arena, text, null, theme.user, .keep),
         ),
         .assistant => |text| return try gutters.gutter(
             arena,
-            .{ .glyph = message_mark, .style = theme.assistant_mark },
+            look.assistant,
             try markdownWidget(arena, text.items, parse, .{}, .join),
         ),
         .thinking => |thinking| {
@@ -423,7 +436,7 @@ fn contentWidget(
             );
         },
         .tool => |*tool| {
-            const call = try gutters.gutter(arena, view_tool.mark(tool, theme), try view_tool.widget(arena, tool, theme, now_ms));
+            const call = try gutters.gutter(arena, view_tool.mark(tool, look), try view_tool.widget(arena, tool, theme, now_ms));
             // The calls of a subagent nest under the call that started it.
             if (tool.parent == null) return call;
             return try gutters.gutter(arena, null, call);
@@ -434,15 +447,10 @@ fn contentWidget(
                 .{ .text = "  " },
                 .{ .text = event.text, .style = theme.role(.muted) },
             });
-            return try gutters.gutter(arena, .{ .glyph = "\u{25c6}", .style = theme.event }, try view_text.text(arena, segments, .{}, true));
+            return try gutters.gutter(arena, look.event, try view_text.text(arena, segments, .{}, true));
         },
     }
 }
-
-/// The mark of a prompt and of a reply.
-/// The mark of a running tool call.
-pub const running_spinner = ui_content.spinner("\u{25d0}\n\u{25d3}\n\u{25d1}\n\u{25d2}", 100);
-const message_mark = "\u{25b6}";
 
 fn markdownWidget(
     arena: std.mem.Allocator,
@@ -654,13 +662,14 @@ test "a running call shows the frame of the spinner as its mark, and is not laid
     var cache: Cache = .init(testing.allocator);
     defer cache.deinit();
     var item: Item = .{ .transcript = &owned, .index = 0, .separator = false, .cache = &cache };
-    const spin = running_spinner.style.spinner.?;
+    const running = Look.default.running;
+    const spin: ui_content.Spinner = .{ .interval_ms = running.interval_ms };
 
     const first = try item.widget().draw(context(arena, 30));
-    try testing.expectEqualStrings(ui_content.frameAt(running_spinner.text, spin, 0), cellAt(first, 0, 0).?.char.grapheme);
+    try testing.expectEqualStrings(ui_content.frameAt(running.text, spin, 0), cellAt(first, 0, 0).?.char.grapheme);
     item.now_ms = spin.interval_ms;
     const next = try item.widget().draw(context(arena, 30));
-    try testing.expectEqualStrings(ui_content.frameAt(running_spinner.text, spin, spin.interval_ms), cellAt(next, 0, 0).?.char.grapheme);
+    try testing.expectEqualStrings(ui_content.frameAt(running.text, spin, spin.interval_ms), cellAt(next, 0, 0).?.char.grapheme);
     try testing.expect(!std.mem.eql(u8, cellAt(first, 0, 0).?.char.grapheme, cellAt(next, 0, 0).?.char.grapheme));
     try testing.expectEqual(first.children[0].surface.children.ptr, next.children[0].surface.children.ptr);
 }

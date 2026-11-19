@@ -26,6 +26,9 @@ pub const Call = struct { name: []const u8, args_json: []const u8 };
 /// What one request tells the model, apart from the tools.
 pub const Prompt = struct { system: []const u8, messages: []const provider.Message };
 
+/// A UI that attaches: its name and its options as JSON.
+pub const Ui = struct { name: []const u8, options_json: []const u8 };
+
 /// Code that watches or changes what a run does. Each function is optional.
 /// A function that returns an error gives a notice, which for `tool_call`
 /// and `tool_result` leaves out the `detail`. A failed `tool_call`
@@ -46,6 +49,9 @@ pub const Hook = struct {
     tool_result: ?*const fn (ctx: ?*anyopaque, arena: Allocator, call: Call, result: *tools.Result) anyerror!void = null,
     /// A prompt ended, for any reason.
     run_end: ?*const fn (ctx: ?*anyopaque) anyerror!void = null,
+    /// Can change the options of a UI that attaches. What it puts in `ui`
+    /// must live in `arena` or longer.
+    ui_attach: ?*const fn (ctx: ?*anyopaque, arena: Allocator, ui: *Ui) anyerror!void = null,
     /// Why the last function failed, for the notice. Without it, or when
     /// it gives no text, the notice has the name of the error.
     detail: ?*const fn (ctx: ?*anyopaque) []const u8 = null,
@@ -182,6 +188,21 @@ pub const Registry = struct {
                 current = changed;
             } else |err| {
                 failed(notify, hook, "before_request", err);
+            }
+        }
+        return current;
+    }
+
+    /// The options of a UI that attaches, after each hook changed them.
+    pub fn uiAttach(self: *const Registry, arena: Allocator, ui: Ui, notify: ?tools.Notify) Ui {
+        var current = ui;
+        for (self.hooks) |hook| {
+            const change = hook.ui_attach orelse continue;
+            var changed = current;
+            if (change(hook.ctx, arena, &changed)) {
+                current = changed;
+            } else |err| {
+                failed(notify, hook, "ui_attach", err);
             }
         }
         return current;

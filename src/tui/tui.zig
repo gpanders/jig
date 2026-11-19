@@ -13,6 +13,7 @@ const editors = @import("editor.zig");
 const transcripts = @import("transcript.zig");
 const View = @import("view/root.zig").View;
 const transcript_view = @import("view/transcript.zig");
+const tui_options = @import("options.zig");
 const ProgramStatus = vaxis.Vaxis.ProgramStatus;
 const Overlays = @import("view/overlay.zig").Overlays;
 
@@ -243,6 +244,8 @@ pub const Tui = struct {
     /// Terminal columns, from the last resize.
     width: u16 = 0,
     session: ?protocol.core.Session = null,
+    /// Holds the look that the options of the session give.
+    look_arena: std.heap.ArenaAllocator,
     /// The footer as the core set it last. The view draws its rows.
     footer: ?protocol.core.Widget = null,
     /// The borders of the editor as the core set them last.
@@ -291,6 +294,7 @@ pub const Tui = struct {
             .transcript = .init(gpa),
             .editor = .init(gpa),
             .view = .init(gpa, io),
+            .look_arena = .init(gpa),
             .overlays = .init(gpa),
             .paste = .init(gpa),
             .preview = .init(gpa),
@@ -339,6 +343,7 @@ pub const Tui = struct {
         self.paste.deinit();
         self.preview.deinit();
         self.view.deinit();
+        self.look_arena.deinit();
         self.editor.deinit();
         for (self.queued.items) |prompt| self.gpa.free(prompt);
         self.queued.deinit(self.gpa);
@@ -738,6 +743,7 @@ pub const Tui = struct {
                         old.deinit(self.gpa);
                     }
                     self.session = session;
+                    try self.useOptions(session.options);
                 },
                 .submit => self.queued.append(self.gpa, sent.prompt.?) catch |err| {
                     self.gpa.free(sent.prompt.?);
@@ -766,7 +772,19 @@ pub const Tui = struct {
         self.core_answered = false;
         // A TUI that shows nothing yet, or what the core that ended showed,
         // asks for the conversation of the session.
-        if (!self.request(.{ .attach = .{ .sink = self.sink(), .replay = self.session == null or self.rebuild } }, null)) {
+        const name = try self.gpa.dupe(u8, tui_options.name);
+        const options = std.json.Stringify.valueAlloc(self.gpa, tui_options.Options{}, .{}) catch |err| {
+            self.gpa.free(name);
+            return err;
+        };
+        const method: protocol.ui.Request.Method = .{ .attach = .{
+            .sink = self.sink(),
+            .replay = self.session == null or self.rebuild,
+            .name = name,
+            .options = options,
+        } };
+        if (!self.request(method, null)) {
+            (protocol.ui.Request{ .id = 0, .method = method }).deinit(self.gpa);
             return error.CoreStopped;
         }
         self.rebuild = false;
@@ -952,7 +970,7 @@ pub const Tui = struct {
         if (!self.view.working) return fastest;
         for (self.transcript.items.items) |item| switch (item) {
             .tool => |tool| if (tool.state == .running) {
-                const ms = transcript_view.running_spinner.style.spinner.?.interval_ms;
+                const ms = self.view.look.running.interval_ms;
                 return @min(ms, fastest orelse ms);
             },
             else => {},
@@ -977,6 +995,21 @@ pub const Tui = struct {
             try self.gpa.dupe(u8, selection.model);
         errdefer self.gpa.free(text);
         try self.transcript.items.append(self.gpa, .{ .notice = .{ .kind = .info, .text = text } });
+    }
+
+    /// Draws with the options that the core answered, or with the defaults
+    /// when they cannot be read.
+    fn useOptions(self: *Tui, json: []const u8) !void {
+        _ = self.look_arena.reset(.retain_capacity);
+        var problem: []const u8 = "";
+        const options = if (json.len == 0) tui_options.Options{} else tui_options.read(self.look_arena.allocator(), json, &problem) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.Invalid => blk: {
+                try self.notify(try std.fmt.allocPrint(self.look_arena.allocator(), "the options of the TUI: {s}", .{problem}));
+                break :blk tui_options.Options{};
+            },
+        };
+        self.view.setLook(.of(options, &@import("view/theme.zig").default));
     }
 
     fn notify(self: *Tui, text: []const u8) !void {
@@ -1993,7 +2026,7 @@ test "spinners in widgets and running calls redraw at the interval of the fastes
     try harness.tui.timers.start(&harness.tui.loop.queue);
     const gpa = testing.allocator;
     const animation = &harness.tui.view.animation;
-    const running_ms = transcript_view.running_spinner.style.spinner.?.interval_ms;
+    const running_ms = harness.tui.view.look.running.interval_ms;
 
     try harness.apply(.agent_start);
     try testing.expectEqual(@as(?u16, null), animation.interval_ms);
@@ -2382,6 +2415,27 @@ test "ctrl shift r asks the core to restart, holds other requests until the answ
 
     try harness.key(vaxis.Key.enter);
     try harness.expectSubmitted(&.{"p"});
+}
+
+test "the TUI attaches with its default options, and draws with the options that the core answers" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    const attach = harness.sent.requests.items[0].method.attach;
+    try testing.expectEqualStrings("tui", attach.name);
+    try testing.expectEqualStrings(try std.json.Stringify.valueAlloc(tui.look_arena.allocator(), tui_options.Options{}, .{}), attach.options);
+
+    try tui.attach(harness.sent.sink());
+    try harness.respond(.{ .attach = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp"), .options = try dupe("{\"marks\":{\"user\":\">\"},\"cursor\":{\"style\":\"block\"}}") } });
+    try testing.expectEqualStrings(">", tui.view.look.user.glyph);
+    try testing.expectEqual(vaxis.Cell.CursorShape.block_blink, tui.view.look.cursor);
+
+    try tui.attach(harness.sent.sink());
+    try harness.respond(.{ .attach = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp"), .options = try dupe("{\"cursor\":{\"style\":\"square\"}}") } });
+    try testing.expectEqualStrings("\u{25b6}", tui.view.look.user.glyph);
+    const items = tui.transcript.items.items;
+    try testing.expectEqualStrings("the options of the TUI: cursor.style must be \"block\", \"beam\" or \"underline\"", items[items.len - 1].notice.text);
 }
 
 test "a restart that the core refuses shows why, and requests go on" {

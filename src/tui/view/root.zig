@@ -16,6 +16,8 @@ const transcripts = @import("../transcript.zig");
 const selections = @import("selection.zig");
 const gutters = @import("gutter.zig");
 const theme: *const @import("theme.zig").Theme = &@import("theme.zig").default;
+const tui_options = @import("../options.zig");
+const Look = tui_options.Look;
 
 const testing = std.testing;
 
@@ -123,6 +125,7 @@ pub const View = struct {
     },
     builder: transcript_view.Builder,
     cache: transcript_view.Cache,
+    look: Look = .default,
     heights: transcript_view.Heights,
     prompt: prompt_view.Prompt,
     animation: Animation,
@@ -172,6 +175,12 @@ pub const View = struct {
             .prompt = .{ .editor = undefined, .rows = 1 },
             .animation = .{ .io = io },
         };
+    }
+
+    /// Draws what follows with `look`.
+    pub fn setLook(self: *View, look: Look) void {
+        self.look = look;
+        self.cache.clear();
     }
 
     pub fn deinit(self: *View) void {
@@ -416,6 +425,8 @@ pub const View = struct {
         const arena = self.arena.allocator();
         self.builder.arena = arena;
         self.builder.cache = &self.cache;
+        self.builder.look = &self.look;
+        self.prompt.cursor = self.look.cursor;
         self.builder.now_ms = @intCast(@divTrunc(std.Io.Clock.real.now(self.io).nanoseconds, std.time.ns_per_ms));
         const count: u32 = @intCast(self.builder.transcript.items.items.len);
         const view = &self.bars.scroll_view;
@@ -579,6 +590,26 @@ const Draw = struct {
         self.transcript.items.append(testing.allocator, .{ .notice = .{ .kind = kind, .text = copy } }) catch unreachable;
     }
 };
+
+test "the marks of a new look replace those drawn before" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var draw_state: Draw = undefined;
+    try draw_state.init(12, 20);
+    defer draw_state.deinit();
+    draw_state.user("hi");
+    try draw_state.redraw();
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "\u{25b6} hi"));
+
+    var options: tui_options.Options = .{};
+    options.marks.user = .{ .span = .{ .text = ">", .style = .{ .role = .accent } } };
+    draw_state.view.setLook(.of(options, theme));
+    try draw_state.redraw();
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "> hi"));
+    try testing.expectEqual(theme.role(.accent).fg, draw_state.fixture.style(0, 0).fg);
+}
 
 test "a prompt is plain behind its mark and a reply behind its own" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);

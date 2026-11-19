@@ -11,6 +11,7 @@ const protocol = @import("protocol.zig");
 const widgets = @import("ui/widgets.zig");
 const actions = @import("ui/actions.zig");
 const overlays = @import("ui/overlay.zig");
+const ui_options = @import("ui/options.zig");
 const keys = @import("ui/keys.zig");
 const sessions = @import("session.zig");
 const compaction = @import("compaction.zig");
@@ -2102,7 +2103,7 @@ const Owner = struct {
         const id = request.id;
         switch (request.method) {
             .attach => |ui| {
-                if (!self.attach(id, ui.sink, ui.version)) {
+                if (!self.attach(id, ui)) {
                     return;
                 }
                 if (ui.replay) self.replay();
@@ -2370,8 +2371,11 @@ const Owner = struct {
     }
 
     /// Returns whether the UI is attached now.
-    fn attach(self: *Owner, id: protocol.RequestId, ui: UiSink, version: u32) bool {
-        if (version != protocol.version) {
+    fn attach(self: *Owner, id: protocol.RequestId, request: @FieldType(Request.Method, "attach")) bool {
+        const gpa = self.agent.gpa;
+        defer (Request{ .id = id, .method = .{ .attach = request } }).deinit(gpa);
+        const ui = request.sink;
+        if (request.version != protocol.version) {
             _ = ui.send(.{ .response = .{ .id = id, .outcome = .{ .err = .{ .code = .incompatible } } } });
             return false;
         }
@@ -2379,17 +2383,28 @@ const Owner = struct {
             _ = ui.send(.{ .response = .{ .id = id, .outcome = .{ .err = .{ .code = .already_attached } } } });
             return false;
         }
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
+        var notes: Notes = .{ .arena = scratch.allocator() };
+        var session_reply = self.session();
+        if (request.options.len > 0) {
+            const changed = self.agent.registry.uiAttach(notes.arena, .{ .name = request.name, .options_json = request.options }, notes.notify());
+            session_reply.options = gpa.dupe(u8, changed.options_json) catch "";
+            const unknown = ui_options.unknown(notes.arena, request.options, changed.options_json) catch &.{};
+            for (unknown) |path| notes.add(.err, std.fmt.allocPrint(notes.arena, "the UI {s} has no option {s}", .{ request.name, path }) catch continue);
+        }
         const message: protocol.core.Message = .{
             .response = .{
                 .id = id,
-                .outcome = .{ .result = .{ .attach = self.session() } },
+                .outcome = .{ .result = .{ .attach = session_reply } },
             },
         };
         if (!ui.send(message)) {
-            message.deinit(self.agent.gpa);
+            message.deinit(gpa);
             return false;
         }
         self.ui = ui;
+        for (notes.list.items) |note| self.sendNotice(note.kind, note.text);
         for (self.kept) |kept| if (kept) |widget| {
             if (widget.dupe(self.agent.gpa)) |copy| self.send(.{ .widget = copy }) else |_| {}
         };
@@ -2648,6 +2663,25 @@ const Owner = struct {
     fn sendNotice(self: *Owner, kind: Notice.Kind, text: []const u8) void {
         const copy = self.agent.gpa.dupe(u8, text) catch return;
         self.send(.{ .notice = .{ .kind = kind, .text = copy } });
+    }
+};
+
+/// Notices that the owner sends once a UI can get them.
+const Notes = struct {
+    arena: std.mem.Allocator,
+    list: std.ArrayList(struct { kind: Notice.Kind, text: []const u8 }) = .empty,
+
+    fn notify(self: *Notes) tools.Notify {
+        return .{ .ctx = self, .send = send };
+    }
+
+    fn send(ctx: *anyopaque, level: tools.Notify.Level, text: []const u8) void {
+        const self: *Notes = @ptrCast(@alignCast(ctx));
+        self.add(if (level == .info) .info else .err, self.arena.dupe(u8, text) catch return);
+    }
+
+    fn add(self: *Notes, kind: Notice.Kind, text: []const u8) void {
+        self.list.append(self.arena, .{ .kind = kind, .text = text }) catch {};
     }
 };
 
@@ -3285,6 +3319,37 @@ test "a result that a hook failed to change reaches neither the model nor the jo
     defer testing.allocator.free(text);
     try testing.expect(std.mem.indexOf(u8, text, "the result is withheld") != null);
     try testing.expect(std.mem.indexOf(u8, text, "sk-1") == null);
+}
+
+fn changeLook(_: ?*anyopaque, _: std.mem.Allocator, ui: *@import("registry.zig").Ui) anyerror!void {
+    if (std.mem.eql(u8, ui.name, "tui")) ui.options_json = "{\"cursor\":{\"blink\":false,\"shape\":1},\"color\":2}";
+}
+
+test "a UI that attaches gets its options after the ui_attach hooks, with a notice for each option it does not have" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    try builder.hook(.{ .name = "look", .ui_attach = changeLook });
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{}, options);
+    defer harness.deinit();
+
+    try harness.send(.{ .detach = harness.log.sink() });
+    try harness.log.waitFor(.response, harness.log.count(.response) + 1);
+    var next: EventLog = .{ .skip = helpers.isState };
+    defer next.deinit();
+    try harness.send(.{ .attach = .{
+        .sink = next.sink(),
+        .name = try testing.allocator.dupe(u8, "tui"),
+        .options = try testing.allocator.dupe(u8, "{\"cursor\":{\"blink\":true}}"),
+    } });
+    try next.waitFor(.notice, 2);
+    try testing.expectEqualStrings("{\"cursor\":{\"blink\":false,\"shape\":1},\"color\":2}", next.events.items[0].response.outcome.result.attach.options);
+    try testing.expectEqualStrings("the UI tui has no option cursor.shape", next.events.items[1].notice.text);
+    try testing.expectEqualStrings("the UI tui has no option color", next.events.items[2].notice.text);
 }
 
 test "a prompt that was interrupted is recorded without the partial answer" {

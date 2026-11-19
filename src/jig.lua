@@ -61,6 +61,10 @@ function jig.tool(tool) end
 ---@field text string
 ---@field is_error boolean
 
+---@class jig.ui.Ui A UI that attaches.
+---@field name string Which UI it is, such as "tui".
+---@field options table The options of the UI, which each UI has its own of. The TUI has `jig.ui.TuiOptions`.
+
 ---Adds a hook during init. Hooks run in the order they were added.
 ---
 ---`before_request` can return a table with a new `system` or new `messages` for one request. The conversation does not change.
@@ -74,11 +78,13 @@ function jig.tool(tool) end
 ---After an interrupt, jig soon stops the Lua code of a `tool_result` hook,
 ---and the result is withheld. Other hooks that fail change nothing.
 ---`run_end` runs when a prompt ended.
+---`ui_attach` runs when a UI attaches, and can change `ui.options`.
 ---@overload fun(event: "before_request", hook: fun(ctx: jig.Context, prompt: jig.Prompt): { system?: string, messages?: jig.Message[] }?)
 ---@overload fun(event: "tool_call", hook: fun(ctx: jig.Context, call: jig.Call): (string|jig.Overlay)?)
 ---@overload fun(event: "tool_result", hook: fun(ctx: jig.Context, result: jig.Result): (string|{ text?: string, is_error?: boolean })?)
 ---@overload fun(event: "run_end", hook: fun(ctx: jig.Context))
----@param event "before_request"|"tool_call"|"tool_result"|"run_end"
+---@overload fun(event: "ui_attach", hook: fun(ctx: jig.Context, ui: jig.ui.Ui))
+---@param event "before_request"|"tool_call"|"tool_result"|"run_end"|"ui_attach"
 ---@param hook function
 function jig.on(event, hook) end
 

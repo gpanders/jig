@@ -14,6 +14,7 @@ pub const Prompt = @This();
 
 editor: *editors.Editor,
 rows: u16,
+cursor: vaxis.Cell.CursorShape = .beam_blink,
 
 pub fn widget(self: *const Prompt) vxfw.Widget {
     return .{
@@ -61,7 +62,7 @@ pub fn draw(self: *const Prompt, ctx: vxfw.DrawContext) std.mem.Allocator.Error!
         surface.cursor = .{
             .row = @intCast(cursor_row - self.editor.scroll),
             .col = @intCast(ctx.stringWidth(text[line.start..self.editor.cursor])),
-            .shape = .beam_blink,
+            .shape = self.cursor,
         };
     }
     return surface;
@@ -103,6 +104,15 @@ test "the prompt draws the visible rows and places the cursor" {
     try testing.expectEqual(@as(u16, 7), surface.cursor.?.row);
     try testing.expectEqual(@as(u16, 3), surface.cursor.?.col);
     try testing.expectEqual(vaxis.Cell.CursorShape.beam_blink, surface.cursor.?.shape);
+
+    const block: Prompt = .{ .editor = &editor, .rows = @intCast(rows), .cursor = .block };
+    const blocked = try block.widget().draw(.{
+        .arena = arena,
+        .min = .{ .width = width, .height = @intCast(rows) },
+        .max = .{ .width = width, .height = @intCast(rows) },
+        .cell_size = .{},
+    });
+    try testing.expectEqual(vaxis.Cell.CursorShape.block, blocked.cursor.?.shape);
 }
 
 test "a row that fills the width at the end of the text moves the cursor to a new row" {

@@ -11,6 +11,7 @@ const content = @import("../../ui/content.zig");
 const Block = content.Block;
 const Theme = @import("theme.zig").Theme;
 const transcripts = @import("../transcript.zig");
+const Look = @import("../options.zig").Look;
 const view_text = @import("text.zig");
 const gutters = @import("gutter.zig");
 const Prefixed = view_text.Prefixed;
@@ -23,11 +24,11 @@ const testing = std.testing;
 const cellAt = @import("testing.zig").cellAt;
 
 /// The mark of a tool call's state, for the gutter. It is blank while the call runs.
-pub fn mark(tool: *const transcripts.ToolResult, theme: *const Theme) gutters.Mark {
+pub fn mark(tool: *const transcripts.ToolResult, look: *const Look) gutters.Mark {
     return switch (tool.state) {
-        .running => .{ .glyph = " ", .style = theme.running },
-        .ok => .{ .glyph = "\u{2713}", .style = theme.done },
-        .failed => .{ .glyph = "\u{2717}", .style = theme.failed },
+        .running => .{ .glyph = " ", .style = look.running.style },
+        .ok => look.done,
+        .failed => look.failed,
     };
 }
 
@@ -246,7 +247,7 @@ const TestTool = struct {
         ctx.max.width = width;
         // As the transcript draws it, behind its mark.
         const call = try widget(arena, &self.tool, default_theme, self.now_ms);
-        return (try gutters.gutter(arena, mark(&self.tool, default_theme), call)).draw(ctx);
+        return (try gutters.gutter(arena, mark(&self.tool, &Look.default), call)).draw(ctx);
     }
 };
 

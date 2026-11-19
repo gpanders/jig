@@ -175,6 +175,8 @@ jig.on("run_end", function()
 end)
 ```
 
+`ui_attach` changes the options of a UI, as [The UI](ui.md#options) shows.
+
 Hooks run in the order you add them. A hook that fails shows a notice. A failed `tool_call` hook blocks the call, and a failed `tool_result` hook withholds the result. Other hooks that fail change nothing. A dialog that a `tool_call` hook returns blocks the call when the user cancels it.
 
 ## Show a line to the user
