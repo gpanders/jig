@@ -41,6 +41,7 @@ Sessions are kept in `~/.local/state/jig/sessions`. If jig stops in the middle o
 | enter | send the prompt |
 | shift+enter, alt+enter | new line |
 | esc | stop the run |
+| alt+up | take back the prompts that wait |
 | ctrl+c | stop the run, else clear the prompt, else quit |
 | ctrl+l | pick a model |
 | ctrl+p | next model |
