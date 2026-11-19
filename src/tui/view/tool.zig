@@ -177,6 +177,96 @@ const Header = struct {
     }
 };
 
+/// The state of a group of calls: running while a call runs, failed when a
+/// call failed.
+pub fn groupState(calls: []const *const transcripts.ToolResult) transcripts.State {
+    var state: transcripts.State = .ok;
+    for (calls) |call| switch (call.state) {
+        .running => return .running,
+        .failed => state = .failed,
+        .ok => {},
+    };
+    return state;
+}
+
+/// The row of a group of calls: each tool with how many calls it made, or
+/// when every call is of one tool, the first line of each call after it.
+pub fn groupWidget(arena: std.mem.Allocator, calls: []const *const transcripts.ToolResult, open: bool, theme: *const Theme) std.mem.Allocator.Error!vxfw.Widget {
+    const row = try arena.create(GroupRow);
+    row.* = .{ .calls = calls, .open = open, .theme = theme };
+    return row.widget();
+}
+
+const GroupRow = struct {
+    calls: []const *const transcripts.ToolResult,
+    open: bool,
+    theme: *const Theme,
+
+    fn widget(self: *const GroupRow) vxfw.Widget {
+        return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn };
+    }
+
+    fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+        const self: *const GroupRow = @ptrCast(@alignCast(ptr));
+        return self.draw(ctx);
+    }
+
+    fn draw(self: *const GroupRow, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+        const width = ctx.max.width orelse return vxfw.Surface.empty(self.widget());
+        const arena = ctx.arena;
+        const theme = self.theme;
+        var parts: std.ArrayList(vaxis.Segment) = .empty;
+        const first = self.calls[0].name;
+        const one_tool = for (self.calls) |call| {
+            if (!std.mem.eql(u8, call.name, first)) break false;
+        } else true;
+        if (one_tool) {
+            try parts.appendSlice(arena, &.{
+                .{ .text = first, .style = theme.tool_name },
+                .{ .text = try std.fmt.allocPrint(arena, " ×{d}", .{self.calls.len}), .style = theme.role(.muted) },
+                .{ .text = "  " },
+            });
+            for (self.calls, 0..) |call, index| {
+                if (index > 0) try parts.append(arena, .{ .text = ", " });
+                try parts.append(arena, .{ .text = std.mem.sliceTo(call.call.text, '\n') });
+            }
+        } else {
+            for (self.calls, 0..) |call, index| {
+                const seen = for (self.calls[0..index]) |earlier| {
+                    if (std.mem.eql(u8, earlier.name, call.name)) break true;
+                } else false;
+                if (seen) continue;
+                var count: usize = 0;
+                for (self.calls[index..]) |later| count += @intFromBool(std.mem.eql(u8, later.name, call.name));
+                if (index > 0) try parts.append(arena, .{ .text = " · ", .style = theme.decoration });
+                try parts.append(arena, .{ .text = call.name, .style = theme.tool_name });
+                if (count > 1) try parts.append(arena, .{ .text = try std.fmt.allocPrint(arena, " ×{d}", .{count}), .style = theme.role(.muted) });
+            }
+        }
+        const expander: vaxis.Segment = .{ .text = if (self.open) " ▾" else " ▸", .style = theme.decoration };
+        const room = @as(usize, width) -| ctx.stringWidth(expander.text);
+        var segments: std.ArrayList(vaxis.Segment) = .empty;
+        var used: usize = 0;
+        for (parts.items) |part| {
+            const part_width = ctx.stringWidth(part.text);
+            if (used + part_width <= room) {
+                try segments.append(arena, part);
+                used += part_width;
+                continue;
+            }
+            try segments.appendSlice(arena, &.{
+                .{ .text = fit(ctx, part.text, room -| used -| 1), .style = part.style },
+                .{ .text = "…", .style = theme.decoration },
+            });
+            break;
+        }
+        try segments.append(arena, expander);
+        const rich = try arena.create(vxfw.RichText);
+        rich.* = .{ .text = segments.items, .softwrap = false, .width_basis = .parent };
+        return rich.widget().draw(ctx.withConstraints(.{ .width = width, .height = 1 }, .{ .width = width, .height = 1 }));
+    }
+};
+
 /// A duration for a person: "3s", "1m 05s", "2h 01m".
 fn elapsed(arena: std.mem.Allocator, ms: i64) std.mem.Allocator.Error![]const u8 {
     const seconds: u64 = @intCast(@max(ms, 0) / std.time.ms_per_s);

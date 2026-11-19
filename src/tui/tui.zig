@@ -2751,6 +2751,52 @@ test "a click anywhere on a tool call opens or closes it, and a drag over its ou
     try testing.expect(!tui.transcript.items.items[0].tool.open);
 }
 
+fn appendCall(tui: *Tui, id: []const u8, name: []const u8, call: []const u8, reply: u32) !void {
+    try tui.transcript.items.append(testing.allocator, .{ .tool = .{
+        .id = try testing.allocator.dupe(u8, id),
+        .reply = reply,
+        .state = .ok,
+        .name = try testing.allocator.dupe(u8, name),
+        .call = try .init(testing.allocator, &.{.{ .text = call }}),
+        .expanded = try .init(testing.allocator, &.{.{ .text = "out" }}),
+    } });
+}
+
+test "the calls of one reply show as one row, and a click shows each call" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tui = try Tui.init(testing.allocator, testing.io);
+    defer tui.deinit();
+    try appendCall(tui, "a", "read", "a.zig", 1);
+    try appendCall(tui, "b", "read", "b.zig", 1);
+    try appendCall(tui, "c", "bash", "ls", 2);
+    try appendCall(tui, "d", "edit", "c.zig", 2);
+    var screen: Fixture = undefined;
+    try screen.init(12, 40);
+    defer screen.deinit();
+    try tui.draw(screen.win);
+
+    try testing.expectEqualStrings("\u{2713} read \u{d7}2  a.zig, b.zig \u{25b8}", std.mem.trimEnd(u8, try screen.row(0, arena), " "));
+    try testing.expectEqualStrings("\u{2713} bash \u{b7} edit \u{25b8}", std.mem.trimEnd(u8, try screen.row(1, arena), " "));
+
+    try click(tui, 0, 2);
+    try tui.draw(screen.win);
+    try testing.expectEqualStrings("\u{2713} read \u{d7}2  a.zig, b.zig \u{25be}", std.mem.trimEnd(u8, try screen.row(0, arena), " "));
+    try testing.expectEqualStrings("  \u{2713} read  a.zig \u{25b8}", std.mem.trimEnd(u8, try screen.row(1, arena), " "));
+    try testing.expectEqualStrings("  \u{2713} read  b.zig \u{25b8}", std.mem.trimEnd(u8, try screen.row(2, arena), " "));
+    try testing.expectEqualStrings("\u{2713} bash \u{b7} edit \u{25b8}", std.mem.trimEnd(u8, try screen.row(3, arena), " "));
+
+    try click(tui, 1, 4);
+    try tui.draw(screen.win);
+    try testing.expect(tui.transcript.items.items[0].tool.open);
+    try testing.expectEqualStrings("    \u{2502} out", std.mem.trimEnd(u8, try screen.row(2, arena), " "));
+
+    try click(tui, 0, 2);
+    try tui.draw(screen.win);
+    try testing.expectEqualStrings("\u{2713} bash \u{b7} edit \u{25b8}", std.mem.trimEnd(u8, try screen.row(1, arena), " "));
+}
+
 test "the wheel keeps a selection, and a key clears it" {
     const tui = try Tui.init(testing.allocator, testing.io);
     defer tui.deinit();

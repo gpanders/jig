@@ -575,6 +575,8 @@ const Draw = struct {
     ) void {
         const item: transcripts.ToolResult = .{
             .id = testing.allocator.dupe(u8, "call") catch unreachable,
+            // Each call is a reply of its own, so it shows its own row.
+            .reply = @intCast(self.transcript.items.items.len),
             .name = testing.allocator.dupe(u8, name) catch unreachable,
             .state = state,
             .call = content.Block.init(testing.allocator, &.{.{ .text = params }}) catch unreachable,

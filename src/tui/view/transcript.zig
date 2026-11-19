@@ -42,10 +42,14 @@ pub const Builder = struct {
         const items = self.transcript.items.items;
         // Tool calls in a row stay together.
         const both_tools = index > 0 and items[index] == .tool and items[index - 1] == .tool;
+        const place = self.transcript.placeAt(index);
         item.* = .{
             .transcript = self.transcript,
             .index = index,
             .separator = index > 0 and !both_tools,
+            .depth = place.depth,
+            .hidden = place.hidden,
+            .group = if (place.group) |group| if (group.head == index) group else null else null,
             .cache = self.cache,
             .now_ms = self.now_ms,
             .look = self.look,
@@ -79,6 +83,8 @@ pub const Cache = struct {
         width_method: vaxis.gwidth.Method,
         texts: [3][]const u8 = @splat(""),
         open: bool = false,
+        separator: bool = false,
+        depth: u8 = 0,
         state: transcripts.State = .ok,
         /// How many whole seconds a running call has run.
         seconds: ?i64 = null,
@@ -154,12 +160,14 @@ pub const Cache = struct {
         ctx: vxfw.DrawContext,
         width: u16,
     ) std.mem.Allocator.Error!vxfw.Surface {
-        const key: Key = .of(
+        var key: Key = .of(
             item.item(),
             width,
             self.width_method,
             item.now_ms,
         );
+        key.separator = item.separator;
+        key.depth = item.depth;
         const entry = for (self.entries.items) |*entry| {
             if (entry.index != item.index) {
                 continue;
@@ -240,7 +248,11 @@ pub const Heights = struct {
                     known.* = .{ .width = width, .open = open, .bytes = text.len, .rows = estimate(item, width) };
                 }
             }
-            sum +|= self.items.items[index].rows;
+            const place = transcript.placeAt(index);
+            const head = if (place.group) |group| group.head == index else false;
+            if (place.hidden) continue;
+            // A group adds its row above the call that starts it.
+            sum +|= if (head and !place.group.?.open) 2 else self.items.items[index].rows + @intFromBool(head);
         }
         return sum;
     }
@@ -278,6 +290,12 @@ const Item = struct {
     transcript: *transcripts.Transcript,
     index: usize,
     separator: bool,
+    /// How many rows the call nests under.
+    depth: u8 = 0,
+    /// Whether a closed group hides the call.
+    hidden: bool = false,
+    /// The group that the call starts, which shows as a row above it.
+    group: ?transcripts.Group = null,
     cache: ?*Cache = null,
     /// Keeps the Markdown of a growing item between frames.
     parse: ?*view_markdown.Parse = null,
@@ -303,6 +321,8 @@ const Item = struct {
         event: vxfw.Event,
     ) anyerror!void {
         const self: *Item = @ptrCast(@alignCast(ptr));
+        // The row of the group and the call below it take their own clicks.
+        if (self.group != null) return;
         switch (event) {
             .mouse => |mouse| {
                 const toggles = self.opens();
@@ -341,7 +361,33 @@ const Item = struct {
     pub fn draw(self: *const Item, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
         // A scroll view leaves the width open for scrolling sideways, and gives it as the least width.
         const width = ctx.max.width orelse ctx.min.width;
-        if (width == 0) return vxfw.Surface.empty(self.widget());
+        if (width == 0 or self.hidden) return vxfw.Surface.empty(self.widget());
+        const group = self.group orelse return self.drawCall(ctx, width);
+        const top: u16 = @intFromBool(self.separator);
+        const row = try ctx.arena.create(GroupRow);
+        row.* = .{
+            .transcript = self.transcript,
+            .group = group,
+            .depth = self.depth - @intFromBool(group.open),
+            .now_ms = self.now_ms,
+            .look = self.look,
+        };
+        var children: std.ArrayList(vxfw.SubSurface) = try .initCapacity(ctx.arena, 2);
+        children.appendAssumeCapacity(.{ .origin = .{ .row = top, .col = 0 }, .surface = try row.widget().draw(ctx) });
+        var height = top + 1;
+        if (group.open) {
+            const call = try ctx.arena.create(Item);
+            call.* = self.*;
+            call.group = null;
+            call.separator = false;
+            const surface = try call.drawCall(ctx, width);
+            children.appendAssumeCapacity(.{ .origin = .{ .row = height, .col = 0 }, .surface = surface });
+            height += surface.size.height;
+        }
+        return .{ .size = .{ .width = width, .height = height }, .widget = self.widget(), .buffer = &.{}, .children = children.items };
+    }
+
+    fn drawCall(self: *const Item, ctx: vxfw.DrawContext, width: u16) std.mem.Allocator.Error!vxfw.Surface {
         const surface = if (self.cache) |cache| try cache.draw(self, ctx, width) else try self.layout(ctx, width);
         return self.withSpinner(ctx.arena, surface);
     }
@@ -361,7 +407,7 @@ const Item = struct {
         const children = try arena.alloc(vxfw.SubSurface, 2);
         children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = surface };
         children[1] = .{
-            .origin = .{ .row = @intFromBool(self.separator), .col = if (tool.parent == null) 0 else gutters.width },
+            .origin = .{ .row = @intFromBool(self.separator), .col = @as(u16, self.depth) * gutters.width },
             .surface = cell,
         };
         return .{ .size = surface.size, .widget = self.widget(), .buffer = &.{}, .children = children };
@@ -378,6 +424,7 @@ const Item = struct {
             self.parse,
             self.now_ms,
             self.look,
+            self.depth,
         ) orelse return vxfw.Surface.empty(self.widget());
         const surface = try content.draw(ctx.withConstraints(
             .{ .width = width, .height = 0 },
@@ -404,6 +451,7 @@ fn contentWidget(
     parse: ?*view_markdown.Parse,
     now_ms: i64,
     look: *const Look,
+    depth: u8,
 ) std.mem.Allocator.Error!?vxfw.Widget {
     switch (item.*) {
         .user => |text| return try gutters.gutter(
@@ -436,10 +484,7 @@ fn contentWidget(
             );
         },
         .tool => |*tool| {
-            const call = try gutters.gutter(arena, view_tool.mark(tool, look), try view_tool.widget(arena, tool, theme, now_ms));
-            // The calls of a subagent nest under the call that started it.
-            if (tool.parent == null) return call;
-            return try gutters.gutter(arena, null, call);
+            return try nest(arena, try gutters.gutter(arena, view_tool.mark(tool, look), try view_tool.widget(arena, tool, theme, now_ms)), depth);
         },
         .event => |event| {
             const segments = try arena.dupe(vaxis.Segment, &.{
@@ -451,6 +496,54 @@ fn contentWidget(
         },
     }
 }
+
+/// `child` right of `depth` empty gutters.
+fn nest(arena: std.mem.Allocator, child: vxfw.Widget, depth: u8) std.mem.Allocator.Error!vxfw.Widget {
+    var nested = child;
+    for (0..depth) |_| nested = try gutters.gutter(arena, null, nested);
+    return nested;
+}
+
+/// The row of a group of calls. A click opens or closes the group.
+const GroupRow = struct {
+    transcript: *transcripts.Transcript,
+    group: transcripts.Group,
+    depth: u8,
+    now_ms: i64,
+    look: *const Look,
+
+    fn widget(self: *const GroupRow) vxfw.Widget {
+        return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn, .eventHandler = typeErasedEventHandler };
+    }
+
+    fn typeErasedEventHandler(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
+        const self: *const GroupRow = @ptrCast(@alignCast(ptr));
+        const mouse = switch (event) {
+            .mouse => |mouse| mouse,
+            else => return,
+        };
+        try ctx.addCmd(.{ .set_mouse_shape = .pointer });
+        if (mouse.type != .release or mouse.button != .left) return;
+        self.transcript.toggleGroup(self.group.head);
+        ctx.consumeAndRedraw();
+    }
+
+    fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+        const self: *const GroupRow = @ptrCast(@alignCast(ptr));
+        const width = ctx.max.width orelse ctx.min.width;
+        const calls = try self.transcript.groupCalls(ctx.arena, self.group);
+        const running = self.look.running;
+        const mark: gutters.Mark = switch (view_tool.groupState(calls)) {
+            .running => .{ .glyph = ui_content.frameAt(running.text, .{ .interval_ms = running.interval_ms }, self.now_ms), .style = running.style },
+            .ok => self.look.done,
+            .failed => self.look.failed,
+        };
+        const row = try nest(ctx.arena, try gutters.gutter(ctx.arena, mark, try view_tool.groupWidget(ctx.arena, calls, self.group.open, theme)), self.depth);
+        const surface = try row.draw(ctx.withConstraints(.{ .width = width, .height = 1 }, .{ .width = width, .height = 1 }));
+        const children = try ctx.arena.dupe(vxfw.SubSurface, &.{.{ .origin = .{ .row = 0, .col = 0 }, .surface = surface }});
+        return .{ .size = surface.size, .widget = self.widget(), .buffer = &.{}, .children = children };
+    }
+};
 
 fn markdownWidget(
     arena: std.mem.Allocator,
@@ -560,8 +653,9 @@ test "tool calls in a row have no blank row between them" {
     var transcript = transcripts.Transcript.init(testing.allocator);
     defer transcript.deinit();
     try transcript.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, "one")) });
-    for (0..2) |_| try transcript.items.append(testing.allocator, .{ .tool = .{
+    for (0..2) |reply| try transcript.items.append(testing.allocator, .{ .tool = .{
         .id = try testing.allocator.dupe(u8, "call"),
+        .reply = @intCast(reply),
         .name = try testing.allocator.dupe(u8, "bash"),
         .state = .ok,
         .call = try .init(testing.allocator, &.{.{ .text = "ls" }}),
