@@ -598,7 +598,7 @@ test "the borders of the prompt show their segments over a line with one cell of
     try draw_state.init(10, 40);
     defer draw_state.deinit();
     const working: protocol.core.Block = try .init(arena, &.{ .{ .text = " " }, .{ .text = "", .style = .{ .spinner = true } }, .{ .text = " Working " } });
-    const hints: protocol.core.Block = try .init(arena, &.{.{ .text = " esc interrupt " }});
+    const hints: protocol.core.Block = try .init(arena, &.{.{ .text = " esc interrupt ", .style = .{ .role = .hint } }});
     const tight: protocol.core.Block = try .init(arena, &.{.{ .text = "[x]" }});
     draw_state.view.borders = .{ try arena.dupe(protocol.core.Block, &.{ working, hints }), try arena.dupe(protocol.core.Block, &.{ .{}, tight }) };
 
@@ -606,6 +606,7 @@ test "the borders of the prompt show their segments over a line with one cell of
     try draw_state.redraw();
     try testing.expectEqualStrings("─   Working ──────────── esc interrupt ─", try draw_state.fixture.row(6, arena));
     try testing.expectEqual(theme.editor_border.fg, draw_state.fixture.style(4, 6).fg);
+    try testing.expectEqual(theme.role(.hint).fg, draw_state.fixture.style(26, 6).fg);
     try testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ try rule(arena, 36), "[x]─" }), try draw_state.fixture.row(8, arena));
 
     _ = draw_state.view.setSpinning(true);

@@ -252,7 +252,7 @@ jig.thinking = "medium"
 jig.prompt = {}
 
 ---@class jig.Attrs How a span looks. A UI gives each role its colors.
----@field role? "normal"|"muted"|"accent"|"added"|"removed"|"warning"|"error"
+---@field role? "normal"|"muted"|"accent"|"added"|"removed"|"warning"|"error"|"hint"
 ---@field bold? boolean
 ---@field italic? boolean
 ---@field spinner? boolean A spinner that the UI animates, in place of the text. `jig.ui.spinner()` makes one.

@@ -80,6 +80,7 @@ pub const default: Theme = .{
         .removed = .{ .fg = color(1) },
         .warning = .{ .fg = color(3) },
         .err = .{ .fg = color(1) },
+        .hint = .{ .fg = color(8) },
     }),
     .user = .{},
     .user_mark = .{ .fg = color(3) },

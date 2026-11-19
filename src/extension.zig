@@ -4840,7 +4840,7 @@ test "Lua code can make the widgets of jig from what jig gives it" {
         \\    working = " " .. jig.ui.spinner() .. " " .. text .. " "
         \\  end
         \\  local mine = {
-        \\    top = { working, { #hints > 0 and " " .. table.concat(hints, " · ") .. " " or "" } },
+        \\    top = { working, { { #hints > 0 and " " .. table.concat(hints, " · ") .. " " or "", { role = "hint" } } } },
         \\    bottom = {},
         \\  }
         \\  assert(same(mine, editor(ctx)), jig.json.encode(mine))

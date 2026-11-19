@@ -11,8 +11,8 @@ pub const Span = struct {
 };
 
 /// What a span is. A UI's theme gives each role its look, so content never
-/// names a color.
-pub const Role = enum { normal, muted, accent, added, removed, warning, err };
+/// names a color. `hint` is a key the user can press and what it does.
+pub const Role = enum { normal, muted, accent, added, removed, warning, err, hint };
 
 /// Styling a tool may set on its own words. The UI owns the colors, the
 /// background, the width, the wrapping and the placement.

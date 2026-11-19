@@ -10,7 +10,7 @@ A segment is a string, or a list of spans. A span is a string, or `{ "text", att
 { "↑12k ", { "95%", { role = "error" } } }
 ```
 
-Roles: `normal`, `muted`, `accent`, `added`, `removed`, `warning`, `error`. The UI picks the colors.
+Roles: `normal`, `muted`, `accent`, `added`, `removed`, `warning`, `error`, and `hint` for a key and the action it runs. The UI picks the colors.
 
 ## The footer
 

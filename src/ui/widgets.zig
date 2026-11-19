@@ -232,7 +232,7 @@ pub fn defaultEditor(arena: Allocator, status: Status) Allocator.Error![2]Row {
         hints.writer.print("{s} {s}", .{ key, action.label }) catch return error.OutOfMemory;
     }
     if (hints.written().len > 0) hints.writer.writeByte(' ') catch return error.OutOfMemory;
-    const top = try arena.dupe(content.Content, &.{ working, try content.text(arena, hints.written()) });
+    const top = try arena.dupe(content.Content, &.{ working, try content.role(arena, hints.written(), .hint) });
     return .{ top, &.{} };
 }
 
@@ -375,6 +375,8 @@ test "the editor of jig shows a spinner and the activity, and the key and the la
     const working = (try defaultEditor(arena_state.allocator(), status))[0][0];
     try testing.expectEqual(@as(usize, 3), working.len);
     try testing.expect(working[1].style.spinner and !working[0].style.spinner);
+    const hints = (try defaultEditor(arena_state.allocator(), status))[0][1];
+    for (hints) |span| try testing.expectEqual(content.Role.hint, span.style.role);
 
     status.activity = .{ .text = "Downloading model catalog", .progress = 45 };
     try expectEditor(&.{ "  Downloading model catalog (45%) ", " alt+x stop · esc interrupt " }, status);
