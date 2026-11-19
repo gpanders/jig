@@ -471,7 +471,7 @@ fn startJob(ctx: tools.Context, arena: std.mem.Allocator, jobs: *Jobs, command: 
         return err;
     };
     return .{
-        .text = try std.fmt.allocPrint(arena, "[started job {d} in the background; read its output with action output and job {d}, end it with action stop]", .{ id, id }),
+        .text = try std.fmt.allocPrint(arena, "[started job {d} in the background; read or stop it with the job tool]", .{id}),
         .job = .{ .id = id, .state = .started },
     };
 }
@@ -572,7 +572,7 @@ fn runCommand(ctx: tools.Context, arena: std.mem.Allocator, command: []const u8,
         const seen = tail.buffer[tail.length -| tools.max_output_bytes..tail.length];
         const id = try ctx.jobs.?.adopt(command, pid, stdout, seen, start, spawned.call);
         handed = true;
-        const status = try std.fmt.allocPrint(arena, "[moved to the background as job {d} after {d:.2}s; read more with action output and job {d}]", .{ id, seconds, id });
+        const status = try std.fmt.allocPrint(arena, "[moved to the background as job {d} after {d:.2}s; read more with the job tool]", .{ id, seconds });
         const held = tools.content.partialEnd(seen);
         const shaped = try shape(arena, seen[0 .. seen.len - held], tail.total - held, "", status);
         return .{ .text = shaped.text, .output = shaped.output, .shown = shaped.shown, .job = .{ .id = id, .state = .started } };
