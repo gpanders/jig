@@ -35,6 +35,7 @@ pub const View = struct {
     },
     builder: transcript_view.Builder,
     cache: transcript_view.Cache,
+    heights: transcript_view.Heights,
     prompt: prompt_view.Prompt,
     spinner: vxfw.Spinner,
     /// A run goes on.
@@ -77,6 +78,7 @@ pub const View = struct {
             .arena = .init(gpa),
             .builder = .{ .transcript = undefined, .arena = gpa },
             .cache = .init(gpa),
+            .heights = .init(gpa),
             .prompt = .{ .editor = undefined, .rows = 1 },
             .spinner = .{ .io = io },
         };
@@ -84,6 +86,7 @@ pub const View = struct {
 
     pub fn deinit(self: *View) void {
         self.cache.deinit();
+        self.heights.deinit();
         self.arena.deinit();
     }
 
@@ -262,6 +265,8 @@ pub const View = struct {
         const view = &self.bars.scroll_view;
         view.item_count = count;
         view.children = self.builder.source();
+        // Text starts after the gutter and ends before the scrollbar.
+        self.bars.estimated_content_height = try self.heights.total(transcript, win.width -| (gutters.width + 1));
         if (self.follow) {
             view.scroll = .{ .top = count -| 1, .pending_lines = follow_rows };
         }
@@ -955,6 +960,29 @@ test "a scrollbar at the right shows where the view is once the transcript is ta
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "\u{25cf} one"));
     try testing.expectEqualStrings(thumb, draw_state.fixture.win.readCell(19, 0).?.char.grapheme);
     try testing.expect(!std.mem.eql(u8, thumb, draw_state.fixture.win.readCell(19, rows - 1).?.char.grapheme));
+}
+
+fn thumbRows(draw_state: *Draw) usize {
+    var rows: usize = 0;
+    for (0..draw_state.view.viewport) |row| {
+        if (std.mem.eql(u8, scrollbar_thumb, draw_state.fixture.win.readCell(19, @intCast(row)).?.char.grapheme)) rows += 1;
+    }
+    return rows;
+}
+
+test "the thumb of the scrollbar keeps its height over items of different heights" {
+    var draw_state: Draw = undefined;
+    try draw_state.init(30, 20);
+    defer draw_state.deinit();
+    for (0..20) |_| draw_state.assistant("a\nb\nc\nd\ne\nf");
+    for (0..20) |_| draw_state.assistant("x");
+    try draw_state.redraw();
+    const bottom = thumbRows(&draw_state);
+
+    draw_state.view.scrollUp(1000);
+    try draw_state.redraw();
+    try testing.expect(bottom > 0);
+    try testing.expectEqual(bottom, thumbRows(&draw_state));
 }
 
 test "a drag over the transcript selects its text in reverse and copies it on release" {

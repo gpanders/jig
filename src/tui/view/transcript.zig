@@ -185,6 +185,76 @@ pub const Cache = struct {
     }
 };
 
+/// An estimate of the rows of the whole transcript, for the size of the
+/// scrollbar's thumb. It changes only when the items or the width change,
+/// so the thumb keeps its size while the view scrolls.
+pub const Heights = struct {
+    gpa: std.mem.Allocator,
+    items: std.ArrayList(Estimate) = .empty,
+
+    const Estimate = struct {
+        width: u16,
+        open: bool,
+        bytes: usize,
+        rows: u32,
+    };
+
+    pub fn init(gpa: std.mem.Allocator) Heights {
+        return .{ .gpa = gpa };
+    }
+
+    pub fn deinit(self: *Heights) void {
+        self.items.deinit(self.gpa);
+    }
+
+    /// The rows of the items at a text width of `width`.
+    pub fn total(self: *Heights, transcript: *const transcripts.Transcript, width: u16) std.mem.Allocator.Error!u32 {
+        const items = transcript.items.items;
+        if (self.items.items.len > items.len) self.items.shrinkRetainingCapacity(items.len);
+        try self.items.ensureTotalCapacity(self.gpa, items.len);
+        var sum: u32 = 0;
+        for (items, 0..) |item, index| {
+            const text, const open = shown(item);
+            if (index == self.items.items.len) {
+                self.items.appendAssumeCapacity(.{ .width = width, .open = open, .bytes = text.len, .rows = estimate(item, width) });
+            } else {
+                const known = &self.items.items[index];
+                if (known.width != width or known.open != open or known.bytes != text.len) {
+                    known.* = .{ .width = width, .open = open, .bytes = text.len, .rows = estimate(item, width) };
+                }
+            }
+            sum +|= self.items.items[index].rows;
+        }
+        return sum;
+    }
+
+    /// The text that an item shows, and whether it is open.
+    fn shown(item: transcripts.Transcript.Item) struct { []const u8, bool } {
+        return switch (item) {
+            .user => |text| .{ text, true },
+            .assistant => |text| .{ text.items, true },
+            .thinking => |thinking| .{ thinking.text.items, thinking.open },
+            .notice => |notice| .{ notice.text, true },
+            .event => |event| .{ event.text, true },
+            .tool => |tool| .{ tool.expanded.text, tool.open },
+        };
+    }
+
+    /// One row apart from the item above, then the item's lines, as if
+    /// each wraps at `width`.
+    fn estimate(item: transcripts.Transcript.Item, width: u16) u32 {
+        const text, const open = shown(item);
+        const lines: u32 = @intCast(std.mem.count(u8, text, "\n") + 1 + text.len / @max(width, 1));
+        const rows: u32 = switch (item) {
+            .thinking => if (open) lines else 1,
+            .notice => 1,
+            .tool => if (open) 1 + lines else 1,
+            else => lines,
+        };
+        return 1 + rows;
+    }
+};
+
 /// One item, with the blank row that separates it from the item above. It holds
 /// its place in the transcript, not a copy, so a click can change the item.
 const Item = struct {
