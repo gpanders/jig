@@ -86,7 +86,7 @@ jig.providers["my-gateway"] = {
 - `chat_completions = { include_usage = true }` asks the server for usage in the stream.
 - `responses = { store = true }` lets the server keep replies, so jig sends only what came after the last one. The server still bills the whole input.
 - These go on a provider or a model, and the model's win.
-- `images = true` on a model says that it sees images, such as a screenshot that `read` gives. Models of `anthropic_messages` and `openai_responses` see them unless `images = false`, and models of `chat_completions` only with `images = true`. A model that does not see them reads a note in their place.
+- `images = false` on a model says that it does not see images, such as a screenshot that `read` gives, so it reads a note in their place. A model that is sent an image it cannot see fails the request.
 
 After HTTP 429 with a `Retry-After` of at most 30 seconds, jig waits and tries once more.
 

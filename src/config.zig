@@ -45,8 +45,8 @@ pub const Model = struct {
     cost: ?models.Cost = null,
     /// Came from a catalog.
     remote: bool = false,
-    /// Whether the model sees images. Null for what its shape can take.
-    images: ?bool = null,
+    /// Whether the model sees images in tool results.
+    images: bool = true,
 };
 
 /// A provider as it is given.

@@ -88,7 +88,7 @@ pub fn dupeImages(gpa: std.mem.Allocator, images: []const tools.Image) std.mem.A
 
 /// Whether `model` gets the images of `result`.
 pub fn sendsImages(result: ToolResult, model: *const models.Entry) bool {
-    return result.images.len > 0 and model.seesImages();
+    return result.images.len > 0 and model.images;
 }
 
 /// Something that happened that the model should hear, from a tool, an

@@ -323,7 +323,7 @@ const test_model: models.Entry = .{
     .max_output = 4096,
 };
 
-test "the images of tool results follow the last of them in a user message for a model that sees them, and a note stands for them otherwise" {
+test "the images of tool results follow the last of them in a user message, and a note stands for them for a model that does not see images" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -335,11 +335,11 @@ test "the images of tool results follow the last of them in a user message for a
         .{ .tool_result = .{ .call_id = "call_1", .text = "a.png: image/png, 3 bytes", .images = &images } },
         .{ .tool_result = .{ .call_id = "call_2", .text = "b.txt" } },
     };
-    var seeing = test_model;
-    seeing.images = true;
+    var blind = test_model;
+    blind.images = false;
 
     var body: std.Io.Writer.Allocating = .init(arena);
-    try writeBody(&body.writer, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &seeing });
+    try writeBody(&body.writer, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
     const sent = (try std.json.parseFromSliceLeaky(std.json.Value, arena, body.written(), .{})).object.get("messages").?.array.items;
     try testing.expectEqual(@as(usize, 6), sent.len);
     try http.expectJson("{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"a.png: image/png, 3 bytes\"}", sent[3]);
@@ -351,7 +351,7 @@ test "the images of tool results follow the last of them in a user message for a
     );
 
     var plain: std.Io.Writer.Allocating = .init(arena);
-    try writeBody(&plain.writer, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
+    try writeBody(&plain.writer, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &blind });
     const unseen = (try std.json.parseFromSliceLeaky(std.json.Value, arena, plain.written(), .{})).object.get("messages").?.array.items;
     try testing.expectEqual(@as(usize, 5), unseen.len);
     try testing.expectEqualStrings("a.png: image/png, 3 bytes\n" ++ provider.image_left_out, unseen[3].object.get("content").?.string);

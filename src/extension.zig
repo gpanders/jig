@@ -739,7 +739,7 @@ pub const Host = struct {
             max_output: u32 = (config.Model{ .name = "", .id = "" }).max_output,
             compaction: models.CompactionLimits = .{},
             cost: ?models.Cost = null,
-            images: ?bool = null,
+            images: bool = true,
         };
         if (c.lua_type(state, table) != c.LUA_TTABLE) lua.raise(state, "{s} must be a table of models by name", .{table_who});
         var list: std.ArrayList(config.Model) = .empty;
