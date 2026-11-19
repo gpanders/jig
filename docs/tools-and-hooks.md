@@ -91,7 +91,7 @@ When a file that the model read changes or goes away, the next call result ends 
 
 ## Say what the agent does
 
-`ctx.activity("Reading the tests")` shows the text in place of "Working" until the run ends. It does nothing in a subagent.
+`ctx.activity("Reading the tests")` shows the text in place of "Working" until the run ends, also in the program status of the terminal. It does nothing in a subagent.
 
 ## Replace a built-in tool
 

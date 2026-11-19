@@ -359,6 +359,8 @@ test "every message is one line and reads back as the same message" {
         .{ .actions = &.{ .{ .name = "bash.stop", .label = "stop" }, .{ .name = "interrupt", .label = "interrupt" } } },
         .{ .actions = &.{} },
         .{ .widget = .{ .name = "footer", .rows = &.{ &.{ block, .{} }, &.{} } } },
+        .{ .activity = .{ .text = tricky, .progress = 45 } },
+        .{ .activity = null },
         .{ .overlay_open = .{ .id = 4, .place = .top, .width = .{ .cells = 40 }, .height = .{ .percent = 50 }, .nodes = &.{
             .{ .kind = .box, .children = 1, .title = "Model" },
             .{ .kind = .column, .children = 3 },

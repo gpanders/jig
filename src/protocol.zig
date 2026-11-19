@@ -41,6 +41,13 @@ pub const core = struct {
         context_window: u32,
     };
 
+    /// What the core does now, such as "Working" during a run.
+    pub const Activity = struct {
+        text: []const u8,
+        /// In percent, when it is known.
+        progress: ?u8 = null,
+    };
+
     /// What one named element of a UI shows: rows, and in each row the
     /// segments that the UI lays out across it.
     pub const Widget = struct {
@@ -341,6 +348,9 @@ pub const core = struct {
         /// A widget has new content, which takes the place of what it showed.
         /// A UI ignores a widget whose name it does not know.
         widget: Widget,
+        /// What the core does now, or null when it is idle. Sent when it
+        /// changes and after the response to `attach`.
+        activity: ?Activity,
         /// The first queued prompt started running.
         prompt_start,
         /// An interrupt took the first `count` queued prompts off the queue. `text`
@@ -393,6 +403,7 @@ pub const core = struct {
                     gpa.free(list);
                 },
                 .widget => |widget| widget.deinit(gpa),
+                .activity => |activity| if (activity) |shown| gpa.free(shown.text),
                 .overlay_open, .overlay_update => |overlay| overlay.deinit(gpa),
                 .overlay_close => {},
                 .bindings => |bindings| {

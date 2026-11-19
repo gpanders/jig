@@ -225,6 +225,8 @@ pub const Tui = struct {
     unseen: bool = false,
     /// The first line of the error that ended the last run.
     failure: ?[]u8 = null,
+    /// What the core does now.
+    activity: ?protocol.core.Activity = null,
     /// The last report to the terminal, and the buffer of its message.
     reported: ?ProgramStatus = null,
     reported_msg: [256]u8 = undefined,
@@ -331,6 +333,7 @@ pub const Tui = struct {
         };
         self.ctx.cmds.deinit(self.gpa);
         if (self.failure) |text| self.gpa.free(text);
+        if (self.activity) |activity| self.gpa.free(activity.text);
         self.paste.deinit();
         self.preview.deinit();
         self.view.deinit();
@@ -472,11 +475,23 @@ pub const Tui = struct {
         if (self.view.working) {
             // A dialog during a run is a question from the agent or a hook.
             if (!self.overlays.isEmpty()) return .{ .state = .blocked, .kind = .question, .app = app_name };
-            return .{ .state = .working, .app = app_name };
+            return self.working();
         }
         if (self.failure) |text| return .{ .state = .@"error", .msg = text, .app = app_name };
         if (self.unseen) return .{ .state = .done, .app = app_name };
+        if (self.activity != null) return self.working();
         return .{ .state = .idle, .app = app_name };
+    }
+
+    fn working(self: *const Tui) ProgramStatus {
+        const activity = self.activity orelse return .{ .state = .working, .app = app_name };
+        return .{ .state = .working, .msg = activity.text, .progress = activity.progress, .app = app_name };
+    }
+
+    /// Takes ownership of `activity`.
+    fn setActivity(self: *Tui, activity: ?protocol.core.Activity) void {
+        if (self.activity) |old| self.gpa.free(old.text);
+        self.activity = activity;
     }
 
     const app_name = "jig";
@@ -505,7 +520,7 @@ pub const Tui = struct {
     }
 
     fn sameStatus(a: ProgramStatus, b: ProgramStatus) bool {
-        return a.state == b.state and a.kind == b.kind and
+        return a.state == b.state and a.kind == b.kind and a.progress == b.progress and
             std.mem.eql(u8, a.msg orelse "", b.msg orelse "");
     }
 
@@ -630,6 +645,7 @@ pub const Tui = struct {
                 // The footer tells what the session used.
                 .usage => {},
                 .widget => |widget| try self.setWidget(widget),
+                .activity => |activity| self.setActivity(activity),
                 .overlay_open => try self.overlays.show(update),
                 .overlay_update => try self.overlays.update(update),
                 .overlay_close => |id| self.overlays.close(id),
@@ -754,6 +770,7 @@ pub const Tui = struct {
         self.attached = false;
         self.overlays.clear();
         self.view.working = false;
+        self.setActivity(null);
         _ = self.view.setSpinning(false);
 
         var waiting: std.ArrayList(u8) = .empty;
@@ -2564,6 +2581,9 @@ test "the TUI tells the terminal whether it works, waits for an answer, failed o
 
     try harness.apply(.agent_start);
     try testing.expectEqual(ProgramStatus.State.working, tui.programStatus().state);
+    try harness.apply(.{ .activity = .{ .text = try testing.allocator.dupe(u8, "Reading tests"), .progress = 40 } });
+    try testing.expect(Tui.sameStatus(tui.programStatus(), .{ .state = .working, .msg = "Reading tests", .progress = 40 }));
+    try harness.apply(.{ .activity = null });
     try harness.apply(try overlayOpen(5, &.{ .{ .kind = .box, .children = 1 }, .{ .kind = .text } }));
     try testing.expect(Tui.sameStatus(tui.programStatus(), .{ .state = .blocked, .kind = .question }));
     try harness.apply(.{ .overlay_close = 5 });

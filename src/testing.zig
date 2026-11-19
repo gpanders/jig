@@ -162,10 +162,10 @@ pub fn isWidgetless(message: protocol.core.Message) bool {
 }
 
 /// True for what the core tells a UI about the state of the UI: the
-/// widgets, the bindings and the actions that can run now.
+/// widgets, the activity, the bindings and the actions that can run now.
 pub fn isState(message: protocol.core.Message) bool {
     return switch (message) {
-        .widget, .bindings, .actions => true,
+        .widget, .bindings, .actions, .activity => true,
         else => false,
     };
 }

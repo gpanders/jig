@@ -1877,6 +1877,7 @@ const Owner = struct {
                 defer agent.status_lock.unlock(agent.io);
                 agent.activity = self.display.shown;
             }
+            self.sendActivity();
             agent.repaint();
         }
         if (self.timer) |*timer| timer.cancel(agent.io);
@@ -1890,9 +1891,17 @@ const Owner = struct {
                 defer agent.status_lock.unlock(agent.io);
                 agent.activity = wanted;
             }
+            self.sendActivity();
             agent.repaint();
             return;
         };
+    }
+
+    /// Tells the UI the activity that shows.
+    fn sendActivity(self: *Owner) void {
+        const shown = self.display.shown orelse return self.send(.{ .activity = null });
+        const text = self.agent.gpa.dupe(u8, shown.text) catch return;
+        self.send(.{ .activity = .{ .text = text, .progress = shown.progress } });
     }
 
     fn tickAfter(agent: *Agent, delay_ms: i64) void {
@@ -2392,6 +2401,7 @@ const Owner = struct {
         for (self.kept) |kept| if (kept) |widget| {
             if (widget.dupe(self.agent.gpa)) |copy| self.send(.{ .widget = copy }) else |_| {}
         };
+        if (self.display.shown != null) self.sendActivity();
         return true;
     }
 
@@ -2883,6 +2893,25 @@ fn expectWidget(log: *EventLog, name: []const u8, text: []const u8) !void {
             std.debug.print("the last {s}: {s}\n", .{ name, if (last) |widget| widget.rows[0][0].text else "none" });
             return error.Timeout;
         };
+    }
+}
+
+/// Waits until the last activity that `log` got has `text`, or is null
+/// when `text` is.
+fn expectActivity(log: *EventLog, text: ?[]const u8) !void {
+    while (true) {
+        log.collect();
+        var last: ??protocol.core.Activity = null;
+        for (log.events.items) |event| switch (event) {
+            .activity => |activity| last = activity,
+            else => {},
+        };
+        if (last) |activity| {
+            const got: ?[]const u8 = if (activity) |shown| shown.text else null;
+            if (got == null and text == null) return;
+            if (got != null and text != null and std.mem.eql(u8, got.?, text.?)) return;
+        }
+        log.waitFor(.activity, log.count(.activity) + 1) catch return error.Timeout;
     }
 }
 
@@ -5713,7 +5742,7 @@ const Stating = struct {
     }
 };
 
-test "a tool sets the activity text of the run, which the next run does not keep" {
+test "a tool sets the activity text of the run, which the next run does not keep, and a UI hears it, also one that attaches" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var stating: Stating = .{};
@@ -5736,12 +5765,24 @@ test "a tool sets the activity text of the run, which the next run does not keep
     try harness.submit("go");
     try stating.entered.waitTimeout(testing.io, within);
     try expectWidget(&harness.log, widgets.editor, "Reading tests");
+    try expectActivity(&harness.log, "Reading tests");
     stating.go.set(testing.io);
     try expectWidget(&harness.log, widgets.editor, "idle");
+    try expectActivity(&harness.log, null);
 
     try harness.submit("again");
     try expectWidget(&harness.log, widgets.editor, "Working");
+
+    try harness.send(.{ .detach = harness.log.sink() });
+    try harness.log.waitFor(.response, harness.log.count(.response) + 1);
+    var next: EventLog = .{ .skip = helpers.isWidgetless };
+    defer next.deinit();
+    try harness.send(.{ .attach = .{ .sink = next.sink() } });
+    try next.waitFor(.response, 1);
+    try expectActivity(&next, "Working");
     try testing.expect(harness.agent.trigger("interrupt"));
+    try harness.send(.{ .detach = next.sink() });
+    try next.waitFor(.response, 2);
 }
 
 test "prompts submitted during a call join the next request of the same run, in order" {

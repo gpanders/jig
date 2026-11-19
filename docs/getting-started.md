@@ -54,7 +54,7 @@ Sessions are kept in `~/.local/state/jig/sessions`. If jig stops in the middle o
 
 A click on a tool call or a thinking block opens or closes it. The mouse pointer is a hand on its first row. A drag over the transcript selects text and copies it to the clipboard when you let go, without the marks and gutters beside it. A wrapped line copies as one line. The selection stays with its text when you scroll with the wheel, so you can scroll while you drag to select more than one screen.
 
-A terminal that knows the [program status protocol](https://www.superlogical.com/rex/docs/build/program-status) (OSC 7501) can show what jig does: working, waiting for an answer in a dialog, failed with an error, or done while the terminal was in the background.
+A terminal that knows the [program status protocol](https://www.superlogical.com/rex/docs/build/program-status) (OSC 7501) can show what jig does: working, with the activity and its progress, waiting for an answer in a dialog, failed with an error, or done while the terminal was in the background.
 
 With `--no-session`, a restart loses the conversation. When the core stops by itself, jig starts a new one that goes on from the session file.
 
