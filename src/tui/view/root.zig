@@ -426,6 +426,8 @@ pub const View = struct {
         self.builder.arena = arena;
         self.builder.cache = &self.cache;
         self.builder.look = &self.look;
+        const places = try transcript.places(arena);
+        self.builder.places = places;
         self.prompt.cursor = self.look.cursor;
         self.builder.now_ms = @intCast(@divTrunc(std.Io.Clock.real.now(self.io).nanoseconds, std.time.ns_per_ms));
         const count: u32 = @intCast(self.builder.transcript.items.items.len);
@@ -433,7 +435,7 @@ pub const View = struct {
         view.item_count = count;
         view.children = self.builder.source();
         // Text starts after the gutter and ends before the scrollbar.
-        self.bars.estimated_content_height = try self.heights.total(transcript, win.width -| (gutters.width + 1));
+        self.bars.estimated_content_height = try self.heights.total(transcript, places, win.width -| (gutters.width + 1));
         if (self.follow) {
             view.scroll = .{ .top = count -| 1, .pending_lines = follow_rows };
         }

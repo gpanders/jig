@@ -28,6 +28,8 @@ pub const Builder = struct {
     /// The time of the frame, in Unix milliseconds, for running calls.
     now_ms: i64 = 0,
     look: *const Look = &Look.default,
+    /// Where each item shows. An item past the end has the default place.
+    places: []const transcripts.Place = &.{},
 
     pub fn source(self: *const Builder) vxfw.ScrollView.Source {
         return .{ .builder = .{ .userdata = self, .buildFn = build } };
@@ -42,7 +44,7 @@ pub const Builder = struct {
         const items = self.transcript.items.items;
         // Tool calls in a row stay together.
         const both_tools = index > 0 and items[index] == .tool and items[index - 1] == .tool;
-        const place = self.transcript.placeAt(index);
+        const place: transcripts.Place = if (index < self.places.len) self.places[index] else .{};
         item.* = .{
             .transcript = self.transcript,
             .index = index,
@@ -232,8 +234,9 @@ pub const Heights = struct {
         self.items.deinit(self.gpa);
     }
 
-    /// The rows of the items at a text width of `width`.
-    pub fn total(self: *Heights, transcript: *const transcripts.Transcript, width: u16) std.mem.Allocator.Error!u32 {
+    /// The rows of the items at a text width of `width`, with `places` the
+    /// place of each item.
+    pub fn total(self: *Heights, transcript: *const transcripts.Transcript, places: []const transcripts.Place, width: u16) std.mem.Allocator.Error!u32 {
         const items = transcript.items.items;
         if (self.items.items.len > items.len) self.items.shrinkRetainingCapacity(items.len);
         try self.items.ensureTotalCapacity(self.gpa, items.len);
@@ -248,7 +251,7 @@ pub const Heights = struct {
                     known.* = .{ .width = width, .open = open, .bytes = text.len, .rows = estimate(item, width) };
                 }
             }
-            const place = transcript.placeAt(index);
+            const place = places[index];
             const head = if (place.group) |group| group.head == index else false;
             if (place.hidden) continue;
             // A group adds its row above the call that starts it.
