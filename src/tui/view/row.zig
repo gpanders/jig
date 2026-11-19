@@ -91,6 +91,13 @@ fn draw(ctx: vxfw.DrawContext, text: []const vaxis.Segment, width: u16) std.mem.
     return rich.widget().draw(ctx.withConstraints(.{ .width = width, .height = 1 }, .{ .width = width, .height = 1 }));
 }
 
+fn blank(arena: std.mem.Allocator, width: usize) std.mem.Allocator.Error![]const u8 {
+    if (width <= spaces.len) return spaces[0..width];
+    const room = try arena.alloc(u8, width);
+    @memset(room, ' ');
+    return room;
+}
+
 fn pieceOf(ctx: vxfw.DrawContext, theme: *const Theme, block: Block, now_ms: i64, base: vaxis.Style) std.mem.Allocator.Error!Piece {
     // A spinner can take two segments: its frame, and the room it pads.
     var text: std.ArrayList(vaxis.Segment) = try .initCapacity(ctx.arena, 2 * block.runs.len);
@@ -106,7 +113,7 @@ fn pieceOf(ctx: vxfw.DrawContext, theme: *const Theme, block: Block, now_ms: i64
             while (each.next()) |one| widest = @max(widest, ctx.stringWidth(one));
             text.appendAssumeCapacity(.{ .text = shown, .style = merge(style, theme.spinner) });
             const pad = widest - ctx.stringWidth(shown);
-            if (pad > 0) text.appendAssumeCapacity(.{ .text = spaces[0..@min(pad, spaces.len)], .style = style });
+            if (pad > 0) text.appendAssumeCapacity(.{ .text = try blank(ctx.arena, pad), .style = style });
             width += widest;
             continue;
         }
@@ -145,4 +152,20 @@ test "a spinner span shows the frame of the time in the spinner style of the the
     const later = (try row(ctx, owner, &theme, 20, &.{working}, .{ .now_ms = 1_100 })).children[0].surface;
     try testing.expectEqualStrings("y", later.readCell(0, 0).char.grapheme);
     try testing.expectEqualStrings("W", later.readCell(3, 0).char.grapheme);
+}
+
+test "a spinner whose frames differ widely in width keeps the text after it in place" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+    const theme = @import("theme.zig").default;
+    const working: Block = try .init(arena, &.{ content.spinner("x\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy", 100), .{ .text = " Working" } });
+    const ctx: vxfw.DrawContext = .{ .arena = arena, .min = .{}, .max = .{ .width = 60, .height = 1 }, .cell_size = .{} };
+    const owner: vxfw.Widget = .{ .userdata = undefined, .drawFn = undefined };
+
+    const surface = try row(ctx, owner, &theme, 60, &.{working}, .{ .now_ms = 1_000 });
+    const drawn = surface.children[0].surface;
+    try testing.expectEqualStrings("x", drawn.readCell(0, 0).char.grapheme);
+    try testing.expectEqualStrings("W", drawn.readCell(31, 0).char.grapheme);
 }
