@@ -159,7 +159,7 @@ fn readSpan(value: std.json.Value) error{OutOfMemory}!?content.Span {
                         else => return null,
                     };
                     if (!(seconds >= 0.05 and seconds <= 60)) return null;
-                    span.style.spinner = .{ .interval_ms = @intFromFloat(seconds * std.time.ms_per_s) };
+                    span.style.spinner = .{ .interval_ms = @intFromFloat(@round(seconds * std.time.ms_per_s)) };
                 } else return null;
             }
             return span;
@@ -290,6 +290,18 @@ test "a mark reads from a string or a span as Lua writes it, and options left ou
     try testing.expectEqualStrings("a\nb", look.running.text);
     try testing.expectEqual(@as(u16, 200), look.running.interval_ms);
     try testing.expectEqual(vaxis.Cell.CursorShape.block, look.cursor);
+}
+
+test "the interval of a spinner reads back as the milliseconds it was written from" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var problem: []const u8 = "";
+    var options: Options = .{};
+    options.marks.running.span.style.spinner = .{ .interval_ms = 1001 };
+    const written = try std.json.Stringify.valueAlloc(arena, options, .{});
+    const back = try read(arena, written, &problem);
+    try testing.expectEqual(@as(u16, 1001), back.marks.running.span.style.spinner.?.interval_ms);
 }
 
 test "an option of the wrong kind or a mark that is not one cell wide names the option" {
