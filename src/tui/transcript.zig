@@ -36,6 +36,11 @@ pub const Transcript = struct {
     expanded_all: bool = false,
     /// Whether a new thinking block starts shown in full or as one short label.
     show_thinking: bool = true,
+    /// Whether the agent runs, so the text at the end may still grow.
+    running: bool = false,
+    /// Events and notices that came while the text at the end grew. They
+    /// show when the next item starts or the run ends, so a reply is not cut.
+    held: std.ArrayList(Item) = .empty,
 
     pub fn init(gpa: std.mem.Allocator) Transcript {
         return .{ .gpa = gpa };
@@ -44,26 +49,52 @@ pub const Transcript = struct {
     pub fn deinit(self: *Transcript) void {
         for (self.items.items) |item| item.deinit(self.gpa);
         self.items.deinit(self.gpa);
+        for (self.held.items) |item| item.deinit(self.gpa);
+        self.held.deinit(self.gpa);
     }
 
     /// Removes every item.
     pub fn clear(self: *Transcript) void {
         for (self.items.items) |item| item.deinit(self.gpa);
         self.items.clearRetainingCapacity();
+        for (self.held.items) |item| item.deinit(self.gpa);
+        self.held.clearRetainingCapacity();
+        self.running = false;
+    }
+
+    /// Shows the events and notices held back by text that grew.
+    pub fn release(self: *Transcript) void {
+        defer self.held.clearRetainingCapacity();
+        self.items.appendSlice(self.gpa, self.held.items) catch {
+            for (self.held.items) |item| item.deinit(self.gpa);
+        };
+    }
+
+    /// Adds an event or a notice, after the text at the end when it grows.
+    fn addAside(self: *Transcript, item: Item) void {
+        const items = self.items.items;
+        const growing = self.running and items.len > 0 and switch (items[items.len - 1]) {
+            .assistant, .thinking => true,
+            else => false,
+        };
+        (if (growing) &self.held else &self.items).append(self.gpa, item) catch item.deinit(self.gpa);
     }
 
     pub fn apply(self: *Transcript, event: protocol.core.Message) void {
         switch (event) {
             .text_delta => |text| self.appendText(.assistant, text),
             .thinking_delta => |text| self.appendThinking(text),
-            .tool_call => |call| self.items.insert(self.gpa, self.placeOf(call.parent), .{ .tool = .{
-                .id = call.id,
-                .parent = call.parent,
-                .name = call.name,
-                .call = call.summary,
-                .call_expanded = call.expanded,
-                .open = self.expanded_all,
-            } }) catch event.deinit(self.gpa),
+            .tool_call => |call| {
+                self.release();
+                self.items.insert(self.gpa, self.placeOf(call.parent), .{ .tool = .{
+                    .id = call.id,
+                    .parent = call.parent,
+                    .name = call.name,
+                    .call = call.summary,
+                    .call_expanded = call.expanded,
+                    .open = self.expanded_all,
+                } }) catch event.deinit(self.gpa);
+            },
             .tool_start => |start| {
                 const tool = self.findToolResult(start.call_id) orelse return event.deinit(self.gpa);
                 self.gpa.free(start.call_id);
@@ -82,11 +113,14 @@ pub const Transcript = struct {
                 tool.summary = result.summary;
                 tool.expanded = result.expanded;
             },
-            .event => |happened| self.items.append(self.gpa, .{ .event = .{ .source = happened.source, .text = happened.text } }) catch event.deinit(self.gpa),
-            .notice => |notice| {
-                self.items.append(self.gpa, .{ .notice = notice }) catch self.gpa.free(notice.text);
+            .event => |happened| self.addAside(.{ .event = .{ .source = happened.source, .text = happened.text } }),
+            .notice => |notice| self.addAside(.{ .notice = notice }),
+            .agent_start => self.running = true,
+            .agent_end => {
+                self.running = false;
+                self.release();
             },
-            .response, .selection, .models, .usage, .widget, .bindings, .actions, .overlay_open, .overlay_update, .overlay_close, .replay_start, .replay_end, .user_message, .queued_prompt, .prompt_start, .prompts_returned, .agent_start, .agent_end => event.deinit(self.gpa),
+            .response, .selection, .models, .usage, .widget, .bindings, .actions, .overlay_open, .overlay_update, .overlay_close, .replay_start, .replay_end, .user_message, .queued_prompt, .prompt_start, .prompts_returned => event.deinit(self.gpa),
         }
     }
 
@@ -115,6 +149,7 @@ pub const Transcript = struct {
         defer self.gpa.free(text);
         const items = self.items.items;
         if (items.len == 0 or std.meta.activeTag(items[items.len - 1]) != tag) {
+            self.release();
             self.items.append(self.gpa, @unionInit(Item, @tagName(tag), .empty)) catch return;
         }
         const last = &self.items.items[self.items.items.len - 1];
@@ -125,6 +160,7 @@ pub const Transcript = struct {
         defer self.gpa.free(text);
         const items = self.items.items;
         if (items.len == 0 or items[items.len - 1] != .thinking) {
+            self.release();
             self.items.append(self.gpa, .{ .thinking = .{ .open = self.show_thinking } }) catch return;
         }
         const last = &self.items.items[self.items.items.len - 1];
@@ -365,6 +401,25 @@ test "an event is an item of its own, with where it came from" {
     try testing.expectEqual(2, transcript.items.items.len);
     try testing.expectEqualStrings("bash", transcript.items.items[1].event.source);
     try testing.expectEqualStrings("job 1 ended", transcript.items.items[1].event.text);
+}
+
+test "an event or a notice during a reply shows after it, so the reply stays whole" {
+    const gpa = testing.allocator;
+    var transcript = Transcript.init(gpa);
+    defer transcript.deinit();
+
+    transcript.apply(.agent_start);
+    transcript.apply(.{ .text_delta = try gpa.dupe(u8, "- one\n") });
+    transcript.apply(.{ .event = .{ .source = try gpa.dupe(u8, "bash"), .text = try gpa.dupe(u8, "job 1 ended") } });
+    transcript.apply(.{ .notice = .{ .kind = .info, .text = try gpa.dupe(u8, "retrying") } });
+    transcript.apply(.{ .text_delta = try gpa.dupe(u8, "- two") });
+    try testing.expectEqual(1, transcript.items.items.len);
+    try testing.expectEqualStrings("- one\n- two", transcript.items.items[0].assistant.items);
+
+    transcript.apply(.agent_end);
+    try testing.expectEqual(3, transcript.items.items.len);
+    try testing.expectEqualStrings("job 1 ended", transcript.items.items[1].event.text);
+    try testing.expectEqualStrings("retrying", transcript.items.items[2].notice.text);
 }
 
 test "a failed result marks the tool failed and notices are kept" {

@@ -567,17 +567,20 @@ pub const Tui = struct {
                 // The core reports when it picks work up and when it runs out, so
                 // the spinner follows the run and not the submit.
                 .agent_start => {
+                    self.transcript.apply(update);
                     self.view.working = true;
                     self.unseen = false;
                     if (self.failure) |text| self.gpa.free(text);
                     self.failure = null;
                 },
                 .agent_end => {
+                    self.transcript.apply(update);
                     self.view.working = false;
                     self.unseen = !self.focused and self.failure == null;
                 },
                 .prompt_start => {
                     const prompt = self.queued.orderedRemove(0);
+                    self.transcript.release();
                     self.transcript.items.append(self.gpa, .{ .user = prompt }) catch |err| {
                         self.gpa.free(prompt);
                         return err;
@@ -617,9 +620,12 @@ pub const Tui = struct {
                     self.gpa.free(prompt);
                     return err;
                 },
-                .user_message => |prompt| self.transcript.items.append(self.gpa, .{ .user = prompt }) catch |err| {
-                    self.gpa.free(prompt);
-                    return err;
+                .user_message => |prompt| {
+                    self.transcript.release();
+                    self.transcript.items.append(self.gpa, .{ .user = prompt }) catch |err| {
+                        self.gpa.free(prompt);
+                        return err;
+                    };
                 },
                 // The footer tells what the session used.
                 .usage => {},
