@@ -1920,7 +1920,7 @@ fn pushSpan(state: State, span: tools.content.Span) void {
     c.lua_rawseti(state, -2, 1);
     c.lua_createtable(state, 0, 3);
     if (span.style.role != .normal) setString(state, "role", roleName(span.style.role));
-    inline for (.{ "bold", "italic", "spinner" }) |name| if (@field(span.style, name)) {
+    inline for (.{ "bold", "italic", "spinner", "gutter" }) |name| if (@field(span.style, name)) {
         c.lua_pushboolean(state, 1);
         c.lua_setfield(state, -2, name);
     };
@@ -2669,6 +2669,8 @@ const WidgetRun = struct {
                 style.italic = c.lua_toboolean(state, -1) != 0;
             } else if (std.mem.eql(u8, key, "spinner")) {
                 style.spinner = c.lua_toboolean(state, -1) != 0;
+            } else if (std.mem.eql(u8, key, "gutter")) {
+                style.gutter = c.lua_toboolean(state, -1) != 0;
             } else {
                 lua.raise(state, "{s}: a span in segment {d} of {s} has an unknown attribute {s}", .{ who, segment, place, key });
             }

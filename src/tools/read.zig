@@ -441,7 +441,7 @@ pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.
     for (details.first..details.last + 1) |number| {
         const start = at + std.fmt.count("{d}│ ", .{number});
         const end = if (std.mem.indexOfScalarPos(u8, output.text, start, '\n')) |newline| newline + 1 else output.text.len;
-        spans.appendAssumeCapacity(.{ .text = try std.fmt.allocPrint(arena, "{d: >[1]}│ ", .{ number, width }), .style = .{ .role = .muted } });
+        spans.appendAssumeCapacity(.{ .text = try std.fmt.allocPrint(arena, "{d: >[1]}│ ", .{ number, width }), .style = .{ .role = .muted, .gutter = true } });
         spans.appendAssumeCapacity(.{ .text = output.text[start..end] });
         at = end;
     }

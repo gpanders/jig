@@ -12,6 +12,8 @@ A segment is a string, or a list of spans. A span is a string, or `{ "text", att
 
 Roles: `normal`, `muted`, `accent`, `added`, `removed`, `warning`, `error`, and `hint` for a key and the action it runs. The UI picks the colors.
 
+`gutter = true` marks text at the start of a line that is not part of it, such as a line number in a tool's output: `{ " 12 ", { role = "muted", gutter = true } }`. The rest of the line wraps after it, and a selection with the mouse leaves it out.
+
 ## The footer
 
 `jig.ui.footer(ctx)` returns rows, and each row is a list of segments. The UI spreads a row's segments over the width: two segments sit at the left and the right edge.

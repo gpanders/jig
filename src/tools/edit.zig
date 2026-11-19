@@ -170,9 +170,18 @@ test "the edit result counts the added and removed lines and shows each edit as 
         "2 - two\n2 + 2\n3 + 2b\n\n3 - three\n3 + 3",
         try tools.content.plain(dir.arena(), result.expanded),
     );
+    // The numbers and the signs are a gutter, which a selection leaves out.
     var roles: std.ArrayList(tools.content.Role) = .empty;
-    for (result.expanded) |span| if (span.style.role != .muted and span.style.role != .normal) try roles.append(dir.arena(), span.style.role);
+    var gutter: std.ArrayList(u8) = .empty;
+    for (result.expanded) |span| {
+        if (span.style.gutter) {
+            try gutter.appendSlice(dir.arena(), span.text);
+        } else if (span.style.role != .normal) {
+            try roles.append(dir.arena(), span.style.role);
+        }
+    }
     try testing.expectEqualSlices(tools.content.Role, &.{ .removed, .added, .added, .removed, .added }, roles.items);
+    try testing.expectEqualStrings("2 - 2 + 3 + 3 - 3 + ", gutter.items);
 }
 
 test "the edit result lines up line numbers of different widths" {
@@ -302,7 +311,9 @@ fn appendLines(arena: std.mem.Allocator, spans: *std.ArrayList(tools.content.Spa
     var lines = std.mem.splitScalar(u8, std.mem.cutSuffix(u8, text, "\n") orelse text, '\n');
     while (lines.next()) |line| : (number += 1) {
         const lead = if (spans.items.len == 0 or std.mem.endsWith(u8, spans.items[spans.items.len - 1].text, "\n")) "" else "\n";
-        try spans.append(arena, .{ .text = try std.fmt.allocPrint(arena, "{s}{d: >[2]} ", .{ lead, number, width }), .style = .{ .role = .muted } });
-        try spans.append(arena, .{ .text = try std.mem.concat(arena, u8, &.{ sign, " ", std.mem.trimEnd(u8, line, "\r") }), .style = .{ .role = role } });
+        if (lead.len > 0) try spans.append(arena, .{ .text = lead });
+        try spans.append(arena, .{ .text = try std.fmt.allocPrint(arena, "{d: >[1]} ", .{ number, width }), .style = .{ .role = .muted, .gutter = true } });
+        try spans.append(arena, .{ .text = try std.mem.concat(arena, u8, &.{ sign, " " }), .style = .{ .role = role, .gutter = true } });
+        try spans.append(arena, .{ .text = std.mem.trimEnd(u8, line, "\r"), .style = .{ .role = role } });
     }
 }

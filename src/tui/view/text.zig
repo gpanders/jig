@@ -31,13 +31,102 @@ pub fn segmentsOf(arena: std.mem.Allocator, block: Block, theme: *const Theme) s
 }
 
 /// The block, or null when it is empty. A newline starts a new line, and
-/// each line wraps at the width it is given.
+/// each line wraps at the width it is given. A line that starts with gutter
+/// spans wraps after them, and is a region of its own without them.
 pub fn layout(arena: std.mem.Allocator, block: Block, theme: *const Theme) std.mem.Allocator.Error!?vxfw.Widget {
     if (block.runs.len == 0) {
         return null;
     }
-    return try text(arena, try segmentsOf(arena, block, theme), .{}, true);
+    const segments = try segmentsOf(arena, block, theme);
+    for (block.runs) |run| {
+        if (run.style.gutter) break;
+    } else return try text(arena, segments, .{}, true);
+
+    var lines: Lines = .{ .arena = arena };
+    for (block.runs, segments) |run, segment| {
+        var rest = segment.text;
+        while (true) {
+            const newline = std.mem.indexOfScalar(u8, rest, '\n');
+            const piece = rest[0 .. newline orelse rest.len];
+            if (piece.len > 0) {
+                const line = if (run.style.gutter and lines.body.items.len == 0) &lines.prefix else &lines.body;
+                try line.append(arena, .{ .text = piece, .style = segment.style, .link = segment.link });
+            }
+            const end = newline orelse break;
+            try lines.end(true);
+            rest = rest[end + 1 ..];
+        }
+    }
+    try lines.end(false);
+    try lines.flush();
+    const column = try arena.create(Column);
+    column.* = .{ .children = lines.rows.items };
+    return column.widget();
 }
+
+/// The rows of a block with gutters as they build up: the lines without a
+/// gutter join until a line with one comes.
+const Lines = struct {
+    arena: std.mem.Allocator,
+    rows: std.ArrayList(vxfw.Widget) = .empty,
+    plain: std.ArrayList(vaxis.Segment) = .empty,
+    prefix: std.ArrayList(vaxis.Segment) = .empty,
+    body: std.ArrayList(vaxis.Segment) = .empty,
+
+    fn end(self: *Lines, newline: bool) std.mem.Allocator.Error!void {
+        defer {
+            self.prefix = .empty;
+            self.body = .empty;
+        }
+        if (self.prefix.items.len == 0) {
+            try self.plain.appendSlice(self.arena, self.body.items);
+            if (newline) try self.plain.append(self.arena, .{ .text = "\n" });
+            return;
+        }
+        try self.flush();
+        const hanging = try self.arena.create(Hanging);
+        hanging.* = .{ .prefix = self.prefix.items, .child = try text(self.arena, self.body.items, .{}, true) };
+        try self.rows.append(self.arena, hanging.widget());
+    }
+
+    fn flush(self: *Lines) std.mem.Allocator.Error!void {
+        var items = self.plain.items;
+        if (items.len > 0 and std.mem.eql(u8, items[items.len - 1].text, "\n")) items = items[0 .. items.len - 1];
+        if (items.len > 0) try self.rows.append(self.arena, try text(self.arena, items, .{}, true));
+        self.plain = .empty;
+    }
+};
+
+/// A child right of styled text on its first row, so the rows that wrap
+/// start after the text. It takes at least one row.
+const Hanging = struct {
+    prefix: []const vaxis.Segment,
+    child: vxfw.Widget,
+
+    fn widget(self: *const Hanging) vxfw.Widget {
+        return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn };
+    }
+
+    fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+        const self: *const Hanging = @ptrCast(@alignCast(ptr));
+        const width = ctx.max.width orelse return vxfw.Surface.empty(self.widget());
+        var columns: u16 = 0;
+        for (self.prefix) |segment| columns +|= @intCast(ctx.stringWidth(segment.text));
+        columns = @min(columns, width -| 1);
+        const rich = try ctx.arena.create(vxfw.RichText);
+        rich.* = .{ .text = self.prefix, .softwrap = false, .overflow = .clip, .width_basis = .parent };
+        const prefix = try rich.widget().draw(ctx.withConstraints(.{ .width = columns, .height = 1 }, .{ .width = columns, .height = 1 }));
+        const child = try self.child.draw(ctx.withConstraints(
+            .{ .width = width - columns, .height = 0 },
+            .{ .width = width - columns, .height = ctx.max.height },
+        ));
+        const children = try ctx.arena.dupe(vxfw.SubSurface, &.{
+            .{ .origin = .{ .row = 0, .col = 0 }, .surface = prefix },
+            .{ .origin = .{ .row = 0, .col = columns }, .surface = child },
+        });
+        return .{ .size = .{ .width = width, .height = @max(child.size.height, 1) }, .widget = self.widget(), .buffer = &.{}, .children = children };
+    }
+};
 
 /// A child drawn right of a prefix, which either repeats on each row or sits
 /// on the first row only.

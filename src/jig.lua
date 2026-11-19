@@ -256,6 +256,7 @@ jig.prompt = {}
 ---@field bold? boolean
 ---@field italic? boolean
 ---@field spinner? boolean A spinner that the UI animates, in place of the text. `jig.ui.spinner()` makes one.
+---@field gutter? boolean Text at the start of a line that is not part of it, such as a line number. The rows of the line that wrap start after it, and a selection leaves it out.
 
 ---@alias jig.Span string|{ [1]: string, [2]: jig.Attrs? } A piece of text: plain, or `{ "text", { bold = true } }`.
 

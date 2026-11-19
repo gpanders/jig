@@ -22,6 +22,10 @@ pub const Style = struct {
     role: Role = .normal,
     /// The UI draws a spinner that it animates, in place of the text.
     spinner: bool = false,
+    /// Text at the start of a line that is not part of it, such as a line
+    /// number. The rows of the line that wrap start after it, and a selection
+    /// leaves it out.
+    gutter: bool = false,
 };
 
 /// One plain span.
