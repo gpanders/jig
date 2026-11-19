@@ -441,7 +441,7 @@ fn contentWidget(
 
 /// The mark of a prompt and of a reply.
 /// The mark of a running tool call.
-pub const running_spinner = ui_content.default_spinner;
+pub const running_spinner = ui_content.spinner("\u{25d0}\n\u{25d3}\n\u{25d1}\n\u{25d2}", 100);
 const message_mark = "\u{25b6}";
 
 fn markdownWidget(
