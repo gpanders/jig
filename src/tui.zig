@@ -11,6 +11,7 @@ const widgets = @import("ui/widgets.zig");
 const editors = @import("editor.zig");
 const transcripts = @import("transcript.zig");
 const View = @import("view/root.zig").View;
+const program_status = @import("program_status.zig");
 const Overlays = @import("view/overlay.zig").Overlays;
 
 pub const Event = union(enum) {
@@ -26,6 +27,8 @@ pub const Event = union(enum) {
     core_ended: []const u8,
     /// The timer of this widget expired.
     tick: vxfw.Widget,
+    focus_in,
+    focus_out,
 };
 
 /// The one queue the TUI reads: input, core messages and timers all arrive here.
@@ -212,6 +215,17 @@ pub const Tui = struct {
     preview: editors.Editor,
     timers: Timers,
     ctx: vxfw.EventContext,
+    /// Whether the terminal has the focus. One that does not report focus
+    /// counts as having it.
+    focused: bool = true,
+    /// A run ended while the terminal did not have the focus, and the user
+    /// did not look since.
+    unseen: bool = false,
+    /// The first line of the error that ended the last run.
+    failure: ?[]u8 = null,
+    /// The last report to the terminal, and the buffer of its message.
+    reported: ?program_status.Report = null,
+    reported_msg: [256]u8 = undefined,
     /// The shape of the mouse pointer, which the next frame sends.
     mouse_shape: vaxis.Mouse.Shape = .default,
     /// The shape that the widgets under the pointer ask for while an event routes.
@@ -314,6 +328,7 @@ pub const Tui = struct {
             else => {},
         };
         self.ctx.cmds.deinit(self.gpa);
+        if (self.failure) |text| self.gpa.free(text);
         self.paste.deinit();
         self.preview.deinit();
         self.view.deinit();
@@ -367,6 +382,7 @@ pub const Tui = struct {
 
     /// Stops the timers and the input and gives the terminal back.
     pub fn close(self: *Tui) void {
+        program_status.clear(self.tty.writer()) catch {};
         self.timers.stop();
         if (self.signal_resize) {
             self.loop.uninstallResizeHandler();
@@ -437,6 +453,7 @@ pub const Tui = struct {
                 }
             }
 
+            if (!self.replaying) try self.reportStatus();
             if (!self.wantsFrame()) {
                 continue;
             }
@@ -445,6 +462,31 @@ pub const Tui = struct {
             self.vx.setMouseShape(self.mouse_shape);
             try self.vx.render(self.tty.writer());
         }
+    }
+
+    /// What jig does now, for the terminal.
+    pub fn programStatus(self: *const Tui) program_status.Report {
+        if (self.view.working) {
+            // A dialog during a run is a question from the agent or a hook.
+            if (!self.overlays.isEmpty()) return .{ .state = .blocked, .kind = .question };
+            return .{ .state = .working };
+        }
+        if (self.failure) |text| return .{ .state = .@"error", .msg = text };
+        if (self.unseen) return .{ .state = .done };
+        return .{ .state = .idle };
+    }
+
+    /// Tells the terminal what jig does, when that changed.
+    fn reportStatus(self: *Tui) !void {
+        var report = self.programStatus();
+        if (self.reported) |last| if (last.eql(report)) return;
+        const len = @min(report.msg.len, self.reported_msg.len);
+        @memcpy(self.reported_msg[0..len], report.msg[0..len]);
+        report.msg = self.reported_msg[0..len];
+        self.reported = report;
+        const writer = self.tty.writer();
+        try program_status.write(writer, report);
+        try writer.flush();
     }
 
     /// Whether the next frame shows something new. A replay shows only its end.
@@ -465,13 +507,21 @@ pub const Tui = struct {
             self.paste.rest = null;
             event = .{ .key_press = keyOf(rest) };
         }
-        if (event != .mouse) {
+        if (event != .mouse and event != .focus_in and event != .focus_out) {
             self.dirty = true;
         }
         switch (event) {
-            .key_press => |key| if (try self.pressKey(key) == .quit) {
-                self.outcome = .quit;
-                return false;
+            .focus_in => {
+                self.focused = true;
+                self.unseen = false;
+            },
+            .focus_out => self.focused = false,
+            .key_press => |key| {
+                self.unseen = false;
+                if (try self.pressKey(key) == .quit) {
+                    self.outcome = .quit;
+                    return false;
+                }
             },
             .mouse => |mouse| switch (mouse.button) {
                 // TODO: make scroll size/rate configurable
@@ -495,8 +545,16 @@ pub const Tui = struct {
                 .response => |response| try self.receive(response),
                 // The core reports when it picks work up and when it runs out, so
                 // the spinner follows the run and not the submit.
-                .agent_start => self.view.working = true,
-                .agent_end => self.view.working = false,
+                .agent_start => {
+                    self.view.working = true;
+                    self.unseen = false;
+                    if (self.failure) |text| self.gpa.free(text);
+                    self.failure = null;
+                },
+                .agent_end => {
+                    self.view.working = false;
+                    self.unseen = !self.focused and self.failure == null;
+                },
                 .prompt_start => {
                     const prompt = self.queued.orderedRemove(0);
                     self.transcript.items.append(self.gpa, .{ .user = prompt }) catch |err| {
@@ -558,12 +616,17 @@ pub const Tui = struct {
                     (protocol.core.Message{ .models = session.models }).deinit(self.gpa);
                     session.models = list;
                 } else update.deinit(self.gpa),
+                .notice => |notice| {
+                    if (notice.kind == .err and self.view.working and self.failure == null) {
+                        self.failure = try self.gpa.dupe(u8, notice.text[0 .. std.mem.indexOfScalar(u8, notice.text, '\n') orelse notice.text.len]);
+                    }
+                    self.transcript.apply(update);
+                },
                 .text_delta,
                 .thinking_delta,
                 .tool_call,
                 .tool_start,
                 .tool_result,
-                .notice,
                 .event,
                 => self.transcript.apply(update),
             },
@@ -2462,6 +2525,37 @@ fn appendTool(tui: *Tui) !void {
         .summary = try .init(testing.allocator, &.{.{ .text = "0.01s" }}),
         .expanded = try .init(testing.allocator, &.{.{ .text = "out" }}),
     } });
+}
+
+test "the TUI tells the terminal whether it works, waits for an answer, failed or finished unseen" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try testing.expectEqual(program_status.State.idle, tui.programStatus().state);
+
+    try harness.apply(.agent_start);
+    try testing.expectEqual(program_status.State.working, tui.programStatus().state);
+    try harness.apply(try overlayOpen(5, &.{ .{ .kind = .box, .children = 1 }, .{ .kind = .text } }));
+    try testing.expect(tui.programStatus().eql(.{ .state = .blocked, .kind = .question }));
+    try harness.apply(.{ .overlay_close = 5 });
+    try testing.expectEqual(program_status.State.working, tui.programStatus().state);
+
+    try harness.apply(.{ .notice = .{ .kind = .err, .text = try testing.allocator.dupe(u8, "rate limited\nretry later") } });
+    try harness.apply(.agent_end);
+    try testing.expect(tui.programStatus().eql(.{ .state = .@"error", .msg = "rate limited" }));
+
+    try harness.apply(.agent_start);
+    try harness.apply(.{ .notice = .{ .kind = .interrupted, .text = try testing.allocator.dupe(u8, "interrupted") } });
+    try harness.apply(.agent_end);
+    try testing.expectEqual(program_status.State.idle, tui.programStatus().state);
+
+    try testing.expect(try tui.handle(.focus_out));
+    try harness.apply(.agent_start);
+    try harness.apply(.agent_end);
+    try testing.expectEqual(program_status.State.done, tui.programStatus().state);
+    try testing.expect(try tui.handle(.focus_in));
+    try testing.expectEqual(program_status.State.idle, tui.programStatus().state);
 }
 
 test "a click on the row of a tool call opens it, and a click on its output does not close it" {

@@ -54,6 +54,8 @@ Sessions are kept in `~/.local/state/jig/sessions`. If jig stops in the middle o
 
 A click on the first row of a tool call or a thinking block opens or closes it. The mouse pointer is a hand where a click does this.
 
+A terminal that knows the [program status protocol](https://www.superlogical.com/rex/docs/build/program-status) (OSC 7501) can show what jig does: working, waiting for an answer in a dialog, failed with an error, or done while the terminal was in the background.
+
 With `--no-session`, a restart loses the conversation. When the core stops by itself, jig starts a new one that goes on from the session file.
 
 A prompt you send during a run waits in a queue. The model gets it with the results of its tool calls, or, when its reply has none, the prompt starts the next run. Esc stops the run and puts the waiting prompts back in the editor. To change the keys, see [Keys and actions](keys.md).
