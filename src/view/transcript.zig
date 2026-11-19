@@ -215,9 +215,12 @@ const Item = struct {
         const self: *Item = @ptrCast(@alignCast(ptr));
         switch (event) {
             .mouse => |mouse| {
+                const on_button = self.opens() and mouse.row == @intFromBool(self.separator);
+                // Not setMouseShape, which asks for a frame on each motion.
+                try ctx.addCmd(.{ .set_mouse_shape = if (on_button) .pointer else .text });
                 // Only a left press toggles, so a release, a drag or a side wheel
                 // does not flip the block twice.
-                if (mouse.type != .press or mouse.button != .left) {
+                if (!on_button or mouse.type != .press or mouse.button != .left) {
                     return;
                 }
                 self.transcript.toggleItem(self.index);
@@ -233,6 +236,15 @@ const Item = struct {
     ) std.mem.Allocator.Error!vxfw.Surface {
         const self: *const Item = @ptrCast(@alignCast(ptr));
         return self.draw(ctx);
+    }
+
+    /// Whether a click on the first row opens or closes the item.
+    fn opens(self: *const Item) bool {
+        return switch (self.item()) {
+            .tool => |*tool| view_tool.expandable(tool),
+            .thinking => true,
+            else => false,
+        };
     }
 
     pub fn draw(self: *const Item, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {

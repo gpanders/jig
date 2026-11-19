@@ -52,7 +52,7 @@ Sessions are kept in `~/.local/state/jig/sessions`. If jig stops in the middle o
 | ctrl+shift+r | restart jig and keep the session |
 | pageup, pagedown | scroll |
 
-A click on a tool call or a thinking block opens or closes it.
+A click on the first row of a tool call or a thinking block opens or closes it. The mouse pointer is a hand where a click does this.
 
 With `--no-session`, a restart loses the conversation. When the core stops by itself, jig starts a new one that goes on from the session file.
 

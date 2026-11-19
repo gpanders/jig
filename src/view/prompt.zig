@@ -19,7 +19,12 @@ pub fn widget(self: *const Prompt) vxfw.Widget {
     return .{
         .userdata = @constCast(self),
         .drawFn = typeErasedDrawFn,
+        .eventHandler = typeErasedEventHandler,
     };
+}
+
+fn typeErasedEventHandler(_: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
+    if (event == .mouse) try ctx.addCmd(.{ .set_mouse_shape = .text });
 }
 
 fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {

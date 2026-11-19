@@ -212,6 +212,10 @@ pub const Tui = struct {
     preview: editors.Editor,
     timers: Timers,
     ctx: vxfw.EventContext,
+    /// The shape of the mouse pointer, which the next frame sends.
+    mouse_shape: vaxis.Mouse.Shape = .default,
+    /// The shape that the widgets under the pointer ask for while an event routes.
+    next_shape: vaxis.Mouse.Shape = .default,
     /// True when an event changed what the next frame shows.
     dirty: bool = true,
     /// True between the start and the end of a replay, which draws no frames.
@@ -438,6 +442,7 @@ pub const Tui = struct {
             }
 
             try self.draw(self.vx.window());
+            self.vx.setMouseShape(self.mouse_shape);
             try self.vx.render(self.tty.writer());
         }
     }
@@ -763,6 +768,7 @@ pub const Tui = struct {
         defer self.ctx.cmds.clearRetainingCapacity();
         for (self.ctx.cmds.items) |command| switch (command) {
             .tick => |next| try self.timers.arm(next),
+            .set_mouse_shape => |shape| self.next_shape = shape,
             else => {},
         };
     }
@@ -880,9 +886,14 @@ pub const Tui = struct {
         try self.view.hitTest(self.gpa, .{ .row = @intCast(mouse.row), .col = @intCast(mouse.col) }, &hits);
         self.ctx.consume_event = false;
         self.ctx.redraw = false;
+        self.next_shape = .default;
         defer {
             if (self.ctx.redraw) self.dirty = true;
             self.view.afterMouse();
+            if (self.next_shape != self.mouse_shape) {
+                self.mouse_shape = self.next_shape;
+                self.dirty = true;
+            }
         }
         const target = hits.pop() orelse return;
         self.ctx.phase = .capturing;
@@ -2453,7 +2464,7 @@ fn appendTool(tui: *Tui) !void {
     } });
 }
 
-test "a click expands the tool block under the pointer and motion needs no redraw" {
+test "a click on the row of a tool call opens it, and a click on its output does not close it" {
     const tui = try Tui.init(testing.allocator, testing.io);
     defer tui.deinit();
     try appendTool(tui);
@@ -2462,13 +2473,42 @@ test "a click expands the tool block under the pointer and motion needs no redra
     defer screen.deinit();
     try tui.draw(screen.win);
 
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .none, .mods = .{}, .type = .motion } }));
-    try testing.expect(!tui.dirty);
-    try testing.expect(!tui.transcript.items.items[0].tool.open);
-
     try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .left, .mods = .{}, .type = .press } }));
     try testing.expect(tui.dirty);
     try testing.expect(tui.transcript.items.items[0].tool.open);
+    try tui.draw(screen.win);
+
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 4, .row = 1, .button = .left, .mods = .{}, .type = .press } }));
+    try testing.expect(tui.transcript.items.items[0].tool.open);
+}
+
+test "the pointer is a hand over what a click opens, a text cursor over text, and the arrow elsewhere" {
+    const tui = try Tui.init(testing.allocator, testing.io);
+    defer tui.deinit();
+    try appendTool(tui);
+    tui.transcript.items.items[0].tool.open = true;
+    var screen: Fixture = undefined;
+    try screen.init(12, 40);
+    defer screen.deinit();
+    try tui.draw(screen.win);
+
+    const cases = [_]struct { i16, i16, vaxis.Mouse.Shape }{
+        .{ 0, 2, .pointer },
+        .{ 1, 4, .text },
+        // The footer, then the prompt.
+        .{ 11, 4, .default },
+        .{ 9, 4, .text },
+    };
+    for (cases) |case| {
+        try testing.expect(try tui.handle(.{ .mouse = .{ .row = case[0], .col = case[1], .button = .none, .mods = .{}, .type = .motion } }));
+        try testing.expectEqual(case[2], tui.mouse_shape);
+        // A frame sends the new shape.
+        try testing.expect(tui.dirty);
+        try tui.draw(screen.win);
+    }
+    // Motion that keeps the shape needs no frame.
+    try testing.expect(try tui.handle(.{ .mouse = .{ .row = 9, .col = 6, .button = .none, .mods = .{}, .type = .motion } }));
+    try testing.expect(!tui.dirty);
 }
 
 test "a drag of the scrollbar's thumb scrolls the transcript and stops it following" {
