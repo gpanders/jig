@@ -10,7 +10,7 @@ local refused = {
   { pattern = "rm%s+%-[a-z]*r[a-z]*f?%s+/%s*$", why = "this removes the root directory" },
 }
 
-jig.on("tool_call", function(call)
+jig.on("tool_call", function(_, call)
   if call.name ~= "bash" or not call.args then return nil end
   local command = call.args.command
   if type(command) ~= "string" then return nil end

@@ -18,7 +18,7 @@ The model sees `description`. What `execute` returns is what the model reads. To
 
 ## Arguments
 
-`parameters` is a JSON schema. `execute` gets the arguments as a table.
+`parameters` is a JSON schema. `execute` gets a context, then the arguments as a table.
 
 ```lua
 jig.tool {
@@ -29,23 +29,27 @@ jig.tool {
     properties = { name = { type = "string" } },
     required = { "name" },
   },
-  execute = function(args)
+  execute = function(_, args)
     return "hello, " .. args.name
   end,
 }
 ```
 
+## The context
+
+Every function that jig calls, except `catalog.parse`, gets a context first, then one value with what the call is about, such as the arguments of a tool or the result of a hook. The context has `ctx.now` in Unix seconds, `ctx.cwd` and `ctx.session`, which is nil while init.lua runs. A tool's context also has `ctx.tools` and `ctx.activity`. Name it `_` when you do not use it.
+
 ## How a call looks
 
 ```lua
-render_call = function(args, ctx) return args.name or "" end,  -- after the tool's name
-render_result = function(text) return "greeted", text end,     -- a summary, then the full text
+render_call = function(_, args) return args.name or "" end,          -- after the tool's name
+render_result = function(_, result) return "greeted", result.text end, -- a summary, then the full text
 ```
 
 Both can return a second value, which shows once the call is open:
 
 ```lua
-render_call = function(args) return "a query", args.sql end,
+render_call = function(_, args) return "a query", args.sql end,
 ```
 
 Each value is a string, a span or a list of spans, styled as in [UI](ui.md). A string summary of `render_result` is muted.
@@ -62,15 +66,15 @@ A tool without `render_call` shows its raw arguments, and one without `render_re
 
 ## Failures and details
 
-`execute` returns the text, the message of a failure, and details: `text`, `nil, message` or `text, nil, details`. The model does not see the details. They can be any value that `jig.json.encode` takes, and `render_result` gets them back through JSON, or nil when there are none.
+`execute` returns the text, the message of a failure, and details: `text`, `nil, message` or `text, nil, details`. The model does not see the details. They can be any value that `jig.json.encode` takes, and `render_result` gets them back through JSON as `result.details`, or nil when there are none.
 
 ```lua
-execute = function(args)
+execute = function(_, args)
   local rows, err = query(args.sql)
   if not rows then return nil, err end
   return format(rows), nil, { count = #rows }
 end,
-render_result = function(text, details) return details.count .. " rows", text end,
+render_result = function(_, result) return result.details.count .. " rows", result.text end,
 ```
 
 ## Guidelines for the model
@@ -121,12 +125,12 @@ jig.tool {
   prompt = bash.prompt,
   parameters = parameters,
   actions = bash.actions,
-  execute = function(args, ctx)
+  execute = function(ctx, args)
     args.reason = nil
     return ctx.tools.bash(args)
   end,
-  render_call = function(args, ctx)
-    local summary, expanded = bash.render_call(args, ctx)
+  render_call = function(ctx, args)
+    local summary, expanded = bash.render_call(ctx, args)
     table.insert(summary, { "  " .. (args.reason or ""), { role = "muted" } })
     return summary, expanded
   end,
@@ -139,7 +143,7 @@ Without `render_call`, the new `bash` would show calls as the old one does, and 
 
 ```lua
 -- Refuse a command before it runs. A string you return is why.
-jig.on("tool_call", function(call)
+jig.on("tool_call", function(_, call)
   local command = call.name == "bash" and call.args and call.args.command
   if type(command) == "string" and command:find("git push", 1, true) then
     return "pushing is for the user"
@@ -147,21 +151,21 @@ jig.on("tool_call", function(call)
 end)
 
 -- Ask before every write.
-jig.on("tool_call", function(call)
+jig.on("tool_call", function(_, call)
   local path = call.name == "write" and call.args and call.args.path
   if type(path) ~= "string" then return end
-  return jig.ui.confirm("Write " .. path .. "?", function(yes)
+  return jig.ui.confirm("Write " .. path .. "?", function(_, yes)
     if not yes then return "the user said no" end
   end)
 end)
 
--- Change a result before the model reads it.
-jig.on("tool_result", function(call, result)
+-- Change a result before the model reads it. result.call is the call.
+jig.on("tool_result", function(_, result)
   return (result.text:gsub("sk%-%w+", "[key]"))
 end)
 
 -- Add to one request without changing the conversation.
-jig.on("before_request", function(prompt)
+jig.on("before_request", function(_, prompt)
   return { system = prompt.system .. "\n\nToday is " .. os.date("%A") .. "." }
 end)
 

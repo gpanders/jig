@@ -731,7 +731,7 @@ test "the built jig runs init.lua: its defaults, its notices and its hooks work,
         \\jig.providers["local"] = { url = "http://127.0.0.1:9/v1", models = { small = {} } }
         \\jig.notify("loaded")
         \\jig.on("run_end", function() jig.notify(words.ended); jig.model = "local/small" end)
-        \\jig.on("tool_call", function(call) return "no " .. call.name end)
+        \\jig.on("tool_call", function(_, call) return "no " .. call.name end)
         \\error("the rest is skipped")
     });
     var environ = try testEnviron(arena, tmp.dir);
@@ -1056,7 +1056,7 @@ test "the built jig holds the tools to the sandbox policy of init.lua and tells 
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
         \\jig.model = "fake"
         \\jig.sandbox = { write = { deny = { ".", "" } } }
-        \\jig.on("before_request", function(prompt)
+        \\jig.on("before_request", function(_, prompt)
         \\  if prompt.system:find("- Writes are not allowed below: ", 1, true) then jig.notify("the prompt has the policy") end
         \\end)
     });
@@ -1162,7 +1162,7 @@ test "the built jig has no sandbox unless init.lua turns it on, and its prompt h
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
         \\jig.model = "fake"
         \\table.insert(jig.prompt, "Rules of the project.")
-        \\jig.on("before_request", function(prompt)
+        \\jig.on("before_request", function(_, prompt)
         \\  jig.notify(prompt.system:find("sandbox", 1, true) and "sandbox" or "none")
         \\  local parts = { "\n# Tools\n", "\n## bash\n", "Rules of the project.", "\nWorking directory: " }
         \\  local last = 0
@@ -1216,7 +1216,7 @@ test "the built jig names its installed docs in the prompt and in jig.paths.docs
     try tmp.dir.createDirPath(io, "jig");
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
         \\jig.model = "fake"
-        \\jig.on("before_request", function(prompt)
+        \\jig.on("before_request", function(_, prompt)
         \\  local section = jig.paths.docs .. ": start with index.md"
         \\  jig.notify(prompt.system:find(section, 1, true) and "docs" or "no docs")
         \\end)
@@ -1267,7 +1267,7 @@ test "the built jig puts the context files and the skills in the prompt, and tel
             "config/jig/init.lua",
             \\jig.model = "fake"
             \\table.insert(jig.context, "NOTES.md")
-            \\jig.on("before_request", function(prompt)
+            \\jig.on("before_request", function(_, prompt)
             \\  for _, part in ipairs({ "GLOBAL RULES", "GLOBAL NOTES", "- demo (", "The data one." }) do
             \\    if not prompt.system:find(part, 1, true) then jig.notify("missing: " .. part) end
             \\  end

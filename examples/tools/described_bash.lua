@@ -13,12 +13,12 @@ jig.tool {
   parameters = parameters,
   actions = bash.actions,
 
-  execute = function(args, ctx)
+  execute = function(ctx, args)
     args.description = nil
     return ctx.tools.bash(args)
   end,
 
-  render_call = function(args)
+  render_call = function(_, args)
     local command = args.command or ""
     if args.description and args.description ~= "" then
       return args.description, "$ " .. command

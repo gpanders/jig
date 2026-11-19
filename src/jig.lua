@@ -6,8 +6,12 @@
 ---@class jig
 jig = {}
 
----@class jig.ToolContext
----@field now number Unix time in seconds, with a fraction, when the call starts.
+---@class jig.Context What every function that jig calls gets first, except `catalog.parse`.
+---@field now number Unix time in seconds, with a fraction, when the function is called.
+---@field cwd string The working directory of the session.
+---@field session? string The id of the session. Nil while init.lua runs and without a session.
+
+---@class jig.ToolContext: jig.Context
 ---@field activity fun(text: string) Shows `text` in place of "Working" until the run ends. Does nothing in a subagent.
 ---@field tools table<string, fun(args: table?): string?, string?, any?> The tools that this call may run, by name, each returning what `execute` does: the text, the message of a failure, and the details through JSON. One that it may not run, or that does not exist, is nil. The name of this tool gives the tool that it took the place of, which runs as part of this call without the hooks. Another call runs through the hooks, shows nothing in a UI, and does not raise an error when the tool fails.
 
@@ -17,9 +21,9 @@ jig = {}
 ---@field prompt? string[] Guidelines for the model, each a line of Markdown that the system prompt shows as a bullet while the tool is registered.
 ---@field parameters? table The JSON schema of the arguments.
 ---@field actions? jig.ToolAction[] What the user can do to a running call, as keys and hints. The tool's own name runs the actions of the tool it took the place of, in the same order, so a replacement that runs it through `ctx.tools` passes its actions on.
----@field execute fun(args: table, ctx: jig.ToolContext): string?, string?, any? Returns the text for the model, the message of a failure, which the model reads in place of the text, and details that the model does not see: any value that `jig.json.encode` takes. An error is a failed result with a traceback.
----@field render_call? fun(args: table, ctx: { cwd: string }): jig.Segment?, jig.Segment? How a UI shows the arguments of a call, after the name of the tool, and what it shows above the result once the call is open. A nil first value shows nothing of the call, its result or the calls of a subagent that it starts. `ctx.cwd` is the working directory of the session. Without it, a tool that takes the place of another shows calls as that one does.
----@field render_result? fun(text: string, details: any?): jig.Segment?, jig.Segment? A short summary that a UI shows beside the call, muted when it is a string, and what it shows once the call is open. Each shows nothing when nil. `details` are the details from `execute`, through JSON, or nil. Without it, a tool that takes the place of another shows results as that one does.
+---@field execute fun(ctx: jig.ToolContext, args: table): string?, string?, any? Returns the text for the model, the message of a failure, which the model reads in place of the text, and details that the model does not see: any value that `jig.json.encode` takes. An error is a failed result with a traceback.
+---@field render_call? fun(ctx: jig.Context, args: table): jig.Segment?, jig.Segment? How a UI shows the arguments of a call, after the name of the tool, and what it shows above the result once the call is open. A nil first value shows nothing of the call, its result or the calls of a subagent that it starts. Without it, a tool that takes the place of another shows calls as that one does.
+---@field render_result? fun(ctx: jig.Context, result: { text: string, details: any? }): jig.Segment?, jig.Segment? A short summary that a UI shows beside the call, muted when it is a string, and what it shows once the call is open. Each shows nothing when nil. `result.details` are the details from `execute`, through JSON, or nil. Without it, a tool that takes the place of another shows results as that one does.
 
 ---Adds a tool that the model can call. Only available during init.
 ---@param tool jig.Tool
@@ -53,6 +57,7 @@ function jig.tool(tool) end
 ---@field args? table
 
 ---@class jig.Result
+---@field call jig.Call
 ---@field text string
 ---@field is_error boolean
 
@@ -69,10 +74,10 @@ function jig.tool(tool) end
 ---After an interrupt, jig soon stops the Lua code of a `tool_result` hook,
 ---and the result is withheld. Other hooks that fail change nothing.
 ---`run_end` runs when a prompt ended.
----@overload fun(event: "before_request", hook: fun(prompt: jig.Prompt): { system?: string, messages?: jig.Message[] }?)
----@overload fun(event: "tool_call", hook: fun(call: jig.Call): (string|jig.Overlay)?)
----@overload fun(event: "tool_result", hook: fun(call: jig.Call, result: jig.Result): (string|{ text?: string, is_error?: boolean })?)
----@overload fun(event: "run_end", hook: fun())
+---@overload fun(event: "before_request", hook: fun(ctx: jig.Context, prompt: jig.Prompt): { system?: string, messages?: jig.Message[] }?)
+---@overload fun(event: "tool_call", hook: fun(ctx: jig.Context, call: jig.Call): (string|jig.Overlay)?)
+---@overload fun(event: "tool_result", hook: fun(ctx: jig.Context, result: jig.Result): (string|{ text?: string, is_error?: boolean })?)
+---@overload fun(event: "run_end", hook: fun(ctx: jig.Context))
 ---@param event "before_request"|"tool_call"|"tool_result"|"run_end"
 ---@param hook function
 function jig.on(event, hook) end
@@ -153,7 +158,7 @@ function jig.notify(text, level) end
 ---@field write? jig.SandboxPaths
 ---@field network? "open"|"none"
 ---@field env? { allow?: string[] } With the sandbox on, the names of the only variables that commands get, with `*`, besides PATH, HOME, TMPDIR and the locale (LANG and the POSIX LC_ variables), which they always get.
----@field commands? table<string, jig.SandboxDecision|fun(run: { args: string[], cwd: string }): jig.SandboxDecision?> Rules of single commands, by name. A function decides each time the command starts, from its arguments and directory, and nil means the base.
+---@field commands? table<string, jig.SandboxDecision|fun(ctx: jig.Context, run: { args: string[], cwd: string }): jig.SandboxDecision?> Rules of single commands, by name. A function decides each time the command starts, from its arguments and directory, and nil means the base.
 
 ---@alias jig.SandboxDecision
 ---| jig.Sandbox # Rules that join the base. Of two equally long rules, the command's wins.
@@ -276,15 +281,13 @@ jig.prompt = {}
 ---@return jig.Usage
 function jig.usage() end
 
----@class jig.UiContext What the functions of `jig.ui` can show of the session.
+---@class jig.UiContext: jig.Context What the functions of `jig.ui` can show of the session.
 ---@field model string "provider/name". Empty when no model can be used.
 ---@field thinking? "off"|"low"|"medium"|"high"|"max" The reasoning level. Nil for a model without reasoning.
----@field cwd string The working directory.
 ---@field home? string The home directory of the user. Nil when it is unknown.
 ---@field activity? { text: string, progress?: integer } What the core does, such as "Working" during a run, with the progress in percent when it is known. Nil when it is idle. A short activity does not show at all, and a shown one stays a moment.
 ---@field usage jig.Usage What `jig.usage` gives.
 ---@field actions jig.Action[] The actions that can run now, as `jig.actions` has them, in the order to show them: those of the running call, `recall`, then `interrupt`.
----@field now number Unix time in seconds, with a fraction, when the function is called.
 
 ---@class jig.Borders
 ---@field top? jig.Segment[]
@@ -346,7 +349,7 @@ function jig.ui.editor(ctx) end
 ---@field place? "center"|"top"|"bottom" The default is "center".
 ---@field width? integer|string Cells, or a part of the screen such as "60%", the default.
 ---@field height? integer|string Cells or a part of the screen. The default fits the widgets.
----@field on? fun(event: jig.Event): string? Hears each event. What it returns when the overlay closes is the answer to a hook that waits for it.
+---@field on? fun(ctx: jig.Context, event: jig.Event): string? Hears each event. What it returns when the overlay closes is the answer to a hook that waits for it.
 
 ---Opens an overlay above the others, with the focus. Typing and moving in its
 ---widgets happen in the UI; `on` hears when the user submits or cancels.
@@ -386,14 +389,14 @@ function jig.ui.box(box) end
 ---value of the item, or nil when the user cancelled.
 ---@param items (string|jig.Item)[]
 ---@param opts? { title?: string, selected?: integer }
----@param fn fun(value: any): string?
+---@param fn fun(ctx: jig.Context, value: any): string?
 ---@return jig.Overlay
 function jig.ui.select(items, opts, fn) end
 
 ---A dialog that asks yes or no, with no selected. `fn` gets true for yes,
 ---and false for no or a cancel.
 ---@param text jig.Segment
----@param fn fun(yes: boolean): string?
+---@param fn fun(ctx: jig.Context, yes: boolean): string?
 ---@return jig.Overlay
 function jig.ui.confirm(text, fn) end
 
@@ -401,7 +404,7 @@ function jig.ui.confirm(text, fn) end
 ---the user cancelled.
 ---@param prompt string
 ---@param opts? { value?: string, placeholder?: string }
----@param fn fun(text: string?): string?
+---@param fn fun(ctx: jig.Context, text: string?): string?
 ---@return jig.Overlay
 function jig.ui.ask(prompt, opts, fn) end
 
@@ -436,7 +439,7 @@ jig.actions = {}
 ---tool ("bash.stop", "bash.background"); or a function, which gets `args`
 ---and always handles its key.
 ---@param key string
----@param action string|fun(args: table?)
+---@param action string|fun(ctx: jig.Context, args: table?)
 ---@param args? table
 function jig.bind(key, action, args) end
 
@@ -446,7 +449,7 @@ function jig.bind(key, action, args) end
 function jig.unbind(key, action) end
 
 ---Every binding, the defaults of jig first, the newest last.
----@return { key: string, action: string|fun(args: table?), args?: table }[]
+---@return { key: string, action: string|fun(ctx: jig.Context, args: table?), args?: table }[]
 function jig.bindings() end
 
 ---@class jig.Paths Where jig keeps things. A place that jig cannot find is nil.
@@ -465,8 +468,8 @@ jig.paths = {}
 ---@field prompt string[]
 ---@field parameters table The JSON schema of the arguments.
 ---@field actions jig.ToolAction[]
----@field render_call? fun(args: table, ctx: { cwd: string }?): jig.Span[]?, jig.Span[]? How the tool shows a call, or nil when it shows the raw arguments.
----@field render_result? fun(text: string, details: any?): jig.Span[], jig.Span[] How the tool shows a result that did not fail, or nil when it shows the text.
+---@field render_call? fun(ctx: jig.Context, args: table): jig.Span[]?, jig.Span[]? How the tool shows a call, or nil when it shows the raw arguments.
+---@field render_result? fun(ctx: jig.Context, result: { text: string, details: any? }): jig.Span[], jig.Span[] How the tool shows a result that did not fail, or nil when it shows the text.
 
 ---@class jig.ToolAction
 ---@field name string Such as "background". Bound as the tool's name, a dot and this, such as "bash.background".

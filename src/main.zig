@@ -493,6 +493,7 @@ pub fn main(init: std.process.Init) !void {
         const lua_host = try extension.Host.create(gpa, io, &builder, .{});
         host = lua_host;
         lua_host.bindings = &bindings;
+        lua_host.cwd = cwd;
         const modules_dir: ?[]const u8 = config.modulesDir(arena, init.environ_map) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.NoHome => null,
@@ -587,6 +588,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     defer if (flags.session != .none) journal.close();
+    if (host) |lua_host| lua_host.session = session_id;
 
     // A flag wins over the session, and the session wins over the default.
     var name: []const u8 = loaded.model;

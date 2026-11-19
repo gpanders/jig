@@ -51,13 +51,13 @@ jig.tool {
 
   -- The text for the model, or nil and a message, and details that only
   -- render_result sees.
-  execute = function(args)
+  execute = function(_, args)
     local text, err = run(args)
     return text, err, { open = open() }
   end,
 
   -- What the UI shows after the name of the tool, instead of the raw JSON.
-  render_call = function(args)
+  render_call = function(_, args)
     if args.action == "add" then return "add: " .. (args.text or "") end
     if args.action == "done" then return "done: " .. tostring(args.id) end
     return "list"
@@ -65,7 +65,7 @@ jig.tool {
 
   -- The short summary beside the call, and the whole text once the user opens
   -- the call.
-  render_result = function(text, details)
-    return string.format("%d open", details.open), text
+  render_result = function(_, result)
+    return string.format("%d open", result.details.open), result.text
   end,
 }

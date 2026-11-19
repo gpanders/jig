@@ -55,7 +55,7 @@ jig.sandbox = {
   write = { allow = { "." }, deny = { "~/**/.jj" } },
   commands = {
     gh = "ask",
-    jj = function(run)
+    jj = function(_, run)
       if run.args[1] == "git" and run.args[2] == "push" then return { "ask", jj } end
       return jj
     end,

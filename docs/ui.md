@@ -50,13 +50,13 @@ end
 ## Dialogs
 
 ```lua
-jig.ui.select({ "small", "large" }, { title = "Size" }, function(value)
+jig.ui.select({ "small", "large" }, { title = "Size" }, function(_, value)
   if value then jig.notify("picked " .. value) end
 end)
 
-jig.ui.confirm("Delete the build folder?", function(yes) end)
+jig.ui.confirm("Delete the build folder?", function(_, yes) end)
 
-jig.ui.ask("Branch name", { value = "fix-" }, function(text) end)
+jig.ui.ask("Branch name", { value = "fix-" }, function(_, text) end)
 ```
 
 Esc cancels a dialog, and the function gets nil (`false` for `confirm`). With no UI, a dialog is cancelled at once.
@@ -77,7 +77,7 @@ local overlay = jig.ui.open(
   {
     place = "center",   -- or "top", "bottom"
     width = "60%",      -- or a number of cells
-    on = function(event)
+    on = function(_, event)
       if event.kind == "submit" then
         jig.notify(tostring(event.value))   -- the item's value, or the field's text
         event.overlay:close()

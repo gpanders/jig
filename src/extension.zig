@@ -110,6 +110,11 @@ pub const Host = struct {
     waits: std.AutoHashMapUnmanaged(u32, Wait) = .empty,
     waits_lock: Io.Mutex = .init,
     /// `jig.model` and `jig.thinking` until the core runs.
+    /// The working directory, for the context of callbacks.
+    cwd: []const u8 = "",
+    /// The id of the session, for the context of callbacks. Empty until the
+    /// session starts, as while init.lua runs.
+    session: []const u8 = "",
     start_model: []const u8 = "",
     start_thinking: models.Level = models.default_level,
     /// Stops the Lua code of a hook.
@@ -994,6 +999,7 @@ pub const Host = struct {
         self.enter(null);
         defer self.leave();
         defer c.lua_settop(self.vm.state, 0);
+        run.session = self.session;
         self.vm.protect(WidgetRun, WidgetRun.body, run) catch {
             const message = self.vm.takeMessage();
             const hash = std.hash.Wyhash.hash(0, message) | 1;
@@ -1014,7 +1020,7 @@ pub const Host = struct {
 
     fn callBound(ctx: *anyopaque, function: i32, args_json: []const u8) void {
         const self: *Host = @ptrCast(@alignCast(ctx));
-        var run: BoundRun = .{ .function = function, .args_json = args_json, .arena = undefined };
+        var run: BoundRun = .{ .host = self, .function = function, .args_json = args_json, .arena = undefined };
         self.enter(self.abort);
         defer self.leave();
         run.arena = self.scratch.allocator();
@@ -1164,7 +1170,7 @@ pub const Host = struct {
         const state = self.vm.state;
         const top = c.lua_gettop(state);
         defer c.lua_settop(state, top);
-        var run: SandboxRun = .{ .arena = arena, .function = function, .check = check };
+        var run: SandboxRun = .{ .host = self, .arena = arena, .function = function, .check = check };
         self.vm.protect(SandboxRun, SandboxRun.body, &run) catch {
             const message = self.vm.takeMessage();
             self.tell(.err, message);
@@ -1347,8 +1353,7 @@ const ToolRun = struct {
             return;
         };
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.lua_tool.execute);
-        lua.pushJson(state, args);
-        c.lua_createtable(state, 0, 3);
+        pushBase(state, self.host, 2);
         c.lua_createtable(state, 0, 0);
         c.lua_createtable(state, 0, 1);
         c.lua_pushlightuserdata(state, self.host);
@@ -1360,7 +1365,7 @@ const ToolRun = struct {
         c.lua_pushlightuserdata(state, self.host);
         c.lua_pushcclosure(state, setActivity, 1);
         c.lua_setfield(state, -2, "activity");
-        pushNow(state, @intCast(@divTrunc(Io.Clock.real.now(self.host.io).nanoseconds, std.time.ns_per_ms)));
+        lua.pushJson(state, args);
         c.lua_callk(state, 2, 3, 0, null);
         if (c.lua_type(state, -1) != c.LUA_TNIL) {
             self.details_json = encode(state, arena, -1, "execute");
@@ -1377,6 +1382,7 @@ const ToolRun = struct {
 };
 
 const ResultShow = struct {
+    host: *const Host,
     function: c_int,
     arena: Allocator,
     text: []const u8,
@@ -1386,12 +1392,15 @@ const ResultShow = struct {
     fn body(vm: *lua.Vm, self: *ResultShow) void {
         const state = vm.state;
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
-        lua.pushString(state, self.text);
-        const data = if (self.details_json.len == 0) .null else std.json.parseFromSliceLeaky(std.json.Value, self.arena, self.details_json, .{}) catch |err| switch (err) {
+        pushBase(state, self.host, 0);
+        const details = if (self.details_json.len == 0) .null else std.json.parseFromSliceLeaky(std.json.Value, self.arena, self.details_json, .{}) catch |err| switch (err) {
             error.OutOfMemory => outOfMemory(state),
             else => .null,
         };
-        lua.pushJson(state, data);
+        c.lua_createtable(state, 0, 2);
+        setString(state, "text", self.text);
+        lua.pushJson(state, details);
+        c.lua_setfield(state, -2, "details");
         c.lua_callk(state, 2, 2, 0, null);
         const who = "render_result";
         self.shown = .{
@@ -1494,7 +1503,7 @@ fn runInVm(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_j
     };
     switch (Renderer.ofResult(self)) {
         .lua => |function| {
-            var show: ResultShow = .{ .function = function, .arena = arena, .text = run.text, .details_json = run.details_json };
+            var show: ResultShow = .{ .host = host, .function = function, .arena = arena, .text = run.text, .details_json = run.details_json };
             if (host.vm.protect(ResultShow, ResultShow.body, &show)) {
                 result.summary = show.shown.summary;
                 result.expanded = show.shown.expanded;
@@ -1508,6 +1517,15 @@ fn runInVm(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_j
         .none => {},
     }
     return result;
+}
+
+/// Pushes the context that every callback gets first: `now`, `cwd` and
+/// `session`, with room for `more` fields.
+fn pushBase(state: State, host: *const Host, more: c_int) void {
+    c.lua_createtable(state, 0, 3 + more);
+    pushNow(state, @intCast(@divTrunc(Io.Clock.real.now(host.io).nanoseconds, std.time.ns_per_ms)));
+    setString(state, "cwd", host.cwd);
+    if (host.session.len > 0) setString(state, "session", host.session);
 }
 
 /// Sets `now` of the table on top of the stack: Unix time in seconds.
@@ -1661,28 +1679,29 @@ fn pushContent(state: State, text: tools.content.Content) void {
     }
 }
 
-/// `jig.tools.<name>.render_call(args, ctx)` of a tool that is not Lua.
+/// `jig.tools.<name>.render_call(ctx, args)` of a tool that is not Lua.
 fn renderCallOf(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const of: *const tools.Tool = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(2)).?));
     const arena = Host.of(state).scratch.allocator();
     const who = "render_call";
-    const args = if (c.lua_type(state, 1) <= c.LUA_TNIL) "{}" else encode(state, arena, 1, who);
-    const cwd = if (c.lua_type(state, 2) == c.LUA_TTABLE) stringField(state, arena, 2, who ++ ": ctx", "cwd", false) orelse "" else "";
+    const cwd = if (c.lua_type(state, 1) == c.LUA_TTABLE) stringField(state, arena, 1, who ++ ": ctx", "cwd", false) orelse "" else "";
+    const args = if (c.lua_type(state, 2) <= c.LUA_TNIL) "{}" else encode(state, arena, 2, who);
     const shown = (of.render_call.?(of, .{ .cwd = cwd }, arena, args) catch outOfMemory(state)) orelse return 0;
     pushContent(state, shown.summary);
     pushContent(state, shown.expanded);
     return 2;
 }
 
-/// `jig.tools.<name>.render_result(text, details)` of a tool that is not Lua.
+/// `jig.tools.<name>.render_result(ctx, result)` of a tool that is not Lua.
 fn renderResultOf(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const of: *const tools.Tool = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(2)).?));
     const arena = Host.of(state).scratch.allocator();
-    var len: usize = 0;
-    const text = c.luaL_checklstring(state, 1, &len)[0..len];
-    const details = if (c.lua_type(state, 2) <= c.LUA_TNIL) "" else encode(state, arena, 2, "render_result");
+    const who = "render_result";
+    c.luaL_checktype(state, 2, c.LUA_TTABLE);
+    const text = stringField(state, arena, 2, who ++ ": result", "text", true).?;
+    const details = if (c.lua_getfield(state, 2, "details") <= c.LUA_TNIL) "" else encode(state, arena, -1, who);
     const shown = of.render_result.?(of, arena, text, details) catch outOfMemory(state);
     pushContent(state, shown.summary);
     pushContent(state, shown.expanded);
@@ -1692,6 +1711,7 @@ fn renderResultOf(state_or_null: ?State) callconv(.c) c_int {
 /// Runs an entry of `jig.sandbox.commands` that is a function, with the run
 /// as `{ args, cwd }`.
 const SandboxRun = struct {
+    host: *const Host,
     arena: Allocator,
     function: u32,
     check: shims.Check,
@@ -1701,6 +1721,7 @@ const SandboxRun = struct {
         const state = vm.state;
         const who = std.fmt.allocPrint(self.arena, "jig.sandbox.commands.{s}", .{self.check.command}) catch outOfMemory(state);
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
+        pushBase(state, self.host, 0);
         c.lua_createtable(state, 0, 2);
         c.lua_createtable(state, @intCast(self.check.args.len), 0);
         for (self.check.args, 1..) |arg, index| {
@@ -1710,7 +1731,7 @@ const SandboxRun = struct {
         c.lua_setfield(state, -2, "args");
         lua.pushString(state, self.check.cwd);
         c.lua_setfield(state, -2, "cwd");
-        if (c.lua_pcallk(state, 1, 1, 0, 0, null) != c.LUA_OK) {
+        if (c.lua_pcallk(state, 2, 1, 0, 0, null) != c.LUA_OK) {
             lua.raise(state, "{s}: {s}", .{ who, lua.string(state, -1) orelse "an error that is no text" });
         }
         const returned = std.fmt.allocPrint(self.arena, "{s}()", .{who}) catch outOfMemory(state);
@@ -1719,6 +1740,7 @@ const SandboxRun = struct {
 };
 
 const CallShow = struct {
+    host: *const Host,
     function: c_int,
     ctx: tools.RenderContext,
     arena: Allocator,
@@ -1729,10 +1751,9 @@ const CallShow = struct {
     fn body(vm: *lua.Vm, self: *CallShow) void {
         const state = vm.state;
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
+        pushBase(state, self.host, 0);
+        if (self.ctx.cwd.len > 0) setString(state, "cwd", self.ctx.cwd);
         lua.pushJson(state, self.args);
-        c.lua_createtable(state, 0, 1);
-        lua.pushString(state, self.ctx.cwd);
-        c.lua_setfield(state, -2, "cwd");
         c.lua_callk(state, 2, 2, 0, null);
         const who = "render_call";
         const summary = returnedContent(state, self.arena, -2, who, .normal) orelse return;
@@ -1753,7 +1774,7 @@ fn showCall(
     };
     const host = luaTool(self).?.host;
     const args = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch return try rawCall(arena, args_json);
-    var show: CallShow = .{ .function = function, .ctx = ctx, .arena = arena, .args = args };
+    var show: CallShow = .{ .host = host, .function = function, .ctx = ctx, .arena = arena, .args = args };
     host.lock.lock(host.io) catch {
         host.io.recancel();
         return try rawCall(arena, args_json);
@@ -1891,7 +1912,7 @@ fn statusOf(state: State, arena: Allocator, comptime who: []const u8) widgets.St
 
 /// Pushes the `ctx` that the functions of `jig.ui` get.
 fn pushContext(state: State, status: widgets.Status) void {
-    c.lua_createtable(state, 0, 7);
+    c.lua_createtable(state, 0, 8);
     pushNow(state, status.now_ms);
     setString(state, "model", status.model);
     if (status.level) |level| setString(state, "thinking", @tagName(level));
@@ -2078,6 +2099,7 @@ fn pushSpan(state: State, span: tools.content.Span) void {
 }
 
 const BoundRun = struct {
+    host: *const Host,
     function: i32,
     args_json: []const u8,
     arena: Allocator,
@@ -2085,13 +2107,14 @@ const BoundRun = struct {
     fn body(vm: *lua.Vm, self: *BoundRun) void {
         const state = vm.state;
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
+        pushBase(state, self.host, 0);
         if (self.args_json.len == 0) {
             c.lua_pushnil(state);
         } else {
             const args = std.json.parseFromSliceLeaky(std.json.Value, self.arena, self.args_json, .{}) catch outOfMemory(state);
             lua.pushJson(state, args);
         }
-        c.lua_callk(state, 1, 0, 0, null);
+        c.lua_callk(state, 2, 0, 0, null);
     }
 };
 
@@ -2423,8 +2446,9 @@ fn uiOpen(state_or_null: ?State) callconv(.c) c_int {
     if (id == 0) {
         // No UI before the core runs, so it is cancelled at once.
         if (has_options and c.lua_getfield(state, 2, "on") == c.LUA_TFUNCTION) {
+            pushBase(state, Host.of(state), 0);
             pushEvent(state, .{ .id = 0, .kind = .cancel }, handle, null);
-            c.lua_callk(state, 1, 0, 0, null);
+            c.lua_callk(state, 2, 0, 0, null);
         } else if (has_options) c.lua_settop(state, -2);
         c.lua_settop(state, handle);
         return 1;
@@ -2538,8 +2562,9 @@ const DeliverRun = struct {
         const handle = c.lua_gettop(state);
         var reason: ?[]const u8 = null;
         if (c.lua_getfield(state, entry, "on") == c.LUA_TFUNCTION) {
+            pushBase(state, self.host, 0);
             pushEvent(state, self.event, handle, entry);
-            c.lua_callk(state, 1, 1, 0, null);
+            c.lua_callk(state, 2, 1, 0, null);
             if (c.lua_type(state, -1) == c.LUA_TSTRING) reason = lua.string(state, -1).?;
         }
         _ = c.lua_getfield(state, entry, "closed");
@@ -2560,11 +2585,11 @@ fn dialogOn(comptime dialog: Dialog) lua.Function {
     return struct {
         fn on(state_or_null: ?State) callconv(.c) c_int {
             const state = state_or_null.?;
-            _ = c.lua_getfield(state, 1, "kind");
+            _ = c.lua_getfield(state, 2, "kind");
             const submitted = std.mem.eql(u8, lua.string(state, -1) orelse "", "submit");
             c.lua_settop(state, -2);
             if (submitted) {
-                _ = c.lua_getfield(state, 1, "overlay");
+                _ = c.lua_getfield(state, 2, "overlay");
                 _ = c.lua_getfield(state, -1, "close");
                 c.lua_rotate(state, -2, 1);
                 c.lua_callk(state, 1, 0, 0, null);
@@ -2572,23 +2597,24 @@ fn dialogOn(comptime dialog: Dialog) lua.Function {
             c.lua_pushvalue(state, c.lua_upvalueindex(2));
             if (c.lua_type(state, -1) != c.LUA_TFUNCTION) {
                 if (dialog != .confirm or !submitted) return 0;
-                _ = c.lua_getfield(state, 1, "value");
+                _ = c.lua_getfield(state, 2, "value");
                 if (std.mem.eql(u8, lua.string(state, -1) orelse "", "Yes")) return 0;
                 lua.pushString(state, "the user said no");
                 return 1;
             }
+            c.lua_pushvalue(state, 1);
             switch (dialog) {
                 .select, .ask => if (submitted) {
-                    _ = c.lua_getfield(state, 1, "value");
+                    _ = c.lua_getfield(state, 2, "value");
                 } else c.lua_pushnil(state),
                 .confirm => {
-                    _ = c.lua_getfield(state, 1, "value");
+                    _ = c.lua_getfield(state, 2, "value");
                     const yes = submitted and std.mem.eql(u8, lua.string(state, -1) orelse "", "Yes");
                     c.lua_settop(state, -2);
                     c.lua_pushboolean(state, @intFromBool(yes));
                 },
             }
-            c.lua_callk(state, 1, 1, 0, null);
+            c.lua_callk(state, 2, 1, 0, null);
             return 1;
         }
     }.on;
@@ -2686,6 +2712,7 @@ fn uiAsk(state_or_null: ?State) callconv(.c) c_int {
 const WidgetRun = struct {
     arena: Allocator,
     status: widgets.Status,
+    session: []const u8 = "",
     kind: Kind,
     rows: []const widgets.Row = &.{},
     borders: [2]widgets.Row = .{ &.{}, &.{} },
@@ -2712,6 +2739,7 @@ const WidgetRun = struct {
             lua.raise(state, "{s} must be a function", .{who});
         }
         pushContext(state, self.status);
+        if (self.session.len > 0) setString(state, "session", self.session);
         c.lua_callk(state, 1, 2, 0, null);
         switch (c.lua_type(state, -1)) {
             c.LUA_TNIL => {},
@@ -2915,8 +2943,10 @@ const HookRun = struct {
         return self.arena.dupe(u8, text) catch outOfMemory(state);
     }
 
+    /// Pushes the hook and its context.
     fn function(self: *HookRun, state: State) void {
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.hook.function);
+        pushBase(state, self.hook.host, 0);
     }
 
     fn before(vm: *lua.Vm, self: *HookRun) void {
@@ -2931,7 +2961,7 @@ const HookRun = struct {
             c.lua_rawseti(state, -2, @intCast(position));
         }
         c.lua_setfield(state, -2, "messages");
-        c.lua_callk(state, 1, 1, 0, null);
+        c.lua_callk(state, 2, 1, 0, null);
         if (c.lua_type(state, 1) != c.LUA_TTABLE) {
             return;
         }
@@ -3069,7 +3099,7 @@ const HookRun = struct {
         const state = vm.state;
         self.function(state);
         pushCall(state, self.arena, self.call.?);
-        c.lua_callk(state, 1, 1, 0, null);
+        c.lua_callk(state, 2, 1, 0, null);
         if (c.lua_type(state, -1) == c.LUA_TSTRING) {
             self.reason = self.dupe(state, lua.string(state, -1).?);
         } else if (c.lua_type(state, -1) == c.LUA_TTABLE and c.lua_getmetatable(state, -1) != 0) {
@@ -3111,8 +3141,9 @@ const HookRun = struct {
         const state = vm.state;
         const result = self.result.?;
         self.function(state);
+        c.lua_createtable(state, 0, 3);
         pushCall(state, self.arena, self.call.?);
-        c.lua_createtable(state, 0, 2);
+        c.lua_setfield(state, -2, "call");
         setString(state, "text", result.text);
         c.lua_pushboolean(state, @intFromBool(result.is_error));
         c.lua_setfield(state, -2, "is_error");
@@ -3142,7 +3173,7 @@ const HookRun = struct {
 
     fn end(vm: *lua.Vm, self: *HookRun) void {
         self.function(vm.state);
-        c.lua_callk(vm.state, 0, 0, 0, null);
+        c.lua_callk(vm.state, 1, 0, 0, null);
     }
 
     fn run(self: *HookRun, comptime body: fn (vm: *lua.Vm, self: *HookRun) void) error{Lua}!void {
@@ -3395,7 +3426,7 @@ test "a Lua tool is listed with its schema, gets its arguments as a table and re
         \\  name = "greet",
         \\  description = "Greets.",
         \\  parameters = { type = "object", properties = { who = { type = "string" } }, required = { "who" } },
-        \\  execute = function(args, ctx)
+        \\  execute = function(ctx, args)
         \\    assert(ctx.tools.greet == nil)
         \\    return "hello " .. args.who .. " " .. #args.list
         \\  end,
@@ -3427,7 +3458,7 @@ test "execute fails without an error by returning nil and a message, with detail
     defer t.deinit();
     try t.loadClean(
         \\jig.tool { name = "refuse", execute = function() return nil, "no todo 9", { id = 9 } end }
-        \\jig.tool { name = "pass", execute = function(args, ctx) return ctx.tools.read({ path = "missing.txt" }) end }
+        \\jig.tool { name = "pass", execute = function(ctx, args) return ctx.tools.read({ path = "missing.txt" }) end }
     );
     const refused = t.call("refuse", "{}");
     try testing.expect(refused.is_error);
@@ -3446,7 +3477,7 @@ test "an error in execute is a failed result with a traceback, and the next call
     defer t.deinit();
     try t.loadClean(
         \\local count = 0
-        \\jig.tool { name = "flaky", execute = function(args)
+        \\jig.tool { name = "flaky", execute = function(_, args)
         \\  count = count + 1
         \\  if args.fail then error("it broke") end
         \\  return "call " .. count
@@ -3508,7 +3539,7 @@ test "a tool that never ends stops soon after the interrupt, and the next call w
     try t.init(.{});
     defer t.deinit();
     try t.loadClean(
-        \\jig.tool { name = "spin", execute = function(args)
+        \\jig.tool { name = "spin", execute = function(_, args)
         \\  while args.forever do end
         \\  return "done"
         \\end }
@@ -3536,7 +3567,7 @@ test "a tool that needs more memory than the limit gets an error, and the next c
     try t.init(.{ .memory_limit = 4 * 1024 * 1024 });
     defer t.deinit();
     try t.loadClean(
-        \\jig.tool { name = "hoard", execute = function(args)
+        \\jig.tool { name = "hoard", execute = function(_, args)
         \\  local kept = {}
         \\  for i = 1, args.count do kept[i] = string.rep("x", 1000) .. i end
         \\  return "kept " .. #kept
@@ -3576,11 +3607,11 @@ test "a Lua tool that takes the place of another without renderers shows calls a
     defer t.deinit();
     const path = try t.dir.write("a.txt", "hello\n");
     try t.loadClean(
-        \\jig.tool { name = "read", execute = function(args, ctx)
+        \\jig.tool { name = "read", execute = function(ctx, args)
         \\  local text, err, details = ctx.tools.read(args)
         \\  return text and text:upper(), err, details
         \\end }
-        \\jig.tool { name = "loud", execute = function(args, ctx) return ctx.tools.read(args) end }
+        \\jig.tool { name = "loud", execute = function(ctx, args) return ctx.tools.read(args) end }
         \\assert(jig.tools.read.render_result and jig.tools.read.render_call)
         \\assert(jig.tools.loud.render_result == nil and jig.tools.loud.render_call == nil)
     );
@@ -3601,7 +3632,7 @@ test "a Lua tool that returns what ctx.tools gave passes on its images" {
     defer t.deinit();
     const image = try t.dir.write("a.png", "\x89PNG\r\n\x1a\n");
     try t.loadClean(
-        \\jig.tool { name = "look", execute = function(args, ctx) return ctx.tools.read(args) end }
+        \\jig.tool { name = "look", execute = function(ctx, args) return ctx.tools.read(args) end }
     );
     const shot = t.call("look", try std.fmt.allocPrint(t.dir.arena(), "{{\"path\":\"{s}\"}}", .{image}));
     try testing.expectEqual(@as(usize, 1), shot.images.len);
@@ -3614,16 +3645,16 @@ test "jig.tools gives the renderers of a tool as functions that return spans, so
     const path = try t.dir.write("a.txt", "hello\n");
     try t.loadClean(
         \\local read = jig.tools.read
-        \\local function show(text, details)
-        \\  local summary, expanded = read.render_result(text, details)
+        \\local function show(ctx, result)
+        \\  local summary, expanded = read.render_result(ctx, result)
         \\  table.insert(summary, { " via look", { role = "accent" } })
         \\  return summary, expanded
         \\end
         \\jig.tool {
         \\  name = "look",
-        \\  execute = function(args, ctx) return ctx.tools.read(args) end,
-        \\  render_call = function(args, ctx)
-        \\    local summary, expanded = read.render_call(args, ctx)
+        \\  execute = function(ctx, args) return ctx.tools.read(args) end,
+        \\  render_call = function(ctx, args)
+        \\    local summary, expanded = read.render_call(ctx, args)
         \\    table.insert(summary, 1, "look ")
         \\    return summary, expanded
         \\  end,
@@ -3652,14 +3683,14 @@ test "a Lua tool that replaces read runs in its stead, and its own name in ctx.t
     const path = try t.dir.write("a.txt", "hello\n");
     try t.loadClean(
         \\reads = 0
-        \\jig.on("tool_call", function(call) if call.name == "read" then reads = reads + 1 end end)
-        \\jig.tool { name = "read", description = "Reads, loudly.", execute = function(args, ctx)
+        \\jig.on("tool_call", function(_, call) if call.name == "read" then reads = reads + 1 end end)
+        \\jig.tool { name = "read", description = "Reads, loudly.", execute = function(ctx, args)
         \\  local text, err = ctx.tools.read(args)
         \\  if not text then return "could not read: " .. err end
         \\  return text:upper()
         \\end }
         \\-- A second replacement runs the first one.
-        \\jig.tool { name = "read", execute = function(args, ctx)
+        \\jig.tool { name = "read", execute = function(ctx, args)
         \\  return "[" .. ctx.tools.read(args) .. "]"
         \\end }
     );
@@ -3695,8 +3726,8 @@ test "ctx.tools runs the tools that the call may use through the hooks, hidden, 
     };
     try t.builder.register(.{ .name = "seen", .description = "", .parameters_json = "{}", .execute = Native.seen });
     try t.loadClean(
-        \\jig.on("tool_call", function(call) if call.name == "write" then return "no writing" end end)
-        \\jig.tool { name = "probe", execute = function(args, ctx)
+        \\jig.on("tool_call", function(_, call) if call.name == "write" then return "no writing" end end)
+        \\jig.tool { name = "probe", execute = function(ctx, args)
         \\  local text, err, details = ctx.tools.read({ path = args.path })
         \\  assert(text:find("hello") and err == nil and details.content:find("hello"), err)
         \\  local failed, message, none = ctx.tools.read({})
@@ -3735,7 +3766,7 @@ test "ctx.activity sets the text of the activity of the run, and does nothing wh
         }
     };
     try t.loadClean(
-        \\jig.tool { name = "busy", execute = function(_, ctx) ctx.activity("Reading tests") return "ok" end }
+        \\jig.tool { name = "busy", execute = function(ctx) ctx.activity("Reading tests") return "ok" end }
     );
     const made = t.builder.registry();
     var recorder: Recorder = .{};
@@ -3764,7 +3795,7 @@ test "jig.tools describes a registered tool with a fresh schema on each access, 
         \\assert(jig.tools.bash.parameters.properties.reason == nil)
         \\assert(bash.actions[1].name == "stop" and bash.actions[2].label == "run in background")
         \\jig.tool { name = "bash", description = bash.description, prompt = bash.prompt, parameters = parameters, actions = bash.actions,
-        \\  execute = function(args, ctx)
+        \\  execute = function(ctx, args)
         \\    args.reason = nil
         \\    return ctx.tools.bash(args)
         \\  end }
@@ -3791,13 +3822,13 @@ test "render_call and render_result set what a UI shows collapsed and open, nil 
     try t.loadClean(
         \\jig.tool {
         \\  name = "fetch",
-        \\  execute = function(args) return "line 1\nline 2", nil, { lines = 2 } end,
-        \\  render_call = function(args, ctx) return args.url .. " from " .. ctx.cwd end,
-        \\  render_result = function(text, data) return data.lines .. " lines", "all: " .. text end,
+        \\  execute = function(_, args) return "line 1\nline 2", nil, { lines = 2 } end,
+        \\  render_call = function(ctx, args) return args.url .. " from " .. ctx.cwd end,
+        \\  render_result = function(_, result) return result.details.lines .. " lines", "all: " .. result.text end,
         \\}
         \\jig.tool { name = "plain", execute = function() return "a\nb" end }
-        \\jig.tool { name = "both", execute = function() return "" end, render_call = function(args) return "a query", "SELECT " .. args.q end }
-        \\jig.tool { name = "short", execute = function() return "x" end, render_result = function(text, data) return data == nil and "1 line" end }
+        \\jig.tool { name = "both", execute = function() return "" end, render_call = function(_, args) return "a query", "SELECT " .. args.q end }
+        \\jig.tool { name = "short", execute = function() return "x" end, render_result = function(_, result) return result.details == nil and "1 line" end }
         \\jig.tool { name = "quiet", execute = function() return "y" end, render_call = function() end, render_result = function() end }
     );
     const made = t.builder.registry();
@@ -3871,7 +3902,7 @@ test "render_call runs once the task in the VM leaves it or waits in a call of c
     };
     try t.builder.register(.{ .name = "inner", .description = "", .parameters_json = "{}", .execute = Inner.execute });
     try t.loadClean(
-        \\jig.tool { name = "inner", execute = function(args, ctx) return "[" .. ctx.tools.inner(args) .. "]" end, render_call = function() return "inner call" end }
+        \\jig.tool { name = "inner", execute = function(ctx, args) return "[" .. ctx.tools.inner(args) .. "]" end, render_call = function() return "inner call" end }
     );
     Inner.made = t.builder.registry();
     const arena = t.dir.arena();
@@ -3940,8 +3971,8 @@ test "a Lua tool runs while another waits in a call of ctx.tools, from the task 
     try t.builder.register(.{ .name = "outer", .description = "", .parameters_json = "{}", .execute = Native.outer });
     try t.builder.register(.{ .name = "leaf", .description = "", .parameters_json = "{}", .execute = Native.leaf });
     try t.loadClean(
-        \\jig.tool { name = "outer", execute = function(args, ctx) return ctx.tools.outer(args) end }
-        \\jig.tool { name = "leaf", execute = function(args, ctx) return "leaf " .. ctx.tools.leaf(args) end }
+        \\jig.tool { name = "outer", execute = function(ctx, args) return ctx.tools.outer(args) end }
+        \\jig.tool { name = "leaf", execute = function(ctx, args) return "leaf " .. ctx.tools.leaf(args) end }
     );
     Native.made = t.builder.registry();
     try testing.expectEqualStrings("leaf done, leaf done", t.call("outer", "{}").text);
@@ -3972,8 +4003,8 @@ test "a Lua hook of a call runs while a Lua tool waits in a call of ctx.tools, f
     };
     try t.builder.register(.{ .name = "outer", .description = "", .parameters_json = "{}", .execute = Native.outer });
     try t.loadClean(
-        \\jig.on("tool_result", function(call, result) if call.name == "leaf" then return result.text:upper() end end)
-        \\jig.tool { name = "outer", execute = function(args, ctx) return ctx.tools.outer(args) end }
+        \\jig.on("tool_result", function(_, result) if result.call.name == "leaf" then return result.text:upper() end end)
+        \\jig.tool { name = "outer", execute = function(ctx, args) return ctx.tools.outer(args) end }
         \\jig.tool { name = "leaf", execute = function() return "leaf" end }
     );
     Native.made = t.builder.registry();
@@ -4006,22 +4037,22 @@ test "Lua hooks change a request, block a call, change a result and hear that a 
     defer t.deinit();
     try t.loadClean(
         \\ended = 0
-        \\jig.on("before_request", function(prompt)
+        \\jig.on("before_request", function(_, prompt)
         \\  local last = prompt.messages[#prompt.messages]
         \\  assert(prompt.messages[2].tool_calls[1].name == "read")
         \\  table.insert(prompt.messages, { role = "user", text = "after " .. last.role .. " " .. last.call_id })
         \\  assert(prompt.messages[2].state.shape == "anthropic_messages" and prompt.messages[2].state.model == "p/m" and prompt.messages[2].state.json == "[1]")
         \\  return { system = prompt.system .. " Be kind.", messages = prompt.messages }
         \\end)
-        \\jig.on("tool_call", function(call)
+        \\jig.on("tool_call", function(_, call)
         \\  if call.name == "bash" and call.args.command:find("rm ") then return "no rm here" end
         \\end)
-        \\jig.on("tool_result", function(call, result)
-        \\  if call.name == "shout" then return result.text:upper() end
-        \\  if call.name == "nope" then return { text = "handled", is_error = false } end
+        \\jig.on("tool_result", function(_, result)
+        \\  if result.call.name == "shout" then return result.text:upper() end
+        \\  if result.call.name == "nope" then return { text = "handled", is_error = false } end
         \\end)
         \\jig.on("run_end", function() ended = ended + 1 end)
-        \\jig.tool { name = "shout", execute = function(args) return args.text end }
+        \\jig.tool { name = "shout", execute = function(_, args) return args.text end }
         \\jig.tool { name = "ended", execute = function() return tostring(ended) end }
     );
     const made = t.builder.registry();
@@ -4069,8 +4100,8 @@ test "a Lua hook that fails gives a notice with the place of the hook, and a fai
     var notices: Notices = .{};
     defer notices.deinit();
     try t.loadClean(
-        \\jig.on("tool_result", function(call, result) error("cannot change " .. result.text, 0) end)
-        \\jig.on("before_request", function(prompt) return { messages = { { role = "robot", text = "x" } } } end)
+        \\jig.on("tool_result", function(_, result) error("cannot change " .. result.text, 0) end)
+        \\jig.on("before_request", function(_, prompt) return { messages = { { role = "robot", text = "x" } } } end)
         \\jig.tool { name = "say", execute = function() return "said sk-1" end }
     );
     const made = t.builder.registry();
@@ -4098,7 +4129,7 @@ test "a before_request hook gives text that is not UTF-8 as text, and a call wit
     defer notices.deinit();
     try t.loadClean(
         \\bad = false
-        \\jig.on("before_request", function(prompt)
+        \\jig.on("before_request", function(_, prompt)
         \\  if bad then return { messages = { { role = "assistant", tool_calls = { { id = "c", name = "n", args_json = "\xff" } } } } } end
         \\  return { system = "y\xff", messages = { { role = "user", text = "u\xff" }, { role = "event", source = "s\xff", text = "e\xff" } } }
         \\end)
@@ -4123,7 +4154,7 @@ test "a Lua tool_call hook that fails keeps the call from running" {
     defer notices.deinit();
     try t.loadClean(
         \\ran = false
-        \\jig.on("tool_call", function(call) error(call.args.key) end)
+        \\jig.on("tool_call", function(_, call) error(call.args.key) end)
         \\jig.tool { name = "act", execute = function() ran = true return "acted" end }
     );
     var ctx = t.dir.context();
@@ -4148,9 +4179,9 @@ test "a short Lua tool_result hook changes the result of a call that the user in
     defer t.deinit();
     t.host.abort = &t.dir.abort;
     try t.loadClean(
-        \\jig.on("tool_result", function(call, result)
+        \\jig.on("tool_result", function(_, result)
         \\  for _ = 1, 9000 do end
-        \\  while call.name == "spin" do end
+        \\  while result.call.name == "spin" do end
         \\  return (result.text:gsub("sk%-%w+", "[key]"))
         \\end)
     );
@@ -4174,9 +4205,9 @@ test "a Lua tool_result hook that catches the interrupt withholds the result" {
     defer t.deinit();
     t.host.abort = &t.dir.abort;
     try t.loadClean(
-        \\jig.on("tool_result", function(call, result)
+        \\jig.on("tool_result", function(_, result)
         \\  pcall(function() while true do end end)
-        \\  if call.name == "quiet" then return nil end
+        \\  if result.call.name == "quiet" then return nil end
         \\  return "caught"
         \\end)
     );
@@ -4198,7 +4229,7 @@ test "jig.notify keeps a line for the UI while the file loads, and sends it at o
     try t.load(
         \\jig.notify("loaded")
         \\jig.notify("careful", "error")
-        \\jig.tool { name = "tell", execute = function(args) jig.notify("running " .. args.what) return "told" end }
+        \\jig.tool { name = "tell", execute = function(_, args) jig.notify("running " .. args.what) return "told" end }
     );
     try testing.expectEqual(2, t.host.notices.items.len);
     try testing.expectEqualStrings("loaded", t.host.notices.items[0].text);
@@ -4449,7 +4480,7 @@ test "once the core runs, jig.model and jig.thinking are the selection, and writ
     var chooser: Chooser = .{};
     t.host.selector = .{ .ctx = &chooser, .get = Chooser.get, .set = Chooser.set };
     try t.loadClean(
-        \\jig.tool { name = "switch", execute = function(args)
+        \\jig.tool { name = "switch", execute = function(_, args)
         \\  local before = jig.model .. " " .. jig.thinking
         \\  jig.model = args.model
         \\  jig.thinking = "max"
@@ -4645,7 +4676,7 @@ test "a command of the sandbox can ask the user, with or without rules of its ow
         \\  commands = {
         \\    gh = "ask",
         \\    git = { "ask", { env = { allow = { "GIT_EDITOR" } } } },
-        \\    jj = function(run) return "deny" end,
+        \\    jj = function() return "deny" end,
         \\  },
         \\}
     );
@@ -4663,7 +4694,7 @@ test "a function of the sandbox decides each run from its arguments and director
     try t.loadClean(
         \\jig.sandbox = {
         \\  commands = {
-        \\    jj = function(run)
+        \\    jj = function(_, run)
         \\      if run.cwd == "/elsewhere" then return { "deny", { reason = "not here" } } end
         \\      if run.args[1] == "git" and run.args[2] == "push" then return { "ask", { write = { allow = { "/w/.jj" } } } } end
         \\      if run.args[1] == "log" then return nil end
@@ -4730,8 +4761,8 @@ test "a function of the sandbox decides while a Lua tool runs the tool that it r
     Inner.host = t.host;
     try t.builder.register(.{ .name = "inner", .description = "", .parameters_json = "{}", .execute = Inner.execute });
     try t.loadClean(
-        \\jig.sandbox = { commands = { jj = function(run) return { "deny", { reason = "no " .. run.args[1] } } end } }
-        \\jig.tool { name = "inner", execute = function(args, ctx) return "[" .. ctx.tools.inner(args) .. "]" end }
+        \\jig.sandbox = { commands = { jj = function(_, run) return { "deny", { reason = "no " .. run.args[1] } } end } }
+        \\jig.tool { name = "inner", execute = function(ctx, args) return "[" .. ctx.tools.inner(args) .. "]" end }
     );
     Inner.function = (try t.host.readSettings(t.dir.arena(), .{})).sandbox.?.commands[0].decision.function;
     try testing.expectEqualStrings("[no log]", t.call("inner", "{}").text);
@@ -5209,16 +5240,31 @@ test "a jig.ui.footer of init.lua makes the footer, of rows of segments that are
     try testing.expect(styled.style.bold and !styled.style.italic);
 }
 
-test "the ctx of a widget and of a tool tells the time" {
+test "every callback gets a context first that tells the time, the working directory and the session" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
+    t.host.cwd = "/work";
+    t.host.session = "s1";
     try t.loadClean(
-        \\function jig.ui.footer(ctx) return { { tostring(ctx.now) } } end
-        \\jig.tool { name = "clock", execute = function(_, ctx) return tostring(ctx.now > 1.7e9) end }
+        \\seen = {}
+        \\local function see(name, ctx) seen[name] = string.format("%s %s %s", ctx.cwd, ctx.session, ctx.now > 1.7e9) end
+        \\function jig.ui.footer(ctx) return { { tostring(ctx.now) .. " " .. ctx.session } } end
+        \\jig.on("tool_call", function(ctx) see("tool_call", ctx) end)
+        \\jig.on("tool_result", function(ctx) see("tool_result", ctx) end)
+        \\jig.tool {
+        \\  name = "clock",
+        \\  execute = function(ctx) see("execute", ctx) return "ok" end,
+        \\  render_result = function(ctx, result) see("render_result", ctx) return result.text end,
+        \\}
     );
-    try expectFooter(&t, &.{&.{"1700000000.5"}}, .{ .model = "m", .cwd = "/", .now_ms = 1_700_000_000_500 });
-    try testing.expectEqualStrings("true", t.call("clock", "{}").text);
+    try expectFooter(&t, &.{&.{"1700000000.5 s1"}}, .{ .model = "m", .cwd = "/", .now_ms = 1_700_000_000_500 });
+    try testing.expectEqualStrings("ok", t.call("clock", "{}").text);
+    try t.host.vm.run(
+        \\for _, name in ipairs({ "tool_call", "tool_result", "execute", "render_result" }) do
+        \\  assert(seen[name] == "/work s1 true", name .. ": " .. tostring(seen[name]))
+        \\end
+    , "=test");
 }
 
 test "a widget says when it expires with a second value" {
@@ -5315,7 +5361,7 @@ test "jig.bind binds a key to an action or a function, jig.unbind removes bindin
 
     try t.load(
         \\jig.bind("Ctrl+Shift+G", "bash.background")
-        \\jig.bind("f5", function(args) jig.notify("f5 " .. args.n) end, { n = 2 })
+        \\jig.bind("f5", function(_, args) jig.notify("f5 " .. args.n) end, { n = 2 })
         \\jig.unbind("ctrl+c", "quit")
         \\jig.unbind("pageup")
         \\local found = {}
@@ -5325,7 +5371,7 @@ test "jig.bind binds a key to an action or a function, jig.unbind removes bindin
         \\assert(found["ctrl+shift+g"].action == "bash.background")
         \\assert(type(found["f5"].action) == "function" and found["f5"].args.n == 2)
         \\assert(found["esc"].action == "interrupt" and found["pageup"] == nil)
-        \\found["f5"].action({ n = 1 })
+        \\found["f5"].action({}, { n = 1 })
     );
     try testing.expectEqualStrings("f5 1", t.lastNotice());
     try testing.expectEqualStrings("ctrl+shift+g", (try bindings.keyOf(arena, "bash.background")).?);
@@ -5461,7 +5507,7 @@ test "jig.ui.open opens a tree of widgets, on hears what the user did, and the h
         \\heard = {}
         \\overlay = jig.ui.open(jig.ui.box{ title = "Pick", jig.ui.column{ "Some text", { "styled", { role = "accent" } }, jig.ui.row{ list, field } } }, {
         \\  place = "top", width = 30, height = "50%",
-        \\  on = function(event) heard[#heard + 1] = event end,
+        \\  on = function(_, event) heard[#heard + 1] = event end,
         \\})
         \\assert(overlay.id == 1)
     );
@@ -5520,7 +5566,7 @@ test "jig.ui.open shows text that is not UTF-8 as text, and an item keeps its ow
         \\jig.ui.open(jig.ui.box{ title = "t\xff", jig.ui.row{
         \\  jig.ui.list{ items = { "a\xff", { label = "b\xff", detail = "d\xff" } } },
         \\  jig.ui.field{ value = "v\xff", placeholder = "p\xff" },
-        \\} }, { on = function(event) heard[#heard + 1] = event end })
+        \\} }, { on = function(_, event) heard[#heard + 1] = event end })
     );
     const nodes = fake.last().nodes;
     try testing.expectEqualStrings("t\u{FFFD}", nodes[0].title);
@@ -5570,12 +5616,12 @@ test "the dialogs answer through their function and close once the user submitte
 
     try t.loadClean(
         \\answers = {}
-        \\jig.ui.select({ "a", { label = "b", value = "bee" } }, { title = "Letter" }, function(value) answers.select = value end)
-        \\jig.ui.confirm("Sure?", function(yes) answers.confirm = yes end)
-        \\jig.ui.ask("Name", { value = "x" }, function(text) answers.ask = text end)
-        \\jig.ui.select({ "c" }, function(value) answers.cancelled = value == nil end)
-        \\jig.ui.select({ "d" }, nil, function(value) answers.no_opts_select = value end)
-        \\jig.ui.ask("Name", nil, function(text) answers.no_opts_ask = text end)
+        \\jig.ui.select({ "a", { label = "b", value = "bee" } }, { title = "Letter" }, function(_, value) answers.select = value end)
+        \\jig.ui.confirm("Sure?", function(_, yes) answers.confirm = yes end)
+        \\jig.ui.ask("Name", { value = "x" }, function(_, text) answers.ask = text end)
+        \\jig.ui.select({ "c" }, function(_, value) answers.cancelled = value == nil end)
+        \\jig.ui.select({ "d" }, nil, function(_, value) answers.no_opts_select = value end)
+        \\jig.ui.ask("Name", nil, function(_, text) answers.no_opts_ask = text end)
     );
     deliver(&t, .{ .id = 1, .kind = .submit, .widget = 1, .index = 1 });
     deliver(&t, .{ .id = 2, .kind = .submit, .widget = 3, .index = 0 });
@@ -5594,10 +5640,10 @@ test "without a core, an overlay and a dialog are cancelled at once" {
     defer t.deinit();
     try t.loadClean(
         \\local heard
-        \\jig.ui.open("a", { on = function(event) heard = event.kind end })
+        \\jig.ui.open("a", { on = function(_, event) heard = event.kind end })
         \\assert(heard == "cancel")
         \\local answer = "none"
-        \\jig.ui.confirm("Sure?", function(yes) answer = yes end)
+        \\jig.ui.confirm("Sure?", function(_, yes) answer = yes end)
         \\assert(answer == false)
     );
 }
@@ -5614,7 +5660,7 @@ test "the dialogs of jig are made of jig.ui.open and the widgets" {
         \\local ui = jig.ui
         \\local function select(items, opts, fn)
         \\  return ui.open(ui.box{ title = opts.title, ui.list{ items = items, filter = true, selected = opts.selected } }, {
-        \\    on = function(event)
+        \\    on = function(_, event)
         \\      if event.kind == "submit" then event.overlay:close(); return fn(event.value) end
         \\      return fn(nil)
         \\    end,
@@ -5622,7 +5668,7 @@ test "the dialogs of jig are made of jig.ui.open and the widgets" {
         \\end
         \\local function confirm(text, fn)
         \\  return ui.open(ui.box{ ui.column{ text, ui.list{ items = { "Yes", "No" }, selected = 2 } } }, {
-        \\    on = function(event)
+        \\    on = function(_, event)
         \\      if event.kind == "submit" then event.overlay:close() end
         \\      return fn(event.kind == "submit" and event.value == "Yes")
         \\    end,
@@ -5630,7 +5676,7 @@ test "the dialogs of jig are made of jig.ui.open and the widgets" {
         \\end
         \\local function ask(prompt, opts, fn)
         \\  return ui.open(ui.box{ title = prompt, ui.field{ value = opts.value, placeholder = opts.placeholder } }, {
-        \\    on = function(event)
+        \\    on = function(_, event)
         \\      if event.kind == "submit" then event.overlay:close(); return fn(event.value) end
         \\      return fn(nil)
         \\    end,
@@ -5671,8 +5717,8 @@ test "a tool_call hook that returns a dialog waits for its answer, and what the 
     defer fake.deinit();
     t.host.overlayer = fake.overlayer();
     try t.loadClean(
-        \\jig.on("tool_call", function(call)
-        \\  return jig.ui.confirm("Run " .. call.name .. "?", function(yes)
+        \\jig.on("tool_call", function(_, call)
+        \\  return jig.ui.confirm("Run " .. call.name .. "?", function(_, yes)
         \\    if not yes then return "the user said no" end
         \\  end)
         \\end)
@@ -5715,7 +5761,7 @@ test "a dialog that a tool_call hook waits for blocks the call once unless it ga
     try t.loadClean(
         \\ran, answered = 0, 0
         \\jig.tool { name = "act", execute = function() ran = ran + 1 return "acted" end }
-        \\jig.on("tool_call", function(call)
+        \\jig.on("tool_call", function(_, call)
         \\  if call.args.kind == "fails" then
         \\    return jig.ui.confirm("Act?", function() answered = answered + 1 error("broken " .. call.args.key) end)
         \\  elseif call.args.kind == "bare" then
@@ -5772,7 +5818,7 @@ test "a tool_call hook that returns a dialog that already ended blocks the call"
     try t.loadClean(
         \\ran = false
         \\jig.tool { name = "act", execute = function() ran = true end }
-        \\jig.on("tool_call", function(call)
+        \\jig.on("tool_call", function(_, call)
         \\  local dialog = jig.ui.confirm("Act?", function() end)
         \\  if call.args.close then dialog:close() end
         \\  return dialog
@@ -5862,8 +5908,8 @@ test "a wrapper that fails after the tool it wraps ran ends the call, and nothin
         \\runs = {}
         \\local function mark(name) runs[#runs + 1] = name end
         \\jig.tool { name = "act", execute = function() mark("base") return "done" end }
-        \\jig.tool { name = "act", execute = function(args, ctx) mark("middle") return "(" .. ctx.tools.act(args) .. ")" end }
-        \\jig.tool { name = "act", execute = function(args, ctx)
+        \\jig.tool { name = "act", execute = function(ctx, args) mark("middle") return "(" .. ctx.tools.act(args) .. ")" end }
+        \\jig.tool { name = "act", execute = function(ctx, args)
         \\  mark("outer")
         \\  local text = ctx.tools.act(args)
         \\  if args.fail then error("outer failed after " .. text, 0) end
@@ -5923,11 +5969,11 @@ test "in a run, a Lua tool is in the request, its result reaches the model, and 
     try t.init(.{});
     defer t.deinit();
     try t.loadClean(
-        \\jig.tool { name = "add", description = "Adds.", execute = function(args)
+        \\jig.tool { name = "add", description = "Adds.", execute = function(_, args)
         \\  jig.notify("adding")
         \\  return tostring(args.a + args.b)
         \\end }
-        \\jig.on("before_request", function(prompt) return { system = prompt.system .. " (lua)" } end)
+        \\jig.on("before_request", function(_, prompt) return { system = prompt.system .. " (lua)" } end)
     );
     const made = t.builder.registry();
 

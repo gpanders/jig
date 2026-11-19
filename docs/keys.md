@@ -4,7 +4,7 @@
 
 ```lua
 jig.bind("ctrl+g", "interrupt")
-jig.bind("f5", function(args) jig.notify("hello " .. args.who) end, { who = "you" })
+jig.bind("f5", function(_, args) jig.notify("hello " .. args.who) end, { who = "you" })
 jig.unbind("ctrl+p")                -- every binding of the key
 jig.unbind("ctrl+c", "quit")        -- only this one
 ```
