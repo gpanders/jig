@@ -24,9 +24,6 @@ const UiSink = protocol.Sink(protocol.core.Message);
 const Message = provider.Message;
 const ToolCall = provider.ToolCall;
 
-/// Safety cap for one user prompt.
-pub const max_requests = 50;
-
 /// How many prompts can wait while the agent is busy.
 pub const max_queued = 8;
 
@@ -1202,17 +1199,10 @@ const Run = struct {
     fn loop(self: *Run) !void {
         const agent = self.agent;
         const gpa = agent.gpa;
-        var requests: usize = 0;
         // A compaction that failed is not tried again by itself in this run.
         var compacted_failed = false;
         var overflowed = false;
         while (true) {
-            if (requests == max_requests) {
-                self.say(.err, "request limit reached, the run ended");
-                return;
-            }
-            requests += 1;
-
             _ = try self.takeWakes();
             // A change of the selection applies from the next request.
             var now = self.chosen();
@@ -4857,20 +4847,18 @@ test "a provider error ends the run with a notice that holds its detail as valid
     try testing.expectEqualStrings("503 overloaded \u{FFFD}", notice.text);
 }
 
-test "a run stops after max_requests requests" {
+test "a run goes on until the model answers without a call" {
     var harness: Harness = undefined;
     const step: Scripted.Step = .{ .calls = &.{toolCall("call-1", "nope", "{}")}, .finish = .tool_calls };
-    const steps: [max_requests + 1]Scripted.Step = @splat(step);
+    var steps: [61]Scripted.Step = @splat(step);
+    steps[60] = .{ .text = &.{"done"} };
     try harness.init(&steps);
     defer harness.deinit();
 
     try harness.run("go");
 
-    try testing.expectEqual(@as(usize, max_requests), harness.script.requests.items.len);
-    const events = harness.log.events.items;
-    const notice = events[events.len - 2].notice;
-    try testing.expectEqual(Notice.Kind.err, notice.kind);
-    try testing.expect(std.mem.indexOf(u8, notice.text, "request limit") != null);
+    try testing.expectEqual(@as(usize, 61), harness.script.requests.items.len);
+    for (harness.log.events.items) |event| try testing.expect(event != .notice);
 }
 
 test "an interrupt while streaming keeps the partial answer out of the history" {
