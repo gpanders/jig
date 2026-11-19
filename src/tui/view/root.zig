@@ -271,13 +271,14 @@ pub const View = struct {
         self.viewport = list_rows;
 
         // The scroll view always leaves the last column to the scrollbar, so text does not move when it shows.
+        const spin = try self.spinner.draw(ctx.withConstraints(.{ .width = 1, .height = 1 }, .{ .width = 1, .height = 1 }));
+        self.builder.spinner = spin.buffer[0].char.grapheme;
         const bars = try self.bars.draw(ctx.withConstraints(
             .{ .width = size.width, .height = list_rows },
             .{ .width = size.width, .height = list_rows },
         ));
         const list = bars.children[0].surface;
         self.follow = self.atBottom(list, list_rows);
-        const spin = try self.spinner.draw(ctx.withConstraints(.{ .width = 1, .height = 1 }, .{ .width = 1, .height = 1 }));
         const border: row_view.Frame = .{ .fill = "─", .pad = 1, .spinner = spin.buffer[0].char.grapheme, .style = theme.editor_border };
 
         var children: std.ArrayList(vxfw.SubSurface) = .empty;

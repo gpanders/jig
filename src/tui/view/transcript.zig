@@ -25,6 +25,8 @@ pub const Builder = struct {
     cache: ?*Cache = null,
     /// The time of the frame, in Unix milliseconds, for running calls.
     now_ms: i64 = 0,
+    /// The frame of the spinner, the mark of a running call.
+    spinner: []const u8 = " ",
 
     pub fn source(self: *const Builder) vxfw.ScrollView.Source {
         return .{ .builder = .{ .userdata = self, .buildFn = build } };
@@ -45,6 +47,7 @@ pub const Builder = struct {
             .separator = index > 0 and !both_tools,
             .cache = self.cache,
             .now_ms = self.now_ms,
+            .spinner = self.spinner,
         };
         return item.widget();
     }
@@ -273,6 +276,8 @@ const Item = struct {
     parse: ?*view_markdown.Parse = null,
     /// The time of the frame, in Unix milliseconds.
     now_ms: i64 = 0,
+    /// The frame of the spinner, the mark of a running call.
+    spinner: []const u8 = " ",
 
     fn item(self: *const Item) transcripts.Transcript.Item {
         return self.transcript.items.items[self.index];
@@ -331,10 +336,27 @@ const Item = struct {
         // A scroll view leaves the width open for scrolling sideways, and gives it as the least width.
         const width = ctx.max.width orelse ctx.min.width;
         if (width == 0) return vxfw.Surface.empty(self.widget());
-        if (self.cache) |cache| {
-            return cache.draw(self, ctx, width);
-        }
-        return self.layout(ctx, width);
+        const surface = if (self.cache) |cache| try cache.draw(self, ctx, width) else try self.layout(ctx, width);
+        return self.withSpinner(ctx.arena, surface);
+    }
+
+    /// A running call with the frame of the spinner as its mark. It goes over
+    /// the surface, so the call is not laid out again for each frame.
+    fn withSpinner(self: *const Item, arena: std.mem.Allocator, surface: vxfw.Surface) std.mem.Allocator.Error!vxfw.Surface {
+        const tool = switch (self.item()) {
+            .tool => |tool| tool,
+            else => return surface,
+        };
+        if (tool.state != .running or surface.size.height == 0) return surface;
+        const cell = try vxfw.Surface.init(arena, self.widget(), .{ .width = 1, .height = 1 });
+        cell.writeCell(0, 0, .{ .char = .{ .grapheme = self.spinner, .width = 1 }, .style = theme.running });
+        const children = try arena.alloc(vxfw.SubSurface, 2);
+        children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = surface };
+        children[1] = .{
+            .origin = .{ .row = @intFromBool(self.separator), .col = if (tool.parent == null) 0 else gutters.width },
+            .surface = cell,
+        };
+        return .{ .size = surface.size, .widget = self.widget(), .buffer = &.{}, .children = children };
     }
 
     fn layout(
@@ -610,10 +632,36 @@ test "a running call is laid out again each second, and not between" {
 
     const first = try item.widget().draw(context(arena, 30));
     item.now_ms = 10_900;
-    try testing.expectEqual(first.children.ptr, (try item.widget().draw(context(arena, 30))).children.ptr);
+    try testing.expectEqual(first.children[0].surface.children.ptr, (try item.widget().draw(context(arena, 30))).children[0].surface.children.ptr);
     item.now_ms = 11_000;
     const later = try item.widget().draw(context(arena, 30));
     try testing.expectEqualStrings("1", cellAt(later, 18, 0).?.char.grapheme);
+}
+
+test "a running call shows the frame of the spinner as its mark, and is not laid out again for it" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var owned = transcripts.Transcript.init(testing.allocator);
+    defer owned.deinit();
+    try owned.items.append(testing.allocator, .{ .tool = .{
+        .id = try testing.allocator.dupe(u8, "call"),
+        .name = try testing.allocator.dupe(u8, "bash"),
+        .state = .running,
+        .call = try .init(testing.allocator, &.{.{ .text = "sleep 9" }}),
+    } });
+    var cache: Cache = .init(testing.allocator);
+    defer cache.deinit();
+    var item: Item = .{ .transcript = &owned, .index = 0, .separator = false, .cache = &cache, .spinner = "\u{28f6}" };
+
+    const first = try item.widget().draw(context(arena, 30));
+    try testing.expectEqualStrings("\u{28f6}", cellAt(first, 0, 0).?.char.grapheme);
+    item.spinner = "\u{28e7}";
+    const next = try item.widget().draw(context(arena, 30));
+    try testing.expectEqualStrings("\u{28e7}", cellAt(next, 0, 0).?.char.grapheme);
+    try testing.expectEqual(first.children[0].surface.children.ptr, next.children[0].surface.children.ptr);
 }
 
 test "an event is a row with its mark, its source and its text" {

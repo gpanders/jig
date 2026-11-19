@@ -22,10 +22,10 @@ const segmentsOf = view_text.segmentsOf;
 const testing = std.testing;
 const cellAt = @import("testing.zig").cellAt;
 
-/// The mark of a tool call's state, for the gutter.
+/// The mark of a tool call's state, for the gutter. It is blank while the call runs.
 pub fn mark(tool: *const transcripts.ToolResult, theme: *const Theme) gutters.Mark {
     return switch (tool.state) {
-        .running => .{ .glyph = "\u{25cb}", .style = theme.running },
+        .running => .{ .glyph = " ", .style = theme.running },
         .ok => .{ .glyph = "\u{2713}", .style = theme.done },
         .failed => .{ .glyph = "\u{2717}", .style = theme.failed },
     };
@@ -281,7 +281,7 @@ test "a collapsed call is one row: the mark of its state, the name, the call and
     try testing.expect(cellAt(surface, 19, 0).?.style.dim);
 
     const running = try TestTool.init(arena, .running, "sleep 9", &.{}, "", false);
-    try testing.expectEqualStrings("\u{25cb} bash  sleep 9", try rowText(arena, try running.draw(arena, 30), 0));
+    try testing.expectEqualStrings("  bash  sleep 9", try rowText(arena, try running.draw(arena, 30), 0));
 }
 
 test "a running call shows how long it has run, in place of the summary" {
@@ -292,7 +292,7 @@ test "a running call shows how long it has run, in place of the summary" {
 
     var running = try TestTool.init(arena, .running, "sleep 9", &.{}, "", false);
     // Not started yet: the model is still writing the call, or an earlier one runs.
-    try testing.expectEqualStrings("\u{25cb} bash  sleep 9", try rowText(arena, try running.draw(arena, 30), 0));
+    try testing.expectEqualStrings("  bash  sleep 9", try rowText(arena, try running.draw(arena, 30), 0));
 
     running.tool.started_ms = 10_000;
     const cases = [_]struct { i64, []const u8 }{
