@@ -24,9 +24,4 @@ jig.tool {
     local changed = { command = "set -o pipefail\n" .. args.command, timeout = args.timeout, cwd = args.cwd }
     return ctx.tools.bash(changed)
   end,
-
-  -- Show the command as the model wrote it.
-  render_call = function(args)
-    return args.command or ""
-  end,
 }

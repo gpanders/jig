@@ -1322,7 +1322,7 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         .actions = offered,
         .ctx = kept,
         .execute = runTool,
-        .render_call = if (kept.render_call != null) showCall else null,
+        .render_call = showCall,
     }) catch outOfMemory(state);
     return 0;
 }
@@ -1394,21 +1394,60 @@ const ResultShow = struct {
         lua.pushJson(state, data);
         c.lua_callk(state, 2, 2, 0, null);
         const who = "render_result";
-        if (returnedText(state, self.arena, -2, who)) |summary| {
-            self.shown.summary = tools.content.role(self.arena, summary, .muted) catch outOfMemory(state);
-        }
-        if (returnedText(state, self.arena, -1, who)) |expanded| {
-            self.shown.expanded = tools.content.text(self.arena, expanded) catch outOfMemory(state);
-        }
+        self.shown = .{
+            .summary = returnedContent(state, self.arena, -2, who, .muted) orelse &.{},
+            .expanded = returnedContent(state, self.arena, -1, who, .normal) orelse &.{},
+        };
     }
 };
 
-/// A copy of the string that a render function returned at `index`, or
-/// null for nil. Raises for another type.
-fn returnedText(state: State, arena: Allocator, index: c_int, comptime who: []const u8) ?[]const u8 {
-    if (c.lua_type(state, index) == c.LUA_TNIL) return null;
-    const text = lua.string(state, index) orelse lua.raise(state, who ++ " must return strings or nil", .{});
-    return arena.dupe(u8, text) catch outOfMemory(state);
+/// A copy of the text that a render function returned at `index`: a string
+/// in `role`, a span or a list of spans. Null for nil; raises for another type.
+fn returnedContent(state: State, arena: Allocator, index: c_int, comptime who: []const u8, role: tools.content.Role) ?tools.content.Content {
+    switch (c.lua_type(state, index)) {
+        c.LUA_TNIL => return null,
+        c.LUA_TSTRING, c.LUA_TNUMBER => {
+            const text = arena.dupe(u8, lua.string(state, index).?) catch outOfMemory(state);
+            return tools.content.role(arena, text, role) catch outOfMemory(state);
+        },
+        c.LUA_TTABLE => {
+            var reader: TreeReader = .{ .arena = arena, .who = who };
+            return reader.segment(state, c.lua_absindex(state, index));
+        },
+        else => lua.raise(state, who ++ " must return text or nil", .{}),
+    }
+}
+
+/// Renderers of a tool: its own, or for a Lua tool without them those of the
+/// tool it took the place of.
+const Renderer = union(enum) {
+    lua: c_int,
+    tool: *const tools.Tool,
+    none,
+
+    fn ofCall(of: *const tools.Tool) Renderer {
+        var at: ?*const tools.Tool = of;
+        while (at) |found| : (at = found.previous) {
+            if (luaTool(found)) |lua_tool| {
+                if (lua_tool.render_call) |function| return .{ .lua = function };
+            } else return if (found.render_call != null) .{ .tool = found } else .none;
+        }
+        return .none;
+    }
+
+    fn ofResult(of: *const tools.Tool) Renderer {
+        var at: ?*const tools.Tool = of;
+        while (at) |found| : (at = found.previous) {
+            if (luaTool(found)) |lua_tool| {
+                if (lua_tool.render_result) |function| return .{ .lua = function };
+            } else return if (found.render_result != null) .{ .tool = found } else .none;
+        }
+        return .none;
+    }
+};
+
+fn luaTool(of: *const tools.Tool) ?*const LuaTool {
+    return if (of.execute == runTool) @ptrCast(@alignCast(of.ctx.?)) else null;
 }
 
 fn renderFailure(arena: Allocator, name: []const u8, comptime function: []const u8, message: []const u8) []const u8 {
@@ -1449,21 +1488,24 @@ fn runInVm(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_j
     }
     var result = tools.plainResult(arena, run.text, run.is_error);
     result.details_json = run.details_json;
-    // A tool that passes on what it ran gives its images, and shows it as that tool does.
-    const passed: ?tools.Result = if (running.last) |inner|
-        if (inner.is_error == run.is_error and std.mem.eql(u8, inner.text, run.text)) inner else null
-    else
-        null;
-    if (passed) |inner| result.images = inner.images;
-    if (lua_tool.render_result) |function| {
-        var show: ResultShow = .{ .function = function, .arena = arena, .text = run.text, .details_json = run.details_json };
-        if (host.vm.protect(ResultShow, ResultShow.body, &show)) {
-            result.summary = show.shown.summary;
-            result.expanded = show.shown.expanded;
-        } else |_| host.tell(.err, renderFailure(arena, self.name, "render_result", host.vm.takeMessage()));
-    } else if (passed) |inner| {
-        result.summary = inner.summary;
-        result.expanded = inner.expanded;
+    // Lua cannot hold images, so a tool that passes on what it ran gives its images.
+    if (running.last) |inner| if (inner.is_error == run.is_error and std.mem.eql(u8, inner.text, run.text)) {
+        result.images = inner.images;
+    };
+    switch (Renderer.ofResult(self)) {
+        .lua => |function| {
+            var show: ResultShow = .{ .function = function, .arena = arena, .text = run.text, .details_json = run.details_json };
+            if (host.vm.protect(ResultShow, ResultShow.body, &show)) {
+                result.summary = show.shown.summary;
+                result.expanded = show.shown.expanded;
+            } else |_| host.tell(.err, renderFailure(arena, self.name, "render_result", host.vm.takeMessage()));
+        },
+        .tool => |found| if (!run.is_error) {
+            const shown = found.render_result.?(found, arena, run.text, run.details_json) catch tools.RenderedResult{};
+            result.summary = shown.summary;
+            result.expanded = shown.expanded;
+        },
+        .none => {},
     }
     return result;
 }
@@ -1595,7 +1637,56 @@ fn describeTool(state_or_null: ?State) callconv(.c) c_int {
     c.lua_setfield(state, -2, "actions");
     lua.pushJson(state, parameters);
     c.lua_setfield(state, -2, "parameters");
+    inline for (.{ .{ "render_call", Renderer.ofCall, renderCallOf }, .{ "render_result", Renderer.ofResult, renderResultOf } }) |entry| {
+        switch (entry[1](described)) {
+            .lua => |function| _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, function),
+            .tool => |renderer| {
+                c.lua_pushlightuserdata(state, host);
+                c.lua_pushlightuserdata(state, @constCast(renderer));
+                c.lua_pushcclosure(state, entry[2], 2);
+            },
+            .none => c.lua_pushnil(state),
+        }
+        c.lua_setfield(state, -2, entry[0]);
+    }
     return 1;
+}
+
+/// Pushes text as a list of spans.
+fn pushContent(state: State, text: tools.content.Content) void {
+    c.lua_createtable(state, @intCast(text.len), 0);
+    for (text, 1..) |span, index| {
+        pushSpan(state, span);
+        c.lua_rawseti(state, -2, @intCast(index));
+    }
+}
+
+/// `jig.tools.<name>.render_call(args, ctx)` of a tool that is not Lua.
+fn renderCallOf(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const of: *const tools.Tool = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(2)).?));
+    const arena = Host.of(state).scratch.allocator();
+    const who = "render_call";
+    const args = if (c.lua_type(state, 1) <= c.LUA_TNIL) "{}" else encode(state, arena, 1, who);
+    const cwd = if (c.lua_type(state, 2) == c.LUA_TTABLE) stringField(state, arena, 2, who ++ ": ctx", "cwd", false) orelse "" else "";
+    const shown = (of.render_call.?(of, .{ .cwd = cwd }, arena, args) catch outOfMemory(state)) orelse return 0;
+    pushContent(state, shown.summary);
+    pushContent(state, shown.expanded);
+    return 2;
+}
+
+/// `jig.tools.<name>.render_result(text, details)` of a tool that is not Lua.
+fn renderResultOf(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const of: *const tools.Tool = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(2)).?));
+    const arena = Host.of(state).scratch.allocator();
+    var len: usize = 0;
+    const text = c.luaL_checklstring(state, 1, &len)[0..len];
+    const details = if (c.lua_type(state, 2) <= c.LUA_TNIL) "" else encode(state, arena, 2, "render_result");
+    const shown = of.render_result.?(of, arena, text, details) catch outOfMemory(state);
+    pushContent(state, shown.summary);
+    pushContent(state, shown.expanded);
+    return 2;
 }
 
 /// Runs an entry of `jig.sandbox.commands` that is a function, with the run
@@ -1644,12 +1735,8 @@ const CallShow = struct {
         c.lua_setfield(state, -2, "cwd");
         c.lua_callk(state, 2, 2, 0, null);
         const who = "render_call";
-        const summary = returnedText(state, self.arena, -2, who) orelse return;
-        const expanded = returnedText(state, self.arena, -1, who);
-        self.shown = .{
-            .summary = tools.content.text(self.arena, summary) catch outOfMemory(state),
-            .expanded = if (expanded) |text| tools.content.text(self.arena, text) catch outOfMemory(state) else &.{},
-        };
+        const summary = returnedContent(state, self.arena, -2, who, .normal) orelse return;
+        self.shown = .{ .summary = summary, .expanded = returnedContent(state, self.arena, -1, who, .normal) orelse &.{} };
     }
 };
 
@@ -1659,10 +1746,14 @@ fn showCall(
     arena: Allocator,
     args_json: []const u8,
 ) Allocator.Error!?tools.RenderedCall {
-    const lua_tool: *const LuaTool = @ptrCast(@alignCast(self.ctx.?));
-    const host = lua_tool.host;
+    const function = switch (Renderer.ofCall(self)) {
+        .lua => |function| function,
+        .tool => |found| return found.render_call.?(found, ctx, arena, args_json),
+        .none => return try rawCall(arena, args_json),
+    };
+    const host = luaTool(self).?.host;
     const args = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch return try rawCall(arena, args_json);
-    var show: CallShow = .{ .function = lua_tool.render_call.?, .ctx = ctx, .arena = arena, .args = args };
+    var show: CallShow = .{ .function = function, .ctx = ctx, .arena = arena, .args = args };
     host.lock.lock(host.io) catch {
         host.io.recancel();
         return try rawCall(arena, args_json);
@@ -3479,25 +3570,79 @@ test "jig.json makes text from values and values from text, and both ways agree"
     );
 }
 
-test "a Lua tool that returns what ctx.tools gave passes on its images, and without render_result shows it as the tool that gave it" {
+test "a Lua tool that takes the place of another without renderers shows calls and results as the other does" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
     const path = try t.dir.write("a.txt", "hello\n");
     try t.loadClean(
-        \\jig.tool { name = "read", execute = function(args, ctx) return ctx.tools.read(args) end }
-        \\jig.tool { name = "loud", execute = function(args, ctx) return ctx.tools.read(args):upper() end }
+        \\jig.tool { name = "read", execute = function(args, ctx)
+        \\  local text, err, details = ctx.tools.read(args)
+        \\  return text and text:upper(), err, details
+        \\end }
+        \\jig.tool { name = "loud", execute = function(args, ctx) return ctx.tools.read(args) end }
+        \\assert(jig.tools.read.render_result and jig.tools.read.render_call)
+        \\assert(jig.tools.loud.render_result == nil and jig.tools.loud.render_call == nil)
     );
-    const args = try std.fmt.allocPrint(t.dir.arena(), "{{\"path\":\"{s}\"}}", .{path});
-    const passed = t.call("read", args);
-    try testing.expect(passed.summary.len > 0);
-    const changed = t.call("loud", args);
-    try testing.expectEqual(@as(usize, 0), changed.summary.len);
+    const arena = t.dir.arena();
+    const args = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\"}}", .{path});
+    const replaced = t.call("read", args);
+    try testing.expectEqualStrings("1 line", try tools.content.plain(arena, replaced.summary));
+    try testing.expectEqualStrings("1│ HELLO\n", try tools.content.plain(arena, replaced.expanded));
+    const made = t.builder.registry();
+    const call = (try made.renderCall(arena, .{ .cwd = t.dir.root }, "read", args)).?;
+    try testing.expectEqualStrings("a.txt", try tools.content.plain(arena, call.summary));
+    try testing.expectEqual(@as(usize, 0), t.call("loud", args).summary.len);
+}
 
-    // The model still sees the image of what it passes on.
+test "a Lua tool that returns what ctx.tools gave passes on its images" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
     const image = try t.dir.write("a.png", "\x89PNG\r\n\x1a\n");
-    const shot = t.call("read", try std.fmt.allocPrint(t.dir.arena(), "{{\"path\":\"{s}\"}}", .{image}));
+    try t.loadClean(
+        \\jig.tool { name = "look", execute = function(args, ctx) return ctx.tools.read(args) end }
+    );
+    const shot = t.call("look", try std.fmt.allocPrint(t.dir.arena(), "{{\"path\":\"{s}\"}}", .{image}));
     try testing.expectEqual(@as(usize, 1), shot.images.len);
+}
+
+test "jig.tools gives the renderers of a tool as functions that return spans, so a Lua tool can extend them" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const path = try t.dir.write("a.txt", "hello\n");
+    try t.loadClean(
+        \\local read = jig.tools.read
+        \\local function show(text, details)
+        \\  local summary, expanded = read.render_result(text, details)
+        \\  table.insert(summary, { " via look", { role = "accent" } })
+        \\  return summary, expanded
+        \\end
+        \\jig.tool {
+        \\  name = "look",
+        \\  execute = function(args, ctx) return ctx.tools.read(args) end,
+        \\  render_call = function(args, ctx)
+        \\    local summary, expanded = read.render_call(args, ctx)
+        \\    table.insert(summary, 1, "look ")
+        \\    return summary, expanded
+        \\  end,
+        \\  render_result = show,
+        \\}
+        \\assert(jig.tools.look.render_result == show)
+    );
+    const arena = t.dir.arena();
+    const args = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\"}}", .{path});
+    const result = t.call("look", args);
+    try testing.expectEqualStrings("1 line via look", try tools.content.plain(arena, result.summary));
+    try testing.expectEqual(tools.content.Role.muted, result.summary[0].style.role);
+    try testing.expectEqual(tools.content.Role.accent, result.summary[1].style.role);
+    try testing.expectEqualStrings("1│ hello\n", try tools.content.plain(arena, result.expanded));
+    try testing.expect(result.expanded[0].style.gutter);
+    const made = t.builder.registry();
+    const call = (try made.renderCall(arena, .{ .cwd = t.dir.root }, "look", args)).?;
+    try testing.expectEqualStrings("look a.txt", try tools.content.plain(arena, call.summary));
+    try testing.expectEqual(0, t.host.notices.items.len);
 }
 
 test "a Lua tool that replaces read runs in its stead, and its own name in ctx.tools is the tool it replaced, without the hooks again" {
@@ -3692,7 +3837,7 @@ test "a render function that fails shows as a tool without one, with a notice" {
     defer t.deinit();
     try t.loadClean(
         \\jig.tool { name = "broken", execute = function() return "ok" end, render_call = function() error("no call") end, render_result = function() error("no result") end }
-        \\jig.tool { name = "odd", execute = function() return "ok" end, render_call = function() return {} end, render_result = function() return "fine", {} end }
+        \\jig.tool { name = "odd", execute = function() return "ok" end, render_call = function() return true end, render_result = function() return "fine", true end }
     );
     const made = t.builder.registry();
     const arena = t.dir.arena();

@@ -48,6 +48,8 @@ Both can return a second value, which shows once the call is open:
 render_call = function(args) return "a query", args.sql end,
 ```
 
+Each value is a string, a span or a list of spans, styled as in [UI](ui.md). A string summary of `render_result` is muted.
+
 `examples/tools/described_bash.lua` has bash show a description of each command, and the command once open.
 
 What they return is all that shows. Without a second value, the open call shows nothing more. When the first value of `render_result` is nil, the call shows no summary. When the first value of `render_call` is nil, the UI shows nothing of the call, its result or the calls of a subagent that it starts, though the model, hooks and the session still see them. Return `args.name or ""` rather than `args.name` to show a call that lacks the argument. To hide every call:
@@ -56,7 +58,7 @@ What they return is all that shows. Without a second value, the open call shows 
 render_call = function() end,
 ```
 
-A tool without `render_call` shows its raw arguments, and one without `render_result` shows the text once open. A tool that returns what a call of `ctx.tools` returned, as `return ctx.tools.read(args)` does, passes on the images of that result, and without `render_result` shows the result as that tool shows it. When either raises an error, jig shows the call as if the tool had none, and tells the user.
+A tool without `render_call` shows its raw arguments, and one without `render_result` shows the text once open. A tool that takes the place of another uses the other's for those it lacks. When either raises an error, jig shows the call as if the tool had none, and tells the user.
 
 ## Failures and details
 
@@ -89,13 +91,24 @@ When a file that the model read changes or goes away, the next call result ends 
 
 `ctx.tools.read(args)` runs `read` and returns what `execute` does: `text, nil, details`, or `nil, message, details` when the tool fails. It does not raise an error, so `assert(ctx.tools.read(args))` raises one when you want that. The call runs through the hooks, and a UI does not show it. `ctx.tools` has only the tools that the call may use, so in a subagent limited to `read`, `ctx.tools.bash` is nil.
 
+A tool that returns what a call of `ctx.tools` returned, as `return ctx.tools.read(args)` does, passes on the images of that result, such as a screenshot that `read` gives.
+
+The details of the built-in tools:
+
+| Tool | Details |
+| --- | --- |
+| `read` | `content`, the lines without their numbers, `offset`, `last` and `truncated`. For an image, `media_type` and `bytes`. |
+| `write` | `path` and `bytes`. |
+| `edit` | `path`, `added` and `removed` lines, and `hunks`, each `{ line, old, new }`. |
+| `bash`, `job` | `output`, `code`, `killed` (`"aborted"`, `"stopped"` or `"timed_out"`) and `elapsed` seconds. For a job, `job`, `running` and `signal`. |
+
 ## Say what the agent does
 
 `ctx.activity("Reading the tests")` shows the text in place of "Working" until the run ends, also in the program status of the terminal. It does nothing in a subagent.
 
 ## Replace a built-in tool
 
-A tool with the name of an earlier one takes its place. Its own name in `ctx.tools` runs the old one as part of the same call, so the hooks do not run for it again. `jig.tools.bash` describes the tool registered as `bash` now, with `name`, `description`, `prompt`, `parameters` and `actions`, or is nil. Each access gives fresh tables, so you can extend the schema and the prompt. Pass `actions` on, so the keys that stop the command or move it to the background still work:
+A tool with the name of an earlier one takes its place. Its own name in `ctx.tools` runs the old one as part of the same call, so the hooks do not run for it again. `jig.tools.bash` describes the tool registered as `bash` now, with `name`, `description`, `prompt`, `parameters`, `actions`, `render_call` and `render_result`, or is nil. Each access gives fresh tables, so you can extend the schema and the prompt. Pass `actions` on, so the keys that stop the command or move it to the background still work. The render functions return lists of spans that you can extend:
 
 ```lua
 local bash = jig.tools.bash
@@ -112,8 +125,15 @@ jig.tool {
     args.reason = nil
     return ctx.tools.bash(args)
   end,
+  render_call = function(args, ctx)
+    local summary, expanded = bash.render_call(args, ctx)
+    table.insert(summary, { "  " .. (args.reason or ""), { role = "muted" } })
+    return summary, expanded
+  end,
 }
 ```
+
+Without `render_call`, the new `bash` would show calls as the old one does, and it shows results so.
 
 ## Hooks
 
