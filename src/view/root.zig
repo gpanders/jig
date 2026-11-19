@@ -17,10 +17,20 @@ const theme: *const @import("theme.zig").Theme = &@import("theme.zig").default;
 
 const testing = std.testing;
 
+const scrollbar_thumb = "\u{2590}";
+const scrollbar_hover = "\u{2588}";
+
 pub const View = struct {
     io: std.Io,
     arena: std.heap.ArenaAllocator,
-    list: vxfw.ListView = .{ .children = .{ .slice = &.{} }, .draw_cursor = false },
+    /// The transcript in a scroll view, and its scrollbar.
+    bars: vxfw.ScrollBars = .{
+        .scroll_view = .{ .children = .{ .slice = &.{} } },
+        .draw_horizontal_scrollbar = false,
+        .vertical_scrollbar_thumb = .{ .char = .{ .grapheme = scrollbar_thumb, .width = 1 }, .style = theme.scrollbar },
+        .vertical_scrollbar_hover_thumb = .{ .char = .{ .grapheme = scrollbar_hover, .width = 1 }, .style = theme.scrollbar },
+        .vertical_scrollbar_drag_thumb = .{ .char = .{ .grapheme = scrollbar_hover, .width = 1 }, .style = theme.scrollbar_drag },
+    },
     builder: transcript_view.Builder,
     cache: transcript_view.Cache,
     prompt: prompt_view.Prompt,
@@ -101,16 +111,18 @@ pub const View = struct {
         const list_rows = list_bottom - queued_rows;
         self.viewport = list_rows;
 
-        const list = try self.list.draw(ctx.withConstraints(
+        // The scroll view always leaves the last column to the scrollbar, so text does not move when it shows.
+        const bars = try self.bars.draw(ctx.withConstraints(
             .{ .width = size.width, .height = list_rows },
             .{ .width = size.width, .height = list_rows },
         ));
-        self.follow = self.atBottom(list, self.builder.transcript.items.items.len, self.list.scroll.top, list_rows);
+        const list = bars.children[0].surface;
+        self.follow = self.atBottom(list, list_rows);
         const spin = try self.spinner.draw(ctx.withConstraints(.{ .width = 1, .height = 1 }, .{ .width = 1, .height = 1 }));
         const border: row_view.Frame = .{ .fill = "─", .pad = 1, .spinner = spin.buffer[0].char.grapheme, .style = theme.editor_border };
 
         var children: std.ArrayList(vxfw.SubSurface) = .empty;
-        try children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = list });
+        try children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = bars });
         for (self.queued[self.queued.len - queued_rows ..], list_rows..) |prompt, row| {
             const segments = try ctx.arena.dupe(vaxis.Segment, &.{
                 .{ .text = "\u{21b3} ", .style = theme.queued },
@@ -148,8 +160,17 @@ pub const View = struct {
         return surface;
     }
 
+    /// Keeps the place that a drag of the scrollbar's thumb chose. The view
+    /// follows new output again once it is back at the bottom.
+    pub fn afterMouse(self: *View) void {
+        if (!self.bars.is_dragging_vertical_thumb) return;
+        self.follow = false;
+        // The thumb picks the top item, which then shows from its first row.
+        self.bars.scroll_view.scroll.vertical_offset = 0;
+    }
+
     /// True when the last transcript row is on screen, so new output stays visible.
-    fn atBottom(self: *View, list: vxfw.Surface, count: usize, top: u32, viewport: u16) bool {
+    fn atBottom(self: *View, list: vxfw.Surface, viewport: u16) bool {
         // A window this short draws no transcript; keep the position it had.
         if (viewport == 0) {
             return self.follow;
@@ -158,8 +179,7 @@ pub const View = struct {
             return true;
         }
         const last = list.children[list.children.len - 1];
-        const index = @as(usize, top) + list.children.len - 1;
-        return index + 1 == count and
+        return !self.bars.scroll_view.scroll.has_more_vertical and
             last.origin.row + @as(i17, @intCast(last.surface.size.height)) <= viewport;
     }
 
@@ -174,11 +194,12 @@ pub const View = struct {
         self.builder.arena = arena;
         self.builder.cache = &self.cache;
         self.builder.now_ms = @intCast(@divTrunc(std.Io.Clock.real.now(self.io).nanoseconds, std.time.ns_per_ms));
-        self.list.item_count = @intCast(self.builder.transcript.items.items.len);
-        self.list.children = self.builder.source();
+        const count: u32 = @intCast(self.builder.transcript.items.items.len);
+        const view = &self.bars.scroll_view;
+        view.item_count = count;
+        view.children = self.builder.source();
         if (self.follow) {
-            self.list.scrollToBottom();
-            self.list.scroll.pending_lines = follow_rows;
+            view.scroll = .{ .top = count -| 1, .pending_lines = follow_rows };
         }
 
         const screen = win.screen;
@@ -228,12 +249,12 @@ pub const View = struct {
     }
 
     pub fn scrollUp(self: *View, rows: u16) void {
-        self.list.scroll.pending_lines -|= @intCast(rows);
+        self.bars.scroll_view.scroll.pending_lines -|= @intCast(rows);
         self.follow = false;
     }
 
     pub fn scrollDown(self: *View, rows: u16) void {
-        self.list.scroll.pending_lines +|= @intCast(rows);
+        self.bars.scroll_view.scroll.pending_lines +|= @intCast(rows);
     }
 
     pub fn pageUp(self: *View) void {
@@ -517,7 +538,7 @@ test "text wraps by display width and wide characters take two cells" {
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(12, 10);
+    try draw_state.init(12, 11);
     defer draw_state.deinit();
     draw_state.assistant("\u{4f60}\u{597d}\u{4e16}\u{754c}\u{4f60}\u{597d}");
 
@@ -526,7 +547,7 @@ test "text wraps by display width and wide characters take two cells" {
     const first = try draw_state.fixture.row(0, arena);
     try testing.expect(std.mem.startsWith(u8, first, "\u{25cf} \u{4f60}"));
     try testing.expectEqual(@as(u8, 2), draw_state.fixture.win.readCell(2, 0).?.char.width);
-    // four wide glyphs per eight column row, behind the dot
+    // four wide glyphs per eight column row, behind the dot and left of the scrollbar
     const second = try draw_state.fixture.row(1, arena);
     try testing.expect(std.mem.startsWith(u8, second, "  \u{4f60}"));
 }
@@ -806,7 +827,7 @@ test "a notice stays on one line and ends in an ellipsis" {
     try draw_state.redraw();
 
     const row = try draw_state.fixture.row(0, arena);
-    try testing.expect(std.mem.endsWith(u8, row, "…"));
+    try testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, row, " "), "…"));
     try testing.expect(std.mem.indexOf(u8, try draw_state.fixture.row(1, arena), "second") == null);
 }
 
@@ -836,6 +857,35 @@ test "the wheel and the page keys move the view and it follows the bottom again"
     draw_state.assistant("four");
     try draw_state.redraw();
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "\u{25cf} four"));
+}
+
+test "a scrollbar at the right shows where the view is once the transcript is taller than it" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var draw_state: Draw = undefined;
+    try draw_state.init(10, 20);
+    defer draw_state.deinit();
+    const thumb = scrollbar_thumb;
+    draw_state.assistant("one");
+    try draw_state.redraw();
+    for (0..draw_state.view.viewport) |row| {
+        try testing.expect(!std.mem.eql(u8, thumb, draw_state.fixture.win.readCell(19, @intCast(row)).?.char.grapheme));
+    }
+
+    for (0..20) |_| draw_state.assistant("more");
+    try draw_state.redraw();
+    const rows = draw_state.view.viewport;
+    try testing.expectEqualStrings(thumb, draw_state.fixture.win.readCell(19, rows - 1).?.char.grapheme);
+    try testing.expect(!std.mem.eql(u8, thumb, draw_state.fixture.win.readCell(19, 0).?.char.grapheme));
+    try testing.expectEqual(theme.scrollbar.fg, draw_state.fixture.style(19, rows - 1).fg);
+
+    draw_state.view.scrollUp(100);
+    try draw_state.redraw();
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "\u{25cf} one"));
+    try testing.expectEqualStrings(thumb, draw_state.fixture.win.readCell(19, 0).?.char.grapheme);
+    try testing.expect(!std.mem.eql(u8, thumb, draw_state.fixture.win.readCell(19, rows - 1).?.char.grapheme));
 }
 
 test "submitting jumps to the newest output" {

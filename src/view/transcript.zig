@@ -24,7 +24,7 @@ pub const Builder = struct {
     /// The time of the frame, in Unix milliseconds, for running calls.
     now_ms: i64 = 0,
 
-    pub fn source(self: *const Builder) vxfw.ListView.Source {
+    pub fn source(self: *const Builder) vxfw.ScrollView.Source {
         return .{ .builder = .{ .userdata = self, .buildFn = build } };
     }
 
@@ -236,7 +236,9 @@ const Item = struct {
     }
 
     pub fn draw(self: *const Item, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-        const width = ctx.max.width orelse return vxfw.Surface.empty(self.widget());
+        // A scroll view leaves the width open for scrolling sideways, and gives it as the least width.
+        const width = ctx.max.width orelse ctx.min.width;
+        if (width == 0) return vxfw.Surface.empty(self.widget());
         if (self.cache) |cache| {
             return cache.draw(self, ctx, width);
         }

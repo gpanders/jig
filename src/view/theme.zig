@@ -46,6 +46,9 @@ pub const Theme = struct {
     spinner: vaxis.Style,
     /// The footer under the prompt.
     footer: vaxis.Style,
+    /// The thumb of the transcript's scrollbar, and the thumb while it is dragged.
+    scrollbar: vaxis.Style,
+    scrollbar_drag: vaxis.Style,
 
     pub fn role(self: *const Theme, which: Role) vaxis.Style {
         return self.roles.get(which);
@@ -106,4 +109,6 @@ pub const default: Theme = .{
     .editor_border = .{ .fg = color(5) },
     .spinner = .{},
     .footer = .{ .fg = color(4) },
+    .scrollbar = .{ .dim = true },
+    .scrollbar_drag = .{ .fg = color(4) },
 };

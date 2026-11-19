@@ -479,7 +479,7 @@ pub const Tui = struct {
                     }
                     self.dirty = true;
                 },
-                else => try self.click(mouse),
+                else => try self.route(mouse),
             },
             .winsize => |size| {
                 try self.vx.resize(self.gpa, self.tty.writer(), size);
@@ -867,27 +867,45 @@ pub const Tui = struct {
         self.editor.cursor = self.editor.text.items.len;
     }
 
-    /// Hands a click to the widget under the pointer. An open overlay takes
-    /// every click.
-    fn click(self: *Tui, mouse: vaxis.Mouse) !void {
-        if (mouse.type != .press or mouse.button != .left or !self.overlays.isEmpty()) {
-            return;
-        }
-        if (mouse.row < 0 or mouse.col < 0) {
+    /// Hands a mouse event to the widgets under the pointer as vxfw does:
+    /// each one from the outside in may capture it, then the innermost gets it,
+    /// then it bubbles back out until one consumes it. An open overlay takes
+    /// every mouse event.
+    fn route(self: *Tui, mouse: vaxis.Mouse) !void {
+        if (!self.overlays.isEmpty() or mouse.row < 0 or mouse.col < 0) {
             return;
         }
         var hits: std.ArrayList(vxfw.HitResult) = .empty;
         defer hits.deinit(self.gpa);
         try self.view.hitTest(self.gpa, .{ .row = @intCast(mouse.row), .col = @intCast(mouse.col) }, &hits);
-        const target = hits.getLastOrNull() orelse return;
         self.ctx.consume_event = false;
         self.ctx.redraw = false;
+        defer {
+            if (self.ctx.redraw) self.dirty = true;
+            self.view.afterMouse();
+        }
+        const target = hits.pop() orelse return;
+        self.ctx.phase = .capturing;
+        for (hits.items) |hit| {
+            try hit.widget.captureEvent(&self.ctx, .{ .mouse = localTo(mouse, hit) });
+            if (self.ctx.consume_event) return self.runCommands();
+        }
         self.ctx.phase = .at_target;
-        try target.widget.handleEvent(&self.ctx, .{ .mouse = mouse });
-        if (self.ctx.redraw) {
-            self.dirty = true;
+        try target.widget.handleEvent(&self.ctx, .{ .mouse = localTo(mouse, target) });
+        if (self.ctx.consume_event) return self.runCommands();
+        self.ctx.phase = .bubbling;
+        while (hits.pop()) |hit| {
+            try hit.widget.handleEvent(&self.ctx, .{ .mouse = localTo(mouse, hit) });
+            if (self.ctx.consume_event) break;
         }
         try self.runCommands();
+    }
+
+    fn localTo(mouse: vaxis.Mouse, hit: vxfw.HitResult) vaxis.Mouse {
+        var local = mouse;
+        local.col = @intCast(hit.local.col);
+        local.row = @intCast(hit.local.row);
+        return local;
     }
 
     /// The call that runs now, once it started.
@@ -1713,11 +1731,11 @@ test "an open overlay takes a paste, clicks and prompt keys without changing the
     try tui.draw(screen.win);
     try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .left, .mods = .{}, .type = .press } }));
     try testing.expect(!tui.transcript.items.items[0].tool.open);
-    const scroll = tui.view.list.scroll;
+    const scroll = tui.view.bars.scroll_view.scroll;
     for ([_]vaxis.Mouse.Button{ .wheel_up, .wheel_down }) |button| {
         try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = button, .mods = .{}, .type = .press } }));
     }
-    try testing.expectEqualDeep(scroll, tui.view.list.scroll);
+    try testing.expectEqualDeep(scroll, tui.view.bars.scroll_view.scroll);
     try testing.expect(tui.view.follow);
 }
 
@@ -2451,6 +2469,35 @@ test "a click expands the tool block under the pointer and motion needs no redra
     try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .left, .mods = .{}, .type = .press } }));
     try testing.expect(tui.dirty);
     try testing.expect(tui.transcript.items.items[0].tool.open);
+}
+
+test "a drag of the scrollbar's thumb scrolls the transcript and stops it following" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tui = try Tui.init(testing.allocator, testing.io);
+    defer tui.deinit();
+    for (0..30) |index| {
+        const text = try std.fmt.allocPrint(testing.allocator, "reply {d}", .{index});
+        try tui.transcript.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(text) });
+    }
+    var screen: Fixture = undefined;
+    try screen.init(12, 40);
+    defer screen.deinit();
+    try tui.draw(screen.win);
+    const thumb: i16 = @intCast(tui.view.bars.vertical_thumb_top_row);
+    try testing.expect(thumb > 0);
+
+    for ([_]vaxis.Mouse{
+        .{ .col = 39, .row = thumb, .button = .left, .mods = .{}, .type = .press },
+        .{ .col = 39, .row = 0, .button = .left, .mods = .{}, .type = .drag },
+        .{ .col = 39, .row = 0, .button = .left, .mods = .{}, .type = .release },
+    }) |mouse| {
+        try testing.expect(try tui.handle(.{ .mouse = mouse }));
+        if (tui.dirty) try tui.draw(screen.win);
+    }
+    try testing.expect(!tui.view.follow);
+    try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "\u{25cf} reply 0"));
 }
 
 test "the wheel scrolls the transcript" {
