@@ -538,7 +538,6 @@ pub const Tui = struct {
                 // TODO: make scroll size/rate configurable
                 // An overlay has no use for the wheel, and the transcript is hidden under it.
                 .wheel_up, .wheel_down => |button| if (self.overlays.isEmpty()) {
-                    self.view.unselect();
                     if (button == .wheel_up) {
                         self.view.scrollUp(3);
                     } else {
@@ -2605,6 +2604,25 @@ test "a click anywhere on a tool call opens or closes it, and a drag over its ou
 
     try click(tui, 1, 4);
     try testing.expect(!tui.transcript.items.items[0].tool.open);
+}
+
+test "the wheel keeps a selection, and a key clears it" {
+    const tui = try Tui.init(testing.allocator, testing.io);
+    defer tui.deinit();
+    try appendTool(tui);
+    tui.transcript.items.items[0].tool.open = true;
+    var screen: Fixture = undefined;
+    try screen.init(12, 40);
+    defer screen.deinit();
+    try tui.draw(screen.win);
+
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 4, .row = 1, .button = .left, .mods = .{}, .type = .press } }));
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 6, .row = 1, .button = .left, .mods = .{}, .type = .drag } }));
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 6, .row = 1, .button = .wheel_up, .mods = .{}, .type = .press } }));
+    try testing.expect(tui.view.selection != null);
+
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'x' } }));
+    try testing.expect(tui.view.selection == null);
 }
 
 test "the pointer is a hand over what a click opens, a text cursor over text, and the arrow elsewhere" {

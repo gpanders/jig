@@ -36,7 +36,7 @@ pub fn region(arena: Allocator, source: []const u8, child: vxfw.Widget) Allocato
 }
 
 pub const Point = struct {
-    row: u16,
+    row: i32,
     col: u16,
 
     fn before(a: Point, b: Point) bool {
@@ -44,7 +44,7 @@ pub const Point = struct {
     }
 };
 
-/// The rows and columns where a selection can be.
+/// The rows and columns of the screen where a selection shows.
 pub const Bounds = struct {
     rows: u16,
     cols: u16,
@@ -56,6 +56,27 @@ pub const Selection = struct {
     head: Point,
 };
 
+/// A surface and where its top left corner is.
+pub const Placed = struct {
+    surface: vxfw.Surface,
+    row: i32 = 0,
+    col: i32 = 0,
+
+    fn bottom(self: Placed) i32 {
+        return self.row + @as(i32, self.surface.size.height) - 1;
+    }
+
+    fn contains(self: Placed, point: Point) bool {
+        return point.row >= self.row and point.row <= self.bottom() and
+            point.col >= self.col and point.col < self.col + @as(i32, self.surface.size.width);
+    }
+
+    fn source(self: Placed) []const u8 {
+        const owner: *const Region = @ptrCast(@alignCast(self.surface.widget.userdata));
+        return owner.source;
+    }
+};
+
 /// One drawn cell of a region and the bytes of the source that it shows.
 const Cell = struct {
     col: u16,
@@ -64,27 +85,12 @@ const Cell = struct {
     end: usize,
 };
 
-/// A region on the screen, with the bytes of its source under each cell.
+/// The rows of a region from its first, with the bytes of its source
+/// under each cell.
 const Mapped = struct {
     source: []const u8,
-    /// The rows of the region that are within the bounds, and the first.
-    top: u16,
+    top: i32,
     rows: []const []const Cell,
-    left: u16,
-    right: u16,
-
-    fn bottom(self: Mapped) u16 {
-        return self.top + @as(u16, @intCast(self.rows.len)) - 1;
-    }
-
-    fn contains(self: Mapped, point: Point) bool {
-        return point.row >= self.top and point.row <= self.bottom() and point.col >= self.left and point.col < self.right;
-    }
-
-    fn first(self: Mapped) usize {
-        for (self.rows) |cells| if (cells.len > 0) return cells[0].start;
-        return 0;
-    }
 
     fn last(self: Mapped) usize {
         var index = self.rows.len;
@@ -96,9 +102,14 @@ const Mapped = struct {
         return 0;
     }
 
+    fn first(self: Mapped) usize {
+        for (self.rows) |cells| if (cells.len > 0) return cells[0].start;
+        return 0;
+    }
+
     /// Where a selection that starts at `point` starts in the source.
     fn startAt(self: Mapped, point: Point) usize {
-        const at = point.row - self.top;
+        const at: usize = @intCast(point.row - self.top);
         for (self.rows[at]) |cell| {
             if (cell.col + cell.width > point.col) return cell.start;
         }
@@ -109,7 +120,7 @@ const Mapped = struct {
 
     /// Where a selection that ends at `point` ends in the source.
     fn endAt(self: Mapped, point: Point) usize {
-        const at = point.row - self.top;
+        const at: usize = @intCast(point.row - self.top);
         var end: ?usize = null;
         for (self.rows[at]) |cell| {
             if (cell.col > point.col) break;
@@ -134,17 +145,18 @@ const Part = struct {
     end: usize,
 };
 
-/// What a frame shows that a selection can take.
+/// The regions of drawn surfaces, which a selection can take. A selection
+/// is in the rows and columns of the surfaces as they are placed, which
+/// can reach above and below the screen.
 pub const Frame = struct {
-    regions: []const Mapped,
+    regions: []const Placed,
 
-    /// The regions of `surface` as `win` shows them, within `bounds`.
-    pub fn init(arena: Allocator, surface: vxfw.Surface, win: vaxis.Window, bounds: Bounds) Allocator.Error!Frame {
-        var regions: std.ArrayList(Mapped) = .empty;
-        try collect(arena, surface, 0, 0, win, bounds, &regions);
-        std.mem.sort(Mapped, regions.items, {}, struct {
-            fn lessThan(_: void, a: Mapped, b: Mapped) bool {
-                return Point.before(.{ .row = a.top, .col = a.left }, .{ .row = b.top, .col = b.left });
+    pub fn init(arena: Allocator, surfaces: []const Placed) Allocator.Error!Frame {
+        var regions: std.ArrayList(Placed) = .empty;
+        for (surfaces) |placed| try collect(arena, placed, &regions);
+        std.mem.sort(Placed, regions.items, {}, struct {
+            fn lessThan(_: void, a: Placed, b: Placed) bool {
+                return a.row < b.row or (a.row == b.row and a.col < b.col);
             }
         }.lessThan);
         return .{ .regions = regions.items };
@@ -156,25 +168,33 @@ pub const Frame = struct {
         var out: std.ArrayList(u8) = .empty;
         for (try self.parts(arena, selection), 0..) |part, index| {
             if (index > 0) try out.append(arena, '\n');
-            try out.appendSlice(arena, self.regions[part.region].source[part.start..part.end]);
+            try out.appendSlice(arena, self.regions[part.region].source()[part.start..part.end]);
         }
         return out.items;
     }
 
-    /// Shows the cells that `selection` takes in reverse.
-    pub fn highlight(self: Frame, arena: Allocator, win: vaxis.Window, selection: Selection) Allocator.Error!void {
+    /// Shows the cells that `selection` takes in reverse, where they are
+    /// within `bounds` of `win`.
+    pub fn highlight(self: Frame, arena: Allocator, win: vaxis.Window, selection: Selection, bounds: Bounds) Allocator.Error!void {
         for (try self.parts(arena, selection)) |part| {
-            const mapped = self.regions[part.region];
-            for (mapped.rows, mapped.top..) |cells, row| for (cells) |cell| {
-                const inside = if (cell.end > cell.start)
-                    cell.start >= part.start and cell.end <= part.end
-                else
-                    cell.start >= part.start and cell.start < part.end;
-                if (!inside) continue;
-                var drawn = win.readCell(cell.col, @intCast(row)) orelse continue;
-                drawn.style.reverse = true;
-                win.writeCell(cell.col, @intCast(row), drawn);
-            };
+            const placed = self.regions[part.region];
+            if (placed.row >= bounds.rows or placed.bottom() < 0) continue;
+            const mapped = try map(arena, placed, bounds.rows - 1);
+            for (mapped.rows, 0..) |cells, offset| {
+                const row = mapped.top + @as(i32, @intCast(offset));
+                if (row < 0) continue;
+                for (cells) |cell| {
+                    if (cell.col >= bounds.cols) continue;
+                    const inside = if (cell.end > cell.start)
+                        cell.start >= part.start and cell.end <= part.end
+                    else
+                        cell.start >= part.start and cell.start < part.end;
+                    if (!inside) continue;
+                    var drawn = win.readCell(cell.col, @intCast(row)) orelse continue;
+                    drawn.style.reverse = true;
+                    win.writeCell(cell.col, @intCast(row), drawn);
+                }
+            }
         }
     }
 
@@ -184,66 +204,64 @@ pub const Frame = struct {
         const end = if (forward) selection.head else selection.anchor;
         var out: std.ArrayList(Part) = .empty;
         // A drag that stays inside one region selects only in it.
-        for (self.regions, 0..) |mapped, index| {
-            if (mapped.contains(selection.anchor) and mapped.contains(selection.head)) {
+        for (self.regions, 0..) |placed, index| {
+            if (placed.contains(selection.anchor) and placed.contains(selection.head)) {
+                const mapped = try map(arena, placed, end.row);
                 const part: Part = .{ .region = index, .start = mapped.startAt(start), .end = mapped.endAt(end) };
                 if (part.end > part.start) try out.append(arena, part);
                 return out.items;
             }
         }
-        for (self.regions, 0..) |mapped, index| {
-            if (end.row < mapped.top or start.row > mapped.bottom()) continue;
-            const from = if (start.row < mapped.top) mapped.first() else mapped.startAt(start);
-            const to = if (end.row > mapped.bottom()) mapped.last() else mapped.endAt(end);
+        for (self.regions, 0..) |placed, index| {
+            if (end.row < placed.row or start.row > placed.bottom()) continue;
+            // A region that the selection takes whole needs no cells.
+            const whole = start.row < placed.row and end.row > placed.bottom();
+            const mapped: ?Mapped = if (whole) null else try map(arena, placed, end.row);
+            const from = if (start.row < placed.row) 0 else mapped.?.startAt(start);
+            const to = if (end.row > placed.bottom())
+                std.mem.trimEnd(u8, placed.source(), " \t\n").len
+            else
+                mapped.?.endAt(end);
             if (to > from) try out.append(arena, .{ .region = index, .start = from, .end = to });
         }
         return out.items;
     }
 };
 
-fn collect(arena: Allocator, surface: vxfw.Surface, row: i32, col: i32, win: vaxis.Window, bounds: Bounds, out: *std.ArrayList(Mapped)) Allocator.Error!void {
-    if (surface.widget.drawFn == Region.typeErasedDrawFn) {
-        const owner: *const Region = @ptrCast(@alignCast(surface.widget.userdata));
-        if (try map(arena, owner.source, row, col, surface.size, win, bounds)) |mapped| try out.append(arena, mapped);
+fn collect(arena: Allocator, placed: Placed, out: *std.ArrayList(Placed)) Allocator.Error!void {
+    if (placed.surface.widget.drawFn == Region.typeErasedDrawFn) {
+        if (placed.surface.size.height > 0 and placed.surface.size.width > 0) try out.append(arena, placed);
         return;
     }
-    for (surface.children) |child| {
-        try collect(arena, child.surface, row + child.origin.row, col + child.origin.col, win, bounds, out);
+    for (placed.surface.children) |child| {
+        try collect(arena, .{ .surface = child.surface, .row = placed.row + child.origin.row, .col = placed.col + child.origin.col }, out);
     }
 }
 
-/// The cells of a region within `bounds`, each with the bytes of `source`
-/// that it shows.
-fn map(arena: Allocator, source: []const u8, row: i32, col: i32, size: vxfw.Size, win: vaxis.Window, bounds: Bounds) Allocator.Error!?Mapped {
-    const top: i32 = @max(row, 0);
-    const bottom: i32 = @min(row + size.height, bounds.rows);
-    const left: i32 = @max(col, 0);
-    const right: i32 = @min(col + size.width, bounds.cols);
-    if (top >= bottom or left >= right) return null;
-
-    const rows = try arena.alloc([]const Cell, @intCast(bottom - top));
-    var drawn: std.ArrayList([]const u8) = .empty;
+/// The rows of a region from its first through `through`, or its last, each
+/// cell with the bytes of the source that it shows.
+fn map(arena: Allocator, placed: Placed, through: i32) Allocator.Error!Mapped {
+    const source = placed.source();
+    const size = placed.surface.size;
+    const count: usize = @intCast(std.math.clamp(through - placed.row + 1, 0, @as(i32, size.height)));
+    const rows = try arena.alloc([]const Cell, count);
+    var graphemes: std.ArrayList([]const u8) = .empty;
     var at: usize = 0;
-    for (rows, @as(usize, @intCast(top))..) |*cells, screen_row| {
+    for (rows, 0..) |*cells, row| {
         var list: std.ArrayList(Cell) = .empty;
-        var x: u16 = @intCast(left);
-        while (x < right) {
-            const cell = win.readCell(x, @intCast(screen_row)) orelse break;
-            const width: u16 = @max(cell.char.width, 1);
-            try list.append(arena, .{ .col = x, .width = width, .start = 0, .end = 0 });
-            try drawn.append(arena, cell.char.grapheme);
+        graphemes.clearRetainingCapacity();
+        var x: u16 = 0;
+        while (x < size.width) {
+            const cell = readCell(placed.surface, x, @intCast(row));
+            const grapheme = if (cell) |found| found.char.grapheme else "";
+            const width: u16 = if (cell) |found| @max(found.char.width, 1) else 1;
+            try list.append(arena, .{ .col = @intCast(placed.col + x), .width = width, .start = 0, .end = 0 });
+            try graphemes.append(arena, grapheme);
             x += width;
         }
         // Blank cells at the end of a row are not text.
-        while (list.items.len > 0 and blank(drawn.items[drawn.items.len - 1])) {
-            _ = list.pop();
-            _ = drawn.pop();
-        }
-        if (screen_row == top and row < 0) {
-            // Rows above the screen are not drawn: start where the first drawn row is in the source.
-            at = seek(source, drawn.items[drawn.items.len - list.items.len ..]);
-        }
-        for (list.items, drawn.items[drawn.items.len - list.items.len ..]) |*cell, grapheme| {
+        while (list.items.len > 0 and blank(graphemes.items[list.items.len - 1])) _ = list.pop();
+        for (list.items, graphemes.items[0..list.items.len]) |*cell, grapheme| {
             // A wrap leaves out the spaces and the newline where it broke.
             while (at < source.len and std.ascii.isWhitespace(source[at]) and !std.mem.startsWith(u8, source[at..], grapheme)) at += 1;
             cell.start = at;
@@ -252,24 +270,27 @@ fn map(arena: Allocator, source: []const u8, row: i32, col: i32, size: vxfw.Size
         }
         cells.* = list.items;
     }
-    return .{ .source = source, .top = @intCast(top), .rows = rows, .left = @intCast(left), .right = @intCast(right) };
+    return .{ .source = source, .top = placed.row, .rows = rows };
+}
+
+/// The cell that `surface` shows at a place, from the child on top.
+fn readCell(surface: vxfw.Surface, col: u16, row: u16) ?vaxis.Cell {
+    var index = surface.children.len;
+    while (index > 0) {
+        index -= 1;
+        const child = surface.children[index];
+        if (row < child.origin.row or col < child.origin.col) continue;
+        const r: u16 = @intCast(row - child.origin.row);
+        const c: u16 = @intCast(col - child.origin.col);
+        if (r >= child.surface.size.height or c >= child.surface.size.width) continue;
+        if (readCell(child.surface, c, r)) |cell| return cell;
+    }
+    if (surface.buffer.len == 0) return null;
+    return surface.readCell(col, row);
 }
 
 fn blank(grapheme: []const u8) bool {
     return grapheme.len == 0 or std.mem.eql(u8, grapheme, " ");
-}
-
-/// Where the text of `graphemes` starts in `source`, or 0.
-fn seek(source: []const u8, graphemes: []const []const u8) usize {
-    var buffer: [64]u8 = undefined;
-    var len: usize = 0;
-    for (graphemes) |grapheme| {
-        if (len + grapheme.len > buffer.len) break;
-        @memcpy(buffer[len..][0..grapheme.len], grapheme);
-        len += grapheme.len;
-    }
-    if (len == 0) return 0;
-    return std.mem.indexOf(u8, source, buffer[0..len]) orelse 0;
 }
 
 const testing = std.testing;
@@ -286,7 +307,7 @@ const Drawn = struct {
         try self.fixture.init(rows, cols);
         const surface = try widget.draw(.{ .arena = arena, .min = .{}, .max = .{ .width = cols, .height = rows }, .cell_size = .{} });
         surface.render(self.fixture.win, widget);
-        self.frame = try .init(arena, surface, self.fixture.win, .{ .rows = rows, .cols = cols });
+        self.frame = try .init(arena, &.{.{ .surface = surface }});
     }
 
     fn deinit(self: *Drawn) void {
@@ -407,7 +428,7 @@ test "the cells of a selection show in reverse" {
     try drawn.init(arena, try textRegion(arena, "abc def"), 1, 10);
     defer drawn.deinit();
 
-    try drawn.frame.highlight(arena, drawn.fixture.win, .{ .anchor = .{ .row = 0, .col = 1 }, .head = .{ .row = 0, .col = 4 } });
+    try drawn.frame.highlight(arena, drawn.fixture.win, .{ .anchor = .{ .row = 0, .col = 1 }, .head = .{ .row = 0, .col = 4 } }, .{ .rows = 1, .cols = 10 });
     for (0..8, [_]bool{ false, true, true, true, true, false, false, false }) |col, reversed| {
         try testing.expectEqual(reversed, drawn.fixture.style(@intCast(col), 0).reverse);
     }

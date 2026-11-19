@@ -185,6 +185,13 @@ pub const Cache = struct {
     }
 };
 
+/// The index of the transcript item that drew `surface`, if an item did.
+pub fn indexOf(surface: vxfw.Surface) ?usize {
+    if (surface.widget.drawFn != Item.typeErasedDrawFn) return null;
+    const item: *const Item = @ptrCast(@alignCast(surface.widget.userdata));
+    return item.index;
+}
+
 /// An estimate of the rows of the whole transcript, for the size of the
 /// scrollbar's thumb. It changes only when the items or the width change,
 /// so the thumb keeps its size while the view scrolls.

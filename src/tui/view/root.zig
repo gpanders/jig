@@ -22,6 +22,61 @@ const testing = std.testing;
 const scrollbar_thumb = "\u{2590}";
 const scrollbar_hover = "\u{2588}";
 
+/// A place in the transcript: a row of an item, counted from the item's
+/// first row, and a column of the screen.
+const Spot = struct {
+    item: usize,
+    row: i32,
+    col: u16,
+};
+
+/// A transcript item as the last frame drew it.
+const Shown = struct {
+    index: usize,
+    row: i32,
+    col: i32,
+    height: i32,
+    width: u16,
+};
+
+fn shownItems(arena: std.mem.Allocator, surface: vxfw.Surface) ![]const Shown {
+    var out: std.ArrayList(Shown) = .empty;
+    try collectShown(arena, surface, 0, 0, &out);
+    return out.items;
+}
+
+fn collectShown(arena: std.mem.Allocator, surface: vxfw.Surface, row: i32, col: i32, out: *std.ArrayList(Shown)) !void {
+    if (transcript_view.indexOf(surface)) |index| {
+        if (surface.size.height > 0) try out.append(arena, .{ .index = index, .row = row, .col = col, .height = surface.size.height, .width = surface.size.width });
+        return;
+    }
+    for (surface.children) |child| try collectShown(arena, child.surface, row + child.origin.row, col + child.origin.col, out);
+}
+
+/// The place in the transcript at a point of the screen. Above the items it
+/// is the start of the first, and below them the end of the last.
+fn spotAt(shown: []const Shown, point: selections.Point) ?Spot {
+    if (shown.len == 0) return null;
+    if (point.row < shown[0].row) return .{ .item = shown[0].index, .row = 0, .col = 0 };
+    for (shown) |item| {
+        if (point.row < item.row + item.height) return .{ .item = item.index, .row = point.row - item.row, .col = point.col };
+    }
+    const last = shown[shown.len - 1];
+    return .{ .item = last.index, .row = last.height - 1, .col = std.math.maxInt(u16) };
+}
+
+/// Where a place in the transcript is on the screen. A place in an item that
+/// was not drawn is above or below every item that was.
+fn pointOf(shown: []const Shown, spot: Spot) ?selections.Point {
+    if (shown.len == 0) return null;
+    for (shown) |item| {
+        if (item.index == spot.item) return .{ .row = item.row + spot.row, .col = spot.col };
+    }
+    if (spot.item < shown[0].index) return .{ .row = shown[0].row - 1, .col = 0 };
+    const last = shown[shown.len - 1];
+    return .{ .row = last.row + last.height, .col = std.math.maxInt(u16) };
+}
+
 pub const View = struct {
     io: std.Io,
     arena: std.heap.ArenaAllocator,
@@ -49,12 +104,11 @@ pub const View = struct {
     /// The surface drawn last frame, for hit testing. Valid until the next
     /// frame resets the arena.
     last: ?vxfw.Surface = null,
-    /// The window of the last frame, whose cells a selection copies.
-    window: ?vaxis.Window = null,
     /// Where the left button went down in the transcript, until it goes up.
-    pressed: ?selections.Point = null,
-    /// The text the mouse selected, which shows until the next click.
-    selection: ?selections.Selection = null,
+    pressed: ?Spot = null,
+    /// The text the mouse selected, which shows until the next click. It
+    /// stays with its text while the view scrolls.
+    selection: ?struct { anchor: Spot, head: Spot } = null,
     /// The press that went down cleared a selection.
     dismissed: bool = false,
     /// Prompts that wait to run, one dim row each below the transcript.
@@ -119,9 +173,11 @@ pub const View = struct {
         if (mouse.button != .left) return;
         const area = self.bounds();
         const point: selections.Point = .{
-            .row = @intCast(std.math.clamp(mouse.row, 0, @as(i32, area.rows) - 1)),
+            .row = std.math.clamp(mouse.row, 0, @as(i32, area.rows) - 1),
             .col = @intCast(std.math.clamp(mouse.col, 0, @as(i32, area.cols) - 1)),
         };
+        const arena = self.arena.allocator();
+        const shown = try shownItems(arena, self.last orelse return);
         switch (mouse.type) {
             .press => {
                 self.dismissed = self.selection != null;
@@ -130,11 +186,11 @@ pub const View = struct {
                     ctx.redraw = true;
                 }
                 const inside = mouse.row >= 0 and mouse.row < area.rows and mouse.col >= 0 and mouse.col < area.cols;
-                self.pressed = if (inside) point else null;
+                self.pressed = if (inside) spotAt(shown, point) else null;
             },
             .drag => {
                 const anchor = self.pressed orelse return;
-                self.selection = .{ .anchor = anchor, .head = point };
+                self.selection = .{ .anchor = anchor, .head = spotAt(shown, point) orelse return };
                 // The text under the selection stays where it is.
                 self.follow = false;
                 ctx.consumeAndRedraw();
@@ -147,8 +203,7 @@ pub const View = struct {
                     return ctx.consumeEvent();
                 }
                 const selection = self.selection orelse return;
-                const frame = try selections.Frame.init(self.arena.allocator(), self.last orelse return, self.window orelse return, area);
-                const copied = try frame.text(self.arena.allocator(), selection);
+                const copied = try self.copy(arena, shown, selection.anchor, selection.head);
                 if (copied.len > 0) try ctx.addCmd(.{ .copy_to_clipboard = copied });
                 ctx.consumeEvent();
             },
@@ -156,7 +211,34 @@ pub const View = struct {
         }
     }
 
-    /// Clears the selection, as a key or the wheel does.
+    /// The text from `anchor` to `head`, also where it is not on screen.
+    fn copy(self: *View, arena: std.mem.Allocator, shown: []const Shown, anchor: Spot, head: Spot) ![]const u8 {
+        if (shown.len == 0) return "";
+        const low = @min(anchor.item, head.item);
+        const high = @max(anchor.item, head.item);
+        const width = shown[0].width;
+        const source = self.builder.source().builder;
+        const placed = try arena.alloc(selections.Placed, high - low + 1);
+        var row: i32 = 0;
+        for (placed, low..) |*out, index| {
+            const item = source.buildFn(source.userdata, index, 0) orelse return "";
+            const surface = try item.draw(.{
+                .arena = arena,
+                .min = .{ .width = width },
+                .max = .{ .width = width, .height = null },
+                .cell_size = .{},
+            });
+            out.* = .{ .surface = surface, .row = row, .col = shown[0].col };
+            row += surface.size.height;
+        }
+        const frame = try selections.Frame.init(arena, placed);
+        return frame.text(arena, .{
+            .anchor = .{ .row = placed[anchor.item - low].row + anchor.row, .col = anchor.col },
+            .head = .{ .row = placed[head.item - low].row + head.row, .col = head.col },
+        });
+    }
+
+    /// Clears the selection, as a key does.
     pub fn unselect(self: *View) void {
         self.selection = null;
         self.pressed = null;
@@ -301,10 +383,12 @@ pub const View = struct {
         const typing = if (self.overlays) |set| set.isEmpty() else true;
         surface.render(win, if (typing) self.prompt.widget() else self.widget());
         self.last = surface;
-        self.window = win;
         if (self.selection) |selection| {
-            const frame = try selections.Frame.init(arena, surface, win, self.bounds());
-            try frame.highlight(arena, win, selection);
+            const shown = try shownItems(arena, surface);
+            const anchor = pointOf(shown, selection.anchor) orelse return;
+            const head = pointOf(shown, selection.head) orelse return;
+            const frame = try selections.Frame.init(arena, &.{.{ .surface = surface }});
+            try frame.highlight(arena, win, .{ .anchor = anchor, .head = head }, self.bounds());
         }
     }
 
@@ -1017,6 +1101,48 @@ test "a drag over the transcript selects its text in reverse and copies it on re
     try draw_state.redraw();
     try testing.expect(!draw_state.fixture.style(2, 0).reverse);
     try testing.expectEqual(@as(usize, 0), ctx.cmds.items.len);
+}
+
+test "a selection stays with its text while the view scrolls, and copies what scrolled out of view" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var draw_state: Draw = undefined;
+    try draw_state.init(8, 30);
+    defer draw_state.deinit();
+    for (0..12) |index| draw_state.assistant(try std.fmt.allocPrint(arena, "line {d}", .{index}));
+    draw_state.view.scrollUp(100);
+    try draw_state.redraw();
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "\u{25cf} line 0"));
+
+    var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .phase = .capturing, .cmds = .empty };
+    defer ctx.cmds.deinit(testing.allocator);
+    const root = draw_state.view.widget();
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 7, .button = .left, .mods = .{}, .type = .press } });
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 8, .button = .left, .mods = .{}, .type = .drag } });
+    try draw_state.redraw();
+    try testing.expect(draw_state.fixture.style(7, 0).reverse);
+
+    // The selected text moves up with the view and still shows in reverse.
+    draw_state.view.scrollDown(2);
+    try draw_state.redraw();
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "\u{25cf} line 1"));
+    try testing.expect(!draw_state.fixture.style(7, 0).reverse);
+
+    draw_state.view.scrollDown(100);
+    try draw_state.redraw();
+    const last: i16 = @intCast(draw_state.view.viewport - 1);
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(@intCast(last), arena), "\u{25cf} line 11"));
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = last, .col = 4, .button = .left, .mods = .{}, .type = .drag } });
+    try draw_state.redraw();
+    try testing.expect(draw_state.fixture.style(2, 0).reverse);
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = last, .col = 4, .button = .left, .mods = .{}, .type = .release } });
+    try testing.expectEqual(@as(usize, 1), ctx.cmds.items.len);
+    try testing.expectEqualStrings(
+        "0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nlin",
+        ctx.cmds.items[0].copy_to_clipboard,
+    );
 }
 
 test "submitting jumps to the newest output" {
