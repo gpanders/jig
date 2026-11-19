@@ -264,7 +264,7 @@ pub const View = struct {
     fn countPress(self: *View, mouse: vaxis.Mouse) u2 {
         const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
         const count: u2 = if (self.last_press) |last|
-            if (now - last.at_ms <= double_click_ms and last.row == mouse.row and last.col == mouse.col) @min(last.count + 1, 3) else 1
+            if (now - last.at_ms <= double_click_ms and last.row == mouse.row and last.col == mouse.col) last.count +| 1 else 1
         else
             1;
         self.last_press = .{ .at_ms = now, .row = mouse.row, .col = mouse.col, .count = count };
@@ -1230,7 +1230,7 @@ test "a selection stays with its text while the view scrolls, and copies what sc
     );
 }
 
-test "a double click copies the word under it, and a triple click all of its paragraph" {
+test "a double click copies the word under it, and a triple click or more all of its paragraph" {
     var draw_state: Draw = undefined;
     try draw_state.init(8, 30);
     defer draw_state.deinit();
@@ -1257,6 +1257,11 @@ test "a double click copies the word under it, and a triple click all of its par
     try root.captureEvent(&ctx, .{ .mouse = release });
     try testing.expectEqual(@as(usize, 2), ctx.cmds.items.len);
     try testing.expectEqualStrings("alpha beta gamma", ctx.cmds.items[1].copy_to_clipboard);
+
+    try root.captureEvent(&ctx, .{ .mouse = press });
+    try root.captureEvent(&ctx, .{ .mouse = release });
+    try testing.expectEqual(@as(usize, 3), ctx.cmds.items.len);
+    try testing.expectEqualStrings("alpha beta gamma", ctx.cmds.items[2].copy_to_clipboard);
 }
 
 test "submitting jumps to the newest output" {
