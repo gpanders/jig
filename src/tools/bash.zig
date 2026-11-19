@@ -47,6 +47,8 @@ pub const Output = struct {
     job: ?JobView = null,
     /// The output of the command as the text holds it, without notes.
     output: ?[]const u8 = null,
+    /// The text without its status line, which the summary shows.
+    shown: ?[]const u8 = null,
 };
 
 /// What `resultData` gives for a call. Fields that do not apply are null.
@@ -342,9 +344,13 @@ pub const Shaped = struct {
     text: []const u8,
     /// The part of `text` that is output.
     output: []const u8,
+    /// `text` without its status line, for the user.
+    shown: []const u8,
 };
 
-pub fn shape(arena: std.mem.Allocator, available: []const u8, total: u64, status: []const u8) !Shaped {
+/// The text for the model: a note when output was cut, the output, the
+/// `notes`, then the `status` line.
+pub fn shape(arena: std.mem.Allocator, available: []const u8, total: u64, notes: []const u8, status: []const u8) !Shaped {
     var data = available;
     const newline = data.len > 0 and data[data.len - 1] == '\n';
     if (newline) {
@@ -366,8 +372,10 @@ pub fn shape(arena: std.mem.Allocator, available: []const u8, total: u64, status
         try text.print(arena, "{s}\n", .{output});
     }
     const end = if (output.len > 0) start + output.len + @intFromBool(newline) else start;
+    try text.appendSlice(arena, notes);
+    const shown = text.items.len;
     try text.appendSlice(arena, status);
-    return .{ .text = text.items, .output = text.items[start..end] };
+    return .{ .text = text.items, .output = text.items[start..end], .shown = text.items[0..shown] };
 }
 
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
@@ -566,8 +574,8 @@ fn runCommand(ctx: tools.Context, arena: std.mem.Allocator, command: []const u8,
         handed = true;
         const status = try std.fmt.allocPrint(arena, "[moved to the background as job {d} after {d:.2}s; read more with action output and job {d}]", .{ id, seconds, id });
         const held = tools.content.partialEnd(seen);
-        const shaped = try shape(arena, seen[0 .. seen.len - held], tail.total - held, status);
-        return .{ .text = shaped.text, .output = shaped.output, .job = .{ .id = id, .state = .started } };
+        const shaped = try shape(arena, seen[0 .. seen.len - held], tail.total - held, "", status);
+        return .{ .text = shaped.text, .output = shaped.output, .shown = shaped.shown, .job = .{ .id = id, .state = .started } };
     }
     const term = try exited.?;
     if (read) |result| {
@@ -590,11 +598,11 @@ fn runCommand(ctx: tools.Context, arena: std.mem.Allocator, command: []const u8,
     // What a command prints when the sandbox denies it something.
     const expected = std.mem.indexOf(u8, shown, "Operation not permitted") != null;
     const denied = if (watch) |found| try found.take(arena, spawned.call, expected) else &.{};
-    const status = try std.mem.concat(arena, u8, &.{ try explain(ctx, arena, denied), ended });
-    const shaped = try shape(arena, shown, tail.total, status);
+    const shaped = try shape(arena, shown, tail.total, try explain(ctx, arena, denied), ended);
     return .{
         .text = shaped.text,
         .output = shaped.output,
+        .shown = shaped.shown,
         .details = .{
             .exit_code = if (killed == .none) @intCast(code) else null,
             .elapsed_ms = elapsed_ns / std.time.ns_per_ms,
@@ -654,7 +662,7 @@ fn expectStatus(text: []const u8, prefix: []const u8) !f64 {
     return std.fmt.parseFloat(f64, last[prefix.len .. last.len - 2]);
 }
 
-test "bash reports a zero exit code and shows the whole output when expanded" {
+test "bash reports a zero exit code and shows the output without its status line when expanded" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
 
@@ -664,7 +672,7 @@ test "bash reports a zero exit code and shows the whole output when expanded" {
     _ = try expectStatus(result.text, "[exit code 0, elapsed ");
     try testing.expectStringEndsWith(try tools.content.plain(dir.arena(), result.summary), "s");
     try testing.expectEqual(tools.content.Role.muted, result.summary[0].style.role);
-    try testing.expectEqualStrings(result.text, try tools.content.plain(dir.arena(), result.expanded));
+    try testing.expectEqualStrings("hi\n", try tools.content.plain(dir.arena(), result.expanded));
     try testing.expectEqualStrings("{\"output\":\"hi\\n\",\"code\":0}", result.details_json);
 }
 
@@ -937,7 +945,7 @@ pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.
                 .stopped => try tools.content.role(arena, "stopped", .warning),
             },
         };
-        return .{ .summary = summary, .expanded = try tools.content.text(arena, output.text) };
+        return .{ .summary = summary, .expanded = try tools.content.text(arena, output.shown orelse output.text) };
     }
     const details = output.details;
     const seconds = @as(f64, @floatFromInt(details.elapsed_ms)) / std.time.ms_per_s;
@@ -950,7 +958,7 @@ pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.
         else
             try tools.content.role(arena, try std.fmt.allocPrint(arena, "exit {d}, {d:.2}s", .{ details.exit_code orelse 1, seconds }), .err),
     };
-    return .{ .summary = summary, .expanded = try tools.content.text(arena, output.text) };
+    return .{ .summary = summary, .expanded = try tools.content.text(arena, output.shown orelse output.text) };
 }
 
 test "bash runs its command inside the sandbox" {
@@ -1036,6 +1044,9 @@ test "the result of a command says what the sandbox denied it, and which command
     // The noise of every process stays out.
     try testing.expect(std.mem.indexOf(u8, result.text, "/dev/") == null);
     _ = try expectStatus(result.text, "[exit code 0, elapsed ");
+    const shown = try tools.content.plain(dir.arena(), result.expanded);
+    try testing.expect(std.mem.indexOf(u8, shown, "[sandbox denied a read of secret/s.txt by cat]\n") != null);
+    try testing.expect(std.mem.indexOf(u8, shown, "[exit code") == null);
 
     // Each call hears only its own denials.
     const clean = bash(&dir, "echo ok", 20);

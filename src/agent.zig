@@ -4928,7 +4928,8 @@ test "an interrupt during a tool call keeps its own result and skips the calls a
     try testing.expectEqual(Notice.Kind.interrupted, harness.log.events.items[9].notice.kind);
     const first = harness.log.events.items[7].tool_result;
     try testing.expect(!first.is_error);
-    try testing.expectStringStartsWith(first.expanded.text, "partial\n[aborted by user, elapsed ");
+    try testing.expectEqualStrings("partial\n", first.expanded.text);
+    try testing.expectStringStartsWith(first.summary.text, "aborted after ");
     const second = harness.log.events.items[8].tool_result;
     try testing.expect(second.is_error);
     try testing.expectEqualStrings("not run: aborted by user", second.expanded.text);
