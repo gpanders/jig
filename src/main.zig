@@ -1773,13 +1773,13 @@ test "the tools prompt shows every tool call as done and then the answer" {
     try ui.draw(screen.win);
 
     const expected = [_]struct { prefix: []const u8, suffix: []const u8 = "", user: bool = false }{
-        .{ .prefix = "\u{25cf} tools ", .user = true },
-        .{ .prefix = "\u{25cf} running the tools " },
+        .{ .prefix = "\u{25b6} tools ", .user = true },
+        .{ .prefix = "\u{25b6} running the tools " },
         .{ .prefix = "\u{2713} write  ", .suffix = "2 bytes" },
         .{ .prefix = "\u{2713} read  ", .suffix = "1 line" },
         .{ .prefix = "\u{2713} edit  ", .suffix = "+1/-1" },
         .{ .prefix = "\u{2713} bash  cat fake.txt ", .suffix = "s" },
-        .{ .prefix = "\u{25cf} done " },
+        .{ .prefix = "\u{25b6} done " },
     };
     var found: usize = 0;
     var line: u16 = 0;

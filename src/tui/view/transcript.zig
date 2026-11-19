@@ -376,12 +376,12 @@ fn contentWidget(
     switch (item.*) {
         .user => |text| return try gutters.gutter(
             arena,
-            .{ .glyph = dot, .style = theme.user_mark },
+            .{ .glyph = message_mark, .style = theme.user_mark },
             try markdownWidget(arena, text, null, theme.user, .keep),
         ),
         .assistant => |text| return try gutters.gutter(
             arena,
-            .{ .glyph = dot, .style = theme.assistant_mark },
+            .{ .glyph = message_mark, .style = theme.assistant_mark },
             try markdownWidget(arena, text.items, parse, .{}, .join),
         ),
         .thinking => |thinking| {
@@ -421,7 +421,7 @@ fn contentWidget(
 }
 
 /// The mark of a prompt and of a reply.
-const dot = "\u{25cf}";
+const message_mark = "\u{25b6}";
 
 fn markdownWidget(
     arena: std.mem.Allocator,
@@ -494,7 +494,7 @@ test "a prompt is Markdown behind its mark that keeps its line breaks, and a rep
     const prompt: Item = .{ .transcript = &owned, .index = 0, .separator = false };
     const prompt_surface = try prompt.widget().draw(context(arena, 10));
     try testing.expectEqual(@as(u16, 2), prompt_surface.size.height);
-    try testing.expectEqualStrings("\u{25cf}", cellAt(prompt_surface, 0, 0).?.char.grapheme);
+    try testing.expectEqualStrings("\u{25b6}", cellAt(prompt_surface, 0, 0).?.char.grapheme);
     try testing.expectEqual(theme.user_mark.fg, cellAt(prompt_surface, 0, 0).?.style.fg);
     // The mark is at the start of the message only.
     try testing.expect(cellAt(prompt_surface, 0, 1) == null);
@@ -515,7 +515,7 @@ test "a prompt is Markdown behind its mark that keeps its line breaks, and a rep
 
     const reply: Item = .{ .transcript = &owned, .index = 1, .separator = true };
     const reply_surface = try reply.widget().draw(context(arena, 10));
-    // The separator, then the reply behind its dot.
+    // The separator, then the reply behind its mark.
     try testing.expectEqual(@as(u16, 2), reply_surface.size.height);
     try testing.expectEqual(theme.assistant_mark.fg, cellAt(reply_surface, 0, 1).?.style.fg);
     try testing.expectEqualStrings("p", cellAt(reply_surface, 2, 1).?.char.grapheme);
@@ -760,7 +760,7 @@ test "a long line without newlines draws every character" {
         reply.* = .{ .transcript = &owned, .index = index, .separator = false };
         const surface = try reply.widget().draw(context(arena, 300));
         var count: usize = 0;
-        // The first two columns are the dot and its space.
+        // The first two columns are the mark and its space.
         for (0..surface.size.height) |row| for (2..300) |col| {
             const grapheme = cellAt(surface, @intCast(col), @intCast(row)).?.char.grapheme;
             if (std.mem.eql(u8, grapheme, char)) {

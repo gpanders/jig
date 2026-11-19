@@ -2095,7 +2095,7 @@ test "a prompt submitted during a run waits below the transcript and then runs" 
     while (!std.mem.startsWith(u8, try screen.row(line, arena_state.allocator()), "\u{21b3} second")) line += 1;
     try testing.expectEqual(@import("view/theme.zig").default.queued.fg, screen.style(2, line).fg);
     var reply: u16 = 0;
-    while (!std.mem.startsWith(u8, try screen.row(reply, arena_state.allocator()), "\u{25cf} one")) reply += 1;
+    while (!std.mem.startsWith(u8, try screen.row(reply, arena_state.allocator()), "\u{25b6} one")) reply += 1;
     try testing.expect(reply < line);
 
     try harness.apply(.prompt_start);
@@ -2731,7 +2731,7 @@ test "a drag of the scrollbar's thumb scrolls the transcript and stops it follow
         if (tui.dirty) try tui.draw(screen.win);
     }
     try testing.expect(!tui.view.follow);
-    try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "\u{25cf} reply 0"));
+    try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "\u{25b6} reply 0"));
 }
 
 test "the wheel scrolls the transcript" {
