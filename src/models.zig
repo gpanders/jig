@@ -293,4 +293,3 @@ test "the next level skips what the model lacks and wraps around" {
     const only_off: Entry = .{ .name = "o", .id = "o", .provider = "fake", .levels = .init(.{ .off = "none", .low = null, .medium = null, .high = null, .max = null }), .max_output = 0 };
     try testing.expect(!reasons(&only_off));
 }
-
