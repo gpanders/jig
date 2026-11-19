@@ -23,6 +23,46 @@ pub const headers: []const std.http.Header = &.{};
 pub const credential_header = models.defaultCredentialHeader(.chat_completions);
 
 /// Writes the JSON body of a streaming chat completions request.
+/// A tool message has no images, and nothing may come between the tool
+/// messages of one reply. So the images of the results at the end of
+/// `messages` follow them in a user message.
+fn writeImages(json: *std.json.Stringify, messages: []const provider.Message, model: *const models.Entry) std.Io.Writer.Error!void {
+    var first = messages.len;
+    while (first > 0 and messages[first - 1] == .tool_result) first -= 1;
+    const results = messages[first..];
+    for (results) |message| {
+        if (provider.sendsImages(message.tool_result, model)) break;
+    } else return;
+    try json.beginObject();
+    try json.objectField("role");
+    try json.write("user");
+    try json.objectField("content");
+    try json.beginArray();
+    for (results) |message| {
+        const result = message.tool_result;
+        if (!provider.sendsImages(result, model)) continue;
+        try json.beginObject();
+        try json.objectField("type");
+        try json.write("text");
+        try json.objectField("text");
+        try http.writeString(json, &.{ "The images of the result of ", result.call_id, ":" });
+        try json.endObject();
+        for (result.images) |image| {
+            try json.beginObject();
+            try json.objectField("type");
+            try json.write("image_url");
+            try json.objectField("image_url");
+            try json.beginObject();
+            try json.objectField("url");
+            try http.writeString(json, &.{ "data:", image.media_type, ";base64,", image.data });
+            try json.endObject();
+            try json.endObject();
+        }
+    }
+    try json.endArray();
+    try json.endObject();
+}
+
 pub fn writeBody(writer: *std.Io.Writer, request: provider.Request) std.Io.Writer.Error!void {
     var json: std.json.Stringify = .{ .writer = writer };
     try json.beginObject();
@@ -46,7 +86,7 @@ pub fn writeBody(writer: *std.Io.Writer, request: provider.Request) std.Io.Write
     try json.objectField("messages");
     try json.beginArray();
     try json.write(.{ .role = "system", .content = request.system });
-    for (request.messages) |message| switch (message) {
+    for (request.messages, 0..) |message, index| switch (message) {
         .user => |text| try json.write(.{ .role = "user", .content = text }),
         // The format has no role for an event, so it goes as a marked user message.
         .event => |event| {
@@ -65,7 +105,20 @@ pub fn writeBody(writer: *std.Io.Writer, request: provider.Request) std.Io.Write
             try http.writeString(&json, &provider.summaryParts(text));
             try json.endObject();
         },
-        .tool_result => |result| try json.write(.{ .role = "tool", .tool_call_id = result.call_id, .content = result.text }),
+        .tool_result => |result| {
+            try json.beginObject();
+            try json.objectField("role");
+            try json.write("tool");
+            try json.objectField("tool_call_id");
+            try json.write(result.call_id);
+            try json.objectField("content");
+            if (provider.sendsImages(result, request.model)) try json.write(result.text) else try http.writeString(&json, &provider.textParts(result));
+            try json.endObject();
+            const next = index + 1;
+            if (next == request.messages.len or request.messages[next] != .tool_result) {
+                try writeImages(&json, request.messages[0..next], request.model);
+            }
+        },
         .assistant => |assistant| {
             try json.beginObject();
             try json.objectField("role");
@@ -269,6 +322,40 @@ const test_model: models.Entry = .{
     .levels = .init(.{ .off = "none", .low = "low", .medium = null, .high = "high", .max = "max" }),
     .max_output = 4096,
 };
+
+test "the images of tool results follow the last of them in a user message for a model that sees them, and a note stands for them otherwise" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const images = [_]tools.Image{.{ .media_type = "image/png", .data = "iVBO" }};
+    const calls = [_]provider.ToolCall{ .{ .id = "call_1", .name = "read", .args_json = "{}" }, .{ .id = "call_2", .name = "read", .args_json = "{}" } };
+    const messages = [_]provider.Message{
+        .{ .user = "look" },
+        .{ .assistant = .{ .text = "", .tool_calls = &calls } },
+        .{ .tool_result = .{ .call_id = "call_1", .text = "a.png: image/png, 3 bytes", .images = &images } },
+        .{ .tool_result = .{ .call_id = "call_2", .text = "b.txt" } },
+    };
+    var seeing = test_model;
+    seeing.images = true;
+
+    var body: std.Io.Writer.Allocating = .init(arena);
+    try writeBody(&body.writer, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &seeing });
+    const sent = (try std.json.parseFromSliceLeaky(std.json.Value, arena, body.written(), .{})).object.get("messages").?.array.items;
+    try testing.expectEqual(@as(usize, 6), sent.len);
+    try http.expectJson("{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"a.png: image/png, 3 bytes\"}", sent[3]);
+    try http.expectJson("{\"role\":\"tool\",\"tool_call_id\":\"call_2\",\"content\":\"b.txt\"}", sent[4]);
+    try http.expectJson(
+        "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"The images of the result of call_1:\"}," ++
+            "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBO\"}}]}",
+        sent[5],
+    );
+
+    var plain: std.Io.Writer.Allocating = .init(arena);
+    try writeBody(&plain.writer, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
+    const unseen = (try std.json.parseFromSliceLeaky(std.json.Value, arena, plain.written(), .{})).object.get("messages").?.array.items;
+    try testing.expectEqual(@as(usize, 5), unseen.len);
+    try testing.expectEqualStrings("a.png: image/png, 3 bytes\n" ++ provider.image_left_out, unseen[3].object.get("content").?.string);
+}
 
 test "the body holds the model, the system prompt, each message and the tools" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);

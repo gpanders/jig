@@ -3,22 +3,27 @@ const tools = @import("../tools.zig");
 const schema = @import("schema.zig");
 
 const default_limit = tools.max_output_lines;
+/// The most an image may hold. APIs take no more than 5 MB.
+const max_image_bytes = 5 * 1024 * 1024;
 const capped_note = std.fmt.comptimePrint("output capped at {d} KB", .{tools.max_output_bytes / 1024});
 
 pub const definition = .{
     .name = "read",
     .description = std.fmt.comptimePrint(
-        \\Read a text file. Returns one line per source line formatted LINE│ text,
-        \\where LINE is the 1-based line number. Reads limit lines (default {d})
-        \\from line offset (default 1). Output is capped at {d} KB, and a line that
-        \\cannot fit is cut. When lines remain, the output ends with a note such as
-        \\[continue with offset=N]. A missing, unreadable or binary file, or an offset
-        \\past the last line, fails the call.
-    , .{ default_limit, tools.max_output_bytes / 1024 }),
+        \\Read a text file or an image. Returns one line per source line formatted
+        \\LINE│ text, where LINE is the 1-based line number. Reads limit lines
+        \\(default {d}) from line offset (default 1). Output is capped at {d} KB, and a
+        \\line that cannot fit is cut. When lines remain, the output ends with a note
+        \\such as [continue with offset=N]. A PNG, JPEG, GIF or WebP image of up to
+        \\{d} MB comes back as an image, whatever the file is named. A missing,
+        \\unreadable or other binary file, or an offset past the last line, fails the
+        \\call.
+    , .{ default_limit, tools.max_output_bytes / 1024, max_image_bytes / (1024 * 1024) }),
     .prompt = &.{
         "Read a file before you change it, so that you know what is there.",
         "Read several files with several calls in one reply.",
         "For a large file, read the lines you need with offset and limit.",
+        "Read a screenshot or another image to see it.",
     },
     .Args = Args,
     .execute = execute,
@@ -76,6 +81,8 @@ pub const Output = struct {
     /// The text the model sees.
     text: []const u8,
     details: Details,
+    /// The image the file holds, which the model sees too.
+    images: []const tools.Image = &.{},
 };
 
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
@@ -96,6 +103,26 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     in.fill(8192) catch {};
     if (reader.err) |err| {
         return tools.pathError(ctx, arena, path, err);
+    }
+    if (imageType(in.buffered())) |media_type| {
+        if (stat.size > max_image_bytes) {
+            const megabytes = @as(f64, @floatFromInt(stat.size)) / (1024 * 1024);
+            return fail(ctx, arena, "{s}: the image has {d:.1} MB, more than the {d} MB a model takes; make it smaller first", .{ path, megabytes, max_image_bytes / (1024 * 1024) });
+        }
+        const bytes = in.allocRemaining(arena, .limited(max_image_bytes + 1)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.StreamTooLong => return fail(ctx, arena, "{s}: the image grew past {d} MB while it was read", .{ path, max_image_bytes / (1024 * 1024) }),
+            error.ReadFailed => return tools.pathError(ctx, arena, path, reader.err orelse error.ReadFailed),
+        };
+        const encoder = std.base64.standard.Encoder;
+        const data = try arena.alloc(u8, encoder.calcSize(bytes.len));
+        _ = encoder.encode(data, bytes);
+        const images = try arena.dupe(tools.Image, &.{.{ .media_type = media_type, .data = data }});
+        return .{
+            .text = try std.fmt.allocPrint(arena, "{s}: {s}, {s}", .{ path, media_type, try sizeText(arena, bytes.len) }),
+            .details = .{ .first = 1, .last = 0, .newline = false, .truncated = false },
+            .images = images,
+        };
     }
     if (std.mem.indexOfScalar(u8, in.buffered()[0..@min(8192, in.bufferedLen())], 0) != null) {
         return fail(ctx, arena, "{s}: binary file", .{path});
@@ -150,6 +177,21 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     }
     if (ctx.known) |known| known.record(path, stat) catch {};
     return .{ .text = out.items, .details = .{ .first = first, .last = last, .newline = newline, .truncated = cut or more } };
+}
+
+/// The media type of an image that starts with `bytes`, or null.
+fn imageType(bytes: []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n")) return "image/png";
+    if (std.mem.startsWith(u8, bytes, "\xff\xd8\xff")) return "image/jpeg";
+    if (std.mem.startsWith(u8, bytes, "GIF87a") or std.mem.startsWith(u8, bytes, "GIF89a")) return "image/gif";
+    if (bytes.len >= 12 and std.mem.eql(u8, bytes[0..4], "RIFF") and std.mem.eql(u8, bytes[8..12], "WEBP")) return "image/webp";
+    return null;
+}
+
+fn sizeText(arena: std.mem.Allocator, bytes: usize) std.mem.Allocator.Error![]const u8 {
+    if (bytes < 1024) return std.fmt.allocPrint(arena, "{d} bytes", .{bytes});
+    if (bytes < 1024 * 1024) return std.fmt.allocPrint(arena, "{d} KB", .{bytes / 1024});
+    return std.fmt.allocPrint(arena, "{d:.1} MB", .{@as(f64, @floatFromInt(bytes)) / (1024 * 1024)});
 }
 
 /// The lines read without their numbers, where they start and end, and
@@ -379,6 +421,44 @@ test "read fails for a binary file" {
     try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "{s}: binary file", .{path}), result.text);
 }
 
+test "read gives an image to the model as an image, whatever the file is named, with its type and size as text" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR", "image/png" },
+        .{ "\xff\xd8\xff\xe0\x00\x10JFIF", "image/jpeg" },
+        .{ "GIF89a\x01\x00\x01\x00", "image/gif" },
+        .{ "RIFF\x10\x00\x00\x00WEBPVP8 ", "image/webp" },
+    };
+    for (cases) |case| {
+        const bytes, const media_type = case;
+        const path = try dir.write("shot.dat", bytes);
+        const result = dir.call("read", .{ .path = path });
+        try testing.expect(!result.is_error);
+        try testing.expectEqual(@as(usize, 1), result.images.len);
+        try testing.expectEqualStrings(media_type, result.images[0].media_type);
+        const decoded = try dir.arena().alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(result.images[0].data));
+        try std.base64.standard.Decoder.decode(decoded, result.images[0].data);
+        try testing.expectEqualStrings(bytes, decoded);
+        try testing.expect(std.mem.indexOf(u8, result.text, media_type) != null);
+        try testing.expect(std.mem.indexOf(u8, try tools.content.plain(dir.arena(), result.summary), media_type) != null);
+    }
+}
+
+test "read fails for an image larger than a model takes" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const big = try dir.arena().alloc(u8, max_image_bytes + 1);
+    @memset(big, 0);
+    @memcpy(big[0..8], "\x89PNG\r\n\x1a\n");
+    const path = try dir.write("big.png", big);
+
+    const result = dir.call("read", .{ .path = path });
+    try testing.expect(result.is_error);
+    try testing.expect(std.mem.indexOf(u8, result.text, "MB") != null);
+    try testing.expectEqual(@as(usize, 0), result.images.len);
+}
+
 test "read fails for a file that is not a regular file" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
@@ -431,8 +511,13 @@ pub fn renderCall(
     }) };
 }
 
-/// How many lines were read, and the lines with their numbers aligned.
+/// How many lines were read, and the lines with their numbers aligned. For
+/// an image, its type and size.
 pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!tools.RenderedResult {
+    if (output.images.len > 0) {
+        const about = output.text[if (std.mem.lastIndexOf(u8, output.text, ": ")) |at| at + 2 else 0..];
+        return .{ .summary = try tools.content.role(arena, about, .muted) };
+    }
     const details = output.details;
     const lines = details.last + 1 - details.first;
     const width = std.fmt.count("{d}", .{details.last});

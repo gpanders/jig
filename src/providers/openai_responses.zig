@@ -229,7 +229,30 @@ fn writeItems(scratch: Allocator, json: *std.json.Stringify, message: provider.M
         // The format has no role for an event, so it goes as a marked user message.
         .event => |event| try writeMessage(json, "user", &.{ "<event source=\"", event.source, "\">", event.text, "</event>" }, ""),
         .summary => |text| try writeMessage(json, "user", &provider.summaryParts(text), ""),
-        .tool_result => |result| try json.write(.{ .type = "function_call_output", .call_id = result.call_id, .output = result.text }),
+        .tool_result => |result| {
+            try json.beginObject();
+            try json.objectField("type");
+            try json.write("function_call_output");
+            try json.objectField("call_id");
+            try json.write(result.call_id);
+            try json.objectField("output");
+            if (provider.sendsImages(result, model)) {
+                try json.beginArray();
+                try json.write(.{ .type = "input_text", .text = result.text });
+                for (result.images) |image| {
+                    try json.beginObject();
+                    try json.objectField("type");
+                    try json.write("input_image");
+                    try json.objectField("image_url");
+                    try http.writeString(json, &.{ "data:", image.media_type, ";base64,", image.data });
+                    try json.endObject();
+                }
+                try json.endArray();
+            } else {
+                try http.writeString(json, &provider.textParts(result));
+            }
+            try json.endObject();
+        },
         .assistant => |assistant| try writeReply(scratch, json, assistant, model),
     }
 }
@@ -850,6 +873,32 @@ pub const Parser = struct {
 const testing = std.testing;
 const Recorder = http.Recorder;
 const expectJson = http.expectJson;
+
+test "the images of a tool result follow its text in the output for a model that sees them, and a note stands for them otherwise" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const images = [_]tools.Image{.{ .media_type = "image/png", .data = "iVBO" }};
+    const calls = [_]provider.ToolCall{.{ .id = "call_1", .name = "read", .args_json = "{}" }};
+    const messages = [_]provider.Message{
+        .{ .user = "look" },
+        .{ .assistant = .{ .text = "", .tool_calls = &calls } },
+        .{ .tool_result = .{ .call_id = "call_1", .text = "a.png: image/png, 3 bytes", .images = &images } },
+    };
+    var blind = test_model;
+    blind.images = false;
+
+    const seen = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
+    const input = seen.get("input").?.array.items;
+    try expectJson(
+        "{\"type\":\"function_call_output\",\"call_id\":\"call_1\",\"output\":[{\"type\":\"input_text\",\"text\":\"a.png: image/png, 3 bytes\"}," ++
+            "{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,iVBO\"}]}",
+        input[input.len - 1],
+    );
+    const unseen = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &blind });
+    const items = unseen.get("input").?.array.items;
+    try testing.expectEqualStrings("a.png: image/png, 3 bytes\n" ++ provider.image_left_out, items[items.len - 1].object.get("output").?.string);
+}
 
 const test_model: models.Entry = .{
     .name = "gpt",

@@ -1599,10 +1599,12 @@ const Run = struct {
             try gpa.dupe(u8, result.text)
         else
             try std.fmt.allocPrint(gpa, "{f}", .{std.unicode.fmtUtf8(result.text)});
-        self.history.appendAssumeCapacity(.{ .tool_result = .{ .call_id = id, .text = text } });
+        errdefer gpa.free(text);
+        const images = try provider.dupeImages(gpa, result.images);
+        self.history.appendAssumeCapacity(.{ .tool_result = .{ .call_id = id, .text = text, .images = images } });
         // A call without a result breaks every later request, so a failure here only hides the result from the UI.
         self.showResult(call_id, text, result) catch {
-            if (self.journal) |journal| self.keep(journal.toolResult(call_id, result.is_error, text, .{}, .{ .text = text }));
+            if (self.journal) |journal| self.keep(journal.toolResult(call_id, result.is_error, text, images, .{}, .{ .text = text }));
         };
     }
 
@@ -1630,7 +1632,7 @@ const Run = struct {
         const summary: Block = try .init(gpa, result.summary);
         errdefer summary.deinit(gpa);
         const expanded: Block = try .init(gpa, result.expanded);
-        if (self.journal) |journal| self.keep(journal.toolResult(call_id, result.is_error, text, summary, expanded));
+        if (self.journal) |journal| self.keep(journal.toolResult(call_id, result.is_error, text, result.images, summary, expanded));
         const message: protocol.core.Message = .{
             .tool_result = .{
                 .call_id = id,

@@ -87,8 +87,18 @@ pub const Notify = struct {
 /// One call's outcome. `text` is what the model sees. `summary` and
 /// `expanded` are what a UI shows, and `details_json` is the outcome as JSON
 /// for code, empty when there is none. None of them go to the model.
+/// An image that a model sees.
+pub const Image = struct {
+    /// Such as `image/png`.
+    media_type: []const u8,
+    /// The bytes of the image in base64.
+    data: []const u8,
+};
+
 pub const Result = struct {
     text: []const u8,
+    /// What the model sees after the text, when it can see images.
+    images: []const Image = &.{},
     is_error: bool = false,
     details_json: []const u8 = "",
     summary: content.Content = &.{},
@@ -231,7 +241,13 @@ fn executeTool(comptime module: type, ctx: Context, arena: Allocator, args_json:
         std.json.Stringify.valueAlloc(arena, module.resultData(output), .{ .emit_null_optional_fields = false }) catch ""
     else
         "";
-    return .{ .text = output.text, .details_json = details_json, .summary = shown.summary, .expanded = shown.expanded };
+    return .{
+        .text = output.text,
+        .images = if (@hasField(@TypeOf(output), "images")) output.images else &.{},
+        .details_json = details_json,
+        .summary = shown.summary,
+        .expanded = shown.expanded,
+    };
 }
 
 /// Names the first argument at `path` that does not match its schema type `T`.

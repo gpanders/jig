@@ -56,7 +56,7 @@ What they return is all that shows. Without a second value, the open call shows 
 render_call = function() end,
 ```
 
-A tool without `render_call` shows its raw arguments, and one without `render_result` shows the text once open. A tool without `render_result` that returns what a call of `ctx.tools` returned, as `return ctx.tools.bash(args)` does, shows the result as that tool shows it. When either raises an error, jig shows the call as if the tool had none, and tells the user.
+A tool without `render_call` shows its raw arguments, and one without `render_result` shows the text once open. A tool that returns what a call of `ctx.tools` returned, as `return ctx.tools.read(args)` does, passes on the images of that result, and without `render_result` shows the result as that tool shows it. When either raises an error, jig shows the call as if the tool had none, and tells the user.
 
 ## Failures and details
 

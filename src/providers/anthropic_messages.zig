@@ -122,7 +122,18 @@ fn writeBlocks(json: *std.json.Stringify, message: provider.Message, model: *con
             try json.objectField("tool_use_id");
             try writeId(json, result.call_id);
             try json.objectField("content");
-            try json.write(result.text);
+            if (provider.sendsImages(result, model)) {
+                try json.beginArray();
+                // An empty text block is an error.
+                if (result.text.len > 0) try json.write(.{ .type = "text", .text = result.text });
+                for (result.images) |image| try json.write(.{
+                    .type = "image",
+                    .source = .{ .type = "base64", .media_type = image.media_type, .data = image.data },
+                });
+                try json.endArray();
+            } else {
+                try http.writeString(json, &provider.textParts(result));
+            }
             try cacheControl(json, cache);
             try json.endObject();
         },
@@ -389,6 +400,31 @@ const test_model: models.Entry = .{
 };
 
 const expectJson = http.expectJson;
+
+test "the images of a tool result follow its text for a model that sees them, and a note stands for them otherwise" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const images = [_]tools.Image{.{ .media_type = "image/png", .data = "iVBO" }};
+    const calls = [_]provider.ToolCall{.{ .id = "call_1", .name = "read", .args_json = "{}" }};
+    const messages = [_]provider.Message{
+        .{ .user = "look" },
+        .{ .assistant = .{ .text = "", .tool_calls = &calls } },
+        .{ .tool_result = .{ .call_id = "call_1", .text = "a.png: image/png, 3 bytes", .images = &images } },
+    };
+    var blind = test_model;
+    blind.images = false;
+
+    const seen = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
+    try expectJson(
+        "{\"type\":\"tool_result\",\"tool_use_id\":\"call_1\",\"content\":[{\"type\":\"text\",\"text\":\"a.png: image/png, 3 bytes\"}," ++
+            "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBO\"}}],\"cache_control\":{\"type\":\"ephemeral\"}}",
+        seen.get("messages").?.array.items[2].object.get("content").?.array.items[0],
+    );
+    const unseen = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &blind });
+    const result = unseen.get("messages").?.array.items[2].object.get("content").?.array.items[0];
+    try testing.expectEqualStrings("a.png: image/png, 3 bytes\n" ++ provider.image_left_out, result.object.get("content").?.string);
+}
 
 test "the body holds the model, the system prompt with a cache breakpoint, the messages in turns and the tools" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);

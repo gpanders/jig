@@ -11,6 +11,7 @@ const std = @import("std");
 const content = @import("ui/content.zig");
 const models = @import("models.zig");
 const provider = @import("provider.zig");
+const tools = @import("tools.zig");
 const Message = provider.Message;
 
 const Allocator = std.mem.Allocator;
@@ -106,6 +107,7 @@ pub const ToolResult = struct {
     is_error: bool,
     /// What the model saw.
     text: []const u8,
+    images: []const tools.Image = &.{},
     /// What a UI showed.
     summary: content.Block = .{},
     expanded: content.Block,
@@ -377,7 +379,7 @@ fn parseLines(gpa: Allocator, text: []const u8, entries: []const models.Entry, d
             for (calls, record.calls) |*call, saved| call.* = .{ .id = saved.id, .name = saved.name, .args_json = saved.args };
             try appendOwned(gpa, &history, .{ .assistant = .{ .text = record.text, .thinking = record.thinking, .tool_calls = calls, .state = record.state } });
         },
-        .tool_result => |record| try appendOwned(gpa, &history, .{ .tool_result = .{ .call_id = record.call_id, .text = record.text } }),
+        .tool_result => |record| try appendOwned(gpa, &history, .{ .tool_result = .{ .call_id = record.call_id, .text = record.text, .images = record.images } }),
         .event => |record| try appendOwned(gpa, &history, .{ .event = .{ .source = record.source, .text = record.text } }),
         .compaction => |record| try compact(gpa, &history, record),
         .selection => |record| selection = record,
@@ -437,7 +439,9 @@ fn appendOwned(gpa: Allocator, history: *std.ArrayList(Message), message: Messag
         .tool_result => |result| copy: {
             const call_id = try gpa.dupe(u8, result.call_id);
             errdefer gpa.free(call_id);
-            break :copy .{ .tool_result = .{ .call_id = call_id, .text = try gpa.dupe(u8, result.text) } };
+            const text = try gpa.dupe(u8, result.text);
+            errdefer gpa.free(text);
+            break :copy .{ .tool_result = .{ .call_id = call_id, .text = text, .images = try provider.dupeImages(gpa, result.images) } };
         },
         .event => |event| .{ .event = try event.dupe(gpa) },
         .summary => |text| .{ .summary = try gpa.dupe(u8, text) },
@@ -554,7 +558,7 @@ pub const Journal = struct {
         }
         self.start(io, file, loaded.valid_len, loaded.leaf);
         for (loaded.history[loaded.history.len - loaded.added ..]) |message| {
-            try self.toolResult(message.tool_result.call_id, true, result_unknown, .{ .text = "interrupted" }, .{ .text = result_unknown });
+            try self.toolResult(message.tool_result.call_id, true, result_unknown, &.{}, .{ .text = "interrupted" }, .{ .text = result_unknown });
         }
         return loaded;
     }
@@ -610,7 +614,7 @@ pub const Journal = struct {
         });
     }
 
-    pub fn toolResult(self: *Journal, call_id: []const u8, is_error: bool, text: []const u8, summary: content.Block, expanded: content.Block) Error!void {
+    pub fn toolResult(self: *Journal, call_id: []const u8, is_error: bool, text: []const u8, images: []const tools.Image, summary: content.Block, expanded: content.Block) Error!void {
         return self.record(ToolResult{
             .id = self.next_id,
             .parent = self.leaf,
@@ -618,6 +622,7 @@ pub const Journal = struct {
             .call_id = call_id,
             .is_error = is_error,
             .text = text,
+            .images = images,
             .summary = summary,
             .expanded = expanded,
         });
@@ -821,7 +826,7 @@ test "a session that was written loads with the same history, selection and tota
     try journal.user("read \"a\"\nplease");
     try journal.usage("kimi-k2.6", .{ .input = 1_000_000, .output = 10, .cache_read = 5 });
     try journal.assistant("kimi-k2.6", .{ .text = "ok", .thinking = "hm", .tool_calls = &.{call}, .state = .{ .shape = .anthropic_messages, .model = "p/m", .json = "[{\"type\":\"thinking\"}]" } }, &.{});
-    try journal.toolResult("call-1", false, "content", .{ .text = "1 line" }, .{ .text = "content", .runs = &.{.{ .start = 0, .len = 7, .style = .{ .bold = true } }} });
+    try journal.toolResult("call-1", false, "content", &.{.{ .media_type = "image/png", .data = "iVBO" }}, .{ .text = "1 line" }, .{ .text = "content", .runs = &.{.{ .start = 0, .len = 7, .style = .{ .bold = true } }} });
     try journal.selection("gpt-oss-120b", .low);
     try journal.usage("gpt-oss-120b", .{ .input = 2_000_000 });
     try journal.assistant("gpt-oss-120b", .{ .text = "done", .tool_calls = &.{} }, &.{});
@@ -837,7 +842,7 @@ test "a session that was written loads with the same history, selection and tota
     try expectHistory(&.{
         .{ .user = "read \"a\"\nplease" },
         .{ .assistant = .{ .text = "ok", .thinking = "hm", .tool_calls = &.{call}, .state = .{ .shape = .anthropic_messages, .model = "p/m", .json = "[{\"type\":\"thinking\"}]" } } },
-        .{ .tool_result = .{ .call_id = "call-1", .text = "content" } },
+        .{ .tool_result = .{ .call_id = "call-1", .text = "content", .images = &.{.{ .media_type = "image/png", .data = "iVBO" }} } },
         .{ .assistant = .{ .text = "done", .tool_calls = &.{} } },
         .{ .event = .{ .source = "bash", .text = "job 1 ended" } },
     }, loaded.history);
@@ -1018,7 +1023,7 @@ test "a file that ends after tool calls gives each call without a result one, an
     try journal.create(testing.io, tmp.dir, test_id, "/work");
     try journal.user("go");
     try journal.assistant("fake", .{ .text = "", .tool_calls = &calls }, &.{});
-    try journal.toolResult("call-1", false, "content", .{}, .{});
+    try journal.toolResult("call-1", false, "content", &.{}, .{}, .{});
     journal.close();
 
     {
@@ -1308,7 +1313,7 @@ test "a snapshot of the journal holds what was written, and reads as records wit
         .{ .view = .{ .name = "Read", .summary = .{ .text = "a file" }, .expanded = .{ .text = "all of it" } } },
         .nothing,
     });
-    try journal.toolResult("call-1", true, "no", .{ .text = "short" }, .{ .text = "long" });
+    try journal.toolResult("call-1", true, "no", &.{}, .{ .text = "short" }, .{ .text = "long" });
     try journal.usage("fake", .{ .input = 9, .output = 1 });
 
     const file = try read(arena, try journal.snapshot(arena), &test_entries);

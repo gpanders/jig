@@ -138,6 +138,7 @@ test "the built-in tools have their guidelines, one bullet each" {
         \\- Read a file before you change it, so that you know what is there.
         \\- Read several files with several calls in one reply.
         \\- For a large file, read the lines you need with offset and limit.
+        \\- Read a screenshot or another image to see it.
         \\
         \\## write
         \\

@@ -56,7 +56,40 @@ pub const State = struct {
 pub const ToolResult = struct {
     call_id: []const u8,
     text: []const u8,
+    images: []const tools.Image = &.{},
 };
+
+/// What a model that cannot see images reads in place of them.
+pub const image_left_out = "[image left out: the model cannot see images]";
+
+/// The text of `result` for a model that does not get its images.
+pub fn textParts(result: ToolResult) [2][]const u8 {
+    return .{ result.text, if (result.images.len > 0) "\n" ++ image_left_out else "" };
+}
+
+/// A copy of `images` that `gpa` owns.
+pub fn dupeImages(gpa: std.mem.Allocator, images: []const tools.Image) std.mem.Allocator.Error![]const tools.Image {
+    const copies = try gpa.alloc(tools.Image, images.len);
+    var done: usize = 0;
+    errdefer {
+        for (copies[0..done]) |image| {
+            gpa.free(image.media_type);
+            gpa.free(image.data);
+        }
+        gpa.free(copies);
+    }
+    while (done < images.len) : (done += 1) {
+        const media_type = try gpa.dupe(u8, images[done].media_type);
+        errdefer gpa.free(media_type);
+        copies[done] = .{ .media_type = media_type, .data = try gpa.dupe(u8, images[done].data) };
+    }
+    return copies;
+}
+
+/// Whether `model` gets the images of `result`.
+pub fn sendsImages(result: ToolResult, model: *const models.Entry) bool {
+    return result.images.len > 0 and model.seesImages();
+}
 
 /// Something that happened that the model should hear, from a tool, an
 /// extension or jig. It is not a prompt of the user.
@@ -98,6 +131,11 @@ pub const Message = union(enum) {
             .tool_result => |result| {
                 gpa.free(result.call_id);
                 gpa.free(result.text);
+                for (result.images) |image| {
+                    gpa.free(image.media_type);
+                    gpa.free(image.data);
+                }
+                gpa.free(result.images);
             },
             .event => |event| event.deinit(gpa),
         }

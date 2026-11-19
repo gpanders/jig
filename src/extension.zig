@@ -739,6 +739,7 @@ pub const Host = struct {
             max_output: u32 = (config.Model{ .name = "", .id = "" }).max_output,
             compaction: models.CompactionLimits = .{},
             cost: ?models.Cost = null,
+            images: ?bool = null,
         };
         if (c.lua_type(state, table) != c.LUA_TTABLE) lua.raise(state, "{s} must be a table of models by name", .{table_who});
         var list: std.ArrayList(config.Model) = .empty;
@@ -761,6 +762,7 @@ pub const Host = struct {
                 .max_output = fields.max_output,
                 .compaction = fields.compaction,
                 .cost = fields.cost,
+                .images = fields.images,
             }) catch outOfMemory(state);
             c.lua_settop(state, at - 1);
         }
@@ -1447,18 +1449,21 @@ fn runInVm(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_j
     }
     var result = tools.plainResult(arena, run.text, run.is_error);
     result.details_json = run.details_json;
+    // A tool that passes on what it ran gives its images, and shows it as that tool does.
+    const passed: ?tools.Result = if (running.last) |inner|
+        if (inner.is_error == run.is_error and std.mem.eql(u8, inner.text, run.text)) inner else null
+    else
+        null;
+    if (passed) |inner| result.images = inner.images;
     if (lua_tool.render_result) |function| {
         var show: ResultShow = .{ .function = function, .arena = arena, .text = run.text, .details_json = run.details_json };
         if (host.vm.protect(ResultShow, ResultShow.body, &show)) {
             result.summary = show.shown.summary;
             result.expanded = show.shown.expanded;
         } else |_| host.tell(.err, renderFailure(arena, self.name, "render_result", host.vm.takeMessage()));
-    } else if (running.last) |inner| {
-        // A tool that passes on what it ran shows it as that tool does.
-        if (inner.is_error == run.is_error and std.mem.eql(u8, inner.text, run.text)) {
-            result.summary = inner.summary;
-            result.expanded = inner.expanded;
-        }
+    } else if (passed) |inner| {
+        result.summary = inner.summary;
+        result.expanded = inner.expanded;
     }
     return result;
 }
@@ -3474,7 +3479,7 @@ test "jig.json makes text from values and values from text, and both ways agree"
     );
 }
 
-test "a Lua tool without render_result that returns what ctx.tools gave shows it as the tool that gave it" {
+test "a Lua tool that returns what ctx.tools gave passes on its images, and without render_result shows it as the tool that gave it" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -3488,6 +3493,11 @@ test "a Lua tool without render_result that returns what ctx.tools gave shows it
     try testing.expect(passed.summary.len > 0);
     const changed = t.call("loud", args);
     try testing.expectEqual(@as(usize, 0), changed.summary.len);
+
+    // The model still sees the image of what it passes on.
+    const image = try t.dir.write("a.png", "\x89PNG\r\n\x1a\n");
+    const shot = t.call("read", try std.fmt.allocPrint(t.dir.arena(), "{{\"path\":\"{s}\"}}", .{image}));
+    try testing.expectEqual(@as(usize, 1), shot.images.len);
 }
 
 test "a Lua tool that replaces read runs in its stead, and its own name in ctx.tools is the tool it replaced, without the hooks again" {

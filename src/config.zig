@@ -45,6 +45,8 @@ pub const Model = struct {
     cost: ?models.Cost = null,
     /// Came from a catalog.
     remote: bool = false,
+    /// Whether the model sees images. Null for what its shape can take.
+    images: ?bool = null,
 };
 
 /// A provider as it is given.
@@ -220,6 +222,7 @@ pub fn build(arena: Allocator, input: Input, env: *const Environ.Map) error{OutO
                 .compaction = model.compaction,
                 .cost = model.cost,
                 .remote = model.remote,
+                .images = model.images,
             };
             inline for (comptime std.enums.values(models.Level)) |level| {
                 known.levels.set(level, @field(model.levels, @tagName(level)));

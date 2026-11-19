@@ -85,6 +85,14 @@ pub const Entry = struct {
     pending: bool = false,
     /// Came from a catalog.
     remote: bool = false,
+    /// Null for what the shape of its API can take: images, except with
+    /// Chat Completions.
+    images: ?bool = null,
+
+    /// Whether the model sees images in tool results.
+    pub fn seesImages(self: Entry) bool {
+        return self.images orelse (self.shape != .chat_completions);
+    }
 
     /// Whether `name` is the full name of the model, `provider/name`.
     pub fn isNamed(self: Entry, name: []const u8) bool {
@@ -290,4 +298,13 @@ test "the next level skips what the model lacks and wraps around" {
 
     const only_off: Entry = .{ .name = "o", .id = "o", .provider = "fake", .levels = .init(.{ .off = "none", .low = null, .medium = null, .high = null, .max = null }), .max_output = 0 };
     try testing.expect(!reasons(&only_off));
+}
+
+test "a model sees images unless its shape cannot take them or it says otherwise" {
+    const claude: Entry = .{ .name = "c", .id = "c", .provider = "p", .shape = .anthropic_messages, .max_output = 0 };
+    try testing.expect(claude.seesImages());
+    var open: Entry = .{ .name = "o", .id = "o", .provider = "p", .shape = .chat_completions, .max_output = 0 };
+    try testing.expect(!open.seesImages());
+    open.images = true;
+    try testing.expect(open.seesImages());
 }
