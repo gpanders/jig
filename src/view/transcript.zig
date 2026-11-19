@@ -531,7 +531,7 @@ test "a running call is laid out again each second, and not between" {
     try testing.expectEqual(first.children.ptr, (try item.widget().draw(context(arena, 30))).children.ptr);
     item.now_ms = 11_000;
     const later = try item.widget().draw(context(arena, 30));
-    try testing.expectEqualStrings("1", cellAt(later, 28, 0).?.char.grapheme);
+    try testing.expectEqualStrings("1", cellAt(later, 18, 0).?.char.grapheme);
 }
 
 test "an event is a row with its mark, its source and its text" {

@@ -94,7 +94,7 @@ fn expandable(tool: *const transcripts.ToolResult) bool {
 }
 
 /// The row of a tool call: a mark for its state, its name, the first line of
-/// the call cut to fit, and the summary at the right.
+/// the call cut to fit, and the summary after it.
 const Header = struct {
     tool: *const transcripts.ToolResult,
     theme: *const Theme,
@@ -116,7 +116,7 @@ const Header = struct {
         const theme = self.theme;
         var segments: std.ArrayList(vaxis.Segment) = .empty;
         const mark: vaxis.Segment = switch (tool.state) {
-            .running => .{ .text = "•", .style = theme.running },
+            .running => .{ .text = "\u{25cb}", .style = theme.running },
             .ok => .{ .text = "✓", .style = theme.done },
             .failed => .{ .text = "✗", .style = theme.failed },
         };
@@ -190,10 +190,7 @@ const Header = struct {
         try segments.append(arena, expander);
 
         if (summary_width > 0 and used + call_width + 2 + summary_width <= width) {
-            const gap = width - used - call_width - summary_width;
-            const spaces = try arena.alloc(u8, gap);
-            @memset(spaces, ' ');
-            try segments.append(arena, .{ .text = spaces });
+            try segments.append(arena, .{ .text = "  " });
             try segments.appendSlice(arena, summary);
         }
 
@@ -481,7 +478,7 @@ fn rowText(arena: std.mem.Allocator, surface: vxfw.Surface, row: u16) ![]const u
     return std.mem.trimEnd(u8, out.items, " ");
 }
 
-test "a collapsed call is one row: the mark of its state, the name, the call and the summary at the right" {
+test "a collapsed call is one row: the mark of its state, the name, the call and the summary after it" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -490,14 +487,14 @@ test "a collapsed call is one row: the mark of its state, the name, the call and
     const done = try TestTool.init(arena, .ok, "echo hi", &.{.{ .text = "1.23s", .style = .{ .role = .muted } }}, "hi", false);
     const surface = try done.draw(arena, 30);
     try testing.expectEqual(@as(u16, 1), surface.size.height);
-    try testing.expectEqualStrings("\u{2713} bash  echo hi \u{25b8}        1.23s", try rowText(arena, surface, 0));
+    try testing.expectEqualStrings("\u{2713} bash  echo hi \u{25b8}  1.23s", try rowText(arena, surface, 0));
     try testing.expectEqual(default_theme.done.fg, cellAt(surface, 0, 0).?.style.fg);
     try testing.expect(cellAt(surface, 2, 0).?.style.bold);
     try testing.expect(!cellAt(surface, 8, 0).?.style.bold);
-    try testing.expect(cellAt(surface, 25, 0).?.style.dim);
+    try testing.expect(cellAt(surface, 19, 0).?.style.dim);
 
     const running = try TestTool.init(arena, .running, "sleep 9", &.{}, "", false);
-    try testing.expectEqualStrings("\u{2022} bash  sleep 9", try rowText(arena, try running.draw(arena, 30), 0));
+    try testing.expectEqualStrings("\u{25cb} bash  sleep 9", try rowText(arena, try running.draw(arena, 30), 0));
 }
 
 test "a running call shows how long it has run, in place of the summary" {
@@ -508,7 +505,7 @@ test "a running call shows how long it has run, in place of the summary" {
 
     var running = try TestTool.init(arena, .running, "sleep 9", &.{}, "", false);
     // Not started yet: the model is still writing the call, or an earlier one runs.
-    try testing.expectEqualStrings("\u{2022} bash  sleep 9", try rowText(arena, try running.draw(arena, 30), 0));
+    try testing.expectEqualStrings("\u{25cb} bash  sleep 9", try rowText(arena, try running.draw(arena, 30), 0));
 
     running.tool.started_ms = 10_000;
     const cases = [_]struct { i64, []const u8 }{
@@ -523,7 +520,7 @@ test "a running call shows how long it has run, in place of the summary" {
         try testing.expect(std.mem.endsWith(u8, row, case[1]));
     }
     const surface = try running.draw(arena, 30);
-    try testing.expect(cellAt(surface, 29, 0).?.style.dim);
+    try testing.expect(cellAt(surface, 17, 0).?.style.dim);
 }
 
 test "a call too long for its row ends in an ellipsis and keeps the summary" {
