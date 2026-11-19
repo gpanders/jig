@@ -139,6 +139,8 @@ jig.tool {
 
 Without `render_call`, the new `bash` would show calls as the old one does, and it shows results so.
 
+Keep the table from before `jig.tool`. Its render functions stay those of the old tool, while `jig.tools.bash` later describes the new one, whose `render_call` would call itself.
+
 ## Hooks
 
 ```lua
