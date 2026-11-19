@@ -12,6 +12,7 @@ const Block = content.Block;
 const Theme = @import("theme.zig").Theme;
 const transcripts = @import("../transcript.zig");
 const view_text = @import("text.zig");
+const gutters = @import("gutter.zig");
 const Prefixed = view_text.Prefixed;
 const Column = view_text.Column;
 const text = view_text.text;
@@ -21,20 +22,21 @@ const segmentsOf = view_text.segmentsOf;
 const testing = std.testing;
 const cellAt = @import("testing.zig").cellAt;
 
-/// A tool call: one row while it is collapsed, and the expanded call and its
-/// result behind a gutter once it is open, also while it runs. A failed call that is collapsed
-/// also shows the first line of its error. A running call shows how long it
-/// has run at `now_ms`, in Unix milliseconds. A call of a subagent is
-/// indented under the call that started the subagent.
-pub fn widget(arena: std.mem.Allocator, tool: *const transcripts.ToolResult, theme: *const Theme, now_ms: i64) std.mem.Allocator.Error!vxfw.Widget {
-    const own = try callWidget(arena, tool, theme, now_ms);
-    if (tool.parent == null) return own;
-    const indented = try arena.create(Prefixed);
-    indented.* = .{ .prefix = "    ", .style = theme.decoration, .child = own };
-    return indented.widget();
+/// The mark of a tool call's state, for the gutter.
+pub fn mark(tool: *const transcripts.ToolResult, theme: *const Theme) gutters.Mark {
+    return switch (tool.state) {
+        .running => .{ .glyph = "\u{25cb}", .style = theme.running },
+        .ok => .{ .glyph = "\u{2713}", .style = theme.done },
+        .failed => .{ .glyph = "\u{2717}", .style = theme.failed },
+    };
 }
 
-fn callWidget(arena: std.mem.Allocator, tool: *const transcripts.ToolResult, theme: *const Theme, now_ms: i64) std.mem.Allocator.Error!vxfw.Widget {
+/// A tool call right of the gutter: one row while it is collapsed, and the
+/// expanded call and its result behind a line once it is open, also while it
+/// runs. A failed call that is collapsed also shows the first line of its
+/// error. A running call shows how long it has run at `now_ms`, in Unix
+/// milliseconds.
+pub fn widget(arena: std.mem.Allocator, tool: *const transcripts.ToolResult, theme: *const Theme, now_ms: i64) std.mem.Allocator.Error!vxfw.Widget {
     const header = try arena.create(Header);
     header.* = .{ .tool = tool, .theme = theme, .now_ms = now_ms };
     var body: std.ArrayList(vxfw.Widget) = .empty;
@@ -59,7 +61,7 @@ fn callWidget(arena: std.mem.Allocator, tool: *const transcripts.ToolResult, the
     const column = try arena.create(Column);
     column.* = .{ .children = body.items };
     const gutter = try arena.create(Prefixed);
-    gutter.* = .{ .prefix = "  │ ", .style = theme.decoration, .child = column.widget() };
+    gutter.* = .{ .prefix = "│ ", .style = theme.decoration, .child = column.widget() };
     const whole = try arena.create(Column);
     whole.* = .{ .children = try arena.dupe(vxfw.Widget, &.{ header.widget(), gutter.widget() }) };
     return whole.widget();
@@ -74,8 +76,8 @@ pub fn expandable(tool: *const transcripts.ToolResult) bool {
     return tool.call_expanded.runs.len > 0 or longCall(tool) or tool.expanded.runs.len > 0;
 }
 
-/// The row of a tool call: a mark for its state, its name, the first line of
-/// the call cut to fit, and the summary after it.
+/// The row of a tool call: its name, the first line of the call cut to fit,
+/// and the summary after it.
 const Header = struct {
     tool: *const transcripts.ToolResult,
     theme: *const Theme,
@@ -96,14 +98,7 @@ const Header = struct {
         const tool = self.tool;
         const theme = self.theme;
         var segments: std.ArrayList(vaxis.Segment) = .empty;
-        const mark: vaxis.Segment = switch (tool.state) {
-            .running => .{ .text = "\u{25cb}", .style = theme.running },
-            .ok => .{ .text = "✓", .style = theme.done },
-            .failed => .{ .text = "✗", .style = theme.failed },
-        };
         try segments.appendSlice(arena, &.{
-            mark,
-            .{ .text = " " },
             .{ .text = tool.name, .style = theme.tool_name },
             .{ .text = "  " },
         });
@@ -249,7 +244,9 @@ const TestTool = struct {
     fn draw(self: *const TestTool, arena: std.mem.Allocator, width: u16) !vxfw.Surface {
         var ctx = context(arena);
         ctx.max.width = width;
-        return (try widget(arena, &self.tool, default_theme, self.now_ms)).draw(ctx);
+        // As the transcript draws it, behind its mark.
+        const call = try widget(arena, &self.tool, default_theme, self.now_ms);
+        return (try gutters.gutter(arena, mark(&self.tool, default_theme), call)).draw(ctx);
     }
 };
 

@@ -1304,6 +1304,7 @@ test {
     _ = @import("tui/view/root.zig");
     _ = @import("tui/view/testing.zig");
     _ = @import("tui/view/text.zig");
+    _ = @import("tui/view/gutter.zig");
     _ = @import("tui/view/selection.zig");
     _ = @import("tui/view/tool.zig");
     _ = @import("tui/view/transcript.zig");

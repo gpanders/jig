@@ -14,6 +14,7 @@ const protocol = @import("../../protocol.zig");
 const transcript_view = @import("transcript.zig");
 const transcripts = @import("../transcript.zig");
 const selections = @import("selection.zig");
+const gutters = @import("gutter.zig");
 const theme: *const @import("theme.zig").Theme = &@import("theme.zig").default;
 
 const testing = std.testing;
@@ -188,14 +189,14 @@ pub const View = struct {
         try children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = bars });
         for (self.queued[self.queued.len - queued_rows ..], list_rows..) |prompt, row| {
             const segments = try ctx.arena.dupe(vaxis.Segment, &.{
-                .{ .text = "\u{21b3} ", .style = theme.queued },
                 .{ .text = prompt[0 .. std.mem.indexOfScalar(u8, prompt, '\n') orelse prompt.len], .style = theme.queued },
             });
             const text: *vxfw.RichText = try ctx.arena.create(vxfw.RichText);
             text.* = .{ .text = segments, .softwrap = false, .overflow = .clip, .width_basis = .parent };
+            const marked = try gutters.gutter(ctx.arena, .{ .glyph = "\u{21b3}", .style = theme.queued }, text.widget());
             try children.append(ctx.arena, .{
                 .origin = .{ .row = @intCast(row), .col = 0 },
-                .surface = try text.draw(rowContext(ctx, size.width, 1)),
+                .surface = try marked.draw(rowContext(ctx, size.width, 1)),
             });
         }
         try children.append(ctx.arena, .{

@@ -9,6 +9,7 @@ const vxfw = vaxis.vxfw;
 const transcripts = @import("../transcript.zig");
 const view_tool = @import("tool.zig");
 const view_text = @import("text.zig");
+const gutters = @import("gutter.zig");
 const view_markdown = @import("markdown.zig");
 const markdown = @import("../markdown.zig");
 const Theme = @import("theme.zig").Theme;
@@ -295,14 +296,14 @@ fn contentWidget(
     now_ms: i64,
 ) std.mem.Allocator.Error!?vxfw.Widget {
     switch (item.*) {
-        .user => |text| return try markWidget(
+        .user => |text| return try gutters.gutter(
             arena,
-            theme.user_mark,
+            .{ .glyph = dot, .style = theme.user_mark },
             try markdownWidget(arena, text, null, theme.user, .keep),
         ),
-        .assistant => |text| return try markWidget(
+        .assistant => |text| return try gutters.gutter(
             arena,
-            theme.assistant_mark,
+            .{ .glyph = dot, .style = theme.assistant_mark },
             try markdownWidget(arena, text.items, parse, .{}, .join),
         ),
         .thinking => |thinking| {
@@ -310,7 +311,7 @@ fn contentWidget(
                 try markdownWidget(arena, thinking.text.items, parse, theme.thinking, .join)
             else
                 try textWidget(arena, "Thinking...", theme.thinking, true);
-            return try indentWidget(arena, body);
+            return try gutters.gutter(arena, null, body);
         },
         .notice => |notice| {
             const style: vaxis.Style = switch (notice.kind) {
@@ -318,39 +319,31 @@ fn contentWidget(
                 .interrupted => theme.notice_interrupted,
                 .info => theme.notice_info,
             };
-            return try indentWidget(
+            return try gutters.gutter(
                 arena,
+                null,
                 try textWidget(arena, std.mem.sliceTo(notice.text, '\n'), style, false),
             );
         },
-        .tool => |*tool| return try view_tool.widget(arena, tool, theme, now_ms),
+        .tool => |*tool| {
+            const call = try gutters.gutter(arena, view_tool.mark(tool, theme), try view_tool.widget(arena, tool, theme, now_ms));
+            // The calls of a subagent nest under the call that started it.
+            if (tool.parent == null) return call;
+            return try gutters.gutter(arena, null, call);
+        },
         .event => |event| {
             const segments = try arena.dupe(vaxis.Segment, &.{
-                .{ .text = "\u{25c6} ", .style = theme.event },
                 .{ .text = event.source, .style = theme.tool_name },
                 .{ .text = "  " },
                 .{ .text = event.text, .style = theme.role(.muted) },
             });
-            return try view_text.text(arena, segments, .{}, true);
+            return try gutters.gutter(arena, .{ .glyph = "\u{25c6}", .style = theme.event }, try view_text.text(arena, segments, .{}, true));
         },
     }
 }
 
-fn markWidget(
-    arena: std.mem.Allocator,
-    style: vaxis.Style,
-    child: vxfw.Widget,
-) std.mem.Allocator.Error!vxfw.Widget {
-    const marked = try arena.create(view_text.Prefixed);
-    marked.* = .{ .prefix = "\u{25cf} ", .repeat = false, .style = style, .child = child };
-    return marked.widget();
-}
-
-fn indentWidget(arena: std.mem.Allocator, child: vxfw.Widget) std.mem.Allocator.Error!vxfw.Widget {
-    const padding = try arena.create(vxfw.Padding);
-    padding.* = .{ .child = child, .padding = .{ .left = 2 } };
-    return padding.widget();
-}
+/// The mark of a prompt and of a reply.
+const dot = "\u{25cf}";
 
 fn markdownWidget(
     arena: std.mem.Allocator,
@@ -558,7 +551,7 @@ test "an event is a row with its mark, its source and its text" {
     const surface = try item.widget().draw(context(arena, 30));
     var row: std.ArrayList(u8) = .empty;
     var col: u16 = 0;
-    while (col < 30) : (col += 1) try row.appendSlice(arena, cellAt(surface, col, 0).?.char.grapheme);
+    while (col < 30) : (col += 1) try row.appendSlice(arena, if (cellAt(surface, col, 0)) |cell| cell.char.grapheme else " ");
     try testing.expectEqualStrings("\u{25c6} bash  job 1 ended", std.mem.trimEnd(u8, row.items, " "));
     try testing.expectEqual(theme.event.fg, cellAt(surface, 0, 0).?.style.fg);
     try testing.expect(cellAt(surface, 2, 0).?.style.bold);
