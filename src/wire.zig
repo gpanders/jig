@@ -368,7 +368,7 @@ test "every message is one line and reads back as the same message" {
         .{ .text_delta = tricky },
         .{ .text_delta = "" },
         .{ .thinking_delta = "hm" },
-        .{ .tool_call = .{ .id = "call-1", .name = "bash", .summary = block, .expanded = block } },
+        .{ .tool_call = .{ .id = "call-1", .reply = 4_000_000_000, .name = "bash", .summary = block, .expanded = block } },
         .{ .tool_call = .{ .id = "", .name = "", .summary = .{} } },
         .{ .tool_start = .{ .call_id = "call-1", .started_ms = 1_794_000_000_123, .actions = &.{ .{ .name = "bash.stop", .label = "stop" }, .{ .name = "bash.background", .label = "run in background" } } } },
         .{ .tool_start = .{ .call_id = "call-2", .started_ms = 0, .actions = &.{} } },
