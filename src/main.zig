@@ -1261,7 +1261,6 @@ test "why jig stops names what the core wrote and keeps the prompt that was not 
 
 test {
     _ = @import("abort.zig");
-    _ = @import("tui/program_status.zig");
     _ = @import("ui/widgets.zig");
     _ = @import("ui/keys.zig");
     _ = @import("ui/actions.zig");

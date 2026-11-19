@@ -11,7 +11,7 @@ const widgets = @import("../ui/widgets.zig");
 const editors = @import("editor.zig");
 const transcripts = @import("transcript.zig");
 const View = @import("view/root.zig").View;
-const program_status = @import("program_status.zig");
+const ProgramStatus = vaxis.Vaxis.ProgramStatus;
 const Overlays = @import("view/overlay.zig").Overlays;
 
 pub const Event = union(enum) {
@@ -226,7 +226,7 @@ pub const Tui = struct {
     /// The first line of the error that ended the last run.
     failure: ?[]u8 = null,
     /// The last report to the terminal, and the buffer of its message.
-    reported: ?program_status.Report = null,
+    reported: ?ProgramStatus = null,
     reported_msg: [256]u8 = undefined,
     /// The shape of the mouse pointer, which the next frame sends.
     mouse_shape: vaxis.Mouse.Shape = .default,
@@ -385,7 +385,7 @@ pub const Tui = struct {
 
     /// Stops the timers and the input and gives the terminal back.
     pub fn close(self: *Tui) void {
-        program_status.clear(self.tty.writer()) catch {};
+        self.vx.clearProgramStatus(self.tty.writer(), null) catch {};
         self.timers.stop();
         if (self.signal_resize) {
             self.loop.uninstallResizeHandler();
@@ -468,28 +468,35 @@ pub const Tui = struct {
     }
 
     /// What jig does now, for the terminal.
-    pub fn programStatus(self: *const Tui) program_status.Report {
+    pub fn programStatus(self: *const Tui) ProgramStatus {
         if (self.view.working) {
             // A dialog during a run is a question from the agent or a hook.
-            if (!self.overlays.isEmpty()) return .{ .state = .blocked, .kind = .question };
-            return .{ .state = .working };
+            if (!self.overlays.isEmpty()) return .{ .state = .blocked, .kind = .question, .app = app_name };
+            return .{ .state = .working, .app = app_name };
         }
-        if (self.failure) |text| return .{ .state = .@"error", .msg = text };
-        if (self.unseen) return .{ .state = .done };
-        return .{ .state = .idle };
+        if (self.failure) |text| return .{ .state = .@"error", .msg = text, .app = app_name };
+        if (self.unseen) return .{ .state = .done, .app = app_name };
+        return .{ .state = .idle, .app = app_name };
     }
+
+    const app_name = "jig";
 
     /// Tells the terminal what jig does, when that changed.
     fn reportStatus(self: *Tui) !void {
         var report = self.programStatus();
-        if (self.reported) |last| if (last.eql(report)) return;
-        const len = @min(report.msg.len, self.reported_msg.len);
-        @memcpy(self.reported_msg[0..len], report.msg[0..len]);
-        report.msg = self.reported_msg[0..len];
+        if (self.reported) |last| if (sameStatus(last, report)) return;
+        if (report.msg) |msg| {
+            const len = @min(msg.len, self.reported_msg.len);
+            @memcpy(self.reported_msg[0..len], msg[0..len]);
+            report.msg = self.reported_msg[0..len];
+        }
         self.reported = report;
-        const writer = self.tty.writer();
-        try program_status.write(writer, report);
-        try writer.flush();
+        try self.vx.reportProgramStatus(self.tty.writer(), report);
+    }
+
+    fn sameStatus(a: ProgramStatus, b: ProgramStatus) bool {
+        return a.state == b.state and a.kind == b.kind and
+            std.mem.eql(u8, a.msg orelse "", b.msg orelse "");
     }
 
     /// Whether the next frame shows something new. A replay shows only its end.
@@ -2538,30 +2545,30 @@ test "the TUI tells the terminal whether it works, waits for an answer, failed o
     try harness.init();
     defer harness.deinit();
     const tui = harness.tui;
-    try testing.expectEqual(program_status.State.idle, tui.programStatus().state);
+    try testing.expectEqual(ProgramStatus.State.idle, tui.programStatus().state);
 
     try harness.apply(.agent_start);
-    try testing.expectEqual(program_status.State.working, tui.programStatus().state);
+    try testing.expectEqual(ProgramStatus.State.working, tui.programStatus().state);
     try harness.apply(try overlayOpen(5, &.{ .{ .kind = .box, .children = 1 }, .{ .kind = .text } }));
-    try testing.expect(tui.programStatus().eql(.{ .state = .blocked, .kind = .question }));
+    try testing.expect(Tui.sameStatus(tui.programStatus(), .{ .state = .blocked, .kind = .question }));
     try harness.apply(.{ .overlay_close = 5 });
-    try testing.expectEqual(program_status.State.working, tui.programStatus().state);
+    try testing.expectEqual(ProgramStatus.State.working, tui.programStatus().state);
 
     try harness.apply(.{ .notice = .{ .kind = .err, .text = try testing.allocator.dupe(u8, "rate limited\nretry later") } });
     try harness.apply(.agent_end);
-    try testing.expect(tui.programStatus().eql(.{ .state = .@"error", .msg = "rate limited" }));
+    try testing.expect(Tui.sameStatus(tui.programStatus(), .{ .state = .@"error", .msg = "rate limited" }));
 
     try harness.apply(.agent_start);
     try harness.apply(.{ .notice = .{ .kind = .interrupted, .text = try testing.allocator.dupe(u8, "interrupted") } });
     try harness.apply(.agent_end);
-    try testing.expectEqual(program_status.State.idle, tui.programStatus().state);
+    try testing.expectEqual(ProgramStatus.State.idle, tui.programStatus().state);
 
     try testing.expect(try tui.handle(.focus_out));
     try harness.apply(.agent_start);
     try harness.apply(.agent_end);
-    try testing.expectEqual(program_status.State.done, tui.programStatus().state);
+    try testing.expectEqual(ProgramStatus.State.done, tui.programStatus().state);
     try testing.expect(try tui.handle(.focus_in));
-    try testing.expectEqual(program_status.State.idle, tui.programStatus().state);
+    try testing.expectEqual(ProgramStatus.State.idle, tui.programStatus().state);
 }
 
 test "a click on the row of a tool call opens it, and a click on its output does not close it" {
