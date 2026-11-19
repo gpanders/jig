@@ -215,6 +215,8 @@ pub const Tui = struct {
     preview: editors.Editor,
     timers: Timers,
     ctx: vxfw.EventContext,
+    /// Whether `open` took over the terminal.
+    opened: bool = false,
     /// Whether the terminal has the focus. One that does not report focus
     /// counts as having it.
     focused: bool = true,
@@ -364,6 +366,7 @@ pub const Tui = struct {
         errdefer self.loop.stop();
 
         const writer = self.tty.writer();
+        self.opened = true;
         try self.vx.enterAltScreen(writer);
         try self.vx.setMouseMode(writer, true);
         try self.vx.setBracketedPaste(writer, true);
@@ -518,6 +521,7 @@ pub const Tui = struct {
             .focus_out => self.focused = false,
             .key_press => |key| {
                 self.unseen = false;
+                self.view.unselect();
                 if (try self.pressKey(key) == .quit) {
                     self.outcome = .quit;
                     return false;
@@ -527,6 +531,7 @@ pub const Tui = struct {
                 // TODO: make scroll size/rate configurable
                 // An overlay has no use for the wheel, and the transcript is hidden under it.
                 .wheel_up, .wheel_down => |button| if (self.overlays.isEmpty()) {
+                    self.view.unselect();
                     if (button == .wheel_up) {
                         self.view.scrollUp(3);
                     } else {
@@ -832,6 +837,7 @@ pub const Tui = struct {
         for (self.ctx.cmds.items) |command| switch (command) {
             .tick => |next| try self.timers.arm(next),
             .set_mouse_shape => |shape| self.next_shape = shape,
+            .copy_to_clipboard => |text| if (self.opened) try self.vx.copyToSystemClipboard(self.tty.writer(), text, self.gpa),
             else => {},
         };
     }

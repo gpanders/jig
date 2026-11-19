@@ -9,6 +9,7 @@ const vxfw = vaxis.vxfw;
 const content = @import("../../ui/content.zig");
 const Block = content.Block;
 const Theme = @import("theme.zig").Theme;
+const selections = @import("selection.zig");
 
 const testing = std.testing;
 const cellAt = @import("testing.zig").cellAt;
@@ -100,7 +101,8 @@ pub const Prefixed = struct {
 const chunk_lines = 32;
 const chunk_bytes = 8 * 1024;
 
-/// The segments as one column of text that fills the width it is given.
+/// The segments as one column of text that fills the width it is given, and
+/// that a selection copies as one region.
 pub fn text(
     arena: std.mem.Allocator,
     segments: []const vaxis.Segment,
@@ -150,12 +152,14 @@ pub fn text(
     if (current.items.len > 0 or chunks.items.len == 0) {
         try chunks.append(arena, try richText(arena, current.items, base, softwrap));
     }
+    var source: std.ArrayList(u8) = .empty;
+    for (segments) |segment| try source.appendSlice(arena, segment.text);
     if (chunks.items.len == 1) {
-        return chunks.items[0];
+        return selections.region(arena, source.items, chunks.items[0]);
     }
     const column = try arena.create(Column);
     column.* = .{ .children = chunks.items };
-    return column.widget();
+    return selections.region(arena, source.items, column.widget());
 }
 
 fn richText(arena: std.mem.Allocator, segments: []const vaxis.Segment, base: vaxis.Style, softwrap: bool) std.mem.Allocator.Error!vxfw.Widget {
@@ -233,11 +237,11 @@ test "a block takes the style of each run's role from the theme" {
     const surface = try (try layout(arena, block, default_theme)).?.draw(context(arena));
 
     try testing.expectEqual(@as(u16, 2), surface.size.height);
-    const removed = surface.readCell(0, 0).style;
+    const removed = cellAt(surface, 0, 0).?.style;
     try testing.expect(removed.bold);
     try testing.expectEqual(default_theme.role(.removed).fg, removed.fg);
-    try testing.expectEqual(vaxis.Color.default, surface.readCell(0, 1).style.fg);
-    try testing.expectEqualStrings("k", surface.readCell(0, 1).char.grapheme);
+    try testing.expectEqual(vaxis.Color.default, cellAt(surface, 0, 1).?.style.fg);
+    try testing.expectEqualStrings("k", cellAt(surface, 0, 1).?.char.grapheme);
 }
 
 test "an empty block draws nothing" {

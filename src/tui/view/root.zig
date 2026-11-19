@@ -13,6 +13,7 @@ const prompt_view = @import("prompt.zig");
 const protocol = @import("../../protocol.zig");
 const transcript_view = @import("transcript.zig");
 const transcripts = @import("../transcript.zig");
+const selections = @import("selection.zig");
 const theme: *const @import("theme.zig").Theme = &@import("theme.zig").default;
 
 const testing = std.testing;
@@ -46,6 +47,12 @@ pub const View = struct {
     /// The surface drawn last frame, for hit testing. Valid until the next
     /// frame resets the arena.
     last: ?vxfw.Surface = null,
+    /// The window of the last frame, whose cells a selection copies.
+    window: ?vaxis.Window = null,
+    /// Where the left button went down in the transcript, until it goes up.
+    pressed: ?selections.Point = null,
+    /// The text the mouse selected, which shows until the next click.
+    selection: ?selections.Selection = null,
     /// Prompts that wait to run, one dim row each below the transcript.
     queued: []const []const u8 = &.{},
     /// The rows of the footer as the core set them, and in each row its
@@ -83,7 +90,63 @@ pub const View = struct {
         return .{
             .userdata = self,
             .drawFn = typeErasedDrawFn,
+            .eventHandler = typeErasedEventHandler,
         };
+    }
+
+    fn typeErasedEventHandler(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
+        const self: *View = @ptrCast(@alignCast(ptr));
+        if (event == .mouse) try self.select(ctx, event.mouse);
+    }
+
+    /// The part of the screen that a selection can take: the transcript,
+    /// without the scrollbar.
+    fn bounds(self: *const View) selections.Bounds {
+        const width = if (self.last) |surface| surface.size.width else 0;
+        return .{ .rows = self.viewport, .cols = width -| 1 };
+    }
+
+    /// A press that no widget took starts a selection, a drag moves its end,
+    /// and the release copies what it selected.
+    fn select(self: *View, ctx: *vxfw.EventContext, mouse: vaxis.Mouse) !void {
+        if (mouse.button != .left) return;
+        const area = self.bounds();
+        const point: selections.Point = .{
+            .row = @intCast(std.math.clamp(mouse.row, 0, @as(i32, area.rows) - 1)),
+            .col = @intCast(std.math.clamp(mouse.col, 0, @as(i32, area.cols) - 1)),
+        };
+        switch (mouse.type) {
+            .press => {
+                if (self.selection != null) {
+                    self.selection = null;
+                    ctx.redraw = true;
+                }
+                const inside = mouse.row >= 0 and mouse.row < area.rows and mouse.col >= 0 and mouse.col < area.cols;
+                self.pressed = if (inside) point else null;
+            },
+            .drag => {
+                const anchor = self.pressed orelse return;
+                self.selection = .{ .anchor = anchor, .head = point };
+                // The text under the selection stays where it is.
+                self.follow = false;
+                ctx.consumeAndRedraw();
+            },
+            .release => {
+                self.pressed = null;
+                const selection = self.selection orelse return;
+                const frame = try selections.Frame.init(self.arena.allocator(), self.last orelse return, self.window orelse return, area);
+                const copied = try frame.text(self.arena.allocator(), selection);
+                if (copied.len > 0) try ctx.addCmd(.{ .copy_to_clipboard = copied });
+                ctx.consumeEvent();
+            },
+            else => {},
+        }
+    }
+
+    /// Clears the selection, as a key or the wheel does.
+    pub fn unselect(self: *View) void {
+        self.selection = null;
+        self.pressed = null;
     }
 
     fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
@@ -222,6 +285,11 @@ pub const View = struct {
         const typing = if (self.overlays) |set| set.isEmpty() else true;
         surface.render(win, if (typing) self.prompt.widget() else self.widget());
         self.last = surface;
+        self.window = win;
+        if (self.selection) |selection| {
+            const frame = try selections.Frame.init(arena, surface, win, self.bounds());
+            try frame.highlight(arena, win, selection);
+        }
     }
 
     /// Appends the widgets under a point from the last frame, innermost last.
@@ -886,6 +954,36 @@ test "a scrollbar at the right shows where the view is once the transcript is ta
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "\u{25cf} one"));
     try testing.expectEqualStrings(thumb, draw_state.fixture.win.readCell(19, 0).?.char.grapheme);
     try testing.expect(!std.mem.eql(u8, thumb, draw_state.fixture.win.readCell(19, rows - 1).?.char.grapheme));
+}
+
+test "a drag over the transcript selects its text in reverse and copies it on release" {
+    var draw_state: Draw = undefined;
+    try draw_state.init(10, 30);
+    defer draw_state.deinit();
+    draw_state.assistant("hello world");
+    try draw_state.redraw();
+
+    var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .phase = .bubbling, .cmds = .empty };
+    defer ctx.cmds.deinit(testing.allocator);
+    const root = draw_state.view.widget();
+    try root.handleEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 2, .button = .left, .mods = .{}, .type = .press } });
+    try root.handleEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 6, .button = .left, .mods = .{}, .type = .drag } });
+    try testing.expect(ctx.redraw);
+    try draw_state.redraw();
+    try testing.expect(draw_state.fixture.style(2, 0).reverse and draw_state.fixture.style(6, 0).reverse);
+    try testing.expect(!draw_state.fixture.style(0, 0).reverse and !draw_state.fixture.style(7, 0).reverse);
+
+    try root.handleEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 6, .button = .left, .mods = .{}, .type = .release } });
+    try testing.expectEqual(@as(usize, 1), ctx.cmds.items.len);
+    try testing.expectEqualStrings("hello", ctx.cmds.items[0].copy_to_clipboard);
+    ctx.cmds.clearRetainingCapacity();
+
+    // A click without a drag clears the selection and copies nothing.
+    try root.handleEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 3, .button = .left, .mods = .{}, .type = .press } });
+    try root.handleEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 3, .button = .left, .mods = .{}, .type = .release } });
+    try draw_state.redraw();
+    try testing.expect(!draw_state.fixture.style(2, 0).reverse);
+    try testing.expectEqual(@as(usize, 0), ctx.cmds.items.len);
 }
 
 test "submitting jumps to the newest output" {
