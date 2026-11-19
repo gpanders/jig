@@ -189,19 +189,17 @@ pub fn groupState(calls: []const *const transcripts.ToolResult) transcripts.Stat
     return state;
 }
 
-/// The row of a group of calls: `format` with its placeholders filled in.
-/// Null shows each tool with how many calls it made, and when every call is
-/// of one tool, the first line of each call after it.
-pub fn groupWidget(arena: std.mem.Allocator, calls: []const *const transcripts.ToolResult, open: bool, format: ?[]const u8, theme: *const Theme) std.mem.Allocator.Error!vxfw.Widget {
+/// The row of a group of calls: each tool with how many calls it made, or
+/// when every call is of one tool, the first line of each call after it.
+pub fn groupWidget(arena: std.mem.Allocator, calls: []const *const transcripts.ToolResult, open: bool, theme: *const Theme) std.mem.Allocator.Error!vxfw.Widget {
     const row = try arena.create(GroupRow);
-    row.* = .{ .calls = calls, .open = open, .format = format, .theme = theme };
+    row.* = .{ .calls = calls, .open = open, .theme = theme };
     return row.widget();
 }
 
 const GroupRow = struct {
     calls: []const *const transcripts.ToolResult,
     open: bool,
-    format: ?[]const u8,
     theme: *const Theme,
 
     fn widget(self: *const GroupRow) vxfw.Widget {
@@ -218,27 +216,32 @@ const GroupRow = struct {
         const arena = ctx.arena;
         const theme = self.theme;
         var parts: std.ArrayList(vaxis.Segment) = .empty;
+        const first = self.calls[0].name;
         const one_tool = for (self.calls) |call| {
-            if (!std.mem.eql(u8, call.name, self.calls[0].name)) break false;
+            if (!std.mem.eql(u8, call.name, first)) break false;
         } else true;
-        var rest = self.format orelse if (one_tool) "{tools}  {calls}" else "{tools}";
-        while (rest.len > 0) {
-            const start = std.mem.indexOfScalar(u8, rest, '{') orelse rest.len;
-            const end = std.mem.indexOfScalarPos(u8, rest, start, '}') orelse rest.len;
-            if (start > 0) try parts.append(arena, .{ .text = rest[0..start] });
-            if (start == rest.len) break;
-            const placeholder = rest[start + 1 .. @min(end, rest.len)];
-            if (std.mem.eql(u8, placeholder, "tools")) {
-                try self.appendTools(arena, &parts);
-            } else if (std.mem.eql(u8, placeholder, "calls")) {
-                for (self.calls, 0..) |call, index| {
-                    if (index > 0) try parts.append(arena, .{ .text = ", " });
-                    try parts.append(arena, .{ .text = std.mem.sliceTo(call.call.text, '\n') });
-                }
-            } else if (std.mem.eql(u8, placeholder, "count")) {
-                try parts.append(arena, .{ .text = try std.fmt.allocPrint(arena, "{d}", .{self.calls.len}) });
+        if (one_tool) {
+            try parts.appendSlice(arena, &.{
+                .{ .text = first, .style = theme.tool_name },
+                .{ .text = try std.fmt.allocPrint(arena, " ×{d}", .{self.calls.len}), .style = theme.role(.muted) },
+                .{ .text = "  " },
+            });
+            for (self.calls, 0..) |call, index| {
+                if (index > 0) try parts.append(arena, .{ .text = ", " });
+                try parts.append(arena, .{ .text = std.mem.sliceTo(call.call.text, '\n') });
             }
-            rest = rest[@min(end + 1, rest.len)..];
+        } else {
+            for (self.calls, 0..) |call, index| {
+                const seen = for (self.calls[0..index]) |earlier| {
+                    if (std.mem.eql(u8, earlier.name, call.name)) break true;
+                } else false;
+                if (seen) continue;
+                var count: usize = 0;
+                for (self.calls[index..]) |later| count += @intFromBool(std.mem.eql(u8, later.name, call.name));
+                if (index > 0) try parts.append(arena, .{ .text = " · ", .style = theme.decoration });
+                try parts.append(arena, .{ .text = call.name, .style = theme.tool_name });
+                if (count > 1) try parts.append(arena, .{ .text = try std.fmt.allocPrint(arena, " ×{d}", .{count}), .style = theme.role(.muted) });
+            }
         }
         const expander: vaxis.Segment = .{ .text = if (self.open) " ▾" else " ▸", .style = theme.decoration };
         const room = @as(usize, width) -| ctx.stringWidth(expander.text);
@@ -261,24 +264,6 @@ const GroupRow = struct {
         const rich = try arena.create(vxfw.RichText);
         rich.* = .{ .text = segments.items, .softwrap = false, .width_basis = .parent };
         return rich.widget().draw(ctx.withConstraints(.{ .width = width, .height = 1 }, .{ .width = width, .height = 1 }));
-    }
-
-    /// Each tool with its count after it when it made more than one call.
-    fn appendTools(self: *const GroupRow, arena: std.mem.Allocator, parts: *std.ArrayList(vaxis.Segment)) std.mem.Allocator.Error!void {
-        const theme = self.theme;
-        var shown: usize = 0;
-        for (self.calls, 0..) |call, index| {
-            const seen = for (self.calls[0..index]) |earlier| {
-                if (std.mem.eql(u8, earlier.name, call.name)) break true;
-            } else false;
-            if (seen) continue;
-            var count: usize = 0;
-            for (self.calls[index..]) |later| count += @intFromBool(std.mem.eql(u8, later.name, call.name));
-            if (shown > 0) try parts.append(arena, .{ .text = " · ", .style = theme.decoration });
-            shown += 1;
-            try parts.append(arena, .{ .text = call.name, .style = theme.tool_name });
-            if (count > 1) try parts.append(arena, .{ .text = try std.fmt.allocPrint(arena, " ×{d}", .{count}), .style = theme.role(.muted) });
-        }
     }
 };
 

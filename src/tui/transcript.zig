@@ -32,13 +32,6 @@ pub const ToolResult = struct {
     group_open: bool = false,
 };
 
-/// Which calls share a row.
-pub const Grouping = struct {
-    enabled: bool = true,
-    /// Whether calls of different tools share a row.
-    mixed: bool = true,
-};
-
 /// Calls of one reply that follow each other, which show as one row.
 pub const Group = struct {
     /// The index of the first call.
@@ -71,7 +64,8 @@ pub const Transcript = struct {
     expanded_all: bool = false,
     /// Whether a new thinking block starts shown in full or as one short label.
     show_thinking: bool = false,
-    grouping: Grouping = .{},
+    /// Whether the calls of one reply that follow each other share a row.
+    group_calls: bool = true,
     /// Whether the agent runs, so the text at the end may still grow.
     running: bool = false,
     /// Events and notices that came while the text at the end grew. They
@@ -270,7 +264,7 @@ pub const Transcript = struct {
     }
 
     fn groupAt(self: *const Transcript, index: usize) ?Group {
-        if (!self.grouping.enabled) return null;
+        if (!self.group_calls) return null;
         const items = self.items.items;
         const tool = &items[index].tool;
         var head = index;
@@ -303,10 +297,7 @@ pub const Transcript = struct {
             .tool => |*other| other,
             else => return .other,
         };
-        if (sameParent(other.parent, tool.parent)) {
-            const joins = other.reply == tool.reply and (self.grouping.mixed or std.mem.eql(u8, other.name, tool.name));
-            return if (joins) .member else .other;
-        }
+        if (sameParent(other.parent, tool.parent)) return if (other.reply == tool.reply) .member else .other;
         // Only the calls of subagents lie between the calls of the conversation.
         return if (tool.parent == null) .nested else .other;
     }
@@ -496,25 +487,11 @@ test "the calls of one reply form a group that shows its first call until it ope
     try testing.expect(transcript.placeAt(0).group.?.open);
     transcript.toggleExpanded();
     try testing.expect(!transcript.placeAt(0).group.?.open);
-}
 
-test "groups follow the grouping of the options" {
-    const gpa = testing.allocator;
-    var transcript = Transcript.init(gpa);
-    defer transcript.deinit();
-    transcript.apply(try replyCall(gpa, "a", null, 1));
-    transcript.apply(try replyCall(gpa, "b", null, 1));
-    var other = try replyCall(gpa, "c", null, 1);
-    gpa.free(other.tool_call.name);
-    other.tool_call.name = try gpa.dupe(u8, "read");
-    transcript.apply(other);
-
-    try testing.expectEqual(3, transcript.placeAt(2).group.?.end);
-    transcript.grouping.mixed = false;
-    try testing.expectEqualDeep(Group{ .head = 0, .end = 2, .open = false }, transcript.placeAt(1).group.?);
-    try testing.expectEqualDeep(Place{}, transcript.placeAt(2));
-    transcript.grouping.enabled = false;
+    transcript.group_calls = false;
     try testing.expectEqualDeep(Place{}, transcript.placeAt(0));
+    try testing.expectEqualDeep(Place{ .depth = 1 }, transcript.placeAt(1));
+    try testing.expectEqualDeep(Place{}, transcript.placeAt(3));
 }
 
 test "thinking deltas join their own item" {

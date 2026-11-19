@@ -538,7 +538,7 @@ const GroupRow = struct {
             .ok => self.look.done,
             .failed => self.look.failed,
         };
-        const row = try nest(ctx.arena, try gutters.gutter(ctx.arena, mark, try view_tool.groupWidget(ctx.arena, calls, self.group.open, self.look.group_format, theme)), self.depth);
+        const row = try nest(ctx.arena, try gutters.gutter(ctx.arena, mark, try view_tool.groupWidget(ctx.arena, calls, self.group.open, theme)), self.depth);
         const surface = try row.draw(ctx.withConstraints(.{ .width = width, .height = 1 }, .{ .width = width, .height = 1 }));
         const children = try ctx.arena.dupe(vxfw.SubSurface, &.{.{ .origin = .{ .row = 0, .col = 0 }, .surface = surface }});
         return .{ .size = surface.size, .widget = self.widget(), .buffer = &.{}, .children = children };

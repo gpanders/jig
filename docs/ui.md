@@ -40,13 +40,9 @@ The TUI has these options. `share/jig/types/tui.lua` describes them for the Lua 
 | `marks.done`, `marks.failed` | `✓`, `✗` | A tool call that ended or failed |
 | `cursor.style` | `"beam"` | `"block"`, `"beam"` or `"underline"` |
 | `cursor.blink` | `true` | |
-| `groups.enabled` | `true` | Whether the tool calls of one reply share a row |
-| `groups.mixed` | `true` | Whether calls of different tools share a row |
-| `groups.format` | nil | The text of the row |
+| `group_tool_calls` | `true` | Whether the tool calls of one reply that follow each other share a row |
 
 A mark is a span one cell wide. It has the color of its kind unless it gives a role.
-
-In `groups.format`, `{tools}` is each tool with its count, such as `read ×2 · bash`, `{calls}` the first line of each call, and `{count}` how many calls there are. Without it, a row shows `{tools}`, then `{calls}` when every call is of one tool. For example, `options.groups = { mixed = false, format = "{count} calls: {calls}" }`.
 
 ## The footer
 

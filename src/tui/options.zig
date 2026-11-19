@@ -14,22 +14,8 @@ pub const name = "tui";
 pub const Options = struct {
     marks: Marks = .{},
     cursor: Cursor = .{},
-    groups: Groups = .{},
-};
-
-/// How the tool calls of one reply share a row.
-pub const Groups = struct {
-    enabled: bool = true,
-    /// Whether calls of different tools share a row.
-    mixed: bool = true,
-    /// The text of the row, with the placeholders of `placeholders`. Null
-    /// shows each tool with its count, then the first line of each call when
-    /// they are of one tool.
-    format: ?[]const u8 = null,
-
-    /// Each tool with its count, the first line of each call, and how many
-    /// calls there are.
-    pub const placeholders = .{ "tools", "calls", "count" };
+    /// Whether the tool calls of one reply that follow each other share a row.
+    group_tool_calls: bool = true,
 };
 
 /// The marks in the gutter, each one cell wide.
@@ -98,21 +84,6 @@ pub fn read(arena: std.mem.Allocator, json: []const u8, problem: *[]const u8) er
     };
     var options: Options = .{};
     try readInto(Options, arena, &options, value, "", problem);
-    if (options.groups.format) |format| {
-        var rest = format;
-        while (std.mem.indexOfScalar(u8, rest, '{')) |start| {
-            const end = std.mem.indexOfScalarPos(u8, rest, start, '}') orelse break;
-            const placeholder = rest[start + 1 .. end];
-            const known = inline for (Groups.placeholders) |known| {
-                if (std.mem.eql(u8, placeholder, known)) break true;
-            } else false;
-            if (!known) {
-                problem.* = try std.fmt.allocPrint(arena, "groups.format has no {{{s}}}: it takes {{tools}}, {{calls}} and {{count}}", .{placeholder});
-                return error.Invalid;
-            }
-            rest = rest[end + 1 ..];
-        }
-    }
     return options;
 }
 
@@ -133,11 +104,6 @@ fn readInto(comptime T: type, arena: std.mem.Allocator, out: *T, value: std.json
         bool => out.* = switch (value) {
             .bool => |flag| flag,
             else => return bad.at(arena, problem, path, "true or false"),
-        },
-        ?[]const u8 => out.* = switch (value) {
-            .string => |text| text,
-            .null => null,
-            else => return bad.at(arena, problem, path, "a string"),
         },
         else => switch (@typeInfo(T)) {
             .@"enum" => |info| {
@@ -223,8 +189,6 @@ pub const Look = struct {
     /// the time the call has run.
     running: struct { text: []const u8, interval_ms: u16, style: vaxis.Style },
     cursor: vaxis.Cell.CursorShape,
-    /// The text of the row of a group of calls. Null for the default.
-    group_format: ?[]const u8,
 
     pub const default: Look = of(.{}, &themes.default);
 
@@ -245,7 +209,6 @@ pub const Look = struct {
                 .style = style(marks.running.span.style, theme.running, theme),
             },
             .cursor = options.cursor.shape(),
-            .group_format = options.groups.format,
         };
     }
 
@@ -269,14 +232,13 @@ const testing = std.testing;
 
 test "the Lua annotations name each option" {
     const annotations = @embedFile("options.lua");
-    inline for (.{ .{ Options, "jig.ui.TuiOptions" }, .{ Marks, "jig.ui.TuiMarks" }, .{ Cursor, "jig.ui.TuiCursor" }, .{ Groups, "jig.ui.TuiGroups" } }) |pair| {
+    inline for (.{ .{ Options, "jig.ui.TuiOptions" }, .{ Marks, "jig.ui.TuiMarks" }, .{ Cursor, "jig.ui.TuiCursor" } }) |pair| {
         const start = std.mem.indexOf(u8, annotations, "---@class " ++ pair[1]) orelse return error.TestUnexpectedResult;
         const rest = annotations[start..];
         const block = rest[0 .. std.mem.indexOf(u8, rest, "\n\n") orelse rest.len];
         const names = @typeInfo(pair[0]).@"struct".field_names;
         inline for (names) |field| {
-            const optional = @typeInfo(@FieldType(pair[0], field)) == .optional;
-            try testing.expect(std.mem.indexOf(u8, block, "\n---@field " ++ field ++ (if (optional) "? " else " ")) != null);
+            try testing.expect(std.mem.indexOf(u8, block, "\n---@field " ++ field ++ " ") != null);
         }
         try testing.expectEqual(names.len, std.mem.count(u8, block, "\n---@field "));
     }
@@ -306,10 +268,9 @@ test "a mark reads from a string or a span as Lua writes it, and options left ou
     var problem: []const u8 = "";
     const options = try read(arena,
         \\{"marks":{"user":">","done":["+",{"role":"added","bold":true}],"running":["a\nb",{"spinner":0.2}]},
-        \\ "cursor":{"style":"block","blink":false},"unknown":1,
-        \\ "groups":{"enabled":false,"mixed":false,"format":"{count} calls"}}
+        \\ "cursor":{"style":"block","blink":false},"unknown":1,"group_tool_calls":false}
     , &problem);
-    try testing.expectEqualDeep(Groups{ .enabled = false, .mixed = false, .format = "{count} calls" }, options.groups);
+    try testing.expect(!options.group_tool_calls);
     try testing.expectEqualStrings(">", options.marks.user.span.text);
     try testing.expectEqual(content.Role.added, options.marks.done.span.style.role);
     try testing.expect(options.marks.done.span.style.bold);
@@ -325,7 +286,6 @@ test "a mark reads from a string or a span as Lua writes it, and options left ou
     try testing.expectEqualStrings("a\nb", look.running.text);
     try testing.expectEqual(@as(u16, 200), look.running.interval_ms);
     try testing.expectEqual(vaxis.Cell.CursorShape.block, look.cursor);
-    try testing.expectEqualStrings("{count} calls", look.group_format.?);
 }
 
 test "an option of the wrong kind or a mark that is not one cell wide names the option" {
@@ -339,8 +299,7 @@ test "an option of the wrong kind or a mark that is not one cell wide names the 
         .{ "{\"marks\":{\"running\":[\"a\\nbc\",{\"spinner\":0.1}]}}", "marks.running must be one cell wide" },
         .{ "{\"marks\":{\"failed\":[\"x\",{\"role\":\"loud\"}]}}", "marks.failed must be a string or a span such as { \"x\", { role = \"accent\" } }" },
         .{ "{\"marks\":3}", "marks must be a table" },
-        .{ "{\"groups\":{\"format\":3}}", "groups.format must be a string" },
-        .{ "{\"groups\":{\"format\":\"{count} {nope}\"}}", "groups.format has no {nope}: it takes {tools}, {calls} and {count}" },
+        .{ "{\"group_tool_calls\":1}", "group_tool_calls must be true or false" },
         .{ "[", "the options are not JSON" },
     };
     for (cases) |case| {
