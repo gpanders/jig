@@ -21,6 +21,9 @@ const testing = std.testing;
 
 const scrollbar_thumb = "\u{2590}";
 const scrollbar_hover = "\u{2588}";
+/// How soon a press after another at the same place counts as a double or
+/// triple click.
+const double_click_ms = 500;
 
 /// A place in the transcript: a row of an item, counted from the item's
 /// first row, and a column of the screen.
@@ -111,6 +114,9 @@ pub const View = struct {
     selection: ?struct { anchor: Spot, head: Spot } = null,
     /// The press that went down cleared a selection.
     dismissed: bool = false,
+    /// The last press of the left button, which a quick press at the same
+    /// place counts on from.
+    last_press: ?struct { at_ms: i64, row: i16, col: i16, count: u2 } = null,
     /// Prompts that wait to run, one dim row each below the transcript.
     queued: []const []const u8 = &.{},
     /// The rows of the footer as the core set them, and in each row its
@@ -180,15 +186,21 @@ pub const View = struct {
         const shown = try shownItems(arena, self.last orelse return);
         switch (mouse.type) {
             .press => {
+                const inside = mouse.row >= 0 and mouse.row < area.rows and mouse.col >= 0 and mouse.col < area.cols;
+                if (inside and try self.selectClicked(arena, shown, point, self.countPress(mouse))) {
+                    self.dismissed = false;
+                    self.pressed = null;
+                    return ctx.consumeAndRedraw();
+                }
                 self.dismissed = self.selection != null;
                 if (self.dismissed) {
                     self.selection = null;
                     ctx.redraw = true;
                 }
-                const inside = mouse.row >= 0 and mouse.row < area.rows and mouse.col >= 0 and mouse.col < area.cols;
                 self.pressed = if (inside) spotAt(shown, point) else null;
             },
             .drag => {
+                self.last_press = null;
                 const anchor = self.pressed orelse return;
                 self.selection = .{ .anchor = anchor, .head = spotAt(shown, point) orelse return };
                 // The text under the selection stays where it is.
@@ -209,6 +221,31 @@ pub const View = struct {
             },
             else => {},
         }
+    }
+
+    /// How many presses in a row `mouse` makes at one place: 1, 2 or 3.
+    fn countPress(self: *View, mouse: vaxis.Mouse) u2 {
+        const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
+        const count: u2 = if (self.last_press) |last|
+            if (now - last.at_ms <= double_click_ms and last.row == mouse.row and last.col == mouse.col) @min(last.count + 1, 3) else 1
+        else
+            1;
+        self.last_press = .{ .at_ms = now, .row = mouse.row, .col = mouse.col, .count = count };
+        return count;
+    }
+
+    /// Selects the word at `point` for a second press, or its whole region
+    /// for a third. Returns whether it selected.
+    fn selectClicked(self: *View, arena: std.mem.Allocator, shown: []const Shown, point: selections.Point, count: u2) !bool {
+        if (count < 2) return false;
+        const frame = try selections.Frame.init(arena, &.{.{ .surface = self.last orelse return false }});
+        const chosen = (if (count == 2) try frame.word(arena, point) else frame.whole(point)) orelse return false;
+        self.selection = .{
+            .anchor = spotAt(shown, chosen.anchor) orelse return false,
+            .head = spotAt(shown, chosen.head) orelse return false,
+        };
+        self.follow = false;
+        return true;
     }
 
     /// The text from `anchor` to `head`, also where it is not on screen.
@@ -1144,6 +1181,35 @@ test "a selection stays with its text while the view scrolls, and copies what sc
         "0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nlin",
         ctx.cmds.items[0].copy_to_clipboard,
     );
+}
+
+test "a double click copies the word under it, and a triple click all of its paragraph" {
+    var draw_state: Draw = undefined;
+    try draw_state.init(8, 30);
+    defer draw_state.deinit();
+    draw_state.assistant("alpha beta gamma");
+    try draw_state.redraw();
+
+    var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .phase = .capturing, .cmds = .empty };
+    defer ctx.cmds.deinit(testing.allocator);
+    const root = draw_state.view.widget();
+    const press: vaxis.Mouse = .{ .row = 0, .col = 9, .button = .left, .mods = .{}, .type = .press };
+    var release = press;
+    release.type = .release;
+    for (0..2) |_| {
+        try root.captureEvent(&ctx, .{ .mouse = press });
+        try root.captureEvent(&ctx, .{ .mouse = release });
+    }
+    try testing.expectEqual(@as(usize, 1), ctx.cmds.items.len);
+    try testing.expectEqualStrings("beta", ctx.cmds.items[0].copy_to_clipboard);
+    try draw_state.redraw();
+    try testing.expect(draw_state.fixture.style(8, 0).reverse);
+    try testing.expect(!draw_state.fixture.style(12, 0).reverse);
+
+    try root.captureEvent(&ctx, .{ .mouse = press });
+    try root.captureEvent(&ctx, .{ .mouse = release });
+    try testing.expectEqual(@as(usize, 2), ctx.cmds.items.len);
+    try testing.expectEqualStrings("alpha beta gamma", ctx.cmds.items[1].copy_to_clipboard);
 }
 
 test "submitting jumps to the newest output" {

@@ -2653,7 +2653,7 @@ test "a click anywhere on a tool call opens or closes it, and a drag over its ou
     try testing.expect(tui.transcript.items.items[0].tool.open);
     try tui.draw(screen.win);
 
-    try click(tui, 1, 4);
+    try click(tui, 1, 5);
     try testing.expect(!tui.transcript.items.items[0].tool.open);
 }
 

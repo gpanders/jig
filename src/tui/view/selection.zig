@@ -198,6 +198,45 @@ pub const Frame = struct {
         }
     }
 
+    /// The word at `point`, which runs between whitespace, or null where
+    /// there is no word.
+    pub fn word(self: Frame, arena: Allocator, point: Point) Allocator.Error!?Selection {
+        const placed = self.regionAt(point) orelse return null;
+        const mapped = try map(arena, placed, placed.bottom());
+        const source = mapped.source;
+        const under = for (mapped.rows[@intCast(point.row - placed.row)]) |cell| {
+            if (cell.col <= point.col and point.col < cell.col + cell.width) break cell;
+        } else return null;
+        if (under.end == under.start or std.ascii.isWhitespace(source[under.start])) return null;
+        var start = under.start;
+        while (start > 0 and !std.ascii.isWhitespace(source[start - 1])) start -= 1;
+        var end = under.end;
+        while (end < source.len and !std.ascii.isWhitespace(source[end])) end += 1;
+        var first: ?Point = null;
+        var last: Point = point;
+        for (mapped.rows, 0..) |cells, offset| for (cells) |cell| {
+            if (cell.end == cell.start or cell.start < start or cell.end > end) continue;
+            const at: Point = .{ .row = placed.row + @as(i32, @intCast(offset)), .col = cell.col };
+            if (first == null) first = at;
+            last = at;
+        };
+        return .{ .anchor = first orelse return null, .head = last };
+    }
+
+    /// All of the region at `point`, or null outside every region.
+    pub fn whole(self: Frame, point: Point) ?Selection {
+        const placed = self.regionAt(point) orelse return null;
+        return .{
+            .anchor = .{ .row = placed.row, .col = @intCast(placed.col) },
+            .head = .{ .row = placed.bottom(), .col = @intCast(placed.col + placed.surface.size.width - 1) },
+        };
+    }
+
+    fn regionAt(self: Frame, point: Point) ?Placed {
+        for (self.regions) |placed| if (placed.contains(point)) return placed;
+        return null;
+    }
+
     fn parts(self: Frame, arena: Allocator, selection: Selection) Allocator.Error![]const Part {
         const forward = !Point.before(selection.head, selection.anchor);
         const start = if (forward) selection.anchor else selection.head;
@@ -215,8 +254,8 @@ pub const Frame = struct {
         for (self.regions, 0..) |placed, index| {
             if (end.row < placed.row or start.row > placed.bottom()) continue;
             // A region that the selection takes whole needs no cells.
-            const whole = start.row < placed.row and end.row > placed.bottom();
-            const mapped: ?Mapped = if (whole) null else try map(arena, placed, end.row);
+            const taken = start.row < placed.row and end.row > placed.bottom();
+            const mapped: ?Mapped = if (taken) null else try map(arena, placed, end.row);
             const from = if (start.row < placed.row) 0 else mapped.?.startAt(start);
             const to = if (end.row > placed.bottom())
                 std.mem.trimEnd(u8, placed.source(), " \t\n").len
@@ -333,6 +372,21 @@ test "a selection inside one region copies its text as it was before it wrapped"
     try testing.expectEqualStrings("quick brown", try drawn.frame.text(arena, .{ .anchor = .{ .row = 1, .col = 4 }, .head = .{ .row = 0, .col = 4 } }));
     // Past the end of a row takes the rest of the row.
     try testing.expectEqualStrings("fox jumps", try drawn.frame.text(arena, .{ .anchor = .{ .row = 1, .col = 6 }, .head = .{ .row = 2, .col = 9 } }));
+}
+
+test "a word runs between whitespace, also where it wraps, and the whole region is all of its text" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var drawn: Drawn = undefined;
+    try drawn.init(arena, try textRegion(arena, "the quick brown fox jumps\nover abcdefghijkl"), 5, 10);
+    defer drawn.deinit();
+
+    // "the quick" / "brown fox" / "jumps" / "over abcde" / "fghijkl"
+    try testing.expectEqualStrings("brown", try drawn.frame.text(arena, (try drawn.frame.word(arena, .{ .row = 1, .col = 2 })).?));
+    try testing.expectEqualStrings("abcdefghijkl", try drawn.frame.text(arena, (try drawn.frame.word(arena, .{ .row = 4, .col = 0 })).?));
+    try testing.expect(try drawn.frame.word(arena, .{ .row = 0, .col = 3 }) == null);
+    try testing.expectEqualStrings("the quick brown fox jumps\nover abcdefghijkl", try drawn.frame.text(arena, drawn.frame.whole(.{ .row = 2, .col = 1 }).?));
 }
 
 test "a selection across regions takes each one in order, a line each, and not what is between them" {
