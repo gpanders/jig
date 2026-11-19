@@ -55,6 +55,8 @@ pub const View = struct {
     pressed: ?selections.Point = null,
     /// The text the mouse selected, which shows until the next click.
     selection: ?selections.Selection = null,
+    /// The press that went down cleared a selection.
+    dismissed: bool = false,
     /// Prompts that wait to run, one dim row each below the transcript.
     queued: []const []const u8 = &.{},
     /// The rows of the footer as the core set them, and in each row its
@@ -94,11 +96,11 @@ pub const View = struct {
         return .{
             .userdata = self,
             .drawFn = typeErasedDrawFn,
-            .eventHandler = typeErasedEventHandler,
+            .captureHandler = typeErasedCaptureHandler,
         };
     }
 
-    fn typeErasedEventHandler(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
+    fn typeErasedCaptureHandler(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
         const self: *View = @ptrCast(@alignCast(ptr));
         if (event == .mouse) try self.select(ctx, event.mouse);
     }
@@ -110,8 +112,9 @@ pub const View = struct {
         return .{ .rows = self.viewport, .cols = width -| 1 };
     }
 
-    /// A press that no widget took starts a selection, a drag moves its end,
-    /// and the release copies what it selected.
+    /// A press starts a selection, a drag moves its end, and the release
+    /// copies what it selected. The widgets under the pointer get only the
+    /// release of a click, so a click can act and a drag cannot.
     fn select(self: *View, ctx: *vxfw.EventContext, mouse: vaxis.Mouse) !void {
         if (mouse.button != .left) return;
         const area = self.bounds();
@@ -121,7 +124,8 @@ pub const View = struct {
         };
         switch (mouse.type) {
             .press => {
-                if (self.selection != null) {
+                self.dismissed = self.selection != null;
+                if (self.dismissed) {
                     self.selection = null;
                     ctx.redraw = true;
                 }
@@ -137,6 +141,11 @@ pub const View = struct {
             },
             .release => {
                 self.pressed = null;
+                // A click that clears a selection does nothing else.
+                if (self.dismissed) {
+                    self.dismissed = false;
+                    return ctx.consumeEvent();
+                }
                 const selection = self.selection orelse return;
                 const frame = try selections.Frame.init(self.arena.allocator(), self.last orelse return, self.window orelse return, area);
                 const copied = try frame.text(self.arena.allocator(), selection);
@@ -151,6 +160,7 @@ pub const View = struct {
     pub fn unselect(self: *View) void {
         self.selection = null;
         self.pressed = null;
+        self.dismissed = false;
     }
 
     fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
@@ -522,21 +532,15 @@ test "a click on a tool block expands only that block" {
         .cmds = .empty,
     };
     defer ctx.cmds.deinit(testing.allocator);
-    try target.widget.handleEvent(&ctx, .{ .mouse = .{
-        .row = 0,
-        .col = 2,
-        .button = .left,
-        .mods = .{},
-        .type = .press,
-    } });
+    try target.widget.handleEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 2, .button = .left, .mods = .{}, .type = .release } });
 
     try testing.expect(ctx.redraw);
     try testing.expect(draw_state.transcript.items.items[0].tool.open);
     try testing.expect(!draw_state.transcript.items.items[1].tool.open);
 
-    // A right press or a release must not toggle.
-    try target.widget.handleEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 2, .button = .right, .mods = .{}, .type = .press } });
-    try target.widget.handleEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 2, .button = .left, .mods = .{}, .type = .release } });
+    // A press or a right button must not toggle.
+    try target.widget.handleEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 2, .button = .left, .mods = .{}, .type = .press } });
+    try target.widget.handleEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 2, .button = .right, .mods = .{}, .type = .release } });
     try testing.expect(draw_state.transcript.items.items[0].tool.open);
 }
 
@@ -992,24 +996,24 @@ test "a drag over the transcript selects its text in reverse and copies it on re
     draw_state.assistant("hello world");
     try draw_state.redraw();
 
-    var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .phase = .bubbling, .cmds = .empty };
+    var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .phase = .capturing, .cmds = .empty };
     defer ctx.cmds.deinit(testing.allocator);
     const root = draw_state.view.widget();
-    try root.handleEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 2, .button = .left, .mods = .{}, .type = .press } });
-    try root.handleEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 6, .button = .left, .mods = .{}, .type = .drag } });
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 2, .button = .left, .mods = .{}, .type = .press } });
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 6, .button = .left, .mods = .{}, .type = .drag } });
     try testing.expect(ctx.redraw);
     try draw_state.redraw();
     try testing.expect(draw_state.fixture.style(2, 0).reverse and draw_state.fixture.style(6, 0).reverse);
     try testing.expect(!draw_state.fixture.style(0, 0).reverse and !draw_state.fixture.style(7, 0).reverse);
 
-    try root.handleEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 6, .button = .left, .mods = .{}, .type = .release } });
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 6, .button = .left, .mods = .{}, .type = .release } });
     try testing.expectEqual(@as(usize, 1), ctx.cmds.items.len);
     try testing.expectEqualStrings("hello", ctx.cmds.items[0].copy_to_clipboard);
     ctx.cmds.clearRetainingCapacity();
 
     // A click without a drag clears the selection and copies nothing.
-    try root.handleEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 3, .button = .left, .mods = .{}, .type = .press } });
-    try root.handleEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 3, .button = .left, .mods = .{}, .type = .release } });
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 3, .button = .left, .mods = .{}, .type = .press } });
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 3, .button = .left, .mods = .{}, .type = .release } });
     try draw_state.redraw();
     try testing.expect(!draw_state.fixture.style(2, 0).reverse);
     try testing.expectEqual(@as(usize, 0), ctx.cmds.items.len);

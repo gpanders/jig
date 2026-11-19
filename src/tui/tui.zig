@@ -2571,7 +2571,12 @@ test "the TUI tells the terminal whether it works, waits for an answer, failed o
     try testing.expectEqual(ProgramStatus.State.idle, tui.programStatus().state);
 }
 
-test "a click on the row of a tool call opens it, and a click on its output does not close it" {
+fn click(tui: *Tui, row: i16, col: i16) !void {
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = col, .row = row, .button = .left, .mods = .{}, .type = .press } }));
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = col, .row = row, .button = .left, .mods = .{}, .type = .release } }));
+}
+
+test "a click anywhere on a tool call opens or closes it, and a drag over its output selects without closing it" {
     const tui = try Tui.init(testing.allocator, testing.io);
     defer tui.deinit();
     try appendTool(tui);
@@ -2580,13 +2585,26 @@ test "a click on the row of a tool call opens it, and a click on its output does
     defer screen.deinit();
     try tui.draw(screen.win);
 
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .left, .mods = .{}, .type = .press } }));
+    try click(tui, 0, 2);
     try testing.expect(tui.dirty);
     try testing.expect(tui.transcript.items.items[0].tool.open);
     try tui.draw(screen.win);
 
     try testing.expect(try tui.handle(.{ .mouse = .{ .col = 4, .row = 1, .button = .left, .mods = .{}, .type = .press } }));
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 6, .row = 1, .button = .left, .mods = .{}, .type = .drag } }));
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 6, .row = 1, .button = .left, .mods = .{}, .type = .release } }));
     try testing.expect(tui.transcript.items.items[0].tool.open);
+    try testing.expect(tui.view.selection != null);
+    try tui.draw(screen.win);
+
+    // The first click only clears the selection.
+    try click(tui, 1, 4);
+    try testing.expect(tui.view.selection == null);
+    try testing.expect(tui.transcript.items.items[0].tool.open);
+    try tui.draw(screen.win);
+
+    try click(tui, 1, 4);
+    try testing.expect(!tui.transcript.items.items[0].tool.open);
 }
 
 test "the pointer is a hand over what a click opens, a text cursor over text, and the arrow elsewhere" {
