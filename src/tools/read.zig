@@ -44,15 +44,20 @@ pub const Details = struct {
     newline: bool,
     /// Whether lines remain after the last one read, or it was cut.
     truncated: bool,
+    /// The size of the image read, in bytes.
+    bytes: usize = 0,
 };
 
-/// What `resultData` gives for a read.
+/// What `resultData` gives: the lines of a text file, or the type and size of
+/// an image.
 pub const Data = struct {
     /// The lines read, without their numbers.
-    content: Lines,
-    offset: usize,
-    last: usize,
-    truncated: bool,
+    content: ?Lines = null,
+    offset: ?usize = null,
+    last: ?usize = null,
+    truncated: ?bool = null,
+    media_type: ?[]const u8 = null,
+    bytes: ?usize = null,
 };
 
 /// The lines of an output without their numbers, as one JSON string.
@@ -120,7 +125,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
         const images = try arena.dupe(tools.Image, &.{.{ .media_type = media_type, .data = data }});
         return .{
             .text = try std.fmt.allocPrint(arena, "{s}: {s}, {s}", .{ path, media_type, try sizeText(arena, bytes.len) }),
-            .details = .{ .first = 1, .last = 0, .newline = false, .truncated = false },
+            .details = .{ .first = 1, .last = 0, .newline = false, .truncated = false, .bytes = bytes.len },
             .images = images,
         };
     }
@@ -198,6 +203,7 @@ fn sizeText(arena: std.mem.Allocator, bytes: usize) std.mem.Allocator.Error![]co
 /// whether the file goes on past them.
 pub fn resultData(output: Output) Data {
     const details = output.details;
+    if (output.images.len > 0) return .{ .media_type = output.images[0].media_type, .bytes = details.bytes };
     return .{ .content = .{ .output = output }, .offset = details.first, .last = details.last, .truncated = details.truncated };
 }
 
@@ -441,7 +447,8 @@ test "read gives an image to the model as an image, whatever the file is named, 
         try std.base64.standard.Decoder.decode(decoded, result.images[0].data);
         try testing.expectEqualStrings(bytes, decoded);
         try testing.expect(std.mem.indexOf(u8, result.text, media_type) != null);
-        try testing.expect(std.mem.indexOf(u8, try tools.content.plain(dir.arena(), result.summary), media_type) != null);
+        try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "{{\"media_type\":\"{s}\",\"bytes\":{d}}}", .{ media_type, bytes.len }), result.details_json);
+        try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "{s}, {d} bytes", .{ media_type, bytes.len }), try tools.content.plain(dir.arena(), result.summary));
     }
 }
 
@@ -515,7 +522,7 @@ pub fn renderCall(
 /// an image, its type and size.
 pub fn renderResult(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!tools.RenderedResult {
     if (output.images.len > 0) {
-        const about = output.text[if (std.mem.lastIndexOf(u8, output.text, ": ")) |at| at + 2 else 0..];
+        const about = try std.fmt.allocPrint(arena, "{s}, {s}", .{ output.images[0].media_type, try sizeText(arena, output.details.bytes) });
         return .{ .summary = try tools.content.role(arena, about, .muted) };
     }
     const details = output.details;
