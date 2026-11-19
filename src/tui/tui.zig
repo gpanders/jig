@@ -483,15 +483,25 @@ pub const Tui = struct {
 
     /// Tells the terminal what jig does, when that changed.
     fn reportStatus(self: *Tui) !void {
+        const report = self.nextStatus() orelse return;
+        try self.vx.reportProgramStatus(self.tty.writer(), report);
+    }
+
+    /// The status to tell the terminal, or null when it has not changed.
+    fn nextStatus(self: *Tui) ?ProgramStatus {
         var report = self.programStatus();
-        if (self.reported) |last| if (sameStatus(last, report)) return;
+        if (report.msg) |msg| if (msg.len > self.reported_msg.len) {
+            var cut = self.reported_msg.len;
+            while (cut > 0 and msg[cut] & 0xc0 == 0x80) cut -= 1;
+            report.msg = msg[0..cut];
+        };
+        if (self.reported) |last| if (sameStatus(last, report)) return null;
         if (report.msg) |msg| {
-            const len = @min(msg.len, self.reported_msg.len);
-            @memcpy(self.reported_msg[0..len], msg[0..len]);
-            report.msg = self.reported_msg[0..len];
+            @memcpy(self.reported_msg[0..msg.len], msg);
+            report.msg = self.reported_msg[0..msg.len];
         }
         self.reported = report;
-        try self.vx.reportProgramStatus(self.tty.writer(), report);
+        return report;
     }
 
     fn sameStatus(a: ProgramStatus, b: ProgramStatus) bool {
@@ -2568,6 +2578,21 @@ test "the TUI tells the terminal whether it works, waits for an answer, failed o
     try testing.expectEqual(ProgramStatus.State.done, tui.programStatus().state);
     try testing.expect(try tui.handle(.focus_in));
     try testing.expectEqual(ProgramStatus.State.idle, tui.programStatus().state);
+}
+
+test "a status with a long message goes to the terminal once" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.apply(.agent_start);
+    const long = try testing.allocator.alloc(u8, 300);
+    @memset(long, 'x');
+    try harness.apply(.{ .notice = .{ .kind = .err, .text = long } });
+    try harness.apply(.agent_end);
+
+    try testing.expect(tui.nextStatus() != null);
+    try testing.expect(tui.nextStatus() == null);
 }
 
 fn click(tui: *Tui, row: i16, col: i16) !void {
