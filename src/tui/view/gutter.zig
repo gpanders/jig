@@ -34,19 +34,18 @@ pub const Gutter = struct {
     fn draw(self: *const Gutter, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
         const full = ctx.max.width orelse return vxfw.Surface.empty(self.widget());
         if (full <= width) return vxfw.Surface.empty(self.widget());
-        const child = try self.child.draw(ctx.withConstraints(
-            .{ .width = full - width, .height = 0 },
-            .{ .width = full - width, .height = ctx.max.height },
-        ));
-        if (child.size.height == 0) return vxfw.Surface.empty(self.widget());
+        const padding = try ctx.arena.create(vxfw.Padding);
+        padding.* = .{ .child = self.child, .padding = .{ .left = width } };
+        const padded = try padding.widget().draw(ctx);
+        if (padded.size.height == 0) return vxfw.Surface.empty(self.widget());
         var children: std.ArrayList(vxfw.SubSurface) = try .initCapacity(ctx.arena, 2);
+        children.appendAssumeCapacity(.{ .origin = .{ .row = 0, .col = 0 }, .surface = padded });
         if (self.mark) |mark| {
             const cell = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = 1, .height = 1 });
             cell.writeCell(0, 0, .{ .char = .{ .grapheme = mark.glyph, .width = 1 }, .style = mark.style });
             children.appendAssumeCapacity(.{ .origin = .{ .row = 0, .col = 0 }, .surface = cell });
         }
-        children.appendAssumeCapacity(.{ .origin = .{ .row = 0, .col = width }, .surface = child });
-        return .{ .size = .{ .width = full, .height = child.size.height }, .widget = self.widget(), .buffer = &.{}, .children = children.items };
+        return .{ .size = padded.size, .widget = self.widget(), .buffer = &.{}, .children = children.items };
     }
 };
 
