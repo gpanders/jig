@@ -22,6 +22,6 @@ jig.tool {
 
   execute = function(ctx, args)
     local changed = { command = "set -o pipefail\n" .. args.command, timeout = args.timeout, cwd = args.cwd }
-    return ctx.tools.bash(changed)
+    return ctx.tools.bash.execute(changed)
   end,
 }

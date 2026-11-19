@@ -2805,7 +2805,7 @@ const Stream = struct {
             owned.deinit(gpa);
             return self.lose();
         };
-        const shown = renderCall(self.arena.allocator(), self.run.agent, call.name, call.args_json) catch null;
+        const shown = renderCall(self.arena.allocator(), self.run, call.name, call.args_json) catch null;
         self.shown.append(self.arena.allocator(), shown) catch return self.lose();
         if (self.run.quiet) return;
         if (shown) |rendered| switch (rendered) {
@@ -2833,8 +2833,10 @@ const Stream = struct {
 };
 
 /// How a UI shows a call of the tool `name`.
-fn renderCall(arena: std.mem.Allocator, agent: *const Agent, name: []const u8, args_json: []const u8) !sessions.Assistant.Shown {
-    const rendered = try agent.registry.renderCall(arena, .{ .cwd = agent.cwd }, name, args_json) orelse return .nothing;
+fn renderCall(arena: std.mem.Allocator, run: *const Run, name: []const u8, args_json: []const u8) !sessions.Assistant.Shown {
+    const agent = run.agent;
+    const ctx: tools.RenderContext = .{ .cwd = agent.cwd, .tools = .{ .registry = agent.registry, .ctx = run, .allows = Run.allows } };
+    const rendered = try agent.registry.renderCall(arena, ctx, name, args_json) orelse return .nothing;
     const renamed = if (rendered.name) |shown| !std.mem.eql(u8, shown, name) else false;
     return .{ .view = .{
         .name = if (renamed) rendered.name else null,

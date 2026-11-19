@@ -37,7 +37,7 @@ jig.tool {
 
 ## The context
 
-Every function that jig calls, except `catalog.parse`, gets a context first, then one value with what the call is about, such as the arguments of a tool or the result of a hook. The context has `ctx.now` in Unix seconds, `ctx.cwd` and `ctx.session`, which is nil while init.lua runs. A tool's context also has `ctx.tools` and `ctx.activity`. Name it `_` when you do not use it.
+Every function that jig calls, except `catalog.parse`, gets a context first, then one value with what the call is about, such as the arguments of a tool or the result of a hook. The context has `ctx.now` in Unix seconds, `ctx.cwd` and `ctx.session`, which is nil while init.lua runs. The context of a tool and of its render functions also has `ctx.tools`, and a tool's context has `ctx.activity`. Name it `_` when you do not use it.
 
 ## How a call looks
 
@@ -93,9 +93,13 @@ When a file that the model read changes or goes away, the next call result ends 
 
 ## Run other tools
 
-`ctx.tools.read(args)` runs `read` and returns what `execute` does: `text, nil, details`, or `nil, message, details` when the tool fails. It does not raise an error, so `assert(ctx.tools.read(args))` raises one when you want that. The call runs through the hooks, and a UI does not show it. `ctx.tools` has only the tools that the call may use, so in a subagent limited to `read`, `ctx.tools.bash` is nil.
+`ctx.tools` has the tools that the call may use, by name, each with `execute`, `render_call` and `render_result`. In a subagent limited to `read`, `ctx.tools.bash` is nil.
 
-A tool that returns what a call of `ctx.tools` returned, as `return ctx.tools.read(args)` does, passes on the images of that result, such as a screenshot that `read` gives.
+`ctx.tools.read.execute(args)` runs `read` and returns what `execute` does: `text, nil, details`, or `nil, message, details` when the tool fails. It does not raise an error, so `assert(ctx.tools.read.execute(args))` raises one when you want that. The call runs through the hooks, and a UI does not show it. It raises an error in a render function.
+
+`ctx.tools.read.render_call(args)` and `ctx.tools.read.render_result({ text = text, details = details })` return what `read` shows, as lists of spans that you can extend. A tool without its own shows the raw arguments, and the text once the call is open.
+
+A tool that returns what a call of `ctx.tools` returned, as `return ctx.tools.read.execute(args)` does, passes on the images of that result, such as a screenshot that `read` gives.
 
 The details of the built-in tools:
 
@@ -112,7 +116,7 @@ The details of the built-in tools:
 
 ## Replace a built-in tool
 
-A tool with the name of an earlier one takes its place. Its own name in `ctx.tools` runs the old one as part of the same call, so the hooks do not run for it again. `jig.tools.bash` describes the tool registered as `bash` now, with `name`, `description`, `prompt`, `parameters`, `actions`, `render_call` and `render_result`, or is nil. Each access gives fresh tables, so you can extend the schema and the prompt. Pass `actions` on, so the keys that stop the command or move it to the background still work. The render functions return lists of spans that you can extend:
+A tool with the name of an earlier one takes its place. Its own name in `ctx.tools` is the old one: `execute` runs it as part of the same call, so the hooks do not run for it again, and the render functions show what it shows. `jig.tools.bash` describes the tool registered as `bash` now, with `name`, `description`, `prompt`, `parameters` and `actions`, or is nil. Each access gives fresh tables, so you can extend the schema and the prompt. Pass `actions` on, so the keys that stop the command or move it to the background still work.
 
 ```lua
 local bash = jig.tools.bash
@@ -127,10 +131,10 @@ jig.tool {
   actions = bash.actions,
   execute = function(ctx, args)
     args.reason = nil
-    return ctx.tools.bash(args)
+    return ctx.tools.bash.execute(args)
   end,
   render_call = function(ctx, args)
-    local summary, expanded = bash.render_call(ctx, args)
+    local summary, expanded = ctx.tools.bash.render_call(args)
     table.insert(summary, { "  " .. (args.reason or ""), { role = "muted" } })
     return summary, expanded
   end,
@@ -138,8 +142,6 @@ jig.tool {
 ```
 
 Without `render_call`, the new `bash` would show calls as the old one does, and it shows results so.
-
-Keep the table from before `jig.tool`. Its render functions stay those of the old tool, while `jig.tools.bash` later describes the new one, whose `render_call` would call itself.
 
 ## Hooks
 

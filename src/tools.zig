@@ -126,6 +126,9 @@ pub const RenderedResult = struct {
 pub const RenderContext = struct {
     /// The working directory of the session.
     cwd: []const u8 = "",
+    /// The tools whose renderers a render function may use. Null for every
+    /// tool.
+    tools: ?Tools = null,
 
     /// `path` from the working directory when it is below it, else as given.
     pub fn path(self: RenderContext, given: []const u8) []const u8 {

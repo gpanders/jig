@@ -11,9 +11,16 @@ jig = {}
 ---@field cwd string The working directory of the session.
 ---@field session? string The id of the session. Nil while init.lua runs and without a session.
 
----@class jig.ToolContext: jig.Context
+---@class jig.RenderContext: jig.Context
+---@field tools table<string, jig.ToolMethods> The tools that this call may use, by name. One that it may not use, or that does not exist, is nil. The name of this tool gives the tool that it took the place of.
+
+---@class jig.ToolContext: jig.RenderContext
 ---@field activity fun(text: string) Shows `text` in place of "Working" until the run ends. Does nothing in a subagent.
----@field tools table<string, fun(args: table?): string?, string?, any?> The tools that this call may run, by name, each returning what `execute` does: the text, the message of a failure, and the details through JSON. One that it may not run, or that does not exist, is nil. The name of this tool gives the tool that it took the place of, which runs as part of this call without the hooks. Another call runs through the hooks, shows nothing in a UI, and does not raise an error when the tool fails.
+
+---@class jig.ToolMethods The functions of a tool in `ctx.tools`, for the call of the context.
+---@field execute fun(args: table?): string?, string?, any? Runs the tool and returns what its `execute` does: the text, the message of a failure, and the details through JSON. It does not raise an error when the tool fails. The tool that this one took the place of runs as part of this call without the hooks; another runs through the hooks and shows nothing in a UI. Raises an error in `render_call` and `render_result`.
+---@field render_call fun(args: table): jig.Segment?, jig.Segment? How the tool shows a call with `args`. A tool without its own shows the raw arguments.
+---@field render_result fun(result: { text: string, details: any? }): jig.Segment?, jig.Segment? How the tool shows a result that did not fail. A tool without its own shows the text once the call is open.
 
 ---@class jig.Tool
 ---@field name string A tool with the name of an earlier one takes its place.
@@ -22,8 +29,8 @@ jig = {}
 ---@field parameters? table The JSON schema of the arguments.
 ---@field actions? jig.ToolAction[] What the user can do to a running call, as keys and hints. The tool's own name runs the actions of the tool it took the place of, in the same order, so a replacement that runs it through `ctx.tools` passes its actions on.
 ---@field execute fun(ctx: jig.ToolContext, args: table): string?, string?, any? Returns the text for the model, the message of a failure, which the model reads in place of the text, and details that the model does not see: any value that `jig.json.encode` takes. An error is a failed result with a traceback.
----@field render_call? fun(ctx: jig.Context, args: table): jig.Segment?, jig.Segment? How a UI shows the arguments of a call, after the name of the tool, and what it shows above the result once the call is open. A nil first value shows nothing of the call, its result or the calls of a subagent that it starts. Without it, a tool that takes the place of another shows calls as that one does.
----@field render_result? fun(ctx: jig.Context, result: { text: string, details: any? }): jig.Segment?, jig.Segment? A short summary that a UI shows beside the call, muted when it is a string, and what it shows once the call is open. Each shows nothing when nil. `result.details` are the details from `execute`, through JSON, or nil. Without it, a tool that takes the place of another shows results as that one does.
+---@field render_call? fun(ctx: jig.RenderContext, args: table): jig.Segment?, jig.Segment? How a UI shows the arguments of a call, after the name of the tool, and what it shows above the result once the call is open. A nil first value shows nothing of the call, its result or the calls of a subagent that it starts. Without it, a tool that takes the place of another shows calls as that one does.
+---@field render_result? fun(ctx: jig.RenderContext, result: { text: string, details: any? }): jig.Segment?, jig.Segment? A short summary that a UI shows beside the call, muted when it is a string, and what it shows once the call is open. Each shows nothing when nil. `result.details` are the details from `execute`, through JSON, or nil. Without it, a tool that takes the place of another shows results as that one does.
 
 ---Adds a tool that the model can call. Only available during init.
 ---@param tool jig.Tool
@@ -483,8 +490,6 @@ jig.paths = {}
 ---@field prompt string[]
 ---@field parameters table The JSON schema of the arguments.
 ---@field actions jig.ToolAction[]
----@field render_call? fun(ctx: jig.Context, args: table): jig.Span[]?, jig.Span[]? How the tool shows a call, or nil when it shows the raw arguments.
----@field render_result? fun(ctx: jig.Context, result: { text: string, details: any? }): jig.Span[], jig.Span[] How the tool shows a result that did not fail, or nil when it shows the text.
 
 ---@class jig.ToolAction
 ---@field name string Such as "background". Bound as the tool's name, a dot and this, such as "bash.background".

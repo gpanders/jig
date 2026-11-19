@@ -15,7 +15,7 @@ jig.tool {
 
   execute = function(ctx, args)
     args.description = nil
-    return ctx.tools.bash(args)
+    return ctx.tools.bash.execute(args)
   end,
 
   render_call = function(_, args)
