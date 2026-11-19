@@ -4,10 +4,10 @@ const testing = std.testing;
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
-const protocol = @import("protocol.zig");
-const actions = @import("ui/actions.zig");
-const keys = @import("ui/keys.zig");
-const widgets = @import("ui/widgets.zig");
+const protocol = @import("../protocol.zig");
+const actions = @import("../ui/actions.zig");
+const keys = @import("../ui/keys.zig");
+const widgets = @import("../ui/widgets.zig");
 const editors = @import("editor.zig");
 const transcripts = @import("transcript.zig");
 const View = @import("view/root.zig").View;
@@ -1422,7 +1422,7 @@ fn tickIn(ms: u32, widget: vxfw.Widget) vxfw.Tick {
     return .{ .deadline = deadline, .widget = widget };
 }
 
-const helpers = @import("testing.zig");
+const helpers = @import("../testing.zig");
 const Watchdog = helpers.Watchdog(Queue);
 
 /// Started timers that post into their own queue. Do not move it after `init`.
@@ -1727,7 +1727,7 @@ test "bindings from the core take the place of the ones before, a newer binding 
     try testing.expectEqual(@as(u32, 52), harness.sent.requests.items[harness.sent.requests.items.len - 1].method.press);
 }
 
-fn overlayOpen(id: u32, nodes: []const @import("ui/overlay.zig").Node) !protocol.core.Message {
+fn overlayOpen(id: u32, nodes: []const @import("../ui/overlay.zig").Node) !protocol.core.Message {
     return .{ .overlay_open = try (protocol.core.Overlay{ .id = id, .nodes = nodes }).dupe(testing.allocator) };
 }
 

@@ -25,7 +25,7 @@ const system_prompt = @import("prompt.zig");
 const docs = @import("docs.zig");
 const shims = @import("shims.zig");
 const denials = @import("denials.zig");
-const tui = @import("tui.zig");
+const tui = @import("tui/tui.zig");
 const vaxis = @import("vaxis");
 
 /// Restores the terminal before the default panic output when the program panics.
@@ -1261,7 +1261,7 @@ test "why jig stops names what the core wrote and keeps the prompt that was not 
 
 test {
     _ = @import("abort.zig");
-    _ = @import("program_status.zig");
+    _ = @import("tui/program_status.zig");
     _ = @import("ui/widgets.zig");
     _ = @import("ui/keys.zig");
     _ = @import("ui/actions.zig");
@@ -1274,7 +1274,7 @@ test {
     _ = @import("auth.zig");
     _ = @import("catalog.zig");
     _ = @import("ui/content.zig");
-    _ = @import("editor.zig");
+    _ = @import("tui/editor.zig");
     _ = @import("extension.zig");
     _ = @import("lua.zig");
     _ = @import("models.zig");
@@ -1288,30 +1288,30 @@ test {
     _ = @import("providers.zig");
     _ = @import("testing.zig");
     _ = @import("tools.zig");
-    _ = @import("transcript.zig");
-    _ = @import("markdown.zig");
+    _ = @import("tui/transcript.zig");
+    _ = @import("tui/markdown.zig");
     _ = @import("prompt.zig");
     _ = @import("docs.zig");
     _ = @import("shims.zig");
     _ = @import("context.zig");
     _ = @import("skills.zig");
     _ = @import("subagents.zig");
-    _ = @import("view/markdown.zig");
-    _ = @import("tui.zig");
-    _ = @import("view/row.zig");
-    _ = @import("view/overlay.zig");
-    _ = @import("view/prompt.zig");
-    _ = @import("view/root.zig");
-    _ = @import("view/testing.zig");
-    _ = @import("view/tool.zig");
-    _ = @import("view/transcript.zig");
+    _ = @import("tui/view/markdown.zig");
+    _ = @import("tui/tui.zig");
+    _ = @import("tui/view/row.zig");
+    _ = @import("tui/view/overlay.zig");
+    _ = @import("tui/view/prompt.zig");
+    _ = @import("tui/view/root.zig");
+    _ = @import("tui/view/testing.zig");
+    _ = @import("tui/view/tool.zig");
+    _ = @import("tui/view/transcript.zig");
     _ = @import("wire.zig");
 }
 
 const testing = std.testing;
 const tools = @import("tools.zig");
 const Watchdog = @import("testing.zig").Watchdog;
-const Fixture = @import("view/testing.zig").Fixture;
+const Fixture = @import("tui/view/testing.zig").Fixture;
 
 test "a model flag without a name is reported" {
     try testing.expectError(error.MissingModel, parseFlags(&.{ "jig", "--model" }));

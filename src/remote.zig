@@ -516,7 +516,7 @@ test "a core behind pipes answers an attach, runs a prompt and stops when its in
 }
 
 test "a TUI behind pipes shows the prompt and the reply of the core" {
-    const tuis = @import("tui.zig");
+    const tuis = @import("tui/tui.zig");
     const vaxis = @import("vaxis");
     const io = testing.io;
 

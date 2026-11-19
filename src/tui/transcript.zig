@@ -1,7 +1,7 @@
 //! Transcript model owned by the UI thread.
 
 const std = @import("std");
-const protocol = @import("protocol.zig");
+const protocol = @import("../protocol.zig");
 
 pub const State = enum { running, ok, failed };
 

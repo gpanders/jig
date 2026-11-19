@@ -10,7 +10,7 @@ const editors = @import("../editor.zig");
 const row_view = @import("row.zig");
 const overlay_view = @import("overlay.zig");
 const prompt_view = @import("prompt.zig");
-const protocol = @import("../protocol.zig");
+const protocol = @import("../../protocol.zig");
 const transcript_view = @import("transcript.zig");
 const transcripts = @import("../transcript.zig");
 const theme: *const @import("theme.zig").Theme = &@import("theme.zig").default;
@@ -279,7 +279,7 @@ fn rowContext(ctx: vxfw.DrawContext, width: u16, height: u16) vxfw.DrawContext {
 }
 
 const Fixture = @import("testing.zig").Fixture;
-const content = @import("../ui/content.zig");
+const content = @import("../../ui/content.zig");
 
 const fake_footer: protocol.core.Block = .{
     .text = "fake · /tmp",
@@ -347,7 +347,7 @@ const Draw = struct {
         self.transcript.items.append(testing.allocator, .{ .tool = item }) catch unreachable;
     }
 
-    fn notice(self: *Draw, kind: @import("../protocol.zig").core.Notice.Kind, text: []const u8) void {
+    fn notice(self: *Draw, kind: @import("../../protocol.zig").core.Notice.Kind, text: []const u8) void {
         const copy = testing.allocator.dupe(u8, text) catch unreachable;
         self.transcript.items.append(testing.allocator, .{ .notice = .{ .kind = kind, .text = copy } }) catch unreachable;
     }
@@ -1020,7 +1020,7 @@ test "a nested overlay draws on a narrow screen" {
     var set: overlay_view.Overlays = .init(testing.allocator);
     defer set.deinit();
     draw_state.view.overlays = &set;
-    const overlay: @import("../ui/overlay.zig").Overlay = .{ .id = 1, .nodes = &.{
+    const overlay: @import("../../ui/overlay.zig").Overlay = .{ .id = 1, .nodes = &.{
         .{ .kind = .box, .children = 1 },
         .{ .kind = .box, .children = 1 },
         .{ .kind = .box, .children = 1 },
