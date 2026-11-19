@@ -56,7 +56,7 @@ pub const Mark = struct {
         try jws.beginObject();
         if (style.role != .normal) {
             try jws.objectField("role");
-            try jws.write(style.role);
+            try jws.write(style.role.name());
         }
         inline for (.{ "bold", "italic" }) |field| if (@field(style, field)) {
             try jws.objectField(field);
@@ -148,7 +148,7 @@ fn readSpan(value: std.json.Value) error{OutOfMemory}!?content.Span {
                 const key = field.key_ptr.*;
                 const inner = field.value_ptr.*;
                 if (std.mem.eql(u8, key, "role")) {
-                    span.style.role = std.meta.stringToEnum(content.Role, if (inner == .string) inner.string else "") orelse return null;
+                    span.style.role = content.Role.parse(if (inner == .string) inner.string else "") orelse return null;
                 } else if (std.mem.eql(u8, key, "bold") or std.mem.eql(u8, key, "italic")) {
                     if (inner != .bool) return null;
                     if (key[0] == 'b') span.style.bold = inner.bool else span.style.italic = inner.bool;
@@ -267,15 +267,19 @@ test "a mark reads from a string or a span as Lua writes it, and options left ou
     const arena = arena_state.allocator();
     var problem: []const u8 = "";
     const options = try read(arena,
-        \\{"marks":{"user":">","done":["+",{"role":"added","bold":true}],"running":["a\nb",{"spinner":0.2}]},
+        \\{"marks":{"user":">","done":["+",{"role":"added","bold":true}],"failed":["!",{"role":"error"}],"running":["a\nb",{"spinner":0.2}]},
         \\ "cursor":{"style":"block","blink":false},"unknown":1,"group_tool_calls":false}
     , &problem);
     try testing.expect(!options.group_tool_calls);
     try testing.expectEqualStrings(">", options.marks.user.span.text);
     try testing.expectEqual(content.Role.added, options.marks.done.span.style.role);
     try testing.expect(options.marks.done.span.style.bold);
+    try testing.expectEqual(content.Role.err, options.marks.failed.span.style.role);
+    try testing.expectEqualStrings("\u{25c6}", options.marks.event.span.text);
     try testing.expectEqual(@as(u16, 200), options.marks.running.span.style.spinner.?.interval_ms);
-    try testing.expectEqualStrings("\u{2717}", options.marks.failed.span.text);
+    const written = try std.json.Stringify.valueAlloc(arena, options, .{});
+    try testing.expect(std.mem.indexOf(u8, written, "\"role\":\"error\"") != null);
+    try testing.expectEqualDeep(options, try read(arena, written, &problem));
 
     const look: Look = .of(options, &themes.default);
     try testing.expectEqualStrings("+", look.done.glyph);
@@ -298,6 +302,7 @@ test "an option of the wrong kind or a mark that is not one cell wide names the 
         .{ "{\"marks\":{\"done\":\"ok\"}}", "marks.done must be one cell wide" },
         .{ "{\"marks\":{\"running\":[\"a\\nbc\",{\"spinner\":0.1}]}}", "marks.running must be one cell wide" },
         .{ "{\"marks\":{\"failed\":[\"x\",{\"role\":\"loud\"}]}}", "marks.failed must be a string or a span such as { \"x\", { role = \"accent\" } }" },
+        .{ "{\"marks\":{\"failed\":[\"x\",{\"role\":\"err\"}]}}", "marks.failed must be a string or a span such as { \"x\", { role = \"accent\" } }" },
         .{ "{\"marks\":3}", "marks must be a table" },
         .{ "{\"group_tool_calls\":1}", "group_tool_calls must be true or false" },
         .{ "[", "the options are not JSON" },

@@ -12,7 +12,28 @@ pub const Span = struct {
 
 /// What a span is. A UI's theme gives each role its look, so content never
 /// names a color. `hint` is a key the user can press and what it does.
-pub const Role = enum { normal, muted, accent, added, removed, warning, err, hint };
+pub const Role = enum {
+    normal,
+    muted,
+    accent,
+    added,
+    removed,
+    warning,
+    err,
+    hint,
+
+    /// Parses a role name used in Lua and JSON options. `"error"` maps to `.err`.
+    pub fn parse(raw: []const u8) ?Role {
+        if (std.mem.eql(u8, raw, "error")) return .err;
+        const known = std.meta.stringToEnum(Role, raw) orelse return null;
+        return if (known == .err) null else known;
+    }
+
+    /// Returns the role name used in Lua and JSON options.
+    pub fn name(self: Role) []const u8 {
+        return if (self == .err) "error" else @tagName(self);
+    }
+};
 
 /// Styling a tool may set on its own words. The UI owns the colors, the
 /// background, the width, the wrapping and the placement.

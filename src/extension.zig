@@ -489,6 +489,8 @@ pub const Host = struct {
             c.lua_setfield(state, -2, "context_window");
             c.lua_pushinteger(state, model.max_output);
             c.lua_setfield(state, -2, "max_output");
+            c.lua_pushboolean(state, @intFromBool(model.images));
+            c.lua_setfield(state, -2, "images");
             if (model.compaction.reserve != null or model.compaction.keep_recent != null) {
                 c.lua_createtable(state, 0, 2);
                 inline for (comptime std.meta.fieldNames(models.CompactionLimits)) |name| {
@@ -2191,7 +2193,7 @@ fn pushSpan(state: State, span: tools.content.Span) void {
     lua.pushString(state, span.text);
     c.lua_rawseti(state, -2, 1);
     c.lua_createtable(state, 0, 3);
-    if (span.style.role != .normal) setString(state, "role", roleName(span.style.role));
+    if (span.style.role != .normal) setString(state, "role", span.style.role.name());
     inline for (.{ "bold", "italic", "gutter" }) |name| if (@field(span.style, name)) {
         c.lua_pushboolean(state, 1);
         c.lua_setfield(state, -2, name);
@@ -2945,7 +2947,7 @@ const WidgetRun = struct {
             const key = if (c.lua_type(state, -2) == c.LUA_TSTRING) lua.string(state, -2).? else "";
             if (std.mem.eql(u8, key, "role")) {
                 const name = if (c.lua_type(state, -1) == c.LUA_TSTRING) lua.string(state, -1).? else lua.raise(state, "{s}: a role must be a string", .{who});
-                style.role = roleNamed(name) orelse lua.raise(state, "{s}: unknown role {s}", .{ who, name });
+                style.role = tools.content.Role.parse(name) orelse lua.raise(state, "{s}: unknown role {s}", .{ who, name });
             } else if (std.mem.eql(u8, key, "bold")) {
                 style.bold = c.lua_toboolean(state, -1) != 0;
             } else if (std.mem.eql(u8, key, "italic")) {
@@ -2961,17 +2963,6 @@ const WidgetRun = struct {
         return style;
     }
 };
-
-/// The role that Lua code names. `error` is the name of `err`.
-fn roleNamed(name: []const u8) ?tools.content.Role {
-    if (std.mem.eql(u8, name, "error")) return .err;
-    const known = std.meta.stringToEnum(tools.content.Role, name) orelse return null;
-    return if (known == .err) null else known;
-}
-
-fn roleName(role: tools.content.Role) []const u8 {
-    return if (role == .err) "error" else @tagName(role);
-}
 
 const events = [_][:0]const u8{ "before_request", "tool_call", "tool_result", "run_end", "ui_attach" };
 
@@ -4496,7 +4487,7 @@ test "jig.providers starts with the providers that the core gives, and Lua adds,
                 .chat_completions = .{ .include_usage = true },
                 .responses = .{ .store = true },
                 .models = &.{
-                    .{ .name = "big", .id = "vendor/big", .url = "big/chat", .levels = .{ .high = "high" }, .context_window = 1_048_576, .cost = .{ .input = 0.3, .output = 1.2 } },
+                    .{ .name = "big", .id = "vendor/big", .url = "big/chat", .levels = .{ .high = "high" }, .context_window = 1_048_576, .cost = .{ .input = 0.3, .output = 1.2 }, .images = false },
                     .{ .name = "old", .id = "vendor/old", .shape = .anthropic_messages, .responses = .{ .store = false } },
                 },
             },
@@ -4515,6 +4506,7 @@ test "jig.providers starts with the providers that the core gives, and Lua adds,
         \\assert(big.shape == nil and cloud.models.old.shape == "anthropic_messages")
         \\assert(cloud.credential_header.name == "x-key" and cloud.credential_header.scheme == "Key")
         \\assert(cloud.responses.store == true and cloud.models.old.responses.store == false and big.responses == nil)
+        \\assert(big.images == false and cloud.models.old.images == true)
         \\big.chat_completions = { include_usage = false }
         \\big.responses = { store = false }
         \\big.shape = "openai_responses"
@@ -4558,6 +4550,7 @@ test "jig.providers starts with the providers that the core gives, and Lua adds,
     try testing.expectEqual(false, cloud_big.chat_completions.include_usage.?);
     try testing.expectEqual(models.Shape.openai_responses, cloud_big.shape);
     try testing.expectEqual(false, cloud_big.responses.store.?);
+    try testing.expect(!cloud_big.images);
     try testing.expectEqual(true, built.models[models.indexOf(built.models, "small").?].responses.store.?);
     try testing.expectEqual(models.Shape.chat_completions, built.models[models.indexOf(built.models, "small").?].shape);
     try testing.expectEqual(true, built.models[models.indexOf(built.models, "small").?].chat_completions.include_usage.?);
