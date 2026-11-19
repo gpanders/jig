@@ -1,21 +1,25 @@
 # Configuration
 
-jig reads `~/.config/jig/init.lua` (or `$XDG_CONFIG_HOME/jig/init.lua`) when it starts. Settings are plain fields on `jig`. They start with the defaults, so you change them with plain Lua.
+## Load configuration
+
+Jig loads `$XDG_CONFIG_HOME/jig/init.lua` (default: `~/.config/jig/init.lua`) on startup. Settings are fields on the global `jig` table, initialized to their defaults. Edit them with Lua and restart Jig to apply startup settings.
 
 ```lua
 jig.model = "local-llm/qwen"
 jig.thinking = "high"
 table.insert(jig.context, "CLAUDE.md")
-table.insert(jig.prompt, "Answer in British English.")
+table.insert(jig.prompt, "Run the tests before reporting a change as complete.")
 ```
 
-Put modules beside `init.lua` and load them with `require`:
+Structured settings (`jig.providers`, `jig.auth`, `jig.mcp`, `jig.compaction`, and `jig.sandbox`) reject unknown fields. If a top-level setting is invalid, Jig reports a notice and reverts that setting to its default. An invalid `jig.sandbox` instead activates a sandbox with no user rules. Assigning `nil` clears table and list settings (`jig.providers`, `jig.auth`, `jig.mcp`, `jig.context`, `jig.skills`, `jig.agents`, `jig.prompt`) to empty, and resets `jig.compaction` to its defaults.
+
+Place extensions in separate `.lua` modules and load them with `require`:
 
 ```lua
-require("tools.now")   -- ~/.config/jig/tools/now.lua
+require("tools.now")
 ```
 
-`require` looks in `~/.local/share/jig/lua` (or `$XDG_DATA_HOME/jig/lua`) first, outside the config. So an `init.lua` that you share across machines can load a module that only some machines have:
+For `tools.now`, `require` searches for `tools/now.lua` and `tools/now/init.lua`. It checks `$XDG_DATA_HOME/jig/lua` (default: `~/.local/share/jig/lua`) before the configuration directory. To load a machine-local module only when present, test for it first:
 
 ```lua
 if package.searchpath("local", package.path) then
@@ -23,30 +27,49 @@ if package.searchpath("local", package.path) then
 end
 ```
 
-Lua in jig has no `io` library, no `dofile` or `loadfile`, and no `os.execute`, `os.remove`, `os.rename`, `os.tmpname` or `os.exit`. Files and commands go through tools, which the sandbox limits.
+### Lua environment
+
+Jig embeds Lua 5.5. It omits:
+
+- The `io` library
+- `dofile` and `loadfile`
+- `package.loadlib` and C module searchers
+- `os.execute`, `os.remove`, `os.rename`, `os.tmpname`, and `os.exit`
+
+To read or write files or run commands from a tool, call built-in tools through [`ctx.tools`](tools-and-hooks.md#call-other-tools) so the sandbox applies.
 
 ## Model and thinking
 
 ```lua
-jig.model = "local-llm/qwen"   -- provider/name
-jig.model = "qwen"             -- the name alone, when one provider has it
-jig.thinking = "medium"        -- off, low, medium, high, max
+jig.model = "local-llm/qwen"
+jig.thinking = "medium"
 ```
 
-jig has no default model. Without one, it starts with the first model that can be used, in order of provider and model name. When the model named by `--model`, the session or `jig.model` cannot be used, jig says why and does the same. When no model can be used, jig takes no prompt until a catalog brings one.
+Identify a model as `provider/name`. A bare `name` works when it is unambiguous. If one configured model and one or more catalog models share a bare name, the configured model wins.
 
-Once jig runs, writing `jig.model` switches the model, as ctrl+l does. Reading it gives the current one, or `""` when no model can be used.
+Jig chooses the starting model in this order:
+
+1. `--model` on the command line
+2. Saved session selection (when resuming)
+3. `jig.model` in `init.lua`
+4. First usable model, sorted by provider and model name
+
+If a requested model cannot be used, Jig reports the reason and uses the next source. If no model is usable, Jig cannot send requests until a catalog supplies one.
+
+Thinking levels are `off`, `low`, `medium` (default), `high`, and `max`. If a model does not support the requested level, Jig selects the next higher supported level. If no higher level is supported, Jig selects the highest lower level. A model without thinking uses `off`.
+
+During a session, read `jig.model` and `jig.thinking` to get the active selection. Assign to either field to change the selection for subsequent requests. Reading `jig.model` returns `""` when no model is usable. Assigning an unknown model, or assigning `jig.thinking` when no model is usable, raises an error.
 
 ## Providers
 
-jig comes with these providers. Each takes its key from `jig auth login <provider>`, or else from the variable under Key:
+Jig includes two built-in providers:
 
-| Provider | Key | Other variables |
+| Provider | Credential variable | Endpoint variables |
 | --- | --- | --- |
-| `cloudflare-ai-gateway` | `CLOUDFLARE_API_TOKEN` | `CLOUDFLARE_ACCOUNT_ID`, and `CLOUDFLARE_GATEWAY_ID` when the gateway is not `default` |
+| `cloudflare-ai-gateway` | `CLOUDFLARE_API_TOKEN` | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_GATEWAY_ID` (default: `default`) |
 | `workers-ai` | `CLOUDFLARE_API_TOKEN` | `CLOUDFLARE_ACCOUNT_ID` |
 
-Change one as any table, leave one out with `jig.providers["workers-ai"] = nil`, or add your own:
+Edit a built-in provider in `jig.providers`, remove it by setting it to `nil` (`jig.providers["workers-ai"] = nil`), or add a new provider:
 
 ```lua
 jig.providers["local-llm"] = {
@@ -58,18 +81,49 @@ jig.providers["local-llm"] = {
 jig.model = "local-llm/qwen"
 ```
 
-A provider holds no key. In `url` and `headers`, `${NAME}` is the variable `NAME`, and `${NAME:-text}` is `text` when `NAME` is not set or empty.
+### Provider fields
 
-The key goes in `Authorization: Bearer`, or in `x-api-key` for the Anthropic API. `credential_header` puts it in another header:
+Only `url` is required. Define `models`, `catalog`, or both to expose models.
 
-```lua
-credential_header = { name = "x-gateway-key" }                    -- the key alone
-credential_header = { name = "authorization", scheme = "Bearer" } -- "Bearer <key>"
-```
+| Field | Description |
+| --- | --- |
+| `url` | HTTP or HTTPS endpoint URL. |
+| `shape` | Request API: `chat_completions` (default), `anthropic_messages`, or `openai_responses`. |
+| `headers` | Table of HTTP header names and string values. |
+| `credential_header` | `{ name = "...", scheme = "..." }`. Omit `scheme` to send the credential without a prefix. |
+| `session_header` | Header name that carries the session ID. |
+| `models` | Table mapping model names to [model definitions](#model-fields). |
+| `catalog` | [Remote model list](#catalogs). |
+| `chat_completions` | `{ include_usage = true }` asks the server to send token usage in the stream. |
+| `responses` | `{ store = true }` lets the server store replies so Jig sends only subsequent messages. Default: `false`. |
 
-### Gateways
+URLs and header values expand environment variables:
 
-A gateway serves several APIs under one URL. Each model can have its own `url` and `shape`. The `url` is resolved against the provider's as a link is: `/v1/messages` keeps only the scheme, host and port of the provider's url, and `v1/messages` replaces what follows the last `/` of its path:
+- `${NAME}` expands to the value of `NAME` (which may be empty). If `NAME` is unset, the entry is unavailable.
+- `${NAME:-fallback}` expands to `fallback` when `NAME` is unset or empty.
+
+By default, Jig sends the provider credential in `Authorization: Bearer <credential>`, or in `x-api-key: <credential>` for `anthropic_messages`. An explicit entry in `headers` with the same name (case-insensitive) takes precedence.
+
+After HTTP 429, Jig retries once if `Retry-After` is an integer number of seconds of at most 30.
+
+### Model fields
+
+All model fields are optional.
+
+| Field | Description |
+| --- | --- |
+| `id` | Model ID sent to the API. Default: the key in `models`. |
+| `url` | Absolute URL or path relative to the provider `url`. Default: the provider `url`. |
+| `shape` | Overrides the provider `shape` for this model. |
+| `chat_completions`, `responses` | Override the matching provider options field by field. |
+| `levels` | Maps thinking levels (`off`, `low`, `medium`, `high`, `max`) to API values. Omit unsupported levels. For `anthropic_messages`, non-`off` values set adaptive thinking effort, and `off` is not sent. |
+| `context_window` | Context window in tokens. Default: `0` (unknown). |
+| `max_output` | Output limit in tokens. Default: `16384`. |
+| `compaction` | Overrides `reserve`, `keep_recent`, or both for this model. |
+| `cost` | Prices in USD per million tokens: `{ input, output, cache_read, cache_write }`. Omitted fields count as `0`. |
+| `images` | Default: `true`. Set to `false` to send a text placeholder instead of images. |
+
+Use per-model URLs and shapes for a gateway that serves multiple APIs:
 
 ```lua
 jig.providers["my-gateway"] = {
@@ -80,169 +134,189 @@ jig.providers["my-gateway"] = {
     claude = { id = "claude-opus-5.5", url = "anthropic/v1/messages", shape = "anthropic_messages" },
   },
 }
+jig.auth["my-gateway"] = { env = "GATEWAY_KEY" }
 ```
 
-- `shape` is `chat_completions` (the default), `anthropic_messages` or `openai_responses`.
-- `chat_completions = { include_usage = true }` asks the server for usage in the stream.
-- `responses = { store = true }` lets the server keep replies, so jig sends only what came after the last one. The server still bills the whole input.
-- These go on a provider or a model, and the model's win.
-- `images = false` on a model says that it does not see images, such as a screenshot that `read` gives, so it reads a note in their place. A model that is sent an image it cannot see fails the request.
-
-After HTTP 429 with a `Retry-After` of at most 30 seconds, jig waits and tries once more.
+Relative model URLs resolve against the provider URL. A URL starting with `/` replaces the provider path. A relative path without a leading `/` replaces the text after the last `/`, so keep a trailing `/` on a base directory. Query parameters on the provider URL are not preserved. An absolute model URL can send provider headers and credentials to another origin. Use only trusted destinations.
 
 ### Catalogs
 
-A provider can get its models from a server. Its `url` is resolved as a model's is. jig reads the form of OpenAI `GET /models` unless `parse` reads another:
+Set `catalog.url` to load models from a remote endpoint. Relative URLs resolve against the provider `url`. By default, Jig parses the OpenAI `GET /models` response (`{ data = { { id = "..." } } }`) and uses each `id` as both model name and API ID.
 
 ```lua
 jig.providers["local-llm"] = {
   url = "http://localhost:8080/v1/chat/completions",
   catalog = { url = "../models" },
 }
+```
 
+For another JSON format, provide `parse(doc)`. Unlike other callbacks, `parse` receives only the decoded JSON document (no `ctx`) and returns a table of model names to model definitions:
+
+```lua
 jig.providers["my-gateway"].catalog = {
   url = "https://models.example/list.json",
   parse = function(doc)
-    local found = {}
-    for _, m in ipairs(doc.models) do
-      found[m.name] = { id = m.slug, context_window = m.context }
+    local models = {}
+    for _, entry in ipairs(doc.models) do
+      models[entry.name] = { id = entry.slug, context_window = entry.context }
     end
-    return found
+    return models
   end,
 }
 ```
 
-- A catalog gets the key and the headers of its provider only when it is at the same origin. Elsewhere it gets `catalog.headers`.
-- A model of the catalog at another origin than its provider is left out.
-- A model in `models` wins over one of the catalog with the same name.
-- jig keeps a copy in `~/.cache/jig/catalogs/` and gets a new one in the background. Without a copy, the first prompt to one of its models waits for it.
+Catalog rules:
 
-## Keys for providers
+- `catalog.headers` are sent with the catalog request. Jig adds provider headers and credentials only when the catalog URL has the same origin (scheme, host, and port) as the provider `url`.
+- If a provider sends a credential, custom headers, or a session header, Jig excludes catalog models whose resolved URL points to a different origin.
+- A model in `models` takes precedence over a catalog model with the same name.
+- Jig caches catalogs in `$XDG_CACHE_HOME/jig/catalogs` (default: `~/.cache/jig/catalogs`) and refreshes them in the background. Without a cached copy, the first prompt to a catalog model waits for the download.
 
-`jig.auth` says where the key of each provider comes from. jig tries the command, then `jig auth login`, then the variable. A provider with neither an entry in `jig.auth` nor a key from `jig auth login` sends no key. A provider whose key is missing is left out, and jig says so only when you ask for one of its models. A command that fails or a token that expired gives a notice.
+## Provider credentials
+
+`jig.auth` configures where each provider gets its credential. Providers hold no secrets directly. Jig checks sources in this order:
+
+1. `command`: a shell command run once per core outside the sandbox (30-second timeout). Its trimmed standard output is the credential. If the command fails or returns empty output, Jig reports a notice and does not check later sources.
+2. Stored credential: saved by `jig auth login <provider>` in `$XDG_STATE_HOME/jig/auth.json` (default: `~/.local/state/jig/auth.json`). Remove it with `jig auth logout <provider>`. If a stored OAuth token is expired, Jig reports a notice and does not check later sources.
+3. `env`: a non-empty environment variable name.
 
 ```lua
 jig.auth["local-llm"] = { command = "pass show local-llm" }
 jig.auth["my-gateway"] = { env = "GATEWAY_KEY" }
 ```
 
-```sh
-jig auth login local-llm    # keep a key in ~/.local/state/jig/auth.json
-jig auth logout local-llm
-```
+A provider with no `jig.auth` entry and no stored credential sends no credential. A provider whose required credential is missing is unavailable. Jig reports the reason if one of its models is selected.
 
 ## MCP servers
 
-jig takes the tools of Model Context Protocol servers that it reaches over HTTP. The tool `search` of the server `work` is the tool `work__search`.
+Configure Model Context Protocol (MCP) servers reachable over HTTP or HTTPS in `jig.mcp`. A tool named `search` on server `work` is registered as `work__search`. Characters outside `A-Z`, `a-z`, `0-9`, `_`, and `-` become `_`, and names are truncated to 64 characters.
 
 ```lua
-
 jig.mcp["work"] = {
   url = "http://localhost:8800/mcp",
-  headers = { authorization = "Bearer ${WORK_TOKEN}" },   -- expanded as a provider url
-  tools = { "search", "open_ticket" },                    -- default: all of them
+  headers = { authorization = "Bearer ${WORK_TOKEN}" },
+  tools = { "search", "open_ticket" },
 }
 ```
 
-jig connects to each server in the background when it starts. The first prompt waits up to 30 seconds for a server that still connects. A server that cannot be reached gives a notice, and the others go on. A call goes through the hooks as any call does, so a `tool_call` hook can ask before it runs.
+- `url` is required and supports `${NAME}` environment expansion.
+- `headers` is optional and supports environment expansion.
+- `tools` is an optional list of raw server tool names to expose. Omit it to expose all tools from the server, or set `tools = jig.json.array()` to expose none.
 
-Servers that run as a command, and servers that need OAuth, come later.
+Jig connects to MCP servers in the background at startup. The first prompt waits up to 30 seconds for pending connections. If a server fails to connect, Jig reports a notice and continues with available tools. MCP tool calls run through the same [hooks](tools-and-hooks.md#hooks) as built-in and Lua tools.
+
+Stdio MCP servers and MCP OAuth flows are not supported.
 
 ## Compaction
 
-When the context of the last request is above the context window less `reserve`, jig asks the model for a summary of the older part of the conversation before the next request. The summary takes the place of that part, and the last `keep_recent` tokens stay as they were. jig also compacts once when a provider refuses a request because it is too long, and when you run the `compact` action ([keys](keys.md#actions)).
+Compaction replaces older conversation messages with a summary in future requests while keeping recent messages unchanged. The session file retains the full conversation, and the transcript marks where compaction occurred.
+
+Compaction runs in three cases:
+
+- Automatically before the next request when `auto` is `true`, the model has a non-zero `context_window`, and the estimated context size exceeds `context_window - reserve`.
+- Automatically once if a provider rejects a request for exceeding the context limit.
+- Manually through the [`compact` action](keys.md#core-actions).
+
+| Field in `jig.compaction` | Default | Description |
+| --- | --- | --- |
+| `auto` | `true` | Enable or disable automatic compaction. |
+| `reserve` | `16384` | Tokens kept free below the model's `context_window`. |
+| `keep_recent` | `20000` | Target number of recent tokens kept verbatim. |
+| `model` | Session model | Model used to write the summary. |
+| `thinking` | Session level | Thinking level used to write the summary. |
+| `prompt` | Built-in prompt | Custom instructions for writing the summary. |
+
+Override `reserve` or `keep_recent` per model:
 
 ```lua
-jig.compaction = {
-  auto = true,                    -- false: only when asked
-  reserve = 32000,                -- default 16384
-  keep_recent = 10000,            -- default 20000
-  model = "local-llm/qwen",       -- default: the model of the session
-  thinking = "low",               -- default: the level of the session
-  prompt = "Summarize the work so far as a list.",   -- default: jig's own
+jig.providers["local-llm"].models.qwen.compaction = {
+  reserve = 40000,
+  keep_recent = 10000,
 }
 ```
 
-A model can set its own limits, which win over `jig.compaction`:
+## Context files and system prompt
+
+For each filename in `jig.context` (default: `{ "AGENTS.md" }`), Jig checks the configuration directory and every directory from `/` down to the working directory. Matching files are added to the system prompt. Files larger than 256 KiB are truncated.
+
+`jig.prompt` is an ordered list of Markdown sections added to the system prompt. When installed documentation is present next to the `jig` binary, `jig.prompt` starts with one section pointing the model to that documentation. Append to `jig.prompt` to keep that section:
 
 ```lua
-jig.providers["local-llm"].models.qwen.compaction = { reserve = 40000 }
+table.insert(jig.context, "CLAUDE.md")
+table.insert(jig.prompt, "Run `zig build test` before reporting a change as complete.")
 ```
 
-The session file keeps the whole conversation, so a UI still shows all of it, with a line where it was compacted.
+## Skills and subagents
 
-## Context files
+Jig searches directories in `jig.skills` and `jig.agents` in order. The first match for a given name wins. Entries may be absolute paths, paths starting with `~/`, or paths relative to the working directory.
 
-jig reads each file named in `jig.context` (default: `AGENTS.md`) from the config directory and from every directory from `/` down to the working directory, and puts them in the system prompt.
+| Priority | Default `jig.skills` | Default `jig.agents` |
+| --- | --- | --- |
+| 1 | `.agents/skills` | `.agents/agents` |
+| 2 | `$XDG_DATA_HOME/jig/skills` | `$XDG_DATA_HOME/jig/agents` |
+| 3 | `$XDG_CONFIG_HOME/jig/skills` | `$XDG_CONFIG_HOME/jig/agents` |
+| 4 | `~/.agents/skills` | `~/.agents/agents` |
+
+Default data and configuration directories are `~/.local/share` and `~/.config`. Prepend a directory to give it higher priority:
 
 ```lua
-jig.context = { "AGENTS.md", "CLAUDE.md" }
+table.insert(jig.skills, 1, "~/work/skills")
+table.insert(jig.agents, 1, "~/work/agents")
 ```
 
-## Skills
+### Skills
 
-A skill is a folder with a `SKILL.md`:
+Place each skill in its own directory with a `SKILL.md` file (maximum 256 KiB):
 
 ```markdown
 ---
 name: release
-description: Cut a release of this project.
+description: Prepare a release of this project.
 ---
-Steps: ...
+Run the release checks and report the results before creating a tag.
 ```
 
-The system prompt lists each skill's name and description. The model reads `SKILL.md` when a task matches. jig looks in `.agents/skills` in the project, `~/.local/share/jig/skills`, `~/.config/jig/skills` and `~/.agents/skills`, first match wins.
+The system prompt lists each skill's name and description. The model reads `SKILL.md` when a task matches. If `name` is omitted, Jig uses the directory name.
 
-```lua
-table.insert(jig.skills, 1, "~/work/skills")
-```
+### Subagents
 
-## Agents
+The model starts a subagent with the `agent` tool. A subagent starts with the given prompt and an empty conversation, runs until it replies, and returns its last reply as the tool result. Consecutive `agent` calls in one reply run in parallel. `esc` interrupts active subagents. A subagent cannot start another subagent.
 
-The model can hand a task to a subagent with the `agent` tool. A subagent starts with an empty conversation and the prompt the model gives it, runs until it answers, and its last reply is the result of the call. Its calls show under the `agent` call. It cannot start another subagent. Several `agent` calls in one reply run at the same time. Esc interrupts them with the rest of the run.
-
-jig has one agent, `general`, with the tools of the session. An agent is a Markdown file:
+Define a subagent as a Markdown file (maximum 256 KiB), such as `.agents/agents/reviewer.md`:
 
 ```markdown
 ---
 name: reviewer
-description: Reviews a change for bugs.
+description: Review a change for bugs.
 tools: read, bash
-model: claude-sonnet-5.5
+model: local-llm/qwen
 thinking: high
 ---
-You review changes. Read the diff and the files it touches, and list the bugs you find.
+Read the diff and the affected files. List bugs with file names and line numbers.
 ```
 
-The body is the start of its system prompt, in the place of jig's own. `description` tells the model when to use the agent. Without `name`, the file name names it. Without `tools`, `model` or `thinking`, it has those of the session. A file named `general` replaces the built-in one. The system prompt lists each agent's name and description.
+- `name` defaults to the filename without `.md`.
+- `description` tells the model when to use the subagent.
+- `tools` accepts a comma-separated list or YAML list of registered tool names. Omit to inherit the session tools.
+- `model` and `thinking` default to the session values. If a specified `model` is unavailable, the `agent` call fails.
+- The Markdown body replaces Jig's default opening prompt for that subagent. An empty body keeps the default prompt.
 
-jig looks in `.agents/agents` in the project, `~/.local/share/jig/agents`, `~/.config/jig/agents` and `~/.agents/agents`, first match wins.
+Jig provides one built-in subagent named `general` with all session tools. Define a subagent named `general` to replace it.
 
-```lua
-table.insert(jig.agents, 1, "~/work/agents")
-```
+When session saving is active, Jig writes each subagent's conversation to `<session id>/agents/<call id>.jsonl` beside the session file.
 
-Each subagent's conversation goes to `<session id>/agents/<call id>.jsonl` beside the session file.
+## Paths and editor support
 
-## The system prompt
+`jig.paths` provides four read-only directory and file paths: `config`, `sessions`, `program`, and `docs`. Any path Jig cannot determine is `nil`.
 
-`jig.prompt` is a list of extra sections. It starts with one that tells the model where these docs are.
-
-```lua
-table.insert(jig.prompt, "Run `zig build test` before you say a change works.")
-```
-
-## Paths
-
-`jig.paths` holds `config`, `sessions`, `program` and `docs`. Use them in sandbox rules, or to find files.
-
-## Language server
-
-For completion and checks in `init.lua`, point the Lua language server at the types and at your modules in the data directory, with full paths. In `~/.config/jig/.luarc.json`:
+For Lua language server completion and type checking, add the installed `types` directory and Lua module directory to `~/.config/jig/.luarc.json` using absolute paths:
 
 ```json
 {
   "runtime.version": "Lua 5.5",
-  "workspace.library": ["/home/you/.local/share/jig/types", "/home/you/.local/share/jig/lua"]
+  "workspace.library": [
+    "/home/you/.local/share/jig/types",
+    "/home/you/.local/share/jig/lua"
+  ]
 }
 ```

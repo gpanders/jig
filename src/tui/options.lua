@@ -5,16 +5,16 @@
 ---@class jig.ui.TuiOptions
 ---@field marks jig.ui.TuiMarks
 ---@field cursor jig.ui.TuiCursor
----@field group_tool_calls boolean Whether the tool calls of one reply that follow each other share a row.
+---@field group_tool_calls boolean Whether consecutive tool calls in one reply share a single row.
 
----@class jig.ui.TuiMarks The marks in the gutter, each one cell wide. A mark has the color of its kind unless its span gives a role.
----@field user jig.Span A prompt.
----@field assistant jig.Span A reply.
----@field event jig.Span Something that happened, which the model hears.
----@field running jig.Span A tool call that runs. A spinner turns.
----@field done jig.Span A tool call that ended.
----@field failed jig.Span A tool call that failed.
+---@class jig.ui.TuiMarks Gutter marks, each one cell wide. Each mark uses its kind's default color unless `role` is set. Only `running` animates a spinner.
+---@field user jig.Span User prompt.
+---@field assistant jig.Span Assistant reply.
+---@field event jig.Span Session event.
+---@field running jig.Span Running tool call.
+---@field done jig.Span Completed tool call.
+---@field failed jig.Span Failed tool call.
 
----@class jig.ui.TuiCursor The cursor in the prompt.
+---@class jig.ui.TuiCursor Editor cursor.
 ---@field style "block"|"beam"|"underline"
 ---@field blink boolean

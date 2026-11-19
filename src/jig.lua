@@ -1,26 +1,26 @@
 ---@meta
--- The `jig` table that init.lua uses. `zig build` installs this file as
--- share/jig/types/jig.lua below the prefix; add that directory to the
--- `workspace.library` of the Lua language server.
+-- The `jig` table used by init.lua. `zig build` installs this file as
+-- share/jig/types/jig.lua below the prefix. Add that directory to
+-- `workspace.library` for the Lua language server.
 
 ---@class jig
 jig = {}
 
----@class jig.Context What every function that jig calls gets first, except `catalog.parse`.
+---@class jig.Context First argument to callbacks invoked by Jig (except `catalog.parse`).
 ---@field now number Unix time in seconds, with a fraction, when the function is called.
----@field cwd string The working directory of the session.
----@field session? string The id of the session. Nil while init.lua runs and without a session.
+---@field cwd string Working directory of the session.
+---@field session? string Session ID, or nil during init.lua or without a session.
 
 ---@class jig.RenderContext: jig.Context
----@field tools table<string, jig.ToolMethods> The tools that this call may use, by name. One that it may not use, or that does not exist, is nil. The name of this tool gives the tool that it took the place of.
+---@field tools table<string, jig.ToolMethods> Tools callable in this scope, by name. Unavailable tools are nil. The tool's own name refers to the tool it replaced.
 
 ---@class jig.ToolContext: jig.RenderContext
----@field activity fun(text: string) Shows `text` in place of "Working" until the run ends. Does nothing in a subagent.
+---@field activity fun(text: string) Displays `text` in place of "Working" until the run ends. Does nothing in subagents. Raises an error if called after `execute` returns.
 
 ---@class jig.ToolMethods The functions of a tool in `ctx.tools`, for the call of the context.
 ---@field execute fun(args: table?): string?, string?, any? Runs the tool and returns what its `execute` returns: the text, the message of a failure, and the details through JSON. It does not raise an error if the tool fails. If this tool replaced the tool, the tool runs as part of this call, and the hooks do not run again. A different tool runs through the hooks, and the UI does not show its call. Raises an error in `render_call` and `render_result`.
----@field render_call fun(args: table): jig.Span[], jig.Span[]? Returns the row text and the open text of a call with `args`, as the `render_call` of the tool gives them. The open text is nil if the tool gives none. If the tool has no `render_call`, the row text is the raw arguments.
----@field render_result fun(result: { text: string, details: any? }): jig.Span[]?, jig.Span[]? Returns the summary and the open text of `result`, as the `render_result` of the tool gives them. Each value is nil if the tool gives none. If the tool has no `render_result`, the summary is nil and the open text is the result text.
+---@field render_call fun(args: table?): jig.Segment?, jig.Segment? Returns the row text and expanded text for `args` (as span lists for built-in tools, or the Lua renderer's return values for Lua tools). If the tool has no `render_call`, returns the raw arguments.
+---@field render_result fun(result: { text: string, details: any? }): jig.Segment?, jig.Segment? Returns the summary and expanded text for `result` (as span lists for built-in tools, or the Lua renderer's return values for Lua tools). If the tool has no `render_result`, returns nil and the result text.
 
 ---@class jig.Tool
 ---@field name string A tool with the name of an earlier one takes its place.
@@ -29,8 +29,8 @@ jig = {}
 ---@field parameters? table The JSON schema of the arguments.
 ---@field actions? jig.ToolAction[] What the user can do to a running call, as keys and hints. The tool's own name runs the actions of the tool it took the place of, in the same order, so a replacement that runs it through `ctx.tools` passes its actions on.
 ---@field execute fun(ctx: jig.ToolContext, args: table): string?, string?, any? Returns the text for the model, the message of a failure, which the model reads in place of the text, and details that the model does not see: any value that `jig.json.encode` takes. An error is a failed result with a traceback.
----@field render_call? fun(ctx: jig.RenderContext, args: table): jig.Segment?, jig.Segment? Sets how a UI shows a call. Return the row text and the open text. The row text shows after the tool name. The open text shows above the result when the user opens the call. If the row text is nil, the UI hides the call, its result and the calls of the subagent that the call starts. If the open text is nil, the open call shows no more text. The TUI then shows a long row text in full. If a tool has no `render_call`, the UI shows the raw arguments. If the tool replaced a different tool, the UI uses the `render_call` of that tool.
----@field render_result? fun(ctx: jig.RenderContext, result: { text: string, details: any? }): jig.Segment?, jig.Segment? Sets how a UI shows a result. Return the summary and the open text. The summary shows after the row text of the call. A summary that is a string is muted. The open text shows below the row text when the user opens the call. If a value is nil, the UI does not show it. `result.details` contains the details from `execute` through JSON, or nil. If a tool has no `render_result`, the open call shows the result text. If the tool replaced a different tool, the UI uses the `render_result` of that tool.
+---@field render_call? fun(ctx: jig.RenderContext, args: table): jig.Segment?, jig.Segment? Formats a tool call for the UI. Returns row text and expanded text. Row text appears after the tool name, and expanded text appears above the result when expanded. Returning nil for row text hides the call, its result, and any subagent calls it starts. If omitted on a replacement tool, inherits the replaced tool's `render_call`. Otherwise, the UI shows raw arguments.
+---@field render_result? fun(ctx: jig.RenderContext, result: { text: string, details: any? }): jig.Segment?, jig.Segment? Formats a tool result for the UI. Returns summary and expanded text. A plain string summary uses the muted role. Runs even when `execute` returns `nil, err`, so check `result.details` before indexing it. If omitted on a replacement tool, inherits the replaced tool's `render_result`. Otherwise, the expanded call shows the result text.
 
 ---Adds a tool that the model can call. Only available during init.
 ---@param tool jig.Tool
@@ -41,7 +41,7 @@ function jig.tool(tool) end
 ---@field name string
 ---@field args_json string
 
----@class jig.ProviderState Data that an API gave with a reply, such as signed reasoning.
+---@class jig.ProviderState Data returned by an API with a reply, such as signed thinking.
 ---@field shape jig.Shape The API that reads it.
 ---@field model string The full name of the model that gave it. Another model does not read it.
 ---@field json string
@@ -72,20 +72,22 @@ function jig.tool(tool) end
 ---@field name string Which UI it is, such as "tui".
 ---@field options table The options of the UI, which each UI has its own of. The TUI has `jig.ui.TuiOptions`.
 
----Adds a hook during init. Hooks run in the order they were added.
+---Adds a hook during init. Hooks run in registration order.
 ---
----`before_request` can return a table with a new `system` or new `messages` for one request. The conversation does not change.
----`tool_call` can return a reason, and then the call does not run; or the
----handle of a dialog, and then the call waits for it and what its function
----returns is the answer. A dialog that is cancelled, or whose function
----fails, blocks the call.
----`tool_result` can return a new text, or a table with `text` and `is_error`.
----A `tool_call` hook that fails blocks the call, and a `tool_result` hook
----that fails withholds the result. Their notice leaves out the message.
----After an interrupt, jig soon stops the Lua code of a `tool_result` hook,
----and the result is withheld. Other hooks that fail change nothing.
----`run_end` runs when a prompt ended.
----`ui_attach` runs when a UI attaches, and can change `ui.options`.
+---`before_request` can return a table with a new `system` or `messages` for
+---one request without changing the saved conversation.
+---`tool_call` can return a string reason to block the call, or a dialog
+---handle to wait for user input. A cancelled dialog or failing callback blocks
+---the call.
+---`tool_result` can return a replacement string, or a table with `text` and
+---`is_error`.
+---A failing `tool_call` hook blocks the call, and a failing `tool_result` hook
+---withholds the result. Both omit the error message from their notice.
+---After an interrupt, Jig stops long `tool_result` hooks and withholds the
+---result. Errors in other hooks make no change.
+---`run_end` runs when a top-level prompt run or manual compaction ends. It
+---does not run for subagents.
+---`ui_attach` runs when a UI attaches and can mutate `ui.options`.
 ---@overload fun(event: "before_request", hook: fun(ctx: jig.Context, prompt: jig.Prompt): { system?: string, messages?: jig.Message[] }?)
 ---@overload fun(event: "tool_call", hook: fun(ctx: jig.Context, call: jig.Call): (string|jig.Overlay)?)
 ---@overload fun(event: "tool_result", hook: fun(ctx: jig.Context, result: jig.Result): (string|{ text?: string, is_error?: boolean })?)
@@ -100,7 +102,7 @@ function jig.on(event, hook) end
 ---@param level? "info"|"error" The default is "info".
 function jig.notify(text, level) end
 
----@class jig.Levels What the provider calls each reasoning level. A level that is left out is not supported. For "anthropic_messages", a level other than `off` is the effort of adaptive thinking, and the value of `off` is not sent.
+---@class jig.Levels Provider values for each thinking level. Omit unsupported levels. For "anthropic_messages", non-`off` values set adaptive thinking effort, and `off` is not sent.
 ---@field off? string
 ---@field low? string
 ---@field medium? string
@@ -117,7 +119,7 @@ function jig.notify(text, level) end
 ---@field include_usage? boolean Asks the server to send usage with the stream.
 
 ---@class jig.ResponsesOptions Options of the OpenAI Responses API.
----@field store? boolean Lets the server keep the reply. The default is false: the reasoning goes back encrypted in each request.
+---@field store? boolean Lets the server keep the reply. Default: false (thinking is sent back encrypted in each request).
 
 ---@class jig.Model
 ---@field id? string The name the provider knows the model by. The default is the name of the model.
@@ -127,7 +129,7 @@ function jig.notify(text, level) end
 ---@field responses? jig.ResponsesOptions Wins over the options of the provider, field by field.
 ---@field levels? jig.Levels
 ---@field context_window? integer In tokens.
----@field max_output? integer The most tokens one reply may hold.
+---@field max_output? integer Maximum output tokens per reply. Default: 16384.
 ---@field compaction? { reserve?: integer, keep_recent?: integer } Wins over `jig.compaction` for this model, field by field.
 ---@field cost? jig.Cost
 ---@field images? boolean Whether the model sees images, such as a screenshot that `read` gives. The default is true. A model with `images = false` reads a note in their place.
@@ -152,7 +154,7 @@ function jig.notify(text, level) end
 ---@field name string
 ---@field scheme? string Comes before the credential, with a space, as "Bearer" does. Without it, the header holds the credential alone.
 
----@class jig.Catalog A list of models on a server. jig keeps a copy, uses it at the start, and asks the server for a new one in the background.
+---@class jig.Catalog A remote list of models. Jig caches a copy on startup and refreshes it in the background.
 ---@field url string Resolved against the url of the provider as the url of a model is, and expanded as it is. A url with the origin of the provider gets its headers and its credential.
 ---@field headers? table<string, string> Sent with the request, expanded as the headers of the provider.
 ---@field parse? fun(doc: any): table<string, jig.Model> Makes the models of the decoded body. The default reads `{ data = { { id = ... } } }`, the form of OpenAI `GET /models`.
@@ -161,44 +163,50 @@ function jig.notify(text, level) end
 ---@field allow? string[] Path patterns to open.
 ---@field deny? string[] Path patterns to close.
 
----@class jig.Sandbox
----A pattern is a path: absolute, from `~`, or from the working directory.
----`*` and `?` match inside one part of the path and `**` matches across
----parts. A pattern also covers everything below what it matches. The rule
----with the longer text before its first wildcard wins, and of two equal
----rules the deny wins. With no rule, a read is allowed and a write is not.
+---@class jig.SandboxRules
+---A path pattern is absolute, relative to `~`, or relative to the working
+---directory. `*` and `?` match within one path segment and `**` matches across
+---segments. Every pattern covers everything below a matched path.
+---Rule precedence:
+---1. Fixed system rules (such as `auth.json`).
+---2. Longer resolved absolute path before the first wildcard.
+---3. Command rules over base rules on equal prefix length.
+---4. Deny over allow on equal prefix length and rank.
+---By default, reads are allowed and writes are denied except `/dev/null`.
 ---@field read? jig.SandboxPaths
 ---@field write? jig.SandboxPaths
----@field network? "open"|"none"
----@field env? { allow?: string[] } With the sandbox on, the names of the only variables that commands get, with `*`, besides PATH, HOME, TMPDIR and the locale (LANG and the POSIX LC_ variables), which they always get.
----@field commands? table<string, jig.SandboxDecision|fun(ctx: jig.Context, run: { args: string[], cwd: string }): jig.SandboxDecision?> Rules of single commands, by name. A function decides each time the command starts, from its arguments and directory, and nil means the base.
+---@field network? "open"|"none" Default: "open".
+---@field env? { allow?: string[] } Additional environment variables passed to commands (supports `*`, `?`, and `**`), beyond PATH, HOME, TMPDIR, LANG, and the seven POSIX LC_* variables.
+
+---@class jig.Sandbox: jig.SandboxRules
+---@field commands? table<string, jig.SandboxDecision|fun(ctx: jig.Context, run: { args: string[], cwd: string }): jig.SandboxDecision?> Per-command rules by command name. A function decides each time the command starts and returns a decision or nil for base rules.
 
 ---@alias jig.SandboxDecision
----| jig.Sandbox # Rules that join the base. Of two equally long rules, the command's wins.
----| "deny" # The command does not run.
----| { [1]: "deny", [2]: { reason?: string } } # The command does not run, and the model gets the reason.
----| "ask" # The command runs with the base when the user allows it.
----| { [1]: "ask", [2]: jig.Sandbox } # The command runs with these rules when the user allows it.
+---| jig.SandboxRules # Rules merged with the base policy. On equal prefix length, command rules override base rules.
+---| "deny" # Rejects the command.
+---| { [1]: "deny", [2]?: { reason?: string } } # Rejects the command and sends `reason` to the model.
+---| "ask" # Prompts the user and runs with base rules if allowed.
+---| { [1]: "ask", [2]?: jig.SandboxRules } # Prompts the user and runs with these rules merged with the base policy if allowed.
 
--- Settings that are data. jig sets them to the defaults before init.lua
--- runs and reads them after, so plain Lua changes them.
+-- Data settings. Jig sets them to their defaults before init.lua runs and
+-- reads them after, so plain Lua edits apply.
 
----Names of context files, read in the config directory and in every
----directory from the root down to the working directory.
+---Context file names read from the configuration directory and every directory
+---from `/` down to the working directory.
 ---@type string[]
 jig.context = { "AGENTS.md" }
 
----Places of skills, highest priority first. "~/" starts at the home
----directory, and a relative path at the working directory. Starts as the
----project's .agents/skills, ~/.local/share/jig/skills, ~/.config/jig/skills
----and ~/.agents/skills.
+---Skill search directories, highest priority first. `~/` starts at the home
+---directory, and relative paths start at the working directory. Defaults to
+---`.agents/skills`, `$XDG_DATA_HOME/jig/skills`, `$XDG_CONFIG_HOME/jig/skills`,
+---and `~/.agents/skills`.
 ---@type string[]
 jig.skills = {}
 
----Places of agents, highest priority first, as for `jig.skills`. Each
----Markdown file in them is an agent that the agent tool can start. Starts
----as the project's .agents/agents, ~/.local/share/jig/agents,
----~/.config/jig/agents and ~/.agents/agents.
+---Subagent search directories, highest priority first, as for `jig.skills`.
+---Each Markdown file defines a subagent for the `agent` tool. Defaults to
+---`.agents/agents`, `$XDG_DATA_HOME/jig/agents`, `$XDG_CONFIG_HOME/jig/agents`,
+---and `~/.agents/agents`.
 ---@type string[]
 jig.agents = {}
 
@@ -215,58 +223,59 @@ jig.agents = {}
 ---@type jig.Compaction
 jig.compaction = { auto = true, reserve = 16384, keep_recent = 20000 }
 
----@class jig.McpServer A Model Context Protocol server that jig reaches over HTTP. Its tools are named `<server>__<tool>`.
----@field url string Expanded as the url of a provider.
----@field headers? table<string, string> Sent with every request. A value is expanded as `url` is.
----@field tools? string[] The names of the tools to keep, as the server names them. The default keeps all.
+---@class jig.McpServer A Model Context Protocol server reached over HTTP or HTTPS. Its tools are named `<server>__<tool>`.
+---@field url string Expanded as a provider URL.
+---@field headers? table<string, string> Sent with every request. Values expand as `url` does.
+---@field tools? string[] Raw server tool names to expose. Default exposes all tools.
 
----MCP servers by name. jig connects to each in the background when it
----starts; the first prompt waits up to 30 seconds for those that still connect.
+---MCP servers by name. Jig connects in the background on startup. The first
+---prompt waits up to 30 seconds for pending connections.
 ---@type table<string, jig.McpServer>
 jig.mcp = {}
 
----The sandbox, or nil for none, the default. With a table and no rule, a
----read is allowed and a write is not, except to /dev/null. A write deny also
----stops a rename of each directory above it. A table that jig cannot read
----gives a sandbox with no rules.
+---Sandbox policy, or nil to disable the sandbox (default). When enabled, reads
+---are allowed and writes are denied except `/dev/null`, and `auth.json` is
+---closed to both reads and writes. A write deny also blocks renaming or
+---removing ancestor directories above the denied path on macOS. Any invalid
+---non-nil value activates a sandbox with no user rules.
 ---@type jig.Sandbox?
 jig.sandbox = nil
 
----The providers by name, the built-in ones to start. The token of a
----provider is not part of it.
+---Providers by name, initialized with the built-in providers. Providers hold
+---no credentials directly.
 ---@type table<string, jig.Provider>
 jig.providers = {}
 
----@class jig.Auth Where the credential of a provider comes from. It holds no
----secret. `jig auth login` saves a key in the credential file. The command
----takes precedence, then the credential file, then the variable.
----@field command? string A command whose output is the credential, such as `pass show cloud`. It runs once per core, outside the sandbox.
----@field env? string The variable that holds the credential.
+---@class jig.Auth Credential source for a provider. `jig auth login` stores a
+---credential in `auth.json`. Precedence: `command`, then `auth.json`, then
+---`env`.
+---@field command? string Shell command whose stdout is the credential, such as `pass show cloud`. Runs once per core outside the sandbox.
+---@field env? string Environment variable holding the credential.
 
----Where the credentials of providers come from, by provider name. A provider
----with neither an entry here nor a key in the credential file sends no
----credential. A provider whose credential is missing is left out.
+---Provider credential sources by provider name. A provider with no entry here
+---and no stored credential sends no credential. A provider with a missing
+---required credential is unavailable.
 ---@type table<string, jig.Auth>
 jig.auth = { ["workers-ai"] = { env = "CLOUDFLARE_API_TOKEN" }, ["cloudflare-ai-gateway"] = { env = "CLOUDFLARE_API_TOKEN" } }
 
----The model: "provider/name", or the name alone when one provider has a
----model with that name. In init.lua, what a new session starts with; when
----it is empty or cannot be used, the session starts with the first model
----that can be used, by provider and name. Once the core runs, the model of
----the next request, empty when none can be used: writing it selects a model
----as the UI does, and an unknown model is an error.
+---Model selection: `"provider/name"`, or bare `"name"` when unambiguous. In
+---init.lua, sets the starting model for new sessions. When empty or
+---unavailable, Jig uses the first usable model by provider and name. At
+---runtime, returns the active model (or `""` when none is usable). Assigning
+---selects a model and raises an error if unknown.
 ---@type string
 jig.model = ""
 
----The reasoning level, like `jig.model`. A model that lacks the level uses
----the nearest one it has, and reading gives that one. Once the core runs,
----writing it is an error when no model can be used.
+---Thinking level. If the active model does not support the requested level,
+---Jig selects the next higher supported level, or the highest lower level if
+---none is higher. Reading returns the active level. Writing at runtime raises
+---an error when no model is usable.
 ---@type "off"|"low"|"medium"|"high"|"max"
 jig.thinking = "medium"
 
----Sections of the system prompt in Markdown, in order, after the guidelines
----of the tools. Starts with one that tells the model where the docs of jig
----are, when they are installed.
+---Ordered Markdown sections added to the system prompt (after skills and
+---before subagents). Starts with a section pointing to installed docs when
+---present.
 ---@type string[]
 jig.prompt = {}
 
@@ -283,7 +292,7 @@ jig.prompt = {}
 
 ---@class jig.Usage What the session used.
 ---@field input integer Prompt tokens that no cache gave.
----@field output integer Tokens of the replies, with the reasoning.
+---@field output integer Reply tokens, including thinking tokens.
 ---@field cache_read integer Prompt tokens that a cache gave.
 ---@field cache_write integer Prompt tokens that went into a cache.
 ---@field cost number In USD, at the prices that the models have now. It leaves out the models without a price.
@@ -305,41 +314,38 @@ function jig.usage() end
 
 ---@class jig.UiContext: jig.Context What the functions of `jig.ui` can show of the session.
 ---@field model string "provider/name". Empty when no model can be used.
----@field thinking? "off"|"low"|"medium"|"high"|"max" The reasoning level. Nil for a model without reasoning.
+---@field thinking? "off"|"low"|"medium"|"high"|"max" Active thinking level. Nil for a model without thinking.
 ---@field home? string The home directory of the user. Nil when it is unknown.
 ---@field activity? { text: string, progress?: integer } What the core does, such as "Working" during a run, with the progress in percent when it is known. Nil when it is idle. A short activity does not show at all, and a shown one stays a moment.
 ---@field usage jig.Usage What `jig.usage` gives.
----@field actions jig.Action[] The actions that can run now, as `jig.actions` has them, in the order to show them: those of the running call, `recall`, then `interrupt`.
+---@field actions jig.Action[] Currently available actions (without `trigger`), ordered as: running tool actions, `recall`, then `interrupt` (while running) or `compact` (while idle with a model).
 
 ---@class jig.Borders
 ---@field top? jig.Segment[]
 ---@field bottom? jig.Segment[]
 
--- The functions of `jig.ui` that make widgets return segments, which the UI
--- lays out: a terminal spreads the segments of a row evenly over it, so two
--- segments sit at the left and the right edge, and an empty segment keeps
--- its place. jig calls them whenever a field of `ctx` other than `now`
--- changes, so they must depend on nothing else and change nothing. One that
--- shows the time returns a second value, `{ expires = time }`, with a time
--- such as `ctx.now`, and jig calls it again then, after 0.1 s at the
--- soonest. Each one starts as the one of
--- jig, which returns every segment as a list of spans. Assign a function to
--- replace one, and call the old one to add to it.
+-- Widget functions on `jig.ui` return segments for the UI to lay out. A
+-- terminal distributes segments evenly across each row, so two segments align
+-- to the left and right edges. Jig calls these functions whenever a field of
+-- `ctx` other than `now` changes, so they must not depend on external mutable
+-- state. To refresh on a timer, return `{ expires = time }` as a second value.
+-- Jig calls the function again then, after at least 0.1 seconds. Each function
+-- starts as Jig's default and returns every segment as a list of spans. Assign
+-- a new function to replace it, and call the previous one to extend it.
 jig.ui = {}
 
----The rows of the footer, each a list of segments. The footer of jig has the
----working directory, then the usage with the model at the right.
+---Rows of the footer, each a list of segments. Jig's default footer shows the
+---working directory on the first row, and usage and model on the second row.
 ---@param ctx jig.UiContext
 ---@return jig.Segment[][]
 ---@return jig.Expiry?
 function jig.ui.footer(ctx) end
 
----The borders of the editor, each a list of segments. A terminal fills a
----border with "─" and keeps one cell of it at each end; the text of a
----segment brings its own spaces. The editor of jig has
----`" " .. jig.ui.spinner() .. " " .. text .. " "` at the left of the top
----border while there is an activity, with ` (N%)` after the text when its
----progress is known, and the keys of the actions at the right.
+---Editor borders, each a list of segments. A terminal fills each border with
+---"─" and keeps one cell of "─" at each end. Include leading and trailing
+---spaces in segment text. Jig's default top border shows the activity spinner
+---and label on the left (with `(N%)` when progress is known) and bound action
+---hints on the right.
 ---@param ctx jig.UiContext
 ---@return jig.Borders
 ---@return jig.Expiry?
@@ -362,10 +368,10 @@ function jig.ui.editor(ctx) end
 ---@field widget? jig.Widget The widget that submitted.
 ---@field value? any The value of the item that a list submitted, or the text of a field.
 
----@class jig.Overlay The handle of an open overlay.
+---@class jig.Overlay Handle for an open overlay.
 ---@field id integer
----@field update fun(self: jig.Overlay, tree: jig.Widget|jig.Segment) Gives it new widgets. A widget of the same kind at the same place keeps what the user did in it.
----@field close fun(self: jig.Overlay) Closes it.
+---@field update fun(self: jig.Overlay, tree: jig.Widget|jig.Segment, opts?: { place?: "center"|"top"|"bottom", width?: integer|string, height?: integer|string }) Replaces the widget tree, keeping state of matching widgets in the same positions. Omitting `opts` resets `place`, `width`, and `height` to their defaults.
+---@field close fun(self: jig.Overlay) Closes the overlay.
 
 ---@class jig.OverlayOptions
 ---@field place? "center"|"top"|"bottom" The default is "center".
@@ -373,10 +379,10 @@ function jig.ui.editor(ctx) end
 ---@field height? integer|string Cells or a part of the screen. The default fits the widgets.
 ---@field on? fun(ctx: jig.Context, event: jig.Event): string? Hears each event. What it returns when the overlay closes is the answer to a hook that waits for it.
 
----Opens an overlay above the others, with the focus. Typing and moving in its
----widgets happen in the UI; `on` hears when the user submits or cancels.
----Without a UI the overlay is cancelled at once. A `tool_call` hook can
----return the handle, and the call waits for the answer.
+---Opens an overlay above others with focus. Typing and navigation happen in
+---the UI. `on` receives submit and cancel events. Without an attached UI, the
+---overlay cancels immediately. A `tool_call` hook may return the handle to
+---wait for user input.
 ---@param tree jig.Widget|jig.Segment
 ---@param opts? jig.OverlayOptions
 ---@return jig.Overlay
@@ -407,32 +413,31 @@ function jig.ui.row(row) end
 ---@return jig.Widget
 function jig.ui.box(box) end
 
----A dialog that picks one of `items`, which typing filters. `fn` gets the
----value of the item, or nil when the user cancelled.
+---Opens a filterable list dialog. `opts` and `fn` are optional (`select(items, fn)` is accepted). `fn` receives the selected item's value, or nil on cancel.
+---@overload fun(items: (string|jig.Item)[], fn?: fun(ctx: jig.Context, value: any): string?): jig.Overlay
 ---@param items (string|jig.Item)[]
 ---@param opts? { title?: string, selected?: integer }
----@param fn fun(ctx: jig.Context, value: any): string?
+---@param fn? fun(ctx: jig.Context, value: any): string?
 ---@return jig.Overlay
 function jig.ui.select(items, opts, fn) end
 
----A dialog that asks yes or no, with no selected. `fn` gets true for yes,
----and false for no or a cancel.
+---Opens a yes/no confirmation dialog with No selected. `fn` receives true for yes, or false for no or cancel. If `fn` is omitted, selecting No returns `"the user said no"`.
 ---@param text jig.Segment
----@param fn fun(ctx: jig.Context, yes: boolean): string?
+---@param fn? fun(ctx: jig.Context, yes: boolean): string?
 ---@return jig.Overlay
 function jig.ui.confirm(text, fn) end
 
----A dialog that asks for a line of text. `fn` gets the text, or nil when
----the user cancelled.
+---Opens a single-line text input dialog. `opts` and `fn` are optional (`ask(prompt, fn)` is accepted). `fn` receives the entered text, or nil on cancel.
+---@overload fun(prompt: string, fn?: fun(ctx: jig.Context, text: string?): string?): jig.Overlay
 ---@param prompt string
 ---@param opts? { value?: string, placeholder?: string }
----@param fn fun(ctx: jig.Context, text: string?): string?
+---@param fn? fun(ctx: jig.Context, text: string?): string?
 ---@return jig.Overlay
 function jig.ui.ask(prompt, opts, fn) end
 
----A span that the UI animates: `frames` in turn, each for `interval`
----seconds, 0.05 at the least. Without them, jig's own spinner. `..` joins it
----with text or spans into a segment, and a segment that `..` made joins on.
+---Returns an animated spinner span cycling through `frames` every `interval`
+---seconds (from 0.05 to 60). Uses Jig's default spinner when omitted. `..`
+---concatenates it with strings, spans, or segments into a segment.
 ---@param opts? { frames?: string[], interval?: number }
 ---@return jig.Span
 function jig.ui.spinner(opts) end
@@ -443,9 +448,10 @@ function jig.ui.spinner(opts) end
 ---@field key? string The newest key bound to it, such as "esc". Nil when none is.
 ---@field trigger? fun(): boolean Runs it. Returns false when it cannot run any more. Only in `jig.actions`.
 
----The actions of the core that can run now, at their names: `interrupt`
----while a run goes on, `recall` while prompts are queued, and the actions of the running call under the name of
----its tool, such as `jig.actions.bash.background`. Read only.
+---Currently available core and tool actions, read-only: `interrupt` while a
+---run is active, `recall` while prompts are queued, `compact` while idle with
+---a usable model, and running tool actions under the tool's name (such as
+---`jig.actions.bash.background`).
 ---@type table<string, jig.Action|table<string, jig.Action>>
 jig.actions = {}
 
@@ -454,33 +460,33 @@ jig.actions = {}
 ---many bindings: the newest one whose action can run now handles it, and a
 ---key that none handles goes to the editor.
 ---
----The action is the name of an action of the UI ("submit", "newline",
----"clear_prompt", "quit", "page_up", "page_down", "toggle_expanded",
----"toggle_thinking", "cycle_model", "cycle_level", "pick_model", "restart"), of the core
----("interrupt", "recall", and "compact", which takes `{ instructions = "..." }`), or of a
----tool ("bash.stop", "bash.background"); or a function, which gets `args`
+---The action is a UI action ("submit", "newline", "clear_prompt", "quit",
+---"page_up", "page_down", "toggle_expanded", "toggle_thinking", "cycle_model",
+---"cycle_level", "pick_model", "restart"), a core action ("interrupt",
+---"recall", or "compact", which takes `{ instructions = "..." }`), a tool
+---action ("bash.stop", "bash.background"), or a function that receives `args`
 ---and always handles its key.
 ---@param key string
 ---@param action string|fun(ctx: jig.Context, args: table?)
 ---@param args? table
 function jig.bind(key, action, args) end
 
----Removes the bindings of a key, or only those to the action `action`.
+---Removes all bindings for `key`, or only bindings to the named `action`.
 ---@param key string
 ---@param action? string
 function jig.unbind(key, action) end
 
----Every binding, the defaults of jig first, the newest last.
+---Returns every binding, Jig's defaults first and newest last.
 ---@return { key: string, action: string|fun(ctx: jig.Context, args: table?), args?: table }[]
 function jig.bindings() end
 
----@class jig.Paths Where jig keeps things. A place that jig cannot find is nil.
----@field config? string The config directory, with init.lua.
----@field sessions? string The directory of the session files.
----@field program? string The jig program.
----@field docs? string The docs of jig.
+---@class jig.Paths Paths used by Jig. Any path Jig cannot determine is nil.
+---@field config? string Configuration directory containing init.lua.
+---@field sessions? string Session files directory.
+---@field program? string Path to the Jig binary.
+---@field docs? string Installed documentation directory.
 
----The places of jig, for sandbox rules that keep the agent out of them.
+---Paths used by Jig, useful in sandbox rules.
 ---@type jig.Paths
 jig.paths = {}
 
@@ -501,16 +507,16 @@ jig.tools = {}
 
 jig.json = {}
 
----JSON null in an array.
+---JSON `null` in arrays or at the top level.
 ---@type lightuserdata
 jig.json.null = nil
 
----The JSON text of a value. An empty table is `{}`, unless `jig.json.array` marked it.
+---Encodes a Lua value as JSON. Empty tables encode as `{}` unless marked with `jig.json.array`.
 ---@param value any
 ---@return string
 function jig.json.encode(value) end
 
----The value of a JSON text. A null in an object is a missing field, and a null in an array is `jig.json.null`.
+---Parses a JSON string. `null` fields in objects are omitted. `null` in arrays or at the top level decodes to `jig.json.null`.
 ---@param text string
 ---@return any
 function jig.json.decode(text) end

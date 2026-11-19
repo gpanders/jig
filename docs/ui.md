@@ -1,22 +1,38 @@
-# The UI
+# User interface
 
-## Text with a look
+## Styled text
 
-A segment is a string, or a list of spans. A span is a string, or `{ "text", attrs }`:
+UI functions accept segments built from spans:
+
+- A **span** is a plain string or `{ "text", attrs }`.
+- A **segment** is a plain string or a list of spans: `{ span1, span2, ... }`.
 
 ```lua
+-- Plain segment
 "plain"
-{ "warning", { role = "warning", bold = true } }
+
+-- Single styled span wrapped as a segment
+{ { "warning", { role = "warning", bold = true } } }
+
+-- Segment with multiple spans
 { "↑12k ", { "95%", { role = "error" } } }
 ```
 
-Roles: `normal`, `muted`, `accent`, `added`, `removed`, `warning`, `error`, and `hint` for a key and the action it runs. The UI picks the colors.
+Footer and editor rows expect segments, so wrap a single styled span in an outer table.
 
-`gutter = true` marks text at the start of a line that is not part of it, such as a line number in a tool's output: `{ " 12 ", { role = "muted", gutter = true } }`. The rest of the line wraps after it, and a selection with the mouse leaves it out.
+Supported `attrs` fields:
+
+| Field | Value |
+| --- | --- |
+| `role` | `"normal"`, `"muted"`, `"accent"`, `"added"`, `"removed"`, `"warning"`, `"error"`, or `"hint"`. The UI chooses colors for each role. |
+| `bold` | `boolean` |
+| `italic` | `boolean` |
+| `gutter` | `boolean`. Marks non-content text at the start of a line (such as a line number). Wrapped lines align after it, and mouse selection omits it. |
+| `spinner` | `number` (`0.05` to `60`). Animates each line of the span text as a frame at this interval in seconds. Prefer `jig.ui.spinner()`. |
 
 ## Options
 
-Each UI has options of its own. When a UI attaches, `ui_attach` hooks get its name and its options, and change them in place:
+Each UI declares its own options. When a UI attaches, `ui_attach` hooks receive `ui = { name, options }` and mutate `ui.options` in place:
 
 ```lua
 jig.on("ui_attach", function(_, ui)
@@ -28,25 +44,27 @@ jig.on("ui_attach", function(_, ui)
 end)
 ```
 
-Each hook sees what the hooks before it changed. An option that the UI does not have gives a notice. So does a value that the UI cannot use, and then the UI keeps all its defaults.
+Each hook sees changes made by earlier hooks. Unknown option keys emit a notice while keeping valid options. An invalid option value emits a notice and reverts all TUI options to their defaults.
 
-The TUI has these options. `share/jig/types/tui.lua` describes them for the Lua language server.
+`share/jig/types/tui.lua` declares the TUI options for the Lua language server:
 
-| Option | Default | |
+| Option | Default | Description |
 | --- | --- | --- |
-| `marks.user`, `marks.assistant` | `▶` | A prompt and a reply |
-| `marks.event` | `◆` | Something that happened, which the model hears |
-| `marks.running` | a spinner | A tool call that runs |
-| `marks.done`, `marks.failed` | `✓`, `✗` | A tool call that ended or failed |
-| `cursor.style` | `"beam"` | `"block"`, `"beam"` or `"underline"` |
-| `cursor.blink` | `true` | |
-| `group_tool_calls` | `true` | Whether the tool calls of one reply that follow each other share a row |
+| `marks.user`, `marks.assistant` | `▶` | Gutter mark for user prompts and assistant replies. |
+| `marks.event` | `◆` | Gutter mark for session events. |
+| `marks.running` | Spinner | Gutter mark for running tool calls. |
+| `marks.done`, `marks.failed` | `✓`, `✗` | Gutter mark for completed or failed tool calls. |
+| `cursor.style` | `"beam"` | Editor cursor shape: `"block"`, `"beam"`, or `"underline"`. |
+| `cursor.blink` | `true` | Whether the editor cursor blinks. |
+| `group_tool_calls` | `true` | Whether consecutive tool calls in one reply share a single row. |
 
-A mark is a span one cell wide. It has the color of its kind unless it gives a role.
+Each mark is a span one cell wide and uses the default color for its kind unless `role` is set. Only `marks.running` animates a spinner.
 
-## The footer
+## Footer
 
-`jig.ui.footer(ctx)` returns rows, and each row is a list of segments. The UI spreads a row's segments over the width: two segments sit at the left and the right edge.
+`jig.ui.footer(ctx)` returns a list of rows, where each row is a list of segments. The UI distributes segments evenly across the width (two segments align to the left and right edges).
+
+Assign a new function to `jig.ui.footer` to customize it. Call the previous function to extend the default footer:
 
 ```lua
 local footer = jig.ui.footer
@@ -57,59 +75,90 @@ function jig.ui.footer(ctx)
 end
 ```
 
-`ctx` has `model`, `thinking`, `cwd`, `home` (nil when unknown), `activity` (what the core does, such as `{ text = "Working" }`; nil when idle), `usage` (as `jig.usage()` gives), `actions` (as `jig.actions` has them) and `now` (Unix time in seconds, with a fraction). jig calls the function when one of the others changes, so it must not depend on anything else.
+## Editor borders
 
-A widget that shows the time returns a second value, `{ expires = time }`, with a time such as `ctx.now + 1`. jig calls it again then, after 0.1 s at the soonest. `examples/timer.lua` shows how long the run has gone on that way.
-
-## The editor borders
-
-`jig.ui.editor(ctx)` returns `{ top = segments, bottom = segments }`. The UI fills each border with `─`. Text brings its own spaces.
+`jig.ui.editor(ctx)` returns `{ top = segments, bottom = segments }`. The terminal fills each border with `─` and keeps one cell of `─` at each end. Include leading and trailing spaces in segment text.
 
 ```lua
 local editor = jig.ui.editor
 function jig.ui.editor(ctx)
   local borders = editor(ctx)
-  if ctx.activity then borders.top[1] = " " .. jig.ui.spinner() .. " Busy " end
+  if ctx.activity then
+    borders.top[1] = " " .. jig.ui.spinner() .. " Busy "
+  end
   borders.bottom = { "", " " .. ctx.model .. " " }
   return borders
 end
 ```
 
-`jig.ui.spinner()` is a span that the UI animates. `..` joins it with text. `jig.ui.spinner{ frames = { "◐", "◓", "◑", "◒" }, interval = 0.1 }` shows other frames at another speed.
+`jig.ui.spinner(opts?)` returns an animated span that supports `..` concatenation with strings, spans, and segments. Pass `{ frames = { "◐", "◓", "◑", "◒" }, interval = 0.1 }` to customize frames and speed (`interval` from `0.05` to `60` seconds).
+
+### Widget context and refresh
+
+Both `jig.ui.footer` and `jig.ui.editor` receive `ctx` with:
+
+- `now`: Unix time in seconds (with fraction)
+- `cwd`, `home` (`nil` if unknown), `session` (`nil` if unsaved)
+- `model`: `"provider/name"`, or `""` when no model is usable
+- `thinking`: current level, or `nil` for models without thinking
+- `activity`: `{ text, progress? }` while active, or `nil` when idle
+- `usage`: same structure as `jig.usage()`
+- `actions`: flat list of currently available `{ name, label, key? }` entries (without `trigger`)
+
+Jig re-evaluates footer and editor functions whenever any field of `ctx` other than `now` changes. Do not depend on external mutable state. To refresh on a timer, return `{ expires = unix_seconds }` as a second value. Jig calls the function again at that time, with a minimum delay of 0.1 seconds. See `examples/timer.lua`.
 
 ## Dialogs
+
+Built-in dialogs handle common user prompts:
 
 ```lua
 jig.ui.select({ "small", "large" }, { title = "Size" }, function(_, value)
   if value then jig.notify("picked " .. value) end
 end)
 
-jig.ui.confirm("Delete the build folder?", function(_, yes) end)
+jig.ui.confirm("Delete the build directory?", function(_, yes)
+  if yes then jig.notify("confirmed") end
+end)
 
-jig.ui.ask("Branch name", { value = "fix-" }, function(_, text) end)
+jig.ui.ask("Branch name", { value = "fix-" }, function(_, text)
+  if text then jig.notify("branch " .. text) end
+end)
 ```
 
-Esc cancels a dialog, and the function gets nil (`false` for `confirm`). With no UI, a dialog is cancelled at once.
+- `jig.ui.select(items, opts?, fn?)`: `opts` accepts `{ title?, selected? }`. `opts` may be omitted (`jig.ui.select(items, fn)`). Typing filters items. `fn(ctx, value)` receives the selected item's value, or `nil` on cancel.
+- `jig.ui.confirm(text, fn?)`: starts with `No` selected. `fn(ctx, yes)` receives `true` for yes, or `false` for no or cancel. If `fn` is omitted, selecting `No` returns `"the user said no"`.
+- `jig.ui.ask(prompt, opts?, fn?)`: `opts` accepts `{ value?, placeholder? }`. `opts` may be omitted (`jig.ui.ask(prompt, fn)`). `fn(ctx, text)` receives the entered text, or `nil` on cancel.
 
-A `tool_call` hook can return a dialog. The call waits for the answer, and what the function returns is the hook's answer. A cancelled dialog blocks the call. See [Tools and hooks](tools-and-hooks.md).
+Pressing `esc` or `ctrl+c` cancels a dialog. With no attached UI, dialogs cancel immediately.
 
-## Your own overlay
+A `tool_call` hook may return a dialog handle. The tool call waits for the response, and the callback's return value becomes the hook's result. A cancelled dialog blocks the call. See [Hooks](tools-and-hooks.md#hooks).
+
+## Custom overlays
+
+Build custom dialogs with `jig.ui.open(tree, opts?)`:
 
 ```lua
 local overlay = jig.ui.open(
-  jig.ui.box{ title = "Deploy",
+  jig.ui.box{
+    title = "Deploy",
     jig.ui.column{
-      "Pick a target and a note.",
-      jig.ui.list{ items = { "staging", { label = "production", detail = "careful", value = "prod" } }, filter = true },
+      "Pick a target and enter a note.",
+      jig.ui.list{
+        items = {
+          "staging",
+          { label = "production", detail = "careful", value = "prod" },
+        },
+        filter = true,
+      },
       jig.ui.field{ placeholder = "note" },
     },
   },
   {
-    place = "center",   -- or "top", "bottom"
-    width = "60%",      -- or a number of cells
+    place = "center",
+    width = "60%",
     on = function(_, event)
       if event.kind == "submit" then
-        jig.notify(tostring(event.value))   -- the item's value, or the field's text
+        jig.notify(tostring(event.value))
         event.overlay:close()
       end
     end,
@@ -117,6 +166,32 @@ local overlay = jig.ui.open(
 )
 ```
 
-Widgets: `list` (pick an item; `filter = true` filters as you type), `field` (one line of text), `column`, `row`, `box`. Any other child is text. Tab moves between a list and a field.
+### Widgets
 
-`on` gets `{ kind = "submit" or "cancel", value, widget, overlay }`. Esc sends `cancel` and closes the overlay. `overlay:update(tree)` changes what it shows; `overlay:close()` closes it.
+- `jig.ui.list{ items, filter?, selected? }`: selectable list. Each item is a string or `{ label, detail?, value? }` (`value` defaults to `label`). `filter = true` filters by substring as the user types. `selected` is 1-based.
+- `jig.ui.field{ value?, placeholder? }`: single-line text input.
+- `jig.ui.column{ ... }`: stacks children vertically.
+- `jig.ui.row{ ... }`: places children side by side with equal width.
+- `jig.ui.box{ title?, child }`: draws a border and optional title around exactly one child.
+- Any other child (string, span, or segment) renders as wrapped text.
+
+### Overlay options, events, and methods
+
+Options in `opts`:
+
+- `place`: `"center"` (default), `"top"`, or `"bottom"`.
+- `width`: integer cell count or percentage string (default: `"60%"`).
+- `height`: integer cell count or percentage string (default: fits content).
+- `on(ctx, event)`: receives `{ kind = "submit" | "cancel", overlay, widget?, value? }`.
+
+Keyboard navigation inside overlays:
+
+- `tab` and `shift+tab`: switch focus between lists and fields.
+- Arrow keys, `ctrl+p`, and `ctrl+n`: move within a list.
+- `enter`: submit the active widget.
+- `esc` and `ctrl+c`: send `cancel` and close the overlay.
+
+Overlay handle methods:
+
+- `overlay:update(tree, opts?)`: replaces the widget tree while preserving state of matching widgets in the same positions. Omitting `opts` resets `place`, `width`, and `height` to their defaults.
+- `overlay:close()`: closes the overlay.

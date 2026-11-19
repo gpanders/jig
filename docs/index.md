@@ -1,20 +1,28 @@
-# jig docs
+# Jig documentation
 
-jig is a coding agent for the terminal. You change it with Lua in `~/.config/jig/init.lua`.
+Jig is a coding agent for the terminal. Configure Jig and add extensions in `~/.config/jig/init.lua`.
 
-- [Getting started](getting-started.md): install, the first run, the keys.
-- [Configuration](configuration.md): models, providers, keys for providers, context files, skills, agents, the system prompt.
-- [Tools and hooks](tools-and-hooks.md): add tools for the model, and change what happens in a run.
-- [Keys and actions](keys.md): bind keys, and run actions from Lua.
-- [The UI](ui.md): the footer, the editor borders, and dialogs.
-- [The sandbox](sandbox.md): limit what commands can read and write.
-- [Changing jig with jig](changing-jig.md): how the agent edits your config and checks its work.
+| Page | Covers |
+| --- | --- |
+| [Getting started](getting-started.md) | Installation, command-line options, sessions, default keys, and transcript interactions. |
+| [Configuration](configuration.md) | Models, thinking levels, providers, credentials, MCP servers, compaction, context files, skills, and subagents. |
+| [Tools and hooks](tools-and-hooks.md) | Custom tools, built-in tools, tool replacement, hooks, notices, usage, and JSON helpers. |
+| [Keys and actions](keys.md) | Key bindings, key syntax, UI and core actions, and triggering actions from Lua. |
+| [User interface](ui.md) | Styled text, TUI options, footer, editor borders, dialogs, and custom overlays. |
+| [Sandbox](sandbox.md) | File access rules, environment filtering, network limits, and per-command policies. |
+| [Changing Jig with Jig](changing-jig.md) | Editing and verifying a configuration from a running session. |
 
-The Lua API is in `types/jig.lua`, next to this folder (`share/jig/types/jig.lua`). Each function and field there has a short note. `examples/` holds an `init.lua` and modules that work as they are.
+## Search documentation
 
-Search the docs from a shell:
+Run `jig docs` from a shell to locate or search the installed documentation:
 
 ```sh
-jig docs              # where the docs are
-jig docs jig.bind     # every line that mentions jig.bind
+jig docs
+jig docs jig.bind
 ```
+
+Without arguments, `jig docs` prints the documentation directory. With one or more arguments, it joins them with spaces and prints matching Markdown lines as `path:line: text`. Search ignores case.
+
+## Type declarations and examples
+
+The installed `share/jig/types/` directory contains Lua language server declarations for the core API (`jig.lua`) and TUI options (`tui.lua`). Working configuration and extension modules are in `examples/` in the repository and in the installed documentation directory.

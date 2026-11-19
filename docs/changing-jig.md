@@ -1,43 +1,44 @@
-# Changing jig with jig
+# Changing Jig with Jig
 
-This page is for the agent, when the user asks it to change how jig works.
+Use this procedure to change a Jig configuration from a running session. It applies to both users and agents.
 
-## Where things are
+## Locations
 
-| What | Where |
+| Item | Location |
 | --- | --- |
-| config | `jig.paths.config`, usually `~/.config/jig` |
-| entry point | `init.lua` in the config |
-| modules | `.lua` files beside `init.lua`, loaded with `require` |
-| Lua API | `types/jig.lua`, next to the docs |
-| examples | `examples/`, in the docs |
-| sessions | `jig.paths.sessions` |
+| Configuration directory | `jig.paths.config` (default: `~/.config/jig`) |
+| Entry point | `init.lua` in the configuration directory |
+| Modules | `.lua` files in `$XDG_DATA_HOME/jig/lua` or the configuration directory, loaded with `require` |
+| Lua API declarations | `types/jig.lua` and `types/tui.lua` beside the documentation directory |
+| Examples | `examples/` in the documentation directory |
+| Sessions | `jig.paths.sessions` |
 
-`jig docs <text>` finds where the docs mention something.
+Run `jig docs <text>` to search the installed documentation for an option or function.
 
-## Make a change
+## Procedure
 
-1. Read `init.lua` and the modules it requires before you change them.
-2. Put new code in a module beside `init.lua` and `require` it, so each change stays small and easy to undo.
-3. Check names and fields in `types/jig.lua`. Do not guess them.
-4. Tell the user to press ctrl+shift+r. jig restarts with the new config and keeps the conversation.
+1. Read `init.lua` and any modules it loads before making changes.
+2. Check exact names, fields, and signatures in the [documentation](index.md) or in `types/jig.lua` and `types/tui.lua`. Do not guess field names.
+3. Place new extensions in a module beside `init.lua`. Load the module with `require` to keep each change isolated.
+4. Preserve the existing formatting and comments. Change only what was requested.
+5. Tell the user to press `ctrl+shift+r` when Jig is idle to restart and load the new configuration. A saved session retains the conversation.
 
-## Check a change
+## Verify changes
 
-After the restart, an error in `init.lua` shows as a notice with the file and the line, such as:
+If `init.lua` raises an error on restart, Jig displays a notice with the file name and line number:
 
-```
+```text
 init.lua:7: jig.bind: cannot read the key ctrl+b>c
 ```
 
-What came before that line still works. Fix it and restart again. If `init.lua` breaks jig, the user can start without it:
+Statements executed before the error can still take effect. Fix the error and restart again. If a broken `init.lua` prevents Jig from starting, start without it:
 
 ```sh
 jig --no-init
 ```
 
-## Be careful
+## Security
 
-- Your config runs with the user's rights. Do not add code that sends data elsewhere, deletes files or runs commands the user did not ask for.
-- If the sandbox denies writes to the config, say so and show the user the change instead.
-- Keep the user's style and comments. Change only what they asked for.
+Configuration code runs with the user's privileges outside the sandbox. Do not add code that sends data to external services, deletes files, or runs unrequested commands. Review changes before restarting.
+
+If the sandbox denies writes to `jig.paths.config`, report the denial and show the proposed change to the user instead.

@@ -1,15 +1,15 @@
--- A sandbox to start from. Jig has no sandbox until init.lua sets
--- jig.sandbox. Then it adds only what commands cannot work without: writes
--- to /dev/null, the variables PATH, HOME and TMPDIR, and the locale (LANG
--- and the LC_ variables). Every other rule is here.
+-- Starter sandbox policy. The sandbox is disabled until init.lua sets
+-- jig.sandbox. When enabled, Jig allows writes to /dev/null, denies access
+-- to its credential file (auth.json), and passes PATH, HOME, TMPDIR, LANG,
+-- and the seven POSIX LC_* variables. Add all other rules here.
 
 local writable = { ".", "/tmp", "/private/tmp", "/var/tmp" }
 local tmpdir = os.getenv("TMPDIR")
-if tmpdir then writable[#writable + 1] = tmpdir end
+if tmpdir and tmpdir ~= "" then writable[#writable + 1] = tmpdir end
 
--- The places of jig: code that runs with your rights, the record of your
--- sessions, and the program itself. Leave out jig.paths.config to let the
--- agent help with init.lua, and read what it writes before you restart.
+-- Jig paths: configuration code that runs with user privileges, session
+-- files, and the Jig binary. Omit jig.paths.config to allow the agent to
+-- edit init.lua, and review changes before restarting.
 local closed = { "**/.env", ".git/hooks" }
 for _, place in ipairs({ "config", "sessions", "program" }) do
   if jig.paths[place] then closed[#closed + 1] = jig.paths[place] end
@@ -21,8 +21,8 @@ jig.sandbox = {
   -- also stops a rename of each directory above it.
   write = { allow = writable, deny = closed },
   read = { deny = { "~/.ssh", "~/.aws" } },
-  -- A command gets only these variables, so a key in your environment,
-  -- such as the one jig uses to reach the model, stays out of it.
+  -- Commands receive only these additional variables, keeping provider
+  -- credentials out of shell commands.
   env = {
     allow = {
       "COLORTERM", "COMMAND_MODE", "CPATH", "EDITOR",

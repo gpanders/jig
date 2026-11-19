@@ -1,6 +1,6 @@
-# The sandbox
+# Sandbox
 
-There is no sandbox until you set `jig.sandbox`. Then commands can write only where a rule allows, and they get only the variables you list. On systems other than macOS, only `read`, `write` and `edit` are limited.
+The sandbox is disabled by default (`jig.sandbox = nil`). Assign a table to `jig.sandbox` to enable it. If `jig.sandbox` is set to an invalid non-nil value, Jig reports a notice and activates a sandbox with no user rules.
 
 ```lua
 jig.sandbox = {
@@ -13,21 +13,54 @@ jig.sandbox = {
 }
 ```
 
-- With the sandbox on, reads are allowed and writes are not, unless a rule says otherwise. The credential file of jig is closed to both.
-- A path is absolute, from `~`, or from the working directory. `*` and `?` match inside one part of a path, and `**` matches across parts. A rule also covers everything below the path.
-- When two rules match, the one with the longer path before its first wildcard wins. Of two equal rules, the deny wins.
-- Commands always get `PATH`, `HOME`, `TMPDIR` and the locale. Every other variable needs `env.allow`, so the key jig uses for the model stays out of commands.
-- `network = "none"` cuts commands off from the network.
+## Platform support
 
-When the sandbox denies a command something, the result that the model reads says so, with a hint when a command of `commands` may do it:
+- On macOS, the sandbox restricts `read`, `write`, `edit`, and `bash` commands (file access, environment variables, network access, and per-command rules).
+- On other systems, the sandbox restricts file access for `read`, `write`, and `edit` and filters environment variables (`env.allow`) for `bash`. OS-level command sandboxing, `network`, and `commands` rules do not apply.
 
-```
+## Default rules and path matching
+
+When the sandbox is enabled:
+
+- Reads are allowed by default.
+- Writes are denied by default, except `/dev/null`.
+- Jig's credential file (`auth.json`) is always denied for both reads and writes and cannot be reopened by any rule.
+- On macOS, a write deny also blocks renaming or removing ancestor directories above the denied path.
+
+Path patterns may be absolute, relative to `~` (home directory), or relative to the working directory.
+
+- `*` and `?` match within one path segment.
+- `**` matches across path segments.
+- Every pattern also covers everything below a matched path.
+
+When multiple rules match a path, precedence is:
+
+1. Fixed system rules (such as the credential file) always win.
+2. The rule with the longer resolved absolute path before its first wildcard wins.
+3. On equal prefix length, a per-command rule wins over a base rule.
+4. On equal prefix length and rank, `deny` wins over `allow`.
+
+## Environment and network
+
+Commands always receive `PATH`, `HOME`, `TMPDIR`, `LANG`, and the seven POSIX `LC_*` variables (`LC_ALL`, `LC_COLLATE`, `LC_CTYPE`, `LC_MESSAGES`, `LC_MONETARY`, `LC_NUMERIC`, `LC_TIME`).
+
+Every other variable requires `env.allow`, which supports `*`, `?`, and `**` wildcards. This keeps provider API keys out of shell commands.
+
+`network` defaults to `"open"`. Set `network = "none"` to block network access for commands (macOS). A per-command rule may override `network`.
+
+## Denial notices
+
+When the sandbox blocks a command operation on macOS, Jig appends a note to the tool result. If a static entry in `commands` permits that operation, the note includes a hint:
+
+```text
 [sandbox denied a write to .jj/repo/op_heads by touch; jj may write there]
 ```
 
-Denying writes to `jig.paths.config` stops the agent from changing your `init.lua`. Leave it out if you want the agent to help with your config, and read what it changes before you restart.
+Function entries in `commands` do not produce hints.
 
-## Commands with their own rules
+## Per-command rules
+
+Define rules for specific commands in `commands`:
 
 ```lua
 jig.sandbox = {
@@ -35,18 +68,27 @@ jig.sandbox = {
   commands = {
     jj = { write = { allow = { "~/**/.jj" } }, env = { allow = { "JJ_EDITOR" } } },
     curl = "deny",
-    timeout = { "deny", { reason = "use the timeout of bash" } }, -- the reason goes to the model
+    timeout = { "deny", { reason = "use the timeout of bash" } },
   },
 }
 ```
 
-- A command's rules join the base. When two rules are equally long, the command's wins, so `jj` may write `.jj` while nothing else may. A broad rule of a command, such as `"~"`, never lifts a narrower deny of the base, such as `~/.ssh`.
-- The rules hold for the process, not the command line: in `jj log | tee .jj/x`, `jj` gets its rules and `tee` gets the base.
-- What a command starts gets the command's rules too.
-- A command with its own rules runs through a copy of jig placed first on `PATH`. A call by full path, such as `/usr/bin/curl`, skips it.
-- When the sandbox could write a command's program, the command gets no rules of its own, and jig says so.
+Each entry in `commands` may be:
 
-## Ask, or decide each run
+- A rules table (`read`, `write`, `network`, `env`). Nested `commands` are not allowed.
+- `"deny"` or `{ "deny", { reason = "..." } }` (sends `reason` to the model)
+- `"ask"` or `{ "ask", rules }`
+- A function `function(ctx, run)` that decides each time the command starts
+
+Per-command behavior:
+
+- Command rules merge with the base policy. On equal prefix length, a command rule overrides a base rule (allowing `jj` to write `.jj`). A broader command rule never lifts a narrower base deny (such as `~/.ssh`).
+- Rules apply per process and its children, not per shell command line. In `jj log | tee .jj/x`, `jj` gets its rules and `tee` gets the base rules.
+- Per-command rules apply to commands resolved through `PATH`. Invoking a binary by full path (such as `/usr/bin/curl`) bypasses per-command rules and runs under the base sandbox.
+- If the base sandbox allows writing to a command's executable, Jig reports a notice and gives that command no rules of its own.
+- Once a process enters a command's own sandbox, child commands run directly under that command's sandbox without re-evaluating inner `commands` entries.
+
+## Interactive and dynamic rules
 
 ```lua
 local jj = { write = { allow = { "~/**/.jj" } } }
@@ -56,20 +98,21 @@ jig.sandbox = {
   commands = {
     gh = "ask",
     jj = function(_, run)
-      if run.args[1] == "git" and run.args[2] == "push" then return { "ask", jj } end
+      if run.args[1] == "git" and run.args[2] == "push" then
+        return { "ask", jj }
+      end
       return jj
     end,
   },
 }
 ```
 
-- `"ask"` shows a dialog each time the command starts, and the command waits for the answer. A yes runs it with the base, and `{ "ask", rules }` runs it with the rules. A no, or no UI to ask, denies it.
-- When the command ends first, for example at the timeout of `bash`, the dialog closes.
-- A function gets `run.args` (the arguments after the name) and `run.cwd`, and returns what an entry can be. `nil` means the base. An error denies the command, and you see the error.
-- jig calls the function each time the command starts, also when a script or `xargs` starts it. So it sees the real arguments.
+- `"ask"` opens a confirmation dialog each time the command starts. Confirming runs the command with the base rules, or with `rules` for `{ "ask", rules }`. Declining, or running with no UI attached, denies the command. If the command exits before the user answers (for example, on timeout), the dialog closes.
+- A function receives `ctx` and `run = { args, cwd }` (where `args` are the arguments after the command name). It may return `nil` (use base rules), `"deny"`, `{ "deny", { reason? } }`, `"ask"`, `{ "ask", rules }`, or a rules table. It cannot return another function.
+- If the function raises an error or returns an invalid value, Jig denies the command. Jig also reports the error as a notice and writes it to the command's standard error.
 
-Commands start through a copy of jig that the sandbox cannot write, so a new build of jig takes effect at the next restart.
+## Protecting Jig itself
 
-Allowing writes to `jig.paths.config` or `jig.paths.program` lets the agent change code that runs outside the sandbox the next time jig restarts. Do it when you want jig to change itself, and read the change before you restart.
+Denying writes to `jig.paths.config` prevents the agent from editing `init.lua`. Allowing writes to `jig.paths.config` or `jig.paths.program` lets the agent modify code that runs outside the sandbox on the next restart. Review such changes before restarting.
 
-`examples/sandbox.lua` is a fuller policy to start from.
+See `examples/sandbox.lua` for a starting policy.

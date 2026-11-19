@@ -1,24 +1,35 @@
 # Tools and hooks
 
-Add tools and hooks in `init.lua` and the modules it loads. To change them, restart jig.
+Register tools and hooks in `init.lua` or in modules it loads. `jig.tool` and `jig.on` are available only during initialization. Restart Jig to apply changes.
 
-## A tool
+## Register a tool
 
 ```lua
 jig.tool {
   name = "now",
-  description = "The local date and time.",
+  description = "Return the local date and time.",
   execute = function()
     return os.date("%Y-%m-%dT%H:%M:%S")
   end,
 }
 ```
 
-The model sees `description`. What `execute` returns is what the model reads. To fail, it returns nil and a message, as `io.open` does. An error is a failed result too, with a traceback, for a tool that broke.
+### Tool fields
 
-## Arguments
+| Field | Required | Description |
+| --- | --- | --- |
+| `name` | Yes | Tool name. Reusing an existing name replaces that tool. |
+| `description` | No | Description shown to the model. Default: `""`. |
+| `prompt` | No | List of Markdown lines added as bullets in the system prompt while the tool is registered. |
+| `parameters` | No | JSON Schema object for tool arguments. Default: empty object schema. |
+| `actions` | No | List of `{ name, label }` tables exposed while the tool runs. |
+| `execute` | Yes | Function `execute(ctx, args)` that runs the tool. |
+| `render_call` | No | Function `render_call(ctx, args)` that formats the call in the UI. |
+| `render_result` | No | Function `render_result(ctx, result)` that formats the result in the UI. |
 
-`parameters` is a JSON schema. `execute` gets a context, then the arguments as a table.
+## Arguments, failures, and details
+
+`parameters` defines a JSON Schema object. `execute` receives `ctx` and the decoded `args` table:
 
 ```lua
 jig.tool {
@@ -29,50 +40,19 @@ jig.tool {
     properties = { name = { type = "string" } },
     required = { "name" },
   },
+  prompt = { "Use `greet` only when the user asks for a greeting." },
   execute = function(_, args)
     return "hello, " .. args.name
   end,
 }
 ```
 
-## The context
+`execute` returns up to three values: `text, err, details`.
 
-Every function that jig calls, except `catalog.parse`, gets a context first, then one value with what the call is about, such as the arguments of a tool or the result of a hook. The context has `ctx.now` in Unix seconds, `ctx.cwd` and `ctx.session`, which is nil while init.lua runs. The context of a tool and of its render functions also has `ctx.tools`, and a tool's context has `ctx.activity`. Name it `_` when you do not use it.
-
-## How a call looks
-
-```lua
-render_call = function(_, args) return args.name or "" end,          -- after the tool's name
-render_result = function(_, result) return "greeted", result.text end, -- a summary, then the full text
-```
-
-Both can return a second value, which shows once the call is open:
-
-```lua
-render_call = function(_, args) return "a query", args.sql end,
-```
-
-Each value is a string, a span or a list of spans, styled as in [UI](ui.md). A string summary of `render_result` is muted.
-
-`examples/tools/described_bash.lua` has bash show a description of each command, and the command once open.
-
-The UI shows only the values that they return:
-
-- If the second value is nil, the open call shows no more text. The TUI then shows a long first value of `render_call` in full.
-- If the first value of `render_result` is nil, the call shows no summary.
-- If the first value of `render_call` is nil, the UI hides the call, its result and the calls of the subagent that the call starts. The model, the hooks and the session file still get them.
-
-To show a call that has no `name` argument, return `args.name or ""`, not `args.name`. To hide every call:
-
-```lua
-render_call = function() end,
-```
-
-If a tool has no `render_call`, the UI shows the raw arguments. If a tool has no `render_result`, the open call shows the result text. If the tool replaced a different tool, the UI uses the functions of that tool in their place. If a render function raises an error, jig shows the call as if the tool had no such function, and tells the user.
-
-## Failures and details
-
-`execute` returns the text, the message of a failure, and details: `text`, `nil, message` or `text, nil, details`. The model does not see the details. They can be any value that `jig.json.encode` takes, and `render_result` gets them back through JSON as `result.details`, or nil when there are none.
+- Success: return `text` or `text, nil, details`.
+- Failure: return `nil, message` or `nil, message, details`. Any non-nil second return value marks the call as failed and sends that value as the error text to the model.
+- Uncaught Lua errors also produce a failed result with a traceback and skip `render_result`.
+- `details` is optional data passed through JSON to `render_result` as `result.details`. The model does not see `details`.
 
 ```lua
 execute = function(_, args)
@@ -80,55 +60,92 @@ execute = function(_, args)
   if not rows then return nil, err end
   return format(rows), nil, { count = #rows }
 end,
-render_result = function(_, result) return result.details.count .. " rows", result.text end,
+render_result = function(_, result)
+  if not result.details then return nil, result.text end
+  return result.details.count .. " rows", result.text
+end,
 ```
 
-## Guidelines for the model
+Because a Lua `render_result` also runs when `execute` returns `nil, err`, check `result.details` before indexing it.
 
-`prompt` is a list of guidelines, each a line of Markdown that the system prompt shows as a bullet while the tool exists.
+## Callback context
+
+Callbacks invoked by Jig receive a context table `ctx` as their first argument (except `catalog.parse`, which receives only the JSON document). `run_end`, `jig.ui.footer`, and `jig.ui.editor` receive only `ctx`. Other callbacks receive `ctx` and a second argument. Name unused parameters `_`.
+
+| Field | Available in | Description |
+| --- | --- | --- |
+| `ctx.now` | All callbacks | Current Unix time in seconds (with fraction). |
+| `ctx.cwd` | All callbacks | Working directory of the session. |
+| `ctx.session` | All callbacks | Session ID, or `nil` during `init.lua` or with `--no-session`. |
+| `ctx.tools` | Tool `execute`, `render_call`, `render_result` | Table of tools callable in the current scope. |
+| `ctx.activity(text)` | Tool `execute` | Displays `text` in place of `"Working"` until the run ends (also in terminal status). Does nothing in subagents. Raises an error if called after `execute` returns. |
+
+## Render calls and results
+
+`render_call(ctx, args)` returns `row_text, expanded_text`. `row_text` appears after the tool name. `expanded_text` appears above the result when the call is expanded.
+
+`render_result(ctx, result)` receives `{ text, details }` and returns `summary, expanded_text`. `summary` appears after `row_text`. `expanded_text` appears below it when expanded. A plain string `summary` uses the `muted` role.
+
+Each return value may be `nil`, a string, a number, a span, or a list of spans (see [User interface](ui.md#styled-text)).
 
 ```lua
-prompt = { "Use `greet` only when the user asks you to say hello." },
+render_call = function(_, args)
+  return "query", args.sql
+end,
+render_result = function(_, result)
+  return "ok", result.text
+end,
 ```
 
-## Built-in file tools
+Visibility and fallback rules:
 
-`write` and `edit` replace a file in one step, so a failed write leaves the old file whole. A symlink stays a symlink, and the file keeps its permissions. They refuse a directory, a read-only file and a file with more than one hard link.
+- If `render_call` returns `nil` as its first value, the UI hides the call, its result, and any subagent calls it starts. The model, hooks, and session file still receive them. Return `args.name or ""` (not `args.name`) to keep a call visible when an argument is absent. To hide every call of a tool, set `render_call = function() end`.
+- If the second return value is `nil`, the expanded call shows no extra text. For `render_call`, the TUI then shows a truncated first value in full.
+- If `render_result` returns `nil` as its first value, the call shows no summary.
+- If a tool omits `render_call` or `render_result`, a replacement tool inherits the replaced tool's renderer. Otherwise, the UI shows raw arguments for calls and result text for expanded results.
+- If a render function raises an error, Jig notifies the user and uses the default renderer (raw arguments for `render_call`, result text for `render_result`).
 
-When a file that the model read changes or goes away, the next call result ends with a note that names the file, so that the model reads it again before it edits it. The model's own `write` and `edit` calls, also those through `ctx.tools`, are not changes.
+## Built-in tools
 
-## Run other tools
+Jig registers six built-in tools before `init.lua` runs:
 
-`ctx.tools` has the tools that the call may use, by name, each with `execute`, `render_call` and `render_result`. In a subagent limited to `read`, `ctx.tools.bash` is nil.
+| Tool | Purpose | Actions | `details` fields |
+| --- | --- | --- | --- |
+| `read` | Read text files (default 2000 lines, 50 KiB cap) or images (PNG, JPEG, GIF, WebP up to 5 MiB). | — | Text: `content`, `offset`, `last`, `truncated`. Image: `media_type`, `bytes`. |
+| `write` | Create or atomically replace a file. Creates missing parent directories. | — | `path`, `bytes`. |
+| `edit` | Apply exact, non-overlapping text replacements atomically (up to 64 MiB). | — | `path`, `added`, `removed`, `hunks` (`{ line, old, new }`). |
+| `bash` | Run a command with `bash -c` (merged stdout/stderr, last 2000 lines / 50 KiB, default 120 s timeout). | `bash.stop`, `bash.background` | Foreground: `output`, `code`, `killed` (`"aborted"`, `"stopped"`, `"timed_out"`), `elapsed`. Backgrounded: `job` (and `output` if moved to background mid-run). |
+| `job` | Read incremental output from or stop a background `bash` job. | — | `job`, `running`, `output` (when `action` is `"output"`), `code`, `signal`, `killed`. |
+| `agent` | Run a subagent with a fresh conversation. | — | None. |
 
-`ctx.tools.read.execute(args)` runs `read` and returns what `execute` does: `text, nil, details`, or `nil, message, details` when the tool fails. It does not raise an error, so `assert(ctx.tools.read.execute(args))` raises one when you want that. The call runs through the hooks, and a UI does not show it. It raises an error in a render function.
+### File safety and change tracking
 
-`ctx.tools.read.render_call(args)` and `ctx.tools.read.render_result({ text = text, details = details })` return what `read` shows, as lists of spans that you can extend, with nil for a value that shows nothing. A tool without its own gives the raw arguments, and the text once the call is open.
+`write` and `edit` replace files atomically so a failed write leaves the original file intact. They preserve symlinks and permissions, and reject directories, non-regular files, read-only files, and files with more than one hard link.
 
-A tool that returns what a call of `ctx.tools` returned, as `return ctx.tools.read.execute(args)` does, passes on the images of that result, such as a screenshot that `read` gives.
+Jig tracks text files read with `read` or modified with `write` or `edit` (including through `ctx.tools`). If a tracked file changes or disappears on disk, Jig appends a note to the next tool result. The model then re-reads the file before editing it. Images read with `read` are not tracked.
 
-The details of the built-in tools:
+## Call other tools
 
-| Tool | Details |
-| --- | --- |
-| `read` | `content`, the lines without their numbers, `offset`, `last` and `truncated`. For an image, `media_type` and `bytes`. |
-| `write` | `path` and `bytes`. |
-| `edit` | `path`, `added` and `removed` lines, and `hunks`, each `{ line, old, new }`. |
-| `bash`, `job` | `output`, `code`, `killed` (`"aborted"`, `"stopped"` or `"timed_out"`) and `elapsed` seconds. For a job, `job`, `running` and `signal`. |
+`ctx.tools` maps tool names to `{ execute, render_call, render_result }`. Tools excluded from the current scope (for example, in a restricted subagent) are `nil`.
 
-## Say what the agent does
-
-`ctx.activity("Reading the tests")` shows the text in place of "Working" until the run ends, also in the program status of the terminal. It does nothing in a subagent.
+- `ctx.tools[name].execute(args?)` runs the tool and returns `text, err, details` without raising. Wrap it in `assert(...)` if you want failures to raise. The call runs through hooks and is hidden in the UI. Maximum nesting depth is 16. Calling `execute` from a render function or after the tool call ends raises an error.
+- If a tool returns the unmodified result of its last `ctx.tools` call (such as `return ctx.tools.read.execute(args)`), any images from that result are forwarded.
+- `ctx.tools[name].render_call(args?)` and `ctx.tools[name].render_result({ text = text, details = details })` return the tool's formatted call or result (lists of spans for built-in tools, or the underlying function's return values for Lua tools).
 
 ## Replace a built-in tool
 
-A tool with the name of an earlier one takes its place. Its own name in `ctx.tools` is the old one: `execute` runs it as part of the same call, so the hooks do not run for it again, and the render functions show what it shows. `jig.tools.bash` describes the tool registered as `bash` now, with `name`, `description`, `prompt`, `parameters` and `actions`, or is nil. Each access gives fresh tables, so you can extend the schema and the prompt. Pass `actions` on, so the keys that stop the command or move it to the background still work.
+Registering a tool with an existing name replaces it. Inside the replacement, `ctx.tools[name]` refers to the previous implementation and runs as part of the same call without running hooks again.
+
+`jig.tools[name]` returns fresh copies of `{ name, description, prompt, parameters, actions }` for any registered tool (including `agent` and connected MCP tools), or `nil` if unregistered. `jig.tools` is read-only and cannot be iterated with `pairs`.
+
+Pass `actions` through so existing key bindings (such as `bash.stop` and `bash.background`) continue to work:
 
 ```lua
 local bash = jig.tools.bash
 local parameters = bash.parameters
 parameters.properties.reason = { type = "string", description = "Why the command runs." }
 table.insert(bash.prompt, "Give each bash command a short `reason`.")
+
 jig.tool {
   name = "bash",
   description = bash.description,
@@ -140,61 +157,110 @@ jig.tool {
     return ctx.tools.bash.execute(args)
   end,
   render_call = function(ctx, args)
-    local summary, expanded = ctx.tools.bash.render_call(args)
-    table.insert(summary, { "  " .. (args.reason or ""), { role = "muted" } })
-    return summary, expanded
+    local row, expanded = ctx.tools.bash.render_call(args)
+    if type(row) == "string" then row = { row } end
+    if type(row) == "table" and args.reason and args.reason ~= "" then
+      table.insert(row, { "  " .. args.reason, { role = "muted" } })
+    end
+    return row, expanded
   end,
 }
 ```
 
-Without `render_call`, the new `bash` would show calls as the old one does, and it shows results so.
+See `examples/tools/described_bash.lua` and `examples/tools/strict_bash.lua` for complete examples.
 
 ## Hooks
 
+Register hooks with `jig.on(event, fn)`. Hooks for each event run in registration order.
+
+### `before_request(ctx, prompt)`
+
+Runs before every provider request, including main turns, subagents, and compaction. `prompt` contains `system` and `messages`. Return `{ system = ..., messages = ... }` to modify that single request without changing the saved conversation. Note: returning a new `messages` list omits images from `tool_result` entries for that request.
+
 ```lua
--- Refuse a command before it runs. A string you return is why.
+jig.on("before_request", function(_, prompt)
+  return { system = prompt.system .. "\n\nToday is " .. os.date("%A") .. "." }
+end)
+```
+
+### `tool_call(ctx, call)`
+
+Runs before a tool executes. `call` contains `name` and `args` (check `type(call.args) == "table"` before indexing).
+
+- Return a string to block the call and send that string to the model as a failed result.
+- Return a dialog or overlay handle (from `jig.ui.confirm`, `jig.ui.select`, `jig.ui.ask`, or `jig.ui.open`) to pause the call until the user responds. What the dialog callback returns becomes the hook's result. Cancelling the dialog blocks the call.
+- Return `nil` to allow the call.
+
+```lua
 jig.on("tool_call", function(_, call)
-  local command = call.name == "bash" and call.args and call.args.command
-  if type(command) == "string" and command:find("git push", 1, true) then
+  if call.name ~= "bash" or type(call.args) ~= "table" then return end
+  if type(call.args.command) == "string" and call.args.command:find("git push", 1, true) then
     return "pushing is for the user"
   end
 end)
 
--- Ask before every write.
 jig.on("tool_call", function(_, call)
-  local path = call.name == "write" and call.args and call.args.path
-  if type(path) ~= "string" then return end
-  return jig.ui.confirm("Write " .. path .. "?", function(_, yes)
+  if call.name ~= "write" or type(call.args) ~= "table" then return end
+  if type(call.args.path) ~= "string" then return end
+  return jig.ui.confirm("Write " .. call.args.path .. "?", function(_, yes)
     if not yes then return "the user said no" end
   end)
 end)
+```
 
--- Change a result before the model reads it. result.call is the call.
+### `tool_result(ctx, result)`
+
+Runs after a tool finishes. `result` contains `call`, `text`, and `is_error`. Return a replacement string, `{ text = ..., is_error = ... }`, or `nil` to keep the result unchanged. Replacing `text` resets the result's summary, details, and images. Returning `{ is_error = ... }` alone preserves them.
+
+```lua
 jig.on("tool_result", function(_, result)
   return (result.text:gsub("sk%-%w+", "[key]"))
 end)
+```
 
--- Add to one request without changing the conversation.
-jig.on("before_request", function(_, prompt)
-  return { system = prompt.system .. "\n\nToday is " .. os.date("%A") .. "." }
-end)
+### `run_end(ctx)`
 
--- Run when a prompt ends.
+Runs when a top-level prompt run or manual compaction ends. Does not run for subagents.
+
+```lua
 jig.on("run_end", function()
   jig.notify("done")
 end)
 ```
 
-`ui_attach` changes the options of a UI, as [The UI](ui.md#options) shows.
+### `ui_attach(ctx, ui)`
 
-Hooks run in the order you add them. A hook that fails shows a notice. A failed `tool_call` hook blocks the call, and a failed `tool_result` hook withholds the result. Other hooks that fail change nothing. A dialog that a `tool_call` hook returns blocks the call when the user cancels it.
+Runs when a UI attaches with options. Mutate `ui.options` in place. See [UI options](ui.md#options).
 
-## Show a line to the user
+### Hook errors and interrupts
+
+A hook that raises an error emits a notice:
+
+- A failing `tool_call` hook blocks the call.
+- A failing `tool_result` hook withholds the result.
+- Both omit the Lua error message from the notice.
+- If the user interrupts a run while `tool_result` hooks run, short hooks finish. Long hooks stop and withhold the result.
+- Errors in `before_request`, `run_end`, and `ui_attach` make no change.
+
+## Notices
 
 ```lua
 jig.notify("tests passed")
 jig.notify("tests failed", "error")
 ```
+
+`jig.notify(text, level?)` shows one line to the user. `level` is `"info"` (default) or `"error"`. Any other value raises an error. Notices emitted during `init.lua` are shown once the UI attaches.
+
+## Session usage
+
+`jig.usage()` returns token and cost totals for the current session:
+
+- `input`, `output`, `cache_read`, `cache_write`: integer token counts.
+- `cost`: total cost in USD for models with configured prices.
+- `unpriced`: count of used models without configured prices.
+- `models`: table keyed by `provider/name` (including subagents), each with `input`, `output`, `cache_read`, `cache_write`, and optional `cost`.
+- `cache_hit`: fraction of prompt tokens served from cache (`0` to `1`), or `nil` if no prompt tokens have been sent.
+- `context`: `{ tokens, window }`, or `nil` if unknown.
 
 ## JSON
 
@@ -204,4 +270,8 @@ local value = jig.json.decode('{"a":1}')
 local empty = jig.json.encode(jig.json.array())   -- []
 ```
 
-More in `examples/tools` and `examples/hooks`.
+- `jig.json.encode(value)` encodes Lua values to JSON. Empty tables encode as `{}` unless marked with `jig.json.array(table?)`. Raises an error on non-UTF-8 strings, non-finite numbers, non-string object keys, unsupported types, or nesting deeper than 64.
+- `jig.json.decode(text)` parses JSON. `null` fields in objects are omitted. `null` in arrays or at the top level decodes to `jig.json.null`. Raises an error on invalid JSON or nesting deeper than 64.
+- `jig.json.array(table?)` marks a table as a JSON array (or creates an empty one).
+
+See `examples/tools/` and `examples/hooks/` for complete modules.

@@ -2,7 +2,7 @@
 --
 -- A reason that the hook returns becomes a failed result, so the model reads
 -- why and can ask the user instead. The sandbox limits what a command can
--- touch; a hook like this one limits what the model may try at all.
+-- touch. A hook like this one limits what the model may run.
 
 local refused = {
   { pattern = "git%s+push", why = "pushing is for the user to do; say what to push" },
@@ -11,7 +11,7 @@ local refused = {
 }
 
 jig.on("tool_call", function(_, call)
-  if call.name ~= "bash" or not call.args then return nil end
+  if call.name ~= "bash" or type(call.args) ~= "table" then return nil end
   local command = call.args.command
   if type(command) ~= "string" then return nil end
   for _, rule in ipairs(refused) do
