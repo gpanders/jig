@@ -779,7 +779,7 @@ pub const Host = struct {
             max_output: u32 = (config.Model{ .name = "", .id = "" }).max_output,
             compaction: models.CompactionLimits = .{},
             cost: ?models.Cost = null,
-            images: bool = true,
+            images: bool = false,
         };
         if (c.lua_type(state, table) != c.LUA_TTABLE) lua.raise(state, "{s} must be a table of models by name", .{table_who});
         var list: std.ArrayList(config.Model) = .empty;
@@ -4493,7 +4493,7 @@ test "jig.providers starts with the providers that the core gives, and Lua adds,
                 .chat_completions = .{ .include_usage = true },
                 .responses = .{ .store = true },
                 .models = &.{
-                    .{ .name = "big", .id = "vendor/big", .url = "big/chat", .levels = .{ .high = "high" }, .context_window = 1_048_576, .cost = .{ .input = 0.3, .output = 1.2 }, .images = false },
+                    .{ .name = "big", .id = "vendor/big", .url = "big/chat", .levels = .{ .high = "high" }, .context_window = 1_048_576, .cost = .{ .input = 0.3, .output = 1.2 }, .images = true },
                     .{ .name = "old", .id = "vendor/old", .shape = .anthropic_messages, .responses = .{ .store = false }, .anthropic = .{ .threads = true } },
                 },
             },
@@ -4512,7 +4512,7 @@ test "jig.providers starts with the providers that the core gives, and Lua adds,
         \\assert(big.shape == nil and cloud.models.old.shape == "anthropic_messages")
         \\assert(cloud.credential_header.name == "x-key" and cloud.credential_header.scheme == "Key")
         \\assert(cloud.responses.store == true and cloud.models.old.responses.store == false and big.responses == nil)
-        \\assert(big.images == false and cloud.models.old.images == true)
+        \\assert(big.images == true and cloud.models.old.images == false)
         \\assert(cloud.models.old.anthropic.threads == true and cloud.anthropic == nil)
         \\cloud.anthropic = { threads = true }
         \\big.chat_completions = { include_usage = false }
@@ -4558,7 +4558,8 @@ test "jig.providers starts with the providers that the core gives, and Lua adds,
     try testing.expectEqual(false, cloud_big.chat_completions.include_usage.?);
     try testing.expectEqual(models.Shape.openai_responses, cloud_big.shape);
     try testing.expectEqual(false, cloud_big.responses.store.?);
-    try testing.expect(!cloud_big.images);
+    try testing.expect(cloud_big.images);
+    try testing.expect(!built.models[models.indexOf(built.models, "small").?].images);
     try testing.expectEqual(true, cloud_big.anthropic.threads.?);
     try testing.expectEqual(true, built.models[models.indexOf(built.models, "small").?].responses.store.?);
     try testing.expectEqual(models.Shape.chat_completions, built.models[models.indexOf(built.models, "small").?].shape);

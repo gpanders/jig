@@ -48,7 +48,7 @@ pub const Model = struct {
     /// Came from a catalog.
     remote: bool = false,
     /// Whether the model sees images in tool results.
-    images: bool = true,
+    images: bool = false,
 };
 
 /// A provider as it is given.
@@ -634,6 +634,29 @@ test "the built-in AI Gateway provider names the gateway, takes its id from a va
     try fixture.env.put("CLOUDFLARE_GATEWAY_ID", "mine");
     const named = try fixture.build(.{ .credentials = &builtin_credentials });
     try testing.expectEqualStrings("mine", named.provider("cloudflare-ai-gateway").?.headers[0].value);
+}
+
+test "only models that accept images see them" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&cloudflare);
+    defer fixture.deinit();
+    const built = try fixture.build(.{ .credentials = &builtin_credentials });
+
+    const seeing = [_][]const u8{
+        "deepseek-v4.1-flash", "gemma-4-26b-a4b-it", "llama-4-scout-17b-16e-instruct",
+        "qwen3.8-27b",         "apertus-v1.5-8b",    "inkling-2-small",
+        "claude-opus-5.5",     "claude-sonnet-5.5",  "gpt-6.1-sol",
+    };
+    try testing.expect(built.models.len > seeing.len);
+    for (built.models) |model| {
+        const sees = for (seeing) |name| {
+            if (std.mem.eql(u8, name, model.name)) break true;
+        } else false;
+        testing.expectEqual(sees, model.images) catch |err| {
+            std.debug.print("{s}/{s}\n", .{ model.provider, model.name });
+            return err;
+        };
+    }
 }
 
 test "the providers and their models are in the order of their names, and two providers can have a model with the same name" {

@@ -136,7 +136,7 @@ function jig.notify(text, level) end
 ---@field max_output? integer Maximum output tokens per reply. Default: 16384.
 ---@field compaction? { reserve?: integer, keep_recent?: integer } Wins over `jig.compaction` for this model, field by field.
 ---@field cost? jig.Cost
----@field images? boolean Whether the model sees images, such as a screenshot that `read` gives. The default is true. A model with `images = false` reads a note in their place.
+---@field images? boolean Whether the model sees images, such as a screenshot that `read` gives. The default is false, and such a model reads a note in their place.
 
 ---@alias jig.Shape
 ---| "chat_completions" # The OpenAI chat completions API.

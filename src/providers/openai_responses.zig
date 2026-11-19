@@ -771,10 +771,11 @@ test "the images of a tool result follow its text in the output for a model that
         .{ .assistant = .{ .text = "", .tool_calls = &calls } },
         .{ .tool_result = .{ .call_id = "call_1", .text = "a.png: image/png, 3 bytes", .images = &images } },
     };
-    var blind = test_model;
-    blind.images = false;
+    var seeing = test_model;
+    seeing.images = true;
+    const blind = test_model;
 
-    const seen = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
+    const seen = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &seeing });
     const input = seen.get("input").?.array.items;
     try expectJson(
         "{\"type\":\"function_call_output\",\"call_id\":\"call_1\",\"output\":[{\"type\":\"input_text\",\"text\":\"a.png: image/png, 3 bytes\"}," ++

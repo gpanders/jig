@@ -122,7 +122,7 @@ All model fields are optional.
 | `max_output` | Output limit in tokens. Default: `16384`. |
 | `compaction` | Overrides `reserve`, `keep_recent`, or both for this model. |
 | `cost` | Prices in USD per million tokens: `{ input, output, cache_read, cache_write }`. Omitted fields count as `0`. |
-| `images` | Default: `true`. Set to `false` to send a text placeholder instead of images. |
+| `images` | Default: `false`. Set to `true` for a model that takes images. Otherwise a placeholder is used. |
 
 Use per-model URLs and shapes for a gateway that serves multiple APIs:
 

@@ -557,10 +557,11 @@ test "the images of a tool result follow its text for a model that sees them, an
         .{ .assistant = .{ .text = "", .tool_calls = &calls } },
         .{ .tool_result = .{ .call_id = "call_1", .text = "a.png: image/png, 3 bytes", .images = &images } },
     };
-    var blind = test_model;
-    blind.images = false;
+    var seeing = test_model;
+    seeing.images = true;
+    const blind = test_model;
 
-    const seen = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
+    const seen = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &seeing });
     try expectJson(
         "{\"type\":\"tool_result\",\"tool_use_id\":\"call_1\",\"content\":[{\"type\":\"text\",\"text\":\"a.png: image/png, 3 bytes\"}," ++
             "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBO\"}}],\"cache_control\":{\"type\":\"ephemeral\"}}",

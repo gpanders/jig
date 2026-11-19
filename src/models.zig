@@ -95,7 +95,7 @@ pub const Entry = struct {
     /// Came from a catalog.
     remote: bool = false,
     /// Whether the model sees images in tool results.
-    images: bool = true,
+    images: bool = false,
 
     /// Whether `name` is the full name of the model, `provider/name`.
     pub fn isNamed(self: Entry, name: []const u8) bool {

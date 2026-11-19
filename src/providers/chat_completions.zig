@@ -335,11 +335,12 @@ test "the images of tool results follow the last of them in a user message, and 
         .{ .tool_result = .{ .call_id = "call_1", .text = "a.png: image/png, 3 bytes", .images = &images } },
         .{ .tool_result = .{ .call_id = "call_2", .text = "b.txt" } },
     };
-    var blind = test_model;
-    blind.images = false;
+    var seeing = test_model;
+    seeing.images = true;
+    const blind = test_model;
 
     var body: std.Io.Writer.Allocating = .init(arena);
-    try writeBody(&body.writer, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
+    try writeBody(&body.writer, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &seeing });
     const sent = (try std.json.parseFromSliceLeaky(std.json.Value, arena, body.written(), .{})).object.get("messages").?.array.items;
     try testing.expectEqual(@as(usize, 6), sent.len);
     try http.expectJson("{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"a.png: image/png, 3 bytes\"}", sent[3]);
