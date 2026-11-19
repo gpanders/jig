@@ -8,6 +8,7 @@ const vxfw = vaxis.vxfw;
 
 const transcripts = @import("../transcript.zig");
 const view_tool = @import("tool.zig");
+const view_text = @import("text.zig");
 const view_markdown = @import("markdown.zig");
 const markdown = @import("../markdown.zig");
 const Theme = @import("theme.zig").Theme;
@@ -330,7 +331,7 @@ fn contentWidget(
                 .{ .text = "  " },
                 .{ .text = event.text, .style = theme.role(.muted) },
             });
-            return try view_tool.text(arena, segments, .{}, true);
+            return try view_text.text(arena, segments, .{}, true);
         },
     }
 }
@@ -340,7 +341,7 @@ fn markWidget(
     style: vaxis.Style,
     child: vxfw.Widget,
 ) std.mem.Allocator.Error!vxfw.Widget {
-    const marked = try arena.create(view_tool.Prefixed);
+    const marked = try arena.create(view_text.Prefixed);
     marked.* = .{ .prefix = "\u{25cf} ", .repeat = false, .style = style, .child = child };
     return marked.widget();
 }
@@ -372,7 +373,7 @@ fn textWidget(
     softwrap: bool,
 ) std.mem.Allocator.Error!vxfw.Widget {
     const segments = try arena.dupe(vaxis.Segment, &.{.{ .text = text, .style = style }});
-    return view_tool.text(arena, segments, style, softwrap);
+    return view_text.text(arena, segments, style, softwrap);
 }
 
 fn context(arena: std.mem.Allocator, width: u16) vxfw.DrawContext {

@@ -10,7 +10,7 @@ const editors = @import("../editor.zig");
 const overlays = @import("../../ui/overlay.zig");
 const protocol = @import("../../protocol.zig");
 const Theme = @import("theme.zig").Theme;
-const styleOf = @import("tool.zig").styleOf;
+const styleOf = @import("text.zig").styleOf;
 
 const Allocator = std.mem.Allocator;
 const Node = overlays.Node;

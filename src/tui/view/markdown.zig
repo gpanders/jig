@@ -10,7 +10,7 @@ const markdown = @import("../markdown.zig");
 const Block = markdown.Block;
 const Inline = markdown.Inline;
 const Theme = @import("theme.zig").Theme;
-const view_tool = @import("tool.zig");
+const view_text = @import("text.zig");
 const merge = @import("theme.zig").merge;
 
 const testing = std.testing;
@@ -43,13 +43,13 @@ fn column(arena: Allocator, blocks: []const Block, ctx: Context, spaced: bool) A
         if (spaced and index > 0) try children.append(arena, try blank(arena));
         try children.append(arena, try blockWidget(arena, block, ctx));
     }
-    const out = try arena.create(view_tool.Column);
+    const out = try arena.create(view_text.Column);
     out.* = .{ .children = children.items };
     return out.widget();
 }
 
 fn blank(arena: Allocator) Allocator.Error!vxfw.Widget {
-    return view_tool.text(arena, &.{.{ .text = " " }}, .{}, false);
+    return view_text.text(arena, &.{.{ .text = " " }}, .{}, false);
 }
 
 fn blockWidget(arena: Allocator, block: Block, ctx: Context) Allocator.Error!vxfw.Widget {
@@ -62,17 +62,17 @@ fn blockWidget(arena: Allocator, block: Block, ctx: Context) Allocator.Error!vxf
         },
         .code => |code| {
             const text = std.mem.trimEnd(u8, code.text, "\n");
-            const body = try view_tool.text(arena, try arena.dupe(vaxis.Segment, &.{.{ .text = if (text.len == 0) " " else text, .style = merge(ctx.base, theme.code_block) }}), .{}, true);
+            const body = try view_text.text(arena, try arena.dupe(vaxis.Segment, &.{.{ .text = if (text.len == 0) " " else text, .style = merge(ctx.base, theme.code_block) }}), .{}, true);
             const indented = try arena.create(vxfw.Padding);
             indented.* = .{ .child = body, .padding = .{ .left = 2 } };
             if (code.info.len == 0) return indented.widget();
-            const label = try view_tool.text(arena, try arena.dupe(vaxis.Segment, &.{.{ .text = code.info, .style = theme.decoration }}), .{}, false);
-            const both = try arena.create(view_tool.Column);
+            const label = try view_text.text(arena, try arena.dupe(vaxis.Segment, &.{.{ .text = code.info, .style = theme.decoration }}), .{}, false);
+            const both = try arena.create(view_text.Column);
             both.* = .{ .children = try arena.dupe(vxfw.Widget, &.{ label, indented.widget() }) };
             return both.widget();
         },
         .quote => |inner| {
-            const gutter = try arena.create(view_tool.Prefixed);
+            const gutter = try arena.create(view_text.Prefixed);
             gutter.* = .{ .prefix = "\u{2502} ", .style = theme.decoration, .child = try column(arena, inner, ctx, true) };
             return gutter.widget();
         },
@@ -90,11 +90,11 @@ fn blockWidget(arena: Allocator, block: Block, ctx: Context) Allocator.Error!vxf
                 else
                     bullets[ctx.depth % bullets.len];
                 const content = if (item.len == 0) try blank(arena) else try column(arena, item, inner, !list.tight);
-                const prefixed = try arena.create(view_tool.Prefixed);
+                const prefixed = try arena.create(view_text.Prefixed);
                 prefixed.* = .{ .prefix = marker, .repeat = false, .style = theme.decoration, .child = content };
                 try items.append(arena, prefixed.widget());
             }
-            const out = try arena.create(view_tool.Column);
+            const out = try arena.create(view_text.Column);
             out.* = .{ .children = items.items };
             return out.widget();
         },
@@ -115,7 +115,7 @@ fn inlineText(arena: Allocator, content: []const Inline, style: vaxis.Style, ctx
     var segments: std.ArrayList(vaxis.Segment) = .empty;
     try appendInlines(arena, &segments, content, style, .{}, ctx);
     if (segments.items.len == 0) try segments.append(arena, .{ .text = " " });
-    return view_tool.text(arena, segments.items, .{}, true);
+    return view_text.text(arena, segments.items, .{}, true);
 }
 
 /// The segments of `content` in `style`.
@@ -242,7 +242,7 @@ const Table = struct {
             }
             if (segments.items.len > 0) _ = segments.pop();
         }
-        return (try view_tool.text(arena, segments.items, .{}, total > width)).draw(ctx);
+        return (try view_text.text(arena, segments.items, .{}, total > width)).draw(ctx);
     }
 };
 

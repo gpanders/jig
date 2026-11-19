@@ -8,7 +8,7 @@ const vxfw = vaxis.vxfw;
 
 const Block = @import("../../ui/content.zig").Block;
 const Theme = @import("theme.zig").Theme;
-const styleOf = @import("tool.zig").styleOf;
+const styleOf = @import("text.zig").styleOf;
 const merge = @import("theme.zig").merge;
 
 /// The least room between two segments.
