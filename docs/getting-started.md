@@ -15,7 +15,7 @@ Give a provider its key. jig starts with the first model it can use, or with the
 ```sh
 export CLOUDFLARE_ACCOUNT_ID=...
 jig auth login workers-ai     # asks for the key, keeps it in a file only you can read
-jig --model workers-ai/kimi-k2.6
+jig --model workers-ai/deepseek-v4.1-flash
 ```
 
 A provider also takes its key from a variable; see [Providers](configuration.md#providers). To set the model in `init.lua`, or to add a provider, see [Configuration](configuration.md).

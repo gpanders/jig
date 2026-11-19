@@ -486,14 +486,14 @@ test "the built jig starts when the provider of its model has no key, says why, 
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--embed", "--no-session", "--no-init", "--model", "workers-ai/kimi-k2.6" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
+    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--embed", "--no-session", "--no-init", "--model", "workers-ai/deepseek-v4.1-flash" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
     defer child.stop();
     const core = child.sink();
 
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
     try messages.waitFor(.notice, 2);
     try testing.expectEqualStrings("", messages.events.items[0].response.outcome.result.attach.model);
-    try testing.expectEqualStrings("the model workers-ai/kimi-k2.6 cannot be used: the provider workers-ai is not available: CLOUDFLARE_API_TOKEN is not set; set it or run `jig auth login workers-ai`", messages.events.items[1].notice.text);
+    try testing.expectEqualStrings("the model workers-ai/deepseek-v4.1-flash cannot be used: the provider workers-ai is not available: CLOUDFLARE_API_TOKEN is not set; set it or run `jig auth login workers-ai`", messages.events.items[1].notice.text);
     try testing.expectEqualStrings("no model can be used; give a provider its key, or add a provider in init.lua", messages.events.items[2].notice.text);
     try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
     try messages.waitFor(.response, 2);

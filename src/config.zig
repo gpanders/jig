@@ -83,7 +83,19 @@ pub const Catalog = struct {
 };
 
 /// The providers and models that jig has without an `init.lua`.
-pub const builtin_providers: []const ProviderEntry = @import("providers.zon");
+pub const builtin_providers: []const ProviderEntry = blk: {
+    const listed: []const ProviderEntry = @import("providers.zon");
+    var all = listed[0..listed.len].*;
+    // The gateway serves every Workers AI model too.
+    const workers_ai = for (listed) |entry| {
+        if (std.mem.eql(u8, entry.name, "workers-ai")) break entry;
+    } else unreachable;
+    for (&all) |*entry| {
+        if (std.mem.eql(u8, entry.name, "cloudflare-ai-gateway")) entry.models = workers_ai.models ++ entry.models;
+    }
+    const built = all;
+    break :blk &built;
+};
 
 /// The credential of a provider, or why it has none.
 pub const Credential = struct {
@@ -546,12 +558,14 @@ test "the built-in config gives the Workers AI models and their provider, and no
     try testing.expectEqual(null, deepseek.levels.get(.medium));
     try testing.expectEqualStrings("max", deepseek.levels.get(.max).?);
 
-    const kimi = built.models[models.indexOf(built.models, "workers-ai/kimi-k2.6").?];
-    try testing.expectEqualStrings("@cf/moonshotai/kimi-k2.6", kimi.id);
-    try testing.expectEqual(262_144, kimi.context_window);
-    try testing.expectEqual(models.Cost{ .input = 0.95, .output = 4.00, .cache_read = 0.16 }, kimi.cost.?);
-    try testing.expectEqual(null, kimi.levels.get(.low));
-    try testing.expectEqualStrings("high", kimi.levels.get(.high).?);
+    try testing.expect(deepseek.images);
+
+    const qwen = built.models[models.indexOf(built.models, "workers-ai/qwen3.8-27b").?];
+    try testing.expectEqualStrings("@cf/qwen/qwen3.8-27b", qwen.id);
+    try testing.expectEqual(262_144, qwen.context_window);
+    try testing.expectEqual(models.Cost{ .input = 0.45, .output = 3.2, .cache_read = 0.05 }, qwen.cost.?);
+    try testing.expectEqual(null, qwen.levels.get(.high));
+    try testing.expectEqualStrings("xhigh", qwen.levels.get(.max).?);
 
     const oss = built.models[models.indexOf(built.models, "workers-ai/gpt-oss-120b").?];
     try testing.expectEqualStrings("@cf/openai/gpt-oss-120b", oss.id);
@@ -559,6 +573,7 @@ test "the built-in config gives the Workers AI models and their provider, and no
     try testing.expectEqual(models.Cost{ .input = 0.35, .output = 0.75, .cache_read = 0.35 }, oss.cost.?);
     try testing.expectEqual(null, oss.levels.get(.off));
     try testing.expectEqualStrings("medium", oss.levels.get(.medium).?);
+    try testing.expect(!oss.images);
 
     try testing.expectEqual(models.Shape.chat_completions, oss.shape);
     const provider = built.provider("workers-ai").?;
@@ -585,12 +600,12 @@ test "the built-in AI Gateway provider names the gateway, takes its id from a va
     try testing.expectEqualStrings("default", gateway.headers[0].value);
 
     // The same models as Workers AI, so a bare name needs its provider.
-    const kimi = built.models[models.indexOf(built.models, "cloudflare-ai-gateway/kimi-k2.6").?];
-    try testing.expectEqualStrings("@cf/moonshotai/kimi-k2.6", kimi.id);
-    try testing.expectEqualStrings("", kimi.url);
-    try testing.expectEqualStrings("high", kimi.levels.get(.high).?);
-    try testing.expectEqual(models.Cost{ .input = 0.95, .output = 4.00, .cache_read = 0.16 }, kimi.cost.?);
-    try testing.expectEqual(null, models.indexOf(built.models, "kimi-k2.6"));
+    const qwen = built.models[models.indexOf(built.models, "cloudflare-ai-gateway/qwen3.8-27b").?];
+    try testing.expectEqualStrings("@cf/qwen/qwen3.8-27b", qwen.id);
+    try testing.expectEqualStrings("", qwen.url);
+    try testing.expectEqualStrings("xhigh", qwen.levels.get(.max).?);
+    try testing.expectEqual(models.Cost{ .input = 0.45, .output = 3.2, .cache_read = 0.05 }, qwen.cost.?);
+    try testing.expectEqual(null, models.indexOf(built.models, "qwen3.8-27b"));
     for ([_][]const u8{ "deepseek-v4.1-flash", "gpt-oss-120b" }) |name| {
         try testing.expectEqual(2, models.count(built.models, name));
     }
@@ -605,7 +620,7 @@ test "the built-in AI Gateway provider names the gateway, takes its id from a va
     try testing.expectEqualStrings("max", opus.levels.get(.max).?);
     // Adaptive thinking at high effort needs room.
     try testing.expectEqual(64_000, opus.max_output);
-    try testing.expectEqual(models.Shape.chat_completions, kimi.shape);
+    try testing.expectEqual(models.Shape.chat_completions, qwen.shape);
     const sol = built.models[models.indexOf(built.models, "gpt-6.1-sol").?];
     try testing.expectEqualStrings("openai/gpt-6.1-sol", sol.id);
     try testing.expectEqualStrings("high", sol.levels.get(.high).?);
@@ -687,7 +702,7 @@ test "a variable that is not set and a credential with a problem make their prov
     try testing.expectEqualStrings("the provider cloudflare-ai-gateway is not available: its auth command failed", built.notices[0]);
     try testing.expectEqualStrings("the provider far is not available: FAR_HOST is not set", built.notices[1]);
     // The models stay known.
-    try testing.expect(models.indexOf(built.models, "workers-ai/kimi-k2.6") != null);
+    try testing.expect(models.indexOf(built.models, "workers-ai/deepseek-v4.1-flash") != null);
     try testing.expect(models.indexOf(built.models, "far/big") != null);
 }
 

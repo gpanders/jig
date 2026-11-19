@@ -1423,7 +1423,7 @@ test "fake is a model only when a session starts with it, and it needs no variab
     try loaded.init(&.{}, .{});
     defer loaded.deinit();
     try testing.expectEqualStrings("fake", (try loaded.start("fake")).id);
-    try testing.expectEqual(null, models.indexOf(try entriesFor(loaded.arena_state.allocator(), &loaded.config, "kimi-k2.6"), "fake"));
+    try testing.expectEqual(null, models.indexOf(try entriesFor(loaded.arena_state.allocator(), &loaded.config, "deepseek-v4.1-flash"), "fake"));
 }
 
 test "an unknown model gives a notice that lists the known ones, and the first model that can be used starts" {
@@ -1468,17 +1468,17 @@ test "a model of a provider that lacks a variable or a key gives a notice that s
     var loaded: Loaded = undefined;
     try loaded.init(&.{.{ "CLOUDFLARE_API_TOKEN", "t" }}, .{});
     defer loaded.deinit();
-    const unset = try loaded.start("workers-ai/kimi-k2.6");
-    try testing.expectEqualStrings("the model workers-ai/kimi-k2.6 cannot be used: the provider workers-ai is not available: CLOUDFLARE_ACCOUNT_ID is not set", unset.notice);
+    const unset = try loaded.start("workers-ai/deepseek-v4.1-flash");
+    try testing.expectEqualStrings("the model workers-ai/deepseek-v4.1-flash cannot be used: the provider workers-ai is not available: CLOUDFLARE_ACCOUNT_ID is not set", unset.notice);
     try testing.expectEqualStrings("", unset.id);
 
     const arena = loaded.arena_state.allocator();
     loaded.config = try config.build(arena, .{ .credentials = &.{.{ .provider = "workers-ai", .problem = "CLOUDFLARE_API_TOKEN is not set", .missing = true }} }, &loaded.env);
-    try testing.expectEqualStrings("the model workers-ai/kimi-k2.6 cannot be used: the provider workers-ai is not available: CLOUDFLARE_API_TOKEN is not set", (try loaded.start("workers-ai/kimi-k2.6")).notice);
+    try testing.expectEqualStrings("the model workers-ai/deepseek-v4.1-flash cannot be used: the provider workers-ai is not available: CLOUDFLARE_API_TOKEN is not set", (try loaded.start("workers-ai/deepseek-v4.1-flash")).notice);
 
     try loaded.env.put("CLOUDFLARE_ACCOUNT_ID", "1");
     loaded.config = try config.build(arena, .{}, &loaded.env);
-    try testing.expectEqualStrings("@cf/moonshotai/kimi-k2.6", (try loaded.start("workers-ai/kimi-k2.6")).id);
+    try testing.expectEqualStrings("@cf/deepseek-ai/deepseek-v4.1-flash-1017", (try loaded.start("workers-ai/deepseek-v4.1-flash")).id);
 }
 
 test "a model of a catalog that has not come yet stands in for itself, by its full name or by its name when one catalog waits" {
