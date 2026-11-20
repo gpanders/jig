@@ -58,3 +58,5 @@ scripts/profile.py callers jig.trace Transcript.places
 ```
 
 A build with `-Dtrace` also emits signposts: a span for each frame, request, tool call and Lua call, as `trace.begin` marks them in the source. The same recording holds them, and `scripts/profile.py spans jig.trace` gives the count and the durations of each span. Add a span with `trace.begin` where a sample cannot tell the cost, such as a wait or one slow frame. A build without `-Dtrace` has no trace code.
+
+To compare two builds, run each on the same workload and compare the total samples. The clock of the CPU changes with its load, so a faster build can make the spans of code that it did not change take longer.
