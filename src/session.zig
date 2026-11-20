@@ -512,6 +512,19 @@ const Calls = struct {
 };
 
 /// Writes the records of one session file. Only one task uses it.
+/// The longest name that `safeName` gives.
+pub const max_safe_name = 128;
+
+/// `call_id` as a file name: its first `max_safe_name` bytes, where each
+/// byte that is not a letter, a digit, `-` or `_` becomes `_`.
+pub fn safeName(buffer: *[max_safe_name]u8, call_id: []const u8) []const u8 {
+    const kept = call_id[0..@min(call_id.len, buffer.len)];
+    for (kept, buffer[0..kept.len]) |byte, *out| {
+        out.* = if (std.ascii.isAlphanumeric(byte) or byte == '-' or byte == '_') byte else '_';
+    }
+    return buffer[0..kept.len];
+}
+
 pub const Journal = struct {
     io: Io,
     file: Io.File,
@@ -539,15 +552,14 @@ pub const Journal = struct {
     pub fn createAgent(self: *Journal, io: Io, dir: Io.Dir, session_id: []const u8, call_id: []const u8, cwd: []const u8) !void {
         var name_buffer: [id_len + extension.len]u8 = undefined;
         const session = (try fileName(&name_buffer, session_id))[0..id_len];
-        var path_buffer: [id_len + "/agents/".len + 128 + extension.len]u8 = undefined;
+        var path_buffer: [id_len + "/agents/".len + max_safe_name + extension.len]u8 = undefined;
         var path: std.ArrayList(u8) = .initBuffer(&path_buffer);
         path.appendSliceAssumeCapacity(session);
         path.appendSliceAssumeCapacity("/agents");
         try dir.createDirPath(io, path.items);
         path.appendAssumeCapacity('/');
-        for (call_id[0..@min(call_id.len, 128)]) |byte| {
-            path.appendAssumeCapacity(if (std.ascii.isAlphanumeric(byte) or byte == '-' or byte == '_') byte else '_');
-        }
+        var safe_buffer: [max_safe_name]u8 = undefined;
+        path.appendSliceAssumeCapacity(safeName(&safe_buffer, call_id));
         path.appendSliceAssumeCapacity(extension);
         const file = try dir.createFile(io, path.items, .{ .exclusive = true, .read = true, .permissions = private_file });
         errdefer file.close(io);
