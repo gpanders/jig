@@ -17,6 +17,7 @@ pub const definition = .{
         "Bash commands are killed when their timeout expires (default: 120 seconds).",
         "Filter bash command output with tools like grep, head, tail, or sed to only keep relevant output in context.",
         "Run long bash commands with `background=true`, and check on them with job. An event arrives when a job ends.",
+        "Commands get the session id, the model and the thinking level in `JIG_SESSION_ID`, `JIG_MODEL` and `JIG_THINKING`.",
     },
     .Args = Args,
     .execute = execute,
@@ -260,6 +261,31 @@ fn findBash(io: std.Io, arena: std.mem.Allocator, path_env: []const u8) ![:0]con
     return error.BashNotFound;
 }
 
+/// The environment of a command: the one of the call, with the metadata of
+/// the call in place of what it inherited. A command with rules of its own
+/// tags its denials with `call`.
+fn environOf(ctx: tools.Context, arena: std.mem.Allocator, call: ?u64) ![*:null]const ?[*:0]const u8 {
+    const names = [_][]const u8{ "JIG_SESSION_ID", "JIG_MODEL", "JIG_THINKING" };
+    const values = [_]?[]const u8{ ctx.metadata.session, ctx.metadata.model, ctx.metadata.thinking };
+    const given = ctx.environ.block.slice;
+    var out: std.ArrayList(?[*:0]const u8) = try .initCapacity(arena, given.len + names.len + 1);
+    next: for (given) |entry| {
+        const text = std.mem.span(entry.?);
+        for (names) |name| {
+            if (std.mem.startsWith(u8, text, name) and std.mem.startsWith(u8, text[name.len..], "=")) continue :next;
+        }
+        out.appendAssumeCapacity(entry);
+    }
+    for (names, values) |name, value| {
+        const shown = value orelse continue;
+        out.appendAssumeCapacity(try std.fmt.allocPrintSentinel(arena, "{s}={s}", .{ name, shown }, 0));
+    }
+    if (call) |id| {
+        out.appendAssumeCapacity(try std.fmt.allocPrintSentinel(arena, "{s}={d}", .{ sandbox.call_variable, id }, 0));
+    }
+    return (try out.toOwnedSliceSentinel(arena, null)).ptr;
+}
+
 /// Starts `bash -c command` as the leader of a new session, so it has no
 /// controlling terminal and its pid is its process group id.
 // std.process.spawn has no setsid option; replace this with std once it does.
@@ -277,19 +303,13 @@ fn spawnSession(ctx: tools.Context, arena: std.mem.Allocator, command: []const u
         argv_buffer[0..3].* = .{ "bash", "-c", script };
     }
     const argv = &argv_buffer;
-    var envp = ctx.environ.block.slice.ptr;
+    const envp = try environOf(ctx, arena, if (launcher != null) call else null);
     var profile_text: []const u8 = "";
     if (launcher != null) {
         var tag_buffer: [denials.max_tag]u8 = undefined;
         const limits = ctx.sandbox.?;
         const pid = if (limits.watch) |watch| watch.pid else std.c.getpid();
         profile_text = try sandbox.tagged(arena, limits.profile, denials.tag(&tag_buffer, pid, call));
-        // A command with rules of its own tags its denials with the same call.
-        const given = ctx.environ.block.slice;
-        const with_call = try arena.allocSentinel(?[*:0]const u8, given.len + 1, null);
-        @memcpy(with_call[0..given.len], given);
-        with_call[given.len] = try std.fmt.allocPrintSentinel(arena, "{s}={d}", .{ sandbox.call_variable, call }, 0);
-        envp = with_call.ptr;
     }
     var dir = std.Io.Dir.cwd().openDir(ctx.io, cwd, .{}) catch |err| return tools.pathError(ctx, arena, cwd, err);
     defer dir.close(ctx.io);
@@ -806,6 +826,23 @@ fn expectStatus(text: []const u8, prefix: []const u8) !f64 {
     try std.testing.expect(std.mem.startsWith(u8, last, prefix));
     try std.testing.expect(std.mem.endsWith(u8, last, "s]"));
     return std.fmt.parseFloat(f64, last[prefix.len .. last.len - 2]);
+}
+
+test "a command gets the session, the model and the thinking level of its call" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    var environ: std.process.Environ.Map = .init(testing.allocator);
+    defer environ.deinit();
+    try environ.put("PATH", "/usr/bin:/bin");
+    try environ.put("JIG_SESSION_ID", "outer");
+    dir.environ = .{ .block = try environ.createPosixBlock(dir.arena(), .{}) };
+    const shown = "printf '%s|%s|%s' \"${JIG_SESSION_ID-none}\" \"${JIG_MODEL-none}\" \"${JIG_THINKING-none}\"";
+
+    dir.metadata = .{ .session = "s-1", .model = "fake/wide", .thinking = "high" };
+    try testing.expectStringStartsWith(bash(&dir, shown, 10).text, "s-1|fake/wide|high\n");
+
+    dir.metadata = .{ .model = "fake/plain" };
+    try testing.expectStringStartsWith(bash(&dir, shown, 10).text, "none|fake/plain|none\n");
 }
 
 /// Joins the output that a call shows while it runs.

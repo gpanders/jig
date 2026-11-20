@@ -43,7 +43,7 @@ When multiple rules match a path, precedence is:
 
 ## Environment and network
 
-Commands always receive `PATH`, `HOME`, `TMPDIR`, `LANG`, and the seven POSIX `LC_*` variables (`LC_ALL`, `LC_COLLATE`, `LC_CTYPE`, `LC_MESSAGES`, `LC_MONETARY`, `LC_NUMERIC`, `LC_TIME`).
+Commands always receive `PATH`, `HOME`, `TMPDIR`, `LANG`, and the seven POSIX `LC_*` variables (`LC_ALL`, `LC_COLLATE`, `LC_CTYPE`, `LC_MESSAGES`, `LC_MONETARY`, `LC_NUMERIC`, `LC_TIME`). They also receive `JIG_SESSION_ID`, `JIG_MODEL` and `JIG_THINKING` from jig.
 
 Every other variable requires `env.allow`, which supports `*`, `?`, and `**` wildcards. This keeps provider API keys out of shell commands.
 

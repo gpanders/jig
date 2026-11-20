@@ -63,6 +63,17 @@ pub const Context = struct {
     output: ?Output = null,
     /// Where a call can keep all of a long output. Null when it cannot.
     spill: ?Spill = null,
+    /// What the commands of the call learn of the agent that runs it.
+    metadata: Metadata = .{},
+
+    pub const Metadata = struct {
+        /// The id of the session. Null when the session is not recorded.
+        session: ?[]const u8 = null,
+        /// The model of the call, as `provider/name`.
+        model: ?[]const u8 = null,
+        /// The thinking level of the call. Null for a model that does not reason.
+        thinking: ?[]const u8 = null,
+    };
 
     pub const Spill = struct {
         /// The directory that holds `sub_path`.
@@ -515,6 +526,8 @@ pub const TestDir = struct {
     output: ?Output = null,
     spill: ?Context.Spill = null,
     call_id: []const u8 = "",
+    metadata: Context.Metadata = .{},
+    environ: std.process.Environ = .empty,
 
     const io = std.testing.io;
 
@@ -572,7 +585,7 @@ pub const TestDir = struct {
     }
 
     pub fn context(self: *TestDir) Context {
-        return .{ .io = io, .environ = .empty, .abort = &self.abort, .sandbox = self.sandbox, .actions = self.actions, .jobs = self.jobs, .output = self.output, .spill = self.spill, .call_id = self.call_id };
+        return .{ .io = io, .environ = self.environ, .abort = &self.abort, .sandbox = self.sandbox, .actions = self.actions, .jobs = self.jobs, .output = self.output, .spill = self.spill, .call_id = self.call_id, .metadata = self.metadata };
     }
 };
 

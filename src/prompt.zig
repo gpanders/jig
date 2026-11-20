@@ -157,6 +157,7 @@ test "the built-in tools have their guidelines, one bullet each" {
         \\- Bash commands are killed when their timeout expires (default: 120 seconds).
         \\- Filter bash command output with tools like grep, head, tail, or sed to only keep relevant output in context.
         \\- Run long bash commands with `background=true`, and check on them with job. An event arrives when a job ends.
+        \\- Commands get the session id, the model and the thinking level in `JIG_SESSION_ID`, `JIG_MODEL` and `JIG_THINKING`.
         \\
         \\## job
         \\

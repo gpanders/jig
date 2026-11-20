@@ -1541,7 +1541,13 @@ const Run = struct {
 
     fn context(self: *Run, call_id: []const u8, queue: ?*tools.Actions) tools.Context {
         const agent = self.agent;
-        return .{ .io = agent.io, .environ = agent.environ, .abort = &agent.abort, .notify = agent.notifier(), .activity = if (self.parent == null) agent.activitySetter() else null, .sandbox = agent.sandbox, .actions = queue, .jobs = agent.jobs, .call_id = call_id, .hidden = self.hides(call_id), .tools = .{ .registry = agent.registry, .ctx = self, .allows = allows }, .known = &self.known, .output = if (self.hides(call_id)) null else agent.outputSender(), .spill = agent.spill };
+        const now = self.chosen();
+        const metadata: tools.Context.Metadata = .{
+            .session = if (agent.session_id.len > 0) agent.session_id else null,
+            .model = now.name,
+            .thinking = if (models.reasons(now.entry)) @tagName(now.selection.level) else null,
+        };
+        return .{ .io = agent.io, .environ = agent.environ, .abort = &agent.abort, .notify = agent.notifier(), .activity = if (self.parent == null) agent.activitySetter() else null, .sandbox = agent.sandbox, .actions = queue, .jobs = agent.jobs, .call_id = call_id, .hidden = self.hides(call_id), .tools = .{ .registry = agent.registry, .ctx = self, .allows = allows }, .known = &self.known, .output = if (self.hides(call_id)) null else agent.outputSender(), .spill = agent.spill, .metadata = metadata };
     }
 
     fn allows(ctx: ?*const anyopaque, name: []const u8) bool {
@@ -4133,6 +4139,41 @@ test "the calls of a subagent that a call shown as nothing starts show nothing e
     const back = harness.request(3).messages;
     try testing.expectEqualStrings("x is here", back[back.len - 1].tool_result.text);
     try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .text_delta, .agent_end }, try harness.log.tags(arena));
+}
+
+fn metadataTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
+    const about = ctx.metadata;
+    const text = std.fmt.allocPrint(arena, "{s} {s} {s}", .{ about.session orelse "none", about.model orelse "none", about.thinking orelse "none" });
+    return tools.plainResult(arena, text catch "", false);
+}
+
+test "a call knows the session, and the model and the level that it runs with now" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    try builder.register(.{ .name = "about", .description = "", .parameters_json = "{}", .execute = metadataTool });
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.models = &choices;
+    options.level = .high;
+    options.session_id = session_id;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{toolCall("call-1", "about", "{}")}, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+        .{ .calls = &.{toolCall("call-2", "about", "{}")}, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+
+    try harness.run("go");
+    const first = harness.request(1).messages;
+    try testing.expectEqualStrings(session_id ++ " fake/wide high", first[first.len - 1].tool_result.text);
+    _ = try harness.ask(.{ .set_model = try testing.allocator.dupe(u8, "plain") });
+    try harness.run("again");
+    const second = harness.request(3).messages;
+    try testing.expectEqualStrings(session_id ++ " fake/plain none", second[second.len - 1].tool_result.text);
 }
 
 fn whereTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
