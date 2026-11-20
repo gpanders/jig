@@ -19,6 +19,33 @@ const theme: *const @import("theme.zig").Theme = &@import("theme.zig").default;
 const tui_options = @import("../options.zig");
 const Look = tui_options.Look;
 
+/// Draws `surface` and its children into `win`, as `vxfw.Surface.render`
+/// does. That one sorts the children with `std.mem.sort`, which in a safe
+/// build fills a buffer for 512 children on each call, for every surface of
+/// every frame.
+fn drawSurface(surface: vxfw.Surface, win: vaxis.Window, focused: vxfw.Widget) void {
+    if (surface.buffer.len > 0) {
+        for (surface.buffer, 0..) |cell, i| {
+            win.writeCell(@intCast(i % surface.size.width), @intCast(i / surface.size.width), cell);
+        }
+    }
+    if (surface.cursor) |cursor| {
+        if (surface.widget.eql(focused)) {
+            win.showCursor(cursor.col, cursor.row);
+            win.setCursorShape(cursor.shape);
+        }
+    }
+    std.sort.insertion(vxfw.SubSurface, surface.children, {}, vxfw.SubSurface.lessThan);
+    for (surface.children) |child| {
+        drawSurface(child.surface, win.child(.{
+            .x_off = @intCast(child.origin.col),
+            .y_off = @intCast(child.origin.row),
+            .width = @intCast(child.surface.size.width),
+            .height = @intCast(child.surface.size.height),
+        }), focused);
+    }
+}
+
 const testing = std.testing;
 
 const scrollbar_thumb = "\u{2590}";
@@ -489,7 +516,7 @@ pub const View = struct {
         win.hideCursor();
         // An overlay has the focus, and draws its own cursor.
         const typing = if (self.overlays) |set| set.isEmpty() else true;
-        surface.render(win, if (typing) self.prompt.widget() else self.widget());
+        drawSurface(surface, win, if (typing) self.prompt.widget() else self.widget());
         self.last = surface;
         if (self.selection) |selection| {
             const shown = try shownItems(arena, surface);
