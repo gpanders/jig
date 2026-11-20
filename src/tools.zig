@@ -359,6 +359,30 @@ pub fn plainResult(arena: Allocator, text: []const u8, is_error: bool) Result {
     };
 }
 
+/// Appends `text` to `out` as lines behind a muted gutter with their
+/// numbers from `first`, right-aligned to the widest number.
+pub fn appendNumberedLines(
+    arena: Allocator,
+    out: *std.ArrayList(content.Span),
+    text: []const u8,
+    first: usize,
+) Allocator.Error!void {
+    const count = std.mem.countScalar(u8, text, '\n') + @intFromBool(text.len > 0 and text[text.len - 1] != '\n');
+    const width = std.fmt.count("{d}", .{first + count -| 1});
+    try out.ensureUnusedCapacity(arena, 2 * count);
+    var rest = text;
+    var number = first;
+    while (rest.len > 0) : (number += 1) {
+        const end = if (std.mem.indexOfScalar(u8, rest, '\n')) |newline| newline + 1 else rest.len;
+        out.appendAssumeCapacity(.{
+            .text = try std.fmt.allocPrint(arena, "{d: >[1]}│ ", .{ number, width }),
+            .style = .{ .role = .muted, .gutter = true },
+        });
+        out.appendAssumeCapacity(.{ .text = rest[0..end] });
+        rest = rest[end..];
+    }
+}
+
 /// A file that a tool replaces in one step, or creates. A failed replacement
 /// leaves the old file whole, and the new file keeps the permissions of the
 /// old one. A symlink stays a symlink, and the file that it names is replaced
@@ -510,6 +534,22 @@ pub const TestDir = struct {
 };
 
 const testing = std.testing;
+
+test "numbered lines are aligned behind a muted gutter" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var spans: std.ArrayList(content.Span) = .empty;
+    try appendNumberedLines(arena, &spans, "i\nj\nk", 9);
+    try testing.expectEqualStrings(" 9│ i\n10│ j\n11│ k", try content.plain(arena, spans.items));
+    try testing.expectEqual(@as(usize, 6), spans.items.len);
+    for (spans.items, 0..) |span, index| {
+        try testing.expectEqual(index % 2 == 0, span.style.gutter);
+        try testing.expectEqual(if (index % 2 == 0) content.Role.muted else content.Role.normal, span.style.role);
+    }
+    try appendNumberedLines(arena, &spans, "", 1);
+    try testing.expectEqual(@as(usize, 6), spans.items.len);
+}
 
 test "the read schema matches its expected JSON" {
     try testing.expectEqualStrings(

@@ -3752,7 +3752,9 @@ test "a Lua tool that takes the place of another without renderers shows calls a
     const args = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\"}}", .{path});
     const replaced = t.call("read", args);
     try testing.expectEqualStrings("1 line", try tools.content.plain(arena, replaced.summary));
-    try testing.expectEqualStrings("1│ HELLO\n", try tools.content.plain(arena, replaced.expanded));
+    try testing.expectEqualStrings("1│ HELLO\n", replaced.text);
+    // The view shows the lines of the file, from the data of the read.
+    try testing.expectEqualStrings("1│ hello\n", try tools.content.plain(arena, replaced.expanded));
     const made = t.builder.registry();
     const call = (try made.renderCall(arena, .{ .cwd = t.dir.root }, "read", args)).?;
     try testing.expectEqualStrings("a.txt", try tools.content.plain(arena, call.summary));

@@ -336,6 +336,8 @@ test "read cuts a line longer than the output cap at a character boundary" {
     const note = "\n[line 2 was cut; continue with offset=3]\n";
     try testing.expectStringEndsWith(result.text, note);
     try testing.expect(std.unicode.utf8ValidateSlice(result.text[0 .. result.text.len - note.len]));
+    // The open view puts the note on a line of its own.
+    try testing.expectStringEndsWith(try tools.content.plain(dir.arena(), result.expanded), "\u{e9}" ++ note);
 }
 
 test "read cuts a last line without a line to continue from" {
@@ -513,23 +515,20 @@ pub fn renderResult(arena: std.mem.Allocator, text: []const u8, data: Data) std.
         const about = try std.fmt.allocPrint(arena, "{s}, {s}", .{ media_type, try sizeText(arena, data.bytes orelse 0) });
         return .{ .summary = try tools.content.role(arena, about, .muted) };
     }
+    const lines_read = data.content orelse return .{ .expanded = try tools.content.text(arena, text) };
     const first = data.offset orelse 1;
     const last = data.last orelse 0;
     if (last + 1 < first) return .{ .expanded = try tools.content.text(arena, text) };
     const lines = last + 1 - first;
-    const width = std.fmt.count("{d}", .{last});
     var spans: std.ArrayList(tools.content.Span) = .empty;
-    var at: usize = 0;
-    for (first..last + 1) |number| {
-        const start = at + std.fmt.count("{d}│ ", .{number});
-        if (start > text.len) return .{ .expanded = try tools.content.text(arena, text) };
-        const end = if (std.mem.indexOfScalarPos(u8, text, start, '\n')) |newline| newline + 1 else text.len;
-        try spans.append(arena, .{ .text = try std.fmt.allocPrint(arena, "{d: >[1]}│ ", .{ number, width }), .style = .{ .role = .muted, .gutter = true } });
-        try spans.append(arena, .{ .text = text[start..end] });
-        at = end;
-    }
-    if (at < text.len) {
-        try spans.append(arena, .{ .text = text[at..], .style = .{ .role = .muted } });
+    try tools.appendNumberedLines(arena, &spans, lines_read, first);
+    // Every line of the file starts with its number, so a line that starts with `[` is the note.
+    const tail = std.mem.trimEnd(u8, text, "\n");
+    const note_start = if (std.mem.lastIndexOfScalar(u8, tail, '\n')) |newline| newline + 1 else 0;
+    if (std.mem.startsWith(u8, text[note_start..], "[")) {
+        const gap = lines_read.len > 0 and lines_read[lines_read.len - 1] != '\n';
+        const note = if (gap) try std.mem.concat(arena, u8, &.{ "\n", text[note_start..] }) else text[note_start..];
+        try spans.append(arena, .{ .text = note, .style = .{ .role = .muted } });
     }
     return .{
         .summary = try tools.content.role(arena, try std.fmt.allocPrint(arena, "{d} line{s}", .{ lines, if (lines == 1) "" else "s" }), .muted),
