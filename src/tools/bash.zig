@@ -47,6 +47,10 @@ pub const Output = struct {
     job: ?JobView = null,
     /// The output of the command as the text holds it, without notes.
     output: ?[]const u8 = null,
+    /// How many bytes of output came before `output` and are left out.
+    omitted: u64 = 0,
+    /// What the sandbox denied the command, one line each.
+    denied: []const []const u8 = &.{},
 };
 
 /// What `resultData` gives for a call. Fields that do not apply are null.
@@ -60,18 +64,26 @@ pub const Data = struct {
     elapsed: ?f64 = null,
     job: ?u32 = null,
     running: ?bool = null,
+    /// How many bytes of output came before `output` and are left out.
+    omitted: ?u64 = null,
+    /// What the sandbox denied the command, one line each.
+    denied: ?[]const []const u8 = null,
 };
 
 /// The output and the exit code, or why the command was stopped, how long it
 /// ran, and the job that the call started, read or stopped.
 pub fn resultData(_: std.mem.Allocator, output: Output) std.mem.Allocator.Error!Data {
+    const omitted = if (output.omitted == 0) null else output.omitted;
+    const denied = if (output.denied.len == 0) null else output.denied;
     const job = output.job orelse return .{
         .output = output.output,
         .code = output.details.exit_code,
         .killed = if (output.details.killed == .none) null else output.details.killed,
         .elapsed = @as(f64, @floatFromInt(output.details.elapsed_ms)) / std.time.ms_per_s,
+        .omitted = omitted,
+        .denied = denied,
     };
-    var result: Data = .{ .output = output.output, .job = job.id };
+    var result: Data = .{ .output = output.output, .job = job.id, .omitted = omitted, .denied = denied };
     switch (job.state) {
         .started => {},
         .running => result.running = true,
@@ -350,11 +362,13 @@ pub const Shaped = struct {
     text: []const u8,
     /// The part of `text` that is output.
     output: []const u8,
+    /// How many bytes of output came before `output` and are left out.
+    omitted: u64,
 };
 
 /// The text for the model: a note when output was cut, the output, the
 /// `notes`, then the `status` line.
-pub fn shape(arena: std.mem.Allocator, available: []const u8, total: u64, notes: []const u8, status: []const u8) !Shaped {
+pub fn shape(arena: std.mem.Allocator, available: []const u8, total: u64, denied: []const []const u8, status: []const u8) !Shaped {
     var data = available;
     const newline = data.len > 0 and data[data.len - 1] == '\n';
     if (newline) {
@@ -376,9 +390,9 @@ pub fn shape(arena: std.mem.Allocator, available: []const u8, total: u64, notes:
         try text.print(arena, "{s}\n", .{output});
     }
     const end = if (output.len > 0) start + output.len + @intFromBool(newline) else start;
-    try text.appendSlice(arena, notes);
+    for (denied) |line| try text.print(arena, "[{s}]\n", .{line});
     try text.appendSlice(arena, status);
-    return .{ .text = text.items, .output = text.items[start..end] };
+    return .{ .text = text.items, .output = text.items[start..end], .omitted = omitted };
 }
 
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
@@ -397,9 +411,9 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
 /// loop does not fill the result.
 const max_explained = 8;
 
-/// A line for each thing that the sandbox denied, for the model.
-pub fn explain(ctx: tools.Context, arena: std.mem.Allocator, denied: []const denials.Denial) std.mem.Allocator.Error![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
+/// A line for each thing that the sandbox denied.
+pub fn explain(ctx: tools.Context, arena: std.mem.Allocator, denied: []const denials.Denial) std.mem.Allocator.Error![]const []const u8 {
+    var lines: std.ArrayList([]const u8) = .empty;
     const render: tools.RenderContext = .{ .cwd = if (ctx.sandbox) |limits| limits.cwd else "" };
     for (denied[0..@min(denied.len, max_explained)]) |denial| {
         const access: ?sandbox.Access = if (std.mem.startsWith(u8, denial.operation, "file-write"))
@@ -416,7 +430,8 @@ pub fn explain(ctx: tools.Context, arena: std.mem.Allocator, denied: []const den
         else
             denial.operation;
         const target = render.path(denial.target);
-        try out.print(arena, "[sandbox denied {s}{s}{s} by {s}", .{ what, if (target.len == 0) "" else " ", target, denial.process });
+        var out: std.ArrayList(u8) = .empty;
+        try out.print(arena, "sandbox denied {s}{s}{s} by {s}", .{ what, if (target.len == 0) "" else " ", target, denial.process });
         const hints = if (ctx.sandbox) |limits| limits.hints else null;
         if (access != null and hints != null and denial.target.len > 0) {
             const names = try hints.?.may(hints.?.ctx, arena, access.?, denial.target);
@@ -424,12 +439,12 @@ pub fn explain(ctx: tools.Context, arena: std.mem.Allocator, denied: []const den
                 try out.print(arena, "; {s} may {s} there", .{ try std.mem.join(arena, ", ", names), if (access.? == .write) "write" else "read" });
             }
         }
-        try out.appendSlice(arena, "]\n");
+        try lines.append(arena, out.items);
     }
     if (denied.len > max_explained) {
-        try out.print(arena, "[sandbox denied {d} more]\n", .{denied.len - max_explained});
+        try lines.append(arena, try std.fmt.allocPrint(arena, "sandbox denied {d} more", .{denied.len - max_explained}));
     }
-    return out.items;
+    return lines.items;
 }
 
 pub fn statusLine(buffer: []u8, id: u32, status: Jobs.Status, seconds: f64) []const u8 {
@@ -614,12 +629,13 @@ fn runCommand(
             arena,
             seen[0 .. seen.len - held],
             tail.total - held,
-            "",
+            &.{},
             status,
         );
         return .{
             .text = shaped.text,
             .output = shaped.output,
+            .omitted = shaped.omitted,
             .job = .{ .id = id, .state = .started },
         };
     }
@@ -652,10 +668,13 @@ fn runCommand(
     // What a command prints when the sandbox denies it something.
     const expected = std.mem.indexOf(u8, shown, "Operation not permitted") != null;
     const denied = if (watch) |found| try found.take(arena, spawned.call, expected) else &.{};
-    const shaped = try shape(arena, shown, tail.total, try explain(ctx, arena, denied), ended);
+    const lines = try explain(ctx, arena, denied);
+    const shaped = try shape(arena, shown, tail.total, lines, ended);
     return .{
         .text = shaped.text,
         .output = shaped.output,
+        .omitted = shaped.omitted,
+        .denied = lines,
         .details = .{
             .exit_code = if (killed == .none) @intCast(code) else null,
             .elapsed_ms = elapsed_ns / std.time.ns_per_ms,
@@ -796,6 +815,21 @@ test "bash keeps the last lines of a long output and says how much it dropped" {
     try testing.expectEqualStrings("[3893 earlier bytes omitted, last 2000 lines kept]", it.next().?);
     try testing.expectEqualStrings("1001", it.next().?);
     try testing.expect(std.mem.indexOf(u8, result.text, "\n3000\n[exit code 0, elapsed ") != null);
+
+    try testing.expectEqualStrings("3893 earlier bytes omitted\n", result.expanded[0].text);
+    try testing.expectEqual(tools.content.Role.muted, result.expanded[0].style.role);
+    const shown = try tools.content.plain(dir.arena(), result.expanded);
+    try testing.expectStringEndsWith(shown, "\n2999\n3000\n");
+    try testing.expect(std.mem.indexOf(u8, shown, "[") == null);
+}
+
+test "a bash result shows its output from the data of the call, not from its text" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const shown = try renderResult(arena, "text\n[exit code 0, elapsed 1.00s]", .{ .output = "out\n", .code = 0, .elapsed = 1 });
+    try testing.expectEqualStrings("out\n", try tools.content.plain(arena, shown.expanded));
 }
 
 test "bash keeps a tail of one long line without newlines and says how much it dropped" {
@@ -994,13 +1028,14 @@ pub fn renderCall(
 }
 
 /// The time it took, the exit status when it is not 0, or why the command
-/// was stopped, and the text without its status line.
+/// was stopped. Open, the output with what was left out of it and what the
+/// sandbox denied.
 pub fn renderResult(
     arena: std.mem.Allocator,
-    text: []const u8,
+    _: []const u8,
     data: Data,
 ) std.mem.Allocator.Error!tools.RenderedResult {
-    const expanded = try tools.content.text(arena, withoutStatus(text));
+    const expanded = try outputOf(arena, data);
     if (data.job) |id| {
         const active = data.running orelse
             return .{
@@ -1066,12 +1101,20 @@ pub fn renderResult(
     return .{ .summary = summary, .expanded = expanded };
 }
 
-/// `text` without the status line that ends it, a line in brackets.
-fn withoutStatus(text: []const u8) []const u8 {
-    const start = if (std.mem.lastIndexOfScalar(u8, text, '\n')) |newline| newline + 1 else 0;
-    const last = text[start..];
-    if (last.len < 2 or last[0] != '[' or last[last.len - 1] != ']') return text;
-    return text[0..start];
+fn outputOf(arena: std.mem.Allocator, data: Data) std.mem.Allocator.Error!tools.content.Content {
+    var spans: std.ArrayList(tools.content.Span) = .empty;
+    if (data.omitted) |bytes| {
+        const text = try std.fmt.allocPrint(arena, "{d} earlier bytes omitted\n", .{bytes});
+        try spans.append(arena, .{ .text = text, .style = .{ .role = .muted } });
+    }
+    const output = data.output orelse "";
+    if (output.len > 0) try spans.append(arena, .{ .text = output });
+    for (data.denied orelse &.{}, 0..) |line, index| {
+        const gap = index == 0 and output.len > 0 and output[output.len - 1] != '\n';
+        const text = try std.mem.concat(arena, u8, &.{ if (gap) "\n" else "", line, "\n" });
+        try spans.append(arena, .{ .text = text, .style = .{ .role = .warning } });
+    }
+    return spans.items;
 }
 
 test "bash runs its command inside the sandbox" {
@@ -1158,8 +1201,9 @@ test "the result of a command says what the sandbox denied it, and which command
     try testing.expect(std.mem.indexOf(u8, result.text, "/dev/") == null);
     _ = try expectStatus(result.text, "[exit code 0, elapsed ");
     const shown = try tools.content.plain(dir.arena(), result.expanded);
-    try testing.expect(std.mem.indexOf(u8, shown, "[sandbox denied a read of secret/s.txt by cat]\n") != null);
-    try testing.expect(std.mem.indexOf(u8, shown, "[exit code") == null);
+    try testing.expect(std.mem.indexOf(u8, shown, "\nsandbox denied a read of secret/s.txt by cat\n") != null);
+    try testing.expect(std.mem.indexOf(u8, shown, "[") == null);
+    try testing.expectEqual(tools.content.Role.warning, result.expanded[result.expanded.len - 1].style.role);
 
     // Each call hears only its own denials.
     const clean = bash(&dir, "echo ok", 20);

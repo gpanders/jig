@@ -58,10 +58,13 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !bash.O
         try std.fmt.allocPrint(arena, "[job {d} is running, elapsed {d:.2}s]", .{ id, seconds });
     const watch = if (ctx.sandbox) |limits| limits.watch else null;
     const denied = if (watch) |found| try found.record.take(arena, report.call) else &.{};
-    const shaped = try bash.shape(arena, report.text, report.text.len + report.omitted, try bash.explain(ctx, arena, denied), line);
+    const lines = try bash.explain(ctx, arena, denied);
+    const shaped = try bash.shape(arena, report.text, report.text.len + report.omitted, lines, line);
     return .{
         .text = shaped.text,
         .output = shaped.output,
+        .omitted = shaped.omitted,
+        .denied = lines,
         .job = .{
             .id = id,
             .state = if (report.status) |ended| .{ .ended = ended } else .running,
