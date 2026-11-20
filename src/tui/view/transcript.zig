@@ -66,6 +66,9 @@ pub const Builder = struct {
 pub const Cache = struct {
     gpa: std.mem.Allocator,
     entries: std.ArrayList(Entry) = .empty,
+    /// The arenas of swept entries, for new entries, so that scrolling does
+    /// not map and unmap memory on each frame.
+    spare: std.ArrayList(std.heap.ArenaAllocator) = .empty,
     /// The width method of the screen the items are drawn for.
     width_method: vaxis.gwidth.Method = .wcwidth,
 
@@ -127,9 +130,15 @@ pub const Cache = struct {
         return .{ .gpa = gpa };
     }
 
+    /// How many arenas `spare` keeps, and how much memory each one keeps.
+    const max_spare = 32;
+    const spare_bytes = 256 * 1024;
+
     pub fn deinit(self: *Cache) void {
         self.clear();
         self.entries.deinit(self.gpa);
+        for (self.spare.items) |*arena| arena.deinit();
+        self.spare.deinit(self.gpa);
     }
 
     /// Frees the surfaces of all items.
@@ -150,10 +159,19 @@ pub const Cache = struct {
                 entry.used = false;
                 index += 1;
             } else {
-                entry.arena.deinit();
+                self.keep(&entry.arena);
                 entry.parse.deinit();
                 _ = self.entries.swapRemove(index);
             }
+        }
+    }
+
+    /// Keeps `arena` for a new entry, or frees it.
+    fn keep(self: *Cache, arena: *std.heap.ArenaAllocator) void {
+        if (self.spare.items.len < max_spare and arena.reset(.{ .retain_with_limit = spare_bytes })) {
+            self.spare.append(self.gpa, arena.*) catch arena.deinit();
+        } else {
+            arena.deinit();
         }
     }
 
@@ -185,7 +203,7 @@ pub const Cache = struct {
             try self.entries.append(self.gpa, .{
                 .index = item.index,
                 .key = null,
-                .arena = .init(self.gpa),
+                .arena = self.spare.pop() orelse .init(self.gpa),
                 .surface = undefined,
                 .used = false,
                 .parse = .init(self.gpa),
