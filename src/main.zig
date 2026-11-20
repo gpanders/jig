@@ -174,9 +174,9 @@ fn isFake(name: []const u8) bool {
 
 /// What the command line asks for.
 pub const Flags = struct {
-    /// Be a core for the UI that started this process: requests arrive on
-    /// the standard input and messages leave on the standard output.
-    embed: bool = false,
+    /// Be a core for one UI on the standard streams: requests arrive on the
+    /// standard input and messages leave on the standard output.
+    stdio: bool = false,
     model: ?[]const u8 = null,
     level: ?models.Level = null,
     session: Session = .new,
@@ -223,8 +223,8 @@ pub fn parseFlagsNaming(args: []const []const u8, unknown: *[]const u8) FlagErro
             flags.session = .last_used;
         } else if (std.mem.eql(u8, arg, "--no-session")) {
             flags.session = .none;
-        } else if (std.mem.eql(u8, arg, "--embed")) {
-            flags.embed = true;
+        } else if (std.mem.eql(u8, arg, "--stdio")) {
+            flags.stdio = true;
         } else if (std.mem.eql(u8, arg, "--no-init")) {
             flags.no_init = true;
         } else if (std.mem.eql(u8, arg, "--restarted")) {
@@ -362,7 +362,7 @@ pub const Selected = struct { model: []const u8, level: ?models.Level };
 /// `selected`, it starts with that model and level, whatever the arguments
 /// or the session say.
 pub fn coreArgs(arena: std.mem.Allocator, exe: []const u8, args: []const []const u8, id: []const u8, selected: ?Selected) ![]const []const u8 {
-    return argsOf(arena, &.{ exe, "--embed" }, args, id, selected);
+    return argsOf(arena, &.{ exe, "--stdio" }, args, id, selected);
 }
 
 /// The arguments of a UI that starts again, as `coreArgs` gives those of a core.
@@ -376,7 +376,7 @@ fn argsOf(arena: std.mem.Allocator, start: []const []const u8, args: []const []c
     var index: usize = 1;
     while (index < args.len) : (index += 1) {
         const arg = args[index];
-        if (std.mem.eql(u8, arg, "--embed")) {
+        if (std.mem.eql(u8, arg, "--stdio")) {
             continue;
         }
         if (std.mem.eql(u8, arg, "--restarted")) {
@@ -457,7 +457,7 @@ pub fn main(init: std.process.Init) !void {
         else => fail("{s}", .{explain(err)}),
     };
 
-    if (!flags.embed) {
+    if (!flags.stdio) {
         switch (try runUi(init, args)) {
             .quit => {},
             .failed => |failure| fail("{s}", .{failure}),
@@ -1389,10 +1389,10 @@ test "a thinking flag without a level or with an unknown level is reported" {
     try testing.expectError(error.UnknownLevel, parseFlags(&.{ "jig", "--model", "fake", "--thinking", "extreme" }));
 }
 
-test "the embed flag asks for a core, anywhere among the flags" {
-    try testing.expect(!(try parseFlags(&.{ "jig", "--model", "fake" })).embed);
-    try testing.expect((try parseFlags(&.{ "jig", "--embed", "--model", "fake" })).embed);
-    try testing.expect((try parseFlags(&.{ "jig", "--model", "fake", "--embed" })).embed);
+test "the stdio flag asks for a core, anywhere among the flags" {
+    try testing.expect(!(try parseFlags(&.{ "jig", "--model", "fake" })).stdio);
+    try testing.expect((try parseFlags(&.{ "jig", "--stdio", "--model", "fake" })).stdio);
+    try testing.expect((try parseFlags(&.{ "jig", "--model", "fake", "--stdio" })).stdio);
 }
 
 test "the session flags pick a new session, none, the one used last or one by its id" {
@@ -1433,21 +1433,21 @@ test "the first core gets the flags of the UI, and the next core goes on with th
     const args = [_][]const u8{ "jig", "--model", "fake", "--continue", "--thinking", "high", "--session", "old", "--no-session" };
 
     const first = try coreArgs(arena, "/bin/jig", &args, "", null);
-    try testing.expectEqualStrings("/bin/jig --embed --model fake --continue --thinking high --session old --no-session", try std.mem.join(arena, " ", first));
+    try testing.expectEqualStrings("/bin/jig --stdio --model fake --continue --thinking high --session old --no-session", try std.mem.join(arena, " ", first));
 
     // A core makes the arguments of the core after it from its own.
-    const from_core = try coreArgs(arena, "/bin/jig", &.{ "/bin/jig", "--embed", "--restarted", "7", "--session", "old", "--model", "fake" }, "new", .{ .model = "kimi", .level = .low });
-    try testing.expectEqualStrings("/bin/jig --embed --session new --model kimi --thinking low", try std.mem.join(arena, " ", from_core));
+    const from_core = try coreArgs(arena, "/bin/jig", &.{ "/bin/jig", "--stdio", "--restarted", "7", "--session", "old", "--model", "fake" }, "new", .{ .model = "kimi", .level = .low });
+    try testing.expectEqualStrings("/bin/jig --stdio --session new --model kimi --thinking low", try std.mem.join(arena, " ", from_core));
     try testing.expectEqual(7, (try parseFlags(&.{ "jig", "--restarted", "7" })).restarted.?);
     try testing.expectEqual(null, (try parseFlags(&.{ "jig", "--restarted" })).restarted);
 
     // A model that does not reason has no level to pass on.
     const next = try coreArgs(arena, "/bin/jig", &args, "new", .{ .model = "plain", .level = null });
-    try testing.expectEqualStrings("/bin/jig --embed --no-session --session new --model plain", try std.mem.join(arena, " ", next));
+    try testing.expectEqualStrings("/bin/jig --stdio --no-session --session new --model plain", try std.mem.join(arena, " ", next));
 
     // Without a session file, the selection is all that the next core gets.
     const no_session = try coreArgs(arena, "/bin/jig", &.{ "jig", "--no-session", "--model", "fake", "-c" }, "", .{ .model = "kimi", .level = .max });
-    try testing.expectEqualStrings("/bin/jig --embed --no-session -c --model kimi --thinking max", try std.mem.join(arena, " ", no_session));
+    try testing.expectEqualStrings("/bin/jig --stdio --no-session -c --model kimi --thinking max", try std.mem.join(arena, " ", no_session));
 
     // A UI that starts again goes on in the same way, as a UI.
     const ui = try uiArgs(arena, "/bin/jig", &args, "new", .{ .model = "kimi", .level = .low });

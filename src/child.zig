@@ -425,7 +425,7 @@ fn builtJig() ![:0]const u8 {
     return helpers.builtJig(testing.allocator);
 }
 
-test "the built jig with --embed is a core that answers a prompt and ends with its input" {
+test "the built jig with --stdio is a core that answers a prompt and ends with its input" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var tmp = testing.tmpDir(.{});
@@ -438,7 +438,7 @@ test "the built jig with --embed is a core that answers a prompt and ends with i
     var ending: Ending = .{};
     defer ending.deinit();
 
-    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--embed", "--no-session", "--no-init", "--model", "fake" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
+    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "fake" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
     var stopped = false;
     defer if (!stopped) child.stop();
 
@@ -483,7 +483,7 @@ test "a core that cannot start reports why" {
     var ending: Ending = .{};
     defer ending.deinit();
 
-    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--embed", "--no-init", "--session", "nope" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
+    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--stdio", "--no-init", "--session", "nope" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
     defer child.stop();
 
     try testing.expect(std.mem.startsWith(u8, try ending.wait(), "cannot continue session nope"));
@@ -502,7 +502,7 @@ test "the built jig starts when the provider of its model has no key, says why, 
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--embed", "--no-session", "--no-init", "--model", "workers-ai/deepseek-v4.1-flash" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
+    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "workers-ai/deepseek-v4.1-flash" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
     defer child.stop();
     const core = child.sink();
 
@@ -579,8 +579,8 @@ test "a new core goes on with the session file of an earlier core" {
 
     var id: []const u8 = "";
     for ([_][]const []const u8{
-        &.{ exe, "--embed", "--no-init", "--model", "fake" },
-        &.{ exe, "--embed", "--no-init", "--continue" },
+        &.{ exe, "--stdio", "--no-init", "--model", "fake" },
+        &.{ exe, "--stdio", "--no-init", "--continue" },
     }) |argv| {
         var messages: Messages = .{ .skip = helpers.isState };
         defer messages.deinit();
@@ -631,7 +631,7 @@ test "the built jig restarts into a new core that goes on with the session and s
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-init", "--model", "fake" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
+    const child = try Child.start(testing.allocator, io, &.{ exe, "--stdio", "--no-init", "--model", "fake" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
     defer child.stop();
     const core = child.sink();
 
@@ -674,7 +674,7 @@ test "the built jig tells a UI which provider cannot be used, and works with ano
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--embed", "--no-session", "--no-init", "--model", "fake" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
+    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "fake" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
     defer child.stop();
     const core = child.sink();
 
@@ -701,8 +701,8 @@ test "a core that restarts before the first prompt keeps the model that it start
     const environ = try testEnviron(arena, tmp.dir);
 
     for ([_][]const []const u8{
-        &.{ exe, "--embed", "--no-init", "--model", "fake", "--thinking", "low" },
-        &.{ exe, "--embed", "--no-init", "--model", "fake", "--no-session" },
+        &.{ exe, "--stdio", "--no-init", "--model", "fake", "--thinking", "low" },
+        &.{ exe, "--stdio", "--no-init", "--model", "fake", "--no-session" },
     }) |argv| {
         var messages: Messages = .{ .skip = helpers.isState };
         defer messages.deinit();
@@ -759,7 +759,7 @@ test "the built jig runs init.lua: its defaults, its notices and its hooks work,
         defer messages.deinit();
         var ending: Ending = .{};
         defer ending.deinit();
-        const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
+        const child = try Child.start(testing.allocator, io, &.{ exe, "--stdio", "--no-session" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
         defer child.stop();
         const core = child.sink();
 
@@ -801,7 +801,7 @@ test "the built jig runs init.lua: its defaults, its notices and its hooks work,
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session", "--no-init", "--model", "fake" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
+    const child = try Child.start(testing.allocator, io, &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "fake" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
     defer child.stop();
     try testing.expect(child.sink().send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
     try testing.expect(child.sink().send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
@@ -835,7 +835,7 @@ test "the built jig freezes Lua tool and hook registration after init" {
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session", "--model", "fake" }, .{ .dir = dir }, &environ, messages.sink(), ending.sink());
+    const child = try Child.start(testing.allocator, io, &.{ exe, "--stdio", "--no-session", "--model", "fake" }, .{ .dir = dir }, &environ, messages.sink(), ending.sink());
     defer child.stop();
     const core = child.sink();
     try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
@@ -891,8 +891,8 @@ test "the built jig sends its footer to a UI, and a jig.ui.footer of init.lua ad
     const environ = try testEnviron(arena, tmp.dir);
 
     for ([_]struct { []const []const u8, usize }{
-        .{ &.{ exe, "--embed", "--no-session", "--no-init", "--model", "fake" }, 2 },
-        .{ &.{ exe, "--embed", "--no-session" }, 3 },
+        .{ &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "fake" }, 2 },
+        .{ &.{ exe, "--stdio", "--no-session" }, 3 },
     }) |case| {
         var messages: Messages = .{};
         defer messages.deinit();
@@ -938,7 +938,7 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--model", "fake" }, .{ .dir = dir }, &environ, messages.sink(), ending.sink());
+    const child = try Child.start(testing.allocator, io, &.{ exe, "--stdio", "--model", "fake" }, .{ .dir = dir }, &environ, messages.sink(), ending.sink());
     defer child.stop();
     const core = child.sink();
     try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
@@ -989,7 +989,7 @@ test "the built jig refuses to start a sandbox without a pinned launcher" {
     _ = try temp.write("runtime/jig", "cannot create the runtime directory here");
     const environ = try testEnviron(arena, dir);
     const result = try std.process.run(arena, io, .{
-        .argv = &.{ exe, "--embed", "--no-session", "--model", "fake" },
+        .argv = &.{ exe, "--stdio", "--no-session", "--model", "fake" },
         .cwd = .{ .dir = dir },
         .environ_map = &environ,
     });
@@ -1034,7 +1034,7 @@ test "the built jig gives a command its own rules through a shim, denies one wit
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
+    const child = try Child.start(testing.allocator, io, &.{ exe, "--stdio", "--no-session" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
     defer child.stop();
     const core = child.sink();
     try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
@@ -1091,7 +1091,7 @@ test "the built jig holds the tools to the sandbox policy of init.lua and tells 
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
+    const child = try Child.start(testing.allocator, io, &.{ exe, "--stdio", "--no-session" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
     defer child.stop();
     const core = child.sink();
 
@@ -1204,7 +1204,7 @@ test "the built jig has no sandbox unless init.lua turns it on, and its prompt h
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
+    const child = try Child.start(testing.allocator, io, &.{ exe, "--stdio", "--no-session" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
     defer child.stop();
     try testing.expect(child.sink().send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
     try testing.expect(child.sink().send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
@@ -1250,7 +1250,7 @@ test "the built jig names its installed docs in the prompt and in jig.paths.docs
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
+    const child = try Child.start(testing.allocator, io, &.{ exe, "--stdio", "--no-session" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
     defer child.stop();
     try testing.expect(child.sink().send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
     try testing.expect(child.sink().send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
@@ -1314,7 +1314,7 @@ test "the built jig puts the context files and the skills in the prompt, and tel
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
+    const child = try Child.start(testing.allocator, io, &.{ exe, "--stdio", "--no-session" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
     defer child.stop();
     try testing.expect(child.sink().send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
     try testing.expect(child.sink().send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));

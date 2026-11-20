@@ -39,7 +39,7 @@ jig --model workers-ai/deepseek-v4.1-flash
 | `jig --model <name>` | Select the starting model (`provider/name` or unambiguous `name`). |
 | `jig --thinking <level>` | Set the starting thinking level: `off`, `low`, `medium`, `high`, or `max`. |
 | `jig --no-init` | Start without loading `init.lua`. |
-| `jig --embed` | Run the headless core over JSON-RPC on standard input and output. |
+| `jig --stdio` | Run only the core, for one UI on standard input and output. |
 | `jig auth login <provider>` | Store a credential for `<provider>`. |
 | `jig auth logout <provider>` | Remove the stored credential for `<provider>`. |
 | `jig docs [text...]` | Print the documentation directory, or search installed docs for `text`. |
