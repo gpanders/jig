@@ -1283,8 +1283,8 @@ test "a drag over a scrolled tool call copies only the rows of it that show" {
     const root = draw_state.view.widget();
     // From the row of the call to the end of the rows that show.
     try root.captureEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 2, .button = .left, .mods = .{}, .type = .press } });
-    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 3, .col = 9, .button = .left, .mods = .{}, .type = .drag } });
-    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 3, .col = 9, .button = .left, .mods = .{}, .type = .release } });
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 4, .col = 9, .button = .left, .mods = .{}, .type = .drag } });
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 4, .col = 9, .button = .left, .mods = .{}, .type = .release } });
     try testing.expectEqualStrings("3\n4\n5", ctx.cmds.items[0].copy_to_clipboard);
 }
 

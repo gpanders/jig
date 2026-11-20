@@ -206,9 +206,9 @@ const Toggle = struct {
     }
 };
 
-/// The open body behind a gutter, at most `rows` rows of it from `scroll`
-/// unless it shows all of it. The gutter marks the rows it shows when
-/// there are more.
+/// The open body behind a gutter. A body taller than `rows` shows that
+/// many rows of it from `scroll`, in a box whose right side marks where
+/// they are, unless it shows all of it.
 const Region = struct {
     body: Body,
     rows: u16,
@@ -222,7 +222,8 @@ const Region = struct {
     /// Whether the body is taller than `rows`, from the last layout.
     taller: bool = false,
 
-    const columns = 2;
+    /// The columns of the box and its padding around the body.
+    const columns = 4;
 
     fn widget(self: *const Region) vxfw.Widget {
         return .{
@@ -279,39 +280,38 @@ const Region = struct {
         const height = body.size.height;
         if (height == 0) return vxfw.Surface.empty(plain);
         self.taller = height > self.rows;
-        if (self.full) {
+        self.max = 0;
+        if (self.full or !self.taller) {
             const drawn = try ctx.arena.create(Drawn);
             drawn.* = .{ .surface = body };
             const gutter: Prefixed = .{ .prefix = "│ ", .style = self.theme.decoration, .child = drawn.widget() };
             return gutter.draw(ctx);
         }
-        const visible = @min(height, self.rows);
+        const visible = self.rows;
         self.max = height - visible;
         const scroll: u16 = @intCast(@min(self.scroll, self.max));
+        const clipped = try ctx.arena.dupe(vxfw.SubSurface, &.{
+            .{ .origin = .{ .row = -@as(i17, scroll), .col = 1 }, .surface = body },
+        });
+        const drawn = try ctx.arena.create(Drawn);
+        drawn.* = .{ .surface = selections.clip(.{ .width = width - 2, .height = visible }, clipped) };
+        const border = try ctx.arena.create(vxfw.Border);
+        border.* = .{ .child = drawn.widget(), .style = self.theme.decoration };
+        const box = try border.draw(ctx);
         const thumb = thumbOf(visible, height, scroll);
-        const gutter = try vxfw.Surface.init(ctx.arena, plain, .{ .width = columns, .height = visible });
-        for (0..visible) |row| {
-            const shown = row >= thumb.top and row < thumb.top + thumb.len;
-            gutter.writeCell(0, @intCast(row), .{
-                .char = .{ .grapheme = if (shown) "\u{2503}" else "\u{2502}", .width = 1 },
+        for (thumb.top..thumb.top + thumb.len) |row| {
+            box.writeCell(width - 1, @intCast(row + 1), .{
+                .char = .{ .grapheme = "\u{2503}", .width = 1 },
                 .style = self.theme.decoration,
             });
         }
-        const size: vxfw.Size = .{ .width = width, .height = visible };
-        const clipped = try ctx.arena.dupe(vxfw.SubSurface, &.{
-            .{ .origin = .{ .row = 0, .col = 0 }, .surface = gutter },
-            .{ .origin = .{ .row = -@as(i17, scroll), .col = columns }, .surface = body },
-        });
-        const children = try ctx.arena.dupe(vxfw.SubSurface, &.{
-            .{ .origin = .{ .row = 0, .col = 0 }, .surface = selections.clip(size, clipped) },
-        });
-        return .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = children };
+        const children = try ctx.arena.dupe(vxfw.SubSurface, &.{.{ .origin = .{ .row = 0, .col = 0 }, .surface = box }});
+        return .{ .size = box.size, .widget = self.widget(), .buffer = &.{}, .children = children };
     }
 
-    /// The rows of the gutter that mark the `visible` rows from `scroll`
-    /// of `height` rows. None when all of them show.
+    /// The rows of the side of the box that mark the `visible` rows from
+    /// `scroll` of `height` rows.
     fn thumbOf(visible: u16, height: u16, scroll: u16) struct { top: u16, len: u16 } {
-        if (visible >= height) return .{ .top = 0, .len = 0 };
         const len: u16 = @intCast(@max(1, std.math.divCeil(u32, @as(u32, visible) * visible, height) catch unreachable));
         const max: u32 = height - visible;
         const top: u16 = @intCast((2 * @as(u32, scroll) * (visible - len) + max) / (2 * max));
@@ -726,7 +726,7 @@ test "an open call shows its whole call and its result behind a gutter" {
     try testing.expectEqualStrings("  \u{2502} a.zig", try rowText(arena, both, 3));
 }
 
-test "an open call taller than its limit shows the rows from its offset, and its gutter marks where they are" {
+test "an open call taller than its limit shows the rows from its offset in a box that marks where they are" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -742,14 +742,16 @@ test "an open call taller than its limit shows the rows from its offset, and its
     for (cases) |case| {
         long.tool.scroll = case[0];
         const surface = try long.draw(arena, 20);
-        try testing.expectEqual(@as(u16, 5), surface.size.height);
+        try testing.expectEqual(@as(u16, 7), surface.size.height);
         try testing.expectEqualStrings("\u{2713} bash  seq 10 \u{25be} \u{2195}", try rowText(arena, surface, 0));
         try testing.expect(cellAt(surface, 17, 0).?.style.dim);
+        try testing.expectEqualStrings("  \u{256d}────────────────\u{256e}", try rowText(arena, surface, 1));
         var marks = std.mem.window(u8, case[2], 3, 3);
         for (0..4) |row| {
-            const expected = try std.fmt.allocPrint(arena, "  {s} {d}", .{ marks.next().?, case[1] + row });
-            try testing.expectEqualStrings(expected, try rowText(arena, surface, @intCast(row + 1)));
+            const expected = try std.fmt.allocPrint(arena, "  \u{2502} {d: <15}{s}", .{ case[1] + row, marks.next().? });
+            try testing.expectEqualStrings(expected, try rowText(arena, surface, @intCast(row + 2)));
         }
+        try testing.expectEqualStrings("  \u{2570}────────────────\u{256f}", try rowText(arena, surface, 6));
     }
 
     long.tool.full = true;

@@ -3016,25 +3016,25 @@ test "the wheel scrolls an open call under the pointer while it can move, and th
         .open = true,
     } });
     var screen: Fixture = undefined;
-    try screen.init(12, 40);
+    try screen.init(14, 40);
     defer screen.deinit();
-    // The reply ends at the top, and the four rows of the call fill rows 3 to 6.
+    // The reply ends at the top, and the four rows of the call fill rows 4 to 7.
     try tui.draw(screen.win);
-    try testing.expect(std.mem.startsWith(u8, try screen.row(3, arena), "  \u{2503} 1 "));
+    try testing.expect(std.mem.startsWith(u8, try screen.row(4, arena), "  \u{2502} 1 "));
 
     const steps = [_]struct { vaxis.Mouse.Button, []const u8, []const u8 }{
         .{ .wheel_down, "  15 ", "  \u{2502} 4 " },
         .{ .wheel_down, "  15 ", "  \u{2502} 7 " },
         .{ .wheel_down, "  15 ", "  \u{2502} 7 " },
         .{ .wheel_up, "  15 ", "  \u{2502} 4 " },
-        .{ .wheel_up, "  15 ", "  \u{2503} 1 " },
+        .{ .wheel_up, "  15 ", "  \u{2502} 1 " },
         .{ .wheel_up, "  12 ", "" },
     };
     for (steps) |step| {
-        try testing.expect(try tui.handle(.{ .mouse = .{ .col = 4, .row = 3, .button = step[0], .mods = .{}, .type = .press } }));
+        try testing.expect(try tui.handle(.{ .mouse = .{ .col = 4, .row = 4, .button = step[0], .mods = .{}, .type = .press } }));
         try tui.draw(screen.win);
         try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), step[1]));
-        try testing.expect(std.mem.startsWith(u8, try screen.row(3, arena), step[2]));
+        try testing.expect(std.mem.startsWith(u8, try screen.row(4, arena), step[2]));
     }
 }
 

@@ -188,7 +188,8 @@ pub const Heights = struct {
         const rows: u32 = switch (item) {
             .thinking => if (open) lines else 1,
             .notice => 1,
-            .tool => if (!open) 1 else if (limit > 0) 1 + @min(lines, limit) else 1 + lines,
+            // A body taller than its limit shows in a box.
+            .tool => if (!open) 1 else if (limit > 0 and lines > limit) 3 + limit else 1 + lines,
             else => lines,
         };
         return 1 + rows;
@@ -646,8 +647,8 @@ test "the estimate of an open call counts at most its limit, unless it shows all
     var heights: Heights = .init(testing.allocator);
     defer heights.deinit();
     const places = [_]transcripts.Place{.{}};
-    // The separator and the row of the call, then its body.
-    try testing.expectEqual(@as(u32, 6), try heights.total(&owned, &places, 20, 4));
+    // The separator and the row of the call, then its body in a box.
+    try testing.expectEqual(@as(u32, 8), try heights.total(&owned, &places, 20, 4));
     owned.items.items[0].tool.full = true;
     try testing.expect(try heights.total(&owned, &places, 20, 4) >= 12);
 }
@@ -674,11 +675,11 @@ test "scrolling an open call lays out its row again and not its body" {
     var look = Look.default;
     look.open_call_rows = 4;
     const tool: Item = .{ .transcript = &owned, .index = 0, .separator = false, .memo = &memo, .look = &look };
-    try testing.expectEqualStrings("1", cellAt(try tool.widget().draw(context(arena, 20)), 4, 1).?.char.grapheme);
+    try testing.expectEqualStrings("1", cellAt(try tool.widget().draw(context(arena, 20)), 4, 2).?.char.grapheme);
     const body = memo.entries.get(.{ .item = 0, .part = view_tool.body_part }).?.surface;
 
     owned.items.items[0].tool.scroll = 3;
-    try testing.expectEqualStrings("4", cellAt(try tool.widget().draw(context(arena, 20)), 4, 1).?.char.grapheme);
+    try testing.expectEqualStrings("4", cellAt(try tool.widget().draw(context(arena, 20)), 4, 2).?.char.grapheme);
     try testing.expectEqual(body.children.ptr, memo.entries.get(.{ .item = 0, .part = view_tool.body_part }).?.surface.children.ptr);
 }
 
