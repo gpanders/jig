@@ -254,6 +254,8 @@ pub const core = struct {
                 already_attached,
                 /// To `attach`: the UI has another protocol version than the core.
                 incompatible,
+                /// To `attach`: the UI detached before the attach was done.
+                detached,
                 /// To `submit`: the core had no room for the prompt.
                 refused,
                 /// To `set_model`: no model with this name can be selected.

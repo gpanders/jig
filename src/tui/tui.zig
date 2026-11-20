@@ -733,7 +733,7 @@ pub const Tui = struct {
                     .restart_failed => {},
                     // The action or the overlay ended before the key reached the core.
                     .unreadable => try self.notify("the core sent an answer that this UI cannot read"),
-                    .unknown_action, .unknown_model, .unsupported => {},
+                    .unknown_action, .unknown_model, .unsupported, .detached => {},
                 }
             },
             .result => |result| switch (result) {

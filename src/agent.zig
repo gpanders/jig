@@ -160,8 +160,25 @@ pub const Agent = struct {
         overlay_open: struct { overlay: overlays.Overlay, handler: OverlayHandler },
         overlay_update: overlays.Overlay,
         overlay_close: u32,
+        /// The ui_attach hooks ran. The owner owns it.
+        attached: Attached,
         /// The runner and the helper are done, so the owner ends.
         end,
+    };
+
+    /// The options of a UI after the ui_attach hooks, and the notices for it.
+    const Attached = struct {
+        seq: u32,
+        /// Null when memory ran out. Then the options are empty.
+        arena: ?*std.heap.ArenaAllocator,
+        options: []const u8 = "",
+        notes: []const Notes.Note = &.{},
+
+        fn deinit(self: Attached, gpa: std.mem.Allocator) void {
+            const arena = self.arena orelse return;
+            arena.deinit();
+            gpa.destroy(arena);
+        }
     };
 
     pub const OverlayHandler = overlays.Handler;
@@ -195,11 +212,18 @@ pub const Agent = struct {
         call: struct { function: i32, args_json: []const u8 },
         /// The helper owns the event.
         deliver: struct { handler: OverlayHandler, event: overlays.Event },
+        /// Runs the ui_attach hooks for the attach `seq`. The helper owns
+        /// `name` and `options`.
+        attach: struct { seq: u32, name: []const u8, options: []const u8 },
 
         fn deinit(self: Work, gpa: std.mem.Allocator) void {
             switch (self) {
                 .call => |call| gpa.free(call.args_json),
                 .deliver => |deliver| deliver.event.deinit(gpa),
+                .attach => |attach| {
+                    gpa.free(attach.name);
+                    gpa.free(attach.options);
+                },
                 .paint => {},
             }
         }
@@ -620,6 +644,7 @@ pub const Agent = struct {
             .trigger, .activity => |text| self.gpa.free(text),
             .overlay_open => |open| open.overlay.deinit(self.gpa),
             .overlay_update => |overlay| overlay.deinit(self.gpa),
+            .attached => |attached| attached.deinit(self.gpa),
             .done, .stop, .end, .chosen, .rebound, .tick, .overlay_close, .catalog, .models, .compacting, .take => {},
         };
         self.work.deinit(self.gpa);
@@ -866,8 +891,23 @@ pub const Agent = struct {
                     defer deliver.event.deinit(self.gpa);
                     deliver.handler.deliver(deliver.handler.ctx, deliver.event);
                 },
+                .attach => |attach| {
+                    defer work.deinit(self.gpa);
+                    const attached = self.hookAttach(attach.seq, attach.name, attach.options);
+                    self.events.putOneUncancelable(self.io, .{ .attached = attached }) catch unreachable;
+                },
             }
         }
+    }
+
+    fn hookAttach(self: *Agent, seq: u32, name: []const u8, options: []const u8) Attached {
+        const arena = self.gpa.create(std.heap.ArenaAllocator) catch return .{ .seq = seq, .arena = null };
+        arena.* = .init(self.gpa);
+        var notes: Notes = .{ .arena = arena.allocator() };
+        const changed = self.registry.uiAttach(notes.arena, .{ .name = name, .options_json = options }, notes.notify());
+        const unknown = ui_options.unknown(notes.arena, options, changed.options_json) catch &.{};
+        for (unknown) |path| notes.add(.err, std.fmt.allocPrint(notes.arena, "the UI {s} has no option {s}", .{ name, path }) catch continue);
+        return .{ .seq = seq, .arena = arena, .options = notes.arena.dupe(u8, changed.options_json) catch "", .notes = notes.list.items };
     }
 
     fn paint(self: *Agent, arena: std.mem.Allocator) std.mem.Allocator.Error!void {
@@ -1771,6 +1811,21 @@ const Owner = struct {
     catalog: Agent.CatalogState = .idle,
     /// Sends `tick` when the activity that shows may change.
     timer: ?std.Io.Future(void) = null,
+    /// The UI whose ui_attach hooks run.
+    pending: ?PendingAttach = null,
+    /// Tells an attach from the attaches before it.
+    attach_seq: u32 = 0,
+
+    /// An attach waiting for its ui_attach hooks. The UI gets the session
+    /// as it was when the request came, then what came after.
+    const PendingAttach = struct {
+        seq: u32,
+        id: protocol.RequestId,
+        sink: UiSink,
+        session: protocol.core.Session,
+        /// The messages for the UI after the response, in order.
+        queued: std.ArrayList(protocol.core.Message) = .empty,
+    };
 
     const OpenOverlay = struct { id: u32, handler: Agent.OverlayHandler };
 
@@ -1800,11 +1855,11 @@ const Owner = struct {
                 .request => |request| self.handle(request),
                 .message => |message| {
                     self.observe(message);
-                    if (message == .notice and self.ui == null) {
-                        self.keepUnseen(message.notice);
-                    } else {
-                        self.send(message);
-                    }
+                    self.send(message);
+                },
+                .attached => |attached| {
+                    defer attached.deinit(agent.gpa);
+                    self.finishAttach(attached.seq, attached.options, attached.notes);
                 },
                 .done => {
                     self.forgetCall();
@@ -1860,6 +1915,7 @@ const Owner = struct {
             }
         }
         self.forgetCall();
+        if (self.pending != null) self.dropAttach();
         if (self.timer) |*timer| timer.cancel(agent.io);
         for (self.held.items) |event| event.deinit(agent.gpa);
         self.held.deinit(agent.gpa);
@@ -1965,10 +2021,12 @@ const Owner = struct {
     fn openOverlay(self: *Owner, overlay: overlays.Overlay, handler: Agent.OverlayHandler) void {
         const gpa = self.agent.gpa;
         show: {
-            const ui = self.ui orelse break :show;
+            if (self.ui == null and self.pending == null) break :show;
             if (self.stopping or !overlays.valid(overlay.nodes)) break :show;
             self.open_overlays.append(gpa, .{ .id = overlay.id, .handler = handler }) catch break :show;
-            if (ui.send(.{ .overlay_open = overlay })) return;
+            if (self.ui) |ui| {
+                if (ui.send(.{ .overlay_open = overlay })) return;
+            } else if (self.pending.?.queued.append(gpa, .{ .overlay_open = overlay })) return else |_| {}
             _ = self.open_overlays.pop();
         }
         overlay.deinit(gpa);
@@ -2124,21 +2182,7 @@ const Owner = struct {
     fn handle(self: *Owner, request: Request) void {
         const id = request.id;
         switch (request.method) {
-            .attach => |ui| {
-                if (!self.attach(id, ui)) {
-                    return;
-                }
-                if (ui.replay) self.replay();
-                if (self.returned) |text| {
-                    self.returned = null;
-                    self.send(.{ .prompts_returned = .{ .count = 0, .text = text } });
-                }
-                for (self.agent.notices) |notice| self.sendNotice(notice.kind, notice.text);
-                for (self.unseen.items) |notice| self.send(.{ .notice = notice });
-                self.unseen.clearRetainingCapacity();
-                self.sendBindings();
-                self.sendActions();
-            },
+            .attach => |ui| self.attach(id, ui),
             .restart => {
                 // A new core cannot go on with a prompt that runs, nor with a job.
                 const jobs_run = if (self.agent.jobs) |jobs| jobs.running() > 0 else false;
@@ -2384,46 +2428,84 @@ const Owner = struct {
         };
     }
 
-    /// Returns whether the UI is attached now.
-    fn attach(self: *Owner, id: protocol.RequestId, request: @FieldType(Request.Method, "attach")) bool {
-        const gpa = self.agent.gpa;
-        defer (Request{ .id = id, .method = .{ .attach = request } }).deinit(gpa);
+    /// Answers after the ui_attach hooks ran. The messages for the UI that
+    /// come meanwhile follow the response.
+    fn attach(self: *Owner, id: protocol.RequestId, request: @FieldType(Request.Method, "attach")) void {
+        const agent = self.agent;
+        const gpa = agent.gpa;
         const ui = request.sink;
-        if (request.version != protocol.version) {
-            _ = ui.send(.{ .response = .{ .id = id, .outcome = .{ .err = .{ .code = .incompatible } } } });
-            return false;
+        const refused: ?protocol.core.Response.Error.Code = if (request.version != protocol.version)
+            .incompatible
+        else if (self.ui != null or self.pending != null)
+            .already_attached
+        else
+            null;
+        if (refused) |code| {
+            (Request{ .id = id, .method = .{ .attach = request } }).deinit(gpa);
+            _ = ui.send(.{ .response = .{ .id = id, .outcome = .{ .err = .{ .code = code } } } });
+            return;
         }
-        if (self.ui != null) {
-            _ = ui.send(.{ .response = .{ .id = id, .outcome = .{ .err = .{ .code = .already_attached } } } });
-            return false;
-        }
-        var scratch = std.heap.ArenaAllocator.init(gpa);
-        defer scratch.deinit();
-        var notes: Notes = .{ .arena = scratch.allocator() };
-        var session_reply = self.session();
+        self.attach_seq +%= 1;
+        const seq = self.attach_seq;
+        self.pending = .{ .seq = seq, .id = id, .sink = ui, .session = self.session() };
+        self.greet(request.replay);
         if (request.options.len > 0) {
-            const changed = self.agent.registry.uiAttach(notes.arena, .{ .name = request.name, .options_json = request.options }, notes.notify());
-            session_reply.options = gpa.dupe(u8, changed.options_json) catch "";
-            const unknown = ui_options.unknown(notes.arena, request.options, changed.options_json) catch &.{};
-            for (unknown) |path| notes.add(.err, std.fmt.allocPrint(notes.arena, "the UI {s} has no option {s}", .{ request.name, path }) catch continue);
+            if (agent.work.put(gpa, agent.io, .{ .attach = .{ .seq = seq, .name = request.name, .options = request.options } })) return;
         }
-        const message: protocol.core.Message = .{
-            .response = .{
-                .id = id,
-                .outcome = .{ .result = .{ .attach = session_reply } },
-            },
-        };
-        if (!ui.send(message)) {
-            message.deinit(gpa);
-            return false;
-        }
-        self.ui = ui;
-        for (notes.list.items) |note| self.sendNotice(note.kind, note.text);
+        defer (Request{ .id = id, .method = .{ .attach = request } }).deinit(gpa);
+        self.finishAttach(seq, request.options, &.{});
+    }
+
+    /// Sends what a UI that attaches gets after the response.
+    fn greet(self: *Owner, with_replay: bool) void {
         for (self.kept) |kept| if (kept) |widget| {
             if (widget.dupe(self.agent.gpa)) |copy| self.send(.{ .widget = copy }) else |_| {}
         };
         if (self.display.shown != null) self.sendActivity();
-        return true;
+        if (with_replay) self.replay();
+        if (self.returned) |text| {
+            self.returned = null;
+            self.send(.{ .prompts_returned = .{ .count = 0, .text = text } });
+        }
+        for (self.agent.notices) |notice| self.sendNotice(notice.kind, notice.text);
+        for (self.unseen.items) |notice| self.send(.{ .notice = notice });
+        self.unseen.clearRetainingCapacity();
+        self.sendBindings();
+        self.sendActions();
+    }
+
+    /// Answers the attach `seq` with `options`, and attaches its UI. Does
+    /// nothing when that attach is no longer pending.
+    fn finishAttach(self: *Owner, seq: u32, options: []const u8, notes: []const Notes.Note) void {
+        const gpa = self.agent.gpa;
+        const pending = self.pending orelse return;
+        if (pending.seq != seq) return;
+        self.pending = null;
+        var queued = pending.queued;
+        defer queued.deinit(gpa);
+        var session_reply = pending.session;
+        session_reply.options = gpa.dupe(u8, options) catch "";
+        const message: protocol.core.Message = .{ .response = .{ .id = pending.id, .outcome = .{ .result = .{ .attach = session_reply } } } };
+        if (pending.sink.send(message)) {
+            self.ui = pending.sink;
+            for (notes) |note| self.sendNotice(note.kind, note.text);
+        } else message.deinit(gpa);
+        for (queued.items) |queued_message| self.send(queued_message);
+        if (self.ui == null) self.cancelOverlays();
+    }
+
+    /// Fails the pending attach. The notices and returned prompts queued
+    /// for its UI wait for the next one.
+    fn dropAttach(self: *Owner) void {
+        const gpa = self.agent.gpa;
+        const pending = self.pending.?;
+        self.pending = null;
+        var queued = pending.queued;
+        defer queued.deinit(gpa);
+        pending.session.deinit(gpa);
+        _ = pending.sink.send(.{ .response = .{ .id = pending.id, .outcome = .{ .err = .{ .code = .detached } } } });
+        for (queued.items) |message| self.send(message);
+        self.cancelOverlays();
     }
 
     /// A copy of the session for a UI. Empty when memory runs out, because
@@ -2476,6 +2558,7 @@ const Owner = struct {
     }
 
     fn detach(self: *Owner, id: protocol.RequestId, ui: UiSink) void {
+        if (self.pending) |pending| if (pending.sink.eql(ui)) self.dropAttach();
         if (self.ui) |attached| {
             if (attached.eql(ui)) {
                 self.ui = null;
@@ -2645,6 +2728,8 @@ const Owner = struct {
             if (ui.send(message)) {
                 return;
             }
+        } else if (self.pending) |*pending| {
+            if (pending.queued.append(self.agent.gpa, message)) return else |_| {}
         } else switch (message) {
             .notice => |notice| return self.keepUnseen(notice),
             .prompts_returned => |returned| {
@@ -2683,7 +2768,9 @@ const Owner = struct {
 /// Notices that the owner sends once a UI can get them.
 const Notes = struct {
     arena: std.mem.Allocator,
-    list: std.ArrayList(struct { kind: Notice.Kind, text: []const u8 }) = .empty,
+    list: std.ArrayList(Note) = .empty,
+
+    const Note = struct { kind: Notice.Kind, text: []const u8 };
 
     fn notify(self: *Notes) tools.Notify {
         return .{ .ctx = self, .send = send };
@@ -3372,6 +3459,91 @@ test "a UI that attaches gets its options after the ui_attach hooks, with a noti
     try testing.expectEqualStrings("{\"cursor\":{\"blink\":false,\"shape\":1},\"color\":2}", next.events.items[0].response.outcome.result.attach.options);
     try testing.expectEqualStrings("the UI tui has no option cursor.shape", next.events.items[1].notice.text);
     try testing.expectEqualStrings("the UI tui has no option color", next.events.items[2].notice.text);
+}
+
+/// A ui_attach hook that waits until the test lets it go on.
+const Gate = struct {
+    entered: std.Io.Event = .unset,
+    open: std.Io.Event = .unset,
+
+    fn hook(ctx: ?*anyopaque, _: std.mem.Allocator, ui: *@import("registry.zig").Ui) anyerror!void {
+        const self: *Gate = @ptrCast(@alignCast(ctx.?));
+        self.entered.set(testing.io);
+        self.open.waitUncancelable(testing.io);
+        ui.options_json = "{\"cursor\":{\"blink\":false}}";
+    }
+};
+
+test "the core goes on while the ui_attach hooks run, and the UI gets what came meanwhile after the response" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var gate: Gate = .{};
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    try builder.hook(.{ .name = "gate", .ctx = &gate, .ui_attach = Gate.hook });
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var next: EventLog = .{ .skip = helpers.isState };
+    defer next.deinit();
+    var other: EventLog = .{};
+    defer other.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{}, options);
+    defer harness.deinit();
+    defer gate.open.set(testing.io);
+
+    try harness.send(.{ .detach = harness.log.sink() });
+    try harness.log.waitFor(.response, harness.log.count(.response) + 1);
+    try harness.send(.{ .attach = .{
+        .sink = next.sink(),
+        .name = try testing.allocator.dupe(u8, "tui"),
+        .options = try testing.allocator.dupe(u8, "{\"cursor\":{\"blink\":true}}"),
+    } });
+    gate.entered.waitUncancelable(testing.io);
+
+    try harness.send(.{ .detach = other.sink() });
+    try other.waitFor(.response, 1);
+    harness.agent.notifier().send(harness.agent, .info, "meanwhile");
+
+    gate.open.set(testing.io);
+    try next.waitFor(.notice, 1);
+    try testing.expectEqualStrings("{\"cursor\":{\"blink\":false}}", next.events.items[0].response.outcome.result.attach.options);
+    const last = next.events.items[next.events.items.len - 1];
+    try testing.expectEqualStrings("meanwhile", last.notice.text);
+}
+
+test "a UI that detaches before its attach is done gets a failed attach, and another UI can attach" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var gate: Gate = .{};
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    try builder.hook(.{ .name = "gate", .ctx = &gate, .ui_attach = Gate.hook });
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var gone: EventLog = .{ .skip = helpers.isState };
+    defer gone.deinit();
+    var next: EventLog = .{ .skip = helpers.isState };
+    defer next.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{}, options);
+    defer harness.deinit();
+    defer gate.open.set(testing.io);
+
+    try harness.send(.{ .detach = harness.log.sink() });
+    try harness.log.waitFor(.response, harness.log.count(.response) + 1);
+    try harness.send(.{ .attach = .{ .sink = gone.sink(), .options = try testing.allocator.dupe(u8, "{}") } });
+    gate.entered.waitUncancelable(testing.io);
+    try harness.send(.{ .detach = gone.sink() });
+    try gone.waitFor(.response, 2);
+    try testing.expectEqual(protocol.core.Response.Error.Code.detached, gone.events.items[0].response.outcome.err.code);
+    try testing.expect(gone.events.items[1].response.outcome.result == .detach);
+
+    gate.open.set(testing.io);
+    try harness.send(.{ .attach = .{ .sink = next.sink(), .options = try testing.allocator.dupe(u8, "{}") } });
+    try next.waitFor(.response, 1);
+    try testing.expect(next.events.items[0].response.outcome == .result);
+    try testing.expectEqual(2, gone.events.items.len);
 }
 
 test "a prompt that was interrupted is recorded without the partial answer" {
