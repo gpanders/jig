@@ -136,6 +136,12 @@ pub const Usage = struct {
     cache_write: u64,
 };
 
+/// What one request used.
+pub const Request = struct {
+    model: []const u8,
+    usage: provider.Usage,
+};
+
 pub const ParseError = error{
     /// The text is not a session file.
     Invalid,
@@ -163,6 +169,8 @@ pub const Loaded = struct {
     /// What each model used in the file, also on a branch that the
     /// conversation left.
     used: models.Used,
+    /// The last request of the file. Null when the file has none.
+    last_request: ?Request,
     /// The id of the last record. Null when the file has no record.
     leaf: ?u32,
     /// How many bytes of the text are whole lines.
@@ -170,6 +178,7 @@ pub const Loaded = struct {
 
     pub fn deinit(self: Loaded, gpa: Allocator) void {
         gpa.free(self.id);
+        if (self.last_request) |last| gpa.free(last.model);
         for (self.history) |message| message.deinit(gpa);
         gpa.free(self.history);
         if (self.selection) |selection| gpa.free(selection.model);
@@ -389,7 +398,12 @@ fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage) ParseError!Loa
     const added = history.items.len - complete;
     var used = try models.cloneUsed(gpa, file.used);
     errdefer models.freeUsed(gpa, &used);
+    const last_request: ?Request = if (file.last_request) |last|
+        .{ .model = try gpa.dupe(u8, last.model), .usage = tokens(last) }
+    else
+        null;
     return .{
+        .last_request = last_request,
         .id = id,
         .history = try history.toOwnedSlice(gpa),
         .added = added,
@@ -1105,6 +1119,8 @@ test "the conversation is the path from the last record, and the usage counts ev
     }, loaded.history);
     try testing.expectEqual(null, loaded.selection);
     try testing.expectEqual(provider.Usage{ .input = 12, .output = 3 }, models.totalOf(loaded.used));
+    try testing.expectEqualStrings("fake", loaded.last_request.?.model);
+    try testing.expectEqual(7, loaded.last_request.?.usage.input);
     try testing.expectEqual(6, loaded.leaf.?);
 }
 

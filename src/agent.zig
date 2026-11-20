@@ -313,6 +313,9 @@ pub const Agent = struct {
         /// What each model used in the earlier conversation. The agent
         /// keeps a copy.
         used: models.Used = .{},
+        /// The last request of the earlier conversation. The agent keeps a
+        /// copy.
+        last_request: ?sessions.Request = null,
         /// Makes `restart` possible.
         restart: ?Restart = null,
         /// What each UI that attaches must be told. Must outlive the agent.
@@ -460,6 +463,12 @@ pub const Agent = struct {
             .caller = options.caller,
         };
         self.bindings.changed = .{ .ctx = self, .notify = rebound };
+        if (options.last_request) |last| {
+            const total = last.usage.total();
+            const index = models.indexOf(options.models, last.model);
+            self.conversation.context_tokens = total;
+            self.keepLast(last.model, last.usage, total, if (index) |at| options.models[at].context_window else 0);
+        }
         return self;
     }
 
@@ -467,17 +476,6 @@ pub const Agent = struct {
     /// the prompts they submit. No UI is attached yet.
     pub fn start(self: *Agent) !void {
         errdefer self.stop();
-        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        if (self.readEarlier(arena) catch null) |file| if (file.last_request) |last| {
-            const used = sessions.tokens(last);
-            const window = if (models.indexOf(self.models, last.model)) |index| self.models[index].context_window else 0;
-            self.conversation.context_tokens = used.total();
-            self.usage_lock.lockUncancelable(self.io);
-            defer self.usage_lock.unlock(self.io);
-            self.keepLast(last.model, used, used.total(), window);
-        };
         self.conversation.steered = true;
         self.helper_task = try self.io.concurrent(helperMain, .{self});
         self.runner_task = try self.io.concurrent(runnerMain, .{self});
@@ -3611,7 +3609,7 @@ test "a prompt that was interrupted is recorded without the partial answer" {
     try testing.expectEqualDeep(@as([]const Message, &.{.{ .user = "go" }}), loaded.history);
 }
 
-test "an agent that starts with an earlier conversation sends it with the next request and goes on with what each model used" {
+test "an agent that starts with an earlier conversation sends it with the next request and goes on with what it used" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const gpa = testing.allocator;
@@ -3625,10 +3623,24 @@ test "an agent that starts with an earlier conversation sends it with the next r
     try earlier.map.put(arena_state.allocator(), "fake/model", .{ .input = 100, .output = 5 });
     try earlier.map.put(arena_state.allocator(), "fake/gone", .{ .output = 1 });
     options.used = earlier;
+    options.last_request = .{ .model = "fake/model", .usage = .{ .input = 60, .output = 5 } };
     options.session_id = session_id;
     var harness: Harness = undefined;
     try harness.initOptions(&.{.{ .text = &.{"second"}, .usage = .{ .input = 7 } }}, options);
     defer harness.deinit();
+
+    var replayed: EventLog = .{ .skip = helpers.isState };
+    defer replayed.deinit();
+    try harness.send(.{ .detach = harness.log.sink() });
+    try harness.send(.{ .attach = .{ .sink = replayed.sink(), .replay = true } });
+    try replayed.waitFor(.replay_end, 1);
+    const resumed = for (replayed.events.items) |event| {
+        if (event == .usage) break event.usage;
+    } else return error.TestExpectedUsage;
+    try testing.expectEqual(provider.Usage{ .input = 60, .output = 5 }, resumed.request);
+    try testing.expectEqual(65, resumed.context_tokens);
+    try harness.send(.{ .detach = replayed.sink() });
+    try harness.send(.{ .attach = .{ .sink = harness.log.sink() } });
 
     try harness.run("two");
 

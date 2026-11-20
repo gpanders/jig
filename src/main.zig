@@ -708,6 +708,7 @@ pub fn main(init: std.process.Init) !void {
         .journal = if (flags.session != .none) &journal else null,
         .history = if (earlier) |earlier_session| earlier_session.history else &.{},
         .used = if (earlier) |earlier_session| earlier_session.used else .{},
+        .last_request = if (earlier) |earlier_session| earlier_session.last_request else null,
         .compaction = settings.compaction,
         .servers = servers,
         .session_dir = session_dir,
@@ -1087,6 +1088,7 @@ const Core = struct {
     journal: ?*sessions.Journal,
     history: []@import("provider.zig").Message,
     used: models.Used,
+    last_request: ?sessions.Request,
     compaction: @import("compaction.zig").Settings = .{},
     /// The MCP servers, which connect once the core runs.
     servers: ?*mcp.Servers = null,
@@ -1120,6 +1122,7 @@ fn runCore(init: std.process.Init, options: Core) !void {
         .session_dir = options.session_dir,
         .history = options.history,
         .used = options.used,
+        .last_request = options.last_request,
         .restart = options.restart,
         .notices = options.notices,
         .widgets = if (options.host) |host| host.widgetSource() else .builtin,
