@@ -10,8 +10,6 @@ pub const ToolResult = struct {
     /// The call of the subagent that made this call. Null for a call of
     /// the conversation with the user.
     parent: ?[]const u8 = null,
-    /// The reply of the model that made the call. The calls of one reply share it.
-    reply: u32 = 0,
     /// The name of the tool.
     name: []const u8,
     state: State = .running,
@@ -32,33 +30,7 @@ pub const ToolResult = struct {
     scroll: u32 = 0,
     /// Whether the open body shows all its rows, past the limit of the UI.
     full: bool = false,
-    /// Whether the group that the call starts shows each of its calls.
-    group_open: bool = false,
 };
-
-/// Calls of one reply that follow each other, which show as one row.
-pub const Group = struct {
-    /// The index of the first call.
-    head: usize,
-    /// The index after the last call and the calls that its subagent made.
-    end: usize,
-    open: bool,
-};
-
-/// Where a call shows.
-pub const Place = struct {
-    /// Null when the call is alone in its reply.
-    group: ?Group = null,
-    /// How many rows the call nests under.
-    depth: u8 = 0,
-    /// Whether a closed group hides the call.
-    hidden: bool = false,
-};
-
-fn sameParent(a: ?[]const u8, b: ?[]const u8) bool {
-    if (a == null or b == null) return a == null and b == null;
-    return std.mem.eql(u8, a.?, b.?);
-}
 
 pub const Transcript = struct {
     gpa: std.mem.Allocator,
@@ -68,8 +40,6 @@ pub const Transcript = struct {
     expanded_all: bool = false,
     /// Whether a new thinking block starts shown in full or as one short label.
     show_thinking: bool = false,
-    /// Whether the calls of one reply that follow each other share a row.
-    group_calls: bool = true,
     /// Whether the agent runs, so the text at the end may still grow.
     running: bool = false,
     /// Events and notices that came while the text at the end grew. They
@@ -126,9 +96,7 @@ pub const Transcript = struct {
                     .name = call.name,
                     .call = call.summary,
                     .call_expanded = call.expanded,
-                    .reply = call.reply,
                     .open = self.expanded_all,
-                    .group_open = self.expanded_all,
                 } }) catch event.deinit(self.gpa);
             },
             .tool_start => |start| {
@@ -216,119 +184,34 @@ pub const Transcript = struct {
     pub fn toggleExpanded(self: *Transcript) void {
         self.expanded_all = !self.expanded_all;
         for (self.items.items) |*item| switch (item.*) {
-            .tool => |*tool| {
-                tool.open = self.expanded_all;
-                tool.group_open = self.expanded_all;
-            },
+            .tool => |*tool| tool.open = self.expanded_all,
             else => {},
         };
     }
 
-    /// Opens or closes the group that the call at `head` starts.
-    pub fn toggleGroup(self: *Transcript, head: usize) void {
-        if (head >= self.items.items.len) return;
-        switch (self.items.items[head]) {
-            .tool => |*tool| tool.group_open = !tool.group_open,
-            else => {},
-        }
-    }
-
-    /// Where each item shows, by index. An item that is not a call has the
-    /// default place.
-    pub fn places(self: *const Transcript, arena: std.mem.Allocator) std.mem.Allocator.Error![]const Place {
+    /// How many calls each item nests under, by index: a call of a subagent
+    /// nests under the call that started the subagent.
+    pub fn depths(self: *const Transcript, arena: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
         const items = self.items.items;
-        const out = try arena.alloc(Place, items.len);
-        @memset(out, .{});
+        const out = try arena.alloc(u8, items.len);
+        @memset(out, 0);
         const nested = for (items) |item| switch (item) {
             .tool => |tool| if (tool.parent != null) break true,
             else => {},
         } else false;
-        if (self.group_calls) {
-            self.markGroups(out, true);
-            if (nested) {
-                self.markGroups(out, false);
-            }
-        }
+        if (!nested) return out;
         var seen: std.StringHashMapUnmanaged(usize) = .empty;
-        for (items, out, 0..) |*item, *place, index| {
+        for (items, out, 0..) |*item, *depth, index| {
             const tool = switch (item.*) {
                 .tool => |*tool| tool,
                 else => continue,
             };
             if (tool.parent) |parent| if (seen.get(parent)) |at| {
-                const above = out[at];
-                place.depth = above.depth +| 1;
-                place.hidden = above.hidden or if (above.group) |group| !group.open else false;
+                depth.* = out[at] +| 1;
             };
-            if (place.group) |group| {
-                if (group.open) {
-                    place.depth +|= 1;
-                } else if (group.head != index) {
-                    place.hidden = true;
-                }
-            }
-            if (nested) {
-                try seen.put(arena, tool.id, index);
-            }
+            try seen.put(arena, tool.id, index);
         }
         return out;
-    }
-
-    /// Gives the calls of each group their group, for the calls of the
-    /// conversation when `top`, else for the calls of subagents.
-    fn markGroups(self: *const Transcript, out: []Place, top: bool) void {
-        const items = self.items.items;
-        var head: usize = 0;
-        while (head < items.len) {
-            const first = switch (items[head]) {
-                .tool => |*tool| if ((tool.parent == null) == top) tool else null,
-                else => null,
-            } orelse {
-                head += 1;
-                continue;
-            };
-            var calls: usize = 1;
-            var end = head + 1;
-            while (end < items.len) : (end += 1) switch (memberOf(first, items[end])) {
-                .member => calls += 1,
-                .nested => {},
-                .other => break,
-            };
-            if (calls >= 2) {
-                const group: Group = .{ .head = head, .end = end, .open = first.group_open };
-                for (out[head..end], items[head..end]) |*place, item| switch (item) {
-                    .tool => |tool| if (sameParent(tool.parent, first.parent)) {
-                        place.group = group;
-                    },
-                    else => {},
-                };
-            }
-            head = end;
-        }
-    }
-
-    /// The calls of `group`, without the calls of subagents among them.
-    pub fn groupCalls(self: *const Transcript, arena: std.mem.Allocator, group: Group) std.mem.Allocator.Error![]const *const ToolResult {
-        const items = self.items.items;
-        const head = &items[group.head].tool;
-        var calls: std.ArrayList(*const ToolResult) = .empty;
-        for (items[group.head..group.end]) |*item| switch (item.*) {
-            .tool => |*tool| if (sameParent(tool.parent, head.parent)) try calls.append(arena, tool),
-            else => {},
-        };
-        return calls.items;
-    }
-
-    /// Whether `item` is a call in the group of `tool`, or a call of a
-    /// subagent among them.
-    fn memberOf(tool: *const ToolResult, item: Item) enum { member, nested, other } {
-        const other = switch (item) {
-            .tool => |*other| other,
-            else => return .other,
-        };
-        if (sameParent(other.parent, tool.parent)) return if (other.reply == tool.reply) .member else .other;
-        // Only the calls of subagents lie between the calls of the conversation.
-        return if (tool.parent == null) .nested else .other;
     }
 
     /// Expands or collapses one tool call.
@@ -461,14 +344,13 @@ test "the calls of a subagent go after its call and the calls it made before, an
     try testing.expectEqualStrings("done", items[5].assistant.items);
 }
 
-fn replyCall(gpa: std.mem.Allocator, id: []const u8, parent: ?[]const u8, reply: u32) !protocol.core.Message {
+fn nestedCall(gpa: std.mem.Allocator, id: []const u8, parent: ?[]const u8) !protocol.core.Message {
     var call = try makeCall(gpa, id);
     call.tool_call.parent = if (parent) |name| try gpa.dupe(u8, name) else null;
-    call.tool_call.reply = reply;
     return call;
 }
 
-test "the calls of one reply form a group that shows its first call until it opens" {
+test "the calls of a subagent nest under the call that started it" {
     const gpa = testing.allocator;
     var transcript = Transcript.init(gpa);
     defer transcript.deinit();
@@ -476,79 +358,15 @@ test "the calls of one reply form a group that shows its first call until it ope
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    transcript.apply(try replyCall(gpa, "a", null, 1));
-    transcript.apply(try replyCall(gpa, "b", null, 1));
-    transcript.apply(try replyCall(gpa, "a/1", "a", 1));
-    transcript.apply(try replyCall(gpa, "a/2", "a", 1));
-    transcript.apply(try replyCall(gpa, "c", null, 2));
-    transcript.apply(.{ .text_delta = try gpa.dupe(u8, "and") });
-    transcript.apply(try replyCall(gpa, "d", null, 2));
+    try testing.expectEqualSlices(u8, &.{}, try transcript.depths(arena));
+    transcript.apply(try nestedCall(gpa, "a", null));
+    transcript.apply(try nestedCall(gpa, "b", null));
+    transcript.apply(try nestedCall(gpa, "a/1", "a"));
+    transcript.apply(try nestedCall(gpa, "a/1/x", "a/1"));
+    transcript.apply(.{ .text_delta = try gpa.dupe(u8, "done") });
 
-    // a, a/1, a/2, b, c, and, d
-    const closed: Group = .{ .head = 0, .end = 4, .open = false };
-    try testing.expectEqualDeep(Place{ .group = closed }, (try transcript.places(arena))[0]);
-    try testing.expectEqualDeep(Place{ .group = .{ .head = 1, .end = 3, .open = false }, .depth = 1, .hidden = true }, (try transcript.places(arena))[1]);
-    try testing.expectEqualDeep(Place{ .group = .{ .head = 1, .end = 3, .open = false }, .depth = 1, .hidden = true }, (try transcript.places(arena))[2]);
-    try testing.expectEqualDeep(Place{ .group = closed, .hidden = true }, (try transcript.places(arena))[3]);
-    // A call alone in its reply, or apart from the others by text, has no group.
-    try testing.expectEqualDeep(Place{}, (try transcript.places(arena))[4]);
-    try testing.expectEqualDeep(Place{}, (try transcript.places(arena))[5]);
-    try testing.expectEqualDeep(Place{}, (try transcript.places(arena))[6]);
-
-    transcript.toggleGroup(0);
-    const open: Group = .{ .head = 0, .end = 4, .open = true };
-    try testing.expectEqualDeep(Place{ .group = open, .depth = 1 }, (try transcript.places(arena))[0]);
-    try testing.expectEqualDeep(Place{ .group = .{ .head = 1, .end = 3, .open = false }, .depth = 2 }, (try transcript.places(arena))[1]);
-    try testing.expectEqualDeep(Place{ .group = .{ .head = 1, .end = 3, .open = false }, .depth = 2, .hidden = true }, (try transcript.places(arena))[2]);
-    try testing.expectEqualDeep(Place{ .group = open, .depth = 1 }, (try transcript.places(arena))[3]);
-
-    transcript.toggleExpanded();
-    try testing.expect((try transcript.places(arena))[1].group.?.open);
-    try testing.expect((try transcript.places(arena))[0].group.?.open);
-    transcript.toggleExpanded();
-    try testing.expect(!(try transcript.places(arena))[0].group.?.open);
-
-    transcript.group_calls = false;
-    try testing.expectEqualDeep(Place{}, (try transcript.places(arena))[0]);
-    try testing.expectEqualDeep(Place{ .depth = 1 }, (try transcript.places(arena))[1]);
-    try testing.expectEqualDeep(Place{}, (try transcript.places(arena))[3]);
-}
-
-test "the calls of a subagent nest under its call, and hide while a closed group above hides it" {
-    const gpa = testing.allocator;
-    var transcript = Transcript.init(gpa);
-    defer transcript.deinit();
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    transcript.apply(try replyCall(gpa, "a", null, 1));
-    transcript.apply(try replyCall(gpa, "b", null, 1));
-    transcript.apply(try replyCall(gpa, "a/1", "a", 1));
-    transcript.apply(try replyCall(gpa, "a/1/x", "a/1", 1));
-    transcript.apply(try replyCall(gpa, "a/1/y", "a/1", 1));
-
-    // a, a/1, a/1/x, a/1/y, b
-    const outer: Group = .{ .head = 0, .end = 5, .open = false };
-    const inner: Group = .{ .head = 2, .end = 4, .open = false };
-    try testing.expectEqualDeep(Place{ .group = outer }, (try transcript.places(arena))[0]);
-    try testing.expectEqualDeep(Place{ .depth = 1, .hidden = true }, (try transcript.places(arena))[1]);
-    try testing.expectEqualDeep(Place{ .group = inner, .depth = 2, .hidden = true }, (try transcript.places(arena))[2]);
-    try testing.expectEqualDeep(Place{ .group = inner, .depth = 2, .hidden = true }, (try transcript.places(arena))[3]);
-    try testing.expectEqualDeep(Place{ .group = outer, .hidden = true }, (try transcript.places(arena))[4]);
-
-    transcript.toggleGroup(0);
-    const open_outer: Group = .{ .head = 0, .end = 5, .open = true };
-    try testing.expectEqualDeep(Place{ .group = open_outer, .depth = 1 }, (try transcript.places(arena))[0]);
-    try testing.expectEqualDeep(Place{ .depth = 2 }, (try transcript.places(arena))[1]);
-    try testing.expectEqualDeep(Place{ .group = inner, .depth = 3 }, (try transcript.places(arena))[2]);
-    try testing.expectEqualDeep(Place{ .group = inner, .depth = 3, .hidden = true }, (try transcript.places(arena))[3]);
-    try testing.expectEqualDeep(Place{ .group = open_outer, .depth = 1 }, (try transcript.places(arena))[4]);
-
-    transcript.toggleGroup(2);
-    const open_inner: Group = .{ .head = 2, .end = 4, .open = true };
-    try testing.expectEqualDeep(Place{ .group = open_inner, .depth = 4 }, (try transcript.places(arena))[2]);
-    try testing.expectEqualDeep(Place{ .group = open_inner, .depth = 4 }, (try transcript.places(arena))[3]);
+    // a, a/1, a/1/x, b, done
+    try testing.expectEqualSlices(u8, &.{ 0, 1, 2, 0, 0 }, try transcript.depths(arena));
 }
 
 test "thinking deltas join their own item" {

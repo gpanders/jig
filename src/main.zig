@@ -1815,23 +1815,13 @@ test "the tools prompt shows every tool call as done and then the answer" {
     defer screen.deinit();
     try ui.draw(screen.win);
 
-    // The calls of the reply show as one row, which a click opens.
-    const group = "\u{2713} write \u{b7} read \u{b7} edit \u{b7} bash \u{25b8}";
-    const at: u16 = for (0..screen.win.height) |line| {
-        if (std.mem.eql(u8, std.mem.trimEnd(u8, try screen.row(@intCast(line), arena), " "), group)) break @intCast(line);
-    } else return error.TestExpectedGroup;
-    _ = try ui.handle(.{ .mouse = .{ .col = 2, .row = @intCast(at), .button = .left, .mods = .{}, .type = .press } });
-    _ = try ui.handle(.{ .mouse = .{ .col = 2, .row = @intCast(at), .button = .left, .mods = .{}, .type = .release } });
-    try ui.draw(screen.win);
-
     const expected = [_]struct { prefix: []const u8, suffix: []const u8 = "", user: bool = false }{
         .{ .prefix = "\u{25b6} tools ", .user = true },
         .{ .prefix = "\u{25b6} running the tools " },
-        .{ .prefix = "\u{2713} write \u{b7} read \u{b7} edit \u{b7} bash \u{25be}" },
-        .{ .prefix = "  \u{2713} write  ", .suffix = "2 bytes" },
-        .{ .prefix = "  \u{2713} read  ", .suffix = "1 line" },
-        .{ .prefix = "  \u{2713} edit  ", .suffix = "+1/-1" },
-        .{ .prefix = "  \u{2713} bash  cat fake.txt ", .suffix = "s" },
+        .{ .prefix = "\u{2713} write  ", .suffix = "2 bytes" },
+        .{ .prefix = "\u{2713} read  ", .suffix = "1 line" },
+        .{ .prefix = "\u{2713} edit  ", .suffix = "+1/-1" },
+        .{ .prefix = "\u{2713} bash  cat fake.txt ", .suffix = "s" },
         .{ .prefix = "\u{25b6} done " },
     };
     var found: usize = 0;

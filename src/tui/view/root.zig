@@ -384,11 +384,10 @@ pub const View = struct {
 
     /// Opens or closes the item at `index`: to `open`, or the other way when
     /// it is null. Returns the state of the item, or null when it does not
-    /// open and close or shows as the row of a group.
+    /// open and close.
     fn fold(self: *View, index: usize, open: ?bool) ?bool {
         const transcript = self.builder.transcript;
         if (index >= transcript.items.items.len) return null;
-        if (index < self.builder.places.len) if (self.builder.places[index].group) |group| if (group.head == index) return null;
         const now = transcript_view.openState(transcript.items.items[index]) orelse return null;
         const want = open orelse !now;
         if (want != now) transcript.toggleItem(index);
@@ -565,8 +564,7 @@ pub const View = struct {
         self.builder.arena = arena;
         self.builder.memo = &self.memo;
         self.builder.look = &self.look;
-        const places = try transcript.places(arena);
-        self.builder.places = places;
+        self.builder.depths = try transcript.depths(arena);
         self.prompt.cursor = self.look.cursor;
         self.builder.now_ms = @intCast(@divTrunc(std.Io.Clock.real.now(self.io).nanoseconds, std.time.ns_per_ms));
         const count: u32 = @intCast(self.builder.transcript.items.items.len);
@@ -576,7 +574,6 @@ pub const View = struct {
         // Text starts after the gutter and ends before the scrollbar.
         self.bars.estimated_content_height = try self.heights.total(
             transcript,
-            places,
             win.width -| (gutters.width + 1),
             self.look.open_call_rows,
         );
@@ -721,8 +718,6 @@ const Draw = struct {
     ) void {
         const item: transcripts.ToolResult = .{
             .id = testing.allocator.dupe(u8, "call") catch unreachable,
-            // Each call is a reply of its own, so it shows its own row.
-            .reply = @intCast(self.transcript.items.items.len),
             .name = testing.allocator.dupe(u8, name) catch unreachable,
             .state = state,
             .call = content.Block.init(testing.allocator, &.{.{ .text = params }}) catch unreachable,

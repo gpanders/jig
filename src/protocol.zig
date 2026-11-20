@@ -312,9 +312,6 @@ pub const core = struct {
             /// The call of a subagent whose run made this call. Null for a
             /// call of the conversation with the user.
             parent: ?[]const u8 = null,
-            /// The reply of the model that made the call, counted in its
-            /// run. The calls of one reply share it.
-            reply: u32 = 0,
             name: []const u8,
             /// One short line after the name of the tool.
             summary: Block,

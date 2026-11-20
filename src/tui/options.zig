@@ -14,8 +14,6 @@ pub const name = "tui";
 pub const Options = struct {
     marks: Marks = .{},
     cursor: Cursor = .{},
-    /// Whether the tool calls of one reply that follow each other share a row.
-    group_tool_calls: bool = true,
     /// The most rows that the open body of a tool call shows. 0 shows all.
     open_call_rows: u16 = 20,
 };
@@ -279,9 +277,8 @@ test "a mark reads from a string or a span as Lua writes it, and options left ou
     var problem: []const u8 = "";
     const options = try read(arena,
         \\{"marks":{"user":">","done":["+",{"role":"added","bold":true}],"failed":["!",{"role":"error"}],"running":["a\nb",{"spinner":0.2}]},
-        \\ "cursor":{"style":"block","blink":false},"unknown":1,"group_tool_calls":false,"open_call_rows":8}
+        \\ "cursor":{"style":"block","blink":false},"unknown":1,"open_call_rows":8}
     , &problem);
-    try testing.expect(!options.group_tool_calls);
     try testing.expectEqual(@as(u16, 8), options.open_call_rows);
     try testing.expectEqualStrings(">", options.marks.user.span.text);
     try testing.expectEqual(content.Role.added, options.marks.done.span.style.role);
@@ -329,7 +326,6 @@ test "an option of the wrong kind or a mark that is not one cell wide names the 
         .{ "{\"marks\":{\"failed\":[\"x\",{\"role\":\"loud\"}]}}", "marks.failed must be a string or a span such as { \"x\", { role = \"accent\" } }" },
         .{ "{\"marks\":{\"failed\":[\"x\",{\"role\":\"err\"}]}}", "marks.failed must be a string or a span such as { \"x\", { role = \"accent\" } }" },
         .{ "{\"marks\":3}", "marks must be a table" },
-        .{ "{\"group_tool_calls\":1}", "group_tool_calls must be true or false" },
         .{ "{\"open_call_rows\":-1}", "open_call_rows must be a whole number from 0 to 65535" },
         .{ "{\"open_call_rows\":2.5}", "open_call_rows must be a whole number from 0 to 65535" },
         .{ "[", "the options are not JSON" },

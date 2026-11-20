@@ -1207,8 +1207,6 @@ const Run = struct {
     model: ?Agent.Chosen = null,
     /// The call that started this run. Null for the conversation with the user.
     parent: ?[]const u8 = null,
-    /// How many replies the model gave in this run, which name the calls of each.
-    replies: u32 = 0,
     /// The tools the run can use. Null for all of them.
     allowed: ?[]const []const u8 = null,
     /// The last problem of a subagent's run, for its result.
@@ -1370,8 +1368,7 @@ const Run = struct {
             // The first prompt waits for the tools of servers that still connect.
             agent.registry.settle(&agent.abort, tools_wait);
             try self.takePrompts();
-            self.replies +%= 1;
-            var stream: Stream = .{ .run = self, .model = now.name, .reply = self.replies, .arena = .init(gpa) };
+            var stream: Stream = .{ .run = self, .model = now.name, .arena = .init(gpa) };
             defer stream.deinit();
             var diagnostics: provider.Diagnostics = .{};
             // What a hook puts in the prompt lives until the request ends.
@@ -2493,13 +2490,11 @@ const Owner = struct {
         const arena = arena_state.allocator();
         const file = (try agent.readEarlier(arena)) orelse return;
         var hidden: std.ArrayList([]const u8) = .empty;
-        var replies: u32 = 0;
         for (file.path) |record| switch (record) {
             .user => |user| self.send(.{ .user_message = try gpa.dupe(u8, user.text) }),
             .assistant => |assistant| {
                 if (assistant.thinking.len > 0) self.send(.{ .thinking_delta = try gpa.dupe(u8, assistant.thinking) });
                 if (assistant.text.len > 0) self.send(.{ .text_delta = try gpa.dupe(u8, assistant.text) });
-                replies +%= 1;
                 for (assistant.calls) |call| {
                     const raw: sessions.Assistant.Shown = .{ .view = .{ .summary = .{ .text = call.args } } };
                     const shown = switch (call.shown orelse raw) {
@@ -2511,7 +2506,6 @@ const Owner = struct {
                     };
                     self.send(.{ .tool_call = try wire.own(gpa, @FieldType(protocol.core.Message, "tool_call"), .{
                         .id = call.id,
-                        .reply = replies,
                         .name = shown.name orelse call.name,
                         .summary = shown.summary,
                         .expanded = shown.expanded,
@@ -2959,8 +2953,6 @@ const Stream = struct {
     usage: ?provider.Usage = null,
     /// The full name of the model that is asked.
     model: []const u8,
-    /// Which reply of the run this is.
-    reply: u32,
     state: ?provider.State = null,
     /// Part of the reply was dropped.
     out_of_memory: bool = false,
@@ -3044,7 +3036,7 @@ const Stream = struct {
         errdefer gpa.free(name);
         const summary = try shown.summary.dupe(gpa);
         errdefer summary.deinit(gpa);
-        self.run.agent.send(.{ .tool_call = .{ .id = id, .parent = parent, .reply = self.reply, .name = name, .summary = summary, .expanded = try shown.expanded.dupe(gpa) } });
+        self.run.agent.send(.{ .tool_call = .{ .id = id, .parent = parent, .name = name, .summary = summary, .expanded = try shown.expanded.dupe(gpa) } });
     }
 };
 
@@ -3924,43 +3916,6 @@ test "an attach that asks for a replay gets the conversation of the session agai
     try testing.expectEqual(provider.Usage{ .input = 30, .output = 2, .cache_read = 10 }, again[7].usage.session.map.get("fake/model").?);
     try testing.expectEqual(provider.Usage{ .input = 20, .cache_read = 10 }, again[7].usage.request);
     try testing.expectEqual(30, again[7].usage.context_tokens);
-}
-
-/// The replies that the tool calls among `events` name, in order.
-fn repliesOf(arena: std.mem.Allocator, events: []const protocol.core.Message) ![]const u32 {
-    var replies: std.ArrayList(u32) = .empty;
-    for (events) |event| if (event == .tool_call) try replies.append(arena, event.tool_call.reply);
-    return replies.items;
-}
-
-test "each call names the reply that made it, live and on replay" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var journal: sessions.Journal = undefined;
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
-    defer journal.close();
-    var options = testOptions(&.{});
-    options.journal = &journal;
-    var harness: Harness = undefined;
-    try harness.initOptions(&.{
-        .{ .calls = &.{ toolCall("call-1", "nope", "{}"), toolCall("call-2", "nope", "{}") }, .finish = .tool_calls },
-        .{ .calls = &.{toolCall("call-3", "nope", "{}")}, .finish = .tool_calls },
-        .{ .text = &.{"done"} },
-    }, options);
-    defer harness.deinit();
-
-    try harness.run("go");
-    try testing.expectEqualSlices(u32, &.{ 1, 1, 2 }, try repliesOf(arena, harness.log.events.items));
-
-    try harness.send(.{ .detach = harness.log.sink() });
-    var second: EventLog = .{ .skip = helpers.isState };
-    defer second.deinit();
-    try harness.send(.{ .attach = .{ .sink = second.sink(), .replay = true } });
-    try second.waitFor(.replay_end, 1);
-    try testing.expectEqualSlices(u32, &.{ 1, 1, 2 }, try repliesOf(arena, second.events.items));
 }
 
 test "a call that the session file holds without how it was shown replays with its raw arguments" {
