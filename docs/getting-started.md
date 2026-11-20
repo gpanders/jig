@@ -69,6 +69,7 @@ If the core stops unexpectedly during a saved session, the terminal UI starts a 
 | `alt+b` | Move a running `bash` command to the background. |
 | `alt+x` | Stop a running `bash` command. |
 | `ctrl+shift+r` | Restart Jig and reload `init.lua`. |
+| `ctrl+z` | Suspend Jig and return to the shell. Run `fg` to resume it. |
 | `pageup`, `pagedown` | Scroll the transcript. |
 
 See [Keys and actions](keys.md) to change bindings or add custom actions.

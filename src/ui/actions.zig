@@ -15,6 +15,7 @@ pub const ui_actions = [_][]const u8{
     "submit",      "newline",     "clear_prompt",    "quit",
     "page_up",     "page_down",   "toggle_expanded", "toggle_thinking",
     "cycle_model", "cycle_level", "pick_model",      "restart",
+    "suspend",
 };
 
 pub fn isUiAction(name: []const u8) bool {
@@ -56,6 +57,7 @@ pub const defaults = [_]struct { []const u8, []const u8 }{
     .{ "ctrl+p", "cycle_model" },
     .{ "ctrl+l", "pick_model" },
     .{ "ctrl+shift+r", "restart" },
+    .{ "ctrl+z", "suspend" },
     .{ "alt+x", "bash.stop" },
     .{ "alt+b", "bash.background" },
 };

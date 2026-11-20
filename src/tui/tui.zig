@@ -90,6 +90,7 @@ const KeyResult = enum {
     handled,
     quit,
     restart,
+    @"suspend",
 };
 
 /// Collects the per-character key events that vaxis delivers between paste_start
@@ -397,6 +398,35 @@ pub const Tui = struct {
         try self.timers.start(&self.loop.queue);
     }
 
+    /// Gives the terminal back and stops jig until the shell continues it,
+    /// then takes the terminal again and draws all of it.
+    fn suspendProcess(self: *Tui) !void {
+        if (vaxis.Tty != vaxis.tty.PosixTty) {
+            return;
+        }
+        const writer = self.tty.writer();
+        self.vx.clearProgramStatus(writer, null) catch {};
+        self.reported = null;
+        try self.vx.resetState(writer);
+        try std.posix.tcsetattr(self.tty.fd.handle, .FLUSH, self.tty.termios);
+        std.posix.raise(.TSTP) catch {};
+
+        self.tty.termios = try vaxis.Tty.makeRaw(self.tty.fd.handle);
+        try self.vx.enterAltScreen(writer);
+        try self.vx.setMouseMode(writer, true);
+        try self.vx.setBracketedPaste(writer, true);
+        try self.vx.queryTerminal(writer, .fromSeconds(1));
+        // The shell, not jig, got the signals of a resize while jig was stopped.
+        try self.resize(try self.tty.getWinsize());
+        self.vx.queueRefresh();
+        self.dirty = true;
+    }
+
+    fn resize(self: *Tui, size: vaxis.Winsize) !void {
+        try self.vx.resize(self.gpa, self.tty.writer(), size);
+        self.width = size.cols;
+    }
+
     /// Stops the timers and the input and gives the terminal back.
     pub fn close(self: *Tui) void {
         self.vx.clearProgramStatus(self.tty.writer(), null) catch {};
@@ -588,6 +618,7 @@ pub const Tui = struct {
                         self.outcome = .restart;
                         return false;
                     },
+                    .@"suspend" => try self.suspendProcess(),
                     .passed, .handled => {},
                 }
             },
@@ -610,10 +641,7 @@ pub const Tui = struct {
                 },
                 else => try self.route(mouse),
             },
-            .winsize => |size| {
-                try self.vx.resize(self.gpa, self.tty.writer(), size);
-                self.width = size.cols;
-            },
+            .winsize => |size| try self.resize(size),
             .paste_start, .paste_end => {},
             .core => |update| {
                 const tag = std.meta.activeTag(update);
@@ -1241,7 +1269,7 @@ pub const Tui = struct {
     }
 
     fn runUiAction(self: *Tui, name: []const u8) !KeyResult {
-        const Name = enum { submit, newline, clear_prompt, quit, page_up, page_down, toggle_expanded, toggle_thinking, cycle_model, cycle_level, pick_model, restart };
+        const Name = enum { submit, newline, clear_prompt, quit, page_up, page_down, toggle_expanded, toggle_thinking, cycle_model, cycle_level, pick_model, restart, @"suspend" };
         const action = std.meta.stringToEnum(Name, name) orelse return .passed;
         // The prompt is hidden under an open overlay.
         switch (action) {
@@ -1265,6 +1293,7 @@ pub const Tui = struct {
                 if (!self.view.working) return .restart;
                 try self.notify("the agent is busy; restart when it is idle");
             },
+            .@"suspend" => return .@"suspend",
             .page_up => self.view.pageUp(),
             .page_down => self.view.pageDown(),
         }
@@ -2440,6 +2469,19 @@ test "ctrl shift r ends the TUI so that jig starts again, and asks nothing of th
     try testing.expect(!try harness.tui.handle(restart_key));
     try testing.expectEqual(.restart, harness.tui.outcome);
     try testing.expectEqual(0, harness.sent.count(.restart));
+}
+
+test "ctrl z suspends the TUI, which runs on after it and asks nothing of the core" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const sent = harness.sent.requests.items.len;
+
+    const ctrl_z: vaxis.Key = .{ .codepoint = 'z', .mods = .{ .ctrl = true } };
+    try testing.expectEqual(.@"suspend", try harness.tui.pressKey(ctrl_z));
+    try testing.expect(harness.tui.editor.isEmpty());
+    try testing.expect(try harness.tui.handle(.{ .key_press = ctrl_z }));
+    try testing.expectEqual(sent, harness.sent.requests.items.len);
 }
 
 test "the TUI attaches with its default options, and draws with the options that the core answers" {

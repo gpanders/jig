@@ -467,7 +467,7 @@ jig.actions = {}
 ---
 ---The action is a UI action ("submit", "newline", "clear_prompt", "quit",
 ---"page_up", "page_down", "toggle_expanded", "toggle_thinking", "cycle_model",
----"cycle_level", "pick_model", "restart"), a core action ("interrupt",
+---"cycle_level", "pick_model", "restart", "suspend"), a core action ("interrupt",
 ---"recall", or "compact", which takes `{ instructions = "..." }`), a tool
 ---action ("bash.stop", "bash.background"), or a function that receives `args`
 ---and always handles its key.

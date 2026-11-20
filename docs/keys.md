@@ -44,6 +44,7 @@ The UI handles these actions directly:
 - `toggle_expanded`, `toggle_thinking`
 - `cycle_model`, `cycle_level`, `pick_model`
 - `restart`
+- `suspend`
 
 ### Core actions
 
