@@ -18,7 +18,7 @@ pub const Child = struct {
     process: std.process.Child,
     /// The UI's end of the connection.
     connection: Io.File,
-    stderr: Io.File,
+    stderr: ?Io.File,
     /// The file that the core writes its problems to, if any.
     log: ?[]const u8,
     in: Io.File.Reader,
@@ -78,12 +78,62 @@ pub const Child = struct {
         // that a task reads.
         const stderr = process.stderr.?;
         process.stderr = null;
+        errdefer killNow(&process, io);
+        try self.connect(gpa, io, process, ours, stderr, log, ui, ended);
+        return self;
+    }
 
+    /// Talks to a core that runs already, on `connection`, which the child
+    /// then owns. As `start`, without the error output.
+    pub fn adopt(
+        gpa: Allocator,
+        io: Io,
+        connection: Io.File,
+        log: ?[]const u8,
+        ui: protocol.Sink(Message),
+        ended: protocol.Sink([]const u8),
+    ) !*Child {
+        const self = try gpa.create(Child);
+        errdefer gpa.destroy(self);
+        const process: std.process.Child = .{
+            .id = null,
+            .thread_handle = undefined,
+            .stdin = null,
+            .stdout = null,
+            .stderr = null,
+            .request_resource_usage_statistics = false,
+        };
+        try self.connect(gpa, io, process, connection, null, log, ui, ended);
+        return self;
+    }
+
+    /// Makes `stop` reap the core of an adopted child, the process `id`,
+    /// when it is a child of this process.
+    pub fn claim(self: *Child, id: u32) void {
+        const pid = std.math.cast(std.process.Child.Id, id) orelse return;
+        // std.process.Child.wait takes a process that is not a child for a
+        // bug, and std cannot ask without a wait; use std once it can.
+        if (std.c.waitpid(pid, null, std.c.W.NOHANG) == 0) self.process.id = pid;
+    }
+
+    /// Starts the tasks that read the core. Closes `connection` and `stderr`
+    /// on failure.
+    fn connect(
+        self: *Child,
+        gpa: Allocator,
+        io: Io,
+        process: std.process.Child,
+        connection: Io.File,
+        stderr: ?Io.File,
+        log: ?[]const u8,
+        ui: protocol.Sink(Message),
+        ended: protocol.Sink([]const u8),
+    ) !void {
         self.* = .{
             .gpa = gpa,
             .io = io,
             .process = process,
-            .connection = ours,
+            .connection = connection,
             .stderr = stderr,
             .log = log,
             .in = undefined,
@@ -97,21 +147,19 @@ pub const Child = struct {
             .listening = undefined,
             .reading = undefined,
         };
-        self.in = ours.readerStreaming(io, &self.in_buffer);
-        self.out = ours.writerStreaming(io, &self.out_buffer);
+        self.in = connection.readerStreaming(io, &self.in_buffer);
+        self.out = connection.writerStreaming(io, &self.out_buffer);
         self.end = .{ .gpa = gpa, .io = io, .out = &self.out.interface };
         var listening = false;
         errdefer {
-            killNow(&self.process, io);
             // A process that the child started can keep the error output open.
             if (listening) self.listening.cancel(io);
-            ours.close(io);
-            stderr.close(io);
+            connection.close(io);
+            if (stderr) |file| file.close(io);
         }
         self.listening = try io.concurrent(listen, .{self});
         listening = true;
         self.reading = try io.concurrent(read, .{self});
-        return self;
     }
 
     /// Where the UI sends its requests. Use it from one task at a time, and
@@ -136,7 +184,7 @@ pub const Child = struct {
         self.done.waitTimeout(io, .{ .duration = .{ .raw = self.patience, .clock = .awake } }) catch {};
         self.reading.cancel(io);
         self.connection.close(io);
-        self.stderr.close(io);
+        if (self.stderr) |file| file.close(io);
         self.end.deinit();
         self.gpa.destroy(self);
     }
@@ -148,6 +196,7 @@ pub const Child = struct {
     }
 
     fn reap(self: *Child) void {
+        if (self.process.id == null) return;
         const io = self.io;
         const Done = union(enum) { exited: std.process.Child.WaitError!std.process.Child.Term, late: Io.Cancelable!void };
         var buffer: [2]Done = undefined;
@@ -175,7 +224,7 @@ pub const Child = struct {
 
     fn listen(self: *Child) void {
         defer self.heard.set(self.io);
-        self.errors.fill(self.io, self.stderr) catch {};
+        if (self.stderr) |file| self.errors.fill(self.io, file) catch {};
     }
 
     fn read(self: *Child) void {
@@ -601,6 +650,41 @@ test "the built jig ends when the UI hangs up" {
     child.hangUp();
 
     try testing.expectEqualStrings("", try ending.wait());
+}
+
+test "an adopted core answers, and stop reaps it by the process ID of its attach answer" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const environ = try testEnviron(arena_state.allocator(), tmp.dir);
+    const exe = try builtJig();
+    defer testing.allocator.free(exe);
+    var messages: Messages = .{ .skip = helpers.isState };
+    defer messages.deinit();
+    var ending: Ending = .{};
+    defer ending.deinit();
+
+    const ours, const theirs = try socketPair();
+    const process = std.process.spawn(testing.io, .{
+        .argv = &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "fake" },
+        .cwd = .{ .dir = tmp.dir },
+        .environ_map = &environ,
+        .stdin = .{ .file = theirs },
+        .stdout = .{ .file = theirs },
+    });
+    theirs.close(testing.io);
+    errdefer ours.close(testing.io);
+    const pid = (try process).id.?;
+    const child = try Child.adopt(testing.allocator, testing.io, ours, null, messages.sink(), ending.sink());
+    try testing.expect(child.sink().send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try messages.waitFor(.response, 1);
+    const answered = messages.events.items[0].response.outcome.result.attach.pid;
+    try testing.expectEqual(pid, @as(std.process.Child.Id, @intCast(answered)));
+
+    child.claim(answered);
+    child.stop();
+    try testing.expectError(error.ProcessNotFound, std.posix.kill(pid, @fromBackingInt(0)));
 }
 
 test "a core that writes its problems to a log file reports them when it ends" {

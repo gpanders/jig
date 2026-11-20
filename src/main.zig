@@ -455,14 +455,24 @@ pub fn main(init: std.process.Init) !void {
         }
         std.process.exit(126);
     }
+    const attaches = args.len > 1 and std.mem.eql(u8, args[1], "attach");
+    const attach: ?Attach = if (attaches) attachArgs(arena, args) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.MissingAddress => fail("jig attach needs an ADDRESS", .{}),
+        error.UnknownAddress => fail("jig attach takes only fd://N as its ADDRESS", .{}),
+    } else null;
     var unknown: []const u8 = undefined;
-    const flags = parseFlagsNaming(args, &unknown) catch |err| switch (err) {
+    const flags = parseFlagsNaming(if (attach) |found| found.args else args, &unknown) catch |err| switch (err) {
         error.UnknownArgument => fail("unknown argument: {s}", .{unknown}),
         else => fail("{s}", .{explain(err)}),
     };
+    if (attach != null and flags.stdio) {
+        fail("jig attach runs a UI, which --stdio cannot", .{});
+    }
 
     if (!flags.stdio) {
-        switch (try runUi(init, args, flags.log_file)) {
+        const adopted: ?std.Io.File = if (attach) |found| found.connection else null;
+        switch (try runUi(init, if (attach) |found| found.args else args, flags, adopted)) {
             .quit => {},
             .failed => |failure| fail("{s}", .{failure}),
             .restart => |next| fail("cannot start jig again: {t}", .{std.process.replace(io, .{ .argv = next })}),
@@ -729,6 +739,8 @@ pub fn main(init: std.process.Init) !void {
         .system = prompt,
         .session_id = session_id,
         .log_file = flags.log_file orelse "",
+        // std has no portable process ID; use std once it does.
+        .pid = @intCast(std.c.getpid()),
         .journal = if (flags.session != .none) &journal else null,
         .history = if (earlier) |earlier_session| earlier_session.history else &.{},
         .used = if (earlier) |earlier_session| earlier_session.used else .{},
@@ -1122,6 +1134,7 @@ const Core = struct {
     system: []const u8,
     session_id: []const u8,
     log_file: []const u8,
+    pid: u32,
     journal: ?*sessions.Journal,
     history: []@import("provider.zig").Message,
     used: models.Used,
@@ -1158,6 +1171,7 @@ fn runCore(init: std.process.Init, options: Core) !void {
         .home = options.home,
         .session_id = options.session_id,
         .log_file = options.log_file,
+        .pid = options.pid,
         .journal = options.journal,
         .session_dir = options.session_dir,
         .spill = options.spill,
@@ -1223,17 +1237,18 @@ fn runCore(init: std.process.Init, options: Core) !void {
     try end.serve(&in.interface, core.sink());
 }
 
-/// Runs the TUI with this executable as its core in a child process, and
-/// starts a new core when one ends that kept a session file. The core writes
-/// its problems to `log_file`, or to a file of the TUI's own. Returns null
-/// when the user quit, or why jig stops. The terminal is free again when it
-/// returns.
-fn runUi(init: std.process.Init, ui_args: []const []const u8, log_file: ?[]const u8) !Ending {
+/// Runs the TUI with the core on `adopted`, or with this executable as its
+/// core in a child process. Starts a new core when one ends that kept a
+/// session file. The core writes its problems to the log file of `flags`, or
+/// to a file of the TUI's own. Returns null when the user quit, or why jig
+/// stops. The terminal is free again when it returns.
+fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adopted: ?std.Io.File) !Ending {
     const gpa = init.gpa;
     const io = init.io;
     const arena = init.arena.allocator();
 
-    const own_log = if (log_file == null) logPath(io, arena, init.environ_map) else null;
+    // A TUI that started again keeps the log of the TUI before it.
+    const own_log = if (flags.log_file == null) logPath(io, arena, init.environ_map, adopted == null) else null;
     defer if (own_log) |path| shims.removeRoot(io, std.fs.path.dirname(path).?);
     const args = if (own_log) |path| try std.mem.concat(arena, []const u8, &.{ ui_args, &.{ "--log-file", path } }) else ui_args;
 
@@ -1247,17 +1262,25 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, log_file: ?[]const
     try ui.open(init.environ_map);
     defer ui.close();
 
+    var connection = adopted;
     // The last core ended soon after it started, so a new one would likely end too.
     var rapid = false;
     while (true) {
         const started = std.Io.Timestamp.now(io, .awake);
         // A file that the user named could be one that blocks or never ends.
-        const child = try Child.start(gpa, io, core_args, .inherit, null, own_log, ui.sink(), ui.endSink());
+        const child = if (connection) |file|
+            try Child.adopt(gpa, io, file, own_log, ui.sink(), ui.endSink())
+        else
+            try Child.start(gpa, io, core_args, .inherit, null, own_log, ui.sink(), ui.endSink());
         defer child.stop();
+        connection = null;
         const outcome = ui.run(child.sink()) catch |err| switch (err) {
             error.IncompatibleCore => return .{ .failed = try stopReason(arena, "the core has another protocol version than this UI; start jig again", "", ui.editor.slice()) },
             else => |other| return other,
         };
+        if (child.process.id == null) {
+            if (ui.session) |session| child.claim(session.pid);
+        }
         // Complete once the core ended, unlike the output that the child still reads.
         const output = ui.end_reason orelse "";
         switch (outcome) {
@@ -1295,14 +1318,37 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, log_file: ?[]const
 }
 
 /// A file in a private directory of this process, or null when there is no
-/// place for one.
-fn logPath(io: std.Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map) ?[]const u8 {
+/// place for one. A `fresh` directory is empty.
+fn logPath(io: std.Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, fresh: bool) ?[]const u8 {
     const root = shims.rootPath(io, arena, env) catch return null;
     const cwd = std.Io.Dir.cwd();
     _ = cwd.createDirPathStatus(io, std.fs.path.dirname(root).?, .fromMode(0o700)) catch return null;
-    cwd.deleteTree(io, root) catch return null;
-    cwd.createDir(io, root, .fromMode(0o700)) catch return null;
+    if (fresh) cwd.deleteTree(io, root) catch return null;
+    cwd.createDir(io, root, .fromMode(0o700)) catch |err| {
+        if (fresh or err != error.PathAlreadyExists) return null;
+    };
     return std.fs.path.join(arena, &.{ root, "core.log" }) catch null;
+}
+
+/// The arguments of `jig attach ADDRESS`.
+const Attach = struct {
+    connection: std.Io.File,
+    /// The arguments without `attach ADDRESS`, which are those of `jig`.
+    args: []const []const u8,
+};
+
+fn attachArgs(gpa: std.mem.Allocator, args: []const []const u8) !Attach {
+    if (args.len < 3) return error.MissingAddress;
+    const scheme = "fd://";
+    const address = args[2];
+    if (!std.mem.startsWith(u8, address, scheme)) return error.UnknownAddress;
+    const fd = std.fmt.parseInt(u31, address[scheme.len..], 10) catch return error.UnknownAddress;
+    // The standard streams are the terminal.
+    if (fd < 3) return error.UnknownAddress;
+    const rest = try gpa.alloc([]const u8, args.len - 2);
+    rest[0] = args[0];
+    @memcpy(rest[1..], args[3..]);
+    return .{ .connection = .{ .handle = fd, .flags = .{ .nonblocking = false } }, .args = rest };
 }
 
 /// How a UI ended.
@@ -1441,6 +1487,17 @@ test "--no-init skips init.lua" {
 
 test "-c is a short form of --continue" {
     try testing.expectEqual(Flags.Session.last_used, (try parseFlags(&.{ "jig", "-c" })).session);
+}
+
+test "jig attach takes the address of a core and the flags of jig" {
+    const attach = try attachArgs(testing.allocator, &.{ "jig", "attach", "fd://3", "--no-init" });
+    defer testing.allocator.free(attach.args);
+    try testing.expectEqual(3, attach.connection.handle);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "jig", "--no-init" }), attach.args);
+    try testing.expectError(error.MissingAddress, attachArgs(testing.allocator, &.{ "jig", "attach" }));
+    for ([_][]const u8{ "fd://", "fd://x", "fd://-1", "fd://2", "/tmp/core.sock", "unix:///tmp/core.sock", "localhost:7000", "tcp://localhost:7000" }) |address| {
+        try testing.expectError(error.UnknownAddress, attachArgs(testing.allocator, &.{ "jig", "attach", address }));
+    }
 }
 
 test "an argument that jig does not know is an error that names it" {

@@ -41,6 +41,7 @@ jig --model workers-ai/deepseek-v4.1-flash
 | `jig --no-init` | Start without loading `init.lua`. |
 | `jig --stdio` | Run only the core, for one UI on standard input and output. |
 | `jig --log-file <path>` | Write the problems of the core to `<path>` instead of standard error. |
+| `jig attach fd://<n> [options]` | Run the TUI for the core on the socket at file descriptor `<n>`. The options are for a new core when that core ends. |
 | `jig auth login <provider>` | Store a credential for `<provider>`. |
 | `jig auth logout <provider>` | Remove the stored credential for `<provider>`. |
 | `jig docs [text...]` | Print the documentation directory, or search installed docs for `text`. |

@@ -182,6 +182,8 @@ pub const core = struct {
         /// The file that the core writes its problems to. Empty when they go
         /// to the standard error that the core started with.
         log: []const u8 = "",
+        /// The process ID of the core. Zero when it is unknown.
+        pid: u32 = 0,
 
         pub const Choice = struct {
             /// `provider/name`.
