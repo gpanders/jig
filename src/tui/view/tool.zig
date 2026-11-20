@@ -13,6 +13,7 @@ const Theme = @import("theme.zig").Theme;
 const transcripts = @import("../transcript.zig");
 const Look = @import("../options.zig").Look;
 const Memo = @import("Memo.zig");
+const selections = @import("selection.zig");
 const view_text = @import("text.zig");
 const gutters = @import("gutter.zig");
 const Prefixed = view_text.Prefixed;
@@ -296,16 +297,15 @@ const Region = struct {
                 .style = self.theme.decoration,
             });
         }
-        const children = try ctx.arena.dupe(vxfw.SubSurface, &.{
+        const size: vxfw.Size = .{ .width = width, .height = visible };
+        const clipped = try ctx.arena.dupe(vxfw.SubSurface, &.{
             .{ .origin = .{ .row = 0, .col = 0 }, .surface = gutter },
             .{ .origin = .{ .row = -@as(i17, scroll), .col = columns }, .surface = body },
         });
-        return .{
-            .size = .{ .width = width, .height = visible },
-            .widget = self.widget(),
-            .buffer = &.{},
-            .children = children,
-        };
+        const children = try ctx.arena.dupe(vxfw.SubSurface, &.{
+            .{ .origin = .{ .row = 0, .col = 0 }, .surface = selections.clip(size, clipped) },
+        });
+        return .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = children };
     }
 
     /// The rows of the gutter that mark the `visible` rows from `scroll`

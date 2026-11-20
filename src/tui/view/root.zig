@@ -1267,6 +1267,27 @@ test "a drag over the transcript selects its text in reverse and copies it on re
     try testing.expectEqual(@as(usize, 0), ctx.cmds.items.len);
 }
 
+test "a drag over a scrolled tool call copies only the rows of it that show" {
+    var draw_state: Draw = undefined;
+    try draw_state.init(10, 30);
+    defer draw_state.deinit();
+    var look = draw_state.view.look;
+    look.open_call_rows = 3;
+    draw_state.view.setLook(look);
+    draw_state.tool("bash", "seq 6", .ok, "", "1\n2\n3\n4\n5\n6", true);
+    draw_state.transcript.items.items[0].tool.scroll = 2;
+    try draw_state.redraw();
+
+    var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .phase = .capturing, .cmds = .empty };
+    defer ctx.cmds.deinit(testing.allocator);
+    const root = draw_state.view.widget();
+    // From the row of the call to the end of the rows that show.
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 2, .button = .left, .mods = .{}, .type = .press } });
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 3, .col = 9, .button = .left, .mods = .{}, .type = .drag } });
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 3, .col = 9, .button = .left, .mods = .{}, .type = .release } });
+    try testing.expectEqualStrings("3\n4\n5", ctx.cmds.items[0].copy_to_clipboard);
+}
+
 test "a selection stays with its text while the view scrolls, and copies what scrolled out of view" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

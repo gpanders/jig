@@ -56,18 +56,48 @@ pub const Selection = struct {
     head: Point,
 };
 
+/// A surface of `size` whose `children` show only within it. A selection
+/// takes only the rows of them that show.
+pub fn clip(size: vxfw.Size, children: []vxfw.SubSurface) vxfw.Surface {
+    return .{ .size = size, .widget = clip_widget, .buffer = &.{}, .children = children };
+}
+
+const clip_tag: u8 = 0;
+const clip_widget: vxfw.Widget = .{ .userdata = @constCast(&clip_tag), .drawFn = drawClip };
+
+fn drawClip(_: *anyopaque, _: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
+    return .{ .size = .{}, .widget = clip_widget, .buffer = &.{}, .children = &.{} };
+}
+
 /// A surface and where its top left corner is.
 pub const Placed = struct {
     surface: vxfw.Surface,
     row: i32 = 0,
     col: i32 = 0,
+    /// The rows that show, where a clip hides the others.
+    shown: Rows = .{},
+
+    const Rows = struct {
+        top: i32 = std.math.minInt(i32),
+        bottom: i32 = std.math.maxInt(i32),
+    };
 
     fn bottom(self: Placed) i32 {
         return self.row + @as(i32, self.surface.size.height) - 1;
     }
 
+    /// The first row that shows.
+    fn first(self: Placed) i32 {
+        return @max(self.row, self.shown.top);
+    }
+
+    /// The last row that shows.
+    fn final(self: Placed) i32 {
+        return @min(self.bottom(), self.shown.bottom);
+    }
+
     fn contains(self: Placed, point: Point) bool {
-        return point.row >= self.row and point.row <= self.bottom() and
+        return point.row >= self.first() and point.row <= self.final() and
             point.col >= self.col and point.col < self.col + @as(i32, self.surface.size.width);
     }
 
@@ -178,11 +208,11 @@ pub const Frame = struct {
     pub fn highlight(self: Frame, arena: Allocator, win: vaxis.Window, selection: Selection, bounds: Bounds) Allocator.Error!void {
         for (try self.parts(arena, selection)) |part| {
             const placed = self.regions[part.region];
-            if (placed.row >= bounds.rows or placed.bottom() < 0) continue;
-            const mapped = try map(arena, placed, bounds.rows - 1);
+            if (placed.first() >= bounds.rows or placed.final() < 0) continue;
+            const mapped = try map(arena, placed, @min(bounds.rows - 1, placed.final()));
             for (mapped.rows, 0..) |cells, offset| {
                 const row = mapped.top + @as(i32, @intCast(offset));
-                if (row < 0) continue;
+                if (row < @max(0, placed.first())) continue;
                 for (cells) |cell| {
                     if (cell.col >= bounds.cols) continue;
                     const inside = if (cell.end > cell.start)
@@ -217,6 +247,7 @@ pub const Frame = struct {
         for (mapped.rows, 0..) |cells, offset| for (cells) |cell| {
             if (cell.end == cell.start or cell.start < start or cell.end > end) continue;
             const at: Point = .{ .row = placed.row + @as(i32, @intCast(offset)), .col = cell.col };
+            if (at.row < placed.first() or at.row > placed.final()) continue;
             if (first == null) first = at;
             last = at;
         };
@@ -227,8 +258,8 @@ pub const Frame = struct {
     pub fn whole(self: Frame, point: Point) ?Selection {
         const placed = self.regionAt(point) orelse return null;
         return .{
-            .anchor = .{ .row = placed.row, .col = @intCast(placed.col) },
-            .head = .{ .row = placed.bottom(), .col = @intCast(placed.col + placed.surface.size.width - 1) },
+            .anchor = .{ .row = placed.first(), .col = @intCast(placed.col) },
+            .head = .{ .row = placed.final(), .col = @intCast(placed.col + placed.surface.size.width - 1) },
         };
     }
 
@@ -252,15 +283,26 @@ pub const Frame = struct {
             }
         }
         for (self.regions, 0..) |placed, index| {
-            if (end.row < placed.row or start.row > placed.bottom()) continue;
+            const top = placed.first();
+            const bottom = placed.final();
+            if (end.row < top or start.row > bottom) continue;
+            const whole_top = top == placed.row;
+            const whole_bottom = bottom == placed.bottom();
             // A region that the selection takes whole needs no cells.
-            const taken = start.row < placed.row and end.row > placed.bottom();
-            const mapped: ?Mapped = if (taken) null else try map(arena, placed, end.row);
-            const from = if (start.row < placed.row) 0 else mapped.?.startAt(start);
-            const to = if (end.row > placed.bottom())
+            const taken = start.row < top and end.row > bottom and whole_top and whole_bottom;
+            const mapped: ?Mapped = if (taken) null else try map(arena, placed, @min(end.row, bottom));
+            const from = if (start.row >= top)
+                mapped.?.startAt(start)
+            else if (whole_top)
+                0
+            else
+                mapped.?.startAt(.{ .row = top, .col = 0 });
+            const to = if (end.row <= bottom)
+                mapped.?.endAt(end)
+            else if (whole_bottom)
                 std.mem.trimEnd(u8, placed.source(), " \t\n").len
             else
-                mapped.?.endAt(end);
+                mapped.?.endAt(.{ .row = bottom, .col = std.math.maxInt(u16) });
             if (to > from) try out.append(arena, .{ .region = index, .start = from, .end = to });
         }
         return out.items;
@@ -269,11 +311,21 @@ pub const Frame = struct {
 
 fn collect(arena: Allocator, placed: Placed, out: *std.ArrayList(Placed)) Allocator.Error!void {
     if (placed.surface.widget.drawFn == Region.typeErasedDrawFn) {
-        if (placed.surface.size.height > 0 and placed.surface.size.width > 0) try out.append(arena, placed);
+        const empty = placed.surface.size.height == 0 or placed.surface.size.width == 0;
+        if (!empty and placed.first() <= placed.final()) try out.append(arena, placed);
         return;
     }
+    var shown = placed.shown;
+    if (placed.surface.widget.drawFn == drawClip) {
+        shown = .{ .top = placed.first(), .bottom = placed.final() };
+    }
     for (placed.surface.children) |child| {
-        try collect(arena, .{ .surface = child.surface, .row = placed.row + child.origin.row, .col = placed.col + child.origin.col }, out);
+        try collect(arena, .{
+            .surface = child.surface,
+            .row = placed.row + child.origin.row,
+            .col = placed.col + child.origin.col,
+            .shown = shown,
+        }, out);
     }
 }
 
@@ -473,6 +525,46 @@ test "a cell of a table that does not fit wraps after its head and copies as one
     try testing.expectEqualStrings("      long", std.mem.trimEnd(u8, try drawn.fixture.row(1, arena), " "));
     try testing.expectEqualStrings("a long name", try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 6 }, .head = .{ .row = 2, .col = 10 } }));
 }
+
+test "a selection takes only the rows of a clipped surface that show" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const inner = try arena.create(view_text.Column);
+    inner.* = .{ .children = try arena.dupe(vxfw.Widget, &.{ try textRegion(arena, "x"), try textRegion(arena, "a\nb\nc\nd") }) };
+    const clipped = try arena.create(Clipped);
+    clipped.* = .{ .child = inner.widget(), .rows = 2, .offset = 2 };
+    const column = try arena.create(view_text.Column);
+    column.* = .{ .children = try arena.dupe(vxfw.Widget, &.{ clipped.widget(), try textRegion(arena, "after") }) };
+    var drawn: Drawn = undefined;
+    try drawn.init(arena, column.widget(), 3, 10);
+    defer drawn.deinit();
+
+    // "b" and "c" show, then "after".
+    try testing.expectEqualStrings("b\nc", try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 1, .col = 9 } }));
+    try testing.expectEqualStrings("b\nc\nafter", try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 2, .col = 9 } }));
+    try testing.expectEqualDeep(Selection{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 1, .col = 9 } }, drawn.frame.whole(.{ .row = 1, .col = 0 }).?);
+}
+
+/// `child` from its row `offset`, in `rows` rows that clip it.
+const Clipped = struct {
+    child: vxfw.Widget,
+    rows: u16,
+    offset: u16,
+
+    fn widget(self: *const Clipped) vxfw.Widget {
+        return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn };
+    }
+
+    fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
+        const self: *const Clipped = @ptrCast(@alignCast(ptr));
+        const child = try self.child.draw(ctx.withConstraints(ctx.min, .{ .width = ctx.max.width, .height = null }));
+        const children = try ctx.arena.dupe(vxfw.SubSurface, &.{
+            .{ .origin = .{ .row = -@as(i17, self.offset), .col = 0 }, .surface = child },
+        });
+        return clip(.{ .width = child.size.width, .height = self.rows }, children);
+    }
+};
 
 test "the cells of a selection show in reverse" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
