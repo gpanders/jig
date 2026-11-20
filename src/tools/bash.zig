@@ -464,7 +464,13 @@ fn spawn(ctx: tools.Context, arena: std.mem.Allocator, command: []const u8, cwd:
     return .{ .pid = pid, .output = output, .call = call };
 }
 
-fn startJob(ctx: tools.Context, arena: std.mem.Allocator, jobs: *Jobs, command: []const u8, cwd: []const u8) !Output {
+fn startJob(
+    ctx: tools.Context,
+    arena: std.mem.Allocator,
+    jobs: *Jobs,
+    command: []const u8,
+    cwd: []const u8,
+) !Output {
     const spawned = try spawn(ctx, arena, command, cwd);
     const id = jobs.adopt(command, spawned.pid, spawned.output, "", std.Io.Clock.awake.now(ctx.io), spawned.call) catch |err| {
         std.posix.kill(-spawned.pid, .KILL) catch {};
@@ -474,12 +480,22 @@ fn startJob(ctx: tools.Context, arena: std.mem.Allocator, jobs: *Jobs, command: 
         return err;
     };
     return .{
-        .text = try std.fmt.allocPrint(arena, "[started job {d} in the background; read or stop it with the job tool]", .{id}),
+        .text = try std.fmt.allocPrint(
+            arena,
+            "[started job {d} in the background; read or stop it with the job tool]",
+            .{id},
+        ),
         .job = .{ .id = id, .state = .started },
     };
 }
 
-fn runCommand(ctx: tools.Context, arena: std.mem.Allocator, command: []const u8, cwd: []const u8, timeout_seconds: i64) !Output {
+fn runCommand(
+    ctx: tools.Context,
+    arena: std.mem.Allocator,
+    command: []const u8,
+    cwd: []const u8,
+    timeout_seconds: i64,
+) !Output {
     const spawned = try spawn(ctx, arena, command, cwd);
     const pid = spawned.pid;
     const stdout = spawned.output;
@@ -493,7 +509,12 @@ fn runCommand(ctx: tools.Context, arena: std.mem.Allocator, command: []const u8,
 
     const start = std.Io.Clock.awake.now(ctx.io);
     var tail: Tail = .{};
-    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(timeout_seconds), .clock = .awake } };
+    const timeout: std.Io.Timeout = .{
+        .duration = .{
+            .raw = .fromSeconds(timeout_seconds),
+            .clock = .awake,
+        },
+    };
 
     const Done = union(enum) {
         output: std.Io.File.Reader.Error!void,
@@ -510,7 +531,8 @@ fn runCommand(ctx: tools.Context, arena: std.mem.Allocator, command: []const u8,
     var waiting = false;
     var killed: Killed = .none;
     var graced = false;
-    // Canceling a wait loses the child unreaped, so an error kills the group and lets the wait finish.
+    // Canceling a wait loses the child unreaped, so an error kills the group
+    // and lets the wait finish.
     errdefer if (!handed and exited == null) {
         std.posix.kill(-pid, .KILL) catch {};
         if (waiting) {
@@ -534,7 +556,11 @@ fn runCommand(ctx: tools.Context, arena: std.mem.Allocator, command: []const u8,
         .exited => |result| {
             exited = result;
             if (read == null) {
-                try select.concurrent(.grace, std.Io.sleep, .{ ctx.io, .fromMilliseconds(200), .awake });
+                try select.concurrent(
+                    .grace,
+                    std.Io.sleep,
+                    .{ ctx.io, .fromMilliseconds(200), .awake },
+                );
             }
         },
         .stop => |why| if (exited == null) {
@@ -546,7 +572,10 @@ fn runCommand(ctx: tools.Context, arena: std.mem.Allocator, command: []const u8,
         .grace => graced = true,
         .action => |got| {
             const index = got catch continue;
-            const name = if (index < definition.actions.len) definition.actions[index].name else "";
+            const name = if (index < definition.actions.len)
+                definition.actions[index].name
+            else
+                "";
             if (std.mem.eql(u8, name, "stop") and exited == null) {
                 killed = .stopped;
                 std.posix.kill(-pid, .KILL) catch {};
@@ -575,10 +604,24 @@ fn runCommand(ctx: tools.Context, arena: std.mem.Allocator, command: []const u8,
         const seen = tail.buffer[tail.length -| tools.max_output_bytes..tail.length];
         const id = try ctx.jobs.?.adopt(command, pid, stdout, seen, start, spawned.call);
         handed = true;
-        const status = try std.fmt.allocPrint(arena, "[moved to the background as job {d} after {d:.2}s; read more with the job tool]", .{ id, seconds });
+        const status = try std.fmt.allocPrint(
+            arena,
+            "[moved to the background as job {d} after {d:.2}s; read more with the job tool]",
+            .{ id, seconds },
+        );
         const held = tools.content.partialEnd(seen);
-        const shaped = try shape(arena, seen[0 .. seen.len - held], tail.total - held, "", status);
-        return .{ .text = shaped.text, .output = shaped.output, .job = .{ .id = id, .state = .started } };
+        const shaped = try shape(
+            arena,
+            seen[0 .. seen.len - held],
+            tail.total - held,
+            "",
+            status,
+        );
+        return .{
+            .text = shaped.text,
+            .output = shaped.output,
+            .job = .{ .id = id, .state = .started },
+        };
     }
     const term = try exited.?;
     if (read) |result| {
@@ -593,8 +636,16 @@ fn runCommand(ctx: tools.Context, arena: std.mem.Allocator, command: []const u8,
     const ended = switch (killed) {
         .aborted => try std.fmt.allocPrint(arena, "[aborted by user, elapsed {d:.2}s]", .{seconds}),
         .stopped => try std.fmt.allocPrint(arena, "[stopped by user, elapsed {d:.2}s]", .{seconds}),
-        .timed_out => try std.fmt.allocPrint(arena, "[timed out after {d}s, killed, elapsed {d:.2}s]", .{ timeout_seconds, seconds }),
-        .none => try std.fmt.allocPrint(arena, "[exit code {d}, elapsed {d:.2}s{s}]", .{ code, seconds, if (read == null) Jobs.incomplete_note else "" }),
+        .timed_out => try std.fmt.allocPrint(
+            arena,
+            "[timed out after {d}s, killed, elapsed {d:.2}s]",
+            .{ timeout_seconds, seconds },
+        ),
+        .none => try std.fmt.allocPrint(
+            arena,
+            "[exit code {d}, elapsed {d:.2}s{s}]",
+            .{ code, seconds, if (read == null) Jobs.incomplete_note else "" },
+        ),
     };
     const watch = if (ctx.sandbox) |limits| limits.watch else null;
     const shown = tail.buffer[tail.length -| tools.max_output_bytes..tail.length];
@@ -921,7 +972,9 @@ pub fn renderCall(
     try spans.append(arena, .{ .text = command });
     if (args.cwd) |given| {
         const cwd = std.mem.trimEnd(u8, given.value, "/");
-        const here = cwd.len == 0 or std.mem.eql(u8, cwd, ".") or std.mem.eql(u8, cwd, std.mem.trimEnd(u8, ctx.cwd, "/"));
+        const here = cwd.len == 0 or
+            std.mem.eql(u8, cwd, ".") or
+            std.mem.eql(u8, cwd, std.mem.trimEnd(u8, ctx.cwd, "/"));
         if (!here) {
             try spans.append(arena, .{
                 .text = try std.fmt.allocPrint(arena, "  in {s}", .{ctx.path(cwd)}),
@@ -937,30 +990,73 @@ pub fn renderCall(
 
 /// The time it took, the exit status when it is not 0, or why the command
 /// was stopped, and the text without its status line.
-pub fn renderResult(arena: std.mem.Allocator, text: []const u8, data: Data) std.mem.Allocator.Error!tools.RenderedResult {
+pub fn renderResult(
+    arena: std.mem.Allocator,
+    text: []const u8,
+    data: Data,
+) std.mem.Allocator.Error!tools.RenderedResult {
     const expanded = try tools.content.text(arena, withoutStatus(text));
     if (data.job) |id| {
         const active = data.running orelse
-            return .{ .summary = try tools.content.role(arena, try std.fmt.allocPrint(arena, "job {d}", .{id}), .accent), .expanded = expanded };
+            return .{
+                .summary = try tools.content.role(
+                    arena,
+                    try std.fmt.allocPrint(arena, "job {d}", .{id}),
+                    .accent,
+                ),
+                .expanded = expanded,
+            };
         const summary = if (active)
             try tools.content.role(arena, "running", .muted)
         else if (data.signal) |signal|
-            try tools.content.role(arena, try std.fmt.allocPrint(arena, "signal {d}", .{signal}), .warning)
+            try tools.content.role(
+                arena,
+                try std.fmt.allocPrint(arena, "signal {d}", .{signal}),
+                .warning,
+            )
         else if (data.killed == .stopped)
             try tools.content.role(arena, "stopped", .warning)
         else
-            try tools.content.role(arena, try std.fmt.allocPrint(arena, "exit {d}", .{data.code orelse 0}), if (data.code orelse 0 == 0) .muted else .err);
+            try tools.content.role(
+                arena,
+                try std.fmt.allocPrint(arena, "exit {d}", .{data.code orelse 0}),
+                if (data.code orelse 0 == 0) .muted else .err,
+            );
         return .{ .summary = summary, .expanded = expanded };
     }
     const seconds = data.elapsed orelse 0;
     const summary = switch (data.killed orelse .none) {
-        .aborted => try tools.content.role(arena, try std.fmt.allocPrint(arena, "aborted after {d:.2}s", .{seconds}), .warning),
-        .stopped => try tools.content.role(arena, try std.fmt.allocPrint(arena, "stopped after {d:.2}s", .{seconds}), .warning),
-        .timed_out => try tools.content.role(arena, try std.fmt.allocPrint(arena, "timed out after {d:.2}s", .{seconds}), .warning),
+        .aborted => try tools.content.role(
+            arena,
+            try std.fmt.allocPrint(arena, "aborted after {d:.2}s", .{seconds}),
+            .warning,
+        ),
+        .stopped => try tools.content.role(
+            arena,
+            try std.fmt.allocPrint(arena, "stopped after {d:.2}s", .{seconds}),
+            .warning,
+        ),
+        .timed_out => try tools.content.role(
+            arena,
+            try std.fmt.allocPrint(arena, "timed out after {d:.2}s", .{seconds}),
+            .warning,
+        ),
         .none => if (data.code == 0)
-            try tools.content.role(arena, try std.fmt.allocPrint(arena, "{d:.2}s", .{seconds}), .muted)
+            try tools.content.role(
+                arena,
+                try std.fmt.allocPrint(arena, "{d:.2}s", .{seconds}),
+                .muted,
+            )
         else
-            try tools.content.role(arena, try std.fmt.allocPrint(arena, "exit {d}, {d:.2}s", .{ data.code orelse 1, seconds }), .err),
+            try tools.content.role(
+                arena,
+                try std.fmt.allocPrint(
+                    arena,
+                    "exit {d}, {d:.2}s",
+                    .{ data.code orelse 1, seconds },
+                ),
+                .err,
+            ),
     };
     return .{ .summary = summary, .expanded = expanded };
 }

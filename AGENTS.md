@@ -41,4 +41,8 @@ Ensure docs and examples are kept up to date with source changes. Reviews should
 
 ## Zig
 
-Use Zig cross platform APIs and avoid `std.posix` and `std.c`. Use `std.Io`. Use comptime to do computation at compile time when possible.
+- Use Zig cross platform APIs and avoid `std.posix` and `std.c`. Use `std.Io`. Use comptime to do computation at compile time when possible.
+
+- Keep lines under 100 columns long when possible. Append commas after function arguments or struct fields to have `zig fmt` break up long lines.
+
+- Always use braces for `if` and `while` statements. Expressions (`const x = if (foo) 2 else 4`) may omit braces.

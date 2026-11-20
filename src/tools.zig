@@ -196,7 +196,12 @@ fn Builtin(comptime module: type) type {
             return executeTool(module, ctx, arena, args_json);
         }
 
-        fn show(_: *const Tool, ctx: RenderContext, arena: Allocator, args_json: []const u8) Allocator.Error!?RenderedCall {
+        fn show(
+            _: *const Tool,
+            ctx: RenderContext,
+            arena: Allocator,
+            args_json: []const u8,
+        ) Allocator.Error!?RenderedCall {
             if (std.json.parseFromSliceLeaky(module.definition.Args, arena, args_json, .{ .ignore_unknown_fields = true })) |args| {
                 const shown = try module.renderCall(arena, ctx, args);
                 return if (@TypeOf(shown) == RenderedCall) shown else .{ .summary = shown };
@@ -204,7 +209,12 @@ fn Builtin(comptime module: type) type {
             return .{ .summary = try content.text(arena, args_json) };
         }
 
-        fn showResult(_: *const Tool, arena: Allocator, text: []const u8, details_json: []const u8) Allocator.Error!RenderedResult {
+        fn showResult(
+            _: *const Tool,
+            arena: Allocator,
+            text: []const u8,
+            details_json: []const u8,
+        ) Allocator.Error!RenderedResult {
             const data = std.json.parseFromSliceLeaky(module.Data, arena, details_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return .{ .expanded = try content.text(arena, text) },
