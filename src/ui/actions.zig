@@ -1,29 +1,14 @@
 //! Actions and the keys bound to them.
 //!
-//! An action of the UI runs in the UI. An action of the core can run only at
-//! times: `interrupt` while a run goes on, `compact` while none does, and the
-//! actions of the running call, named `tool.action`.
+//! A UI runs its own actions, which it names when it attaches. An action of
+//! the core can run only at times: `interrupt` while a run goes on, `compact`
+//! while none does, and the actions of the running call, named `tool.action`.
 
 const std = @import("std");
 
 const keys = @import("keys.zig");
 
 const Allocator = std.mem.Allocator;
-
-/// The actions that a UI runs itself.
-pub const ui_actions = [_][]const u8{
-    "submit",      "newline",     "clear_prompt",    "quit",
-    "page_up",     "page_down",   "toggle_expanded", "toggle_thinking",
-    "cycle_model", "cycle_level", "pick_model",      "restart",
-    "suspend",
-};
-
-pub fn isUiAction(name: []const u8) bool {
-    for (ui_actions) |known| {
-        if (std.mem.eql(u8, known, name)) return true;
-    }
-    return false;
-}
 
 /// An action of the core that can run now.
 pub const Available = struct {
@@ -83,25 +68,12 @@ pub const recall: Available = .{ .name = "recall", .label = "recall queued" };
 /// Takes `{ instructions = "..." }` as its arguments.
 pub const compact: Available = .{ .name = "compact", .label = "compact" };
 
-/// The key bindings of jig, oldest first, so that a newer one is tried first.
+/// The key bindings of the core, oldest first, so that a newer one is tried
+/// first. A UI binds the keys of its own actions when it attaches.
 pub const defaults = [_]struct { []const u8, []const u8 }{
-    .{ "ctrl+c", "quit" },
-    .{ "ctrl+c", "clear_prompt" },
     .{ "ctrl+c", "interrupt" },
     .{ "esc", "interrupt" },
     .{ "alt+up", "recall" },
-    .{ "enter", "submit" },
-    .{ "shift+enter", "newline" },
-    .{ "alt+enter", "newline" },
-    .{ "pageup", "page_up" },
-    .{ "pagedown", "page_down" },
-    .{ "ctrl+o", "toggle_expanded" },
-    .{ "shift+tab", "toggle_thinking" },
-    .{ "ctrl+t", "cycle_level" },
-    .{ "ctrl+p", "cycle_model" },
-    .{ "ctrl+l", "pick_model" },
-    .{ "ctrl+shift+r", "restart" },
-    .{ "ctrl+z", "suspend" },
     .{ "alt+x", "bash.stop" },
     .{ "alt+b", "bash.background" },
 };
@@ -319,15 +291,11 @@ fn parsed(text: []const u8) keys.Key {
     return keys.parse(text) catch unreachable;
 }
 
-test "the defaults bind every action of the UI and the actions of the core that jig has" {
+test "the defaults bind the actions of the core that jig has" {
     var bindings: Bindings = try .init(testing.allocator, testing.io);
     defer bindings.deinit();
     const arena = testing.allocator;
-    for (ui_actions) |name| {
-        const bound = (try bindings.keyOf(arena, name)) orelse return error.TestUnexpectedResult;
-        arena.free(bound);
-    }
-    for ([_][]const u8{ "interrupt", "bash.stop", "bash.background" }) |name| {
+    for ([_][]const u8{ "interrupt", "recall", "bash.stop", "bash.background" }) |name| {
         const bound = (try bindings.keyOf(arena, name)).?;
         arena.free(bound);
     }
@@ -344,6 +312,8 @@ test "the key of an action is the newest that is bound to it, and unbind removes
     try bindings.bind(parsed("ctrl+g"), .{ .name = "interrupt" }, "");
     try testing.expectEqualStrings("ctrl+g", (try bindings.keyOf(arena, "interrupt")).?);
 
+    try bindings.bind(parsed("ctrl+c"), .{ .name = "quit" }, "");
+    try bindings.bind(parsed("ctrl+c"), .{ .name = "clear_prompt" }, "");
     try testing.expectEqual(@as(usize, 1), bindings.unbind(parsed("ctrl+c"), "quit"));
     try testing.expectEqual(null, try bindings.keyOf(arena, "quit"));
     try testing.expectEqual(@as(usize, 2), bindings.unbind(parsed("ctrl+c"), null));

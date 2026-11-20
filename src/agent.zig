@@ -2283,7 +2283,7 @@ const Owner = struct {
                 }
                 self.answer(id, .press);
             },
-            .name => |name| if (!actions.isUiAction(name) and self.runAction(name, binding.args_json)) self.answer(id, .press) else self.fail(id, .unknown_action),
+            .name => |name| if (self.runAction(name, binding.args_json)) self.answer(id, .press) else self.fail(id, .unknown_action),
         }
     }
 
@@ -3199,6 +3199,9 @@ test "the editor borders show the activity of a run, and are told to the next UI
     try harness.send(.{ .attach = .{ .sink = next.sink() } });
     try next.waitFor(.response, 1);
     try expectWidget(&next, widgets.editor, "idle");
+    // The response to a detach is the last message, so none arrives after the log is gone.
+    try harness.send(.{ .detach = next.sink() });
+    try next.waitFor(.response, 2);
 }
 
 test "the footer tells the session to a UI, again when the usage or the selection changes, and to the next UI that attaches" {
@@ -3663,6 +3666,8 @@ test "a UI that attaches binds the default keys of its actions under its name, b
     try testing.expectEqual(bound.len - 1, rebound.len);
     try testing.expectEqualStrings("tui:quit", rebound[0].action.name);
     try testing.expectEqualStrings("ctrl+q", try actions.spell(arena, rebound[0].key));
+    try harness.send(.{ .detach = again.sink() });
+    try again.waitFor(.response, 2);
 }
 
 /// A ui_attach hook that waits until the test lets it go on.
@@ -4427,8 +4432,9 @@ test "while a call runs, its actions and interrupt can run, named after the tool
     try testing.expectEqual(null, list[1].key);
     try testing.expectEqualStrings("esc", list[2].key.?);
 
-    // A key of the UI and a name the call lacks are no actions of the core.
-    try testing.expectEqual(.unknown_action, try harness.ask(.{ .press = try bindingOf(&harness, "quit") }));
+    // An action of a UI and a name the call lacks are no actions of the core.
+    try harness.agent.bindings.bind(keys.parse("ctrl+q") catch unreachable, .{ .name = "tui:quit" }, "");
+    try testing.expectEqual(.unknown_action, try harness.ask(.{ .press = try bindingOf(&harness, "tui:quit") }));
     try testing.expectEqual(.unknown_action, try harness.ask(.{ .press = 999 }));
     try testing.expect(!harness.agent.trigger("waiter.fly"));
 
@@ -4788,7 +4794,7 @@ test "a UI that attaches gets the bindings and the actions, and again when they 
     } else return error.TestUnexpectedResult;
     try testing.expectEqual(actions.defaults.len, first.len);
     try testing.expectEqualStrings("ctrl+c", first[0].key);
-    try testing.expectEqualStrings("quit", first[0].action);
+    try testing.expectEqualStrings("interrupt", first[0].action);
 
     try harness.agent.bindings.bind(keys.parse("F5") catch unreachable, .{ .function = 3 }, "");
     try log.waitFor(.bindings, 2);

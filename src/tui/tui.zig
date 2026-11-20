@@ -83,6 +83,30 @@ const Bound = struct {
     }
 };
 
+/// The actions that the TUI runs itself, with their default keys, oldest
+/// first so that a newer one is tried first.
+const own_actions = [_]actions.UiAction{
+    .{ .name = "quit", .keys = &.{"ctrl+c"} },
+    .{ .name = "clear_prompt", .keys = &.{"ctrl+c"} },
+    .{ .name = "submit", .keys = &.{"enter"} },
+    .{ .name = "newline", .keys = &.{ "shift+enter", "alt+enter" } },
+    .{ .name = "page_up", .keys = &.{"pageup"} },
+    .{ .name = "page_down", .keys = &.{"pagedown"} },
+    .{ .name = "toggle_expanded", .keys = &.{"ctrl+o"} },
+    .{ .name = "toggle_thinking", .keys = &.{"shift+tab"} },
+    .{ .name = "cycle_level", .keys = &.{"ctrl+t"} },
+    .{ .name = "cycle_model", .keys = &.{"ctrl+p"} },
+    .{ .name = "pick_model", .keys = &.{"ctrl+l"} },
+    .{ .name = "restart", .keys = &.{"ctrl+shift+r"} },
+    .{ .name = "suspend", .keys = &.{"ctrl+z"} },
+};
+
+/// The name of an action of the TUI that `action` names, as `tui:name`.
+fn ownAction(action: []const u8) ?[]const u8 {
+    const prefix = tui_options.name ++ ":";
+    return if (std.mem.startsWith(u8, action, prefix)) action[prefix.len..] else null;
+}
+
 /// What an action of the UI did with its key.
 const KeyResult = enum {
     /// The action cannot run now, so an older binding of the key gets it.
@@ -821,11 +845,17 @@ pub const Tui = struct {
             self.gpa.free(name);
             return err;
         };
+        const own = actions.dupeUiActions(self.gpa, &own_actions) catch |err| {
+            self.gpa.free(name);
+            self.gpa.free(options);
+            return err;
+        };
         const method: protocol.ui.Request.Method = .{ .attach = .{
             .sink = self.sink(),
             .replay = self.session == null or self.rebuild,
             .name = name,
             .options = options,
+            .actions = own,
         } };
         if (!self.request(method, null)) {
             (protocol.ui.Request{ .id = 0, .method = method }).deinit(self.gpa);
@@ -1219,8 +1249,8 @@ pub const Tui = struct {
             index -= 1;
             const bound = self.bindings.items[index];
             if (!key.matches(bound.codepoint, bound.mods)) continue;
-            if (bound.action.len > 0 and actions.isUiAction(bound.action)) {
-                const result = try self.runUiAction(bound.action);
+            if (ownAction(bound.action)) |name| {
+                const result = try self.runUiAction(name);
                 if (result == .passed) continue;
                 return result;
             }
@@ -1796,12 +1826,20 @@ fn dupe(text: []const u8) ![]const u8 {
 }
 
 /// The bindings of jig as the core sends them, with ids from 1.
+/// The bindings that the core sends after the TUI attaches: the default
+/// keys of the TUI, then the defaults of the core.
 fn defaultBindings() !protocol.core.Message {
-    const list = try testing.allocator.alloc(protocol.core.Binding, actions.defaults.len);
-    for (actions.defaults, list, 1..) |entry, *binding, id| {
-        binding.* = .{ .id = @intCast(id), .key = try dupe(entry[0]), .action = try dupe(entry[1]) };
+    var list: std.ArrayList(protocol.core.Binding) = .empty;
+    for (own_actions) |action| {
+        for (action.keys) |key| {
+            const name = try std.fmt.allocPrint(testing.allocator, "tui:{s}", .{action.name});
+            try list.append(testing.allocator, .{ .id = @intCast(list.items.len + 1), .key = try dupe(key), .action = name });
+        }
     }
-    return .{ .bindings = list };
+    for (actions.defaults) |entry| {
+        try list.append(testing.allocator, .{ .id = @intCast(list.items.len + 1), .key = try dupe(entry[0]), .action = try dupe(entry[1]) });
+    }
+    return .{ .bindings = try list.toOwnedSlice(testing.allocator) };
 }
 
 fn ctrl(codepoint: u21) Event {
@@ -1874,7 +1912,7 @@ test "bindings from the core take the place of the ones before, a newer binding 
     const tui = harness.tui;
 
     const list = try testing.allocator.alloc(protocol.core.Binding, 4);
-    list[0] = .{ .id = 50, .key = try dupe("ctrl+g"), .action = try dupe("pick_model") };
+    list[0] = .{ .id = 50, .key = try dupe("ctrl+g"), .action = try dupe("tui:pick_model") };
     list[1] = .{ .id = 51, .key = try dupe("ctrl+g"), .action = try dupe("mine.go") };
     list[2] = .{ .id = 52, .key = try dupe("f5"), .action = try dupe("") };
     list[3] = .{ .id = 53, .key = try dupe("ctrl+k"), .action = try dupe("mine.go") };
@@ -2492,6 +2530,14 @@ test "the TUI attaches with its default options, and draws with the options that
     const attach = harness.sent.requests.items[0].method.attach;
     try testing.expectEqualStrings("tui", attach.name);
     try testing.expectEqualStrings(try std.json.Stringify.valueAlloc(tui.look_arena.allocator(), tui_options.Options{}, .{}), attach.options);
+    // Oldest first, so that clear_prompt on the same key comes before quit.
+    try testing.expectEqualStrings("quit", attach.actions[0].name);
+    try testing.expectEqualStrings("clear_prompt", attach.actions[1].name);
+    try testing.expectEqualStrings("ctrl+c", attach.actions[1].keys[0]);
+    const suspends = for (attach.actions) |action| {
+        if (std.mem.eql(u8, action.name, "suspend")) break action;
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("ctrl+z", suspends.keys[0]);
 
     try tui.attach(harness.sent.sink());
     try harness.respond(.{ .attach = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp"), .options = try dupe("{\"marks\":{\"user\":\">\"},\"cursor\":{\"style\":\"block\"}}") } });

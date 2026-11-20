@@ -6,9 +6,10 @@ Use `jig.bind`, `jig.unbind`, and `jig.bindings` to manage key bindings.
 
 ```lua
 jig.bind("ctrl+g", "interrupt")
+jig.bind("ctrl+s", "tui:submit")
 jig.bind("f5", function(_, args) jig.notify("hello " .. args.who) end, { who = "you" })
-jig.unbind("ctrl+p")
-jig.unbind("ctrl+c", "quit")
+jig.unbind("esc")
+jig.unbind("ctrl+c", "interrupt")
 ```
 
 A key specification joins modifiers and one base key with `+`, such as `ctrl+shift+r`, `alt+b`, `esc`, `enter`, `pageup`, or `f1`. Case and modifier order do not matter.
@@ -22,7 +23,7 @@ Function bindings always handle their key and receive `(ctx, args)`. The optiona
 
 `jig.unbind(key)` removes all bindings for `key`. `jig.unbind(key, action)` removes only bindings to the named string `action`. To remove a function binding, omit `action`.
 
-`jig.bindings()` returns a list of `{ key, action, args? }` tables, oldest first (defaults first, newest last):
+`jig.bindings()` returns a list of `{ key, action, args? }` tables, oldest first (defaults first, newest last). The default keys of a UI are in the list once the UI attaches:
 
 ```lua
 for _, binding in ipairs(jig.bindings()) do
@@ -34,17 +35,28 @@ end
 
 ### UI actions
 
-The UI handles these actions directly:
+Each UI has its own actions, which it runs itself. Bind one as `<ui>:<action>`, such as `tui:submit`. When a UI attaches, it names its actions and their default keys. Jig binds those keys before the bindings of `init.lua`, so a binding of `init.lua` wins. A binding to an action that the UI does not have emits a notice when the UI attaches.
 
-- `submit`
-- `newline`
-- `clear_prompt`
-- `quit`
-- `page_up`, `page_down`
-- `toggle_expanded`, `toggle_thinking`
-- `cycle_model`, `cycle_level`, `pick_model`
-- `restart`
-- `suspend`
+`init.lua` runs before a UI attaches, so `jig.unbind` cannot remove a default key of a UI. Change `ui.actions` in a `ui_attach` hook instead. Each entry is `{ name, keys }`, in the order that the UI gives:
+
+```lua
+jig.on("ui_attach", function(_, ui)
+  for _, action in ipairs(ui.actions) do
+    if action.name == "suspend" then action.keys = {} end
+  end
+end)
+```
+
+The TUI has these actions, with their default keys:
+
+- `tui:submit` (`enter`)
+- `tui:newline` (`shift+enter`, `alt+enter`)
+- `tui:clear_prompt`, `tui:quit` (`ctrl+c`)
+- `tui:page_up`, `tui:page_down` (`pageup`, `pagedown`)
+- `tui:toggle_expanded` (`ctrl+o`), `tui:toggle_thinking` (`shift+tab`)
+- `tui:cycle_model` (`ctrl+p`), `tui:cycle_level` (`ctrl+t`), `tui:pick_model` (`ctrl+l`)
+- `tui:restart` (`ctrl+shift+r`)
+- `tui:suspend` (`ctrl+z`)
 
 ### Core actions
 

@@ -5661,11 +5661,16 @@ test "jig.bind binds a key to an action or a function, jig.unbind removes bindin
     defer bindings.deinit();
     t.host.bindings = &bindings;
     const arena = t.dir.arena();
+    try bindings.bindUi("tui", &.{
+        .{ .name = "quit", .keys = &.{"ctrl+c"} },
+        .{ .name = "clear_prompt", .keys = &.{"ctrl+c"} },
+        .{ .name = "page_up", .keys = &.{"pageup"} },
+    });
 
     try t.load(
         \\jig.bind("Ctrl+Shift+G", "bash.background")
         \\jig.bind("f5", function(_, args) jig.notify("f5 " .. args.n) end, { n = 2 })
-        \\jig.unbind("ctrl+c", "quit")
+        \\jig.unbind("ctrl+c", "tui:quit")
         \\jig.unbind("pageup")
         \\local found = {}
         \\for _, binding in ipairs(jig.bindings()) do
@@ -5678,9 +5683,9 @@ test "jig.bind binds a key to an action or a function, jig.unbind removes bindin
     );
     try testing.expectEqualStrings("f5 1", t.lastNotice());
     try testing.expectEqualStrings("ctrl+shift+g", (try bindings.keyOf(arena, "bash.background")).?);
-    try testing.expectEqual(null, try bindings.keyOf(arena, "quit"));
-    try testing.expectEqual(null, try bindings.keyOf(arena, "page_up"));
-    try testing.expectEqualStrings("ctrl+c", (try bindings.keyOf(arena, "clear_prompt")).?);
+    try testing.expectEqual(null, try bindings.keyOf(arena, "tui:quit"));
+    try testing.expectEqual(null, try bindings.keyOf(arena, "tui:page_up"));
+    try testing.expectEqualStrings("ctrl+c", (try bindings.keyOf(arena, "tui:clear_prompt")).?);
 
     // A key runs its function through the caller, with the arguments of the binding.
     const all = try bindings.snapshot(arena);

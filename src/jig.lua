@@ -471,12 +471,12 @@ jig.actions = {}
 ---many bindings: the newest one whose action can run now handles it, and a
 ---key that none handles goes to the editor.
 ---
----The action is a UI action ("submit", "newline", "clear_prompt", "quit",
----"page_up", "page_down", "toggle_expanded", "toggle_thinking", "cycle_model",
----"cycle_level", "pick_model", "restart", "suspend"), a core action ("interrupt",
----"recall", or "compact", which takes `{ instructions = "..." }`), a tool
----action ("bash.stop", "bash.background"), or a function that receives `args`
----and always handles its key.
+---The action is an action of a UI, named "ui:action" (such as
+---"tui:submit"), a core action ("interrupt", "recall", or "compact", which
+---takes `{ instructions = "..." }`), a tool action ("bash.stop",
+---"bash.background"), or a function that receives `args` and always handles
+---its key. A UI binds the default keys of its actions when it attaches,
+---before these bindings.
 ---@param key string
 ---@param action string|fun(ctx: jig.Context, args: table?)
 ---@param args? table
@@ -487,7 +487,8 @@ function jig.bind(key, action, args) end
 ---@param action? string
 function jig.unbind(key, action) end
 
----Returns every binding, Jig's defaults first and newest last.
+---Returns every binding, Jig's defaults first and newest last. The default
+---keys of a UI are in it once the UI attaches.
 ---@return { key: string, action: string|fun(ctx: jig.Context, args: table?), args?: table }[]
 function jig.bindings() end
 
