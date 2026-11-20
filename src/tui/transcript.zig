@@ -235,14 +235,16 @@ pub const Transcript = struct {
         const items = self.items.items;
         const out = try arena.alloc(Place, items.len);
         @memset(out, .{});
-        if (self.group_calls) {
-            self.markGroups(out, true);
-            self.markGroups(out, false);
-        }
         const nested = for (items) |item| switch (item) {
             .tool => |tool| if (tool.parent != null) break true,
             else => {},
         } else false;
+        if (self.group_calls) {
+            self.markGroups(out, true);
+            if (nested) {
+                self.markGroups(out, false);
+            }
+        }
         var seen: std.StringHashMapUnmanaged(usize) = .empty;
         for (items, out, 0..) |*item, *place, index| {
             const tool = switch (item.*) {
