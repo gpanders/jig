@@ -1232,8 +1232,10 @@ fn runUi(init: std.process.Init, args: []const []const u8) !Ending {
         switch (outcome) {
             .quit => return .quit,
             .restart => {
-                const session = ui.session orelse return .{ .restart = try uiArgs(arena, exe, args, "", null) };
-                return .{ .restart = try uiArgs(arena, exe, args, session.id, .{
+                // The arguments outlive the buffer of `exe` and the session of the UI.
+                const path = try arena.dupe(u8, exe);
+                const session = ui.session orelse return .{ .restart = try uiArgs(arena, path, args, "", null) };
+                return .{ .restart = try uiArgs(arena, path, args, try arena.dupe(u8, session.id), .{
                     .model = try arena.dupe(u8, session.model),
                     .level = session.level,
                 }) };
