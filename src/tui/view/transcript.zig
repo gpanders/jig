@@ -7,6 +7,7 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const transcripts = @import("../transcript.zig");
+const Memo = @import("Memo.zig");
 const trace = @import("../../trace.zig");
 const view_tool = @import("tool.zig");
 const view_text = @import("text.zig");
@@ -25,7 +26,7 @@ const cellAt = @import("testing.zig").cellAt;
 pub const Builder = struct {
     transcript: *transcripts.Transcript,
     arena: std.mem.Allocator,
-    cache: ?*Cache = null,
+    memo: ?*Memo = null,
     /// The time of the frame, in Unix milliseconds, for running calls.
     now_ms: i64 = 0,
     look: *const Look = &Look.default,
@@ -53,7 +54,7 @@ pub const Builder = struct {
             .depth = place.depth,
             .hidden = place.hidden,
             .group = if (place.group) |group| if (group.head == index) group else null else null,
-            .cache = self.cache,
+            .memo = self.memo,
             .now_ms = self.now_ms,
             .look = self.look,
         };
@@ -61,168 +62,31 @@ pub const Builder = struct {
     }
 };
 
-/// The surfaces of drawn items, kept across frames so that an item that did
-/// not change is not laid out again.
-pub const Cache = struct {
-    gpa: std.mem.Allocator,
-    entries: std.ArrayList(Entry) = .empty,
-    /// The arenas of swept entries, for new entries, so that scrolling does
-    /// not map and unmap memory on each frame.
-    spare: std.ArrayList(std.heap.ArenaAllocator) = .empty,
-    /// The width method of the screen the items are drawn for.
-    width_method: vaxis.gwidth.Method = .wcwidth,
-
-    const Entry = struct {
-        index: usize,
-        /// Null until a layout succeeds.
-        key: ?Key,
-        arena: std.heap.ArenaAllocator,
-        surface: vxfw.Surface,
-        used: bool,
-        /// The Markdown of the item, kept while the item grows.
-        parse: view_markdown.Parse,
-    };
-
-    /// The text slices identify the content: a change moves or grows them.
-    const Key = struct {
-        width: u16,
-        width_method: vaxis.gwidth.Method,
-        texts: [3][]const u8 = @splat(""),
-        open: bool = false,
-        separator: bool = false,
-        depth: u8 = 0,
-        state: transcripts.State = .ok,
-        /// How many whole seconds a running call has run.
-        seconds: ?i64 = null,
-
-        fn of(
-            item: transcripts.Transcript.Item,
-            width: u16,
-            width_method: vaxis.gwidth.Method,
-            now_ms: i64,
-        ) Key {
-            var key: Key = .{ .width = width, .width_method = width_method };
-            switch (item) {
-                .user => |text| key.texts[0] = text,
-                .assistant => |text| key.texts[0] = text.items,
-                .thinking => |thinking| {
-                    key.texts[0] = thinking.text.items;
-                    key.open = thinking.open;
-                },
-                .notice => |notice| key.texts[0] = notice.text,
-                .event => |event| key.texts = .{ event.source, event.text, "" },
-                .tool => |tool| {
-                    key.texts = .{ tool.call.text, tool.summary.text, tool.expanded.text };
-                    key.open = tool.open;
-                    key.state = tool.state;
-                    if (tool.state == .running) {
-                        if (tool.started_ms) |started| {
-                            key.seconds = @divFloor(now_ms - started, std.time.ms_per_s);
-                        }
-                    }
-                },
+/// The inputs of the surface of `item`.
+fn keyOf(item: transcripts.Transcript.Item, width: u16, width_method: vaxis.gwidth.Method, now_ms: i64) Memo.Key {
+    var key: Memo.Key = .{ .width = width, .width_method = width_method };
+    switch (item) {
+        .user => |text| key.texts[0] = text,
+        .assistant => |text| key.texts[0] = text.items,
+        .thinking => |thinking| {
+            key.texts[0] = thinking.text.items;
+            key.open = thinking.open;
+        },
+        .notice => |notice| key.texts[0] = notice.text,
+        .event => |event| key.texts = .{ event.source, event.text, "" },
+        .tool => |tool| {
+            key.texts = .{ tool.call.text, tool.summary.text, tool.expanded.text };
+            key.open = tool.open;
+            key.state = tool.state;
+            if (tool.state == .running) {
+                if (tool.started_ms) |started| {
+                    key.seconds = @divFloor(now_ms - started, std.time.ms_per_s);
+                }
             }
-            return key;
-        }
-    };
-
-    pub fn init(gpa: std.mem.Allocator) Cache {
-        return .{ .gpa = gpa };
+        },
     }
-
-    /// How many arenas `spare` keeps, and how much memory each one keeps.
-    const max_spare = 32;
-    const spare_bytes = 256 * 1024;
-
-    pub fn deinit(self: *Cache) void {
-        self.clear();
-        self.entries.deinit(self.gpa);
-        for (self.spare.items) |*arena| arena.deinit();
-        self.spare.deinit(self.gpa);
-    }
-
-    /// Frees the surfaces of all items.
-    pub fn clear(self: *Cache) void {
-        for (self.entries.items) |*entry| {
-            entry.arena.deinit();
-            entry.parse.deinit();
-        }
-        self.entries.clearRetainingCapacity();
-    }
-
-    /// Frees the surfaces of the items that were not drawn since the last sweep.
-    pub fn sweep(self: *Cache) void {
-        var index: usize = 0;
-        while (index < self.entries.items.len) {
-            const entry = &self.entries.items[index];
-            if (entry.used) {
-                entry.used = false;
-                index += 1;
-            } else {
-                self.keep(&entry.arena);
-                entry.parse.deinit();
-                _ = self.entries.swapRemove(index);
-            }
-        }
-    }
-
-    /// Keeps `arena` for a new entry, or frees it.
-    fn keep(self: *Cache, arena: *std.heap.ArenaAllocator) void {
-        if (self.spare.items.len < max_spare and arena.reset(.{ .retain_with_limit = spare_bytes })) {
-            self.spare.append(self.gpa, arena.*) catch arena.deinit();
-        } else {
-            arena.deinit();
-        }
-    }
-
-    fn draw(
-        self: *Cache,
-        item: *const Item,
-        ctx: vxfw.DrawContext,
-        width: u16,
-    ) std.mem.Allocator.Error!vxfw.Surface {
-        var key: Key = .of(
-            item.item(),
-            width,
-            self.width_method,
-            item.now_ms,
-        );
-        key.separator = item.separator;
-        key.depth = item.depth;
-        const entry = for (self.entries.items) |*entry| {
-            if (entry.index != item.index) {
-                continue;
-            }
-            if (entry.key != null and std.meta.eql(entry.key.?, key)) {
-                entry.used = true;
-                return entry.surface;
-            }
-            _ = entry.arena.reset(.retain_capacity);
-            break entry;
-        } else blk: {
-            try self.entries.append(self.gpa, .{
-                .index = item.index,
-                .key = null,
-                .arena = self.spare.pop() orelse .init(self.gpa),
-                .surface = undefined,
-                .used = false,
-                .parse = .init(self.gpa),
-            });
-            break :blk &self.entries.items[self.entries.items.len - 1];
-        };
-        entry.key = null;
-        var entry_ctx = ctx;
-        entry_ctx.arena = entry.arena.allocator();
-        // The surface outlives this frame's widgets, so it points at its own copy.
-        const owned = try entry_ctx.arena.create(Item);
-        owned.* = item.*;
-        owned.parse = &entry.parse;
-        entry.surface = try owned.layout(entry_ctx, width);
-        entry.key = key;
-        entry.used = true;
-        return entry.surface;
-    }
-};
+    return key;
+}
 
 /// The index of the transcript item that drew `surface`, if an item did.
 pub fn indexOf(surface: vxfw.Surface) ?usize {
@@ -327,9 +191,7 @@ const Item = struct {
     hidden: bool = false,
     /// The group that the call starts, which shows as a row above it.
     group: ?transcripts.Group = null,
-    cache: ?*Cache = null,
-    /// Keeps the Markdown of a growing item between frames.
-    parse: ?*view_markdown.Parse = null,
+    memo: ?*Memo = null,
     /// The time of the frame, in Unix milliseconds.
     now_ms: i64 = 0,
     look: *const Look = &Look.default,
@@ -415,7 +277,12 @@ const Item = struct {
     }
 
     fn drawCall(self: *const Item, ctx: vxfw.DrawContext, width: u16) std.mem.Allocator.Error!vxfw.Surface {
-        const surface = if (self.cache) |cache| try cache.draw(self, ctx, width) else try self.layout(ctx, width);
+        const surface = if (self.memo) |memo| surface: {
+            var key = keyOf(self.item(), width, memo.width_method, self.now_ms);
+            key.separator = self.separator;
+            key.depth = self.depth;
+            break :surface try memo.memoize(.{ .item = self.index }, key, ctx, width, self);
+        } else try self.layout(ctx, width, null);
         return self.withSpinner(ctx.arena, surface);
     }
 
@@ -440,17 +307,18 @@ const Item = struct {
         return .{ .size = surface.size, .widget = self.widget(), .buffer = &.{}, .children = children };
     }
 
-    fn layout(
+    pub fn layout(
         self: *const Item,
         ctx: vxfw.DrawContext,
         width: u16,
+        scope: ?Memo.Scope,
     ) std.mem.Allocator.Error!vxfw.Surface {
         const span = trace.begin("tui.layout");
         defer span.end();
         const content = try contentWidget(
             &self.transcript.items.items[self.index],
             ctx.arena,
-            self.parse,
+            if (scope) |kept| kept.parse else null,
             self.now_ms,
             self.look,
             self.depth,
@@ -700,7 +568,7 @@ test "tool calls in a row have no blank row between them" {
     try testing.expectEqualSlices(u16, &.{ 1, 2, 1, 2 }, &heights);
 }
 
-test "a cached item is laid out again only when it changes" {
+test "a memoized item is laid out again only when it changes" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -718,10 +586,10 @@ test "a cached item is laid out again only when it changes" {
         .expanded = try .init(testing.allocator, &.{.{ .text = "out" }}),
     } });
 
-    var cache: Cache = .init(testing.allocator);
-    defer cache.deinit();
-    const reply: Item = .{ .transcript = &owned, .index = 0, .separator = false, .cache = &cache };
-    const tool: Item = .{ .transcript = &owned, .index = 1, .separator = true, .cache = &cache };
+    var memo: Memo = .init(testing.allocator);
+    defer memo.deinit();
+    const reply: Item = .{ .transcript = &owned, .index = 0, .separator = false, .memo = &memo };
+    const tool: Item = .{ .transcript = &owned, .index = 1, .separator = true, .memo = &memo };
 
     const first = try reply.widget().draw(context(arena, 10));
     try testing.expectEqual(first.children.ptr, (try reply.widget().draw(context(arena, 10))).children.ptr);
@@ -735,10 +603,10 @@ test "a cached item is laid out again only when it changes" {
     owned.toggleItem(1);
     try testing.expectEqualStrings("o", cellAt(try tool.widget().draw(context(arena, 20)), 4, 2).?.char.grapheme);
 
-    cache.sweep();
-    try testing.expectEqual(@as(usize, 2), cache.entries.items.len);
-    cache.sweep();
-    try testing.expectEqual(@as(usize, 0), cache.entries.items.len);
+    memo.sweep();
+    try testing.expectEqual(@as(usize, 2), memo.entries.count());
+    memo.sweep();
+    try testing.expectEqual(@as(usize, 0), memo.entries.count());
 }
 
 test "a running call is laid out again each second, and not between" {
@@ -756,9 +624,9 @@ test "a running call is laid out again each second, and not between" {
         .started_ms = 0,
         .call = try .init(testing.allocator, &.{.{ .text = "sleep 9" }}),
     } });
-    var cache: Cache = .init(testing.allocator);
-    defer cache.deinit();
-    var item: Item = .{ .transcript = &owned, .index = 0, .separator = false, .cache = &cache, .now_ms = 10_000 };
+    var memo: Memo = .init(testing.allocator);
+    defer memo.deinit();
+    var item: Item = .{ .transcript = &owned, .index = 0, .separator = false, .memo = &memo, .now_ms = 10_000 };
 
     const first = try item.widget().draw(context(arena, 30));
     item.now_ms = 10_900;
@@ -782,9 +650,9 @@ test "a running call shows the frame of the spinner as its mark, and is not laid
         .state = .running,
         .call = try .init(testing.allocator, &.{.{ .text = "sleep 9" }}),
     } });
-    var cache: Cache = .init(testing.allocator);
-    defer cache.deinit();
-    var item: Item = .{ .transcript = &owned, .index = 0, .separator = false, .cache = &cache };
+    var memo: Memo = .init(testing.allocator);
+    defer memo.deinit();
+    var item: Item = .{ .transcript = &owned, .index = 0, .separator = false, .memo = &memo };
     const running = Look.default.running;
     const spin: ui_content.Spinner = .{ .interval_ms = running.interval_ms };
 
@@ -825,9 +693,9 @@ test "thinking is one italic label until it is shown" {
     var owned = transcripts.Transcript.init(testing.allocator);
     defer owned.deinit();
     owned.apply(.{ .thinking_delta = try testing.allocator.dupe(u8, "first line\nsecond line") });
-    var cache: Cache = .init(testing.allocator);
-    defer cache.deinit();
-    const item: Item = .{ .transcript = &owned, .index = 0, .separator = false, .cache = &cache };
+    var memo: Memo = .init(testing.allocator);
+    defer memo.deinit();
+    const item: Item = .{ .transcript = &owned, .index = 0, .separator = false, .memo = &memo };
 
     const hidden = try item.widget().draw(context(arena, 20));
     try testing.expectEqual(@as(u16, 1), hidden.size.height);

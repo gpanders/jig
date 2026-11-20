@@ -1311,6 +1311,7 @@ test {
     _ = @import("tui/view/selection.zig");
     _ = @import("tui/view/tool.zig");
     _ = @import("tui/view/transcript.zig");
+    _ = @import("tui/view/Memo.zig");
     _ = @import("wire.zig");
 }
 

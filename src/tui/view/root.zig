@@ -5,6 +5,7 @@ const std = @import("std");
 const vaxis = @import("vaxis");
 
 const vxfw = vaxis.vxfw;
+const Memo = @import("Memo.zig");
 
 const editors = @import("../editor.zig");
 const row_view = @import("row.zig");
@@ -162,7 +163,7 @@ pub const View = struct {
         .vertical_scrollbar_drag_thumb = .{ .char = .{ .grapheme = scrollbar_hover, .width = 1 }, .style = theme.scrollbar_drag },
     },
     builder: transcript_view.Builder,
-    cache: transcript_view.Cache,
+    memo: Memo,
     look: Look = .default,
     heights: transcript_view.Heights,
     prompt: prompt_view.Prompt,
@@ -210,7 +211,7 @@ pub const View = struct {
             .io = io,
             .arena = .init(gpa),
             .builder = .{ .transcript = undefined, .arena = gpa },
-            .cache = .init(gpa),
+            .memo = .init(gpa),
             .heights = .init(gpa),
             .prompt = .{ .editor = undefined, .rows = 1 },
             .animation = .{ .io = io },
@@ -220,11 +221,11 @@ pub const View = struct {
     /// Draws what follows with `look`.
     pub fn setLook(self: *View, look: Look) void {
         self.look = look;
-        self.cache.clear();
+        self.memo.clear();
     }
 
     pub fn deinit(self: *View) void {
-        self.cache.deinit();
+        self.memo.deinit();
         self.heights.deinit();
         self.arena.deinit();
     }
@@ -493,7 +494,7 @@ pub const View = struct {
         _ = self.arena.reset(.{ .retain_with_limit = frame_retain_bytes });
         const arena = self.arena.allocator();
         self.builder.arena = arena;
-        self.builder.cache = &self.cache;
+        self.builder.memo = &self.memo;
         self.builder.look = &self.look;
         const places = try transcript.places(arena);
         self.builder.places = places;
@@ -512,7 +513,7 @@ pub const View = struct {
         const screen = win.screen;
         vxfw.DrawContext.init(screen.width_method);
         self.prompt.editor.width_method = screen.width_method;
-        self.cache.width_method = screen.width_method;
+        self.memo.width_method = screen.width_method;
         const surface = try self.widget().draw(.{
             .arena = arena,
             .min = .{},
@@ -522,7 +523,7 @@ pub const View = struct {
                 .height = if (screen.height == 0) 0 else screen.height_pix / screen.height,
             },
         });
-        self.cache.sweep();
+        self.memo.sweep();
         win.clear();
         win.hideCursor();
         // An overlay has the focus, and draws its own cursor.

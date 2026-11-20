@@ -634,10 +634,10 @@ pub const Tui = struct {
                     },
                     .replay_start => {
                         self.replaying = true;
-                        // The cache and the last frame point into the items.
+                        // The memo and the last frame point into the items.
                         self.view.last = null;
-                        self.view.cache.deinit();
-                        self.view.cache = .init(self.view.cache.gpa);
+                        self.view.memo.deinit();
+                        self.view.memo = .init(self.view.memo.gpa);
                         self.transcript.clear();
                         for (self.queued.items) |prompt| self.gpa.free(prompt);
                         self.queued.clearRetainingCapacity();
