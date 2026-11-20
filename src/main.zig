@@ -373,12 +373,31 @@ pub fn coreArgs(arena: std.mem.Allocator, exe: []const u8, args: []const []const
     return argsOf(arena, &.{ exe, "--stdio" }, args, id, selected);
 }
 
-/// The arguments of a UI that starts again, as `coreArgs` gives those of a core.
-pub fn uiArgs(arena: std.mem.Allocator, exe: []const u8, args: []const []const u8, id: []const u8, selected: ?Selected) ![]const []const u8 {
-    return argsOf(arena, &.{exe}, args, id, selected);
+/// The arguments of a UI that starts again and attaches to the core on
+/// `fd`. The core tells the UI its session and selection, so they are left
+/// out.
+pub fn uiArgs(arena: std.mem.Allocator, exe: []const u8, fd: std.Io.File.Handle, args: []const []const u8) ![]const []const u8 {
+    const start = .{ exe, "attach", try std.fmt.allocPrint(arena, "fd://{d}", .{fd}) };
+    return (try kept(arena, &start, args, true, true)).items;
 }
 
 fn argsOf(arena: std.mem.Allocator, start: []const []const u8, args: []const []const u8, id: []const u8, selected: ?Selected) ![]const []const u8 {
+    var out = try kept(arena, start, args, id.len > 0, selected != null);
+    if (id.len > 0) {
+        try out.appendSlice(arena, &.{ "--session", id });
+    }
+    if (selected) |selection| if (selection.model.len > 0) {
+        try out.appendSlice(arena, &.{ "--model", selection.model });
+        if (selection.level) |level| {
+            try out.appendSlice(arena, &.{ "--thinking", @tagName(level) });
+        }
+    };
+    return out.items;
+}
+
+/// `start`, then `args` without the program, `--stdio`, and the flags of the
+/// session or the selection when they are dropped.
+fn kept(arena: std.mem.Allocator, start: []const []const u8, args: []const []const u8, drop_session: bool, drop_selection: bool) !std.ArrayList([]const u8) {
     var out: std.ArrayList([]const u8) = .empty;
     try out.appendSlice(arena, start);
     var index: usize = 1;
@@ -387,11 +406,11 @@ fn argsOf(arena: std.mem.Allocator, start: []const []const u8, args: []const []c
         if (std.mem.eql(u8, arg, "--stdio")) {
             continue;
         }
-        if (selected != null and (std.mem.eql(u8, arg, "--model") or std.mem.eql(u8, arg, "--thinking"))) {
+        if (drop_selection and (std.mem.eql(u8, arg, "--model") or std.mem.eql(u8, arg, "--thinking"))) {
             index += 1;
             continue;
         }
-        if (id.len > 0) {
+        if (drop_session) {
             if (std.mem.eql(u8, arg, "--session")) {
                 index += 1;
                 continue;
@@ -402,16 +421,7 @@ fn argsOf(arena: std.mem.Allocator, start: []const []const u8, args: []const []c
         }
         try out.append(arena, arg);
     }
-    if (id.len > 0) {
-        try out.appendSlice(arena, &.{ "--session", id });
-    }
-    if (selected) |selection| {
-        try out.appendSlice(arena, &.{ "--model", selection.model });
-        if (selection.level) |level| {
-            try out.appendSlice(arena, &.{ "--thinking", @tagName(level) });
-        }
-    }
-    return out.items;
+    return out;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -469,13 +479,20 @@ pub fn main(init: std.process.Init) !void {
     if (attach != null and flags.stdio) {
         fail("jig attach runs a UI, which --stdio cannot", .{});
     }
+    // So that the processes that the UI starts do not get the connection.
+    // std.Io.File cannot set that a file closes on exec; use std once it can.
+    if (attach) |found| {
+        const handle = found.connection.handle;
+        if (std.c.fcntl(handle, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0) {
+            fail("jig attach: fd://{d} is not open", .{handle});
+        }
+    }
 
     if (!flags.stdio) {
         const adopted: ?std.Io.File = if (attach) |found| found.connection else null;
         switch (try runUi(init, if (attach) |found| found.args else args, flags, adopted)) {
             .quit => {},
             .failed => |failure| fail("{s}", .{failure}),
-            .restart => |next| fail("cannot start jig again: {t}", .{std.process.replace(io, .{ .argv = next })}),
         }
         return;
     }
@@ -1286,13 +1303,11 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
         switch (outcome) {
             .quit => return .quit,
             .restart => {
-                // The arguments outlive the buffer of `exe` and the session of the UI.
-                const path = try arena.dupe(u8, exe);
-                const session = ui.session orelse return .{ .restart = try uiArgs(arena, path, ui_args, "", null) };
-                return .{ .restart = try uiArgs(arena, path, ui_args, try arena.dupe(u8, session.id), .{
-                    .model = try arena.dupe(u8, session.model),
-                    .level = session.level,
-                }) };
+                const argv = try uiArgs(arena, exe, child.connection.handle, ui_args);
+                ui.close();
+                const err = replaceUi(io, argv, child.connection);
+                const what = try std.fmt.allocPrint(arena, "cannot start the TUI again: {t}", .{err});
+                return .{ .failed = try stopReason(arena, what, "", ui.editor.slice()) };
             },
             .core_ended => {
                 const session = ui.session.?;
@@ -1356,9 +1371,17 @@ const Ending = union(enum) {
     quit,
     /// Why jig stops.
     failed: []const u8,
-    /// The arguments of the jig that takes the place of this one.
-    restart: []const []const u8,
 };
+
+/// Runs `argv` in place of this process, with `connection` open. Returns
+/// why it cannot.
+fn replaceUi(io: std.Io, argv: []const []const u8, connection: std.Io.File) anyerror {
+    // On Linux std.process.replace ignores `inherit_files`; use std alone
+    // once it keeps them open.
+    if (std.c.fcntl(connection.handle, std.c.F.SETFD, @as(c_int, 0)) != 0) return error.Unexpected;
+    defer _ = std.c.fcntl(connection.handle, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+    return std.process.replace(io, .{ .argv = argv, .inherit_files = &.{connection} });
+}
 
 /// Why jig stops, with what the core last wrote and the prompt that was not sent.
 fn stopReason(arena: std.mem.Allocator, what: []const u8, output: []const u8, draft: []const u8) ![]const u8 {
@@ -1548,8 +1571,13 @@ test "the first core gets the flags of the UI, and the next core goes on with th
     try testing.expectEqualStrings("/bin/jig --stdio --no-session -c --model kimi --thinking max", try std.mem.join(arena, " ", no_session));
 
     // A UI that starts again goes on in the same way, as a UI.
-    const ui = try uiArgs(arena, "/bin/jig", &args, "new", .{ .model = "kimi", .level = .low });
-    try testing.expectEqualStrings("/bin/jig --no-session --session new --model kimi --thinking low", try std.mem.join(arena, " ", ui));
+    // Without a model that can be used, there is none to pass on.
+    const none = try coreArgs(arena, "/bin/jig", &args, "new", .{ .model = "", .level = null });
+    try testing.expectEqualStrings("/bin/jig --stdio --no-session --session new", try std.mem.join(arena, " ", none));
+
+    // A UI that starts again learns the session and the selection from its core.
+    const ui = try uiArgs(arena, "/bin/jig", 5, &args);
+    try testing.expectEqualStrings("/bin/jig attach fd://5 --no-session", try std.mem.join(arena, " ", ui));
 }
 
 const Loaded = struct {

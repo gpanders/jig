@@ -269,8 +269,7 @@ pub const core = struct {
                 /// not attached.
                 not_attached,
                 /// To `restart` and `stop`: the sender is not the primary UI of the
-                /// session, the first UI that attached to it and is still
-                /// attached.
+                /// session, the UI that is attached.
                 not_primary,
                 /// To `submit`: the core had no room for the prompt.
                 refused,
@@ -528,9 +527,10 @@ pub const ui = struct {
             /// The core's program takes the place of the core, as it is on
             /// disk now, and goes on with the session. Only the primary UI
             /// of the session may send it. The UI sends nothing until the
-            /// response. After a result the connection ends, and the UI
-            /// attaches again. Its attach answer comes from the new core, or
-            /// from this one with a notice when the restart failed.
+            /// response. After a result the UI is detached, and it attaches
+            /// again on the same connection. Its attach answer comes from the
+            /// new core, or from this one with a notice when the restart
+            /// failed.
             restart,
             /// Ends the session of the sender. Only the primary UI of the
             /// session may send it. The core ends with its one session.
