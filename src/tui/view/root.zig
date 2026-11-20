@@ -151,7 +151,7 @@ fn collectShown(
 
 fn boxOf(surface: vxfw.Surface, row: i32) ?Box {
     if (view_tool.scrolledOf(surface)) |scrolled| {
-        return .{ .top = row, .scroll = scrolled.scroll, .rows = scrolled.rows };
+        return .{ .top = row + scrolled.top, .scroll = scrolled.scroll, .rows = scrolled.rows };
     }
     for (surface.children) |child| if (boxOf(child.surface, row + child.origin.row)) |found| return found;
     return null;
@@ -1401,7 +1401,7 @@ test "a selection in a scrolled tool call stays with its text while the call scr
     try testing.expectEqualStrings("1\n2", ctx.cmds.items[0].copy_to_clipboard);
 }
 
-test "a selection from the call above a box into the box copies both" {
+test "a selection from the call of a box into its result copies both" {
     var draw_state: Draw = undefined;
     try draw_state.init(14, 30);
     defer draw_state.deinit();
@@ -1416,12 +1416,13 @@ test "a selection from the call above a box into the box copies both" {
     var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .phase = .capturing, .cmds = .empty };
     defer ctx.cmds.deinit(testing.allocator);
     const root = draw_state.view.widget();
-    // The row of the call, "cd src", "seq 6", the top of the box, then "1" and "2".
-    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 1, .col = 4, .button = .left, .mods = .{}, .type = .press } });
-    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 5, .col = 4, .button = .left, .mods = .{}, .type = .drag } });
+    // The row of the call, the top of the box, "cd src", "seq 6", the line
+    // between the parts, then "1" and "2".
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 2, .col = 4, .button = .left, .mods = .{}, .type = .press } });
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 6, .col = 4, .button = .left, .mods = .{}, .type = .drag } });
     try draw_state.redraw();
-    try testing.expect(draw_state.fixture.style(4, 1).reverse and draw_state.fixture.style(4, 4).reverse);
-    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 5, .col = 4, .button = .left, .mods = .{}, .type = .release } });
+    try testing.expect(draw_state.fixture.style(4, 2).reverse and draw_state.fixture.style(4, 6).reverse);
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 6, .col = 4, .button = .left, .mods = .{}, .type = .release } });
     try testing.expectEqualStrings("cd src\nseq 6\n1\n2", ctx.cmds.items[0].copy_to_clipboard);
 }
 
