@@ -89,7 +89,6 @@ pub const Vm = struct {
             \\package.cpath = ""
             \\package.searchers[4] = nil
             \\package.searchers[3] = nil
-            \\dofile, loadfile = nil, nil
             \\os.execute, os.remove, os.rename, os.tmpname, os.exit = nil, nil, nil, nil, nil
         ;
         if (c.luaL_loadbufferx(state, limits, limits.len, "=jig", null) != c.LUA_OK) {
@@ -439,16 +438,23 @@ test "an error carries a traceback after its first line" {
     try testing.expect(std.mem.indexOf(u8, full, "inner") != null);
 }
 
-test "the standard libraries are there without files and processes, and C modules cannot be loaded" {
+test "the standard libraries are there without io and processes, and C modules cannot be loaded" {
     const vm = try Vm.create(testing.allocator, 16 * megabyte);
     defer vm.destroy();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "chunk.lua", .data = "return 42" });
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buffer[0..try tmp.dir.realPathFile(testing.io, "chunk.lua", &path_buffer)];
+    const load = try std.fmt.allocPrint(testing.allocator, "assert(dofile('{s}') == 42 and loadfile('{s}')() == 42)", .{ path, path });
+    defer testing.allocator.free(load);
+    try vm.run(load, "=test");
     try vm.run(
         \\assert(string.rep("a", 3) == "aaa")
         \\assert(type(os.time()) == "number")
         \\assert(os.date and os.clock and os.difftime and os.getenv)
         \\assert(io == nil and package.loaded.io == nil)
         \\assert(not (os.execute or os.remove or os.rename or os.tmpname or os.exit))
-        \\assert(dofile == nil and loadfile == nil)
         \\assert(package.loadlib == nil)
         \\assert(package.cpath == "")
         \\assert(#package.searchers == 2)

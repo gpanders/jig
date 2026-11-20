@@ -32,11 +32,10 @@ end
 Jig embeds Lua 5.5. It omits:
 
 - The `io` library
-- `dofile` and `loadfile`
 - `package.loadlib` and C module searchers
 - `os.execute`, `os.remove`, `os.rename`, `os.tmpname`, and `os.exit`
 
-To read or write files or run commands from a tool, call built-in tools through [`ctx.tools`](tools-and-hooks.md#call-other-tools) so the sandbox applies.
+To read or write files or run commands from an extension, use the [library](library.md), which runs outside the sandbox. A tool that acts for the model can call the built-in tools through [`ctx.tools`](tools-and-hooks.md#call-other-tools), so that the sandbox applies.
 
 ## Model and thinking
 
