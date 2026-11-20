@@ -462,7 +462,7 @@ pub fn main(init: std.process.Init) !void {
     };
 
     if (!flags.stdio) {
-        switch (try runUi(init, args)) {
+        switch (try runUi(init, args, flags.log_file)) {
             .quit => {},
             .failed => |failure| fail("{s}", .{failure}),
             .restart => |next| fail("cannot start jig again: {t}", .{std.process.replace(io, .{ .argv = next })}),
@@ -1224,13 +1224,18 @@ fn runCore(init: std.process.Init, options: Core) !void {
 }
 
 /// Runs the TUI with this executable as its core in a child process, and
-/// starts a new core when one ends that kept a session file. Returns null
+/// starts a new core when one ends that kept a session file. The core writes
+/// its problems to `log_file`, or to a file of the TUI's own. Returns null
 /// when the user quit, or why jig stops. The terminal is free again when it
 /// returns.
-fn runUi(init: std.process.Init, args: []const []const u8) !Ending {
+fn runUi(init: std.process.Init, ui_args: []const []const u8, log_file: ?[]const u8) !Ending {
     const gpa = init.gpa;
     const io = init.io;
     const arena = init.arena.allocator();
+
+    const own_log = if (log_file == null) logPath(io, arena, init.environ_map) else null;
+    defer if (own_log) |path| shims.removeRoot(io, std.fs.path.dirname(path).?);
+    const args = if (own_log) |path| try std.mem.concat(arena, []const u8, &.{ ui_args, &.{ "--log-file", path } }) else ui_args;
 
     var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const exe = exe_buffer[0..try std.process.executablePath(io, &exe_buffer)];
@@ -1246,7 +1251,8 @@ fn runUi(init: std.process.Init, args: []const []const u8) !Ending {
     var rapid = false;
     while (true) {
         const started = std.Io.Timestamp.now(io, .awake);
-        const child = try Child.start(gpa, io, core_args, .inherit, null, ui.sink(), ui.endSink());
+        // A file that the user named could be one that blocks or never ends.
+        const child = try Child.start(gpa, io, core_args, .inherit, null, own_log, ui.sink(), ui.endSink());
         defer child.stop();
         const outcome = ui.run(child.sink()) catch |err| switch (err) {
             error.IncompatibleCore => return .{ .failed = try stopReason(arena, "the core has another protocol version than this UI; start jig again", "", ui.editor.slice()) },
@@ -1259,8 +1265,8 @@ fn runUi(init: std.process.Init, args: []const []const u8) !Ending {
             .restart => {
                 // The arguments outlive the buffer of `exe` and the session of the UI.
                 const path = try arena.dupe(u8, exe);
-                const session = ui.session orelse return .{ .restart = try uiArgs(arena, path, args, "", null) };
-                return .{ .restart = try uiArgs(arena, path, args, try arena.dupe(u8, session.id), .{
+                const session = ui.session orelse return .{ .restart = try uiArgs(arena, path, ui_args, "", null) };
+                return .{ .restart = try uiArgs(arena, path, ui_args, try arena.dupe(u8, session.id), .{
                     .model = try arena.dupe(u8, session.model),
                     .level = session.level,
                 }) };
@@ -1286,6 +1292,17 @@ fn runUi(init: std.process.Init, args: []const []const u8) !Ending {
             .core_failed => return .{ .failed = try stopReason(arena, "the core did not start", output, ui.editor.slice()) },
         }
     }
+}
+
+/// A file in a private directory of this process, or null when there is no
+/// place for one.
+fn logPath(io: std.Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map) ?[]const u8 {
+    const root = shims.rootPath(io, arena, env) catch return null;
+    const cwd = std.Io.Dir.cwd();
+    _ = cwd.createDirPathStatus(io, std.fs.path.dirname(root).?, .fromMode(0o700)) catch return null;
+    cwd.deleteTree(io, root) catch return null;
+    cwd.createDir(io, root, .fromMode(0o700)) catch return null;
+    return std.fs.path.join(arena, &.{ root, "core.log" }) catch null;
 }
 
 /// How a UI ended.
