@@ -168,12 +168,15 @@ pub const Agent = struct {
         end,
     };
 
-    /// The options of a UI after the ui_attach hooks, and the notices for it.
+    /// The options and actions of a UI after the ui_attach hooks, and the
+    /// notices for it.
     const Attached = struct {
         seq: u32,
-        /// Null when memory ran out. Then the options are empty.
+        /// Null when memory ran out. Then the rest is empty.
         arena: ?*std.heap.ArenaAllocator,
+        name: []const u8 = "",
         options: []const u8 = "",
+        actions: []const actions.UiAction = &.{},
         notes: []const Notes.Note = &.{},
 
         fn deinit(self: Attached, gpa: std.mem.Allocator) void {
@@ -215,8 +218,13 @@ pub const Agent = struct {
         /// The helper owns the event.
         deliver: struct { handler: OverlayHandler, event: overlays.Event },
         /// Runs the ui_attach hooks for the attach `seq`. The helper owns
-        /// `name` and `options`.
-        attach: struct { seq: u32, name: []const u8, options: []const u8 },
+        /// `name`, `options` and `actions`.
+        attach: struct {
+            seq: u32,
+            name: []const u8,
+            options: []const u8,
+            actions: []const actions.UiAction,
+        },
 
         fn deinit(self: Work, gpa: std.mem.Allocator) void {
             switch (self) {
@@ -225,6 +233,7 @@ pub const Agent = struct {
                 .attach => |attach| {
                     gpa.free(attach.name);
                     gpa.free(attach.options);
+                    actions.freeUiActions(gpa, attach.actions);
                 },
                 .paint => {},
             }
@@ -895,21 +904,77 @@ pub const Agent = struct {
                 },
                 .attach => |attach| {
                     defer work.deinit(self.gpa);
-                    const attached = self.hookAttach(attach.seq, attach.name, attach.options);
+                    const attached = self.hookAttach(
+                        attach.seq,
+                        attach.name,
+                        attach.options,
+                        attach.actions,
+                    );
                     self.events.putOneUncancelable(self.io, .{ .attached = attached }) catch unreachable;
                 },
             }
         }
     }
 
-    fn hookAttach(self: *Agent, seq: u32, name: []const u8, options: []const u8) Attached {
+    fn hookAttach(
+        self: *Agent,
+        seq: u32,
+        name: []const u8,
+        options: []const u8,
+        declared: []const actions.UiAction,
+    ) Attached {
         const arena = self.gpa.create(std.heap.ArenaAllocator) catch return .{ .seq = seq, .arena = null };
         arena.* = .init(self.gpa);
         var notes: Notes = .{ .arena = arena.allocator() };
-        const changed = self.registry.uiAttach(notes.arena, .{ .name = name, .options_json = options }, notes.notify());
+        const given: @import("registry.zig").Ui = .{ .name = name, .options_json = options, .actions = declared };
+        const changed = self.registry.uiAttach(notes.arena, given, notes.notify());
         const unknown = ui_options.unknown(notes.arena, options, changed.options_json) catch &.{};
         for (unknown) |path| notes.add(.err, std.fmt.allocPrint(notes.arena, "the UI {s} has no option {s}", .{ name, path }) catch continue);
-        return .{ .seq = seq, .arena = arena, .options = notes.arena.dupe(u8, changed.options_json) catch "", .notes = notes.list.items };
+        self.noteActions(&notes, name, changed.actions);
+        return .{
+            .seq = seq,
+            .arena = arena,
+            .name = notes.arena.dupe(u8, name) catch "",
+            .options = notes.arena.dupe(u8, changed.options_json) catch "",
+            .actions = actions.dupeUiActions(notes.arena, changed.actions) catch &.{},
+            .notes = notes.list.items,
+        };
+    }
+
+    /// Notes each key of the actions of the UI `ui` that jig cannot read, and
+    /// each binding to an action of the UI that it does not have.
+    fn noteActions(
+        self: *Agent,
+        notes: *Notes,
+        ui: []const u8,
+        declared: []const actions.UiAction,
+    ) void {
+        for (declared) |action| {
+            for (action.keys) |key| {
+                _ = keys.parse(key) catch notes.add(.err, std.fmt.allocPrint(
+                    notes.arena,
+                    "the UI {s} binds {s} to a key that jig cannot read: {s}",
+                    .{ ui, action.name, key },
+                ) catch continue);
+            }
+        }
+        if (ui.len == 0) return;
+        const bound = self.bindings.snapshot(notes.arena) catch return;
+        for (bound) |binding| {
+            if (binding.of_ui or binding.action != .name) continue;
+            const name = binding.action.name;
+            if (name.len <= ui.len or name[ui.len] != ':' or !std.mem.startsWith(u8, name, ui)) {
+                continue;
+            }
+            const wanted = name[ui.len + 1 ..];
+            for (declared) |action| {
+                if (std.mem.eql(u8, action.name, wanted)) break;
+            } else notes.add(.err, std.fmt.allocPrint(
+                notes.arena,
+                "the UI {s} has no action {s}",
+                .{ ui, wanted },
+            ) catch continue);
+        }
     }
 
     fn paint(self: *Agent, arena: std.mem.Allocator) std.mem.Allocator.Error!void {
@@ -1895,7 +1960,13 @@ const Owner = struct {
                 },
                 .attached => |attached| {
                     defer attached.deinit(agent.gpa);
-                    self.finishAttach(attached.seq, attached.options, attached.notes);
+                    self.finishAttach(
+                        attached.seq,
+                        attached.name,
+                        attached.options,
+                        attached.actions,
+                        attached.notes,
+                    );
                 },
                 .done => {
                     self.forgetCall();
@@ -2488,11 +2559,16 @@ const Owner = struct {
         const seq = self.attach_seq;
         self.pending = .{ .seq = seq, .id = id, .sink = ui, .session = self.session() };
         self.greet(request.replay);
-        if (request.options.len > 0) {
-            if (agent.work.put(gpa, agent.io, .{ .attach = .{ .seq = seq, .name = request.name, .options = request.options } })) return;
+        if (request.options.len > 0 or request.actions.len > 0) {
+            if (agent.work.put(gpa, agent.io, .{ .attach = .{
+                .seq = seq,
+                .name = request.name,
+                .options = request.options,
+                .actions = request.actions,
+            } })) return;
         }
         defer (Request{ .id = id, .method = .{ .attach = request } }).deinit(gpa);
-        self.finishAttach(seq, request.options, &.{});
+        self.finishAttach(seq, request.name, request.options, request.actions, &.{});
     }
 
     /// Sends what a UI that attaches gets after the response.
@@ -2509,17 +2585,25 @@ const Owner = struct {
         for (self.agent.notices) |notice| self.sendNotice(notice.kind, notice.text);
         for (self.unseen.items) |notice| self.send(.{ .notice = notice });
         self.unseen.clearRetainingCapacity();
-        self.sendBindings();
         self.sendActions();
     }
 
-    /// Answers the attach `seq` with `options`, and attaches its UI. Does
-    /// nothing when that attach is no longer pending.
-    fn finishAttach(self: *Owner, seq: u32, options: []const u8, notes: []const Notes.Note) void {
+    /// Binds the default keys of `ui_actions`, answers the attach `seq` with
+    /// `options` and the bindings, and attaches its UI. Does nothing when that
+    /// attach is no longer pending.
+    fn finishAttach(
+        self: *Owner,
+        seq: u32,
+        name: []const u8,
+        options: []const u8,
+        ui_actions: []const actions.UiAction,
+        notes: []const Notes.Note,
+    ) void {
         const gpa = self.agent.gpa;
         const pending = self.pending orelse return;
         if (pending.seq != seq) return;
         self.pending = null;
+        self.agent.bindings.bindUi(name, ui_actions) catch {};
         var queued = pending.queued;
         defer queued.deinit(gpa);
         var session_reply = pending.session;
@@ -2528,6 +2612,7 @@ const Owner = struct {
         if (pending.sink.send(message)) {
             self.ui = pending.sink;
             for (notes) |note| self.sendNotice(note.kind, note.text);
+            self.sendBindings();
         } else message.deinit(gpa);
         for (queued.items) |queued_message| self.send(queued_message);
         if (self.ui == null) self.cancelOverlays();
@@ -3507,6 +3592,77 @@ test "a UI that attaches gets its options after the ui_attach hooks, with a noti
     try testing.expectEqualStrings("{\"cursor\":{\"blink\":false,\"shape\":1},\"color\":2}", next.events.items[0].response.outcome.result.attach.options);
     try testing.expectEqualStrings("the UI tui has no option cursor.shape", next.events.items[1].notice.text);
     try testing.expectEqualStrings("the UI tui has no option color", next.events.items[2].notice.text);
+}
+
+fn dropSuspend(_: ?*anyopaque, arena: std.mem.Allocator, ui: *@import("registry.zig").Ui) anyerror!void {
+    const kept = try arena.alloc(actions.UiAction, ui.actions.len);
+    for (ui.actions, kept) |action, *out| {
+        out.* = if (std.mem.eql(u8, action.name, "suspend")) .{ .name = action.name } else action;
+    }
+    ui.actions = kept;
+}
+
+test "a UI that attaches binds the default keys of its actions under its name, before the bindings of Lua" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var builder: Registry.Builder = try .init(arena);
+    try builder.hook(.{ .name = "keys", .ui_attach = dropSuspend });
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{}, options);
+    defer harness.deinit();
+    const bindings = harness.agent.bindings;
+    try bindings.bind(keys.parse("ctrl+o") catch unreachable, .{ .name = "tui:quit" }, "");
+    try bindings.bind(keys.parse("ctrl+f") catch unreachable, .{ .name = "tui:fly" }, "");
+    try bindings.bind(keys.parse("ctrl+w") catch unreachable, .{ .name = "web:fly" }, "");
+
+    try harness.send(.{ .detach = harness.log.sink() });
+    try harness.log.waitFor(.response, harness.log.count(.response) + 1);
+    var next: EventLog = .{ .skip = helpers.isState };
+    defer next.deinit();
+    const declared = [_]actions.UiAction{
+        .{ .name = "quit", .keys = &.{"ctrl+c"} },
+        .{ .name = "suspend", .keys = &.{"ctrl+z"} },
+        .{ .name = "toggle", .keys = &.{"ctrl+o"} },
+    };
+    try harness.send(.{ .attach = .{
+        .sink = next.sink(),
+        .name = try testing.allocator.dupe(u8, "tui"),
+        .actions = try actions.dupeUiActions(testing.allocator, &declared),
+    } });
+    try next.waitFor(.notice, 1);
+    try testing.expectEqualStrings("the UI tui has no action fly", next.events.items[1].notice.text);
+
+    const bound = try bindings.snapshot(arena);
+    try testing.expectEqualStrings("tui:quit", bound[0].action.name);
+    try testing.expectEqualStrings("ctrl+c", try actions.spell(arena, bound[0].key));
+    try testing.expectEqualStrings("tui:toggle", bound[1].action.name);
+    try testing.expectEqualStrings("ctrl+o", try actions.spell(arena, bound[1].key));
+    for (bound) |binding| {
+        try testing.expect(!std.mem.eql(u8, binding.action.name, "tui:suspend"));
+    }
+    const last = bound[bound.len - 3];
+    try testing.expectEqualStrings("tui:quit", last.action.name);
+    try testing.expectEqualStrings("ctrl+o", try actions.spell(arena, last.key));
+
+    try harness.send(.{ .detach = next.sink() });
+    try next.waitFor(.response, 2);
+    var again: EventLog = .{ .skip = helpers.isState };
+    defer again.deinit();
+    try harness.send(.{ .attach = .{
+        .sink = again.sink(),
+        .name = try testing.allocator.dupe(u8, "tui"),
+        .actions = try actions.dupeUiActions(testing.allocator, &.{.{ .name = "quit", .keys = &.{"ctrl+q"} }}),
+    } });
+    try again.waitFor(.notice, 1);
+    try testing.expectEqualStrings("the UI tui has no action fly", again.events.items[1].notice.text);
+    const rebound = try bindings.snapshot(arena);
+    try testing.expectEqual(bound.len - 1, rebound.len);
+    try testing.expectEqualStrings("tui:quit", rebound[0].action.name);
+    try testing.expectEqualStrings("ctrl+q", try actions.spell(arena, rebound[0].key));
 }
 
 /// A ui_attach hook that waits until the test lets it go on.

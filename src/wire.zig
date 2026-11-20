@@ -38,7 +38,13 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
     switch (request.method) {
         .attach => |attach| {
             try json.objectField("params");
-            try json.write(.{ .version = attach.version, .replay = attach.replay, .name = attach.name, .options = attach.options });
+            try json.write(.{
+                .version = attach.version,
+                .replay = attach.replay,
+                .name = attach.name,
+                .options = attach.options,
+                .actions = attach.actions,
+            });
         },
         .submit, .set_model => |text| {
             try json.objectField("params");
@@ -80,10 +86,25 @@ pub fn readRequest(gpa: Allocator, line: []const u8, channel: protocol.Sink(Mess
     const tag = std.meta.stringToEnum(std.meta.Tag(Request.Method), envelope.method orelse return error.Invalid) orelse return error.Invalid;
     const method: Request.Method = switch (tag) {
         .attach => attach: {
-            const params = try fromValue(struct { version: u32, replay: bool = false, name: []const u8 = "", options: []const u8 = "" }, arena, envelope.params);
+            const params = try fromValue(struct {
+                version: u32,
+                replay: bool = false,
+                name: []const u8 = "",
+                options: []const u8 = "",
+                actions: []const protocol.core.UiAction = &.{},
+            }, arena, envelope.params);
             const name = try gpa.dupe(u8, params.name);
             errdefer gpa.free(name);
-            break :attach .{ .attach = .{ .sink = channel, .version = params.version, .replay = params.replay, .name = name, .options = try gpa.dupe(u8, params.options) } };
+            const options = try gpa.dupe(u8, params.options);
+            errdefer gpa.free(options);
+            break :attach .{ .attach = .{
+                .sink = channel,
+                .version = params.version,
+                .replay = params.replay,
+                .name = name,
+                .options = options,
+                .actions = try @import("ui/actions.zig").dupeUiActions(gpa, params.actions),
+            } };
         },
         .detach => .{ .detach = channel },
         .submit => .{ .submit = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)) },
@@ -469,7 +490,11 @@ test "every request is one line and reads back as the same request, with the cha
     // Another sink than the channel: the wire must not carry it.
     const other: protocol.Sink(Message) = .{ .ctx = @ptrFromInt(8), .sendFn = discard };
     const requests = [_]Request{
-        .{ .id = 0, .method = .{ .attach = .{ .sink = other, .version = 41, .replay = true, .name = "tui", .options = tricky } } },
+        .{ .id = 0, .method = .{ .attach = .{ .sink = other, .version = 41, .replay = true, .name = "tui", .options = tricky, .actions = &.{
+            .{ .name = "suspend", .keys = &.{"ctrl+z"} },
+            .{ .name = tricky, .keys = &.{ "enter", "alt+enter" } },
+            .{ .name = "page_up" },
+        } } } },
         .{ .id = 9, .method = .restart },
         .{ .id = 1, .method = .{ .detach = other } },
         .{ .id = 2, .method = .{ .submit = tricky } },
@@ -496,6 +521,7 @@ test "every request is one line and reads back as the same request, with the cha
                 try testing.expect(attach.replay);
                 try testing.expectEqualStrings("tui", attach.name);
                 try testing.expectEqualStrings(tricky, attach.options);
+                try testing.expectEqualDeep(request.method.attach.actions, attach.actions);
             },
             .detach => |sink| try testing.expect(sink.eql(test_channel)),
             .submit => |text| try testing.expectEqualStrings(request.method.submit, text),

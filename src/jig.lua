@@ -71,6 +71,11 @@ function jig.tool(tool) end
 ---@class jig.ui.Ui A UI that attaches.
 ---@field name string Which UI it is, such as "tui".
 ---@field options table The options of the UI, which each UI has its own of. The TUI has `jig.ui.TuiOptions`.
+---@field actions jig.ui.Action[] The actions that the UI runs itself, in order. jig binds each key to "name:action", such as "tui:submit", before the bindings of init.lua.
+
+---@class jig.ui.Action An action that a UI runs itself.
+---@field name string
+---@field keys string[] The keys that jig binds to it.
 
 ---Adds a hook during init. Hooks run in registration order.
 ---
@@ -87,7 +92,8 @@ function jig.tool(tool) end
 ---result. Errors in other hooks make no change.
 ---`run_end` runs when a top-level prompt run or manual compaction ends. It
 ---does not run for subagents.
----`ui_attach` runs when a UI attaches and can mutate `ui.options`.
+---`ui_attach` runs when a UI attaches and can mutate `ui.options` and
+---`ui.actions`.
 ---@overload fun(event: "before_request", hook: fun(ctx: jig.Context, prompt: jig.Prompt): { system?: string, messages?: jig.Message[] }?)
 ---@overload fun(event: "tool_call", hook: fun(ctx: jig.Context, call: jig.Call): (string|jig.Overlay)?)
 ---@overload fun(event: "tool_result", hook: fun(ctx: jig.Context, result: jig.Result): (string|{ text?: string, is_error?: boolean })?)

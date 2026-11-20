@@ -4,6 +4,7 @@
 const std = @import("std");
 const provider = @import("provider.zig");
 const tools = @import("tools.zig");
+const actions = @import("ui/actions.zig");
 
 const Allocator = std.mem.Allocator;
 const Tool = tools.Tool;
@@ -27,7 +28,11 @@ pub const Call = struct { name: []const u8, args_json: []const u8 };
 pub const Prompt = struct { system: []const u8, messages: []const provider.Message };
 
 /// A UI that attaches: its name and its options as JSON.
-pub const Ui = struct { name: []const u8, options_json: []const u8 };
+pub const Ui = struct {
+    name: []const u8,
+    options_json: []const u8,
+    actions: []const actions.UiAction = &.{},
+};
 
 /// Code that watches or changes what a run does. Each function is optional.
 /// A function that returns an error gives a notice, which for `tool_call`

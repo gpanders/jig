@@ -33,6 +33,50 @@ pub const Available = struct {
     label: []const u8,
 };
 
+/// An action that a UI runs itself, with the keys that it binds by default.
+pub const UiAction = struct {
+    name: []const u8,
+    keys: []const []const u8 = &.{},
+};
+
+/// A copy of `list` that `freeUiActions` frees.
+pub fn dupeUiActions(gpa: Allocator, list: []const UiAction) Allocator.Error![]const UiAction {
+    const copy = try gpa.alloc(UiAction, list.len);
+    var made: usize = 0;
+    errdefer {
+        for (copy[0..made]) |action| freeUiAction(gpa, action);
+        gpa.free(copy);
+    }
+    for (list, copy) |action, *out| {
+        const name = try gpa.dupe(u8, action.name);
+        errdefer gpa.free(name);
+        const bound = try gpa.alloc([]const u8, action.keys.len);
+        var duped: usize = 0;
+        errdefer {
+            for (bound[0..duped]) |key| gpa.free(key);
+            gpa.free(bound);
+        }
+        for (action.keys, bound) |key, *slot| {
+            slot.* = try gpa.dupe(u8, key);
+            duped += 1;
+        }
+        out.* = .{ .name = name, .keys = bound };
+        made += 1;
+    }
+    return copy;
+}
+
+pub fn freeUiActions(gpa: Allocator, list: []const UiAction) void {
+    for (list) |action| freeUiAction(gpa, action);
+    gpa.free(list);
+}
+
+fn freeUiAction(gpa: Allocator, action: UiAction) void {
+    for (action.keys) |key| gpa.free(key);
+    gpa.free(action.keys);
+    gpa.free(action.name);
+}
+
 pub const interrupt: Available = .{ .name = "interrupt", .label = "interrupt" };
 /// Gives the prompts that wait back to the editor, while the run goes on.
 pub const recall: Available = .{ .name = "recall", .label = "recall queued" };
@@ -77,6 +121,8 @@ pub const Binding = struct {
     action: Action,
     /// The arguments of the action as JSON. Empty for none.
     args_json: []const u8 = "",
+    /// A default key of an action of the UI.
+    of_ui: bool = false,
 };
 
 /// Runs a function of an extension that a key is bound to, with the
@@ -138,6 +184,50 @@ pub const Bindings = struct {
             defer self.lock.unlock(self.io);
             try self.list.append(self.gpa, .{ .id = self.next_id, .key = key, .action = owned, .args_json = args });
             self.next_id += 1;
+        }
+        self.notify();
+    }
+
+    /// Binds the default keys of the actions of the UI `ui` to `ui:name`,
+    /// older than the other bindings, in place of the defaults of the UI
+    /// before. Skips a key that it cannot read.
+    pub fn bindUi(self: *Bindings, ui: []const u8, list: []const UiAction) Allocator.Error!void {
+        var made: std.ArrayList(Binding) = .empty;
+        defer made.deinit(self.gpa);
+        errdefer for (made.items) |binding| self.free(binding);
+        var removed = false;
+        for (list) |action| {
+            for (action.keys) |text| {
+                const key = keys.parse(text) catch continue;
+                const name = try std.fmt.allocPrint(self.gpa, "{s}:{s}", .{ ui, action.name });
+                errdefer self.gpa.free(name);
+                try made.append(self.gpa, .{
+                    .id = 0,
+                    .key = key,
+                    .action = .{ .name = name },
+                    .of_ui = true,
+                });
+            }
+        }
+        {
+            self.lock.lockUncancelable(self.io);
+            defer self.lock.unlock(self.io);
+            var index: usize = 0;
+            while (index < self.list.items.len) {
+                if (self.list.items[index].of_ui) {
+                    self.free(self.list.orderedRemove(index));
+                    removed = true;
+                } else {
+                    index += 1;
+                }
+            }
+            for (made.items) |*binding| {
+                binding.id = self.next_id;
+                self.next_id += 1;
+            }
+            if (made.items.len == 0 and !removed) return;
+            try self.list.insertSlice(self.gpa, 0, made.items);
+            made.clearRetainingCapacity();
         }
         self.notify();
     }

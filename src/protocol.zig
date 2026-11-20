@@ -122,6 +122,7 @@ pub const core = struct {
     pub const Overlay = @import("ui/overlay.zig").Overlay;
     /// An action of the core that can run now.
     pub const Available = @import("ui/actions.zig").Available;
+    pub const UiAction = @import("ui/actions.zig").UiAction;
 
     /// A key and what it does.
     pub const Binding = struct {
@@ -464,15 +465,18 @@ pub const ui = struct {
         pub const Method = union(enum) {
             /// The core sends its messages to `sink` from now on. `version`
             /// is the protocol version of the UI. With `replay`, the core
-            /// sends a replay after the response. `name` names the UI, and
-            /// `options` are its default options as JSON, which `ui_attach`
-            /// hooks change. The request owns both.
+            /// sends a replay after the response. `name` names the UI.
+            /// `options` are its default options as JSON, and `actions` are
+            /// the actions that it runs itself, with their default keys.
+            /// `ui_attach` hooks change both. The core binds each default key
+            /// to `name:action`. The request owns its strings and slices.
             attach: struct {
                 sink: Sink(core.Message),
                 version: u32 = version,
                 replay: bool = false,
                 name: []const u8 = "",
                 options: []const u8 = "",
+                actions: []const core.UiAction = &.{},
             },
             /// Answered on this sink. When it is the attached sink, the response is
             /// the last message the core sends to it.
@@ -519,6 +523,7 @@ pub const ui = struct {
                 .attach => |attach| {
                     gpa.free(attach.name);
                     gpa.free(attach.options);
+                    @import("ui/actions.zig").freeUiActions(gpa, attach.actions);
                 },
                 .detach,
                 .interrupt,

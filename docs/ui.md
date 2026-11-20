@@ -32,7 +32,7 @@ Supported `attrs` fields:
 
 ## Options
 
-Each UI declares its own options. When a UI attaches, `ui_attach` hooks receive `ui = { name, options }` and mutate `ui.options` in place:
+Each UI declares its own options. When a UI attaches, `ui_attach` hooks receive `ui = { name, options, actions }` and mutate `ui.options` in place:
 
 ```lua
 jig.on("ui_attach", function(_, ui)

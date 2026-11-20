@@ -3096,8 +3096,17 @@ const HookRun = struct {
     fn attach(vm: *lua.Vm, self: *HookRun) void {
         const state = vm.state;
         const ui = self.ui.?;
-        c.lua_createtable(state, 0, 2);
+        c.lua_createtable(state, 0, 3);
         setString(state, "name", ui.name);
+        c.lua_createtable(state, @intCast(ui.actions.len), 0);
+        for (ui.actions, 1..) |action, position| {
+            c.lua_createtable(state, 0, 2);
+            setString(state, "name", action.name);
+            pushList(state, action.keys);
+            c.lua_setfield(state, -2, "keys");
+            c.lua_rawseti(state, -2, @intCast(position));
+        }
+        c.lua_setfield(state, 1, "actions");
         const options = std.json.parseFromSliceLeaky(std.json.Value, self.arena, ui.options_json, .{}) catch |err| switch (err) {
             error.OutOfMemory => outOfMemory(state),
             else => std.json.Value{ .object = .empty },
@@ -3108,7 +3117,44 @@ const HookRun = struct {
         c.lua_pushvalue(state, 1);
         c.lua_callk(state, 2, 0, 0, null);
         _ = c.lua_getfield(state, 1, "options");
-        ui.options_json = encode(state, self.arena, -1, "ui.options");
+        const options_json = encode(state, self.arena, -1, "ui.options");
+        _ = c.lua_getfield(state, 1, "actions");
+        ui.actions = readUiActions(state, self.arena, c.lua_gettop(state));
+        ui.options_json = options_json;
+    }
+
+    fn readUiActions(state: State, arena: Allocator, index: c_int) []const actions.UiAction {
+        if (c.lua_type(state, index) != c.LUA_TTABLE) {
+            lua.raise(state, "ui.actions must be a list", .{});
+        }
+        const count = c.lua_rawlen(state, index);
+        const list = arena.alloc(actions.UiAction, count) catch outOfMemory(state);
+        for (list, 1..) |*action, position| {
+            if (c.lua_rawgeti(state, index, @intCast(position)) != c.LUA_TTABLE) {
+                lua.raise(state, "ui.actions: an action must be a table", .{});
+            }
+            const entry = c.lua_gettop(state);
+            if (c.lua_getfield(state, entry, "name") != c.LUA_TSTRING) {
+                lua.raise(state, "ui.actions: an action needs a name", .{});
+            }
+            const name = arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state);
+            const keys_type = c.lua_getfield(state, entry, "keys");
+            if (keys_type != c.LUA_TNIL and keys_type != c.LUA_TTABLE) {
+                lua.raise(state, "ui.actions: the keys of {s} must be a list", .{name});
+            }
+            const key_count = if (keys_type == c.LUA_TNIL) 0 else c.lua_rawlen(state, -1);
+            const bound = arena.alloc([]const u8, key_count) catch outOfMemory(state);
+            for (bound, 1..) |*key, at| {
+                if (c.lua_rawgeti(state, entry + 2, @intCast(at)) != c.LUA_TSTRING) {
+                    lua.raise(state, "ui.actions: the keys of {s} must be strings", .{name});
+                }
+                key.* = arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state);
+                c.lua_settop(state, -2);
+            }
+            action.* = .{ .name = name, .keys = bound };
+            c.lua_settop(state, entry - 1);
+        }
+        return list;
     }
 
     fn pushMessage(state: State, message: provider.Message) void {
@@ -4295,7 +4341,7 @@ test "Lua hooks change a request, block a call, change a result and hear that a 
     try testing.expectEqual(0, c.lua_gettop(t.host.vm.state));
 }
 
-test "ui_attach hooks read the default options of a UI and change them in order, and one that fails changes nothing" {
+test "ui_attach hooks read the default options and actions of a UI and change them in order, and one that fails changes nothing" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -4308,15 +4354,19 @@ test "ui_attach hooks read the default options of a UI and change them in order,
         \\  ui.options.cursor.blink = false
         \\  ui.options.marks.done = { "+", { role = "added" } }
         \\  ui.options.marks.running = jig.ui.spinner{ frames = { "a", "b" }, interval = 0.25 }
+        \\  assert(ui.actions[2].name == "suspend" and ui.actions[2].keys[1] == "ctrl+z")
+        \\  ui.actions[2].keys = {}
+        \\  table.insert(ui.actions[1].keys, "ctrl+q")
         \\end)
         \\jig.on("ui_attach", function(_, ui) ui.options.cursor.style = ui.options.cursor.blink and "block" or "underline" end)
-        \\jig.on("ui_attach", function(_, ui) ui.options = nil error("broken", 0) end)
+        \\jig.on("ui_attach", function(_, ui) ui.options = nil ui.actions = nil error("broken", 0) end)
     );
     const made = t.builder.registry();
     const arena = t.dir.arena();
     const ui = made.uiAttach(arena, .{
         .name = "tui",
         .options_json = "{\"cursor\":{\"style\":\"beam\",\"blink\":true},\"marks\":{\"done\":\"x\"}}",
+        .actions = &.{ .{ .name = "quit", .keys = &.{"ctrl+c"} }, .{ .name = "suspend", .keys = &.{"ctrl+z"} } },
     }, notices.sink());
     try testing.expectEqualStrings("tui", ui.name);
     const options = try std.json.parseFromSliceLeaky(std.json.Value, arena, ui.options_json, .{});
@@ -4328,8 +4378,12 @@ test "ui_attach hooks read the default options of a UI and change them in order,
     const running = options.object.get("marks").?.object.get("running").?.array.items;
     try testing.expectEqualStrings("a\nb", running[0].string);
     try testing.expectEqual(0.25, running[1].object.get("spinner").?.float);
+    try testing.expectEqualDeep(&[_]actions.UiAction{
+        .{ .name = "quit", .keys = &.{ "ctrl+c", "ctrl+q" } },
+        .{ .name = "suspend", .keys = &.{} },
+    }, ui.actions);
     try testing.expectEqual(1, notices.lines.items.len);
-    try testing.expectEqualStrings("the hook init.lua:9 failed in ui_attach: broken", notices.lines.items[0].text);
+    try testing.expectEqualStrings("the hook init.lua:12 failed in ui_attach: broken", notices.lines.items[0].text);
 }
 
 test "a Lua hook that fails gives a notice with the place of the hook, and a failed result hook withholds the result" {
