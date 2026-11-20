@@ -233,6 +233,8 @@ pub const core = struct {
             sandbox_run: Checked,
             /// The new core takes the place of this one next.
             restart,
+            /// The core ends after it.
+            stop,
 
             /// The result of a method that returns nothing.
             pub fn done(method: std.meta.Tag(ui.Request.Method)) Result {
@@ -260,7 +262,7 @@ pub const core = struct {
                 /// To `press`, `overlay_event` and `pick_model`: the sender is
                 /// not attached.
                 not_attached,
-                /// To `restart`: the sender is not the primary UI of the
+                /// To `restart` and `stop`: the sender is not the primary UI of the
                 /// session, the first UI that attached to it and is still
                 /// attached.
                 not_primary,
@@ -524,6 +526,9 @@ pub const ui = struct {
             /// attaches again. Its attach answer comes from the new core, or
             /// from this one with a notice when the restart failed.
             restart,
+            /// Ends the session of the sender. Only the primary UI of the
+            /// session may send it. The core ends with its one session.
+            stop,
         };
 
         pub fn deinit(self: Request, gpa: std.mem.Allocator) void {
@@ -547,6 +552,7 @@ pub const ui = struct {
                 .interrupt,
                 .set_thinking,
                 .restart,
+                .stop,
                 .press,
                 .pick_model,
                 => {},

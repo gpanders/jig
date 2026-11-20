@@ -32,9 +32,11 @@ pub const CoreEnd = struct {
     out: *Io.Writer,
     /// Gets one line of text for each problem.
     log: *Io.Writer,
-    /// The id of the `restart` that `serve` waits for, or `none`.
-    restarting: std.atomic.Value(u64) = .init(none),
+    /// The id of the `restart` or `stop` that `serve` waits for, or `none`.
+    waiting: std.atomic.Value(u64) = .init(none),
     settled: Io.Event = .unset,
+    /// The core took a `stop`, so `serve` ends.
+    stopped: std.atomic.Value(bool) = .init(false),
     /// Guards `out`.
     writing: Io.Mutex = .init,
 
@@ -48,13 +50,20 @@ pub const CoreEnd = struct {
 
     fn send(ctx: *anyopaque, message: Message) bool {
         const self: *CoreEnd = @ptrCast(@alignCast(ctx));
-        const refused = message == .response and message.response.outcome == .err and
-            self.restarting.load(.acquire) == message.response.id;
+        const outcome: ?protocol.core.Response.Outcome = if (message == .response and
+            self.waiting.load(.acquire) == message.response.id) message.response.outcome else null;
         self.writing.lockUncancelable(self.io);
         const written = write(self.out, message);
         self.writing.unlock(self.io);
+        if (outcome) |answer| switch (answer) {
+            .err => self.readOn(),
+            .result => |result| if (result == .stop) {
+                self.stopped.store(true, .release);
+                self.readOn();
+            },
+        };
         // Without output, no answer to a restart can come.
-        if (refused or !written) self.readOn();
+        if (!written) self.readOn();
         if (written) message.deinit(self.gpa);
         return written;
     }
@@ -67,7 +76,7 @@ pub const CoreEnd = struct {
 
     /// Lets `serve` read again after a `restart` that did not happen.
     pub fn readOn(self: *CoreEnd) void {
-        self.restarting.store(none, .release);
+        self.waiting.store(none, .release);
         self.settled.set(self.io);
     }
 
@@ -79,7 +88,8 @@ pub const CoreEnd = struct {
     /// Reads nothing after a `restart` until the core refuses it, or until
     /// `readOn` after a restart that failed. So the new core reads what the
     /// UI sends after the response. A `restart` that more input follows
-    /// gets `busy`, because that input would be lost.
+    /// gets `busy`, because that input would be lost. Ends after a `stop`
+    /// that the core takes.
     pub fn serve(self: *CoreEnd, in: *Io.Reader, core: protocol.Sink(Request)) ServeError!void {
         var line: Io.Writer.Allocating = .init(self.gpa);
         defer line.deinit();
@@ -94,22 +104,25 @@ pub const CoreEnd = struct {
                     continue;
                 },
             };
-            const restart = request.method == .restart;
-            if (restart) {
-                if (in.bufferedLen() > 0) {
-                    request.deinit(self.gpa);
-                    _ = self.sink().send(.{ .response = .{ .id = request.id, .outcome = .{ .err = .{ .code = .busy } } } });
-                    continue;
-                }
+            const settles = request.method == .restart or request.method == .stop;
+            if (request.method == .restart and in.bufferedLen() > 0) {
+                request.deinit(self.gpa);
+                _ = self.sink().send(.{ .response = .{ .id = request.id, .outcome = .{ .err = .{ .code = .busy } } } });
+                continue;
+            }
+            if (settles) {
                 self.settled.reset();
-                self.restarting.store(request.id, .release);
+                self.waiting.store(request.id, .release);
             }
             if (!core.send(request)) {
                 request.deinit(self.gpa);
                 self.report("the core refused the request", text);
                 return error.Refused;
             }
-            if (restart) try self.settled.wait(self.io);
+            if (settles) {
+                try self.settled.wait(self.io);
+                if (self.stopped.load(.acquire)) return;
+            }
         }
     }
 
@@ -614,6 +627,31 @@ test "a restart whose answer cannot be written ends the wait of the core's end" 
     try requests.waitForLen(1);
     try testing.expect(!end.sink().send(.{ .response = .{ .id = 1, .outcome = .{ .err = .{ .code = .busy } } } }));
     try serving.await(io);
+}
+
+test "a stop that the core accepts ends the core's end, and one that it refuses does not" {
+    const io = testing.io;
+    var messages: Messages = .{};
+    defer messages.deinit();
+    var link: TestLink = undefined;
+    try link.init(&.{});
+    defer link.to_ui.read.close(io);
+    defer link.ui_end.deinit();
+    var pumping = try io.concurrent(UiEnd.pump, .{ &link.ui_end, &link.ui_in.interface, messages.sink() });
+    defer pumping.await(io) catch {};
+    defer link.deinit();
+
+    const core = link.ui_end.sink();
+    try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .stop }));
+    try messages.waitFor(.response, 1);
+    try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 2, .from = messages.sink(), .method = .stop }));
+    try messages.waitFor(.response, 3);
+    var serving = link.serving.?;
+    link.serving = null;
+    try serving.await(io);
+
+    try testing.expectEqual(.not_primary, messages.events.items[0].response.outcome.err.code);
 }
 
 test "a core behind pipes answers an attach, runs a prompt and stops when its input ends" {

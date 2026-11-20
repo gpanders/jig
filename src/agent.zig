@@ -2318,7 +2318,7 @@ const Owner = struct {
                 request.deinit(self.agent.gpa);
                 return self.fail(reply, .not_attached);
             },
-            .restart => if (!self.isPrimary(request.from)) return self.fail(reply, .not_primary),
+            .restart, .stop => if (!self.isPrimary(request.from)) return self.fail(reply, .not_primary),
             else => {},
         }
         switch (request.method) {
@@ -2341,6 +2341,7 @@ const Owner = struct {
                 self.sendNotice(.err, std.fmt.bufPrint(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
             },
             .detach => self.detach(reply),
+            .stop => self.answer(reply, .stop),
             .press => |binding| self.press(reply, binding),
             .overlay_event => |event| {
                 const index = self.overlayIndex(event.id) orelse {
@@ -4341,6 +4342,19 @@ test "restart from a UI that is not the primary UI is refused, and the hook does
 
     try testing.expectEqual(.not_primary, other.events.items[0].response.outcome.err.code);
     try testing.expect(!restart.asked);
+}
+
+test "stop from the primary UI is answered, and from another UI it is refused" {
+    var harness: Harness = undefined;
+    try harness.init(&.{});
+    defer harness.deinit();
+    var other: EventLog = .{ .skip = helpers.isState };
+    defer other.deinit();
+
+    try harness.sendFrom(other.sink(), .stop);
+    try other.waitFor(.response, 1);
+    try testing.expectEqual(.not_primary, other.events.items[0].response.outcome.err.code);
+    try testing.expectEqual(.ok, try harness.ask(.stop));
 }
 
 test "restart of a core that cannot restart fails" {

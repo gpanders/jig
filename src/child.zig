@@ -425,7 +425,7 @@ fn builtJig() ![:0]const u8 {
     return helpers.builtJig(testing.allocator);
 }
 
-test "the built jig with --stdio is a core that answers a prompt and ends with its input" {
+test "the built jig with --stdio is a core that answers a prompt and ends on stop" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var tmp = testing.tmpDir(.{});
@@ -451,9 +451,12 @@ test "the built jig with --stdio is a core that answers a prompt and ends with i
     try messages.waitFor(.agent_end, 1);
     try testing.expectEqualStrings("pong", try messages.text(arena_state.allocator()));
 
+    try testing.expect(core.send(.{ .id = 2, .from = messages.sink(), .method = .stop }));
+    try messages.waitFor(.response, 3);
+    try testing.expectEqual(protocol.core.Response{ .id = 2, .outcome = .{ .result = .stop } }, messages.events.items[messages.events.items.len - 1].response);
+    try testing.expectEqualStrings("", try ending.wait());
     stopped = true;
     child.stop();
-    try testing.expectEqualStrings("", try ending.wait());
 }
 
 test "a core runs in a process group of its own" {

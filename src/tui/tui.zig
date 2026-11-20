@@ -522,7 +522,7 @@ pub const Tui = struct {
                     defer span.end();
                     if (!try self.handle(event)) {
                         if (self.outcome == .quit or self.outcome == .restart) {
-                            self.detach();
+                            self.leave(if (self.outcome == .quit) .stop else .detach);
                             self.loop.queue.close(error.Closed);
                         }
                         return self.outcome;
@@ -830,7 +830,7 @@ pub const Tui = struct {
                     return err;
                 },
                 .sandbox_run => |checked| checked.deinit(self.gpa),
-                .detach, .interrupt, .set_model, .set_thinking, .press, .overlay_event, .pick_model, .restart => {},
+                .detach, .interrupt, .set_model, .set_thinking, .press, .overlay_event, .pick_model, .restart, .stop => {},
             },
         }
     }
@@ -910,6 +910,10 @@ pub const Tui = struct {
     /// Detaches from the core and frees the core messages that arrive until
     /// the core answers. Other events in the queue are dropped too.
     pub fn detach(self: *Tui) void {
+        self.leave(.detach);
+    }
+
+    fn leave(self: *Tui, method: protocol.ui.Request.Method) void {
         if (!self.attached) {
             return;
         }
@@ -919,7 +923,7 @@ pub const Tui = struct {
         self.overlays.clear();
         defer self.clearPending();
         const id = self.next_id;
-        if (!self.request(.detach, null)) {
+        if (!self.request(method, null)) {
             return;
         }
         while (self.loop.queue.pop()) |event| switch (event) {

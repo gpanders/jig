@@ -66,7 +66,7 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
             try json.objectField("params");
             try json.write(level);
         },
-        .detach, .interrupt, .restart, .pick_model => {},
+        .detach, .interrupt, .restart, .stop, .pick_model => {},
     }
     try json.endObject();
     try writer.writeByte('\n');
@@ -115,6 +115,7 @@ pub fn readRequest(gpa: Allocator, line: []const u8, channel: protocol.Sink(Mess
         .sandbox_run => .{ .sandbox_run = try own(gpa, protocol.ui.SandboxRun, try fromValue(protocol.ui.SandboxRun, arena, envelope.params)) },
         .interrupt => .interrupt,
         .restart => .restart,
+        .stop => .stop,
     };
     return .{ .id = id, .from = channel, .method = method };
 }
@@ -496,6 +497,7 @@ test "every request is one line and reads back as the same request, with the cha
             .{ .name = "page_up" },
         } } } },
         .{ .id = 9, .from = other, .method = .restart },
+        .{ .id = 16, .from = other, .method = .stop },
         .{ .id = 1, .from = other, .method = .detach },
         .{ .id = 2, .from = other, .method = .{ .submit = tricky } },
         .{ .id = 3, .from = other, .method = .{ .submit = "" } },
@@ -529,7 +531,7 @@ test "every request is one line and reads back as the same request, with the cha
             .sandbox_run => |check| try testing.expectEqualDeep(request.method.sandbox_run, check),
             .overlay_event => |event| try testing.expectEqualDeep(request.method.overlay_event, event),
             .set_thinking => |level| try testing.expectEqual(request.method.set_thinking, level),
-            .detach, .interrupt, .pick_model, .restart => {},
+            .detach, .interrupt, .pick_model, .restart, .stop => {},
         }
     }
 }
