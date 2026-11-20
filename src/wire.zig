@@ -154,6 +154,7 @@ pub fn readMessage(gpa: Allocator, line: []const u8, methods: Methods) ReadError
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
+    if (try readMethodFirst(gpa, arena, line)) |message| return message;
     const value = try parse(std.json.Value, arena, line);
     if (value != .object) return error.Invalid;
     const envelope = try fromValue(Envelope, arena, value);
@@ -199,6 +200,29 @@ pub fn readMessage(gpa: Allocator, line: []const u8, methods: Methods) ReadError
             }
             const payload = try fromValue(Payload, arena, envelope.params);
             return @unionInit(Message, @tagName(known), try own(gpa, Payload, payload));
+        },
+    }
+}
+
+/// A message with a payload whose line starts with its method, as the core
+/// writes it, read straight into its type. Null for a line in another form,
+/// which needs the general reader.
+fn readMethodFirst(gpa: Allocator, arena: Allocator, line: []const u8) ReadError!?Message {
+    const start = "{\"method\":\"";
+    if (!std.mem.startsWith(u8, line, start)) return null;
+    const end = std.mem.indexOfAnyPos(u8, line, start.len, "\"\\") orelse return null;
+    if (line[end] != '"') return null;
+    const tag = std.meta.stringToEnum(std.meta.Tag(Message), line[start.len..end]) orelse return null;
+    switch (tag) {
+        .response => return null,
+        inline else => |known| {
+            const Payload = @FieldType(Message, @tagName(known));
+            if (Payload == void) return null;
+            const Line = struct { params: Payload };
+            const read = std.json.parseFromSliceLeaky(Line, arena, line, parse_options) catch |err| {
+                return if (err == error.OutOfMemory) error.OutOfMemory else null;
+            };
+            return @unionInit(Message, @tagName(known), try own(gpa, Payload, read.params));
         },
     }
 }
@@ -525,6 +549,15 @@ test "a field that the reader does not know is ignored" {
     );
     defer message.deinit(testing.allocator);
     try testing.expectEqualStrings("hi", message.notice.text);
+
+    const reordered = try readMessage(
+        testing.allocator,
+        \\{"params":{"kind":"info","text":"yo"},"method":"notice"}
+    ,
+        test_methods,
+    );
+    defer reordered.deinit(testing.allocator);
+    try testing.expectEqualStrings("yo", reordered.notice.text);
 
     const response = try readMessage(
         testing.allocator,
