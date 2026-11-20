@@ -5,8 +5,13 @@
   profile.py samples TRACE [N]        the N functions with the most samples
   profile.py callers TRACE NAME...    who calls each function whose name holds NAME
   profile.py children TRACE NAME      what each function whose name holds NAME spends its samples in
+
+The samples are those of the processes named jig. Set JIG_PIDS to a list of process IDs, such as
+"123,124", to keep only those processes.
 """
-import collections, subprocess, sys, xml.etree.ElementTree as ET
+import collections, os, subprocess, sys, xml.etree.ElementTree as ET
+
+PIDS = {p for p in os.environ.get("JIG_PIDS", "").split(",") if p}
 
 
 def export(trace, xpath):
@@ -57,24 +62,32 @@ def spans(trace):
         print(f"{name:24} {len(values):7d} marks {shown}")
 
 
-def stacks(trace):
-    """Each sample as its frames, innermost first."""
+def stacks(trace, processes=None):
+    """Each sample of a jig process as its frames, innermost first."""
     root = export(trace, '/trace-toc/run[@number="1"]/data/table[@schema="time-profile"]')
     for cells, ids in rows(root):
+        process = cells.get("process")
+        name = process.attrib.get("fmt", "") if process is not None else "jig"
         backtrace = cells.get("stack") or cells.get("backtrace")
-        if backtrace is None:
+        if backtrace is None or not name.startswith("jig"):
             continue
+        if PIDS and name.rsplit("(", 1)[-1].rstrip(")") not in PIDS:
+            continue
+        if processes is not None:
+            processes[name] += 1
         yield [(ids.get(f.attrib["ref"], f) if "ref" in f.attrib else f).attrib.get("name", "?") for f in backtrace.iter("frame")]
 
 
 def samples(trace, top):
-    own, under, count = collections.Counter(), collections.Counter(), 0
-    for frames in stacks(trace):
+    own, under, count, processes = collections.Counter(), collections.Counter(), 0, collections.Counter()
+    for frames in stacks(trace, processes):
         count += 1
         if frames:
             own[frames[0]] += 1
         under.update(set(frames))
     print(f"{count} samples")
+    for name, n in processes.most_common():
+        print(f"{n:6d} {name}")
     for title, counter in (("in the function itself", own), ("in the function or below it", under)):
         print(f"-- {title}")
         for name, n in counter.most_common(top):
