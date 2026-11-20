@@ -78,6 +78,9 @@ pub const Places = struct {
     closed: []const []const u8 = &.{},
     /// Absolute paths that commands may read but not write.
     sealed: []const []const u8 = &.{},
+    /// Absolute paths that commands may read, whatever the rules say, but
+    /// not write.
+    readable: []const []const u8 = &.{},
 };
 
 pub const Policy = struct {
@@ -329,12 +332,13 @@ pub fn buildFor(
     var network: Network = .open;
     const closed: Spec = .{ .read = .{ .deny = places.closed }, .write = .{ .deny = places.closed } };
     const sealed: Spec = .{ .write = .{ .deny = places.sealed } };
+    const readable: Spec = .{ .read = .{ .allow = places.readable }, .write = .{ .deny = places.readable } };
     const own: []const Spec = if (command) |spec| &.{spec} else &.{};
     const layers = [_]struct { []const Spec, Rank }{
         .{ &.{essential}, .base },
         .{ specs, .base },
         .{ own, .command },
-        .{ &.{ closed, sealed }, .fixed },
+        .{ &.{ closed, sealed, readable }, .fixed },
     };
     for (layers) |layer| for (layer[0]) |spec| {
         const rank = layer[1];
@@ -823,6 +827,22 @@ test "a closed place of jig stays closed to reads and writes, whatever the rules
     try testing.expect(!policy.allows(.write, secret));
     try testing.expect(policy.allows(.read, try fixture.path("state/jig/other")));
     try testing.expect(policy.allows(.write, try fixture.path("state/jig/other")));
+}
+
+test "a readable place of jig stays open to reads and closed to writes, whatever the rules of the user say" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const output = try fixture.path("state/jig/s/output");
+    const specs = [_]Spec{.{
+        .read = .{ .deny = &.{try fixture.path("state")} },
+        .write = .{ .allow = &.{output} },
+    }};
+    const policy = try build(testing.io, fixture.arena(), &specs, .{ .cwd = fixture.root, .readable = &.{output} }, &fixture.problems);
+    const file = try fixture.path("state/jig/s/output/call.txt");
+    try testing.expect(policy.allows(.read, file));
+    try testing.expect(!policy.allows(.write, file));
+    try testing.expect(!policy.allows(.read, try fixture.path("state/jig/other")));
 }
 
 test "resolve follows links, also for a path that ends in nothing or in a link to nothing" {

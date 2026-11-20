@@ -1325,13 +1325,15 @@ test "bash runs its command inside the sandbox" {
     _ = try dir.write("open/fixed/keep.txt", "kept");
     _ = try dir.write("closed/keep.txt", "kept");
     _ = try dir.write("secret/s.txt", "TOPSECRET");
+    _ = try dir.write("secret/output/o.txt", "LONG OUTPUT");
 
     var problems: std.ArrayList([]const u8) = .empty;
+    const readable = try std.fs.path.join(arena, &.{ dir.root, "secret/output" });
     const policy = try sandbox.build(io, arena, &.{.{
         .write = .{ .allow = &.{ "open", "/dev" }, .deny = &.{"open/fixed"} },
         .read = .{ .deny = &.{"secret"} },
         .network = .none,
-    }}, .{ .cwd = dir.root }, &problems);
+    }}, .{ .cwd = dir.root, .readable = &.{readable} }, &problems);
     const limits: sandbox.Sandbox = .{ .cwd = dir.root, .policy = policy, .launcher = exe, .profile = try policy.profile(arena) };
     dir.sandbox = &limits;
 
@@ -1340,6 +1342,7 @@ test "bash runs its command inside the sandbox" {
         \\echo b > closed/b.txt
         \\echo c > open/fixed/c.txt
         \\cat secret/s.txt
+        \\cat secret/output/o.txt
         \\mv open moved
         \\echo end > /dev/null && echo "args: $0 $#"
     , 20);
@@ -1349,6 +1352,7 @@ test "bash runs its command inside the sandbox" {
     try testing.expectError(error.FileNotFound, dir.tmp.dir.statFile(io, "closed/b.txt", .{}));
     try testing.expectError(error.FileNotFound, dir.tmp.dir.statFile(io, "open/fixed/c.txt", .{}));
     try testing.expect(std.mem.indexOf(u8, result.text, "TOPSECRET") == null);
+    try testing.expect(std.mem.indexOf(u8, result.text, "LONG OUTPUT") != null);
     try testing.expectEqual(4, std.mem.count(u8, result.text, "Operation not permitted"));
     // The command line of the command holds the shell and the script, and no profile.
     try testing.expect(std.mem.indexOf(u8, result.text, "args: /") != null);

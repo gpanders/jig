@@ -650,6 +650,7 @@ pub fn main(init: std.process.Init) !void {
         .environ = init.environ_map,
         .specs = if (settings.sandbox) |spec| try arena.dupe(sandbox.Spec, &.{spec}) else &.{},
         .judge = if (host) |found| found.judge() else null,
+        .output = if (spill) |found| found.path else null,
     }, &notices, &shim_set);
     defer if (limits) |found| if (found.watch) |watch| watch.stop();
     const context_files = try context.find(io, arena, config_dir, cwd, settings.context);
@@ -768,6 +769,8 @@ const SandboxInputs = struct {
     specs: []const sandbox.Spec,
     /// Runs the entries of the commands that are functions.
     judge: ?shims.Judge = null,
+    /// The directory of the long output of the session.
+    output: ?[]const u8 = null,
 };
 
 /// The limits of the agent, from `init.lua` alone, or null when it set none.
@@ -783,6 +786,7 @@ fn sandboxFor(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, inpu
         error.NoHome => &.{},
     };
     var places: sandbox.Places = .{ .cwd = inputs.cwd, .home = inputs.environ.get("HOME"), .closed = closed };
+    if (inputs.output) |path| places.readable = try arena.dupe([]const u8, &.{path});
     var commands: []const sandbox.Command = &.{};
     for (inputs.specs) |spec| commands = try std.mem.concat(arena, sandbox.Command, &.{ commands, spec.commands });
     // Protect other cores that share the same runtime parent.
