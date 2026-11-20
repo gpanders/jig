@@ -11,9 +11,9 @@ Copy any module to the configuration directory (`$XDG_CONFIG_HOME/jig`, default 
 | [timer.lua](timer.lua) | Showing elapsed run time in the editor border with `{ expires }`. |
 | [providers.lua](providers.lua) | Adding a custom provider and a credential command. |
 | [tools/now.lua](tools/now.lua) | A minimal tool with no arguments. |
-| [tools/todo.lua](tools/todo.lua) | Tool arguments, module state, soft failures, `details`, `render_call`, and `render_result`. |
+| [tools/todo.lua](tools/todo.lua) | Tool arguments, module state, soft failures, `details`, `rendercall`, and `renderresult`. |
 | [tools/strict_bash.lua](tools/strict_bash.lua) | Replacing a built-in tool and delegating through `ctx.tools`. |
-| [tools/described_bash.lua](tools/described_bash.lua) | Extending a built-in tool's schema, prompt, and `render_call`. |
+| [tools/described_bash.lua](tools/described_bash.lua) | Extending a built-in tool's schema, prompt, and `rendercall`. |
 | [hooks/guard.lua](hooks/guard.lua) | Blocking commands in a `tool_call` hook. |
 | [hooks/redact.lua](hooks/redact.lua) | Redacting secrets in a `tool_result` hook. |
 | [hooks/timing.lua](hooks/timing.lua) | Sharing state between `before_request` and `run_end`, and calling `jig.notify`. |

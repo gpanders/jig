@@ -24,8 +24,8 @@ jig.tool {
 | `parameters` | No | JSON Schema object for tool arguments. Default: empty object schema. |
 | `actions` | No | List of `{ name, label }` tables exposed while the tool runs. |
 | `execute` | Yes | Function `execute(ctx, args)` that runs the tool. |
-| `render_call` | No | Function `render_call(ctx, args)` that formats the call in the UI. |
-| `render_result` | No | Function `render_result(ctx, result)` that formats the result in the UI. |
+| `rendercall` | No | Function `rendercall(ctx, args)` that formats the call in the UI. |
+| `renderresult` | No | Function `renderresult(ctx, result)` that formats the result in the UI. |
 
 ## Arguments, failures, and details
 
@@ -51,8 +51,8 @@ jig.tool {
 
 - Success: return `text` or `text, nil, details`.
 - Failure: return `nil, message` or `nil, message, details`. Any non-nil second return value marks the call as failed and sends that value as the error text to the model.
-- Uncaught Lua errors also produce a failed result with a traceback and skip `render_result`.
-- `details` is optional data passed through JSON to `render_result` as `result.details`. The model does not see `details`.
+- Uncaught Lua errors also produce a failed result with a traceback and skip `renderresult`.
+- `details` is optional data passed through JSON to `renderresult` as `result.details`. The model does not see `details`.
 
 ```lua
 execute = function(_, args)
@@ -60,13 +60,13 @@ execute = function(_, args)
   if not rows then return nil, err end
   return format(rows), nil, { count = #rows }
 end,
-render_result = function(_, result)
+renderresult = function(_, result)
   if not result.details then return nil, result.text end
   return result.details.count .. " rows", result.text
 end,
 ```
 
-Because a Lua `render_result` also runs when `execute` returns `nil, err`, check `result.details` before indexing it.
+Because a Lua `renderresult` also runs when `execute` returns `nil, err`, check `result.details` before indexing it.
 
 ## Callback context
 
@@ -77,33 +77,33 @@ Callbacks invoked by Jig receive a context table `ctx` as their first argument (
 | `ctx.now` | All callbacks | Current Unix time in seconds (with fraction). |
 | `ctx.cwd` | All callbacks | Working directory of the session. |
 | `ctx.session` | All callbacks | Session ID, or `nil` during `init.lua` or with `--no-session`. |
-| `ctx.tools` | Tool `execute`, `render_call`, `render_result` | Table of tools callable in the current scope. |
+| `ctx.tools` | Tool `execute`, `rendercall`, `renderresult` | Table of tools callable in the current scope. |
 | `ctx.activity(text)` | Tool `execute` | Displays `text` in place of `"Working"` until the run ends (also in terminal status). Does nothing in subagents. Raises an error if called after `execute` returns. |
 
 ## Render calls and results
 
-`render_call(ctx, args)` returns `row_text, expanded_text`. `row_text` appears after the tool name. `expanded_text` appears above the result when the call is expanded.
+`rendercall(ctx, args)` returns `row_text, expanded_text`. `row_text` appears after the tool name. `expanded_text` appears above the result when the call is expanded.
 
-`render_result(ctx, result)` receives `{ text, details }` and returns `summary, expanded_text`. `summary` appears after `row_text`. `expanded_text` appears below it when expanded. A plain string `summary` uses the `muted` role.
+`renderresult(ctx, result)` receives `{ text, details }` and returns `summary, expanded_text`. `summary` appears after `row_text`. `expanded_text` appears below it when expanded. A plain string `summary` uses the `muted` role.
 
 Each return value may be `nil`, a string, a number, a span, or a list of spans (see [User interface](ui.md#styled-text)).
 
 ```lua
-render_call = function(_, args)
+rendercall = function(_, args)
   return "query", args.sql
 end,
-render_result = function(_, result)
+renderresult = function(_, result)
   return "ok", result.text
 end,
 ```
 
 Visibility and fallback rules:
 
-- If `render_call` returns `nil` as its first value, the UI hides the call, its result, and any subagent calls it starts. The model, hooks, and session file still receive them. Return `args.name or ""` (not `args.name`) to keep a call visible when an argument is absent. To hide every call of a tool, set `render_call = function() end`.
-- If the second return value is `nil`, the expanded call shows no extra text. For `render_call`, the TUI then shows a truncated first value in full.
-- If `render_result` returns `nil` as its first value, the call shows no summary.
-- If a tool omits `render_call` or `render_result`, a replacement tool inherits the replaced tool's renderer. Otherwise, the UI shows raw arguments for calls and result text for expanded results.
-- If a render function raises an error, Jig notifies the user and uses the default renderer (raw arguments for `render_call`, result text for `render_result`).
+- If `rendercall` returns `nil` as its first value, the UI hides the call, its result, and any subagent calls it starts. The model, hooks, and session file still receive them. Return `args.name or ""` (not `args.name`) to keep a call visible when an argument is absent. To hide every call of a tool, set `rendercall = function() end`.
+- If the second return value is `nil`, the expanded call shows no extra text. For `rendercall`, the TUI then shows a truncated first value in full.
+- If `renderresult` returns `nil` as its first value, the call shows no summary.
+- If a tool omits `rendercall` or `renderresult`, a replacement tool inherits the replaced tool's renderer. Otherwise, the UI shows raw arguments for calls and result text for expanded results.
+- If a render function raises an error, Jig notifies the user and uses the default renderer (raw arguments for `rendercall`, result text for `renderresult`).
 
 ## Built-in tools
 
@@ -126,11 +126,11 @@ Jig tracks text files read with `read` or modified with `write` or `edit` (inclu
 
 ## Call other tools
 
-`ctx.tools` maps tool names to `{ execute, render_call, render_result }`. Tools excluded from the current scope (for example, in a restricted subagent) are `nil`.
+`ctx.tools` maps tool names to `{ execute, rendercall, renderresult }`. Tools excluded from the current scope (for example, in a restricted subagent) are `nil`.
 
 - `ctx.tools[name].execute(args?)` runs the tool and returns `text, err, details` without raising. Wrap it in `assert(...)` if you want failures to raise. The call runs through hooks and is hidden in the UI. Maximum nesting depth is 16. Calling `execute` from a render function or after the tool call ends raises an error.
 - If a tool returns the unmodified result of its last `ctx.tools` call (such as `return ctx.tools.read.execute(args)`), any images from that result are forwarded.
-- `ctx.tools[name].render_call(args?)` and `ctx.tools[name].render_result({ text = text, details = details })` return the tool's formatted call or result (lists of spans for built-in tools, or the underlying function's return values for Lua tools).
+- `ctx.tools[name].rendercall(args?)` and `ctx.tools[name].renderresult({ text = text, details = details })` return the tool's formatted call or result (lists of spans for built-in tools, or the underlying function's return values for Lua tools).
 
 ## Replace a built-in tool
 
@@ -156,8 +156,8 @@ jig.tool {
     args.reason = nil
     return ctx.tools.bash.execute(args)
   end,
-  render_call = function(ctx, args)
-    local row, expanded = ctx.tools.bash.render_call(args)
+  rendercall = function(ctx, args)
+    local row, expanded = ctx.tools.bash.rendercall(args)
     if type(row) == "string" then row = { row } end
     if type(row) == "table" and args.reason and args.reason ~= "" then
       table.insert(row, { "  " .. args.reason, { role = "muted" } })
