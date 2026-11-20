@@ -319,8 +319,8 @@ const Region = struct {
         const thumb = thumbOf(visible, height, scroll);
         for (thumb.top..thumb.top + thumb.len) |row| {
             box.writeCell(width - 1, @intCast(row + 1), .{
-                .char = .{ .grapheme = "\u{2503}", .width = 1 },
-                .style = self.theme.decoration,
+                .char = .{ .grapheme = "\u{2590}", .width = 1 },
+                .style = self.theme.scrollbar,
             });
         }
         const children = try ctx.arena.dupe(vxfw.SubSurface, &.{.{ .origin = .{ .row = 0, .col = 0 }, .surface = box }});
@@ -753,9 +753,9 @@ test "an open call taller than its limit shows the rows from its offset in a box
     var long = try TestTool.init(arena, .ok, "seq 10", &.{}, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10", true);
     long.rows = 4;
     const cases = [_]struct { u32, u8, []const u8 }{
-        .{ 0, 1, "\u{2503}\u{2503}\u{2502}\u{2502}" },
-        .{ 3, 4, "\u{2502}\u{2503}\u{2503}\u{2502}" },
-        .{ 100, 7, "\u{2502}\u{2502}\u{2503}\u{2503}" },
+        .{ 0, 1, "\u{2590}\u{2590}\u{2502}\u{2502}" },
+        .{ 3, 4, "\u{2502}\u{2590}\u{2590}\u{2502}" },
+        .{ 100, 7, "\u{2502}\u{2502}\u{2590}\u{2590}" },
     };
     for (cases) |case| {
         long.tool.scroll = case[0];
@@ -763,6 +763,8 @@ test "an open call taller than its limit shows the rows from its offset in a box
         try testing.expectEqual(@as(u16, 7), surface.size.height);
         try testing.expectEqualStrings("\u{2713} bash  seq 10 \u{25be} \u{2195}", try rowText(arena, surface, 0));
         try testing.expect(cellAt(surface, 17, 0).?.style.dim);
+        const thumb: u16 = @intCast(std.mem.indexOf(u8, case[2], "\u{2590}").? / 3);
+        try testing.expectEqual(default_theme.scrollbar.fg, cellAt(surface, 19, 2 + thumb).?.style.fg);
         try testing.expectEqualStrings("  \u{256d}────────────────\u{256e}", try rowText(arena, surface, 1));
         var marks = std.mem.window(u8, case[2], 3, 3);
         for (0..4) |row| {
