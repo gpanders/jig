@@ -7,6 +7,7 @@ const sandbox = @import("../sandbox.zig");
 const denials = @import("../denials.zig");
 const Jobs = @import("bash/jobs.zig").Jobs;
 const Registry = @import("../registry.zig").Registry;
+const session = @import("../session.zig");
 
 pub const definition = .{
     .name = "bash",
@@ -51,6 +52,9 @@ pub const Output = struct {
     omitted: u64 = 0,
     /// What the sandbox denied the command, one line each.
     denied: []const []const u8 = &.{},
+    /// The file that keeps all of a long output, and its size.
+    file: ?[]const u8 = null,
+    file_bytes: u64 = 0,
 };
 
 /// What `resultData` gives for a call. Fields that do not apply are null.
@@ -68,6 +72,9 @@ pub const Data = struct {
     omitted: ?u64 = null,
     /// What the sandbox denied the command, one line each.
     denied: ?[]const []const u8 = null,
+    /// The file that keeps all of a long output, and its size.
+    file: ?[]const u8 = null,
+    file_bytes: ?u64 = null,
 };
 
 /// The output and the exit code, or why the command was stopped, how long it
@@ -75,6 +82,7 @@ pub const Data = struct {
 pub fn resultData(_: std.mem.Allocator, output: Output) std.mem.Allocator.Error!Data {
     const omitted = if (output.omitted == 0) null else output.omitted;
     const denied = if (output.denied.len == 0) null else output.denied;
+    const file_bytes = if (output.file != null) output.file_bytes else null;
     const job = output.job orelse return .{
         .output = output.output,
         .code = output.details.exit_code,
@@ -82,8 +90,10 @@ pub fn resultData(_: std.mem.Allocator, output: Output) std.mem.Allocator.Error!
         .elapsed = @as(f64, @floatFromInt(output.details.elapsed_ms)) / std.time.ms_per_s,
         .omitted = omitted,
         .denied = denied,
+        .file = output.file,
+        .file_bytes = file_bytes,
     };
-    var result: Data = .{ .output = output.output, .job = job.id, .omitted = omitted, .denied = denied };
+    var result: Data = .{ .output = output.output, .job = job.id, .omitted = omitted, .denied = denied, .file = output.file, .file_bytes = file_bytes };
     switch (job.state) {
         .started => {},
         .running => result.running = true,
@@ -129,6 +139,14 @@ const Tail = struct {
     pending: usize = 0,
     /// Room to clean the shown lines: each step of the cleaning can copy them.
     scratch: [2 * 2 * tools.max_output_bytes]u8 = undefined,
+    /// Where all of a long output goes, and the name of its file there.
+    spill: ?tools.Context.Spill = null,
+    name: []const u8 = "",
+    file: ?std.Io.File = null,
+    /// The bytes in the file.
+    file_bytes: u64 = 0,
+    /// Why the file failed. A file that failed is deleted.
+    failure: ?anyerror = null,
 
     fn fill(tail: *Tail, io: std.Io, file: std.Io.File) std.Io.File.Reader.Error!void {
         while (true) {
@@ -145,6 +163,7 @@ const Tail = struct {
             tail.length += size;
             tail.total += size;
             tail.show();
+            tail.save(io, tail.length - size, false);
         }
     }
 
@@ -160,6 +179,60 @@ const Tail = struct {
         context.show(cleaned);
         tail.pending += end;
     }
+
+    /// Writes the bytes of the buffer from `start` to the file. The file
+    /// starts once the output passes what the text keeps, or when `now`
+    /// says so, with all the bytes of the buffer.
+    fn save(tail: *Tail, io: std.Io, start: usize, now: bool) void {
+        const spill = tail.spill orelse return;
+        if (tail.failure != null) return;
+        var from = start;
+        if (tail.file == null) {
+            if (!now and tail.total <= tools.max_output_bytes) return;
+            tail.file = tail.create(io, spill) catch |err| return tail.fail(io, err);
+            from = 0;
+        }
+        const bytes = tail.buffer[from..tail.length];
+        const kept = bytes[0..@min(bytes.len, spill.max_bytes - tail.file_bytes)];
+        if (kept.len == 0) return;
+        tail.file.?.writeStreamingAll(io, kept) catch |err| return tail.fail(io, err);
+        tail.file_bytes += kept.len;
+    }
+
+    fn create(tail: *Tail, io: std.Io, spill: tools.Context.Spill) !std.Io.File {
+        _ = try spill.dir.createDirPathStatus(io, spill.sub_path, session.private_dir);
+        return spill.dir.createFile(io, tail.name, .{ .exclusive = true, .permissions = session.private_file });
+    }
+
+    fn fail(tail: *Tail, io: std.Io, err: anyerror) void {
+        if (tail.file) |file| {
+            file.close(io);
+            tail.spill.?.dir.deleteFile(io, tail.name) catch {};
+            tail.file = null;
+        }
+        tail.failure = err;
+    }
+
+    /// The file as the text for the model names it.
+    fn spilled(tail: *const Tail, arena: std.mem.Allocator) std.mem.Allocator.Error!?Spilled {
+        const spill = tail.spill orelse return null;
+        if (tail.failure) |err| return .{ .failure = @errorName(err) };
+        if (tail.file == null) return null;
+        return .{
+            .path = try std.fs.path.join(arena, &.{ spill.path, std.fs.path.basename(tail.name) }),
+            .bytes = tail.file_bytes,
+            .total = tail.total,
+        };
+    }
+};
+
+/// The file that keeps all of a long output, or why it failed.
+pub const Spilled = struct {
+    path: []const u8 = "",
+    bytes: u64 = 0,
+    /// The bytes of the whole output.
+    total: u64 = 0,
+    failure: ?[]const u8 = null,
 };
 
 fn waitForStop(io: std.Io, abort: *Abort, timeout: std.Io.Timeout) Killed {
@@ -387,9 +460,16 @@ pub const Shaped = struct {
     omitted: u64,
 };
 
-/// The text for the model: a note when output was cut, the output, the
-/// `notes`, then the `status` line.
-pub fn shape(arena: std.mem.Allocator, available: []const u8, total: u64, denied: []const []const u8, status: []const u8) !Shaped {
+/// The text for the model: a note when output was cut, which names the
+/// file that keeps all of it, the output, the `notes`, then the `status` line.
+pub fn shape(
+    arena: std.mem.Allocator,
+    available: []const u8,
+    total: u64,
+    denied: []const []const u8,
+    status: []const u8,
+    spilled: ?Spilled,
+) !Shaped {
     var data = available;
     const newline = data.len > 0 and data[data.len - 1] == '\n';
     if (newline) {
@@ -403,6 +483,19 @@ pub fn shape(arena: std.mem.Allocator, available: []const u8, total: u64, denied
         try text.print(arena, "[{d} earlier bytes omitted", .{omitted});
         if (kept.len < data.len) {
             try text.print(arena, ", last {d} lines kept", .{tools.max_output_lines});
+        }
+        if (spilled) |file| {
+            if (file.failure) |failure| {
+                try text.print(arena, "; the output file failed: {s}", .{failure});
+            } else if (file.bytes < file.total) {
+                try text.print(arena, "; the first {s} of {s} is in {s}", .{
+                    try tools.sizeText(arena, file.bytes),
+                    try tools.sizeText(arena, file.total),
+                    file.path,
+                });
+            } else {
+                try text.print(arena, "; all output is in {s}", .{file.path});
+            }
         }
         try text.appendSlice(arena, "]\n");
     }
@@ -544,7 +637,12 @@ fn runCommand(
     };
 
     const start = std.Io.Clock.awake.now(ctx.io);
-    var tail: Tail = .{ .context = if (ctx.output != null) &ctx else null };
+    var tail: Tail = .{ .context = if (ctx.output != null) &ctx else null, .spill = ctx.spill };
+    if (ctx.spill) |spill| {
+        var name: [session.max_safe_name]u8 = undefined;
+        tail.name = try std.fmt.allocPrint(arena, "{s}/{s}.txt", .{ spill.sub_path, session.safeName(&name, ctx.call_id) });
+    }
+    defer if (tail.file) |file| file.close(ctx.io);
     const timeout: std.Io.Timeout = .{
         .duration = .{
             .raw = .fromSeconds(timeout_seconds),
@@ -646,18 +744,22 @@ fn runCommand(
             .{ id, seconds },
         );
         const held = tools.content.partialEnd(seen);
+        const spilled = try tail.spilled(arena);
         const shaped = try shape(
             arena,
             seen[0 .. seen.len - held],
             tail.total - held,
             &.{},
             status,
+            spilled,
         );
         return .{
             .text = shaped.text,
             .output = shaped.output,
             .omitted = shaped.omitted,
             .job = .{ .id = id, .state = .started },
+            .file = if (spilled) |file| if (file.failure == null) file.path else null else null,
+            .file_bytes = tail.file_bytes,
         };
     }
     const term = try exited.?;
@@ -690,12 +792,18 @@ fn runCommand(
     const expected = std.mem.indexOf(u8, shown, "Operation not permitted") != null;
     const denied = if (watch) |found| try found.take(arena, spawned.call, expected) else &.{};
     const lines = try explain(ctx, arena, denied);
-    const shaped = try shape(arena, shown, tail.total, lines, ended);
+    var shaped = try shape(arena, shown, tail.total, lines, ended, null);
+    // Lines that the text left out of a short output are all in the buffer.
+    if (shaped.omitted > 0 and tail.file == null) tail.save(ctx.io, 0, true);
+    const spilled = try tail.spilled(arena);
+    if (spilled != null) shaped = try shape(arena, shown, tail.total, lines, ended, spilled);
     return .{
         .text = shaped.text,
         .output = shaped.output,
         .omitted = shaped.omitted,
         .denied = lines,
+        .file = if (spilled) |file| if (file.failure == null) file.path else null else null,
+        .file_bytes = tail.file_bytes,
         .details = .{
             .exit_code = if (killed == .none) @intCast(code) else null,
             .elapsed_ms = elapsed_ns / std.time.ns_per_ms,
@@ -782,6 +890,77 @@ test "bash shows the whole lines of its output while it runs, cleaned as its res
     shown.text.clearRetainingCapacity();
     _ = dir.call("bash", .{ .command = "printf '\\033[31mred\\033[0m\\na\\rb\\n'" });
     try testing.expectEqualStrings("red\nb\n", shown.text.items);
+}
+
+/// Gives `dir` a directory for long output, which the first file makes.
+fn spillTo(dir: *tools.TestDir) !void {
+    dir.call_id = "call/1";
+    dir.spill = .{
+        .dir = dir.tmp.dir,
+        .sub_path = "session/output",
+        .path = try std.fs.path.join(dir.arena(), &.{ dir.root, "session/output" }),
+    };
+}
+
+/// The output of `seq 1 count`.
+fn seqText(arena: std.mem.Allocator, count: usize) ![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    for (1..count + 1) |number| try text.print(arena, "{d}\n", .{number});
+    return text.items;
+}
+
+test "bash keeps all of a long output in a file that its text names" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const arena = dir.arena();
+    try spillTo(&dir);
+    const path = try std.fs.path.join(arena, &.{ dir.spill.?.path, "call_1.txt" });
+
+    const long = bash(&dir, "seq 1 100000", 10);
+    try testing.expect(!long.is_error);
+    try testing.expectEqualStrings(try seqText(arena, 100000), try dir.read("session/output/call_1.txt"));
+    const note = try std.fmt.allocPrint(arena, ", last 2000 lines kept; all output is in {s}]\n98001\n", .{path});
+    try testing.expect(std.mem.indexOf(u8, long.text, note) != null);
+    try testing.expect(std.mem.indexOf(u8, long.details_json, try std.fmt.allocPrint(arena, "\"file\":\"{s}\",\"file_bytes\":588895", .{path})) != null);
+    const shown = try tools.content.plain(arena, long.expanded);
+    try testing.expect(std.mem.indexOf(u8, shown, try std.fmt.allocPrint(arena, "all output: {s}\n98001\n", .{path})) != null);
+
+    // More lines than the text keeps, in fewer bytes.
+    try dir.tmp.dir.deleteFile(testing.io, "session/output/call_1.txt");
+    const lines = bash(&dir, "seq 1 3000", 10);
+    try testing.expect(std.mem.indexOf(u8, lines.text, "; all output is in ") != null);
+    try testing.expectEqualStrings(try seqText(arena, 3000), try dir.read("session/output/call_1.txt"));
+
+    const short = bash(&dir, "seq 1 3", 10);
+    try testing.expect(std.mem.indexOf(u8, short.details_json, "\"file\"") == null);
+    try testing.expect(std.mem.indexOf(u8, short.text, "output is in") == null);
+}
+
+test "the file of a long output keeps its first bytes up to a cap" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const arena = dir.arena();
+    try spillTo(&dir);
+    dir.spill.?.max_bytes = 1000;
+
+    const result = bash(&dir, "seq 1 100000", 10);
+    try testing.expectEqualStrings((try seqText(arena, 100000))[0..1000], try dir.read("session/output/call_1.txt"));
+    const note = try std.fmt.allocPrint(arena, "; the first 1000 bytes of 575 KB is in {s}/call_1.txt]", .{dir.spill.?.path});
+    try testing.expect(std.mem.indexOf(u8, result.text, note) != null);
+    const shown = try tools.content.plain(arena, result.expanded);
+    try testing.expect(std.mem.indexOf(u8, shown, "first 1000 bytes: ") != null);
+}
+
+test "a file of a long output that fails leaves the text without a file" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    try spillTo(&dir);
+    _ = try dir.write("session", "a file, not a directory");
+
+    const result = bash(&dir, "seq 1 100000", 10);
+    try testing.expect(!result.is_error);
+    try testing.expect(std.mem.indexOf(u8, result.text, ", last 2000 lines kept; the output file failed: ") != null);
+    try testing.expect(std.mem.indexOf(u8, result.details_json, "\"file\"") == null);
 }
 
 test "bash shows all of a long output while it runs" {
@@ -1169,6 +1348,14 @@ fn outputOf(arena: std.mem.Allocator, data: Data) std.mem.Allocator.Error!tools.
     var spans: std.ArrayList(tools.content.Span) = .empty;
     if (data.omitted) |bytes| {
         const text = try std.fmt.allocPrint(arena, "{d} earlier bytes omitted\n", .{bytes});
+        try spans.append(arena, .{ .text = text, .style = .{ .role = .muted } });
+    }
+    if (data.file) |path| {
+        const bytes = data.file_bytes orelse 0;
+        const text = if (bytes < (data.omitted orelse 0) + (data.output orelse @as([]const u8, "")).len)
+            try std.fmt.allocPrint(arena, "first {s}: {s}\n", .{ try tools.sizeText(arena, bytes), path })
+        else
+            try std.fmt.allocPrint(arena, "all output: {s}\n", .{path});
         try spans.append(arena, .{ .text = text, .style = .{ .role = .muted } });
     }
     const output = data.output orelse "";

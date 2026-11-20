@@ -20,6 +20,15 @@ pub const Known = @import("tools/known.zig").Known;
 /// The most lines and bytes of text that one call returns by default.
 pub const max_output_lines = 2000;
 pub const max_output_bytes = 50 * 1024;
+/// The most bytes of a long output that a file keeps.
+pub const max_spill_bytes = 64 * 1024 * 1024;
+
+/// `bytes` as a short size, such as `12 KB`.
+pub fn sizeText(arena: std.mem.Allocator, bytes: u64) std.mem.Allocator.Error![]const u8 {
+    if (bytes < 1024) return std.fmt.allocPrint(arena, "{d} bytes", .{bytes});
+    if (bytes < 1024 * 1024) return std.fmt.allocPrint(arena, "{d} KB", .{bytes / 1024});
+    return std.fmt.allocPrint(arena, "{d:.1} MB", .{@as(f64, @floatFromInt(bytes)) / (1024 * 1024)});
+}
 /// The largest file that edit changes.
 pub const max_file_bytes = 64 * 1024 * 1024;
 
@@ -52,6 +61,19 @@ pub const Context = struct {
     /// Shows the output of the call to the user while it runs. Null when
     /// nothing shows it.
     output: ?Output = null,
+    /// Where a call can keep all of a long output. Null when it cannot.
+    spill: ?Spill = null,
+
+    pub const Spill = struct {
+        /// The directory that holds `sub_path`.
+        dir: std.Io.Dir,
+        /// The directory of the files, made with the first file.
+        sub_path: []const u8,
+        /// The absolute path of the directory of the files, for the model.
+        path: []const u8,
+        /// The most bytes that a file keeps.
+        max_bytes: u64 = max_spill_bytes,
+    };
 
     /// Shows `text` after the output that the call showed before. It ends
     /// at the end of a line.
@@ -491,6 +513,8 @@ pub const TestDir = struct {
     actions: ?*Actions = null,
     jobs: ?*Jobs = null,
     output: ?Output = null,
+    spill: ?Context.Spill = null,
+    call_id: []const u8 = "",
 
     const io = std.testing.io;
 
@@ -548,7 +572,7 @@ pub const TestDir = struct {
     }
 
     pub fn context(self: *TestDir) Context {
-        return .{ .io = io, .environ = .empty, .abort = &self.abort, .sandbox = self.sandbox, .actions = self.actions, .jobs = self.jobs, .output = self.output };
+        return .{ .io = io, .environ = .empty, .abort = &self.abort, .sandbox = self.sandbox, .actions = self.actions, .jobs = self.jobs, .output = self.output, .spill = self.spill, .call_id = self.call_id };
     }
 };
 

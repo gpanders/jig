@@ -17,8 +17,8 @@ const Message = provider.Message;
 
 const Allocator = std.mem.Allocator;
 const Permissions = Io.File.Permissions;
-const private_file: Permissions = if (@hasDecl(Permissions, "fromMode")) .fromMode(0o600) else .default_file;
-const private_dir: Permissions = if (@hasDecl(Permissions, "fromMode")) .fromMode(0o700) else .default_dir;
+pub const private_file: Permissions = if (@hasDecl(Permissions, "fromMode")) .fromMode(0o600) else .default_file;
+pub const private_dir: Permissions = if (@hasDecl(Permissions, "fromMode")) .fromMode(0o700) else .default_dir;
 const Io = std.Io;
 
 pub const version = 1;

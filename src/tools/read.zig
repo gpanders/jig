@@ -102,7 +102,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
         _ = encoder.encode(data, bytes);
         const images = try arena.dupe(tools.Image, &.{.{ .media_type = media_type, .data = data }});
         return .{
-            .text = try std.fmt.allocPrint(arena, "{s}: {s}, {s}", .{ path, media_type, try sizeText(arena, bytes.len) }),
+            .text = try std.fmt.allocPrint(arena, "{s}: {s}, {s}", .{ path, media_type, try tools.sizeText(arena, bytes.len) }),
             .details = .{ .first = 1, .last = 0, .newline = false, .truncated = false, .bytes = bytes.len },
             .images = images,
         };
@@ -169,12 +169,6 @@ fn imageType(bytes: []const u8) ?[]const u8 {
     if (std.mem.startsWith(u8, bytes, "GIF87a") or std.mem.startsWith(u8, bytes, "GIF89a")) return "image/gif";
     if (bytes.len >= 12 and std.mem.eql(u8, bytes[0..4], "RIFF") and std.mem.eql(u8, bytes[8..12], "WEBP")) return "image/webp";
     return null;
-}
-
-fn sizeText(arena: std.mem.Allocator, bytes: usize) std.mem.Allocator.Error![]const u8 {
-    if (bytes < 1024) return std.fmt.allocPrint(arena, "{d} bytes", .{bytes});
-    if (bytes < 1024 * 1024) return std.fmt.allocPrint(arena, "{d} KB", .{bytes / 1024});
-    return std.fmt.allocPrint(arena, "{d:.1} MB", .{@as(f64, @floatFromInt(bytes)) / (1024 * 1024)});
 }
 
 /// The lines read without their numbers, where they start and end, and
@@ -512,7 +506,7 @@ pub fn renderCall(
 /// an image, its type and size.
 pub fn renderResult(arena: std.mem.Allocator, text: []const u8, data: Data) std.mem.Allocator.Error!tools.RenderedResult {
     if (data.media_type) |media_type| {
-        const about = try std.fmt.allocPrint(arena, "{s}, {s}", .{ media_type, try sizeText(arena, data.bytes orelse 0) });
+        const about = try std.fmt.allocPrint(arena, "{s}, {s}", .{ media_type, try tools.sizeText(arena, data.bytes orelse 0) });
         return .{ .summary = try tools.content.role(arena, about, .muted) };
     }
     const lines_read = data.content orelse return .{ .expanded = try tools.content.text(arena, text) };
