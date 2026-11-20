@@ -426,6 +426,7 @@ test "every message is one line and reads back as the same message" {
         .{ .tool_call = .{ .id = "", .name = "", .summary = .{} } },
         .{ .tool_start = .{ .call_id = "call-1", .started_ms = 1_794_000_000_123, .actions = &.{ .{ .name = "bash.stop", .label = "stop" }, .{ .name = "bash.background", .label = "run in background" } } } },
         .{ .tool_start = .{ .call_id = "call-2", .started_ms = 0, .actions = &.{} } },
+        .{ .tool_output = .{ .call_id = "call-1", .text = "line 1\n" } },
         .{ .tool_result = .{ .call_id = "call-1", .is_error = true, .summary = .{ .text = "short" }, .expanded = block } },
         .{ .notice = .{ .kind = .err, .text = tricky } },
         .{ .notice = .{ .kind = .interrupted, .text = "interrupted" } },

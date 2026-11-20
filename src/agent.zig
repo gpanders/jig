@@ -1050,6 +1050,21 @@ pub const Agent = struct {
         self.send(.{ .notice = .{ .kind = kind, .text = copy } });
     }
 
+    /// Shows the output of a running call, on any task. The tool never waits
+    /// for the owner: output that finds the queue full is dropped.
+    fn outputSender(self: *Agent) tools.Output {
+        return .{ .ctx = self, .send = sendOutput };
+    }
+
+    fn sendOutput(ctx: *anyopaque, call_id: []const u8, text: []const u8) void {
+        const self: *Agent = @ptrCast(@alignCast(ctx));
+        const id = self.gpa.dupe(u8, call_id) catch return;
+        const copy = self.gpa.dupe(u8, text) catch return self.gpa.free(id);
+        const event: Event = .{ .message = .{ .tool_output = .{ .call_id = id, .text = copy } } };
+        const put = self.events.putUncancelable(self.io, &.{event}, 0) catch 0;
+        if (put == 0) event.message.deinit(self.gpa);
+    }
+
     /// Sets the text of the activity of the run, on any task.
     fn activitySetter(self: *Agent) tools.Activity {
         return .{ .ctx = self, .set = setActivity };
@@ -1521,7 +1536,7 @@ const Run = struct {
 
     fn context(self: *Run, call_id: []const u8, queue: ?*tools.Actions) tools.Context {
         const agent = self.agent;
-        return .{ .io = agent.io, .environ = agent.environ, .abort = &agent.abort, .notify = agent.notifier(), .activity = if (self.parent == null) agent.activitySetter() else null, .sandbox = agent.sandbox, .actions = queue, .jobs = agent.jobs, .call_id = call_id, .hidden = self.hides(call_id), .tools = .{ .registry = agent.registry, .ctx = self, .allows = allows }, .known = &self.known };
+        return .{ .io = agent.io, .environ = agent.environ, .abort = &agent.abort, .notify = agent.notifier(), .activity = if (self.parent == null) agent.activitySetter() else null, .sandbox = agent.sandbox, .actions = queue, .jobs = agent.jobs, .call_id = call_id, .hidden = self.hides(call_id), .tools = .{ .registry = agent.registry, .ctx = self, .allows = allows }, .known = &self.known, .output = if (self.hides(call_id)) null else agent.outputSender() };
     }
 
     fn allows(ctx: ?*const anyopaque, name: []const u8) bool {
@@ -3997,6 +4012,56 @@ test "a call that a tool shows as nothing reaches the model and the session file
 
 fn showNothing(_: *const tools.Tool, _: tools.RenderContext, _: std.mem.Allocator, _: []const u8) std.mem.Allocator.Error!?tools.RenderedCall {
     return null;
+}
+
+fn talkTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
+    ctx.show("streamed 1\n");
+    ctx.show("streamed 2\n");
+    return tools.plainResult(arena, "said", false);
+}
+
+test "a call shows its output to the UI while it runs, and the session file keeps only its result" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var journal: sessions.Journal = undefined;
+    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    defer journal.close();
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{ .name = "talk", .description = "", .parameters_json = "{}", .execute = talkTool });
+    try builder.register(.{ .name = "hush", .description = "", .parameters_json = "{}", .execute = talkTool, .render_call = showNothing });
+    const registry = builder.registry();
+
+    var options = testOptions(&.{});
+    options.journal = &journal;
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{ toolCall("call-1", "talk", "{}"), toolCall("call-2", "hush", "{}") }, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+    try harness.run("go");
+    harness.log.collect();
+
+    var shown: std.ArrayList(u8) = .empty;
+    var result_at: ?usize = null;
+    for (harness.log.events.items, 0..) |event, index| switch (event) {
+        .tool_output => |output| {
+            try testing.expectEqualStrings("call-1", output.call_id);
+            try testing.expectEqual(null, result_at);
+            try shown.appendSlice(arena, output.text);
+        },
+        .tool_result => |result| if (std.mem.eql(u8, result.call_id, "call-1")) {
+            result_at = index;
+        },
+        else => {},
+    };
+    try testing.expectEqualStrings("streamed 1\nstreamed 2\n", shown.items);
+    const text = try tmp.dir.readFileAlloc(testing.io, session_id ++ ".jsonl", arena, .limited(1 << 20));
+    try testing.expect(std.mem.indexOf(u8, text, "streamed") == null);
 }
 
 test "a call that a tool shows as nothing shows no result when the reply is cut off or interrupted" {

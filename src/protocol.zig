@@ -323,6 +323,11 @@ pub const core = struct {
         /// Unix milliseconds. `actions` are the actions of the call, named
         /// `tool.action`.
         tool_start: struct { call_id: []const u8, started_ms: i64, actions: []const Action },
+        /// Text that a running call printed, which follows the text of the
+        /// earlier `tool_output` of the call. It ends at the end of a line.
+        /// A UI can drop it, since `tool_result` takes its place. A replay
+        /// has none.
+        tool_output: struct { call_id: []const u8, text: []const u8 },
         /// A finished call. `summary` is one short line that a UI shows
         /// beside the call; `expanded` is what it shows once the call is open.
         tool_result: struct { call_id: []const u8, is_error: bool, summary: Block, expanded: Block },
@@ -393,6 +398,10 @@ pub const core = struct {
                         gpa.free(action.label);
                     }
                     gpa.free(start.actions);
+                },
+                .tool_output => |output| {
+                    gpa.free(output.call_id);
+                    gpa.free(output.text);
                 },
                 .tool_result => |result| {
                     gpa.free(result.call_id);

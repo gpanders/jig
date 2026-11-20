@@ -3735,6 +3735,44 @@ test "jig.json makes text from values and values from text, and both ways agree"
     );
 }
 
+fn talkTool(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+    ctx.show("part\n");
+    return tools.plainResult(arena, "said", false);
+}
+
+const Shown = struct {
+    gpa: Allocator,
+    calls: std.ArrayList(u8) = .empty,
+
+    fn output(self: *Shown) tools.Output {
+        return .{ .ctx = self, .send = send };
+    }
+
+    fn send(ctx: *anyopaque, call_id: []const u8, text: []const u8) void {
+        const self: *Shown = @ptrCast(@alignCast(ctx));
+        self.calls.print(self.gpa, "{s}: {s}", .{ call_id, text }) catch {};
+    }
+};
+
+test "the output of a tool that a Lua tool runs shows in the call of the Lua tool" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.builder.register(.{ .name = "talk", .description = "", .parameters_json = "{}", .execute = talkTool });
+    try t.loadClean(
+        \\jig.tool { name = "outer", execute = function(ctx) return ctx.tools.talk.execute({}) end }
+    );
+    var shown: Shown = .{ .gpa = t.dir.arena() };
+    t.made = t.builder.registry();
+    var ctx = t.dir.context();
+    ctx.tools = .{ .registry = &t.made };
+    ctx.output = shown.output();
+    ctx.call_id = "call-outer";
+    const result = t.made.call(ctx, t.dir.arena(), "outer", "{}");
+    try testing.expectEqualStrings("said", result.text);
+    try testing.expectEqualStrings("call-outer: part\n", shown.calls.items);
+}
+
 test "a Lua tool that takes the place of another without renderers shows calls and results as the other does" {
     var t: TestHost = undefined;
     try t.init(.{});

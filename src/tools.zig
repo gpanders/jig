@@ -49,6 +49,23 @@ pub const Context = struct {
     tools: ?Tools = null,
     /// The files whose contents the model knows. Null when nothing keeps them.
     known: ?*Known = null,
+    /// Shows the output of the call to the user while it runs. Null when
+    /// nothing shows it.
+    output: ?Output = null,
+
+    /// Shows `text` after the output that the call showed before. It ends
+    /// at the end of a line.
+    pub fn show(self: Context, text: []const u8) void {
+        const output = self.output orelse return;
+        output.send(output.ctx, self.call_id, text);
+    }
+};
+
+/// Shows the output of a running call to the user. It copies what it keeps
+/// and does not wait, so it can drop text.
+pub const Output = struct {
+    ctx: *anyopaque,
+    send: *const fn (ctx: *anyopaque, call_id: []const u8, text: []const u8) void,
 };
 
 /// The tools that a call may run itself, through the hooks of `registry`.
