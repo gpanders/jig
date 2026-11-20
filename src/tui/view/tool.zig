@@ -36,7 +36,8 @@ pub fn mark(tool: *const transcripts.ToolResult, look: *const Look) gutters.Mark
 /// A tool call right of the gutter: one row while it is collapsed, and the
 /// expanded call and its result behind a line once it is open, also while it
 /// runs. The open body shows at most `options.rows` rows, from the offset
-/// that the call keeps, unless the call shows all of it. A failed call that
+/// that the call keeps, unless the call shows all of it. When the body is
+/// taller, an icon on the row shows all of it or the limit again. A failed call that
 /// is collapsed also shows the first line of its error. A running call shows
 /// how long it has run at `now_ms`, in Unix milliseconds.
 pub fn widget(
@@ -49,19 +50,18 @@ pub fn widget(
     const header = try arena.create(Header);
     header.* = .{ .tool = tool, .theme = theme, .now_ms = now_ms };
     var body: std.ArrayList(vxfw.Widget) = .empty;
-    if (tool.open and options.rows > 0 and !tool.full) {
-        const region = try arena.create(Region);
-        region.* = .{
+    if (tool.open and options.rows > 0) {
+        const call = try arena.create(OpenCall);
+        call.* = .{ .header = header, .region = .{
             .body = .{ .tool = tool, .theme = theme },
             .rows = @min(options.rows, std.math.maxInt(u16) / Region.columns),
             .scroll = tool.scroll,
+            .full = tool.full,
             .scope = options.scope,
             .place = options.place,
             .theme = theme,
-        };
-        const whole = try arena.create(Column);
-        whole.* = .{ .children = try arena.dupe(vxfw.Widget, &.{ header.widget(), region.widget() }) };
-        return whole.widget();
+        } };
+        return call.widget();
     }
     if (tool.open) {
         try Body.append(arena, tool, theme, &body);
@@ -144,17 +144,82 @@ const Body = struct {
     }
 };
 
-/// The open body behind a gutter, at most `rows` rows of it from `scroll`.
-/// The gutter marks the rows it shows when there are more.
+/// The row of an open call over its body. The body is laid out first, so
+/// the row knows whether the body is taller than its limit.
+const OpenCall = struct {
+    header: *Header,
+    region: Region,
+
+    fn widget(self: *const OpenCall) vxfw.Widget {
+        return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn };
+    }
+
+    fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+        const self: *OpenCall = @ptrCast(@alignCast(ptr));
+        const body = try self.region.draw(ctx);
+        if (self.region.taller) self.header.icon = .{ .full = self.region.full, .place = self.region.place };
+        const row = try self.header.draw(ctx);
+        const children = try ctx.arena.dupe(vxfw.SubSurface, &.{
+            .{ .origin = .{ .row = 0, .col = 0 }, .surface = row },
+            .{ .origin = .{ .row = 1, .col = 0 }, .surface = body },
+        });
+        return .{
+            .size = .{ .width = row.size.width, .height = 1 + body.size.height },
+            .widget = self.widget(),
+            .buffer = &.{},
+            .children = children,
+        };
+    }
+};
+
+/// The icon on the row of an open call that shows all of its body, or the
+/// limit again.
+const Toggle = struct {
+    place: Place,
+
+    fn widget(self: *const Toggle) vxfw.Widget {
+        return .{
+            .userdata = @constCast(self),
+            .drawFn = typeErasedDrawFn,
+            .eventHandler = typeErasedEventHandler,
+        };
+    }
+
+    fn typeErasedDrawFn(ptr: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+        const self: *const Toggle = @ptrCast(@alignCast(ptr));
+        return vxfw.Surface.empty(self.widget());
+    }
+
+    fn typeErasedEventHandler(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
+        const self: *const Toggle = @ptrCast(@alignCast(ptr));
+        const mouse = switch (event) {
+            .mouse => |mouse| mouse,
+            else => return,
+        };
+        if (mouse.button != .left or mouse.type != .release) return;
+        switch (self.place.transcript.items.items[self.place.index]) {
+            .tool => |*tool| tool.full = !tool.full,
+            else => return,
+        }
+        ctx.consumeAndRedraw();
+    }
+};
+
+/// The open body behind a gutter, at most `rows` rows of it from `scroll`
+/// unless it shows all of it. The gutter marks the rows it shows when
+/// there are more.
 const Region = struct {
     body: Body,
     rows: u16,
     scroll: u32,
+    full: bool,
     scope: ?Memo.Scope,
     place: ?Place,
     theme: *const Theme,
     /// The largest offset, from the last layout.
     max: u32 = 0,
+    /// Whether the body is taller than `rows`, from the last layout.
+    taller: bool = false,
 
     const columns = 2;
 
@@ -212,6 +277,13 @@ const Region = struct {
         ) else try self.body.layout(ctx, inner, null);
         const height = body.size.height;
         if (height == 0) return vxfw.Surface.empty(plain);
+        self.taller = height > self.rows;
+        if (self.full) {
+            const drawn = try ctx.arena.create(Drawn);
+            drawn.* = .{ .surface = body };
+            const gutter: Prefixed = .{ .prefix = "│ ", .style = self.theme.decoration, .child = drawn.widget() };
+            return gutter.draw(ctx);
+        }
         const visible = @min(height, self.rows);
         self.max = height - visible;
         const scroll: u16 = @intCast(@min(self.scroll, self.max));
@@ -256,12 +328,29 @@ pub fn expandable(tool: *const transcripts.ToolResult) bool {
     return tool.call_expanded.runs.len > 0 or longCall(tool) or tool.expanded.runs.len > 0;
 }
 
+/// A surface drawn before, as a widget.
+const Drawn = struct {
+    surface: vxfw.Surface,
+
+    fn widget(self: *const Drawn) vxfw.Widget {
+        return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn };
+    }
+
+    fn typeErasedDrawFn(ptr: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+        const self: *const Drawn = @ptrCast(@alignCast(ptr));
+        return self.surface;
+    }
+};
+
 /// The row of a tool call: its name, the first line of the call cut to fit,
 /// and the summary after it.
 const Header = struct {
     tool: *const transcripts.ToolResult,
     theme: *const Theme,
     now_ms: i64,
+    /// The icon that shows all of an open body or its limit again, and
+    /// whether the body shows all of it now.
+    icon: ?struct { full: bool, place: ?Place } = null,
 
     fn widget(self: *const Header) vxfw.Widget {
         return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn };
@@ -309,6 +398,11 @@ const Header = struct {
 
             break :expander segment;
         };
+        const icon: vaxis.Segment = if (self.icon) |found| .{
+            .text = " \u{2195}",
+            .style = if (found.full) theme.role(.accent) else theme.decoration,
+        } else .{ .text = "" };
+        used += ctx.stringWidth(icon.text);
 
         const room = @as(usize, width) -| used -| if (summary_width > 0) summary_width + 2 else 0;
 
@@ -344,6 +438,9 @@ const Header = struct {
         }
 
         try segments.append(arena, expander);
+        try segments.append(arena, icon);
+        var icon_col: usize = 0;
+        for (segments.items) |segment| icon_col += ctx.stringWidth(segment.text);
 
         if (summary_width > 0 and used + call_width + 2 + summary_width <= width) {
             try segments.append(arena, .{ .text = "  " });
@@ -352,7 +449,20 @@ const Header = struct {
 
         const rich = try arena.create(vxfw.RichText);
         rich.* = .{ .text = segments.items, .softwrap = false, .width_basis = .parent };
-        return rich.widget().draw(ctx.withConstraints(.{ .width = width, .height = 1 }, .{ .width = width, .height = 1 }));
+        const row = try rich.widget().draw(ctx.withConstraints(.{ .width = width, .height = 1 }, .{ .width = width, .height = 1 }));
+        const found = self.icon orelse return row;
+        const place = found.place orelse return row;
+        if (icon_col == 0 or icon_col > width) return row;
+        const toggle = try arena.create(Toggle);
+        toggle.* = .{ .place = place };
+        const children = try arena.dupe(vxfw.SubSurface, &.{
+            .{ .origin = .{ .row = 0, .col = 0 }, .surface = row },
+            .{
+                .origin = .{ .row = 0, .col = @intCast(icon_col - 1) },
+                .surface = .{ .size = .{ .width = 1, .height = 1 }, .widget = toggle.widget(), .buffer = &.{}, .children = &.{} },
+            },
+        });
+        return .{ .size = row.size, .widget = self.widget(), .buffer = &.{}, .children = children };
     }
 };
 
@@ -633,6 +743,8 @@ test "an open call taller than its limit shows the rows from its offset, and its
         long.tool.scroll = case[0];
         const surface = try long.draw(arena, 20);
         try testing.expectEqual(@as(u16, 5), surface.size.height);
+        try testing.expectEqualStrings("\u{2713} bash  seq 10 \u{25be} \u{2195}", try rowText(arena, surface, 0));
+        try testing.expect(cellAt(surface, 17, 0).?.style.dim);
         var marks = std.mem.window(u8, case[2], 3, 3);
         for (0..4) |row| {
             const expected = try std.fmt.allocPrint(arena, "  {s} {d}", .{ marks.next().?, case[1] + row });
@@ -644,6 +756,12 @@ test "an open call taller than its limit shows the rows from its offset, and its
     const full = try long.draw(arena, 20);
     try testing.expectEqual(@as(u16, 11), full.size.height);
     try testing.expectEqualStrings("  \u{2502} 10", try rowText(arena, full, 10));
+    try testing.expectEqualStrings("\u{2713} bash  seq 10 \u{25be} \u{2195}", try rowText(arena, full, 0));
+    try testing.expectEqual(default_theme.role(.accent).fg, cellAt(full, 17, 0).?.style.fg);
+
+    var short = try TestTool.init(arena, .ok, "seq 4", &.{}, "1\n2\n3\n4", true);
+    short.rows = 4;
+    try testing.expectEqualStrings("\u{2713} bash  seq 4 \u{25be}", try rowText(arena, try short.draw(arena, 20), 0));
 }
 
 test "a failed call shows the first line of its error while collapsed" {

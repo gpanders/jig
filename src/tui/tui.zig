@@ -3038,6 +3038,39 @@ test "the wheel scrolls an open call under the pointer while it can move, and th
     }
 }
 
+test "a click on the icon of an open call shows all its rows, and a second click shows its limit again" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tui = try Tui.init(testing.allocator, testing.io);
+    defer tui.deinit();
+    var look = tui.view.look;
+    look.open_call_rows = 4;
+    tui.view.setLook(look);
+    try tui.transcript.items.append(testing.allocator, .{ .tool = .{
+        .id = try testing.allocator.dupe(u8, "call"),
+        .name = try testing.allocator.dupe(u8, "bash"),
+        .state = .ok,
+        .call = try .init(testing.allocator, &.{.{ .text = "seq 6" }}),
+        .expanded = try .init(testing.allocator, &.{.{ .text = "1\n2\n3\n4\n5\n6" }}),
+        .open = true,
+    } });
+    var screen: Fixture = undefined;
+    try screen.init(12, 40);
+    defer screen.deinit();
+    for ([_]bool{ true, false }) |full| {
+        try tui.draw(screen.win);
+        const row: i16 = for (0..12) |row| {
+            if (std.mem.indexOf(u8, try screen.row(@intCast(row), arena), "seq 6") != null) break @intCast(row);
+        } else return error.TestUnexpectedResult;
+        for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
+            _ = try tui.handle(.{ .mouse = .{ .col = 16, .row = row, .button = .left, .mods = .{}, .type = kind } });
+        }
+        try testing.expect(tui.transcript.items.items[0].tool.open);
+        try testing.expectEqual(full, tui.transcript.items.items[0].tool.full);
+    }
+}
+
 test "while a call offers an action, its key presses it, and otherwise the key goes to the editor" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
