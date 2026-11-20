@@ -214,7 +214,8 @@ pub fn build(arena: Allocator, input: Input, env: *const Environ.Map) error{OutO
     defer span.end();
     var notices: std.ArrayList([]const u8) = .empty;
     const given = try arena.dupe(ProviderEntry, input.providers);
-    std.mem.sort(ProviderEntry, given, {}, byName(ProviderEntry));
+    // Stable, so that of two entries with one name, the first comes first.
+    std.sort.insertion(ProviderEntry, given, {}, byName(ProviderEntry));
 
     var entries: std.ArrayList(models.Entry) = .empty;
     var usable: std.ArrayList(Provider) = .empty;
@@ -225,7 +226,7 @@ pub fn build(arena: Allocator, input: Input, env: *const Environ.Map) error{OutO
             continue;
         }
         const sorted = try arena.dupe(Model, entry.models);
-        std.mem.sort(Model, sorted, {}, byName(Model));
+        std.sort.insertion(Model, sorted, {}, byName(Model));
         const first = entries.items.len;
         for (sorted) |model| {
             var known: models.Entry = .{

@@ -77,7 +77,7 @@ pub fn find(io: Io, arena: Allocator, dirs: []const []const u8) Allocator.Error!
             if (entry.kind != .directory and entry.kind != .sym_link) continue;
             try entries.append(arena, try arena.dupe(u8, entry.name));
         }
-        std.mem.sort([]const u8, entries.items, {}, lessThan);
+        std.sort.heap([]const u8, entries.items, {}, lessThan);
         for (entries.items) |entry| {
             const path = try std.fs.path.join(arena, &.{ dir_path, entry, "SKILL.md" });
             const text = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(256 * 1024)) catch |err| switch (err) {
@@ -104,7 +104,7 @@ pub fn find(io: Io, arena: Allocator, dirs: []const []const u8) Allocator.Error!
         const list = try std.mem.join(arena, ", ", others.items);
         try notices.append(arena, try std.fmt.allocPrint(arena, "the skill {s} is in more than one place; using {s}, not {s}", .{ skill.name, skill.path, list }));
     }
-    std.mem.sort(Skill, skills.items, {}, byName);
+    std.sort.heap(Skill, skills.items, {}, byName);
     return .{ .skills = skills.items, .notices = notices.items };
 }
 

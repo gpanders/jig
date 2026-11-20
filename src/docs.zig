@@ -52,7 +52,7 @@ pub fn search(io: Io, arena: Allocator, root: []const u8, query: []const u8) ![]
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".md")) continue;
         try pages.append(arena, try arena.dupe(u8, entry.path));
     }
-    std.mem.sort([]const u8, pages.items, {}, lessThan);
+    std.sort.heap([]const u8, pages.items, {}, lessThan);
 
     var matches: std.ArrayList(Match) = .empty;
     for (pages.items) |page| {

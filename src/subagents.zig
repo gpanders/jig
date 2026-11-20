@@ -151,7 +151,7 @@ pub fn find(io: Io, arena: Allocator, dirs: []const []const u8) Allocator.Error!
             if (entry.kind == .directory or !std.mem.endsWith(u8, entry.name, ".md")) continue;
             try names.append(arena, try arena.dupe(u8, entry.name));
         }
-        std.mem.sort([]const u8, names.items, {}, lessThan);
+        std.sort.heap([]const u8, names.items, {}, lessThan);
         for (names.items) |file_name| {
             const path = try std.fs.path.join(arena, &.{ dir_path, file_name });
             const text = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(256 * 1024)) catch |err| switch (err) {
@@ -174,7 +174,7 @@ pub fn find(io: Io, arena: Allocator, dirs: []const []const u8) Allocator.Error!
         if (std.mem.eql(u8, definition.name, general.name)) break true;
     } else false;
     if (!has_general) try definitions.append(arena, general);
-    std.mem.sort(Definition, definitions.items, {}, byName);
+    std.sort.heap(Definition, definitions.items, {}, byName);
     return .{ .definitions = definitions.items, .notices = notices.items };
 }
 

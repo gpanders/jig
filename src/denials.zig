@@ -147,8 +147,10 @@ pub const Watch = struct {
     stdout: Io.File,
     reading: ?Io.Future(void) = null,
     next_call: std.atomic.Value(u64) = .init(1),
-    /// Set after the first line from `log stream`.
-    ready: std.atomic.Value(bool) = .init(false),
+    /// Set after the first line from `log stream`, or when the stream ends.
+    ready: Io.Event = .unset,
+    /// Set once the reader stops.
+    done: std.atomic.Value(bool) = .init(false),
 
     /// How long a call waits after its command ended for denials that are
     /// still on their way.
@@ -171,10 +173,7 @@ pub const Watch = struct {
         errdefer gpa.destroy(self);
         self.* = .{ .gpa = gpa, .io = io, .pid = pid, .record = .init(gpa, io), .process = process, .stdout = stdout };
         self.reading = try io.concurrent(read, .{self});
-        var waited: usize = 0;
-        while (!self.ready.load(.acquire) and waited < 1000) : (waited += 1) {
-            Io.sleep(io, .fromMilliseconds(1), .awake) catch break;
-        }
+        self.ready.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } }) catch {};
         return self;
     }
 
@@ -203,12 +202,23 @@ pub const Watch = struct {
     /// and returns them in `arena`. With `expected`, the command said that
     /// it was denied, so the wait lasts until a denial came, up to
     /// `expect_limit_ms`.
-    pub fn take(self: *Watch, arena: Allocator, call: u64, expected: bool) Allocator.Error![]const Denial {
+    pub fn take(
+        self: *Watch,
+        arena: Allocator,
+        call: u64,
+        expected: bool,
+    ) Allocator.Error![]const Denial {
         var waited: usize = 0;
-        while (expected and !self.record.has(call) and waited < expect_limit_ms) : (waited += 5) {
+        while (expected and
+            !self.record.has(call) and
+            !self.done.load(.acquire) and
+            waited < expect_limit_ms) : (waited += 5)
+        {
             Io.sleep(self.io, .fromMilliseconds(5), .awake) catch break;
         }
-        Io.sleep(self.io, settle, .awake) catch {};
+        if (!self.done.load(.acquire)) {
+            Io.sleep(self.io, settle, .awake) catch {};
+        }
         return self.record.take(arena, call);
     }
 
@@ -219,6 +229,10 @@ pub const Watch = struct {
     }
 
     fn readLog(self: *Watch, reader: *Io.Reader) void {
+        defer {
+            self.done.store(true, .release);
+            self.ready.set(self.io);
+        }
         while (true) {
             const line = (reader.takeDelimiter('\n') catch |err| switch (err) {
                 error.StreamTooLong => {
@@ -227,7 +241,7 @@ pub const Watch = struct {
                 },
                 else => return,
             }) orelse return;
-            self.ready.store(true, .release);
+            self.ready.set(self.io);
             self.hear(line);
         }
     }
@@ -245,9 +259,9 @@ pub const Watch = struct {
 /// Starts `log stream` with `predicate`, its lines on the stdout of the child.
 /// Closing the stdin of the child ends it.
 fn spawnLog(io: Io, predicate: []const u8) !std.process.Child {
-    // The shell ends `log stream` once its input closes, which also happens
-    // when this process dies without stopping it.
-    const script = "/usr/bin/log stream --style ndjson --predicate \"$1\" & read -r line; kill $!";
+    // The shell closes stdout so an early exit of `log stream` hits EOF,
+    // and ends `log stream` once its input closes.
+    const script = "/usr/bin/log stream --style ndjson --predicate \"$1\" & exec >&-; read -r line; kill $!";
     return std.process.spawn(io, .{
         .argv = &.{ "/bin/sh", "-c", script, "sh", predicate },
         .stdin = .pipe,
@@ -351,4 +365,28 @@ test "a record keeps each denial of a call once, and a call takes its own" {
     for (0..Record.max_calls + 1) |call| record.add(100 + call, denial);
     try testing.expectEqual(@as(usize, 0), (try record.take(arena, 100)).len);
     try testing.expectEqual(@as(usize, 1), (try record.take(arena, 101)).len);
+}
+
+test "a watch whose log ends wakes at once and take does not wait" {
+    const io = testing.io;
+    var reader = Io.Reader.fixed("");
+    var watch: Watch = .{
+        .gpa = testing.allocator,
+        .io = io,
+        .pid = 77,
+        .record = .init(testing.allocator, io),
+        .process = undefined,
+        .stdout = undefined,
+    };
+    defer watch.record.deinit();
+    watch.readLog(&reader);
+    try testing.expect(watch.ready.isSet());
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const started = Io.Clock.awake.now(io);
+    const found = try watch.take(arena.allocator(), 1, true);
+    const elapsed_ms = @divTrunc(started.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms);
+    try testing.expectEqual(@as(usize, 0), found.len);
+    try testing.expect(elapsed_ms < 200);
 }

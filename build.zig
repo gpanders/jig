@@ -39,9 +39,11 @@ pub fn build(b: *std.Build) void {
     lua_headers.addIncludePath(lua.path("src"));
     const build_options = b.addOptions();
     build_options.addOption(bool, "trace", trace);
+    const build_options_mod = build_options.createModule();
+    const lua_c_mod = lua_headers.createModule();
     for ([_]*std.Build.Module{ root_module, test_module }) |module| {
-        module.addImport("build_options", build_options.createModule());
-        module.addImport("lua_c", lua_headers.createModule());
+        module.addImport("build_options", build_options_mod);
+        module.addImport("lua_c", lua_c_mod);
         module.linkLibrary(lua_library);
     }
 
@@ -84,15 +86,26 @@ pub fn build(b: *std.Build) void {
 
     const test_options = b.addOptions();
     test_options.addOptionPath("jig_exe", jig);
-    test_options.step.dependOn(b.getInstallStep());
     test_module.addImport("test_options", test_options.createModule());
     const tests = b.addTest(.{ .root_module = test_module, .filters = test_filters });
     const test_step = b.step("test", "Run tests");
     const run_tests = b.addRunArtifact(tests);
+    run_tests.step.dependOn(b.getInstallStep());
     run_tests.setCwd(b.path("."));
     // Tests read the docs and the examples, so a change to them runs the tests again.
-    for ([_][]const u8{ "docs", "examples" }) |dir| addFileInputs(b, run_tests, dir);
+    for ([_][]const u8{ "docs", "examples" }) |dir| {
+        addFileInputs(b, run_tests, dir);
+    }
     test_step.dependOn(&run_tests.step);
+
+    const unit_step = b.step("test-unit", "Run unit tests without building jig");
+    const run_unit = b.addRunArtifact(tests);
+    run_unit.setEnvironmentVariable("JIG_SKIP_EXE_TESTS", "1");
+    run_unit.setCwd(b.path("."));
+    for ([_][]const u8{ "docs", "examples" }) |dir| {
+        addFileInputs(b, run_unit, dir);
+    }
+    unit_step.dependOn(&run_unit.step);
 }
 
 /// Makes every file below `dir` an input of `run`.

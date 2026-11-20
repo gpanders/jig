@@ -625,7 +625,7 @@ pub const Host = struct {
             const decision = readDecision(state, arena, c.lua_gettop(state), name, who, true);
             commands.append(arena, .{ .name = name, .decision = decision }) catch outOfMemory(state);
         }
-        std.mem.sort(sandbox.Command, commands.items, {}, struct {
+        std.sort.heap(sandbox.Command, commands.items, {}, struct {
             fn lessThan(_: void, a: sandbox.Command, b: sandbox.Command) bool {
                 return std.mem.order(u8, a.name, b.name) == .lt;
             }
@@ -711,7 +711,7 @@ pub const Host = struct {
                 .tools = fields.tools,
             }) catch outOfMemory(state);
         }
-        std.mem.sort(mcp.Server, servers.items, {}, struct {
+        std.sort.heap(mcp.Server, servers.items, {}, struct {
             fn lessThan(_: void, a: mcp.Server, b: mcp.Server) bool {
                 return std.mem.order(u8, a.name, b.name) == .lt;
             }
@@ -3698,7 +3698,7 @@ test "a tool that never ends stops soon after the interrupt, and the next call w
 
 test "a tool that needs more memory than the limit gets an error, and the next call works" {
     var t: TestHost = undefined;
-    try t.init(.{ .memory_limit = 4 * 1024 * 1024 });
+    try t.init(.{ .memory_limit = 512 * 1024 });
     defer t.deinit();
     try t.loadClean(
         \\jig.tool { name = "hoard", execute = function(_, args)

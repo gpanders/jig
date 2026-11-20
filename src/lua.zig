@@ -457,7 +457,7 @@ test "the standard libraries are there without files and processes, and C module
 }
 
 test "code that needs more memory than the limit gets an error, and the VM works after it" {
-    const vm = try Vm.create(testing.allocator, 4 * megabyte);
+    const vm = try Vm.create(testing.allocator, 512 * 1024);
     defer vm.destroy();
     try testing.expectError(error.Lua, vm.run("local t = {} for i = 1, 1e9 do t[i] = string.rep('x', 1000) .. i end", "=test"));
     try testing.expect(std.mem.indexOf(u8, vm.takeMessage(), "not enough memory") != null);

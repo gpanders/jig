@@ -345,8 +345,8 @@ pub fn buildFor(
         try env.appendSlice(arena, spec.env.allow);
         network = spec.network orelse network;
     };
-    std.mem.sort(Rule, read.items, {}, weaker);
-    std.mem.sort(Rule, write.items, {}, weaker);
+    std.sort.insertion(Rule, read.items, {}, weaker);
+    std.sort.insertion(Rule, write.items, {}, weaker);
     return .{ .read = read.items, .write = write.items, .network = network, .env = env.items };
 }
 

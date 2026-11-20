@@ -100,6 +100,7 @@ pub const Agent = struct {
     actions_buffer: [4]u8 = undefined,
     /// Makes the content of the widgets.
     widgets: widgets.Source,
+    activity_display: widgets.ActivityDisplay = .{},
     /// Guards the models and the fields that name it.
     status_lock: std.Io.Mutex = .init,
     /// The actions of the core that can run now. The owner writes it.
@@ -322,6 +323,7 @@ pub const Agent = struct {
         notices: []const Notice = &.{},
         /// Makes the content of the widgets. What it points to must outlive the agent.
         widgets: widgets.Source = .builtin,
+        activity_display: widgets.ActivityDisplay = .{},
         /// The key bindings, which must outlive the agent. Null gives the
         /// bindings of jig.
         bindings: ?*actions.Bindings = null,
@@ -458,6 +460,7 @@ pub const Agent = struct {
             .wakes = .init(&self.wakes_buffer),
             .actions = .init(&self.actions_buffer),
             .widgets = options.widgets,
+            .activity_display = options.activity_display,
             .bindings = options.bindings orelse own_bindings.?,
             .own_bindings = own_bindings,
             .caller = options.caller,
@@ -1873,7 +1876,11 @@ const Owner = struct {
 
     fn main(agent: *Agent) void {
         var buffer: [max_queued][]const u8 = undefined;
-        var self: Owner = .{ .agent = agent, .queued = .initBuffer(&buffer) };
+        var self: Owner = .{
+            .agent = agent,
+            .queued = .initBuffer(&buffer),
+            .display = agent.activity_display,
+        };
         defer for (self.kept) |kept| if (kept) |widget| widget.deinit(agent.gpa);
         defer self.open_overlays.deinit(agent.gpa);
         self.publish();
@@ -1985,7 +1992,8 @@ const Owner = struct {
         const at = next orelse return;
         self.timer = agent.io.concurrent(tickAfter, .{ agent, at - now }) catch {
             // Without a timer, nothing would show or hide it later.
-            self.display = .{ .shown = wanted, .since = now };
+            self.display.shown = wanted;
+            self.display.since = now;
             {
                 agent.status_lock.lockUncancelable(agent.io);
                 defer agent.status_lock.unlock(agent.io);
@@ -2993,6 +3001,7 @@ fn testOptions(providers: []const Agent.NamedProvider) Agent.Options {
         .cwd = "/work",
         // No widgets, so that a test knows which messages come.
         .widgets = .{ .footerFn = noFooter, .editorFn = noEditor },
+        .activity_display = .{ .delay_ms = 0, .hold_ms = 0 },
     };
 }
 
@@ -5770,6 +5779,7 @@ test "notices that come while no UI is attached reach the next UI that attaches"
 test "the editor shows that a catalog downloads" {
     var options = testOptions(&.{});
     options.widgets = .{ .footerFn = noFooter, .editorFn = statusEditor };
+    options.activity_display = .{ .delay_ms = 20, .hold_ms = 20 };
     var harness: Harness = undefined;
     try harness.initOptions(&.{}, options);
     defer harness.deinit();

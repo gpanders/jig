@@ -322,7 +322,7 @@ fn splits(scratch: Allocator, state: []const u8, text: []const u8) Allocator.Err
         else => {},
     };
     if (!items.atEnd()) return false;
-    std.mem.sort([]const u8, found.items, {}, struct {
+    std.sort.heap([]const u8, found.items, {}, struct {
         fn lessThan(_: void, a: []const u8, b: []const u8) bool {
             return @intFromPtr(a.ptr) < @intFromPtr(b.ptr);
         }

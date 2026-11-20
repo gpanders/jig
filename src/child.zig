@@ -419,8 +419,7 @@ fn testEnviron(arena: Allocator, dir: Io.Dir) !std.process.Environ.Map {
 }
 
 fn builtJig() ![:0]const u8 {
-    // The tests run in the build root, which a path of the build starts from.
-    return std.Io.Dir.cwd().realPathFileAlloc(testing.io, @import("test_options").jig_exe, testing.allocator);
+    return helpers.builtJig(testing.allocator);
 }
 
 test "the built jig with --embed is a core that answers a prompt and ends with its input" {

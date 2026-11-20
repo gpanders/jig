@@ -899,10 +899,10 @@ test "bash elapsed time is measured" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
 
-    const result = bash(&dir, "sleep 0.3", 10);
+    const result = bash(&dir, "sleep 0.15", 10);
     try testing.expect(!result.is_error);
     const elapsed = try expectStatus(result.text, "[exit code 0, elapsed ");
-    try testing.expect(elapsed >= 0.25);
+    try testing.expect(elapsed >= 0.1);
     try testing.expect(elapsed <= 5.0);
 
     const status = try std.fmt.allocPrint(dir.arena(), "{d:.2}s", .{elapsed});
@@ -1125,7 +1125,7 @@ test "bash runs its command inside the sandbox" {
     defer dir.deinit();
     const arena = dir.arena();
     const io = testing.io;
-    const exe = try std.Io.Dir.cwd().realPathFileAlloc(io, @import("test_options").jig_exe, arena);
+    const exe = try @import("../testing.zig").builtJig(arena);
     _ = try dir.write("open/fixed/keep.txt", "kept");
     _ = try dir.write("closed/keep.txt", "kept");
     _ = try dir.write("secret/s.txt", "TOPSECRET");
@@ -1169,7 +1169,7 @@ test "the result of a command says what the sandbox denied it, and which command
     defer dir.deinit();
     const arena = dir.arena();
     const io = testing.io;
-    const exe = try std.Io.Dir.cwd().realPathFileAlloc(io, @import("test_options").jig_exe, arena);
+    const exe = try @import("../testing.zig").builtJig(arena);
     _ = try dir.write("secret/s.txt", "x");
 
     var problems: std.ArrayList([]const u8) = .empty;
@@ -1217,7 +1217,7 @@ test "bash says why a command did not start when the sandbox profile is bad" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     const arena = dir.arena();
-    const exe = try std.Io.Dir.cwd().realPathFileAlloc(testing.io, @import("test_options").jig_exe, arena);
+    const exe = try @import("../testing.zig").builtJig(arena);
     const limits: sandbox.Sandbox = .{ .cwd = dir.root, .policy = .{}, .launcher = exe, .profile = "(version 1)(nonsense)" };
     dir.sandbox = &limits;
 
@@ -1246,7 +1246,12 @@ test "a command started in the background returns at once with its job, and outp
     try testing.expectEqualStrings("job 1", try tools.content.plain(dir.arena(), started.summary));
     try testing.expectEqualStrings("{\"job\":1}", started.details_json);
 
-    sleepMs(1200);
+    for (0..200) |_| {
+        if (jobs.running() == 0) {
+            break;
+        }
+        sleepMs(10);
+    }
     const first = dir.call("job", .{ .action = "output", .id = 1 });
     try testing.expect(!first.is_error);
     try testing.expect(std.mem.startsWith(u8, first.text, "one\ntwo\n"));
@@ -1374,16 +1379,21 @@ test "the background action moves a running command into a job, with the output 
     var actions: tools.Actions = .init(&buffer);
     dir.actions = &actions;
 
-    var mover = try testing.io.concurrent(actionAfter, .{ &actions, actionIndex("background"), 300 });
+    var mover = try testing.io.concurrent(actionAfter, .{ &actions, actionIndex("background"), 200 });
     defer mover.await(testing.io);
     const start = std.Io.Clock.awake.now(testing.io);
-    const moved = bash(&dir, "printf 'a\\n\\342\\202'; sleep 1; printf '\\254b\\n'", 30);
-    try testing.expect(start.untilNow(testing.io, .awake).nanoseconds < 900 * std.time.ns_per_ms);
+    const moved = bash(&dir, "printf 'a\\n\\342\\202'; sleep 0.8; printf '\\254b\\n'", 30);
+    try testing.expect(start.untilNow(testing.io, .awake).nanoseconds < 700 * std.time.ns_per_ms);
     try testing.expect(!moved.is_error);
     try testing.expect(std.mem.startsWith(u8, moved.text, "a\n[moved to the background as job 1"));
     try testing.expectEqualStrings("{\"output\":\"a\\n\",\"job\":1}", moved.details_json);
 
-    sleepMs(1500);
+    for (0..200) |_| {
+        if (jobs.running() == 0) {
+            break;
+        }
+        sleepMs(10);
+    }
     const out = dir.call("job", .{ .action = "output", .id = 1 });
     try testing.expect(std.mem.startsWith(u8, out.text, "\u{20AC}b\n[job 1 ended with exit code 0"));
 }
@@ -1482,7 +1492,16 @@ test "ending the jobs ends the commands that still run, and each job that ends i
 
     _ = dir.call("bash", .{ .command = "true", .cwd = dir.root, .background = true });
     _ = dir.call("bash", .{ .command = "echo $$ > pid; exec sleep 30", .cwd = dir.root, .background = true });
-    sleepMs(300);
+    for (0..200) |_| {
+        if (jobs.running() == 1) {
+            if (dir.read("pid")) |text| {
+                if (std.mem.trim(u8, text, "\n").len > 0) {
+                    break;
+                }
+            } else |_| {}
+        }
+        sleepMs(10);
+    }
     try testing.expectEqual(1, jobs.running());
     jobs.deinit();
     try testing.expectEqual(2, heard.lines.items.len);

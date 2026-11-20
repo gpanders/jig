@@ -313,15 +313,20 @@ test "a command that fails, prints nothing or takes too long gives a problem and
         .sources = &.{
             .{ .provider = "failed", .command = "echo 'no such item' >&2; exit 3" },
             .{ .provider = "silent", .command = "true" },
-            .{ .provider = "slow", .command = "sleep 5; echo late" },
         },
         .env = &env,
-        .timeout = .fromMilliseconds(300),
         .now_ms = 0,
     });
     try expectProblem(credentials, "failed", "its auth command failed: no such item", false);
     try expectProblem(credentials, "silent", "its auth command printed nothing", false);
-    try expectProblem(credentials, "slow", "its auth command did not end within 0.3 seconds", false);
+
+    const timed_out = try resolve(testing.io, arena, .{
+        .sources = &.{.{ .provider = "slow", .command = "sleep 5; echo late" }},
+        .env = &env,
+        .timeout = .fromMilliseconds(100),
+        .now_ms = 0,
+    });
+    try expectProblem(timed_out, "slow", "its auth command did not end within 0.1 seconds", false);
 }
 
 test "the credential file is private, survives a round trip, and no file is no entries" {

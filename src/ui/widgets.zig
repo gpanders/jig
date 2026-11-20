@@ -139,9 +139,8 @@ pub const ActivityDisplay = struct {
     /// When `shown` started to show, or when the activity that waits to
     /// show started.
     since: ?i64 = null,
-
-    pub const delay_ms = 200;
-    pub const hold_ms = 500;
+    delay_ms: i64 = 200,
+    hold_ms: i64 = 500,
 
     /// Takes the activity at `now_ms`. Returns when to call it again, or
     /// null when nothing waits.
@@ -151,9 +150,10 @@ pub const ActivityDisplay = struct {
                 self.shown = wanted;
                 return null;
             }
-            const until = self.since.? + hold_ms;
+            const until = self.since.? + self.hold_ms;
             if (now_ms < until) return until;
-            self.* = .{};
+            self.shown = null;
+            self.since = null;
             return null;
         }
         if (wanted == null) {
@@ -162,8 +162,11 @@ pub const ActivityDisplay = struct {
         }
         const started = self.since orelse now_ms;
         self.since = started;
-        if (now_ms < started + delay_ms) return started + delay_ms;
-        self.* = .{ .shown = wanted, .since = now_ms };
+        if (now_ms < started + self.delay_ms) {
+            return started + self.delay_ms;
+        }
+        self.shown = wanted;
+        self.since = now_ms;
         return null;
     }
 

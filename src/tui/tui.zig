@@ -1632,9 +1632,9 @@ test "arming a widget again replaces its deadline" {
     try timers.init();
     defer timers.deinit();
 
-    try timers.timers.arm(tickIn(200, moved.widget()));
+    try timers.timers.arm(tickIn(80, moved.widget()));
     try timers.timers.arm(tickIn(60_000, moved.widget()));
-    try timers.timers.arm(tickIn(400, other.widget()));
+    try timers.timers.arm(tickIn(160, other.widget()));
     try timers.expectTick(other.widget());
 }
 

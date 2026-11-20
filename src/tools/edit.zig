@@ -91,7 +91,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     for (order, 0..) |*slot, index| {
         slot.* = index;
     }
-    std.mem.sort(usize, order, starts, struct {
+    std.sort.insertion(usize, order, starts, struct {
         fn lower(list: []const usize, a: usize, b: usize) bool {
             return list[a] < list[b];
         }

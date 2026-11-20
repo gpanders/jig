@@ -28,12 +28,20 @@ Avoid comments unless it unambiguously improves clarity or reduces confusion. Mo
 
 Doc comments are comments on public interfaces (functions, APIs, types, etc). Doc comments must describe BEHAVIOR and INTERFACES only, NOT implementation details. Use generic examples (if at all) in doc comments, do not couple doc comments to the implementation.
 
+## Testing
+
+- Iterate with `zig build test-unit -Dtest-filter="<text>"`. It compiles only matching tests and skips building and signing `jig`. Run `zig build test` before finishing to include tests that spawn the installed binary.
+- Use `testing.builtJig` in any test that spawns the installed `jig` executable so `test-unit` skips it cleanly and `build.zig` does not block test compilation on installing `jig`.
+- Avoid fixed sleeps in tests. Wait on an `std.Io.Event` or poll the completion condition with a short interval and generous deadline. Make debounce and hold timers injectable so plumbing tests do not wait real wall time, while keeping a short timed test for the timer path.
+- Keep OOM and stress tests small. `std.testing.allocator` records a stack trace on every allocation, so use the smallest memory limit or input size that exercises the behavior.
+
 ## Concurrency
 
 - Give shared conversation state one writer. Route updates from other tasks through that owner.
 - Do not let the owner block on its own queue or on a task that needs the owner to make progress.
 - Complete each accepted request exactly once by ID. Fail pending requests when the connection closes.
 - On shutdown, stop accepting new work and cancel pending waits. Keep the tasks that settle those waits running until the callers finish. Join callers before freeing state they can access.
+- Prefer `std.Io.Event` over sleep-polling, and wake waiters on EOF or early exit. When a wrapper shell starts a background child whose pipe you read, close that descriptor in the wrapper (`exec >&-`) so an early child exit delivers EOF immediately.
 
 ## Docs
 
@@ -46,6 +54,10 @@ Ensure docs and examples are kept up to date with source changes. Reviews should
 - Keep lines under 100 columns long when possible. Append commas after function arguments or struct fields to have `zig fmt` break up long lines.
 
 - Always use braces for `if` and `while` statements. Expressions (`const x = if (foo) 2 else 4`) may omit braces.
+
+- Prefer `std.sort.insertion` (small slices that need stability) or `std.sort.heap` (O(n log n) when equal-element order does not matter) over `std.mem.sort`. `std.mem.sort` monomorphizes `std.sort.block` per `(T, Context, lessThanFn)` and adds ~40 KB of debug code per call site.
+
+- Watch monomorphization in debug builds. Single-threaded LLVM codegen dominates debug compile time, so avoid multiplying generic instantiations when a concrete helper works.
 
 ## Lua API
 
