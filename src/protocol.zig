@@ -257,6 +257,9 @@ pub const core = struct {
                 incompatible,
                 /// To `attach`: the UI detached before the attach was done.
                 detached,
+                /// To `press`, `overlay_event` and `pick_model`: the sender is
+                /// not attached.
+                not_attached,
                 /// To `submit`: the core had no room for the prompt.
                 refused,
                 /// To `set_model`: no model with this name can be selected.

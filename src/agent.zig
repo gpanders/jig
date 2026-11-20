@@ -2314,6 +2314,13 @@ const Owner = struct {
     fn handle(self: *Owner, request: Request) void {
         const reply: Reply = .{ .id = request.id, .to = request.from };
         switch (request.method) {
+            .press, .overlay_event, .pick_model => if (!self.isAttached(request.from)) {
+                request.deinit(self.agent.gpa);
+                return self.fail(reply, .not_attached);
+            },
+            else => {},
+        }
+        switch (request.method) {
             .attach => |ui| self.attach(reply, ui),
             .restart => {
                 // A new core cannot go on with a prompt that runs, nor with a job.
@@ -2374,6 +2381,13 @@ const Owner = struct {
                 self.select(reply, .set_thinking, .{ .model = current.model, .level = models.clamp(entry, level), .wanted = level });
             },
         }
+    }
+
+    /// Whether `ui` is the attached UI, or the UI whose attach is not done.
+    fn isAttached(self: *Owner, ui: UiSink) bool {
+        if (self.ui) |attached| if (attached.eql(ui)) return true;
+        if (self.pending) |pending| if (pending.sink.eql(ui)) return true;
+        return false;
     }
 
     fn selection(self: *Owner) Agent.Selection {
@@ -2873,8 +2887,7 @@ const Owner = struct {
     /// gets it after the attach response.
     fn respond(self: *Owner, reply: Reply, outcome: protocol.core.Response.Outcome) void {
         const message: protocol.core.Message = .{ .response = .{ .id = reply.id, .outcome = outcome } };
-        if (self.ui) |ui| if (ui.eql(reply.to)) return self.send(message);
-        if (self.pending) |pending| if (pending.sink.eql(reply.to)) return self.send(message);
+        if (self.isAttached(reply.to)) return self.send(message);
         if (!reply.to.send(message)) message.deinit(self.agent.gpa);
     }
 
@@ -3268,7 +3281,7 @@ test "the footer tells the session to a UI, again when the usage or the selectio
 }
 
 /// What a request got: done, or the code of its error.
-const Answered = enum { ok, already_attached, incompatible, refused, unknown_model, no_model, busy, restart_failed, unknown_action, unsupported, unreadable };
+const Answered = enum { ok, already_attached, not_attached, incompatible, refused, unknown_model, no_model, busy, restart_failed, unknown_action, unsupported, unreadable };
 
 /// A started agent with a scripted provider and an attached message log. Do
 /// not move it after `init`.
@@ -4378,6 +4391,25 @@ test "a request from a UI that is not attached is answered on its own sink" {
     try testing.expectEqual(protocol.core.Response{ .id = 1, .outcome = .{ .result = .interrupt } }, other.events.items[0].response);
     harness.log.collect();
     try testing.expectEqual(0, harness.log.count(.response));
+}
+
+test "a UI that is not attached cannot act on the state of a UI" {
+    var harness: Harness = undefined;
+    try harness.init(&.{});
+    defer harness.deinit();
+    var other: EventLog = .{ .skip = helpers.isState };
+    defer other.deinit();
+
+    const methods = [_]protocol.ui.Request.Method{
+        .{ .press = 0 },
+        .{ .overlay_event = .{ .id = 0, .kind = .cancel } },
+        .pick_model,
+    };
+    for (methods, 1..) |method, answered| {
+        try harness.sendFrom(other.sink(), method);
+        try other.waitFor(.response, answered);
+        try testing.expectEqual(.not_attached, other.events.items[answered - 1].response.outcome.err.code);
+    }
 }
 
 test "a detach from a UI that is not attached is answered and leaves the attached UI" {
