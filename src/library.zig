@@ -16,6 +16,7 @@ pub const max_read = 64 * 1024 * 1024;
 /// The functions of the `jig.fs` table.
 pub const fs_functions = .{
     .{ "read", fsRead },
+    .{ "lines", fsLines },
     .{ "write", fsWrite },
     .{ "stat", fsStat },
     .{ "lstat", fsLstat },
@@ -134,6 +135,75 @@ fn fsRead(state_or_null: ?State) callconv(.c) c_int {
     };
     lua.pushString(state, text);
     return 1;
+}
+
+/// The name of the metatable of a file that `lines` reads.
+const lines_meta = "jig.fs.lines";
+
+/// A file that `lines` reads, which closes when the loop ends.
+const LineFile = struct {
+    io: std.Io,
+    file: ?std.Io.File,
+    reader: std.Io.File.Reader,
+    buffer: [4096]u8,
+};
+
+fn fsLines(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    const path = checkString(state, 1);
+    const file = Dir.cwd().openFile(host.io, fromCwd(state, path), .{}) catch |err| return fail(state, path, err);
+    const lines: *LineFile = @ptrCast(@alignCast(c.lua_newuserdatauv(state, @sizeOf(LineFile), 0)));
+    lines.* = .{ .io = host.io, .file = file, .reader = undefined, .buffer = undefined };
+    lines.reader = file.readerStreaming(host.io, &lines.buffer);
+    if (c.luaL_newmetatable(state, lines_meta) != 0) {
+        c.lua_pushcclosure(state, closeLines, 0);
+        c.lua_setfield(state, -2, "__close");
+        c.lua_pushcclosure(state, closeLines, 0);
+        c.lua_setfield(state, -2, "__gc");
+    }
+    _ = c.lua_setmetatable(state, -2);
+    // The iterator, then the state and the control of the loop, then the file to close.
+    c.lua_pushlightuserdata(state, host);
+    c.lua_pushvalue(state, -2);
+    c.lua_pushvalue(state, 1);
+    c.lua_pushcclosure(state, nextLine, 3);
+    c.lua_pushnil(state);
+    c.lua_pushnil(state);
+    c.lua_rotate(state, -4, -1);
+    return 4;
+}
+
+fn nextLine(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    const lines: *LineFile = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(2)).?));
+    const path = lua.string(state, c.lua_upvalueindex(3)) orelse "";
+    if (lines.file == null) return 0;
+    var line: std.Io.Writer.Allocating = .init(host.scratch.allocator());
+    const reader = &lines.reader.interface;
+    const size = reader.streamDelimiterLimit(&line.writer, '\n', .limited(host.read_limit)) catch |err| switch (err) {
+        error.WriteFailed => outOfMemory(state),
+        error.StreamTooLong => {
+            const limit = tools.sizeText(host.scratch.allocator(), host.read_limit) catch outOfMemory(state);
+            lua.raise(state, "{s}: a line is longer than {s}", .{ path, limit });
+        },
+        error.ReadFailed => lua.raise(state, "{s}: cannot read", .{path}),
+    };
+    _ = reader.takeByte() catch |err| switch (err) {
+        error.EndOfStream => if (size == 0) return 0,
+        error.ReadFailed => lua.raise(state, "{s}: cannot read", .{path}),
+    };
+    lua.pushString(state, line.written());
+    return 1;
+}
+
+fn closeLines(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const lines: *LineFile = @ptrCast(@alignCast(c.luaL_checkudata(state, 1, lines_meta)));
+    if (lines.file) |file| file.close(lines.io);
+    lines.file = null;
+    return 0;
 }
 
 fn fsWrite(state_or_null: ?State) callconv(.c) c_int {
@@ -477,5 +547,36 @@ test "file functions read, write, list and remove files, and give errors as valu
     try t.loadClean(
         \\local ok, err = jig.fs.read("a.txt")
         \\assert(ok == nil and err == "a.txt: larger than 4 bytes", err)
+    );
+}
+
+test "lines gives the lines of a file and closes it when the loop ends" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    t.host.cwd = t.dir.root;
+    _ = try t.dir.write("three.txt", "a\n\nc\n");
+    _ = try t.dir.write("open.txt", "a\nb");
+    try t.loadClean(
+        \\local fs = jig.fs
+        \\local got = {}
+        \\for line in fs.lines("three.txt") do got[#got + 1] = line end
+        \\assert(table.concat(got, "|") == "a||c", table.concat(got, "|"))
+        \\got = {}
+        \\for line in fs.lines("open.txt") do got[#got + 1] = line end
+        \\assert(table.concat(got, "|") == "a|b", table.concat(got, "|"))
+        \\collectgarbage("stop")
+        \\for _ = 1, 1000 do
+        \\  for _ in fs.lines("three.txt") do break end
+        \\end
+        \\collectgarbage("restart")
+        \\assert(fs.remove("three.txt"))
+        \\local ok, err = fs.lines("none.txt")
+        \\assert(ok == nil and err == "none.txt: file not found", err)
+    );
+    t.host.read_limit = 1;
+    try t.loadClean(
+        \\local ok, err = pcall(function() for _ in jig.fs.lines("open.txt") do end end)
+        \\assert(not ok and err:match("open.txt: a line is longer than 1 bytes"), err)
     );
 }

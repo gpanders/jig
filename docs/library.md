@@ -13,6 +13,7 @@ Extensions get files, paths, commands and hashes from tables under `jig`. Each f
 ```lua
 local fs = jig.fs
 local text, err = fs.read("notes.txt")       -- at most 64 MiB
+for line in fs.lines("notes.txt") do print(line) end
 fs.write("notes.txt", "one\n")
 fs.write("notes.txt", "two\n", { append = true })
 fs.write("new.txt", "", { exclusive = true, mode = tonumber("600", 8) })
@@ -26,6 +27,7 @@ fs.rename("old.txt", "new.txt")
 local dir = fs.tempdir("my-")  -- such as "/tmp/my-3f2a9c0d1e4b5a6f"
 ```
 
+- `lines` gives each line without its `\n`. The file closes when the loop ends, also at a `break`. When the file cannot open, `lines` returns `nil` and an error, so check it before the loop when the file may be missing.
 - `stat` and `lstat` return `nil` with no error when the path does not exist. `type` is `"file"`, `"directory"`, `"symlink"` or `"other"`.
 - `list` sorts the entries by name.
 - `write` makes the file when it does not exist. `mode` applies only to a new file.

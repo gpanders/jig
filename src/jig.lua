@@ -550,6 +550,11 @@ jig.fs = {}
 ---@return string?, string?
 function jig.fs.read(path) end
 
+---The lines of a file without their `\n`, for a `for` loop, which closes the file when it ends. A line longer than 64 MiB raises an error.
+---@param path string
+---@return (fun(): string?)?, string?
+function jig.fs.lines(path) end
+
 ---Writes `text` to a file, and makes the file when it does not exist. `mode`, such as `tonumber("644", 8)`, applies when the file is new. `exclusive` fails when the file exists.
 ---@param path string
 ---@param text string
