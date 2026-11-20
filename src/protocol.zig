@@ -260,6 +260,10 @@ pub const core = struct {
                 /// To `press`, `overlay_event` and `pick_model`: the sender is
                 /// not attached.
                 not_attached,
+                /// To `restart`: the sender is not the primary UI of the
+                /// session, the first UI that attached to it and is still
+                /// attached.
+                not_primary,
                 /// To `submit`: the core had no room for the prompt.
                 refused,
                 /// To `set_model`: no model with this name can be selected.
@@ -513,8 +517,9 @@ pub const ui = struct {
             /// run, and under which profile. Shims send it.
             sandbox_check: SandboxCheck,
             /// The core's program takes the place of the core, as it is on
-            /// disk now, and goes on with the session. The UI sends nothing
-            /// until the response. After a result no UI is attached.
+            /// disk now, and goes on with the session. Only the primary UI
+            /// of the session may send it. The UI sends nothing until the
+            /// response. After a result no UI is attached.
             restart,
         };
 

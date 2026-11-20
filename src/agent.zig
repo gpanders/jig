@@ -2318,6 +2318,7 @@ const Owner = struct {
                 request.deinit(self.agent.gpa);
                 return self.fail(reply, .not_attached);
             },
+            .restart => if (!self.isPrimary(request.from)) return self.fail(reply, .not_primary),
             else => {},
         }
         switch (request.method) {
@@ -2388,6 +2389,11 @@ const Owner = struct {
         if (self.ui) |attached| if (attached.eql(ui)) return true;
         if (self.pending) |pending| if (pending.sink.eql(ui)) return true;
         return false;
+    }
+
+    /// Whether `ui` is the primary UI of the session.
+    fn isPrimary(self: *Owner, ui: UiSink) bool {
+        return if (self.ui) |attached| attached.eql(ui) else false;
     }
 
     fn selection(self: *Owner) Agent.Selection {
@@ -3281,7 +3287,7 @@ test "the footer tells the session to a UI, again when the usage or the selectio
 }
 
 /// What a request got: done, or the code of its error.
-const Answered = enum { ok, already_attached, not_attached, incompatible, refused, unknown_model, no_model, busy, restart_failed, unknown_action, unsupported, unreadable };
+const Answered = enum { ok, already_attached, not_attached, not_primary, incompatible, refused, unknown_model, no_model, busy, restart_failed, unknown_action, unsupported, unreadable };
 
 /// A started agent with a scripted provider and an attached message log. Do
 /// not move it after `init`.
@@ -4313,6 +4319,23 @@ test "restart of an idle core runs the hook with the id of the request and the s
     harness.log.collect();
     const events = harness.log.events.items;
     try testing.expectEqualStrings("cannot restart: FileNotFound", events[events.len - 2].notice.text);
+}
+
+test "restart from a UI that is not the primary UI is refused, and the hook does not run" {
+    var restart: FailingRestart = .{};
+    var options = testOptions(&.{});
+    options.restart = restart.hook();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{}, options);
+    defer harness.deinit();
+    var other: EventLog = .{ .skip = helpers.isState };
+    defer other.deinit();
+
+    try harness.sendFrom(other.sink(), .restart);
+    try other.waitFor(.response, 1);
+
+    try testing.expectEqual(.not_primary, other.events.items[0].response.outcome.err.code);
+    try testing.expectEqual(null, restart.asked);
 }
 
 test "restart of a core that cannot restart fails" {
