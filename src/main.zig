@@ -362,8 +362,17 @@ pub const Selected = struct { model: []const u8, level: ?models.Level };
 /// `selected`, it starts with that model and level, whatever the arguments
 /// or the session say.
 pub fn coreArgs(arena: std.mem.Allocator, exe: []const u8, args: []const []const u8, id: []const u8, selected: ?Selected) ![]const []const u8 {
+    return argsOf(arena, &.{ exe, "--embed" }, args, id, selected);
+}
+
+/// The arguments of a UI that starts again, as `coreArgs` gives those of a core.
+pub fn uiArgs(arena: std.mem.Allocator, exe: []const u8, args: []const []const u8, id: []const u8, selected: ?Selected) ![]const []const u8 {
+    return argsOf(arena, &.{exe}, args, id, selected);
+}
+
+fn argsOf(arena: std.mem.Allocator, start: []const []const u8, args: []const []const u8, id: []const u8, selected: ?Selected) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
-    try out.appendSlice(arena, &.{ exe, "--embed" });
+    try out.appendSlice(arena, start);
     var index: usize = 1;
     while (index < args.len) : (index += 1) {
         const arg = args[index];
@@ -449,7 +458,11 @@ pub fn main(init: std.process.Init) !void {
     };
 
     if (!flags.embed) {
-        if (try runUi(init, args)) |failure| fail("{s}", .{failure});
+        switch (try runUi(init, args)) {
+            .quit => {},
+            .failed => |failure| fail("{s}", .{failure}),
+            .restart => |next| fail("cannot start jig again: {t}", .{std.process.replace(io, .{ .argv = next })}),
+        }
         return;
     }
 
@@ -1189,7 +1202,7 @@ fn runCore(init: std.process.Init, options: Core) !void {
 /// starts a new core when one ends that kept a session file. Returns null
 /// when the user quit, or why jig stops. The terminal is free again when it
 /// returns.
-fn runUi(init: std.process.Init, args: []const []const u8) !?[]const u8 {
+fn runUi(init: std.process.Init, args: []const []const u8) !Ending {
     const gpa = init.gpa;
     const io = init.io;
     const arena = init.arena.allocator();
@@ -1211,22 +1224,29 @@ fn runUi(init: std.process.Init, args: []const []const u8) !?[]const u8 {
         const child = try Child.start(gpa, io, core_args, .inherit, null, ui.sink(), ui.endSink());
         defer child.stop();
         const outcome = ui.run(child.sink()) catch |err| switch (err) {
-            error.IncompatibleCore => return try stopReason(arena, "the core has another protocol version than this UI; start jig again", "", ui.editor.slice()),
+            error.IncompatibleCore => return .{ .failed = try stopReason(arena, "the core has another protocol version than this UI; start jig again", "", ui.editor.slice()) },
             else => |other| return other,
         };
         // Complete once the core ended, unlike the output that the child still reads.
         const output = ui.end_reason orelse "";
         switch (outcome) {
-            .quit => return null,
+            .quit => return .quit,
+            .restart => {
+                const session = ui.session orelse return .{ .restart = try uiArgs(arena, exe, args, "", null) };
+                return .{ .restart = try uiArgs(arena, exe, args, session.id, .{
+                    .model = try arena.dupe(u8, session.model),
+                    .level = session.level,
+                }) };
+            },
             .core_ended => {
                 const session = ui.session.?;
                 // A new core would not know the conversation.
                 if (session.id.len == 0) {
-                    return try stopReason(arena, "the core stopped, and the session was not saved", output, ui.editor.slice());
+                    return .{ .failed = try stopReason(arena, "the core stopped, and the session was not saved", output, ui.editor.slice()) };
                 }
                 const soon = started.untilNow(io, .awake).nanoseconds < 2 * std.time.ns_per_s;
                 if (soon and rapid) {
-                    return try stopReason(arena, "the core stopped again soon after it started", output, ui.editor.slice());
+                    return .{ .failed = try stopReason(arena, "the core stopped again soon after it started", output, ui.editor.slice()) };
                 }
                 rapid = soon;
                 // The new core goes on with the session and the selection
@@ -1236,10 +1256,19 @@ fn runUi(init: std.process.Init, args: []const []const u8) !?[]const u8 {
                     .level = session.level,
                 });
             },
-            .core_failed => return try stopReason(arena, "the core did not start", output, ui.editor.slice()),
+            .core_failed => return .{ .failed = try stopReason(arena, "the core did not start", output, ui.editor.slice()) },
         }
     }
 }
+
+/// How a UI ended.
+const Ending = union(enum) {
+    quit,
+    /// Why jig stops.
+    failed: []const u8,
+    /// The arguments of the jig that takes the place of this one.
+    restart: []const []const u8,
+};
 
 /// Why jig stops, with what the core last wrote and the prompt that was not sent.
 fn stopReason(arena: std.mem.Allocator, what: []const u8, output: []const u8, draft: []const u8) ![]const u8 {
@@ -1397,6 +1426,10 @@ test "the first core gets the flags of the UI, and the next core goes on with th
     // Without a session file, the selection is all that the next core gets.
     const no_session = try coreArgs(arena, "/bin/jig", &.{ "jig", "--no-session", "--model", "fake", "-c" }, "", .{ .model = "kimi", .level = .max });
     try testing.expectEqualStrings("/bin/jig --embed --no-session -c --model kimi --thinking max", try std.mem.join(arena, " ", no_session));
+
+    // A UI that starts again goes on in the same way, as a UI.
+    const ui = try uiArgs(arena, "/bin/jig", &args, "new", .{ .model = "kimi", .level = .low });
+    try testing.expectEqualStrings("/bin/jig --no-session --session new --model kimi --thinking low", try std.mem.join(arena, " ", ui));
 }
 
 const Loaded = struct {

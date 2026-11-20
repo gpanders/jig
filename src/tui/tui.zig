@@ -89,6 +89,7 @@ const KeyResult = enum {
     passed,
     handled,
     quit,
+    restart,
 };
 
 /// Collects the per-character key events that vaxis delivers between paste_start
@@ -261,9 +262,6 @@ pub const Tui = struct {
     attached: bool = false,
     /// Whether the core of the last `attach` answered it.
     core_answered: bool = false,
-    /// The `restart` request without a response. The TUI sends no other
-    /// request meanwhile, because the core that reads it may be gone.
-    restart_id: ?protocol.RequestId = null,
     /// The next attach asks for a replay, because the core ended.
     rebuild: bool = false,
     /// Why the last core ended, shown again after the replay of the next core.
@@ -321,6 +319,8 @@ pub const Tui = struct {
     pub const Outcome = enum {
         /// The user quit.
         quit,
+        /// The user asked for jig to start again, its UI and its core, with the session.
+        restart,
         /// The core ended after it attached. A new core can take its place.
         core_ended,
         /// The core ended before it answered the attach.
@@ -467,7 +467,7 @@ pub const Tui = struct {
                     const span = trace.begin("tui.event");
                     defer span.end();
                     if (!try self.handle(event)) {
-                        if (self.outcome == .quit) {
+                        if (self.outcome == .quit or self.outcome == .restart) {
                             self.detach();
                             self.loop.queue.close(error.Closed);
                         }
@@ -579,9 +579,16 @@ pub const Tui = struct {
             .key_press => |key| {
                 self.unseen = false;
                 self.view.unselect();
-                if (try self.pressKey(key) == .quit) {
-                    self.outcome = .quit;
-                    return false;
+                switch (try self.pressKey(key)) {
+                    .quit => {
+                        self.outcome = .quit;
+                        return false;
+                    },
+                    .restart => {
+                        self.outcome = .restart;
+                        return false;
+                    },
+                    .passed, .handled => {},
                 }
             },
             .mouse => |mouse| switch (mouse.button) {
@@ -735,10 +742,6 @@ pub const Tui = struct {
             if (sent.id == response.id) break at;
         } else return response.deinit(self.gpa);
         const sent = self.pending.orderedRemove(index);
-        const restarted = self.restart_id != null and self.restart_id.? == sent.id;
-        if (restarted) {
-            self.restart_id = null;
-        }
         switch (response.outcome) {
             .err => |err| {
                 defer self.gpa.free(err.message);
@@ -752,7 +755,7 @@ pub const Tui = struct {
                     .incompatible => return error.IncompatibleCore,
                     .refused => try self.notify("too many queued prompts; try again later"),
                     .no_model => try self.notify("no model can be used yet"),
-                    .busy => try self.notify(if (restarted) "the agent is busy; restart when it is idle" else busy),
+                    .busy => try self.notify(busy),
                     // The core sent a notice with the reason.
                     .restart_failed => {},
                     // The action or the overlay ended before the key reached the core.
@@ -773,19 +776,8 @@ pub const Tui = struct {
                     self.gpa.free(sent.prompt.?);
                     return err;
                 },
-                .restart => if (restarted) {
-                    // The old core is gone, and with it the requests that it did not answer.
-                    var waiting: std.ArrayList(u8) = .empty;
-                    defer waiting.deinit(self.gpa);
-                    try self.takePending(&waiting);
-                    try self.restore(waiting.items);
-                    self.overlays.clear();
-                    try self.note(.info, "restarted");
-                    // The new core has no UI yet. The TUI shows the conversation already.
-                    try self.attach(self.core);
-                },
                 .sandbox_check => |checked| checked.deinit(self.gpa),
-                .detach, .interrupt, .set_model, .set_thinking, .press, .overlay_event, .pick_model => {},
+                .detach, .interrupt, .set_model, .set_thinking, .press, .overlay_event, .pick_model, .restart => {},
             },
         }
     }
@@ -832,7 +824,6 @@ pub const Tui = struct {
         for (self.queued.items) |prompt| self.gpa.free(prompt);
         self.queued.clearRetainingCapacity();
         try self.takePending(&waiting);
-        self.restart_id = null;
         try self.restore(waiting.items);
 
         const shown = std.mem.trim(u8, output, &std.ascii.whitespace);
@@ -859,9 +850,7 @@ pub const Tui = struct {
     }
 
     /// Detaches from the core and frees the core messages that arrive until
-    /// the core answers. Other events in the queue are dropped too. While a
-    /// restart waits, it does not wait, because the core that would answer
-    /// may be gone.
+    /// the core answers. Other events in the queue are dropped too.
     pub fn detach(self: *Tui) void {
         if (!self.attached) {
             return;
@@ -871,9 +860,6 @@ pub const Tui = struct {
         self.rebuild = true;
         self.overlays.clear();
         defer self.clearPending();
-        if (self.restart_id != null) {
-            return;
-        }
         const id = self.next_id;
         if (!self.request(.{ .detach = self.sink() }, null)) {
             return;
@@ -908,7 +894,7 @@ pub const Tui = struct {
 
     /// Whether a request other than `detach` keeps a slot free for `detach`.
     fn canRequest(self: *const Tui) bool {
-        return self.restart_id == null and self.pending.items.len < protocol.inbox_capacity - 1;
+        return self.pending.items.len < protocol.inbox_capacity - 1;
     }
 
     /// Sends a request and keeps it, with the text of a submit, until the
@@ -1276,12 +1262,8 @@ pub const Tui = struct {
             .cycle_model => try self.cycleModel(),
             .pick_model => try self.ask(.pick_model),
             .restart => {
-                const id = self.next_id;
-                if (self.canRequest() and self.request(.restart, null)) {
-                    self.restart_id = id;
-                } else {
-                    try self.notify(busy);
-                }
+                if (!self.view.working) return .restart;
+                try self.notify("the agent is busy; restart when it is idle");
             },
             .page_up => self.view.pageUp(),
             .page_down => self.view.pageDown(),
@@ -2447,37 +2429,17 @@ test "ctrl r without shift does not restart" {
     defer harness.deinit();
 
     try testing.expect(try harness.tui.handle(.{ .key_press = .{ .codepoint = 'r', .mods = .{ .ctrl = true } } }));
-
-    try testing.expectEqual(0, harness.sent.count(.restart));
+    try testing.expect(harness.tui.outcome != .restart);
 }
 
-test "ctrl shift r asks the core to restart, holds other requests until the answer and then attaches again without a replay" {
+test "ctrl shift r ends the TUI so that jig starts again, and asks nothing of the core" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
-    const tui = harness.tui;
 
-    try testing.expect(try tui.handle(restart_key));
-    try testing.expectEqual(1, harness.sent.count(.restart));
-    try tui.editor.insert("p");
-    try harness.key(vaxis.Key.enter);
-    try testing.expect(try tui.handle(restart_key));
-    try testing.expectEqual(0, harness.sent.count(.submit));
-    try testing.expectEqual(1, harness.sent.count(.restart));
-    try testing.expectEqualStrings("p", tui.editor.slice());
-
-    try harness.respond(.ok);
-    const items = tui.transcript.items.items;
-    try testing.expectEqual(.info, items[items.len - 1].notice.kind);
-    try testing.expectEqualStrings("restarted", items[items.len - 1].notice.text);
-    const requests = harness.sent.requests.items;
-    try testing.expect(requests[0].method.attach.replay);
-    try testing.expect(!requests[requests.len - 1].method.attach.replay);
-    try harness.respond(.{ .attach = .{ .model = try dupe("next"), .cwd = try dupe("/tmp") } });
-    try testing.expectEqualStrings("next", tui.session.?.model);
-
-    try harness.key(vaxis.Key.enter);
-    try harness.expectSubmitted(&.{"p"});
+    try testing.expect(!try harness.tui.handle(restart_key));
+    try testing.expectEqual(.restart, harness.tui.outcome);
+    try testing.expectEqual(0, harness.sent.count(.restart));
 }
 
 test "the TUI attaches with its default options, and draws with the options that the core answers" {
@@ -2501,23 +2463,17 @@ test "the TUI attaches with its default options, and draws with the options that
     try testing.expectEqualStrings("the options of the TUI: cursor.style must be \"block\", \"beam\" or \"underline\"", items[items.len - 1].notice.text);
 }
 
-test "a restart that the core refuses shows why, and requests go on" {
+test "ctrl shift r while the agent works says that it is busy, and jig goes on" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
     const tui = harness.tui;
+    try harness.apply(.agent_start);
 
     try testing.expect(try tui.handle(restart_key));
-    try harness.respond(.{ .err = .busy });
-    try testing.expectEqualStrings("the agent is busy; restart when it is idle", tui.transcript.items.items[0].notice.text);
-    try testing.expect(try tui.handle(restart_key));
-    try harness.respond(.{ .err = .restart_failed });
-
-    try testing.expectEqual(2, harness.sent.count(.restart));
-    try testing.expectEqual(1, harness.sent.count(.attach));
-    try tui.editor.insert("p");
-    try harness.key(vaxis.Key.enter);
-    try harness.expectSubmitted(&.{"p"});
+    try testing.expect(tui.outcome != .restart);
+    const items = tui.transcript.items.items;
+    try testing.expectEqualStrings("the agent is busy; restart when it is idle", items[items.len - 1].notice.text);
 }
 
 test "a replay takes the place of the transcript and shows each prompt" {
@@ -2606,43 +2562,6 @@ test "a result the UI could not read fails its request" {
 
     try testing.expectEqualStrings("a", tui.editor.slice());
     try testing.expectEqual(0, tui.pending.items.len);
-}
-
-test "quit while a restart waits does not wait for the detach" {
-    var harness: Harness = undefined;
-    try harness.init();
-    defer harness.deinit();
-    const tui = harness.tui;
-    try testing.expect(try tui.handle(restart_key));
-
-    // An answer that would end the wait, if the TUI waited.
-    try tui.loop.queue.push(.{ .core = .{ .response = .{ .id = tui.next_id, .outcome = .{ .result = .detach } } } });
-    tui.detach();
-
-    try testing.expectEqual(0, harness.sent.count(.detach));
-    try testing.expect(!tui.attached);
-}
-
-test "a restart fails the requests that the old core did not answer and closes its overlays" {
-    var harness: Harness = undefined;
-    try harness.init();
-    defer harness.deinit();
-    const tui = harness.tui;
-    try tui.editor.insert("p");
-    try harness.key(vaxis.Key.enter);
-    try harness.apply(try overlayOpen(5, &.{
-        .{ .kind = .box, .children = 1, .title = "Model" },
-        .{ .kind = .list, .items = &.{.{ .label = "one" }}, .filter = true },
-    }));
-    try testing.expect(try tui.handle(restart_key));
-    const restart = harness.sent.requests.items[2];
-
-    try harness.apply(.{ .response = .{ .id = restart.id, .outcome = .{ .result = .restart } } });
-
-    try testing.expect(tui.overlays.isEmpty());
-    try testing.expectEqualStrings("p", tui.editor.slice());
-    try testing.expectEqual(1, tui.pending.items.len);
-    try testing.expectEqual(.attach, std.meta.activeTag(harness.sent.requests.items[3].method));
 }
 
 test "an attach after a detach asks for a replay, and the detach closes the overlays" {
