@@ -962,16 +962,19 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .restart }));
     try messages.waitFor(.response, 2);
     try testing.expectEqual(protocol.core.Response{ .id = 1, .outcome = .{ .result = .restart } }, messages.events.items[messages.events.items.len - 1].response);
+    // The new core answers the attach once it is ready.
+    try testing.expect(core.send(.{ .id = 2, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try messages.waitFor(.response, 3);
     try testing.expectError(error.FileNotFound, dir.access(io, marker, .{}));
     try testing.expect((try dir.statFile(io, launcher, .{})).inode != signed.inode);
     try expectSigned(arena, try temp.path(launcher));
 
     _ = try temp.write("jig/init.lua", "jig.sandbox = nil\n");
-    try testing.expect(core.send(.{ .id = 2, .from = messages.sink(), .method = .{ .attach = .{} } }));
-    try messages.waitFor(.response, 3);
     try testing.expect(core.send(.{ .id = 3, .from = messages.sink(), .method = .restart }));
     try messages.waitFor(.response, 4);
     try testing.expectEqual(protocol.core.Response{ .id = 3, .outcome = .{ .result = .restart } }, messages.events.items[messages.events.items.len - 1].response);
+    try testing.expect(core.send(.{ .id = 4, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try messages.waitFor(.response, 5);
     try testing.expectError(error.FileNotFound, dir.access(io, root, .{}));
     try dir.access(io, sibling, .{});
 }

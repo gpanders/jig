@@ -231,7 +231,7 @@ pub const core = struct {
             pick_model,
             /// Whether the command runs, and how.
             sandbox_run: Checked,
-            /// From the core that took the place of the old one.
+            /// The new core takes the place of this one next.
             restart,
 
             /// The result of a method that returns nothing.
@@ -270,11 +270,11 @@ pub const core = struct {
                 unknown_model,
                 /// To `submit` and `set_thinking`: no model can be used yet.
                 no_model,
-                /// To `restart`: a prompt runs or waits. To another method:
-                /// the core cannot take it now.
+                /// To `restart`: the core cannot restart now, or the UI sent
+                /// more before the response. To another method: the core
+                /// cannot take it now.
                 busy,
-                /// To `restart`: the core could not restart and goes on. A
-                /// notice before the response tells why.
+                /// To `restart`: this core cannot restart.
                 restart_failed,
                 /// To `press`: the binding is gone, or its action cannot run
                 /// now. To `overlay_event`: the overlay is not open.
@@ -520,7 +520,9 @@ pub const ui = struct {
             /// The core's program takes the place of the core, as it is on
             /// disk now, and goes on with the session. Only the primary UI
             /// of the session may send it. The UI sends nothing until the
-            /// response. After a result no UI is attached.
+            /// response. After a result the connection ends, and the UI
+            /// attaches again. Its attach answer comes from the new core, or
+            /// from this one with a notice when the restart failed.
             restart,
         };
 

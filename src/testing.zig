@@ -216,6 +216,24 @@ pub fn EventLog(comptime T: type) type {
             }
         }
 
+        /// Waits until `wanted` events have arrived in total.
+        pub fn waitForLen(self: *Self, wanted: usize) error{Timeout}!void {
+            const deadline = event_timeout.toDeadline(io);
+            while (true) {
+                self.arrived.reset();
+                self.collect();
+                if (self.events.items.len >= wanted) {
+                    return;
+                }
+                self.arrived.waitTimeout(io, deadline) catch |err| switch (err) {
+                    error.Timeout => if (expired(io, deadline)) {
+                        return error.Timeout;
+                    },
+                    error.Canceled => unreachable,
+                };
+            }
+        }
+
         pub fn count(self: *const Self, tag: Tag) usize {
             var total: usize = 0;
             for (self.events.items) |event| total += @intFromBool(event == tag);

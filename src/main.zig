@@ -180,9 +180,6 @@ pub const Flags = struct {
     model: ?[]const u8 = null,
     level: ?models.Level = null,
     session: Session = .new,
-    /// The id of the `restart` request that started this core. The core
-    /// answers it.
-    restarted: ?protocol.RequestId = null,
     /// Do not run `init.lua`.
     no_init: bool = false,
 
@@ -227,10 +224,6 @@ pub fn parseFlagsNaming(args: []const []const u8, unknown: *[]const u8) FlagErro
             flags.stdio = true;
         } else if (std.mem.eql(u8, arg, "--no-init")) {
             flags.no_init = true;
-        } else if (std.mem.eql(u8, arg, "--restarted")) {
-            // Only a core gives this flag to the core after it, so a bad value is ignored.
-            flags.restarted = std.fmt.parseInt(protocol.RequestId, value orelse "", 10) catch null;
-            index += 1;
         } else {
             unknown.* = arg;
             return error.UnknownArgument;
@@ -379,10 +372,6 @@ fn argsOf(arena: std.mem.Allocator, start: []const []const u8, args: []const []c
         if (std.mem.eql(u8, arg, "--stdio")) {
             continue;
         }
-        if (std.mem.eql(u8, arg, "--restarted")) {
-            index += 1;
-            continue;
-        }
         if (selected != null and (std.mem.eql(u8, arg, "--model") or std.mem.eql(u8, arg, "--thinking"))) {
             index += 1;
             continue;
@@ -479,7 +468,9 @@ pub fn main(init: std.process.Init) !void {
 
     var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const exe = exe_buffer[0..try std.process.executablePath(io, &exe_buffer)];
-    if (sandbox.supported and flags.restarted != null) {
+    // A runtime directory for this process ID is from an earlier program in
+    // this process, which a restart replaced, or from a process that ended.
+    if (sandbox.supported) {
         if (shims.rootPath(io, arena, init.environ_map)) |root| shims.removeRoot(io, root) else |_| {}
     }
 
@@ -704,8 +695,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     try runCore(init, .{
-        .restart = replacer.hook(),
-        .restarted = flags.restarted,
+        .replacer = &replacer,
         .catalogs = if (catalogs.states.len > 0) &catalogs else null,
         .models = entries,
         .model = started.model,
@@ -871,17 +861,18 @@ const Replacer = struct {
     /// The arguments of this core.
     args: []const []const u8,
     session_id: []const u8,
+    /// Reads on when the restart fails.
+    end: ?*remote.CoreEnd = null,
 
     fn hook(self: *Replacer) agent.Agent.Restart {
         return .{ .ctx = self, .run = run };
     }
 
-    fn run(ctx: *anyopaque, id: protocol.RequestId, model: ?[]const u8, level: models.Level) anyerror {
+    fn run(ctx: *anyopaque, model: ?[]const u8, level: models.Level) anyerror {
         const self: *Replacer = @ptrCast(@alignCast(ctx));
+        defer if (self.end) |end| end.readOn();
         const selected: ?Selected = if (model) |name| .{ .model = name, .level = level } else null;
-        const args = try coreArgs(self.arena, self.exe, self.args, self.session_id, selected);
-        const request = try std.fmt.allocPrint(self.arena, "{d}", .{id});
-        const argv = try std.mem.concat(self.arena, []const u8, &.{ args, &.{ "--restarted", request } });
+        const argv = try coreArgs(self.arena, self.exe, self.args, self.session_id, selected);
         return std.process.replace(self.io, .{ .argv = argv });
     }
 };
@@ -1092,8 +1083,7 @@ const Catalogs = struct {
 
 /// What a core starts with.
 const Core = struct {
-    restart: agent.Agent.Restart,
-    restarted: ?protocol.RequestId,
+    replacer: *Replacer,
     /// Refreshes the models while the core runs.
     catalogs: ?*Catalogs = null,
     models: []const models.Entry,
@@ -1155,7 +1145,7 @@ fn runCore(init: std.process.Init, options: Core) !void {
         .history = options.history,
         .used = options.used,
         .last_request = options.last_request,
-        .restart = options.restart,
+        .restart = options.replacer.hook(),
         .notices = options.notices,
         .widgets = if (options.host) |host| host.widgetSource() else .builtin,
         .bindings = options.bindings,
@@ -1191,7 +1181,8 @@ fn runCore(init: std.process.Init, options: Core) !void {
     var in = std.Io.File.stdin().readerStreaming(io, &in_buffer);
     var out = std.Io.File.stdout().writerStreaming(io, &out_buffer);
     var log = std.Io.File.stderr().writerStreaming(io, &log_buffer);
-    var end: remote.CoreEnd = .{ .gpa = init.gpa, .out = &out.interface, .log = &log.interface };
+    var end: remote.CoreEnd = .{ .gpa = init.gpa, .io = io, .out = &out.interface, .log = &log.interface };
+    options.replacer.end = &end;
 
     if (options.agents) |kinds| kinds.spawner = core.spawner();
     defer if (options.agents) |kinds| {
@@ -1210,10 +1201,6 @@ fn runCore(init: std.process.Init, options: Core) !void {
     // Before the core stops, so that no check reaches a core that is gone.
     defer if (options.shim_set) |set| set.stop();
 
-    // The UI waits for this before it sends its next request.
-    if (options.restarted) |id| {
-        _ = end.sink().send(.{ .response = .{ .id = id, .outcome = .{ .result = .restart } } });
-    }
     try end.serve(&in.interface, core.sink());
 }
 
@@ -1426,6 +1413,20 @@ test "an argument that jig does not know is an error that names it" {
     try testing.expectEqualStrings("-x", (try parseFlags(&.{ "jig", "--session", "-x" })).session.id);
 }
 
+test "a restart that cannot start the program lets the core's end read on" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var log: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer log.deinit();
+    var end: remote.CoreEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out.writer, .log = &log.writer };
+    var replacer: Replacer = .{ .io = testing.io, .arena = arena_state.allocator(), .exe = "/nonexistent/jig", .args = &.{"jig"}, .session_id = "", .end = &end };
+
+    try testing.expectEqual(error.FileNotFound, Replacer.run(&replacer, null, .low));
+    try testing.expect(end.settled.isSet());
+}
+
 test "the first core gets the flags of the UI, and the next core goes on with the session and the selection" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -1436,10 +1437,8 @@ test "the first core gets the flags of the UI, and the next core goes on with th
     try testing.expectEqualStrings("/bin/jig --stdio --model fake --continue --thinking high --session old --no-session", try std.mem.join(arena, " ", first));
 
     // A core makes the arguments of the core after it from its own.
-    const from_core = try coreArgs(arena, "/bin/jig", &.{ "/bin/jig", "--stdio", "--restarted", "7", "--session", "old", "--model", "fake" }, "new", .{ .model = "kimi", .level = .low });
+    const from_core = try coreArgs(arena, "/bin/jig", &.{ "/bin/jig", "--stdio", "--session", "old", "--model", "fake" }, "new", .{ .model = "kimi", .level = .low });
     try testing.expectEqualStrings("/bin/jig --stdio --session new --model kimi --thinking low", try std.mem.join(arena, " ", from_core));
-    try testing.expectEqual(7, (try parseFlags(&.{ "jig", "--restarted", "7" })).restarted.?);
-    try testing.expectEqual(null, (try parseFlags(&.{ "jig", "--restarted" })).restarted);
 
     // A model that does not reason has no level to pass on.
     const next = try coreArgs(arena, "/bin/jig", &args, "new", .{ .model = "plain", .level = null });

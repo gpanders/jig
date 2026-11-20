@@ -19,7 +19,7 @@ pub const ReadError = error{
     Untrusted,
 };
 
-pub const ServeError = ReadError || error{
+pub const ServeError = ReadError || Io.Cancelable || error{
     /// The core refused a request, so the UI would wait for its response.
     Refused,
 };
@@ -27,29 +27,59 @@ pub const ServeError = ReadError || error{
 /// The end in the process of the core. Do not move it after `sink`.
 pub const CoreEnd = struct {
     gpa: Allocator,
+    io: Io,
     /// Gets each message for the UI as one line.
     out: *Io.Writer,
     /// Gets one line of text for each problem.
     log: *Io.Writer,
+    /// The id of the `restart` that `serve` waits for, or `none`.
+    restarting: std.atomic.Value(u64) = .init(none),
+    settled: Io.Event = .unset,
+    /// Guards `out`.
+    writing: Io.Mutex = .init,
+
+    const none = std.math.maxInt(u64);
 
     /// Where the core sends its messages. A message is on its way to the UI
-    /// when `send` returns. Use it from one task at a time.
+    /// when `send` returns.
     pub fn sink(self: *CoreEnd) protocol.Sink(Message) {
         return .{ .ctx = self, .sendFn = send };
     }
 
     fn send(ctx: *anyopaque, message: Message) bool {
         const self: *CoreEnd = @ptrCast(@alignCast(ctx));
-        wire.writeMessage(self.out, message) catch return false;
-        self.out.flush() catch return false;
-        message.deinit(self.gpa);
+        const refused = message == .response and message.response.outcome == .err and
+            self.restarting.load(.acquire) == message.response.id;
+        self.writing.lockUncancelable(self.io);
+        const written = write(self.out, message);
+        self.writing.unlock(self.io);
+        // Without output, no answer to a restart can come.
+        if (refused or !written) self.readOn();
+        if (written) message.deinit(self.gpa);
+        return written;
+    }
+
+    fn write(out: *Io.Writer, message: Message) bool {
+        wire.writeMessage(out, message) catch return false;
+        out.flush() catch return false;
         return true;
     }
 
+    /// Lets `serve` read again after a `restart` that did not happen.
+    pub fn readOn(self: *CoreEnd) void {
+        self.restarting.store(none, .release);
+        self.settled.set(self.io);
+    }
+
     /// Gives each request from `in` to `core` until `in` ends, with `sink()`
-    /// as its sender. Reports a line that is not a
-    /// request and goes on. Reports a request that `core` refuses and stops
-    /// with `Refused`, because its response would never come.
+    /// as its sender. Reports a line that is not a request and goes on.
+    /// Reports a request that `core` refuses and stops with `Refused`,
+    /// because its response would never come.
+    ///
+    /// Reads nothing after a `restart` until the core refuses it, or until
+    /// `readOn` after a restart that failed. So the new core reads what the
+    /// UI sends after the response. A `restart` that more input follows
+    /// gets `busy`, because that input would be lost.
     pub fn serve(self: *CoreEnd, in: *Io.Reader, core: protocol.Sink(Request)) ServeError!void {
         var line: Io.Writer.Allocating = .init(self.gpa);
         defer line.deinit();
@@ -64,11 +94,22 @@ pub const CoreEnd = struct {
                     continue;
                 },
             };
+            const restart = request.method == .restart;
+            if (restart) {
+                if (in.bufferedLen() > 0) {
+                    request.deinit(self.gpa);
+                    _ = self.sink().send(.{ .response = .{ .id = request.id, .outcome = .{ .err = .{ .code = .busy } } } });
+                    continue;
+                }
+                self.settled.reset();
+                self.restarting.store(request.id, .release);
+            }
             if (!core.send(request)) {
                 request.deinit(self.gpa);
                 self.report("the core refused the request", text);
                 return error.Refused;
             }
+            if (restart) try self.settled.wait(self.io);
         }
     }
 
@@ -195,7 +236,7 @@ const CoreFixture = struct {
     fn init(self: *CoreFixture) void {
         self.out = .init(testing.allocator);
         self.log = .init(testing.allocator);
-        self.end = .{ .gpa = testing.allocator, .out = &self.out.writer, .log = &self.log.writer };
+        self.end = .{ .gpa = testing.allocator, .io = testing.io, .out = &self.out.writer, .log = &self.log.writer };
     }
 
     fn deinit(self: *CoreFixture) void {
@@ -457,7 +498,7 @@ pub const TestLink = struct {
         self.core_in = self.to_core.read.readerStreaming(io, &self.buffers[0]);
         self.core_out = self.to_ui.write.writerStreaming(io, &self.buffers[1]);
         self.core_log = .init(testing.allocator);
-        self.core_end = .{ .gpa = testing.allocator, .out = &self.core_out.interface, .log = &self.core_log.writer };
+        self.core_end = .{ .gpa = testing.allocator, .io = testing.io, .out = &self.core_out.interface, .log = &self.core_log.writer };
         self.serving = try io.concurrent(CoreEnd.serve, .{ &self.core_end, &self.core_in.interface, self.agent.sink() });
         self.ui_in = self.to_ui.read.readerStreaming(io, &self.buffers[2]);
         self.ui_out = self.to_core.write.writerStreaming(io, &self.buffers[3]);
@@ -483,6 +524,97 @@ pub const TestLink = struct {
         self.script.deinit();
     }
 };
+
+test "a restart that more input follows is answered busy, and the input is served" {
+    var fixture: CoreFixture = undefined;
+    fixture.init();
+    defer fixture.deinit();
+    var requests: Requests = .{};
+    defer requests.deinit();
+
+    var in: Io.Reader = .fixed(
+        \\{"id":1,"method":"restart"}
+        \\{"id":2,"method":"interrupt"}
+        \\
+    );
+    try fixture.end.serve(&in, requests.sink());
+
+    requests.collect();
+    try testing.expectEqual(1, requests.events.items.len);
+    try testing.expectEqual(2, requests.events.items[0].id);
+    try testing.expectEqualStrings("{\"id\":1,\"error\":{\"code\":\"busy\",\"message\":\"\"}}\n", fixture.out.written());
+}
+
+test "after a restart that the core refuses, the core's end reads on" {
+    const io = testing.io;
+    var messages: Messages = .{};
+    defer messages.deinit();
+    var link: TestLink = undefined;
+    try link.init(&.{});
+    defer link.to_ui.read.close(io);
+    defer link.ui_end.deinit();
+    var pumping = try io.concurrent(UiEnd.pump, .{ &link.ui_end, &link.ui_in.interface, messages.sink() });
+    defer pumping.await(io) catch {};
+    defer link.deinit();
+
+    const core = link.ui_end.sink();
+    try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .restart }));
+    try messages.waitFor(.response, 2);
+    try testing.expect(core.send(.{ .id = 2, .from = messages.sink(), .method = .interrupt }));
+    try messages.waitFor(.response, 3);
+
+    var responses: std.ArrayList(protocol.core.Response) = .empty;
+    defer responses.deinit(testing.allocator);
+    for (messages.events.items) |message| if (message == .response) try responses.append(testing.allocator, message.response);
+    try testing.expectEqual(.restart_failed, responses.items[1].outcome.err.code);
+    try testing.expectEqual(protocol.core.Response{ .id = 2, .outcome = .{ .result = .interrupt } }, responses.items[2]);
+}
+
+test "after a restart, the core's end reads nothing more until it reads on" {
+    const io = testing.io;
+    var pipe: TestPipe = try .open();
+    defer pipe.read.close(io);
+    var buffer: [64]u8 = undefined;
+    var in = pipe.read.readerStreaming(io, &buffer);
+    var fixture: CoreFixture = undefined;
+    fixture.init();
+    defer fixture.deinit();
+    var requests: Requests = .{};
+    defer requests.deinit();
+    var serving = try io.concurrent(CoreEnd.serve, .{ &fixture.end, &in.interface, requests.sink() });
+    defer _ = serving.cancel(io) catch {};
+
+    try pipe.write.writeStreamingAll(io, "{\"id\":1,\"method\":\"restart\"}\n");
+    try requests.waitForLen(1);
+    try testing.expect(fixture.end.sink().send(.{ .response = .{ .id = 1, .outcome = .{ .result = .restart } } }));
+    try pipe.write.writeStreamingAll(io, "{\"id\":2,\"method\":\"interrupt\"}\n");
+    requests.collect();
+    try testing.expectEqual(1, requests.events.items.len);
+
+    fixture.end.readOn();
+    try requests.waitForLen(2);
+    try testing.expectEqual(2, requests.events.items[1].id);
+    pipe.write.close(io);
+    try serving.await(io);
+}
+
+test "a restart whose answer cannot be written ends the wait of the core's end" {
+    const io = testing.io;
+    var out: Io.Writer = .failing;
+    var log: Io.Writer.Allocating = .init(testing.allocator);
+    defer log.deinit();
+    var end: CoreEnd = .{ .gpa = testing.allocator, .io = io, .out = &out, .log = &log.writer };
+    var requests: Requests = .{};
+    defer requests.deinit();
+    var in: Io.Reader = .fixed("{\"id\":1,\"method\":\"restart\"}\n");
+    var serving = try io.concurrent(CoreEnd.serve, .{ &end, &in, requests.sink() });
+    defer _ = serving.cancel(io) catch {};
+
+    try requests.waitForLen(1);
+    try testing.expect(!end.sink().send(.{ .response = .{ .id = 1, .outcome = .{ .err = .{ .code = .busy } } } }));
+    try serving.await(io);
+}
 
 test "a core behind pipes answers an attach, runs a prompt and stops when its input ends" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

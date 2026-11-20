@@ -346,13 +346,13 @@ pub const Agent = struct {
     };
 
     /// How the program of the core takes the place of the core. `run` gets
-    /// the id of the `restart` request, which the new core must answer with
-    /// a result, and the model and the level that the user selected, which the
-    /// new core must start with. The model is null when none can be used. It
-    /// returns only when it failed, with the reason.
+    /// the model and the level that the user selected, which the new core
+    /// must start with. The model is null when none can be used. It runs
+    /// after the `restart` request got its result, and returns only when it
+    /// failed, with the reason.
     pub const Restart = struct {
         ctx: *anyopaque,
-        run: *const fn (ctx: *anyopaque, id: protocol.RequestId, model: ?[]const u8, level: models.Level) anyerror,
+        run: *const fn (ctx: *anyopaque, model: ?[]const u8, level: models.Level) anyerror,
     };
 
     pub const NamedProvider = struct { name: []const u8, provider: provider.Provider };
@@ -2329,13 +2329,16 @@ const Owner = struct {
                 if (self.running or self.queued.items.len > 0 or jobs_run) {
                     return self.fail(reply, .busy);
                 }
-                if (self.agent.restart) |restart| {
-                    const current = self.selection();
-                    const err = restart.run(restart.ctx, reply.id, if (current.isNone()) null else self.agent.full_names[current.model], current.wanted);
-                    var buffer: [128]u8 = undefined;
-                    self.sendNotice(.err, std.fmt.bufPrint(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
-                }
-                self.fail(reply, .restart_failed);
+                const restart = self.agent.restart orelse return self.fail(reply, .restart_failed);
+                // The UI attaches again, to the new core or to this one when
+                // the restart fails.
+                self.answer(reply, .restart);
+                self.ui = null;
+                self.cancelOverlays();
+                const current = self.selection();
+                const err = restart.run(restart.ctx, if (current.isNone()) null else self.agent.full_names[current.model], current.wanted);
+                var buffer: [128]u8 = undefined;
+                self.sendNotice(.err, std.fmt.bufPrint(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
             },
             .detach => self.detach(reply),
             .press => |binding| self.press(reply, binding),
@@ -4260,7 +4263,7 @@ fn hasAction(hints: []const widgets.Hint, name: []const u8) bool {
 }
 
 const FailingRestart = struct {
-    asked: ?protocol.RequestId = null,
+    asked: bool = false,
     model: ?[]const u8 = null,
     level: ?models.Level = null,
 
@@ -4268,9 +4271,9 @@ const FailingRestart = struct {
         return .{ .ctx = self, .run = run };
     }
 
-    fn run(ctx: *anyopaque, id: protocol.RequestId, model: ?[]const u8, level: models.Level) anyerror {
+    fn run(ctx: *anyopaque, model: ?[]const u8, level: models.Level) anyerror {
         const self: *FailingRestart = @ptrCast(@alignCast(ctx));
-        self.asked = id;
+        self.asked = true;
         self.model = model;
         self.level = level;
         return error.FileNotFound;
@@ -4293,11 +4296,11 @@ test "restart while a prompt runs is busy, and the prompt goes on" {
     harness.script.release();
     try harness.log.waitFor(.agent_end, 1);
 
-    try testing.expectEqual(null, restart.asked);
+    try testing.expect(!restart.asked);
     try testing.expectEqualStrings("pong", try harness.log.text(arena_state.allocator()));
 }
 
-test "restart of an idle core runs the hook with the id of the request and the selection, and a hook that fails gives a notice" {
+test "restart of an idle core answers, then runs the hook with the selection, and a hook that fails tells the next UI why" {
     var restart: FailingRestart = .{};
     var options = testOptions(&.{});
     options.restart = restart.hook();
@@ -4309,16 +4312,18 @@ test "restart of an idle core runs the hook with the id of the request and the s
     // The model that was selected last and the level that the user asked
     // for, also when no prompt used them.
     _ = try harness.ask(.{ .set_model = try testing.allocator.dupe(u8, "plain") });
-    const id = harness.next_id;
-    try testing.expectEqual(.restart_failed, try harness.ask(.restart));
+    try testing.expectEqual(.ok, try harness.ask(.restart));
 
-    try testing.expectEqual(id, restart.asked.?);
+    try testing.expect(restart.asked);
     // The full name, because the name alone can be in more than one provider.
     try testing.expectEqualStrings("fake/plain", restart.model.?);
     try testing.expectEqual(models.default_level, restart.level.?);
-    harness.log.collect();
-    const events = harness.log.events.items;
-    try testing.expectEqualStrings("cannot restart: FileNotFound", events[events.len - 2].notice.text);
+    // After a restart result no UI is attached.
+    try testing.expectEqual(.not_primary, try harness.ask(.restart));
+    try testing.expectEqual(.ok, try harness.ask(.{ .attach = .{} }));
+    // Its response follows what the attach sent.
+    try testing.expectEqual(.ok, try harness.ask(.interrupt));
+    try testing.expect(hasNotice(&harness, "cannot restart: FileNotFound"));
 }
 
 test "restart from a UI that is not the primary UI is refused, and the hook does not run" {
@@ -4335,7 +4340,7 @@ test "restart from a UI that is not the primary UI is refused, and the hook does
     try other.waitFor(.response, 1);
 
     try testing.expectEqual(.not_primary, other.events.items[0].response.outcome.err.code);
-    try testing.expectEqual(null, restart.asked);
+    try testing.expect(!restart.asked);
 }
 
 test "restart of a core that cannot restart fails" {
@@ -5818,9 +5823,11 @@ test "a core without a model refuses prompts, levels and compaction until a list
     try testing.expectEqual(.no_model, try harness.ask(.{ .set_thinking = .high }));
     try testing.expectError(error.NoModel, harness.agent.choose(null, .high));
     try testing.expect(!harness.agent.trigger(actions.compact.name));
-    try testing.expectEqual(.restart_failed, try harness.ask(.restart));
-    try testing.expect(restart.asked != null);
+    try testing.expectEqual(.ok, try harness.ask(.restart));
+    try testing.expect(restart.asked);
     try testing.expectEqual(null, restart.model);
+    try testing.expectEqual(.ok, try harness.ask(.{ .attach = .{} }));
+    try testing.expectEqual(.ok, try harness.ask(.interrupt));
     harness.log.collect();
     for (harness.log.events.items) |event| event.deinit(testing.allocator);
     harness.log.events.clearRetainingCapacity();
