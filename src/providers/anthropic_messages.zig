@@ -5,12 +5,21 @@ const models = @import("../models.zig");
 const provider = @import("../provider.zig");
 const tools = @import("../tools.zig");
 const http = @import("http.zig");
+const chaining = @import("chain.zig");
 
 const Allocator = std.mem.Allocator;
 const Diagnostics = provider.Diagnostics;
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const Chain = chaining.Chain;
 
 /// Sent with each request besides the headers of the provider.
 pub const headers: []const std.http.Header = &.{.{ .name = "anthropic-version", .value = "2026-10-21" }};
+
+/// Sent with each request of a message thread.
+pub const chain_headers: []const std.http.Header = &.{.{ .name = "anthropic-beta", .value = "message-threads-2026-08-12" }};
+
+/// The type of the item that links a reply to its thread. See `chaining.Link`.
+const link_kind = "thread";
 
 /// The header that carries the credential by default.
 pub const credential_header = models.defaultCredentialHeader(.anthropic_messages);
@@ -27,8 +36,32 @@ const stop_reasons: std.StaticStringMap(provider.Finish) = .initComptime(.{
     .{ "model_context_window_exceeded", .length },
 });
 
-/// Writes the JSON body of a streaming Messages request.
+/// Writes the JSON body of a streaming Messages request with the full history.
 pub fn writeBody(writer: *std.Io.Writer, request: provider.Request) std.Io.Writer.Error!void {
+    return writeRequest(writer, request, .{});
+}
+
+/// Writes the JSON body of a streaming Messages request. With threads on,
+/// the request continues the thread of the most recent reply whose input
+/// and reply are those of `request`, and sends only the messages after it.
+/// Otherwise it starts a new thread.
+pub fn writeChainedBody(scratch: Allocator, writer: *std.Io.Writer, request: provider.Request, chain: *Chain) chaining.Error!void {
+    if (!(request.model.anthropic.threads orelse false)) return writeBody(writer, request);
+    const fixed = fixedDigest(request);
+    const start = try chaining.find(scratch, request, chain, link_kind, &fixed, writeHashed);
+    return writeRequest(writer, request, .{ .on = true, .previous = chain.previous, .start = start });
+}
+
+/// The request of a message thread.
+const Thread = struct {
+    on: bool = false,
+    /// The ID of the reply that the request continues, or empty to start a thread.
+    previous: []const u8 = "",
+    /// The first message after that reply.
+    start: usize = 0,
+};
+
+fn writeRequest(writer: *std.Io.Writer, request: provider.Request, thread: Thread) std.Io.Writer.Error!void {
     var json: std.json.Stringify = .{ .writer = writer };
     try json.beginObject();
     try json.objectField("model");
@@ -37,29 +70,42 @@ pub fn writeBody(writer: *std.Io.Writer, request: provider.Request) std.Io.Write
     try json.write(true);
     try json.objectField("max_tokens");
     try json.write(if (request.model.max_output > 0) request.model.max_output else default_max_tokens);
-    if (request.level != .off) if (request.model.levels.get(request.level)) |effort| {
+    if (effortOf(request)) |effort| {
         try json.objectField("thinking");
         try json.write(.{ .type = "adaptive" });
         try json.objectField("output_config");
         try json.write(.{ .effort = effort });
-    };
+    }
+    if (thread.on) {
+        try json.objectField("thread");
+        if (thread.previous.len > 0) {
+            try json.write(.{ .type = "continue", .previous_message_id = thread.previous });
+        } else {
+            try json.write(.{ .type = "create" });
+        }
+        // The server applies it to the last block of each request.
+        try json.objectField("cache_control");
+        try json.write(ephemeral);
+    }
+    const continues = thread.previous.len > 0;
     // Breakpoints after the system prompt, the newest reply and the last block cache the prompt as it grows.
-    if (request.system.len > 0) {
+    if (request.system.len > 0 and !continues) {
         try json.objectField("system");
         try json.write(.{.{ .type = "text", .text = request.system, .cache_control = ephemeral }});
     }
 
+    const messages = request.messages[thread.start..];
     var last: ?usize = null;
     var newest_reply: ?usize = null;
-    for (request.messages, 0..) |message, at| {
+    if (!thread.on) for (messages, 0..) |message, at| {
         if (!hasContent(message, request.model)) continue;
         last = at;
         if (message == .assistant) newest_reply = at;
-    }
+    };
     try json.objectField("messages");
     try json.beginArray();
     var role: ?enum { user, assistant } = null;
-    for (request.messages, 0..) |message, at| {
+    for (messages, 0..) |message, at| {
         if (!hasContent(message, request.model)) continue;
         const wanted: @TypeOf(role) = if (message == .assistant) .assistant else .user;
         if (role != wanted) {
@@ -82,20 +128,75 @@ pub fn writeBody(writer: *std.Io.Writer, request: provider.Request) std.Io.Write
     }
     try json.endArray();
 
-    try json.objectField("tools");
-    try json.beginArray();
-    for (request.tools) |tool| {
-        try json.beginObject();
-        try json.objectField("name");
-        try json.write(tool.name);
-        try json.objectField("description");
-        try json.write(tool.description);
-        try json.objectField("input_schema");
-        try json.print("{s}", .{tool.parameters_json});
-        try json.endObject();
+    if (!continues) {
+        try json.objectField("tools");
+        try json.beginArray();
+        for (request.tools) |tool| {
+            try json.beginObject();
+            try json.objectField("name");
+            try json.write(tool.name);
+            try json.objectField("description");
+            try json.write(tool.description);
+            try json.objectField("input_schema");
+            try json.print("{s}", .{tool.parameters_json});
+            try json.endObject();
+        }
+        try json.endArray();
     }
-    try json.endArray();
     try json.endObject();
+}
+
+fn effortOf(request: provider.Request) ?[]const u8 {
+    if (request.level == .off) return null;
+    return request.model.levels.get(request.level);
+}
+
+/// A hash of the fields that a thread keeps from the request that created it.
+fn fixedDigest(request: provider.Request) [2 * Sha256.digest_length]u8 {
+    var hash: Sha256 = .init(.{});
+    chaining.hashPart(&hash, request.system);
+    chaining.hashPart(&hash, effortOf(request) orelse "");
+    for (request.tools) |tool| {
+        chaining.hashPart(&hash, tool.name);
+        chaining.hashPart(&hash, tool.description);
+        chaining.hashPart(&hash, tool.parameters_json);
+    }
+    var digest: [Sha256.digest_length]u8 = undefined;
+    hash.final(&digest);
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+fn writeHashed(_: Allocator, json: *std.json.Stringify, message: provider.Message, model: *const models.Entry) std.Io.Writer.Error!void {
+    return writeBlocks(json, message, model, false);
+}
+
+/// Whether an error response refuses the `previous_message_id` of a request
+/// before the server generated anything.
+pub fn rejectsPrevious(status: std.http.Status, value: std.json.Value) bool {
+    if (status != .bad_request and status != .not_found) return false;
+    const code = field(field(field(value, "error"), "details"), "error_code") orelse return false;
+    const text = switch (code) {
+        .string => |text| text,
+        else => return false,
+    };
+    const codes = [_][]const u8{ "thread_not_found", "thread_already_continued", "thread_continue_in_flight" };
+    for (codes) |known| if (std.mem.eql(u8, text, known)) return true;
+    return false;
+}
+
+fn field(value: ?std.json.Value, name: []const u8) ?std.json.Value {
+    return switch (value orelse return null) {
+        .object => |object| object.get(name),
+        else => null,
+    };
+}
+
+/// The thinking blocks that a reply keeps in its state.
+fn blocksOf(assistant: provider.Assistant, model: *const models.Entry) []const u8 {
+    const items = http.stateItems(assistant, model);
+    if (items.len == 0) return "";
+    const link = chaining.linkOf(assistant.state.?.json, link_kind) orelse return items;
+    return link.before;
 }
 
 const ephemeral = .{ .type = "ephemeral" };
@@ -103,7 +204,7 @@ const ephemeral = .{ .type = "ephemeral" };
 fn hasContent(message: provider.Message, model: *const models.Entry) bool {
     return switch (message) {
         .user => |text| text.len > 0,
-        .assistant => |assistant| assistant.text.len > 0 or assistant.tool_calls.len > 0 or http.stateItems(assistant, model).len > 0,
+        .assistant => |assistant| assistant.text.len > 0 or assistant.tool_calls.len > 0 or blocksOf(assistant, model).len > 0,
         .tool_result, .event, .summary => true,
     };
 }
@@ -138,7 +239,7 @@ fn writeBlocks(json: *std.json.Stringify, message: provider.Message, model: *con
             try json.endObject();
         },
         .assistant => |assistant| {
-            const blocks = http.stateItems(assistant, model);
+            const blocks = blocksOf(assistant, model);
             if (blocks.len > 0) {
                 try json.beginWriteRaw();
                 try json.writer.writeAll(blocks);
@@ -202,7 +303,7 @@ const Usage = struct {
 const Event = struct {
     type: []const u8,
     index: usize = 0,
-    message: ?struct { usage: ?Usage = null } = null,
+    message: ?struct { id: []const u8 = "", usage: ?Usage = null } = null,
     content_block: ?struct {
         type: []const u8,
         id: []const u8 = "",
@@ -234,6 +335,12 @@ pub const Parser = struct {
     stopped: bool = false,
     usage: http.UsageReport = .{},
     diagnostics: *Diagnostics,
+    /// The request of the reply, if it may join a thread.
+    chain: ?*const Chain = null,
+    /// The ID of the reply.
+    id: std.ArrayList(u8) = .empty,
+    /// A hash of the text that the sink got.
+    text: Sha256 = .init(.{}),
 
     const Block = struct {
         kind: enum { text, thinking, redacted_thinking, tool_use, other },
@@ -263,6 +370,7 @@ pub const Parser = struct {
             block.signature.deinit(self.gpa);
         }
         self.blocks.deinit(self.gpa);
+        self.id.deinit(self.gpa);
         self.arena.deinit();
     }
 
@@ -278,7 +386,11 @@ pub const Parser = struct {
         };
         const kind = std.meta.stringToEnum(enum { message_start, content_block_start, content_block_delta, content_block_stop, message_delta, message_stop, @"error" }, event.type) orelse return false;
         switch (kind) {
-            .message_start => if (event.message) |message| self.addUsage(message.usage),
+            .message_start => if (event.message) |message| {
+                self.addUsage(message.usage);
+                self.id.clearRetainingCapacity();
+                try self.id.appendSlice(self.gpa, message.id);
+            },
             .content_block_start => {
                 const start = event.content_block orelse return false;
                 if (event.index != self.blocks.items.len) {
@@ -290,7 +402,7 @@ pub const Parser = struct {
                 try block.name.appendSlice(self.gpa, start.name);
                 try block.signature.appendSlice(self.gpa, start.signature);
                 switch (block.kind) {
-                    .text => if (start.text.len > 0) out.textDelta(start.text),
+                    .text => self.addText(start.text, out),
                     .thinking => if (start.thinking.len > 0) {
                         try block.content.appendSlice(self.gpa, start.thinking);
                         out.thinkingDelta(start.thinking);
@@ -306,7 +418,7 @@ pub const Parser = struct {
                 }
                 const block = &self.blocks.items[event.index];
                 if (std.mem.eql(u8, delta.type, "text_delta")) {
-                    if (delta.text.len > 0) out.textDelta(delta.text);
+                    self.addText(delta.text, out);
                 } else if (std.mem.eql(u8, delta.type, "thinking_delta")) {
                     try block.content.appendSlice(self.gpa, delta.thinking);
                     if (delta.thinking.len > 0) out.thinkingDelta(delta.thinking);
@@ -343,6 +455,12 @@ pub const Parser = struct {
         return false;
     }
 
+    fn addText(self: *Parser, text: []const u8, out: provider.StreamSink) void {
+        if (text.len == 0) return;
+        self.text.update(text);
+        out.textDelta(text);
+    }
+
     /// Counts arrive as running totals, so each one replaces the last.
     fn addUsage(self: *Parser, usage: ?Usage) void {
         const seen = usage orelse return;
@@ -350,6 +468,24 @@ pub const Parser = struct {
         if (seen.output_tokens) |count| self.usage.counts.output = count;
         if (seen.cache_read_input_tokens) |count| self.usage.counts.cache_read = count;
         if (seen.cache_creation_input_tokens) |count| self.usage.counts.cache_write = count;
+    }
+
+    /// The digest of the reply, if a later request may continue its thread:
+    /// the server stores a reply that stops cleanly. `before` holds the
+    /// items of the state.
+    fn linkOf(self: *const Parser, finish: provider.Finish, before: []const u8) ?chaining.Digest {
+        const chain = self.chain orelse return null;
+        if (!chain.store or self.id.items.len == 0) return null;
+        if (finish != .stop and finish != .tool_calls) return null;
+        var text: [Sha256.digest_length]u8 = undefined;
+        var text_hash = self.text;
+        text_hash.final(&text);
+        var digest: chaining.Digest = .init(chain.input, self.id.items, before, &text);
+        for (self.blocks.items) |block| {
+            if (block.kind != .tool_use) continue;
+            digest.addCall(block.id.items, block.name.items, if (block.content.items.len > 0) block.content.items else "{}");
+        }
+        return digest;
     }
 
     /// Hands the usage, the thinking blocks as state and the tool calls to
@@ -374,6 +510,15 @@ pub const Parser = struct {
             };
             written catch return error.OutOfMemory;
             kept = true;
+        }
+        if (self.linkOf(finish, state.written()[1..])) |link| {
+            var buffer: [256]u8 = undefined;
+            if (chaining.writeLink(&buffer, link_kind, self.id.items, link)) |item| {
+                json.beginWriteRaw() catch return error.OutOfMemory;
+                state.writer.writeAll(item) catch return error.OutOfMemory;
+                json.endWriteRaw();
+                kept = true;
+            }
         }
         json.endArray() catch return error.OutOfMemory;
         if (kept) out.keepState(.{ .shape = .anthropic_messages, .json = state.written() });
@@ -725,4 +870,195 @@ test "thinking that was cut off before its signature is not kept" {
     ));
     try testing.expectEqualStrings("long", recorder.thinking.items);
     try testing.expectEqual(null, recorder.state);
+}
+
+/// The body that `writeChainedBody` writes for `request`, parsed.
+fn chainedBody(arena: Allocator, request: provider.Request, chain: *Chain) !std.json.ObjectMap {
+    var body: std.Io.Writer.Allocating = .init(arena);
+    try writeChainedBody(arena, &body.writer, request, chain);
+    return (try std.json.parseFromSliceLeaky(std.json.Value, arena, body.written(), .{})).object;
+}
+
+/// Parses `events` as the reply to a request of `chain` and returns its state, as the model claude gave it.
+fn chainedReply(recorder: *Recorder, chain: *const Chain, events: []const u8) !?provider.State {
+    var diagnostics: Diagnostics = .{};
+    var parser: Parser = .init(testing.allocator, &diagnostics);
+    defer parser.deinit();
+    parser.chain = chain;
+    try http.feed(&parser, recorder.sink(), events);
+    _ = try parser.end(recorder.sink());
+    var state = recorder.state orelse return null;
+    state.model = "fake/claude";
+    return state;
+}
+
+const test_url = "https://api.example/v1/messages";
+const test_headers = [_]std.http.Header{.{ .name = "x-api-key", .value = "secret" }};
+
+test "a thread is continued with only the new messages while the account, the fixed fields and the history after hooks match" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var threaded = test_model;
+    threaded.anthropic = .{ .threads = true };
+
+    var chain: Chain = .{};
+    chain.identify(test_url, &test_headers);
+    const first = [_]provider.Message{.{ .user = "read a" }};
+    const created = try chainedBody(arena, .{ .system = "be brief", .messages = &first, .tools = &tools.definitions, .model = &threaded, .level = .high }, &chain);
+    try expectJson("{\"type\":\"create\"}", created.get("thread").?);
+    try expectJson("{\"type\":\"ephemeral\"}", created.get("cache_control").?);
+    try expectJson("[{\"type\":\"text\",\"text\":\"be brief\",\"cache_control\":{\"type\":\"ephemeral\"}}]", created.get("system").?);
+    try testing.expectEqual(tools.definitions.len, created.get("tools").?.array.items.len);
+    try expectJson("[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"read a\"}]}]", created.get("messages").?);
+
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    const state = (try chainedReply(&recorder, &chain,
+        \\data: {"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":5}}}
+        \\
+        \\data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"hm","signature":"sig"}}
+        \\
+        \\data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call_A","name":"read"}}
+        \\
+        \\data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"a\"}"}}
+        \\
+        \\data: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}
+        \\
+        \\data: {"type":"message_stop"}
+        \\
+        \\
+    )).?;
+    try testing.expectEqual(null, std.mem.indexOf(u8, state.json, "secret"));
+    try testing.expectEqual(null, std.mem.indexOf(u8, state.json, &std.fmt.bytesToHex(chain.account, .lower)));
+
+    const result: provider.Message = .{ .tool_result = .{ .call_id = "call_A", .text = "A" } };
+    const history = [_]provider.Message{ first[0], .{ .assistant = .{ .text = "", .tool_calls = recorder.calls.items, .state = state } }, result };
+    var next: Chain = .{};
+    next.identify(test_url, &test_headers);
+    const continued = try chainedBody(arena, .{ .system = "be brief", .messages = &history, .tools = &tools.definitions, .model = &threaded, .level = .high }, &next);
+    try expectJson("{\"type\":\"continue\",\"previous_message_id\":\"msg_1\"}", continued.get("thread").?);
+    try expectJson("{\"type\":\"ephemeral\"}", continued.get("cache_control").?);
+    try expectJson("{\"type\":\"adaptive\"}", continued.get("thinking").?);
+    try testing.expect(continued.get("system") == null);
+    try testing.expect(continued.get("tools") == null);
+    try expectJson("[{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call_A\",\"content\":\"A\"}]}]", continued.get("messages").?);
+
+    var second: Recorder = .{ .gpa = testing.allocator };
+    defer second.deinit();
+    const later = (try chainedReply(&second, &next,
+        \\data: {"type":"message_start","message":{"id":"msg_2"}}
+        \\
+        \\data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"do"}}
+        \\
+        \\data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ne"}}
+        \\
+        \\data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}
+        \\
+        \\data: {"type":"message_stop"}
+        \\
+        \\
+    )).?;
+    const longer = history ++ [_]provider.Message{ .{ .assistant = .{ .text = "done", .tool_calls = &.{}, .state = later } }, .{ .user = "thanks" } };
+    var third: Chain = .{};
+    third.identify(test_url, &test_headers);
+    const again = try chainedBody(arena, .{ .system = "be brief", .messages = &longer, .tools = &tools.definitions, .model = &threaded, .level = .high }, &third);
+    try expectJson("{\"type\":\"continue\",\"previous_message_id\":\"msg_2\"}", again.get("thread").?);
+    try expectJson("[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"thanks\"}]}]", again.get("messages").?);
+
+    const other_args = [_]provider.ToolCall{.{ .id = "call_A", .name = "read", .args_json = "{\"path\":\"b\"}" }};
+    var other_model = state;
+    other_model.model = "fake/other";
+    var edited_state = state;
+    edited_state.json = try std.mem.replaceOwned(u8, arena, state.json, "\"sig\"", "\"sig2\"");
+    const Case = struct {
+        messages: ?[]const provider.Message = null,
+        system: []const u8 = "be brief",
+        tools: []const tools.Definition = &tools.definitions,
+        level: models.Level = .high,
+        token: []const u8 = "secret",
+        allowed: bool = true,
+    };
+    const cases = [_]Case{
+        .{ .system = "be briefer" },
+        .{ .tools = tools.definitions[0..1] },
+        .{ .level = .low },
+        .{ .token = "other" },
+        .{ .allowed = false },
+        .{ .messages = &.{ .{ .user = "read [redacted]" }, history[1], result } },
+        .{ .messages = &.{ first[0], .{ .assistant = .{ .text = "", .tool_calls = &other_args, .state = state } }, result } },
+        .{ .messages = &.{ first[0], .{ .assistant = .{ .text = "hm", .tool_calls = recorder.calls.items, .state = state } }, result } },
+        .{ .messages = &.{ first[0], .{ .assistant = .{ .text = "", .tool_calls = recorder.calls.items, .state = edited_state } }, result } },
+        .{ .messages = &.{ first[0], .{ .assistant = .{ .text = "", .tool_calls = recorder.calls.items, .state = other_model } }, result } },
+    };
+    for (cases) |case| {
+        var diverged: Chain = .{ .allowed = case.allowed };
+        diverged.identify(test_url, &.{.{ .name = "x-api-key", .value = case.token }});
+        const full = try chainedBody(arena, .{ .system = case.system, .messages = case.messages orelse &history, .tools = case.tools, .model = &threaded, .level = case.level }, &diverged);
+        try expectJson("{\"type\":\"create\"}", full.get("thread").?);
+        try testing.expect(full.get("system") != null);
+        try testing.expectEqual(3, full.get("messages").?.array.items.len);
+    }
+
+    var replayed: Chain = .{ .allowed = false };
+    replayed.identify(test_url, &test_headers);
+    const full = try chainedBody(arena, .{ .system = "be brief", .messages = &history, .tools = &tools.definitions, .model = &threaded, .level = .high }, &replayed);
+    try expectJson(
+        "{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"hm\",\"signature\":\"sig\"},{\"type\":\"tool_use\",\"id\":\"call_A\",\"name\":\"read\",\"input\":{\"path\":\"a\"}}]}",
+        full.get("messages").?.array.items[1],
+    );
+}
+
+test "a reply is kept in a thread only after it stops cleanly" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var threaded = test_model;
+    threaded.anthropic = .{ .threads = true };
+    const messages = [_]provider.Message{.{ .user = "a" }};
+    const cases = [_]struct { model: *const models.Entry, start: []const u8 = "{\"id\":\"msg_1\"}", stop: []const u8 = "end_turn" }{
+        .{ .model = &threaded, .stop = "refusal" },
+        .{ .model = &threaded, .stop = "max_tokens" },
+        .{ .model = &threaded, .start = "{}" },
+        .{ .model = &test_model },
+    };
+    for (cases) |case| {
+        var chain: Chain = .{};
+        chain.identify(test_url, &test_headers);
+        _ = try chainedBody(arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = case.model }, &chain);
+        var recorder: Recorder = .{ .gpa = testing.allocator };
+        defer recorder.deinit();
+        const events = try std.fmt.allocPrint(arena,
+            \\data: {{"type":"message_start","message":{s}}}
+            \\
+            \\data: {{"type":"content_block_start","index":0,"content_block":{{"type":"text","text":"ok"}}}}
+            \\
+            \\data: {{"type":"message_delta","delta":{{"stop_reason":"{s}"}}}}
+            \\
+            \\data: {{"type":"message_stop"}}
+            \\
+            \\
+        , .{ case.start, case.stop });
+        try testing.expectEqual(null, try chainedReply(&recorder, &chain, events));
+    }
+}
+
+test "only a thread error about the previous message rejects a continuation" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cases = [_]struct { std.http.Status, []const u8, bool }{
+        .{ .not_found, "{\"type\":\"error\",\"error\":{\"type\":\"not_found_error\",\"message\":\"gone\",\"details\":{\"error_code\":\"thread_not_found\"}}}", true },
+        .{ .bad_request, "{\"error\":{\"details\":{\"error_code\":\"thread_already_continued\"}}}", true },
+        .{ .bad_request, "{\"error\":{\"details\":{\"error_code\":\"thread_continue_in_flight\"}}}", true },
+        .{ .bad_request, "{\"error\":{\"details\":{\"error_code\":\"thread_fingerprint_mismatch\"}}}", false },
+        .{ .bad_request, "{\"error\":{\"details\":{\"error_code\":\"thread_unsupported_request\",\"unsupported\":[\"cache_control\"]}}}", false },
+        .{ .not_found, "{\"type\":\"error\",\"error\":{\"type\":\"not_found_error\",\"message\":\"model: claude-nope\"}}", false },
+        .{ .internal_server_error, "{\"error\":{\"details\":{\"error_code\":\"thread_not_found\"}}}", false },
+        .{ .too_many_requests, "{\"error\":{\"details\":{\"error_code\":\"thread_not_found\"}}}", false },
+        .{ .not_found, "\"thread_not_found\"", false },
+    };
+    for (cases) |case| {
+        try testing.expectEqual(case[2], rejectsPrevious(case[0], try std.json.parseFromSliceLeaky(std.json.Value, arena, case[1], .{})));
+    }
 }

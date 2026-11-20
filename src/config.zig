@@ -34,6 +34,8 @@ pub const Model = struct {
     chat_completions: models.ChatCompletionsOptions = .{},
     /// Wins over the options of the provider, field by field.
     responses: models.ResponsesOptions = .{},
+    /// Wins over the options of the provider, field by field.
+    anthropic: models.AnthropicOptions = .{},
     levels: Levels = .{},
     /// In tokens. Zero when unknown.
     context_window: u32 = 0,
@@ -66,6 +68,7 @@ pub const ProviderEntry = struct {
     credential_header: ?CredentialHeader = null,
     chat_completions: models.ChatCompletionsOptions = .{},
     responses: models.ResponsesOptions = .{},
+    anthropic: models.AnthropicOptions = .{},
     models: []const Model = &.{},
     /// Where more models come from.
     catalog: ?Catalog = null,
@@ -229,6 +232,7 @@ pub fn build(arena: Allocator, input: Input, env: *const Environ.Map) error{OutO
                 .shape = model.shape orelse entry.shape,
                 .chat_completions = merge(models.ChatCompletionsOptions, entry.chat_completions, model.chat_completions),
                 .responses = merge(models.ResponsesOptions, entry.responses, model.responses),
+                .anthropic = merge(models.AnthropicOptions, entry.anthropic, model.anthropic),
                 .context_window = model.context_window,
                 .max_output = model.max_output,
                 .compaction = model.compaction,
@@ -754,9 +758,10 @@ test "a model's url is resolved against the url of its provider, and its options
         .url = "https://gateway.example/v1/${ACCOUNT}/${GATEWAY:-default}/",
         .chat_completions = .{ .include_usage = true },
         .responses = .{ .store = true },
+        .anthropic = .{ .threads = true },
         .models = &.{
             .{ .name = "a", .id = "a", .url = "workers-ai/v1/chat/completions", .chat_completions = .{ .include_usage = false } },
-            .{ .name = "anthropic", .id = "claude", .url = "anthropic/v1/messages", .shape = .anthropic_messages },
+            .{ .name = "anthropic", .id = "claude", .url = "anthropic/v1/messages", .shape = .anthropic_messages, .anthropic = .{ .threads = false } },
             .{ .name = "b", .id = "b", .url = "https://other.example/${ACCOUNT}/chat", .responses = .{ .store = false } },
             .{ .name = "c", .id = "c" },
         },
@@ -772,6 +777,8 @@ test "a model's url is resolved against the url of its provider, and its options
     try testing.expectEqual(true, built.models[2].chat_completions.include_usage.?);
     try testing.expectEqual(false, built.models[2].responses.store.?);
     try testing.expectEqual(true, built.models[3].responses.store.?);
+    try testing.expectEqual(false, built.models[1].anthropic.threads.?);
+    try testing.expectEqual(true, built.models[3].anthropic.threads.?);
     try testing.expectEqualStrings("", built.models[3].url);
 }
 

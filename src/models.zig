@@ -50,6 +50,14 @@ pub const ResponsesOptions = struct {
     store: ?bool = null,
 };
 
+/// Options of the Anthropic Messages API. Null leaves a field to jig.
+pub const AnthropicOptions = struct {
+    /// Keeps the conversation in a message thread on the server, so that
+    /// each request sends only the messages after the last reply. Off by
+    /// default.
+    threads: ?bool = null,
+};
+
 /// When a conversation is compacted for one model. Null leaves a field to
 /// `jig.compaction`.
 pub const CompactionLimits = struct {
@@ -70,6 +78,7 @@ pub const Entry = struct {
     shape: Shape = .chat_completions,
     chat_completions: ChatCompletionsOptions = .{},
     responses: ResponsesOptions = .{},
+    anthropic: AnthropicOptions = .{},
     /// What the provider calls each level. Null for a level the model does
     /// not support.
     levels: std.EnumArray(Level, ?[]const u8) = .initFill(null),

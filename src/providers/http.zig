@@ -128,6 +128,9 @@ pub const Http = struct {
         if (comptime chains(api)) {
             chain.identify(if (request.model.url.len > 0) request.model.url else self.options.url, headers.items);
             api.writeChainedBody(self.gpa, &body.writer, request, chain) catch return error.OutOfMemory;
+            if (chain.store) for (api.chain_headers) |header| {
+                if (!self.given(header.name)) try headers.append(self.gpa, header);
+            };
         } else {
             api.writeBody(&body.writer, request) catch return error.OutOfMemory;
         }
@@ -1240,6 +1243,67 @@ fn serveKept(server: *std.Io.net.Server, responses: []const []const u8, requests
 
 fn rejection(comptime status: []const u8, comptime body: []const u8) []const u8 {
     return std.fmt.comptimePrint("HTTP/1.1 {s}\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {d}\r\n\r\n{s}", .{ status, body.len, body });
+}
+
+test "a thread that the server cannot continue is created again, with the beta header on each request" {
+    const created = stream_head ++
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\"}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"hi\"}}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+    const gone = rejection("404 Not Found", "{\"type\":\"error\",\"error\":{\"type\":\"not_found_error\",\"message\":\"gone\",\"details\":{\"error_code\":\"thread_not_found\"}}}");
+    const success = stream_head ++
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_2\"}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+    var server = try listen();
+    defer server.deinit(testing.io);
+    var requests: std.ArrayList([]u8) = .empty;
+    defer {
+        for (requests.items) |request| testing.allocator.free(request);
+        requests.deinit(testing.allocator);
+    }
+    var task = try testing.io.concurrent(serveKept, .{ &server, &.{ created, gone, success, created }, &requests });
+    defer task.cancel(testing.io) catch {};
+    var url_buffer: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/messages", .{server.socket.address.getPort()});
+    var client = try Http.init(testing.allocator, testing.io, .{ .url = url, .token = "secret" });
+    defer client.deinit();
+    var model = test_model;
+    model.shape = .anthropic_messages;
+    model.anthropic = .{ .threads = true };
+    var abort: Abort = .{};
+    var diagnostics: Diagnostics = .{};
+
+    var first: Recorder = .{ .gpa = testing.allocator };
+    defer first.deinit();
+    const prompt = [_]provider.Message{.{ .user = "hello" }};
+    try testing.expectEqual(provider.Finish.stop, try client.asProvider().stream(.{ .system = "", .messages = &prompt, .tools = &.{}, .model = &model }, first.sink(), &abort, &diagnostics));
+    var state = first.state.?;
+    state.model = "fake/model";
+
+    var second: Recorder = .{ .gpa = testing.allocator };
+    defer second.deinit();
+    const history = [_]provider.Message{ prompt[0], .{ .assistant = .{ .text = "hi", .tool_calls = &.{}, .state = state } }, .{ .user = "next" } };
+    try testing.expectEqual(provider.Finish.stop, try client.asProvider().stream(.{ .system = "", .messages = &history, .tools = &.{}, .model = &model }, second.sink(), &abort, &diagnostics));
+    try testing.expectEqualStrings("ok", second.text.items);
+
+    var plain = model;
+    plain.anthropic = .{};
+    var third: Recorder = .{ .gpa = testing.allocator };
+    defer third.deinit();
+    _ = try client.asProvider().stream(.{ .system = "", .messages = &prompt, .tools = &.{}, .model = &plain }, third.sink(), &abort, &diagnostics);
+
+    task.cancel(testing.io) catch |err| if (err != error.Canceled) return err;
+    try testing.expectEqual(4, requests.items.len);
+    for (requests.items[0..3]) |request| try testing.expect(std.mem.indexOf(u8, request, "\r\nanthropic-beta: message-threads-2026-08-12\r\n") != null);
+    try testing.expectEqual(null, std.mem.indexOf(u8, requests.items[3], "anthropic-beta"));
+    try testing.expect(std.mem.indexOf(u8, requests.items[1], "\"thread\":{\"type\":\"continue\",\"previous_message_id\":\"msg_1\"}") != null);
+    try testing.expectEqual(null, std.mem.indexOf(u8, requests.items[1], "hello"));
+    try testing.expect(std.mem.indexOf(u8, requests.items[2], "\"thread\":{\"type\":\"create\"}") != null);
+    try testing.expect(std.mem.indexOf(u8, requests.items[2], "hello") != null);
+    try testing.expectEqual(null, std.mem.indexOf(u8, requests.items[3], "\"thread\""));
 }
 
 test "a stored reply that the server refuses is sent once more as the full history, with one rate limit wait in all" {

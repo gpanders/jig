@@ -15,6 +15,9 @@ const Chain = chaining.Chain;
 /// Sent with each request besides the headers of the provider.
 pub const headers: []const std.http.Header = &.{};
 
+/// Sent with each request that may store its reply.
+pub const chain_headers: []const std.http.Header = &.{};
+
 /// The header that carries the credential by default.
 pub const credential_header = models.defaultCredentialHeader(.openai_responses);
 

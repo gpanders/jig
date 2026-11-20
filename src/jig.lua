@@ -121,12 +121,16 @@ function jig.notify(text, level) end
 ---@class jig.ResponsesOptions Options of the OpenAI Responses API.
 ---@field store? boolean Lets the server keep the reply. Default: false (thinking is sent back encrypted in each request).
 
+---@class jig.AnthropicOptions Options of the Anthropic Messages API.
+---@field threads? boolean Keeps the conversation in a message thread on the server, so that each request sends only the new messages. Default: false.
+
 ---@class jig.Model
 ---@field id? string The name the provider knows the model by. The default is the name of the model.
 ---@field url? string Where the model is asked, resolved against the url of its provider as a link is: `"/v1/messages"` keeps only its scheme, host and port, and `"v1/messages"` replaces what follows its last "/". Expanded as that url is. The query of the provider's url does not carry over. The default is the url of the provider.
 ---@field shape? jig.Shape The default is the shape of the provider.
 ---@field chat_completions? jig.ChatCompletionsOptions Wins over the options of the provider, field by field.
 ---@field responses? jig.ResponsesOptions Wins over the options of the provider, field by field.
+---@field anthropic? jig.AnthropicOptions Wins over the options of the provider, field by field.
 ---@field levels? jig.Levels
 ---@field context_window? integer In tokens.
 ---@field max_output? integer Maximum output tokens per reply. Default: 16384.
@@ -147,6 +151,7 @@ function jig.notify(text, level) end
 ---@field credential_header? jig.CredentialHeader Where the credential goes. The default is an `Authorization: Bearer` header, or the header of the shape. A header in `headers` with the same name wins.
 ---@field chat_completions? jig.ChatCompletionsOptions
 ---@field responses? jig.ResponsesOptions
+---@field anthropic? jig.AnthropicOptions
 ---@field models? table<string, jig.Model> The models by name. One here takes the place of a model of the catalog with the same name.
 ---@field catalog? jig.Catalog Where more models come from.
 

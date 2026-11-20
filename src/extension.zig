@@ -439,6 +439,7 @@ pub const Host = struct {
                 }
                 pushOptions(state, "chat_completions", entry.chat_completions);
                 pushOptions(state, "responses", entry.responses);
+                pushOptions(state, "anthropic", entry.anthropic);
                 c.lua_createtable(state, 0, @intCast(entry.headers.len));
                 for (entry.headers) |header| {
                     lua.pushString(state, header.name);
@@ -480,6 +481,7 @@ pub const Host = struct {
             if (model.shape) |shape| setString(state, "shape", @tagName(shape));
             pushOptions(state, "chat_completions", model.chat_completions);
             pushOptions(state, "responses", model.responses);
+            pushOptions(state, "anthropic", model.anthropic);
             c.lua_createtable(state, 0, 0);
             inline for (comptime std.meta.fieldNames(config.Levels)) |level| {
                 if (@field(model.levels, level)) |value| setString(state, level, value);
@@ -727,6 +729,7 @@ pub const Host = struct {
             credential_header: ?models.CredentialHeader = null,
             chat_completions: models.ChatCompletionsOptions = .{},
             responses: models.ResponsesOptions = .{},
+            anthropic: models.AnthropicOptions = .{},
             models: ?std.json.Value = null,
         };
         var providers: std.ArrayList(config.ProviderEntry) = .empty;
@@ -747,6 +750,7 @@ pub const Host = struct {
                 .credential_header = fields.credential_header,
                 .chat_completions = fields.chat_completions,
                 .responses = fields.responses,
+                .anthropic = fields.anthropic,
                 .models = readModels(state, arena, at, who),
                 .catalog = catalog,
             }) catch outOfMemory(state);
@@ -769,6 +773,7 @@ pub const Host = struct {
             shape: ?models.Shape = null,
             chat_completions: models.ChatCompletionsOptions = .{},
             responses: models.ResponsesOptions = .{},
+            anthropic: models.AnthropicOptions = .{},
             levels: config.Levels = .{},
             context_window: u32 = 0,
             max_output: u32 = (config.Model{ .name = "", .id = "" }).max_output,
@@ -792,6 +797,7 @@ pub const Host = struct {
                 .shape = fields.shape,
                 .chat_completions = fields.chat_completions,
                 .responses = fields.responses,
+                .anthropic = fields.anthropic,
                 .levels = fields.levels,
                 .context_window = fields.context_window,
                 .max_output = fields.max_output,
@@ -4488,7 +4494,7 @@ test "jig.providers starts with the providers that the core gives, and Lua adds,
                 .responses = .{ .store = true },
                 .models = &.{
                     .{ .name = "big", .id = "vendor/big", .url = "big/chat", .levels = .{ .high = "high" }, .context_window = 1_048_576, .cost = .{ .input = 0.3, .output = 1.2 }, .images = false },
-                    .{ .name = "old", .id = "vendor/old", .shape = .anthropic_messages, .responses = .{ .store = false } },
+                    .{ .name = "old", .id = "vendor/old", .shape = .anthropic_messages, .responses = .{ .store = false }, .anthropic = .{ .threads = true } },
                 },
             },
             .{ .name = "gone", .url = "https://gone.example/v1" },
@@ -4507,6 +4513,8 @@ test "jig.providers starts with the providers that the core gives, and Lua adds,
         \\assert(cloud.credential_header.name == "x-key" and cloud.credential_header.scheme == "Key")
         \\assert(cloud.responses.store == true and cloud.models.old.responses.store == false and big.responses == nil)
         \\assert(big.images == false and cloud.models.old.images == true)
+        \\assert(cloud.models.old.anthropic.threads == true and cloud.anthropic == nil)
+        \\cloud.anthropic = { threads = true }
         \\big.chat_completions = { include_usage = false }
         \\big.responses = { store = false }
         \\big.shape = "openai_responses"
@@ -4551,6 +4559,7 @@ test "jig.providers starts with the providers that the core gives, and Lua adds,
     try testing.expectEqual(models.Shape.openai_responses, cloud_big.shape);
     try testing.expectEqual(false, cloud_big.responses.store.?);
     try testing.expect(!cloud_big.images);
+    try testing.expectEqual(true, cloud_big.anthropic.threads.?);
     try testing.expectEqual(true, built.models[models.indexOf(built.models, "small").?].responses.store.?);
     try testing.expectEqual(models.Shape.chat_completions, built.models[models.indexOf(built.models, "small").?].shape);
     try testing.expectEqual(true, built.models[models.indexOf(built.models, "small").?].chat_completions.include_usage.?);

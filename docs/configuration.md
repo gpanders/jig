@@ -96,6 +96,7 @@ Only `url` is required. Define `models`, `catalog`, or both to expose models.
 | `catalog` | [Remote model list](#catalogs). |
 | `chat_completions` | `{ include_usage = true }` asks the server to send token usage in the stream. |
 | `responses` | `{ store = true }` lets the server store replies so Jig sends only subsequent messages. Default: `false`. |
+| `anthropic` | `{ threads = true }` keeps the conversation in a message thread on the server, so Jig sends only new messages. Jig starts a new thread if the system prompt, the tools, the thinking level or earlier messages change. Default: `false`. |
 
 URLs and header values expand environment variables:
 
@@ -115,7 +116,7 @@ All model fields are optional.
 | `id` | Model ID sent to the API. Default: the key in `models`. |
 | `url` | Absolute URL or path relative to the provider `url`. Default: the provider `url`. |
 | `shape` | Overrides the provider `shape` for this model. |
-| `chat_completions`, `responses` | Override the matching provider options field by field. |
+| `chat_completions`, `responses`, `anthropic` | Override the matching provider options field by field. |
 | `levels` | Maps thinking levels (`off`, `low`, `medium`, `high`, `max`) to API values. Omit unsupported levels. For `anthropic_messages`, non-`off` values set adaptive thinking effort, and `off` is not sent. |
 | `context_window` | Context window in tokens. Default: `0` (unknown). |
 | `max_output` | Output limit in tokens. Default: `16384`. |
