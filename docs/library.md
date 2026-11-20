@@ -5,7 +5,32 @@ Extensions get files, paths, commands and hashes from tables under `jig`. Each f
 ## Paths and errors
 
 - A relative path starts at the working directory of the session.
+- A function that fails returns `nil` and an error such as `"notes.txt: file not found"`. It does not raise. A wrong type of argument still raises.
 - The library runs outside the sandbox. The sandbox limits the agent, not the extensions that you chose to run.
+
+## Files
+
+```lua
+local fs = jig.fs
+local text, err = fs.read("notes.txt")       -- at most 64 MiB
+fs.write("notes.txt", "one\n")
+fs.write("notes.txt", "two\n", { append = true })
+fs.write("new.txt", "", { exclusive = true, mode = tonumber("600", 8) })
+fs.stat("notes.txt")      -- { type = "file", size = 8, mtime = 1767225600.5 }
+fs.lstat("link")          -- { type = "symlink", ... }
+fs.list("src")            -- { { name = "main.zig", type = "file" }, ... }
+fs.realpath("link")       -- the absolute path with no links
+fs.mkdir("a/b", { parents = true })
+fs.remove("a", { recursive = true })
+fs.rename("old.txt", "new.txt")
+local dir = fs.tempdir("my-")  -- such as "/tmp/my-3f2a9c0d1e4b5a6f"
+```
+
+- `stat` and `lstat` return `nil` with no error when the path does not exist. `type` is `"file"`, `"directory"`, `"symlink"` or `"other"`.
+- `list` sorts the entries by name.
+- `write` makes the file when it does not exist. `mode` applies only to a new file.
+- `remove` removes a file or an empty directory. With `recursive`, it removes a directory and all that it holds.
+- `tempdir` makes a directory that only you can read. Remove it when you are done.
 
 ## Paths
 

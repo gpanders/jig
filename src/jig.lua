@@ -533,8 +533,71 @@ function jig.json.decode(text) end
 ---@return table
 function jig.json.array(table) end
 
----Files and directories. Relative paths start at the working directory of the session.
+---Files and directories. Relative paths start at the working directory of the session. A function that fails returns `nil` and `"<path>: <reason>"`.
 jig.fs = {}
+
+---@class jig.FileInfo
+---@field type "file"|"directory"|"symlink"|"other"
+---@field size integer
+---@field mtime number When the file changed last, in seconds since 1970.
+
+---@class jig.DirEntry
+---@field name string
+---@field type "file"|"directory"|"symlink"|"other"
+
+---The contents of a file, of at most 64 MiB.
+---@param path string
+---@return string?, string?
+function jig.fs.read(path) end
+
+---Writes `text` to a file, and makes the file when it does not exist. `mode`, such as `tonumber("644", 8)`, applies when the file is new. `exclusive` fails when the file exists.
+---@param path string
+---@param text string
+---@param options? { append?: boolean, exclusive?: boolean, mode?: integer }
+---@return true?, string?
+function jig.fs.write(path, text, options) end
+
+---What a path is. Follows links. Gives nil and no error when the path does not exist.
+---@param path string
+---@return jig.FileInfo?, string?
+function jig.fs.stat(path) end
+
+---What a path is, without following a link at its end. Gives nil and no error when the path does not exist.
+---@param path string
+---@return jig.FileInfo?, string?
+function jig.fs.lstat(path) end
+
+---The entries of a directory, sorted by name.
+---@param path string
+---@return jig.DirEntry[]?, string?
+function jig.fs.list(path) end
+
+---The absolute path with no links.
+---@param path string
+---@return string?, string?
+function jig.fs.realpath(path) end
+
+---Makes a directory. With `parents`, also the directories above it, and no error when it exists.
+---@param path string
+---@param options? { parents?: boolean }
+---@return true?, string?
+function jig.fs.mkdir(path, options) end
+
+---Removes a file or an empty directory. With `recursive`, a directory and all it holds.
+---@param path string
+---@param options? { recursive?: boolean }
+---@return true?, string?
+function jig.fs.remove(path, options) end
+
+---@param from string
+---@param to string
+---@return true?, string?
+function jig.fs.rename(from, to) end
+
+---Makes a new directory in the directory for temporary files, which only you can read. Remove it when you are done.
+---@param prefix? string The start of its name. Default: `jig-`.
+---@return string?, string?
+function jig.fs.tempdir(prefix) end
 
 ---Paths as text. These functions do not touch the file system.
 jig.fs.path = {}

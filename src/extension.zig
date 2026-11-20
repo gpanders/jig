@@ -116,6 +116,8 @@ pub const Host = struct {
     cwd: []const u8 = "",
     /// The environment of the core. Null until the core sets it.
     environ: ?*const std.process.Environ.Map = null,
+    /// The most bytes that the library reads from a file or a command.
+    read_limit: usize = library.max_read,
     /// The id of the session, for the context of callbacks. Empty until the
     /// session starts, as while init.lua runs.
     session: []const u8 = "",
