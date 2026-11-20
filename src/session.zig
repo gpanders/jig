@@ -266,7 +266,7 @@ fn readLines(arena: Allocator, text: []const u8, damage: ?*Damage) ParseError!Fi
             try checkHeader(header.?);
             continue;
         }
-        const kind = (try parseLine(struct { type: []const u8 }, arena, line)).type;
+        const kind = try kindOf(arena, line);
         const tag = std.meta.stringToEnum(std.meta.Tag(Record), kind) orelse return error.Invalid;
         const node: Node = switch (tag) {
             inline else => |known| node: {
@@ -412,6 +412,18 @@ fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage) ParseError!Loa
         .leaf = file.leaf,
         .valid_len = file.valid_len,
     };
+}
+
+/// The type of a record. A record starts with its type, so most lines need
+/// no parse to find it.
+fn kindOf(arena: Allocator, line: []const u8) ParseError![]const u8 {
+    const start = "{\"type\":\"";
+    if (std.mem.startsWith(u8, line, start)) {
+        if (std.mem.indexOfAnyPos(u8, line, start.len, "\"\\")) |end| {
+            if (line[end] == '"') return line[start.len..end];
+        }
+    }
+    return (try parseLine(struct { type: []const u8 }, arena, line)).type;
 }
 
 fn parseLine(comptime T: type, arena: Allocator, line: []const u8) ParseError!T {
@@ -1104,7 +1116,7 @@ test "the conversation is the path from the last record, and the usage counts ev
         \\{"type":"selection","id":1,"parent":0,"time":2,"model":"fake","level":"off"}
         \\{"type":"usage","id":2,"parent":1,"time":2,"model":"fake","input":5,"output":1,"cache_read":0,"cache_write":0}
         \\{"type":"assistant","id":3,"parent":2,"time":3,"model":"fake","text":"left","later_field":true}
-        \\{"type":"user","id":4,"parent":0,"time":4,"text":"branch"}
+        \\{"id":4,"parent":0,"type":"user","time":4,"text":"branch"}
         \\{"type":"usage","id":5,"parent":4,"time":4,"model":"fake","input":7,"output":2,"cache_read":0,"cache_write":0}
         \\{"type":"assistant","id":6,"parent":5,"time":5,"model":"fake","text":"right"}
         \\
