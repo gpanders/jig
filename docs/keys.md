@@ -19,6 +19,13 @@ A key specification joins modifiers and one base key with `+`, such as `ctrl+shi
 
 A key can have multiple bindings. When a key is pressed, Jig runs the newest binding whose action is currently available. For example, `ctrl+c` stops an active run, clears a non-empty editor when idle, or quits when the editor is empty. Unhandled keys go to the editor.
 
+A new binding does not replace an older binding of the same key. The older binding still runs when the action of the new one is not available. For example, after `jig.bind("ctrl+l", "compact")`, `ctrl+l` compacts when idle. During a run, `compact` is not available, so `ctrl+l` opens the model picker of its default binding. To replace a binding, unbind the key first:
+
+```lua
+jig.unbind("ctrl+l")
+jig.bind("ctrl+l", "compact")
+```
+
 Function bindings always handle their key and receive `(ctx, args)`. The optional `args` table must be JSON-encodable. Jig clones it on each call.
 
 `jig.unbind(key)` removes all bindings for `key`. `jig.unbind(key, action)` removes only bindings to the named string `action`. To remove a function binding, omit `action`. A UI that attaches later does not bind the removed key, or the key to the removed action, either.
@@ -35,7 +42,7 @@ end
 
 ### UI actions
 
-Each UI has its own actions, which it runs itself. Bind one as `<ui>:<action>`, such as `tui:submit`. When a UI attaches, it names its actions and their default keys. Jig binds those keys before the bindings of `init.lua`, so a binding of `init.lua` wins. A binding to an action that the UI does not have emits a notice when the UI attaches.
+Each UI has its own actions, which it runs itself. Bind one as `<ui>:<action>`, such as `tui:submit`. When a UI attaches, it names its actions and their default keys. Jig binds those keys before the bindings of `init.lua`, so a binding of `init.lua` is tried first. A binding to an action that the UI does not have emits a notice when the UI attaches.
 
 `jig.unbind` removes a default key of a UI too, although the UI attaches after `init.lua` runs:
 
