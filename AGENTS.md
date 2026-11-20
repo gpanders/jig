@@ -49,7 +49,7 @@ Ensure docs and examples are kept up to date with source changes. Reviews should
 
 ## Lua API
 
-- Name the functions of jig's Lua API in lowercase without underscores, as Lua's own libraries do: `jig.crypto.randomuuid`, `jig.fs.isabsolute`.
+- Name the functions of jig's Lua API in lowercase without underscores, as Lua's own libraries do: `jig.crypto.randomuuid`, `jig.fs.path.isabsolute`.
 - Name events and hooks in snake_case, since they are not specific to Lua: `tool_call`, `before_request`.
 - Fields that hold data from the protocol or JSON keep their snake_case: `is_error`, `cache_read`.
 - Tool names are the user's choice.
