@@ -168,7 +168,7 @@ pub const Agent = struct {
         end,
     };
 
-    /// The options and actions of a UI after the ui_attach hooks, and the
+    /// The options of a UI after the ui_attach hooks, its actions, and the
     /// notices for it.
     const Attached = struct {
         seq: u32,
@@ -926,17 +926,16 @@ pub const Agent = struct {
         const arena = self.gpa.create(std.heap.ArenaAllocator) catch return .{ .seq = seq, .arena = null };
         arena.* = .init(self.gpa);
         var notes: Notes = .{ .arena = arena.allocator() };
-        const given: @import("registry.zig").Ui = .{ .name = name, .options_json = options, .actions = declared };
-        const changed = self.registry.uiAttach(notes.arena, given, notes.notify());
+        const changed = self.registry.uiAttach(notes.arena, .{ .name = name, .options_json = options }, notes.notify());
         const unknown = ui_options.unknown(notes.arena, options, changed.options_json) catch &.{};
         for (unknown) |path| notes.add(.err, std.fmt.allocPrint(notes.arena, "the UI {s} has no option {s}", .{ name, path }) catch continue);
-        self.noteActions(&notes, name, changed.actions);
+        self.noteActions(&notes, name, declared);
         return .{
             .seq = seq,
             .arena = arena,
             .name = notes.arena.dupe(u8, name) catch "",
             .options = notes.arena.dupe(u8, changed.options_json) catch "",
-            .actions = actions.dupeUiActions(notes.arena, changed.actions) catch &.{},
+            .actions = actions.dupeUiActions(notes.arena, declared) catch &.{},
             .notes = notes.list.items,
         };
     }
@@ -3597,27 +3596,15 @@ test "a UI that attaches gets its options after the ui_attach hooks, with a noti
     try testing.expectEqualStrings("the UI tui has no option color", next.events.items[2].notice.text);
 }
 
-fn dropSuspend(_: ?*anyopaque, arena: std.mem.Allocator, ui: *@import("registry.zig").Ui) anyerror!void {
-    const kept = try arena.alloc(actions.UiAction, ui.actions.len);
-    for (ui.actions, kept) |action, *out| {
-        out.* = if (std.mem.eql(u8, action.name, "suspend")) .{ .name = action.name } else action;
-    }
-    ui.actions = kept;
-}
-
 test "a UI that attaches binds the default keys of its actions under its name, before the bindings of Lua" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var builder: Registry.Builder = try .init(arena);
-    try builder.hook(.{ .name = "keys", .ui_attach = dropSuspend });
-    const registry = builder.registry();
-    var options = testOptions(&.{});
-    options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.initOptions(&.{}, options);
+    try harness.init(&.{});
     defer harness.deinit();
     const bindings = harness.agent.bindings;
+    _ = try bindings.unbind(keys.parse("ctrl+z") catch unreachable, null);
     try bindings.bind(keys.parse("ctrl+o") catch unreachable, .{ .name = "tui:quit" }, "");
     try bindings.bind(keys.parse("ctrl+f") catch unreachable, .{ .name = "tui:fly" }, "");
     try bindings.bind(keys.parse("ctrl+w") catch unreachable, .{ .name = "web:fly" }, "");

@@ -21,7 +21,7 @@ A key can have multiple bindings. When a key is pressed, Jig runs the newest bin
 
 Function bindings always handle their key and receive `(ctx, args)`. The optional `args` table must be JSON-encodable. Jig clones it on each call.
 
-`jig.unbind(key)` removes all bindings for `key`. `jig.unbind(key, action)` removes only bindings to the named string `action`. To remove a function binding, omit `action`.
+`jig.unbind(key)` removes all bindings for `key`. `jig.unbind(key, action)` removes only bindings to the named string `action`. To remove a function binding, omit `action`. A UI that attaches later does not bind the removed key, or the key to the removed action, either.
 
 `jig.bindings()` returns a list of `{ key, action, args? }` tables, oldest first (defaults first, newest last). The default keys of a UI are in the list once the UI attaches:
 
@@ -37,14 +37,11 @@ end
 
 Each UI has its own actions, which it runs itself. Bind one as `<ui>:<action>`, such as `tui:submit`. When a UI attaches, it names its actions and their default keys. Jig binds those keys before the bindings of `init.lua`, so a binding of `init.lua` wins. A binding to an action that the UI does not have emits a notice when the UI attaches.
 
-`init.lua` runs before a UI attaches, so `jig.unbind` cannot remove a default key of a UI. Change `ui.actions` in a `ui_attach` hook instead. Each entry is `{ name, keys }`, in the order that the UI gives:
+`jig.unbind` removes a default key of a UI too, although the UI attaches after `init.lua` runs:
 
 ```lua
-jig.on("ui_attach", function(_, ui)
-  for _, action in ipairs(ui.actions) do
-    if action.name == "suspend" then action.keys = {} end
-  end
-end)
+jig.unbind("ctrl+z")
+jig.unbind("ctrl+c", "tui:quit")
 ```
 
 The TUI has these actions, with their default keys:

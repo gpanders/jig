@@ -230,7 +230,7 @@ end)
 
 ### `ui_attach(ctx, ui)`
 
-Runs when a UI attaches with options or actions. Mutate `ui.options` and `ui.actions` in place. See [UI options](ui.md#options) and [UI actions](keys.md#ui-actions).
+Runs when a UI attaches with options. Mutate `ui.options` in place. See [UI options](ui.md#options).
 
 ### Hook errors and interrupts
 
