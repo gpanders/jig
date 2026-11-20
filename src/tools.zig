@@ -10,6 +10,7 @@ pub const edit = @import("tools/edit.zig");
 pub const bash = @import("tools/bash.zig");
 pub const job = @import("tools/job.zig");
 pub const schema = @import("tools/schema.zig");
+pub const diff = @import("tools/diff.zig");
 pub const content = @import("ui/content.zig");
 const Registry = @import("registry.zig").Registry;
 const sandbox = @import("sandbox.zig");
