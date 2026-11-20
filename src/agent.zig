@@ -69,6 +69,7 @@ pub const Agent = struct {
     session_file: ?*const sessions.Journal,
     /// Where the files of subagents go. Null when the session is not recorded.
     session_dir: ?std.Io.Dir,
+    spill: ?tools.Context.Spill,
     restart: ?Restart,
     /// The conversation with the user. Only the runner uses it after the start.
     conversation: Run,
@@ -317,6 +318,9 @@ pub const Agent = struct {
         /// The directory of the session files. The files of subagents go
         /// below it. Must outlive the agent.
         session_dir: ?std.Io.Dir = null,
+        /// Where the calls of the session and of its subagents keep long
+        /// output. Must outlive the agent.
+        spill: ?tools.Context.Spill = null,
         /// An earlier conversation to go on with. `init` takes ownership of
         /// the slice and its messages; the agent's allocator must own them.
         history: []Message = &.{},
@@ -452,6 +456,7 @@ pub const Agent = struct {
             .session_id = options.session_id,
             .session_file = options.journal,
             .session_dir = options.session_dir,
+            .spill = options.spill,
             .restart = options.restart,
             .conversation = .{
                 .agent = self,
@@ -1536,7 +1541,7 @@ const Run = struct {
 
     fn context(self: *Run, call_id: []const u8, queue: ?*tools.Actions) tools.Context {
         const agent = self.agent;
-        return .{ .io = agent.io, .environ = agent.environ, .abort = &agent.abort, .notify = agent.notifier(), .activity = if (self.parent == null) agent.activitySetter() else null, .sandbox = agent.sandbox, .actions = queue, .jobs = agent.jobs, .call_id = call_id, .hidden = self.hides(call_id), .tools = .{ .registry = agent.registry, .ctx = self, .allows = allows }, .known = &self.known, .output = if (self.hides(call_id)) null else agent.outputSender() };
+        return .{ .io = agent.io, .environ = agent.environ, .abort = &agent.abort, .notify = agent.notifier(), .activity = if (self.parent == null) agent.activitySetter() else null, .sandbox = agent.sandbox, .actions = queue, .jobs = agent.jobs, .call_id = call_id, .hidden = self.hides(call_id), .tools = .{ .registry = agent.registry, .ctx = self, .allows = allows }, .known = &self.known, .output = if (self.hides(call_id)) null else agent.outputSender(), .spill = agent.spill };
     }
 
     fn allows(ctx: ?*const anyopaque, name: []const u8) bool {
@@ -4128,6 +4133,42 @@ test "the calls of a subagent that a call shown as nothing starts show nothing e
     const back = harness.request(3).messages;
     try testing.expectEqualStrings("x is here", back[back.len - 1].tool_result.text);
     try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .text_delta, .agent_end }, try harness.log.tags(arena));
+}
+
+fn whereTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
+    return tools.plainResult(arena, if (ctx.spill) |spill| spill.path else "none", false);
+}
+
+test "the calls of the session and of its subagents keep long output in the directory of the session" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]?tools.Context.Spill{ .{ .dir = tmp.dir, .sub_path = "id/output", .path = "/s/id/output" }, null }) |spill| {
+        var kinds: subagents.Agents = .{};
+        var builder: Registry.Builder = try .init(arena);
+        try builder.register(.{ .name = "where", .description = "", .parameters_json = "{}", .execute = whereTool });
+        try builder.register(kinds.tool());
+        const registry = builder.registry();
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        options.spill = spill;
+        var harness: Harness = undefined;
+        try harness.initOptions(&.{
+            .{ .calls = &.{ toolCall("call-1", "where", "{}"), toolCall("call-2", "agent", "{\"description\":\"look\",\"prompt\":\"where\"}") }, .finish = .tool_calls },
+            .{ .calls = &.{toolCall("sub-1", "where", "{}")}, .finish = .tool_calls },
+            .{ .text = &.{"found"} },
+            .{ .text = &.{"done"} },
+        }, options);
+        defer harness.deinit();
+        kinds.spawner = harness.agent.spawner();
+        try harness.run("go");
+
+        const expected = if (spill) |given| given.path else "none";
+        try testing.expectEqualStrings(expected, harness.request(2).messages[2].tool_result.text);
+        try testing.expectEqualStrings(expected, harness.request(3).messages[2].tool_result.text);
+    }
 }
 
 /// A restart hook that records the call and fails.

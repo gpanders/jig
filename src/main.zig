@@ -604,6 +604,8 @@ pub fn main(init: std.process.Init) !void {
     }
     defer if (flags.session != .none) journal.close();
     if (host) |lua_host| lua_host.session = session_id;
+    const spill = if (session_dir) |dir| spillFor(arena, io, dir, session_id) catch |err|
+        fail("cannot find the directory for sessions: {t}", .{err}) else null;
 
     // A flag wins over the session, and the session wins over the default.
     var name: []const u8 = loaded.model;
@@ -725,8 +727,17 @@ pub fn main(init: std.process.Init) !void {
         .compaction = settings.compaction,
         .servers = servers,
         .session_dir = session_dir,
+        .spill = spill,
         .agents = &agent_kinds,
     });
+}
+
+/// Where the calls of session `id` in `dir` keep long output.
+fn spillFor(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, id: []const u8) !tools.Context.Spill {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const sub_path = try std.fs.path.join(arena, &.{ id, "output" });
+    const path = try std.fs.path.join(arena, &.{ buffer[0..try dir.realPath(io, &buffer)], sub_path });
+    return .{ .dir = dir, .sub_path = sub_path, .path = path };
 }
 
 /// `definitions` with the system prompt of each: `parts` with the prompt of
@@ -1107,6 +1118,8 @@ const Core = struct {
     servers: ?*mcp.Servers = null,
     /// The directory of the session files. Null when the session is not recorded.
     session_dir: ?std.Io.Dir = null,
+    /// Where calls keep long output. Null when the session is not recorded.
+    spill: ?tools.Context.Spill = null,
     /// What the `agent` tool starts, once the core runs.
     agents: ?*subagents.Agents = null,
 };
@@ -1133,6 +1146,7 @@ fn runCore(init: std.process.Init, options: Core) !void {
         .session_id = options.session_id,
         .journal = options.journal,
         .session_dir = options.session_dir,
+        .spill = options.spill,
         .history = options.history,
         .used = options.used,
         .last_request = options.last_request,
