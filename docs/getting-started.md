@@ -82,7 +82,7 @@ Press `alt+up` to move queued prompts back into the editor while the run continu
 ## Transcript interactions
 
 - Click the first row of a tool call or thinking block to expand or collapse it. The pointer changes to a hand over that row. By default, consecutive tool calls in one reply share a single row, such as `read ×2 · bash`. Click the row to expand its calls.
-- An expanded tool call shows at most 20 rows of its body, which the TUI option `open_call_rows` sets. A taller body shows in a box, and the right side of the box marks the rows it shows. Scroll the body with the mouse wheel over it. At its top or its end, the wheel scrolls the transcript. Click `↕` on the row of the call to show all of its body, and click it again to show the limit.
+- An expanded tool call shows at most 20 rows of its body, which the TUI option `open_call_rows` sets. A taller body shows in a box, and a bar inside its right side marks the rows it shows. Scroll the body with the mouse wheel over it. At its top or its end, the wheel scrolls the transcript. Click `↕` on the row of the call to show all of its body, and click it again to show the limit.
 - Hold `ctrl` or `alt` and click anywhere on a tool call or thinking block to expand or collapse it. Keep holding and drag to give every block the drag moves over the same state.
 - Drag across the transcript to select text and copy it on release. Copied text omits gutter marks and joins wrapped lines. Scroll with the mouse wheel while dragging to select across screens.
 - Double-click to copy a word. Triple-click to copy a paragraph, code block, or table cell.

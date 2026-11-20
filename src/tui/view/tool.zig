@@ -224,8 +224,8 @@ const Toggle = struct {
 };
 
 /// The open body behind a gutter. A body taller than `rows` shows that
-/// many rows of it from `scroll`, in a box whose right side marks where
-/// they are, unless it shows all of it.
+/// many rows of it from `scroll`, in a box that marks where they are
+/// inside its right side, unless it shows all of it.
 const Region = struct {
     body: Body,
     rows: u16,
@@ -318,7 +318,7 @@ const Region = struct {
         const box = try border.draw(ctx);
         const thumb = thumbOf(visible, height, scroll);
         for (thumb.top..thumb.top + thumb.len) |row| {
-            box.writeCell(width - 1, @intCast(row + 1), .{
+            box.writeCell(width - 2, @intCast(row + 1), .{
                 .char = .{ .grapheme = "\u{2590}", .width = 1 },
                 .style = self.theme.scrollbar,
             });
@@ -327,8 +327,8 @@ const Region = struct {
         return .{ .size = box.size, .widget = self.widget(), .buffer = &.{}, .children = children };
     }
 
-    /// The rows of the side of the box that mark the `visible` rows from
-    /// `scroll` of `height` rows.
+    /// The rows of the box that mark the `visible` rows from `scroll` of
+    /// `height` rows.
     fn thumbOf(visible: u16, height: u16, scroll: u16) struct { top: u16, len: u16 } {
         const len: u16 = @intCast(@max(1, std.math.divCeil(u32, @as(u32, visible) * visible, height) catch unreachable));
         const max: u32 = height - visible;
@@ -752,10 +752,10 @@ test "an open call taller than its limit shows the rows from its offset in a box
 
     var long = try TestTool.init(arena, .ok, "seq 10", &.{}, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10", true);
     long.rows = 4;
-    const cases = [_]struct { u32, u8, []const u8 }{
-        .{ 0, 1, "\u{2590}\u{2590}\u{2502}\u{2502}" },
-        .{ 3, 4, "\u{2502}\u{2590}\u{2590}\u{2502}" },
-        .{ 100, 7, "\u{2502}\u{2502}\u{2590}\u{2590}" },
+    const cases = [_]struct { u32, u8, [4]bool }{
+        .{ 0, 1, .{ true, true, false, false } },
+        .{ 3, 4, .{ false, true, true, false } },
+        .{ 100, 7, .{ false, false, true, true } },
     };
     for (cases) |case| {
         long.tool.scroll = case[0];
@@ -763,12 +763,13 @@ test "an open call taller than its limit shows the rows from its offset in a box
         try testing.expectEqual(@as(u16, 7), surface.size.height);
         try testing.expectEqualStrings("\u{2713} bash  seq 10 \u{25be} \u{2195}", try rowText(arena, surface, 0));
         try testing.expect(cellAt(surface, 17, 0).?.style.dim);
-        const thumb: u16 = @intCast(std.mem.indexOf(u8, case[2], "\u{2590}").? / 3);
-        try testing.expectEqual(default_theme.scrollbar.fg, cellAt(surface, 19, 2 + thumb).?.style.fg);
+        const thumb: u16 = @intCast(std.mem.indexOfScalar(bool, &case[2], true).?);
+        try testing.expectEqual(default_theme.scrollbar.fg, cellAt(surface, 18, 2 + thumb).?.style.fg);
         try testing.expectEqualStrings("  \u{256d}────────────────\u{256e}", try rowText(arena, surface, 1));
-        var marks = std.mem.window(u8, case[2], 3, 3);
-        for (0..4) |row| {
-            const expected = try std.fmt.allocPrint(arena, "  \u{2502} {d: <15}{s}", .{ case[1] + row, marks.next().? });
+        // The marks are inside the box, against its right side.
+        for (case[2], 0..) |marked, row| {
+            const mark_text = if (marked) "\u{2590}" else " ";
+            const expected = try std.fmt.allocPrint(arena, "  \u{2502} {d: <14}{s}\u{2502}", .{ case[1] + row, mark_text });
             try testing.expectEqualStrings(expected, try rowText(arena, surface, @intCast(row + 2)));
         }
         try testing.expectEqualStrings("  \u{2570}────────────────\u{256f}", try rowText(arena, surface, 6));
