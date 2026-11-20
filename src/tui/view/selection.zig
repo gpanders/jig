@@ -4,6 +4,7 @@
 //! is drawn outside any region (marks, gutters, borders) is never copied.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const vaxis = @import("vaxis");
 
 const vxfw = vaxis.vxfw;
@@ -96,6 +97,11 @@ pub const Placed = struct {
         return @min(self.bottom(), self.shown.bottom);
     }
 
+    /// Whether `a` shows from an earlier row than `b`, or left of it in that row.
+    fn before(_: void, a: Placed, b: Placed) bool {
+        return a.first() < b.first() or (a.first() == b.first() and a.col < b.col);
+    }
+
     fn contains(self: Placed, point: Point) bool {
         return point.row >= self.first() and point.row <= self.final() and
             point.col >= self.col and point.col < self.col + @as(i32, self.surface.size.width);
@@ -184,11 +190,13 @@ pub const Frame = struct {
     pub fn init(arena: Allocator, surfaces: []const Placed) Allocator.Error!Frame {
         var regions: std.ArrayList(Placed) = .empty;
         for (surfaces) |placed| try collect(arena, placed, &regions);
-        std.mem.sort(Placed, regions.items, {}, struct {
-            fn lessThan(_: void, a: Placed, b: Placed) bool {
-                return a.row < b.row or (a.row == b.row and a.col < b.col);
-            }
-        }.lessThan);
+        // Layouts give their regions in the order of the rows they show from,
+        // so the sort only checks it. A layout that broke the order would make
+        // the sort quadratic, so a debug build stops at once.
+        if (builtin.mode == .debug and !std.sort.isSorted(Placed, regions.items, {}, Placed.before)) {
+            std.debug.panic("the text regions of a frame are out of order", .{});
+        }
+        std.sort.insertion(Placed, regions.items, {}, Placed.before);
         return .{ .regions = regions.items };
     }
 

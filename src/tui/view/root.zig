@@ -1336,6 +1336,47 @@ test "a drag over the transcript selects its text in reverse and copies it on re
     try testing.expectEqual(@as(usize, 0), ctx.cmds.items.len);
 }
 
+test "the text regions of a drawn transcript come in the order of their rows" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var draw_state: Draw = undefined;
+    try draw_state.init(40, 60);
+    defer draw_state.deinit();
+    var look = draw_state.view.look;
+    look.open_call_rows = 3;
+    draw_state.view.setLook(look);
+    draw_state.assistant(
+        \\| name | value |
+        \\|---|---|
+        \\| a long cell that wraps over more than one row | b |
+        \\
+        \\```zig
+        \\const x = 1;
+        \\```
+        \\
+        \\- one
+        \\- two
+        \\
+        \\> a quote
+    );
+    draw_state.tool("bash", "seq 9", .ok, "", "1\n2\n3\n4\n5\n6\n7\n8\n9", true);
+    draw_state.transcript.items.items[1].tool.scroll = 5;
+    draw_state.assistant("after");
+    try draw_state.redraw();
+
+    // Frame.init stops a debug build when the regions come out of order.
+    const frame = try selections.Frame.init(arena, &.{.{ .surface = draw_state.view.last.? }});
+    try testing.expect(frame.regions.len > 8);
+    var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .phase = .capturing, .cmds = .empty };
+    defer ctx.cmds.deinit(testing.allocator);
+    const root = draw_state.view.widget();
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 2, .button = .left, .mods = .{}, .type = .press } });
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 30, .col = 9, .button = .left, .mods = .{}, .type = .drag } });
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 30, .col = 9, .button = .left, .mods = .{}, .type = .release } });
+    try testing.expect(std.mem.indexOf(u8, ctx.cmds.items[0].copy_to_clipboard, "after") != null);
+}
+
 test "a selection in a scrolled tool call stays with its text while the call scrolls" {
     var draw_state: Draw = undefined;
     try draw_state.init(14, 30);
