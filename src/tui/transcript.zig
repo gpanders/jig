@@ -239,6 +239,10 @@ pub const Transcript = struct {
             self.markGroups(out, true);
             self.markGroups(out, false);
         }
+        const nested = for (items) |item| switch (item) {
+            .tool => |tool| if (tool.parent != null) break true,
+            else => {},
+        } else false;
         var seen: std.StringHashMapUnmanaged(usize) = .empty;
         for (items, out, 0..) |*item, *place, index| {
             const tool = switch (item.*) {
@@ -257,7 +261,9 @@ pub const Transcript = struct {
                     place.hidden = true;
                 }
             }
-            try seen.put(arena, tool.id, index);
+            if (nested) {
+                try seen.put(arena, tool.id, index);
+            }
         }
         return out;
     }
