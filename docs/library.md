@@ -73,3 +73,11 @@ jig.process.run("make", { env = { CC = "clang", CFLAGS = false }, timeout = 120 
 - The command runs in a process group of its own. At the timeout, 30 seconds unless you give one, jig ends the group, and `run` returns `nil` and an error.
 - `run` also fails when the command cannot start or when its output passes 64 MiB.
 - Hooks, widgets and tools wait while a command runs, so keep commands short.
+
+## Hashes and random values
+
+```lua
+jig.crypto.sha256("abc")     -- "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+jig.crypto.randomuuid()      -- such as "3b241101-e2bb-4255-8caf-4136c566a962"
+jig.crypto.randombytes(16)   -- 16 random bytes, at most 1 MiB
+```

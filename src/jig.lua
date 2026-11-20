@@ -607,6 +607,23 @@ function jig.fs.tempdir(prefix) end
 ---Paths as text. These functions do not touch the file system.
 jig.fs.path = {}
 
+---Hashes and random values.
+jig.crypto = {}
+
+---A random version 4 UUID in lower case.
+---@return string
+function jig.crypto.randomuuid() end
+
+---`count` random bytes, at most 1 MiB.
+---@param count integer
+---@return string
+function jig.crypto.randombytes(count) end
+
+---The SHA-256 hash of `text`, as 64 hex digits in lower case.
+---@param text string
+---@return string
+function jig.crypto.sha256(text) end
+
 ---Commands.
 jig.process = {}
 

@@ -34,6 +34,16 @@ pub const process_functions = .{
     .{ "run", processRun },
 };
 
+/// The functions of the `jig.crypto` table.
+pub const crypto_functions = .{
+    .{ "randomuuid", cryptoRandomUuid },
+    .{ "randombytes", cryptoRandomBytes },
+    .{ "sha256", cryptoSha256 },
+};
+
+/// The most bytes that `jig.crypto.randombytes` gives.
+const max_random = 1024 * 1024;
+
 /// Seconds that `jig.process.run` waits for a command when it is given no timeout.
 const default_timeout = 30;
 
@@ -566,6 +576,41 @@ fn processRun(state_or_null: ?State) callconv(.c) c_int {
     return 1;
 }
 
+fn randomFill(state: State, buffer: []u8) void {
+    Host.of(state).io.randomSecure(buffer) catch |err| lua.raise(state, "no random bytes: {t}", .{err});
+}
+
+fn cryptoRandomUuid(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    var bytes: [16]u8 = undefined;
+    randomFill(state, &bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = std.fmt.bytesToHex(bytes, .lower);
+    var text: [36]u8 = undefined;
+    _ = std.fmt.bufPrint(&text, "{s}-{s}-{s}-{s}-{s}", .{ hex[0..8], hex[8..12], hex[12..16], hex[16..20], hex[20..32] }) catch unreachable;
+    lua.pushString(state, &text);
+    return 1;
+}
+
+fn cryptoRandomBytes(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const count = c.luaL_checkinteger(state, 1);
+    if (count < 0 or count > max_random) _ = c.luaL_argerror(state, 1, "must be from 0 to 1 MiB");
+    const bytes = Host.of(state).scratch.allocator().alloc(u8, @intCast(count)) catch outOfMemory(state);
+    randomFill(state, bytes);
+    lua.pushString(state, bytes);
+    return 1;
+}
+
+fn cryptoSha256(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(checkString(state, 1), &digest, .{});
+    lua.pushString(state, &std.fmt.bytesToHex(digest, .lower));
+    return 1;
+}
+
 fn pathJoin(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const arena = Host.of(state).scratch.allocator();
@@ -816,4 +861,19 @@ test "run runs a command with input, a directory and an environment, and kills i
         \\assert(jig.process.run(gone).code == 0)
     );
     try testing.expect(start.untilNow(testing.io, .awake).nanoseconds < 5 * std.time.ns_per_s);
+}
+
+test "crypto hashes text and makes random ids and bytes" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.loadClean(
+        \\local crypto = jig.crypto
+        \\assert(crypto.sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        \\local id = crypto.randomuuid()
+        \\assert(id:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-4%x%x%x%-[89ab]%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$"), id)
+        \\assert(id ~= crypto.randomuuid() and id == id:lower())
+        \\assert(#crypto.randombytes(16) == 16 and crypto.randombytes(16) ~= crypto.randombytes(16))
+        \\assert(not pcall(crypto.randombytes, 1024 * 1024 + 1))
+    );
 }
