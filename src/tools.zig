@@ -800,7 +800,7 @@ test "a read of a SKILL.md shows as skill and the name of its directory" {
     try testing.expectEqualStrings("README.md", try content.plain(arena, file.summary));
 }
 
-test "a bash call shows the command, and ignores a description" {
+test "a bash call shows the command, and the command in bold after a $ once open" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -808,7 +808,11 @@ test "a bash call shows the command, and ignores a description" {
     for ([_][]const u8{ "{\"command\":\"ls\",\"cwd\":\"sub\"}", "{\"command\":\"ls\",\"cwd\":\"sub\",\"description\":\"List files\"}" }) |args| {
         const call = (try Registry.builtin.renderCall(arena, .{ .cwd = "/work" }, "bash", args)).?;
         try testing.expectEqualStrings("ls  in sub", try content.plain(arena, call.summary));
-        try testing.expectEqual(0, call.expanded.len);
+        try testing.expectEqualStrings("$ ls  in sub", try content.plain(arena, call.expanded));
+        try testing.expect(!call.expanded[0].style.bold);
+        try testing.expectEqualStrings("ls", call.expanded[1].text);
+        try testing.expect(call.expanded[1].style.bold);
+        try testing.expectEqual(content.Role.muted, call.expanded[2].style.role);
     }
 }
 

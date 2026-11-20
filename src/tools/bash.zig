@@ -962,6 +962,7 @@ test "a timeout or an interrupt stops the command, its children and a held outpu
 }
 
 /// The command, with the directory when it is not the one of the session.
+/// Open, the command shows in bold after a `$`.
 pub fn renderCall(
     arena: std.mem.Allocator,
     ctx: tools.RenderContext,
@@ -985,7 +986,11 @@ pub fn renderCall(
     if (args.background != null and args.background.?.value) {
         try spans.append(arena, .{ .text = "  in the background", .style = .{ .role = .muted } });
     }
-    return .{ .summary = spans.items };
+    const open = try arena.alloc(tools.content.Span, spans.items.len + 1);
+    open[0] = .{ .text = "$ " };
+    @memcpy(open[1..], spans.items);
+    open[1].style.bold = true;
+    return .{ .summary = spans.items, .expanded = open };
 }
 
 /// The time it took, the exit status when it is not 0, or why the command
