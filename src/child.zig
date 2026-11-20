@@ -61,6 +61,9 @@ pub const Child = struct {
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .pipe,
+            // A UI that reads the terminal from the background, as a suspended
+            // one does, stops its whole process group.
+            .pgid = 0,
         });
         // The child keeps the pipes, so that `wait` does not close a pipe
         // that a task reads.
@@ -452,6 +455,20 @@ test "the built jig with --embed is a core that answers a prompt and ends with i
     child.stop();
     try testing.expectEqualStrings("", try ending.wait());
 }
+
+test "a core runs in a process group of its own" {
+    var messages: Messages = .{};
+    defer messages.deinit();
+    var ending: Ending = .{};
+    defer ending.deinit();
+
+    const child = try Child.start(testing.allocator, testing.io, &.{ "/bin/sh", "-c", "read line" }, .inherit, null, messages.sink(), ending.sink());
+    defer child.stop();
+    const pid = child.process.id.?;
+    try testing.expectEqual(pid, getpgid(pid));
+}
+
+extern "c" fn getpgid(pid: std.c.pid_t) std.c.pid_t;
 
 test "a core that cannot start reports why" {
     var tmp = testing.tmpDir(.{});
