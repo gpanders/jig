@@ -4,6 +4,7 @@
   profile.py spans TRACE              each signpost span: count, total, p50, p95, max
   profile.py samples TRACE [N]        the N functions with the most samples
   profile.py callers TRACE NAME...    who calls each function whose name holds NAME
+  profile.py children TRACE NAME      what each function whose name holds NAME spends its samples in
 """
 import collections, subprocess, sys, xml.etree.ElementTree as ET
 
@@ -94,6 +95,19 @@ def callers(trace, names):
             print(f"{n:6d}  {chain[:160]}")
 
 
+def children(trace, wanted):
+    found, total = collections.Counter(), 0
+    for frames in stacks(trace):
+        for at in range(len(frames) - 1, -1, -1):
+            if wanted in frames[at]:
+                total += 1
+                found[frames[at - 1] if at > 0 else "(itself)"] += 1
+                break
+    print(f"== {wanted}: {total} samples")
+    for name, n in found.most_common(15):
+        print(f"{n:6d}  {name[:140]}")
+
+
 if __name__ == "__main__":
     if len(sys.argv) < 3:
         sys.exit(__doc__)
@@ -104,5 +118,7 @@ if __name__ == "__main__":
         samples(trace, int(sys.argv[3]) if len(sys.argv) > 3 else 25)
     elif command == "callers":
         callers(trace, sys.argv[3:])
+    elif command == "children":
+        children(trace, sys.argv[3])
     else:
         sys.exit(__doc__)
