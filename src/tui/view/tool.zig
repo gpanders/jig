@@ -57,7 +57,7 @@ pub fn widget(
             .body = .{ .tool = tool, .theme = theme },
             .rows = @min(options.rows, std.math.maxInt(u16) / Region.columns),
             .scroll = tool.scroll,
-            .full = tool.full,
+            .full = tool.full or options.whole,
             .scope = options.scope,
             .place = options.place,
             .theme = theme,
@@ -96,7 +96,24 @@ pub const Options = struct {
     scope: ?Memo.Scope = null,
     /// Where the call is, for the wheel to scroll its body.
     place: ?Place = null,
+    /// Shows all of the body, as wide as it is in a box.
+    whole: bool = false,
 };
+
+/// The rows of a body in a box: the first that shows, and how many show.
+pub const Scrolled = struct {
+    scroll: u32,
+    rows: u16,
+};
+
+/// How the body of `surface` scrolls, when `surface` is a body in a box.
+/// The box has a row above the body and a row below it.
+pub fn scrolledOf(surface: vxfw.Surface) ?Scrolled {
+    if (surface.widget.drawFn != Region.typeErasedDrawFn) return null;
+    const region: *const Region = @ptrCast(@alignCast(surface.widget.userdata));
+    if (region.max == 0) return null;
+    return .{ .scroll = @min(region.scroll, region.max), .rows = region.rows };
+}
 
 /// A call in the transcript.
 pub const Place = struct {
@@ -284,7 +301,8 @@ const Region = struct {
         if (self.full or !self.taller) {
             const drawn = try ctx.arena.create(Drawn);
             drawn.* = .{ .surface = body };
-            const gutter: Prefixed = .{ .prefix = "│ ", .style = self.theme.decoration, .child = drawn.widget() };
+            const gutter = try ctx.arena.create(Prefixed);
+            gutter.* = .{ .prefix = "│ ", .style = self.theme.decoration, .child = drawn.widget() };
             return gutter.draw(ctx);
         }
         const visible = self.rows;

@@ -32,6 +32,8 @@ pub const Builder = struct {
     look: *const Look = &Look.default,
     /// Where each item shows. An item past the end has the default place.
     places: []const transcripts.Place = &.{},
+    /// Whether each open call shows all of its body.
+    whole: bool = false,
 
     pub fn source(self: *const Builder) vxfw.ScrollView.Source {
         return .{ .builder = .{ .userdata = self, .buildFn = build } };
@@ -57,6 +59,7 @@ pub const Builder = struct {
             .memo = self.memo,
             .now_ms = self.now_ms,
             .look = self.look,
+            .whole = self.whole,
         };
         return item.widget();
     }
@@ -221,6 +224,8 @@ const Item = struct {
     /// The time of the frame, in Unix milliseconds.
     now_ms: i64 = 0,
     look: *const Look = &Look.default,
+    /// Whether an open call shows all of its body.
+    whole: bool = false,
 
     fn item(self: *const Item) transcripts.Transcript.Item {
         return self.transcript.items.items[self.index];
@@ -348,6 +353,7 @@ const Item = struct {
             self.now_ms,
             self.look,
             self.depth,
+            self.whole,
         ) orelse return vxfw.Surface.empty(self.widget());
         const surface = try content.draw(ctx.withConstraints(
             .{ .width = width, .height = 0 },
@@ -375,6 +381,7 @@ fn contentWidget(
     now_ms: i64,
     look: *const Look,
     depth: u8,
+    whole: bool,
 ) std.mem.Allocator.Error!?vxfw.Widget {
     switch (place.transcript.items.items[place.index]) {
         .user => |text| return try gutters.gutter(
@@ -407,7 +414,7 @@ fn contentWidget(
             );
         },
         .tool => |*tool| {
-            return try nest(arena, try gutters.gutter(arena, view_tool.mark(tool, look), try view_tool.widget(arena, tool, theme, now_ms, .{ .rows = look.open_call_rows, .scope = scope, .place = place })), depth);
+            return try nest(arena, try gutters.gutter(arena, view_tool.mark(tool, look), try view_tool.widget(arena, tool, theme, now_ms, .{ .rows = look.open_call_rows, .scope = scope, .place = place, .whole = whole })), depth);
         },
         .event => |event| {
             const segments = try arena.dupe(vaxis.Segment, &.{
