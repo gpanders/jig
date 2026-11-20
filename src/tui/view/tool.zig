@@ -121,9 +121,13 @@ pub const Place = struct {
     index: usize,
 };
 
-/// Whether `widget` is the open body of a call, which the wheel scrolls.
-pub fn scrolls(widget_in: vxfw.Widget) bool {
-    return widget_in.drawFn == Region.typeErasedDrawFn;
+/// The index of the call when `widget` is its open body, which the wheel
+/// scrolls.
+pub fn callOf(widget_in: vxfw.Widget) ?usize {
+    if (widget_in.drawFn != Region.typeErasedDrawFn) return null;
+    const region: *const Region = @ptrCast(@alignCast(widget_in.userdata));
+    const place = region.place orelse return null;
+    return place.index;
 }
 
 /// The rows that the wheel moves.

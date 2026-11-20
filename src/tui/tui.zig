@@ -239,6 +239,8 @@ pub const Tui = struct {
     mouse_shape: vaxis.Mouse.Shape = .default,
     /// The shape that the widgets under the pointer ask for while an event routes.
     next_shape: vaxis.Mouse.Shape = .default,
+    /// What a turn of the wheel scrolls, until its events stop for a moment.
+    wheel: ?Wheel = null,
     /// True when an event changed what the next frame shows.
     dirty: bool = true,
     /// True between the start and the end of a replay, which draws no frames.
@@ -586,13 +588,17 @@ pub const Tui = struct {
                 // TODO: make scroll size/rate configurable
                 // An overlay has no use for the wheel, and the transcript is hidden under it.
                 .wheel_up, .wheel_down => |button| if (self.overlays.isEmpty()) {
-                    if (!try self.wheelCall(mouse)) {
-                        if (button == .wheel_up) {
-                            self.view.scrollUp(3);
-                        } else {
-                            self.view.scrollDown(3);
-                        }
+                    const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
+                    const going = if (self.wheel) |wheel| now - wheel.at_ms <= Wheel.gap_ms else false;
+                    const call = if (going) self.wheel.?.call else try self.wheelCall(mouse, null);
+                    if (call) |index| {
+                        if (going) _ = try self.wheelCall(mouse, index);
+                    } else if (button == .wheel_up) {
+                        self.view.scrollUp(3);
+                    } else {
+                        self.view.scrollDown(3);
                     }
+                    self.wheel = .{ .call = call, .at_ms = now };
                     self.dirty = true;
                 },
                 else => try self.route(mouse),
@@ -1097,21 +1103,34 @@ pub const Tui = struct {
         try self.runCommands();
     }
 
-    /// Gives the wheel to the open call under the pointer, and tells
-    /// whether the call scrolled.
-    fn wheelCall(self: *Tui, mouse: vaxis.Mouse) !bool {
-        if (mouse.row < 0 or mouse.col < 0) return false;
+    /// Gives the wheel to the open call under the pointer, when it is the
+    /// call at `only` or `only` is null. Returns the index of the call
+    /// when it scrolled.
+    fn wheelCall(self: *Tui, mouse: vaxis.Mouse, only: ?usize) !?usize {
+        if (mouse.row < 0 or mouse.col < 0) return null;
         var hits: std.ArrayList(vxfw.HitResult) = .empty;
         defer hits.deinit(self.gpa);
         try self.view.hitTest(self.gpa, .{ .row = @intCast(mouse.row), .col = @intCast(mouse.col) }, &hits);
         for (hits.items) |hit| {
-            if (!view_tool.scrolls(hit.widget)) continue;
+            const index = view_tool.callOf(hit.widget) orelse continue;
+            if (only != null and only != index) return null;
             self.ctx.consume_event = false;
             try hit.widget.handleEvent(&self.ctx, .{ .mouse = localTo(mouse, hit) });
-            return self.ctx.consume_event;
+            return if (self.ctx.consume_event) index else null;
         }
-        return false;
+        return null;
     }
+
+    /// What a turn of the wheel scrolls: an open call, or the transcript
+    /// when `call` is null.
+    const Wheel = struct {
+        call: ?usize,
+        /// When the last event of the turn came.
+        at_ms: i64,
+
+        /// The pause that ends a turn.
+        const gap_ms = 300;
+    };
 
     fn localTo(mouse: vaxis.Mouse, hit: vxfw.HitResult) vaxis.Mouse {
         var local = mouse;
@@ -2996,7 +3015,7 @@ test "the wheel scrolls the transcript" {
     try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "  9 "));
 }
 
-test "the wheel scrolls an open call under the pointer while it can move, and the transcript otherwise" {
+test "a turn of the wheel scrolls what it started on: an open call that can move, or else the transcript" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -3022,19 +3041,33 @@ test "the wheel scrolls an open call under the pointer while it can move, and th
     try tui.draw(screen.win);
     try testing.expect(std.mem.startsWith(u8, try screen.row(4, arena), "  \u{2502} 1 "));
 
-    const steps = [_]struct { vaxis.Mouse.Button, []const u8, []const u8 }{
-        .{ .wheel_down, "  15 ", "  \u{2502} 4 " },
-        .{ .wheel_down, "  15 ", "  \u{2502} 7 " },
-        .{ .wheel_down, "  15 ", "  \u{2502} 7 " },
-        .{ .wheel_up, "  15 ", "  \u{2502} 4 " },
-        .{ .wheel_up, "  15 ", "  \u{2502} 1 " },
-        .{ .wheel_up, "  12 ", "" },
+    // Each turn of the wheel is a list of steps that come close together.
+    const turns = [_][]const struct { vaxis.Mouse.Button, []const u8, []const u8 }{
+        &.{
+            .{ .wheel_down, "  15 ", "  \u{2502} 4 " },
+            .{ .wheel_down, "  15 ", "  \u{2502} 7 " },
+            .{ .wheel_down, "  15 ", "  \u{2502} 7 " },
+        },
+        // The call reaches its top, and the transcript does not move.
+        &.{
+            .{ .wheel_up, "  15 ", "  \u{2502} 4 " },
+            .{ .wheel_up, "  15 ", "  \u{2502} 1 " },
+            .{ .wheel_up, "  15 ", "  \u{2502} 1 " },
+        },
+        // From its top, the transcript moves for the rest of the turn.
+        &.{
+            .{ .wheel_up, "  12 ", "" },
+            .{ .wheel_up, "  9 ", "" },
+        },
     };
-    for (steps) |step| {
-        try testing.expect(try tui.handle(.{ .mouse = .{ .col = 4, .row = 4, .button = step[0], .mods = .{}, .type = .press } }));
-        try tui.draw(screen.win);
-        try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), step[1]));
-        try testing.expect(std.mem.startsWith(u8, try screen.row(4, arena), step[2]));
+    for (turns) |turn| {
+        tui.wheel = null;
+        for (turn) |step| {
+            try testing.expect(try tui.handle(.{ .mouse = .{ .col = 4, .row = 4, .button = step[0], .mods = .{}, .type = .press } }));
+            try tui.draw(screen.win);
+            try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), step[1]));
+            try testing.expect(std.mem.startsWith(u8, try screen.row(4, arena), step[2]));
+        }
     }
 }
 
