@@ -55,3 +55,21 @@ path.temp()                           -- TMPDIR or "/tmp"
 
 - `resolve` removes `.` and `..` and does not follow links.
 - `match` takes a pattern as the sandbox does: `*` and `?` match inside one part of the path, and `**` matches across parts.
+
+## Commands
+
+```lua
+local result, err = jig.process.run("git rev-parse HEAD")
+if result and result.code == 0 then print(result.stdout) end
+jig.process.run({ "git", "status", "--short" }, { cwd = "sub" })
+jig.process.run("wc -l", { input = "a\nb\n" })
+jig.process.run("make", { env = { CC = "clang", CFLAGS = false }, timeout = 120 })
+```
+
+- A string runs with `/bin/sh -c`. An array is the program and its arguments.
+- The result is `{ code, signal, stdout, stderr }`. A command that a signal ended has `signal`, and `code` is 128 plus the signal, as in bash.
+- `env` changes the environment of jig for the command. `false` removes a variable.
+- `input` goes to the input of the command. Without it, the input is empty.
+- The command runs in a process group of its own. At the timeout, 30 seconds unless you give one, jig ends the group, and `run` returns `nil` and an error.
+- `run` also fails when the command cannot start or when its output passes 64 MiB.
+- Hooks, widgets and tools wait while a command runs, so keep commands short.

@@ -287,6 +287,13 @@ pub const Host = struct {
         }
         c.lua_setfield(state, -2, "path");
         c.lua_setfield(state, -2, "fs");
+        c.lua_createtable(state, 0, library.process_functions.len);
+        inline for (library.process_functions) |entry| {
+            c.lua_pushlightuserdata(state, self);
+            c.lua_pushcclosure(state, entry[1], 1);
+            c.lua_setfield(state, -2, entry[0]);
+        }
+        c.lua_setfield(state, -2, "process");
         _ = c.luaL_newmetatable(state, overlay_meta);
         c.lua_createtable(state, 0, 2);
         inline for (.{ .{ "update", overlayUpdate }, .{ "close", overlayClose } }) |entry| {
@@ -6254,6 +6261,9 @@ test "the type definitions have an entry for every function of jig" {
     inline for (library.path_functions) |entry| {
         try testing.expect(std.mem.indexOf(u8, types, "\nfunction jig.fs.path." ++ entry[0] ++ "(") != null);
     }
+    inline for (library.process_functions) |entry| {
+        try testing.expect(std.mem.indexOf(u8, types, "\nfunction jig.process." ++ entry[0] ++ "(") != null);
+    }
     try testing.expect(std.mem.indexOf(u8, types, "\njig.fs = ") != null);
     try testing.expect(std.mem.indexOf(u8, types, "\njig.fs.path = ") != null);
     try testing.expect(std.mem.indexOf(u8, types, "\njig.json.null") != null);
@@ -6264,7 +6274,7 @@ test "the type definitions have an entry for every function of jig" {
         try testing.expect(std.mem.indexOf(u8, types, "\njig." ++ name ++ " = ") != null);
     }
 
-    // And the table has nothing else: the functions, `json`, `ui`, `fs`, `paths`, `tools` and the settings. `sandbox` is nil,
+    // And the table has nothing else: the functions, `json`, `ui`, `fs`, `process`, `paths`, `tools` and the settings. `sandbox` is nil,
     // and the metatable serves `model` and `thinking`.
     var t: TestHost = undefined;
     try t.init(.{});
@@ -6286,7 +6296,7 @@ test "the type definitions have an entry for every function of jig" {
         \\for _ in pairs(jig.fs.path) do count = count + 1 end
         \\assert(count == {d}, count)
     , .{
-        functions.len + 5 + comptime std.meta.fieldNames(Host.Settings).len - 3,
+        functions.len + 6 + comptime std.meta.fieldNames(Host.Settings).len - 3,
         json_functions.len + 1,
         ui_functions.len,
         library.fs_functions.len + 1,

@@ -607,6 +607,21 @@ function jig.fs.tempdir(prefix) end
 ---Paths as text. These functions do not touch the file system.
 jig.fs.path = {}
 
+---Commands.
+jig.process = {}
+
+---@class jig.RunResult
+---@field code integer The exit code, or 128 plus the signal that ended the command.
+---@field signal? integer The signal that ended the command.
+---@field stdout string
+---@field stderr string
+
+---Runs a command and waits until it ends. A string runs with `/bin/sh -c`, and an array is the program and its arguments. The command runs in a process group of its own, which ends at the timeout. Hooks and widgets wait while it runs. Fails when the command cannot start, when it runs past its timeout, or when its output passes 64 MiB.
+---@param command string|string[]
+---@param options? { cwd?: string, env?: table<string, string|false>, input?: string, timeout?: number }
+---@return jig.RunResult?, string?
+function jig.process.run(command, options) end
+
 ---Joins paths with `/`.
 ---@param ... string
 ---@return string
