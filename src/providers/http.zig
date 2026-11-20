@@ -9,6 +9,7 @@ const chat_completions = @import("chat_completions.zig");
 const anthropic_messages = @import("anthropic_messages.zig");
 const openai_responses = @import("openai_responses.zig");
 const sse = @import("sse.zig");
+const chaining = @import("chain.zig");
 
 const Allocator = std.mem.Allocator;
 const Diagnostics = provider.Diagnostics;
@@ -85,17 +86,19 @@ pub const Http = struct {
         // One wait for a rate limit per reply, whichever body was refused.
         var rate_retried = false;
         return switch (request.model.shape) {
-            .openai_responses => {
-                var chain: openai_responses.Chain = .{};
-                return self.receiveAs(openai_responses, request, out, abort, diagnostics, progress, &rate_retried, &chain) catch |err| {
-                    if (err != error.Provider or !chain.rejected) return err;
-                    // The server refused the stored reply before it generated anything, so the full history goes once.
-                    chain.allowed = false;
-                    diagnostics.len = 0;
-                    return self.receiveAs(openai_responses, request, out, abort, diagnostics, progress, &rate_retried, &chain);
-                };
+            inline else => |shape| {
+                const api = Api(shape);
+                if (comptime !chains(api)) return self.receiveAs(api, request, out, abort, diagnostics, progress, &rate_retried, {}) else {
+                    var chain: chaining.Chain = .{};
+                    return self.receiveAs(api, request, out, abort, diagnostics, progress, &rate_retried, &chain) catch |err| {
+                        if (err != error.Provider or !chain.rejected) return err;
+                        // The server refused the stored reply before it generated anything, so the full history goes once.
+                        chain.allowed = false;
+                        diagnostics.len = 0;
+                        return self.receiveAs(api, request, out, abort, diagnostics, progress, &rate_retried, &chain);
+                    };
+                }
             },
-            inline else => |shape| self.receiveAs(Api(shape), request, out, abort, diagnostics, progress, &rate_retried, {}),
         };
     }
 
@@ -122,7 +125,7 @@ pub const Http = struct {
         try headers.appendSlice(self.gpa, self.options.headers);
         var body: std.Io.Writer.Allocating = .init(self.gpa);
         defer body.deinit();
-        if (api == openai_responses) {
+        if (comptime chains(api)) {
             chain.identify(if (request.model.url.len > 0) request.model.url else self.options.url, headers.items);
             api.writeChainedBody(self.gpa, &body.writer, request, chain) catch return error.OutOfMemory;
         } else {
@@ -161,7 +164,9 @@ pub const Http = struct {
             var error_buffer: [max_error_bytes]u8 = undefined;
             const raw = error_buffer[0 .. reader.readSliceShort(&error_buffer) catch return diagnostics.httpError(bodyError(&req, &response))];
             const value = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch null;
-            if (api == openai_responses) if (value) |parsed| chain.reject(status, parsed);
+            if (comptime chains(api)) if (value) |parsed| {
+                chain.rejected = chain.previous.len > 0 and api.rejectsPrevious(status, parsed);
+            };
             const message = if (value) |parsed| try errorMessage(arena, parsed) else raw;
             if (retry_after) |seconds| return diagnostics.fail("HTTP 429 (retry after {d}s): {s}", .{ seconds, message });
             const failure = diagnostics.fail("HTTP {d}: {s}", .{ @backingInt(status), message });
@@ -170,7 +175,7 @@ pub const Http = struct {
 
         var parser: api.Parser = .init(self.gpa, diagnostics);
         defer parser.deinit();
-        if (api == openai_responses) parser.chain = chain;
+        if (comptime chains(api)) parser.chain = chain;
         // A reply that fails or is aborted part way was billed too.
         defer parser.usage.report(out);
         var events: sse.Events = .{};
@@ -289,8 +294,13 @@ fn retryAfter(head: std.http.Client.Response.Head) ?u64 {
     return seconds;
 }
 
+/// Whether the shape `api` can continue a stored reply.
+fn chains(comptime api: type) bool {
+    return @hasDecl(api, "writeChainedBody");
+}
+
 fn ChainOf(comptime api: type) type {
-    return if (api == openai_responses) *openai_responses.Chain else void;
+    return if (chains(api)) *chaining.Chain else void;
 }
 
 /// The request body, the stream parser and the credential header of a shape.

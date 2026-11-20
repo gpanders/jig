@@ -5,10 +5,12 @@ const models = @import("../models.zig");
 const provider = @import("../provider.zig");
 const tools = @import("../tools.zig");
 const http = @import("http.zig");
+const chaining = @import("chain.zig");
 
 const Allocator = std.mem.Allocator;
 const Diagnostics = provider.Diagnostics;
 const Sha256 = std.crypto.hash.sha2.Sha256;
+const Chain = chaining.Chain;
 
 /// Sent with each request besides the headers of the provider.
 pub const headers: []const std.http.Header = &.{};
@@ -20,40 +22,6 @@ const incomplete_reasons: std.StaticStringMap(provider.Finish) = .initComptime(.
     .{ "max_output_tokens", .length },
     .{ "content_filter", .filtered },
 });
-
-/// Links a request to the stored reply that it continues. It holds no
-/// credential and is never kept.
-pub const Chain = struct {
-    /// A hash of the endpoint and the request headers, credentials included.
-    account: [Sha256.digest_length]u8 = @splat(0),
-    /// Cleared to send the full history, such as after the server rejected
-    /// the stored reply.
-    allowed: bool = true,
-    /// The ID of the stored reply that the request continues, or empty.
-    previous: []const u8 = "",
-    /// Whether the request asked the server to store its reply.
-    store: bool = false,
-    /// The input before the reply, as the full history sends it.
-    input: Sha256 = .init(.{}),
-    /// Set when the server rejected `previous` without generating a reply.
-    rejected: bool = false,
-
-    /// Sets the account to that of a request to `url` with `headers`.
-    pub fn identify(self: *Chain, url: []const u8, request_headers: []const std.http.Header) void {
-        var hash: Sha256 = .init(.{});
-        hashPart(&hash, url);
-        for (request_headers) |header| {
-            hashPart(&hash, header.name);
-            hashPart(&hash, header.value);
-        }
-        hash.final(&self.account);
-    }
-
-    /// Records whether the response of a rejected request refuses `previous`.
-    pub fn reject(self: *Chain, status: std.http.Status, body: std.json.Value) void {
-        self.rejected = self.previous.len > 0 and rejectsPrevious(status, body);
-    }
-};
 
 /// Whether an error response refuses the `previous_response_id` of a
 /// request before the server generated anything.
@@ -78,26 +46,7 @@ fn isString(value: ?std.json.Value, expected: []const u8) bool {
     return std.mem.eql(u8, text, expected);
 }
 
-fn hashPart(hash: *Sha256, bytes: []const u8) void {
-    hash.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, bytes.len)));
-    hash.update(bytes);
-}
-
-/// Hashes a stored reply: its ID, the items of its state before the stored
-/// reply item, and the hash of its text. Its calls follow with `hashCall`.
-fn hashReply(hash: *Sha256, id: []const u8, state_items: []const u8, text: *const [Sha256.digest_length]u8) void {
-    hashPart(hash, id);
-    hashPart(hash, state_items);
-    hash.update(text);
-}
-
-fn hashCall(hash: *Sha256, id: []const u8, name: []const u8, args: []const u8) void {
-    hashPart(hash, id);
-    hashPart(hash, name);
-    hashPart(hash, args);
-}
-
-pub const Error = std.Io.Writer.Error || Allocator.Error;
+pub const Error = chaining.Error;
 
 /// Writes the JSON body of a streaming Responses request with the full
 /// history. `scratch` holds temporary data.
@@ -111,7 +60,7 @@ pub fn writeBody(scratch: Allocator, writer: *std.Io.Writer, request: provider.R
 /// of `request`, and sends only the messages after it.
 pub fn writeChainedBody(scratch: Allocator, writer: *std.Io.Writer, request: provider.Request, chain: *Chain) Error!void {
     const store = request.model.responses.store orelse false;
-    const start = if (store) try findStored(scratch, request, chain) else 0;
+    const start = if (store) try chaining.find(scratch, request, chain, "response", "", writeItems) else 0;
     var json: std.json.Stringify = .{ .writer = writer };
     try json.beginObject();
     try json.objectField("model");
@@ -169,60 +118,6 @@ pub fn writeChainedBody(scratch: Allocator, writer: *std.Io.Writer, request: pro
     try json.endObject();
 }
 
-/// Hashes the input of `request` into `chain` and returns where the input
-/// after the stored reply that it continues starts.
-fn findStored(scratch: Allocator, request: provider.Request, chain: *Chain) Error!usize {
-    var buffer: [1024]u8 = undefined;
-    var hashing: std.Io.Writer.Hashing(Sha256) = .initHasher(.init(.{}), &buffer);
-    hashPart(&hashing.hasher, &chain.account);
-    hashPart(&hashing.hasher, request.model.id);
-    var start: usize = 0;
-    chain.previous = "";
-    chain.store = true;
-    for (request.messages, 0..) |message, at| {
-        if (chain.allowed) if (storedReply(message, request.model)) |stored| {
-            try hashing.writer.flush();
-            var hash = hashing.hasher;
-            const assistant = message.assistant;
-            const json = assistant.state.?.json;
-            var text: [Sha256.digest_length]u8 = undefined;
-            Sha256.hash(assistant.text, &text, .{});
-            hashReply(&hash, stored.id, if (stored.start > 1) json[1 .. stored.start - 1] else "", &text);
-            for (assistant.tool_calls) |call| hashCall(&hash, call.id, call.name, call.args_json);
-            var digest: [Sha256.digest_length]u8 = undefined;
-            hash.final(&digest);
-            if (std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), stored.digest)) {
-                start = at + 1;
-                chain.previous = stored.id;
-            }
-        };
-        var json: std.json.Stringify = .{ .writer = &hashing.writer };
-        try json.beginArray();
-        try writeItems(scratch, &json, message, request.model);
-        try json.endArray();
-    }
-    try hashing.writer.flush();
-    chain.input = hashing.hasher;
-    return start;
-}
-
-/// The stored reply that the state of `message` names, when `model` gave it
-/// and it is the last item of a valid state.
-fn storedReply(message: provider.Message, model: *const models.Entry) ?StateItem.Stored {
-    const assistant = switch (message) {
-        .assistant => |assistant| assistant,
-        else => return null,
-    };
-    if (http.stateItems(assistant, model).len == 0) return null;
-    var items: StateItems = .init(assistant.state.?.json);
-    defer items.deinit();
-    while (items.next()) |item| switch (item) {
-        .stored => |stored| return if (items.atEnd()) stored else null,
-        else => {},
-    };
-    return null;
-}
-
 fn writeItems(scratch: Allocator, json: *std.json.Stringify, message: provider.Message, model: *const models.Entry) Error!void {
     switch (message) {
         .user => |text| if (text.len > 0) try writeMessage(json, "user", &.{text}, ""),
@@ -264,8 +159,8 @@ const separator = "\n\n";
 /// the order of the reply, the items to send back unchanged, such as
 /// reasoning, a `{"type":"message","phase":...,"ranges":[start,length,...],"sha256":...}`
 /// per message, with the ranges of the reply text that the message holds, a `{"type":"function_call","call_id":...}` per call, and
-/// last, for a reply that the server stored,
-/// `{"type":"response","id":...,"digest":...}`.
+/// last, for a reply that the server stored, a link of type `response`.
+/// See `chaining.Link`.
 const StateItem = union(enum) {
     /// The JSON of an item to send back unchanged.
     raw: []const u8,
@@ -273,7 +168,8 @@ const StateItem = union(enum) {
     call: []const u8,
     /// The phase of a message, and the size and hash of its text.
     message: Message,
-    stored: Stored,
+    /// The link to the stored reply.
+    stored,
 
     const Message = struct {
         phase: []const u8,
@@ -284,13 +180,6 @@ const StateItem = union(enum) {
         fn rangeList(self: Message) error{Invalid}!Ranges {
             return .init(self.ranges);
         }
-    };
-
-    const Stored = struct {
-        id: []const u8,
-        digest: []const u8,
-        /// Where the item starts in the state.
-        start: usize,
     };
 };
 
@@ -337,7 +226,7 @@ const StateItems = struct {
         }
         const start = self.scanner.cursor;
         _ = try self.scanner.next();
-        const Field = enum { type, phase, ranges, sha256, call_id, id, digest };
+        const Field = enum { type, phase, ranges, sha256, call_id };
         var fields: std.EnumArray(Field, []const u8) = .initFill("");
         while (true) {
             const name = switch (try self.scanner.next()) {
@@ -368,7 +257,7 @@ const StateItems = struct {
         } else if (std.mem.eql(u8, kind, "function_call")) {
             return .{ .call = fields.get(.call_id) };
         } else if (std.mem.eql(u8, kind, "response")) {
-            return .{ .stored = .{ .id = fields.get(.id), .digest = fields.get(.digest), .start = start } };
+            return .stored;
         }
         return .{ .raw = self.json[start..self.scanner.cursor] };
     }
@@ -799,20 +688,14 @@ pub const Parser = struct {
             else => return,
         };
         if (!std.mem.eql(u8, continued, chain.previous)) return;
-        var hash = chain.input;
         var text: [Sha256.digest_length]u8 = undefined;
         var text_hash = self.text;
         text_hash.final(&text);
         const items = self.state.written();
-        hashReply(&hash, id, if (items.len > 0) items[1..] else "", &text);
-        for (self.calls.items) |call| hashCall(&hash, call.id.items, call.name.items, if (call.arguments.items.len > 0) call.arguments.items else "{}");
-        var digest: [Sha256.digest_length]u8 = undefined;
-        hash.final(&digest);
-        const hex = std.fmt.bytesToHex(digest, .lower);
+        var digest: chaining.Digest = .init(chain.input, id, if (items.len > 0) items[1..] else "", &text);
+        for (self.calls.items) |call| digest.addCall(call.id.items, call.name.items, if (call.arguments.items.len > 0) call.arguments.items else "{}");
         var buffer: [256]u8 = undefined;
-        var writer: std.Io.Writer = .fixed(&buffer);
-        std.json.Stringify.value(.{ .type = "response", .id = id, .digest = &hex }, .{}, &writer) catch return;
-        try self.appendState(writer.buffered());
+        try self.appendState(chaining.writeLink(&buffer, "response", id, digest) orelse return);
         self.keeps_state = true;
     }
 
