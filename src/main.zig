@@ -37,7 +37,7 @@ fn panicHandler(message: []const u8, ret_addr: ?usize) noreturn {
     std.debug.defaultPanic(message, ret_addr);
 }
 
-pub const FlagError = error{ MissingModel, MissingLevel, UnknownLevel, MissingSession, UnknownArgument };
+pub const FlagError = error{ MissingModel, MissingLevel, UnknownLevel, MissingSession, MissingLogFile, UnknownArgument };
 const StartError = error{ UnknownModel, AmbiguousModel, ProviderUnavailable };
 
 /// The model of jig's scripted provider. It is known only when a session
@@ -182,6 +182,8 @@ pub const Flags = struct {
     session: Session = .new,
     /// Do not run `init.lua`.
     no_init: bool = false,
+    /// Where a core writes its standard error.
+    log_file: ?[]const u8 = null,
 
     pub const Session = union(enum) {
         /// Start a session with a new file.
@@ -224,6 +226,9 @@ pub fn parseFlagsNaming(args: []const []const u8, unknown: *[]const u8) FlagErro
             flags.stdio = true;
         } else if (std.mem.eql(u8, arg, "--no-init")) {
             flags.no_init = true;
+        } else if (std.mem.eql(u8, arg, "--log-file")) {
+            flags.log_file = value orelse return error.MissingLogFile;
+            index += 1;
         } else {
             unknown.* = arg;
             return error.UnknownArgument;
@@ -338,8 +343,18 @@ fn explain(err: FlagError) []const u8 {
         error.MissingLevel => "--thinking needs a LEVEL",
         error.UnknownLevel => "unknown thinking level; known levels: off, low, medium, high, max",
         error.MissingSession => "--session needs an ID",
+        error.MissingLogFile => "--log-file needs a PATH",
         error.UnknownArgument => "unknown argument",
     };
+}
+
+/// Sends the standard error of this process, panics too, to the file at `path`.
+fn logTo(io: std.Io, path: []const u8) !void {
+    const file = try std.Io.Dir.cwd().createFile(io, path, .{ .permissions = .fromMode(0o600) });
+    defer file.close(io);
+    // std.Io has no way to replace a standard stream; use std once it does.
+    const system = std.posix.system;
+    if (std.posix.errno(system.dup2(file.handle, std.posix.STDERR_FILENO)) != .SUCCESS) return error.Unexpected;
 }
 
 fn fail(comptime format: []const u8, args: anytype) noreturn {
@@ -454,6 +469,7 @@ pub fn main(init: std.process.Init) !void {
         }
         return;
     }
+    if (flags.log_file) |path| logTo(io, path) catch |err| fail("cannot write to {s}: {t}", .{ path, err });
 
     const config_dir: ?[]const u8 = config.dir(arena, init.environ_map) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -712,6 +728,7 @@ pub fn main(init: std.process.Init) !void {
         .environ = if (limits) |*found| try commandEnviron(arena, init.environ_map, &found.policy, if (shim_set) |set| set.bin else null) else init.minimal.environ,
         .system = prompt,
         .session_id = session_id,
+        .log_file = flags.log_file orelse "",
         .journal = if (flags.session != .none) &journal else null,
         .history = if (earlier) |earlier_session| earlier_session.history else &.{},
         .used = if (earlier) |earlier_session| earlier_session.used else .{},
@@ -1104,6 +1121,7 @@ const Core = struct {
     environ: std.process.Environ,
     system: []const u8,
     session_id: []const u8,
+    log_file: []const u8,
     journal: ?*sessions.Journal,
     history: []@import("provider.zig").Message,
     used: models.Used,
@@ -1139,6 +1157,7 @@ fn runCore(init: std.process.Init, options: Core) !void {
         .cwd = options.cwd,
         .home = options.home,
         .session_id = options.session_id,
+        .log_file = options.log_file,
         .journal = options.journal,
         .session_dir = options.session_dir,
         .spill = options.spill,
@@ -1390,6 +1409,12 @@ test "the session flags pick a new session, none, the one used last or one by it
     try testing.expectError(error.MissingSession, parseFlags(&.{ "jig", "--session" }));
     try testing.expectEqual(null, (try parseFlags(&.{"jig"})).model);
     try testing.expectEqual(null, (try parseFlags(&.{"jig"})).level);
+}
+
+test "--log-file names the file of the standard error" {
+    try testing.expectEqual(null, (try parseFlags(&.{"jig"})).log_file);
+    try testing.expectEqualStrings("core.log", (try parseFlags(&.{ "jig", "--log-file", "core.log" })).log_file.?);
+    try testing.expectError(error.MissingLogFile, parseFlags(&.{ "jig", "--log-file" }));
 }
 
 test "--no-init skips init.lua" {

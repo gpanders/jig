@@ -65,6 +65,7 @@ pub const Agent = struct {
     /// The home directory of the user, for a UI. Null when it is unknown.
     home: ?[]const u8,
     session_id: []const u8,
+    log_file: []const u8,
     /// The session file, for the owner to read. Never changes.
     session_file: ?*const sessions.Journal,
     /// Where the files of subagents go. Null when the session is not recorded.
@@ -312,6 +313,8 @@ pub const Agent = struct {
         home: ?[]const u8 = null,
         /// The id of the session, for a UI. Must outlive the agent.
         session_id: []const u8 = "",
+        /// The file of the standard error, for a UI. Must outlive the agent.
+        log_file: []const u8 = "",
         /// Gets a record of each message, of the usage of each request and
         /// of each selection that a request used. Must outlive the agent.
         journal: ?*sessions.Journal = null,
@@ -454,6 +457,7 @@ pub const Agent = struct {
             .cwd = options.cwd,
             .home = options.home,
             .session_id = options.session_id,
+            .log_file = options.log_file,
             .session_file = options.journal,
             .session_dir = options.session_dir,
             .spill = options.spill,
@@ -2695,6 +2699,7 @@ const Owner = struct {
         const id = gpa.dupe(u8, self.agent.session_id) catch "";
         return .{
             .id = id,
+            .log = gpa.dupe(u8, self.agent.log_file) catch "",
             .model = model,
             .level = if (entry) |known| if (models.reasons(known)) selected.level else null else null,
             .cwd = cwd,

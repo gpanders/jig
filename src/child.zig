@@ -492,6 +492,55 @@ test "a core that cannot start reports why" {
     try testing.expect(std.mem.startsWith(u8, try ending.wait(), "cannot continue session nope"));
 }
 
+test "the built jig with --log-file writes its problems to the file, but not a bad flag" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const environ = try testEnviron(arena, tmp.dir);
+    const exe = try builtJig();
+    defer testing.allocator.free(exe);
+
+    const failed = try std.process.run(arena, testing.io, .{
+        .argv = &.{ exe, "--stdio", "--no-init", "--log-file", "core.log", "--session", "nope" },
+        .cwd = .{ .dir = tmp.dir },
+        .environ_map = &environ,
+    });
+    try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, failed.term);
+    try testing.expectEqualStrings("", failed.stderr);
+    const log = try tmp.dir.readFileAlloc(testing.io, "core.log", arena, .limited(4096));
+    try testing.expect(std.mem.startsWith(u8, log, "cannot continue session nope"));
+
+    const bad = try std.process.run(arena, testing.io, .{
+        .argv = &.{ exe, "--stdio", "--log-file", "other.log", "--bogus" },
+        .cwd = .{ .dir = tmp.dir },
+        .environ_map = &environ,
+    });
+    try testing.expect(std.mem.startsWith(u8, bad.stderr, "unknown argument: --bogus"));
+}
+
+test "the attach answer names the log file of the core" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const environ = try testEnviron(arena_state.allocator(), tmp.dir);
+    const exe = try builtJig();
+    defer testing.allocator.free(exe);
+    var messages: Messages = .{ .skip = helpers.isState };
+    defer messages.deinit();
+    var ending: Ending = .{};
+    defer ending.deinit();
+
+    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "fake", "--log-file", "core.log" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
+    defer child.stop();
+    try testing.expect(child.sink().send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try messages.waitFor(.response, 1);
+
+    try testing.expectEqualStrings("core.log", messages.events.items[0].response.outcome.result.attach.log);
+}
+
 test "the built jig starts when the provider of its model has no key, says why, and refuses prompts" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
