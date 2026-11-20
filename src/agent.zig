@@ -5469,18 +5469,19 @@ test "an interrupt during a tool call keeps its own result and skips the calls a
     const started = std.Io.Timestamp.now(testing.io, .awake);
     try harness.submit("go");
     try waitForLine(dir.tmp.dir, "started");
+    try harness.log.waitFor(.tool_output, 1);
     try harness.interrupt();
     try harness.log.waitFor(.agent_end, 1);
     try testing.expect(started.untilNow(testing.io, .awake).nanoseconds < 10 * std.time.ns_per_s);
 
     // Only the first call starts; the second is answered without running.
-    try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .tool_call, .tool_call, .tool_start, .response, .tool_result, .tool_result, .notice, .agent_end }, try harness.log.tags(arena));
-    try testing.expectEqual(Notice.Kind.interrupted, harness.log.events.items[9].notice.kind);
-    const first = harness.log.events.items[7].tool_result;
+    try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .tool_call, .tool_call, .tool_start, .tool_output, .response, .tool_result, .tool_result, .notice, .agent_end }, try harness.log.tags(arena));
+    try testing.expectEqual(Notice.Kind.interrupted, harness.log.events.items[10].notice.kind);
+    const first = harness.log.events.items[8].tool_result;
     try testing.expect(!first.is_error);
     try testing.expectEqualStrings("partial\n", first.expanded.text);
     try testing.expectStringStartsWith(first.summary.text, "aborted after ");
-    const second = harness.log.events.items[8].tool_result;
+    const second = harness.log.events.items[9].tool_result;
     try testing.expect(second.is_error);
     try testing.expectEqualStrings("not run: aborted by user", second.expanded.text);
 

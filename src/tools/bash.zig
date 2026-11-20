@@ -123,6 +123,12 @@ const Tail = struct {
     length: usize = 0,
     /// Every byte read, including the bytes no longer in the buffer.
     total: u64 = 0,
+    /// Shows each whole line of the output as it comes.
+    context: ?*const tools.Context = null,
+    /// The start of the bytes in the buffer that are not shown yet.
+    pending: usize = 0,
+    /// Room to clean the shown lines: each step of the cleaning can copy them.
+    scratch: [2 * 2 * tools.max_output_bytes]u8 = undefined,
 
     fn fill(tail: *Tail, io: std.Io, file: std.Io.File) std.Io.File.Reader.Error!void {
         while (true) {
@@ -130,6 +136,7 @@ const Tail = struct {
                 const keep = tail.buffer[tail.buffer.len - tools.max_output_bytes ..];
                 @memmove(tail.buffer[0..keep.len], keep);
                 tail.length = keep.len;
+                tail.pending -|= tail.buffer.len - keep.len;
             }
             const size = file.readStreaming(io, &.{tail.buffer[tail.length..]}) catch |err| switch (err) {
                 error.EndOfStream => return,
@@ -137,7 +144,21 @@ const Tail = struct {
             };
             tail.length += size;
             tail.total += size;
+            tail.show();
         }
+    }
+
+    fn show(tail: *Tail) void {
+        const context = tail.context orelse return;
+        const unshown = tail.buffer[tail.pending..tail.length];
+        const end = (std.mem.lastIndexOfScalar(u8, unshown, '\n') orelse return) + 1;
+        var scratch: std.heap.FixedBufferAllocator = .init(&tail.scratch);
+        const cleaned = dropOverwritten(
+            scratch.allocator(),
+            stripEscapes(scratch.allocator(), unshown[0..end]) catch unreachable,
+        ) catch unreachable;
+        context.show(cleaned);
+        tail.pending += end;
     }
 };
 
@@ -523,7 +544,7 @@ fn runCommand(
     };
 
     const start = std.Io.Clock.awake.now(ctx.io);
-    var tail: Tail = .{};
+    var tail: Tail = .{ .context = if (ctx.output != null) &ctx else null };
     const timeout: std.Io.Timeout = .{
         .duration = .{
             .raw = .fromSeconds(timeout_seconds),
@@ -732,6 +753,49 @@ fn expectStatus(text: []const u8, prefix: []const u8) !f64 {
     try std.testing.expect(std.mem.startsWith(u8, last, prefix));
     try std.testing.expect(std.mem.endsWith(u8, last, "s]"));
     return std.fmt.parseFloat(f64, last[prefix.len .. last.len - 2]);
+}
+
+/// Joins the output that a call shows while it runs.
+const Shown = struct {
+    text: std.ArrayList(u8) = .empty,
+
+    fn output(self: *Shown) tools.Output {
+        return .{ .ctx = self, .send = send };
+    }
+
+    fn send(ctx: *anyopaque, _: []const u8, text: []const u8) void {
+        const self: *Shown = @ptrCast(@alignCast(ctx));
+        self.text.appendSlice(testing.allocator, text) catch {};
+    }
+};
+
+test "bash shows the whole lines of its output while it runs, cleaned as its result is" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    var shown: Shown = .{};
+    defer shown.text.deinit(testing.allocator);
+    dir.output = shown.output();
+
+    _ = dir.call("bash", .{ .command = "printf 'one\\ntwo\\n'; printf three" });
+    try testing.expectEqualStrings("one\ntwo\n", shown.text.items);
+
+    shown.text.clearRetainingCapacity();
+    _ = dir.call("bash", .{ .command = "printf '\\033[31mred\\033[0m\\na\\rb\\n'" });
+    try testing.expectEqualStrings("red\nb\n", shown.text.items);
+}
+
+test "bash shows all of a long output while it runs" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    var shown: Shown = .{};
+    defer shown.text.deinit(testing.allocator);
+    dir.output = shown.output();
+
+    _ = dir.call("bash", .{ .command = "seq 1 200000" });
+    var expected: std.ArrayList(u8) = .empty;
+    for (1..200001) |number| try expected.print(dir.arena(), "{d}\n", .{number});
+    try testing.expectEqual(expected.items.len, shown.text.items.len);
+    try testing.expect(std.mem.eql(u8, expected.items, shown.text.items));
 }
 
 test "bash reports a zero exit code and shows the output without its status line when expanded" {

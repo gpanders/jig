@@ -490,6 +490,7 @@ pub const TestDir = struct {
     sandbox: ?*const sandbox.Sandbox = null,
     actions: ?*Actions = null,
     jobs: ?*Jobs = null,
+    output: ?Output = null,
 
     const io = std.testing.io;
 
@@ -547,7 +548,7 @@ pub const TestDir = struct {
     }
 
     pub fn context(self: *TestDir) Context {
-        return .{ .io = io, .environ = .empty, .abort = &self.abort, .sandbox = self.sandbox, .actions = self.actions, .jobs = self.jobs };
+        return .{ .io = io, .environ = .empty, .abort = &self.abort, .sandbox = self.sandbox, .actions = self.actions, .jobs = self.jobs, .output = self.output };
     }
 };
 
