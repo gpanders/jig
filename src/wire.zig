@@ -538,23 +538,6 @@ test "the lines have the documented form" {
         "{\"method\":\"agent_end\"}\n",
         try encodeMessage(arena, .agent_end),
     );
-    // A style leaves out each field that has its default value.
-    const runs: []const protocol.core.Block.Run = &.{
-        .{ .start = 0, .len = 1, .style = .{} },
-        .{ .start = 1, .len = 1, .style = .{ .bold = true, .role = .muted } },
-    };
-    try testing.expectEqualStrings(
-        "{\"method\":\"tool_result\",\"params\":{\"call_id\":\"c\",\"is_error\":false," ++
-            "\"summary\":{\"text\":\"ab\",\"runs\":[{\"start\":0,\"len\":1}," ++
-            "{\"start\":1,\"len\":1,\"style\":{\"bold\":true,\"role\":\"muted\"}}]}," ++
-            "\"expanded\":{\"text\":\"\",\"runs\":[]}}}\n",
-        try encodeMessage(arena, .{ .tool_result = .{
-            .call_id = "c",
-            .is_error = false,
-            .summary = .{ .text = "ab", .runs = runs },
-            .expanded = .{},
-        } }),
-    );
 }
 
 test "a field that the reader does not know is ignored" {

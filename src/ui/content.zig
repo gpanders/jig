@@ -48,28 +48,7 @@ pub const Style = struct {
     /// number. The rows of the line that wrap start after it, and a selection
     /// leaves it out.
     gutter: bool = false,
-
-    /// Leaves out each field that has its default value.
-    pub fn jsonStringify(self: Style, json: anytype) !void {
-        try writeChanged(Style, self, json);
-    }
 };
-
-/// Writes `value` as an object without the fields that have their default
-/// value.
-fn writeChanged(comptime T: type, value: T, json: anytype) !void {
-    try json.beginObject();
-    const info = @typeInfo(T).@"struct";
-    inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
-        const item = @field(value, name);
-        const default = attrs.defaultValue(Field);
-        if (default == null or !std.meta.eql(item, default.?)) {
-            try json.objectField(name);
-            try json.write(item);
-        }
-    }
-    try json.endObject();
-}
 
 pub const Spinner = struct {
     /// How long each frame shows.
@@ -146,12 +125,7 @@ pub const Block = struct {
     pub const Run = struct {
         start: u32,
         len: u32,
-        style: Style = .{},
-
-        /// Leaves out a style that has no field set.
-        pub fn jsonStringify(self: Run, json: anytype) !void {
-            try writeChanged(Run, self, json);
-        }
+        style: Style,
     };
 
     /// Copies `content`. Invalid UTF-8 becomes U+FFFD, and a CR or a CRLF
