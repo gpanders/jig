@@ -532,3 +532,63 @@ function jig.json.decode(text) end
 ---@param table? table
 ---@return table
 function jig.json.array(table) end
+
+---Files and directories. Relative paths start at the working directory of the session.
+jig.fs = {}
+
+---Paths as text. These functions do not touch the file system.
+jig.fs.path = {}
+
+---Joins paths with `/`.
+---@param ... string
+---@return string
+function jig.fs.path.join(...) end
+
+---The absolute path that the paths give one after the other, from the working directory, with `.` and `..` removed. Does not follow links.
+---@param ... string
+---@return string
+function jig.fs.path.resolve(...) end
+
+---The path from `from` to `to`.
+---@param from string
+---@param to string
+---@return string
+function jig.fs.path.relative(from, to) end
+
+---The path without its last part, or nil when it has one part.
+---@param path string
+---@return string?
+function jig.fs.path.dirname(path) end
+
+---The last part of the path.
+---@param path string
+---@return string
+function jig.fs.path.basename(path) end
+
+---The extension of the last part, with its dot, such as `.zig`, or `""`.
+---@param path string
+---@return string
+function jig.fs.path.extname(path) end
+
+---@param path string
+---@return boolean
+function jig.fs.path.isabsolute(path) end
+
+---The path with a `~` at its start replaced by the home directory.
+---@param path string
+---@return string
+function jig.fs.path.expand(path) end
+
+---Whether `path` matches `pattern`, where `*` and `?` match inside one part and `**` matches across parts.
+---@param pattern string
+---@param path string
+---@return boolean
+function jig.fs.path.match(pattern, path) end
+
+---The home directory, or nil when it is unknown.
+---@return string?
+function jig.fs.path.home() end
+
+---The directory for temporary files: `TMPDIR` or `/tmp`.
+---@return string
+function jig.fs.path.temp() end

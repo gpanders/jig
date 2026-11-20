@@ -509,6 +509,7 @@ pub fn main(init: std.process.Init) !void {
         host = lua_host;
         lua_host.bindings = &bindings;
         lua_host.cwd = cwd;
+        lua_host.environ = init.environ_map;
         const modules_dir: ?[]const u8 = config.modulesDir(arena, init.environ_map) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.NoHome => null,
@@ -1314,6 +1315,7 @@ test "why jig stops names what the core wrote and keeps the prompt that was not 
 
 test {
     _ = @import("abort.zig");
+    _ = @import("library.zig");
     _ = @import("ui/widgets.zig");
     _ = @import("ui/keys.zig");
     _ = @import("ui/actions.zig");

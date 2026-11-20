@@ -25,6 +25,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const c = lua.c;
 const State = lua.State;
+const library = @import("library.zig");
 
 /// The definitions of the `jig` table for the Lua language server.
 pub const types = @embedFile("jig.lua");
@@ -113,6 +114,8 @@ pub const Host = struct {
     /// `jig.model` and `jig.thinking` until the core runs.
     /// The working directory, for the context of callbacks.
     cwd: []const u8 = "",
+    /// The environment of the core. Null until the core sets it.
+    environ: ?*const std.process.Environ.Map = null,
     /// The id of the session, for the context of callbacks. Empty until the
     /// session starts, as while init.lua runs.
     session: []const u8 = "",
@@ -268,6 +271,20 @@ pub const Host = struct {
             c.lua_setfield(state, -2, entry[0]);
         }
         c.lua_setfield(state, -2, "ui");
+        c.lua_createtable(state, 0, library.fs_functions.len + 1);
+        inline for (library.fs_functions) |entry| {
+            c.lua_pushlightuserdata(state, self);
+            c.lua_pushcclosure(state, entry[1], 1);
+            c.lua_setfield(state, -2, entry[0]);
+        }
+        c.lua_createtable(state, 0, library.path_functions.len);
+        inline for (library.path_functions) |entry| {
+            c.lua_pushlightuserdata(state, self);
+            c.lua_pushcclosure(state, entry[1], 1);
+            c.lua_setfield(state, -2, entry[0]);
+        }
+        c.lua_setfield(state, -2, "path");
+        c.lua_setfield(state, -2, "fs");
         _ = c.luaL_newmetatable(state, overlay_meta);
         c.lua_createtable(state, 0, 2);
         inline for (.{ .{ "update", overlayUpdate }, .{ "close", overlayClose } }) |entry| {
@@ -1243,7 +1260,7 @@ pub const Host = struct {
         return error.Lua;
     }
 
-    fn of(state: State) *Host {
+    pub fn of(state: State) *Host {
         return @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1)).?));
     }
 };
@@ -3502,7 +3519,7 @@ const helpers = @import("testing.zig");
 const Agent = @import("agent.zig").Agent;
 
 /// A host with a registry builder. Do not move it after `init`.
-const TestHost = struct {
+pub const TestHost = struct {
     arena_state: std.heap.ArenaAllocator,
     builder: registry.Registry.Builder,
     host: *Host,
@@ -3510,26 +3527,26 @@ const TestHost = struct {
     /// The registry that `call` runs in, with every tool.
     made: registry.Registry = undefined,
 
-    fn init(self: *TestHost, options: Options) !void {
+    pub fn init(self: *TestHost, options: Options) !void {
         self.arena_state = .init(testing.allocator);
         self.builder = try .init(self.arena_state.allocator());
         self.host = try Host.create(testing.allocator, testing.io, &self.builder, options);
         self.dir = try tools.TestDir.init();
     }
 
-    fn deinit(self: *TestHost) void {
+    pub fn deinit(self: *TestHost) void {
         self.dir.deinit();
         self.host.destroy();
         self.arena_state.deinit();
     }
 
     /// Runs `source` as `init.lua`.
-    fn load(self: *TestHost, source: []const u8) !void {
+    pub fn load(self: *TestHost, source: []const u8) !void {
         try self.host.loadSource(source, "@init.lua");
     }
 
     /// Runs `source`, which must give no notice.
-    fn loadClean(self: *TestHost, source: []const u8) !void {
+    pub fn loadClean(self: *TestHost, source: []const u8) !void {
         const before = self.host.notices.items.len;
         try self.load(source);
         if (self.host.notices.items.len > before) {
@@ -3538,7 +3555,7 @@ const TestHost = struct {
         }
     }
 
-    fn call(self: *TestHost, name: []const u8, args_json: []const u8) tools.Result {
+    pub fn call(self: *TestHost, name: []const u8, args_json: []const u8) tools.Result {
         self.made = self.builder.registry();
         var ctx = self.dir.context();
         ctx.tools = .{ .registry = &self.made };
@@ -6229,6 +6246,14 @@ test "the type definitions have an entry for every function of jig" {
     inline for (ui_functions) |entry| {
         try testing.expect(std.mem.indexOf(u8, types, "\nfunction jig.ui." ++ entry[0] ++ "(") != null);
     }
+    inline for (library.fs_functions) |entry| {
+        try testing.expect(std.mem.indexOf(u8, types, "\nfunction jig.fs." ++ entry[0] ++ "(") != null);
+    }
+    inline for (library.path_functions) |entry| {
+        try testing.expect(std.mem.indexOf(u8, types, "\nfunction jig.fs.path." ++ entry[0] ++ "(") != null);
+    }
+    try testing.expect(std.mem.indexOf(u8, types, "\njig.fs = ") != null);
+    try testing.expect(std.mem.indexOf(u8, types, "\njig.fs.path = ") != null);
     try testing.expect(std.mem.indexOf(u8, types, "\njig.json.null") != null);
     try testing.expect(std.mem.indexOf(u8, types, "\njig.paths = ") != null);
     try testing.expect(std.mem.indexOf(u8, types, "\njig.actions = ") != null);
@@ -6237,7 +6262,7 @@ test "the type definitions have an entry for every function of jig" {
         try testing.expect(std.mem.indexOf(u8, types, "\njig." ++ name ++ " = ") != null);
     }
 
-    // And the table has nothing else: the functions, `json`, `ui`, `paths`, `tools` and the settings. `sandbox` is nil,
+    // And the table has nothing else: the functions, `json`, `ui`, `fs`, `paths`, `tools` and the settings. `sandbox` is nil,
     // and the metatable serves `model` and `thinking`.
     var t: TestHost = undefined;
     try t.init(.{});
@@ -6252,7 +6277,19 @@ test "the type definitions have an entry for every function of jig" {
         \\count = 0
         \\for _ in pairs(jig.ui) do count = count + 1 end
         \\assert(count == {d}, count)
-    , .{ functions.len + 4 + comptime std.meta.fieldNames(Host.Settings).len - 3, json_functions.len + 1, ui_functions.len }));
+        \\count = 0
+        \\for _ in pairs(jig.fs) do count = count + 1 end
+        \\assert(count == {d}, count)
+        \\count = 0
+        \\for _ in pairs(jig.fs.path) do count = count + 1 end
+        \\assert(count == {d}, count)
+    , .{
+        functions.len + 5 + comptime std.meta.fieldNames(Host.Settings).len - 3,
+        json_functions.len + 1,
+        ui_functions.len,
+        library.fs_functions.len + 1,
+        library.path_functions.len,
+    }));
 }
 
 test "in a run, a Lua tool is in the request, its result reaches the model, and a Lua hook changes the request" {

@@ -274,4 +274,6 @@ local empty = jig.json.encode(jig.json.array())   -- []
 - `jig.json.decode(text)` parses JSON. `null` fields in objects are omitted. `null` in arrays or at the top level decodes to `jig.json.null`. Raises an error on invalid JSON or nesting deeper than 64.
 - `jig.json.array(table?)` marks a table as a JSON array (or creates an empty one).
 
+For files, paths, commands and hashes, see [Library](library.md).
+
 See `examples/tools/` and `examples/hooks/` for complete modules.
