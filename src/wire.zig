@@ -24,8 +24,8 @@ pub const ReadError = error{
     OutOfMemory,
 };
 
-/// Writes one request as one line. `attach` and `detach` do not carry their
-/// sink: the channel that the line travels on takes its place.
+/// Writes one request as one line, without its sender: the channel that the
+/// line travels on takes its place.
 pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Error!void {
     const span = trace.begin("wire.write");
     defer span.end();
@@ -73,7 +73,7 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
 }
 
 /// Reads one request from a line without its line break. The caller owns the
-/// request. `channel` becomes the sink of an `attach` or a `detach`.
+/// request. `channel` becomes its sender.
 pub fn readRequest(gpa: Allocator, line: []const u8, channel: protocol.Sink(Message)) ReadError!Request {
     const span = trace.begin("wire.read");
     defer span.end();
@@ -98,7 +98,6 @@ pub fn readRequest(gpa: Allocator, line: []const u8, channel: protocol.Sink(Mess
             const options = try gpa.dupe(u8, params.options);
             errdefer gpa.free(options);
             break :attach .{ .attach = .{
-                .sink = channel,
                 .version = params.version,
                 .replay = params.replay,
                 .name = name,
@@ -106,7 +105,7 @@ pub fn readRequest(gpa: Allocator, line: []const u8, channel: protocol.Sink(Mess
                 .actions = try @import("ui/actions.zig").dupeUiActions(gpa, params.actions),
             } };
         },
-        .detach => .{ .detach = channel },
+        .detach => .detach,
         .submit => .{ .submit = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)) },
         .set_model => .{ .set_model = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)) },
         .set_thinking => .{ .set_thinking = try fromValue(protocol.core.Level, arena, envelope.params) },
@@ -117,7 +116,7 @@ pub fn readRequest(gpa: Allocator, line: []const u8, channel: protocol.Sink(Mess
         .interrupt => .interrupt,
         .restart => .restart,
     };
-    return .{ .id = id, .method = method };
+    return .{ .id = id, .from = channel, .method = method };
 }
 
 /// Writes one response or notification as one line.
@@ -483,7 +482,7 @@ test "every message is one line and reads back as the same message" {
     try testing.checkAllAllocationFailures(testing.allocator, readAndFree, .{line});
 }
 
-test "every request is one line and reads back as the same request, with the channel as its sink" {
+test "every request is one line and reads back as the same request, with the channel as its sender" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -491,47 +490,46 @@ test "every request is one line and reads back as the same request, with the cha
     // Another sink than the channel: the wire must not carry it.
     const other: protocol.Sink(Message) = .{ .ctx = @ptrFromInt(8), .sendFn = discard };
     const requests = [_]Request{
-        .{ .id = 0, .method = .{ .attach = .{ .sink = other, .version = 41, .replay = true, .name = "tui", .options = tricky, .actions = &.{
+        .{ .id = 0, .from = other, .method = .{ .attach = .{ .version = 41, .replay = true, .name = "tui", .options = tricky, .actions = &.{
             .{ .name = "suspend", .keys = &.{"ctrl+z"} },
             .{ .name = tricky, .keys = &.{ "enter", "alt+enter" } },
             .{ .name = "page_up" },
         } } } },
-        .{ .id = 9, .method = .restart },
-        .{ .id = 1, .method = .{ .detach = other } },
-        .{ .id = 2, .method = .{ .submit = tricky } },
-        .{ .id = 3, .method = .{ .submit = "" } },
-        .{ .id = 4, .method = .interrupt },
-        .{ .id = 5, .method = .{ .set_model = "kimi-k2.6" } },
-        .{ .id = 15, .method = .{ .set_thinking = .high } },
-        .{ .id = 7, .method = .{ .press = 4_000_000_000 } },
-        .{ .id = 8, .method = .{ .overlay_event = .{ .id = 4, .kind = .submit, .widget = 2, .index = 1, .text = tricky } } },
-        .{ .id = 10, .method = .pick_model },
-        .{ .id = 11, .method = .{ .sandbox_check = .{ .command = "jj", .args = &.{ "log", tricky }, .cwd = "/work dir" } } },
-        .{ .id = std.math.maxInt(protocol.RequestId), .method = .pick_model },
+        .{ .id = 9, .from = other, .method = .restart },
+        .{ .id = 1, .from = other, .method = .detach },
+        .{ .id = 2, .from = other, .method = .{ .submit = tricky } },
+        .{ .id = 3, .from = other, .method = .{ .submit = "" } },
+        .{ .id = 4, .from = other, .method = .interrupt },
+        .{ .id = 5, .from = other, .method = .{ .set_model = "kimi-k2.6" } },
+        .{ .id = 15, .from = other, .method = .{ .set_thinking = .high } },
+        .{ .id = 7, .from = other, .method = .{ .press = 4_000_000_000 } },
+        .{ .id = 8, .from = other, .method = .{ .overlay_event = .{ .id = 4, .kind = .submit, .widget = 2, .index = 1, .text = tricky } } },
+        .{ .id = 10, .from = other, .method = .pick_model },
+        .{ .id = 11, .from = other, .method = .{ .sandbox_check = .{ .command = "jj", .args = &.{ "log", tricky }, .cwd = "/work dir" } } },
+        .{ .id = std.math.maxInt(protocol.RequestId), .from = other, .method = .pick_model },
     };
     for (requests) |request| {
         const line = try oneLine(try encodeRequest(arena, request));
         const read = try readRequest(testing.allocator, line, test_channel);
         defer read.deinit(testing.allocator);
         try testing.expectEqual(request.id, read.id);
+        try testing.expect(read.from.eql(test_channel));
         try testing.expectEqual(std.meta.activeTag(request.method), std.meta.activeTag(read.method));
         switch (read.method) {
             .attach => |attach| {
-                try testing.expect(attach.sink.eql(test_channel));
                 try testing.expectEqual(@as(u32, 41), attach.version);
                 try testing.expect(attach.replay);
                 try testing.expectEqualStrings("tui", attach.name);
                 try testing.expectEqualStrings(tricky, attach.options);
                 try testing.expectEqualDeep(request.method.attach.actions, attach.actions);
             },
-            .detach => |sink| try testing.expect(sink.eql(test_channel)),
             .submit => |text| try testing.expectEqualStrings(request.method.submit, text),
             .set_model => |name| try testing.expectEqualStrings(request.method.set_model, name),
             .press => |id| try testing.expectEqual(@as(u32, 4_000_000_000), id),
             .sandbox_check => |check| try testing.expectEqualDeep(request.method.sandbox_check, check),
             .overlay_event => |event| try testing.expectEqualDeep(request.method.overlay_event, event),
             .set_thinking => |level| try testing.expectEqual(request.method.set_thinking, level),
-            .interrupt, .pick_model, .restart => {},
+            .detach, .interrupt, .pick_model, .restart => {},
         }
     }
 }
@@ -543,11 +541,11 @@ test "the lines have the documented form" {
 
     try testing.expectEqualStrings(
         "{\"id\":1,\"method\":\"submit\",\"params\":\"hi\"}\n",
-        try encodeRequest(arena, .{ .id = 1, .method = .{ .submit = "hi" } }),
+        try encodeRequest(arena, .{ .id = 1, .from = test_channel, .method = .{ .submit = "hi" } }),
     );
     try testing.expectEqualStrings(
         "{\"id\":2,\"method\":\"interrupt\"}\n",
-        try encodeRequest(arena, .{ .id = 2, .method = .interrupt }),
+        try encodeRequest(arena, .{ .id = 2, .from = test_channel, .method = .interrupt }),
     );
     try testing.expectEqualStrings(
         "{\"id\":1,\"result\":null}\n",

@@ -46,8 +46,8 @@ pub const CoreEnd = struct {
         return true;
     }
 
-    /// Gives each request from `in` to `core` until `in` ends. An `attach`
-    /// or a `detach` gets `sink()` as its sink. Reports a line that is not a
+    /// Gives each request from `in` to `core` until `in` ends, with `sink()`
+    /// as its sender. Reports a line that is not a
     /// request and goes on. Reports a request that `core` refuses and stops
     /// with `Refused`, because its response would never come.
     pub fn serve(self: *CoreEnd, in: *Io.Reader, core: protocol.Sink(Request)) ServeError!void {
@@ -204,7 +204,7 @@ const CoreFixture = struct {
     }
 };
 
-test "the core's end gives each request to the core in order, with itself as the sink of an attach" {
+test "the core's end gives each request to the core in order, with itself as the sender of each" {
     var fixture: CoreFixture = undefined;
     fixture.init();
     defer fixture.deinit();
@@ -223,7 +223,7 @@ test "the core's end gives each request to the core in order, with itself as the
     requests.collect();
     const got = requests.events.items;
     try testing.expectEqual(3, got.len);
-    try testing.expect(got[0].method.attach.sink.eql(fixture.end.sink()));
+    for (got) |request| try testing.expect(request.from.eql(fixture.end.sink()));
     try testing.expectEqual(1, got[1].id);
     try testing.expectEqualStrings("hi\nthere", got[1].method.submit);
     try testing.expectEqual(.interrupt, std.meta.activeTag(got[2].method));
@@ -303,7 +303,7 @@ test "the UI's end writes each request as one line and frees it" {
     var end: UiEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out.writer };
     defer end.deinit();
 
-    try testing.expect(end.sink().send(.{ .id = 4, .method = .{ .submit = try testing.allocator.dupe(u8, "hi") } }));
+    try testing.expect(end.sink().send(.{ .id = 4, .from = no_reply, .method = .{ .submit = try testing.allocator.dupe(u8, "hi") } }));
 
     try testing.expectEqualStrings("{\"id\":4,\"method\":\"submit\",\"params\":\"hi\"}\n", out.written());
 }
@@ -317,7 +317,7 @@ test "the UI's end gives each message to the UI, and stops at a line it cannot r
     defer messages.deinit();
 
     // The UI asked something, so the end knows what the answer to it holds.
-    try testing.expect(end.sink().send(.{ .id = 3, .method = .interrupt }));
+    try testing.expect(end.sink().send(.{ .id = 3, .from = no_reply, .method = .interrupt }));
     var in: Io.Reader = .fixed(
         \\{"method":"text_delta","params":"hi"}
         \\{"id":3,"result":null}
@@ -341,9 +341,9 @@ test "a restart result ends the wait for the requests that the old core did not 
     defer end.deinit();
     var messages: Messages = .{};
     defer messages.deinit();
-    try testing.expect(end.sink().send(.{ .id = 1, .method = .interrupt }));
-    try testing.expect(end.sink().send(.{ .id = 2, .method = .restart }));
-    try testing.expect(end.sink().send(.{ .id = 3, .method = .restart }));
+    try testing.expect(end.sink().send(.{ .id = 1, .from = no_reply, .method = .interrupt }));
+    try testing.expect(end.sink().send(.{ .id = 2, .from = no_reply, .method = .restart }));
+    try testing.expect(end.sink().send(.{ .id = 3, .from = no_reply, .method = .restart }));
 
     // A result that is not one fails only its request.
     var in: Io.Reader = .fixed(
@@ -373,7 +373,7 @@ test "after the UI's end stops reading, it refuses requests before it writes the
     var in: Io.Reader = .fixed("not a message\n");
     try testing.expectError(error.Untrusted, end.pump(&in, messages.sink()));
 
-    try testing.expect(!end.sink().send(.{ .id = 1, .method = .interrupt }));
+    try testing.expect(!end.sink().send(.{ .id = 1, .from = no_reply, .method = .interrupt }));
     try testing.expectEqualStrings("", out.written());
     try testing.expectEqual(0, end.waiting.count());
 }
@@ -383,7 +383,7 @@ test "a request that cannot be written waits for no response" {
     var end: UiEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out };
     defer end.deinit();
 
-    try testing.expect(!end.sink().send(.{ .id = 1, .method = .interrupt }));
+    try testing.expect(!end.sink().send(.{ .id = 1, .from = no_reply, .method = .interrupt }));
 
     try testing.expectEqual(0, end.waiting.count());
 }
@@ -391,6 +391,8 @@ test "a request that cannot be written waits for no response" {
 fn refuseMessage(_: *anyopaque, _: Message) bool {
     return false;
 }
+
+const no_reply: protocol.Sink(Message) = .{ .ctx = undefined, .sendFn = refuseMessage };
 
 test "the UI's end stops when the UI refuses a message" {
     var out: Io.Writer.Allocating = .init(testing.allocator);
@@ -499,14 +501,14 @@ test "a core behind pipes answers an attach, runs a prompt and stops when its in
     defer link.deinit();
 
     const core = link.ui_end.sink();
-    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
+    try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
     try messages.waitFor(.response, 1);
     try testing.expectEqualStrings("fake/model", messages.events.items[0].response.outcome.result.attach.model);
 
     // Longer than every buffer on the way.
     const prompt = try testing.allocator.alloc(u8, 100_000);
     @memset(prompt, 'x');
-    try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = prompt } }));
+    try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = prompt } }));
     try messages.waitFor(.agent_end, 1);
     try testing.expectEqualStrings("pong", try messages.text(arena_state.allocator()));
     try testing.expectEqual(100_000, link.script.requests.items[0].messages[0].user.len);

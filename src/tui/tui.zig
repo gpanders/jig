@@ -852,14 +852,13 @@ pub const Tui = struct {
             return err;
         };
         const method: protocol.ui.Request.Method = .{ .attach = .{
-            .sink = self.sink(),
             .replay = self.session == null or self.rebuild,
             .name = name,
             .options = options,
             .actions = own,
         } };
         if (!self.request(method, null)) {
-            (protocol.ui.Request{ .id = 0, .method = method }).deinit(self.gpa);
+            (protocol.ui.Request{ .id = 0, .from = self.sink(), .method = method }).deinit(self.gpa);
             return error.CoreStopped;
         }
         self.rebuild = false;
@@ -920,7 +919,7 @@ pub const Tui = struct {
         self.overlays.clear();
         defer self.clearPending();
         const id = self.next_id;
-        if (!self.request(.{ .detach = self.sink() }, null)) {
+        if (!self.request(.detach, null)) {
             return;
         }
         while (self.loop.queue.pop()) |event| switch (event) {
@@ -959,7 +958,7 @@ pub const Tui = struct {
     /// Sends a request and keeps it, with the text of a submit, until the
     /// response. Returns false when the core refused it.
     fn request(self: *Tui, method: protocol.ui.Request.Method, prompt: ?[]const u8) bool {
-        if (!self.core.send(.{ .id = self.next_id, .method = method })) {
+        if (!self.core.send(.{ .id = self.next_id, .from = self.sink(), .method = method })) {
             return false;
         }
         self.pending.appendAssumeCapacity(.{ .id = self.next_id, .prompt = prompt });

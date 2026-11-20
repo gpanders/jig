@@ -1946,6 +1946,8 @@ const Owner = struct {
         queued: std.ArrayList(protocol.core.Message) = .empty,
     };
 
+    const Reply = struct { id: protocol.RequestId, to: UiSink };
+
     const OpenOverlay = struct { id: u32, handler: Agent.OverlayHandler };
 
     const max_unseen = 16;
@@ -2289,87 +2291,87 @@ const Owner = struct {
     }
 
     /// Runs what the binding `binding_id` does.
-    fn press(self: *Owner, id: protocol.RequestId, binding_id: u32) void {
+    fn press(self: *Owner, reply: Reply, binding_id: u32) void {
         const agent = self.agent;
         var arena_state: std.heap.ArenaAllocator = .init(agent.gpa);
         defer arena_state.deinit();
         const binding = (agent.bindings.get(arena_state.allocator(), binding_id) catch null) orelse
-            return self.fail(id, .unknown_action);
+            return self.fail(reply, .unknown_action);
         switch (binding.action) {
             .function => |function| {
-                if (agent.caller == null) return self.fail(id, .unknown_action);
-                const args = agent.gpa.dupe(u8, binding.args_json) catch return self.fail(id, .busy);
+                if (agent.caller == null) return self.fail(reply, .unknown_action);
+                const args = agent.gpa.dupe(u8, binding.args_json) catch return self.fail(reply, .busy);
                 if (!agent.work.put(agent.gpa, agent.io, .{ .call = .{ .function = function, .args_json = args } })) {
                     agent.gpa.free(args);
-                    return self.fail(id, .busy);
+                    return self.fail(reply, .busy);
                 }
-                self.answer(id, .press);
+                self.answer(reply, .press);
             },
-            .name => |name| if (self.runAction(name, binding.args_json)) self.answer(id, .press) else self.fail(id, .unknown_action),
+            .name => |name| if (self.runAction(name, binding.args_json)) self.answer(reply, .press) else self.fail(reply, .unknown_action),
         }
     }
 
     fn handle(self: *Owner, request: Request) void {
-        const id = request.id;
+        const reply: Reply = .{ .id = request.id, .to = request.from };
         switch (request.method) {
-            .attach => |ui| self.attach(id, ui),
+            .attach => |ui| self.attach(reply, ui),
             .restart => {
                 // A new core cannot go on with a prompt that runs, nor with a job.
                 const jobs_run = if (self.agent.jobs) |jobs| jobs.running() > 0 else false;
                 if (self.running or self.queued.items.len > 0 or jobs_run) {
-                    return self.fail(id, .busy);
+                    return self.fail(reply, .busy);
                 }
                 if (self.agent.restart) |restart| {
                     const current = self.selection();
-                    const err = restart.run(restart.ctx, id, if (current.isNone()) null else self.agent.full_names[current.model], current.wanted);
+                    const err = restart.run(restart.ctx, reply.id, if (current.isNone()) null else self.agent.full_names[current.model], current.wanted);
                     var buffer: [128]u8 = undefined;
                     self.sendNotice(.err, std.fmt.bufPrint(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
                 }
-                self.fail(id, .restart_failed);
+                self.fail(reply, .restart_failed);
             },
-            .detach => |ui| self.detach(id, ui),
-            .press => |binding| self.press(id, binding),
+            .detach => self.detach(reply),
+            .press => |binding| self.press(reply, binding),
             .overlay_event => |event| {
                 const index = self.overlayIndex(event.id) orelse {
                     event.deinit(self.agent.gpa);
-                    return self.fail(id, .unknown_action);
+                    return self.fail(reply, .unknown_action);
                 };
                 const handler = self.open_overlays.items[index].handler;
-                if (handler.deliver == Agent.pickerEvent) return self.pick(id, index, event);
+                if (handler.deliver == Agent.pickerEvent) return self.pick(reply, index, event);
                 if (event.kind == .cancel) _ = self.open_overlays.orderedRemove(index);
-                self.answer(id, .overlay_event);
+                self.answer(reply, .overlay_event);
                 self.deliver(handler, event);
             },
             .pick_model => {
-                self.answer(id, .pick_model);
+                self.answer(reply, .pick_model);
                 self.openPicker() catch {};
             },
             // Only the shims ask, on the socket of the core.
             .sandbox_check => {
                 request.deinit(self.agent.gpa);
-                self.fail(id, .unsupported);
+                self.fail(reply, .unsupported);
             },
-            .submit => |prompt| self.submit(id, prompt),
+            .submit => |prompt| self.submit(reply, prompt),
             .interrupt => {
-                self.answer(id, .interrupt);
+                self.answer(reply, .interrupt);
                 if (self.running) {
                     self.agent.abort.set(self.agent.io);
                 }
             },
             .set_model => |name| {
                 defer self.agent.gpa.free(name);
-                const index = models.indexOf(self.agent.models, name) orelse return self.fail(id, .unknown_model);
+                const index = models.indexOf(self.agent.models, name) orelse return self.fail(reply, .unknown_model);
                 if (!self.selectable(index)) {
-                    return self.fail(id, .unknown_model);
+                    return self.fail(reply, .unknown_model);
                 }
-                self.selectModel(id, .set_model, index);
+                self.selectModel(reply, .set_model, index);
             },
             .set_thinking => |level| {
                 const current = self.selection();
-                if (current.isNone()) return self.fail(id, .no_model);
+                if (current.isNone()) return self.fail(reply, .no_model);
                 self.agent.wanted_level = level;
                 const entry = &self.agent.models[current.model];
-                self.select(id, .set_thinking, .{ .model = current.model, .level = models.clamp(entry, level), .wanted = level });
+                self.select(reply, .set_thinking, .{ .model = current.model, .level = models.clamp(entry, level), .wanted = level });
             },
         }
     }
@@ -2438,18 +2440,18 @@ const Owner = struct {
 
     /// Selects what the user picked in the open picker at `index`, which
     /// shows the models as they are now.
-    fn pick(self: *Owner, id: protocol.RequestId, index: usize, event: overlays.Event) void {
+    fn pick(self: *Owner, reply: Reply, index: usize, event: overlays.Event) void {
         const agent = self.agent;
         defer event.deinit(agent.gpa);
         _ = self.open_overlays.orderedRemove(index);
-        if (event.kind != .submit) return self.answer(id, .overlay_event);
+        if (event.kind != .submit) return self.answer(reply, .overlay_event);
         self.send(.{ .overlay_close = event.id });
         var arena_state: std.heap.ArenaAllocator = .init(agent.gpa);
         defer arena_state.deinit();
-        const shown = agent.selectableModels(arena_state.allocator()) catch return self.fail(id, .busy);
-        const position = event.index orelse return self.answer(id, .overlay_event);
-        if (position >= shown.len) return self.answer(id, .overlay_event);
-        self.selectModel(id, .overlay_event, shown[position]);
+        const shown = agent.selectableModels(arena_state.allocator()) catch return self.fail(reply, .busy);
+        const position = event.index orelse return self.answer(reply, .overlay_event);
+        if (position >= shown.len) return self.answer(reply, .overlay_event);
+        self.selectModel(reply, .overlay_event, shown[position]);
     }
 
     /// Closes the picker, whose items are positions in the list of models.
@@ -2467,8 +2469,8 @@ const Owner = struct {
     }
 
     /// Selects a model, at the level nearest to the one the user asked for.
-    fn selectModel(self: *Owner, id: protocol.RequestId, method: std.meta.Tag(Request.Method), index: usize) void {
-        self.select(id, method, .{
+    fn selectModel(self: *Owner, reply: Reply, method: std.meta.Tag(Request.Method), index: usize) void {
+        self.select(reply, method, .{
             .model = @intCast(index),
             .level = models.clamp(&self.agent.models[index], self.agent.wanted_level),
             .wanted = self.agent.wanted_level,
@@ -2477,9 +2479,9 @@ const Owner = struct {
 
     /// Makes `selected` the selection of the next request, tells the UI and
     /// then answers the request that asked for it.
-    fn select(self: *Owner, id: protocol.RequestId, method: std.meta.Tag(Request.Method), selected: Agent.Selection) void {
+    fn select(self: *Owner, reply: Reply, method: std.meta.Tag(Request.Method), selected: Agent.Selection) void {
         self.agent.selection.store(selected.pack(), .release);
-        defer self.answer(id, .done(method));
+        defer self.answer(reply, .done(method));
         self.announce(selected);
     }
 
@@ -2559,10 +2561,11 @@ const Owner = struct {
 
     /// Answers after the ui_attach hooks ran. The messages for the UI that
     /// come meanwhile follow the response.
-    fn attach(self: *Owner, id: protocol.RequestId, request: @FieldType(Request.Method, "attach")) void {
+    fn attach(self: *Owner, reply: Reply, request: @FieldType(Request.Method, "attach")) void {
         const agent = self.agent;
         const gpa = agent.gpa;
-        const ui = request.sink;
+        const id = reply.id;
+        const ui = reply.to;
         const refused: ?protocol.core.Response.Error.Code = if (request.version != protocol.version)
             .incompatible
         else if (self.ui != null or self.pending != null)
@@ -2570,9 +2573,8 @@ const Owner = struct {
         else
             null;
         if (refused) |code| {
-            (Request{ .id = id, .method = .{ .attach = request } }).deinit(gpa);
-            _ = ui.send(.{ .response = .{ .id = id, .outcome = .{ .err = .{ .code = code } } } });
-            return;
+            (Request{ .id = id, .from = ui, .method = .{ .attach = request } }).deinit(gpa);
+            return self.fail(reply, code);
         }
         self.attach_seq +%= 1;
         const seq = self.attach_seq;
@@ -2586,7 +2588,7 @@ const Owner = struct {
                 .actions = request.actions,
             } })) return;
         }
-        defer (Request{ .id = id, .method = .{ .attach = request } }).deinit(gpa);
+        defer (Request{ .id = id, .from = ui, .method = .{ .attach = request } }).deinit(gpa);
         self.finishAttach(seq, request.name, request.options, request.actions, &.{});
     }
 
@@ -2637,8 +2639,8 @@ const Owner = struct {
         if (self.ui == null) self.cancelOverlays();
     }
 
-    /// Fails the pending attach. The notices and returned prompts queued
-    /// for its UI wait for the next one.
+    /// Fails the pending attach. Its UI still gets the responses queued for
+    /// it. The notices and returned prompts wait for the next UI.
     fn dropAttach(self: *Owner) void {
         const gpa = self.agent.gpa;
         const pending = self.pending.?;
@@ -2647,7 +2649,10 @@ const Owner = struct {
         defer queued.deinit(gpa);
         pending.session.deinit(gpa);
         _ = pending.sink.send(.{ .response = .{ .id = pending.id, .outcome = .{ .err = .{ .code = .detached } } } });
-        for (queued.items) |message| self.send(message);
+        for (queued.items) |message| switch (message) {
+            .response => if (!pending.sink.send(message)) message.deinit(gpa),
+            else => self.send(message),
+        };
         self.cancelOverlays();
     }
 
@@ -2700,15 +2705,15 @@ const Owner = struct {
         return list.toOwnedSlice(gpa);
     }
 
-    fn detach(self: *Owner, id: protocol.RequestId, ui: UiSink) void {
-        if (self.pending) |pending| if (pending.sink.eql(ui)) self.dropAttach();
+    fn detach(self: *Owner, reply: Reply) void {
+        if (self.pending) |pending| if (pending.sink.eql(reply.to)) self.dropAttach();
         if (self.ui) |attached| {
-            if (attached.eql(ui)) {
+            if (attached.eql(reply.to)) {
                 self.ui = null;
                 self.cancelOverlays();
             }
         }
-        _ = ui.send(.{ .response = .{ .id = id, .outcome = .{ .result = .detach } } });
+        _ = reply.to.send(.{ .response = .{ .id = reply.id, .outcome = .{ .result = .detach } } });
     }
 
     /// Shows an event to the user, and lets the model hear it as `raise` says.
@@ -2763,18 +2768,18 @@ const Owner = struct {
         return true;
     }
 
-    fn submit(self: *Owner, id: protocol.RequestId, prompt: []const u8) void {
+    fn submit(self: *Owner, reply: Reply, prompt: []const u8) void {
         if (self.selection().isNone()) {
             self.agent.gpa.free(prompt);
-            return self.fail(id, .no_model);
+            return self.fail(reply, .no_model);
         }
         self.waiting_for_user = false;
         self.queued.appendBounded(prompt) catch {
             self.agent.gpa.free(prompt);
-            return self.fail(id, .refused);
+            return self.fail(reply, .refused);
         };
         if (self.running) self.publish();
-        self.answer(id, .submit);
+        self.answer(reply, .submit);
         if (!self.running) {
             self.send(.agent_start);
             self.startRun(self.takeQueued());
@@ -2855,13 +2860,22 @@ const Owner = struct {
         self.send(.{ .prompts_returned = .{ .count = taken.len, .text = text } });
     }
 
-    /// Answers the request `id` with what its method returns.
-    fn answer(self: *Owner, id: protocol.RequestId, result: protocol.core.Response.Result) void {
-        self.send(.{ .response = .{ .id = id, .outcome = .{ .result = result } } });
+    /// Answers the request of `reply` with what its method returns.
+    fn answer(self: *Owner, reply: Reply, result: protocol.core.Response.Result) void {
+        self.respond(reply, .{ .result = result });
     }
 
-    fn fail(self: *Owner, id: protocol.RequestId, code: protocol.core.Response.Error.Code) void {
-        self.send(.{ .response = .{ .id = id, .outcome = .{ .err = .{ .code = code } } } });
+    fn fail(self: *Owner, reply: Reply, code: protocol.core.Response.Error.Code) void {
+        self.respond(reply, .{ .err = .{ .code = code } });
+    }
+
+    /// Sends a response to the UI that asked. A UI whose attach is not done
+    /// gets it after the attach response.
+    fn respond(self: *Owner, reply: Reply, outcome: protocol.core.Response.Outcome) void {
+        const message: protocol.core.Message = .{ .response = .{ .id = reply.id, .outcome = outcome } };
+        if (self.ui) |ui| if (ui.eql(reply.to)) return self.send(message);
+        if (self.pending) |pending| if (pending.sink.eql(reply.to)) return self.send(message);
+        if (!reply.to.send(message)) message.deinit(self.agent.gpa);
     }
 
     /// Sends a message to the attached UI. Without one, it keeps a few
@@ -3209,15 +3223,15 @@ test "the editor borders show the activity of a run, and are told to the next UI
     try testing.expect(harness.agent.trigger("interrupt"));
     try expectWidget(&harness.log, widgets.editor, "idle");
 
-    try harness.send(.{ .detach = harness.log.sink() });
+    try harness.send(.detach);
     try harness.log.waitFor(.response, harness.log.count(.response) + 1);
     var next: EventLog = .{ .skip = helpers.isWidgetless };
     defer next.deinit();
-    try harness.send(.{ .attach = .{ .sink = next.sink() } });
+    try harness.sendFrom(next.sink(), .{ .attach = .{} });
     try next.waitFor(.response, 1);
     try expectWidget(&next, widgets.editor, "idle");
     // The response to a detach is the last message, so none arrives after the log is gone.
-    try harness.send(.{ .detach = next.sink() });
+    try harness.sendFrom(next.sink(), .detach);
     try next.waitFor(.response, 2);
 }
 
@@ -3244,11 +3258,11 @@ test "the footer tells the session to a UI, again when the usage or the selectio
     try harness.agent.choose("narrow", .low);
     try expectFooter(&harness.log, "fake/narrow low /work 7");
 
-    try harness.send(.{ .detach = harness.log.sink() });
+    try harness.send(.detach);
     try harness.log.waitFor(.response, harness.log.count(.response) + 1);
     var next: EventLog = .{ .skip = helpers.isWidgetless };
     defer next.deinit();
-    try harness.send(.{ .attach = .{ .sink = next.sink() } });
+    try harness.sendFrom(next.sink(), .{ .attach = .{} });
     try next.waitFor(.response, 1);
     try expectFooter(&next, "fake/narrow low /work 7");
 }
@@ -3289,7 +3303,7 @@ const Harness = struct {
         options.providers = &.{named(self.script.asProvider())};
         self.agent = try Agent.init(testing.allocator, testing.io, options);
         try self.agent.start();
-        try self.send(.{ .attach = .{ .sink = self.log.sink() } });
+        try self.send(.{ .attach = .{} });
         // The attach response is the first message; its own test checks it.
         try self.log.waitFor(.response, 1);
         for (self.log.events.items) |event| event.deinit(testing.allocator);
@@ -3322,10 +3336,15 @@ const Harness = struct {
 
     /// Sends a request and returns whether it was done, or why it failed.
     fn ask(self: *Harness, method: protocol.ui.Request.Method) !Answered {
+        return self.askFrom(self.log.sink(), method);
+    }
+
+    /// `ask` from `from`, whose responses reach the log.
+    fn askFrom(self: *Harness, from: UiSink, method: protocol.ui.Request.Method) !Answered {
         self.log.collect();
         const answered = self.log.count(.response);
         const id = self.next_id;
-        try self.send(method);
+        try self.sendFrom(from, method);
         try self.log.waitFor(.response, answered + 1);
         var index = self.log.events.items.len;
         while (index > 0) {
@@ -3356,9 +3375,14 @@ const Harness = struct {
         return null;
     }
 
-    /// Sends a request and takes ownership of its method.
+    /// Sends a request from the attached log and takes ownership of its method.
     fn send(self: *Harness, method: protocol.ui.Request.Method) !void {
-        const message: protocol.ui.Request = .{ .id = self.next_id, .method = method };
+        return self.sendFrom(self.log.sink(), method);
+    }
+
+    /// Sends a request from `from` and takes ownership of its method.
+    fn sendFrom(self: *Harness, from: UiSink, method: protocol.ui.Request.Method) !void {
+        const message: protocol.ui.Request = .{ .id = self.next_id, .from = from, .method = method };
         self.next_id += 1;
         if (!self.agent.sink().send(message)) {
             message.deinit(testing.allocator);
@@ -3466,7 +3490,7 @@ test "attach answers with the model and the working directory" {
     defer agent.deinit();
     try agent.start();
 
-    try testing.expect(agent.sink().send(.{ .id = 7, .method = .{ .attach = .{ .sink = log.sink() } } }));
+    try testing.expect(agent.sink().send(.{ .id = 7, .from = log.sink(), .method = .{ .attach = .{} } }));
 
     try log.waitFor(.response, 1);
     const response = log.events.items[0].response;
@@ -3485,11 +3509,11 @@ test "an attach with another protocol version is answered incompatible and does 
     defer agent.deinit();
     try agent.start();
 
-    try testing.expect(agent.sink().send(.{ .id = 3, .method = .{ .attach = .{ .sink = log.sink(), .version = protocol.version + 1 } } }));
+    try testing.expect(agent.sink().send(.{ .id = 3, .from = log.sink(), .method = .{ .attach = .{ .version = protocol.version + 1 } } }));
     try log.waitFor(.response, 1);
     try testing.expectEqual(protocol.core.Response{ .id = 3, .outcome = .{ .err = .{ .code = .incompatible } } }, log.events.items[0].response);
 
-    try testing.expect(agent.sink().send(.{ .id = 4, .method = .{ .attach = .{ .sink = log.sink() } } }));
+    try testing.expect(agent.sink().send(.{ .id = 4, .from = log.sink(), .method = .{ .attach = .{} } }));
     try log.waitFor(.response, 2);
     try testing.expectEqualStrings("fake/model", log.events.items[1].response.outcome.result.attach.model);
 }
@@ -3599,12 +3623,11 @@ test "a UI that attaches gets its options after the ui_attach hooks, with a noti
     try harness.initOptions(&.{}, options);
     defer harness.deinit();
 
-    try harness.send(.{ .detach = harness.log.sink() });
+    try harness.send(.detach);
     try harness.log.waitFor(.response, harness.log.count(.response) + 1);
     var next: EventLog = .{ .skip = helpers.isState };
     defer next.deinit();
-    try harness.send(.{ .attach = .{
-        .sink = next.sink(),
+    try harness.sendFrom(next.sink(), .{ .attach = .{
         .name = try testing.allocator.dupe(u8, "tui"),
         .options = try testing.allocator.dupe(u8, "{\"cursor\":{\"blink\":true}}"),
     } });
@@ -3627,7 +3650,7 @@ test "a UI that attaches binds the default keys of its actions under its name, b
     try bindings.bind(keys.parse("ctrl+f") catch unreachable, .{ .name = "tui:fly" }, "");
     try bindings.bind(keys.parse("ctrl+w") catch unreachable, .{ .name = "web:fly" }, "");
 
-    try harness.send(.{ .detach = harness.log.sink() });
+    try harness.send(.detach);
     try harness.log.waitFor(.response, harness.log.count(.response) + 1);
     var next: EventLog = .{ .skip = helpers.isState };
     defer next.deinit();
@@ -3636,8 +3659,7 @@ test "a UI that attaches binds the default keys of its actions under its name, b
         .{ .name = "suspend", .keys = &.{"ctrl+z"} },
         .{ .name = "toggle", .keys = &.{"ctrl+o"} },
     };
-    try harness.send(.{ .attach = .{
-        .sink = next.sink(),
+    try harness.sendFrom(next.sink(), .{ .attach = .{
         .name = try testing.allocator.dupe(u8, "tui"),
         .actions = try actions.dupeUiActions(testing.allocator, &declared),
     } });
@@ -3656,12 +3678,11 @@ test "a UI that attaches binds the default keys of its actions under its name, b
     try testing.expectEqualStrings("tui:quit", last.action.name);
     try testing.expectEqualStrings("ctrl+o", try actions.spell(arena, last.key));
 
-    try harness.send(.{ .detach = next.sink() });
+    try harness.sendFrom(next.sink(), .detach);
     try next.waitFor(.response, 2);
     var again: EventLog = .{ .skip = helpers.isState };
     defer again.deinit();
-    try harness.send(.{ .attach = .{
-        .sink = again.sink(),
+    try harness.sendFrom(again.sink(), .{ .attach = .{
         .name = try testing.allocator.dupe(u8, "tui"),
         .actions = try actions.dupeUiActions(testing.allocator, &.{.{ .name = "quit", .keys = &.{"ctrl+q"} }}),
     } });
@@ -3671,7 +3692,7 @@ test "a UI that attaches binds the default keys of its actions under its name, b
     try testing.expectEqual(bound.len - 1, rebound.len);
     try testing.expectEqualStrings("tui:quit", rebound[0].action.name);
     try testing.expectEqualStrings("ctrl+q", try actions.spell(arena, rebound[0].key));
-    try harness.send(.{ .detach = again.sink() });
+    try harness.sendFrom(again.sink(), .detach);
     try again.waitFor(.response, 2);
 }
 
@@ -3706,16 +3727,15 @@ test "the core goes on while the ui_attach hooks run, and the UI gets what came 
     defer harness.deinit();
     defer gate.open.set(testing.io);
 
-    try harness.send(.{ .detach = harness.log.sink() });
+    try harness.send(.detach);
     try harness.log.waitFor(.response, harness.log.count(.response) + 1);
-    try harness.send(.{ .attach = .{
-        .sink = next.sink(),
+    try harness.sendFrom(next.sink(), .{ .attach = .{
         .name = try testing.allocator.dupe(u8, "tui"),
         .options = try testing.allocator.dupe(u8, "{\"cursor\":{\"blink\":true}}"),
     } });
     gate.entered.waitUncancelable(testing.io);
 
-    try harness.send(.{ .detach = other.sink() });
+    try harness.sendFrom(other.sink(), .detach);
     try other.waitFor(.response, 1);
     harness.agent.notifier().send(harness.agent, .info, "meanwhile");
 
@@ -3726,7 +3746,7 @@ test "the core goes on while the ui_attach hooks run, and the UI gets what came 
     try testing.expectEqualStrings("meanwhile", last.notice.text);
 }
 
-test "a UI that detaches before its attach is done gets a failed attach, and another UI can attach" {
+test "a UI that detaches before its attach is done gets a failed attach, the responses to its other requests, and another UI can attach" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var gate: Gate = .{};
@@ -3744,20 +3764,22 @@ test "a UI that detaches before its attach is done gets a failed attach, and ano
     defer harness.deinit();
     defer gate.open.set(testing.io);
 
-    try harness.send(.{ .detach = harness.log.sink() });
+    try harness.send(.detach);
     try harness.log.waitFor(.response, harness.log.count(.response) + 1);
-    try harness.send(.{ .attach = .{ .sink = gone.sink(), .options = try testing.allocator.dupe(u8, "{}") } });
+    try harness.sendFrom(gone.sink(), .{ .attach = .{ .options = try testing.allocator.dupe(u8, "{}") } });
     gate.entered.waitUncancelable(testing.io);
-    try harness.send(.{ .detach = gone.sink() });
-    try gone.waitFor(.response, 2);
+    try harness.sendFrom(gone.sink(), .interrupt);
+    try harness.sendFrom(gone.sink(), .detach);
+    try gone.waitFor(.response, 3);
     try testing.expectEqual(protocol.core.Response.Error.Code.detached, gone.events.items[0].response.outcome.err.code);
-    try testing.expect(gone.events.items[1].response.outcome.result == .detach);
+    try testing.expect(gone.events.items[1].response.outcome.result == .interrupt);
+    try testing.expect(gone.events.items[2].response.outcome.result == .detach);
 
     gate.open.set(testing.io);
-    try harness.send(.{ .attach = .{ .sink = next.sink(), .options = try testing.allocator.dupe(u8, "{}") } });
+    try harness.sendFrom(next.sink(), .{ .attach = .{ .options = try testing.allocator.dupe(u8, "{}") } });
     try next.waitFor(.response, 1);
     try testing.expect(next.events.items[0].response.outcome == .result);
-    try testing.expectEqual(2, gone.events.items.len);
+    try testing.expectEqual(3, gone.events.items.len);
 }
 
 test "a prompt that was interrupted is recorded without the partial answer" {
@@ -3806,16 +3828,16 @@ test "an agent that starts with an earlier conversation sends it with the next r
 
     var replayed: EventLog = .{ .skip = helpers.isState };
     defer replayed.deinit();
-    try harness.send(.{ .detach = harness.log.sink() });
-    try harness.send(.{ .attach = .{ .sink = replayed.sink(), .replay = true } });
+    try harness.send(.detach);
+    try harness.sendFrom(replayed.sink(), .{ .attach = .{ .replay = true } });
     try replayed.waitFor(.replay_end, 1);
     const resumed = for (replayed.events.items) |event| {
         if (event == .usage) break event.usage;
     } else return error.TestExpectedUsage;
     try testing.expectEqual(provider.Usage{ .input = 60, .output = 5 }, resumed.request);
     try testing.expectEqual(65, resumed.context_tokens);
-    try harness.send(.{ .detach = replayed.sink() });
-    try harness.send(.{ .attach = .{ .sink = harness.log.sink() } });
+    try harness.sendFrom(replayed.sink(), .detach);
+    try harness.send(.{ .attach = .{} });
 
     try harness.run("two");
 
@@ -3846,14 +3868,14 @@ test "each UI that attaches gets the notices of the core after the response" {
         const round: protocol.RequestId = @intCast(count);
         var log: EventLog = .{ .skip = helpers.isState };
         defer log.deinit();
-        try testing.expect(agent.sink().send(.{ .id = round * 2, .method = .{ .attach = .{ .sink = log.sink() } } }));
+        try testing.expect(agent.sink().send(.{ .id = round * 2, .from = log.sink(), .method = .{ .attach = .{} } }));
         try log.waitFor(.notice, 2);
         try testing.expectEqualSlices(Tag, &.{ .response, .notice, .notice }, try log.tags(arena_state.allocator()));
         try testing.expectEqualStrings("first", log.events.items[1].notice.text);
         try testing.expectEqualStrings("second", log.events.items[2].notice.text);
         try testing.expectEqual(Notice.Kind.err, log.events.items[1].notice.kind);
         try testing.expectEqual(Notice.Kind.info, log.events.items[2].notice.kind);
-        try testing.expect(agent.sink().send(.{ .id = round * 2 + 1, .method = .{ .detach = log.sink() } }));
+        try testing.expect(agent.sink().send(.{ .id = round * 2 + 1, .from = log.sink(), .method = .detach }));
         try log.waitFor(.response, 2);
     }
 }
@@ -3869,7 +3891,7 @@ test "the attach response carries the id of the session" {
     defer agent.deinit();
     try agent.start();
 
-    try testing.expect(agent.sink().send(.{ .id = 7, .method = .{ .attach = .{ .sink = log.sink() } } }));
+    try testing.expect(agent.sink().send(.{ .id = 7, .from = log.sink(), .method = .{ .attach = .{} } }));
     try log.waitFor(.response, 1);
     try testing.expectEqualStrings(session_id, log.events.items[0].response.outcome.result.attach.id);
 }
@@ -3923,10 +3945,10 @@ test "an attach that asks for a replay gets the conversation of the session agai
         else => {},
     };
 
-    try harness.send(.{ .detach = harness.log.sink() });
+    try harness.send(.detach);
     var second: EventLog = .{ .skip = helpers.isState };
     defer second.deinit();
-    try harness.send(.{ .attach = .{ .sink = second.sink(), .replay = true } });
+    try harness.sendFrom(second.sink(), .{ .attach = .{ .replay = true } });
     try second.waitFor(.replay_end, 1);
 
     try testing.expectEqualSlices(Tag, &.{
@@ -3958,10 +3980,10 @@ test "a call that the session file holds without how it was shown replays with i
     var harness: Harness = undefined;
     try harness.initOptions(&.{}, options);
     defer harness.deinit();
-    try harness.send(.{ .detach = harness.log.sink() });
+    try harness.send(.detach);
     var second: EventLog = .{ .skip = helpers.isState };
     defer second.deinit();
-    try harness.send(.{ .attach = .{ .sink = second.sink(), .replay = true } });
+    try harness.sendFrom(second.sink(), .{ .attach = .{ .replay = true } });
     try second.waitFor(.replay_end, 1);
 
     const call = second.events.items[3].tool_call;
@@ -4013,10 +4035,10 @@ test "a call that a tool shows as nothing reaches the model and the session file
     try testing.expectEqual(1, results);
     try testing.expectEqual(1, quiet);
 
-    try harness.send(.{ .detach = harness.log.sink() });
+    try harness.send(.detach);
     var second: EventLog = .{ .skip = helpers.isState };
     defer second.deinit();
-    try harness.send(.{ .attach = .{ .sink = second.sink(), .replay = true } });
+    try harness.sendFrom(second.sink(), .{ .attach = .{ .replay = true } });
     try second.waitFor(.replay_end, 1);
     try testing.expectEqualSlices(Tag, &.{ .response, .replay_start, .user_message, .text_delta, .replay_end }, try second.tags(arena));
 }
@@ -4309,7 +4331,7 @@ test "a second attach is answered on its own sink and leaves the first UI attach
     var second: EventLog = .{ .skip = helpers.isState };
     defer second.deinit();
 
-    try harness.send(.{ .attach = .{ .sink = second.sink() } });
+    try harness.sendFrom(second.sink(), .{ .attach = .{} });
     try second.waitFor(.response, 1);
     try harness.run("ping");
 
@@ -4329,11 +4351,11 @@ test "the detach response is the last message to the sink, and the running promp
 
     try harness.submit("ping");
     try harness.log.waitFor(.text_delta, 1);
-    try harness.send(.{ .detach = harness.log.sink() });
+    try harness.send(.detach);
     try harness.log.waitFor(.response, 2);
     var next: EventLog = .{ .skip = helpers.isState };
     defer next.deinit();
-    try harness.send(.{ .attach = .{ .sink = next.sink() } });
+    try harness.sendFrom(next.sink(), .{ .attach = .{} });
     try next.waitFor(.response, 1);
     harness.script.release();
     try next.waitFor(.agent_end, 1);
@@ -4341,6 +4363,21 @@ test "the detach response is the last message to the sink, and the running promp
     harness.log.collect();
     try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .text_delta, .response }, try harness.log.tags(arena));
     try testing.expectEqual(protocol.core.Response{ .id = 2, .outcome = .{ .result = .detach } }, harness.log.events.items[4].response);
+}
+
+test "a request from a UI that is not attached is answered on its own sink" {
+    var harness: Harness = undefined;
+    try harness.init(&.{});
+    defer harness.deinit();
+    var other: EventLog = .{ .skip = helpers.isState };
+    defer other.deinit();
+
+    try harness.sendFrom(other.sink(), .interrupt);
+    try other.waitFor(.response, 1);
+
+    try testing.expectEqual(protocol.core.Response{ .id = 1, .outcome = .{ .result = .interrupt } }, other.events.items[0].response);
+    harness.log.collect();
+    try testing.expectEqual(0, harness.log.count(.response));
 }
 
 test "a detach from a UI that is not attached is answered and leaves the attached UI" {
@@ -4352,7 +4389,7 @@ test "a detach from a UI that is not attached is answered and leaves the attache
     var other: EventLog = .{ .skip = helpers.isState };
     defer other.deinit();
 
-    try harness.send(.{ .detach = other.sink() });
+    try harness.sendFrom(other.sink(), .detach);
     try other.waitFor(.response, 1);
     try harness.run("ping");
 
@@ -4738,7 +4775,7 @@ test "an overlay is cancelled if it cannot be displayed or the UI detaches" {
 
     const open = try harness.agent.openOverlay(.{ .id = 0, .nodes = &picked_nodes }, heard.handler());
     try harness.log.waitFor(.overlay_open, 1);
-    try testing.expectEqual(.ok, try harness.ask(.{ .detach = harness.log.sink() }));
+    try testing.expectEqual(.ok, try harness.ask(.detach));
     const detached = try heard.waitFor(2);
     try testing.expectEqual(open, detached.id);
     try testing.expectEqual(.cancel, detached.kind);
@@ -4749,12 +4786,13 @@ test "an overlay is cancelled if it cannot be displayed or the UI detaches" {
     try testing.expectEqual(.cancel, unseen.kind);
     try testing.expectEqual(@as(usize, 1), harness.log.count(.overlay_open));
 
-    try testing.expectEqual(.ok, try harness.ask(.{ .attach = .{ .sink = .{ .ctx = &harness.log, .sendFn = Reject.send } } }));
+    const reject: UiSink = .{ .ctx = &harness.log, .sendFn = Reject.send };
+    try testing.expectEqual(.ok, try harness.askFrom(reject, .{ .attach = .{} }));
     const rejected = try harness.agent.openOverlay(.{ .id = 0, .nodes = &picked_nodes }, heard.handler());
     const cancelled = try heard.waitFor(4);
     try testing.expectEqual(rejected, cancelled.id);
     try testing.expectEqual(.cancel, cancelled.kind);
-    try testing.expectEqual(.unknown_action, try harness.ask(.{ .overlay_event = .{ .id = rejected, .kind = .submit } }));
+    try testing.expectEqual(.unknown_action, try harness.askFrom(reject, .{ .overlay_event = .{ .id = rejected, .kind = .submit } }));
 }
 
 test "confirm waits for the answer of a dialog: yes is its first item, and another item, a cancel, an interrupt or no UI is a no" {
@@ -4838,7 +4876,7 @@ test "confirm waits for the answer of a dialog: yes is its first item, and anoth
     try testing.expect(answering.answer);
     stuck.release.set(testing.io);
 
-    try harness.send(.{ .detach = harness.log.sink() });
+    try harness.send(.detach);
     try testing.expect(!harness.agent.confirm("Run jj?", null));
 }
 
@@ -4872,9 +4910,9 @@ test "a UI that attaches gets the bindings and the actions, and again when they 
     var harness: Harness = undefined;
     try harness.init(&.{});
     defer harness.deinit();
-    try harness.send(.{ .detach = harness.log.sink() });
+    try harness.send(.detach);
     try harness.log.waitFor(.response, 1);
-    try harness.send(.{ .attach = .{ .sink = log.sink() } });
+    try harness.sendFrom(log.sink(), .{ .attach = .{} });
     try log.waitFor(.actions, 1);
 
     const first = for (log.events.items) |event| switch (event) {
@@ -5830,7 +5868,7 @@ test "a UI that attaches after an interrupt without a UI gets the notice of the 
     try harness.submit("one");
     try harness.log.waitFor(.text_delta, 1);
     try harness.submit("two");
-    try harness.send(.{ .detach = harness.log.sink() });
+    try harness.send(.detach);
     try harness.log.waitFor(.response, 3);
     try harness.interrupt();
     // The run ends before the next UI asks.
@@ -5838,7 +5876,7 @@ test "a UI that attaches after an interrupt without a UI gets the notice of the 
 
     var second: EventLog = .{ .skip = helpers.isState };
     defer second.deinit();
-    try harness.send(.{ .attach = .{ .sink = second.sink(), .replay = true } });
+    try harness.sendFrom(second.sink(), .{ .attach = .{ .replay = true } });
     try second.waitFor(.prompts_returned, 1);
 
     try second.waitFor(.notice, 1);
@@ -6010,7 +6048,7 @@ test "notices that come while no UI is attached reach the next UI that attaches"
     var harness: Harness = undefined;
     try harness.initOptions(&.{}, options);
     defer harness.deinit();
-    try harness.send(.{ .detach = harness.log.sink() });
+    try harness.send(.detach);
     try harness.log.waitFor(.response, 1);
     const notify = harness.agent.notifier();
     notify.send(notify.ctx, .err, "the catalog could not be fetched");
@@ -6020,7 +6058,7 @@ test "notices that come while no UI is attached reach the next UI that attaches"
 
     var next: EventLog = .{ .skip = helpers.isState };
     defer next.deinit();
-    try harness.send(.{ .attach = .{ .sink = next.sink() } });
+    try harness.sendFrom(next.sink(), .{ .attach = .{} });
     try next.waitFor(.notice, 2);
     var texts: std.ArrayList([]const u8) = .empty;
     for (next.events.items) |event| if (event == .notice) try texts.append(arena, event.notice.text);
@@ -6056,9 +6094,9 @@ test "attach answers with the reasoning level of a model that reasons" {
     var log: EventLog = .{ .skip = helpers.isState };
     defer log.deinit();
 
-    try harness.send(.{ .detach = harness.log.sink() });
+    try harness.send(.detach);
     try harness.log.waitFor(.response, 1);
-    try harness.send(.{ .attach = .{ .sink = log.sink() } });
+    try harness.sendFrom(log.sink(), .{ .attach = .{} });
     try log.waitFor(.response, 1);
 
     const session = log.events.items[0].response.outcome.result.attach;
@@ -6087,9 +6125,9 @@ test "the session lists the models that can be selected, with their levels, for 
     var log: EventLog = .{ .skip = helpers.isState };
     defer log.deinit();
 
-    try harness.send(.{ .detach = harness.log.sink() });
+    try harness.send(.detach);
     try harness.log.waitFor(.response, 1);
-    try harness.send(.{ .attach = .{ .sink = log.sink() } });
+    try harness.sendFrom(log.sink(), .{ .attach = .{} });
     try log.waitFor(.response, 1);
     const listed = log.events.items[0].response.outcome.result.attach.models;
     try testing.expectEqual(@as(usize, 3), listed.len);
@@ -6395,15 +6433,15 @@ test "a tool sets the activity text of the run, which the next run does not keep
     try harness.submit("again");
     try expectWidget(&harness.log, widgets.editor, "Working");
 
-    try harness.send(.{ .detach = harness.log.sink() });
+    try harness.send(.detach);
     try harness.log.waitFor(.response, harness.log.count(.response) + 1);
     var next: EventLog = .{ .skip = helpers.isWidgetless };
     defer next.deinit();
-    try harness.send(.{ .attach = .{ .sink = next.sink() } });
+    try harness.sendFrom(next.sink(), .{ .attach = .{} });
     try next.waitFor(.response, 1);
     try expectActivity(&next, "Working");
     try testing.expect(harness.agent.trigger("interrupt"));
-    try harness.send(.{ .detach = next.sink() });
+    try harness.sendFrom(next.sink(), .detach);
     try next.waitFor(.response, 2);
 }
 

@@ -501,7 +501,7 @@ fn ask(io: Io, arena: Allocator, socket: []const u8, check: Check) !protocol.cor
     defer stream.close(io);
     var out_buffer: [4096]u8 = undefined;
     var writer = stream.writer(io, &out_buffer);
-    wire.writeRequest(&writer.interface, .{ .id = 1, .method = .{ .sandbox_check = check } }) catch return error.NoAnswer;
+    wire.writeRequest(&writer.interface, .{ .id = 1, .from = nowhere, .method = .{ .sandbox_check = check } }) catch return error.NoAnswer;
     writer.interface.flush() catch return error.NoAnswer;
 
     var in_buffer: [4096]u8 = undefined;
@@ -712,7 +712,7 @@ fn checkLine(arena: Allocator, arg_len: usize) ![]const u8 {
     const arg = try arena.alloc(u8, arg_len);
     @memset(arg, 'a');
     var line: Io.Writer.Allocating = .init(arena);
-    try wire.writeRequest(&line.writer, .{ .id = 1, .method = .{ .sandbox_check = .{ .command = "tool", .args = &.{arg} } } });
+    try wire.writeRequest(&line.writer, .{ .id = 1, .from = nowhere, .method = .{ .sandbox_check = .{ .command = "tool", .args = &.{arg} } } });
     return line.written();
 }
 

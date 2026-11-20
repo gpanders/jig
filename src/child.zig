@@ -443,11 +443,11 @@ test "the built jig with --embed is a core that answers a prompt and ends with i
     defer if (!stopped) child.stop();
 
     const core = child.sink();
-    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
+    try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
     try messages.waitFor(.response, 1);
     try testing.expectEqualStrings("fake/fake", messages.events.items[0].response.outcome.result.attach.model);
 
-    try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
+    try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
     try messages.waitFor(.agent_end, 1);
     try testing.expectEqualStrings("pong", try messages.text(arena_state.allocator()));
 
@@ -506,12 +506,12 @@ test "the built jig starts when the provider of its model has no key, says why, 
     defer child.stop();
     const core = child.sink();
 
-    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
+    try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
     try messages.waitFor(.notice, 2);
     try testing.expectEqualStrings("", messages.events.items[0].response.outcome.result.attach.model);
     try testing.expectEqualStrings("the model workers-ai/deepseek-v4.1-flash cannot be used: the provider workers-ai is not available: CLOUDFLARE_API_TOKEN is not set; set it or run `jig auth login workers-ai`", messages.events.items[1].notice.text);
     try testing.expectEqualStrings("no model can be used; give a provider its key, or add a provider in init.lua", messages.events.items[2].notice.text);
-    try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
+    try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
     try messages.waitFor(.response, 2);
     try testing.expectEqual(protocol.core.Response.Error.Code.no_model, messages.events.items[3].response.outcome.err.code);
 }
@@ -590,7 +590,7 @@ test "a new core goes on with the session file of an earlier core" {
         defer child.stop();
 
         const core = child.sink();
-        try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
+        try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
         try messages.waitFor(.response, 1);
         const session = messages.events.items[0].response.outcome.result.attach;
         try testing.expectEqual(sessions.id_len, session.id.len);
@@ -601,7 +601,7 @@ test "a new core goes on with the session file of an earlier core" {
         }
         id = try arena.dupe(u8, session.id);
 
-        try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
+        try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
         try messages.waitFor(.agent_end, 1);
     }
 
@@ -635,18 +635,18 @@ test "the built jig restarts into a new core that goes on with the session and s
     defer child.stop();
     const core = child.sink();
 
-    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
-    try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
+    try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
     try messages.waitFor(.agent_end, 1);
     const first = messages.events.items[0].response.outcome.result.attach;
 
-    try testing.expect(core.send(.{ .id = 2, .method = .restart }));
+    try testing.expect(core.send(.{ .id = 2, .from = messages.sink(), .method = .restart }));
     try messages.waitFor(.response, 3);
     messages.collect();
     const before = messages.events.items.len;
     try testing.expectEqual(protocol.core.Response{ .id = 2, .outcome = .{ .result = .restart } }, messages.events.items[before - 1].response);
 
-    try testing.expect(core.send(.{ .id = 3, .method = .{ .attach = .{ .sink = messages.sink(), .replay = true } } }));
+    try testing.expect(core.send(.{ .id = 3, .from = messages.sink(), .method = .{ .attach = .{ .replay = true } } }));
     try messages.waitFor(.replay_end, 1);
     const after = messages.events.items[before..];
     try testing.expectEqualStrings(first.id, after[0].response.outcome.result.attach.id);
@@ -655,7 +655,7 @@ test "the built jig restarts into a new core that goes on with the session and s
     try testing.expectEqualStrings("ping", after[2].user_message);
     try testing.expectEqualStrings("pong", after[3].text_delta);
 
-    try testing.expect(core.send(.{ .id = 4, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
+    try testing.expect(core.send(.{ .id = 4, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
     try messages.waitFor(.agent_end, 2);
 }
 
@@ -678,12 +678,12 @@ test "the built jig tells a UI which provider cannot be used, and works with ano
     defer child.stop();
     const core = child.sink();
 
-    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
+    try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
     try messages.waitFor(.notice, 2);
     try testing.expectEqualStrings("fake/fake", messages.events.items[0].response.outcome.result.attach.model);
     try testing.expectEqualStrings("the provider cloudflare-ai-gateway is not available: CLOUDFLARE_ACCOUNT_ID is not set", messages.events.items[1].notice.text);
     try testing.expectEqualStrings("the provider workers-ai is not available: CLOUDFLARE_ACCOUNT_ID is not set", messages.events.items[2].notice.text);
-    try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
+    try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
     try messages.waitFor(.agent_end, 1);
     try testing.expectEqualStrings("pong", try messages.text(arena));
 }
@@ -712,19 +712,19 @@ test "a core that restarts before the first prompt keeps the model that it start
         defer child.stop();
         const core = child.sink();
 
-        try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
+        try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
         // A core without a session file restarts only without its conversation.
-        try testing.expect(core.send(.{ .id = 1, .method = .restart }));
+        try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .restart }));
         try messages.waitFor(.response, 2);
         messages.collect();
         const before = messages.events.items.len;
         try testing.expectEqual(protocol.core.Response{ .id = 1, .outcome = .{ .result = .restart } }, messages.events.items[before - 1].response);
 
-        try testing.expect(core.send(.{ .id = 2, .method = .{ .attach = .{ .sink = messages.sink() } } }));
+        try testing.expect(core.send(.{ .id = 2, .from = messages.sink(), .method = .{ .attach = .{} } }));
         try messages.waitFor(.response, 3);
         messages.collect();
         try testing.expectEqualStrings("fake/fake", messages.events.items[before].response.outcome.result.attach.model);
-        try testing.expect(core.send(.{ .id = 3, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
+        try testing.expect(core.send(.{ .id = 3, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
         try messages.waitFor(.agent_end, 1);
     }
 }
@@ -763,14 +763,14 @@ test "the built jig runs init.lua: its defaults, its notices and its hooks work,
         defer child.stop();
         const core = child.sink();
 
-        try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
+        try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
         try messages.waitFor(.notice, 2);
         try testing.expectEqualStrings("fake/fake", messages.events.items[0].response.outcome.result.attach.model);
         try testing.expectEqualStrings("loaded", messages.events.items[1].notice.text);
         try testing.expectEqual(.info, messages.events.items[1].notice.kind);
         try testing.expectEqualStrings("init.lua:7: the rest is skipped", messages.events.items[2].notice.text);
 
-        try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "tools") } }));
+        try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "tools") } }));
         try messages.waitFor(.agent_end, 1);
         messages.collect();
         // The hook blocks every call, so the script of the fake model writes no file here.
@@ -803,8 +803,8 @@ test "the built jig runs init.lua: its defaults, its notices and its hooks work,
     defer ending.deinit();
     const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session", "--no-init", "--model", "fake" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
     defer child.stop();
-    try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
-    try testing.expect(child.sink().send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
+    try testing.expect(child.sink().send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(child.sink().send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
     try messages.waitFor(.agent_end, 1);
     try testing.expectEqual(0, messages.count(.notice));
 }
@@ -838,8 +838,8 @@ test "the built jig freezes Lua tool and hook registration after init" {
     const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session", "--model", "fake" }, .{ .dir = dir }, &environ, messages.sink(), ending.sink());
     defer child.stop();
     const core = child.sink();
-    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
-    try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "$ ignored") } }));
+    try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "$ ignored") } }));
     try messages.waitFor(.agent_end, 1);
     for (messages.events.items) |event| {
         if (event == .tool_result) {
@@ -900,7 +900,7 @@ test "the built jig sends its footer to a UI, and a jig.ui.footer of init.lua ad
         defer ending.deinit();
         const child = try Child.start(testing.allocator, io, case[0], .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
         defer child.stop();
-        try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
+        try testing.expect(child.sink().send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
         const footer = try waitForFooter(&messages, case[1]);
         // HOME is the directory that the child runs in.
         try testing.expectEqualStrings("~", footer.rows[0][0].text);
@@ -941,7 +941,7 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--model", "fake" }, .{ .dir = dir }, &environ, messages.sink(), ending.sink());
     defer child.stop();
     const core = child.sink();
-    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
+    try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
     try messages.waitFor(.response, 1);
 
     const root = try std.fmt.allocPrint(arena, "runtime/jig/{d}", .{child.process.id.?});
@@ -959,7 +959,7 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     const old_launcher = try dir.openFile(io, launcher, .{});
     defer old_launcher.close(io);
     _ = try temp.write("jig/init.lua", "jig.sandbox = { commands = { jig_test_missing_command = {} } }\n");
-    try testing.expect(core.send(.{ .id = 1, .method = .restart }));
+    try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .restart }));
     try messages.waitFor(.response, 2);
     try testing.expectEqual(protocol.core.Response{ .id = 1, .outcome = .{ .result = .restart } }, messages.events.items[messages.events.items.len - 1].response);
     try testing.expectError(error.FileNotFound, dir.access(io, marker, .{}));
@@ -967,7 +967,7 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     try expectSigned(arena, try temp.path(launcher));
 
     _ = try temp.write("jig/init.lua", "jig.sandbox = nil\n");
-    try testing.expect(core.send(.{ .id = 2, .method = .restart }));
+    try testing.expect(core.send(.{ .id = 2, .from = messages.sink(), .method = .restart }));
     try messages.waitFor(.response, 3);
     try testing.expectEqual(protocol.core.Response{ .id = 2, .outcome = .{ .result = .restart } }, messages.events.items[messages.events.items.len - 1].response);
     try testing.expectError(error.FileNotFound, dir.access(io, root, .{}));
@@ -1035,11 +1035,11 @@ test "the built jig gives a command its own rules through a shim, denies one wit
     const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
     defer child.stop();
     const core = child.sink();
-    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
+    try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
     const script = try std.fmt.allocPrint(arena,
         \\$ touch {0s}/guarded/a; echo touch=$?; mkdir {0s}/new; echo mkdir=$?; printf x | tee {0s}/guarded/b > /dev/null; echo tee=$?; echo '{{"id":1,"method":"pick_model"}}' | nc -U "$(dirname "$(dirname "$(command -v touch)")")/core.sock"; echo nc=$?
     , .{work});
-    try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, script) } }));
+    try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, script) } }));
     try messages.waitFor(.agent_end, 1);
     messages.collect();
 
@@ -1093,8 +1093,8 @@ test "the built jig holds the tools to the sandbox policy of init.lua and tells 
     defer child.stop();
     const core = child.sink();
 
-    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
-    try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "tools") } }));
+    try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "tools") } }));
     try messages.waitFor(.agent_end, 1);
     messages.collect();
 
@@ -1204,8 +1204,8 @@ test "the built jig has no sandbox unless init.lua turns it on, and its prompt h
     defer ending.deinit();
     const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
     defer child.stop();
-    try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
-    try testing.expect(child.sink().send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
+    try testing.expect(child.sink().send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(child.sink().send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
     try messages.waitFor(.agent_end, 1);
     messages.collect();
 
@@ -1250,8 +1250,8 @@ test "the built jig names its installed docs in the prompt and in jig.paths.docs
     defer ending.deinit();
     const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
     defer child.stop();
-    try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
-    try testing.expect(child.sink().send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
+    try testing.expect(child.sink().send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(child.sink().send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
     try messages.waitFor(.agent_end, 1);
     messages.collect();
     var told: ?[]const u8 = null;
@@ -1314,8 +1314,8 @@ test "the built jig puts the context files and the skills in the prompt, and tel
     defer ending.deinit();
     const child = try Child.start(testing.allocator, io, &.{ exe, "--embed", "--no-session" }, .{ .dir = tmp.dir }, &environ, messages.sink(), ending.sink());
     defer child.stop();
-    try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{ .sink = messages.sink() } } }));
-    try testing.expect(child.sink().send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
+    try testing.expect(child.sink().send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(child.sink().send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
     try messages.waitFor(.agent_end, 1);
     messages.collect();
 

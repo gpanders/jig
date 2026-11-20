@@ -466,10 +466,12 @@ pub const ui = struct {
 
     pub const Request = struct {
         id: RequestId,
+        /// Where the response goes: the connection that sent the request.
+        from: Sink(core.Message),
         method: Method,
 
         pub const Method = union(enum) {
-            /// The core sends its messages to `sink` from now on. `version`
+            /// The core sends its messages to the sender from now on. `version`
             /// is the protocol version of the UI. With `replay`, the core
             /// sends a replay after the response. `name` names the UI.
             /// `options` are its default options as JSON, which `ui_attach`
@@ -477,16 +479,15 @@ pub const ui = struct {
             /// with their default keys, which the core binds to `name:action`.
             /// The request owns its strings and slices.
             attach: struct {
-                sink: Sink(core.Message),
                 version: u32 = version,
                 replay: bool = false,
                 name: []const u8 = "",
                 options: []const u8 = "",
                 actions: []const core.UiAction = &.{},
             },
-            /// Answered on this sink. When it is the attached sink, the response is
-            /// the last message the core sends to it.
-            detach: Sink(core.Message),
+            /// When the sender is attached, the response is the last message
+            /// the core sends to it.
+            detach,
             /// The user submitted a prompt.
             submit: []const u8,
             /// The user wants the running prompt to stop and the queued prompts back.

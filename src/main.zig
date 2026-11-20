@@ -1670,7 +1670,7 @@ const CatalogTest = struct {
             .cwd = "/work",
         });
         try self.core.start();
-        _ = self.core.sink().send(.{ .id = 0, .method = .{ .attach = .{ .sink = self.log.sink() } } });
+        _ = self.core.sink().send(.{ .id = 0, .from = self.log.sink(), .method = .{ .attach = .{} } });
         try self.log.waitFor(.response, 1);
     }
 

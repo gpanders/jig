@@ -6352,8 +6352,8 @@ test "in a run, a Lua tool is in the request, its result reaches the model, and 
     t.host.abort = &core.abort;
     try core.start();
 
-    try testing.expect(core.sink().send(.{ .id = 0, .method = .{ .attach = .{ .sink = log.sink() } } }));
-    try testing.expect(core.sink().send(.{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "go") } }));
+    try testing.expect(core.sink().send(.{ .id = 0, .from = log.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(core.sink().send(.{ .id = 1, .from = log.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "go") } }));
     try log.waitFor(.agent_end, 1);
 
     const first = script.requests.items[0];
