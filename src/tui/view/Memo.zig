@@ -42,6 +42,8 @@ pub const Key = struct {
     seconds: ?i64 = null,
     /// The parse that a block came from.
     parse: u32 = 0,
+    /// Counts the changes of a text that can change in place.
+    revision: u32 = 0,
 };
 
 /// What a layout keeps across frames: the Markdown parse of `id`, and

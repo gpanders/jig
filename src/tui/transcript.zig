@@ -26,10 +26,23 @@ pub const ToolResult = struct {
     expanded: protocol.core.Block = .{},
     /// Whether the user opened the call to see its expanded result.
     open: bool = false,
-    /// The rows of the open body above the rows it shows.
+    /// The rows of the open body above the rows it shows. The largest
+    /// value follows the end of the body as it grows.
     scroll: u32 = 0,
     /// Whether the open body shows all its rows, past the limit of the UI.
     full: bool = false,
+    /// The end of the output of the running call, from the start of a line.
+    output: std.ArrayList(u8) = .empty,
+    /// Counts the changes of `output`.
+    revision: u32 = 0,
+
+    /// The output that keeps up to twice this, from the start of a line.
+    const max_kept = 50 * 1024;
+
+    /// Whether the open body shows `output` in place of `expanded`.
+    pub fn streams(self: *const ToolResult) bool {
+        return self.state == .running and self.output.items.len > 0;
+    }
 };
 
 pub const Transcript = struct {
@@ -97,6 +110,7 @@ pub const Transcript = struct {
                     .call = call.summary,
                     .call_expanded = call.expanded,
                     .open = self.expanded_all,
+                    .scroll = std.math.maxInt(u32),
                 } }) catch event.deinit(self.gpa);
             },
             .tool_start => |start| {
@@ -106,10 +120,26 @@ pub const Transcript = struct {
                 tool.started_ms = start.started_ms;
                 tool.actions = start.actions;
             },
+            .tool_output => |output| {
+                defer event.deinit(self.gpa);
+                const tool = self.findToolResult(output.call_id) orelse return;
+                if (tool.state != .running) return;
+                tool.output.print(self.gpa, "{f}", .{std.unicode.fmtUtf8(output.text)}) catch return;
+                tool.revision +%= 1;
+                const kept = tool.output.items;
+                if (kept.len <= 2 * ToolResult.max_kept) return;
+                const from = kept.len - ToolResult.max_kept;
+                const start = if (kept[from - 1] == '\n')
+                    from
+                else if (std.mem.indexOfScalarPos(u8, kept, from, '\n')) |newline| newline + 1 else kept.len;
+                tool.output.replaceRangeAssumeCapacity(0, start, &.{});
+            },
             .tool_result => |result| {
                 const tool = self.findToolResult(result.call_id) orelse return event.deinit(self.gpa);
                 freeActions(self.gpa, tool.actions);
                 tool.actions = &.{};
+                tool.output.clearAndFree(self.gpa);
+                tool.scroll = 0;
                 self.gpa.free(result.call_id);
                 tool.summary.deinit(self.gpa);
                 tool.expanded.deinit(self.gpa);
@@ -124,7 +154,7 @@ pub const Transcript = struct {
                 self.running = false;
                 self.release();
             },
-            .tool_output, .response, .selection, .models, .usage, .widget, .activity, .bindings, .actions, .overlay_open, .overlay_update, .overlay_close, .replay_start, .replay_end, .user_message, .queued_prompt, .prompt_start, .prompts_returned => event.deinit(self.gpa),
+            .response, .selection, .models, .usage, .widget, .activity, .bindings, .actions, .overlay_open, .overlay_update, .overlay_close, .replay_start, .replay_end, .user_message, .queued_prompt, .prompt_start, .prompts_returned => event.deinit(self.gpa),
         }
     }
 
@@ -269,6 +299,7 @@ pub const Transcript = struct {
                     tool.call_expanded.deinit(gpa);
                     tool.summary.deinit(gpa);
                     tool.expanded.deinit(gpa);
+                    gpa.free(tool.output.allocatedSlice());
                 },
                 .notice => |notice| gpa.free(notice.text),
                 .event => |event| {
@@ -443,6 +474,48 @@ test "a started call keeps its start time and its actions until its result, and 
     try testing.expectEqual(0, transcript.items.items[0].tool.actions.len);
 
     transcript.apply(.{ .tool_start = .{ .call_id = try gpa.dupe(u8, "gone"), .started_ms = 1, .actions = try gpa.alloc(protocol.core.Action, 0) } });
+}
+
+fn makeOutput(gpa: std.mem.Allocator, id: []const u8, text: []const u8) !protocol.core.Message {
+    return .{ .tool_output = .{ .call_id = try gpa.dupe(u8, id), .text = try gpa.dupe(u8, text) } };
+}
+
+test "the output of a running call grows until its result, which shows from its top" {
+    const gpa = testing.allocator;
+    var transcript = Transcript.init(gpa);
+    defer transcript.deinit();
+
+    transcript.apply(try makeCall(gpa, "call-1"));
+    const tool = &transcript.items.items[0].tool;
+    try testing.expectEqual(std.math.maxInt(u32), tool.scroll);
+    transcript.apply(try makeOutput(gpa, "call-1", "one\n"));
+    transcript.apply(try makeOutput(gpa, "call-1", "bad \xff\n"));
+    transcript.apply(try makeOutput(gpa, "other", "lost\n"));
+    try testing.expectEqualStrings("one\nbad \u{fffd}\n", tool.output.items);
+    try testing.expectEqual(2, tool.revision);
+
+    transcript.apply(try makeResult(gpa, "call-1", "done", "out", false));
+    try testing.expectEqual(0, tool.output.items.len);
+    try testing.expectEqual(0, tool.scroll);
+    transcript.apply(try makeOutput(gpa, "call-1", "late\n"));
+    try testing.expectEqual(0, tool.output.items.len);
+}
+
+test "the output of a running call keeps its last lines" {
+    const gpa = testing.allocator;
+    var transcript = Transcript.init(gpa);
+    defer transcript.deinit();
+
+    transcript.apply(try makeCall(gpa, "call-1"));
+    var line: [1000]u8 = undefined;
+    for (0..250) |number| {
+        transcript.apply(try makeOutput(gpa, "call-1", try std.fmt.bufPrint(&line, "{d:0>999}\n", .{number})));
+    }
+    const output = transcript.items.items[0].tool.output.items;
+    try testing.expect(output.len <= 100 * 1024);
+    try testing.expect(output.len >= 50 * 1024);
+    try testing.expectEqual(0, output.len % line.len);
+    try testing.expectStringEndsWith(output, "249\n");
 }
 
 test "an event is an item of its own, with where it came from" {

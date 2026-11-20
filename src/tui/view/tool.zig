@@ -159,8 +159,16 @@ const Body = struct {
             }
         }
         if (part != .call) {
-            if (try view_text.layout(arena, tool.expanded, theme)) |expanded| try out.append(arena, expanded);
+            if (try view_text.layout(arena, try shownResult(arena, tool), theme)) |expanded| try out.append(arena, expanded);
         }
+    }
+
+    /// The output of a call that streams, or else its result.
+    fn shownResult(arena: std.mem.Allocator, tool: *const transcripts.ToolResult) std.mem.Allocator.Error!content.Block {
+        if (!tool.streams()) return tool.expanded;
+        const output = std.mem.cutSuffix(u8, tool.output.items, "\n") orelse tool.output.items;
+        const runs = try arena.dupe(content.Block.Run, &.{.{ .start = 0, .len = @intCast(output.len), .style = .{} }});
+        return .{ .text = output, .runs = runs };
     }
 
     pub fn layout(self: *const Body, ctx: vxfw.DrawContext, width: u16, _: ?Memo.Scope) std.mem.Allocator.Error!vxfw.Surface {
@@ -285,7 +293,10 @@ const Region = struct {
         const now = @min(tool.scroll, self.max);
         const next = switch (mouse.button) {
             .wheel_up => now -| wheel_rows,
-            .wheel_down => @min(now + wheel_rows, self.max),
+            .wheel_down => if (now + wheel_rows >= self.max and tool.state == .running)
+                std.math.maxInt(u32)
+            else
+                now + wheel_rows,
             else => return,
         };
         if (next == now) return;
@@ -304,7 +315,8 @@ const Region = struct {
             try self.layoutPart(ctx, inner, .call, call_part, .{ tool.call_expanded.text, tool.call.text, "" })
         else
             vxfw.Surface.empty(plain);
-        const result = try self.layoutPart(ctx, inner, .result, body_part, .{ "", "", tool.expanded.text });
+        const result_text = if (tool.streams()) tool.output.items else tool.expanded.text;
+        const result = try self.layoutPart(ctx, inner, .result, body_part, .{ "", "", result_text });
         const above = call.size.height;
         const height = above + result.size.height;
         if (height == 0) return vxfw.Surface.empty(plain);
@@ -335,7 +347,7 @@ const Region = struct {
         const scope = self.scope orelse return body.layout(ctx, width, null);
         return scope.memo.memoize(
             .{ .item = scope.id.item, .part = id },
-            .{ .width = width, .width_method = scope.memo.width_method, .texts = texts },
+            .{ .width = width, .width_method = scope.memo.width_method, .texts = texts, .revision = self.body.tool.revision },
             ctx,
             width,
             body,
@@ -764,6 +776,26 @@ test "an open call taller than its limit shows the rows from its offset in a box
     var short = try TestTool.init(arena, .ok, "seq 4", &.{}, "1\n2\n3\n4", true);
     short.rows = 4;
     try testing.expectEqualStrings("\u{2713} bash  seq 4 \u{25be}", try rowText(arena, try short.draw(arena, 20), 0));
+
+    // A running call shows the output that it streamed, from its offset.
+    var running = try TestTool.init(arena, .running, "seq 10", &.{}, "", true);
+    running.rows = 4;
+    running.tool.output = .fromOwnedSlice(try arena.dupe(u8, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n"));
+    for ([_]struct { u32, u8 }{ .{ std.math.maxInt(u32), 7 }, .{ 3, 4 } }) |case| {
+        running.tool.scroll = case[0];
+        const surface = try running.draw(arena, 20);
+        try testing.expectEqual(@as(u16, 7), surface.size.height);
+        for (0..4) |row| {
+            try testing.expectStringStartsWith(
+                try rowText(arena, surface, @intCast(row + 2)),
+                try std.fmt.allocPrint(arena, "  \u{2502} {d} ", .{case[1] + row}),
+            );
+        }
+    }
+    running.tool.state = .ok;
+    running.tool.expanded = try .init(arena, &.{.{ .text = "done" }});
+    running.tool.scroll = 0;
+    try testing.expectEqualStrings("  \u{2502} done", try rowText(arena, try running.draw(arena, 20), 1));
 }
 
 test "the call of a body in a box stays above it while the result scrolls" {

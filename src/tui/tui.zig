@@ -3035,6 +3035,26 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
             try testing.expect(std.mem.startsWith(u8, try screen.row(4, arena), step[2]));
         }
     }
+
+    // A running call follows the end of its output. A turn up stops that, and a
+    // turn down to the end follows the end again.
+    const tool = &tui.transcript.items.items[1].tool;
+    tool.state = .running;
+    tool.output = .fromOwnedSlice(try testing.allocator.dupe(u8, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n"));
+    tool.scroll = std.math.maxInt(u32);
+    tui.view.toBottom();
+    try tui.draw(screen.win);
+    try testing.expect(std.mem.startsWith(u8, try screen.row(4, arena), "  \u{2502} 7 "));
+    for ([_]struct { vaxis.Mouse.Button, []const u8, u32 }{
+        .{ .wheel_up, "  \u{2502} 4 ", 3 },
+        .{ .wheel_down, "  \u{2502} 7 ", std.math.maxInt(u32) },
+    }) |step| {
+        tui.wheel = null;
+        try testing.expect(try tui.handle(.{ .mouse = .{ .col = 4, .row = 4, .button = step[0], .mods = .{}, .type = .press } }));
+        try tui.draw(screen.win);
+        try testing.expect(std.mem.startsWith(u8, try screen.row(4, arena), step[1]));
+        try testing.expectEqual(step[2], tool.scroll);
+    }
 }
 
 test "a click on the icon of an open call shows all its rows, and a second click shows its limit again" {

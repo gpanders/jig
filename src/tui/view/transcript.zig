@@ -81,7 +81,8 @@ fn keyOf(
         .notice => |notice| key.texts[0] = notice.text,
         .event => |event| key.texts = .{ event.source, event.text, "" },
         .tool => |tool| {
-            key.texts = .{ tool.call.text, tool.summary.text, tool.expanded.text };
+            key.texts = .{ tool.call.text, tool.summary.text, if (tool.streams()) tool.output.items else tool.expanded.text };
+            key.revision = tool.revision;
             key.open = tool.open;
             key.scroll = tool.scroll;
             key.full = tool.full;
