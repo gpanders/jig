@@ -829,7 +829,7 @@ pub const Tui = struct {
                     self.gpa.free(sent.prompt.?);
                     return err;
                 },
-                .sandbox_check => |checked| checked.deinit(self.gpa),
+                .sandbox_run => |checked| checked.deinit(self.gpa),
                 .detach, .interrupt, .set_model, .set_thinking, .press, .overlay_event, .pick_model, .restart => {},
             },
         }

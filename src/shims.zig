@@ -22,7 +22,7 @@ const socket_name = "core.sock";
 /// The longest line, its newline included, that the core reads from a shim.
 pub const max_line = 1024 * 1024;
 
-pub const Check = protocol.ui.SandboxCheck;
+pub const Check = protocol.ui.SandboxRun;
 pub const Checked = protocol.core.Checked;
 
 /// A flag that is set when no one waits for an answer any more.
@@ -154,16 +154,16 @@ pub const Shims = struct {
         const request = wire.readRequest(arena, line, nowhere) catch return;
         var abandoned: Abandoned = .init(false);
         const outcome: protocol.core.Response.Outcome = switch (request.method) {
-            .sandbox_check => |check| outcome: {
+            .sandbox_run => |check| outcome: {
                 // Without a watch, a dialog could wait for a shim that is gone.
                 var watching = self.io.concurrent(watch, .{ &reader, &abandoned }) catch break :outcome .{ .err = .{ .code = .busy } };
                 defer watching.cancel(self.io);
                 break :outcome if (self.decider.decide(self.decider.ctx, arena, check, &abandoned)) |checked|
-                    .{ .result = .{ .sandbox_check = checked } }
+                    .{ .result = .{ .sandbox_run = checked } }
                 else |_|
                     .{ .err = .{ .code = .busy } };
             },
-            else => .{ .err = .{ .code = .unsupported, .message = "the socket of the core offers sandbox_check only" } },
+            else => .{ .err = .{ .code = .unsupported, .message = "the socket of the core offers sandbox_run only" } },
         };
         if (abandoned.load(.acquire)) return;
         var out_buffer: [4096]u8 = undefined;
@@ -467,7 +467,7 @@ fn runOrFail(io: Io, arena: Allocator, image: []const u8, args: []const []const 
         return 126;
     };
     const checked = switch (outcome) {
-        .result => |result| result.sandbox_check,
+        .result => |result| result.sandbox_run,
         .err => |failure| {
             try err.print("jig: cannot run {s}: {t}{s}{s}\n", .{ name, failure.code, if (failure.message.len == 0) "" else ": ", failure.message });
             try err.flush();
@@ -501,7 +501,7 @@ fn ask(io: Io, arena: Allocator, socket: []const u8, check: Check) !protocol.cor
     defer stream.close(io);
     var out_buffer: [4096]u8 = undefined;
     var writer = stream.writer(io, &out_buffer);
-    wire.writeRequest(&writer.interface, .{ .id = 1, .from = nowhere, .method = .{ .sandbox_check = check } }) catch return error.NoAnswer;
+    wire.writeRequest(&writer.interface, .{ .id = 1, .from = nowhere, .method = .{ .sandbox_run = check } }) catch return error.NoAnswer;
     writer.interface.flush() catch return error.NoAnswer;
 
     var in_buffer: [4096]u8 = undefined;
@@ -518,9 +518,9 @@ fn ask(io: Io, arena: Allocator, socket: []const u8, check: Check) !protocol.cor
     };
 }
 
-/// A shim sends one request: `sandbox_check`.
+/// A shim sends one request: `sandbox_run`.
 fn checkOf(_: ?*anyopaque, _: protocol.RequestId) ?std.meta.Tag(protocol.ui.Request.Method) {
-    return .sandbox_check;
+    return .sandbox_run;
 }
 
 fn putAll(env: *std.process.Environ.Map, pairs: []const []const u8) !void {
@@ -712,7 +712,7 @@ fn checkLine(arena: Allocator, arg_len: usize) ![]const u8 {
     const arg = try arena.alloc(u8, arg_len);
     @memset(arg, 'a');
     var line: Io.Writer.Allocating = .init(arena);
-    try wire.writeRequest(&line.writer, .{ .id = 1, .from = nowhere, .method = .{ .sandbox_check = .{ .command = "tool", .args = &.{arg} } } });
+    try wire.writeRequest(&line.writer, .{ .id = 1, .from = nowhere, .method = .{ .sandbox_run = .{ .command = "tool", .args = &.{arg} } } });
     return line.written();
 }
 
@@ -725,7 +725,7 @@ test "the socket of the core answers a line of up to 1 MiB and closes on a longe
     defer core.deinit();
 
     const large = (try sendRaw(arena, core.socket, try checkLine(arena, 200 * 1024))).?;
-    try testing.expectEqual(.allow, (try wire.readMessage(arena, large, .{ .of = checkOf })).response.outcome.result.sandbox_check.verdict);
+    try testing.expectEqual(.allow, (try wire.readMessage(arena, large, .{ .of = checkOf })).response.outcome.result.sandbox_run.verdict);
     try testing.expectEqual(200 * 1024, core.args.load(.acquire));
 
     try testing.expectEqual(null, try sendRaw(arena, core.socket, try checkLine(arena, max_line)));

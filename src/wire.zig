@@ -58,7 +58,7 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
             try json.objectField("params");
             try json.write(event);
         },
-        .sandbox_check => |check| {
+        .sandbox_run => |check| {
             try json.objectField("params");
             try json.write(check);
         },
@@ -112,7 +112,7 @@ pub fn readRequest(gpa: Allocator, line: []const u8, channel: protocol.Sink(Mess
         .press => .{ .press = try fromValue(u32, arena, envelope.params) },
         .overlay_event => .{ .overlay_event = try (try fromValue(@import("ui/overlay.zig").Event, arena, envelope.params)).dupe(gpa) },
         .pick_model => .pick_model,
-        .sandbox_check => .{ .sandbox_check = try own(gpa, protocol.ui.SandboxCheck, try fromValue(protocol.ui.SandboxCheck, arena, envelope.params)) },
+        .sandbox_run => .{ .sandbox_run = try own(gpa, protocol.ui.SandboxRun, try fromValue(protocol.ui.SandboxRun, arena, envelope.params)) },
         .interrupt => .interrupt,
         .restart => .restart,
     };
@@ -356,7 +356,7 @@ fn testMethodOf(_: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(Request.Me
     return switch (id) {
         1, 3, 7, 8 => .attach,
         2 => .submit,
-        12, 13 => .sandbox_check,
+        12, 13 => .sandbox_run,
         std.math.maxInt(protocol.RequestId) => .interrupt,
         else => null,
     };
@@ -410,8 +410,8 @@ test "every message is one line and reads back as the same message" {
         .{ .response = .{ .id = 7, .outcome = .{ .result = .{ .attach = .{ .model = "kimi", .level = .high, .cwd = "/work dir", .options = "{\"cursor\":{\"blink\":false}}" } } } } },
         .{ .response = .{ .id = 8, .outcome = .{ .result = .{ .attach = .{ .model = "plain", .level = null, .cwd = "/", .models = &.{ .{ .name = "fake/plain" }, .{ .name = "fake/wide", .levels = &.{ .off, .high }, .cost = .{ .input = 1.5, .output = 6 } } } } } } } },
         .{ .response = .{ .id = 2, .outcome = .{ .result = .submit } } },
-        .{ .response = .{ .id = 12, .outcome = .{ .result = .{ .sandbox_check = .{ .verdict = .allow, .path = "/usr/bin/jj", .profile = "(version 1)", .env = &.{"JJ_EDITOR=vi"} } } } } },
-        .{ .response = .{ .id = 13, .outcome = .{ .result = .{ .sandbox_check = .{ .verdict = .deny, .reason = tricky } } } } },
+        .{ .response = .{ .id = 12, .outcome = .{ .result = .{ .sandbox_run = .{ .verdict = .allow, .path = "/usr/bin/jj", .profile = "(version 1)", .env = &.{"JJ_EDITOR=vi"} } } } } },
+        .{ .response = .{ .id = 13, .outcome = .{ .result = .{ .sandbox_run = .{ .verdict = .deny, .reason = tricky } } } } },
         .{ .response = .{ .id = 3, .outcome = .{ .err = .{ .code = .already_attached } } } },
         .{ .response = .{ .id = 1, .outcome = .{ .err = .{ .code = .busy, .message = tricky } } } },
         .replay_start,
@@ -505,7 +505,7 @@ test "every request is one line and reads back as the same request, with the cha
         .{ .id = 7, .from = other, .method = .{ .press = 4_000_000_000 } },
         .{ .id = 8, .from = other, .method = .{ .overlay_event = .{ .id = 4, .kind = .submit, .widget = 2, .index = 1, .text = tricky } } },
         .{ .id = 10, .from = other, .method = .pick_model },
-        .{ .id = 11, .from = other, .method = .{ .sandbox_check = .{ .command = "jj", .args = &.{ "log", tricky }, .cwd = "/work dir" } } },
+        .{ .id = 11, .from = other, .method = .{ .sandbox_run = .{ .command = "jj", .args = &.{ "log", tricky }, .cwd = "/work dir" } } },
         .{ .id = std.math.maxInt(protocol.RequestId), .from = other, .method = .pick_model },
     };
     for (requests) |request| {
@@ -526,7 +526,7 @@ test "every request is one line and reads back as the same request, with the cha
             .submit => |text| try testing.expectEqualStrings(request.method.submit, text),
             .set_model => |name| try testing.expectEqualStrings(request.method.set_model, name),
             .press => |id| try testing.expectEqual(@as(u32, 4_000_000_000), id),
-            .sandbox_check => |check| try testing.expectEqualDeep(request.method.sandbox_check, check),
+            .sandbox_run => |check| try testing.expectEqualDeep(request.method.sandbox_run, check),
             .overlay_event => |event| try testing.expectEqualDeep(request.method.overlay_event, event),
             .set_thinking => |level| try testing.expectEqual(request.method.set_thinking, level),
             .detach, .interrupt, .pick_model, .restart => {},
@@ -655,7 +655,7 @@ test "a failed allocation while a message is read leaks nothing" {
     const messages = [_]Message{
         .{ .tool_result = .{ .call_id = "call-1", .is_error = false, .summary = block, .expanded = block } },
         .{ .response = .{ .id = 1, .outcome = .{ .result = .{ .attach = .{ .model = "m", .level = .low, .cwd = "/w" } } } } },
-        .{ .response = .{ .id = 12, .outcome = .{ .result = .{ .sandbox_check = .{ .verdict = .allow, .path = "/p", .env = &.{"A=b"} } } } } },
+        .{ .response = .{ .id = 12, .outcome = .{ .result = .{ .sandbox_run = .{ .verdict = .allow, .path = "/p", .env = &.{"A=b"} } } } } },
         .{ .response = .{ .id = 2, .outcome = .{ .err = .{ .code = .busy, .message = "later" } } } },
     };
     for (messages) |message| {

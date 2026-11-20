@@ -7,7 +7,7 @@ const std = @import("std");
 pub const RequestId = u32;
 
 /// The version of this protocol. A core and a UI must have the same one.
-pub const version: u32 = 1;
+pub const version: u32 = 2;
 
 /// How many requests the core holds before it reads them. A UI keeps at most
 /// `inbox_capacity - 1` requests without a response, so a request is never
@@ -230,7 +230,7 @@ pub const core = struct {
             overlay_event,
             pick_model,
             /// Whether the command runs, and how.
-            sandbox_check: Checked,
+            sandbox_run: Checked,
             /// From the core that took the place of the old one.
             restart,
 
@@ -290,7 +290,7 @@ pub const core = struct {
             switch (self.outcome) {
                 .result => |result| switch (result) {
                     .attach => |session| session.deinit(gpa),
-                    .sandbox_check => |checked| checked.deinit(gpa),
+                    .sandbox_run => |checked| checked.deinit(gpa),
                     else => {},
                 },
                 .err => |err| gpa.free(err.message),
@@ -461,7 +461,7 @@ pub const core = struct {
 /// What a UI sends to the core.
 pub const ui = struct {
     /// A command that is about to run through its shim.
-    pub const SandboxCheck = struct {
+    pub const SandboxRun = struct {
         command: []const u8,
         /// The arguments after the name.
         args: []const []const u8 = &.{},
@@ -513,9 +513,10 @@ pub const ui = struct {
             overlay_event: @import("ui/overlay.zig").Event,
             /// Opens the dialog that picks the model.
             pick_model,
-            /// Whether a command that has its own rules in the sandbox may
-            /// run, and under which profile. Shims send it.
-            sandbox_check: SandboxCheck,
+            /// A command that has its own rules in the sandbox is about to
+            /// run: whether it may, and under which profile. The answer can
+            /// wait for the user. Shims send it.
+            sandbox_run: SandboxRun,
             /// The core's program takes the place of the core, as it is on
             /// disk now, and goes on with the session. Only the primary UI
             /// of the session may send it. The UI sends nothing until the
@@ -529,7 +530,7 @@ pub const ui = struct {
                 .set_model,
                 => |text| gpa.free(text),
                 .overlay_event => |event| event.deinit(gpa),
-                .sandbox_check => |check| {
+                .sandbox_run => |check| {
                     gpa.free(check.command);
                     for (check.args) |arg| gpa.free(arg);
                     gpa.free(check.args);

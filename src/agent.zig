@@ -2355,7 +2355,7 @@ const Owner = struct {
                 self.openPicker() catch {};
             },
             // Only the shims ask, on the socket of the core.
-            .sandbox_check => {
+            .sandbox_run => {
                 request.deinit(self.agent.gpa);
                 self.fail(reply, .unsupported);
             },
