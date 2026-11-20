@@ -1401,6 +1401,30 @@ test "a selection in a scrolled tool call stays with its text while the call scr
     try testing.expectEqualStrings("1\n2", ctx.cmds.items[0].copy_to_clipboard);
 }
 
+test "a selection from the call above a box into the box copies both" {
+    var draw_state: Draw = undefined;
+    try draw_state.init(14, 30);
+    defer draw_state.deinit();
+    var look = draw_state.view.look;
+    look.open_call_rows = 4;
+    draw_state.view.setLook(look);
+    draw_state.tool("bash", "seq 6", .ok, "", "1\n2\n3\n4\n5\n6", true);
+    const tool = &draw_state.transcript.items.items[0].tool;
+    tool.call_expanded = try .init(testing.allocator, &.{.{ .text = "cd src\nseq 6" }});
+    try draw_state.redraw();
+
+    var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .phase = .capturing, .cmds = .empty };
+    defer ctx.cmds.deinit(testing.allocator);
+    const root = draw_state.view.widget();
+    // The row of the call, "cd src", "seq 6", the top of the box, then "1" and "2".
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 1, .col = 4, .button = .left, .mods = .{}, .type = .press } });
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 5, .col = 4, .button = .left, .mods = .{}, .type = .drag } });
+    try draw_state.redraw();
+    try testing.expect(draw_state.fixture.style(4, 1).reverse and draw_state.fixture.style(4, 4).reverse);
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 5, .col = 4, .button = .left, .mods = .{}, .type = .release } });
+    try testing.expectEqualStrings("cd src\nseq 6\n1\n2", ctx.cmds.items[0].copy_to_clipboard);
+}
+
 test "a selection stays with its text while the view scrolls, and copies what scrolled out of view" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

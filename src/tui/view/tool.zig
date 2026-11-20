@@ -65,7 +65,7 @@ pub fn widget(
         return call.widget();
     }
     if (tool.open) {
-        try Body.append(arena, tool, theme, &body);
+        try Body.append(arena, tool, theme, .both, &body);
     } else if (tool.state == .failed) {
         const first = std.mem.sliceTo(tool.expanded.text, '\n');
         if (first.len > 0) {
@@ -85,8 +85,9 @@ pub fn widget(
     return whole.widget();
 }
 
-/// The memo part of the open body of a call.
+/// The memo parts of the open body of a call: its result, and its call.
 pub const body_part = std.math.maxInt(u32);
+const call_part = body_part - 1;
 
 /// How the open body of a call shows.
 pub const Options = struct {
@@ -112,7 +113,7 @@ pub fn scrolledOf(surface: vxfw.Surface) ?Scrolled {
     if (surface.widget.drawFn != Region.typeErasedDrawFn) return null;
     const region: *const Region = @ptrCast(@alignCast(surface.widget.userdata));
     if (region.max == 0) return null;
-    return .{ .scroll = @min(region.scroll, region.max), .rows = region.rows };
+    return .{ .scroll = @min(region.scroll, region.max), .rows = region.visible };
 }
 
 /// A call in the transcript.
@@ -134,29 +135,37 @@ pub fn callOf(widget_in: vxfw.Widget) ?usize {
 const wheel_rows = 3;
 
 /// The open body of a call: its whole call, when the row does not show it,
-/// and its result.
+/// and its result, or one of them.
 const Body = struct {
     tool: *const transcripts.ToolResult,
     theme: *const Theme,
+    part: Part = .both,
+
+    const Part = enum { call, result, both };
 
     fn append(
         arena: std.mem.Allocator,
         tool: *const transcripts.ToolResult,
         theme: *const Theme,
+        part: Part,
         out: *std.ArrayList(vxfw.Widget),
     ) std.mem.Allocator.Error!void {
-        if (tool.call_expanded.runs.len > 0) {
-            if (try view_text.layout(arena, tool.call_expanded, theme)) |call| try out.append(arena, call);
-        } else if (longCall(tool)) {
-            // The row shows only the first line of a long call.
-            if (try view_text.layout(arena, tool.call, theme)) |call| try out.append(arena, call);
+        if (part != .result) {
+            if (tool.call_expanded.runs.len > 0) {
+                if (try view_text.layout(arena, tool.call_expanded, theme)) |call| try out.append(arena, call);
+            } else if (longCall(tool)) {
+                // The row shows only the first line of a long call.
+                if (try view_text.layout(arena, tool.call, theme)) |call| try out.append(arena, call);
+            }
         }
-        if (try view_text.layout(arena, tool.expanded, theme)) |expanded| try out.append(arena, expanded);
+        if (part != .call) {
+            if (try view_text.layout(arena, tool.expanded, theme)) |expanded| try out.append(arena, expanded);
+        }
     }
 
     pub fn layout(self: *const Body, ctx: vxfw.DrawContext, width: u16, _: ?Memo.Scope) std.mem.Allocator.Error!vxfw.Surface {
         var children: std.ArrayList(vxfw.Widget) = .empty;
-        try append(ctx.arena, self.tool, self.theme, &children);
+        try append(ctx.arena, self.tool, self.theme, self.part, &children);
         const column = try ctx.arena.create(Column);
         column.* = .{ .children = children.items };
         return column.widget().draw(ctx.withConstraints(
@@ -229,7 +238,8 @@ const Toggle = struct {
 
 /// The open body behind a gutter. A body taller than `rows` shows that
 /// many rows of it from `scroll`, in a box that marks where they are
-/// inside its right side, unless it shows all of it.
+/// inside its right side, unless it shows all of it. A call that takes at
+/// most half of `rows` stays above the box, and only the result scrolls.
 const Region = struct {
     body: Body,
     rows: u16,
@@ -242,6 +252,8 @@ const Region = struct {
     max: u32 = 0,
     /// Whether the body is taller than `rows`, from the last layout.
     taller: bool = false,
+    /// The rows of the box, from the last layout.
+    visible: u16 = 0,
 
     /// The columns of the box and its padding around the body.
     const columns = 4;
@@ -287,29 +299,67 @@ const Region = struct {
         if (width <= columns) return vxfw.Surface.empty(plain);
         const inner = width - columns;
         const tool = self.body.tool;
-        const body = if (self.scope) |scope| try scope.memo.memoize(
-            .{ .item = scope.id.item, .part = body_part },
-            .{
-                .width = inner,
-                .width_method = scope.memo.width_method,
-                .texts = .{ tool.call_expanded.text, tool.call.text, tool.expanded.text },
-            },
-            ctx,
-            inner,
-            &self.body,
-        ) else try self.body.layout(ctx, inner, null);
-        const height = body.size.height;
+        const shows_call = tool.call_expanded.runs.len > 0 or longCall(tool);
+        const call = if (shows_call)
+            try self.layoutPart(ctx, inner, .call, call_part, .{ tool.call_expanded.text, tool.call.text, "" })
+        else
+            vxfw.Surface.empty(plain);
+        const result = try self.layoutPart(ctx, inner, .result, body_part, .{ "", "", tool.expanded.text });
+        const above = call.size.height;
+        const height = above + result.size.height;
         if (height == 0) return vxfw.Surface.empty(plain);
-        self.taller = height > self.rows;
         self.max = 0;
-        if (self.full or !self.taller) {
-            const drawn = try ctx.arena.create(Drawn);
-            drawn.* = .{ .surface = body };
-            const gutter = try ctx.arena.create(Prefixed);
-            gutter.* = .{ .prefix = "│ ", .style = self.theme.decoration, .child = drawn.widget() };
-            return gutter.draw(ctx);
+        const header = !self.full and above > 0 and above <= self.rows / 2 and
+            result.size.height > self.rows - above;
+        self.taller = header or height > self.rows;
+        if (header) {
+            const top = try self.guttered(ctx, call);
+            const box = try self.boxed(ctx, width, result, self.rows - above);
+            return stack(ctx.arena, width, top, box);
         }
-        const visible = self.rows;
+        const body = try stack(ctx.arena, inner, call, result);
+        if (self.full or !self.taller) return self.guttered(ctx, body);
+        return self.boxed(ctx, width, body, self.rows);
+    }
+
+    fn layoutPart(
+        self: *Region,
+        ctx: vxfw.DrawContext,
+        width: u16,
+        part: Body.Part,
+        id: u32,
+        texts: [3][]const u8,
+    ) std.mem.Allocator.Error!vxfw.Surface {
+        const body = try ctx.arena.create(Body);
+        body.* = .{ .tool = self.body.tool, .theme = self.body.theme, .part = part };
+        const scope = self.scope orelse return body.layout(ctx, width, null);
+        return scope.memo.memoize(
+            .{ .item = scope.id.item, .part = id },
+            .{ .width = width, .width_method = scope.memo.width_method, .texts = texts },
+            ctx,
+            width,
+            body,
+        );
+    }
+
+    fn guttered(self: *Region, ctx: vxfw.DrawContext, surface: vxfw.Surface) std.mem.Allocator.Error!vxfw.Surface {
+        const drawn = try ctx.arena.create(Drawn);
+        drawn.* = .{ .surface = surface };
+        const gutter = try ctx.arena.create(Prefixed);
+        gutter.* = .{ .prefix = "│ ", .style = self.theme.decoration, .child = drawn.widget() };
+        return gutter.draw(ctx);
+    }
+
+    /// `body` in a box of `visible` rows from the offset, with the bar.
+    fn boxed(
+        self: *Region,
+        ctx: vxfw.DrawContext,
+        width: u16,
+        body: vxfw.Surface,
+        visible: u16,
+    ) std.mem.Allocator.Error!vxfw.Surface {
+        const height = body.size.height;
+        self.visible = visible;
         self.max = height - visible;
         const scroll: u16 = @intCast(@min(self.scroll, self.max));
         const clipped = try ctx.arena.dupe(vxfw.SubSurface, &.{
@@ -348,6 +398,21 @@ fn longCall(tool: *const transcripts.ToolResult) bool {
 /// Whether opening the call shows more than its row.
 pub fn expandable(tool: *const transcripts.ToolResult) bool {
     return tool.call_expanded.runs.len > 0 or longCall(tool) or tool.expanded.runs.len > 0;
+}
+
+/// `top` over `bottom`, `width` wide.
+fn stack(arena: std.mem.Allocator, width: u16, top: vxfw.Surface, bottom: vxfw.Surface) std.mem.Allocator.Error!vxfw.Surface {
+    const drawn = try arena.create(Drawn);
+    drawn.* = .{ .surface = .{
+        .size = .{ .width = width, .height = top.size.height + bottom.size.height },
+        .widget = drawn.widget(),
+        .buffer = &.{},
+        .children = try arena.dupe(vxfw.SubSurface, &.{
+            .{ .origin = .{ .row = 0, .col = 0 }, .surface = top },
+            .{ .origin = .{ .row = top.size.height, .col = 0 }, .surface = bottom },
+        }),
+    } };
+    return drawn.surface;
 }
 
 /// A surface drawn before, as a widget.
@@ -699,6 +764,44 @@ test "an open call taller than its limit shows the rows from its offset in a box
     var short = try TestTool.init(arena, .ok, "seq 4", &.{}, "1\n2\n3\n4", true);
     short.rows = 4;
     try testing.expectEqualStrings("\u{2713} bash  seq 4 \u{25be}", try rowText(arena, try short.draw(arena, 20), 0));
+}
+
+test "the call of a body in a box stays above it while the result scrolls" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var long = try TestTool.init(arena, .ok, "seq 10", &.{}, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10", true);
+    long.tool.call_expanded = try .init(arena, &.{.{ .text = "cd src\nseq 10" }});
+    long.rows = 6;
+    for ([_]u32{ 0, 6 }) |scroll| {
+        long.tool.scroll = scroll;
+        const surface = try long.draw(arena, 20);
+        try testing.expectEqual(@as(u16, 9), surface.size.height);
+        try testing.expectEqualStrings("\u{2713} bash  seq 10 \u{25be} \u{2195}", try rowText(arena, surface, 0));
+        try testing.expectEqualStrings("  \u{2502} cd src", try rowText(arena, surface, 1));
+        try testing.expectEqualStrings("  \u{2502} seq 10", try rowText(arena, surface, 2));
+        try testing.expectEqualStrings("  \u{256d}────────────────\u{256e}", try rowText(arena, surface, 3));
+        for (0..4) |row| {
+            const marked = if (scroll == 0) row < 2 else row >= 2;
+            const expected = try std.fmt.allocPrint(arena, "  \u{2502} {d: <14}{s}\u{2502}", .{
+                scroll + row + 1,
+                if (marked) "\u{2590}" else " ",
+            });
+            try testing.expectEqualStrings(expected, try rowText(arena, surface, @intCast(row + 4)));
+        }
+        try testing.expectEqualStrings("  \u{2570}────────────────\u{256f}", try rowText(arena, surface, 8));
+    }
+
+    // A call that takes more than half of the rows scrolls with the result.
+    long.tool.call_expanded = try .init(arena, &.{.{ .text = "a\nb\nc\nd" }});
+    long.tool.scroll = 0;
+    const tall = try long.draw(arena, 20);
+    try testing.expectEqual(@as(u16, 9), tall.size.height);
+    try testing.expectEqualStrings("  \u{256d}────────────────\u{256e}", try rowText(arena, tall, 1));
+    try testing.expectEqualStrings("  \u{2502} a", (try rowText(arena, tall, 2))[0..7]);
+    try testing.expectEqualStrings("  \u{2502} 1", (try rowText(arena, tall, 6))[0..7]);
 }
 
 test "a failed call shows the first line of its error while collapsed" {
