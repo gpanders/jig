@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const content = @import("../../ui/content.zig");
+const OutputFile = @import("OutputFile.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -41,6 +42,8 @@ pub const Jobs = struct {
         incomplete: bool,
         elapsed_ms: u64,
         call: u64,
+        /// The file that keeps all of the output, or why it failed.
+        file: ?OutputFile.Spilled = null,
     };
 
     pub const Status = union(enum) {
@@ -70,8 +73,18 @@ pub const Jobs = struct {
     /// the read end of its output on success. `seen` is the output that was read before,
     /// except for an unfinished character at its end, which the next read gives.
     /// Returns the number of the job.
-    /// `call` names the denials of the job's sandbox.
-    pub fn adopt(self: *Jobs, command: []const u8, pid: std.posix.pid_t, output: Io.File, seen: []const u8, started: Io.Timestamp, call: u64) !u32 {
+    /// `call` names the denials of the job's sandbox. The job keeps writing
+    /// `file` on success, and closes it.
+    pub fn adopt(
+        self: *Jobs,
+        command: []const u8,
+        pid: std.posix.pid_t,
+        output: Io.File,
+        seen: []const u8,
+        started: Io.Timestamp,
+        call: u64,
+        file: ?OutputFile,
+    ) !u32 {
         const job = try self.gpa.create(Job);
         errdefer self.gpa.destroy(job);
         job.* = .{
@@ -84,6 +97,11 @@ pub const Jobs = struct {
             .call = call,
         };
         errdefer self.gpa.free(job.command);
+        if (file) |given| {
+            job.file = given;
+            job.file.?.name = try self.gpa.dupe(u8, given.name);
+        }
+        errdefer if (job.file) |given| self.gpa.free(given.name);
         try job.kept.appendSlice(self.gpa, seen);
         errdefer job.kept.deinit(self.gpa);
         job.total = seen.len;
@@ -153,6 +171,7 @@ pub const Jobs = struct {
             .incomplete = job.incomplete,
             .elapsed_ms = @intCast(@divTrunc(@max(end.nanoseconds, 0), std.time.ns_per_ms)),
             .call = job.call,
+            .file = if (job.file) |*file| try file.spilled(arena, job.total) else null,
         };
     }
 
@@ -199,9 +218,15 @@ const Job = struct {
     /// How long the job ran, once it ended.
     ended: ?Io.Duration = null,
     stopping: bool = false,
+    /// Keeps all of a long output.
+    file: ?OutputFile = null,
 
     fn deinit(self: *Job, gpa: Allocator) void {
         gpa.free(self.command);
+        if (self.file) |*file| {
+            file.close(self.jobs.io);
+            gpa.free(file.name);
+        }
         self.kept.deinit(gpa);
         gpa.destroy(self);
     }
@@ -212,6 +237,9 @@ const Job = struct {
         defer jobs.mutex.unlock(jobs.io);
         self.total += bytes.len;
         self.kept.appendSlice(jobs.gpa, bytes) catch return;
+        // The bytes kept hold all of the output until long after it passes
+        // what the text for the model keeps, so they can start the file.
+        if (self.file) |*file| file.save(jobs.io, self.kept.items, bytes, self.total, false);
         if (self.kept.items.len > max_kept) {
             @memmove(self.kept.items[0..max_read], self.kept.items[self.kept.items.len - max_read ..]);
             self.kept.shrinkRetainingCapacity(max_read);
@@ -236,6 +264,11 @@ const Job = struct {
         self.drained.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } }) catch {};
         const incomplete = !self.reader.cancel(io);
         self.output.close(io);
+        if (self.file) |*file| {
+            self.jobs.mutex.lockUncancelable(io);
+            defer self.jobs.mutex.unlock(io);
+            file.close(io);
+        }
         self.finish(term, incomplete);
     }
 

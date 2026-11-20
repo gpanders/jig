@@ -7,7 +7,7 @@ const sandbox = @import("../sandbox.zig");
 const denials = @import("../denials.zig");
 const Jobs = @import("bash/jobs.zig").Jobs;
 const Registry = @import("../registry.zig").Registry;
-const session = @import("../session.zig");
+const OutputFile = @import("bash/OutputFile.zig");
 
 pub const definition = .{
     .name = "bash",
@@ -139,14 +139,8 @@ const Tail = struct {
     pending: usize = 0,
     /// Room to clean the shown lines: each step of the cleaning can copy them.
     scratch: [2 * 2 * tools.max_output_bytes]u8 = undefined,
-    /// Where all of a long output goes, and the name of its file there.
-    spill: ?tools.Context.Spill = null,
-    name: []const u8 = "",
-    file: ?std.Io.File = null,
-    /// The bytes in the file.
-    file_bytes: u64 = 0,
-    /// Why the file failed. A file that failed is deleted.
-    failure: ?anyerror = null,
+    /// Keeps all of a long output.
+    file: ?OutputFile = null,
 
     fn fill(tail: *Tail, io: std.Io, file: std.Io.File) std.Io.File.Reader.Error!void {
         while (true) {
@@ -163,7 +157,9 @@ const Tail = struct {
             tail.length += size;
             tail.total += size;
             tail.show();
-            tail.save(io, tail.length - size, false);
+            if (tail.file) |*kept| {
+                kept.save(io, tail.buffer[0..tail.length], tail.buffer[tail.length - size .. tail.length], tail.total, false);
+            }
         }
     }
 
@@ -179,61 +175,9 @@ const Tail = struct {
         context.show(cleaned);
         tail.pending += end;
     }
-
-    /// Writes the bytes of the buffer from `start` to the file. The file
-    /// starts once the output passes what the text keeps, or when `now`
-    /// says so, with all the bytes of the buffer.
-    fn save(tail: *Tail, io: std.Io, start: usize, now: bool) void {
-        const spill = tail.spill orelse return;
-        if (tail.failure != null) return;
-        var from = start;
-        if (tail.file == null) {
-            if (!now and tail.total <= tools.max_output_bytes) return;
-            tail.file = tail.create(io, spill) catch |err| return tail.fail(io, err);
-            from = 0;
-        }
-        const bytes = tail.buffer[from..tail.length];
-        const kept = bytes[0..@min(bytes.len, spill.max_bytes - tail.file_bytes)];
-        if (kept.len == 0) return;
-        tail.file.?.writeStreamingAll(io, kept) catch |err| return tail.fail(io, err);
-        tail.file_bytes += kept.len;
-    }
-
-    fn create(tail: *Tail, io: std.Io, spill: tools.Context.Spill) !std.Io.File {
-        _ = try spill.dir.createDirPathStatus(io, spill.sub_path, session.private_dir);
-        return spill.dir.createFile(io, tail.name, .{ .exclusive = true, .permissions = session.private_file });
-    }
-
-    fn fail(tail: *Tail, io: std.Io, err: anyerror) void {
-        if (tail.file) |file| {
-            file.close(io);
-            tail.spill.?.dir.deleteFile(io, tail.name) catch {};
-            tail.file = null;
-        }
-        tail.failure = err;
-    }
-
-    /// The file as the text for the model names it.
-    fn spilled(tail: *const Tail, arena: std.mem.Allocator) std.mem.Allocator.Error!?Spilled {
-        const spill = tail.spill orelse return null;
-        if (tail.failure) |err| return .{ .failure = @errorName(err) };
-        if (tail.file == null) return null;
-        return .{
-            .path = try std.fs.path.join(arena, &.{ spill.path, std.fs.path.basename(tail.name) }),
-            .bytes = tail.file_bytes,
-            .total = tail.total,
-        };
-    }
 };
 
-/// The file that keeps all of a long output, or why it failed.
-pub const Spilled = struct {
-    path: []const u8 = "",
-    bytes: u64 = 0,
-    /// The bytes of the whole output.
-    total: u64 = 0,
-    failure: ?[]const u8 = null,
-};
+pub const Spilled = OutputFile.Spilled;
 
 fn waitForStop(io: std.Io, abort: *Abort, timeout: std.Io.Timeout) Killed {
     return if (abort.wait(io, timeout)) .aborted else .timed_out;
@@ -601,7 +545,8 @@ fn startJob(
     cwd: []const u8,
 ) !Output {
     const spawned = try spawn(ctx, arena, command, cwd);
-    const id = jobs.adopt(command, spawned.pid, spawned.output, "", std.Io.Clock.awake.now(ctx.io), spawned.call) catch |err| {
+    const file: ?OutputFile = if (ctx.spill) |spill| try .init(arena, spill, ctx.call_id) else null;
+    const id = jobs.adopt(command, spawned.pid, spawned.output, "", std.Io.Clock.awake.now(ctx.io), spawned.call, file) catch |err| {
         std.posix.kill(-spawned.pid, .KILL) catch {};
         var child = spawned.child();
         child.kill(ctx.io);
@@ -637,12 +582,11 @@ fn runCommand(
     };
 
     const start = std.Io.Clock.awake.now(ctx.io);
-    var tail: Tail = .{ .context = if (ctx.output != null) &ctx else null, .spill = ctx.spill };
-    if (ctx.spill) |spill| {
-        var name: [session.max_safe_name]u8 = undefined;
-        tail.name = try std.fmt.allocPrint(arena, "{s}/{s}.txt", .{ spill.sub_path, session.safeName(&name, ctx.call_id) });
-    }
-    defer if (tail.file) |file| file.close(ctx.io);
+    var tail: Tail = .{
+        .context = if (ctx.output != null) &ctx else null,
+        .file = if (ctx.spill) |spill| try .init(arena, spill, ctx.call_id) else null,
+    };
+    defer if (tail.file) |*file| file.close(ctx.io);
     const timeout: std.Io.Timeout = .{
         .duration = .{
             .raw = .fromSeconds(timeout_seconds),
@@ -736,7 +680,9 @@ fn runCommand(
     if (exited == null) {
         child = spawned.child();
         const seen = tail.buffer[tail.length -| tools.max_output_bytes..tail.length];
-        const id = try ctx.jobs.?.adopt(command, pid, stdout, seen, start, spawned.call);
+        const spilled = if (tail.file) |*file| try file.spilled(arena, tail.total) else null;
+        const id = try ctx.jobs.?.adopt(command, pid, stdout, seen, start, spawned.call, tail.file);
+        tail.file = null;
         handed = true;
         const status = try std.fmt.allocPrint(
             arena,
@@ -744,7 +690,6 @@ fn runCommand(
             .{ id, seconds },
         );
         const held = tools.content.partialEnd(seen);
-        const spilled = try tail.spilled(arena);
         const shaped = try shape(
             arena,
             seen[0 .. seen.len - held],
@@ -759,7 +704,7 @@ fn runCommand(
             .omitted = shaped.omitted,
             .job = .{ .id = id, .state = .started },
             .file = if (spilled) |file| if (file.failure == null) file.path else null else null,
-            .file_bytes = tail.file_bytes,
+            .file_bytes = if (spilled) |file| file.bytes else 0,
         };
     }
     const term = try exited.?;
@@ -794,8 +739,8 @@ fn runCommand(
     const lines = try explain(ctx, arena, denied);
     var shaped = try shape(arena, shown, tail.total, lines, ended, null);
     // Lines that the text left out of a short output are all in the buffer.
-    if (shaped.omitted > 0 and tail.file == null) tail.save(ctx.io, 0, true);
-    const spilled = try tail.spilled(arena);
+    if (tail.file) |*file| if (shaped.omitted > 0) file.save(ctx.io, tail.buffer[0..tail.length], "", tail.total, true);
+    const spilled = if (tail.file) |*file| try file.spilled(arena, tail.total) else null;
     if (spilled != null) shaped = try shape(arena, shown, tail.total, lines, ended, spilled);
     return .{
         .text = shaped.text,
@@ -803,7 +748,7 @@ fn runCommand(
         .omitted = shaped.omitted,
         .denied = lines,
         .file = if (spilled) |file| if (file.failure == null) file.path else null else null,
-        .file_bytes = tail.file_bytes,
+        .file_bytes = if (spilled) |file| file.bytes else 0,
         .details = .{
             .exit_code = if (killed == .none) @intCast(code) else null,
             .elapsed_ms = elapsed_ns / std.time.ns_per_ms,
@@ -1586,7 +1531,7 @@ test "a job finishes when its leader exits but another writer holds the pipe ope
         .stdout = .{ .file = writer },
     });
     defer if (!handed) child.kill(testing.io);
-    const id = try jobs.adopt("echo one", child.id.?, output, "", std.Io.Clock.awake.now(testing.io), 0);
+    const id = try jobs.adopt("echo one", child.id.?, output, "", std.Io.Clock.awake.now(testing.io), 0, null);
     handed = true;
 
     try heard.done.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
@@ -1649,6 +1594,42 @@ test "the background action moves a running command into a job, with the output 
     try testing.expect(std.mem.startsWith(u8, out.text, "\u{20AC}b\n[job 1 ended with exit code 0"));
 }
 
+test "a command in the background keeps all of its long output in a file" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const arena = dir.arena();
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    dir.jobs = &jobs;
+    var buffer: [4]u8 = undefined;
+    var actions: tools.Actions = .init(&buffer);
+    dir.actions = &actions;
+    try spillTo(&dir);
+
+    var mover = try testing.io.concurrent(actionAfter, .{ &actions, actionIndex("background"), 200 });
+    defer mover.await(testing.io);
+    const moved = bash(&dir, "seq 1 20000; while [ ! -f go ]; do sleep 0.02; done; seq 20001 40000", 30);
+    try testing.expect(std.mem.indexOf(u8, moved.text, "[moved to the background as job 1") != null);
+    try testing.expect(std.mem.indexOf(u8, moved.text, "; all output is in ") != null);
+    _ = try dir.write("go", "");
+    for (0..500) |_| {
+        if (jobs.running() == 0) break;
+        sleepMs(10);
+    }
+    try testing.expectEqualStrings(try seqText(arena, 40000), try dir.read("session/output/call_1.txt"));
+    const out = dir.call("job", .{ .action = "output", .id = 1 });
+    try testing.expect(std.mem.indexOf(u8, out.text, "; all output is in ") != null);
+
+    // A command that starts in the background has a file once its output is long.
+    dir.call_id = "call/2";
+    _ = dir.call("bash", .{ .command = "seq 1 40000", .background = true, .cwd = dir.root });
+    for (0..500) |_| {
+        if (jobs.running() == 0) break;
+        sleepMs(10);
+    }
+    try testing.expectEqualStrings(try seqText(arena, 40000), try dir.read("session/output/call_2.txt"));
+}
+
 test "a job reads again the start of a character that the output before it ends with" {
     const Heard = struct {
         done: std.Io.Event = .unset,
@@ -1674,7 +1655,7 @@ test "a job reads again the start of a character that the output before it ends 
         return err;
     };
     defer if (!handed) child.kill(testing.io);
-    const id = try jobs.adopt("true", child.id.?, output, "a\xe2\x82", std.Io.Clock.awake.now(testing.io), 0);
+    const id = try jobs.adopt("true", child.id.?, output, "a\xe2\x82", std.Io.Clock.awake.now(testing.io), 0, null);
     handed = true;
     writer.close(testing.io);
 

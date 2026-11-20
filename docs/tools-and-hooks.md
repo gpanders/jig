@@ -115,7 +115,7 @@ Jig registers six built-in tools before `init.lua` runs:
 | `write` | Create or atomically replace a file. Creates missing parent directories. | — | `path`, `bytes`. |
 | `edit` | Apply exact, non-overlapping text replacements atomically (up to 64 MiB). | — | `path`, `added`, `removed`, `hunks` (`{ old_start, old_lines, new_start, new_lines, lines }`, where each line starts with ` `, `-` or `+`, as in `git diff`). |
 | `bash` | Run a command with `bash -c` (merged stdout/stderr, last 2000 lines / 50 KiB, default 120 s timeout). The output shows while the command runs. | `bash.stop`, `bash.background` | Foreground: `output`, `code`, `killed` (`"aborted"`, `"stopped"`, `"timed_out"`), `elapsed`. Backgrounded: `job` (and `output` if moved to background mid-run). Either: `omitted` (bytes left out before `output`) and `denied` (one line for each thing the sandbox denied), when there are any. `file` and `file_bytes`: the file that keeps all of a long output, up to 64 MiB, when the session has a directory for it. |
-| `job` | Read incremental output from or stop a background `bash` job. | — | `job`, `running`, `output` (when `action` is `"output"`), `code`, `signal`, `killed`, `omitted`, `denied`. |
+| `job` | Read incremental output from or stop a background `bash` job. | — | `job`, `running`, `output` (when `action` is `"output"`), `code`, `signal`, `killed`, `omitted`, `denied`, `file`, `file_bytes`. |
 | `agent` | Run a subagent with a fresh conversation. | — | None. |
 
 ### File safety and change tracking
