@@ -34,7 +34,7 @@ pub const Output = struct {
     /// The text the model sees.
     text: []const u8,
     path: []const u8,
-    /// The edits in file order.
+    /// The changes in file order.
     hunks: []const Hunk,
 };
 
@@ -43,26 +43,34 @@ pub const Data = struct {
     path: []const u8,
     added: usize,
     removed: usize,
-    /// The edits in file order.
+    /// The changes in file order.
     hunks: []const Hunk,
 };
 
-/// The path edited, how many lines the edits add and remove, and the edits.
+/// The path edited, how many lines the edits add and remove, and the hunks.
 pub fn resultData(_: std.mem.Allocator, output: Output) std.mem.Allocator.Error!Data {
     var result: Data = .{ .path = output.path, .added = 0, .removed = 0, .hunks = output.hunks };
-    for (output.hunks) |hunk| {
-        result.added += lineCount(hunk.new);
-        result.removed += lineCount(hunk.old);
-    }
+    for (output.hunks) |hunk| for (hunk.lines) |line| switch (line[0]) {
+        '+' => result.added += 1,
+        '-' => result.removed += 1,
+        else => {},
+    };
     return result;
 }
 
+/// The changed lines of a part of the file, with the lines around them.
 pub const Hunk = struct {
-    /// 1-based line of the edit in the file before the call.
-    line: usize,
-    old: []const u8,
-    new: []const u8,
+    /// The first line of the hunk in the file before and after the edits.
+    old_start: usize,
+    new_start: usize,
+    old_lines: usize,
+    new_lines: usize,
+    /// Each line with its sign, as `git diff` gives it: " ", "-" or "+".
+    lines: []const []const u8,
 };
+
+/// How many lines a hunk shows around its changes.
+const context_lines = 3;
 
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
     const path = args.path.value;
@@ -108,20 +116,15 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     }
 
     var content: std.ArrayList(u8) = try .initCapacity(arena, size);
-    const hunks = try arena.alloc(Hunk, edits.len);
     var cursor: usize = 0;
-    var line: usize = 1;
-    for (order, hunks) |index, *hunk| {
+    for (order) |index| {
         const edit = edits[index];
-        const at = starts[index];
-        line += std.mem.countScalar(u8, data[cursor..at], '\n');
-        hunk.* = .{ .line = line, .old = edit.old.value, .new = edit.new.value };
-        content.appendSliceAssumeCapacity(data[cursor..at]);
+        content.appendSliceAssumeCapacity(data[cursor..starts[index]]);
         content.appendSliceAssumeCapacity(edit.new.value);
-        cursor = at + edit.old.value.len;
-        line += std.mem.countScalar(u8, edit.old.value, '\n');
+        cursor = starts[index] + edit.old.value.len;
     }
     content.appendSliceAssumeCapacity(data[cursor..]);
+    const hunks = try hunksOf(arena, data, edits, starts, order);
 
     target.replace(ctx.io, content.items) catch |err| return tools.pathError(ctx, arena, path, err);
     if (ctx.known) |known| known.recordNow(ctx.io, path) catch {};
@@ -130,6 +133,127 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
         .path = path,
         .hunks = hunks,
     };
+}
+
+/// The hunks of `edits` in `data`, the file before them. The edits whose
+/// lines touch make one change, and changes whose context meets share a hunk.
+fn hunksOf(
+    arena: std.mem.Allocator,
+    data: []const u8,
+    edits: []const Edit,
+    starts: []const usize,
+    order: []const usize,
+) std.mem.Allocator.Error![]const Hunk {
+    var hunks: std.ArrayList(Hunk) = .empty;
+    var lines: std.ArrayList([]const u8) = .empty;
+    var hunk: ?Hunk = null;
+    // How many more lines the file has after the edits than before, above the change.
+    var delta: isize = 0;
+    var last_end: usize = 0;
+    var rank: usize = 0;
+    while (rank < order.len) {
+        // The whole lines of the edits that touch.
+        const start = lineStart(data, starts[order[rank]]);
+        var end = start;
+        var cursor = start;
+        var new: std.ArrayList(u8) = .empty;
+        const first_rank = rank;
+        while (rank < order.len) : (rank += 1) {
+            const edit = edits[order[rank]];
+            const at = starts[order[rank]];
+            if (rank > first_rank and at >= end) break;
+            try new.appendSlice(arena, data[cursor..at]);
+            try new.appendSlice(arena, edit.new.value);
+            cursor = at + edit.old.value.len;
+            end = @max(end, lineEnd(data, cursor));
+        }
+        try new.appendSlice(arena, data[cursor..end]);
+
+        if (hunk != null and std.mem.countScalar(u8, data[last_end..start], '\n') > 2 * context_lines) {
+            try appendContext(arena, &lines, data[last_end..contextEnd(data, last_end)], &hunk.?);
+            try finish(arena, &hunks, &lines, &hunk.?);
+            hunk = null;
+        }
+        if (hunk) |*open| {
+            try appendContext(arena, &lines, data[last_end..start], open);
+        } else {
+            const from = contextStart(data, start);
+            const first = 1 + std.mem.countScalar(u8, data[0..from], '\n');
+            hunk = .{
+                .old_start = first,
+                .new_start = @intCast(@as(isize, @intCast(first)) + delta),
+                .old_lines = 0,
+                .new_lines = 0,
+                .lines = &.{},
+            };
+            try appendContext(arena, &lines, data[from..start], &hunk.?);
+        }
+        const open = &hunk.?;
+        for (try tools.diff.lines(arena, data[start..end], new.items)) |line| {
+            const sign = switch (line.op) {
+                .same => " ",
+                .removed => "-",
+                .added => "+",
+            };
+            try lines.append(arena, try std.mem.concat(arena, u8, &.{ sign, line.text }));
+            open.old_lines += @intFromBool(line.op != .added);
+            open.new_lines += @intFromBool(line.op != .removed);
+        }
+        delta += @as(isize, @intCast(lineCount(new.items))) - @as(isize, @intCast(lineCount(data[start..end])));
+        last_end = end;
+    }
+    if (hunk) |*open| {
+        try appendContext(arena, &lines, data[last_end..contextEnd(data, last_end)], open);
+        try finish(arena, &hunks, &lines, open);
+    }
+    return hunks.items;
+}
+
+fn finish(arena: std.mem.Allocator, hunks: *std.ArrayList(Hunk), lines: *std.ArrayList([]const u8), hunk: *Hunk) std.mem.Allocator.Error!void {
+    hunk.lines = try lines.toOwnedSlice(arena);
+    try hunks.append(arena, hunk.*);
+}
+
+/// Adds the whole lines of `text` to the hunk as context.
+fn appendContext(arena: std.mem.Allocator, lines: *std.ArrayList([]const u8), text: []const u8, hunk: *Hunk) std.mem.Allocator.Error!void {
+    if (text.len == 0) return;
+    var parts = std.mem.splitScalar(u8, std.mem.cutSuffix(u8, text, "\n") orelse text, '\n');
+    while (parts.next()) |part| {
+        try lines.append(arena, try std.mem.concat(arena, u8, &.{ " ", part }));
+        hunk.old_lines += 1;
+        hunk.new_lines += 1;
+    }
+}
+
+/// The start of the line that holds `at`.
+fn lineStart(data: []const u8, at: usize) usize {
+    return if (std.mem.lastIndexOfScalar(u8, data[0..at], '\n')) |newline| newline + 1 else 0;
+}
+
+/// The end of the line that holds the byte before `at`, after its newline.
+fn lineEnd(data: []const u8, at: usize) usize {
+    if (at > 0 and data[at - 1] == '\n') return at;
+    return if (std.mem.indexOfScalarPos(u8, data, at, '\n')) |newline| newline + 1 else data.len;
+}
+
+/// The start of the context before the line at `start`.
+fn contextStart(data: []const u8, start: usize) usize {
+    var at = start;
+    for (0..context_lines) |_| {
+        if (at == 0) break;
+        at = lineStart(data, at - 1);
+    }
+    return at;
+}
+
+/// The end of the context after the line that ends at `end`.
+fn contextEnd(data: []const u8, end: usize) usize {
+    var at = end;
+    for (0..context_lines) |_| {
+        if (at == data.len) break;
+        at = lineEnd(data, at + 1);
+    }
+    return at;
 }
 
 fn fail(ctx: tools.Context, arena: std.mem.Allocator, comptime fmt: []const u8, args: anytype) error{InvalidEdit} {
@@ -153,49 +277,94 @@ test "edit replaces text that occurs once" {
     try testing.expectEqualStrings("hello there", try dir.read("f.txt"));
 }
 
-test "the edit result counts the added and removed lines and shows each edit as numbered removed and added lines" {
+/// The numbered lines of the file `l1` to `l<count>`.
+fn numbered(arena: std.mem.Allocator, count: usize) ![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    for (1..count + 1) |number| try text.print(arena, "l{d}\n", .{number});
+    return text.items;
+}
+
+/// The header rows of the hunks that `result` shows.
+fn headers(arena: std.mem.Allocator, result: tools.Result) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var rows = std.mem.splitScalar(u8, try tools.content.plain(arena, result.expanded), '\n');
+    while (rows.next()) |row| if (std.mem.startsWith(u8, row, "@@")) try out.append(arena, row);
+    return out.items;
+}
+
+test "the edit result counts the changed lines and shows them in a hunk with three lines of context" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
-    const path = try dir.write("f.txt", "one\ntwo\r\nthree\n");
+    const arena = dir.arena();
+    const path = try dir.write("f.txt", try numbered(arena, 20));
 
-    const edits = &.{
-        .{ .old = "three\n", .new = "3" },
-        .{ .old = "two\r\n", .new = "2\r\n2b\r\n" },
-    };
-    const result = dir.call("edit", .{ .path = path, .edits = edits });
+    const result = dir.call("edit", .{ .path = path, .edits = &.{.{ .old = "l10", .new = "L10" }} });
     try testing.expect(!result.is_error);
-    try testing.expectEqualStrings("+3/-2", try tools.content.plain(dir.arena(), result.summary));
-    try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "{{\"path\":\"{s}\",\"added\":3,\"removed\":2,\"hunks\":[{{\"line\":2,\"old\":\"two\\r\\n\",\"new\":\"2\\r\\n2b\\r\\n\"}},{{\"line\":3,\"old\":\"three\\n\",\"new\":\"3\"}}]}}", .{path}), result.details_json);
+    try testing.expectEqualStrings("+1/-1", try tools.content.plain(arena, result.summary));
     try testing.expectEqual(.added, result.summary[0].style.role);
     try testing.expectEqual(.removed, result.summary[result.summary.len - 1].style.role);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\",\"added\":1,\"removed\":1,\"hunks\":[{{\"old_start\":7,\"new_start\":7,\"old_lines\":7,\"new_lines\":7,\"lines\":[\" l7\",\" l8\",\" l9\",\"-l10\",\"+L10\",\" l11\",\" l12\",\" l13\"]}}]}}", .{path}), result.details_json);
     try testing.expectEqualStrings(
-        "2 - two\n2 + 2\n3 + 2b\n\n3 - three\n3 + 3",
-        try tools.content.plain(dir.arena(), result.expanded),
+        "@@ -7,7 +7,7 @@\n 7   l7\n 8   l8\n 9   l9\n10 - l10\n10 + L10\n11   l11\n12   l12\n13   l13",
+        try tools.content.plain(arena, result.expanded),
     );
     // The numbers and the signs are a gutter, which a selection leaves out.
     var roles: std.ArrayList(tools.content.Role) = .empty;
     var gutter: std.ArrayList(u8) = .empty;
     for (result.expanded) |span| {
         if (span.style.gutter) {
-            try gutter.appendSlice(dir.arena(), span.text);
+            try gutter.appendSlice(arena, span.text);
         } else if (span.style.role != .normal) {
-            try roles.append(dir.arena(), span.style.role);
+            try roles.append(arena, span.style.role);
         }
     }
-    try testing.expectEqualSlices(tools.content.Role, &.{ .removed, .added, .added, .removed, .added }, roles.items);
-    try testing.expectEqualStrings("2 - 2 + 3 + 3 - 3 + ", gutter.items);
+    try testing.expectEqualSlices(tools.content.Role, &.{ .muted, .removed, .added }, roles.items);
+    try testing.expectEqualStrings(" 7    8    9   10 - 10 + 11   12   13   ", gutter.items);
 }
 
-test "the edit result lines up line numbers of different widths" {
+test "edits near each other share a hunk, and edits far apart have their own" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
-    const path = try dir.write("f.txt", "1\n2\n3\n4\n5\n6\n7\n8\nnine\nten\n");
+    const arena = dir.arena();
+    const path = try dir.write("f.txt", try numbered(arena, 40));
 
-    const result = dir.call("edit", .{ .path = path, .edits = &.{.{ .old = "nine\nten\n", .new = "9\n10\n" }} });
+    const edits = &.{
+        .{ .old = "l30\n", .new = "C\n" },
+        .{ .old = "l5\n", .new = "A\nA2\n" },
+        .{ .old = "l9\n", .new = "B\n" },
+    };
+    const result = dir.call("edit", .{ .path = path, .edits = edits });
     try testing.expect(!result.is_error);
+    try testing.expectEqualStrings("+4/-3", try tools.content.plain(arena, result.summary));
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "@@ -2,11 +2,12 @@", "@@ -27,7 +28,7 @@" }), try headers(arena, result));
+    try testing.expect(std.mem.indexOf(u8, try tools.content.plain(arena, result.expanded), "\n\n@@ -27") != null);
+}
+
+test "an edit at an end of the file has less context" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const arena = dir.arena();
+    const path = try dir.write("f.txt", std.mem.trimEnd(u8, try numbered(arena, 10), "\n"));
+
+    const edits = &.{ .{ .old = "l1\n", .new = "x\n" }, .{ .old = "l10", .new = "y" } };
+    const result = dir.call("edit", .{ .path = path, .edits = edits });
+    try testing.expect(!result.is_error);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "@@ -1,4 +1,4 @@", "@@ -7,4 +7,4 @@" }), try headers(arena, result));
+    try testing.expectStringEndsWith(try tools.content.plain(arena, result.expanded), "\n10 - l10\n10 + y");
+}
+
+test "an edit whose old text holds the lines around one change shows only that change" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const arena = dir.arena();
+    const path = try dir.write("f.txt", "a\r\nb\r\nc\r\nd\r\ne\r\n");
+
+    const result = dir.call("edit", .{ .path = path, .edits = &.{.{ .old = "b\r\nc\r\nd", .new = "b\r\nC\r\nd" }} });
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings("+1/-1", try tools.content.plain(arena, result.summary));
     try testing.expectEqualStrings(
-        " 9 - nine\n10 - ten\n 9 + 9\n10 + 10",
-        try tools.content.plain(dir.arena(), result.expanded),
+        "@@ -1,5 +1,5 @@\n1   a\n2   b\n3 - c\n3 + C\n4   d\n5   e",
+        try tools.content.plain(arena, result.expanded),
     );
 }
 
@@ -270,21 +439,37 @@ pub fn renderCall(
     return tools.content.text(arena, ctx.path(args.path.value));
 }
 
-/// How many lines the edits add and remove, and once expanded each edit as
-/// numbered removed and added lines.
+/// How many lines the edits add and remove, and once expanded each hunk:
+/// a header with its lines, then each line behind its number and its sign.
 pub fn renderResult(arena: std.mem.Allocator, _: []const u8, data: Data) std.mem.Allocator.Error!tools.RenderedResult {
-    var spans: std.ArrayList(tools.content.Span) = .empty;
     var last_line: usize = 0;
     for (data.hunks) |hunk| {
-        last_line = @max(last_line, hunk.line + @max(lineCount(hunk.old), lineCount(hunk.new)) -| 1);
+        last_line = @max(last_line, hunk.old_start + hunk.old_lines -| 1, hunk.new_start + hunk.new_lines -| 1);
     }
     const width = std.fmt.count("{d}", .{last_line});
-    for (data.hunks) |hunk| {
-        if (spans.items.len > 0) {
-            try spans.append(arena, .{ .text = "\n\n" });
+    var spans: std.ArrayList(tools.content.Span) = .empty;
+    for (data.hunks, 0..) |hunk, index| {
+        if (index > 0) try spans.append(arena, .{ .text = "\n\n" });
+        const header = try std.fmt.allocPrint(arena, "@@ -{d},{d} +{d},{d} @@", .{ hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines });
+        try spans.append(arena, .{ .text = header, .style = .{ .role = .muted } });
+        var old_number = hunk.old_start;
+        var new_number = hunk.new_start;
+        for (hunk.lines) |line| {
+            if (line.len == 0) continue;
+            const role: tools.content.Role, const number = switch (line[0]) {
+                '-' => .{ .removed, old_number },
+                '+' => .{ .added, new_number },
+                else => .{ .normal, new_number },
+            };
+            old_number += @intFromBool(line[0] != '+');
+            new_number += @intFromBool(line[0] != '-');
+            try spans.appendSlice(arena, &.{
+                .{ .text = "\n" },
+                .{ .text = try std.fmt.allocPrint(arena, "{d: >[1]} ", .{ number, width }), .style = .{ .role = .muted, .gutter = true } },
+                .{ .text = try std.fmt.allocPrint(arena, "{c} ", .{line[0]}), .style = .{ .role = role, .gutter = true } },
+                .{ .text = std.mem.trimEnd(u8, line[1..], "\r"), .style = .{ .role = role } },
+            });
         }
-        try appendLines(arena, &spans, hunk.line, width, "-", hunk.old, .removed);
-        try appendLines(arena, &spans, hunk.line, width, "+", hunk.new, .added);
     }
     return .{
         .summary = try tools.content.spans(arena, &.{
@@ -300,21 +485,4 @@ fn lineCount(text: []const u8) usize {
     if (text.len == 0) return 0;
     const body = std.mem.cutSuffix(u8, text, "\n") orelse text;
     return std.mem.countScalar(u8, body, '\n') + 1;
-}
-
-/// Each line of `text` as its number from `first`, right-aligned in `width`,
-/// the sign and the line.
-fn appendLines(arena: std.mem.Allocator, spans: *std.ArrayList(tools.content.Span), first: usize, width: usize, sign: []const u8, text: []const u8, role: tools.content.Role) std.mem.Allocator.Error!void {
-    if (text.len == 0) {
-        return;
-    }
-    var number = first;
-    var lines = std.mem.splitScalar(u8, std.mem.cutSuffix(u8, text, "\n") orelse text, '\n');
-    while (lines.next()) |line| : (number += 1) {
-        const lead = if (spans.items.len == 0 or std.mem.endsWith(u8, spans.items[spans.items.len - 1].text, "\n")) "" else "\n";
-        if (lead.len > 0) try spans.append(arena, .{ .text = lead });
-        try spans.append(arena, .{ .text = try std.fmt.allocPrint(arena, "{d: >[1]} ", .{ number, width }), .style = .{ .role = .muted, .gutter = true } });
-        try spans.append(arena, .{ .text = try std.mem.concat(arena, u8, &.{ sign, " " }), .style = .{ .role = role, .gutter = true } });
-        try spans.append(arena, .{ .text = std.mem.trimEnd(u8, line, "\r"), .style = .{ .role = role } });
-    }
 }
