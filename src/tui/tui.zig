@@ -1115,7 +1115,7 @@ pub const Tui = struct {
         at_ms: i64,
 
         /// The pause that ends a turn.
-        const gap_ms = 300;
+        const gap_ms = 200;
     };
 
     fn localTo(mouse: vaxis.Mouse, hit: vxfw.HitResult) vaxis.Mouse {
