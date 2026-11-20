@@ -1,5 +1,6 @@
 const std = @import("std");
 const tools = @import("../tools.zig");
+const Registry = @import("../registry.zig").Registry;
 const schema = @import("schema.zig");
 
 pub const definition = .{
@@ -98,7 +99,7 @@ fn makeParents(ctx: tools.Context, arena: std.mem.Allocator, path: []const u8) !
 
 const testing = std.testing;
 
-test "write creates parent directories, follows a symlinked parent, overwrites, rejects a directory path and shows its text when expanded" {
+test "write creates parent directories, follows a symlinked parent, overwrites and rejects a directory path" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     const path = try dir.path("a/b/c.txt");
@@ -106,7 +107,6 @@ test "write creates parent directories, follows a symlinked parent, overwrites, 
     const created = dir.call("write", .{ .path = path, .content = "hi" });
     try testing.expect(!created.is_error);
     try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "wrote 2 bytes to {s}", .{path}), created.text);
-    try testing.expectEqualStrings(created.text, try tools.content.plain(dir.arena(), created.expanded));
     try testing.expectEqualStrings("2 bytes", try tools.content.plain(dir.arena(), created.summary));
     try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "{{\"path\":\"{s}\",\"bytes\":2}}", .{path}), created.details_json);
     try testing.expectEqualStrings("hi", try dir.read("a/b/c.txt"));
@@ -123,15 +123,58 @@ test "write creates parent directories, follows a symlinked parent, overwrites, 
     try testing.expect(dir.call("write", .{ .path = try dir.path("a/e/"), .content = "no" }).is_error);
 }
 
-/// The path being written.
-pub fn renderCall(arena: std.mem.Allocator, ctx: tools.RenderContext, args: Args) std.mem.Allocator.Error!tools.content.Content {
-    return tools.content.text(arena, ctx.path(args.path.value));
+test "write shows the content it wrote once open, and its error when it fails" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const arena = dir.arena();
+    const path = try dir.path("a.txt");
+    const args = try std.fmt.allocPrint(arena, "{f}", .{std.json.fmt(.{ .path = path, .content = "hi\nthere\n" }, .{})});
+    const call = (try Registry.builtin.renderCall(arena, .{ .cwd = dir.root }, "write", args)).?;
+    try testing.expectEqualStrings("a.txt", try tools.content.plain(arena, call.summary));
+    try testing.expectEqualStrings("1│ hi\n2│ there\n", try tools.content.plain(arena, call.expanded));
+    try testing.expectEqual(tools.content.Role.muted, call.expanded[0].style.role);
+
+    const wrote = dir.call("write", .{ .path = path, .content = "hi\nthere\n" });
+    try testing.expectEqual(@as(usize, 0), wrote.expanded.len);
+    const failed = dir.call("write", .{ .path = try dir.path("a.txt/b"), .content = "x" });
+    try testing.expectEqualStrings(failed.text, try tools.content.plain(arena, failed.expanded));
+
+    var long: std.ArrayList(u8) = .empty;
+    for (0..tools.max_output_lines + 5) |_| try long.appendSlice(arena, "x\n");
+    const long_args = try std.fmt.allocPrint(arena, "{f}", .{std.json.fmt(.{ .path = path, .content = long.items }, .{})});
+    const capped = (try Registry.builtin.renderCall(arena, .{}, "write", long_args)).?.expanded;
+    try testing.expectEqualStrings("5 more lines\n", capped[capped.len - 1].text);
+    try testing.expectEqual(tools.content.Role.muted, capped[capped.len - 1].style.role);
+    try testing.expectEqual(2 * tools.max_output_lines + 1, capped.len);
 }
 
-/// How many bytes were written, and the text the model sees once expanded.
-pub fn renderResult(arena: std.mem.Allocator, text: []const u8, data: Data) std.mem.Allocator.Error!tools.RenderedResult {
+/// The path being written, and once open the content with its line numbers,
+/// at most `tools.max_output_lines` lines or `tools.max_output_bytes`.
+pub fn renderCall(arena: std.mem.Allocator, ctx: tools.RenderContext, args: Args) std.mem.Allocator.Error!tools.RenderedCall {
+    const text = args.content.value;
+    var end: usize = 0;
+    var lines: usize = 0;
+    while (end < text.len and lines < tools.max_output_lines) : (lines += 1) {
+        const next = if (std.mem.indexOfScalarPos(u8, text, end, '\n')) |newline| newline + 1 else text.len;
+        if (next > tools.max_output_bytes) break;
+        end = next;
+    }
+    var spans: std.ArrayList(tools.content.Span) = .empty;
+    try tools.appendNumberedLines(arena, &spans, text[0..end], 1);
+    const rest = text[end..];
+    if (rest.len > 0) {
+        const more = std.mem.countScalar(u8, rest, '\n') + @intFromBool(rest[rest.len - 1] != '\n');
+        try spans.append(arena, .{
+            .text = try std.fmt.allocPrint(arena, "{d} more line{s}\n", .{ more, if (more == 1) "" else "s" }),
+            .style = .{ .role = .muted },
+        });
+    }
+    return .{ .summary = try tools.content.text(arena, ctx.path(args.path.value)), .expanded = spans.items };
+}
+
+/// How many bytes were written. The open call shows the content.
+pub fn renderResult(arena: std.mem.Allocator, _: []const u8, data: Data) std.mem.Allocator.Error!tools.RenderedResult {
     return .{
         .summary = try tools.content.role(arena, try std.fmt.allocPrint(arena, "{d} byte{s}", .{ data.bytes, if (data.bytes == 1) "" else "s" }), .muted),
-        .expanded = try tools.content.text(arena, text),
     };
 }
