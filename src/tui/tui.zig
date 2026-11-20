@@ -2721,7 +2721,7 @@ fn click(tui: *Tui, row: i16, col: i16) !void {
     try testing.expect(try tui.handle(.{ .mouse = .{ .col = col, .row = row, .button = .left, .mods = .{}, .type = .release } }));
 }
 
-test "a click anywhere on a tool call opens or closes it, and a drag over its output selects without closing it" {
+test "a click on the first row of a tool call opens or closes it, and a click or a drag in its output does not" {
     const tui = try Tui.init(testing.allocator, testing.io);
     defer tui.deinit();
     try appendTool(tui);
@@ -2745,11 +2745,67 @@ test "a click anywhere on a tool call opens or closes it, and a drag over its ou
     // The first click only clears the selection.
     try click(tui, 1, 4);
     try testing.expect(tui.view.selection == null);
+    try tui.draw(screen.win);
+    try click(tui, 1, 5);
     try testing.expect(tui.transcript.items.items[0].tool.open);
     try tui.draw(screen.win);
 
-    try click(tui, 1, 5);
+    try click(tui, 0, 2);
     try testing.expect(!tui.transcript.items.items[0].tool.open);
+}
+
+fn modClick(tui: *Tui, row: i16, col: i16, mods: vaxis.Mouse.Modifiers) !void {
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = col, .row = row, .button = .left, .mods = mods, .type = .press } }));
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = col, .row = row, .button = .left, .mods = mods, .type = .release } }));
+}
+
+test "a click with ctrl or alt held opens or closes a tool call from any of its rows" {
+    const tui = try Tui.init(testing.allocator, testing.io);
+    defer tui.deinit();
+    try appendTool(tui);
+    tui.transcript.items.items[0].tool.open = true;
+    var screen: Fixture = undefined;
+    try screen.init(12, 40);
+    defer screen.deinit();
+    try tui.draw(screen.win);
+
+    try modClick(tui, 1, 4, .{ .ctrl = true });
+    try testing.expect(!tui.transcript.items.items[0].tool.open);
+    try testing.expect(tui.view.selection == null);
+    try tui.draw(screen.win);
+
+    try modClick(tui, 0, 4, .{ .alt = true });
+    try testing.expect(tui.transcript.items.items[0].tool.open);
+}
+
+test "a drag with ctrl held gives each tool call it moves over the state that the first one took" {
+    const tui = try Tui.init(testing.allocator, testing.io);
+    defer tui.deinit();
+    try appendCall(tui, "a", "read", "a.zig", 1);
+    try appendCall(tui, "b", "read", "b.zig", 2);
+    try appendCall(tui, "c", "read", "c.zig", 3);
+    const items = tui.transcript.items.items;
+    items[1].tool.open = true;
+    var screen: Fixture = undefined;
+    try screen.init(12, 40);
+    defer screen.deinit();
+    try tui.draw(screen.win);
+
+    // a; b and its output; c
+    const held: vaxis.Mouse.Modifiers = .{ .ctrl = true };
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .left, .mods = held, .type = .press } }));
+    try testing.expect(items[0].tool.open);
+    try tui.draw(screen.win);
+    // a and its output; b and its output; c
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 2, .button = .left, .mods = held, .type = .drag } }));
+    try testing.expect(items[1].tool.open);
+    try tui.draw(screen.win);
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 4, .button = .left, .mods = held, .type = .drag } }));
+    try testing.expect(items[2].tool.open);
+    try tui.draw(screen.win);
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 4, .button = .left, .mods = held, .type = .release } }));
+    for (items) |item| try testing.expect(item.tool.open);
+    try testing.expect(tui.view.selection == null);
 }
 
 fn appendCall(tui: *Tui, id: []const u8, name: []const u8, call: []const u8, reply: u32) !void {

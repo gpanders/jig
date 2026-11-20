@@ -81,7 +81,8 @@ Press `alt+up` to move queued prompts back into the editor while the run continu
 
 ## Transcript interactions
 
-- Click a tool call or thinking block to expand or collapse it. By default, consecutive tool calls in one reply share a single row, such as `read ×2 · bash`. Click the row to expand its calls. The pointer changes to a hand over the first row of each one and over a shared row.
+- Click the first row of a tool call or thinking block to expand or collapse it. The pointer changes to a hand over that row. By default, consecutive tool calls in one reply share a single row, such as `read ×2 · bash`. Click the row to expand its calls.
+- Hold `ctrl` or `alt` and click anywhere on a tool call or thinking block to expand or collapse it. Keep holding and drag to give every block the drag moves over the same state.
 - Drag across the transcript to select text and copy it on release. Copied text omits gutter marks and joins wrapped lines. Scroll with the mouse wheel while dragging to select across screens.
 - Double-click to copy a word. Triple-click to copy a paragraph, code block, or table cell.
 

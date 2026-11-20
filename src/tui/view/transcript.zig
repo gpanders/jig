@@ -287,6 +287,15 @@ pub const Heights = struct {
     }
 };
 
+/// Whether `item` is open. Null for an item that does not open and close.
+pub fn openState(item: transcripts.Transcript.Item) ?bool {
+    return switch (item) {
+        .tool => |*tool| if (view_tool.expandable(tool)) tool.open else null,
+        .thinking => |thinking| thinking.open,
+        else => null,
+    };
+}
+
 /// One item, with the blank row that separates it from the item above. It holds
 /// its place in the transcript, not a copy, so a click can change the item.
 const Item = struct {
@@ -334,7 +343,7 @@ const Item = struct {
                 try ctx.addCmd(.{ .set_mouse_shape = if (on_button) .pointer else .text });
                 // The transcript keeps the release of a drag from the item, so
                 // a release here ends a click.
-                if (!toggles or mouse.type != .release or mouse.button != .left) {
+                if (!on_button or mouse.type != .release or mouse.button != .left) {
                     return;
                 }
                 self.transcript.toggleItem(self.index);
@@ -354,11 +363,7 @@ const Item = struct {
 
     /// Whether a click on the item opens or closes it.
     fn opens(self: *const Item) bool {
-        return switch (self.item()) {
-            .tool => |*tool| view_tool.expandable(tool),
-            .thinking => true,
-            else => false,
-        };
+        return openState(self.item()) != null;
     }
 
     pub fn draw(self: *const Item, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {

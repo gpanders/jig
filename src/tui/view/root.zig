@@ -145,6 +145,8 @@ pub const View = struct {
     selection: ?struct { anchor: Spot, head: Spot } = null,
     /// The press that went down cleared a selection.
     dismissed: bool = false,
+    /// The state that a drag with ctrl or alt held gives each item it moves over.
+    folding: ?bool = null,
     /// The last press of the left button, which a quick press at the same
     /// place counts on from.
     last_press: ?struct { at_ms: i64, row: i16, col: i16, count: u2 } = null,
@@ -224,6 +226,14 @@ pub const View = struct {
         switch (mouse.type) {
             .press => {
                 const inside = mouse.row >= 0 and mouse.row < area.rows and mouse.col >= 0 and mouse.col < area.cols;
+                if (inside and (mouse.mods.ctrl or mouse.mods.alt)) if (spotAt(shown, point)) |spot| if (self.fold(spot.item, null)) |open| {
+                    self.folding = open;
+                    self.selection = null;
+                    self.pressed = null;
+                    self.dismissed = false;
+                    self.last_press = null;
+                    return ctx.consumeAndRedraw();
+                };
                 if (inside and try self.selectClicked(arena, shown, point, self.countPress(mouse))) {
                     self.dismissed = false;
                     self.pressed = null;
@@ -237,6 +247,10 @@ pub const View = struct {
                 self.pressed = if (inside) spotAt(shown, point) else null;
             },
             .drag => {
+                if (self.folding) |open| {
+                    if (spotAt(shown, point)) |spot| _ = self.fold(spot.item, open);
+                    return ctx.consumeAndRedraw();
+                }
                 self.last_press = null;
                 const anchor = self.pressed orelse return;
                 self.selection = .{ .anchor = anchor, .head = spotAt(shown, point) orelse return };
@@ -245,6 +259,10 @@ pub const View = struct {
                 ctx.consumeAndRedraw();
             },
             .release => {
+                if (self.folding != null) {
+                    self.folding = null;
+                    return ctx.consumeEvent();
+                }
                 self.pressed = null;
                 // A click that clears a selection does nothing else.
                 if (self.dismissed) {
@@ -258,6 +276,19 @@ pub const View = struct {
             },
             else => {},
         }
+    }
+
+    /// Opens or closes the item at `index`: to `open`, or the other way when
+    /// it is null. Returns the state of the item, or null when it does not
+    /// open and close or shows as the row of a group.
+    fn fold(self: *View, index: usize, open: ?bool) ?bool {
+        const transcript = self.builder.transcript;
+        if (index >= transcript.items.items.len) return null;
+        if (index < self.builder.places.len) if (self.builder.places[index].group) |group| if (group.head == index) return null;
+        const now = transcript_view.openState(transcript.items.items[index]) orelse return null;
+        const want = open orelse !now;
+        if (want != now) transcript.toggleItem(index);
+        return want;
     }
 
     /// How many presses in a row `mouse` makes at one place: 1, 2 or 3.
