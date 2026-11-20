@@ -548,10 +548,10 @@ test "a memoized item is laid out again only when it changes" {
     try testing.expectEqualStrings("t", cellAt(try reply.widget().draw(context(arena, 10)), 6, 0).?.char.grapheme);
     try testing.expectEqualStrings("t", cellAt(try reply.widget().draw(context(arena, 6)), 2, 1).?.char.grapheme);
 
-    // Rows: the separator and the call, then the output once open.
+    // Rows: the separator and the call, then the box of the output once open.
     try testing.expectEqual(@as(u16, 2), (try tool.widget().draw(context(arena, 20))).size.height);
     owned.toggleItem(1);
-    try testing.expectEqualStrings("o", cellAt(try tool.widget().draw(context(arena, 20)), 4, 2).?.char.grapheme);
+    try testing.expectEqualStrings("o", cellAt(try tool.widget().draw(context(arena, 20)), 4, 3).?.char.grapheme);
 
     // The reply, the call and its body.
     memo.sweep();
@@ -871,8 +871,8 @@ test "a long reply and an expanded long tool result draw every line" {
     tool.* = .{ .transcript = &owned, .index = 1, .separator = false };
     const tool_surface = try tool.widget().draw(context(arena, 300));
     // The call row, then the result behind the gutter.
-    try testing.expectEqual(@as(u16, 1001), tool_surface.size.height);
-    try testing.expectEqualStrings("z", cellAt(tool_surface, 4, 1000).?.char.grapheme);
+    try testing.expectEqual(@as(u16, 1003), tool_surface.size.height);
+    try testing.expectEqualStrings("z", cellAt(tool_surface, 4, 1001).?.char.grapheme);
 }
 
 test "a long line without newlines draws every character" {

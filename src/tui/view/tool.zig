@@ -51,22 +51,21 @@ pub fn widget(
     const header = try arena.create(Header);
     header.* = .{ .tool = tool, .theme = theme, .now_ms = now_ms };
     var body: std.ArrayList(vxfw.Widget) = .empty;
-    if (tool.open and options.rows > 0) {
+    if (tool.open) {
+        const most = std.math.maxInt(u16) / Region.columns;
         const call = try arena.create(OpenCall);
         call.* = .{ .header = header, .region = .{
             .body = .{ .tool = tool, .theme = theme },
-            .rows = @min(options.rows, std.math.maxInt(u16) / Region.columns),
+            .rows = if (options.rows == 0) most else @min(options.rows, most),
             .scroll = tool.scroll,
-            .full = tool.full or options.whole,
+            .full = tool.full or options.whole or options.rows == 0,
             .scope = options.scope,
             .place = options.place,
             .theme = theme,
         } };
         return call.widget();
     }
-    if (tool.open) {
-        try Body.append(arena, tool, theme, .both, &body);
-    } else if (tool.state == .failed) {
+    if (tool.state == .failed) {
         const first = std.mem.sliceTo(tool.expanded.text, '\n');
         if (first.len > 0) {
             const segments = try arena.dupe(vaxis.Segment, &.{.{ .text = first, .style = theme.role(.err) }});
@@ -244,10 +243,10 @@ const Toggle = struct {
     }
 };
 
-/// The open body behind a gutter. A body taller than `rows` shows that
-/// many rows of it from `scroll`, in a box that marks where they are
-/// inside its right side, unless it shows all of it. A call that takes at
-/// most half of `rows` stays above the box, and only the result scrolls.
+/// The open body in a box. A body taller than `rows` shows that many rows
+/// of it from `scroll`, and a bar inside the right side of the box marks
+/// where they are, unless it shows all of it. A call that takes at most
+/// half of `rows` stays above the box, and the box holds the result.
 const Region = struct {
     body: Body,
     rows: u16,
@@ -321,17 +320,14 @@ const Region = struct {
         const height = above + result.size.height;
         if (height == 0) return vxfw.Surface.empty(plain);
         self.max = 0;
-        const header = !self.full and above > 0 and above <= self.rows / 2 and
-            result.size.height > self.rows - above;
-        self.taller = header or height > self.rows;
-        if (header) {
-            const top = try self.guttered(ctx, call);
-            const box = try self.boxed(ctx, width, result, self.rows - above);
-            return stack(ctx.arena, width, top, box);
-        }
-        const body = try stack(ctx.arena, inner, call, result);
-        if (self.full or !self.taller) return self.guttered(ctx, body);
-        return self.boxed(ctx, width, body, self.rows);
+        const header = above > 0 and result.size.height > 0 and above <= self.rows / 2;
+        const shown = if (header) result else try stack(ctx.arena, inner, call, result);
+        const limit = if (header) self.rows - above else self.rows;
+        self.taller = shown.size.height > limit;
+        const visible = if (self.full) shown.size.height else @min(shown.size.height, limit);
+        const box = try self.boxed(ctx, width, shown, visible);
+        if (!header) return box;
+        return stack(ctx.arena, width, try self.guttered(ctx, call), box);
     }
 
     fn layoutPart(
@@ -377,20 +373,58 @@ const Region = struct {
         const clipped = try ctx.arena.dupe(vxfw.SubSurface, &.{
             .{ .origin = .{ .row = -@as(i17, scroll), .col = 1 }, .surface = body },
         });
-        const drawn = try ctx.arena.create(Drawn);
-        drawn.* = .{ .surface = selections.clip(.{ .width = width - 2, .height = visible }, clipped) };
-        const border = try ctx.arena.create(vxfw.Border);
-        border.* = .{ .child = drawn.widget(), .style = self.theme.decoration };
-        const box = try border.draw(ctx);
-        const thumb = thumbOf(visible, height, scroll);
-        for (thumb.top..thumb.top + thumb.len) |row| {
-            box.writeCell(width - 2, @intCast(row + 1), .{
+        const inside = selections.clip(.{ .width = width - 2, .height = visible }, clipped);
+        const plain = decoration;
+        const style = self.theme.decoration;
+        const top = try line(ctx.arena, plain, width, .{ "\u{256d}", "\u{2500}", "\u{256e}" }, style);
+        const bottom = try line(ctx.arena, plain, width, .{ "\u{2570}", "\u{2500}", "\u{256f}" }, style);
+        const side = try vxfw.Surface.init(ctx.arena, plain, .{ .width = 1, .height = visible });
+        @memset(side.buffer, .{ .char = .{ .grapheme = "\u{2502}", .width = 1 }, .style = style });
+        const bar = try vxfw.Surface.init(ctx.arena, plain, .{ .width = 1, .height = visible });
+        if (self.max > 0) {
+            const thumb = thumbOf(visible, height, scroll);
+            @memset(bar.buffer[thumb.top..][0..thumb.len], .{
                 .char = .{ .grapheme = "\u{2590}", .width = 1 },
                 .style = self.theme.scrollbar,
             });
         }
-        const children = try ctx.arena.dupe(vxfw.SubSurface, &.{.{ .origin = .{ .row = 0, .col = 0 }, .surface = box }});
-        return .{ .size = box.size, .widget = self.widget(), .buffer = &.{}, .children = children };
+        const children = try ctx.arena.dupe(vxfw.SubSurface, &.{
+            .{ .origin = .{ .row = 0, .col = 0 }, .surface = top },
+            .{ .origin = .{ .row = 1, .col = 0 }, .surface = side },
+            .{ .origin = .{ .row = 1, .col = 1 }, .surface = inside },
+            .{ .origin = .{ .row = 1, .col = width - 2 }, .surface = bar },
+            .{ .origin = .{ .row = 1, .col = width - 1 }, .surface = side },
+            .{ .origin = .{ .row = visible + 1, .col = 0 }, .surface = bottom },
+        });
+        return .{
+            .size = .{ .width = width, .height = visible + 2 },
+            .widget = self.widget(),
+            .buffer = &.{},
+            .children = children,
+        };
+    }
+
+    const decoration_tag: u8 = 0;
+    const decoration: vxfw.Widget = .{ .userdata = @constCast(&decoration_tag), .drawFn = drawNothing };
+
+    fn drawNothing(_: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+        return .{ .size = .{}, .widget = decoration, .buffer = &.{}, .children = &.{} };
+    }
+
+    /// A row of `width` that starts, fills and ends with `parts`.
+    fn line(
+        arena: std.mem.Allocator,
+        plain: vxfw.Widget,
+        width: u16,
+        parts: [3][]const u8,
+        style: vaxis.Style,
+    ) std.mem.Allocator.Error!vxfw.Surface {
+        const surface = try vxfw.Surface.init(arena, plain, .{ .width = width, .height = 1 });
+        for (surface.buffer, 0..) |*cell, col| {
+            const part = if (col == 0) parts[0] else if (col == width - 1) parts[2] else parts[1];
+            cell.* = .{ .char = .{ .grapheme = part, .width = 1 }, .style = style };
+        }
+        return surface;
     }
 
     /// The rows of the box that mark the `visible` rows from `scroll` of
@@ -714,25 +748,38 @@ test "a call too long for its row ends in an ellipsis and keeps the summary" {
     try testing.expectEqualStrings("\u{2713} bash  cd src\u{2026} \u{25b8}", try rowText(arena, try lines.draw(arena, 25), 0));
 }
 
-test "an open call shows its whole call and its result behind a gutter" {
+test "an open call shows its call above a box that holds its result, also when it fits" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    const short = try TestTool.init(arena, .ok, "seq 2", &.{}, "1\n2", true);
+    var short = try TestTool.init(arena, .ok, "seq 2", &.{}, "1\n2", true);
+    short.rows = 4;
     const surface = try short.draw(arena, 20);
-    try testing.expectEqual(@as(u16, 3), surface.size.height);
+    try testing.expectEqual(@as(u16, 5), surface.size.height);
     try testing.expectEqualStrings("\u{2713} bash  seq 2 \u{25be}", try rowText(arena, surface, 0));
-    try testing.expectEqualStrings("  \u{2502} 1", try rowText(arena, surface, 1));
-    try testing.expectEqualStrings("  \u{2502} 2", try rowText(arena, surface, 2));
+    try testing.expectEqualStrings("  \u{256d}────────────────\u{256e}", try rowText(arena, surface, 1));
+    try testing.expectEqualStrings("  \u{2502} 1              \u{2502}", try rowText(arena, surface, 2));
+    try testing.expectEqualStrings("  \u{2502} 2              \u{2502}", try rowText(arena, surface, 3));
+    try testing.expectEqualStrings("  \u{2570}────────────────\u{256f}", try rowText(arena, surface, 4));
     try testing.expect(cellAt(surface, 2, 1).?.style.dim);
 
-    const lines = try TestTool.init(arena, .ok, "cd src\nls", &.{}, "a.zig", true);
+    // Without a limit, the box holds all rows.
+    var lines = try TestTool.init(arena, .ok, "cd src\nls", &.{}, "a.zig", true);
     const both = try lines.draw(arena, 20);
+    try testing.expectEqual(@as(u16, 6), both.size.height);
     try testing.expectEqualStrings("  \u{2502} cd src", try rowText(arena, both, 1));
     try testing.expectEqualStrings("  \u{2502} ls", try rowText(arena, both, 2));
-    try testing.expectEqualStrings("  \u{2502} a.zig", try rowText(arena, both, 3));
+    try testing.expectEqualStrings("  \u{256d}────────────────\u{256e}", try rowText(arena, both, 3));
+    try testing.expectEqualStrings("  \u{2502} a.zig          \u{2502}", try rowText(arena, both, 4));
+
+    // A call with no result shows in the box.
+    var bare = try TestTool.init(arena, .ok, "cd src\nls", &.{}, "", true);
+    bare.rows = 4;
+    const alone = try bare.draw(arena, 20);
+    try testing.expectEqualStrings("  \u{256d}────────────────\u{256e}", try rowText(arena, alone, 1));
+    try testing.expectEqualStrings("  \u{2502} cd src         \u{2502}", try rowText(arena, alone, 2));
 }
 
 test "an open call taller than its limit shows the rows from its offset in a box that marks where they are" {
@@ -768,8 +815,9 @@ test "an open call taller than its limit shows the rows from its offset in a box
 
     long.tool.full = true;
     const full = try long.draw(arena, 20);
-    try testing.expectEqual(@as(u16, 11), full.size.height);
-    try testing.expectEqualStrings("  \u{2502} 10", try rowText(arena, full, 10));
+    try testing.expectEqual(@as(u16, 13), full.size.height);
+    try testing.expectEqualStrings("  \u{2502} 10             \u{2502}", try rowText(arena, full, 11));
+    try testing.expectEqualStrings("  \u{2570}────────────────\u{256f}", try rowText(arena, full, 12));
     try testing.expectEqualStrings("\u{2713} bash  seq 10 \u{25be} \u{2195}", try rowText(arena, full, 0));
     try testing.expectEqual(default_theme.role(.accent).fg, cellAt(full, 17, 0).?.style.fg);
 
@@ -795,7 +843,7 @@ test "an open call taller than its limit shows the rows from its offset in a box
     running.tool.state = .ok;
     running.tool.expanded = try .init(arena, &.{.{ .text = "done" }});
     running.tool.scroll = 0;
-    try testing.expectEqualStrings("  \u{2502} done", try rowText(arena, try running.draw(arena, 20), 1));
+    try testing.expectEqualStrings("  \u{2502} done           \u{2502}", try rowText(arena, try running.draw(arena, 20), 2));
 }
 
 test "the call of a body in a box stays above it while the result scrolls" {

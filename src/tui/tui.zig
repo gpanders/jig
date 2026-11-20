@@ -2851,19 +2851,19 @@ test "a drag with ctrl held gives each tool call it moves over the state that th
     defer screen.deinit();
     try tui.draw(screen.win);
 
-    // a; b and its output; c
+    // a; b and the box of its output; c
     const held: vaxis.Mouse.Modifiers = .{ .ctrl = true };
     try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .left, .mods = held, .type = .press } }));
     try testing.expect(items[0].tool.open);
     try tui.draw(screen.win);
-    // a and its output; b and its output; c
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 2, .button = .left, .mods = held, .type = .drag } }));
+    // a and its box; b and its box; c
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 4, .button = .left, .mods = held, .type = .drag } }));
     try testing.expect(items[1].tool.open);
     try tui.draw(screen.win);
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 4, .button = .left, .mods = held, .type = .drag } }));
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 8, .button = .left, .mods = held, .type = .drag } }));
     try testing.expect(items[2].tool.open);
     try tui.draw(screen.win);
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 4, .button = .left, .mods = held, .type = .release } }));
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 8, .button = .left, .mods = held, .type = .release } }));
     for (items) |item| try testing.expect(item.tool.open);
     try testing.expect(tui.view.selection == null);
 }
@@ -3075,11 +3075,11 @@ test "a click on the icon of an open call shows all its rows, and a second click
         .open = true,
     } });
     var screen: Fixture = undefined;
-    try screen.init(12, 40);
+    try screen.init(16, 40);
     defer screen.deinit();
     for ([_]bool{ true, false }) |full| {
         try tui.draw(screen.win);
-        const row: i16 = for (0..12) |row| {
+        const row: i16 = for (0..16) |row| {
             if (std.mem.indexOf(u8, try screen.row(@intCast(row), arena), "seq 6") != null) break @intCast(row);
         } else return error.TestUnexpectedResult;
         for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {

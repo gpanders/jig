@@ -99,20 +99,20 @@ const Box = struct {
     fn wholeRow(self: Box, local: i32, col: u16) struct { i32, u16 } {
         if (local < self.top) return .{ local, col };
         const scroll: i32 = @intCast(self.scroll);
-        if (local == self.top) return .{ self.top + scroll, 0 };
-        if (local > self.top + self.rows) return .{ self.top + scroll + self.rows - 1, std.math.maxInt(u16) };
-        return .{ local - 1 + scroll, col };
+        if (local == self.top) return .{ self.top + 1 + scroll, 0 };
+        if (local > self.top + self.rows) return .{ self.top + scroll + self.rows, std.math.maxInt(u16) };
+        return .{ local + scroll, col };
     }
 
     /// The row of the item as it shows, from the row `whole` of the item
     /// with every body in full. A row that scrolled out of the box is at
     /// the edge of the box.
     fn shownRow(self: Box, whole: i32, col: u16) struct { i32, u16 } {
-        if (whole < self.top) return .{ whole, col };
-        const body = whole - self.top;
+        if (whole <= self.top) return .{ whole, col };
+        const body = whole - self.top - 1;
         if (body < self.scroll) return .{ self.top + 1, 0 };
         if (body >= self.scroll + self.rows) return .{ self.top + self.rows, std.math.maxInt(u16) };
-        return .{ whole + 1 - @as(i32, @intCast(self.scroll)), col };
+        return .{ whole - @as(i32, @intCast(self.scroll)), col };
     }
 };
 
@@ -877,8 +877,8 @@ test "a drawn item shows its changes in the next frame" {
     try draw_state.transcript.items.items[1].assistant.appendSlice(testing.allocator, "ng");
     try draw_state.redraw();
 
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(1, arena), "  \u{2502} hi "));
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(3, arena), "\u{25b6} pong"));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "  \u{2502} hi "));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(5, arena), "\u{25b6} pong"));
 
     // A second result for the same call, with text of the same length.
     draw_state.transcript.apply(.{ .tool_result = .{
@@ -888,7 +888,7 @@ test "a drawn item shows its changes in the next frame" {
         .expanded = try .init(testing.allocator, &.{.{ .text = "ho" }}),
     } });
     try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(1, arena), "  \u{2502} ho "));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "  \u{2502} ho "));
 }
 
 test "a collapsed call shows its summary and hides the output" {
