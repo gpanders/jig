@@ -25,8 +25,19 @@ const Look = tui_options.Look;
 /// every frame.
 fn drawSurface(surface: vxfw.Surface, win: vaxis.Window, focused: vxfw.Widget) void {
     if (surface.buffer.len > 0) {
-        for (surface.buffer, 0..) |cell, i| {
-            win.writeCell(@intCast(i % surface.size.width), @intCast(i / surface.size.width), cell);
+        // Only the cells inside the window are written, as `writeCell` drops the others.
+        const width = surface.size.width;
+        const top: usize = @intCast(@max(0, -win.y_off, -win.parent_y_off));
+        const left: usize = @intCast(@max(0, -win.x_off, -win.parent_x_off));
+        const bottom = @min(surface.size.height, win.height);
+        const right = @min(width, win.width);
+        var row = top;
+        while (row < bottom) : (row += 1) {
+            const cells = surface.buffer[row * width ..][0..width];
+            var col = left;
+            while (col < right) : (col += 1) {
+                win.writeCell(@intCast(col), @intCast(row), cells[col]);
+            }
         }
     }
     if (surface.cursor) |cursor| {
