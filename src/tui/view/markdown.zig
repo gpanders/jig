@@ -12,6 +12,7 @@ const Inline = markdown.Inline;
 const Theme = @import("theme.zig").Theme;
 const view_text = @import("text.zig");
 const merge = @import("theme.zig").merge;
+const Memo = @import("Memo.zig");
 
 const testing = std.testing;
 const cellAt = @import("testing.zig").cellAt;
@@ -20,6 +21,76 @@ const cellAt = @import("testing.zig").cellAt;
 pub fn widget(arena: Allocator, blocks: []const Block, theme: *const Theme, base: vaxis.Style, breaks: Breaks) Allocator.Error!vxfw.Widget {
     return column(arena, blocks, .{ .theme = theme, .base = base, .breaks = breaks }, true);
 }
+
+/// The blocks of `text`, one blank row apart, as `widget` draws them. A
+/// block that can no longer change is memoized in the scope from the second
+/// layout that draws it.
+pub fn memoized(
+    arena: Allocator,
+    scope: Memo.Scope,
+    text: []const u8,
+    theme: *const Theme,
+    base: vaxis.Style,
+    breaks: Breaks,
+) Allocator.Error!vxfw.Widget {
+    const blocks = try scope.parse.blocks(arena, text);
+    const ctx: Context = .{ .theme = theme, .base = base, .breaks = breaks };
+    var children: std.ArrayList(vxfw.Widget) = .empty;
+    for (blocks, 0..) |block, index| {
+        if (index > 0) try children.append(arena, try blank(arena));
+        if (index < scope.parse.known) {
+            const kept = try arena.create(MemoBlock);
+            kept.* = .{
+                .memo = scope.memo,
+                .id = .{ .item = scope.id.item, .part = @intCast(index + 1) },
+                .parse = scope.parse.number,
+                .block = block,
+                .ctx = ctx,
+            };
+            try children.append(arena, kept.widget());
+        } else {
+            try children.append(arena, try blockWidget(arena, block, ctx));
+        }
+    }
+    const out = try arena.create(view_text.Column);
+    out.* = .{ .children = children.items };
+    return out.widget();
+}
+
+/// A block whose surface is memoized.
+const MemoBlock = struct {
+    memo: *Memo,
+    id: Memo.Id,
+    /// The parse that the block came from.
+    parse: u32,
+    block: Block,
+    ctx: Context,
+
+    fn widget(self: *const MemoBlock) vxfw.Widget {
+        return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn };
+    }
+
+    fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
+        const self: *const MemoBlock = @ptrCast(@alignCast(ptr));
+        const width = ctx.max.width orelse ctx.min.width;
+        const key: Memo.Key = .{
+            .width = width,
+            .width_method = self.memo.width_method,
+            .max_height = ctx.max.height,
+            .parse = self.parse,
+        };
+        return self.memo.memoize(self.id, key, ctx, width, self);
+    }
+
+    pub fn layout(
+        self: *const MemoBlock,
+        ctx: vxfw.DrawContext,
+        _: u16,
+        _: Memo.Scope,
+    ) Allocator.Error!vxfw.Surface {
+        return (try blockWidget(ctx.arena, self.block, self.ctx)).draw(ctx);
+    }
+};
 
 /// How a soft break, a single newline in a paragraph, shows.
 pub const Breaks = enum {
@@ -324,12 +395,24 @@ fn repeat(arena: Allocator, text: []const u8, count: usize) Allocator.Error![]co
 /// change any more, and again only for its last part.
 pub const Parse = struct {
     arena: std.heap.ArenaAllocator,
+    /// Names this parse of the text: no other parse has the same number.
+    number: u32,
     /// A copy of the text that the stable blocks came from.
     stable_text: std.ArrayList(u8) = .empty,
     stable: std.ArrayList(Block) = .empty,
+    /// How many of the stable blocks came from an earlier call.
+    known: usize = 0,
+
+    /// The number of the last parse that started.
+    var last: u32 = 0;
 
     pub fn init(gpa: Allocator) Parse {
-        return .{ .arena = .init(gpa) };
+        return .{ .arena = .init(gpa), .number = next() };
+    }
+
+    fn next() u32 {
+        last +%= 1;
+        return last;
     }
 
     pub fn deinit(self: *Parse) void {
@@ -344,7 +427,9 @@ pub const Parse = struct {
             _ = self.arena.reset(.retain_capacity);
             self.stable_text = .empty;
             self.stable = .empty;
+            self.number = next();
         }
+        self.known = self.stable.items.len;
         const arena = self.arena.allocator();
         const done = self.stable_text.items.len;
         const stable = markdown.stableEnd(text);

@@ -63,7 +63,12 @@ pub const Builder = struct {
 };
 
 /// The inputs of the surface of `item`.
-fn keyOf(item: transcripts.Transcript.Item, width: u16, width_method: vaxis.gwidth.Method, now_ms: i64) Memo.Key {
+fn keyOf(
+    item: transcripts.Transcript.Item,
+    width: u16,
+    width_method: vaxis.gwidth.Method,
+    now_ms: i64,
+) Memo.Key {
     var key: Memo.Key = .{ .width = width, .width_method = width_method };
     switch (item) {
         .user => |text| key.texts[0] = text,
@@ -318,7 +323,7 @@ const Item = struct {
         const content = try contentWidget(
             &self.transcript.items.items[self.index],
             ctx.arena,
-            if (scope) |kept| kept.parse else null,
+            scope,
             self.now_ms,
             self.look,
             self.depth,
@@ -345,7 +350,7 @@ const Item = struct {
 fn contentWidget(
     item: *const transcripts.Transcript.Item,
     arena: std.mem.Allocator,
-    parse: ?*view_markdown.Parse,
+    scope: ?Memo.Scope,
     now_ms: i64,
     look: *const Look,
     depth: u8,
@@ -359,11 +364,11 @@ fn contentWidget(
         .assistant => |text| return try gutters.gutter(
             arena,
             look.assistant,
-            try markdownWidget(arena, text.items, parse, .{}, .join),
+            try markdownWidget(arena, text.items, scope, .{}, .join),
         ),
         .thinking => |thinking| {
             const body = if (thinking.open)
-                try markdownWidget(arena, thinking.text.items, parse, theme.thinking, .join)
+                try markdownWidget(arena, thinking.text.items, scope, theme.thinking, .join)
             else
                 try textWidget(arena, "Thinking...", theme.thinking, true);
             return try gutters.gutter(arena, null, body);
@@ -445,15 +450,12 @@ const GroupRow = struct {
 fn markdownWidget(
     arena: std.mem.Allocator,
     text: []const u8,
-    parse: ?*view_markdown.Parse,
+    scope: ?Memo.Scope,
     base: vaxis.Style,
     breaks: view_markdown.Breaks,
 ) std.mem.Allocator.Error!vxfw.Widget {
-    const blocks = if (parse) |kept|
-        try kept.blocks(arena, text)
-    else
-        try markdown.parse(arena, text);
-    return view_markdown.widget(arena, blocks, theme, base, breaks);
+    if (scope) |kept| return view_markdown.memoized(arena, kept, text, theme, base, breaks);
+    return view_markdown.widget(arena, try markdown.parse(arena, text), theme, base, breaks);
 }
 
 fn textWidget(
@@ -607,6 +609,90 @@ test "a memoized item is laid out again only when it changes" {
     try testing.expectEqual(@as(usize, 2), memo.entries.count());
     memo.sweep();
     try testing.expectEqual(@as(usize, 0), memo.entries.count());
+}
+
+/// The text of row `row` of `surface`, without the spaces at its end.
+fn rowOf(arena: std.mem.Allocator, surface: vxfw.Surface, row: u16) ![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    var col: u16 = 0;
+    while (col < surface.size.width) : (col += 1) {
+        const cell = cellAt(surface, col, row);
+        try text.appendSlice(arena, if (cell) |found| found.char.grapheme else " ");
+    }
+    return std.mem.trimEnd(u8, text.items, " ");
+}
+
+test "the finished blocks of a growing reply are memoized, and only its tail is laid out again" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var owned = transcripts.Transcript.init(testing.allocator);
+    defer owned.deinit();
+    const text = try testing.allocator.dupe(u8, "one\n\ntwo");
+    try owned.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(text) });
+    var memo: Memo = .init(testing.allocator);
+    defer memo.deinit();
+    const reply: Item = .{ .transcript = &owned, .index = 0, .separator = false, .memo = &memo };
+
+    const first: Memo.Id = .{ .item = 0, .part = 1 };
+    _ = try reply.widget().draw(context(arena, 20));
+    try owned.items.items[0].assistant.appendSlice(testing.allocator, " three");
+    _ = try reply.widget().draw(context(arena, 20));
+    const block = memo.entries.get(first).?.surface;
+    try owned.items.items[0].assistant.appendSlice(testing.allocator, " four");
+    const grown = try reply.widget().draw(context(arena, 20));
+    try testing.expectEqual(block.buffer.ptr, memo.entries.get(first).?.surface.buffer.ptr);
+    try testing.expectEqualStrings("\u{25b6} one", try rowOf(arena, grown, 0));
+    try testing.expectEqualStrings("  two three four", try rowOf(arena, grown, 2));
+
+    // Another width lays the block out again.
+    _ = try reply.widget().draw(context(arena, 30));
+    try testing.expectEqual(block.size.width + 10, memo.entries.get(first).?.surface.size.width);
+
+    // Another text starts the parse over, so no block of the old text shows.
+    owned.items.items[0].assistant.clearRetainingCapacity();
+    try owned.items.items[0].assistant.appendSlice(testing.allocator, "uno\n\ndos");
+    const other = try reply.widget().draw(context(arena, 30));
+    try testing.expectEqualStrings("\u{25b6} uno", try rowOf(arena, other, 0));
+    try testing.expectEqualStrings("  dos", try rowOf(arena, other, 2));
+}
+
+test "the blocks of a reply are memoized from its second layout, and stay while it does" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var owned = transcripts.Transcript.init(testing.allocator);
+    defer owned.deinit();
+    const text = try testing.allocator.dupe(u8, "one\n\ntwo\n\nthree");
+    try owned.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(text) });
+    var memo: Memo = .init(testing.allocator);
+    defer memo.deinit();
+    const reply: Item = .{ .transcript = &owned, .index = 0, .separator = false, .memo = &memo };
+
+    _ = try reply.widget().draw(context(arena, 20));
+    try testing.expectEqual(1, memo.entries.count());
+    try owned.items.items[0].assistant.appendSlice(testing.allocator, "!");
+    _ = try reply.widget().draw(context(arena, 20));
+    memo.sweep();
+    // The reply is drawn as it was, so its blocks are not drawn, but its surface holds them.
+    const again = try reply.widget().draw(context(arena, 20));
+    memo.sweep();
+    try testing.expectEqual(3, memo.entries.count());
+    try testing.expectEqualStrings("  two", try rowOf(arena, again, 2));
+
+    // A reply laid out again keeps only the blocks that it drew.
+    owned.items.items[0].assistant.clearRetainingCapacity();
+    try owned.items.items[0].assistant.appendSlice(testing.allocator, "uno\n\ndos");
+    _ = try reply.widget().draw(context(arena, 20));
+    memo.sweep();
+    try testing.expectEqual(1, memo.entries.count());
+
+    memo.sweep();
+    try testing.expectEqual(0, memo.entries.count());
 }
 
 test "a running call is laid out again each second, and not between" {
