@@ -46,3 +46,15 @@ Ensure docs and examples are kept up to date with source changes. Reviews should
 - Keep lines under 100 columns long when possible. Append commas after function arguments or struct fields to have `zig fmt` break up long lines.
 
 - Always use braces for `if` and `while` statements. Expressions (`const x = if (foo) 2 else 4`) may omit braces.
+
+## Profiling
+
+On macOS, the Time Profiler of Instruments samples a running jig with no change to the build:
+
+```sh
+xcrun xctrace record --template 'Time Profiler' --attach "$(pgrep -n jig)" --output jig.trace --time-limit 30s
+scripts/profile.py samples jig.trace
+scripts/profile.py callers jig.trace Transcript.places
+```
+
+A build with `-Dtrace` also emits signposts: a span for each frame, request, tool call and Lua call, as `trace.begin` marks them in the source. The same recording holds them, and `scripts/profile.py spans jig.trace` gives the count and the durations of each span. Add a span with `trace.begin` where a sample cannot tell the cost, such as a wait or one slow frame. A build without `-Dtrace` has no trace code.

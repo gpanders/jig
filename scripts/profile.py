@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Summarizes an Instruments recording of jig.
+
+  profile.py spans TRACE              each signpost span: count, total, p50, p95, max
+  profile.py samples TRACE [N]        the N functions with the most samples
+  profile.py callers TRACE NAME...    who calls each function whose name holds NAME
+"""
+import collections, subprocess, sys, xml.etree.ElementTree as ET
+
+
+def export(trace, xpath):
+    out = subprocess.run(["xcrun", "xctrace", "export", "--input", trace, "--xpath", xpath], check=True, capture_output=True).stdout
+    return ET.fromstring(out)
+
+
+def rows(root):
+    """Yields each row as a map from column to cell, with references resolved."""
+    cols = [c.findtext("mnemonic") for c in root.iter("col")]
+    ids = {}
+
+    def resolve(e):
+        if "id" in e.attrib:
+            ids[e.attrib["id"]] = e
+        for child in e:
+            resolve(child)
+        return ids.get(e.attrib["ref"], e) if "ref" in e.attrib else e
+
+    for row in root.iter("row"):
+        yield {col: resolve(cell) for col, cell in zip(cols, list(row))}, ids
+
+
+def spans(trace):
+    # Each instrument that records signposts has its own copy of the table.
+    root = export(trace, '/trace-toc/run[@number="1"]/data/table[@schema="os-signpost" and @category="PointsOfInterest"]').find("node")
+    begun, done, marks = {}, collections.defaultdict(list), collections.defaultdict(list)
+    for cells, _ in rows(root):
+        if cells["name"].tag == "sentinel":
+            continue
+        kind, name = cells["event-type"].attrib.get("fmt"), cells["name"].attrib.get("fmt")
+        at, ident = int(cells["time"].text), cells["identifier"].text
+        if kind == "Begin":
+            begun[ident] = (name, at)
+        elif kind == "End" and ident in begun:
+            name, start = begun.pop(ident)
+            done[name].append(at - start)
+        elif kind == "Event":
+            message = cells.get("message")
+            marks[name].append(message.attrib.get("fmt") if message is not None and message.tag != "sentinel" else "")
+    print(f"{'span':24} {'count':>7} {'total ms':>10} {'p50 ms':>9} {'p95 ms':>9} {'max ms':>9}")
+    for name, took in sorted(done.items(), key=lambda kv: -sum(kv[1])):
+        took.sort()
+        ms = lambda ns: f"{ns / 1e6:9.3f}"
+        print(f"{name:24} {len(took):7d} {sum(took) / 1e6:10.3f} {ms(took[len(took) // 2])} {ms(took[int(len(took) * 0.95)])} {ms(took[-1])}")
+    for name, values in sorted(marks.items()):
+        shown = ", ".join(v for v in values[:5] if v)
+        print(f"{name:24} {len(values):7d} marks {shown}")
+
+
+def stacks(trace):
+    """Each sample as its frames, innermost first."""
+    root = export(trace, '/trace-toc/run[@number="1"]/data/table[@schema="time-profile"]')
+    for cells, ids in rows(root):
+        backtrace = cells.get("stack") or cells.get("backtrace")
+        if backtrace is None:
+            continue
+        yield [(ids.get(f.attrib["ref"], f) if "ref" in f.attrib else f).attrib.get("name", "?") for f in backtrace.iter("frame")]
+
+
+def samples(trace, top):
+    own, under, count = collections.Counter(), collections.Counter(), 0
+    for frames in stacks(trace):
+        count += 1
+        if frames:
+            own[frames[0]] += 1
+        under.update(set(frames))
+    print(f"{count} samples")
+    for title, counter in (("in the function itself", own), ("in the function or below it", under)):
+        print(f"-- {title}")
+        for name, n in counter.most_common(top):
+            print(f"{n:6d} {name[:120]}")
+
+
+def callers(trace, names):
+    all_stacks = list(stacks(trace))
+    for wanted in names:
+        found = collections.Counter()
+        for frames in all_stacks:
+            for at, name in enumerate(frames):
+                if wanted in name:
+                    found[" < ".join(frames[at + 1 : at + 4])] += 1
+                    break
+        print(f"== {wanted}: {sum(found.values())} samples")
+        for chain, n in found.most_common(8):
+            print(f"{n:6d}  {chain[:160]}")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 3:
+        sys.exit(__doc__)
+    command, trace = sys.argv[1], sys.argv[2]
+    if command == "spans":
+        spans(trace)
+    elif command == "samples":
+        samples(trace, int(sys.argv[3]) if len(sys.argv) > 3 else 25)
+    elif command == "callers":
+        callers(trace, sys.argv[3:])
+    else:
+        sys.exit(__doc__)

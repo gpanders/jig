@@ -6,6 +6,7 @@ const auth = @import("auth.zig");
 const compaction = @import("compaction.zig");
 const config = @import("config.zig");
 const lua = @import("lua.zig");
+const trace = @import("trace.zig");
 const mcp = @import("mcp.zig");
 const models = @import("models.zig");
 const protocol = @import("protocol.zig");
@@ -855,6 +856,8 @@ pub const Host = struct {
     /// The models that the function `function` makes of the decoded `body`
     /// of a catalog, from any task. With `error.Invalid`, `reason` tells why.
     pub fn parseCatalog(self: *Host, arena: Allocator, function: i32, body: []const u8, reason: *[]const u8) error{ Invalid, OutOfMemory }![]const config.Model {
+        const span = trace.begin("lua.catalog");
+        defer span.end();
         // Each level of nesting takes native stack when Lua gets the value.
         if (depth(body) > max_catalog_depth) {
             reason.* = std.fmt.comptimePrint("it is nested deeper than {d} levels", .{max_catalog_depth});
@@ -994,6 +997,8 @@ pub const Host = struct {
     /// Runs the Lua file at `path`. No file is not an error. A file that
     /// fails gives a notice, and what it registered before it failed stays.
     pub fn loadFile(self: *Host, path: []const u8) error{OutOfMemory}!void {
+        const span = trace.begin("lua.load");
+        defer span.end();
         const source = Io.Dir.cwd().readFileAlloc(self.io, path, self.gpa, .limited(16 * 1024 * 1024)) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.FileNotFound => return,

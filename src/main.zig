@@ -25,6 +25,7 @@ const system_prompt = @import("prompt.zig");
 const docs = @import("docs.zig");
 const shims = @import("shims.zig");
 const denials = @import("denials.zig");
+const trace = @import("trace.zig");
 const tui = @import("tui/tui.zig");
 const vaxis = @import("vaxis");
 
@@ -416,6 +417,7 @@ pub fn main(init: std.process.Init) !void {
         var err = std.Io.File.stderr().writerStreaming(io, &err_buffer);
         std.process.exit(shims.run(io, shim_arena, image, shim_args, init.environ_map, &err.interface));
     };
+    trace.init();
 
     var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const cwd_length = try std.process.currentPath(io, &cwd_buffer);
@@ -1288,6 +1290,7 @@ test {
     _ = @import("testing.zig");
     _ = @import("tools.zig");
     _ = @import("tui/transcript.zig");
+    _ = @import("trace.zig");
     _ = @import("tui/markdown.zig");
     _ = @import("tui/options.zig");
     _ = @import("prompt.zig");

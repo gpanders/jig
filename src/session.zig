@@ -11,6 +11,7 @@ const std = @import("std");
 const content = @import("ui/content.zig");
 const models = @import("models.zig");
 const provider = @import("provider.zig");
+const trace = @import("trace.zig");
 const tools = @import("tools.zig");
 const Message = provider.Message;
 
@@ -534,6 +535,8 @@ pub const Journal = struct {
     /// leaves it as it is and sets `damage`. The caller owns the result. Do
     /// not move the open journal.
     pub fn open(self: *Journal, gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8, damage: ?*Damage) !Loaded {
+        const span = trace.begin("session.open");
+        defer span.end();
         var name_buffer: [id_len + extension.len]u8 = undefined;
         const name = try fileName(&name_buffer, id);
         const file = try dir.openFile(io, name, .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true });
@@ -659,6 +662,8 @@ pub const Journal = struct {
     }
 
     fn write(self: *Journal, value: anytype) Error!void {
+        const span = trace.begin("session.write");
+        defer span.end();
         const out = &self.writer.interface;
         std.json.Stringify.value(value, .{}, out) catch return error.WriteFailed;
         out.writeByte('\n') catch return error.WriteFailed;

@@ -5,6 +5,7 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const protocol = @import("../protocol.zig");
+const trace = @import("../trace.zig");
 const actions = @import("../ui/actions.zig");
 const keys = @import("../ui/keys.zig");
 const widgets = @import("../ui/widgets.zig");
@@ -454,15 +455,21 @@ pub const Tui = struct {
             // Apply the queued events, then draw once. The limit keeps a flood of
             // events from delaying the frame forever.
             var next: ?Event = try self.loop.nextEvent();
-            var budget: usize = 512;
-            while (next) |event| : (next = if (budget == 0) null else try self.loop.tryEvent()) {
-                budget -= 1;
-                if (!try self.handle(event)) {
-                    if (self.outcome == .quit) {
-                        self.detach();
-                        self.loop.queue.close(error.Closed);
+            {
+                const events = trace.begin("tui.events");
+                defer events.end();
+                var budget: usize = 512;
+                while (next) |event| : (next = if (budget == 0) null else try self.loop.tryEvent()) {
+                    budget -= 1;
+                    const span = trace.begin("tui.event");
+                    defer span.end();
+                    if (!try self.handle(event)) {
+                        if (self.outcome == .quit) {
+                            self.detach();
+                            self.loop.queue.close(error.Closed);
+                        }
+                        return self.outcome;
                     }
-                    return self.outcome;
                 }
             }
 
@@ -471,8 +478,16 @@ pub const Tui = struct {
                 continue;
             }
 
-            try self.draw(self.vx.window());
+            const frame = trace.begin("tui.frame");
+            defer frame.end();
+            {
+                const span = trace.begin("tui.draw");
+                defer span.end();
+                try self.draw(self.vx.window());
+            }
             self.vx.setMouseShape(self.mouse_shape);
+            const span = trace.begin("tui.render");
+            defer span.end();
             try self.vx.render(self.tty.writer());
         }
     }

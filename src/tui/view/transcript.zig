@@ -7,6 +7,7 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const transcripts = @import("../transcript.zig");
+const trace = @import("../../trace.zig");
 const view_tool = @import("tool.zig");
 const view_text = @import("text.zig");
 const gutters = @import("gutter.zig");
@@ -426,6 +427,8 @@ const Item = struct {
         ctx: vxfw.DrawContext,
         width: u16,
     ) std.mem.Allocator.Error!vxfw.Surface {
+        const span = trace.begin("tui.layout");
+        defer span.end();
         const content = try contentWidget(
             &self.transcript.items.items[self.index],
             ctx.arena,

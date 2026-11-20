@@ -9,6 +9,7 @@
 //! does not know, so a message can get new fields.
 
 const std = @import("std");
+const trace = @import("trace.zig");
 
 const protocol = @import("protocol.zig");
 const Request = protocol.ui.Request;
@@ -26,6 +27,8 @@ pub const ReadError = error{
 /// Writes one request as one line. `attach` and `detach` do not carry their
 /// sink: the channel that the line travels on takes its place.
 pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Error!void {
+    const span = trace.begin("wire.write");
+    defer span.end();
     var json: std.json.Stringify = .{ .writer = writer };
     try json.beginObject();
     try json.objectField("id");
@@ -66,6 +69,8 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
 /// Reads one request from a line without its line break. The caller owns the
 /// request. `channel` becomes the sink of an `attach` or a `detach`.
 pub fn readRequest(gpa: Allocator, line: []const u8, channel: protocol.Sink(Message)) ReadError!Request {
+    const span = trace.begin("wire.read");
+    defer span.end();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -96,6 +101,8 @@ pub fn readRequest(gpa: Allocator, line: []const u8, channel: protocol.Sink(Mess
 
 /// Writes one response or notification as one line.
 pub fn writeMessage(writer: *std.Io.Writer, message: Message) std.Io.Writer.Error!void {
+    const span = trace.begin("wire.write");
+    defer span.end();
     var json: std.json.Stringify = .{ .writer = writer };
     try json.beginObject();
     switch (message) {
@@ -141,6 +148,8 @@ pub const Methods = struct {
 /// request is invalid. A response whose error or result does not fit its
 /// method fails the request with `unreadable`. The caller owns the message.
 pub fn readMessage(gpa: Allocator, line: []const u8, methods: Methods) ReadError!Message {
+    const span = trace.begin("wire.read");
+    defer span.end();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

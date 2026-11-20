@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const Abort = @import("abort.zig").Abort;
+const trace = @import("trace.zig");
 
 pub const c = @import("lua_c");
 
@@ -165,6 +166,8 @@ pub const Vm = struct {
     /// Calls the function below its `args` arguments, like `lua_pcall`, and
     /// adds a traceback to the message of an error.
     pub fn call(self: *Vm, args: c_int, results: c_int) Error!void {
+        const span = trace.begin("lua.call");
+        defer span.end();
         const state = self.state;
         const handler = c.lua_gettop(state) - args;
         c.lua_pushcclosure(state, traceback, 0);

@@ -10,6 +10,7 @@ const anthropic_messages = @import("anthropic_messages.zig");
 const openai_responses = @import("openai_responses.zig");
 const sse = @import("sse.zig");
 const chaining = @import("chain.zig");
+const trace = @import("../trace.zig");
 
 const Allocator = std.mem.Allocator;
 const Diagnostics = provider.Diagnostics;
@@ -125,35 +126,44 @@ pub const Http = struct {
         try headers.appendSlice(self.gpa, self.options.headers);
         var body: std.Io.Writer.Allocating = .init(self.gpa);
         defer body.deinit();
-        if (comptime chains(api)) {
-            chain.identify(if (request.model.url.len > 0) request.model.url else self.options.url, headers.items);
-            api.writeChainedBody(self.gpa, &body.writer, request, chain) catch return error.OutOfMemory;
-            if (chain.store) for (api.chain_headers) |header| {
-                if (!self.given(header.name)) try headers.append(self.gpa, header);
-            };
-        } else {
-            api.writeBody(&body.writer, request) catch return error.OutOfMemory;
+        {
+            const span = trace.begin("http.body");
+            defer span.end();
+            if (comptime chains(api)) {
+                chain.identify(if (request.model.url.len > 0) request.model.url else self.options.url, headers.items);
+                api.writeChainedBody(self.gpa, &body.writer, request, chain) catch return error.OutOfMemory;
+                if (chain.store) for (api.chain_headers) |header| {
+                    if (!self.given(header.name)) try headers.append(self.gpa, header);
+                };
+            } else {
+                api.writeBody(&body.writer, request) catch return error.OutOfMemory;
+            }
         }
+        trace.count("http.body_bytes", body.written().len);
 
         var req: std.http.Client.Request = undefined;
         var response: std.http.Client.Response = undefined;
         var retry_after: ?u64 = null;
-        for (0..2) |_| {
-            if (abort.isSet()) return error.Aborted;
-            progress.mark(self.io);
-            self.send(&req, &response, uri, body.written(), headers.items) catch |err| return diagnostics.httpError(err);
-            progress.mark(self.io);
-            retry_after = retryAfter(response.head);
-            const seconds = retry_after orelse break;
-            if (rate_retried.* or seconds > max_retry_seconds) break;
-            const delay: std.Io.Duration = .fromSeconds(@intCast(seconds));
-            if (delay.nanoseconds >= self.options.idle_timeout.nanoseconds) break;
-            rate_retried.* = true;
+        {
+            const span = trace.begin("http.wait");
+            defer span.end();
+            for (0..2) |_| {
+                if (abort.isSet()) return error.Aborted;
+                progress.mark(self.io);
+                self.send(&req, &response, uri, body.written(), headers.items) catch |err| return diagnostics.httpError(err);
+                progress.mark(self.io);
+                retry_after = retryAfter(response.head);
+                const seconds = retry_after orelse break;
+                if (rate_retried.* or seconds > max_retry_seconds) break;
+                const delay: std.Io.Duration = .fromSeconds(@intCast(seconds));
+                if (delay.nanoseconds >= self.options.idle_timeout.nanoseconds) break;
+                rate_retried.* = true;
 
-            // Do not wait for the rejected request's body before retrying.
-            req.connection.?.closing = true;
-            req.deinit();
-            self.io.sleep(delay, .awake) catch return error.Aborted;
+                // Do not wait for the rejected request's body before retrying.
+                req.connection.?.closing = true;
+                req.deinit();
+                self.io.sleep(delay, .awake) catch return error.Aborted;
+            }
         }
         defer req.deinit();
         const status = response.head.status;
@@ -176,6 +186,8 @@ pub const Http = struct {
             return if (contextOverflow(status, raw)) error.ContextOverflow else failure;
         }
 
+        const stream_span = trace.begin("http.stream");
+        defer stream_span.end();
         var parser: api.Parser = .init(self.gpa, diagnostics);
         defer parser.deinit();
         if (comptime chains(api)) parser.chain = chain;

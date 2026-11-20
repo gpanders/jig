@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const models = @import("models.zig");
+const trace = @import("trace.zig");
 
 const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
@@ -209,6 +210,8 @@ pub fn modulesDir(arena: Allocator, env: *const Environ.Map) error{ OutOfMemory,
 /// The config of `input`, with providers and models in the order of their
 /// names. The result lives in `arena`, in `input` and in `env`.
 pub fn build(arena: Allocator, input: Input, env: *const Environ.Map) error{OutOfMemory}!Config {
+    const span = trace.begin("config.build");
+    defer span.end();
     var notices: std.ArrayList([]const u8) = .empty;
     const given = try arena.dupe(ProviderEntry, input.providers);
     std.mem.sort(ProviderEntry, given, {}, byName(ProviderEntry));

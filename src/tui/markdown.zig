@@ -4,6 +4,7 @@
 //! text, so a parse never loses words.
 
 const std = @import("std");
+const trace = @import("../trace.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -50,6 +51,8 @@ pub const Block = union(enum) {
 
 /// The blocks of `text`. Everything points into `text` or into `arena`.
 pub fn parse(arena: Allocator, text: []const u8) Allocator.Error![]const Block {
+    const span = trace.begin("markdown.parse");
+    defer span.end();
     var lines: std.ArrayList([]const u8) = .empty;
     var rest = text;
     while (rest.len > 0) {

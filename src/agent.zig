@@ -1,6 +1,7 @@
 const std = @import("std");
 
 const provider = @import("provider.zig");
+const trace = @import("trace.zig");
 const models = @import("models.zig");
 const tools = @import("tools.zig");
 const Registry = @import("registry.zig").Registry;
@@ -911,6 +912,8 @@ pub const Agent = struct {
     }
 
     fn paint(self: *Agent, arena: std.mem.Allocator) std.mem.Allocator.Error!void {
+        const span = trace.begin("agent.paint");
+        defer span.end();
         const now = self.chosen();
         const level: ?models.Level = if (now) |known| if (models.reasons(known.entry)) known.selection.level else null else null;
         var status: widgets.Status = .{ .model = if (now) |known| known.name else "", .level = level, .cwd = self.cwd };
@@ -1008,6 +1011,8 @@ pub const Agent = struct {
 
     /// Takes ownership of the prompt and events.
     fn runInner(self: *Agent, input: Input) !void {
+        const span = trace.begin("agent.run");
+        defer span.end();
         const run = &self.conversation;
         defer self.gpa.free(input.events);
         if (input.compact) |extra| {
@@ -1307,7 +1312,10 @@ const Run = struct {
             // What a hook puts in the prompt lives until the request ends.
             var prompt_arena = std.heap.ArenaAllocator.init(gpa);
             defer prompt_arena.deinit();
+            const hooks = trace.begin("agent.before_request");
             const shown = agent.registry.beforeRequest(prompt_arena.allocator(), .{ .system = self.system_prompt, .messages = self.history.items }, agent.notifier());
+            hooks.end();
+            const reply_span = trace.begin("agent.reply");
             const reply = agent.providerOf(model).?.stream(
                 .{
                     .system = shown.system,
@@ -1320,6 +1328,7 @@ const Run = struct {
                 &agent.abort,
                 &diagnostics,
             );
+            reply_span.end();
             // A request that failed or was interrupted was billed too.
             if (stream.usage) |usage| {
                 self.recordUsage(model, now.name, usage);
@@ -1459,6 +1468,8 @@ const Run = struct {
     }
 
     fn callOne(self: *Run, call: ToolCall) !void {
+        const span = trace.begin("agent.tool");
+        defer span.end();
         const agent = self.agent;
         // Only the conversation with the user gets the actions of a running call.
         const queue: ?*tools.Actions = if (self.parent == null) &agent.actions else null;
@@ -2397,6 +2408,8 @@ const Owner = struct {
     }
 
     fn replayFile(self: *Owner) !void {
+        const span = trace.begin("session.replay");
+        defer span.end();
         const agent = self.agent;
         const gpa = agent.gpa;
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -2889,6 +2902,9 @@ const Stream = struct {
     fn onText(ctx: *anyopaque, delta: []const u8) void {
         const self: *Stream = @ptrCast(@alignCast(ctx));
         const gpa = self.run.agent.gpa;
+        if (self.text.items.len == 0 and self.thinking.items.len == 0) {
+            trace.mark("agent.first_token");
+        }
         self.text.appendSlice(gpa, delta) catch return self.lose();
         if (self.run.parent != null) return;
         const copy = gpa.dupe(u8, delta) catch return;
@@ -2898,6 +2914,9 @@ const Stream = struct {
     fn onThinking(ctx: *anyopaque, delta: []const u8) void {
         const self: *Stream = @ptrCast(@alignCast(ctx));
         const gpa = self.run.agent.gpa;
+        if (self.text.items.len == 0 and self.thinking.items.len == 0) {
+            trace.mark("agent.first_token");
+        }
         self.thinking.appendSlice(gpa, delta) catch return self.lose();
         if (self.run.parent != null) return;
         const copy = gpa.dupe(u8, delta) catch return;
@@ -2941,6 +2960,8 @@ const Stream = struct {
 
 /// How a UI shows a call of the tool `name`.
 fn renderCall(arena: std.mem.Allocator, run: *const Run, name: []const u8, args_json: []const u8) !sessions.Assistant.Shown {
+    const span = trace.begin("agent.render_call");
+    defer span.end();
     const agent = run.agent;
     const ctx: tools.RenderContext = .{ .cwd = agent.cwd, .tools = .{ .registry = agent.registry, .ctx = run, .allows = Run.allows } };
     const rendered = try agent.registry.renderCall(arena, ctx, name, args_json) orelse return .nothing;

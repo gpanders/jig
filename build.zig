@@ -4,6 +4,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const test_filters = b.option([]const []const u8, "test-filter", "Run only the tests whose names contain this text") orelse &.{};
+    const trace = b.option(bool, "trace", "Emit signposts for Instruments (macOS)") orelse false;
 
     const vaxis = b.dependency("vaxis", .{ .target = target, .optimize = optimize });
     const root_module = b.createModule(.{
@@ -36,7 +37,10 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     lua_headers.addIncludePath(lua.path("src"));
+    const build_options = b.addOptions();
+    build_options.addOption(bool, "trace", trace);
     for ([_]*std.Build.Module{ root_module, test_module }) |module| {
+        module.addImport("build_options", build_options.createModule());
         module.addImport("lua_c", lua_headers.createModule());
         module.linkLibrary(lua_library);
     }
