@@ -14,6 +14,7 @@ const editors = @import("editor.zig");
 const transcripts = @import("transcript.zig");
 const View = @import("view/root.zig").View;
 const transcript_view = @import("view/transcript.zig");
+const view_tool = @import("view/tool.zig");
 const tui_options = @import("options.zig");
 const ProgramStatus = vaxis.Vaxis.ProgramStatus;
 const Overlays = @import("view/overlay.zig").Overlays;
@@ -585,10 +586,12 @@ pub const Tui = struct {
                 // TODO: make scroll size/rate configurable
                 // An overlay has no use for the wheel, and the transcript is hidden under it.
                 .wheel_up, .wheel_down => |button| if (self.overlays.isEmpty()) {
-                    if (button == .wheel_up) {
-                        self.view.scrollUp(3);
-                    } else {
-                        self.view.scrollDown(3);
+                    if (!try self.wheelCall(mouse)) {
+                        if (button == .wheel_up) {
+                            self.view.scrollUp(3);
+                        } else {
+                            self.view.scrollDown(3);
+                        }
                     }
                     self.dirty = true;
                 },
@@ -1092,6 +1095,22 @@ pub const Tui = struct {
             if (self.ctx.consume_event) break;
         }
         try self.runCommands();
+    }
+
+    /// Gives the wheel to the open call under the pointer, and tells
+    /// whether the call scrolled.
+    fn wheelCall(self: *Tui, mouse: vaxis.Mouse) !bool {
+        if (mouse.row < 0 or mouse.col < 0) return false;
+        var hits: std.ArrayList(vxfw.HitResult) = .empty;
+        defer hits.deinit(self.gpa);
+        try self.view.hitTest(self.gpa, .{ .row = @intCast(mouse.row), .col = @intCast(mouse.col) }, &hits);
+        for (hits.items) |hit| {
+            if (!view_tool.scrolls(hit.widget)) continue;
+            self.ctx.consume_event = false;
+            try hit.widget.handleEvent(&self.ctx, .{ .mouse = localTo(mouse, hit) });
+            return self.ctx.consume_event;
+        }
+        return false;
     }
 
     fn localTo(mouse: vaxis.Mouse, hit: vxfw.HitResult) vaxis.Mouse {
@@ -2975,6 +2994,48 @@ test "the wheel scrolls the transcript" {
     try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 1, .button = .wheel_down, .mods = .{}, .type = .press } }));
     try tui.draw(screen.win);
     try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "  9 "));
+}
+
+test "the wheel scrolls an open call under the pointer while it can move, and the transcript otherwise" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tui = try Tui.init(testing.allocator, testing.io);
+    defer tui.deinit();
+    var look = tui.view.look;
+    look.open_call_rows = 4;
+    tui.view.setLook(look);
+    const lines = "0  \n1  \n2  \n3  \n4  \n5  \n6  \n7  \n8  \n9  \n10  \n11  \n12  \n13  \n14  \n15";
+    try tui.transcript.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, lines)) });
+    try tui.transcript.items.append(testing.allocator, .{ .tool = .{
+        .id = try testing.allocator.dupe(u8, "call"),
+        .name = try testing.allocator.dupe(u8, "bash"),
+        .state = .ok,
+        .call = try .init(testing.allocator, &.{.{ .text = "seq 10" }}),
+        .expanded = try .init(testing.allocator, &.{.{ .text = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10" }}),
+        .open = true,
+    } });
+    var screen: Fixture = undefined;
+    try screen.init(12, 40);
+    defer screen.deinit();
+    // The reply ends at the top, and the four rows of the call fill rows 3 to 6.
+    try tui.draw(screen.win);
+    try testing.expect(std.mem.startsWith(u8, try screen.row(3, arena), "  \u{2503} 1 "));
+
+    const steps = [_]struct { vaxis.Mouse.Button, []const u8, []const u8 }{
+        .{ .wheel_down, "  15 ", "  \u{2502} 4 " },
+        .{ .wheel_down, "  15 ", "  \u{2502} 7 " },
+        .{ .wheel_down, "  15 ", "  \u{2502} 7 " },
+        .{ .wheel_up, "  15 ", "  \u{2502} 4 " },
+        .{ .wheel_up, "  15 ", "  \u{2503} 1 " },
+        .{ .wheel_up, "  12 ", "" },
+    };
+    for (steps) |step| {
+        try testing.expect(try tui.handle(.{ .mouse = .{ .col = 4, .row = 3, .button = step[0], .mods = .{}, .type = .press } }));
+        try tui.draw(screen.win);
+        try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), step[1]));
+        try testing.expect(std.mem.startsWith(u8, try screen.row(3, arena), step[2]));
+    }
 }
 
 test "while a call offers an action, its key presses it, and otherwise the key goes to the editor" {

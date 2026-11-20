@@ -505,7 +505,12 @@ pub const View = struct {
         view.item_count = count;
         view.children = self.builder.source();
         // Text starts after the gutter and ends before the scrollbar.
-        self.bars.estimated_content_height = try self.heights.total(transcript, places, win.width -| (gutters.width + 1));
+        self.bars.estimated_content_height = try self.heights.total(
+            transcript,
+            places,
+            win.width -| (gutters.width + 1),
+            self.look.open_call_rows,
+        );
         if (self.follow) {
             view.scroll = .{ .top = count -| 1, .pending_lines = follow_rows };
         }

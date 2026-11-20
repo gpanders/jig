@@ -32,6 +32,9 @@ pub const Key = struct {
     max_height: ?u16 = null,
     texts: [3][]const u8 = @splat(""),
     open: bool = false,
+    /// The offset of a scrolled part, and whether it shows all its rows.
+    scroll: u32 = 0,
+    full: bool = false,
     separator: bool = false,
     depth: u8 = 0,
     state: transcripts.State = .ok,

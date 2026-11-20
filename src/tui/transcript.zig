@@ -28,6 +28,10 @@ pub const ToolResult = struct {
     expanded: protocol.core.Block = .{},
     /// Whether the user opened the call to see its expanded result.
     open: bool = false,
+    /// The rows of the open body above the rows it shows.
+    scroll: u32 = 0,
+    /// Whether the open body shows all its rows, past the limit of the UI.
+    full: bool = false,
     /// Whether the group that the call starts shows each of its calls.
     group_open: bool = false,
 };

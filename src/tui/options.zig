@@ -16,6 +16,8 @@ pub const Options = struct {
     cursor: Cursor = .{},
     /// Whether the tool calls of one reply that follow each other share a row.
     group_tool_calls: bool = true,
+    /// The most rows that the open body of a tool call shows. 0 shows all.
+    open_call_rows: u16 = 20,
 };
 
 /// The marks in the gutter, each one cell wide.
@@ -106,6 +108,13 @@ fn readInto(comptime T: type, arena: std.mem.Allocator, out: *T, value: std.json
             else => return bad.at(arena, problem, path, "true or false"),
         },
         else => switch (@typeInfo(T)) {
+            .int => {
+                const number = if (value == .integer) std.math.cast(T, value.integer) else null;
+                out.* = number orelse return bad.at(arena, problem, path, std.fmt.comptimePrint(
+                    "a whole number from {d} to {d}",
+                    .{ std.math.minInt(T), std.math.maxInt(T) },
+                ));
+            },
             .@"enum" => |info| {
                 const text = if (value == .string) value.string else "";
                 out.* = std.meta.stringToEnum(T, text) orelse
@@ -189,6 +198,7 @@ pub const Look = struct {
     /// the time the call has run.
     running: struct { text: []const u8, interval_ms: u16, style: vaxis.Style },
     cursor: vaxis.Cell.CursorShape,
+    open_call_rows: u16,
 
     pub const default: Look = of(.{}, &themes.default);
 
@@ -209,6 +219,7 @@ pub const Look = struct {
                 .style = style(marks.running.span.style, theme.running, theme),
             },
             .cursor = options.cursor.shape(),
+            .open_call_rows = options.open_call_rows,
         };
     }
 
@@ -268,9 +279,10 @@ test "a mark reads from a string or a span as Lua writes it, and options left ou
     var problem: []const u8 = "";
     const options = try read(arena,
         \\{"marks":{"user":">","done":["+",{"role":"added","bold":true}],"failed":["!",{"role":"error"}],"running":["a\nb",{"spinner":0.2}]},
-        \\ "cursor":{"style":"block","blink":false},"unknown":1,"group_tool_calls":false}
+        \\ "cursor":{"style":"block","blink":false},"unknown":1,"group_tool_calls":false,"open_call_rows":8}
     , &problem);
     try testing.expect(!options.group_tool_calls);
+    try testing.expectEqual(@as(u16, 8), options.open_call_rows);
     try testing.expectEqualStrings(">", options.marks.user.span.text);
     try testing.expectEqual(content.Role.added, options.marks.done.span.style.role);
     try testing.expect(options.marks.done.span.style.bold);
@@ -290,6 +302,7 @@ test "a mark reads from a string or a span as Lua writes it, and options left ou
     try testing.expectEqualStrings("a\nb", look.running.text);
     try testing.expectEqual(@as(u16, 200), look.running.interval_ms);
     try testing.expectEqual(vaxis.Cell.CursorShape.block, look.cursor);
+    try testing.expectEqual(@as(u16, 8), look.open_call_rows);
 }
 
 test "the interval of a spinner reads back as the milliseconds it was written from" {
@@ -317,6 +330,8 @@ test "an option of the wrong kind or a mark that is not one cell wide names the 
         .{ "{\"marks\":{\"failed\":[\"x\",{\"role\":\"err\"}]}}", "marks.failed must be a string or a span such as { \"x\", { role = \"accent\" } }" },
         .{ "{\"marks\":3}", "marks must be a table" },
         .{ "{\"group_tool_calls\":1}", "group_tool_calls must be true or false" },
+        .{ "{\"open_call_rows\":-1}", "open_call_rows must be a whole number from 0 to 65535" },
+        .{ "{\"open_call_rows\":2.5}", "open_call_rows must be a whole number from 0 to 65535" },
         .{ "[", "the options are not JSON" },
     };
     for (cases) |case| {

@@ -82,6 +82,8 @@ fn keyOf(
         .tool => |tool| {
             key.texts = .{ tool.call.text, tool.summary.text, tool.expanded.text };
             key.open = tool.open;
+            key.scroll = tool.scroll;
+            key.full = tool.full;
             key.state = tool.state;
             if (tool.state == .running) {
                 if (tool.started_ms) |started| {
@@ -110,6 +112,8 @@ pub const Heights = struct {
     const Estimate = struct {
         width: u16,
         open: bool,
+        /// The most rows of an open body. 0 counts all.
+        limit: u16,
         bytes: usize,
         rows: u32,
     };
@@ -123,20 +127,36 @@ pub const Heights = struct {
     }
 
     /// The rows of the items at a text width of `width`, with `places` the
-    /// place of each item.
-    pub fn total(self: *Heights, transcript: *const transcripts.Transcript, places: []const transcripts.Place, width: u16) std.mem.Allocator.Error!u32 {
+    /// place of each item, and the open body of a call at most `rows` rows.
+    pub fn total(
+        self: *Heights,
+        transcript: *const transcripts.Transcript,
+        places: []const transcripts.Place,
+        width: u16,
+        rows: u16,
+    ) std.mem.Allocator.Error!u32 {
         const items = transcript.items.items;
         if (self.items.items.len > items.len) self.items.shrinkRetainingCapacity(items.len);
         try self.items.ensureTotalCapacity(self.gpa, items.len);
         var sum: u32 = 0;
         for (items, 0..) |item, index| {
             const text, const open = shown(item);
+            const limit = if (item == .tool and !item.tool.full) rows else 0;
+            const fresh: Estimate = .{
+                .width = width,
+                .open = open,
+                .limit = limit,
+                .bytes = text.len,
+                .rows = undefined,
+            };
             if (index == self.items.items.len) {
-                self.items.appendAssumeCapacity(.{ .width = width, .open = open, .bytes = text.len, .rows = estimate(item, width) });
+                self.items.appendAssumeCapacity(fresh);
+                self.items.items[index].rows = estimate(item, width, limit);
             } else {
                 const known = &self.items.items[index];
-                if (known.width != width or known.open != open or known.bytes != text.len) {
-                    known.* = .{ .width = width, .open = open, .bytes = text.len, .rows = estimate(item, width) };
+                if (known.width != width or known.open != open or known.limit != limit or known.bytes != text.len) {
+                    known.* = fresh;
+                    known.rows = estimate(item, width, limit);
                 }
             }
             const place = places[index];
@@ -161,14 +181,14 @@ pub const Heights = struct {
     }
 
     /// One row apart from the item above, then the item's lines, as if
-    /// each wraps at `width`.
-    fn estimate(item: transcripts.Transcript.Item, width: u16) u32 {
+    /// each wraps at `width`, and at most `limit` lines of an open call.
+    fn estimate(item: transcripts.Transcript.Item, width: u16, limit: u16) u32 {
         const text, const open = shown(item);
         const lines: u32 = @intCast(std.mem.count(u8, text, "\n") + 1 + text.len / @max(width, 1));
         const rows: u32 = switch (item) {
             .thinking => if (open) lines else 1,
             .notice => 1,
-            .tool => if (open) 1 + lines else 1,
+            .tool => if (!open) 1 else if (limit > 0) 1 + @min(lines, limit) else 1 + lines,
             else => lines,
         };
         return 1 + rows;
@@ -321,7 +341,7 @@ const Item = struct {
         const span = trace.begin("tui.layout");
         defer span.end();
         const content = try contentWidget(
-            &self.transcript.items.items[self.index],
+            .{ .transcript = self.transcript, .index = self.index },
             ctx.arena,
             scope,
             self.now_ms,
@@ -348,14 +368,14 @@ const Item = struct {
 /// The widget of an item. It points into the item, so it is drawn while
 /// the transcript does not change.
 fn contentWidget(
-    item: *const transcripts.Transcript.Item,
+    place: view_tool.Place,
     arena: std.mem.Allocator,
     scope: ?Memo.Scope,
     now_ms: i64,
     look: *const Look,
     depth: u8,
 ) std.mem.Allocator.Error!?vxfw.Widget {
-    switch (item.*) {
+    switch (place.transcript.items.items[place.index]) {
         .user => |text| return try gutters.gutter(
             arena,
             look.user,
@@ -386,7 +406,7 @@ fn contentWidget(
             );
         },
         .tool => |*tool| {
-            return try nest(arena, try gutters.gutter(arena, view_tool.mark(tool, look), try view_tool.widget(arena, tool, theme, now_ms)), depth);
+            return try nest(arena, try gutters.gutter(arena, view_tool.mark(tool, look), try view_tool.widget(arena, tool, theme, now_ms, .{ .rows = look.open_call_rows, .scope = scope, .place = place })), depth);
         },
         .event => |event| {
             const segments = try arena.dupe(vaxis.Segment, &.{
@@ -605,10 +625,61 @@ test "a memoized item is laid out again only when it changes" {
     owned.toggleItem(1);
     try testing.expectEqualStrings("o", cellAt(try tool.widget().draw(context(arena, 20)), 4, 2).?.char.grapheme);
 
+    // The reply, the call and its body.
     memo.sweep();
-    try testing.expectEqual(@as(usize, 2), memo.entries.count());
+    try testing.expectEqual(@as(usize, 3), memo.entries.count());
     memo.sweep();
     try testing.expectEqual(@as(usize, 0), memo.entries.count());
+}
+
+test "the estimate of an open call counts at most its limit, unless it shows all its rows" {
+    var owned = transcripts.Transcript.init(testing.allocator);
+    defer owned.deinit();
+    try owned.items.append(testing.allocator, .{ .tool = .{
+        .id = try testing.allocator.dupe(u8, "call"),
+        .name = try testing.allocator.dupe(u8, "bash"),
+        .state = .ok,
+        .call = try .init(testing.allocator, &.{.{ .text = "seq 10" }}),
+        .expanded = try .init(testing.allocator, &.{.{ .text = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10" }}),
+        .open = true,
+    } });
+    var heights: Heights = .init(testing.allocator);
+    defer heights.deinit();
+    const places = [_]transcripts.Place{.{}};
+    // The separator and the row of the call, then its body.
+    try testing.expectEqual(@as(u32, 6), try heights.total(&owned, &places, 20, 4));
+    owned.items.items[0].tool.full = true;
+    try testing.expect(try heights.total(&owned, &places, 20, 4) >= 12);
+}
+
+test "scrolling an open call lays out its row again and not its body" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var owned = transcripts.Transcript.init(testing.allocator);
+    defer owned.deinit();
+    try owned.items.append(testing.allocator, .{ .tool = .{
+        .id = try testing.allocator.dupe(u8, "call"),
+        .name = try testing.allocator.dupe(u8, "bash"),
+        .state = .ok,
+        .call = try .init(testing.allocator, &.{.{ .text = "seq 10" }}),
+        .expanded = try .init(testing.allocator, &.{.{ .text = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10" }}),
+        .open = true,
+    } });
+
+    var memo: Memo = .init(testing.allocator);
+    defer memo.deinit();
+    var look = Look.default;
+    look.open_call_rows = 4;
+    const tool: Item = .{ .transcript = &owned, .index = 0, .separator = false, .memo = &memo, .look = &look };
+    try testing.expectEqualStrings("1", cellAt(try tool.widget().draw(context(arena, 20)), 4, 1).?.char.grapheme);
+    const body = memo.entries.get(.{ .item = 0, .part = view_tool.body_part }).?.surface;
+
+    owned.items.items[0].tool.scroll = 3;
+    try testing.expectEqualStrings("4", cellAt(try tool.widget().draw(context(arena, 20)), 4, 1).?.char.grapheme);
+    try testing.expectEqual(body.children.ptr, memo.entries.get(.{ .item = 0, .part = view_tool.body_part }).?.surface.children.ptr);
 }
 
 /// The text of row `row` of `surface`, without the spaces at its end.
@@ -858,6 +929,7 @@ test "a long reply and an expanded long tool result draw every line" {
         .name = try testing.allocator.dupe(u8, "bash"),
         .state = .ok,
         .open = true,
+        .full = true,
         .call = try .init(testing.allocator, &.{.{ .text = "ls" }}),
         .expanded = try .init(testing.allocator, &.{ .{ .text = text.items[0..1000] }, .{ .text = text.items[1000..] } }),
     } });
