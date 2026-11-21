@@ -71,8 +71,8 @@ pub const Jobs = struct {
 
     /// Takes over the process group `pid`, whose leader runs `command`, and
     /// the read end of its output on success. `seen` is the output that was read before,
-    /// except for an unfinished character at its end, which the next read gives.
-    /// Returns the number of the job.
+    /// out of `total` bytes read so far, except for an unfinished character at its end,
+    /// which the next read gives. Returns the number of the job.
     /// `call` names the denials of the job's sandbox. The job keeps writing
     /// `file` on success, and closes it.
     pub fn adopt(
@@ -81,6 +81,7 @@ pub const Jobs = struct {
         pid: std.posix.pid_t,
         output: Io.File,
         seen: []const u8,
+        total: u64,
         started: Io.Timestamp,
         call: u64,
         file: ?OutputFile,
@@ -104,17 +105,20 @@ pub const Jobs = struct {
         errdefer if (job.file) |given| self.gpa.free(given.name);
         try job.kept.appendSlice(self.gpa, seen);
         errdefer job.kept.deinit(self.gpa);
-        job.total = seen.len;
-        job.read_to = seen.len - content.partialEnd(seen);
-        job.reader = try self.io.concurrent(Job.readAll, .{job});
-        errdefer _ = job.reader.cancel(self.io);
+        const initial_total = @max(total, seen.len);
+        job.total = initial_total;
+        job.read_to = initial_total - content.partialEnd(seen);
+        job.lines = std.mem.countScalar(u8, seen, '\n');
 
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         try self.jobs.ensureUnusedCapacity(self.gpa, 1);
         job.id = @intCast(self.jobs.items.len + 1);
+        job.reader = try self.io.concurrent(Job.readAll, .{job});
+        errdefer _ = job.reader.cancel(self.io);
         job.task = try self.io.concurrent(Job.run, .{job});
         self.jobs.appendAssumeCapacity(job);
+        job.ready.set(self.io);
         return job.id;
     }
 
@@ -206,11 +210,15 @@ const Job = struct {
     call: u64,
     task: Io.Future(void) = undefined,
     reader: Io.Future(bool) = undefined,
+    /// Set once `adopt` commits, so `readAll` never touches `file` on a failed `adopt`.
+    ready: Io.Event = .unset,
     drained: Io.Event = .unset,
     /// The end of the output, at most `max_kept` bytes.
     kept: std.ArrayList(u8) = .empty,
     /// Every byte of output so far, also those no longer kept.
     total: u64 = 0,
+    /// Newline count seen so far, to start the spill file when lines pass the limit.
+    lines: u64 = 0,
     /// Where the last read ended, in the count of `total`.
     read_to: u64 = 0,
     status: ?Jobs.Status = null,
@@ -235,11 +243,20 @@ const Job = struct {
         const jobs = self.jobs;
         jobs.mutex.lockUncancelable(jobs.io);
         defer jobs.mutex.unlock(jobs.io);
+        self.lines += std.mem.countScalar(u8, bytes, '\n');
+        self.kept.appendSlice(jobs.gpa, bytes) catch {
+            if (self.file) |*file| {
+                if (file.file != null) file.save(jobs.io, self.kept.items, bytes, self.total + bytes.len, false);
+            }
+            return;
+        };
         self.total += bytes.len;
-        self.kept.appendSlice(jobs.gpa, bytes) catch return;
         // The bytes kept hold all of the output until long after it passes
         // what the text for the model keeps, so they can start the file.
-        if (self.file) |*file| file.save(jobs.io, self.kept.items, bytes, self.total, false);
+        if (self.file) |*file| {
+            const many_lines = self.lines > @import("../../tools.zig").max_output_lines;
+            file.save(jobs.io, self.kept.items, bytes, self.total, many_lines);
+        }
         if (self.kept.items.len > max_kept) {
             @memmove(self.kept.items[0..max_read], self.kept.items[self.kept.items.len - max_read ..]);
             self.kept.shrinkRetainingCapacity(max_read);
@@ -249,6 +266,7 @@ const Job = struct {
     fn readAll(self: *Job) bool {
         const io = self.jobs.io;
         defer self.drained.set(io);
+        self.ready.wait(io) catch return false;
         var buffer: [4096]u8 = undefined;
         while (true) {
             const size = self.output.readStreaming(io, &.{&buffer}) catch |err| return err == error.EndOfStream;

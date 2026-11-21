@@ -512,8 +512,8 @@ pub fn renderResult(arena: std.mem.Allocator, text: []const u8, data: Data) std.
     const lines_read = data.content orelse return .{ .expanded = try tools.content.text(arena, text) };
     const first = data.offset orelse 1;
     const last = data.last orelse 0;
-    if (last + 1 < first) return .{ .expanded = try tools.content.text(arena, text) };
-    const lines = last + 1 - first;
+    if (last < first -| 1) return .{ .expanded = try tools.content.text(arena, text) };
+    const lines = if (last < first) 0 else (last - first) +| 1;
     var spans: std.ArrayList(tools.content.Span) = .empty;
     try tools.appendNumberedLines(arena, &spans, lines_read, first);
     // Every line of the file starts with its number, so a line that starts with `[` is the note.

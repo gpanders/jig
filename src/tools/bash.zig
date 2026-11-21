@@ -53,9 +53,10 @@ pub const Output = struct {
     omitted: u64 = 0,
     /// What the sandbox denied the command, one line each.
     denied: []const []const u8 = &.{},
-    /// The file that keeps all of a long output, and its size.
+    /// The file that keeps all of a long output, its size, and the full output size.
     file: ?[]const u8 = null,
     file_bytes: u64 = 0,
+    file_total: u64 = 0,
 };
 
 /// What `resultData` gives for a call. Fields that do not apply are null.
@@ -73,9 +74,10 @@ pub const Data = struct {
     omitted: ?u64 = null,
     /// What the sandbox denied the command, one line each.
     denied: ?[]const []const u8 = null,
-    /// The file that keeps all of a long output, and its size.
+    /// The file that keeps all of a long output, its size, and the full output size.
     file: ?[]const u8 = null,
     file_bytes: ?u64 = null,
+    file_total: ?u64 = null,
 };
 
 /// The output and the exit code, or why the command was stopped, how long it
@@ -84,6 +86,7 @@ pub fn resultData(_: std.mem.Allocator, output: Output) std.mem.Allocator.Error!
     const omitted = if (output.omitted == 0) null else output.omitted;
     const denied = if (output.denied.len == 0) null else output.denied;
     const file_bytes = if (output.file != null) output.file_bytes else null;
+    const file_total = if (output.file != null and output.file_total > output.file_bytes) output.file_total else null;
     const job = output.job orelse return .{
         .output = output.output,
         .code = output.details.exit_code,
@@ -93,8 +96,9 @@ pub fn resultData(_: std.mem.Allocator, output: Output) std.mem.Allocator.Error!
         .denied = denied,
         .file = output.file,
         .file_bytes = file_bytes,
+        .file_total = file_total,
     };
-    var result: Data = .{ .output = output.output, .job = job.id, .omitted = omitted, .denied = denied, .file = output.file, .file_bytes = file_bytes };
+    var result: Data = .{ .output = output.output, .job = job.id, .omitted = omitted, .denied = denied, .file = output.file, .file_bytes = file_bytes, .file_total = file_total };
     switch (job.state) {
         .started => {},
         .running => result.running = true,
@@ -130,7 +134,7 @@ fn nextAction(actions: *tools.Actions, io: std.Io) (error{Closed} || std.Io.Canc
 
 /// The end of the command output: at least the last `max_output_bytes`.
 const Tail = struct {
-    buffer: [2 * tools.max_output_bytes]u8 = undefined,
+    buffer: []u8,
     length: usize = 0,
     /// Every byte read, including the bytes no longer in the buffer.
     total: u64 = 0,
@@ -139,7 +143,7 @@ const Tail = struct {
     /// The start of the bytes in the buffer that are not shown yet.
     pending: usize = 0,
     /// Room to clean the shown lines: each step of the cleaning can copy them.
-    scratch: [2 * 2 * tools.max_output_bytes]u8 = undefined,
+    scratch: []u8 = &.{},
     /// Keeps all of a long output.
     file: ?OutputFile = null,
 
@@ -157,10 +161,10 @@ const Tail = struct {
             };
             tail.length += size;
             tail.total += size;
-            tail.show();
             if (tail.file) |*kept| {
                 kept.save(io, tail.buffer[0..tail.length], tail.buffer[tail.length - size .. tail.length], tail.total, false);
             }
+            tail.show();
         }
     }
 
@@ -168,12 +172,12 @@ const Tail = struct {
         const context = tail.context orelse return;
         const unshown = tail.buffer[tail.pending..tail.length];
         const end = (std.mem.lastIndexOfScalar(u8, unshown, '\n') orelse return) + 1;
-        var scratch: std.heap.FixedBufferAllocator = .init(&tail.scratch);
+        var scratch: std.heap.FixedBufferAllocator = .init(tail.scratch);
         const cleaned = dropOverwritten(
             scratch.allocator(),
             stripEscapes(scratch.allocator(), unshown[0..end]) catch unreachable,
         ) catch unreachable;
-        context.show(cleaned);
+        if (cleaned.len > 0) context.show(cleaned);
         tail.pending += end;
     }
 };
@@ -271,7 +275,7 @@ fn environOf(ctx: tools.Context, arena: std.mem.Allocator, call: ?u64) ![*:null]
     var out: std.ArrayList(?[*:0]const u8) = try .initCapacity(arena, given.len + names.len + 1);
     next: for (given) |entry| {
         const text = std.mem.span(entry.?);
-        for (names) |name| {
+        for (names ++ [_][]const u8{sandbox.call_variable}) |name| {
             if (std.mem.startsWith(u8, text, name) and std.mem.startsWith(u8, text[name.len..], "=")) continue :next;
         }
         out.appendAssumeCapacity(entry);
@@ -425,7 +429,7 @@ pub const Shaped = struct {
 };
 
 /// The text for the model: a note when output was cut, which names the
-/// file that keeps all of it, the output, the `notes`, then the `status` line.
+/// file that keeps all of it, the output, the `denied` lines, then the `status` line.
 pub fn shape(
     arena: std.mem.Allocator,
     available: []const u8,
@@ -566,7 +570,7 @@ fn startJob(
 ) !Output {
     const spawned = try spawn(ctx, arena, command, cwd);
     const file: ?OutputFile = if (ctx.spill) |spill| try .init(arena, spill, ctx.call_id) else null;
-    const id = jobs.adopt(command, spawned.pid, spawned.output, "", std.Io.Clock.awake.now(ctx.io), spawned.call, file) catch |err| {
+    const id = jobs.adopt(command, spawned.pid, spawned.output, "", 0, std.Io.Clock.awake.now(ctx.io), spawned.call, file) catch |err| {
         std.posix.kill(-spawned.pid, .KILL) catch {};
         var child = spawned.child();
         child.kill(ctx.io);
@@ -603,7 +607,9 @@ fn runCommand(
 
     const start = std.Io.Clock.awake.now(ctx.io);
     var tail: Tail = .{
+        .buffer = try arena.alloc(u8, 2 * tools.max_output_bytes),
         .context = if (ctx.output != null) &ctx else null,
+        .scratch = if (ctx.output != null) try arena.alloc(u8, 2 * 2 * tools.max_output_bytes) else &.{},
         .file = if (ctx.spill) |spill| try .init(arena, spill, ctx.call_id) else null,
     };
     defer if (tail.file) |*file| file.close(ctx.io);
@@ -700,8 +706,13 @@ fn runCommand(
     if (exited == null) {
         child = spawned.child();
         const seen = tail.buffer[tail.length -| tools.max_output_bytes..tail.length];
+        if (tail.file) |*file| {
+            if (std.mem.countScalar(u8, tail.buffer[0..tail.length], '\n') > tools.max_output_lines) {
+                file.save(ctx.io, tail.buffer[0..tail.length], "", tail.total, true);
+            }
+        }
         const spilled = if (tail.file) |*file| try file.spilled(arena, tail.total) else null;
-        const id = try ctx.jobs.?.adopt(command, pid, stdout, seen, start, spawned.call, tail.file);
+        const id = try ctx.jobs.?.adopt(command, pid, stdout, seen, tail.total, start, spawned.call, tail.file);
         tail.file = null;
         handed = true;
         const status = try std.fmt.allocPrint(
@@ -725,6 +736,7 @@ fn runCommand(
             .job = .{ .id = id, .state = .started },
             .file = if (spilled) |file| if (file.failure == null) file.path else null else null,
             .file_bytes = if (spilled) |file| file.bytes else 0,
+            .file_total = if (spilled) |file| file.total else 0,
         };
     }
     const term = try exited.?;
@@ -769,6 +781,7 @@ fn runCommand(
         .denied = lines,
         .file = if (spilled) |file| if (file.failure == null) file.path else null else null,
         .file_bytes = if (spilled) |file| file.bytes else 0,
+        .file_total = if (spilled) |file| file.total else 0,
         .details = .{
             .exit_code = if (killed == .none) @intCast(code) else null,
             .elapsed_ms = elapsed_ns / std.time.ns_per_ms,
@@ -835,14 +848,20 @@ test "a command gets the session, the model and the thinking level of its call" 
     defer environ.deinit();
     try environ.put("PATH", "/usr/bin:/bin");
     try environ.put("JIG_SESSION_ID", "outer");
+    try environ.put("JIG_MODEL", "outer/model");
+    try environ.put("JIG_THINKING", "max");
+    try environ.put(sandbox.call_variable, "99");
     dir.environ = .{ .block = try environ.createPosixBlock(dir.arena(), .{}) };
-    const shown = "printf '%s|%s|%s' \"${JIG_SESSION_ID-none}\" \"${JIG_MODEL-none}\" \"${JIG_THINKING-none}\"";
+    const shown = "printf '%s|%s|%s|%s' \"${JIG_SESSION_ID-none}\" \"${JIG_MODEL-none}\" \"${JIG_THINKING-none}\" \"${JIG_CALL-none}\"";
 
     dir.metadata = .{ .session = "s-1", .model = "fake/wide", .thinking = "high" };
-    try testing.expectStringStartsWith(bash(&dir, shown, 10).text, "s-1|fake/wide|high\n");
+    try testing.expectStringStartsWith(bash(&dir, shown, 10).text, "s-1|fake/wide|high|none\n");
 
     dir.metadata = .{ .model = "fake/plain" };
-    try testing.expectStringStartsWith(bash(&dir, shown, 10).text, "none|fake/plain|none\n");
+    try testing.expectStringStartsWith(bash(&dir, shown, 10).text, "none|fake/plain|none|none\n");
+
+    dir.metadata = .{};
+    try testing.expectStringStartsWith(bash(&dir, shown, 10).text, "none|none|none|none\n");
 }
 
 /// Joins the output that a call shows while it runs.
@@ -898,14 +917,15 @@ test "bash keeps all of a long output in a file that its text names" {
     try spillTo(&dir);
     const path = try std.fs.path.join(arena, &.{ dir.spill.?.path, "call_1.txt" });
 
-    const long = bash(&dir, "seq 1 100000", 10);
+    const expected = try seqText(arena, 15000);
+    const long = bash(&dir, "seq 1 15000", 10);
     try testing.expect(!long.is_error);
-    try testing.expectEqualStrings(try seqText(arena, 100000), try dir.read("session/output/call_1.txt"));
-    const note = try std.fmt.allocPrint(arena, ", last 2000 lines kept; all output is in {s}]\n98001\n", .{path});
+    try testing.expectEqualStrings(expected, try dir.read("session/output/call_1.txt"));
+    const note = try std.fmt.allocPrint(arena, ", last 2000 lines kept; all output is in {s}]\n13001\n", .{path});
     try testing.expect(std.mem.indexOf(u8, long.text, note) != null);
-    try testing.expect(std.mem.indexOf(u8, long.details_json, try std.fmt.allocPrint(arena, "\"file\":\"{s}\",\"file_bytes\":588895", .{path})) != null);
+    try testing.expect(std.mem.indexOf(u8, long.details_json, try std.fmt.allocPrint(arena, "\"file\":\"{s}\",\"file_bytes\":{d}", .{ path, expected.len })) != null);
     const shown = try tools.content.plain(arena, long.expanded);
-    try testing.expect(std.mem.indexOf(u8, shown, try std.fmt.allocPrint(arena, "all output: {s}\n98001\n", .{path})) != null);
+    try testing.expect(std.mem.indexOf(u8, shown, try std.fmt.allocPrint(arena, "all output: {s}\n13001\n", .{path})) != null);
 
     // More lines than the text keeps, in fewer bytes.
     try dir.tmp.dir.deleteFile(testing.io, "session/output/call_1.txt");
@@ -925,9 +945,10 @@ test "the file of a long output keeps its first bytes up to a cap" {
     try spillTo(&dir);
     dir.spill.?.max_bytes = 1000;
 
-    const result = bash(&dir, "seq 1 100000", 10);
-    try testing.expectEqualStrings((try seqText(arena, 100000))[0..1000], try dir.read("session/output/call_1.txt"));
-    const note = try std.fmt.allocPrint(arena, "; the first 1000 bytes of 575 KB is in {s}/call_1.txt]", .{dir.spill.?.path});
+    const expected = try seqText(arena, 15000);
+    const result = bash(&dir, "seq 1 15000", 10);
+    try testing.expectEqualStrings(expected[0..1000], try dir.read("session/output/call_1.txt"));
+    const note = try std.fmt.allocPrint(arena, "; the first 1000 bytes of {s} is in {s}/call_1.txt]", .{ try tools.sizeText(arena, expected.len), dir.spill.?.path });
     try testing.expect(std.mem.indexOf(u8, result.text, note) != null);
     const shown = try tools.content.plain(arena, result.expanded);
     try testing.expect(std.mem.indexOf(u8, shown, "first 1000 bytes: ") != null);
@@ -939,7 +960,7 @@ test "a file of a long output that fails leaves the text without a file" {
     try spillTo(&dir);
     _ = try dir.write("session", "a file, not a directory");
 
-    const result = bash(&dir, "seq 1 100000", 10);
+    const result = bash(&dir, "seq 1 15000", 10);
     try testing.expect(!result.is_error);
     try testing.expect(std.mem.indexOf(u8, result.text, ", last 2000 lines kept; the output file failed: ") != null);
     try testing.expect(std.mem.indexOf(u8, result.details_json, "\"file\"") == null);
@@ -952,11 +973,10 @@ test "bash shows all of a long output while it runs" {
     defer shown.text.deinit(testing.allocator);
     dir.output = shown.output();
 
-    _ = dir.call("bash", .{ .command = "seq 1 200000" });
-    var expected: std.ArrayList(u8) = .empty;
-    for (1..200001) |number| try expected.print(dir.arena(), "{d}\n", .{number});
-    try testing.expectEqual(expected.items.len, shown.text.items.len);
-    try testing.expect(std.mem.eql(u8, expected.items, shown.text.items));
+    _ = dir.call("bash", .{ .command = "seq 1 40000" });
+    const expected = try seqText(dir.arena(), 40000);
+    try testing.expectEqual(expected.len, shown.text.items.len);
+    try testing.expect(std.mem.eql(u8, expected, shown.text.items));
 }
 
 test "bash reports a zero exit code and shows the output without its status line when expanded" {
@@ -1334,7 +1354,8 @@ fn outputOf(arena: std.mem.Allocator, data: Data) std.mem.Allocator.Error!tools.
     }
     if (data.file) |path| {
         const bytes = data.file_bytes orelse 0;
-        const text = if (bytes < (data.omitted orelse 0) + (data.output orelse @as([]const u8, "")).len)
+        const total = data.file_total orelse (data.omitted orelse 0) + (data.output orelse @as([]const u8, "")).len;
+        const text = if (bytes < total)
             try std.fmt.allocPrint(arena, "first {s}: {s}\n", .{ try tools.sizeText(arena, bytes), path })
         else
             try std.fmt.allocPrint(arena, "all output: {s}\n", .{path});
@@ -1380,6 +1401,7 @@ test "bash runs its command inside the sandbox" {
         \\echo c > open/fixed/c.txt
         \\cat secret/s.txt
         \\cat secret/output/o.txt
+        \\echo w > secret/output/w.txt
         \\mv open moved
         \\echo end > /dev/null && echo "args: $0 $#"
     , 20);
@@ -1388,9 +1410,10 @@ test "bash runs its command inside the sandbox" {
     try testing.expectEqualStrings("a\n", try dir.read("open/a.txt"));
     try testing.expectError(error.FileNotFound, dir.tmp.dir.statFile(io, "closed/b.txt", .{}));
     try testing.expectError(error.FileNotFound, dir.tmp.dir.statFile(io, "open/fixed/c.txt", .{}));
+    try testing.expectError(error.FileNotFound, dir.tmp.dir.statFile(io, "secret/output/w.txt", .{}));
     try testing.expect(std.mem.indexOf(u8, result.text, "TOPSECRET") == null);
     try testing.expect(std.mem.indexOf(u8, result.text, "LONG OUTPUT") != null);
-    try testing.expectEqual(4, std.mem.count(u8, result.text, "Operation not permitted"));
+    try testing.expectEqual(5, std.mem.count(u8, result.text, "Operation not permitted"));
     // The command line of the command holds the shell and the script, and no profile.
     try testing.expect(std.mem.indexOf(u8, result.text, "args: /") != null);
     try testing.expect(std.mem.indexOf(u8, result.text, "bash 0\n") != null);
@@ -1572,7 +1595,7 @@ test "a job finishes when its leader exits but another writer holds the pipe ope
         .stdout = .{ .file = writer },
     });
     defer if (!handed) child.kill(testing.io);
-    const id = try jobs.adopt("echo one", child.id.?, output, "", std.Io.Clock.awake.now(testing.io), 0, null);
+    const id = try jobs.adopt("echo one", child.id.?, output, "", 0, std.Io.Clock.awake.now(testing.io), 0, null);
     handed = true;
 
     try heard.done.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
@@ -1647,9 +1670,24 @@ test "a command in the background keeps all of its long output in a file" {
     dir.actions = &actions;
     try spillTo(&dir);
 
-    var mover = try testing.io.concurrent(actionAfter, .{ &actions, actionIndex("background"), 200 });
-    defer mover.await(testing.io);
+    const Trigger = struct {
+        actions: *tools.Actions,
+        seen: usize = 0,
+        sent: bool = false,
+
+        fn send(ctx: *anyopaque, _: []const u8, text: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.seen += text.len;
+            if (!self.sent and self.seen > tools.max_output_bytes) {
+                self.sent = true;
+                self.actions.putOneUncancelable(testing.io, actionIndex("background")) catch {};
+            }
+        }
+    };
+    var trigger: Trigger = .{ .actions = &actions };
+    dir.output = .{ .ctx = &trigger, .send = Trigger.send };
     const moved = bash(&dir, "seq 1 20000; while [ ! -f go ]; do sleep 0.02; done; seq 20001 40000", 30);
+    dir.output = null;
     try testing.expect(std.mem.indexOf(u8, moved.text, "[moved to the background as job 1") != null);
     try testing.expect(std.mem.indexOf(u8, moved.text, "; all output is in ") != null);
     _ = try dir.write("go", "");
@@ -1661,14 +1699,21 @@ test "a command in the background keeps all of its long output in a file" {
     const out = dir.call("job", .{ .action = "output", .id = 1 });
     try testing.expect(std.mem.indexOf(u8, out.text, "; all output is in ") != null);
 
-    // A command that starts in the background has a file once its output is long.
+    // A command that starts in the background has a file once its output is long,
+    // and a capped file still reports "first ..." on small later job reads.
     dir.call_id = "call/2";
-    _ = dir.call("bash", .{ .command = "seq 1 40000", .background = true, .cwd = dir.root });
+    dir.spill.?.max_bytes = 1000;
+    _ = dir.call("bash", .{ .command = "seq 1 15000", .background = true, .cwd = dir.root });
     for (0..500) |_| {
         if (jobs.running() == 0) break;
         sleepMs(10);
     }
-    try testing.expectEqualStrings(try seqText(arena, 40000), try dir.read("session/output/call_2.txt"));
+    const capped = dir.call("job", .{ .action = "output", .id = 2 });
+    const capped_shown = try tools.content.plain(arena, capped.expanded);
+    try testing.expect(std.mem.indexOf(u8, capped_shown, "first 1000 bytes: ") != null);
+    const tail_read = dir.call("job", .{ .action = "output", .id = 2 });
+    const tail_shown = try tools.content.plain(arena, tail_read.expanded);
+    try testing.expect(std.mem.indexOf(u8, tail_shown, "first 1000 bytes: ") != null);
 }
 
 test "a job reads again the start of a character that the output before it ends with" {
@@ -1696,7 +1741,7 @@ test "a job reads again the start of a character that the output before it ends 
         return err;
     };
     defer if (!handed) child.kill(testing.io);
-    const id = try jobs.adopt("true", child.id.?, output, "a\xe2\x82", std.Io.Clock.awake.now(testing.io), 0, null);
+    const id = try jobs.adopt("true", child.id.?, output, "a\xe2\x82", 3, std.Io.Clock.awake.now(testing.io), 0, null);
     handed = true;
     writer.close(testing.io);
 

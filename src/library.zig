@@ -1083,7 +1083,7 @@ test "lines gives the lines of a file and closes it when the loop ends" {
     t.host.read_limit = 1;
     try t.loadClean(
         \\local ok, err = pcall(function() for _ in jig.fs.lines("open.txt") do end end)
-        \\assert(not ok and err:match("open.txt: a line is longer than 1 bytes"), err)
+        \\assert(not ok and err:match("open.txt: a line is longer than 1 byte"), err)
     );
 }
 

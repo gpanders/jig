@@ -68,6 +68,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !bash.O
         .denied = lines,
         .file = if (report.file != null and file.failure == null) file.path else null,
         .file_bytes = file.bytes,
+        .file_total = file.total,
         .job = .{
             .id = id,
             .state = if (report.status) |ended| .{ .ended = ended } else .running,

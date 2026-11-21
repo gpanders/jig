@@ -25,6 +25,7 @@ pub const max_spill_bytes = 64 * 1024 * 1024;
 
 /// `bytes` as a short size, such as `12 KB`.
 pub fn sizeText(arena: std.mem.Allocator, bytes: u64) std.mem.Allocator.Error![]const u8 {
+    if (bytes == 1) return std.fmt.allocPrint(arena, "1 byte", .{});
     if (bytes < 1024) return std.fmt.allocPrint(arena, "{d} bytes", .{bytes});
     if (bytes < 1024 * 1024) return std.fmt.allocPrint(arena, "{d} KB", .{bytes / 1024});
     return std.fmt.allocPrint(arena, "{d:.1} MB", .{@as(f64, @floatFromInt(bytes)) / (1024 * 1024)});
@@ -419,7 +420,7 @@ pub fn appendNumberedLines(
     first: usize,
 ) Allocator.Error!void {
     const count = std.mem.countScalar(u8, text, '\n') + @intFromBool(text.len > 0 and text[text.len - 1] != '\n');
-    const width = std.fmt.count("{d}", .{first + count -| 1});
+    const width = std.fmt.count("{d}", .{first +| count -| 1});
     try out.ensureUnusedCapacity(arena, 2 * count);
     var rest = text;
     var number = first;

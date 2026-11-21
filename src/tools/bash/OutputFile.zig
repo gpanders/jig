@@ -7,8 +7,10 @@ const session = @import("../../session.zig");
 const OutputFile = @This();
 
 spill: tools.Context.Spill,
-/// The path of the file below the directory of `spill`.
+/// The base path of the file below the directory of `spill`, without `.txt`.
 name: []const u8,
+/// Numeric suffix appended as `-<suffix>` when the base name already exists.
+suffix: u16 = 0,
 file: ?std.Io.File = null,
 /// The bytes in the file.
 bytes: u64 = 0,
@@ -28,7 +30,7 @@ pub const Spilled = struct {
 pub fn init(arena: std.mem.Allocator, spill: tools.Context.Spill, call_id: []const u8) std.mem.Allocator.Error!OutputFile {
     var name: [session.max_safe_name]u8 = undefined;
     const safe = session.safeName(&name, call_id);
-    return .{ .spill = spill, .name = try std.fmt.allocPrint(arena, "{s}/{s}.txt", .{ spill.sub_path, safe }) };
+    return .{ .spill = spill, .name = try std.fmt.allocPrint(arena, "{s}/{s}", .{ spill.sub_path, safe }) };
 }
 
 /// Writes `new`, the newest bytes of an output of `total` bytes. The file
@@ -36,10 +38,11 @@ pub fn init(arena: std.mem.Allocator, spill: tools.Context.Spill, call_id: []con
 /// when `now` says so. It starts with `all`, which must then hold all of
 /// the output.
 pub fn save(self: *OutputFile, io: std.Io, all: []const u8, new: []const u8, total: u64, now: bool) void {
-    if (self.failure != null) return;
+    if (self.failure != null or self.spill.max_bytes == 0) return;
     var bytes = new;
     if (self.file == null) {
         if (!now and total <= tools.max_output_bytes) return;
+        if (all.len == 0) return;
         self.file = self.create(io) catch |err| return self.fail(io, err);
         bytes = all;
     }
@@ -58,23 +61,79 @@ pub fn close(self: *OutputFile, io: std.Io) void {
 pub fn spilled(self: *const OutputFile, arena: std.mem.Allocator, total: u64) std.mem.Allocator.Error!?Spilled {
     if (self.failure) |err| return .{ .failure = @errorName(err) };
     if (self.bytes == 0) return null;
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const sub_name = self.filePath(&path_buf);
     return .{
-        .path = try std.fs.path.join(arena, &.{ self.spill.path, std.fs.path.basename(self.name) }),
+        .path = try std.fs.path.join(arena, &.{ self.spill.path, std.fs.path.basename(sub_name) }),
         .bytes = self.bytes,
         .total = total,
     };
 }
 
+fn filePath(self: *const OutputFile, buffer: *[std.fs.max_path_bytes]u8) []const u8 {
+    return if (self.suffix == 0)
+        std.fmt.bufPrint(buffer, "{s}.txt", .{self.name}) catch unreachable
+    else
+        std.fmt.bufPrint(buffer, "{s}-{d}.txt", .{ self.name, self.suffix }) catch unreachable;
+}
+
 fn create(self: *OutputFile, io: std.Io) !std.Io.File {
     _ = try self.spill.dir.createDirPathStatus(io, self.spill.sub_path, session.private_dir);
-    return self.spill.dir.createFile(io, self.name, .{ .exclusive = true, .permissions = session.private_file });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var attempt: u16 = 0;
+    while (attempt < 64) : (attempt += 1) {
+        self.suffix = if (attempt == 0) 0 else attempt + 1;
+        const sub_name = self.filePath(&path_buf);
+        return self.spill.dir.createFile(io, sub_name, .{ .exclusive = true, .permissions = session.private_file }) catch |err| switch (err) {
+            error.PathAlreadyExists => continue,
+            else => return err,
+        };
+    }
+    return error.PathAlreadyExists;
 }
 
 fn fail(self: *OutputFile, io: std.Io, err: anyerror) void {
     if (self.file) |file| {
         file.close(io);
-        self.spill.dir.deleteFile(io, self.name) catch {};
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        self.spill.dir.deleteFile(io, self.filePath(&path_buf)) catch {};
         self.file = null;
     }
     self.failure = err;
+}
+
+const testing = std.testing;
+
+test "OutputFile disambiguates colliding call ids, skips empty spills, and deletes partial files on write failure" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const spill: tools.Context.Spill = .{ .dir = tmp.dir, .sub_path = "out", .path = "/abs/out" };
+
+    var first: OutputFile = try .init(arena, spill, "call/1");
+    defer first.close(testing.io);
+    first.save(testing.io, "hello", "hello", 5, true);
+    try testing.expectEqualStrings("/abs/out/call_1.txt", (try first.spilled(arena, 5)).?.path);
+
+    var second: OutputFile = try .init(arena, spill, "call:1");
+    defer second.close(testing.io);
+    second.save(testing.io, "world", "world", 5, true);
+    try testing.expectEqualStrings("/abs/out/call_1-2.txt", (try second.spilled(arena, 5)).?.path);
+
+    var empty: OutputFile = try .init(arena, spill, "empty");
+    defer empty.close(testing.io);
+    empty.save(testing.io, "", "", 0, true);
+    try testing.expectEqual(@as(?Spilled, null), try empty.spilled(arena, 0));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "out/empty.txt", .{}));
+
+    var failing: OutputFile = try .init(arena, spill, "fail");
+    defer failing.close(testing.io);
+    failing.save(testing.io, "partial", "partial", 7, true);
+    try testing.expect(failing.file != null);
+    failing.fail(testing.io, error.NoSpaceLeft);
+    try testing.expectEqual(@as(?std.Io.File, null), failing.file);
+    try testing.expectEqualStrings("NoSpaceLeft", (try failing.spilled(arena, 7)).?.failure.?);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "out/fail.txt", .{}));
 }

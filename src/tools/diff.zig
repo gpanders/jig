@@ -61,7 +61,11 @@ fn myers(arena: Allocator, a: []const []const u8, b: []const []const u8, out: *s
     var trace: std.ArrayList([]const isize) = .empty;
     var cost: isize = 0;
     found: while (cost <= max) : (cost += 1) {
-        try trace.append(arena, try arena.dupe(isize, v));
+        const snapshot: []const isize = if (cost == 0)
+            &.{}
+        else
+            try arena.dupe(isize, v[@intCast(offset - (cost - 1))..@intCast(offset + (cost - 1) + 1)]);
+        try trace.append(arena, snapshot);
         var k = -cost;
         while (k <= cost) : (k += 2) {
             const down = k == -cost or (k != cost and v[@intCast(k - 1 + offset)] < v[@intCast(k + 1 + offset)]);
@@ -81,10 +85,11 @@ fn myers(arena: Allocator, a: []const []const u8, b: []const []const u8, out: *s
     var y = m;
     while (cost > 0) : (cost -= 1) {
         const before = trace.items[@intCast(cost)];
+        const base = cost - 1;
         const k = x - y;
-        const down = k == -cost or (k != cost and before[@intCast(k - 1 + offset)] < before[@intCast(k + 1 + offset)]);
+        const down = k == -cost or (k != cost and before[@intCast(k - 1 + base)] < before[@intCast(k + 1 + base)]);
         const from_k = if (down) k + 1 else k - 1;
-        const from_x = before[@intCast(from_k + offset)];
+        const from_x = before[@intCast(from_k + base)];
         const from_y = from_x - from_k;
         while (x > from_x and y > from_y) {
             x -= 1;
@@ -140,13 +145,15 @@ fn expectScript(old: []const u8, new: []const u8) ![3]usize {
         if (line.op != .added) try before.print(arena, "{s}\n", .{line.text});
         if (line.op != .removed) try after.print(arena, "{s}\n", .{line.text});
     }
-    try testing.expectEqualStrings(std.mem.trimEnd(u8, old, "\n"), std.mem.trimEnd(u8, before.items, "\n"));
-    try testing.expectEqualStrings(std.mem.trimEnd(u8, new, "\n"), std.mem.trimEnd(u8, after.items, "\n"));
+    try testing.expectEqualStrings(std.mem.cutSuffix(u8, old, "\n") orelse old, std.mem.cutSuffix(u8, before.items, "\n") orelse before.items);
+    try testing.expectEqualStrings(std.mem.cutSuffix(u8, new, "\n") orelse new, std.mem.cutSuffix(u8, after.items, "\n") orelse after.items);
     return counts;
 }
 
 test "a diff keeps the lines that both texts have and gives back both texts" {
+    try testing.expectEqual([3]usize{ 0, 0, 0 }, try expectScript("", ""));
     try testing.expectEqual([3]usize{ 3, 0, 0 }, try expectScript("a\nb\nc\n", "a\nb\nc\n"));
+    try testing.expectEqual([3]usize{ 1, 1, 0 }, try expectScript("a\n\n", "a\n"));
     try testing.expectEqual([3]usize{ 0, 0, 2 }, try expectScript("", "a\nb\n"));
     try testing.expectEqual([3]usize{ 0, 2, 0 }, try expectScript("a\nb\n", ""));
     try testing.expectEqual([3]usize{ 9, 1, 1 }, try expectScript("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n", "a\nb\nc\nd\nE\nf\ng\nh\ni\nj\n"));
@@ -170,11 +177,17 @@ test "a diff that costs too much removes all of the old middle and adds all of t
     const arena = arena_state.allocator();
     var old: std.ArrayList(u8) = .empty;
     var new: std.ArrayList(u8) = .empty;
+    try old.appendSlice(arena, "head\n");
+    try new.appendSlice(arena, "head\n");
     for (0..200) |index| {
         try old.print(arena, "old {d}\n", .{index});
         try new.print(arena, "new {d}\n", .{index});
     }
-    try testing.expectEqual([3]usize{ 0, 200, 200 }, try expectScript(old.items, new.items));
+    try old.appendSlice(arena, "tail\n");
+    try new.appendSlice(arena, "tail\n");
+    try testing.expectEqual([3]usize{ 2, 200, 200 }, try expectScript(old.items, new.items));
     const script = try lines(arena, old.items, new.items);
-    for (script[0..200]) |line| try testing.expectEqual(Op.removed, line.op);
+    try testing.expectEqual(Op.same, script[0].op);
+    for (script[1..201]) |line| try testing.expectEqual(Op.removed, line.op);
+    try testing.expectEqual(Op.same, script[script.len - 1].op);
 }

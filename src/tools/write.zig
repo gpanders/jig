@@ -146,6 +146,15 @@ test "write shows the content it wrote once open, and its error when it fails" {
     try testing.expectEqualStrings("5 more lines\n", capped[capped.len - 1].text);
     try testing.expectEqual(tools.content.Role.muted, capped[capped.len - 1].style.role);
     try testing.expectEqual(2 * tools.max_output_lines + 1, capped.len);
+
+    // A single line longer than max_output_bytes still shows a UTF-8 prefix rather than zero lines.
+    const wide = try arena.alloc(u8, tools.max_output_bytes + 100);
+    @memset(wide, 'x');
+    const wide_args = try std.json.Stringify.valueAlloc(arena, .{ .path = "wide.txt", .content = wide }, .{});
+    const wide_view = (try Registry.builtin.renderCall(arena, .{}, "write", wide_args)).?.expanded;
+    try testing.expectEqual(@as(usize, 3), wide_view.len);
+    try testing.expectEqual(tools.max_output_bytes, wide_view[1].text.len);
+    try testing.expectEqualStrings("1 more line\n", wide_view[2].text);
 }
 
 /// The path being written, and once open the content with its line numbers,
@@ -156,7 +165,10 @@ pub fn renderCall(arena: std.mem.Allocator, ctx: tools.RenderContext, args: Args
     var lines: usize = 0;
     while (end < text.len and lines < tools.max_output_lines) : (lines += 1) {
         const next = if (std.mem.indexOfScalarPos(u8, text, end, '\n')) |newline| newline + 1 else text.len;
-        if (next > tools.max_output_bytes) break;
+        if (next > tools.max_output_bytes) {
+            if (end == 0) end = tools.content.cut(text, tools.max_output_bytes);
+            break;
+        }
         end = next;
     }
     var spans: std.ArrayList(tools.content.Span) = .empty;

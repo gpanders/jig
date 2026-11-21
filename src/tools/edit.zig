@@ -166,6 +166,9 @@ fn hunksOf(
             try new.appendSlice(arena, edit.new.value);
             cursor = at + edit.old.value.len;
             end = @max(end, lineEnd(data, cursor));
+            if (end < data.len and cursor == end and new.items.len > 0 and new.items[new.items.len - 1] != '\n') {
+                end = lineEnd(data, end + 1);
+            }
         }
         try new.appendSlice(arena, data[cursor..end]);
 
@@ -388,6 +391,47 @@ test "a changed line shows the part that changed in bold, when it pairs with one
 
     const unpaired = dir.call("edit", .{ .path = path, .edits = &.{.{ .old = "a red dog", .new = "a tan dog\nmore" }} });
     try testing.expectEqual(@as(usize, 0), (try boldTexts(arena, unpaired)).len);
+
+    // Multi-byte UTF-8 pairs sharing lead or continuation bytes stay valid UTF-8.
+    const utf8 = try dir.write("u.txt", "café a→b\nfoo\nbar\n");
+    const u_res = dir.call("edit", .{ .path = utf8, .edits = &.{.{ .old = "café a→b", .new = "cafè a⇒b" }} });
+    for (u_res.expanded) |span| try testing.expect(std.unicode.utf8ValidateSlice(span.text));
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "é a→", "è a⇒" }), try boldTexts(arena, u_res));
+
+    // Equal-length multi-line paired run highlights each pair.
+    const multi = dir.call("edit", .{ .path = utf8, .edits = &.{.{ .old = "foo\nbar", .new = "fXo\nbYr" }} });
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "o", "a", "X", "Y" }), try boldTexts(arena, multi));
+
+    // Pure mid-line insertion highlights the inserted text on the added line only.
+    const ins = dir.call("edit", .{ .path = utf8, .edits = &.{.{ .old = "fXo", .new = "fXXo" }} });
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"X"}), try boldTexts(arena, ins));
+}
+
+test "deleting a line's trailing newline merges with the next line in the hunk and updates line numbers" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const arena = dir.arena();
+    const path = try dir.write("m.txt", "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n");
+
+    const merged = dir.call("edit", .{
+        .path = path,
+        .edits = &.{
+            .{ .old = "a\n", .new = "a" },
+            .{ .old = "j", .new = "J" },
+        },
+    });
+    try testing.expect(!merged.is_error);
+    try testing.expectEqualStrings("ab\nc\nd\ne\nf\ng\nh\ni\nJ\n", try dir.read("m.txt"));
+    try testing.expectEqualStrings("+2/-3", try tools.content.plain(arena, merged.summary));
+    const shown = try tools.content.plain(arena, merged.expanded);
+    try testing.expect(std.mem.indexOf(u8, shown, "@@ -1,5 +1,4 @@\n 1 - a\n 2 - b\n 1 + ab\n") != null);
+    try testing.expect(std.mem.indexOf(u8, shown, "@@ -7,4 +6,4 @@\n") != null);
+
+    const partial = try dir.write("p.txt", "foo\nbar\n");
+    const joined = dir.call("edit", .{ .path = partial, .edits = &.{.{ .old = "o\n", .new = "" }} });
+    try testing.expectEqualStrings("fobar\n", try dir.read("p.txt"));
+    try testing.expectEqualStrings("+1/-2", try tools.content.plain(arena, joined.summary));
+    try testing.expectEqualStrings("@@ -1,2 +1,1 @@\n1 - foo\n2 - bar\n1 + fobar", try tools.content.plain(arena, joined.expanded));
 }
 
 test "edits match the original file, so two edits can swap text" {
