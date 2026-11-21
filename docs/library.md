@@ -5,8 +5,9 @@ Extensions get files, paths, commands and hashes from tables under `jig`. Each f
 ## Paths and errors
 
 - A relative path starts at the working directory of the session.
-- A function that fails returns `nil` and an error such as `"notes.txt: file not found"`. It does not raise. A wrong type of argument still raises.
+- I/O and command failures return `nil` and an error such as `"notes.txt: file not found"` instead of raising. Invalid argument types or values raise. `jig.fs.lines` also raises during iteration if a line exceeds 64 MiB or reading fails, and `jig.crypto.randomuuid` and `jig.crypto.randombytes` raise if the system random source fails.
 - The library runs outside the sandbox. The sandbox limits the agent, not the extensions that you chose to run.
+- `loadfile` and `dofile` resolve relative paths against the working directory, enforce the 64 MiB read limit, require a non-empty path (never reading standard input), and accept text chunks only (mode `"t"`).
 
 ## Files
 
@@ -31,8 +32,9 @@ local dir = fs.tempdir("my-")  -- such as "/tmp/my-3f2a9c0d1e4b5a6f"
 - `stat` and `lstat` return `nil` with no error when the path does not exist. `type` is `"file"`, `"directory"`, `"symlink"` or `"other"`.
 - `list` sorts the entries by name.
 - `write` makes the file when it does not exist. `mode` applies only to a new file.
+- `mkdir` creates a directory. With `parents`, it also creates parent directories and succeeds if the directory already exists.
 - `remove` removes a file or an empty directory. With `recursive`, it removes a directory and all that it holds.
-- `tempdir` makes a directory that only you can read. Remove it when you are done.
+- `tempdir(prefix?)` creates a directory accessible only to the current user (default prefix `"jig-"`). Remove it when you are done.
 
 ## Paths
 
@@ -43,11 +45,11 @@ local path = jig.fs.path
 path.join("src", "main.zig")          -- "src/main.zig"
 path.resolve("src", "../docs")        -- "/work/docs" in /work
 path.relative("/a/b", "/a/c")         -- "../c"
-path.dirname("/a/b.txt")              -- "/a", or nil for a path of one part
+path.dirname("/a/b.txt")              -- "/a", or nil for "/" or a single-component path
 path.basename("/a/b.txt")             -- "b.txt"
 path.extname("b.tar.gz")              -- ".gz"
 path.isabsolute("/a")                 -- true
-path.expand("~/notes")                -- "/Users/me/notes"
+path.expand("~/notes")                -- "/Users/me/notes" (expands "~" or leading "~/")
 path.match("src/**.zig", "src/a/b.zig") -- true
 path.home()                           -- "/Users/me", or nil
 path.temp()                           -- TMPDIR or "/tmp"
@@ -71,7 +73,7 @@ jig.process.run("make", { env = { CC = "clang", CFLAGS = false }, timeout = 120 
 - `env` changes the environment of jig for the command. `false` removes a variable.
 - `input` goes to the input of the command. Without it, the input is empty.
 - The command runs in a process group of its own. At the timeout, 30 seconds unless you give one, jig ends the group, and `run` returns `nil` and an error.
-- `run` also fails when the command cannot start or when its output passes 64 MiB.
+- `run` also fails if the command cannot start, is interrupted, or writes more than 64 MiB to `stdout` or `stderr`.
 - Hooks, widgets and tools wait while a command runs, so keep commands short.
 
 ## Hashes and random values

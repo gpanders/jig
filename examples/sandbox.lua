@@ -1,7 +1,8 @@
 -- Starter sandbox policy. The sandbox is disabled until init.lua sets
 -- jig.sandbox. When enabled, Jig allows writes to /dev/null, denies access
 -- to its credential file (auth.json), and passes PATH, HOME, TMPDIR, LANG,
--- and the seven POSIX LC_* variables. Add all other rules here.
+-- the seven POSIX LC_* variables, and JIG_SESSION_ID, JIG_MODEL, and
+-- JIG_THINKING. Add all other rules here.
 
 local writable = { ".", "/tmp", "/private/tmp", "/var/tmp" }
 local tmpdir = os.getenv("TMPDIR")

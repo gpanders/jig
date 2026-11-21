@@ -40,8 +40,8 @@ jig --model workers-ai/deepseek-v4.1-flash
 | `jig --thinking <level>` | Set the starting thinking level: `off`, `low`, `medium`, `high`, or `max`. |
 | `jig --no-init` | Start without loading `init.lua`. |
 | `jig --stdio` | Run only the core, for one UI on standard input and output. |
-| `jig --log-file <path>` | Write the problems of the core to `<path>` instead of standard error. |
-| `jig attach fd://<n> [options]` | Run the TUI for the core on the socket at file descriptor `<n>`. The options are for a new core when that core ends. |
+| `jig --log-file <path>` | Write the core's standard error (including panics) to `<path>`. |
+| `jig attach fd://<n> [options]` | Attach the TUI to a core on socket file descriptor `<n>` (`>= 3`). Additional options apply if the TUI starts a replacement core. |
 | `jig auth login <provider>` | Store a credential for `<provider>`. |
 | `jig auth logout <provider>` | Remove the stored credential for `<provider>`. |
 | `jig docs [text...]` | Print the documentation directory, or search installed docs for `text`. |
@@ -50,7 +50,7 @@ jig --model workers-ai/deepseek-v4.1-flash
 
 Jig stores sessions under `$XDG_STATE_HOME/jig/sessions` (default: `~/.local/state/jig/sessions`). Only one Jig process can write to a session at a time.
 
-Press `ctrl+shift+r` while Jig is idle to restart it. The interface and the core start again from the installed program, and `init.lua` loads again. Restarting preserves a saved session. A session started with `--no-session` is lost on restart, and so is a prompt that was not sent.
+Press `ctrl+shift+r` while Jig is idle to restart it. Both the TUI and the core restart from the binary on disk, reloading `init.lua`. Restarting preserves a saved session. A session started with `--no-session` is lost on restart, along with any unsent text in the editor.
 
 If the core stops unexpectedly during a saved session, the terminal UI starts a new core and resumes from the session file. Any unfinished tool call receives the result `result unknown: the core stopped` and does not run again. If the core stops twice in quick succession, or stops under `--no-session`, Jig exits.
 
@@ -85,7 +85,7 @@ Press `alt+up` to move queued prompts back into the editor while the run continu
 ## Transcript interactions
 
 - Click the first row of a tool call or thinking block to expand or collapse it. The pointer changes to a hand over that row.
-- An expanded tool call shows at most 20 rows of its body, which the TUI option `open_call_rows` sets. The body shows in a box. When the body is taller, a bar inside the right side of the box marks the rows it shows. A call of a few lines, such as the command of `bash`, has a part of its own at the top of the box, and only the result scrolls. Scroll the body with the mouse wheel over it. A turn of the wheel that starts at the top or the end of the body scrolls the transcript. Click `↕` on the row of the call to show all of its body, and click it again to show the limit.
+- An expanded tool call renders in a box showing at most 20 rows (configurable via the `open_call_rows` TUI option). Short call headers, such as a `bash` command, stay pinned in a top section while only the result scrolls. When the body exceeds the limit, a scrollbar marks the visible slice inside the right border. Use the mouse wheel over the box to scroll the body; scrolling up at the top or down at the end scrolls the transcript instead. Click `↕` on the call's header row to toggle between the row limit and the full body.
 - An expanded running call shows its output as it comes, such as the output of `bash`. The body follows the end of the output until you scroll it up. Scroll it down to the end to follow the end again.
 - An expanded `read` shows the lines it read, and an expanded `write` shows the content it wrote, with line numbers. An expanded `edit` shows its changes as hunks with three lines of context, as `git diff` does.
 - Hold `ctrl` or `alt` and click anywhere on a tool call or thinking block to expand or collapse it. Keep holding and drag to give every block the drag moves over the same state.

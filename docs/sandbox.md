@@ -25,7 +25,7 @@ When the sandbox is enabled:
 - Reads are allowed by default.
 - Writes are denied by default, except `/dev/null`.
 - Jig's credential file (`auth.json`) is always denied for both reads and writes and cannot be reopened by any rule.
-- The directory where a session keeps long command output is always readable and never writable, so the model can read the files that the notes of its results name.
+- The directory where a session keeps long command output is always readable and never writable, so the model can read output files referenced in tool result notes.
 - On macOS, a write deny also blocks renaming or removing ancestor directories above the denied path.
 
 Path patterns may be absolute, relative to `~` (home directory), or relative to the working directory.
@@ -43,7 +43,7 @@ When multiple rules match a path, precedence is:
 
 ## Environment and network
 
-Commands always receive `PATH`, `HOME`, `TMPDIR`, `LANG`, and the seven POSIX `LC_*` variables (`LC_ALL`, `LC_COLLATE`, `LC_CTYPE`, `LC_MESSAGES`, `LC_MONETARY`, `LC_NUMERIC`, `LC_TIME`). They also receive `JIG_SESSION_ID`, `JIG_MODEL` and `JIG_THINKING` from jig.
+Commands always receive `PATH`, `HOME`, `TMPDIR`, `LANG`, and the seven POSIX `LC_*` variables (`LC_ALL`, `LC_COLLATE`, `LC_CTYPE`, `LC_MESSAGES`, `LC_MONETARY`, `LC_NUMERIC`, `LC_TIME`). They also receive `JIG_SESSION_ID`, `JIG_MODEL`, and `JIG_THINKING` from Jig.
 
 Every other variable requires `env.allow`, which supports `*`, `?`, and `**` wildcards. This keeps provider API keys out of shell commands.
 

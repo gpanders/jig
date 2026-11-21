@@ -56,7 +56,7 @@ Each hook sees changes made by earlier hooks. Unknown option keys emit a notice 
 | `marks.done`, `marks.failed` | `✓`, `✗` | Gutter mark for completed or failed tool calls. |
 | `cursor.style` | `"beam"` | Editor cursor shape: `"block"`, `"beam"`, or `"underline"`. |
 | `cursor.blink` | `true` | Whether the editor cursor blinks. |
-| `open_call_rows` | `20` | The most rows that the open body of a tool call shows. `0` shows all. |
+| `open_call_rows` | `20` | Maximum rows shown in an expanded tool call body (`0` shows all). |
 
 Each mark is a span one cell wide and uses the default color for its kind unless `role` is set. Only `marks.running` animates a spinner.
 

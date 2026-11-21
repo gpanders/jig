@@ -181,7 +181,7 @@ function jig.notify(text, level) end
 ---@field read? jig.SandboxPaths
 ---@field write? jig.SandboxPaths
 ---@field network? "open"|"none" Default: "open".
----@field env? { allow?: string[] } Additional environment variables passed to commands (supports `*`, `?`, and `**`), beyond PATH, HOME, TMPDIR, LANG, and the seven POSIX LC_* variables.
+---@field env? { allow?: string[] } Additional environment variables passed to commands (supports `*`, `?`, and `**`), beyond PATH, HOME, TMPDIR, LANG, the seven POSIX LC_* variables, and JIG_SESSION_ID, JIG_MODEL, and JIG_THINKING.
 
 ---@class jig.Sandbox: jig.SandboxRules
 ---@field commands? table<string, jig.SandboxDecision|fun(ctx: jig.Context, run: { args: string[], cwd: string }): jig.SandboxDecision?> Per-command rules by command name. A function decides each time the command starts and returns a decision or nil for base rules.
@@ -279,8 +279,8 @@ jig.model = ""
 jig.thinking = "medium"
 
 ---Ordered Markdown sections added to the system prompt (after skills and
----before subagents). Starts with a section pointing to installed docs when
----present.
+---before the sandbox section). Starts with a section pointing to installed docs
+---when present.
 ---@type string[]
 jig.prompt = {}
 
@@ -600,13 +600,10 @@ function jig.fs.remove(path, options) end
 ---@return true?, string?
 function jig.fs.rename(from, to) end
 
----Makes a new directory in the directory for temporary files, which only you can read. Remove it when you are done.
+---Creates a directory in the temporary directory, accessible only to the current user. Remove it when you are done.
 ---@param prefix? string The start of its name. Default: `jig-`.
 ---@return string?, string?
 function jig.fs.tempdir(prefix) end
-
----Paths as text. These functions do not touch the file system.
-jig.fs.path = {}
 
 ---Hashes and random values.
 jig.crypto = {}
@@ -634,11 +631,14 @@ jig.process = {}
 ---@field stdout string
 ---@field stderr string
 
----Runs a command and waits until it ends. A string runs with `/bin/sh -c`, and an array is the program and its arguments. The command runs in a process group of its own, which ends at the timeout. Hooks and widgets wait while it runs. Fails when the command cannot start, when it runs past its timeout, or when its output passes 64 MiB.
+---Runs a command and waits until it ends. A string runs with `/bin/sh -c`, and an array is the program and its arguments. The command runs in a process group of its own, which ends at the timeout. Hooks and widgets wait while it runs. Fails when the command cannot start, when it times out, when interrupted, or when stdout or stderr exceeds 64 MiB.
 ---@param command string|string[]
 ---@param options? { cwd?: string, env?: table<string, string|false>, input?: string, timeout?: number }
 ---@return jig.RunResult?, string?
 function jig.process.run(command, options) end
+
+---Paths as text. These functions do not touch the file system.
+jig.fs.path = {}
 
 ---Joins paths with `/`.
 ---@param ... string
@@ -656,7 +656,7 @@ function jig.fs.path.resolve(...) end
 ---@return string
 function jig.fs.path.relative(from, to) end
 
----The path without its last part, or nil when it has one part.
+---The path without its last part, or nil for `/` or a single-component path.
 ---@param path string
 ---@return string?
 function jig.fs.path.dirname(path) end
@@ -675,7 +675,7 @@ function jig.fs.path.extname(path) end
 ---@return boolean
 function jig.fs.path.isabsolute(path) end
 
----The path with a `~` at its start replaced by the home directory.
+---Replaces `~` or a leading `~/` with the home directory.
 ---@param path string
 ---@return string
 function jig.fs.path.expand(path) end
