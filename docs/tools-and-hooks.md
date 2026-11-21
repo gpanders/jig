@@ -189,19 +189,23 @@ Every hook is `function(ctx, event)`. `ctx` tells where the hook runs (see [Call
 
 Runs before every provider request, including main turns, subagents, and compaction. `event.prompt` holds the sections of the system prompt by name. A change applies to that request only.
 
-A section is a string, or a table whose list holds its lines and whose other keys are its sections by name. The system prompt has each section as a tag with its name. The tag holds the lines of the section, then its sections, sorted by name. `jig` comes first, then the other sections, sorted by name. A section without text is left out.
+A section is a string, or a table whose list holds its lines and whose other keys are its sections by name. In the system prompt, each section of `event.prompt` is a tag with its name. `jig` comes first, then the other sections, sorted by name. The tag holds the lines of the section, then its sections, sorted by name. Each of these is a Markdown heading with its name, one level below the section that holds it. A section without text is left out.
 
 ```lua
 jig.on("before_request", function(_, event)
-  event.prompt.today = { "Today is " .. os.date("%A") .. "." }
+  event.prompt.notes = { "Today is " .. os.date("%A") .. ".", rules = "- Keep it short." }
 end)
 ```
 
 gives:
 
 ```
-<section name="today">
+<section name="notes">
 Today is Monday.
+
+# rules
+
+- Keep it short.
 </section>
 ```
 

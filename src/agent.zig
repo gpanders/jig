@@ -4596,7 +4596,7 @@ test "the first request holds the system prompt, the prompt and every tool" {
 
     const request = harness.request(0);
     // The base, then the guidelines of the tools of the request.
-    try testing.expect(std.mem.startsWith(u8, request.system, "<section name=\"jig\">\nsystem\n\n<section name=\"tools\">\n<section name=\"bash\">\n- Use bash"));
+    try testing.expect(std.mem.startsWith(u8, request.system, "<section name=\"jig\">\nsystem\n\n# tools\n\n## bash\n\n- Use bash"));
     try expectMessages(&.{.{ .user = "ping" }}, request.messages);
     try testing.expectEqual(tools.definitions.len, request.tools.len);
     for (tools.definitions, request.tools) |definition, name| try testing.expectEqualStrings(definition.name, name);
@@ -5253,8 +5253,8 @@ test "a request does not offer a tool that a hook removed, nor its guidelines, a
     const first = harness.request(0);
     for (first.tools) |name| try testing.expect(!std.mem.eql(u8, name, "bash"));
     try testing.expectEqual(tools.definitions.len - 1, first.tools.len);
-    try testing.expect(std.mem.indexOf(u8, first.system, "<section name=\"bash\">") == null);
-    try testing.expect(std.mem.indexOf(u8, first.system, "<section name=\"read\">") != null);
+    try testing.expect(std.mem.indexOf(u8, first.system, "\n## bash\n") == null);
+    try testing.expect(std.mem.indexOf(u8, first.system, "\n## read\n") != null);
     try expectMessages(&.{
         .{ .user = "go" },
         .{ .assistant = .{ .text = "", .tool_calls = &.{toolCall("call-1", "bash", "{\"command\":\"true\"}")} } },

@@ -98,10 +98,11 @@ pub fn withTools(arena: Allocator, sections: []const Section, list: []const Guid
 
 /// The system prompt of `sections`: `jig` first, then the others by name.
 /// Each section is a tag with its name, which holds its lines, then its
-/// sections by name. A section without text is left out.
+/// sections by name, each a Markdown heading one level below the last. A
+/// section without text is left out.
 pub fn render(arena: Allocator, sections: []const Section) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    for (try sorted(arena, sections, true)) |section| try write(arena, &out, section);
+    for (try sorted(arena, sections, true)) |section| try write(arena, &out, section, 0);
     return out.items;
 }
 
@@ -119,14 +120,20 @@ fn before(jig_first: bool, a: Section, b: Section) bool {
     return std.mem.lessThan(u8, a.name, b.name);
 }
 
-/// Adds `section` to `out`, a blank line after what is there.
-fn write(arena: Allocator, out: *std.ArrayList(u8), section: Section) Allocator.Error!void {
+/// Adds `section` to `out`, a blank line after what is there: a tag at
+/// `depth` 0, and a heading of that level below it.
+fn write(arena: Allocator, out: *std.ArrayList(u8), section: Section, depth: usize) Allocator.Error!void {
     var body: std.ArrayList(u8) = .empty;
     const text = std.mem.trim(u8, try std.mem.join(arena, "\n", section.lines), "\n");
     if (std.mem.trim(u8, text, " \t\n").len > 0) try body.appendSlice(arena, text);
-    for (try sorted(arena, section.sections, false)) |inner| try write(arena, &body, inner);
+    for (try sorted(arena, section.sections, false)) |inner| try write(arena, &body, inner, depth + 1);
     if (body.items.len == 0) return;
     if (out.items.len > 0) try out.appendSlice(arena, "\n\n");
+    if (depth > 0) {
+        try out.appendNTimes(arena, '#', @min(depth, 6));
+        try out.print(arena, " {s}\n\n{s}", .{ section.name, body.items });
+        return;
+    }
     try out.appendSlice(arena, "<section name=\"");
     for (section.name) |byte| switch (byte) {
         '"' => try out.appendSlice(arena, "&quot;"),
@@ -139,7 +146,7 @@ fn write(arena: Allocator, out: *std.ArrayList(u8), section: Section) Allocator.
 
 const testing = std.testing;
 
-test "jig comes first, then the other sections by name, each with its lines and then its sections by name, and a section without text is left out" {
+test "jig comes first, then the other sections by name, each a tag with its lines and then its sections by name as headings, and a section without text is left out" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -147,7 +154,7 @@ test "jig comes first, then the other sections by name, each with its lines and 
     const text = try render(arena, &.{
         .{ .name = "memory", .lines = &.{ "Remember.", "" }, .sections = &.{
             .{ .name = "project", .lines = &.{"- p"} },
-            .{ .name = "global", .lines = &.{"- g\n"} },
+            .{ .name = "global", .lines = &.{"- g\n"}, .sections = &.{.{ .name = "old", .lines = &.{"- o"} }} },
             .{ .name = "empty", .lines = &.{ "", " " } },
         } },
         .{ .name = "jig", .lines = &.{"You help.\n"}, .sections = &.{.{ .name = "a\"<b&" }} },
@@ -168,16 +175,28 @@ test "jig comes first, then the other sections by name, each with its lines and 
         \\<section name="memory">
         \\Remember.
         \\
-        \\<section name="global">
-        \\- g
-        \\</section>
+        \\# global
         \\
-        \\<section name="project">
+        \\- g
+        \\
+        \\## old
+        \\
+        \\- o
+        \\
+        \\# project
+        \\
         \\- p
-        \\</section>
         \\</section>
     , text);
     try testing.expectEqualStrings("<section name=\"a&quot;&lt;b&amp;\">\nx\n</section>", try render(arena, &.{.{ .name = "a\"<b&", .lines = &.{"x"} }}));
+    // Markdown has six levels of headings, so deeper sections stay at the sixth.
+    var deep: Section = .{ .name = "8", .lines = &.{"deep"} };
+    var level: u8 = 7;
+    while (level > 0) : (level -= 1) {
+        const inner = try arena.dupe(Section, &.{deep});
+        deep = .{ .name = try std.fmt.allocPrint(arena, "{d}", .{level}), .sections = inner };
+    }
+    try testing.expect(std.mem.endsWith(u8, try render(arena, &.{deep}), "\n###### 7\n\n###### 8\n\ndeep\n</section>"));
 }
 
 test "the section tools of jig has the guidelines of each tool that has them, one bullet each, in place of one that was there" {
@@ -195,26 +214,26 @@ test "the section tools of jig has the guidelines of each tool that has them, on
         \\<section name="jig">
         \\You help.
         \\
-        \\<section name="tools">
-        \\<section name="first">
-        \\- Use it first.
-        \\</section>
+        \\# tools
         \\
-        \\<section name="second">
+        \\## first
+        \\
+        \\- Use it first.
+        \\
+        \\## second
+        \\
         \\- one
         \\- two
-        \\</section>
-        \\</section>
         \\</section>
     , try render(arena, try withTools(arena, &.{jig}, &guides)));
     // Without jig, a hook removed it, and jig holds only the tools.
     try testing.expectEqualStrings(
         \\<section name="jig">
-        \\<section name="tools">
-        \\<section name="first">
+        \\# tools
+        \\
+        \\## first
+        \\
         \\- Use it first.
-        \\</section>
-        \\</section>
         \\</section>
     , try render(arena, try withTools(arena, &.{}, guides[1..])));
 }
@@ -240,17 +259,17 @@ test "the section jig has the base, the agents only when asked, the context file
         .sandbox = "A sandbox.",
     };
     const without = try render(arena, try source.sections(arena, "You help.", false));
-    try testing.expect(std.mem.startsWith(u8, without, "<section name=\"jig\">\nYou help.\n\n<section name=\"directory\">\nWorking directory: "));
+    try testing.expect(std.mem.startsWith(u8, without, "<section name=\"jig\">\nYou help.\n\n# directory\n\nWorking directory: "));
     for ([_][]const u8{ "agents", "context", "skills" }) |name| {
-        try testing.expect(std.mem.indexOf(u8, without, try std.fmt.allocPrint(arena, "<section name=\"{s}\">", .{name})) == null);
+        try testing.expect(std.mem.indexOf(u8, without, try std.fmt.allocPrint(arena, "\n# {s}\n", .{name})) == null);
     }
-    try testing.expect(std.mem.indexOf(u8, without, "<section name=\"docs\">\nThe docs.\n</section>\n\n<section name=\"sandbox\">\nA sandbox.\n</section>\n</section>") != null);
+    try testing.expect(std.mem.indexOf(u8, without, "# docs\n\nThe docs.\n\n# sandbox\n\nA sandbox.\n</section>") != null);
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "jig-test-notes.md", .data = "Rules of the project.\n" });
     try tmp.dir.createDirPath(testing.io, "skills/pdf");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "skills/pdf/SKILL.md", .data = "---\nname: pdf\ndescription: PDF files.\n---\n" });
     const with = try render(arena, try source.sections(arena, "You help.", true));
-    const order = [_][]const u8{ "<section name=\"agents\">\nThe agents.", "<section name=\"context\">", "Rules of the project.", "<section name=\"directory\">", "<section name=\"docs\">", "<section name=\"sandbox\">", "<section name=\"skills\">", "- pdf (" };
+    const order = [_][]const u8{ "\n# agents\n\nThe agents.", "\n# context\n", "Rules of the project.", "\n# directory\n", "\n# docs\n", "\n# sandbox\n", "\n# skills\n", "- pdf (" };
     var at: usize = 0;
     for (order) |part| {
         errdefer std.debug.print("missing or out of order: {s}\n{s}\n", .{ part, with });
@@ -267,37 +286,37 @@ test "the built-in tools have their guidelines, one bullet each" {
     for (&guides, tools.builtin) |*guide, tool| guide.* = .{ .name = tool.name, .prompt = tool.prompt };
     try testing.expectEqualStrings(
         \\<section name="jig">
-        \\<section name="tools">
-        \\<section name="bash">
+        \\# tools
+        \\
+        \\## bash
+        \\
         \\- Use bash for commands. Commands run in cwd (default: session working directory).
         \\- Bash commands are killed when their timeout expires (default: 120 seconds).
         \\- Filter bash command output with tools like grep, head, tail, or sed to only keep relevant output in context.
         \\- Run long bash commands with `background=true`, and check on them with job. An event arrives when a job ends.
         \\- Commands get the session id, the model and the thinking level in `JIG_SESSION_ID`, `JIG_MODEL` and `JIG_THINKING`.
-        \\</section>
         \\
-        \\<section name="edit">
+        \\## edit
+        \\
         \\- Read the file first, and copy old from what you read, without the line numbers.
         \\- Give old enough lines that it occurs once.
         \\- Put all the changes to one file in one call.
-        \\</section>
         \\
-        \\<section name="job">
+        \\## job
+        \\
         \\- Use job to read what a background command wrote since the last time, or to stop it.
-        \\</section>
         \\
-        \\<section name="read">
+        \\## read
+        \\
         \\- Read a file before you change it, so that you know what is there.
         \\- Read several files with several calls in one reply.
         \\- For a large file, read the lines you need with offset and limit.
         \\- Read a screenshot or another image to see it.
-        \\</section>
         \\
-        \\<section name="write">
+        \\## write
+        \\
         \\- Use write for a new file, or to replace all of a file. It replaces what is there.
         \\- Parent directories are made for you.
-        \\</section>
-        \\</section>
         \\</section>
     , try render(arena, try withTools(arena, &.{}, &guides)));
 }

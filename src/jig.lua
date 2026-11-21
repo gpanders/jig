@@ -40,8 +40,8 @@ function jig.tool(tool) end
 
 ---A section of the system prompt: a string, or a table whose list holds its
 ---lines and whose other keys are its sections by name. The prompt has each
----section as a tag with its name, which holds its lines, then its sections by
----name.
+---top-level section as a tag with its name, which holds its lines, then its
+---sections by name, each a Markdown heading one level below the last.
 ---@alias jig.Section string|table<string|integer, jig.Section>
 
 ---@class jig.event.Tool What the model sees of a tool in one request.

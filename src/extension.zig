@@ -4392,7 +4392,7 @@ test "Lua hooks change a request, block a call, change a result and hear that a 
     const made = t.builder.registry();
     const arena = t.dir.arena();
 
-    try testing.expectEqualStrings("<section name=\"jig\">\nYou help.\nBe kind.\nTwice.\n\n<section name=\"context\">\nNotes.\n</section>\n</section>", try renderRequest(made, arena, null));
+    try testing.expectEqualStrings("<section name=\"jig\">\nYou help.\nBe kind.\nTwice.\n\n# context\n\nNotes.\n</section>", try renderRequest(made, arena, null));
 
     const blocked = t.call("bash", "{\"command\":\"rm -r x\",\"cwd\":\".\",\"timeout\":5}");
     try testing.expect(blocked.is_error);
@@ -4509,13 +4509,13 @@ test "before_request hooks change the sections of the prompt in event.prompt, an
         \\<section name="memory">
         \\Remember.
         \\
-        \\<section name="global">
-        \\- g
-        \\</section>
+        \\# global
         \\
-        \\<section name="project">
+        \\- g
+        \\
+        \\# project
+        \\
         \\- p�
-        \\</section>
         \\</section>
     , try renderRequest(made, t.dir.arena(), null));
 
@@ -4579,7 +4579,7 @@ test "a section that is not a string or a table of lines and sections by name fa
         defer notices.deinit();
         try t.loadClean(case[0]);
         const text = try renderRequest(t.builder.registry(), t.dir.arena(), notices.sink());
-        try testing.expectEqualStrings("<section name=\"jig\">\nYou help.\n\n<section name=\"context\">\nNotes.\n</section>\n</section>", text);
+        try testing.expectEqualStrings("<section name=\"jig\">\nYou help.\n\n# context\n\nNotes.\n</section>", text);
         try testing.expectEqual(1, notices.lines.items.len);
         try testing.expectEqualStrings(case[1], notices.lines.items[0].text);
     }
@@ -6503,7 +6503,7 @@ test "in a run, a Lua tool is in the request, its result reaches the model, and 
     try log.waitFor(.agent_end, 1);
 
     const first = script.requests.items[0];
-    try testing.expect(std.mem.startsWith(u8, first.system, "<section name=\"jig\">\nsystem\n(lua)\n\n<section name=\"tools\">"));
+    try testing.expect(std.mem.startsWith(u8, first.system, "<section name=\"jig\">\nsystem\n(lua)\n\n# tools\n\n"));
     try testing.expectEqual(6, first.tools.len);
     try testing.expectEqualStrings("add", first.tools[5]);
     const second = script.requests.items[1];
