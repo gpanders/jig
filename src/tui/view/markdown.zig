@@ -282,13 +282,14 @@ const Table = struct {
     fn inColumns(self: *const Table, ctx: vxfw.DrawContext, rows: []const []const []vaxis.Segment, widths: []const usize) Allocator.Error!vxfw.Widget {
         const arena = ctx.arena;
         const decoration = self.ctx.theme.decoration;
+        const separator = try arena.dupe(vaxis.Segment, &.{.{ .text = " \u{2502} ", .style = decoration }});
         var children: std.ArrayList(vxfw.Widget) = .empty;
         for (rows, 0..) |row, index| {
             var placed: std.ArrayList(Placed) = .empty;
             var col: usize = 0;
             for (row, widths, self.table.aligns, 0..) |cell, column_width, alignment, at| {
                 if (at > 0) {
-                    try placed.append(arena, .{ .col = col, .width = 3, .child = try plain(arena, &.{.{ .text = " \u{2502} ", .style = decoration }}) });
+                    try placed.append(arena, .{ .col = col, .width = 3, .child = try plain(arena, separator) });
                     col += 3;
                 }
                 const cell_width = widthOf(ctx, cell);
