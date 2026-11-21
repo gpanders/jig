@@ -179,7 +179,7 @@ Every hook is `function(ctx, event)`. `ctx` tells where the hook runs (see [Call
 
 | Event | `event` | To change the outcome |
 | --- | --- | --- |
-| `before_request` | `prompt` | Change `prompt`. |
+| `before_request` | `prompt`, `tools` | Change `prompt` or `tools`. |
 | `tool_call` | `name`, `args` | Return a reason or a dialog. |
 | `tool_result` | `call`, `text`, `is_error` | Change `text` or `is_error`. |
 | `run_end` | Empty | None. |
@@ -206,6 +206,17 @@ Today is Monday.
 ```
 
 `event.prompt.jig` holds the sections of jig. Its lines are the base prompt. Its sections are `agents` (not for subagents), `context`, `directory`, `docs`, `sandbox`, and `skills`, each when it has text. Jig reads the context files and the skills again for each request. After the hooks, Jig adds `event.prompt.jig.tools`, with the guidelines of the tools of the request. `event.prompt` also holds the sections of [`jig.prompt`](configuration.md#context-files-and-system-prompt).
+
+`event.tools` maps the name of each tool of the request to a copy of what the model sees of it: `{ description, parameters, prompt }`. Set a tool to `nil` to leave it out of the request, with its guidelines. A call to a tool that the request did not offer does not run. A hook can change the fields of a tool, but cannot add a tool. The tool gets the arguments of the model as they are, so a smaller schema is safe, and a parameter that the tool does not know fails when the model uses it. Tools that differ from those of the last request make the provider miss its prompt cache.
+
+```lua
+jig.on("before_request", function(_, event)
+  if event.tools.edit and event.tools.write then
+    event.prompt.notes = "Keep notes in NOTES.md."
+  end
+  event.tools.job = nil
+end)
+```
 
 ### `tool_call`
 

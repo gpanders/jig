@@ -1249,6 +1249,8 @@ const Run = struct {
     context_tokens: u64 = 0,
     /// The lines of the section `jig` of each request.
     base_prompt: []const u8,
+    /// The tools that the request whose calls run now offered.
+    offered: []const tools.Definition = &.{},
     /// The model of a subagent. Null follows the selection of the agent.
     model: ?Agent.Chosen = null,
     /// The call that started this run. Null for the conversation with the user.
@@ -1355,6 +1357,13 @@ const Run = struct {
         }
     }
 
+    fn offers(self: *const Run, name: []const u8) bool {
+        for (self.offered) |definition| {
+            if (std.mem.eql(u8, definition.name, name)) return true;
+        }
+        return false;
+    }
+
     fn mayUse(self: *const Run, name: []const u8) bool {
         return self.parent == null or subagents.mayUse(self.allowed, name);
     }
@@ -1370,18 +1379,18 @@ const Run = struct {
         return kept.items;
     }
 
-    /// The system prompt of a request of `run` that offers `offered`, after
-    /// the hooks changed its sections.
-    fn systemPrompt(self: *const Run, arena: std.mem.Allocator, run: tools.Context.Metadata, offered: []const tools.Definition) ![]const u8 {
+    /// The system prompt and the tools of a request of `run`, after the
+    /// hooks changed them.
+    fn request(self: *const Run, arena: std.mem.Allocator, run: tools.Context.Metadata) !struct { system: []const u8, tools: []const tools.Definition } {
         const agent = self.agent;
         const sections = if (agent.prompt) |source|
             try source.sections(arena, self.base_prompt, self.parent == null)
         else
             try arena.dupe(system_prompt.Section, &.{.{ .name = "jig", .lines = try arena.dupe([]const u8, &.{self.base_prompt}) }});
-        const shown = agent.registry.beforeRequest(arena, .{ .sections = sections, .run = run }, agent.notifier());
-        const guides = try arena.alloc(system_prompt.Guide, offered.len);
-        for (guides, offered) |*guide, definition| guide.* = .{ .name = definition.name, .prompt = definition.prompt };
-        return system_prompt.render(arena, try system_prompt.withTools(arena, shown.sections, guides));
+        const shown = agent.registry.beforeRequest(arena, .{ .sections = sections, .tools = try self.definitions(arena), .run = run }, agent.notifier());
+        const guides = try arena.alloc(system_prompt.Guide, shown.tools.len);
+        for (guides, shown.tools) |*guide, definition| guide.* = .{ .name = definition.name, .prompt = definition.prompt };
+        return .{ .system = try system_prompt.render(arena, try system_prompt.withTools(arena, shown.sections, guides)), .tools = shown.tools };
     }
 
     /// Asks the model until it answers without a call, the user interrupts,
@@ -1435,15 +1444,16 @@ const Run = struct {
             var prompt_arena = std.heap.ArenaAllocator.init(gpa);
             defer prompt_arena.deinit();
             const hooks = trace.begin("agent.before_request");
-            const offered = try self.definitions(prompt_arena.allocator());
-            const system = try self.systemPrompt(prompt_arena.allocator(), agent.metadata(model, now.name, selection.level), offered);
+            const shown = try self.request(prompt_arena.allocator(), agent.metadata(model, now.name, selection.level));
             hooks.end();
+            self.offered = shown.tools;
+            defer self.offered = &.{};
             const reply_span = trace.begin("agent.reply");
             const reply = agent.providerOf(model).?.stream(
                 .{
-                    .system = system,
+                    .system = shown.system,
                     .messages = self.history.items,
-                    .tools = offered,
+                    .tools = shown.tools,
                     .model = model,
                     .level = selection.level,
                 },
@@ -1612,10 +1622,12 @@ const Run = struct {
             try std.fmt.allocPrint(arena, "{s}/{s}", .{ parent, call.id })
         else
             call.id;
-        const result = if (self.mayUse(call.name))
-            try self.noteChanges(arena, agent.registry.call(self.context(call.id, scoped_id, queue), arena, call.name, call.args_json))
+        const result = if (!self.mayUse(call.name))
+            tools.plainResult(arena, "not run: this agent cannot use the tool", true)
+        else if (!self.offers(call.name))
+            tools.plainResult(arena, "not run: the request did not offer the tool", true)
         else
-            tools.plainResult(arena, "not run: this agent cannot use the tool", true);
+            try self.noteChanges(arena, agent.registry.call(self.context(call.id, scoped_id, queue), arena, call.name, call.args_json));
         try self.recordResult(call.id, result);
     }
 
@@ -1736,8 +1748,7 @@ const Run = struct {
         const messages = try arena.alloc(Message, at + 1);
         @memcpy(messages[0..at], self.history.items[0..at]);
         messages[at] = .{ .user = try compaction.request(arena, agent.compaction, extra) };
-        const offered = try self.definitions(arena);
-        const system = try self.systemPrompt(arena, agent.metadata(writer.entry, writer.name, writer.level), offered);
+        const shown = try self.request(arena, agent.metadata(writer.entry, writer.name, writer.level));
 
         const shows = self.parent == null;
         if (shows) agent.events.putOneUncancelable(agent.io, .{ .compacting = true }) catch unreachable;
@@ -1746,7 +1757,7 @@ const Run = struct {
         defer summary.deinit();
         var diagnostics: provider.Diagnostics = .{};
         const reply = agent.providerOf(writer.entry).?.stream(
-            .{ .system = system, .messages = messages, .tools = offered, .model = writer.entry, .level = writer.level },
+            .{ .system = shown.system, .messages = messages, .tools = shown.tools, .model = writer.entry, .level = writer.level },
             summary.sink(),
             &agent.abort,
             &diagnostics,
@@ -5214,6 +5225,43 @@ test "in a run, a hook changes each request and not the system prompt of the ses
     try testing.expectEqual(2, state.ended);
 }
 
+fn hideBash(_: ?*anyopaque, arena: std.mem.Allocator, prompt: *@import("registry.zig").Prompt) anyerror!void {
+    var kept: std.ArrayList(tools.Definition) = .empty;
+    for (prompt.tools) |definition| {
+        if (!std.mem.eql(u8, definition.name, "bash")) try kept.append(arena, definition);
+    }
+    prompt.tools = kept.items;
+}
+
+test "a request does not offer a tool that a hook removed, nor its guidelines, and a call to it does not run" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    try builder.hook(.{ .name = "hide", .before_request = hideBash });
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{toolCall("call-1", "bash", "{\"command\":\"true\"}")}, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+
+    try harness.run("go");
+
+    const first = harness.request(0);
+    for (first.tools) |name| try testing.expect(!std.mem.eql(u8, name, "bash"));
+    try testing.expectEqual(tools.definitions.len - 1, first.tools.len);
+    try testing.expect(std.mem.indexOf(u8, first.system, "<section name=\"bash\">") == null);
+    try testing.expect(std.mem.indexOf(u8, first.system, "<section name=\"read\">") != null);
+    try expectMessages(&.{
+        .{ .user = "go" },
+        .{ .assistant = .{ .text = "", .tool_calls = &.{toolCall("call-1", "bash", "{\"command\":\"true\"}")} } },
+        .{ .tool_result = .{ .call_id = "call-1", .text = "not run: the request did not offer the tool" } },
+    }, harness.request(1).messages);
+}
+
 test "calls in one reply run in order and each gets its own result" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -5501,7 +5549,7 @@ test "a failed tool call is a result for the model, not the end of the run" {
     try expectMessages(&.{
         .{ .user = "go" },
         .{ .assistant = .{ .text = "", .tool_calls = &.{toolCall("call-1", "nope", "{}")} } },
-        .{ .tool_result = .{ .call_id = "call-1", .text = "unknown tool: nope" } },
+        .{ .tool_result = .{ .call_id = "call-1", .text = "not run: the request did not offer the tool" } },
     }, harness.request(1).messages);
 }
 

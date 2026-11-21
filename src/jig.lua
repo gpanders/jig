@@ -44,8 +44,14 @@ function jig.tool(tool) end
 ---name.
 ---@alias jig.Section string|table<string|integer, jig.Section>
 
+---@class jig.event.Tool What the model sees of a tool in one request.
+---@field description string
+---@field parameters table The JSON schema of the arguments.
+---@field prompt string[] Guidelines for the model, which go in the system prompt.
+
 ---@class jig.event.BeforeRequest
----@field prompt table<string, jig.Section> The sections of the system prompt of the request. `jig` holds those of jig: its lines are the base, and its sections are `agents`, `context`, `directory`, `docs`, `sandbox` and `skills`. jig adds `jig.tools` after the hooks.
+---@field prompt table<string, jig.Section> The sections of the system prompt of the request. `jig` holds those of jig: its lines are the base, and its sections are `agents`, `context`, `directory`, `docs`, `sandbox` and `skills`. After the hooks, jig adds the section `tools` to `jig`.
+---@field tools table<string, jig.event.Tool> The tools of the request by name. Set one to nil to leave it out of the request. A hook cannot add a tool.
 
 ---@class jig.Call
 ---@field name string
@@ -68,7 +74,8 @@ function jig.tool(tool) end
 ---outcome, a hook changes `event`, and each hook sees the changes of the
 ---hooks before it.
 ---
----`before_request` can change the sections in `event.prompt` for one request.
+---`before_request` can change the sections in `event.prompt` and the tools in
+---`event.tools` for one request.
 ---`tool_call` can return a string reason to block the call, or a dialog
 ---handle to wait for user input. A cancelled dialog or failing callback blocks
 ---the call.

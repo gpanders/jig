@@ -3123,9 +3123,27 @@ const HookRun = struct {
     fn before(vm: *lua.Vm, self: *HookRun) void {
         const state = vm.state;
         const prompt = self.prompt.?;
-        c.lua_createtable(state, 0, 1);
+        c.lua_createtable(state, 0, 2);
         pushSections(state, prompt.sections);
         c.lua_setfield(state, -2, "prompt");
+        // The JSON of the parameters of each tool, as the hook gets it.
+        const given = self.arena.alloc([]const u8, prompt.tools.len) catch outOfMemory(state);
+        c.lua_createtable(state, 0, @intCast(@min(prompt.tools.len, std.math.maxInt(c_int))));
+        for (prompt.tools, given) |definition, *json| {
+            c.lua_createtable(state, 0, 3);
+            setString(state, "description", definition.description);
+            const parameters = std.json.parseFromSliceLeaky(std.json.Value, self.arena, definition.parameters_json, .{}) catch |err| switch (err) {
+                error.OutOfMemory => outOfMemory(state),
+                else => std.json.Value{ .object = .empty },
+            };
+            lua.pushJson(state, parameters);
+            json.* = encode(state, self.arena, -1, "parameters");
+            c.lua_setfield(state, -2, "parameters");
+            pushList(state, definition.prompt);
+            c.lua_setfield(state, -2, "prompt");
+            c.lua_setfield(state, -2, self.dupeZ(state, definition.name));
+        }
+        c.lua_setfield(state, -2, "tools");
         self.function(state);
         c.lua_pushvalue(state, 1);
         c.lua_callk(state, 2, 0, 0, null);
@@ -3133,6 +3151,64 @@ const HookRun = struct {
             lua.raise(state, "event.prompt must be a table", .{});
         }
         prompt.sections = readSections(state, self.arena, c.lua_gettop(state), "event.prompt", 0, 0);
+        c.lua_settop(state, 1);
+        if (c.lua_getfield(state, 1, "tools") != c.LUA_TTABLE) {
+            lua.raise(state, "event.tools must be a table", .{});
+        }
+        prompt.tools = self.readTools(state, given);
+    }
+
+    fn dupeZ(self: *HookRun, state: State, text: []const u8) [:0]const u8 {
+        return self.arena.dupeSentinel(u8, text, 0) catch outOfMemory(state);
+    }
+
+    /// The tools of the request that the table on top of the stack keeps,
+    /// in their order. `given` holds the JSON of the parameters of each, as
+    /// the hook got them.
+    fn readTools(self: *HookRun, state: State, given: []const []const u8) []const tools.Definition {
+        const list = c.lua_gettop(state);
+        const offered = self.prompt.?.tools;
+        c.lua_pushnil(state);
+        while (c.lua_next(state, list) != 0) : (c.lua_settop(state, -2)) {
+            const name = if (c.lua_type(state, -2) == c.LUA_TSTRING) lua.string(state, -2).? else "";
+            for (offered) |definition| {
+                if (std.mem.eql(u8, definition.name, name)) break;
+            } else lua.raise(state, "event.tools.{s} is not a tool of the request", .{name});
+        }
+        var kept: std.ArrayList(tools.Definition) = .empty;
+        for (offered, given) |definition, json| {
+            const name = self.dupeZ(state, definition.name);
+            const kind = c.lua_getfield(state, list, name);
+            defer c.lua_settop(state, list);
+            if (kind == c.LUA_TNIL) continue;
+            if (kind != c.LUA_TTABLE) lua.raise(state, "event.tools.{s} must be a table", .{name});
+            const entry = c.lua_gettop(state);
+            const who = std.fmt.allocPrint(self.arena, "event.tools.{s}", .{name}) catch outOfMemory(state);
+            var changed = definition;
+            if (c.lua_getfield(state, entry, "description") != c.LUA_TSTRING) {
+                lua.raise(state, "{s}.description must be a string", .{who});
+            }
+            changed.description = utf8Text(state, self.arena, lua.string(state, -1).?);
+            if (c.lua_getfield(state, entry, "parameters") != c.LUA_TTABLE) {
+                lua.raise(state, "{s}.parameters must be a table", .{who});
+            }
+            const parameters = encode(state, self.arena, -1, who);
+            if (!std.mem.eql(u8, parameters, json)) changed.parameters_json = parameters;
+            if (c.lua_getfield(state, entry, "prompt") != c.LUA_TTABLE) {
+                lua.raise(state, "{s}.prompt must be a list of strings", .{who});
+            }
+            const lines = self.arena.alloc([]const u8, c.lua_rawlen(state, -1)) catch outOfMemory(state);
+            for (lines, 1..) |*line, position| {
+                if (c.lua_rawgeti(state, -1, @intCast(position)) != c.LUA_TSTRING) {
+                    lua.raise(state, "{s}.prompt must be a list of strings", .{who});
+                }
+                line.* = utf8Text(state, self.arena, lua.string(state, -1).?);
+                c.lua_settop(state, -2);
+            }
+            changed.prompt = lines;
+            kept.append(self.arena, changed) catch outOfMemory(state);
+        }
+        return kept.items;
     }
 
     fn attach(vm: *lua.Vm, self: *HookRun) void {
@@ -4449,6 +4525,41 @@ test "before_request hooks change the sections of the prompt in event.prompt, an
     try testing.expect(std.mem.indexOf(u8, later, "<section name=\"later\">\nLater.\n</section>") != null);
 }
 
+test "before_request hooks see the tools of the request in event.tools, remove one, and change what the model sees of another" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.loadClean(
+        \\jig.on("before_request", function(_, event)
+        \\  local read = event.tools.read
+        \\  assert(read.description == "Reads." and read.parameters.type == "object" and read.prompt[1] == "Read first.")
+        \\  event.tools.bash = nil
+        \\  read.description = "Reads files."
+        \\  table.insert(read.prompt, "Read twice.")
+        \\end)
+        \\jig.on("before_request", function(_, event)
+        \\  assert(event.tools.bash == nil and event.tools.write)
+        \\  event.tools.read.parameters.properties = { extra = { type = "string" } }
+        \\end)
+    );
+    const offered = [_]tools.Definition{
+        .{ .name = "read", .description = "Reads.", .parameters_json = "{\"type\":\"object\"}", .prompt = &.{"Read first."} },
+        .{ .name = "bash", .description = "Runs.", .parameters_json = "{}" },
+        .{ .name = "write", .description = "Writes.", .parameters_json = "{\"z\":1,\"a\":{\"y\":2,\"b\":3}}" },
+    };
+    const shown = t.builder.registry().beforeRequest(t.dir.arena(), .{ .sections = &.{}, .tools = &offered }, null);
+    try testing.expectEqual(2, shown.tools.len);
+    const read = shown.tools[0];
+    try testing.expectEqualStrings("read", read.name);
+    try testing.expectEqualStrings("Reads files.", read.description);
+    try testing.expectEqualDeep(&[_][]const u8{ "Read first.", "Read twice." }, read.prompt);
+    const schema = try std.json.parseFromSliceLeaky(std.json.Value, t.dir.arena(), read.parameters_json, .{});
+    try testing.expectEqualStrings("string", schema.object.get("properties").?.object.get("extra").?.object.get("type").?.string);
+    // A tool that no hook changed keeps its own JSON, so the request stays the same.
+    try testing.expectEqualStrings("write", shown.tools[1].name);
+    try testing.expectEqualStrings(offered[2].parameters_json, shown.tools[1].parameters_json);
+}
+
 test "a section that is not a string or a table of lines and sections by name fails its hook, and changes nothing" {
     const cases = [_]struct { []const u8, []const u8 }{
         .{ "jig.prompt.jig = 'mine'", "the hook jig.prompt failed in before_request: jig.prompt cannot hold a section named jig" },
@@ -4458,6 +4569,7 @@ test "a section that is not a string or a table of lines and sections by name fa
         .{ "jig.on('before_request', function(_, event) event.prompt.x = { [5] = 'a' } end)", "the hook init.lua:1 failed in before_request: event.prompt.x: a key must be a name or the number of a line" },
         .{ "jig.on('before_request', function(_, event) local t = {} t.t = t event.prompt.x = t end)", "the hook init.lua:1 failed in before_request: event.prompt.x.t.t.t.t.t.t.t.t.t.t.t.t.t.t.t is nested too deep" },
         .{ "jig.on('before_request', function(_, event) event.prompt = nil end)", "the hook init.lua:1 failed in before_request: event.prompt must be a table" },
+        .{ "jig.on('before_request', function(_, event) event.tools.nope = { description = '' } end)", "the hook init.lua:1 failed in before_request: event.tools.nope is not a tool of the request" },
     };
     for (cases) |case| {
         var t: TestHost = undefined;

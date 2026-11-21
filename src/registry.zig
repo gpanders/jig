@@ -29,10 +29,13 @@ pub const Call = struct {
     run: tools.Context.Metadata = .{},
 };
 
-/// What one request tells the model, apart from the tools and the messages.
+/// What one request tells the model, apart from the messages.
 pub const Prompt = struct {
     /// The sections of the system prompt, apart from the guidelines of the tools.
     sections: []const system_prompt.Section,
+    /// The tools that the request offers, in order. A hook can remove one or
+    /// change what the model sees of it, but adds none.
+    tools: []const tools.Definition = &.{},
     /// The run that makes the request.
     run: tools.Context.Metadata = .{},
 };
