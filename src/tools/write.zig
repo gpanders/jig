@@ -131,7 +131,7 @@ test "write shows the content it wrote once open, and its error when it fails" {
     const args = try std.fmt.allocPrint(arena, "{f}", .{std.json.fmt(.{ .path = path, .content = "hi\nthere\n" }, .{})});
     const call = (try Registry.builtin.renderCall(arena, .{ .cwd = dir.root }, "write", args)).?;
     try testing.expectEqualStrings("a.txt", try tools.content.plain(arena, call.summary));
-    try testing.expectEqualStrings("1│ hi\n2│ there\n", try tools.content.plain(arena, call.expanded));
+    try testing.expectEqualStrings("1  hi\n2  there\n", try tools.content.plain(arena, call.expanded));
     try testing.expectEqual(tools.content.Role.muted, call.expanded[0].style.role);
 
     const wrote = dir.call("write", .{ .path = path, .content = "hi\nthere\n" });

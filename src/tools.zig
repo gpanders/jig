@@ -426,7 +426,7 @@ pub fn appendNumberedLines(
     while (rest.len > 0) : (number += 1) {
         const end = if (std.mem.indexOfScalar(u8, rest, '\n')) |newline| newline + 1 else rest.len;
         out.appendAssumeCapacity(.{
-            .text = try std.fmt.allocPrint(arena, "{d: >[1]}│ ", .{ number, width }),
+            .text = try std.fmt.allocPrint(arena, "{d: >[1]}  ", .{ number, width }),
             .style = .{ .role = .muted, .gutter = true },
         });
         out.appendAssumeCapacity(.{ .text = rest[0..end] });
@@ -597,7 +597,7 @@ test "numbered lines are aligned behind a muted gutter" {
     const arena = arena_state.allocator();
     var spans: std.ArrayList(content.Span) = .empty;
     try appendNumberedLines(arena, &spans, "i\nj\nk", 9);
-    try testing.expectEqualStrings(" 9│ i\n10│ j\n11│ k", try content.plain(arena, spans.items));
+    try testing.expectEqualStrings(" 9  i\n10  j\n11  k", try content.plain(arena, spans.items));
     try testing.expectEqual(@as(usize, 6), spans.items.len);
     for (spans.items, 0..) |span, index| {
         try testing.expectEqual(index % 2 == 0, span.style.gutter);

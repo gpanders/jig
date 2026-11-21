@@ -469,8 +469,8 @@ test "read shows line numbers aligned and muted once expanded" {
 
     const result = dir.call("read", .{ .path = path, .offset = @as(u32, 9), .limit = @as(u32, 2) });
     try testing.expectEqualStrings("9│ i\n10│ j\n[continue with offset=11]\n", result.text);
-    try testing.expectEqualStrings(" 9│ i\n10│ j\n[continue with offset=11]\n", try tools.content.plain(dir.arena(), result.expanded));
-    try testing.expectEqualStrings(" 9│ ", result.expanded[0].text);
+    try testing.expectEqualStrings(" 9  i\n10  j\n[continue with offset=11]\n", try tools.content.plain(dir.arena(), result.expanded));
+    try testing.expectEqualStrings(" 9  ", result.expanded[0].text);
     try testing.expectEqual(tools.content.Role.muted, result.expanded[0].style.role);
     try testing.expectEqualStrings("i\n", result.expanded[1].text);
     try testing.expectEqual(tools.content.Role.normal, result.expanded[1].style.role);

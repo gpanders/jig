@@ -5390,7 +5390,7 @@ test "invalid UTF-8 in a tool result reaches the model and the UI as U+FFFD" {
     const shown = harness.log.events.items[5].tool_result.expanded.text;
     const sent = harness.request(1).messages[2].tool_result.text;
     try testing.expect(std.unicode.utf8ValidateSlice(shown));
-    try testing.expect(std.mem.indexOf(u8, shown, "1│ caf\u{fffd}\n") != null);
+    try testing.expect(std.mem.indexOf(u8, shown, "1  caf\u{fffd}\n") != null);
     try testing.expect(std.unicode.utf8ValidateSlice(sent));
     try testing.expect(std.mem.indexOf(u8, sent, "1│ caf\u{fffd}\n") != null);
 }

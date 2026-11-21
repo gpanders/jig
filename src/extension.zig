@@ -3825,7 +3825,7 @@ test "a Lua tool that takes the place of another without renderers shows calls a
     try testing.expectEqualStrings("1 line", try tools.content.plain(arena, replaced.summary));
     try testing.expectEqualStrings("1│ HELLO\n", replaced.text);
     // The view shows the lines of the file, from the data of the read.
-    try testing.expectEqualStrings("1│ hello\n", try tools.content.plain(arena, replaced.expanded));
+    try testing.expectEqualStrings("1  hello\n", try tools.content.plain(arena, replaced.expanded));
     const made = t.builder.registry();
     const call = (try made.renderCall(arena, .{ .cwd = t.dir.root }, "read", args)).?;
     try testing.expectEqualStrings("a.txt", try tools.content.plain(arena, call.summary));
@@ -3871,7 +3871,7 @@ test "ctx.tools gives the renderers of a tool as functions that return spans, so
     try testing.expectEqualStrings("1 line via look", try tools.content.plain(arena, result.summary));
     try testing.expectEqual(tools.content.Role.muted, result.summary[0].style.role);
     try testing.expectEqual(tools.content.Role.accent, result.summary[1].style.role);
-    try testing.expectEqualStrings("1│ hello\n", try tools.content.plain(arena, result.expanded));
+    try testing.expectEqualStrings("1  hello\n", try tools.content.plain(arena, result.expanded));
     try testing.expect(result.expanded[0].style.gutter);
     const made = t.builder.registry();
     const call = (try made.renderCall(arena, .{ .cwd = t.dir.root }, "look", args)).?;
