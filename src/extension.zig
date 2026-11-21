@@ -348,6 +348,8 @@ pub const Host = struct {
         program: ?[]const u8 = null,
         /// The docs of jig.
         docs: ?[]const u8 = null,
+        /// The directory of the data of jig and its extensions.
+        data: ?[]const u8 = null,
     };
 
     /// Sets `jig.paths`, so that Lua code can name the places of jig.
@@ -5152,9 +5154,10 @@ test "jig.paths holds the places of jig, for rules that keep the agent out of th
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
-    try t.host.setPaths(.{ .config = "/home/me/.config/jig", .sessions = "/home/me/.local/state/jig/sessions", .program = "/usr/bin/jig" });
+    try t.host.setPaths(.{ .config = "/home/me/.config/jig", .sessions = "/home/me/.local/state/jig/sessions", .program = "/usr/bin/jig", .data = "/home/me/.local/share/jig" });
     try t.loadClean(
         \\jig.sandbox = { write = { deny = { jig.paths.config, jig.paths.sessions, jig.paths.program } } }
+        \\assert(jig.paths.data == "/home/me/.local/share/jig")
         \\assert(jig.paths.missing == nil)
     );
     const denied = (try t.host.readSettings(t.dir.arena(), .{})).sandbox.?.write.deny;

@@ -492,6 +492,7 @@ function jig.bindings() end
 ---@field sessions? string Session files directory.
 ---@field program? string Path to the Jig binary.
 ---@field docs? string Installed documentation directory.
+---@field data? string Data directory of Jig and its extensions, such as `~/.local/share/jig`.
 
 ---Paths used by Jig, useful in sandbox rules.
 ---@type jig.Paths

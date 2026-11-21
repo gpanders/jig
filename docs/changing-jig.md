@@ -12,6 +12,7 @@ Use this procedure to change a Jig configuration from a running session. It appl
 | Lua API declarations | `types/jig.lua` and `types/tui.lua` beside the documentation directory |
 | Examples | `examples/` in the documentation directory |
 | Sessions | `jig.paths.sessions` |
+| Data of extensions | `jig.paths.data` (default: `~/.local/share/jig`) |
 
 Run `jig docs <text>` to search the installed documentation for an option or function.
 

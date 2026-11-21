@@ -557,6 +557,10 @@ pub fn main(init: std.process.Init) !void {
             },
             .program = exe,
             .docs = docs_dir,
+            .data = config.dataDir(arena, init.environ_map) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.NoHome => null,
+            },
         });
         try lua_host.setSettings(defaults);
         try lua_host.loadSource(source, "@init.lua");
