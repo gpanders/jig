@@ -1475,7 +1475,7 @@ const ResultShow = struct {
         const state = vm.state;
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
         pushBase(state, self.host, .{}, 1);
-        setTools(state, self.host, self.of, .renderresult);
+        setTools(state, self.host, self.of, .render_result);
         const details = if (self.details_json.len == 0) .null else std.json.parseFromSliceLeaky(std.json.Value, self.arena, self.details_json, .{}) catch |err| switch (err) {
             error.OutOfMemory => outOfMemory(state),
             else => .null,
@@ -1602,23 +1602,29 @@ fn runInVm(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_j
     return result;
 }
 
-/// Pushes the context that every callback gets first: `now`, `cwd` and
-/// `session`, with room for `more` fields.
-/// Pushes the `ctx` of a callback for `run`, whose model is the selected
-/// model when it has none.
+/// Pushes the common hook context to the top of the stack.
 fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: c_int) void {
     c.lua_createtable(state, 0, 5 + more);
     pushNow(state, @intCast(@divTrunc(Io.Clock.real.now(host.io).nanoseconds, std.time.ns_per_ms)));
     setString(state, "cwd", host.cwd);
-    if (host.session.len > 0) setString(state, "session", host.session);
+    if (host.session.len > 0) {
+        setString(state, "session", host.session);
+    }
+
     if (run.model) |model| {
         setString(state, "model", model);
         if (run.thinking) |level| setString(state, "thinking", level);
         return;
     }
+
     const current = host.current();
-    if (current.model.len > 0) setString(state, "model", current.model);
-    if (current.reasons) setString(state, "thinking", @tagName(current.level));
+    if (current.model.len > 0) {
+        setString(state, "model", current.model);
+    }
+
+    if (current.reasons) {
+        setString(state, "thinking", @tagName(current.level));
+    }
 }
 
 /// Sets `now` of the table on top of the stack: Unix time in seconds.
@@ -1643,7 +1649,19 @@ fn setActivity(state_or_null: ?State) callconv(.c) c_int {
 const max_nesting = 16;
 
 /// The function of a tool that a context is for.
-const Method = enum { execute, rendercall, renderresult };
+const Method = enum {
+    execute,
+    render_call,
+    render_result,
+
+    fn name(self: Method) []const u8 {
+        return switch (self) {
+            .execute => "execute",
+            .render_call => "rendercall",
+            .render_result => "renderresult",
+        };
+    }
+};
 
 /// Sets `tools` of the table on top of the stack: `ctx.tools` for `method`
 /// of the tool `own`.
@@ -1701,7 +1719,13 @@ fn executeTool(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
     const target, const method = methodOf(state);
-    if (method != .execute) lua.raise(state, "ctx.tools.{s}.execute works only in execute, not in {t}", .{ target.name, method });
+    if (method != .execute) {
+        lua.raise(
+            state,
+            "ctx.tools.{s}.execute works only in execute, not in {s}",
+            .{ target.name, method.name() },
+        );
+    }
     const replaced = c.lua_toboolean(state, c.lua_upvalueindex(3)) != 0;
     const running = host.running orelse lua.raise(state, "ctx.tools works only while the tool runs", .{});
     var available = running.ctx.tools orelse lua.raise(state, "ctx.tools works only while the tool runs", .{});
@@ -1754,7 +1778,7 @@ fn renderToolCall(state_or_null: ?State) callconv(.c) c_int {
         .lua => |renderer| {
             _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, renderer.function);
             pushBase(state, host, .{}, 1);
-            setTools(state, host, renderer.of, .rendercall);
+            setTools(state, host, renderer.of, .render_call);
             c.lua_pushvalue(state, 1);
             c.lua_callk(state, 2, 2, 0, null);
             return 2;
@@ -1788,7 +1812,7 @@ fn renderToolResult(state_or_null: ?State) callconv(.c) c_int {
         .lua => |renderer| {
             _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, renderer.function);
             pushBase(state, host, .{}, 1);
-            setTools(state, host, renderer.of, .renderresult);
+            setTools(state, host, renderer.of, .render_result);
             c.lua_pushvalue(state, 1);
             c.lua_callk(state, 2, 2, 0, null);
             return 2;
@@ -1904,7 +1928,7 @@ const CallShow = struct {
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
         pushBase(state, self.host, .{}, 1);
         if (self.ctx.cwd.len > 0) setString(state, "cwd", self.ctx.cwd);
-        setTools(state, self.host, self.of, .rendercall);
+        setTools(state, self.host, self.of, .render_call);
         lua.pushJson(state, self.args);
         c.lua_callk(state, 2, 2, 0, null);
         const who = "rendercall";
@@ -3710,7 +3734,7 @@ test "execute error returns traceback and leaves VM usable" {
     );
     const failed = t.call("flaky", "{\"fail\":true}");
     try testing.expect(failed.is_error);
-    try testing.expect(std.mem.startsWith(u8, failed.text, "init.lua:4: it broke\nstack traceback:"));
+    try testing.expectStringStartsWith(failed.text, "init.lua:4: it broke\nstack traceback:");
     // A UI shows the whole error once the call is open.
     try testing.expectEqualStrings(failed.text, failed.expanded[0].text);
     try testing.expectEqualStrings("call 2", t.call("flaky", "{}").text);
@@ -3730,7 +3754,7 @@ test "init file error reports notice while keeping earlier registrations" {
     );
     try testing.expectEqualStrings("init.lua:2: stop here", t.lastNotice());
     try t.host.loadSource("jig.tool { name = 'second' execute = }", "@other.lua");
-    try testing.expect(std.mem.startsWith(u8, t.lastNotice(), "other.lua:1:"));
+    try testing.expectStringStartsWith(t.lastNotice(), "other.lua:1:");
     try t.host.loadSource("jig.tool { name = 'third', execute = function() return 'three' end }", "@third.lua");
 
     try testing.expectEqual(2, t.host.notices.items.len);
@@ -3780,7 +3804,7 @@ test "interrupted Lua tool stops promptly and leaves VM usable" {
     const result = t.call("spin", "{\"forever\":true}");
     setter.await(testing.io);
     try testing.expect(result.is_error);
-    try testing.expect(std.mem.startsWith(u8, result.text, "interrupted"));
+    try testing.expectStringStartsWith(result.text, "interrupted");
     try testing.expect(started.untilNow(testing.io, .awake).nanoseconds < 5 * std.time.ns_per_s);
 
     t.dir.abort.reset();
@@ -4004,9 +4028,9 @@ test "ctx.tools in a render function blocks execute and filters to allowed tools
     try testing.expectEqualStrings("true", try tools.content.plain(arena, masked.summary));
 
     _ = try made.renderCall(arena, .{}, "runs", "{}");
-    try testing.expect(std.mem.endsWith(u8, t.lastNotice(), "ctx.tools.read.execute works only in execute, not in rendercall"));
+    try testing.expectStringEndsWith(t.lastNotice(), "ctx.tools.read.execute works only in execute, not in rendercall");
     _ = t.call("late", "{}");
-    try testing.expect(std.mem.endsWith(u8, t.lastNotice(), "ctx.tools.read.execute works only in execute, not in renderresult"));
+    try testing.expectStringEndsWith(t.lastNotice(), "ctx.tools.read.execute works only in execute, not in renderresult");
 }
 
 test "replacement Lua tool runs in place of read and calls original via ctx.tools" {
@@ -4033,14 +4057,14 @@ test "replacement Lua tool runs in place of read and calls original via ctx.tool
 
     const result = t.call("read", try std.fmt.allocPrint(t.dir.arena(), "{{\"path\":\"{s}\"}}", .{path}));
     try testing.expect(!result.is_error);
-    try testing.expect(std.mem.startsWith(u8, result.text, "["));
+    try testing.expectStringStartsWith(result.text, "[");
     try testing.expect(std.mem.indexOf(u8, result.text, "HELLO") != null);
     try t.host.vm.run("assert(reads == 1, reads)", "=test");
 
     // The replaced tool fails for arguments without a path, and the call does not raise.
     const failed = t.call("read", "{}");
     try testing.expect(!failed.is_error);
-    try testing.expect(std.mem.startsWith(u8, failed.text, "[could not read: invalid arguments for read"));
+    try testing.expectStringStartsWith(failed.text, "[could not read: invalid arguments for read");
     try testing.expectEqual(0, c.lua_gettop(t.host.vm.state));
 }
 
@@ -4206,19 +4230,19 @@ test "a render function that fails shows as a tool without one, with a notice" {
     const made = t.builder.registry();
     const arena = t.dir.arena();
     try testing.expectEqualStrings("{\"a\":1}", (try made.renderCall(arena, .{}, "broken", "{\"a\":1}")).?.summary[0].text);
-    try testing.expect(std.mem.startsWith(u8, t.lastNotice(), "the tool broken failed in rendercall: "));
-    try testing.expect(std.mem.endsWith(u8, t.lastNotice(), "no call"));
+    try testing.expectStringStartsWith(t.lastNotice(), "the tool broken failed in rendercall: ");
+    try testing.expectStringEndsWith(t.lastNotice(), "no call");
     const broken = t.call("broken", "{}");
     try testing.expect(!broken.is_error);
     try testing.expectEqual(0, broken.summary.len);
     try testing.expectEqualStrings("ok", broken.expanded[0].text);
-    try testing.expect(std.mem.startsWith(u8, t.lastNotice(), "the tool broken failed in renderresult: "));
-    try testing.expect(std.mem.endsWith(u8, t.lastNotice(), "no result"));
+    try testing.expectStringStartsWith(t.lastNotice(), "the tool broken failed in renderresult: ");
+    try testing.expectStringEndsWith(t.lastNotice(), "no result");
 
     try testing.expectEqualStrings("{}", (try made.renderCall(arena, .{}, "odd", "{}")).?.summary[0].text);
-    try testing.expect(std.mem.startsWith(u8, t.lastNotice(), "the tool odd failed in rendercall: "));
+    try testing.expectStringStartsWith(t.lastNotice(), "the tool odd failed in rendercall: ");
     try testing.expectEqualStrings("ok", t.call("odd", "{}").expanded[0].text);
-    try testing.expect(std.mem.startsWith(u8, t.lastNotice(), "the tool odd failed in renderresult: "));
+    try testing.expectStringStartsWith(t.lastNotice(), "the tool odd failed in renderresult: ");
     try testing.expectEqual(4, t.host.notices.items.len);
 }
 
@@ -4865,7 +4889,7 @@ test "jig.auth seeds core sources and lets Lua add or edit them" {
     try t.host.setSettings(defaults);
     try t.loadClean("jig.auth.cloud.key = 'secret'");
     const refused = try t.host.readSettings(arena, defaults);
-    try testing.expect(std.mem.startsWith(u8, t.lastNotice(), "jig.auth.cloud: unknown field key"));
+    try testing.expectStringStartsWith(t.lastNotice(), "jig.auth.cloud: unknown field key");
     try testing.expectEqual(null, refused.auth[0].command);
 }
 
@@ -4968,7 +4992,7 @@ test "unreadable provider or model emits notice and keeps defaults" {
         try t.loadClean(case[0]);
         const read = try t.host.readSettings(arena, defaults);
         errdefer std.debug.print("{s}\n", .{t.lastNotice()});
-        try testing.expect(std.mem.startsWith(u8, t.lastNotice(), case[1]));
+        try testing.expectStringStartsWith(t.lastNotice(), case[1]);
         try testing.expectEqual(1, read.providers.len);
     }
 }
@@ -5163,7 +5187,7 @@ test "a function of the sandbox decides each run from its arguments and director
     const before = t.host.notices.items.len;
     for ([_][]const u8{ "bad", "fail", "again" }) |arg| {
         const reason = (try decide(judge, arena, function, &.{arg}, "/w")).deny;
-        try testing.expect(std.mem.startsWith(u8, reason, "jig.sandbox.commands.jj"));
+        try testing.expectStringStartsWith(reason, "jig.sandbox.commands.jj");
     }
     // The user hears of each mistake too, not only the model.
     try testing.expectEqual(before + 3, t.host.notices.items.len);
@@ -5339,7 +5363,7 @@ test "init.lua loads from a file and requires modules from the module directorie
     try t.host.loadFile(try t.dir.path("missing.lua"));
     try testing.expectEqual(0, t.host.notices.items.len);
     try t.host.loadFile(try t.dir.write("bad.lua", "local x = require('no_such')"));
-    try testing.expect(std.mem.startsWith(u8, t.lastNotice(), "bad.lua:1: module 'no_such' not found"));
+    try testing.expectStringStartsWith(t.lastNotice(), "bad.lua:1: module 'no_such' not found");
 }
 
 test "example extensions load and run their tools and hooks" {
@@ -5358,7 +5382,7 @@ test "example extensions load and run their tools and hooks" {
     const settings = try t.host.readSettings(arena, .{});
     try testing.expect(settings.sandbox != null);
     try testing.expectEqualStrings("local-llm", settings.providers[0].name);
-    try testing.expect(std.mem.startsWith(u8, settings.auth[0].command.?, "security "));
+    try testing.expectStringStartsWith(settings.auth[0].command.?, "security ");
 
     // A tool with no arguments.
     try testing.expect(std.mem.indexOf(u8, t.call("now", "{}").text, "T") != null);
@@ -5405,7 +5429,7 @@ test "example extensions load and run their tools and hooks" {
     // A hook that tells the user how long a prompt took.
     _ = made.beforeRequest(arena, .{ .sections = &.{} }, null);
     made.runEnd(t.host.sink);
-    try testing.expect(std.mem.startsWith(u8, t.lastNotice(), "the prompt took "));
+    try testing.expectStringStartsWith(t.lastNotice(), "the prompt took ");
     // A footer with the cache hit rate between the usage and the model.
     try expectFooter(&t, &.{ &.{"/work"}, &.{ "↑12k ↓1.2k R8.3k $0.012 95.4%/1M", "cache 40%", "fake/model • high" } }, footer_status);
 
@@ -5616,7 +5640,7 @@ test "an editor that fails keeps the borders and gives a notice" {
     for (wrong) |case| {
         try t.loadClean(case[0]);
         try testing.expectEqual(null, t.host.editor(t.dir.arena(), status));
-        try testing.expect(std.mem.endsWith(u8, t.lastNotice(), case[1]));
+        try testing.expectStringEndsWith(t.lastNotice(), case[1]);
     }
 }
 
@@ -5765,7 +5789,7 @@ test "a footer that fails keeps the footer and gives one notice for each message
     try testing.expectEqual(null, t.host.footer(t.dir.arena(), status));
     try testing.expectEqual(null, t.host.footer(t.dir.arena(), status));
     try testing.expectEqual(@as(usize, 1), notices.lines.items.len);
-    try testing.expect(std.mem.endsWith(u8, notices.lines.items[0].text, "no footer"));
+    try testing.expectStringEndsWith(notices.lines.items[0].text, "no footer");
 
     const wrong = [_]struct { []const u8, []const u8 }{
         .{ "jig.ui.footer = 1", "jig.ui.footer must be a function" },
@@ -5781,7 +5805,7 @@ test "a footer that fails keeps the footer and gives one notice for each message
         try t.loadClean(case[0]);
         try testing.expectEqual(null, t.host.footer(t.dir.arena(), status));
         try testing.expectEqual(count, notices.lines.items.len);
-        try testing.expect(std.mem.endsWith(u8, notices.lines.items[count - 1].text, case[1]));
+        try testing.expectStringEndsWith(notices.lines.items[count - 1].text, case[1]);
     }
 
     // A good footer ends it, and the same mistake is news again after it.
@@ -5877,7 +5901,7 @@ test "jig.bind and jig.unbind report invalid arguments" {
     };
     for (wrong) |case| {
         try t.load(case[0]);
-        try testing.expect(std.mem.endsWith(u8, t.lastNotice(), case[1]));
+        try testing.expectStringEndsWith(t.lastNotice(), case[1]);
     }
 }
 
@@ -6401,7 +6425,7 @@ test "wrapper failing after calling wrapped tool stops without re-running" {
 
     const failed = t.call("act", "{\"fail\":true}");
     try testing.expect(failed.is_error);
-    try testing.expect(std.mem.startsWith(u8, failed.text, "outer failed after (done)"));
+    try testing.expectStringStartsWith(failed.text, "outer failed after (done)");
     try t.loadClean("assert(table.concat(runs, ' ') == 'outer middle base', table.concat(runs, ' '))");
 }
 
