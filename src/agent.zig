@@ -527,6 +527,10 @@ pub const Agent = struct {
         /// What the user asks of a compaction, which runs instead of a
         /// prompt. The runner owns it.
         compact: ?[]const u8 = null,
+        /// The full name of the pending model that was selected when this run
+        /// started, so a replacement before the runner wakes still counts as
+        /// that model disappearing. The runner owns it.
+        pending: ?[]const u8 = null,
     };
 
     pub const Current = struct {
@@ -1116,6 +1120,7 @@ pub const Agent = struct {
         defer span.end();
         const run = &self.conversation;
         defer self.gpa.free(input.events);
+        defer if (input.pending) |name| self.gpa.free(name);
         if (input.compact) |extra| {
             defer self.gpa.free(extra);
             _ = try run.compact(run.chosen(), extra, .manual);
@@ -1130,7 +1135,7 @@ pub const Agent = struct {
             };
         }
         try run.addPrompts(input.prompts.items());
-        try run.loop();
+        try run.loop(input.pending);
     }
 
     /// Adds the usage of one request to the session, and tells the UI with
@@ -1180,7 +1185,7 @@ pub const Agent = struct {
         const out_of_memory = "the subagent ran out of memory";
         const prompt = self.gpa.dupe(u8, task) catch return tools.plainResult(arena, out_of_memory, true);
         run.addPrompt(prompt) catch return tools.plainResult(arena, out_of_memory, true);
-        run.loop() catch return tools.plainResult(arena, out_of_memory, true);
+        run.loop(null) catch return tools.plainResult(arena, out_of_memory, true);
         return subagentResult(arena, &run, self.abort.isSet());
     }
 
@@ -1395,18 +1400,20 @@ const Run = struct {
 
     /// Asks the model until it answers without a call, the user interrupts,
     /// or something fails.
-    fn loop(self: *Run) !void {
+    fn loop(self: *Run, pending_model: ?[]const u8) !void {
         const agent = self.agent;
         const gpa = agent.gpa;
         // A compaction that failed is not tried again by itself in this run.
         var compacted_failed = false;
         var overflowed = false;
+        var pending = pending_model;
         while (true) {
             _ = try self.takeWakes();
             // A change of the selection applies from the next request.
             var now = self.chosen();
-            if (now.entry.pending) {
-                const wanted = now.name;
+            const waited = pending orelse if (now.entry.pending) now.name else null;
+            pending = null;
+            if (waited) |wanted| {
                 while (now.entry.pending) {
                     if (agent.abort.isSet()) {
                         self.say(.interrupted, "interrupted");
@@ -2846,8 +2853,13 @@ const Owner = struct {
             break :blk &.{};
         };
         self.agent.abort.reset();
+        const pending = blk: {
+            const now = self.selection();
+            if (now.isNone() or !self.agent.models[now.model].pending) break :blk null;
+            break :blk gpa.dupe(u8, self.agent.full_names[now.model]) catch null;
+        };
         // The queue is empty while no prompt runs, and only the owner closes it, when it stops.
-        self.agent.prompts.putOneUncancelable(self.agent.io, .{ .prompts = prompts, .events = events }) catch unreachable;
+        self.agent.prompts.putOneUncancelable(self.agent.io, .{ .prompts = prompts, .events = events, .pending = pending }) catch unreachable;
         self.running = true;
         self.publish();
         self.showActivity();
@@ -5983,6 +5995,7 @@ test "a core without a model refuses prompts, levels and compaction until a list
     try testing.expectError(error.NoModel, harness.agent.choose(null, .high));
     try testing.expect(!harness.agent.trigger(actions.compact.name));
     try testing.expectEqual(.ok, try harness.ask(.restart));
+    try restart.called.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
     try testing.expect(restart.asked);
     try testing.expectEqual(null, restart.model);
     try testing.expectEqual(.ok, try harness.ask(.{ .attach = .{} }));

@@ -359,10 +359,10 @@ const Connection = struct {
                 .accept_encoding = .{ .override = "identity" },
             },
             .extra_headers = headers.items,
-        }) catch |err| return httpFail(diagnostics, err);
+        }) catch |err| return httpFail(null, diagnostics, err);
         defer req.deinit();
-        req.sendBodyComplete(@constCast(body)) catch |err| return httpFail(diagnostics, err);
-        var response = req.receiveHead(&.{}) catch |err| return httpFail(diagnostics, err);
+        req.sendBodyComplete(@constCast(body)) catch |err| return httpFail(req.connection, diagnostics, err);
+        var response = req.receiveHead(&.{}) catch |err| return httpFail(req.connection, diagnostics, err);
 
         var it = response.head.iterateHeaders();
         while (it.next()) |header| {
@@ -381,23 +381,31 @@ const Connection = struct {
         }
         const wanted = id orelse return null;
         if (!streams) {
-            const text = reader.allocRemaining(arena, .limited(64 * 1024 * 1024)) catch |err| return httpFail(diagnostics, err);
+            const text = reader.allocRemaining(arena, .limited(64 * 1024 * 1024)) catch |err| return httpFail(req.connection, diagnostics, err);
             return try responseTo(arena, text, wanted);
         }
         var events: sse.Events = .{};
         defer events.deinit(self.owner.gpa);
         while (events.next(self.owner.gpa, reader) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return httpFail(diagnostics, err),
+            else => return httpFail(req.connection, diagnostics, err),
         }) |data| {
             if (try responseTo(arena, data, wanted)) |found| return found;
         }
         return null;
     }
 
-    fn httpFail(diagnostics: *Diagnostics, err: anyerror) error{ Http, Canceled } {
-        if (err == error.Canceled) return error.Canceled;
-        diagnostics.print("{s}", .{@errorName(err)});
+    fn httpFail(connection: ?*std.http.Client.Connection, diagnostics: *Diagnostics, err: anyerror) error{ Http, Canceled } {
+        const cause: anyerror = if (connection) |conn| cause: {
+            conn.closing = true;
+            break :cause switch (err) {
+                error.ReadFailed => conn.stream_reader.err orelse err,
+                error.WriteFailed => conn.stream_writer.err orelse err,
+                else => err,
+            };
+        } else err;
+        if (cause == error.Canceled) return error.Canceled;
+        diagnostics.print("{s}", .{@errorName(cause)});
         return error.Http;
     }
 
@@ -514,6 +522,7 @@ const testing = std.testing;
 const FakeServer = struct {
     server: std.Io.net.Server,
     task: Io.Future(void),
+    stopped: std.atomic.Value(bool) = .init(false),
     lock: Io.Mutex = .init,
     /// One line for each request: its method, its session and its `x-team` header.
     seen: std.ArrayList(u8) = .empty,
@@ -532,6 +541,7 @@ const FakeServer = struct {
     }
 
     fn deinit(self: *FakeServer) void {
+        self.stopped.store(true, .release);
         self.task.cancel(testing.io);
         self.server.deinit(testing.io);
         self.seen.deinit(testing.allocator);
@@ -542,11 +552,10 @@ const FakeServer = struct {
     }
 
     fn serve(self: *FakeServer) void {
-        while (true) {
+        while (!self.stopped.load(.acquire)) {
             const connection = self.server.accept(testing.io) catch return;
             defer connection.close(testing.io);
-            // A cancel that the answer took must still end the loop.
-            self.answer(connection) catch |err| if (err == error.Canceled) return;
+            self.answer(connection) catch {};
         }
     }
 
@@ -556,7 +565,7 @@ const FakeServer = struct {
         var reader = connection.reader(testing.io, &read_buffer);
         var writer = connection.writer(testing.io, &write_buffer);
         var http: std.http.Server = .init(&reader.interface, &writer.interface);
-        while (true) {
+        while (!self.stopped.load(.acquire)) {
             var request = http.receiveHead() catch return;
             var session: []const u8 = "-";
             var team: []const u8 = "-";
