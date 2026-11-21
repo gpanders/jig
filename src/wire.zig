@@ -72,7 +72,7 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
 
 /// Reads one request from a line without its line break. The caller owns the
 /// request. `channel` becomes its sender.
-pub fn readRequest(gpa: Allocator, line: []const u8, channel: protocol.Sink(Message)) ReadError!Request {
+pub fn readRequest(gpa: Allocator, line: []const u8, channel: protocol.Sink(Message, .blocking)) ReadError!Request {
     const span = trace.begin("wire.read");
     defer span.end();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -389,7 +389,7 @@ fn discard(_: *anyopaque, _: Message) bool {
 
 var channel_target: u8 = 0;
 // A real address, because the tests compare sinks by their context.
-const test_channel: protocol.Sink(Message) = .{ .ctx = &channel_target, .sendFn = discard };
+const test_channel: protocol.Sink(Message, .blocking) = .{ .ctx = &channel_target, .sendFn = discard };
 
 const tricky = "say \"hi\"\n\ttab \\ back, \u{597d} and \u{1F600}";
 
@@ -487,7 +487,7 @@ test "every request is one line and reads back as the same request, with the cha
     const arena = arena_state.allocator();
 
     // Another sink than the channel: the wire must not carry it.
-    const other: protocol.Sink(Message) = .{ .ctx = @ptrFromInt(8), .sendFn = discard };
+    const other: protocol.Sink(Message, .blocking) = .{ .ctx = @ptrFromInt(8), .sendFn = discard };
     const requests = [_]Request{
         .{ .id = 0, .from = other, .method = .{ .attach = .{ .version = 41, .replay = true, .name = "tui", .options = tricky, .actions = &.{
             .{ .name = "suspend", .keys = &.{"ctrl+z"} },

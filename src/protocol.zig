@@ -471,7 +471,7 @@ pub const ui = struct {
     pub const Request = struct {
         id: RequestId,
         /// Where the response goes: the connection that sent the request.
-        from: Sink(core.Message),
+        from: Sink(core.Message, .blocking),
         method: Method,
 
         pub const Method = union(enum) {
@@ -555,10 +555,19 @@ pub const ui = struct {
     };
 };
 
+/// Whether `send` of a sink can wait for its receiver.
+pub const SinkMode = enum {
+    /// `send` may wait until the receiver takes the message.
+    blocking,
+    /// `send` never waits. It refuses a message that the receiver can't
+    /// take now.
+    nonblocking,
+};
+
 /// Message sink for type `T`. `send` takes ownership of the message and
 /// returns true. If the receiver is gone or rejects it, `send` returns false
 /// and the sender must free the message.
-pub fn Sink(comptime T: type) type {
+pub fn Sink(comptime T: type, comptime mode: SinkMode) type {
     return struct {
         ctx: *anyopaque,
         sendFn: *const fn (ctx: *anyopaque, message: T) bool,
@@ -570,5 +579,34 @@ pub fn Sink(comptime T: type) type {
         pub fn eql(self: @This(), other: @This()) bool {
             return self.ctx == other.ctx and self.sendFn == other.sendFn;
         }
+
+        /// This sink, where a sink that may wait is taken.
+        pub fn mayBlock(self: @This()) Sink(T, .blocking) {
+            if (mode != .nonblocking) @compileError("this sink may wait already");
+            return .{ .ctx = self.ctx, .sendFn = self.sendFn };
+        }
     };
+}
+
+const testing = std.testing;
+
+/// Counts what it takes.
+const Counter = struct {
+    taken: usize = 0,
+
+    fn send(ctx: *anyopaque, _: u8) bool {
+        const self: *Counter = @ptrCast(@alignCast(ctx));
+        self.taken += 1;
+        return true;
+    }
+};
+
+test "a sink that never waits can stand where a sink that may wait is taken, and reaches the same receiver" {
+    comptime std.debug.assert(Sink(u8, .blocking) != Sink(u8, .nonblocking));
+    var counter: Counter = .{};
+    const quick: Sink(u8, .nonblocking) = .{ .ctx = &counter, .sendFn = Counter.send };
+    const any: Sink(u8, .blocking) = quick.mayBlock();
+    try testing.expect(any.send(1));
+    try testing.expect(quick.send(2));
+    try testing.expectEqual(2, counter.taken);
 }

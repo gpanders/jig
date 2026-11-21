@@ -26,8 +26,8 @@ pub const Child = struct {
     in_buffer: [4096]u8,
     out_buffer: [4096]u8,
     end: remote.UiEnd,
-    ui: protocol.Sink(Message),
-    ended: protocol.Sink([]const u8),
+    ui: protocol.Sink(Message, .blocking),
+    ended: protocol.Sink([]const u8, .blocking),
     errors: Tail,
     listening: Io.Future(void),
     reading: Io.Future(void),
@@ -51,8 +51,8 @@ pub const Child = struct {
         cwd: std.process.Child.Cwd,
         environ: ?*const std.process.Environ.Map,
         log: ?[]const u8,
-        ui: protocol.Sink(Message),
-        ended: protocol.Sink([]const u8),
+        ui: protocol.Sink(Message, .blocking),
+        ended: protocol.Sink([]const u8, .blocking),
     ) !*Child {
         const self = try gpa.create(Child);
         errdefer gpa.destroy(self);
@@ -91,8 +91,8 @@ pub const Child = struct {
         io: Io,
         connection: Io.File,
         log: ?[]const u8,
-        ui: protocol.Sink(Message),
-        ended: protocol.Sink([]const u8),
+        ui: protocol.Sink(Message, .blocking),
+        ended: protocol.Sink([]const u8, .blocking),
     ) !*Child {
         const self = gpa.create(Child) catch |err| {
             connection.close(io);
@@ -141,8 +141,8 @@ pub const Child = struct {
         connection: Io.File,
         stderr: ?Io.File,
         log: ?[]const u8,
-        ui: protocol.Sink(Message),
-        ended: protocol.Sink([]const u8),
+        ui: protocol.Sink(Message, .blocking),
+        ended: protocol.Sink([]const u8, .blocking),
     ) !void {
         self.* = .{
             .gpa = gpa,
@@ -178,7 +178,7 @@ pub const Child = struct {
     }
 
     /// Request sink for the UI. Call from one task at a time; invalid after `stop`.
-    pub fn sink(self: *Child) protocol.Sink(Request) {
+    pub fn sink(self: *Child) protocol.Sink(Request, .blocking) {
         return self.end.sink();
     }
 
@@ -416,7 +416,7 @@ const Ending = struct {
         if (self.text) |text| testing.allocator.free(text);
     }
 
-    fn sink(self: *Ending) protocol.Sink([]const u8) {
+    fn sink(self: *Ending) protocol.Sink([]const u8, .blocking) {
         return .{ .ctx = self, .sendFn = send };
     }
 

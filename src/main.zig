@@ -1986,7 +1986,7 @@ test "the tools prompt shows every tool call as done and then the answer" {
     defer ui.deinit();
     try core.start();
     defer core.stop();
-    try ui.attach(core.sink());
+    try ui.attach(core.sink().mayBlock());
     defer ui.detach();
     try ui.awaitBindings();
 
@@ -2044,7 +2044,7 @@ test "the tools prompt shows every tool call as done and then the answer" {
 fn shownRows(arena: std.mem.Allocator, core: *agent.Agent, prompt: ?[]const u8) ![]const []const u8 {
     const ui = try tui.Tui.init(testing.allocator, testing.io);
     defer ui.deinit();
-    try ui.attach(core.sink());
+    try ui.attach(core.sink().mayBlock());
     defer ui.detach();
     if (prompt) |text| {
         try ui.awaitBindings();

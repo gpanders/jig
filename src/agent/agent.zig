@@ -20,7 +20,7 @@ const compaction = @import("../compaction.zig");
 const subagents = @import("../subagents.zig");
 const Notice = protocol.core.Notice;
 const Request = protocol.ui.Request;
-const UiSink = protocol.Sink(protocol.core.Message);
+const UiSink = protocol.Sink(protocol.core.Message, .blocking);
 
 const Message = provider.Message;
 const ToolCall = provider.ToolCall;
@@ -617,7 +617,7 @@ pub const Agent = struct {
     /// Where a UI sends its requests. Valid after `start`. Never blocks, so a
     /// UI can send from its event loop. Refuses a request when the inbox is
     /// full or the agent stopped.
-    pub fn sink(self: *Agent) protocol.Sink(Request) {
+    pub fn sink(self: *Agent) protocol.Sink(Request, .nonblocking) {
         return .{ .ctx = self, .sendFn = sendRequest };
     }
 

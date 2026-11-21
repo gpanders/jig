@@ -15,7 +15,7 @@ const compaction = @import("../compaction.zig");
 const wire = @import("../wire.zig");
 const Notice = protocol.core.Notice;
 const Request = protocol.ui.Request;
-const UiSink = protocol.Sink(protocol.core.Message);
+const UiSink = protocol.Sink(protocol.core.Message, .blocking);
 
 const Agent = @import("agent.zig").Agent;
 const Notes = @import("agent.zig").Notes;

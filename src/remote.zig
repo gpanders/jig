@@ -44,7 +44,7 @@ pub const CoreEnd = struct {
 
     /// Where the core sends its messages. A message is on its way to the UI
     /// when `send` returns.
-    pub fn sink(self: *CoreEnd) protocol.Sink(Message) {
+    pub fn sink(self: *CoreEnd) protocol.Sink(Message, .blocking) {
         return .{ .ctx = self, .sendFn = send };
     }
 
@@ -87,7 +87,11 @@ pub const CoreEnd = struct {
     /// Pauses reading after `restart` until refused or resumed via `readOn` so
     /// a replacement core reads subsequent UI input. A `restart` with buffered
     /// trailing input returns `busy`. Stops after an accepted `stop`.
-    pub fn serve(self: *CoreEnd, in: *Io.Reader, core: protocol.Sink(Request)) ServeError!void {
+    pub fn serve(
+        self: *CoreEnd,
+        in: *Io.Reader,
+        core: protocol.Sink(Request, .nonblocking),
+    ) ServeError!void {
         var line: Io.Writer.Allocating = .init(self.gpa);
         defer line.deinit();
         while (try nextLine(in, &line)) |text| {
@@ -151,7 +155,7 @@ pub const UiEnd = struct {
     /// Request sink for the UI. Once `send` returns true, the request is in
     /// flight and receives exactly one response. Rejects requests after `pump`
     /// exits. Call from one task at a time.
-    pub fn sink(self: *UiEnd) protocol.Sink(Request) {
+    pub fn sink(self: *UiEnd) protocol.Sink(Request, .blocking) {
         return .{ .ctx = self, .sendFn = send };
     }
 
@@ -176,7 +180,7 @@ pub const UiEnd = struct {
     /// Gives each message from `in` to `ui` until `in` ends or `ui` refuses
     /// a message. Stops with `Untrusted` at a line that is not a message,
     /// because the lines after it cannot be trusted either.
-    pub fn pump(self: *UiEnd, in: *Io.Reader, ui: protocol.Sink(Message)) ReadError!void {
+    pub fn pump(self: *UiEnd, in: *Io.Reader, ui: protocol.Sink(Message, .blocking)) ReadError!void {
         defer {
             self.lock.lockUncancelable(self.io);
             defer self.lock.unlock(self.io);
@@ -269,7 +273,7 @@ test "the core's end gives each request to the core in order, with itself as the
         \\{"id":2,"method":"interrupt"}
         \\
     );
-    try fixture.end.serve(&in, requests.sink());
+    try fixture.end.serve(&in, requests.nonblockingSink());
 
     requests.collect();
     const got = requests.events.items;
@@ -293,7 +297,7 @@ test "a line that is not a request is reported and the next line still arrives" 
         \\{"id":1,"method":"interrupt"}
         \\
     );
-    try fixture.end.serve(&in, requests.sink());
+    try fixture.end.serve(&in, requests.nonblockingSink());
 
     requests.collect();
     try testing.expectEqual(1, requests.events.items.len);
@@ -309,7 +313,7 @@ test "a last line that was cut is dropped" {
     defer requests.deinit();
 
     var in: Io.Reader = .fixed("{\"id\":1,\"method\":\"interrupt\"}\n{\"id\":2,\"method\":\"interrupt\"}");
-    try fixture.end.serve(&in, requests.sink());
+    try fixture.end.serve(&in, requests.nonblockingSink());
 
     requests.collect();
     try testing.expectEqual(1, requests.events.items.len);
@@ -443,7 +447,7 @@ fn refuseMessage(_: *anyopaque, _: Message) bool {
     return false;
 }
 
-const no_reply: protocol.Sink(Message) = .{ .ctx = undefined, .sendFn = refuseMessage };
+const no_reply: protocol.Sink(Message, .blocking) = .{ .ctx = undefined, .sendFn = refuseMessage };
 
 test "the UI's end stops when the UI refuses a message" {
     var out: Io.Writer.Allocating = .init(testing.allocator);
@@ -547,7 +551,7 @@ test "restart followed by trailing input answers busy and continues serving" {
         \\{"id":2,"method":"interrupt"}
         \\
     );
-    try fixture.end.serve(&in, requests.sink());
+    try fixture.end.serve(&in, requests.nonblockingSink());
 
     requests.collect();
     try testing.expectEqual(1, requests.events.items.len);
@@ -594,7 +598,7 @@ test "after a restart, the core's end reads nothing more until it reads on" {
     defer fixture.deinit();
     var requests: Requests = .{};
     defer requests.deinit();
-    var serving = try io.concurrent(CoreEnd.serve, .{ &fixture.end, &in.interface, requests.sink() });
+    var serving = try io.concurrent(CoreEnd.serve, .{ &fixture.end, &in.interface, requests.nonblockingSink() });
     defer _ = serving.cancel(io) catch {};
 
     try pipe.write.writeStreamingAll(io, "{\"id\":1,\"method\":\"restart\"}\n");
@@ -621,7 +625,7 @@ test "a restart whose answer cannot be written ends the wait of the core's end" 
     var requests: Requests = .{};
     defer requests.deinit();
     var in: Io.Reader = .fixed("{\"id\":1,\"method\":\"restart\"}\n");
-    var serving = try io.concurrent(CoreEnd.serve, .{ &end, &in, requests.sink() });
+    var serving = try io.concurrent(CoreEnd.serve, .{ &end, &in, requests.nonblockingSink() });
     defer _ = serving.cancel(io) catch {};
 
     try requests.waitForLen(1);

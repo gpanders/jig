@@ -280,7 +280,7 @@ pub const Tui = struct {
     /// The overlays that the core opened.
     overlays: Overlays,
     /// Where the TUI sends its requests. `attach` sets it.
-    core: protocol.Sink(protocol.ui.Request) = undefined,
+    core: protocol.Sink(protocol.ui.Request, .blocking) = undefined,
     attached: bool = false,
     /// Whether the core of the last `attach` answered it.
     core_answered: bool = false,
@@ -468,7 +468,7 @@ pub const Tui = struct {
 
     /// Where the core sends its messages. Blocks while the queue of unread
     /// events is full. Refuses messages after `run` returns.
-    pub fn sink(self: *Tui) protocol.Sink(protocol.core.Message) {
+    pub fn sink(self: *Tui) protocol.Sink(protocol.core.Message, .blocking) {
         return .{ .ctx = &self.loop.queue, .sendFn = sendCoreMessage };
     }
 
@@ -487,7 +487,7 @@ pub const Tui = struct {
     /// Where the owner of the core's process reports that the core is gone,
     /// with the last text that the core wrote about its problems. It must be
     /// the last that arrives from that core.
-    pub fn endSink(self: *Tui) protocol.Sink([]const u8) {
+    pub fn endSink(self: *Tui) protocol.Sink([]const u8, .blocking) {
         return .{ .ctx = &self.loop.queue, .sendFn = sendCoreEnded };
     }
 
@@ -507,7 +507,7 @@ pub const Tui = struct {
     /// has stopped the session and `sink` takes no more messages. After `core_ended`,
     /// call it again with a new core. After `restart`, close the TUI and re-exec
     /// to attach to the restarting core on the same connection.
-    pub fn run(self: *Tui, core: protocol.Sink(protocol.ui.Request)) !Outcome {
+    pub fn run(self: *Tui, core: protocol.Sink(protocol.ui.Request, .blocking)) !Outcome {
         // A core that waits for room in the queue could not stop otherwise.
         errdefer self.loop.queue.close(error.Closed);
         try self.attach(core);
@@ -849,7 +849,7 @@ pub const Tui = struct {
     }
 
     /// Asks `core` to send its messages to `sink()`.
-    pub fn attach(self: *Tui, core: protocol.Sink(protocol.ui.Request)) !void {
+    pub fn attach(self: *Tui, core: protocol.Sink(protocol.ui.Request, .blocking)) !void {
         self.core = core;
         self.core_answered = false;
         // A TUI that shows nothing yet, or what the core that ended showed,
@@ -1724,7 +1724,7 @@ const Sent = struct {
         self.requests.deinit(testing.allocator);
     }
 
-    fn sink(self: *Sent) protocol.Sink(protocol.ui.Request) {
+    fn sink(self: *Sent) protocol.Sink(protocol.ui.Request, .blocking) {
         return .{ .ctx = self, .sendFn = send };
     }
 
@@ -2099,7 +2099,7 @@ fn refuse(_: *anyopaque, _: protocol.ui.Request) bool {
     return false;
 }
 
-const refusing: protocol.Sink(protocol.ui.Request) = .{ .ctx = undefined, .sendFn = refuse };
+const refusing: protocol.Sink(protocol.ui.Request, .blocking) = .{ .ctx = undefined, .sendFn = refuse };
 
 test "a tick runs its widget and arms the timer the widget asks for" {
     var harness: Harness = undefined;
@@ -2130,7 +2130,7 @@ test "blocked core send fails on queue close and deinit frees events" {
     }
 }
 
-fn sendUntilRefused(sink: protocol.Sink(protocol.core.Message)) void {
+fn sendUntilRefused(sink: protocol.Sink(protocol.core.Message, .blocking)) void {
     while (true) {
         const text = dupe("x") catch return;
         if (!sink.send(.{ .text_delta = text })) {

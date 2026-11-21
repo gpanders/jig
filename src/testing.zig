@@ -192,7 +192,12 @@ pub fn EventLog(comptime T: type) type {
             self.incoming.deinit(std.testing.allocator);
         }
 
-        pub fn sink(self: *Self) protocol.Sink(T) {
+        pub fn sink(self: *Self) protocol.Sink(T, .blocking) {
+            return self.nonblockingSink().mayBlock();
+        }
+
+        /// The sink of the log, where a sink that never waits is taken.
+        pub fn nonblockingSink(self: *Self) protocol.Sink(T, .nonblocking) {
             return .{ .ctx = self, .sendFn = send };
         }
 

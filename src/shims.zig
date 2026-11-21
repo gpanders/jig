@@ -227,7 +227,7 @@ fn readLine(arena: Allocator, reader: *Io.Reader) error{ TooLarge, Disconnected,
 }
 
 /// The sink of a connection that is no UI.
-const nowhere: protocol.Sink(protocol.core.Message) = .{ .ctx = undefined, .sendFn = drop };
+const nowhere: protocol.Sink(protocol.core.Message, .blocking) = .{ .ctx = undefined, .sendFn = drop };
 
 fn drop(_: *anyopaque, _: protocol.core.Message) bool {
     return false;
