@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const context = @import("context.zig");
+const FileCache = @import("FileCache.zig");
 const skills = @import("skills.zig");
 const tools = @import("tools.zig");
 
@@ -27,11 +28,13 @@ pub const Source = struct {
     /// Empty leaves out the section `directory`.
     cwd: []const u8 = "",
     config_dir: ?[]const u8 = null,
-    /// The names of the context files, which each request reads again.
+    /// The names of the context files, which each request looks for again.
     context: []const []const u8 = &.{},
+    context_cache: *FileCache,
     /// The places of skills, highest priority first, which each request
-    /// reads again.
+    /// looks in again.
     skills: []const []const u8 = &.{},
+    skill_cache: *FileCache,
     /// The text of each section that does not change.
     agents: []const u8 = "",
     docs: []const u8 = "",
@@ -42,14 +45,21 @@ pub const Source = struct {
     pub fn sections(self: *const Source, arena: Allocator, base_text: []const u8, with_agents: bool) Allocator.Error![]const Section {
         var parts: std.ArrayList(Section) = .empty;
         if (with_agents) try add(arena, &parts, "agents", self.agents);
-        const files = try context.find(self.io, arena, self.config_dir, self.cwd, self.context);
+        const files = try context.find(
+            self.io,
+            arena,
+            self.context_cache,
+            self.config_dir,
+            self.cwd,
+            self.context,
+        );
         try add(arena, &parts, "context", try context.section(arena, files));
         if (self.cwd.len > 0) {
             try add(arena, &parts, "directory", try std.fmt.allocPrint(arena, "Working directory: {s}", .{self.cwd}));
         }
         try add(arena, &parts, "docs", self.docs);
         try add(arena, &parts, "sandbox", self.sandbox);
-        const found = try skills.find(self.io, arena, self.skills);
+        const found = try skills.find(self.io, arena, self.skill_cache, self.skills);
         try add(arena, &parts, "skills", try skills.section(arena, found.skills));
         return arena.dupe(Section, &.{.{ .name = "jig", .lines = try arena.dupe([]const u8, &.{base_text}), .sections = parts.items }});
     }
@@ -247,13 +257,19 @@ test "the section jig has the base, the agents only when asked, the context file
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const root = try arena.dupe(u8, buffer[0..try tmp.dir.realPath(testing.io, &buffer)]);
     const skill_dir = try std.fs.path.join(arena, &.{ root, "skills" });
+    var context_cache: FileCache = .{ .gpa = testing.allocator };
+    defer context_cache.deinit();
+    var skill_cache: FileCache = .{ .gpa = testing.allocator };
+    defer skill_cache.deinit();
 
     const source: Source = .{
         .io = testing.io,
         .cwd = root,
         // No directory above the test has a file of this name.
         .context = &.{"jig-test-notes.md"},
+        .context_cache = &context_cache,
         .skills = &.{skill_dir},
+        .skill_cache = &skill_cache,
         .agents = "The agents.",
         .docs = "The docs.",
         .sandbox = "A sandbox.",

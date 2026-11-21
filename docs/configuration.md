@@ -237,7 +237,7 @@ jig.providers["local-llm"].models.qwen.compaction = {
 
 ## Context files and system prompt
 
-For each filename in `jig.context` (default: `{ "AGENTS.md" }`), Jig checks the configuration directory and every directory from `/` down to the working directory. Matching files are added to the system prompt. Jig reads them again for each request, so a change applies from the next request. Files larger than 256 KiB are truncated.
+For each filename in `jig.context` (default: `{ "AGENTS.md" }`), Jig checks the configuration directory and every directory from `/` down to the working directory. Matching files are added to the system prompt. Jig checks them again for each request, so a change applies from the next request. Files larger than 256 KiB are truncated.
 
 `jig.prompt` holds sections of the system prompt by name, in the form of `event.prompt` of a [`before_request` hook](tools-and-hooks.md#before_request). Jig adds them to each request, so a change applies from the next request. A section named `jig` is an error, because `jig` holds the sections of Jig, such as one that points the model to the installed documentation.
 
@@ -266,7 +266,7 @@ table.insert(jig.agents, 1, "~/work/agents")
 
 ### Skills
 
-Place each skill in its own directory with a `SKILL.md` file (maximum 256 KiB):
+Place each skill in its own directory with a `SKILL.md` file:
 
 ```markdown
 ---

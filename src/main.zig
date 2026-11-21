@@ -20,6 +20,7 @@ const sessions = @import("session.zig");
 const sandbox = @import("sandbox.zig");
 const context = @import("context.zig");
 const skills = @import("skills.zig");
+const FileCache = @import("FileCache.zig");
 const subagents = @import("subagents.zig");
 const system_prompt = @import("prompt.zig");
 const docs = @import("docs.zig");
@@ -701,18 +702,24 @@ pub fn main(init: std.process.Init) !void {
     }, &notices, &shim_set);
     defer if (limits) |found| if (found.watch) |watch| watch.stop();
     const skill_dirs = try skills.expand(arena, init.environ_map, cwd, settings.skills);
-    const found_skills = try skills.find(io, arena, skill_dirs);
+    var skill_cache: FileCache = .{ .gpa = gpa };
+    defer skill_cache.deinit();
+    const found_skills = try skills.find(io, arena, &skill_cache, skill_dirs);
     for (found_skills.notices) |text| try notices.append(arena, .{ .kind = .err, .text = text });
 
     const found_agents = try subagents.find(io, arena, try skills.expand(arena, init.environ_map, cwd, settings.agents));
     for (found_agents.notices) |text| try notices.append(arena, .{ .kind = .err, .text = text });
 
+    var context_cache: FileCache = .{ .gpa = gpa };
+    defer context_cache.deinit();
     const prompt_source: system_prompt.Source = .{
         .io = io,
         .cwd = cwd,
         .config_dir = config_dir,
         .context = settings.context,
+        .context_cache = &context_cache,
         .skills = skill_dirs,
+        .skill_cache = &skill_cache,
         .agents = try subagents.section(arena, found_agents.definitions),
         .docs = if (docs_dir) |path| try docs.section(arena, path) else "",
         .sandbox = if (limits) |found| try found.policy.describe(arena) else "",
@@ -1455,6 +1462,7 @@ test {
     _ = @import("docs.zig");
     _ = @import("shims.zig");
     _ = @import("context.zig");
+    _ = @import("FileCache.zig");
     _ = @import("skills.zig");
     _ = @import("subagents.zig");
     _ = @import("tui/view/markdown.zig");

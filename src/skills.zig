@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const config = @import("config.zig");
+const FileCache = @import("FileCache.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -64,8 +65,14 @@ pub fn expand(arena: Allocator, env: *const std.process.Environ.Map, cwd: []cons
 
 /// The skills in `dirs`, highest priority first. Of two skills with one
 /// name, the one in the earlier directory is kept, and a notice says so
-/// unless both are one file.
-pub fn find(io: Io, arena: Allocator, dirs: []const []const u8) Allocator.Error!Found {
+/// unless both are one file. `cache` keeps the front matter of each skill,
+/// so that a file is read again only when it changed.
+pub fn find(
+    io: Io,
+    arena: Allocator,
+    cache: *FileCache,
+    dirs: []const []const u8,
+) Allocator.Error!Found {
     var skills: std.ArrayList(Skill) = .empty;
     var also: std.ArrayList(std.ArrayList([]const u8)) = .empty;
     for (dirs) |dir_path| {
@@ -80,11 +87,8 @@ pub fn find(io: Io, arena: Allocator, dirs: []const []const u8) Allocator.Error!
         std.sort.heap([]const u8, entries.items, {}, lessThan);
         for (entries.items) |entry| {
             const path = try std.fs.path.join(arena, &.{ dir_path, entry, "SKILL.md" });
-            const text = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(256 * 1024)) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => continue,
-            };
-            const front = frontMatter(Front, text);
+            const file = try cache.get(io, arena, path, readFront) orelse continue;
+            const front = frontMatter(Front, file.bytes);
             const skill: Skill = .{ .name = front.name orelse entry, .description = front.description orelse "", .path = path };
             const known = for (skills.items, 0..) |other, index| {
                 if (std.mem.eql(u8, other.name, skill.name)) break index;
@@ -106,6 +110,19 @@ pub fn find(io: Io, arena: Allocator, dirs: []const []const u8) Allocator.Error!
     }
     std.sort.heap(Skill, skills.items, {}, byName);
     return .{ .skills = skills.items, .notices = notices.items };
+}
+
+/// The start of `file` up to the end of its front matter.
+fn readFront(io: Io, arena: Allocator, file: Io.File, _: Io.File.Stat) Allocator.Error!?[]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    while (text.items.len < 256 * 1024) {
+        try text.ensureUnusedCapacity(arena, 4096);
+        const room = text.unusedCapacitySlice();
+        const length = file.readPositionalAll(io, room, text.items.len) catch return null;
+        text.items.len += length;
+        if (length < room.len or frontEnd(text.items) != null) break;
+    }
+    return text.items[0 .. frontEnd(text.items) orelse text.items.len];
 }
 
 /// Whether the paths `a` and `b` name the same file.
@@ -179,13 +196,21 @@ fn fieldOf(comptime Fields: type, front: *Fields, key: []const u8) ?*?[]const u8
 
 /// The text after the front matter, or all of it without one.
 pub fn body(text: []const u8) []const u8 {
+    return text[frontEnd(text) orelse text.len ..];
+}
+
+/// Where the text after the front matter starts: 0 without front matter,
+/// and null when the front matter does not end.
+fn frontEnd(text: []const u8) ?usize {
     var lines = std.mem.splitScalar(u8, text, '\n');
-    const first = lines.next() orelse return text;
-    if (!std.mem.eql(u8, std.mem.trimEnd(u8, first, " \r"), "---")) return text;
+    const first = lines.next() orelse return 0;
+    if (!std.mem.eql(u8, std.mem.trimEnd(u8, first, " \r"), "---")) return 0;
     while (lines.next()) |line| {
-        if (std.mem.eql(u8, std.mem.trimEnd(u8, line, " \r"), "---")) return text[lines.index orelse text.len ..];
+        if (std.mem.eql(u8, std.mem.trimEnd(u8, line, " \r"), "---")) {
+            return lines.index orelse text.len;
+        }
     }
-    return "";
+    return null;
 }
 
 fn unquote(value: []const u8) []const u8 {
@@ -250,7 +275,10 @@ test "a skill in a place of higher priority wins over one of the same name, with
     const global = try std.fs.path.join(arena, &.{ root, "global" });
 
     const again = try std.fs.path.join(arena, &.{ root, "project", "..", "project" });
-    const found = try find(io, arena, &.{ project, try std.fs.path.join(arena, &.{ root, "missing" }), global, project, again });
+    var cache: FileCache = .{ .gpa = testing.allocator };
+    defer cache.deinit();
+    const missing = try std.fs.path.join(arena, &.{ root, "missing" });
+    const found = try find(io, arena, &cache, &.{ project, missing, global, project, again });
     try testing.expectEqual(2, found.skills.len);
     try testing.expectEqualStrings("pdf", found.skills[0].name);
     try testing.expectEqualStrings("PDF files.", found.skills[0].description);
@@ -258,6 +286,33 @@ test "a skill in a place of higher priority wins over one of the same name, with
     try testing.expectEqualStrings("The project's own.", found.skills[1].description);
     try testing.expectEqual(1, found.notices.len);
     try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "the skill zig is in more than one place; using {s}/zig/SKILL.md, not {s}/zig/SKILL.md", .{ project, global }), found.notices[0]);
+}
+
+test "a skill with a long body is listed" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    const long = try arena.alloc(u8, 300 * 1024);
+    @memset(long, 'x');
+    try tmp.dir.createDirPath(io, "pdf");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "pdf/SKILL.md",
+        .data = try std.mem.concat(arena, u8, &.{
+            "---\nname: pdf\ndescription: PDF files.\n---\n",
+            long,
+        }),
+    });
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buffer[0..try tmp.dir.realPath(io, &buffer)];
+
+    var cache: FileCache = .{ .gpa = testing.allocator };
+    defer cache.deinit();
+    const found = try find(io, arena, &cache, &.{root});
+    try testing.expectEqual(1, found.skills.len);
+    try testing.expectEqualStrings("PDF files.", found.skills[0].description);
 }
 
 test "the default places of skills follow the priority, and a place from Lua starts at home or at the working directory" {

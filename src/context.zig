@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const content = @import("ui/content.zig");
+const FileCache = @import("FileCache.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -25,8 +26,16 @@ pub const File = struct {
 /// The context files of a session in `cwd`: those in `config_dir` first,
 /// then those of each directory from the root down to `cwd`. In each
 /// directory the files keep the order of `names`. A file is in the list once.
-/// Bytes that are not UTF-8 become U+FFFD.
-pub fn find(io: Io, arena: Allocator, config_dir: ?[]const u8, cwd: []const u8, names: []const []const u8) Allocator.Error![]const File {
+/// Bytes that are not UTF-8 become U+FFFD. `cache` keeps the files, so that
+/// a file is read again only when it changed.
+pub fn find(
+    io: Io,
+    arena: Allocator,
+    cache: *FileCache,
+    config_dir: ?[]const u8,
+    cwd: []const u8,
+    names: []const []const u8,
+) Allocator.Error![]const File {
     var files: std.ArrayList(File) = .empty;
     var dirs: std.ArrayList([]const u8) = .empty;
     if (config_dir) |dir| try dirs.append(arena, dir);
@@ -45,26 +54,26 @@ pub fn find(io: Io, arena: Allocator, config_dir: ?[]const u8, cwd: []const u8, 
     var seen: std.ArrayList([]const u8) = .empty;
     for (dirs.items) |dir| for (names) |name| {
         const path = try std.fs.path.join(arena, &.{ dir, name });
-        const resolved = Io.Dir.cwd().realPathFileAlloc(io, path, arena) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => continue,
-        };
+        const entry = try cache.get(io, arena, path, read) orelse continue;
         const known = for (seen.items) |other| {
-            if (std.mem.eql(u8, other, resolved)) break true;
+            if (std.mem.eql(u8, other, entry.real)) break true;
         } else false;
         if (known) continue;
-        try seen.append(arena, resolved);
-        const file = Io.Dir.cwd().openFile(io, path, .{}) catch continue;
-        defer file.close(io);
-        const stat = file.stat(io) catch continue;
-        if (stat.kind != .file) continue;
-        const buffer = try arena.alloc(u8, @min(stat.size, max_bytes + 1));
-        var length = file.readPositionalAll(io, buffer, 0) catch continue;
-        const cut = length > max_bytes;
-        if (cut) length = content.cut(buffer[0..length], max_bytes);
-        try files.append(arena, .{ .path = try utf8(arena, path), .text = try utf8(arena, buffer[0..length]), .cut = cut });
+        try seen.append(arena, entry.real);
+        try files.append(arena, .{
+            .path = try utf8(arena, path),
+            .text = entry.bytes,
+            .cut = entry.stat.size > max_bytes,
+        });
     };
     return files.items;
+}
+
+fn read(io: Io, arena: Allocator, file: Io.File, stat: Io.File.Stat) Allocator.Error!?[]const u8 {
+    const buffer = try arena.alloc(u8, @min(stat.size, max_bytes + 1));
+    var length = file.readPositionalAll(io, buffer, 0) catch return null;
+    if (length > max_bytes) length = content.cut(buffer[0..length], max_bytes);
+    return try utf8(arena, buffer[0..length]);
 }
 
 fn utf8(arena: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
@@ -86,20 +95,24 @@ pub fn section(arena: Allocator, files: []const File) Allocator.Error![]const u8
 }
 
 const testing = std.testing;
+const context = @This();
 
 const Tree = struct {
     tmp: testing.TmpDir,
     arena_state: std.heap.ArenaAllocator,
     root: []const u8,
+    cache: FileCache,
 
     fn init(self: *Tree) !void {
         self.tmp = testing.tmpDir(.{});
         self.arena_state = .init(testing.allocator);
+        self.cache = .{ .gpa = testing.allocator };
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
         self.root = try self.arena_state.allocator().dupe(u8, buffer[0..try self.tmp.dir.realPath(testing.io, &buffer)]);
     }
 
     fn deinit(self: *Tree) void {
+        self.cache.deinit();
         self.tmp.cleanup();
         self.arena_state.deinit();
     }
@@ -112,13 +125,17 @@ const Tree = struct {
     fn path(self: *Tree, sub: []const u8) ![]const u8 {
         return std.fs.path.join(self.arena_state.allocator(), &.{ self.root, sub });
     }
+
+    fn find(self: *Tree, config: []const u8, cwd: []const u8, names: []const []const u8) ![]const File {
+        const arena = self.arena_state.allocator();
+        return context.find(testing.io, arena, &self.cache, try self.path(config), try self.path(cwd), names);
+    }
 };
 
 test "the context files come from the config directory, then from the root down to the working directory, in the order of the names" {
     var tree: Tree = undefined;
     try tree.init();
     defer tree.deinit();
-    const arena = tree.arena_state.allocator();
     try tree.write("config/AGENTS.md", "global");
     try tree.write("a/AGENTS.md", "a");
     try tree.write("a/b/AGENTS.user.md", "b user");
@@ -126,7 +143,7 @@ test "the context files come from the config directory, then from the root down 
     try tree.write("a/b/c/other.md", "not a name");
     try tree.tmp.dir.createDirPath(testing.io, "a/b/c");
 
-    const files = try find(testing.io, arena, try tree.path("config"), try tree.path("a/b/c"), &.{ "AGENTS.md", "AGENTS.user.md" });
+    const files = try tree.find("config", "a/b/c", &.{ "AGENTS.md", "AGENTS.user.md" });
     try testing.expectEqualStrings("global", files[0].text);
     try testing.expectEqualStrings(try tree.path("config/AGENTS.md"), files[0].path);
     // Directories above the test's own, such as this repository, may have files too.
@@ -147,7 +164,7 @@ test "a file is read once when the working directory is below the config directo
     @memset(large, 'x');
     try tree.write("config/sub/AGENTS.md", large);
 
-    const files = try find(testing.io, arena, try tree.path("config"), try tree.path("config/sub"), &.{"AGENTS.md"});
+    const files = try tree.find("config", "config/sub", &.{"AGENTS.md"});
     var globals: usize = 0;
     for (files) |file| globals += @intFromBool(std.mem.eql(u8, file.text, "global"));
     try testing.expectEqual(1, globals);
@@ -167,7 +184,7 @@ test "a context file is UTF-8 text, also when it holds other bytes or is cut ins
     @memcpy(large[max_bytes - 1 ..][0..3], "\u{20AC}");
     try tree.write("config/sub/AGENTS.md", large);
 
-    const files = try find(testing.io, arena, try tree.path("config"), try tree.path("config/sub"), &.{"AGENTS.md"});
+    const files = try tree.find("config", "config/sub", &.{"AGENTS.md"});
     try testing.expectEqualStrings("a\u{FFFD}b", files[0].text);
     const cut = files[files.len - 1];
     try testing.expect(cut.cut);
@@ -177,7 +194,7 @@ test "a context file is UTF-8 text, also when it holds other bytes or is cut ins
     large[max_bytes - 1] = 'x';
     large[max_bytes] = 0x80;
     try tree.write("config/sub/AGENTS.md", large);
-    const stray = try find(testing.io, arena, try tree.path("config"), try tree.path("config/sub"), &.{"AGENTS.md"});
+    const stray = try tree.find("config", "config/sub", &.{"AGENTS.md"});
     try testing.expectEqual(max_bytes, stray[stray.len - 1].text.len);
 }
 
