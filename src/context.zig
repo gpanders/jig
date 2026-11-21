@@ -19,7 +19,7 @@ pub const max_bytes = 256 * 1024;
 pub const File = struct {
     path: []const u8,
     text: []const u8,
-    /// The file was longer than `max_bytes`, and `text` is its start.
+    /// True if the file exceeded `max_bytes` and `text` holds only its prefix.
     cut: bool = false,
 };
 

@@ -165,7 +165,7 @@ pub const Heights = struct {
         return sum;
     }
 
-    /// The text that an item shows, and whether it is open.
+    /// Item display text and expanded/collapsed state.
     fn shown(item: transcripts.Transcript.Item) struct { []const u8, bool } {
         return switch (item) {
             .user => |text| .{ text, true },
@@ -177,8 +177,8 @@ pub const Heights = struct {
         };
     }
 
-    /// One row apart from the item above, then the item's lines, as if
-    /// each wraps at `width`, and at most `limit` lines of an open call.
+    /// Estimates item height at `width` (including top separator row), capping
+    /// open tool calls at `limit` rows.
     fn estimate(item: transcripts.Transcript.Item, width: u16, limit: u16) u32 {
         const text, const open = shown(item);
         const lines: u32 = @intCast(std.mem.count(u8, text, "\n") + 1 + text.len / @max(width, 1));

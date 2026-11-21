@@ -1,6 +1,6 @@
-//! Credentials of providers, kept apart from the config of providers. Lua
-//! says where a credential comes from; the secret itself is in the
-//! credential file, in a variable, or what a command prints.
+//! Provider credentials, kept separate from provider config. Lua specifies the
+//! source; the secret itself comes from the credential file, an environment
+//! variable or command stdout.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -88,7 +88,8 @@ const private_dir: Permissions = if (@hasDecl(Permissions, "fromMode")) .fromMod
 pub const Options = struct {
     sources: []const Source = &default_sources,
     store: Store = .{},
-    /// For variables, and for commands, which run outside the sandbox.
+    /// Environment map used for variables and auth commands (which run outside
+    /// the sandbox).
     env: *const Environ.Map,
     /// The most that a command may take.
     timeout: Io.Duration = .fromSeconds(30),

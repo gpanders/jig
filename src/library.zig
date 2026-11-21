@@ -526,7 +526,7 @@ fn fsTempdir(state_or_null: ?State) callconv(.c) c_int {
     return failWith(state, base, "could not create a unique directory name");
 }
 
-/// The command of `run` as an argv, and the text that its errors start with.
+/// Parsed command argv for `run` and the command label used in error prefixes.
 fn commandOf(state: State, arena: std.mem.Allocator) struct { []const []const u8, []const u8 } {
     if (c.lua_type(state, 1) == c.LUA_TSTRING) {
         const script = arena.dupe(u8, checkString(state, 1)) catch outOfMemory(state);

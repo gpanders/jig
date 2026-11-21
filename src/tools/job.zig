@@ -76,7 +76,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !bash.O
     };
 }
 
-/// What the call does, and to which job.
+/// Action performed on the target background job.
 pub fn renderCall(arena: std.mem.Allocator, _: tools.RenderContext, args: Args) std.mem.Allocator.Error!tools.RenderedCall {
     const verb = if (args.action.value == .output) "output of job" else "stop job";
     return .{ .summary = try tools.content.text(arena, try std.fmt.allocPrint(arena, "{s} {d}", .{ verb, args.id.value })) };

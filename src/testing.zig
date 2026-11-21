@@ -1,5 +1,5 @@
-//! Test helpers: a scripted provider that keeps every request, an event log
-//! that waits for events, and a watchdog for queues.
+//! Test helpers: scripted provider recording requests, blocking event log and
+//! queue watchdog.
 
 const std = @import("std");
 
@@ -161,8 +161,8 @@ pub fn isWidgetless(message: protocol.core.Message) bool {
     return message == .bindings or message == .actions;
 }
 
-/// True for what the core tells a UI about the state of the UI: the
-/// widgets, the activity, the bindings and the actions that can run now.
+/// Returns true for UI state notifications (widgets, activity, bindings and
+/// active actions).
 pub fn isState(message: protocol.core.Message) bool {
     return switch (message) {
         .widget, .bindings, .actions, .activity => true,

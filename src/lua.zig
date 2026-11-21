@@ -1,5 +1,4 @@
-//! A Lua VM with a memory limit, and the conversion between Lua values and
-//! JSON. Only the calls that jig uses are here.
+//! Memory-bounded Lua VM wrapper and Lua/JSON conversion helpers.
 
 const std = @import("std");
 const Abort = @import("abort.zig").Abort;
@@ -162,10 +161,9 @@ pub const Vm = struct {
         return @ptrCast(@alignCast(ud.?));
     }
 
-    /// Runs `body` so that a Lua error in it does not end the program. A
-    /// Lua error skips the `defer` statements of `body`, so `body` must keep
-    /// what it allocates in an arena. The stack is as before when `body`
-    /// returned, and has the error message on top when it did not.
+    /// Runs `body` under `lua_pcall` so Lua errors do not abort the process.
+    /// Because a Lua error skips `defer` in `body`, allocate through an arena.
+    /// Restores the stack on success or pushes the error message on failure.
     pub fn protect(self: *Vm, comptime T: type, comptime body: fn (vm: *Vm, arg: *T) void, arg: *T) Error!void {
         const Trampoline = struct {
             fn run(state: ?State) callconv(.c) c_int {
@@ -181,8 +179,8 @@ pub const Vm = struct {
         try self.call(1, 0);
     }
 
-    /// Calls the function below its `args` arguments, like `lua_pcall`, and
-    /// adds a traceback to the message of an error.
+    /// Calls the function below `args` arguments via `lua_pcall`, attaching a
+    /// traceback on error.
     pub fn call(self: *Vm, args: c_int, results: c_int) Error!void {
         const span = trace.begin("lua.call");
         defer span.end();
@@ -212,15 +210,15 @@ pub const Vm = struct {
         try self.call(0, 0);
     }
 
-    /// The message of the last error, without its traceback, and takes it
-    /// off the stack. Valid until the next call into the VM.
+    /// Pops and returns the last error message without its traceback. Valid
+    /// until the next VM call.
     pub fn takeMessage(self: *Vm) []const u8 {
         const full = self.takeError();
         return std.mem.sliceTo(full, '\n');
     }
 
-    /// The message of the last error with its traceback, and takes it off
-    /// the stack. Valid until the next call into the VM.
+    /// Pops and returns the last error message with its traceback. Valid until
+    /// the next VM call.
     pub fn takeError(self: *Vm) []const u8 {
         const text = string(self.state, -1) orelse "error";
         // A string that left the stack lives until the next collection, and no Lua code runs before the caller copies it.
@@ -274,9 +272,8 @@ pub fn pushNull(state: State) void {
     c.lua_pushlightuserdata(state, null);
 }
 
-/// Pushes `value` as a Lua value. An array is marked as one. A null in an
-/// object is a missing field, and a null in an array is `jig.json.null`.
-/// Raises a Lua error when memory runs out.
+/// Pushes JSON `value` onto the Lua stack, marking arrays. Null fields in
+/// objects are omitted; null array elements push `jig.json.null`. Raises on OOM.
 pub fn pushJson(state: State, value: std.json.Value) void {
     c.luaL_checkstack(state, 4, "the JSON value is nested too deep");
     switch (value) {
@@ -325,9 +322,9 @@ pub const Encoder = struct {
         return .{ .json = .{ .writer = writer } };
     }
 
-    /// Writes the value at `index`. A table with a first element or with
-    /// the array mark is an array, and any other table is an object, so an
-    /// empty table is `{}`.
+    /// Encodes the Lua value at `index`. Tables with key `[1]` or the array
+    /// marker encode as arrays; all other tables (including empty ones) encode
+    /// as JSON objects.
     pub fn write(self: *Encoder, state: State, index: c_int) EncodeError!void {
         return self.value(state, c.lua_absindex(state, index), 0);
     }
@@ -410,8 +407,8 @@ pub const Encoder = struct {
     }
 };
 
-/// The value at `index` as JSON text in `arena`. With `error.Unsupported`,
-/// `problem` says what the value holds that JSON cannot.
+/// Encodes the Lua value at `index` to JSON in `arena`. On `error.Unsupported`,
+/// writes the offending type or reason to `problem`.
 pub fn toJson(arena: Allocator, state: State, index: c_int, problem: *[]const u8) error{ OutOfMemory, Unsupported }![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     var encoder: Encoder = .init(&out.writer);

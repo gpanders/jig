@@ -27,7 +27,7 @@ Supported `attrs` fields:
 | `role` | `"normal"`, `"muted"`, `"accent"`, `"added"`, `"removed"`, `"warning"`, `"error"`, or `"hint"`. The UI chooses colors for each role. |
 | `bold` | `boolean` |
 | `italic` | `boolean` |
-| `gutter` | `boolean`. Marks non-content text at the start of a line (such as a line number). Wrapped lines align after it, and mouse selection omits it. |
+| `gutter` | `boolean`. Marks non-content text at the start of a line (such as a line number). Wrapped lines align after it. Mouse selection omits it. |
 | `spinner` | `number` (`0.05` to `60`). Animates each line of the span text as a frame at this interval in seconds. Prefer `jig.ui.spinner()`. |
 
 ## Options
@@ -131,7 +131,7 @@ end)
 
 Pressing `esc` or `ctrl+c` cancels a dialog. With no attached UI, dialogs cancel immediately.
 
-A `tool_call` hook may return a dialog handle. The tool call waits for the response, and the callback's return value becomes the hook's result. A cancelled dialog blocks the call. See [Hooks](tools-and-hooks.md#hooks).
+A `tool_call` hook may return a dialog handle. The tool call waits for the response. The callback's return value becomes the hook's result. A cancelled dialog blocks the call. See [Hooks](tools-and-hooks.md#hooks).
 
 ## Custom overlays
 

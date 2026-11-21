@@ -85,11 +85,11 @@ pub const Host = struct {
     io: Io,
     vm: *lua.Vm,
     builder: ?*registry.Registry.Builder,
-    /// Holds what the registrations need for as long as the host lives.
+    /// Arena backing registered tools, hooks and callbacks for the host lifetime.
     kept: std.heap.ArenaAllocator,
     /// The `parse` functions of catalogs that the last `readSettings` read.
     parse_refs: std.ArrayList(c_int) = .empty,
-    /// Holds what one entry into the VM needs.
+    /// Scratch arena reset after each VM entry.
     scratch: std.heap.ArenaAllocator,
     /// What Lua code and failed loads told the user before `sink` was set.
     notices: std.ArrayList(Notice) = .empty,
@@ -142,7 +142,7 @@ pub const Host = struct {
     const Running = struct {
         ctx: tools.Context,
         arena: Allocator,
-        /// What the last call of `ctx.tools` returned.
+        /// Result returned by the last `ctx.tools` call.
         last: ?tools.Result = null,
     };
 
@@ -212,13 +212,13 @@ pub const Host = struct {
         /// Names the hook in a notice.
         hook: []const u8,
         done: bool = false,
-        /// What the hook answers. The gpa owns it.
+        /// Hook result value (owned by `gpa`).
         reason: ?[]const u8 = null,
         /// Why the call is blocked when the dialog gave no reason.
         refused: ?[]const u8 = null,
     };
 
-    /// What the session used so far.
+    /// Cumulative session usage exposed to `jig.usage`.
     pub const Reporter = struct {
         ctx: *anyopaque,
         /// Sets the usage, the cost and the context of `status`.
@@ -644,7 +644,7 @@ pub const Host = struct {
         };
     }
 
-    /// The sandbox at `index`: its rules, and the commands with their own.
+    /// Parses the sandbox table at stack `index` (base rules plus per-command rules).
     fn readSandbox(state: State, arena: Allocator, index: c_int) sandbox.Spec {
         if (c.lua_type(state, index) != c.LUA_TTABLE) lua.raise(state, "jig.sandbox must be a table", .{});
         // The rules without `commands`, which is a table by name.
@@ -1042,8 +1042,8 @@ pub const Host = struct {
         }
     };
 
-    /// Runs the Lua file at `path`. No file is not an error. A file that
-    /// fails gives a notice, and what it registered before it failed stays.
+    /// Loads and runs the Lua file at `path`. Missing files are ignored. Errors
+    /// emit a notice while preserving earlier registrations.
     pub fn loadFile(self: *Host, path: []const u8) error{OutOfMemory}!void {
         const span = trace.begin("lua.load");
         defer span.end();
@@ -1119,7 +1119,7 @@ pub const Host = struct {
         c.lua_settop(self.vm.state, 0);
     }
 
-    /// Hears what the user did in the overlays of Lua code.
+    /// Dispatches user events for Lua-created overlays.
     pub fn overlayHandler(self: *Host) overlays.Handler {
         return .{ .ctx = self, .deliver = deliverEvent };
     }
@@ -1178,9 +1178,8 @@ pub const Host = struct {
 
     const no_answer = "the dialog ended without an answer";
 
-    /// Waits outside the VM for the answer of the overlay `id`, which a hook
-    /// returned, and returns it in `arena`. An abort ends the wait and
-    /// closes the overlay.
+    /// Blocks outside the VM until overlay `id` produces a hook answer (returned
+    /// in `arena`). Aborting ends the wait and closes the overlay.
     fn awaitOverlay(self: *Host, arena: Allocator, id: u32) ?[]const u8 {
         while (true) {
             {
@@ -1300,9 +1299,8 @@ fn outOfMemory(state: State) noreturn {
     lua.raise(state, "out of memory", .{});
 }
 
-/// The string in the field `key` of the table at `index`, copied to
-/// `arena`. Raises a Lua error for another type, and for nil when the field
-/// is required.
+/// Reads string field `key` from the table at `index` into `arena`. Raises a
+/// Lua error on type mismatch or when a required field is nil.
 fn stringField(state: State, arena: Allocator, index: c_int, comptime who: []const u8, comptime key: [:0]const u8, required: bool) ?[]const u8 {
     const kind = c.lua_getfield(state, index, key);
     defer c.lua_settop(state, -2);

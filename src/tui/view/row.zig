@@ -35,11 +35,10 @@ const Piece = struct {
     width: u16,
 };
 
-/// Draws `segments` over `width` cells: one at the left edge, two at both
-/// edges, and more with equal room between them. An empty segment keeps its
-/// place. Segments that do not fit are left out, the last one first, and a
-/// first one that is still too wide is cut. A segment shows its first line
-/// only.
+/// Lays out `segments` across `width` cells: 1 segment left-aligned, 2 at the
+/// edges, 3+ evenly spaced. Empty segments reserve their slot. Overflowing
+/// segments drop from the right; an overflowing first segment truncates. Shows
+/// only each segment's first line.
 pub fn row(ctx: vxfw.DrawContext, owner: vxfw.Widget, theme: *const Theme, full: u16, segments: []const Block, frame: Frame) std.mem.Allocator.Error!vxfw.Surface {
     const arena = ctx.arena;
     const pad = @min(frame.pad, full / 2);

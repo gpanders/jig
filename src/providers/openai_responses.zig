@@ -58,9 +58,8 @@ pub fn writeBody(scratch: Allocator, writer: *std.Io.Writer, request: provider.R
     return writeChainedBody(scratch, writer, request, &chain);
 }
 
-/// Writes the JSON body of a streaming Responses request. A stored request
-/// continues the most recent stored reply whose input and reply are those
-/// of `request`, and sends only the messages after it.
+/// Writes the JSON body of a streaming Responses request. Stored requests
+/// continue the latest matching stored reply by sending only newer messages.
 pub fn writeChainedBody(scratch: Allocator, writer: *std.Io.Writer, request: provider.Request, chain: *Chain) Error!void {
     const store = request.model.responses.store orelse false;
     const start = if (store) try chaining.find(scratch, request, chain, "response", "", writeItems) else 0;
@@ -158,18 +157,16 @@ fn writeItems(scratch: Allocator, json: *std.json.Stringify, message: provider.M
 /// Joins the text of the message items of one reply.
 const separator = "\n\n";
 
-/// One item of the state of a reply. The state is an array that holds, in
-/// the order of the reply, the items to send back unchanged, such as
-/// reasoning, a `{"type":"message","phase":...,"ranges":[start,length,...],"sha256":...}`
-/// per message, with the ranges of the reply text that the message holds, a `{"type":"function_call","call_id":...}` per call, and
-/// last, for a reply that the server stored, a link of type `response`.
-/// See `chaining.Link`.
+/// One entry in a reply's serialized state array: opaque reasoning items,
+/// `{"type":"message","phase":...,"ranges":[start,length,...],"sha256":...}`
+/// message entries, `{"type":"function_call","call_id":...}` call entries, or a
+/// trailing `response` continuation link (see `chaining.Link`).
 const StateItem = union(enum) {
     /// The JSON of an item to send back unchanged.
     raw: []const u8,
     /// The ID of a call.
     call: []const u8,
-    /// The phase of a message, and the size and hash of its text.
+    /// Message phase along with text length and hash.
     message: Message,
     /// The link to the stored reply.
     stored,
@@ -186,7 +183,7 @@ const StateItem = union(enum) {
     };
 };
 
-/// Reads the items of a state in order, and stops at one it cannot read.
+/// Iterates serialized state items in order, stopping on any malformed item.
 const StateItems = struct {
     json: []const u8,
     started: bool = false,
@@ -679,9 +676,8 @@ pub const Parser = struct {
         out.textDelta(text);
     }
 
-    /// Keeps the stored reply `id` for a later request to continue, when the
-    /// server confirms that it stored the reply and that it continued from
-    /// what the request named.
+    /// Records stored reply `id` for future continuation when the server
+    /// confirms storage and matching `previous_response_id`.
     fn keepStored(self: *Parser, id: []const u8, stored: ?bool, previous: std.json.Value) Allocator.Error!void {
         const chain = self.chain orelse return;
         if (!chain.store or stored != true or id.len == 0) return;
@@ -709,7 +705,7 @@ pub const Parser = struct {
         return null;
     }
 
-    /// Records the call `item` at `output_index`, replacing what is known of it.
+    /// Records call `item` at `output_index`, replacing any streamed version.
     fn setCall(self: *Parser, output_index: usize, item: Item) Allocator.Error!void {
         const found = self.callAt(output_index) orelse found: {
             try self.calls.append(self.gpa, .{ .output_index = output_index });

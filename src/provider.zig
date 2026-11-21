@@ -25,8 +25,8 @@ pub const ToolCall = struct {
 
 pub const Assistant = struct {
     text: []const u8,
-    /// What the model reasoned before this reply. Some models need it back
-    /// while they continue the same turn.
+    /// Reasoning trace emitted before this reply, sent back on multi-step turns
+    /// for models that require it.
     thinking: []const u8 = "",
     tool_calls: []const ToolCall,
     state: ?State = null,
@@ -59,7 +59,7 @@ pub const ToolResult = struct {
     images: []const tools.Image = &.{},
 };
 
-/// What a model that cannot see images reads in place of them.
+/// Placeholder text sent to models that do not support images.
 pub const image_left_out = "[image left out: the model cannot see images]";
 
 /// The text of `result` for a model that does not get its images.
@@ -191,18 +191,17 @@ pub const Finish = enum {
     other,
 };
 
-/// Receives a reply while it streams. The slices are valid only during the
-/// call, so a receiver that keeps one must copy it. The callbacks can run on
-/// another thread than the one that called `Provider.stream`, but never two at
-/// once, and none runs after `Provider.stream` returns.
+/// Receives streaming reply events. Slices are valid only for the duration of
+/// the callback (callers must copy retained data). Callbacks may run on a
+/// worker thread but never concurrently or after `Provider.stream` returns.
 pub const StreamSink = struct {
     ctx: *anyopaque,
     text_delta: *const fn (ctx: *anyopaque, delta: []const u8) void,
     thinking_delta: *const fn (ctx: *anyopaque, delta: []const u8) void,
     /// Called once the arguments of a call are complete.
     tool_call: *const fn (ctx: *anyopaque, call: ToolCall) void,
-    /// Called at most once, and only when the provider reported usage. A
-    /// reply that failed or was aborted can still report it.
+    /// Invoked at most once if the provider reports usage (including on failed
+    /// or aborted replies).
     usage: *const fn (ctx: *anyopaque, usage: Usage) void,
     /// Called at most once, before the reply ends.
     state: *const fn (ctx: *anyopaque, state: State) void,
@@ -254,9 +253,8 @@ pub const Diagnostics = struct {
         return error.Provider;
     }
 
-    /// Maps a transport error to a stream error. An error other than
-    /// cancellation or out of memory becomes `error.Http`, and its name
-    /// replaces the message.
+    /// Maps a transport error to a `StreamError`. Errors other than cancel or
+    /// OOM become `error.Http` with the error name as the message.
     pub fn httpError(self: *Diagnostics, err: anyerror) StreamError {
         return switch (err) {
             error.Canceled => error.Aborted,

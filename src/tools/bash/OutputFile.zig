@@ -33,10 +33,9 @@ pub fn init(arena: std.mem.Allocator, spill: tools.Context.Spill, call_id: []con
     return .{ .spill = spill, .name = try std.fmt.allocPrint(arena, "{s}/{s}", .{ spill.sub_path, safe }) };
 }
 
-/// Writes `new`, the newest bytes of an output of `total` bytes. The file
-/// starts once the output passes what the text for the model keeps, or
-/// when `now` says so. It starts with `all`, which must then hold all of
-/// the output.
+/// Appends `new` bytes to the spill file for an output of `total` bytes. Opens
+/// the file once output exceeds the inline limit (or when `now` is true),
+/// seeding it with `all`.
 pub fn save(self: *OutputFile, io: std.Io, all: []const u8, new: []const u8, total: u64, now: bool) void {
     if (self.failure != null or self.spill.max_bytes == 0) return;
     // Block cancellation so backgrounding a command neither fails the spill file

@@ -1,5 +1,5 @@
-//! The docs that ship with jig: where they are, what the system prompt says
-//! about them, and `jig docs`.
+//! Bundled documentation discovery, system prompt docs section and `jig docs`
+//! CLI search.
 
 const std = @import("std");
 

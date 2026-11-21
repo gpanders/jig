@@ -15,9 +15,9 @@ pub const Line = struct {
 /// its old lines removed, then all of its new lines added.
 const max_cost = 256;
 
-/// The lines of `old` and `new` as an edit script: the lines that both keep,
-/// and the removed lines before the added lines of each change. A last line
-/// without `\n` counts as a line.
+/// Computes a line-level edit script from `old` to `new` (kept lines, plus
+/// removed lines before added lines per change). A trailing line without `\n`
+/// still counts as a line.
 pub fn lines(arena: Allocator, old: []const u8, new: []const u8) Allocator.Error![]const Line {
     const a = try split(arena, old);
     const b = try split(arena, new);
@@ -47,9 +47,8 @@ fn split(arena: Allocator, text: []const u8) Allocator.Error![]const []const u8 
     return list;
 }
 
-/// Appends the shortest script from `a` to `b` to `out`, which has room for
-/// it. Returns false, and appends nothing, when it costs more than
-/// `max_cost`.
+/// Appends the shortest edit script from `a` to `b` into `out`. Returns false
+/// without appending if the edit distance exceeds `max_cost`.
 fn myers(arena: Allocator, a: []const []const u8, b: []const []const u8, out: *std.ArrayList(Line)) Allocator.Error!bool {
     const n: isize = @intCast(a.len);
     const m: isize = @intCast(b.len);
@@ -130,8 +129,8 @@ fn removedFirst(_: void, left: Line, right: Line) bool {
 
 const testing = std.testing;
 
-/// Checks that `script` gives back `old` and `new`, and returns how many
-/// lines it keeps, removes and adds.
+/// Verifies that `script` reproduces `old` and `new`, returning counts of kept,
+/// removed and added lines.
 fn expectScript(old: []const u8, new: []const u8) ![3]usize {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

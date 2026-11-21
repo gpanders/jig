@@ -47,7 +47,7 @@ pub const Data = struct {
     hunks: []const Hunk,
 };
 
-/// The path edited, how many lines the edits add and remove, and the hunks.
+/// Structured edit result: file path, added/removed line counts and hunks.
 pub fn resultData(_: std.mem.Allocator, output: Output) std.mem.Allocator.Error!Data {
     var result: Data = .{ .path = output.path, .added = 0, .removed = 0, .hunks = output.hunks };
     for (output.hunks) |hunk| for (hunk.lines) |line| switch (line[0]) {
@@ -135,8 +135,8 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     };
 }
 
-/// The hunks of `edits` in `data`, the file before them. The edits whose
-/// lines touch make one change, and changes whose context meets share a hunk.
+/// Builds diff hunks for `edits` against `data`. Adjacent edits merge into one
+/// change; changes with overlapping context share a hunk.
 fn hunksOf(
     arena: std.mem.Allocator,
     data: []const u8,
@@ -505,8 +505,8 @@ pub fn renderCall(
     return tools.content.text(arena, ctx.path(args.path.value));
 }
 
-/// How many lines the edits add and remove, and once expanded each hunk:
-/// a header with its lines, then each line behind its number and its sign.
+/// Renders added/removed counts for the summary and line-numbered hunks when
+/// expanded.
 pub fn renderResult(arena: std.mem.Allocator, _: []const u8, data: Data) std.mem.Allocator.Error!tools.RenderedResult {
     var last_line: usize = 0;
     for (data.hunks) |hunk| {

@@ -1,6 +1,5 @@
-//! Lays out a tool call: its row, and once it is open, its call and its
-//! result. The core renders each call and result into blocks, so the view
-//! knows nothing about what a tool says.
+//! Tool call layout: collapsed summary row and expanded call/result box.
+//! Pre-rendered blocks come from the core, keeping the view tool-agnostic.
 
 const std = @import("std");
 const vaxis = @import("vaxis");
@@ -34,13 +33,11 @@ pub fn mark(tool: *const transcripts.ToolResult, look: *const Look) gutters.Mark
     };
 }
 
-/// A tool call right of the gutter: one row while it is collapsed, and the
-/// expanded call and its result inside a box once it is open, also while it
-/// runs. The open body shows at most `options.rows` rows, from the offset
-/// that the call keeps, unless the call shows all of it. When the body is
-/// taller, an icon on the row shows all of it or the limit again. A failed call that
-/// is collapsed also shows the first line of its error. A running call shows
-/// how long it has run at `now_ms`, in Unix milliseconds.
+/// Lays out a tool call to the right of the gutter: one row when collapsed, or
+/// a boxed call and result when expanded (including while running). Expanded
+/// bodies clamp to `options.rows` from the call's scroll offset unless toggled
+/// to show all rows. Collapsed failures append the first error line; running
+/// calls show elapsed time at `now_ms`.
 pub fn widget(
     arena: std.mem.Allocator,
     tool: *const transcripts.ToolResult,
@@ -84,7 +81,7 @@ pub fn widget(
     return whole.widget();
 }
 
-/// The memo parts of the open body of a call: its result, and its call.
+/// Memoized layout parts for an expanded call: result body and call header.
 pub const body_part = std.math.maxInt(u32);
 const call_part = body_part - 1;
 
@@ -100,7 +97,7 @@ pub const Options = struct {
     whole: bool = false,
 };
 
-/// The rows of a body in a box: the first that shows, and how many show.
+/// Visible row slice of a boxed body: starting row offset and count.
 pub const Scrolled = struct {
     scroll: u32,
     rows: u16,
@@ -139,8 +136,8 @@ pub fn callOf(widget_in: vxfw.Widget) ?usize {
 
 const wheel_rows = 3;
 
-/// The open body of a call: its whole call, when the row does not show it,
-/// and its result, or one of them.
+/// Expanded body of a tool call: full call arguments (when omitted from the
+/// row) and/or result output.
 const Body = struct {
     tool: *const transcripts.ToolResult,
     theme: *const Theme,
@@ -251,11 +248,10 @@ const Toggle = struct {
     }
 };
 
-/// The open body in a box. A body taller than `rows` shows that many rows
-/// of it from `scroll`, and a bar inside the right side of the box marks
-/// where they are, unless it shows all of it. A call that takes at most
-/// half of `rows` has a part of its own at the top of the box, and only
-/// the result scrolls.
+/// Draws an expanded body inside a box. Bodies taller than `rows` scroll from
+/// `scroll` with an inner scrollbar unless expanded to full height. When `call`
+/// fits in half of `rows`, it stays pinned at the top while only the result
+/// scrolls.
 const Region = struct {
     body: Body,
     rows: u16,
@@ -375,8 +371,8 @@ const Region = struct {
         );
     }
 
-    /// A box with `head` in a part of its own above `body`, and `visible`
-    /// rows of `body` from the offset, with the bar.
+    /// Box with pinned `head` section above `visible` scrolled rows of `body`
+    /// and a scrollbar.
     fn boxed(
         self: *Region,
         ctx: vxfw.DrawContext,
@@ -522,14 +518,13 @@ const Drawn = struct {
     }
 };
 
-/// The row of a tool call: its name, the first line of the call cut to fit,
-/// and the summary after it.
+/// Single-line tool call header: name, truncated first line of arguments and
+/// trailing summary.
 const Header = struct {
     tool: *const transcripts.ToolResult,
     theme: *const Theme,
     now_ms: i64,
-    /// The icon that shows all of an open body or its limit again, and
-    /// whether the body shows all of it now.
+    /// Expand-all toggle icon for tall open bodies and whether all rows are shown.
     icon: ?struct { full: bool, place: ?Place } = null,
 
     fn widget(self: *const Header) vxfw.Widget {

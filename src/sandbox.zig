@@ -1,5 +1,5 @@
-//! What the agent may touch: the files it reads and writes, the network and
-//! the environment variables of its commands.
+//! Sandbox policy for agent file access, network access and command
+//! environment filtering.
 
 const std = @import("std");
 const denials = @import("denials.zig");
@@ -30,14 +30,13 @@ pub const Rule = struct {
 
 pub const Rank = enum(u2) { base, command, fixed };
 
-/// What the user asks for, before the paths are made absolute.
+/// User-specified sandbox rules before path resolution.
 pub const Spec = struct {
     read: Lists = .{},
     write: Lists = .{},
     network: ?Network = null,
     env: Env = .{},
-    /// What each named command gets in place of the base. Only the base
-    /// spec of a sandbox has them.
+    /// Per-command overrides replacing base rules. Valid only on the base spec.
     commands: []const Command = &.{},
 
     pub const Lists = struct {
@@ -51,7 +50,7 @@ pub const Spec = struct {
     };
 };
 
-/// A command that runs through a shim, and what it gets.
+/// Per-command shim rule and its decision policy.
 pub const Command = struct {
     name: []const u8,
     decision: Decision,
@@ -60,7 +59,7 @@ pub const Command = struct {
 pub const Decision = union(enum) {
     /// The base with these rules joined in.
     rules: Spec,
-    /// Does not run, and the reason goes to the caller.
+    /// Denies execution and returns the reason to the caller.
     deny: []const u8,
     /// Runs with these rules joined in when the user allows it.
     ask: Spec,
@@ -161,7 +160,7 @@ pub const Policy = struct {
         return out.toOwnedSliceSentinel(arena, 0);
     }
 
-    /// Tells the model what it may do.
+    /// Formats a summary of sandbox restrictions for the model prompt.
     pub fn describe(self: *const Policy, arena: Allocator) Allocator.Error![]const u8 {
         var out: std.ArrayList(u8) = .empty;
         try out.appendSlice(arena, "A sandbox limits the tools and the commands.\n");
@@ -191,7 +190,7 @@ pub const Policy = struct {
     }
 };
 
-/// What a core gives its tools.
+/// Active sandbox configuration passed to tools.
 pub const Sandbox = struct {
     policy: Policy,
     cwd: []const u8,
@@ -199,7 +198,7 @@ pub const Sandbox = struct {
     launcher: ?[:0]const u8 = null,
     /// What every command runs under, once `tagged`.
     profile: [:0]const u8 = "",
-    /// What the kernel denied each call, where the system tells.
+    /// Kernel denial watcher for attributing sandbox denials to tool calls.
     watch: ?*denials.Watch = null,
     hints: ?Hints = null,
 
@@ -226,7 +225,7 @@ pub fn tagged(arena: Allocator, profile: []const u8, tag: []const u8) Allocator.
     return out.toOwnedSliceSentinel(arena, 0);
 }
 
-/// Names the commands whose own rules allow what the base denies.
+/// Lists commands whose per-command rules allow an access the base denies.
 pub const Hints = struct {
     ctx: *anyopaque,
     may: *const fn (ctx: *anyopaque, arena: Allocator, access: Access, path: []const u8) Allocator.Error![]const []const u8,
@@ -295,9 +294,8 @@ fn readProfile(io: Io, arena: Allocator) ![:0]const u8 {
     return arena.dupeSentinel(u8, text, 0);
 }
 
-/// What every sandbox has, before the specs of the user: what a shell and
-/// most programs cannot work without, and the locale, which no program
-/// should miss. A rule of the user can still close a path.
+/// Baseline sandbox policy applied before user specs: minimal shell/runtime
+/// paths and standard locale variables. User rules can still deny these paths.
 pub const essential: Spec = .{
     .write = .{ .allow = &.{"/dev/null"} },
     .env = .{ .allow = &.{
@@ -459,8 +457,8 @@ pub fn matches(pattern: []const u8, path: []const u8) bool {
     return false;
 }
 
-/// Whether `pattern` matches all of `text`. `*` and `?` stay inside one path
-/// part, `**` goes across parts, and `/**/` also matches one `/`.
+/// Matches `pattern` against `text`. `*` and `?` match within one path
+/// segment; `**` matches across segments (`/**/` also matches `/`).
 pub fn glob(pattern: []const u8, text: []const u8) bool {
     const Wildcard = struct { p: usize, t: usize, slash: bool = false };
     var pi: usize = 0;
@@ -570,8 +568,8 @@ fn quote(arena: Allocator, out: *std.ArrayList(u8), text: []const u8) Allocator.
     try out.append(arena, '"');
 }
 
-/// The path with every symbolic link followed. The end of the path does not
-/// have to exist, and a link to nothing gives the place it names.
+/// Resolves all symlinks in `path`. Missing trailing components or dangling
+/// links resolve to their target path.
 pub fn resolve(io: Io, arena: Allocator, cwd: []const u8, path: []const u8) ![]const u8 {
     const full = if (std.fs.path.isAbsolute(path)) path else try std.fs.path.join(arena, &.{ cwd, path });
     return walk(io, arena, full, 0);

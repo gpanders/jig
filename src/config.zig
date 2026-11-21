@@ -11,8 +11,7 @@ pub const Header = struct { name: []const u8, value: []const u8 };
 
 pub const CredentialHeader = models.CredentialHeader;
 
-/// What the provider calls each reasoning level. Null for a level the model
-/// does not support.
+/// Provider-specific reasoning value for each level (null if unsupported).
 pub const Levels = struct {
     off: ?[]const u8 = null,
     low: ?[]const u8 = null,
@@ -57,8 +56,8 @@ pub const ProviderEntry = struct {
     name: []const u8,
     /// The shape of a model without one of its own.
     shape: models.Shape = .chat_completions,
-    /// `${NAME}` stands for the environment variable NAME, and
-    /// `${NAME:-text}` for `text` when NAME is not set or empty.
+    /// Provider URL (`${NAME}` expands env var NAME; `${NAME:-text}` falls
+    /// back to `text` when unset or empty).
     url: []const u8,
     /// The header that carries the id of the session.
     session_header: ?[]const u8 = null,
@@ -112,7 +111,7 @@ pub const Credential = struct {
     missing: bool = false,
 };
 
-/// What the config is built from.
+/// Inputs used to construct the resolved `Config`.
 pub const Input = struct {
     providers: []const ProviderEntry = builtin_providers,
     /// A provider without one sends no token.
@@ -158,7 +157,7 @@ pub const Config = struct {
     /// Only the providers that can be used.
     providers: []const Provider,
     unavailable: []const Unavailable,
-    /// What a user must know about the config, one line each.
+    /// Configuration warnings and errors, one line per notice.
     notices: []const []const u8,
 
     pub const Unavailable = struct { name: []const u8, reason: []const u8 };
@@ -320,10 +319,10 @@ const LeftOut = struct { at: usize, reason: []const u8 };
 
 const ResolveError = error{ OutOfMemory, NotSet, BadUrl, BadCatalogUrl, NoCredential, BadHeaderName, BadHeaderValue, BadToken, BadScheme };
 
-/// The provider `entry`, and the url of each of its `models` in `known`.
-/// With `error.NotSet`, `missing` is the name of the variable; with
-/// `error.BadUrl`, the name of the model, or empty for the provider; with
-/// `error.BadHeaderValue`, the name of the header.
+/// Resolves provider `entry` and the URLs of its `models` in `known`. On
+/// `error.NotSet`, sets `missing` to the unset env var; on `error.BadUrl`, to
+/// the model name (or empty for the provider); on `error.BadHeaderValue`, to
+/// the header name.
 fn resolve(
     arena: Allocator,
     entry: ProviderEntry,

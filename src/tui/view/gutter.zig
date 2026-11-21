@@ -11,7 +11,7 @@ const Allocator = std.mem.Allocator;
 /// The columns of the gutter.
 pub const width = 2;
 
-/// What a gutter shows on the first row of its item.
+/// Marker drawn in the gutter on an item's first row.
 pub const Mark = struct {
     /// One cell wide.
     glyph: []const u8,

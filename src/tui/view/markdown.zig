@@ -392,8 +392,8 @@ fn repeat(arena: Allocator, text: []const u8, count: usize) Allocator.Error![]co
     return out.items;
 }
 
-/// Parses a reply that grows at its end once for each part that cannot
-/// change any more, and again only for its last part.
+/// Incrementally parses a growing reply, caching finished blocks and reparsing
+/// only the trailing block.
 pub const Parse = struct {
     arena: std.heap.ArenaAllocator,
     /// Names this parse of the text: no other parse has the same number.

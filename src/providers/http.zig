@@ -468,7 +468,7 @@ pub fn expectJson(expected: []const u8, actual: std.json.Value) !void {
     try testing.expectEqualStrings(expected, writer.buffered());
 }
 
-/// Records what a stream sends to its sink.
+/// Records stream callbacks sent to a sink for test assertions.
 pub const Recorder = struct {
     gpa: Allocator,
     text: std.ArrayList(u8) = .empty,
@@ -1237,7 +1237,8 @@ test "an abort cancels the Retry-After wait even if the rejected response body s
     try testing.expectEqual(1, Wait.connections);
 }
 
-/// Serves `responses` in order, one per connection, and keeps each request.
+/// Serves `responses` sequentially (one per connection) while recording each
+/// incoming request.
 fn serveKept(server: *std.Io.net.Server, responses: []const []const u8, requests: *std.ArrayList([]u8)) !void {
     while (true) {
         const connection = try server.accept(testing.io);

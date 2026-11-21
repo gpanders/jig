@@ -1,4 +1,4 @@
-//! The models that a provider lists on a server, and the copy that jig keeps of them.
+//! Remote model catalogs fetched from providers and cached locally on disk.
 
 const std = @import("std");
 const config = @import("config.zig");
@@ -24,7 +24,7 @@ pub fn cachePath(arena: Allocator, env: *const std.process.Environ.Map, provider
 
 pub const Cached = struct {
     body: []const u8,
-    /// What the server called this version of the body.
+    /// ETag returned by the server for this catalog response.
     etag: ?[]const u8 = null,
 };
 

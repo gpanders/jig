@@ -68,7 +68,7 @@ Core actions are available only in specific states:
 
 - `interrupt`: available while a run is active.
 - `recall`: available while prompts are queued. Returns queued prompts to the editor while the run continues.
-- `compact`: available while idle with a usable model. Unbound by default. Accepts `{ instructions = "..." }` to guide what the summary keeps:
+- `compact`: available while idle with a usable model. Unbound by default. Accepts `{ instructions = "..." }` to guide the summary:
 
 ```lua
 jig.bind("ctrl+k", "compact", { instructions = "Keep the test names." })

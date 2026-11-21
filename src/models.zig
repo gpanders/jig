@@ -72,15 +72,13 @@ pub const Entry = struct {
     id: []const u8,
     /// The name of the provider that serves the model.
     provider: []const u8,
-    /// Where the model is asked. Empty for the url of its provider, and for
-    /// a model of a provider that cannot be used.
+    /// Endpoint override URL. Empty uses the provider URL or marks an unusable model.
     url: []const u8 = "",
     shape: Shape = .chat_completions,
     chat_completions: ChatCompletionsOptions = .{},
     responses: ResponsesOptions = .{},
     anthropic: AnthropicOptions = .{},
-    /// What the provider calls each level. Null for a level the model does
-    /// not support.
+    /// Provider-specific API value for each level (null if unsupported).
     levels: std.EnumArray(Level, ?[]const u8) = .initFill(null),
     /// In tokens. Zero when unknown.
     context_window: u32 = 0,
@@ -178,8 +176,8 @@ pub fn reasons(entry: *const Entry) bool {
     return false;
 }
 
-/// The next level after `level` that the model supports, and the first one
-/// after the last. `level` itself when the model supports no other.
+/// Returns the next supported level after `level`, wrapping to the first.
+/// Returns `level` unchanged if the model supports no other level.
 pub fn nextLevel(entry: *const Entry, level: Level) Level {
     const all = std.enums.values(Level);
     for (1..all.len) |step| {
@@ -191,10 +189,10 @@ pub fn nextLevel(entry: *const Entry, level: Level) Level {
     return level;
 }
 
-/// What a session used of each model, by `provider/name`.
+/// Cumulative session token usage keyed by `provider/name`.
 pub const Used = std.json.ArrayHashMap(Usage);
 
-/// Adds what the model `name` used to `used`, whose keys `gpa` owns.
+/// Accumulates `usage` for model `name` into `used` (keys owned by `gpa`).
 pub fn addUsed(gpa: std.mem.Allocator, used: *Used, name: []const u8, usage: Usage) error{OutOfMemory}!void {
     if (used.map.getPtr(name)) |known| return known.add(usage);
     const key = try gpa.dupe(u8, name);

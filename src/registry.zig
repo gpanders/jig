@@ -1,5 +1,5 @@
-//! The tools and the hooks of a core. A `Builder` takes them while the core
-//! starts, and the `Registry` it gives does not change after that.
+//! Immutable tool and hook registry for a core, populated through `Builder`
+//! during startup.
 
 const std = @import("std");
 const provider = @import("provider.zig");
@@ -29,12 +29,12 @@ pub const Call = struct {
     run: tools.Context.Metadata = .{},
 };
 
-/// What one request tells the model, apart from the messages.
+/// System prompt sections and tool definitions sent on one provider request.
 pub const Prompt = struct {
     /// The sections of the system prompt, apart from the guidelines of the tools.
     sections: []const system_prompt.Section,
-    /// The tools that the request offers, in order. A hook can remove one or
-    /// change what the model sees of it, but adds none.
+    /// Tools offered in order. Hooks can remove or edit tool definitions but
+    /// cannot add new ones.
     tools: []const tools.Definition = &.{},
     /// The run that makes the request.
     run: tools.Context.Metadata = .{},
@@ -43,18 +43,16 @@ pub const Prompt = struct {
 /// A UI that attaches: its name and its options as JSON.
 pub const Ui = struct { name: []const u8, options_json: []const u8 };
 
-/// Code that watches or changes what a run does. Each function is optional.
-/// A function that returns an error gives a notice, which for `tool_call`
-/// and `tool_result` leaves out the `detail`. A failed `tool_call`
-/// blocks the call, and a failed `tool_result` withholds the result. For
-/// the other functions, the run goes on as if the hook did not have that
-/// function.
+/// Lifecycle hook with optional callbacks. Errors emit a notice (omitting
+/// `detail` for `tool_call` and `tool_result`). A failing `tool_call` blocks
+/// the call; a failing `tool_result` withholds the result; other hook errors
+/// are ignored.
 pub const Hook = struct {
     /// Names the hook in a notice.
     name: []const u8,
     ctx: ?*anyopaque = null,
-    /// Can change `prompt` for one request. What it puts there must live in
-    /// `arena` or longer. The conversation itself does not change.
+    /// Mutates `prompt` for a single request without altering conversation
+    /// state. Any added slices must live at least as long as `arena`.
     before_request: ?*const fn (ctx: ?*anyopaque, arena: Allocator, prompt: *Prompt) anyerror!void = null,
     /// Returns why the call must not run, or null to let it run. The caller
     /// gets the reason as a failed result.
@@ -63,8 +61,8 @@ pub const Hook = struct {
     tool_result: ?*const fn (ctx: ?*anyopaque, arena: Allocator, call: Call, result: *tools.Result) anyerror!void = null,
     /// A prompt ended, for any reason.
     run_end: ?*const fn (ctx: ?*anyopaque) anyerror!void = null,
-    /// Can change the options of a UI that attaches. What it puts in `ui`
-    /// must live in `arena` or longer.
+    /// Mutates attaching UI options. Added slices must live at least as long
+    /// as `arena`.
     ui_attach: ?*const fn (ctx: ?*anyopaque, arena: Allocator, ui: *Ui) anyerror!void = null,
     /// Why the last function failed, for the notice. Without it, or when
     /// it gives no text, the notice has the name of the error.
@@ -129,8 +127,8 @@ pub const Registry = struct {
         more.settle(more.ctx, abort, timeout);
     }
 
-    /// Runs the tool `name` for any caller, through the hooks. Every
-    /// allocation goes to `arena`, and the result points into it.
+    /// Executes tool `name` through hooks. Allocates into `arena` and returns
+    /// slices backed by it.
     pub fn call(self: *const Registry, ctx: tools.Context, arena: Allocator, name: []const u8, args_json: []const u8) tools.Result {
         return self.run(ctx, arena, name, self.find(name), args_json);
     }
@@ -187,7 +185,7 @@ pub const Registry = struct {
         return .{ .summary = try tools.content.text(arena, args_json) };
     }
 
-    /// What the next request tells the model, after each hook saw `prompt`.
+    /// Applies all `before_request` hooks to `prompt` and returns the result.
     pub fn beforeRequest(
         self: *const Registry,
         arena: Allocator,
@@ -245,9 +243,8 @@ pub const Registry = struct {
         sink.send(sink.ctx, .err, writer.buffered());
     }
 
-    /// Collects tools and hooks. Starts with the built-in tools. All it
-    /// allocates goes to `arena`, and what is registered must live as long
-    /// as the registry that `registry` gives.
+    /// Collects tools and hooks (seeded with built-ins). Uses `arena` for
+    /// storage; registered values must outlive the built `Registry`.
     pub const Builder = struct {
         arena: Allocator,
         tools: std.ArrayList(*const Tool) = .empty,
@@ -261,8 +258,8 @@ pub const Registry = struct {
             return self;
         }
 
-        /// Adds a tool. A tool with the name of an earlier one takes its
-        /// place, and has the earlier one as its `previous`.
+        /// Registers a tool. Replacing an existing name chains the prior tool
+        /// via `previous`.
         pub fn register(self: *Builder, tool: Tool) Allocator.Error!void {
             const kept = try self.arena.create(Tool);
             kept.* = tool;

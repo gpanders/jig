@@ -1,7 +1,6 @@
-//! A Markdown parser for what models write: the blocks and inlines of
-//! CommonMark, and the tables and strikethrough of GFM. It has no raw HTML,
-//! no link reference definitions and no images; what it does not know stays
-//! text, so a parse never loses words.
+//! CommonMark + GFM (tables and strikethrough) parser for model output. Omits
+//! raw HTML, link reference definitions and images; unrecognized syntax stays
+//! as plain text so no content is dropped.
 
 const std = @import("std");
 const trace = @import("../trace.zig");
@@ -63,10 +62,9 @@ pub fn parse(arena: Allocator, text: []const u8) Allocator.Error![]const Block {
     return (try parseBlocks(arena, lines.items)).blocks;
 }
 
-/// Where the last block of `text` that may still change starts. A block
-/// before it ends with a blank line outside a code fence, and the next block
-/// starts at the left edge, so parsing the two parts apart gives the same
-/// blocks as parsing all of it.
+/// Byte offset of the final block in `text` that may still grow. Earlier blocks
+/// end with a blank line outside a code fence followed by a left-aligned line,
+/// so splitting here produces the same parse as parsing the full text.
 pub fn stableEnd(text: []const u8) usize {
     var stable: usize = 0;
     var fence: ?Fence = null;
@@ -582,8 +580,8 @@ fn classBefore(text: []const u8, index: usize) Class {
     return classAt(text, start);
 }
 
-/// Unicode white space, and punctuation and symbols, as CommonMark counts
-/// them for emphasis. Outside ASCII it knows the common blocks only.
+/// CommonMark whitespace, punctuation and symbol classifier for emphasis rules.
+/// Covers ASCII and common Unicode blocks.
 fn classOf(code: u21) Class {
     if (code < 0x80) {
         const char: u8 = @intCast(code);

@@ -80,16 +80,13 @@ pub const CoreEnd = struct {
         self.settled.set(self.io);
     }
 
-    /// Gives each request from `in` to `core` until `in` ends, with `sink()`
-    /// as its sender. Reports a line that is not a request and goes on.
-    /// Reports a request that `core` refuses and stops with `Refused`,
-    /// because its response would never come.
+    /// Forwards requests from `in` to `core` until EOF, using `sink()` as the
+    /// sender. Malformed lines emit an error without stopping. If `core`
+    /// refuses a request, reports it and returns `error.Refused`.
     ///
-    /// Reads nothing after a `restart` until the core refuses it, or until
-    /// `readOn` after a restart that failed. So the new core reads what the
-    /// UI sends after the response. A `restart` that more input follows
-    /// gets `busy`, because that input would be lost. Ends after a `stop`
-    /// that the core takes.
+    /// Pauses reading after `restart` until refused or resumed via `readOn` so
+    /// a replacement core reads subsequent UI input. A `restart` with buffered
+    /// trailing input returns `busy`. Stops after an accepted `stop`.
     pub fn serve(self: *CoreEnd, in: *Io.Reader, core: protocol.Sink(Request)) ServeError!void {
         var line: Io.Writer.Allocating = .init(self.gpa);
         defer line.deinit();
@@ -151,9 +148,9 @@ pub const UiEnd = struct {
         self.waiting.deinit(self.gpa);
     }
 
-    /// Where the UI sends its requests. A request is on its way to the core
-    /// when `send` returns, and then gets exactly one response. Refuses
-    /// requests once `pump` stopped. Use it from one task at a time.
+    /// Request sink for the UI. Once `send` returns true, the request is in
+    /// flight and receives exactly one response. Rejects requests after `pump`
+    /// exits. Call from one task at a time.
     pub fn sink(self: *UiEnd) protocol.Sink(Request) {
         return .{ .ctx = self, .sendFn = send };
     }
@@ -474,8 +471,8 @@ pub const TestPipe = struct {
     }
 };
 
-/// A started agent with a scripted provider, behind two pipes, and the UI's
-/// end of the pipes. Do not move it after `init`.
+/// Test rig pairing a running agent (scripted provider) with a UI remote over
+/// pipes. Do not move after `init`.
 pub const TestLink = struct {
     script: helpers.Scripted,
     agent: *Agent,

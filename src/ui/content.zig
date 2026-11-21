@@ -1,4 +1,4 @@
-//! Content a tool renderer produces, and the owned form the core sends to a UI.
+//! Styled content produced by tool renderers and owned by protocol messages.
 
 const std = @import("std");
 
@@ -10,8 +10,8 @@ pub const Span = struct {
     style: Style = .{},
 };
 
-/// What a span is. A UI's theme gives each role its look, so content never
-/// names a color. `hint` is a key the user can press and what it does.
+/// Semantic role for a span, styled by the UI's theme instead of hardcoding
+/// colors. `hint` labels a keybinding and its action.
 pub const Role = enum {
     normal,
     muted,
@@ -41,12 +41,10 @@ pub const Style = struct {
     bold: bool = false,
     italic: bool = false,
     role: Role = .normal,
-    /// The UI shows a spinner in place of the text. Each line of the text
-    /// is a frame, and they take turns as often as the spinner says.
+    /// Animates lines of `text` as spinner frames at the configured interval.
     spinner: ?Spinner = null,
-    /// Text at the start of a line that is not part of it, such as a line
-    /// number. The rows of the line that wrap start after it, and a selection
-    /// leaves it out.
+    /// Non-content prefix (such as a line number). Wrapped continuations indent
+    /// past it; selection omits it.
     gutter: bool = false,
 };
 
@@ -128,8 +126,8 @@ pub const Block = struct {
         style: Style,
     };
 
-    /// Copies `content`. Invalid UTF-8 becomes U+FFFD, and a CR or a CRLF
-    /// becomes a line break.
+    /// Copies `content`, replacing invalid UTF-8 with U+FFFD and normalizing CR
+    /// / CRLF to LF.
     pub fn init(gpa: std.mem.Allocator, content: Content) std.mem.Allocator.Error!Block {
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(gpa);

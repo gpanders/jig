@@ -77,7 +77,7 @@ pub const Agent = struct {
     /// The conversation with the user. Only the runner uses it after the start.
     conversation: Run,
     compaction: compaction.Settings,
-    /// What each model used in the session. `usage_lock` guards it and `last`.
+    /// Per-model usage for this session. Guarded by `usage_lock` along with `last`.
     used: models.Used = .{},
     /// The last request that reported usage. Null until one did.
     last: ?Last = null,
@@ -118,9 +118,9 @@ pub const Agent = struct {
     own_bindings: ?*actions.Bindings = null,
     /// Runs the functions that keys are bound to.
     caller: ?actions.Caller,
-    /// What the helper does: make the footer, run the function of a key, or
-    /// tell an overlay what the user did. The helper is a task of its own,
-    /// because these can wait long.
+    /// Work executed by the helper task (building widgets, running bound
+    /// functions, forwarding overlay events) so blocking calls do not stall
+    /// the owner.
     work: WorkQueue = .{},
     /// A paint waits in `work`. The helper reads the status after it took
     /// the paint, so one is enough.
@@ -130,7 +130,7 @@ pub const Agent = struct {
     refresh: ?std.Io.Future(void) = null,
     helper_task: ?std.Io.Future(void) = null,
     next_overlay: std.atomic.Value(u32) = .init(1),
-    /// The dialogs of `confirm` by id, and their answer once the user gave it.
+    /// Pending `confirm` dialogs keyed by id, paired with their user answer.
     confirms: std.AutoHashMapUnmanaged(u32, ?bool) = .empty,
     confirms_lock: std.Io.Mutex = .init,
     runner_task: ?std.Io.Future(void) = null,
@@ -145,7 +145,7 @@ pub const Agent = struct {
         stop,
         /// Something happened that the model should hear. The owner owns it.
         wake: provider.Event,
-        /// The runner asks for the prompts that wait, and waits for the answer.
+        /// Runner request to drain queued prompts and wait for the result.
         take: *Take,
         /// `choose` changed the selection.
         chosen,
@@ -172,8 +172,7 @@ pub const Agent = struct {
         end,
     };
 
-    /// The options of a UI after the ui_attach hooks, its actions, and the
-    /// notices for it.
+    /// Resolved UI options after `ui_attach` hooks, its actions and notices.
     const Attached = struct {
         seq: u32,
         /// Null when memory ran out. Then the rest is empty.
@@ -290,10 +289,10 @@ pub const Agent = struct {
     pub const Options = struct {
         /// The environment of child processes.
         environ: std.process.Environ,
-        /// What the tools may touch. It must outlive the agent. Null sets no limit.
+        /// Sandbox limits for tools. Must outlive the agent. Null disables sandboxing.
         sandbox: ?*const Sandbox = null,
-        /// Where commands go on in the background. It must outlive the agent,
-        /// and the agent hears when a job ends. Null when they cannot.
+        /// Background job manager. Must outlive the agent; notifies the agent
+        /// when jobs finish. Null disables background jobs.
         jobs: ?*Jobs = null,
         /// A model can be selected only when its provider is here. The names
         /// must outlive the agent.
@@ -333,17 +332,16 @@ pub const Agent = struct {
         /// An earlier conversation to go on with. `init` takes ownership of
         /// the slice and its messages; the agent's allocator must own them.
         history: []Message = &.{},
-        /// What each model used in the earlier conversation. The agent
-        /// keeps a copy.
+        /// Per-model usage carried over from an earlier conversation. Copied by `init`.
         used: models.Used = .{},
         /// The last request of the earlier conversation. The agent keeps a
         /// copy.
         last_request: ?sessions.Request = null,
         /// Makes `restart` possible.
         restart: ?Restart = null,
-        /// What each UI that attaches must be told. Must outlive the agent.
+        /// Startup notices sent to every attaching UI. Must outlive the agent.
         notices: []const Notice = &.{},
-        /// Makes the content of the widgets. What it points to must outlive the agent.
+        /// Widget content callbacks. Pointed-to state must outlive the agent.
         widgets: widgets.Source = .builtin,
         activity_display: widgets.ActivityDisplay = .{},
         /// The key bindings, which must outlive the agent. Null gives the
@@ -354,11 +352,9 @@ pub const Agent = struct {
         compaction: compaction.Settings = .{},
     };
 
-    /// How the program of the core takes the place of the core. `run` gets
-    /// the model and the level that the user selected, which the new core
-    /// must start with. The model is null when none can be used. It runs
-    /// after the `restart` request got its result, and returns only when it
-    /// failed, with the reason.
+    /// Callback that replaces the core process. `run` receives the selected
+    /// model (null if none is usable) and thinking level for the new core.
+    /// Runs after the `restart` response is sent and returns only on failure.
     pub const Restart = struct {
         ctx: *anyopaque,
         run: *const fn (ctx: *anyopaque, model: ?[]const u8, level: models.Level) anyerror,
@@ -517,15 +513,13 @@ pub const Agent = struct {
         return try sessions.read(arena, try journal.snapshot(arena));
     }
 
-    /// What the runner runs: a prompt of the user, events, or both; or a
-    /// compaction.
+    /// Work item for the runner: user prompts, events or a compaction.
     const Input = struct {
         /// The runner owns them.
         prompts: Prompts = .{},
         /// Before the prompts. The runner owns them and the slice.
         events: []const provider.Event = &.{},
-        /// What the user asks of a compaction, which runs instead of a
-        /// prompt. The runner owns it.
+        /// Compaction instructions to run instead of prompts. Owned by the runner.
         compact: ?[]const u8 = null,
         /// The full name of the pending model that was selected when this run
         /// started, so a replacement before the runner wakes still counts as
@@ -565,9 +559,9 @@ pub const Agent = struct {
 
     pub const ChooseError = error{ UnknownModel, AmbiguousModel, ProviderUnavailable, NoModel };
 
-    /// Selects `model`, the level the user wants, or both, as a UI does,
-    /// from any task. `current` gives the choice at once, and the UI hears
-    /// it. The level is the nearest one that the model supports.
+    /// Selects `model`, `level` or both from any task. Updates `current`
+    /// immediately and notifies the attached UI. Clamps `level` to the
+    /// nearest level supported by the model.
     pub fn choose(self: *Agent, model: ?[]const u8, level: ?models.Level) ChooseError!void {
         {
             self.status_lock.lockUncancelable(self.io);
@@ -602,11 +596,10 @@ pub const Agent = struct {
         self.events.putOneUncancelable(self.io, .{ .catalog = state }) catch {};
     }
 
-    /// Tells the agent that something happened, from any task. The model
-    /// hears it as an event: at once when the agent is idle, before its next
-    /// request when a run goes on, and with the next prompt after the user
-    /// interrupted or while no model can be used. Copies `source` and `text`, with U+FFFD in place of
-    /// bytes that are not UTF-8.
+    /// Raises an external event from any task. Delivers it immediately if idle,
+    /// before the next request during a run, or with the next prompt after an
+    /// interrupt or when no model is usable. Copies `source` and `text`,
+    /// replacing invalid UTF-8 with U+FFFD.
     pub fn raise(self: *Agent, source: []const u8, text: []const u8) void {
         const event = self.textEvent(source, text) catch return;
         self.events.putOneUncancelable(self.io, .{ .wake = event }) catch event.deinit(self.gpa);
@@ -710,7 +703,7 @@ pub const Agent = struct {
         /// `provider/name`, which the agent owns.
         model: []const u8,
         request: provider.Usage,
-        /// The size of the conversation with the user, and of its model.
+        /// Context size of the current conversation and its model window.
         context_tokens: u64,
         context_window: u32,
     };
@@ -722,8 +715,8 @@ pub const Agent = struct {
         self.last = .{ .model = name, .request = request, .context_tokens = context_tokens, .context_window = context_window };
     }
 
-    /// Puts what the session used into `status`, priced at the prices that
-    /// the models have now. From any task.
+    /// Populates `status` with session usage priced at current model rates.
+    /// Callable from any task.
     pub fn fillUsage(self: *Agent, arena: std.mem.Allocator, status: *widgets.Status) std.mem.Allocator.Error!void {
         const entries = entries: {
             self.status_lock.lockUncancelable(self.io);
@@ -803,10 +796,10 @@ pub const Agent = struct {
         return true;
     }
 
-    /// Opens an overlay above the others and returns its id, from any task.
-    /// Copies `overlay`, whose id does not count. `handler` hears what the
-    /// user does in it, in order; without an attached UI or once the agent
-    /// stops, at once that it was cancelled.
+    /// Opens an overlay above existing overlays and returns its id. Callable
+    /// from any task. Copies `overlay` (ignoring its id). `handler` receives
+    /// user events in order, or an immediate cancel if no UI is attached or
+    /// the agent is stopping.
     pub fn openOverlay(self: *Agent, overlay: overlays.Overlay, handler: OverlayHandler) std.mem.Allocator.Error!u32 {
         const id = self.next_overlay.fetchAdd(1, .monotonic);
         try self.openOverlayAs(id, overlay, handler);
@@ -827,10 +820,9 @@ pub const Agent = struct {
         return handler.deliver == confirmEvent or handler.deliver == pickerEvent;
     }
 
-    /// Asks the user `question` in a dialog and waits for the answer, from
-    /// any task but those of the agent. False when the user says no, when no
-    /// UI shows the dialog, when the run is interrupted, and when `abandoned`
-    /// is set before the answer.
+    /// Shows a confirmation dialog for `question` and waits for the answer.
+    /// Callable from any task outside the agent's own tasks. Returns false on
+    /// rejection, missing UI, interrupt or if `abandoned` is set first.
     pub fn confirm(self: *Agent, question: []const u8, abandoned: ?*const std.atomic.Value(bool)) bool {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
@@ -962,8 +954,8 @@ pub const Agent = struct {
         };
     }
 
-    /// Notes each key of the actions of the UI `ui` that jig cannot read, and
-    /// each binding to an action of the UI that it does not have.
+    /// Reports invalid default keys on `ui` actions and bindings targeting
+    /// unknown actions of `ui`.
     fn noteActions(
         self: *Agent,
         notes: *Notes,
@@ -1138,8 +1130,8 @@ pub const Agent = struct {
         try run.loop(input.pending);
     }
 
-    /// Adds the usage of one request to the session, and tells the UI with
-    /// the context of the conversation. From any task.
+    /// Records request usage on the session and notifies the UI with updated
+    /// context usage. Callable from any task.
     fn reportUsage(self: *Agent, journal: ?*sessions.Journal, name: []const u8, usage: provider.Usage, context_tokens: u64, context_window: u32) void {
         if (journal) |file| self.conversation.keep(file.usage(name, usage));
         {
@@ -1209,9 +1201,8 @@ pub const Agent = struct {
 
     const Writer = struct { entry: *const models.Entry, name: []const u8, level: models.Level };
 
-    /// The model that writes a summary, and its level. Null when the model
-    /// of `jig.compaction` cannot be used.
-    /// What a call or a request knows of its run, with the model `name`.
+    /// Model and level used for compaction summaries, or null if unavailable.
+    /// Request metadata for tool calls and hooks with model `name`.
     fn metadata(self: *const Agent, entry: *const models.Entry, name: []const u8, level: models.Level) tools.Context.Metadata {
         return .{
             .session = if (self.session_id.len > 0) self.session_id else null,
@@ -1239,10 +1230,9 @@ pub const Agent = struct {
     }
 };
 
-/// A conversation with a model and the loop that runs it: the conversation
-/// with the user, or the task of a subagent. A subagent's run shows its
-/// calls under the call that started it, and keeps its problems for its
-/// result instead of telling the user.
+/// Conversation state and execution loop for the main session or a subagent.
+/// Subagent runs nest tool calls under their parent call and return errors as
+/// tool results instead of UI notices.
 const Run = struct {
     agent: *Agent,
     history: std.ArrayList(Message) = .empty,
@@ -1638,7 +1628,7 @@ const Run = struct {
         try self.recordResult(call.id, result);
     }
 
-    /// Runs the calls at the same time, and records their results in order.
+    /// Runs `calls` concurrently and records their results in order.
     fn callAll(self: *Run, calls: []const ToolCall) !void {
         const agent = self.agent;
         const gpa = agent.gpa;
@@ -1692,7 +1682,7 @@ const Run = struct {
         return std.fmt.allocPrint(gpa, "{s}/{s}", .{ parent, call_id });
     }
 
-    /// Tells the UI that a call starts to run, and what it can be asked to do.
+    /// Notifies the UI that a tool call has started along with its actions.
     fn sendStart(self: *Run, call: ToolCall) !void {
         if (self.hides(call.id)) return;
         const agent = self.agent;
@@ -1733,8 +1723,8 @@ const Run = struct {
 
     const Reason = enum { manual, auto, overflow };
 
-    /// Puts a summary in the place of the older part of the history.
-    /// Returns whether it did. `extra` is what the user asks of the summary.
+    /// Replaces older history with a summary. Returns whether compaction
+    /// succeeded. `extra` holds optional user instructions for the summary.
     fn compact(self: *Run, now: Agent.Chosen, extra: []const u8, reason: Reason) !bool {
         const agent = self.agent;
         const gpa = agent.gpa;
@@ -1872,7 +1862,7 @@ const Run = struct {
         }
     }
 
-    /// Records the result and sends it to the UI. `text` is what the model sees.
+    /// Records the tool result and notifies the UI. `text` is sent to the model.
     fn showResult(self: *Run, call_id: []const u8, text: []const u8, result: tools.Result) !void {
         const gpa = self.agent.gpa;
         const id = try self.uiId(call_id);
@@ -1894,8 +1884,8 @@ const Run = struct {
     }
 };
 
-/// The result of a subagent's call: its last reply, and a line when it did
-/// not end by itself.
+/// Formats a subagent's final reply, appending a status line if interrupted
+/// or failed.
 fn subagentResult(arena: std.mem.Allocator, run: *const Run, interrupted: bool) tools.Result {
     var reply: []const u8 = "";
     var index = run.history.items.len;
@@ -1976,7 +1966,7 @@ const Owner = struct {
     /// The runner writes a summary.
     compacting: bool = false,
     stopping: bool = false,
-    /// The call that runs, as the UI was told, and the names of its actions.
+    /// Currently running tool call as shown to the UI, with its action names.
     call: ?RunningCall = null,
     /// The widgets that were made last, for a UI that attaches.
     kept: [kept_names.len]?protocol.core.Widget = @splat(null),
@@ -2001,8 +1991,8 @@ const Owner = struct {
     /// Tells an attach from the attaches before it.
     attach_seq: u32 = 0,
 
-    /// An attach waiting for its ui_attach hooks. The UI gets the session
-    /// as it was when the request came, then what came after.
+    /// Pending attach waiting on `ui_attach` hooks. Buffers events arriving
+    /// before hooks finish for delivery after the attach response.
     const PendingAttach = struct {
         seq: u32,
         id: protocol.RequestId,
@@ -2122,14 +2112,14 @@ const Owner = struct {
         if (self.activity_text) |text| agent.gpa.free(text);
     }
 
-    /// Takes ownership of `text`, and shows it in place of "Working".
+    /// Takes ownership of `text` and displays it instead of "Working".
     fn setActivityText(self: *Owner, text: ?[]const u8) void {
         if (self.activity_text) |old| self.agent.gpa.free(old);
         self.activity_text = text;
         self.showActivity();
     }
 
-    /// Shows what the core does now, after the delays of `ActivityDisplay`.
+    /// Updates displayed activity according to `ActivityDisplay` timing rules.
     fn showActivity(self: *Owner) void {
         const agent = self.agent;
         const wanted: ?widgets.Activity = switch (self.catalog) {
@@ -2178,8 +2168,8 @@ const Owner = struct {
         agent.events.putOne(agent.io, .tick) catch {};
     }
 
-    /// Follows which call runs from what the runner tells the UI, so that an
-    /// action can go to it without a lock.
+    /// Tracks the active tool call from runner notifications so actions route
+    /// without locking.
     fn observe(self: *Owner, message: protocol.core.Message) void {
         switch (message) {
             .tool_start => |start| {
@@ -2231,9 +2221,9 @@ const Owner = struct {
         self.deliver(handler, .{ .id = overlay.id, .kind = .cancel });
     }
 
-    /// Gives `event`, which the owner owns, to `handler`: the event of a
-    /// dialog of the agent at once, because the helper can wait for a command
-    /// that waits for a confirmation, and any other through the helper.
+    /// Dispatches owned `event` to `handler`. Agent confirm dialogs resolve
+    /// inline to avoid deadlocking if the helper is blocked on a confirmation;
+    /// other handlers run on the helper task.
     fn deliver(self: *Owner, handler: Agent.OverlayHandler, event: overlays.Event) void {
         const agent = self.agent;
         if (Agent.native(handler)) {
@@ -2356,7 +2346,7 @@ const Owner = struct {
         return false;
     }
 
-    /// Runs what the binding `binding_id` does.
+    /// Executes the action bound to `binding_id`.
     fn press(self: *Owner, reply: Reply, binding_id: u32) void {
         const agent = self.agent;
         var arena_state: std.heap.ArenaAllocator = .init(agent.gpa);
@@ -2520,9 +2510,8 @@ const Owner = struct {
         self.publish();
     }
 
-    /// Opens the dialog that picks the model, with the one that is selected
-    /// now. Its items are positions in the models that can be selected now,
-    /// and a new list of models closes it.
+    /// Opens the model picker highlighting the current selection. Items index
+    /// into currently selectable models; replacing the model list closes it.
     fn openPicker(self: *Owner) std.mem.Allocator.Error!void {
         const agent = self.agent;
         var arena_state: std.heap.ArenaAllocator = .init(agent.gpa);
@@ -2540,8 +2529,7 @@ const Owner = struct {
         self.openOverlay(try overlay.dupe(agent.gpa), agent.pickerHandler());
     }
 
-    /// Selects what the user picked in the open picker at `index`, which
-    /// shows the models as they are now.
+    /// Applies the model chosen at `index` in the open picker.
     fn pick(self: *Owner, reply: Reply, index: usize, event: overlays.Event) void {
         const agent = self.agent;
         defer event.deinit(agent.gpa);
@@ -2595,8 +2583,7 @@ const Owner = struct {
         self.send(.{ .selection = .{ .model = model, .level = if (models.reasons(entry)) selected.level else null } });
     }
 
-    /// Sends the attached UI the conversation of the session file, the
-    /// prompts that wait, and whether a run goes on.
+    /// Replays session history, queued prompts and active run state to the UI.
     fn replay(self: *Owner) void {
         self.send(.replay_start);
         defer self.send(.replay_end);
@@ -2694,7 +2681,7 @@ const Owner = struct {
         self.finishAttach(seq, request.name, request.options, request.actions, &.{});
     }
 
-    /// Sends what a UI that attaches gets after the response.
+    /// Sends initial state notifications to a newly attached UI.
     fn greet(self: *Owner, with_replay: bool) void {
         for (self.kept) |kept| if (kept) |widget| {
             if (widget.dupe(self.agent.gpa)) |copy| self.send(.{ .widget = copy }) else |_| {}
@@ -2711,9 +2698,8 @@ const Owner = struct {
         self.sendActions();
     }
 
-    /// Binds the default keys of `ui_actions`, answers the attach `seq` with
-    /// `options` and the bindings, and attaches its UI. Does nothing when that
-    /// attach is no longer pending.
+    /// Registers default `ui_actions` keys, replies to attach `seq` with
+    /// `options` and bindings, then attaches the UI. No-op if no longer pending.
     fn finishAttach(
         self: *Owner,
         seq: u32,
@@ -2825,7 +2811,7 @@ const Owner = struct {
         _ = reply.to.send(.{ .response = .{ .id = reply.id, .outcome = .{ .result = .detach } } });
     }
 
-    /// Shows an event to the user, and lets the model hear it as `raise` says.
+    /// Displays an event to the user and delivers it to the model per `raise`.
     fn wake(self: *Owner, event: provider.Event) void {
         const gpa = self.agent.gpa;
         if (event.dupe(gpa)) |shown| {
@@ -2904,7 +2890,7 @@ const Owner = struct {
         }
     }
 
-    /// Takes every queued prompt off the queue, and tells the UI that each starts.
+    /// Drains all queued prompts and emits `prompt_start` for each.
     fn takeQueued(self: *Owner) Agent.Prompts {
         var taken: Agent.Prompts = .{ .len = self.queued.items.len };
         @memcpy(taken.buffer[0..taken.len], self.queued.items);
@@ -2978,7 +2964,7 @@ const Owner = struct {
         self.send(.{ .prompts_returned = .{ .count = taken.len, .text = text } });
     }
 
-    /// Answers the request of `reply` with what its method returns.
+    /// Sends the method result for `reply`.
     fn answer(self: *Owner, reply: Reply, result: protocol.core.Response.Result) void {
         _ = self.respond(reply, .{ .result = result });
     }
@@ -3001,8 +2987,8 @@ const Owner = struct {
         return false;
     }
 
-    /// Sends a message to the attached UI. Without one, it keeps a few
-    /// notices and the returned prompts for the next UI, and drops the rest.
+    /// Sends a message to the attached UI. When detached, buffers recent
+    /// notices and returned prompts for the next UI and drops other messages.
     fn send(self: *Owner, message: protocol.core.Message) void {
         _ = self.sendTracked(message);
     }
@@ -3120,7 +3106,7 @@ const Stream = struct {
     text: std.ArrayList(u8) = .empty,
     thinking: std.ArrayList(u8) = .empty,
     calls: std.ArrayList(ToolCall) = .empty,
-    /// What the UI was shown of each call of `calls`. `arena` owns it.
+    /// UI display metadata recorded for each call in `calls`. Allocated in `arena`.
     shown: std.ArrayList(?sessions.Assistant.Shown) = .empty,
     arena: std.heap.ArenaAllocator,
     usage: ?provider.Usage = null,
@@ -3275,7 +3261,7 @@ fn statusFooter(_: ?*anyopaque, arena: std.mem.Allocator, status: widgets.Status
     return .{ .content = arena.dupe(widgets.Row, &.{arena.dupe(tools.content.Content, &.{segment}) catch return null}) catch return null };
 }
 
-/// A footer that counts its paints, and expires at once for the first two.
+/// Footer callback that counts paints and expires immediately on the first two.
 fn countingFooter(ctx: ?*anyopaque, arena: std.mem.Allocator, status: widgets.Status) ?widgets.Made([]const widgets.Row) {
     const count: *usize = @ptrCast(@alignCast(ctx.?));
     count.* += 1;
@@ -3400,7 +3386,7 @@ test "footer updates on usage or selection change and replays on attach" {
     try expectFooter(&next, "fake/narrow low /work 7");
 }
 
-/// What a request got: done, or the code of its error.
+/// Outcome of a request: `ok` or the returned error code.
 const Answered = enum { ok, already_attached, not_attached, not_primary, incompatible, refused, unknown_model, no_model, busy, restart_failed, unknown_action, unsupported, unreadable };
 
 /// A started agent with a scripted provider and an attached message log. Do
@@ -4910,7 +4896,7 @@ const Heard = struct {
         self.events.deinit(testing.allocator);
     }
 
-    /// Waits until `count` events came, and returns the last.
+    /// Waits until `count` events arrive and returns the last one.
     fn waitFor(self: *Heard, count: usize) !overlays.Event {
         for (0..2000) |_| {
             self.mutex.lockUncancelable(testing.io);

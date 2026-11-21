@@ -51,9 +51,9 @@ pub const Output = struct {
     output: ?[]const u8 = null,
     /// How many bytes of output came before `output` and are left out.
     omitted: u64 = 0,
-    /// What the sandbox denied the command, one line each.
+    /// Sandbox denial lines recorded for this command.
     denied: []const []const u8 = &.{},
-    /// The file that keeps all of a long output, its size, and the full output size.
+    /// Spill file path, written bytes and total output bytes for long output.
     file: ?[]const u8 = null,
     file_bytes: u64 = 0,
     file_total: u64 = 0,
@@ -72,16 +72,16 @@ pub const Data = struct {
     running: ?bool = null,
     /// How many bytes of output came before `output` and are left out.
     omitted: ?u64 = null,
-    /// What the sandbox denied the command, one line each.
+    /// Sandbox denial lines recorded for this command.
     denied: ?[]const []const u8 = null,
-    /// The file that keeps all of a long output, its size, and the full output size.
+    /// Spill file path, written bytes and total output bytes for long output.
     file: ?[]const u8 = null,
     file_bytes: ?u64 = null,
     file_total: ?u64 = null,
 };
 
-/// The output and the exit code, or why the command was stopped, how long it
-/// ran, and the job that the call started, read or stopped.
+/// Structured details for a bash/job result: output, exit/kill status,
+/// elapsed time and optional background job info.
 pub fn resultData(_: std.mem.Allocator, output: Output) std.mem.Allocator.Error!Data {
     const omitted = if (output.omitted == 0) null else output.omitted;
     const denied = if (output.denied.len == 0) null else output.denied;
@@ -265,9 +265,8 @@ fn findBash(io: std.Io, arena: std.mem.Allocator, path_env: []const u8) ![:0]con
     return error.BashNotFound;
 }
 
-/// The environment of a command: the one of the call, with the metadata of
-/// the call in place of what it inherited. A command with rules of its own
-/// tags its denials with `call`.
+/// Builds the command environment from the call environment plus jig metadata.
+/// Commands with per-command sandbox rules include `call` to tag denials.
 fn environOf(ctx: tools.Context, arena: std.mem.Allocator, call: ?u64) ![*:null]const ?[*:0]const u8 {
     const names = [_][]const u8{ "JIG_SESSION_ID", "JIG_MODEL", "JIG_THINKING" };
     const values = [_]?[]const u8{ ctx.metadata.session, ctx.metadata.model, ctx.metadata.thinking };
@@ -1163,8 +1162,8 @@ const Stopped = struct {
     }
 };
 
-/// Whether `pid` is a live process. A killed orphan stays a zombie until
-/// PID 1 reaps it, and a container's PID 1 may never do so.
+/// Returns whether `pid` is alive (excluding zombies, which container PID 1 may
+/// never reap).
 fn running(pid: std.posix.pid_t) bool {
     std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch return false;
     if (builtin.os.tag != .linux) {
@@ -1272,9 +1271,8 @@ pub fn renderCall(
     return .{ .summary = spans.items, .expanded = open };
 }
 
-/// The time it took, the exit status when it is not 0, or why the command
-/// was stopped. Open, the output with what was left out of it and what the
-/// sandbox denied.
+/// Formats the collapsed summary (elapsed time, non-zero exit or stop reason)
+/// and expanded body (output, omission note and sandbox denials).
 pub fn renderResult(
     arena: std.mem.Allocator,
     _: []const u8,

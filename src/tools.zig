@@ -45,9 +45,9 @@ pub const Context = struct {
     /// Sets the text of the activity that a UI shows while the run goes on.
     /// Null when the call cannot.
     activity: ?Activity = null,
-    /// What the call may touch. Null sets no limit.
+    /// Sandbox limits for the call. Null disables sandboxing.
     sandbox: ?*const sandbox.Sandbox = null,
-    /// What the user asks of this call while it runs. Null when nothing can ask.
+    /// Interactive action queue for a running call. Null when actions are unavailable.
     actions: ?*Actions = null,
     /// Where commands go on in the background. Null when they cannot.
     jobs: ?*Jobs = null,
@@ -64,7 +64,7 @@ pub const Context = struct {
     output: ?Output = null,
     /// Where a call can keep all of a long output. Null when it cannot.
     spill: ?Spill = null,
-    /// What the commands of the call learn of the agent that runs it.
+    /// Session, model and thinking metadata exposed to tool commands.
     metadata: Metadata = .{},
 
     pub const Metadata = struct {
@@ -95,8 +95,8 @@ pub const Context = struct {
     }
 };
 
-/// Shows the output of a running call to the user. It copies what it keeps
-/// and does not wait, so it can drop text.
+/// Streams running tool output to the user. Copies retained text and never
+/// blocks, so output may be dropped under backpressure.
 pub const Output = struct {
     ctx: *anyopaque,
     send: *const fn (ctx: *anyopaque, call_id: []const u8, text: []const u8) void,
@@ -118,11 +118,11 @@ pub const Tools = struct {
     }
 };
 
-/// What the user asks of the running call, each as its index in the
-/// `actions` of the tool. A tool waits on it next to its other events.
+/// Interactive actions requested for a running call, identified by index in
+/// the tool's `actions` slice.
 pub const Actions = std.Io.Queue(u8);
 
-/// Takes one line of text for the user. It copies what it keeps.
+/// Sends a single notification line to the user. Copies retained text.
 /// Sets the text of the activity of a run, on any task.
 pub const Activity = struct {
     ctx: *anyopaque,
@@ -136,9 +136,8 @@ pub const Notify = struct {
     pub const Level = enum { info, err };
 };
 
-/// One call's outcome. `text` is what the model sees. `summary` and
-/// `expanded` are what a UI shows, and `details_json` is the outcome as JSON
-/// for code, empty when there is none. None of them go to the model.
+/// Result of a tool call. `text` goes to the model. `summary`, `expanded` and
+/// `details_json` are for the UI and extensions only (never sent to the model).
 /// An image that a model sees.
 pub const Image = struct {
     /// Such as `image/png`.
@@ -149,7 +148,7 @@ pub const Image = struct {
 
 pub const Result = struct {
     text: []const u8,
-    /// What the model sees after the text, when it can see images.
+    /// Images sent after `text` to vision-capable models.
     images: []const Image = &.{},
     is_error: bool = false,
     details_json: []const u8 = "",
@@ -157,24 +156,24 @@ pub const Result = struct {
     expanded: content.Content = &.{},
 };
 
-/// How a UI shows a call: `summary` is one line after the name of the tool,
-/// and `expanded` is what it shows above the result once the call is open.
-/// When `expanded` is empty, the open call shows the whole summary.
+/// UI display of a tool call. `summary` is the collapsed line after the tool
+/// name; `expanded` appears above the result when open (falls back to
+/// `summary` if empty).
 pub const RenderedCall = struct {
-    /// What a UI shows in place of the name of the tool. Null for the name.
+    /// Display title overriding the tool name. Null uses the tool name.
     name: ?[]const u8 = null,
     summary: content.Content,
     expanded: content.Content = &.{},
 };
 
-/// How a UI shows a result: `summary` is a short note at the right of the
-/// call's line, and `expanded` is what it shows once the call is open.
+/// UI display of a tool result. `summary` is the collapsed one-line note;
+/// `expanded` is the body shown when open.
 pub const RenderedResult = struct {
     summary: content.Content = &.{},
     expanded: content.Content = &.{},
 };
 
-/// What a renderer knows besides the arguments of the call.
+/// Context passed to tool renderers alongside the call arguments.
 pub const RenderContext = struct {
     /// The working directory of the session.
     cwd: []const u8 = "",
@@ -215,8 +214,8 @@ pub const Tool = struct {
     /// prompt holds for as long as the tool is registered.
     prompt: []const []const u8 = &.{},
     ctx: ?*anyopaque = null,
-    /// Runs the call. `tool` is this tool. Every allocation goes to `arena`,
-    /// and the result points into it.
+    /// Executes the tool call. Allocates into `arena` and returns slices backed
+    /// by it.
     execute: *const fn (tool: *const Tool, ctx: Context, arena: Allocator, args_json: []const u8) Result,
     /// How a UI shows a call, or null when it shows nothing of the call: no
     /// arguments and no result. Without it, a UI shows the raw arguments.
@@ -224,7 +223,7 @@ pub const Tool = struct {
     /// How a UI shows a result of this tool that did not fail, from its text
     /// and details, or null when only `execute` knows.
     render_result: ?*const fn (tool: *const Tool, arena: Allocator, text: []const u8, details_json: []const u8) Allocator.Error!RenderedResult = null,
-    /// What the user can ask a running call of this tool to do.
+    /// Interactive actions offered while a call of this tool runs.
     actions: []const Action = &.{},
     /// The tool that this one took the place of. A registry sets it.
     previous: ?*const Tool = null,
@@ -437,10 +436,10 @@ pub fn appendNumberedLines(
     }
 }
 
-/// A file that a tool replaces in one step, or creates. A failed replacement
-/// leaves the old file whole, and the new file keeps the permissions of the
-/// old one. A symlink stays a symlink, and the file that it names is replaced
-/// or created, also through links to a file that does not exist yet.
+/// Atomic file replacement or creation. A failed write leaves the original
+/// file intact; replacements preserve existing permissions. Symlinks are
+/// followed so targets (even dangling ones) are replaced or created without
+/// unlinking the symlink itself.
 pub const Target = struct {
     /// The directory that holds the file, open for the life of the target.
     dir: std.Io.Dir,

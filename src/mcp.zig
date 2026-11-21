@@ -432,9 +432,8 @@ const Remote = struct {
     name: []const u8,
 };
 
-/// The name of the tool `tool` of `server` for a model: `server__tool`, with
-/// `_` in the place of each character that the APIs do not take, and at
-/// most 64 characters.
+/// Formats an MCP tool name as `server__tool`, replacing disallowed characters
+/// with `_` and truncating to 64 characters.
 pub fn toolName(arena: Allocator, server: []const u8, tool: []const u8) Allocator.Error![]const u8 {
     const name = try std.fmt.allocPrint(arena, "{s}__{s}", .{ server, tool });
     for (name) |*byte| {
@@ -517,8 +516,8 @@ const Diagnostics = struct {
 
 const testing = std.testing;
 
-/// An MCP server on a local port that answers `initialize`, `tools/list`
-/// (as events) and `tools/call`, and keeps what each request asked.
+/// Local HTTP MCP server handling `initialize`, SSE `tools/list` and
+/// `tools/call` while recording received requests.
 const FakeServer = struct {
     server: std.Io.net.Server,
     task: Io.Future(void),

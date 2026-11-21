@@ -19,7 +19,7 @@ pub const Skill = struct {
 pub const Found = struct {
     /// Sorted by name, one for each name.
     skills: []const Skill,
-    /// What the user must know, one line each: a name in more than one place.
+    /// Discovery warnings (such as duplicate skill names), one line each.
     notices: []const []const u8,
 };
 
@@ -63,10 +63,9 @@ pub fn expand(arena: Allocator, env: *const std.process.Environ.Map, cwd: []cons
     return dirs.items;
 }
 
-/// The skills in `dirs`, highest priority first. Of two skills with one
-/// name, the one in the earlier directory is kept, and a notice says so
-/// unless both are one file. `cache` keeps the front matter of each skill,
-/// so that a file is read again only when it changed.
+/// Loads skills from `dirs` in priority order. Earlier directories shadow later
+/// duplicates with a notice unless both resolve to the same file. `cache`
+/// retains parsed front matter so files are re-read only when they change.
 pub fn find(
     io: Io,
     arena: Allocator,
@@ -150,9 +149,8 @@ fn byName(_: void, a: Skill, b: Skill) bool {
 
 const Front = struct { name: ?[]const u8 = null, description: ?[]const u8 = null };
 
-/// The fields of `Front`, each an optional string, from the YAML front
-/// matter: plain or quoted values, and blocks that start with `>` or `|`
-/// on the next lines.
+/// Parses optional string fields of `Front` from YAML front matter (plain,
+/// quoted or `>`/`|` block scalars).
 pub fn frontMatter(comptime Fields: type, text: []const u8) Fields {
     var front: Fields = .{};
     var lines = std.mem.splitScalar(u8, text, '\n');

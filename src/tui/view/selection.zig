@@ -1,7 +1,6 @@
-//! Selecting text in the transcript with the mouse. Text is drawn in
-//! regions, and a region keeps the text it shows from before it wrapped. A
-//! selection copies that text, so wrapped rows join as they were, and what
-//! is drawn outside any region (marks, gutters, borders) is never copied.
+//! Mouse text selection in the transcript. Rendered text registers regions
+//! holding unwrapped source text so selections copy unwrapped lines while
+//! excluding chrome outside regions (marks, gutters, borders).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -52,7 +51,7 @@ pub const Bounds = struct {
 };
 
 pub const Selection = struct {
-    /// Where the drag started, and where it is now.
+    /// Drag start anchor and current endpoint.
     anchor: Point,
     head: Point,
 };

@@ -107,7 +107,7 @@ fn ownAction(action: []const u8) ?[]const u8 {
     return if (std.mem.startsWith(u8, action, prefix)) action[prefix.len..] else null;
 }
 
-/// What an action of the UI did with its key.
+/// Outcome of handling a key in a UI action.
 const KeyResult = enum {
     /// The action cannot run now, so an older binding of the key gets it.
     passed,
@@ -124,8 +124,8 @@ const PasteBuffer = struct {
     active: bool = false,
     newlines: usize = 0,
     tabs: usize = 0,
-    /// How much of `end_marker` arrived as keys. vaxis reads an ESC at the end
-    /// of a read as the escape key, and the rest of the marker as text.
+    /// Matched prefix length of `end_marker`. vaxis parses a trailing ESC at
+    /// read boundary as the escape key and the remaining marker bytes as text.
     end: usize = 0,
     /// The overlay widget that had the focus when the paste started, or null
     /// for the prompt. A paste whose target lost the focus is dropped.
@@ -229,9 +229,8 @@ fn keyOf(text: []const u8) vaxis.Key {
     return .{ .codepoint = codepoint, .text = text };
 }
 
-/// Owns the TUI state: the transcript, the editor, the widgets, the timers and
-/// the terminal. A test can use the state without `open`, and then nothing
-/// touches the terminal.
+/// Owns TUI state: transcript, editor, widgets, timers and terminal. Tests
+/// can exercise it without calling `open` to avoid touching the terminal.
 pub const Tui = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
@@ -250,23 +249,22 @@ pub const Tui = struct {
     /// Whether the terminal has the focus. One that does not report focus
     /// counts as having it.
     focused: bool = true,
-    /// A run ended while the terminal did not have the focus, and the user
-    /// did not look since.
+    /// True if a run finished while the terminal was unfocused.
     unseen: bool = false,
     /// The first line of the error that ended the last run.
     failure: ?[]u8 = null,
-    /// What the core does now.
+    /// Current core activity.
     activity: ?protocol.core.Activity = null,
-    /// The last report to the terminal, and the buffer of its message.
+    /// Last reported terminal status and its message buffer.
     reported: ?ProgramStatus = null,
     reported_msg: [256]u8 = undefined,
     /// The shape of the mouse pointer, which the next frame sends.
     mouse_shape: vaxis.Mouse.Shape = .default,
     /// The shape that the widgets under the pointer ask for while an event routes.
     next_shape: vaxis.Mouse.Shape = .default,
-    /// What a turn of the wheel scrolls, until its events stop for a moment.
+    /// Active wheel scroll target, held until wheel events pause.
     wheel: ?Wheel = null,
-    /// True when an event changed what the next frame shows.
+    /// True when state changed since the last rendered frame.
     dirty: bool = true,
     /// True between the start and the end of a replay, which draws no frames.
     replaying: bool = false,
@@ -292,7 +290,7 @@ pub const Tui = struct {
     rebuild: bool = false,
     /// Why the last core ended, shown again after the replay of the next core.
     ended_notice: ?[]const u8 = null,
-    /// What the owner of the core reported when the last core ended.
+    /// Exit detail reported when the last core terminated.
     end_reason: ?[]const u8 = null,
     /// The key bindings that the core sent last, oldest first.
     bindings: std.ArrayList(Bound) = .empty,
@@ -880,8 +878,8 @@ pub const Tui = struct {
         self.attached = true;
     }
 
-    /// Forgets the core. Puts the prompts that did not run back in the
-    /// editor, oldest first, and tells the user what the core last wrote.
+    /// Detaches the core, restores unrun prompts to the editor oldest-first
+    /// and displays the core's final output as a notice.
     fn coreEnded(self: *Tui, output: []const u8) !void {
         self.attached = false;
         self.overlays.clear();
@@ -913,8 +911,8 @@ pub const Tui = struct {
         self.rebuild = true;
     }
 
-    /// Adds the prompts of the requests without a response to `waiting`,
-    /// oldest first, and forgets the requests.
+    /// Moves prompts from unanswered requests into `waiting` oldest-first and
+    /// clears pending requests.
     fn takePending(self: *Tui, waiting: *std.ArrayList(u8)) !void {
         for (self.pending.items) |sent| if (sent.prompt) |prompt| {
             try waiting.print(self.gpa, "{s}{s}", .{ if (waiting.items.len == 0) "" else "\n\n", prompt });
@@ -1023,7 +1021,7 @@ pub const Tui = struct {
         try self.notify(busy);
     }
 
-    /// Shows the new content of a widget, and takes ownership of it.
+    /// Replaces a named widget's content, taking ownership of it.
     fn setWidget(self: *Tui, widget: protocol.core.Widget) !void {
         const kept = if (std.mem.eql(u8, widget.name, widgets.footer))
             &self.footer
@@ -1112,8 +1110,8 @@ pub const Tui = struct {
         try self.transcript.items.append(self.gpa, .{ .notice = .{ .kind = kind, .text = notice } });
     }
 
-    /// Puts returned prompt text before the editor text, a blank line between
-    /// the parts, and leaves out parts that are only whitespace.
+    /// Prepends returned prompt text to the editor separated by blank lines,
+    /// skipping whitespace-only entries.
     fn restore(self: *Tui, text: []const u8) !void {
         if (std.mem.trim(u8, text, &std.ascii.whitespace).len == 0) {
             return;
@@ -1186,8 +1184,8 @@ pub const Tui = struct {
         return null;
     }
 
-    /// What a turn of the wheel scrolls: an open call, or the transcript
-    /// when `call` is null.
+    /// Target scrolled by the mouse wheel: an open call or the transcript if
+    /// `call` is null.
     const Wheel = struct {
         call: ?usize,
         /// When the last event of the turn came.
@@ -1217,15 +1215,14 @@ pub const Tui = struct {
         return null;
     }
 
-    /// Handles the events that come until the core sent its bindings, so
-    /// that keys do what they do. For a test that drives the TUI.
+    /// Processes events until the core delivers its key bindings. Test helper.
     pub fn awaitBindings(self: *Tui) !void {
         while (self.bindings_message == null) {
             if (!try self.handle(try self.loop.queue.pop())) return error.Ended;
         }
     }
 
-    /// Takes the bindings that the core sent, and the message that owns them.
+    /// Stores key bindings from the core along with their backing message.
     fn setBindings(self: *Tui, message: protocol.core.Message, list: []const protocol.core.Binding) !void {
         self.bindings.clearRetainingCapacity();
         try self.bindings.ensureTotalCapacity(self.gpa, list.len);
@@ -1243,8 +1240,8 @@ pub const Tui = struct {
         return false;
     }
 
-    /// Gives `key` to the newest binding of it whose action can run now, and
-    /// to the editor when there is none.
+    /// Routes `key` to the newest active matching binding, or to the editor if
+    /// none matches.
     fn pressKey(self: *Tui, key: vaxis.Key) !KeyResult {
         // Before the core sent its bindings, a way out.
         if (self.bindings_message == null and key.matches('c', .{ .ctrl = true })) return .quit;
@@ -1291,7 +1288,7 @@ pub const Tui = struct {
         }
     }
 
-    /// Selects the model after the current one, and the first after the last.
+    /// Cycles to the next model, wrapping from last to first.
     fn cycleModel(self: *Tui) !void {
         const session = self.session orelse return;
         const choices = session.models;
@@ -1306,8 +1303,7 @@ pub const Tui = struct {
         }
     }
 
-    /// Selects the level after the current one that the model supports, and
-    /// the first after the last.
+    /// Cycles to the next supported thinking level, wrapping to the first.
     fn cycleLevel(self: *Tui) !void {
         const session = self.session orelse return;
         const current = session.level orelse return;
@@ -1521,9 +1517,8 @@ test "a paste of more than ten lines becomes one marker that expands for the age
     try testing.expectEqualStrings("[paste #1 +12 lines]", editor.slice());
 }
 
-/// Hands terminal reads to the TUI as the vaxis input loop parses them: a lone
-/// ESC at the end of a read is the escape key, and an incomplete sequence
-/// waits for the next read.
+/// Feeds terminal bytes through the vaxis parser into the TUI. A lone ESC at
+/// the end of a read emits escape; incomplete sequences wait for more input.
 fn feed(tui: *Tui, reads: []const []const u8) !void {
     var parser: vaxis.Parser = .{};
     var pending: std.ArrayList(u8) = .empty;

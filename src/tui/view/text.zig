@@ -1,5 +1,5 @@
-//! Styled text that fills the width it is given, and the widgets that place
-//! it: a column, and a child behind a prefix.
+//! Full-width wrapped styled text blocks plus vertical column and prefixed
+//! layout helpers.
 
 const std = @import("std");
 const vaxis = @import("vaxis");
@@ -33,9 +33,9 @@ pub fn segmentsOf(arena: std.mem.Allocator, block: Block, theme: *const Theme) s
     return segments;
 }
 
-/// The block, or null when it is empty. A newline starts a new line, and
-/// each line wraps at the width it is given. A line that starts with gutter
-/// spans wraps after them, and is a region of its own without them.
+/// Builds a wrapped text block, or null if empty. Newlines start new lines
+/// wrapped to the available width. Lines starting with gutter spans indent
+/// wrapped continuations past the gutter and exclude it from selection.
 pub fn layout(arena: std.mem.Allocator, block: Block, theme: *const Theme) std.mem.Allocator.Error!?vxfw.Widget {
     if (block.runs.len == 0) {
         return null;
@@ -193,8 +193,8 @@ pub const Prefixed = struct {
 const chunk_lines = 32;
 const chunk_bytes = 8 * 1024;
 
-/// The segments as one column of text that fills the width it is given, and
-/// that a selection copies as one region.
+/// Renders `segments` as a single full-width column copied as one selection
+/// region.
 pub fn text(
     arena: std.mem.Allocator,
     segments: []const vaxis.Segment,

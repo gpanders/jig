@@ -32,8 +32,8 @@ pub const Child = struct {
     listening: Io.Future(void),
     reading: Io.Future(void),
 
-    /// How long a child may take to end after its input closed, before it is
-    /// killed, and how long its output may stay open after it ended.
+    /// Grace period to wait for exit after closing stdin before killing (and
+    /// for stdout/stderr EOF after exit).
     patience: Io.Duration = .fromSeconds(3),
     /// `listen` read the error output to its end.
     heard: Io.Event = .unset,
@@ -177,8 +177,7 @@ pub const Child = struct {
         self.reading = try io.concurrent(read, .{self});
     }
 
-    /// Where the UI sends its requests. Use it from one task at a time, and
-    /// not after `stop`.
+    /// Request sink for the UI. Call from one task at a time; invalid after `stop`.
     pub fn sink(self: *Child) protocol.Sink(Request) {
         return self.end.sink();
     }
@@ -204,7 +203,7 @@ pub const Child = struct {
         self.gpa.destroy(self);
     }
 
-    /// Ends the input of the core, and leaves its output open.
+    /// Closes the write half of the core socket while keeping reads open.
     fn hangUp(self: *Child) void {
         // std.Io.File cannot shut down one direction of a socket; use std once it can.
         _ = std.c.shutdown(self.connection.handle, std.c.SHUT.WR);
@@ -273,8 +272,7 @@ pub const Child = struct {
         self.report("");
     }
 
-    /// Sends `ended` the reason, if any, and the last lines of the error
-    /// output and of the log.
+    /// Reports `reason` along with trailing stderr and log lines to `ended`.
     fn report(self: *Child, reason: []const u8) void {
         var logged: Tail = .{};
         if (self.log) |path| readTail(self.io, &logged, path);
@@ -329,8 +327,7 @@ fn readTail(io: Io, tail: *Tail, path: []const u8) void {
     tail.fill(io, file) catch {};
 }
 
-/// Kills `process` at once, also one that ignores a request to end, and
-/// reaps it.
+/// Immediately kills and reaps `process` (including processes ignoring SIGTERM).
 pub fn killNow(process: *std.process.Child, io: Io) void {
     if (@import("builtin").os.tag == .windows) return process.kill(io);
     const protection = io.swapCancelProtection(.blocked);

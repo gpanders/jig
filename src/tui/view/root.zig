@@ -67,9 +67,8 @@ const scrollbar_hover = "\u{2588}";
 /// triple click.
 const double_click_ms = 500;
 
-/// A place in the transcript: a row of an item, counted from the item's
-/// first row with each open call showing all of its body, and a column of
-/// the screen. A spot stays with its text while a call scrolls.
+/// Position in the transcript: row offset within an item (counting full
+/// expanded call heights) and screen column. Stays anchored across call scroll.
 const Spot = struct {
     item: usize,
     row: i32,
@@ -87,8 +86,8 @@ const Shown = struct {
     box: ?Box = null,
 };
 
-/// The box of a scrolled body: the item's row of its top side, and the
-/// rows of the body that it shows.
+/// Visible bounds of a scrolled tool box: top row within the item and visible
+/// body row range.
 const Box = struct {
     top: i32,
     scroll: u32,
@@ -157,8 +156,8 @@ fn boxOf(surface: vxfw.Surface, row: i32) ?Box {
     return null;
 }
 
-/// The place in the transcript at a point of the screen. Above the items it
-/// is the start of the first, and below them the end of the last.
+/// Maps a screen coordinate to a transcript position, clamping above to the
+/// start of the first item and below to the end of the last.
 fn spotAt(shown: []const Shown, point: selections.Point) ?Spot {
     if (shown.len == 0) return null;
     if (point.row < shown[0].row) return .{ .item = shown[0].index, .row = 0, .col = 0 };
@@ -223,7 +222,7 @@ const Animation = struct {
 pub const View = struct {
     io: std.Io,
     arena: std.heap.ArenaAllocator,
-    /// The transcript in a scroll view, and its scrollbar.
+    /// Transcript scroll view paired with its scrollbar.
     bars: vxfw.ScrollBars = .{
         .scroll_view = .{ .children = .{ .slice = &.{} } },
         .draw_horizontal_scrollbar = false,
@@ -260,8 +259,7 @@ pub const View = struct {
     last_press: ?struct { at_ms: i64, row: i16, col: i16, count: u2 } = null,
     /// Prompts that wait to run, one dim row each below the transcript.
     queued: []const []const u8 = &.{},
-    /// The rows of the footer as the core set them, and in each row its
-    /// segments. The footer has one row until the core sets more.
+    /// Footer rows of segments set by the core (defaults to one empty row).
     footer_rows: []const []const protocol.core.Block = &.{},
     /// The overlays that the core opened, drawn above the rest.
     overlays: ?*overlay_view.Overlays = null,
@@ -319,9 +317,9 @@ pub const View = struct {
         return .{ .rows = self.viewport, .cols = width -| 1 };
     }
 
-    /// A press starts a selection, a drag moves its end, and the release
-    /// copies what it selected. The widgets under the pointer get only the
-    /// release of a click, so a click can act and a drag cannot.
+    /// Press starts a selection, drag extends it and release copies the selected
+    /// text. Child widgets receive only click releases so drags never trigger
+    /// clicks.
     fn select(self: *View, ctx: *vxfw.EventContext, mouse: vaxis.Mouse) !void {
         if (mouse.button != .left) return;
         const area = self.bounds();

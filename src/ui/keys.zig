@@ -81,9 +81,8 @@ const aliases = [_]struct { []const u8, Named }{
 
 pub const ParseError = error{InvalidKey};
 
-/// Reads a key. Case and the order of the modifiers do not matter, and
-/// `cmd`, `control`, `option` and `escape` are other names of `super`,
-/// `ctrl`, `alt` and `esc`.
+/// Parses a key string (case- and modifier-order-insensitive). Supports aliases
+/// `cmd`/`super`, `control`/`ctrl`, `option`/`alt` and `escape`/`esc`.
 pub fn parse(text: []const u8) ParseError!Key {
     var key: Key = .{ .base = .{ .char = 0 } };
     var buffer: [16]u8 = undefined;

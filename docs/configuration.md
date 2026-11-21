@@ -11,7 +11,7 @@ table.insert(jig.context, "CLAUDE.md")
 jig.prompt.tests = "Run the tests before reporting a change as complete."
 ```
 
-Structured settings (`jig.providers`, `jig.auth`, `jig.mcp`, `jig.compaction`, and `jig.sandbox`) reject unknown fields. If a top-level setting is invalid, Jig reports a notice and reverts that setting to its default. An invalid `jig.sandbox` instead activates a sandbox with no user rules. Assigning `nil` clears table and list settings (`jig.providers`, `jig.auth`, `jig.mcp`, `jig.context`, `jig.skills`, `jig.agents`, `jig.prompt`) to empty, and resets `jig.compaction` to its defaults.
+Structured settings (`jig.providers`, `jig.auth`, `jig.mcp`, `jig.compaction`, and `jig.sandbox`) reject unknown fields. If a top-level setting is invalid, Jig reports a notice and reverts that setting to its default. An invalid `jig.sandbox` instead activates a sandbox with no user rules. Assigning `nil` clears table and list settings (`jig.providers`, `jig.auth`, `jig.mcp`, `jig.context`, `jig.skills`, `jig.agents`, `jig.prompt`) to empty. Assigning `nil` to `jig.compaction` resets it to its defaults.
 
 Place extensions in separate `.lua` modules and load them with `require`:
 
@@ -116,7 +116,7 @@ All model fields are optional.
 | `url` | Absolute URL or path relative to the provider `url`. Default: the provider `url`. |
 | `shape` | Overrides the provider `shape` for this model. |
 | `chat_completions`, `responses`, `anthropic` | Override the matching provider options field by field. |
-| `levels` | Maps thinking levels (`off`, `low`, `medium`, `high`, `max`) to API values. Omit unsupported levels. For `anthropic_messages`, non-`off` values set adaptive thinking effort, and `off` is not sent. |
+| `levels` | Maps thinking levels (`off`, `low`, `medium`, `high`, `max`) to API values. Omit unsupported levels. For `anthropic_messages`, non-`off` values set adaptive thinking effort. `off` is not sent. |
 | `context_window` | Context window in tokens. Default: `0` (unknown). |
 | `max_output` | Output limit in tokens. Default: `16384`. |
 | `compaction` | Overrides `reserve`, `keep_recent`, or both for this model. |
@@ -189,7 +189,7 @@ A provider with no `jig.auth` entry and no stored credential sends no credential
 
 ## MCP servers
 
-Configure Model Context Protocol (MCP) servers reachable over HTTP or HTTPS in `jig.mcp`. A tool named `search` on server `work` is registered as `work__search`. Characters outside `A-Z`, `a-z`, `0-9`, `_`, and `-` become `_`, and names are truncated to 64 characters.
+Configure Model Context Protocol (MCP) servers reachable over HTTP or HTTPS in `jig.mcp`. A tool named `search` on server `work` is registered as `work__search`. Characters outside `A-Z`, `a-z`, `0-9`, `_`, and `-` become `_`. Names are truncated to 64 characters.
 
 ```lua
 jig.mcp["work"] = {
@@ -209,7 +209,7 @@ Stdio MCP servers and MCP OAuth flows are not supported.
 
 ## Compaction
 
-Compaction replaces older conversation messages with a summary in future requests while keeping recent messages unchanged. The session file retains the full conversation, and the transcript marks where compaction occurred.
+Compaction replaces older conversation messages with a summary in future requests while keeping recent messages unchanged. The session file retains the full conversation. The transcript marks where compaction occurred.
 
 Compaction runs in three cases:
 

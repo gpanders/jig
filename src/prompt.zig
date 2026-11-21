@@ -1,5 +1,4 @@
-//! The system prompt of each request, made of sections by name, so that it
-//! says only what is true for the request.
+//! Per-request system prompt assembly from named sections.
 
 const std = @import("std");
 const context = @import("context.zig");
@@ -21,8 +20,7 @@ pub const Section = struct {
     sections: []const Section = &.{},
 };
 
-/// What the section `jig` of each request is made of, apart from its base
-/// and its tools.
+/// Inputs for the `jig` system prompt section besides the base prompt and tools.
 pub const Source = struct {
     io: Io,
     /// Empty leaves out the section `directory`.
@@ -130,8 +128,8 @@ fn before(jig_first: bool, a: Section, b: Section) bool {
     return std.mem.lessThan(u8, a.name, b.name);
 }
 
-/// Adds `section` to `out`, a blank line after what is there: a tag at
-/// `depth` 0, and a heading of that level below it.
+/// Appends `section` to `out` separated by a blank line: XML tag at `depth` 0
+/// or a Markdown heading at deeper levels.
 fn write(arena: Allocator, out: *std.ArrayList(u8), section: Section, depth: usize) Allocator.Error!void {
     var body: std.ArrayList(u8) = .empty;
     const text = std.mem.trim(u8, try std.mem.join(arena, "\n", section.lines), "\n");

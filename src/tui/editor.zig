@@ -130,8 +130,8 @@ pub const Editor = struct {
         }
     }
 
-    /// Inserts pasted text: normalizes newlines and tabs, and stores large pastes
-    /// behind a marker that behaves as one unit.
+    /// Inserts pasted text, normalizing newlines/tabs and replacing large
+    /// pastes with an atomic placeholder marker.
     pub fn insertPaste(self: *Editor, raw: []const u8) !void {
         var normalized: std.ArrayList(u8) = .empty;
         defer normalized.deinit(self.gpa);
@@ -217,8 +217,8 @@ pub const Editor = struct {
         return null;
     }
 
-    /// Deletes the bytes from `start` to `end`, widened to whole markers, and moves
-    /// the cursor to the start. Drops each paste whose marker is gone.
+    /// Deletes bytes `start..end` (expanded to cover whole paste markers),
+    /// moves the cursor to `start` and drops any removed pastes.
     fn deleteRange(self: *Editor, start: usize, end: usize) void {
         const from = if (self.markerAround(start)) |marker| marker.start else start;
         const to = if (self.markerAround(end)) |marker| marker.end else end;
@@ -370,7 +370,7 @@ pub const Editor = struct {
     }
 };
 
-/// Wrapped rows of `text` at `width` columns: newlines, spaces, and hard breaks.
+/// Wraps `text` to `width` columns across newlines, spaces and hard breaks.
 pub fn wrap(arena: std.mem.Allocator, text: []const u8, width: usize, method: vaxis.gwidth.Method) ![]Row {
     var list: std.ArrayList(Row) = .empty;
     const columns = @max(width, 1);

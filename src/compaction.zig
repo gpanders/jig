@@ -61,11 +61,10 @@ pub fn estimateAll(messages: []const Message) u64 {
     return sum;
 }
 
-/// Where to cut `history`: the summary takes the place of the messages before
-/// the index, and the messages from it on stay. They hold at least
-/// `keep_recent` tokens, and start with a message that is not a tool result,
-/// so that each result stays with its call. Null when nothing is before the
-/// cut but an earlier summary.
+/// Returns the split index in `history` for compaction: messages before it are
+/// summarized while messages from it onward stay intact (keeping at least
+/// `keep_recent` tokens and starting on a non-tool-result message). Returns
+/// null if only a prior summary precedes the cut.
 pub fn cut(history: []const Message, keep_recent: u64) ?usize {
     var kept: u64 = 0;
     var index = history.len;
@@ -80,7 +79,7 @@ pub fn cut(history: []const Message, keep_recent: u64) ?usize {
     return index;
 }
 
-/// What a summary request asks after the conversation.
+/// Default prompt appended after the conversation to request a summary.
 pub const default_prompt =
     \\Write a summary of the conversation above, so that the work can go on from the summary alone. Do not call a tool; reply with the summary only.
     \\
@@ -98,8 +97,8 @@ pub const default_prompt =
     \\Keep paths, names, commands and error messages exactly as they were. When the conversation starts with an earlier summary, keep what it holds that still matters.
 ;
 
-/// The text of the request that asks for the summary. `extra` is what the
-/// user asked for this time, and may be empty. `arena` owns the result.
+/// Builds the compaction prompt text in `arena`, appending optional user
+/// `extra` instructions.
 pub fn request(arena: std.mem.Allocator, settings: Settings, extra: []const u8) std.mem.Allocator.Error![]const u8 {
     const prompt = settings.prompt orelse default_prompt;
     if (extra.len == 0) return prompt;
@@ -116,7 +115,7 @@ fn thousands(tokens: u64) u64 {
     return (tokens + 500) / 1000;
 }
 
-/// What the model reads before a summary.
+/// Prefix inserted before a compaction summary in conversation history.
 pub const summary_intro = "The conversation before this point was compacted. This is its summary:\n\n";
 
 const testing = std.testing;

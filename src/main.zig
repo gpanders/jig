@@ -78,8 +78,8 @@ fn docsCommand(io: std.Io, arena: std.mem.Allocator, args: []const []const u8) !
 
 const Echo = if (builtin.os.tag == .windows) void else std.posix.termios;
 
-/// Turns off the echo of a terminal on standard input, and returns what to
-/// restore. Null when standard input is not a terminal.
+/// Disables terminal echo on stdin and returns the previous termios to restore.
+/// Returns null if stdin is not a terminal.
 fn hideInput(io: std.Io) ?Echo {
     if (builtin.os.tag == .windows) return null;
     const stdin = std.Io.File.stdin();
@@ -173,7 +173,7 @@ fn isFake(name: []const u8) bool {
     return models.indexOf((&fake_model)[0..1], name) != null;
 }
 
-/// What the command line asks for.
+/// Parsed command-line options.
 pub const Flags = struct {
     /// Be a core for one UI on the standard streams: requests arrive on the
     /// standard input and messages leave on the standard output.
@@ -238,8 +238,8 @@ pub fn parseFlagsNaming(args: []const []const u8, unknown: *[]const u8) FlagErro
     return flags;
 }
 
-/// The models of the config, and the fake model after them when `name` asks
-/// for it and the config has no model with that name.
+/// Config models, appending the built-in `fake` model when `name` requests it
+/// and no configured model uses that name.
 pub fn entriesFor(arena: std.mem.Allocator, loaded: *const config.Config, name: []const u8) ![]const models.Entry {
     if (!isFake(name) or models.indexOf(loaded.models, name) != null) {
         return loaded.models;
@@ -402,8 +402,8 @@ fn argsOf(arena: std.mem.Allocator, start: []const []const u8, args: []const []c
     return out.items;
 }
 
-/// `start`, then `args` without the program, `--stdio`, and the flags of the
-/// session or the selection when they are dropped.
+/// Builds argv starting with `start` followed by `args` (excluding argv[0],
+/// `--stdio` and dropped session/selection flags).
 fn kept(arena: std.mem.Allocator, start: []const []const u8, args: []const []const u8, drop_session: bool, drop_selection: bool) !std.ArrayList([]const u8) {
     var out: std.ArrayList([]const u8) = .empty;
     try out.appendSlice(arena, start);
@@ -907,9 +907,8 @@ fn commandEnviron(arena: std.mem.Allocator, env: *const std.process.Environ.Map,
     return sandbox.environ(arena, &copy, policy);
 }
 
-/// Puts the program at the path of this executable in the place of this
-/// process. The standard streams stay open, so the new core reads what the
-/// UI sends next.
+/// Execs the binary at this executable's path in place, keeping standard
+/// streams open so the new core continues reading UI messages.
 const Replacer = struct {
     io: std.Io,
     arena: std.mem.Allocator,
@@ -933,8 +932,8 @@ const Replacer = struct {
     }
 };
 
-/// The providers with a catalog: their models from the copy at the start,
-/// and then from the server, while the core runs.
+/// Tracks catalog-backed providers: cached models at startup followed by live
+/// fetches while the core runs.
 const Catalogs = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -1051,8 +1050,8 @@ const Catalogs = struct {
         return std.fmt.allocPrint(arena, "the catalog of {s} has more than {d} models; jig keeps the first {d}", .{ name, catalog.max_models, catalog.max_models });
     }
 
-    /// Asks each server for its catalog, first those without a copy, and
-    /// gives the agent each new list of models.
+    /// Fetches each provider catalog (uncached providers first) and pushes
+    /// updated model lists to the agent.
     fn run(self: *Catalogs, core: *agent.Agent) void {
         var client: std.http.Client = .{ .allocator = self.gpa, .io = self.io };
         defer client.deinit();
@@ -1119,8 +1118,8 @@ const Catalogs = struct {
         core.catalogProgress(.{ .loading = percent });
     }
 
-    /// Gives the agent the models of all catalogs so far. The catalog of
-    /// `done` waits no more, and none does when it is null.
+    /// Publishes the combined model list to the agent. Marks `done` (or all
+    /// providers if null) as no longer pending.
     fn give(self: *Catalogs, core: *agent.Agent, done: ?[]const u8) error{OutOfMemory}!void {
         const arena = self.kept.allocator();
         var index: usize = 0;
@@ -1137,7 +1136,7 @@ const Catalogs = struct {
     }
 };
 
-/// What a core starts with.
+/// Startup inputs for a core instance.
 const Core = struct {
     replacer: *Replacer,
     /// Refreshes the models while the core runs.
@@ -1158,7 +1157,7 @@ const Core = struct {
     sandbox: ?*const sandbox.Sandbox = null,
     /// The environment of the commands.
     environ: std.process.Environ,
-    /// What the section `jig` of each request is made of.
+    /// Inputs used to assemble the `jig` system prompt section.
     prompt: *const system_prompt.Source,
     session_id: []const u8,
     pid: u32,
@@ -1173,7 +1172,7 @@ const Core = struct {
     session_dir: ?std.Io.Dir = null,
     /// Where calls keep long output. Null when the session is not recorded.
     spill: ?tools.Context.Spill = null,
-    /// What the `agent` tool starts, once the core runs.
+    /// Subagent definitions served by the `agent` tool once running.
     agents: ?*subagents.Agents = null,
 };
 
@@ -1402,7 +1401,7 @@ fn replaceUi(io: std.Io, argv: []const []const u8, connection: std.Io.File) anye
     return std.process.replace(io, .{ .argv = argv, .inherit_files = &.{connection} });
 }
 
-/// Why jig stops, with what the core last wrote and the prompt that was not sent.
+/// Exit reason for jig, carrying the core's final output and any unsent prompt.
 fn stopReason(arena: std.mem.Allocator, what: []const u8, output: []const u8, draft: []const u8) ![]const u8 {
     const shown = std.mem.trim(u8, output, &std.ascii.whitespace);
     return std.fmt.allocPrint(arena, "{s}{s}{s}{s}{s}", .{
@@ -1649,8 +1648,8 @@ const Loaded = struct {
         self.arena_state.deinit();
     }
 
-    /// The id of the model that a start with `name` selects, empty for
-    /// none, and why `name` cannot be used, empty when it can.
+    /// Selected model id for `name` (empty if none) and any notice explaining
+    /// why `name` could not be used.
     fn start(self: *Loaded, name: []const u8) !struct { id: []const u8, notice: []const u8 } {
         const arena = self.arena_state.allocator();
         const entries = try entriesFor(arena, &self.config, name);
@@ -1818,7 +1817,7 @@ const CatalogTest = struct {
 
     const given = [_]config.Model{.{ .name = "s1", .id = "s1" }};
 
-    /// `copy` is what the cache holds before the start.
+    /// Pre-existing cached catalog body before startup.
     fn init(self: *CatalogTest, response: []const u8, copy: ?catalog.Cached) !void {
         self.tmp = testing.tmpDir(.{});
         self.arena_state = .init(testing.allocator);

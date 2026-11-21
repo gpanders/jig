@@ -26,7 +26,7 @@ pub const Hint = struct {
     key: ?[]const u8 = null,
 };
 
-/// What the footer can show of the session.
+/// Session snapshot passed to widget renderers.
 pub const Status = struct {
     /// `provider/name`.
     model: []const u8,
@@ -38,13 +38,13 @@ pub const Status = struct {
     /// The tokens of the session.
     usage: provider.Usage = .{},
     cost: models.Spent = .{},
-    /// What each model used in the session.
+    /// Per-model usage for this session.
     models: []const ModelUse = &.{},
     /// Null while the size of the conversation or of the model is unknown.
     context: ?Context = null,
     /// The actions of the core that can run now, in the order to show them.
     actions: []const Hint = &.{},
-    /// What the core does, such as a run, or null when it is idle.
+    /// Active core task, or null when idle.
     activity: ?Activity = null,
     /// When the widgets are made, in Unix milliseconds.
     now_ms: i64 = 0,
@@ -65,7 +65,7 @@ pub const ModelUse = struct {
     cost: ?f64,
 };
 
-/// What a widget shows, and when it goes stale.
+/// Rendered widget rows and optional expiration time.
 pub fn Made(comptime T: type) type {
     return struct {
         content: T,
@@ -78,8 +78,8 @@ pub fn Made(comptime T: type) type {
 /// Who makes the content of the widgets.
 pub const Source = struct {
     ctx: ?*anyopaque = null,
-    /// The rows of the footer for `status`, in `arena`. Null keeps the footer
-    /// that a UI shows. May take long, and is called from one task at a time.
+    /// Renders footer rows for `status` in `arena`. Returning null keeps the
+    /// previous footer. May block; called serially from one task.
     footerFn: *const fn (ctx: ?*anyopaque, arena: Allocator, status: Status) ?Made([]const Row),
     /// The top and the bottom border of the editor for `status`, like `footerFn`.
     editorFn: *const fn (ctx: ?*anyopaque, arena: Allocator, status: Status) ?Made([2]Row),
@@ -132,8 +132,8 @@ pub const Activity = struct {
     }
 };
 
-/// Which activity to show, so that a short one does not flicker: an activity
-/// shows once it lasted `delay_ms`, and stays at least `hold_ms`.
+/// Debounces activity display to prevent flicker: waits `delay_ms` before
+/// showing and keeps visible for at least `hold_ms`.
 pub const ActivityDisplay = struct {
     shown: ?Activity = null,
     /// When `shown` started to show, or when the activity that waits to
@@ -170,13 +170,13 @@ pub const ActivityDisplay = struct {
         return null;
     }
 
-    /// Whether `update` changed what shows from `before`.
+    /// Returns true if displayed activity changed since `before`.
     pub fn changed(self: *const ActivityDisplay, before: ?Activity) bool {
         return !Activity.eql(before, self.shown);
     }
 };
 
-/// Shows the working directory first, then usage, cost, context, and model.
+/// Default footer: cwd on row 1, followed by usage, cost, context and model.
 /// Omits unknown values and zero usage or cost.
 pub fn defaultFooter(arena: Allocator, status: Status) Allocator.Error![]const Row {
     const first = try arena.dupe(content.Content, &.{try content.text(arena, try tildePath(arena, status.cwd, status.home))});

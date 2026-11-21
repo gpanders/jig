@@ -175,7 +175,7 @@ See `examples/tools/described_bash.lua` and `examples/tools/strict_bash.lua` for
 
 Register hooks with `jig.on(event, fn)` during `init.lua`. Hooks for each event run in registration order.
 
-Every hook is `function(ctx, event)`. `ctx` tells where the hook runs (see [Callback context](#callback-context)). Do not change it. `event` holds what the hook is about. To change the outcome, change `event`. Each hook sees the changes of the hooks before it. Only `tool_call` uses the value that the hook returns.
+Every hook is `function(ctx, event)`. `ctx` describes the execution context (see [Callback context](#callback-context)) and must not be modified. `event` holds the hook payload. Mutate `event` to change the outcome. Each hook sees changes from earlier hooks. Only `tool_call` uses its return value.
 
 | Event | `event` | To change the outcome |
 | --- | --- | --- |
@@ -211,7 +211,7 @@ Today is Monday.
 
 `event.prompt.jig` holds the sections of jig. Its lines are the base prompt. Its sections are `agents` (not for subagents), `context`, `directory`, `docs`, `sandbox`, and `skills`, each when it has text. Jig checks the context files and the skills again for each request. After the hooks, Jig adds `event.prompt.jig.tools`, with the guidelines of the tools of the request. `event.prompt` also holds the sections of [`jig.prompt`](configuration.md#context-files-and-system-prompt).
 
-`event.tools` maps the name of each tool of the request to a copy of what the model sees of it: `{ description, parameters, prompt }`. Set a tool to `nil` to leave it out of the request, with its guidelines. A call to a tool that the request did not offer does not run. A hook can change the fields of a tool, but cannot add a tool. The tool gets the arguments of the model as they are, so a smaller schema is safe, and a parameter that the tool does not know fails when the model uses it. Tools that differ from those of the last request make the provider miss its prompt cache.
+`event.tools` maps each tool name in the request to a copy of the tool definition sent to the model: `{ description, parameters, prompt }`. Set a tool to `nil` to omit it and its guidelines from the request. Calls to an omitted tool are rejected. A hook can edit tool fields, but cannot add new tools. The tool still receives the model's raw arguments, so narrowing a schema is safe. Unknown parameters fail if the model uses them. Changing the tool list across requests invalidates the provider's prompt cache.
 
 ```lua
 jig.on("before_request", function(_, event)
@@ -227,7 +227,7 @@ end)
 Runs before a tool executes. `event` contains `name` and `args` (check `type(event.args) == "table"` before indexing).
 
 - Return a string to block the call and send that string to the model as a failed result.
-- Return a dialog or overlay handle (from `jig.ui.confirm`, `jig.ui.select`, `jig.ui.ask`, or `jig.ui.open`) to pause the call until the user responds. What the dialog callback returns becomes the hook's result. Cancelling the dialog blocks the call.
+- Return a dialog or overlay handle (from `jig.ui.confirm`, `jig.ui.select`, `jig.ui.ask`, or `jig.ui.open`) to pause the call until the user responds. The dialog callback's return value becomes the hook's result. Cancelling the dialog blocks the call.
 - Return `nil` to allow the call.
 
 ```lua

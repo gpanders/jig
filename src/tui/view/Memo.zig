@@ -32,7 +32,7 @@ pub const Key = struct {
     max_height: ?u16 = null,
     texts: [3][]const u8 = @splat(""),
     open: bool = false,
-    /// The offset of a scrolled part, and whether it shows all its rows.
+    /// Scroll offset for a boxed body and whether all rows are shown.
     scroll: u32 = 0,
     full: bool = false,
     separator: bool = false,
@@ -46,8 +46,8 @@ pub const Key = struct {
     revision: u32 = 0,
 };
 
-/// What a layout keeps across frames: the Markdown parse of `id`, and
-/// the memo, to memoize the parts of `id`.
+/// Per-item cached state across frames: incremental Markdown parse and layout
+/// memoization table for `id`.
 pub const Scope = struct {
     memo: *Memo,
     id: Id,
@@ -66,7 +66,7 @@ const Entry = struct {
     parse: view_markdown.Parse,
 };
 
-/// How many arenas `spare` keeps, and how much memory each one keeps.
+/// Maximum arenas retained in `spare` and per-arena memory cap.
 const max_spare = 32;
 const spare_bytes = 256 * 1024;
 

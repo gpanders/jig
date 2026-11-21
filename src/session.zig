@@ -1,10 +1,8 @@
-//! Session files. A session file holds one conversation as JSON lines and
-//! only grows.
+//! Append-only JSONL session files storing one conversation tree.
 //!
-//! The first line is the header. Every other line is a record with an `id`
-//! that counts up from 0 and a `parent`, the id of the record before it in
-//! the conversation. The records form a tree, and the conversation is the
-//! path from the last record of the file back to the first.
+//! Line 1 is the header. Each subsequent line is a record with an incrementing
+//! `id` (from 0) and a `parent` id. The active conversation is the path from
+//! the last record back to the root.
 
 const std = @import("std");
 
@@ -69,8 +67,7 @@ pub const Assistant = struct {
         shown: ?Shown = null,
     };
 
-    /// What a UI showed of a call: nothing, or a view of it. In the file,
-    /// `false` for nothing.
+    /// UI display metadata for a tool call (`false` in JSON when hidden).
     pub const Shown = union(enum) {
         nothing,
         view: View,
@@ -92,7 +89,7 @@ pub const Assistant = struct {
     };
 
     pub const View = struct {
-        /// What a UI showed in place of the name of the tool. Null for the name.
+        /// Display title overriding the tool name. Null uses the tool name.
         name: ?[]const u8 = null,
         summary: content.Block,
         expanded: content.Block = .{},
@@ -106,10 +103,10 @@ pub const ToolResult = struct {
     time: i64,
     call_id: []const u8,
     is_error: bool,
-    /// What the model saw.
+    /// Result text sent to the model.
     text: []const u8,
     images: []const tools.Image = &.{},
-    /// What a UI showed.
+    /// Result content rendered in the UI.
     summary: content.Block = .{},
     expanded: content.Block,
 };
@@ -136,7 +133,7 @@ pub const Usage = struct {
     cache_write: u64,
 };
 
-/// What one request used.
+/// Token usage for one provider request.
 pub const Request = struct {
     model: []const u8,
     usage: provider.Usage,
@@ -156,7 +153,7 @@ pub const Damage = struct {
     line: usize = 0,
 };
 
-/// What a session file holds.
+/// Parsed contents of a session file.
 pub const Loaded = struct {
     id: []const u8,
     /// The conversation, oldest message first.
@@ -166,8 +163,7 @@ pub const Loaded = struct {
     added: usize,
     /// The last selection of the conversation. Null when the file has none.
     selection: ?struct { model: []const u8, level: models.Level },
-    /// What each model used in the file, also on a branch that the
-    /// conversation left.
+    /// Cumulative per-model usage across all branches in the file.
     used: models.Used,
     /// The last request of the file. Null when the file has none.
     last_request: ?Request,
@@ -207,8 +203,7 @@ pub const Compaction = struct {
     summary: []const u8,
     /// How many messages at the end of the conversation stay after the summary.
     kept: u32,
-    /// The tokens of the context before it was compacted, and a guess at
-    /// them after.
+    /// Context token count before compaction and estimated count after.
     tokens_before: u64,
     tokens_after: u64,
     /// The full name of the model that wrote the summary.
@@ -230,8 +225,7 @@ pub const File = struct {
     id: []const u8,
     /// The records of the conversation, oldest first.
     path: []const Record,
-    /// What each model used in the file, also on a branch that the
-    /// conversation left.
+    /// Cumulative per-model usage across all branches in the file.
     used: models.Used,
     /// The usage record that the file got last.
     last_request: ?Usage,
@@ -355,8 +349,8 @@ pub fn tokens(record: Usage) provider.Usage {
     return .{ .input = record.input, .output = record.output, .cache_read = record.cache_read, .cache_write = record.cache_write };
 }
 
-/// Reads the text of a session file into what a core needs to go on with
-/// it. The caller owns the result.
+/// Parses session file text into state needed to resume a conversation.
+/// Caller owns the returned value.
 pub fn parse(gpa: Allocator, text: []const u8) ParseError!Loaded {
     return parseLines(gpa, text, null);
 }
@@ -637,9 +631,8 @@ pub const Journal = struct {
         return self.record(User{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .text = text });
     }
 
-    /// `model` is the name of the model that wrote the reply. `shown` holds
-    /// what a UI showed of each call, in the order of the calls; a call past
-    /// its end or with null has none.
+    /// Appends an assistant reply for `model`. `shown` carries per-call UI
+    /// display metadata in call order (null or out-of-range means none).
     pub fn assistant(self: *Journal, model: []const u8, reply: provider.Assistant, shown: []const ?Assistant.Shown) Error!void {
         return self.record(.{
             .type = "assistant",
@@ -770,9 +763,9 @@ pub fn dirName(real_path: []const u8) [16]u8 {
     return std.fmt.bytesToHex(digest[0..8].*, .lower);
 }
 
-/// Opens the session directory of the project at `cwd` below `root_path`,
-/// and makes it when it does not exist. Two paths to one directory give the
-/// same session directory. The caller closes it.
+/// Opens or creates the session directory for project `cwd` under `root_path`.
+/// Equivalent paths to the same directory share one session directory. Caller
+/// closes the returned handle.
 pub fn openDir(io: Io, root_path: []const u8, cwd: []const u8) !Io.Dir {
     var real_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const real = real_buffer[0..try Io.Dir.cwd().realPathFile(io, cwd, &real_buffer)];

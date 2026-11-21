@@ -1,8 +1,7 @@
-//! Shims: copies of the jig program, one for each command with an entry in
-//! `jig.sandbox.commands`, in a directory first on the PATH of commands. The
-//! sandbox lets them start outside itself. A shim asks the core over a socket
-//! that only shims can reach, and runs what the core answers: the command in
-//! its own sandbox, or nothing with a reason.
+//! Shims: copies of the `jig` binary for each command in `jig.sandbox.commands`,
+//! placed first on PATH. The sandbox allows shims to run outside itself. Each
+//! shim queries the core over a private socket and either execs the real
+//! command under its own sandbox profile or exits with a denial reason.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -28,8 +27,8 @@ pub const Checked = protocol.core.Checked;
 /// A flag that is set when no one waits for an answer any more.
 pub const Abandoned = std.atomic.Value(bool);
 
-/// Decides what a command gets. Called from any task, once for each run.
-/// The answer is in `arena`.
+/// Policy decision callback for a command run. Callable from any task once per
+/// run; allocates the result in `arena`.
 pub const Decider = struct {
     ctx: *anyopaque,
     decide: *const fn (ctx: *anyopaque, arena: Allocator, check: Check, abandoned: *const Abandoned) Allocator.Error!Checked,
@@ -38,17 +37,16 @@ pub const Decider = struct {
 /// Runs the entries of `jig.sandbox.commands` that are functions.
 pub const Judge = struct {
     ctx: *anyopaque,
-    /// What the function `function` decides for `check`, in `arena`, and
-    /// never another function. Null when the wait for the config is
-    /// abandoned or canceled first.
+    /// Runs the Lua decision callback `function` for `check` (allocating in
+    /// `arena`). Returns null if abandoned or canceled while waiting.
     decide: *const fn (ctx: *anyopaque, arena: Allocator, function: u32, check: Check, abandoned: *const Abandoned) Allocator.Error!?sandbox.Decision,
 };
 
-/// Asks the user whether a command may run, and waits for the answer.
+/// Prompts the user to approve or deny a command run.
 pub const Asker = struct {
     ctx: *anyopaque,
-    /// True when the user allows it. A question that no one answers is a
-    /// no, and so is a question that is `abandoned` before the answer.
+    /// Returns true if allowed; returns false if unanswered or `abandoned`
+    /// before a response arrives.
     ask: *const fn (ctx: *anyopaque, question: []const u8, abandoned: *const Abandoned) bool,
 };
 
@@ -108,7 +106,7 @@ pub fn removeRoot(io: Io, root: []const u8) void {
     Io.Dir.cwd().deleteTree(io, root) catch {};
 }
 
-/// The shims of one core, and the socket that answers them.
+/// Per-core shim directory and its authorization socket server.
 pub const Shims = struct {
     gpa: Allocator,
     io: Io,
@@ -238,8 +236,8 @@ fn drop(_: *anyopaque, _: protocol.core.Message) bool {
 extern "c" fn confstr(name: c_int, buffer: [*]u8, len: usize) usize;
 const darwin_user_temp_dir = 65537;
 
-/// The private runtime directory of this core, in `arena`: below
-/// `$XDG_RUNTIME_DIR` on Linux, and below the per-user `$TMPDIR` on macOS.
+/// Private runtime directory for this core (in `arena`): under
+/// `$XDG_RUNTIME_DIR` on Linux or `$TMPDIR` on macOS.
 pub fn rootPath(io: Io, arena: Allocator, env: *const std.process.Environ.Map) ![]const u8 {
     const pid = std.c.getpid();
     if (builtin.os.tag.isDarwin()) {
@@ -260,8 +258,7 @@ pub fn rootPath(io: Io, arena: Allocator, env: *const std.process.Environ.Map) !
     return std.fmt.allocPrint(arena, "/tmp/jig-{d}/{d}", .{ std.c.getuid(), pid });
 }
 
-/// What each command of the sandbox gets: the base with its rules joined in,
-/// or a reason.
+/// Evaluates per-command sandbox policies against base rules.
 pub const Policies = struct {
     io: Io,
     /// The base specs of the sandbox.
@@ -291,8 +288,8 @@ pub const Policies = struct {
         return self.answer(arena, request, abandoned);
     }
 
-    /// What the command of `request` gets, in `arena`. The decision may wait
-    /// for the config and ask the user, until `abandoned` is set.
+    /// Resolves the verdict and profile for `request` in `arena`. May wait on
+    /// config callbacks or user confirmation until `abandoned` is set.
     pub fn answer(self: *const Policies, arena: Allocator, request: Check, abandoned: *const Abandoned) Allocator.Error!Checked {
         const command = for (self.commands) |entry| {
             if (std.mem.eql(u8, entry.name, request.command)) break entry;
@@ -346,7 +343,7 @@ pub const Policies = struct {
         return .{ .verdict = .allow, .path = path, .profile = profile, .env = env.items };
     }
 
-    /// Names the commands whose rules allow what the base denies.
+    /// Lists commands whose per-command rules allow an access the base denies.
     pub fn hints(self: *Policies) sandbox.Hints {
         return .{ .ctx = self, .may = may };
     }
@@ -469,9 +466,9 @@ pub fn isShim(io: Io, image: []const u8) bool {
     return true;
 }
 
-/// Runs the shim at `image`, with `args` from `argv[1]` on: asks the core and
-/// runs what it answers, in the place of this process. Returns the exit
-/// code when the command does not run.
+/// Shim entry point for `image` with `args` (from `argv[1]`). Queries the core
+/// socket and execs the allowed command in place, or returns a non-zero exit
+/// code on denial or error.
 pub fn run(io: Io, arena: Allocator, image: []const u8, args: []const []const u8, env: *std.process.Environ.Map, err: *Io.Writer) u8 {
     return runOrFail(io, arena, image, args, env, err) catch |failure| {
         err.print("jig: cannot run {s}: {t}\n", .{ std.fs.path.basename(image), failure }) catch {};
@@ -529,7 +526,7 @@ fn runOrFail(io: Io, arena: Allocator, image: []const u8, args: []const []const 
     }
 }
 
-/// Asks the core at `socket` about `check`, and returns the outcome, in
+/// Queries the core socket at `socket` for `check`, returning the outcome in
 /// `arena`.
 fn ask(io: Io, arena: Allocator, socket: []const u8, check: Check) !protocol.core.Response.Outcome {
     const stream = try (try net.UnixAddress.init(socket)).connect(io);

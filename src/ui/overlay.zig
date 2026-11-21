@@ -1,6 +1,6 @@
-//! Overlays: floating windows that a UI draws above the workspace, each a
-//! tree of built-in widgets. The UI keeps what the user does in a widget and
-//! tells the core only when the user submits or cancels.
+//! Floating overlay windows rendered above the workspace as built-in widget
+//! trees. UIs track local widget state and report only submit or cancel events
+//! to the core.
 
 const std = @import("std");
 
@@ -30,8 +30,8 @@ pub const Item = struct {
     detail: []const u8 = "",
 };
 
-/// One widget. A tree is its nodes in preorder, and each node is followed by
-/// its children.
+/// Single widget node. Trees are stored in preorder (each node followed by its
+/// children).
 pub const Node = struct {
     kind: Kind,
     /// How many children follow: the direct ones, each with its own.
@@ -46,9 +46,9 @@ pub const Node = struct {
     filter: bool = false,
     /// The item of a list that starts selected.
     selected: u32 = 0,
-    /// What a field holds at first.
+    /// Initial text value for a field.
     value: []const u8 = "",
-    /// What an empty field shows.
+    /// Placeholder shown when a field is empty.
     placeholder: []const u8 = "",
 
     fn deinit(self: Node, gpa: Allocator) void {
@@ -130,14 +130,13 @@ pub const Overlay = struct {
     }
 };
 
-/// Hears what the user did in an overlay. A cancel means that the overlay
-/// is closed.
+/// Receives overlay submit/cancel events. A cancel closes the overlay.
 pub const Handler = struct {
     ctx: *anyopaque,
     deliver: *const fn (ctx: *anyopaque, event: Event) void,
 };
 
-/// What the user did in an overlay.
+/// User submit or cancel event from an overlay.
 pub const Event = struct {
     id: u32,
     kind: enum { submit, cancel },
@@ -159,8 +158,8 @@ pub const Event = struct {
     }
 };
 
-/// Whether `nodes` is one tree in preorder: each node has as many children
-/// after it as it says, and a text, a list and a field have none.
+/// Validates that `nodes` is a well-formed preorder tree where container child
+/// counts match and leaf widgets (`text`, `list`, `field`) have zero children.
 pub fn valid(nodes: []const Node) bool {
     const end = subtree(nodes, 0) orelse return false;
     return end == nodes.len;

@@ -1,12 +1,10 @@
-//! The protocol as JSON lines, for a core and a UI in two processes. Each
-//! message is one JSON object on one line.
+//! JSON-lines wire encoding for core-UI IPC (one JSON object per line).
 //!
-//! A request is `{"id":1,"method":"submit","params":"text"}`. Its response
-//! holds what the method returns, `{"id":1,"result":null}` for a method that
-//! returns nothing, or why it failed:
-//! `{"id":1,"error":{"code":"refused","message":""}}`. A notification is
-//! `{"method":"text_delta","params":"text"}`. A reader ignores a field it
-//! does not know, so a message can get new fields.
+//! Request: `{"id":1,"method":"submit","params":"text"}`.
+//! Response: method result (`{"id":1,"result":null}` for void methods) or error
+//! (`{"id":1,"error":{"code":"refused","message":""}}`).
+//! Notification: `{"method":"text_delta","params":"text"}`.
+//! Readers ignore unknown fields for forward compatibility.
 
 const std = @import("std");
 const trace = @import("trace.zig");
@@ -156,8 +154,8 @@ pub fn writeMessage(writer: *std.Io.Writer, message: Message) std.Io.Writer.Erro
     try writer.writeByte('\n');
 }
 
-/// The method of each request that waits for its response, so that a
-/// reader can decode what the method returns.
+/// Method tag of each in-flight request so the reader knows how to decode its
+/// response payload.
 pub const Methods = struct {
     ctx: ?*anyopaque = null,
     /// The method of the request `id`. Null when no request has that id.

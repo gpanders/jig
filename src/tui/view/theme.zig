@@ -17,7 +17,7 @@ pub const Theme = struct {
     assistant_mark: vaxis.Style,
     /// Text that the model wrote while it reasoned.
     thinking: vaxis.Style,
-    /// A prompt that waits for its turn, and its mark.
+    /// Queued prompt text and its gutter mark.
     queued: vaxis.Style,
     heading: vaxis.Style,
     /// Code inside a line of text.
@@ -46,7 +46,7 @@ pub const Theme = struct {
     spinner: vaxis.Style,
     /// The footer under the prompt.
     footer: vaxis.Style,
-    /// The thumb of the transcript's scrollbar, and the thumb while it is dragged.
+    /// Transcript scrollbar thumb in resting and dragged states.
     scrollbar: vaxis.Style,
     scrollbar_drag: vaxis.Style,
 
@@ -59,7 +59,7 @@ fn color(index: u8) vaxis.Color {
     return .{ .index = index };
 }
 
-/// `over` on top of `base`: its color where it has one, and its attributes added.
+/// Layers `over` onto `base`, overriding colors when set and merging attributes.
 pub fn merge(base: vaxis.Style, over: vaxis.Style) vaxis.Style {
     var out = base;
     if (over.fg != .default) out.fg = over.fg;

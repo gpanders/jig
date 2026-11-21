@@ -12,7 +12,7 @@ const Io = std.Io;
 
 pub const tool_name = "agent";
 
-/// What a subagent is: its prompt, its tools and its model.
+/// Subagent definition: system prompt, allowed tools and model selection.
 pub const Definition = struct {
     name: []const u8,
     description: []const u8,
@@ -22,8 +22,7 @@ pub const Definition = struct {
     model: ?[]const u8 = null,
     /// Null for the level of the session.
     thinking: ?models.Level = null,
-    /// What its system prompt has in the place of the base of jig's. Empty
-    /// keeps the base.
+    /// System prompt replacing Jig's base prompt. Empty keeps the base prompt.
     prompt: []const u8 = "",
     /// Its file. Empty for the built-in one.
     path: []const u8 = "",
@@ -131,14 +130,13 @@ pub fn defaults(arena: Allocator, env: *const std.process.Environ.Map, config_di
 pub const Found = struct {
     /// Sorted by name, one for each name, `general` among them.
     definitions: []const Definition,
-    /// What the user must know, one line each.
+    /// Discovery warnings, one line each.
     notices: []const []const u8,
 };
 
-/// The agents in the Markdown files of `dirs`, highest priority first, and
-/// `general`. Of two agents with one name, the one in the earlier directory
-/// is kept, and a notice says so unless both are one file. A file can
-/// replace `general`.
+/// Loads subagent definitions from Markdown files in `dirs` (priority order)
+/// plus the built-in `general` agent. Earlier duplicates shadow later ones with
+/// a notice unless both resolve to the same file. A file can override `general`.
 pub fn find(io: Io, arena: Allocator, dirs: []const []const u8) Allocator.Error!Found {
     var definitions: std.ArrayList(Definition) = .empty;
     var notices: std.ArrayList([]const u8) = .empty;

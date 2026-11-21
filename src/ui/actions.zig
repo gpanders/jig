@@ -1,9 +1,8 @@
-//! Actions and the keys bound to them.
+//! Actions and key bindings.
 //!
-//! A UI runs its own actions, which it names when it attaches. An action of
-//! the core can run only at times: `interrupt` while a run goes on, `compact`
-//! while none does, `recall` while prompts are queued, and the actions of the
-//! running call, named `tool.action`.
+//! UIs register their own actions on attach. Core actions activate by state:
+//! `interrupt` during a run, `compact` while idle, `recall` while prompts are
+//! queued, and active tool actions as `tool.action`.
 
 const std = @import("std");
 
@@ -15,7 +14,7 @@ const Allocator = std.mem.Allocator;
 pub const Available = struct {
     /// Such as `interrupt` or `bash.background`.
     name: []const u8,
-    /// What a person reads, in lower case, such as `run in background`.
+    /// Human-readable lowercase label, such as `run in background`.
     label: []const u8,
 };
 
@@ -79,7 +78,7 @@ pub const defaults = [_]struct { []const u8, []const u8 }{
     .{ "alt+b", "bash.background" },
 };
 
-/// What a key does.
+/// Target invoked by a key binding.
 pub const Action = union(enum) {
     /// The name of an action.
     name: []const u8,
@@ -173,10 +172,10 @@ pub const Bindings = struct {
         self.notify();
     }
 
-    /// Binds the default keys of the actions of the UI `ui` to `ui:name`,
-    /// older than the other bindings, in place of the defaults of the UI
-    /// before. Skips a key that it cannot read, and one that `unbind` removed.
-    /// Does not invoke `changed`, because the caller sends the new bindings.
+    /// Registers default bindings for `ui`'s actions under `ui:name` at lowest
+    /// priority, replacing any prior UI defaults. Skips invalid keys and keys
+    /// explicitly unbound via `unbind`. Does not fire `changed` because the
+    /// caller broadcasts the new bindings.
     pub fn bindUi(self: *Bindings, ui: []const u8, list: []const UiAction) Allocator.Error!void {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);

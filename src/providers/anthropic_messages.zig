@@ -41,10 +41,9 @@ pub fn writeBody(writer: *std.Io.Writer, request: provider.Request) std.Io.Write
     return writeRequest(writer, request, .{});
 }
 
-/// Writes the JSON body of a streaming Messages request. With threads on,
-/// the request continues the thread of the most recent reply whose input
-/// and reply are those of `request`, and sends only the messages after it.
-/// Otherwise it starts a new thread.
+/// Writes the JSON body of a streaming Messages request. With threads enabled,
+/// continues the thread of the latest matching reply by sending only newer
+/// messages; otherwise starts a fresh thread.
 pub fn writeChainedBody(scratch: Allocator, writer: *std.Io.Writer, request: provider.Request, chain: *Chain) chaining.Error!void {
     if (!(request.model.anthropic.threads orelse false)) return writeBody(writer, request);
     const fixed = fixedDigest(request);

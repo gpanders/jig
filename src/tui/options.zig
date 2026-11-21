@@ -1,5 +1,4 @@
-//! The options of the TUI, which `ui_attach` hooks in Lua change, and the
-//! look they give the view.
+//! TUI appearance options customized by Lua `ui_attach` hooks.
 
 const std = @import("std");
 const vaxis = @import("vaxis");
@@ -71,9 +70,9 @@ pub const Mark = struct {
     }
 };
 
-/// Reads options from JSON into `arena`. An option that is left out keeps
-/// its default, and one the TUI does not have is skipped. Sets `problem` to
-/// what is wrong when the options cannot be read.
+/// Decodes TUI options from JSON into `arena`. Omitted options keep defaults;
+/// unknown options are ignored. Writes an error description to `problem` on
+/// failure.
 pub fn read(arena: std.mem.Allocator, json: []const u8, problem: *[]const u8) error{ Invalid, OutOfMemory }!Options {
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -184,16 +183,15 @@ fn frames(arena: std.mem.Allocator, span: content.Span) error{OutOfMemory}![]con
     return list.items;
 }
 
-/// How the view draws what the options set.
+/// Resolved visual styling derived from `Options`.
 pub const Look = struct {
     user: gutters.Mark,
     assistant: gutters.Mark,
     event: gutters.Mark,
     done: gutters.Mark,
     failed: gutters.Mark,
-    /// The frames of the mark of a running call, one per line, and how often
-    /// it is drawn again. A mark that does not spin is drawn each second for
-    /// the time the call has run.
+    /// Spinner frames (one per line) and redraw interval for a running call.
+    /// Static marks still redraw every second to update elapsed time.
     running: struct { text: []const u8, interval_ms: u16, style: vaxis.Style },
     cursor: vaxis.Cell.CursorShape,
     open_call_rows: u16,

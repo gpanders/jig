@@ -22,10 +22,9 @@ pub const headers: []const std.http.Header = &.{};
 /// The header that carries the credential by default.
 pub const credential_header = models.defaultCredentialHeader(.chat_completions);
 
-/// Writes the JSON body of a streaming chat completions request.
-/// A tool message has no images, and nothing may come between the tool
-/// messages of one reply. So the images of the results at the end of
-/// `messages` follow them in a user message.
+/// Writes the JSON body of a streaming chat completions request. Because tool
+/// messages cannot carry images or be interleaved with other roles, images from
+/// trailing tool results are appended in a follow-up user message.
 fn writeImages(json: *std.json.Stringify, messages: []const provider.Message, model: *const models.Entry) std.Io.Writer.Error!void {
     var first = messages.len;
     while (first > 0 and messages[first - 1] == .tool_result) first -= 1;
@@ -201,8 +200,8 @@ pub const Parser = struct {
     arena: std.heap.ArenaAllocator,
     calls: std.ArrayList(Call) = .empty,
     finish: ?provider.Finish = null,
-    /// The largest usage a chunk carried. A server can send running totals,
-    /// and a chunk of zeros before the last totals.
+    /// Peak token counts seen across chunks (servers may emit running totals or
+    /// zero-filled chunks before the final totals).
     usage: http.UsageReport = .{},
     diagnostics: *Diagnostics,
 

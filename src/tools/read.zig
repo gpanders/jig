@@ -171,8 +171,8 @@ fn imageType(bytes: []const u8) ?[]const u8 {
     return null;
 }
 
-/// The lines read without their numbers, where they start and end, and
-/// whether the file goes on past them.
+/// Structured read result: raw lines, start/end line numbers and whether more
+/// lines follow.
 pub fn resultData(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Error!Data {
     const details = output.details;
     if (output.images.len > 0) return .{ .media_type = output.images[0].media_type, .bytes = details.bytes };
@@ -502,8 +502,8 @@ pub fn renderCall(
     }) };
 }
 
-/// How many lines were read, and the lines with their numbers aligned. For
-/// an image, its type and size.
+/// Renders the line count summary and aligned line-numbered content (or image
+/// type and size for images).
 pub fn renderResult(arena: std.mem.Allocator, text: []const u8, data: Data) std.mem.Allocator.Error!tools.RenderedResult {
     if (data.media_type) |media_type| {
         const about = try std.fmt.allocPrint(arena, "{s}, {s}", .{ media_type, try tools.sizeText(arena, data.bytes orelse 0) });

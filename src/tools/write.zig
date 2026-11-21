@@ -157,8 +157,8 @@ test "write displays written content when open or error on failure" {
     try testing.expectEqualStrings("1 more line\n", wide_view[2].text);
 }
 
-/// The path being written, and once open the content with its line numbers,
-/// at most `tools.max_output_lines` lines or `tools.max_output_bytes`.
+/// Renders the target path in the summary and line-numbered content when open
+/// (capped at `tools.max_output_lines` or `tools.max_output_bytes`).
 pub fn renderCall(arena: std.mem.Allocator, ctx: tools.RenderContext, args: Args) std.mem.Allocator.Error!tools.RenderedCall {
     const text = args.content.value;
     var end: usize = 0;

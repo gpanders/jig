@@ -1,6 +1,5 @@
-//! What the kernel sandbox denied commands, by the tool call that started
-//! them. Each call's profile carries a tag (see `sandbox.tagged`), the kernel
-//! logs a denial with the tag, and a `Watch` reads the log.
+//! Tracks kernel sandbox denials per tool call. Each call's profile carries a
+//! tag (see `sandbox.tagged`) that `Watch` parses from kernel denial logs.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -13,7 +12,7 @@ pub const Denial = struct {
     process: []const u8,
     /// The Seatbelt operation, such as `file-write-create`.
     operation: []const u8,
-    /// What it was denied on, such as a path. Can be empty.
+    /// Denied target (such as a file path). May be empty.
     target: []const u8,
 };
 

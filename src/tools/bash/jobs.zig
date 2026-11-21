@@ -23,7 +23,8 @@ pub const Jobs = struct {
     /// How many reports of an end are on their way to `ended`.
     sending: usize = 0,
 
-    /// Takes the number of the job and a line about how it ended. It copies what it keeps.
+    /// Callback invoked with the job id and completion summary line. Must copy
+    /// any retained data.
     pub const Ended = struct {
         ctx: *anyopaque,
         send: *const fn (ctx: *anyopaque, id: u32, text: []const u8) void,
@@ -69,12 +70,11 @@ pub const Jobs = struct {
         self.jobs.deinit(self.gpa);
     }
 
-    /// Takes over the process group `pid`, whose leader runs `command`, and
-    /// the read end of its output on success. `seen` is the output that was read before,
-    /// out of `total` bytes read so far, except for an unfinished character at its end,
-    /// which the next read gives. Returns the number of the job.
-    /// `call` names the denials of the job's sandbox. The job keeps writing
-    /// `file` on success, and closes it.
+    /// Adopts process group `pid` (running `command`) and its output pipe.
+    /// `seen` is previously read output out of `total` bytes (excluding any
+    /// trailing partial UTF-8 sequence, which resumes on the next read). `call`
+    /// tags sandbox denials. Takes ownership of `file` on success and closes it
+    /// on completion. Returns the assigned job id.
     pub fn adopt(
         self: *Jobs,
         command: []const u8,
@@ -146,8 +146,8 @@ pub const Jobs = struct {
         return self.find(id) != null;
     }
 
-    /// The output of job `id` since the last read, and how it stands. Null
-    /// when there is no such job.
+    /// Returns incremental output and status for job `id` since the last read,
+    /// or null if no such job exists.
     pub fn read(self: *Jobs, arena: Allocator, id: u32) Allocator.Error!?Report {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);

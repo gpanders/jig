@@ -21,7 +21,7 @@ pub const ToolResult = struct {
     summary: protocol.core.Block = .{},
     /// When the call started to run, in Unix milliseconds. Null until it starts.
     started_ms: ?i64 = null,
-    /// What the user can ask the call to do while it runs. Empty once it ended.
+    /// Interactive actions available while the call runs (empty once finished).
     actions: []const protocol.core.Action = &.{},
     expanded: protocol.core.Block = .{},
     /// Whether the user opened the call to see its expanded result.
@@ -208,7 +208,7 @@ pub const Transcript = struct {
         last.thinking.text.appendSlice(self.gpa, text) catch {};
     }
 
-    /// Shows or hides every thinking block, and makes later blocks follow.
+    /// Expands or folds all thinking blocks and sets the default for new ones.
     pub fn toggleThinking(self: *Transcript) void {
         self.show_thinking = !self.show_thinking;
         for (self.items.items) |*item| switch (item.*) {
@@ -217,7 +217,7 @@ pub const Transcript = struct {
         };
     }
 
-    /// Expands or collapses every tool call, and makes later calls follow.
+    /// Expands or collapses all tool calls and sets the default for new ones.
     pub fn toggleExpanded(self: *Transcript) void {
         self.expanded_all = !self.expanded_all;
         for (self.items.items) |*item| switch (item.*) {

@@ -1,5 +1,5 @@
-//! The messages that the core and a UI send each other: requests from a UI,
-//! and responses and notifications from the core.
+//! Protocol messages between core and UI: UI requests, core responses and
+//! core notifications.
 
 const std = @import("std");
 
@@ -14,7 +14,7 @@ pub const version: u32 = 2;
 /// refused for room and `detach` always fits.
 pub const inbox_capacity = 16;
 
-/// What the core sends to a UI.
+/// Messages sent from the core to a UI.
 pub const core = struct {
     pub const Notice = struct {
         kind: Kind,
@@ -28,8 +28,8 @@ pub const core = struct {
     pub const Usage = @import("provider.zig").Usage;
     pub const Used = @import("models.zig").Used;
 
-    /// What one provider request used, and what the session used so far.
-    /// A UI prices them with the `cost` of the models.
+    /// Usage for one provider request and cumulative session totals. UIs price
+    /// them using each model's `cost`.
     pub const UsageReport = struct {
         /// The model of the request, as `provider/name`.
         model: []const u8,
@@ -42,15 +42,15 @@ pub const core = struct {
         context_window: u32,
     };
 
-    /// What the core does now, such as "Working" during a run.
+    /// Current core activity, such as "Working" during a run.
     pub const Activity = struct {
         text: []const u8,
         /// In percent, when it is known.
         progress: ?u8 = null,
     };
 
-    /// What one named element of a UI shows: rows, and in each row the
-    /// segments that the UI lays out across it.
+    /// Rendered content for one named UI widget: rows of segments laid out
+    /// across the row.
     pub const Widget = struct {
         name: []const u8,
         rows: []const []const Block = &.{},
@@ -124,9 +124,9 @@ pub const core = struct {
     pub const Available = @import("ui/actions.zig").Available;
     pub const UiAction = @import("ui/actions.zig").UiAction;
 
-    /// A key and what it does.
+    /// A key binding entry sent to a UI.
     pub const Binding = struct {
-        /// What a UI sends in `press`.
+        /// Identifier sent back in `press`.
         id: u32,
         /// In its one spelling, such as `ctrl+shift+r`.
         key: []const u8,
@@ -142,7 +142,7 @@ pub const core = struct {
         level: ?Level,
     };
 
-    /// Whether a command that has its own rules in the sandbox runs, and how.
+    /// Decision for a sandboxed command check: allow with profile or deny.
     pub const Checked = struct {
         verdict: Verdict,
         /// The real program.
@@ -205,9 +205,8 @@ pub const core = struct {
         }
     };
 
-    /// The answer to one request: what its method returns, or why it
-    /// failed. The core answers each request once, in the order it received
-    /// them. A UI matches a response to its request by the id.
+    /// Response to a single UI request: result or error. The core answers each
+    /// request once in arrival order; UIs match responses by `id`.
     pub const Response = struct {
         id: RequestId,
         outcome: Outcome,
@@ -217,11 +216,10 @@ pub const core = struct {
             err: Error,
         };
 
-        /// What each method returns, by the method. A method that returns
-        /// nothing answers that it was done: for `submit`, that the prompt
-        /// waits to run after the prompts queued before it.
+        /// Per-method result payload. Void variants confirm completion (for
+        /// `submit`, that the prompt is queued behind earlier prompts).
         pub const Result = union(std.meta.Tag(ui.Request.Method)) {
-            /// What the core works with.
+            /// Initial core state returned on attach.
             attach: Session,
             detach,
             submit,
@@ -231,7 +229,7 @@ pub const core = struct {
             press,
             overlay_event,
             pick_model,
-            /// Whether the command runs, and how.
+            /// Verdict and optional profile for a shimmed command.
             sandbox_run: Checked,
             /// The new core takes the place of this one next.
             restart,
@@ -303,10 +301,9 @@ pub const core = struct {
 
     pub const Message = union(enum) {
         response: Response,
-        /// A replay follows: the conversation so far, as the notifications
-        /// that showed it the first time, also the run that goes on now, then
-        /// the prompts that wait, and `agent_start` while a run goes on. A UI
-        /// clears what it shows of the conversation and of the queue.
+        /// Begins a state replay: prior conversation notifications, any active
+        /// run, queued prompts and `agent_start` if running. UIs clear existing
+        /// transcript and queue state on receipt.
         replay_start,
         replay_end,
         /// A prompt of the user, in a replay.
@@ -315,8 +312,7 @@ pub const core = struct {
         queued_prompt: []const u8,
         text_delta: []const u8,
         thinking_delta: []const u8,
-        /// A call the model made: the name of the tool, and its arguments as
-        /// a UI shows them.
+        /// Tool call initiated by the model, with rendered display arguments.
         tool_call: struct {
             id: []const u8,
             /// The call of a subagent whose run made this call. Null for a
@@ -325,8 +321,7 @@ pub const core = struct {
             name: []const u8,
             /// One short line after the name of the tool.
             summary: Block,
-            /// What a UI shows once the call is open. When it is empty, the
-            /// open call shows the whole summary.
+            /// Expanded call view. If empty, the open call displays `summary`.
             expanded: Block = .{},
         },
         /// A call started to run. `started_ms` is the wall-clock time, in
@@ -338,8 +333,8 @@ pub const core = struct {
         /// A UI can drop it, since `tool_result` takes its place. A replay
         /// has none.
         tool_output: struct { call_id: []const u8, text: []const u8 },
-        /// A finished call. `summary` is one short line that a UI shows
-        /// beside the call; `expanded` is what it shows once the call is open.
+        /// Completed tool call. `summary` is the collapsed one-line label;
+        /// `expanded` is the body shown when open.
         tool_result: struct { call_id: []const u8, is_error: bool, summary: Block, expanded: Block },
         notice: Notice,
         /// Something happened that the model hears as an event, not as a prompt.
@@ -351,8 +346,8 @@ pub const core = struct {
         /// The models that can be selected changed. They take the place of
         /// the `models` of the session.
         models: []const Session.Choice,
-        /// A provider request ended and reported what it used. A request that
-        /// failed or was interrupted can report usage too.
+        /// Token usage from a completed provider request (including failed or
+        /// interrupted requests).
         usage: UsageReport,
         /// The key bindings, oldest first, which take the place of the ones
         /// before. Of the bindings of a key, the newest one whose action can
@@ -365,16 +360,15 @@ pub const core = struct {
         actions: []const Available,
         /// An overlay opens above the others and gets the focus.
         overlay_open: Overlay,
-        /// An open overlay has new widgets. The UI keeps what the user did in
-        /// a widget that is still there.
+        /// Updates an open overlay's widget tree, preserving user state in
+        /// matching widgets.
         overlay_update: Overlay,
         /// An overlay closes. A UI ignores an id that is not open.
         overlay_close: u32,
-        /// A widget has new content, which takes the place of what it showed.
-        /// A UI ignores a widget whose name it does not know.
+        /// Replaces a named widget's content. UIs ignore unknown widget names.
         widget: Widget,
-        /// What the core does now, or null when it is idle. Sent when it
-        /// changes and after the response to `attach`.
+        /// Current core activity, or null when idle. Sent on change and after
+        /// the `attach` response.
         activity: ?Activity,
         /// The first queued prompt started running.
         prompt_start,
@@ -461,7 +455,7 @@ pub const core = struct {
     };
 };
 
-/// What a UI sends to the core.
+/// Requests sent from a UI to the core.
 pub const ui = struct {
     /// A command that is about to run through its shim.
     pub const SandboxRun = struct {
@@ -506,8 +500,8 @@ pub const ui = struct {
             /// alone when one provider has it, at the level nearest to the one
             /// the user asked for.
             set_model: []const u8,
-            /// The level the user asks for. The model reasons at the nearest
-            /// level that it supports, and the next model starts at it too.
+            /// Requested reasoning level. Clamped to the nearest supported
+            /// level and remembered across model switches.
             set_thinking: core.Level,
             /// The user pressed the key of the binding with this id, whose
             /// action the core runs.
@@ -516,17 +510,15 @@ pub const ui = struct {
             overlay_event: @import("ui/overlay.zig").Event,
             /// Opens the dialog that picks the model.
             pick_model,
-            /// A command that has its own rules in the sandbox is about to
-            /// run: whether it may, and under which profile. The answer can
-            /// wait for the user. Shims send it.
+            /// Shim authorization request for a sandboxed command. May block
+            /// waiting for user confirmation.
             sandbox_run: SandboxRun,
-            /// The core's program takes the place of the core, as it is on
-            /// disk now, and goes on with the session. Only the primary UI
-            /// of the session may send it. The UI sends nothing until the
-            /// response. After a result the UI is detached, and it attaches
-            /// again on the same connection. Its attach answer comes from the
-            /// new core, or from this one with a notice when the restart
-            /// failed.
+            /// Replaces the core process with the binary on disk while keeping
+            /// the session. Allowed only from the primary UI. The UI sends no
+            /// further requests until the response, detaches on success, then
+            /// re-attaches on the same connection. The next attach response
+            /// comes from the new core (or the old core with a notice on
+            /// failure).
             restart,
             /// Ends the session of the sender. Only the primary UI of the
             /// session may send it. The core ends with its one session.
@@ -563,9 +555,9 @@ pub const ui = struct {
     };
 };
 
-/// Where messages of type `T` go. `send` takes ownership of the message and
-/// returns true, or returns false when the receiver is gone or refused it, and
-/// then the sender frees the message.
+/// Message sink for type `T`. `send` takes ownership of the message and
+/// returns true. If the receiver is gone or rejects it, `send` returns false
+/// and the sender must free the message.
 pub fn Sink(comptime T: type) type {
     return struct {
         ctx: *anyopaque,

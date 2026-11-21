@@ -1,5 +1,5 @@
-//! The overlays that the core opened: what the user does in their widgets,
-//! and how they look above the rest of the screen.
+//! Floating overlays opened by the core: widget state tracking and rendering
+//! above the main workspace.
 
 const std = @import("std");
 const vaxis = @import("vaxis");
@@ -18,7 +18,7 @@ const Node = overlays.Node;
 /// The most items that a list shows at once.
 const list_rows = 10;
 
-/// What the user does in a widget, which the UI keeps.
+/// Local interactive state maintained by the UI for one widget.
 const State = union(enum) {
     none,
     list: struct {
@@ -60,7 +60,7 @@ const Open = struct {
     }
 };
 
-/// What a key did in the overlay on top.
+/// Result of handling a key in the topmost overlay.
 pub const Outcome = union(enum) {
     /// No overlay is open.
     none,
@@ -89,8 +89,7 @@ pub const Overlays = struct {
         return self.open.items.len == 0;
     }
 
-    /// Opens the overlay of an `overlay_open` message, and takes ownership of
-    /// the message.
+    /// Opens an overlay from an `overlay_open` message, taking ownership of it.
     pub fn show(self: *Overlays, message: protocol.core.Message) !void {
         errdefer message.deinit(self.gpa);
         const nodes = message.overlay_open.nodes;
@@ -99,9 +98,8 @@ pub const Overlays = struct {
         try self.open.append(self.gpa, .{ .message = message, .states = states, .focus = firstFocus(nodes) });
     }
 
-    /// Gives an open overlay the widgets of an `overlay_update` message, and
-    /// takes ownership of the message. A widget of the same kind at the same
-    /// place keeps what the user did in it.
+    /// Replaces an open overlay's widget tree from `overlay_update` (taking
+    /// ownership of the message), preserving state of matching widgets in place.
     pub fn update(self: *Overlays, message: protocol.core.Message) !void {
         const open = self.find(message.overlay_update.id) orelse return message.deinit(self.gpa);
         errdefer message.deinit(self.gpa);
@@ -382,9 +380,8 @@ const Drawer = struct {
         return background;
     }
 
-    /// The start of `segments` that fits in `width` cells. RichText counts
-    /// columns past the edge too, and a very wide line would overflow them.
-    /// It draws a tab as eight cells.
+    /// Truncates `segments` to `width` cells (expanding tabs to 8 cells) so
+    /// very wide lines cannot overflow RichText column counters.
     fn clip(self: *Drawer, segments: []const vaxis.Segment, width: u16) Allocator.Error![]const vaxis.Segment {
         var left: usize = width;
         for (segments, 0..) |segment, index| {

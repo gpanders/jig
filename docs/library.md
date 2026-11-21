@@ -5,7 +5,7 @@ Extensions get files, paths, commands and hashes from tables under `jig`. Each f
 ## Paths and errors
 
 - A relative path starts at the working directory of the session.
-- I/O and command failures return `nil` and an error such as `"notes.txt: file not found"` instead of raising. Invalid argument types or values raise. `jig.fs.lines` also raises during iteration if a line exceeds 64 MiB or reading fails, and `jig.crypto.randomuuid` and `jig.crypto.randombytes` raise if the system random source fails.
+- I/O and command failures return `nil` and an error such as `"notes.txt: file not found"` instead of raising. Invalid argument types or values raise. `jig.fs.lines` also raises during iteration if a line exceeds 64 MiB or reading fails. `jig.crypto.randomuuid` and `jig.crypto.randombytes` raise if the system random source fails.
 - The library runs outside the sandbox. The sandbox limits the agent, not the extensions that you chose to run.
 - `loadfile` and `dofile` resolve relative paths against the working directory, enforce the 64 MiB read limit, require a non-empty path (never reading standard input), and accept text chunks only (mode `"t"`).
 
@@ -56,7 +56,7 @@ path.temp()                           -- TMPDIR or "/tmp"
 ```
 
 - `resolve` removes `.` and `..` and does not follow links.
-- `match` takes a pattern as the sandbox does: `*` and `?` match inside one part of the path, and `**` matches across parts.
+- `match` uses sandbox glob syntax: `*` and `?` match within one path segment; `**` matches across segments.
 
 ## Commands
 
@@ -69,10 +69,10 @@ jig.process.run("make", { env = { CC = "clang", CFLAGS = false }, timeout = 120 
 ```
 
 - A string runs with `/bin/sh -c`. An array is the program and its arguments.
-- The result is `{ code, signal, stdout, stderr }`. A command that a signal ended has `signal`, and `code` is 128 plus the signal, as in bash.
+- The result is `{ code, signal, stdout, stderr }`. A command killed by a signal sets `signal` and sets `code` to 128 plus the signal number, as in bash.
 - `env` changes the environment of jig for the command. `false` removes a variable.
 - `input` goes to the input of the command. Without it, the input is empty.
-- The command runs in a process group of its own. At the timeout, 30 seconds unless you give one, jig ends the group, and `run` returns `nil` and an error.
+- The command runs in its own process group. On timeout (30 seconds by default), Jig kills the process group and `run` returns `nil` and an error.
 - `run` also fails if the command cannot start, is interrupted, or writes more than 64 MiB to `stdout` or `stderr`.
 - Hooks, widgets and tools wait while a command runs, so keep commands short.
 
