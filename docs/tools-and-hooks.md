@@ -70,7 +70,7 @@ Because a Lua `renderresult` also runs when `execute` returns `nil, err`, check 
 
 ## Callback context
 
-Callbacks invoked by Jig receive a context table `ctx` as their first argument (except `catalog.parse`, which receives only the JSON document). `run_end`, `jig.ui.footer`, and `jig.ui.editor` receive only `ctx`. Other callbacks receive `ctx` and a second argument. Name unused parameters `_`.
+Callbacks invoked by Jig receive a context table `ctx` as their first argument (except `catalog.parse`, which receives only the JSON document). `jig.ui.footer` and `jig.ui.editor` receive only `ctx`. Other callbacks receive `ctx` and a second argument. Name unused parameters `_`. A field of `ctx` is there only where it works.
 
 | Field | Available in | Description |
 | --- | --- | --- |
@@ -173,56 +173,66 @@ See `examples/tools/described_bash.lua` and `examples/tools/strict_bash.lua` for
 
 ## Hooks
 
-Register hooks with `jig.on(event, fn)`. Hooks for each event run in registration order.
+Register hooks with `jig.on(event, fn)` during `init.lua`. Hooks for each event run in registration order.
 
-### `before_request(ctx, prompt)`
+Every hook is `function(ctx, event)`. `ctx` tells where the hook runs (see [Callback context](#callback-context)). Do not change it. `event` holds what the hook is about. To change the outcome, change `event`. Each hook sees the changes of the hooks before it. Only `tool_call` uses the value that the hook returns.
 
-Runs before every provider request, including main turns, subagents, and compaction. `prompt` contains `system` and `messages`. Return `{ system = ..., messages = ... }` to modify that single request without changing the saved conversation. Note: returning a new `messages` list omits images from `tool_result` entries for that request.
+| Event | `event` | To change the outcome |
+| --- | --- | --- |
+| `before_request` | `system` | Change `system`. |
+| `tool_call` | `name`, `args` | Return a reason or a dialog. |
+| `tool_result` | `call`, `text`, `is_error` | Change `text` or `is_error`. |
+| `run_end` | Empty | None. |
+| `ui_attach` | `name`, `options` | Change `options`. |
+
+### `before_request`
+
+Runs before every provider request, including main turns, subagents, and compaction. `event.system` is the system prompt. A change applies to that request only.
 
 ```lua
-jig.on("before_request", function(_, prompt)
-  return { system = prompt.system .. "\n\nToday is " .. os.date("%A") .. "." }
+jig.on("before_request", function(_, event)
+  event.system = event.system .. "\n\nToday is " .. os.date("%A") .. "."
 end)
 ```
 
-### `tool_call(ctx, call)`
+### `tool_call`
 
-Runs before a tool executes. `call` contains `name` and `args` (check `type(call.args) == "table"` before indexing).
+Runs before a tool executes. `event` contains `name` and `args` (check `type(event.args) == "table"` before indexing).
 
 - Return a string to block the call and send that string to the model as a failed result.
 - Return a dialog or overlay handle (from `jig.ui.confirm`, `jig.ui.select`, `jig.ui.ask`, or `jig.ui.open`) to pause the call until the user responds. What the dialog callback returns becomes the hook's result. Cancelling the dialog blocks the call.
 - Return `nil` to allow the call.
 
 ```lua
-jig.on("tool_call", function(_, call)
-  if call.name ~= "bash" or type(call.args) ~= "table" then return end
-  if type(call.args.command) == "string" and call.args.command:find("git push", 1, true) then
+jig.on("tool_call", function(_, event)
+  if event.name ~= "bash" or type(event.args) ~= "table" then return end
+  if type(event.args.command) == "string" and event.args.command:find("git push", 1, true) then
     return "pushing is for the user"
   end
 end)
 
-jig.on("tool_call", function(_, call)
-  if call.name ~= "write" or type(call.args) ~= "table" then return end
-  if type(call.args.path) ~= "string" then return end
-  return jig.ui.confirm("Write " .. call.args.path .. "?", function(_, yes)
+jig.on("tool_call", function(_, event)
+  if event.name ~= "write" or type(event.args) ~= "table" then return end
+  if type(event.args.path) ~= "string" then return end
+  return jig.ui.confirm("Write " .. event.args.path .. "?", function(_, yes)
     if not yes then return "the user said no" end
   end)
 end)
 ```
 
-### `tool_result(ctx, result)`
+### `tool_result`
 
-Runs after a tool finishes. `result` contains `call`, `text`, and `is_error`. Return a replacement string, `{ text = ..., is_error = ... }`, or `nil` to keep the result unchanged. Replacing `text` resets the result's summary, details, and images. Returning `{ is_error = ... }` alone preserves them.
+Runs after a tool finishes. `event` contains `call` (with `name` and `args`), `text`, and `is_error`. A new `text` resets the result's summary, details, and images. A change of `is_error` alone keeps them.
 
 ```lua
-jig.on("tool_result", function(_, result)
-  return (result.text:gsub("sk%-%w+", "[key]"))
+jig.on("tool_result", function(_, event)
+  event.text = event.text:gsub("sk%-%w+", "[key]")
 end)
 ```
 
-### `run_end(ctx)`
+### `run_end`
 
-Runs when a top-level prompt run or manual compaction ends. Does not run for subagents.
+Runs when a top-level prompt run or manual compaction ends. Does not run for subagents. `event` is empty.
 
 ```lua
 jig.on("run_end", function()
@@ -230,9 +240,9 @@ jig.on("run_end", function()
 end)
 ```
 
-### `ui_attach(ctx, ui)`
+### `ui_attach`
 
-Runs when a UI attaches with options. Mutate `ui.options` in place. See [UI options](ui.md#options).
+Runs when a UI attaches with options. `event.name` is the name of the UI. Change `event.options` in place. See [UI options](ui.md#options).
 
 ### Hook errors and interrupts
 

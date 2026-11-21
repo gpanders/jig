@@ -28,10 +28,9 @@ pub const Call = struct {
     run: tools.Context.Metadata = .{},
 };
 
-/// What one request tells the model, apart from the tools.
+/// What one request tells the model, apart from the tools and the messages.
 pub const Prompt = struct {
     system: []const u8,
-    messages: []const provider.Message,
     /// The run that makes the request.
     run: tools.Context.Metadata = .{},
 };
@@ -390,7 +389,6 @@ const TestHook = struct {
 
     fn before(_: ?*anyopaque, arena: Allocator, prompt: *Prompt) anyerror!void {
         prompt.system = try std.fmt.allocPrint(arena, "{s} Be kind.", .{prompt.system});
-        prompt.messages = prompt.messages[prompt.messages.len - 1 ..];
     }
 
     fn check(ctx: ?*anyopaque, _: Allocator, call: Call) anyerror!?[]const u8 {
@@ -483,11 +481,8 @@ test "a hook changes the prompt of a request, blocks a call, changes a result an
     try builder.hook(state.hook());
     const registry = builder.registry();
 
-    const messages = [_]provider.Message{ .{ .user = "one" }, .{ .user = "two" } };
-    const prompt = registry.beforeRequest(dir.arena(), .{ .system = "system.", .messages = &messages }, null);
+    const prompt = registry.beforeRequest(dir.arena(), .{ .system = "system." }, null);
     try testing.expectEqualStrings("system. Be kind.", prompt.system);
-    try testing.expectEqual(1, prompt.messages.len);
-    try testing.expectEqualStrings("two", prompt.messages[0].user);
 
     const blocked = registry.call(dir.context(), dir.arena(), "bash", "{\"command\":\"touch made\",\"cwd\":\".\",\"timeout\":5}");
     try testing.expect(blocked.is_error);
@@ -517,8 +512,7 @@ test "hooks run in the order they were added, and a hook that fails before a req
     var ctx = dir.context();
     ctx.notify = notices.notify();
 
-    const messages = [_]provider.Message{.{ .user = "one" }};
-    const prompt = registry.beforeRequest(dir.arena(), .{ .system = "system.", .messages = &messages }, notices.notify());
+    const prompt = registry.beforeRequest(dir.arena(), .{ .system = "system." }, notices.notify());
     try testing.expectEqualStrings("system. Be kind. Be kind.", prompt.system);
 
     try testing.expectEqualStrings("shout said: shout said: shout!{}", registry.call(ctx, dir.arena(), "shout", "{}").text);

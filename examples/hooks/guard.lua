@@ -10,9 +10,9 @@ local refused = {
   { pattern = "rm%s+%-[a-z]*r[a-z]*f?%s+/%s*$", why = "this removes the root directory" },
 }
 
-jig.on("tool_call", function(_, call)
-  if call.name ~= "bash" or type(call.args) ~= "table" then return nil end
-  local command = call.args.command
+jig.on("tool_call", function(_, event)
+  if event.name ~= "bash" or type(event.args) ~= "table" then return nil end
+  local command = event.args.command
   if type(command) ~= "string" then return nil end
   for _, rule in ipairs(refused) do
     if command:find(rule.pattern) then

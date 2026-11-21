@@ -32,12 +32,12 @@ Supported `attrs` fields:
 
 ## Options
 
-Each UI declares its own options. When a UI attaches, `ui_attach` hooks receive `ui = { name, options }` and mutate `ui.options` in place:
+Each UI declares its own options. When a UI attaches, `ui_attach` hooks receive `event = { name, options }` and change `event.options` in place:
 
 ```lua
-jig.on("ui_attach", function(_, ui)
-  if ui.name ~= "tui" then return end
-  local options = ui.options --[[@as jig.ui.TuiOptions]]
+jig.on("ui_attach", function(_, event)
+  if event.name ~= "tui" then return end
+  local options = event.options --[[@as jig.ui.TuiOptions]]
   options.cursor = { style = "block", blink = false }
   options.marks.user = { "›", { role = "accent", bold = true } }
   options.marks.running = jig.ui.spinner{ frames = { "⠋", "⠙", "⠹", "⠸" }, interval = 0.08 }

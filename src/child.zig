@@ -1354,8 +1354,8 @@ test "the built jig holds the tools to the sandbox policy of init.lua and tells 
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
         \\jig.model = "fake"
         \\jig.sandbox = { write = { deny = { ".", "" } } }
-        \\jig.on("before_request", function(_, prompt)
-        \\  if prompt.system:find("- Writes are not allowed below: ", 1, true) then jig.notify("the prompt has the policy") end
+        \\jig.on("before_request", function(_, event)
+        \\  if event.system:find("- Writes are not allowed below: ", 1, true) then jig.notify("the prompt has the policy") end
         \\end)
     });
     var environ = try testEnviron(arena, tmp.dir);
@@ -1460,12 +1460,12 @@ test "the built jig has no sandbox unless init.lua turns it on, and its prompt h
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
         \\jig.model = "fake"
         \\table.insert(jig.prompt, "Rules of the project.")
-        \\jig.on("before_request", function(_, prompt)
-        \\  jig.notify(prompt.system:find("sandbox", 1, true) and "sandbox" or "none")
+        \\jig.on("before_request", function(_, event)
+        \\  jig.notify(event.system:find("sandbox", 1, true) and "sandbox" or "none")
         \\  local parts = { "\n# Tools\n", "\n## bash\n", "Rules of the project.", "\nWorking directory: " }
         \\  local last = 0
         \\  for _, part in ipairs(parts) do
-        \\    local at = prompt.system:find(part, 1, true)
+        \\    local at = event.system:find(part, 1, true)
         \\    if not at or at < last then jig.notify("missing or out of order: " .. part) end
         \\    last = at or last
         \\  end
@@ -1514,9 +1514,9 @@ test "the built jig names its installed docs in the prompt and in jig.paths.docs
     try tmp.dir.createDirPath(io, "jig");
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
         \\jig.model = "fake"
-        \\jig.on("before_request", function(_, prompt)
+        \\jig.on("before_request", function(_, event)
         \\  local section = jig.paths.docs .. ": start with index.md"
-        \\  jig.notify(prompt.system:find(section, 1, true) and "docs" or "no docs")
+        \\  jig.notify(event.system:find(section, 1, true) and "docs" or "no docs")
         \\end)
     });
     const environ = try testEnviron(arena, tmp.dir);
@@ -1565,11 +1565,11 @@ test "the built jig puts the context files and the skills in the prompt, and tel
             "config/jig/init.lua",
             \\jig.model = "fake"
             \\table.insert(jig.context, "NOTES.md")
-            \\jig.on("before_request", function(_, prompt)
+            \\jig.on("before_request", function(_, event)
             \\  for _, part in ipairs({ "GLOBAL RULES", "GLOBAL NOTES", "- demo (", "The data one." }) do
-            \\    if not prompt.system:find(part, 1, true) then jig.notify("missing: " .. part) end
+            \\    if not event.system:find(part, 1, true) then jig.notify("missing: " .. part) end
             \\  end
-            \\  if prompt.system:find("The config one.", 1, true) then jig.notify("both skills") end
+            \\  if event.system:find("The config one.", 1, true) then jig.notify("both skills") end
             \\end)
         },
     };

@@ -3123,34 +3123,18 @@ const HookRun = struct {
     fn before(vm: *lua.Vm, self: *HookRun) void {
         const state = vm.state;
         const prompt = self.prompt.?;
-        self.function(state);
-        c.lua_createtable(state, 0, 2);
+        c.lua_createtable(state, 0, 1);
         setString(state, "system", prompt.system);
-        c.lua_createtable(state, @intCast(@min(prompt.messages.len, std.math.maxInt(c_int))), 0);
-        for (prompt.messages, 1..) |message, position| {
-            pushMessage(state, message);
-            c.lua_rawseti(state, -2, @intCast(position));
+        self.function(state);
+        c.lua_pushvalue(state, 1);
+        c.lua_callk(state, 2, 0, 0, null);
+        if (c.lua_getfield(state, 1, "system") != c.LUA_TSTRING) {
+            lua.raise(state, "event.system must be a string", .{});
         }
-        c.lua_setfield(state, -2, "messages");
-        c.lua_callk(state, 2, 1, 0, null);
-        if (c.lua_type(state, 1) != c.LUA_TTABLE) {
-            return;
+        const system = lua.string(state, -1).?;
+        if (!std.mem.eql(u8, system, prompt.system)) {
+            prompt.system = std.fmt.allocPrint(self.arena, "{f}", .{std.unicode.fmtUtf8(system)}) catch outOfMemory(state);
         }
-        if (c.lua_getfield(state, 1, "system") == c.LUA_TSTRING) {
-            prompt.system = std.fmt.allocPrint(self.arena, "{f}", .{std.unicode.fmtUtf8(lua.string(state, -1).?)}) catch outOfMemory(state);
-        }
-        c.lua_settop(state, 1);
-        if (c.lua_getfield(state, 1, "messages") != c.LUA_TTABLE) {
-            return;
-        }
-        const count = c.lua_rawlen(state, 2);
-        const messages = self.arena.alloc(provider.Message, count) catch outOfMemory(state);
-        for (messages, 1..) |*message, position| {
-            _ = c.lua_rawgeti(state, 2, @intCast(position));
-            message.* = self.readMessage(state, position);
-            c.lua_settop(state, 2);
-        }
-        prompt.messages = messages;
     }
 
     fn attach(vm: *lua.Vm, self: *HookRun) void {
@@ -3169,119 +3153,6 @@ const HookRun = struct {
         c.lua_callk(state, 2, 0, 0, null);
         _ = c.lua_getfield(state, 1, "options");
         ui.options_json = encode(state, self.arena, -1, "ui.options");
-    }
-
-    fn pushMessage(state: State, message: provider.Message) void {
-        c.luaL_checkstack(state, 6, "too many messages");
-        c.lua_createtable(state, 0, 4);
-        switch (message) {
-            .user => |text| {
-                setString(state, "role", "user");
-                setString(state, "text", text);
-            },
-            .summary => |text| {
-                setString(state, "role", "summary");
-                setString(state, "text", text);
-            },
-            .assistant => |assistant| {
-                setString(state, "role", "assistant");
-                setString(state, "text", assistant.text);
-                setString(state, "thinking", assistant.thinking);
-                if (assistant.state) |saved| {
-                    c.lua_createtable(state, 0, 3);
-                    setString(state, "shape", @tagName(saved.shape));
-                    setString(state, "model", saved.model);
-                    setString(state, "json", saved.json);
-                    c.lua_setfield(state, -2, "state");
-                }
-                c.lua_createtable(state, @intCast(@min(assistant.tool_calls.len, std.math.maxInt(c_int))), 0);
-                for (assistant.tool_calls, 1..) |call, position| {
-                    c.lua_createtable(state, 0, 3);
-                    setString(state, "id", call.id);
-                    setString(state, "name", call.name);
-                    setString(state, "args_json", call.args_json);
-                    c.lua_rawseti(state, -2, @intCast(position));
-                }
-                c.lua_setfield(state, -2, "tool_calls");
-            },
-            .tool_result => |result| {
-                setString(state, "role", "tool_result");
-                setString(state, "call_id", result.call_id);
-                setString(state, "text", result.text);
-            },
-            .event => |event| {
-                setString(state, "role", "event");
-                setString(state, "source", event.source);
-                setString(state, "text", event.text);
-            },
-        }
-    }
-
-    /// The message in the table on the top of the stack.
-    fn readMessage(self: *HookRun, state: State, position: usize) provider.Message {
-        if (c.lua_type(state, -1) != c.LUA_TTABLE) {
-            lua.raise(state, "message {d} must be a table", .{position});
-        }
-        const message = c.lua_gettop(state);
-        const who = "a message";
-        const role = stringField(state, self.arena, message, who, "role", true).?;
-        if (std.mem.eql(u8, role, "user")) {
-            return .{ .user = textField(state, self.arena, message, who, "text", true).? };
-        }
-        if (std.mem.eql(u8, role, "summary")) {
-            return .{ .summary = textField(state, self.arena, message, who, "text", true).? };
-        }
-        if (std.mem.eql(u8, role, "tool_result")) {
-            return .{ .tool_result = .{
-                .call_id = utf8Field(state, self.arena, message, who, "call_id", true).?,
-                .text = textField(state, self.arena, message, who, "text", true).?,
-            } };
-        }
-        if (std.mem.eql(u8, role, "event")) {
-            return .{ .event = .{
-                .source = textField(state, self.arena, message, who, "source", true).?,
-                .text = textField(state, self.arena, message, who, "text", true).?,
-            } };
-        }
-        if (!std.mem.eql(u8, role, "assistant")) {
-            lua.raise(state, "message {d} has the unknown role {s}", .{ position, role });
-        }
-        var calls: []provider.ToolCall = &.{};
-        if (c.lua_getfield(state, message, "tool_calls") == c.LUA_TTABLE) {
-            const list = c.lua_gettop(state);
-            calls = self.arena.alloc(provider.ToolCall, c.lua_rawlen(state, list)) catch outOfMemory(state);
-            for (calls, 1..) |*call, at| {
-                _ = c.lua_rawgeti(state, list, @intCast(at));
-                if (c.lua_type(state, -1) != c.LUA_TTABLE) {
-                    lua.raise(state, "a tool call of message {d} must be a table", .{position});
-                }
-                const entry = c.lua_gettop(state);
-                call.* = .{
-                    .id = utf8Field(state, self.arena, entry, "a tool call", "id", true).?,
-                    .name = utf8Field(state, self.arena, entry, "a tool call", "name", true).?,
-                    .args_json = utf8Field(state, self.arena, entry, "a tool call", "args_json", true).?,
-                };
-                c.lua_settop(state, list);
-            }
-        }
-        c.lua_settop(state, message);
-        var saved: ?provider.State = null;
-        if (c.lua_getfield(state, message, "state") == c.LUA_TTABLE) {
-            const table = c.lua_gettop(state);
-            const shape = stringField(state, self.arena, table, "the state of a message", "shape", true).?;
-            saved = .{
-                .shape = std.meta.stringToEnum(models.Shape, shape) orelse lua.raise(state, "message {d} has state of the unknown shape {s}", .{ position, shape }),
-                .model = utf8Field(state, self.arena, table, "the state of a message", "model", false) orelse "",
-                .json = utf8Field(state, self.arena, table, "the state of a message", "json", true).?,
-            };
-        }
-        c.lua_settop(state, message);
-        return .{ .assistant = .{
-            .text = textField(state, self.arena, message, who, "text", false) orelse "",
-            .thinking = textField(state, self.arena, message, who, "thinking", false) orelse "",
-            .tool_calls = calls,
-            .state = saved,
-        } };
     }
 
     fn check(vm: *lua.Vm, self: *HookRun) void {
@@ -3329,32 +3200,24 @@ const HookRun = struct {
     fn change(vm: *lua.Vm, self: *HookRun) void {
         const state = vm.state;
         const result = self.result.?;
-        self.function(state);
         c.lua_createtable(state, 0, 3);
         pushCall(state, self.arena, self.call.?);
         c.lua_setfield(state, -2, "call");
         setString(state, "text", result.text);
         c.lua_pushboolean(state, @intFromBool(result.is_error));
         c.lua_setfield(state, -2, "is_error");
-        c.lua_callk(state, 2, 1, 0, null);
+        self.function(state);
+        c.lua_pushvalue(state, 1);
+        c.lua_callk(state, 2, 0, 0, null);
 
-        var text: ?[]const u8 = null;
-        var is_error = result.is_error;
-        switch (c.lua_type(state, 1)) {
-            c.LUA_TSTRING => text = lua.string(state, 1).?,
-            c.LUA_TTABLE => {
-                if (c.lua_getfield(state, 1, "text") == c.LUA_TSTRING) {
-                    text = lua.string(state, -1).?;
-                }
-                if (c.lua_getfield(state, 1, "is_error") == c.LUA_TBOOLEAN) {
-                    is_error = c.lua_toboolean(state, -1) != 0;
-                }
-            },
-            else => {},
+        if (c.lua_getfield(state, 1, "text") != c.LUA_TSTRING) {
+            lua.raise(state, "event.text must be a string", .{});
         }
-        if (text) |new| {
+        const text = lua.string(state, -1).?;
+        const is_error = c.lua_getfield(state, 1, "is_error") == c.LUA_TBOOLEAN and c.lua_toboolean(state, -1) != 0;
+        if (!std.mem.eql(u8, text, result.text)) {
             // The UI shows what the model gets.
-            result.* = tools.plainResult(self.arena, self.dupe(state, new), is_error);
+            result.* = tools.plainResult(self.arena, self.dupe(state, text), is_error);
         } else {
             result.is_error = is_error;
         }
@@ -3362,7 +3225,8 @@ const HookRun = struct {
 
     fn end(vm: *lua.Vm, self: *HookRun) void {
         self.function(vm.state);
-        c.lua_callk(vm.state, 1, 0, 0, null);
+        c.lua_createtable(vm.state, 0, 0);
+        c.lua_callk(vm.state, 2, 0, 0, null);
     }
 
     fn run(self: *HookRun, comptime body: fn (vm: *lua.Vm, self: *HookRun) void) error{Lua}!void {
@@ -4302,7 +4166,7 @@ test "a Lua hook of a call runs while a Lua tool waits in a call of ctx.tools, f
     };
     try t.builder.register(.{ .name = "outer", .description = "", .parameters_json = "{}", .execute = Native.outer });
     try t.loadClean(
-        \\jig.on("tool_result", function(_, result) if result.call.name == "leaf" then return result.text:upper() end end)
+        \\jig.on("tool_result", function(_, event) if event.call.name == "leaf" then event.text = event.text:upper() end end)
         \\jig.tool { name = "outer", execute = function(ctx, args) return ctx.tools.outer.execute(args) end }
         \\jig.tool { name = "leaf", execute = function() return "leaf" end }
     );
@@ -4330,50 +4194,34 @@ const Notices = struct {
     }
 };
 
-test "Lua hooks change a request, block a call, change a result and hear that a run ended" {
+test "Lua hooks change a request, block a call, change a result and hear that a run ended, each through an event" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
     try t.loadClean(
         \\ended = 0
-        \\jig.on("before_request", function(_, prompt)
-        \\  local last = prompt.messages[#prompt.messages]
-        \\  assert(prompt.messages[2].tool_calls[1].name == "read")
-        \\  table.insert(prompt.messages, { role = "user", text = "after " .. last.role .. " " .. last.call_id })
-        \\  assert(prompt.messages[2].state.shape == "anthropic_messages" and prompt.messages[2].state.model == "p/m" and prompt.messages[2].state.json == "[1]")
-        \\  return { system = prompt.system .. " Be kind.", messages = prompt.messages }
+        \\jig.on("before_request", function(_, event)
+        \\  assert(event.messages == nil)
+        \\  event.system = event.system .. " Be kind."
         \\end)
-        \\jig.on("tool_call", function(_, call)
-        \\  if call.name == "bash" and call.args.command:find("rm ") then return "no rm here" end
+        \\jig.on("before_request", function(_, event) event.system = event.system .. " Twice." end)
+        \\jig.on("tool_call", function(_, event)
+        \\  if event.name == "bash" and event.args.command:find("rm ") then return "no rm here" end
         \\end)
-        \\jig.on("tool_result", function(_, result)
-        \\  if result.call.name == "shout" then return result.text:upper() end
-        \\  if result.call.name == "nope" then return { text = "handled", is_error = false } end
+        \\jig.on("tool_result", function(_, event)
+        \\  if event.call.name == "shout" then event.text = event.text:upper() end
+        \\  if event.call.name == "nope" then event.text, event.is_error = "handled", false end
+        \\  return "a return value changes nothing"
         \\end)
-        \\jig.on("run_end", function() ended = ended + 1 end)
+        \\jig.on("run_end", function(_, event) assert(next(event) == nil) ended = ended + 1 end)
         \\jig.tool { name = "shout", execute = function(_, args) return args.text end }
         \\jig.tool { name = "ended", execute = function() return tostring(ended) end }
     );
     const made = t.builder.registry();
     const arena = t.dir.arena();
 
-    const calls = [_]provider.ToolCall{.{ .id = "c1", .name = "read", .args_json = "{}" }};
-    const messages = [_]provider.Message{
-        .{ .user = "go" },
-        .{ .assistant = .{ .text = "reading", .thinking = "hm", .tool_calls = &calls, .state = .{ .shape = .anthropic_messages, .model = "p/m", .json = "[1]" } } },
-        .{ .tool_result = .{ .call_id = "c1", .text = "content" } },
-    };
-    const prompt = made.beforeRequest(arena, .{ .system = "system.", .messages = &messages }, null);
-    try testing.expectEqualStrings("system. Be kind.", prompt.system);
-    try testing.expectEqual(4, prompt.messages.len);
-    try testing.expectEqualStrings("go", prompt.messages[0].user);
-    try testing.expectEqualStrings("reading", prompt.messages[1].assistant.text);
-    try testing.expectEqualStrings("hm", prompt.messages[1].assistant.thinking);
-    try testing.expectEqualDeep(provider.State{ .shape = .anthropic_messages, .model = "p/m", .json = "[1]" }, prompt.messages[1].assistant.state.?);
-    try testing.expectEqualStrings("c1", prompt.messages[1].assistant.tool_calls[0].id);
-    try testing.expectEqualStrings("{}", prompt.messages[1].assistant.tool_calls[0].args_json);
-    try testing.expectEqualStrings("content", prompt.messages[2].tool_result.text);
-    try testing.expectEqualStrings("after tool_result c1", prompt.messages[3].user);
+    const prompt = made.beforeRequest(arena, .{ .system = "system." }, null);
+    try testing.expectEqualStrings("system. Be kind. Twice.", prompt.system);
 
     const blocked = t.call("bash", "{\"command\":\"rm -r x\",\"cwd\":\".\",\"timeout\":5}");
     try testing.expect(blocked.is_error);
@@ -4436,8 +4284,8 @@ test "a Lua hook that fails gives a notice with the place of the hook, and a fai
     var notices: Notices = .{};
     defer notices.deinit();
     try t.loadClean(
-        \\jig.on("tool_result", function(_, result) error("cannot change " .. result.text, 0) end)
-        \\jig.on("before_request", function(_, prompt) return { messages = { { role = "robot", text = "x" } } } end)
+        \\jig.on("tool_result", function(_, event) error("cannot change " .. event.text, 0) end)
+        \\jig.on("before_request", function(_, event) event.system = 1 end)
         \\jig.tool { name = "say", execute = function() return "said sk-1" end }
     );
     const made = t.builder.registry();
@@ -4447,39 +4295,24 @@ test "a Lua hook that fails gives a notice with the place of the hook, and a fai
     const withheld = made.call(ctx, t.dir.arena(), "say", "{}");
     try testing.expect(withheld.is_error);
     try testing.expectEqualStrings("the result is withheld: the hook init.lua:1 failed in tool_result", withheld.text);
-    const messages = [_]provider.Message{.{ .user = "go" }};
-    const prompt = made.beforeRequest(t.dir.arena(), .{ .system = "system", .messages = &messages }, notices.sink());
-    try testing.expectEqual(1, prompt.messages.len);
+    const prompt = made.beforeRequest(t.dir.arena(), .{ .system = "system" }, notices.sink());
+    try testing.expectEqualStrings("system", prompt.system);
 
     try testing.expectEqual(2, notices.lines.items.len);
     // The message of a hook that controls a call can hold its result, so the notice leaves it out.
     try testing.expectEqualStrings("the hook init.lua:1 failed in tool_result: Lua", notices.lines.items[0].text);
-    try testing.expectEqualStrings("the hook init.lua:2 failed in before_request: message 1 has the unknown role robot", notices.lines.items[1].text);
+    try testing.expectEqualStrings("the hook init.lua:2 failed in before_request: event.system must be a string", notices.lines.items[1].text);
 }
 
-test "a before_request hook gives text that is not UTF-8 as text, and a call with arguments that are not UTF-8 fails" {
+test "a before_request hook gives a system prompt that is not UTF-8 as text" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
-    var notices: Notices = .{};
-    defer notices.deinit();
     try t.loadClean(
-        \\bad = false
-        \\jig.on("before_request", function(_, prompt)
-        \\  if bad then return { messages = { { role = "assistant", tool_calls = { { id = "c", name = "n", args_json = "\xff" } } } } } end
-        \\  return { system = "y\xff", messages = { { role = "user", text = "u\xff" }, { role = "event", source = "s\xff", text = "e\xff" } } }
-        \\end)
+        \\jig.on("before_request", function(_, event) event.system = "y\xff" end)
     );
-    const made = t.builder.registry();
-    const prompt = made.beforeRequest(t.dir.arena(), .{ .system = "system", .messages = &.{} }, notices.sink());
+    const prompt = t.builder.registry().beforeRequest(t.dir.arena(), .{ .system = "system" }, null);
     try testing.expectEqualStrings("y\u{FFFD}", prompt.system);
-    try testing.expectEqualStrings("u\u{FFFD}", prompt.messages[0].user);
-    try testing.expectEqualStrings("s\u{FFFD}", prompt.messages[1].event.source);
-    try testing.expectEqualStrings("e\u{FFFD}", prompt.messages[1].event.text);
-
-    try t.loadClean("bad = true");
-    _ = made.beforeRequest(t.dir.arena(), .{ .system = "system", .messages = &.{} }, notices.sink());
-    try testing.expectEqualStrings("the hook init.lua:2 failed in before_request: a tool call: args_json must be UTF-8", notices.lines.items[0].text);
 }
 
 test "a Lua tool_call hook that fails keeps the call from running" {
@@ -4515,10 +4348,10 @@ test "a short Lua tool_result hook changes the result of a call that the user in
     defer t.deinit();
     t.host.abort = &t.dir.abort;
     try t.loadClean(
-        \\jig.on("tool_result", function(_, result)
+        \\jig.on("tool_result", function(_, event)
         \\  for _ = 1, 9000 do end
-        \\  while result.call.name == "spin" do end
-        \\  return (result.text:gsub("sk%-%w+", "[key]"))
+        \\  while event.call.name == "spin" do end
+        \\  event.text = event.text:gsub("sk%-%w+", "[key]")
         \\end)
     );
     try t.builder.register(.{ .name = "leak", .description = "", .parameters_json = "{}", .ctx = &t.dir.abort, .execute = interruptAndLeak });
@@ -4541,10 +4374,9 @@ test "a Lua tool_result hook that catches the interrupt withholds the result" {
     defer t.deinit();
     t.host.abort = &t.dir.abort;
     try t.loadClean(
-        \\jig.on("tool_result", function(_, result)
+        \\jig.on("tool_result", function(_, event)
         \\  pcall(function() while true do end end)
-        \\  if result.call.name == "quiet" then return nil end
-        \\  return "caught"
+        \\  if event.call.name ~= "quiet" then event.text = "caught" end
         \\end)
     );
     for ([_][]const u8{ "quiet", "loud" }) |name| {
@@ -5302,8 +5134,7 @@ test "the examples load, and their tools and hooks do what they show" {
     try testing.expect(std.mem.indexOf(u8, leaked.text, "[redacted]") != null);
 
     // A hook that tells the user how long a prompt took.
-    const messages = [_]provider.Message{.{ .user = "hi" }};
-    _ = made.beforeRequest(arena, .{ .system = "system.", .messages = &messages }, null);
+    _ = made.beforeRequest(arena, .{ .system = "system." }, null);
     made.runEnd(t.host.sink);
     try testing.expect(std.mem.startsWith(u8, t.lastNotice(), "the prompt took "));
     // A footer with the cache hit rate between the usage and the model.
@@ -5621,7 +5452,7 @@ test "every callback gets a context first that tells the time, the working direc
     // A run has its own model, such as the model of a subagent.
     t.dir.metadata = .{ .session = "s1", .model = "local/small" };
     try testing.expectEqualStrings("ok", t.call("clock", "{}").text);
-    _ = t.made.beforeRequest(t.dir.arena(), .{ .system = "", .messages = &.{}, .run = .{ .model = "local/small" } }, null);
+    _ = t.made.beforeRequest(t.dir.arena(), .{ .system = "", .run = .{ .model = "local/small" } }, null);
     t.made.runEnd(null);
     try t.host.vm.run(
         \\for _, name in ipairs({ "before_request", "tool_call", "tool_result", "execute" }) do
@@ -6380,7 +6211,7 @@ test "in a run, a Lua tool is in the request, its result reaches the model, and 
         \\  jig.notify("adding")
         \\  return tostring(args.a + args.b)
         \\end }
-        \\jig.on("before_request", function(_, prompt) return { system = prompt.system .. " (lua)" } end)
+        \\jig.on("before_request", function(_, event) event.system = event.system .. " (lua)" end)
     );
     const made = t.builder.registry();
 

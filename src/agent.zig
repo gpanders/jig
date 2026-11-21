@@ -1415,7 +1415,6 @@ const Run = struct {
             const hooks = trace.begin("agent.before_request");
             const shown = agent.registry.beforeRequest(prompt_arena.allocator(), .{
                 .system = self.system_prompt,
-                .messages = self.history.items,
                 .run = agent.metadata(model, now.name, selection.level),
             }, agent.notifier());
             hooks.end();
@@ -1423,7 +1422,7 @@ const Run = struct {
             const reply = agent.providerOf(model).?.stream(
                 .{
                     .system = shown.system,
-                    .messages = shown.messages,
+                    .messages = self.history.items,
                     .tools = try self.definitions(prompt_arena.allocator()),
                     .model = model,
                     .level = selection.level,
@@ -1719,7 +1718,6 @@ const Run = struct {
         messages[at] = .{ .user = try compaction.request(arena, agent.compaction, extra) };
         const shown = agent.registry.beforeRequest(arena, .{
             .system = self.system_prompt,
-            .messages = messages,
             .run = agent.metadata(writer.entry, writer.name, writer.level),
         }, agent.notifier());
 
@@ -1730,7 +1728,7 @@ const Run = struct {
         defer summary.deinit();
         var diagnostics: provider.Diagnostics = .{};
         const reply = agent.providerOf(writer.entry).?.stream(
-            .{ .system = shown.system, .messages = shown.messages, .tools = try self.definitions(arena), .model = writer.entry, .level = writer.level },
+            .{ .system = shown.system, .messages = messages, .tools = try self.definitions(arena), .model = writer.entry, .level = writer.level },
             summary.sink(),
             &agent.abort,
             &diagnostics,
@@ -5145,11 +5143,7 @@ const RunHook = struct {
     }
 
     fn before(_: ?*anyopaque, arena: std.mem.Allocator, prompt: *@import("registry.zig").Prompt) anyerror!void {
-        prompt.system = "changed";
-        const messages = try arena.alloc(Message, prompt.messages.len + 1);
-        @memcpy(messages[0..prompt.messages.len], prompt.messages);
-        messages[prompt.messages.len] = .{ .user = "added by the hook" };
-        prompt.messages = messages;
+        prompt.system = try std.fmt.allocPrint(arena, "{s} changed", .{prompt.system});
     }
 
     fn check(_: ?*anyopaque, _: std.mem.Allocator, call: @import("registry.zig").Call) anyerror!?[]const u8 {
@@ -5163,7 +5157,7 @@ const RunHook = struct {
     }
 };
 
-test "in a run, a hook changes each request and not the conversation, blocks a call with its reason, and a hook that fails gives a notice" {
+test "in a run, a hook changes each request and not the system prompt of the session, blocks a call with its reason, and a hook that fails gives a notice" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -5184,15 +5178,9 @@ test "in a run, a hook changes each request and not the conversation, blocks a c
 
     try harness.run("go");
 
-    try testing.expectEqualStrings("changed", harness.request(0).system);
-    try expectMessages(&.{ .{ .user = "go" }, .{ .user = "added by the hook" } }, harness.request(0).messages);
-    // The second request has the added message once, at its end: the first one did not stay.
-    try expectMessages(&.{
-        .{ .user = "go" },
-        .{ .assistant = .{ .text = "", .tool_calls = &.{call} } },
-        .{ .tool_result = .{ .call_id = "call-1", .text = "no bash today" } },
-        .{ .user = "added by the hook" },
-    }, harness.request(1).messages);
+    const changed = try std.fmt.allocPrint(arena, "{s} changed", .{options.system_prompt});
+    try testing.expectEqualStrings(changed, harness.request(0).system);
+    try testing.expectEqualStrings(changed, harness.request(1).system);
 
     const events = harness.log.events.items;
     try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .tool_call, .tool_start, .tool_result, .text_delta, .notice, .agent_end }, try harness.log.tags(arena));

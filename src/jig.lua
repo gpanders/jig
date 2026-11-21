@@ -38,63 +38,47 @@ jig = {}
 ---@param tool jig.Tool
 function jig.tool(tool) end
 
----@class jig.ToolCall
----@field id string
----@field name string
----@field args_json string
-
----@class jig.ProviderState Data returned by an API with a reply, such as signed thinking.
----@field shape jig.Shape The API that reads it.
----@field model string The full name of the model that gave it. Another model does not read it.
----@field json string
-
----@class jig.Message
----@field role "user"|"assistant"|"tool_result"|"event"|"summary" A summary stands for the part of the conversation before it, which was compacted.
----@field text string
----@field thinking? string Only for an assistant.
----@field tool_calls? jig.ToolCall[] Only for an assistant.
----@field state? jig.ProviderState Only for an assistant. Keep it as it is: the API needs it back.
----@field call_id? string Only for a tool result.
----@field source? string Only for an event: what raised it.
-
----@class jig.Prompt
----@field system string
----@field messages jig.Message[]
+---@class jig.event.BeforeRequest
+---@field system string The system prompt of the request.
 
 ---@class jig.Call
 ---@field name string
 ---@field args? table
 
----@class jig.Result
+---@class jig.event.ToolCall: jig.Call
+
+---@class jig.event.ToolResult
 ---@field call jig.Call
----@field text string
+---@field text string A new text resets the summary, the details and the images of the result.
 ---@field is_error boolean
 
----@class jig.ui.Ui A UI that attaches.
+---@class jig.event.RunEnd
+
+---@class jig.event.UiAttach A UI that attaches.
 ---@field name string Which UI it is, such as "tui".
 ---@field options table The options of the UI, which each UI has its own of. The TUI has `jig.ui.TuiOptions`.
 
----Adds a hook during init. Hooks run in registration order.
+---Adds a hook during init. Hooks run in registration order. To change the
+---outcome, a hook changes `event`, and each hook sees the changes of the
+---hooks before it.
 ---
----`before_request` can return a table with a new `system` or `messages` for
----one request without changing the saved conversation.
+---`before_request` can change `event.system` for one request.
 ---`tool_call` can return a string reason to block the call, or a dialog
 ---handle to wait for user input. A cancelled dialog or failing callback blocks
 ---the call.
----`tool_result` can return a replacement string, or a table with `text` and
----`is_error`.
+---`tool_result` can change `event.text` and `event.is_error`.
 ---A failing `tool_call` hook blocks the call, and a failing `tool_result` hook
 ---withholds the result. Both omit the error message from their notice.
 ---After an interrupt, Jig stops long `tool_result` hooks and withholds the
 ---result. Errors in other hooks make no change.
 ---`run_end` runs when a top-level prompt run or manual compaction ends. It
 ---does not run for subagents.
----`ui_attach` runs when a UI attaches and can mutate `ui.options`.
----@overload fun(event: "before_request", hook: fun(ctx: jig.Context, prompt: jig.Prompt): { system?: string, messages?: jig.Message[] }?)
----@overload fun(event: "tool_call", hook: fun(ctx: jig.Context, call: jig.Call): (string|jig.Overlay)?)
----@overload fun(event: "tool_result", hook: fun(ctx: jig.Context, result: jig.Result): (string|{ text?: string, is_error?: boolean })?)
----@overload fun(event: "run_end", hook: fun(ctx: jig.Context))
----@overload fun(event: "ui_attach", hook: fun(ctx: jig.Context, ui: jig.ui.Ui))
+---`ui_attach` runs when a UI attaches and can change `event.options`.
+---@overload fun(event: "before_request", hook: fun(ctx: jig.Context, event: jig.event.BeforeRequest))
+---@overload fun(event: "tool_call", hook: fun(ctx: jig.Context, event: jig.event.ToolCall): (string|jig.Overlay)?)
+---@overload fun(event: "tool_result", hook: fun(ctx: jig.Context, event: jig.event.ToolResult))
+---@overload fun(event: "run_end", hook: fun(ctx: jig.Context, event: jig.event.RunEnd))
+---@overload fun(event: "ui_attach", hook: fun(ctx: jig.Context, event: jig.event.UiAttach))
 ---@param event "before_request"|"tool_call"|"tool_result"|"run_end"|"ui_attach"
 ---@param hook function
 function jig.on(event, hook) end
