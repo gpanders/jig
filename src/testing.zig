@@ -196,36 +196,28 @@ pub fn EventLog(comptime T: type) type {
             return .{ .ctx = self, .sendFn = send };
         }
 
-        /// Waits until `count` events with `tag` have arrived in total.
+        /// Waits until `wanted` events with `tag` have arrived in total.
         pub fn waitFor(self: *Self, tag: Tag, wanted: usize) error{Timeout}!void {
+            return self.waitUntil(tag, wanted);
+        }
+
+        /// Waits until `wanted` events have arrived in total.
+        pub fn waitForLen(self: *Self, wanted: usize) error{Timeout}!void {
+            return self.waitUntil(null, wanted);
+        }
+
+        fn waitUntil(self: *Self, tag: anytype, wanted: usize) error{Timeout}!void {
             const deadline = event_timeout.toDeadline(io);
             while (true) {
                 // Reset before collecting so an event that arrives after the collect is not missed.
                 self.arrived.reset();
                 self.collect();
-                if (self.count(tag) >= wanted) {
+                const have = if (@TypeOf(tag) == @TypeOf(null)) self.events.items.len else self.count(tag);
+                if (have >= wanted) {
                     return;
                 }
                 self.arrived.waitTimeout(io, deadline) catch |err| switch (err) {
                     // A spurious wakeup also reports a timeout.
-                    error.Timeout => if (expired(io, deadline)) {
-                        return error.Timeout;
-                    },
-                    error.Canceled => unreachable,
-                };
-            }
-        }
-
-        /// Waits until `wanted` events have arrived in total.
-        pub fn waitForLen(self: *Self, wanted: usize) error{Timeout}!void {
-            const deadline = event_timeout.toDeadline(io);
-            while (true) {
-                self.arrived.reset();
-                self.collect();
-                if (self.events.items.len >= wanted) {
-                    return;
-                }
-                self.arrived.waitTimeout(io, deadline) catch |err| switch (err) {
                     error.Timeout => if (expired(io, deadline)) {
                         return error.Timeout;
                     },

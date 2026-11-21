@@ -85,6 +85,7 @@ pub const Child = struct {
 
     /// Talks to a core that runs already, on `connection`, which the child
     /// then owns. As `start`, without the error output.
+    /// Takes ownership of `connection`.
     pub fn adopt(
         gpa: Allocator,
         io: Io,
@@ -93,7 +94,10 @@ pub const Child = struct {
         ui: protocol.Sink(Message),
         ended: protocol.Sink([]const u8),
     ) !*Child {
-        const self = try gpa.create(Child);
+        const self = gpa.create(Child) catch |err| {
+            connection.close(io);
+            return err;
+        };
         errdefer gpa.destroy(self);
         const process: std.process.Child = .{
             .id = null,
@@ -110,10 +114,21 @@ pub const Child = struct {
     /// Makes `stop` reap the core of an adopted child, the process `id`,
     /// when it is a child of this process.
     pub fn claim(self: *Child, id: u32) void {
+        if (id == 0) {
+            return;
+        }
         const pid = std.math.cast(std.process.Child.Id, id) orelse return;
+        if (@import("builtin").os.tag == .windows) {
+            return;
+        }
+        if (pid <= 0) {
+            return;
+        }
         // std.process.Child.wait takes a process that is not a child for a
         // bug, and std cannot ask without a wait; use std once it can.
-        if (std.c.waitpid(pid, null, std.c.W.NOHANG) == 0) self.process.id = pid;
+        if (std.c.waitpid(pid, null, std.c.W.NOHANG) == 0) {
+            self.process.id = pid;
+        }
     }
 
     /// Starts the tasks that read the core. Closes `connection` and `stderr`
@@ -209,7 +224,10 @@ pub const Child = struct {
         };
         // Without a timer, the wait could last forever.
         const timed = if (select.concurrent(.late, Io.sleep, .{ io, self.patience, .awake })) |_| true else |_| false;
-        var reaped = if (!timed) false else if (select.await()) |first| first == .exited else |_| false;
+        var reaped = if (!timed) false else if (select.await()) |first| switch (first) {
+            .exited => |result| result != error.Canceled,
+            .late => false,
+        } else |_| false;
         // A wait can finish while the timer fires.
         while (select.cancel()) |pending| switch (pending) {
             .exited => |result| if (result != error.Canceled) {
@@ -272,19 +290,32 @@ pub const Child = struct {
     }
 };
 
+/// Suppresses SIGPIPE on socket writes on Darwin; no-op on pipes or other OSes.
+pub fn noSigpipe(fd: std.c.fd_t) void {
+    if (@import("builtin").os.tag.isDarwin()) {
+        const one: c_int = 1;
+        _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+    }
+}
+
 /// The two ends of a connected Unix stream socket, closed on exec.
 fn socketPair() ![2]Io.File {
     // std.Io.net.Socket.createPair has no Unix family; use std once it does.
     const atomic = !@import("builtin").os.tag.isDarwin();
     var fds: [2]std.c.fd_t = undefined;
     const kind = std.c.SOCK.STREAM | if (atomic) std.c.SOCK.CLOEXEC else 0;
-    if (std.c.socketpair(std.c.AF.UNIX, kind, 0, &fds) != 0) return error.SystemResources;
-    if (!atomic) for (fds) |fd| {
-        if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0) {
-            for (fds) |end| _ = std.c.close(end);
-            return error.SystemResources;
+    if (std.c.socketpair(std.c.AF.UNIX, kind, 0, &fds) != 0) {
+        return error.SystemResources;
+    }
+    if (!atomic) {
+        for (fds) |fd| {
+            if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0) {
+                for (fds) |end| _ = std.c.close(end);
+                return error.SystemResources;
+            }
         }
-    };
+    }
+    for (fds) |fd| noSigpipe(fd);
     return .{
         .{ .handle = fds[0], .flags = .{ .nonblocking = false } },
         .{ .handle = fds[1], .flags = .{ .nonblocking = false } },
@@ -546,14 +577,16 @@ test "the built jig with --stdio is a core that answers a prompt and ends on sto
     var ending: Ending = .{};
     defer ending.deinit();
 
-    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "fake" }, .{ .dir = tmp.dir }, &environ, null, messages.sink(), ending.sink());
+    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "fake", "--log-file", "core.log" }, .{ .dir = tmp.dir }, &environ, null, messages.sink(), ending.sink());
     var stopped = false;
     defer if (!stopped) child.stop();
 
     const core = child.sink();
     try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
     try messages.waitFor(.response, 1);
-    try testing.expectEqualStrings("fake/fake", messages.events.items[0].response.outcome.result.attach.model);
+    const attached = messages.events.items[0].response.outcome.result.attach;
+    try testing.expectEqualStrings("fake/fake", attached.model);
+    try testing.expectEqualStrings("core.log", attached.log);
 
     try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
     try messages.waitFor(.agent_end, 1);
@@ -568,6 +601,7 @@ test "the built jig with --stdio is a core that answers a prompt and ends on sto
 }
 
 test "a core runs in a process group of its own" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var messages: Messages = .{};
     defer messages.deinit();
     var ending: Ending = .{};
@@ -628,27 +662,6 @@ test "the built jig with --log-file writes its problems to the file, but not a b
     try testing.expect(std.mem.startsWith(u8, bad.stderr, "unknown argument: --bogus"));
 }
 
-test "the attach answer names the log file of the core" {
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const environ = try testEnviron(arena_state.allocator(), tmp.dir);
-    const exe = try builtJig();
-    defer testing.allocator.free(exe);
-    var messages: Messages = .{ .skip = helpers.isState };
-    defer messages.deinit();
-    var ending: Ending = .{};
-    defer ending.deinit();
-
-    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "fake", "--log-file", "core.log" }, .{ .dir = tmp.dir }, &environ, null, messages.sink(), ending.sink());
-    defer child.stop();
-    try testing.expect(child.sink().send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
-    try messages.waitFor(.response, 1);
-
-    try testing.expectEqualStrings("core.log", messages.events.items[0].response.outcome.result.attach.log);
-}
-
 test "the built jig ends when the UI hangs up" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -683,23 +696,36 @@ test "an adopted core answers, and stop reaps it by the process ID of its attach
     defer ending.deinit();
 
     const ours, const theirs = try socketPair();
-    const process = std.process.spawn(testing.io, .{
+    var ours_owned = true;
+    defer if (ours_owned) ours.close(testing.io);
+    var process = std.process.spawn(testing.io, .{
         .argv = &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "fake" },
         .cwd = .{ .dir = tmp.dir },
         .environ_map = &environ,
         .stdin = .{ .file = theirs },
         .stdout = .{ .file = theirs },
-    });
+    }) catch |err| {
+        theirs.close(testing.io);
+        return err;
+    };
     theirs.close(testing.io);
-    errdefer ours.close(testing.io);
-    const pid = (try process).id.?;
+    var claimed = false;
+    defer if (!claimed) killNow(&process, testing.io);
+    const pid = process.id.?;
+    ours_owned = false;
     const child = try Child.adopt(testing.allocator, testing.io, ours, null, messages.sink(), ending.sink());
+    var stopped = false;
+    defer if (!stopped) child.stop();
+    child.claim(0);
+    try testing.expectEqual(@as(?std.process.Child.Id, null), child.process.id);
     try testing.expect(child.sink().send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
     try messages.waitFor(.response, 1);
     const answered = messages.events.items[0].response.outcome.result.attach.pid;
     try testing.expectEqual(pid, @as(std.process.Child.Id, @intCast(answered)));
 
     child.claim(answered);
+    claimed = true;
+    stopped = true;
     child.stop();
     try testing.expectError(error.ProcessNotFound, std.posix.kill(pid, @fromBackingInt(0)));
 }
@@ -1170,7 +1196,11 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     const short = try ShortTemp.init(arena, "restart");
     defer short.deinit();
     try environ.put("TMPDIR", short.path);
-    const live = try std.fmt.allocPrint(arena, "{s}/jig/{d}", .{ short.path, std.c.getpid() });
+    const runtime_name = if (@import("builtin").os.tag.isDarwin())
+        try std.fmt.allocPrint(arena, "jig-{d}", .{std.c.getuid()})
+    else
+        "jig";
+    const live = try std.fmt.allocPrint(arena, "{s}/{s}/{d}", .{ short.path, runtime_name, std.c.getpid() });
     try Io.Dir.cwd().createDirPath(io, live);
     const sibling = try std.fs.path.join(arena, &.{ live, "live" });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = sibling, .data = "another live core" });
@@ -1185,7 +1215,7 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
     try messages.waitFor(.response, 1);
 
-    const root = try std.fmt.allocPrint(arena, "{s}/jig/{d}", .{ short.path, child.process.id.? });
+    const root = try std.fmt.allocPrint(arena, "{s}/{s}/{d}", .{ short.path, runtime_name, child.process.id.? });
     const launcher = try std.fs.path.join(arena, &.{ root, sandbox.launcher_name });
     const socket = try std.fs.path.join(arena, &.{ root, "core.sock" });
     const marker = try std.fs.path.join(arena, &.{ root, "old-runtime" });
@@ -1230,7 +1260,11 @@ test "the built jig refuses to start a sandbox without a pinned launcher" {
     const exe = try builtJig();
     defer testing.allocator.free(exe);
     _ = try temp.write("jig/init.lua", "jig.sandbox = {}\n");
-    _ = try temp.write("runtime/jig", "cannot create the runtime directory here");
+    const blocked = if (@import("builtin").os.tag.isDarwin())
+        try std.fmt.allocPrint(arena, "runtime/jig-{d}", .{std.c.getuid()})
+    else
+        "runtime/jig";
+    _ = try temp.write(blocked, "cannot create the runtime directory here");
     const environ = try testEnviron(arena, dir);
     const result = try std.process.run(arena, io, .{
         .argv = &.{ exe, "--stdio", "--no-session", "--model", "fake" },
@@ -1302,7 +1336,7 @@ test "the built jig gives a command its own rules through a shim, denies one wit
     // The socket of the core is next to the shims, and no sandboxed process reaches it.
     try testing.expect(std.mem.indexOf(u8, output, "nc=0") == null);
     try testing.expect(std.mem.indexOf(u8, output, "nc=1") != null);
-    const runtime = try std.fmt.allocPrint(arena, "{s}/jig/{d}", .{ temp.path, child.process.id.? });
+    const runtime = try std.fmt.allocPrint(arena, "{s}/jig-{d}/{d}", .{ temp.path, std.c.getuid(), child.process.id.? });
     try expectSigned(arena, try std.fs.path.join(arena, &.{ runtime, sandbox.launcher_name }));
     try expectSigned(arena, try std.fs.path.join(arena, &.{ runtime, "bin/touch" }));
 }

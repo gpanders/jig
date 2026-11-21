@@ -177,6 +177,8 @@ pub const Policy = struct {
     fn list(arena: Allocator, out: *std.ArrayList(u8), title: []const u8, rules: []const Rule, effect: Effect) Allocator.Error!void {
         var count: usize = 0;
         for (rules) |rule| {
+            // Fixed rules hold internal/per-session paths (credentials, shim runtime, session output).
+            if (rule.rank == .fixed) continue;
             if (rule.effect == effect) {
                 try out.appendSlice(arena, if (count == 0) title else ", ");
                 try out.appendSlice(arena, rule.pattern);
@@ -935,8 +937,15 @@ test "the profile lists the rules in their order, stops a rename above a write d
 
 test "the text for the model names where it can write, what is closed, and the network" {
     const policy: Policy = .{
-        .write = &.{ .{ .pattern = "/work", .effect = .allow }, .{ .pattern = "/work/keep", .effect = .deny } },
-        .read = &.{.{ .pattern = "/home/me/.ssh", .effect = .deny }},
+        .write = &.{
+            .{ .pattern = "/work", .effect = .allow },
+            .{ .pattern = "/work/keep", .effect = .deny },
+            .{ .pattern = "/state/session-1/output", .effect = .deny, .rank = .fixed },
+        },
+        .read = &.{
+            .{ .pattern = "/home/me/.ssh", .effect = .deny },
+            .{ .pattern = "/state/session-1/output", .effect = .allow, .rank = .fixed },
+        },
         .network = .none,
     };
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -954,6 +963,7 @@ test "the text for the model names where it can write, what is closed, and the n
         try testing.expect(std.mem.indexOf(u8, text, part) != null);
     }
     try testing.expect(std.mem.indexOf(u8, text, "But reads") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "session-1") == null);
 }
 
 test "the environment of a command has only the allowed variables" {

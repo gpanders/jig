@@ -588,6 +588,8 @@ test "after a restart, the core's end reads nothing more until it reads on" {
     const io = testing.io;
     var pipe: TestPipe = try .open();
     defer pipe.read.close(io);
+    var write_open = true;
+    defer if (write_open) pipe.write.close(io);
     var buffer: [64]u8 = undefined;
     var in = pipe.read.readerStreaming(io, &buffer);
     var fixture: CoreFixture = undefined;
@@ -608,6 +610,7 @@ test "after a restart, the core's end reads nothing more until it reads on" {
     fixture.end.readOn();
     try requests.waitForLen(2);
     try testing.expectEqual(2, requests.events.items[1].id);
+    write_open = false;
     pipe.write.close(io);
     try serving.await(io);
 }

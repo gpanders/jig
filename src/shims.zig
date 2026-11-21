@@ -60,7 +60,7 @@ pub const Runtime = struct {
     pub fn create(io: Io, gpa: Allocator, arena: Allocator, env: *const std.process.Environ.Map, program: []const u8) !Runtime {
         const root = try rootPath(io, arena, env);
         const parent = std.fs.path.dirname(root).?;
-        _ = try Io.Dir.cwd().createDirPathStatus(io, parent, .fromMode(0o700));
+        try ensurePrivateParent(io, parent);
         removeStale(io, gpa, parent);
         try Io.Dir.cwd().deleteTree(io, root);
         try Io.Dir.cwd().createDir(io, root, .fromMode(0o700));
@@ -70,6 +70,28 @@ pub const Runtime = struct {
         return .{ .root = root, .launcher = launcher };
     }
 };
+
+pub fn ensurePrivateParent(io: Io, parent: []const u8) !void {
+    _ = try Io.Dir.cwd().createDirPathStatus(io, parent, .fromMode(0o700));
+    try verifyPrivateDir(io, parent);
+}
+
+pub fn verifyPrivateDir(io: Io, path: []const u8) !void {
+    var dir = try Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    if (builtin.os.tag != .windows) {
+        var st: std.posix.Stat = undefined;
+        if (std.posix.errno(std.posix.system.fstat(dir.handle, &st)) != .SUCCESS) {
+            return error.Unexpected;
+        }
+        if (st.uid != std.c.getuid()) {
+            return error.AccessDenied;
+        }
+        if ((st.mode & 0o077) != 0) {
+            try dir.setPermissions(io, .fromMode(0o700));
+        }
+    }
+}
 
 pub fn removeRoot(io: Io, root: []const u8) void {
     Io.Dir.cwd().deleteTree(io, root) catch {};
@@ -219,7 +241,7 @@ pub fn rootPath(io: Io, arena: Allocator, env: *const std.process.Environ.Map) !
         };
         var real_buffer: [std.fs.max_path_bytes]u8 = undefined;
         const real = real_buffer[0..try Io.Dir.cwd().realPathFile(io, base, &real_buffer)];
-        return std.fmt.allocPrint(arena, "{s}/jig/{d}", .{ real, pid });
+        return std.fmt.allocPrint(arena, "{s}/jig-{d}/{d}", .{ real, std.c.getuid(), pid });
     }
     if (env.get("XDG_RUNTIME_DIR")) |dir| if (dir.len > 0) {
         return std.fmt.allocPrint(arena, "{s}/jig/{d}", .{ dir, pid });
@@ -362,7 +384,7 @@ fn commandLine(arena: Allocator, request: Check) Allocator.Error![]const u8 {
 }
 
 /// Removes the directories of cores that are no longer running.
-fn removeStale(io: Io, gpa: Allocator, parent: []const u8) void {
+pub fn removeStale(io: Io, gpa: Allocator, parent: []const u8) void {
     var dir = Io.Dir.cwd().openDir(io, parent, .{ .iterate = true }) catch return;
     defer dir.close(io);
     var names: std.ArrayList([]const u8) = .empty;

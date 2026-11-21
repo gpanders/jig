@@ -351,10 +351,16 @@ fn explain(err: FlagError) []const u8 {
 /// Sends the standard error of this process, panics too, to the file at `path`.
 fn logTo(io: std.Io, path: []const u8) !void {
     const file = try std.Io.Dir.cwd().createFile(io, path, .{ .permissions = .fromMode(0o600) });
-    defer file.close(io);
+    defer if (file.handle != std.posix.STDERR_FILENO) file.close(io);
     // std.Io has no way to replace a standard stream; use std once it does.
     const system = std.posix.system;
-    if (std.posix.errno(system.dup2(file.handle, std.posix.STDERR_FILENO)) != .SUCCESS) return error.Unexpected;
+    while (true) {
+        switch (std.posix.errno(system.dup2(file.handle, std.posix.STDERR_FILENO))) {
+            .SUCCESS => return,
+            .INTR => continue,
+            else => return error.Unexpected,
+        }
+    }
 }
 
 fn fail(comptime format: []const u8, args: anytype) noreturn {
@@ -406,20 +412,21 @@ fn kept(arena: std.mem.Allocator, start: []const []const u8, args: []const []con
         if (std.mem.eql(u8, arg, "--stdio")) {
             continue;
         }
-        if (drop_selection and (std.mem.eql(u8, arg, "--model") or std.mem.eql(u8, arg, "--thinking"))) {
+        const selection_flag = std.mem.eql(u8, arg, "--model") or std.mem.eql(u8, arg, "--thinking");
+        const session_flag = std.mem.eql(u8, arg, "--session");
+        const takes_value = selection_flag or session_flag or std.mem.eql(u8, arg, "--log-file");
+        if ((drop_selection and selection_flag) or (drop_session and session_flag)) {
             index += 1;
             continue;
         }
-        if (drop_session) {
-            if (std.mem.eql(u8, arg, "--session")) {
-                index += 1;
-                continue;
-            }
-            if (std.mem.eql(u8, arg, "--continue") or std.mem.eql(u8, arg, "-c")) {
-                continue;
-            }
+        if (drop_session and (std.mem.eql(u8, arg, "--continue") or std.mem.eql(u8, arg, "-c"))) {
+            continue;
         }
         try out.append(arena, arg);
+        if (takes_value and index + 1 < args.len) {
+            index += 1;
+            try out.append(arena, args[index]);
+        }
     }
     return out;
 }
@@ -469,7 +476,7 @@ pub fn main(init: std.process.Init) !void {
     const attach: ?Attach = if (attaches) attachArgs(arena, args) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.MissingAddress => fail("jig attach needs an ADDRESS", .{}),
-        error.UnknownAddress => fail("jig attach takes only fd://N as its ADDRESS", .{}),
+        error.UnknownAddress => fail("jig attach requires fd://N with N >= 3", .{}),
     } else null;
     var unknown: []const u8 = undefined;
     const flags = parseFlagsNaming(if (attach) |found| found.args else args, &unknown) catch |err| switch (err) {
@@ -477,7 +484,7 @@ pub fn main(init: std.process.Init) !void {
         else => fail("{s}", .{explain(err)}),
     };
     if (attach != null and flags.stdio) {
-        fail("jig attach runs a UI, which --stdio cannot", .{});
+        fail("jig attach cannot be used with --stdio", .{});
     }
     // So that the processes that the UI starts do not get the connection.
     // std.Io.File cannot set that a file closes on exec; use std once it can.
@@ -486,6 +493,7 @@ pub fn main(init: std.process.Init) !void {
         if (std.c.fcntl(handle, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0) {
             fail("jig attach: fd://{d} is not open", .{handle});
         }
+        @import("child.zig").noSigpipe(handle);
     }
 
     if (!flags.stdio) {
@@ -496,6 +504,7 @@ pub fn main(init: std.process.Init) !void {
         }
         return;
     }
+    @import("child.zig").noSigpipe(std.posix.STDOUT_FILENO);
     if (flags.log_file) |path| logTo(io, path) catch |err| fail("cannot write to {s}: {t}", .{ path, err });
 
     const config_dir: ?[]const u8 = config.dir(arena, init.environ_map) catch |err| switch (err) {
@@ -1261,15 +1270,15 @@ fn runCore(init: std.process.Init, options: Core) !void {
 /// Runs the TUI with the core on `adopted`, or with this executable as its
 /// core in a child process. Starts a new core when one ends that kept a
 /// session file. The core writes its problems to the log file of `flags`, or
-/// to a file of the TUI's own. Returns null when the user quit, or why jig
-/// stops. The terminal is free again when it returns.
+/// to a private log file of the TUI's own. Returns `.quit` when the user quits,
+/// or `.failed` with the reason jig stops. The terminal is free again on return.
 fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adopted: ?std.Io.File) !Ending {
     const gpa = init.gpa;
     const io = init.io;
     const arena = init.arena.allocator();
 
     // A TUI that started again keeps the log of the TUI before it.
-    const own_log = if (flags.log_file == null) logPath(io, arena, init.environ_map, adopted == null) else null;
+    const own_log = if (flags.log_file == null) logPath(io, gpa, arena, init.environ_map, adopted == null) else null;
     defer if (own_log) |path| shims.removeRoot(io, std.fs.path.dirname(path).?);
     const args = if (own_log) |path| try std.mem.concat(arena, []const u8, &.{ ui_args, &.{ "--log-file", path } }) else ui_args;
 
@@ -1296,7 +1305,7 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
         defer child.stop();
         connection = null;
         const outcome = ui.run(child.sink()) catch |err| switch (err) {
-            error.IncompatibleCore => return .{ .failed = try stopReason(arena, "the core has another protocol version than this UI; start jig again", "", ui.editor.slice()) },
+            error.IncompatibleCore => return .{ .failed = try stopReason(arena, "the core uses a different protocol version than this UI; restart jig", "", ui.editor.slice()) },
             else => |other| return other,
         };
         if (child.process.id == null) {
@@ -1310,7 +1319,7 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
                 const argv = try uiArgs(arena, exe, child.connection.handle, ui_args);
                 ui.close();
                 const err = replaceUi(io, argv, child.connection);
-                const what = try std.fmt.allocPrint(arena, "cannot start the TUI again: {t}", .{err});
+                const what = try std.fmt.allocPrint(arena, "cannot restart the TUI: {t}", .{err});
                 return .{ .failed = try stopReason(arena, what, "", ui.editor.slice()) };
             },
             .core_ended => {
@@ -1338,13 +1347,22 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
 
 /// A file in a private directory of this process, or null when there is no
 /// place for one. A `fresh` directory is empty.
-fn logPath(io: std.Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, fresh: bool) ?[]const u8 {
+fn logPath(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, env: *const std.process.Environ.Map, fresh: bool) ?[]const u8 {
     const root = shims.rootPath(io, arena, env) catch return null;
+    const parent = std.fs.path.dirname(root).?;
+    shims.ensurePrivateParent(io, parent) catch return null;
+    if (fresh) {
+        shims.removeStale(io, gpa, parent);
+    }
     const cwd = std.Io.Dir.cwd();
-    _ = cwd.createDirPathStatus(io, std.fs.path.dirname(root).?, .fromMode(0o700)) catch return null;
-    if (fresh) cwd.deleteTree(io, root) catch return null;
+    if (fresh) {
+        cwd.deleteTree(io, root) catch return null;
+    }
     cwd.createDir(io, root, .fromMode(0o700)) catch |err| {
-        if (fresh or err != error.PathAlreadyExists) return null;
+        if (fresh or err != error.PathAlreadyExists) {
+            return null;
+        }
+        shims.verifyPrivateDir(io, root) catch return null;
     };
     return std.fs.path.join(arena, &.{ root, "core.log" }) catch null;
 }
@@ -1551,6 +1569,38 @@ test "a restart that cannot start the program lets the core's end read on" {
 
     try testing.expectEqual(error.FileNotFound, Replacer.run(&replacer, null, .low));
     try testing.expect(end.settled.isSet());
+}
+
+test "kept preserves value tokens of --log-file even when they look like dropped flags" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const got = try kept(arena, &.{"jig"}, &.{ "jig", "--log-file", "--stdio", "-c", "--model", "m" }, true, true);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "jig", "--log-file", "--stdio" }), got.items);
+}
+
+test "logPath wipes the process directory when fresh and keeps it when reused" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("TMPDIR", root);
+    try env.put("XDG_RUNTIME_DIR", root);
+
+    const first = logPath(testing.io, testing.allocator, arena, &env, true).?;
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = first, .data = "old" });
+    const reused = logPath(testing.io, testing.allocator, arena, &env, false).?;
+    try testing.expectEqualStrings(first, reused);
+    const kept_data = try std.Io.Dir.cwd().readFileAlloc(testing.io, reused, arena, .limited(64));
+    try testing.expectEqualStrings("old", kept_data);
+
+    const reset = logPath(testing.io, testing.allocator, arena, &env, true).?;
+    try testing.expectEqualStrings(first, reset);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, reset, .{}));
 }
 
 test "the first core gets the flags of the UI, and the next core goes on with the session and the selection" {
