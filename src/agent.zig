@@ -527,15 +527,17 @@ pub const Agent = struct {
         /// as the agent.
         model: []const u8,
         level: models.Level,
+        /// Whether the model reasons, so that `level` applies.
+        reasons: bool,
     };
 
     /// The model and the level of the next request. From any task.
     pub fn current(self: *Agent) Current {
         const now = self.chosen() orelse {
             const selected: Selection = .unpack(self.selection.load(.acquire));
-            return .{ .model = "", .level = selected.level };
+            return .{ .model = "", .level = selected.level, .reasons = false };
         };
-        return .{ .model = now.name, .level = now.selection.level };
+        return .{ .model = now.name, .level = now.selection.level, .reasons = models.reasons(now.entry) };
     }
 
     const Chosen = struct { entry: *const models.Entry, name: []const u8, selection: Selection };
@@ -1197,6 +1199,15 @@ pub const Agent = struct {
 
     /// The model that writes a summary, and its level. Null when the model
     /// of `jig.compaction` cannot be used.
+    /// What a call or a request knows of its run, with the model `name`.
+    fn metadata(self: *const Agent, entry: *const models.Entry, name: []const u8, level: models.Level) tools.Context.Metadata {
+        return .{
+            .session = if (self.session_id.len > 0) self.session_id else null,
+            .model = name,
+            .thinking = if (models.reasons(entry)) @tagName(level) else null,
+        };
+    }
+
     fn summaryWriter(self: *Agent, now: Chosen) ?Writer {
         const name = self.compaction.model orelse return .{
             .entry = now.entry,
@@ -1402,7 +1413,11 @@ const Run = struct {
             var prompt_arena = std.heap.ArenaAllocator.init(gpa);
             defer prompt_arena.deinit();
             const hooks = trace.begin("agent.before_request");
-            const shown = agent.registry.beforeRequest(prompt_arena.allocator(), .{ .system = self.system_prompt, .messages = self.history.items }, agent.notifier());
+            const shown = agent.registry.beforeRequest(prompt_arena.allocator(), .{
+                .system = self.system_prompt,
+                .messages = self.history.items,
+                .run = agent.metadata(model, now.name, selection.level),
+            }, agent.notifier());
             hooks.end();
             const reply_span = trace.begin("agent.reply");
             const reply = agent.providerOf(model).?.stream(
@@ -1549,11 +1564,7 @@ const Run = struct {
     fn context(self: *Run, raw_call_id: []const u8, scoped_call_id: []const u8, queue: ?*tools.Actions) tools.Context {
         const agent = self.agent;
         const now = self.chosen();
-        const metadata: tools.Context.Metadata = .{
-            .session = if (agent.session_id.len > 0) agent.session_id else null,
-            .model = now.name,
-            .thinking = if (models.reasons(now.entry)) @tagName(now.selection.level) else null,
-        };
+        const metadata = agent.metadata(now.entry, now.name, now.selection.level);
         const hidden = self.hides(raw_call_id);
         return .{ .io = agent.io, .environ = agent.environ, .abort = &agent.abort, .notify = agent.notifier(), .activity = if (self.parent == null) agent.activitySetter() else null, .sandbox = agent.sandbox, .actions = queue, .jobs = agent.jobs, .call_id = scoped_call_id, .hidden = hidden, .tools = .{ .registry = agent.registry, .ctx = self, .allows = allows }, .known = &self.known, .output = if (hidden) null else agent.outputSender(), .spill = agent.spill, .metadata = metadata };
     }
@@ -1706,7 +1717,11 @@ const Run = struct {
         const messages = try arena.alloc(Message, at + 1);
         @memcpy(messages[0..at], self.history.items[0..at]);
         messages[at] = .{ .user = try compaction.request(arena, agent.compaction, extra) };
-        const shown = agent.registry.beforeRequest(arena, .{ .system = self.system_prompt, .messages = messages }, agent.notifier());
+        const shown = agent.registry.beforeRequest(arena, .{
+            .system = self.system_prompt,
+            .messages = messages,
+            .run = agent.metadata(writer.entry, writer.name, writer.level),
+        }, agent.notifier());
 
         const shows = self.parent == null;
         if (shows) agent.events.putOneUncancelable(agent.io, .{ .compacting = true }) catch unreachable;

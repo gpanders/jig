@@ -184,6 +184,8 @@ pub const Host = struct {
             /// long as the core.
             model: []const u8,
             level: models.Level,
+            /// Whether the model reasons, so that `level` applies.
+            reasons: bool = true,
         };
 
         pub const Error = error{ UnknownModel, AmbiguousModel, ProviderUnavailable, NoModel };
@@ -234,6 +236,12 @@ pub const Host = struct {
     }
 
     /// Ends Lua tool and hook registration. Call before the core uses the registry.
+    /// The selected model, or the one that a new session starts with.
+    fn current(self: *const Host) Selector.Current {
+        if (self.selector) |selector| return selector.get(selector.ctx);
+        return .{ .model = self.start_model, .level = self.start_thinking };
+    }
+
     pub fn freezeRegistration(self: *Host) void {
         self.builder = null;
     }
@@ -1434,7 +1442,7 @@ const ToolRun = struct {
             return;
         };
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.lua_tool.execute);
-        pushBase(state, self.host, 2);
+        pushBase(state, self.host, self.host.running.?.ctx.metadata, 2);
         setTools(state, self.host, self.tool, .execute);
         c.lua_pushlightuserdata(state, self.host);
         c.lua_pushcclosure(state, setActivity, 1);
@@ -1468,7 +1476,7 @@ const ResultShow = struct {
     fn body(vm: *lua.Vm, self: *ResultShow) void {
         const state = vm.state;
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
-        pushBase(state, self.host, 1);
+        pushBase(state, self.host, .{}, 1);
         setTools(state, self.host, self.of, .renderresult);
         const details = if (self.details_json.len == 0) .null else std.json.parseFromSliceLeaky(std.json.Value, self.arena, self.details_json, .{}) catch |err| switch (err) {
             error.OutOfMemory => outOfMemory(state),
@@ -1598,11 +1606,21 @@ fn runInVm(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_j
 
 /// Pushes the context that every callback gets first: `now`, `cwd` and
 /// `session`, with room for `more` fields.
-fn pushBase(state: State, host: *const Host, more: c_int) void {
-    c.lua_createtable(state, 0, 3 + more);
+/// Pushes the `ctx` of a callback for `run`, whose model is the selected
+/// model when it has none.
+fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: c_int) void {
+    c.lua_createtable(state, 0, 5 + more);
     pushNow(state, @intCast(@divTrunc(Io.Clock.real.now(host.io).nanoseconds, std.time.ns_per_ms)));
     setString(state, "cwd", host.cwd);
     if (host.session.len > 0) setString(state, "session", host.session);
+    if (run.model) |model| {
+        setString(state, "model", model);
+        if (run.thinking) |level| setString(state, "thinking", level);
+        return;
+    }
+    const current = host.current();
+    if (current.model.len > 0) setString(state, "model", current.model);
+    if (current.reasons) setString(state, "thinking", @tagName(current.level));
 }
 
 /// Sets `now` of the table on top of the stack: Unix time in seconds.
@@ -1737,7 +1755,7 @@ fn renderToolCall(state_or_null: ?State) callconv(.c) c_int {
     switch (Renderer.ofCall(target)) {
         .lua => |renderer| {
             _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, renderer.function);
-            pushBase(state, host, 1);
+            pushBase(state, host, .{}, 1);
             setTools(state, host, renderer.of, .rendercall);
             c.lua_pushvalue(state, 1);
             c.lua_callk(state, 2, 2, 0, null);
@@ -1771,7 +1789,7 @@ fn renderToolResult(state_or_null: ?State) callconv(.c) c_int {
     switch (Renderer.ofResult(target)) {
         .lua => |renderer| {
             _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, renderer.function);
-            pushBase(state, host, 1);
+            pushBase(state, host, .{}, 1);
             setTools(state, host, renderer.of, .renderresult);
             c.lua_pushvalue(state, 1);
             c.lua_callk(state, 2, 2, 0, null);
@@ -1854,7 +1872,7 @@ const SandboxRun = struct {
         const state = vm.state;
         const who = std.fmt.allocPrint(self.arena, "jig.sandbox.commands.{s}", .{self.check.command}) catch outOfMemory(state);
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
-        pushBase(state, self.host, 0);
+        pushBase(state, self.host, .{}, 0);
         c.lua_createtable(state, 0, 2);
         c.lua_createtable(state, @intCast(self.check.args.len), 0);
         for (self.check.args, 1..) |arg, index| {
@@ -1886,7 +1904,7 @@ const CallShow = struct {
     fn body(vm: *lua.Vm, self: *CallShow) void {
         const state = vm.state;
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
-        pushBase(state, self.host, 1);
+        pushBase(state, self.host, .{}, 1);
         if (self.ctx.cwd.len > 0) setString(state, "cwd", self.ctx.cwd);
         setTools(state, self.host, self.of, .rendercall);
         lua.pushJson(state, self.args);
@@ -2267,7 +2285,7 @@ const BoundRun = struct {
     fn body(vm: *lua.Vm, self: *BoundRun) void {
         const state = vm.state;
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
-        pushBase(state, self.host, 0);
+        pushBase(state, self.host, .{}, 0);
         if (self.args_json.len == 0) {
             c.lua_pushnil(state);
         } else {
@@ -2606,7 +2624,7 @@ fn uiOpen(state_or_null: ?State) callconv(.c) c_int {
     if (id == 0) {
         // No UI before the core runs, so it is cancelled at once.
         if (has_options and c.lua_getfield(state, 2, "on") == c.LUA_TFUNCTION) {
-            pushBase(state, Host.of(state), 0);
+            pushBase(state, Host.of(state), .{}, 0);
             pushEvent(state, .{ .id = 0, .kind = .cancel }, handle, null);
             c.lua_callk(state, 2, 0, 0, null);
         } else if (has_options) c.lua_settop(state, -2);
@@ -2722,7 +2740,7 @@ const DeliverRun = struct {
         const handle = c.lua_gettop(state);
         var reason: ?[]const u8 = null;
         if (c.lua_getfield(state, entry, "on") == c.LUA_TFUNCTION) {
-            pushBase(state, self.host, 0);
+            pushBase(state, self.host, .{}, 0);
             pushEvent(state, self.event, handle, entry);
             c.lua_callk(state, 2, 1, 0, null);
             if (c.lua_type(state, -1) == c.LUA_TSTRING) reason = lua.string(state, -1).?;
@@ -3082,6 +3100,8 @@ fn pushCall(state: State, arena: Allocator, call: registry.Call) void {
 const HookRun = struct {
     hook: *const LuaHook,
     arena: Allocator,
+    /// The run that the hook is for. Empty outside a run.
+    about: tools.Context.Metadata = .{},
     prompt: ?*registry.Prompt = null,
     call: ?registry.Call = null,
     result: ?*tools.Result = null,
@@ -3097,7 +3117,7 @@ const HookRun = struct {
     /// Pushes the hook and its context.
     fn function(self: *HookRun, state: State) void {
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.hook.function);
-        pushBase(state, self.hook.host, 0);
+        pushBase(state, self.hook.host, self.about, 0);
     }
 
     fn before(vm: *lua.Vm, self: *HookRun) void {
@@ -3363,19 +3383,19 @@ const HookRun = struct {
 };
 
 fn beforeRequest(ctx: ?*anyopaque, arena: Allocator, prompt: *registry.Prompt) anyerror!void {
-    var run: HookRun = .{ .hook = @ptrCast(@alignCast(ctx.?)), .arena = arena, .prompt = prompt };
+    var run: HookRun = .{ .hook = @ptrCast(@alignCast(ctx.?)), .arena = arena, .prompt = prompt, .about = prompt.run };
     try run.run(HookRun.before);
 }
 
 fn checkCall(ctx: ?*anyopaque, arena: Allocator, call: registry.Call) anyerror!?[]const u8 {
-    var run: HookRun = .{ .hook = @ptrCast(@alignCast(ctx.?)), .arena = arena, .call = call };
+    var run: HookRun = .{ .hook = @ptrCast(@alignCast(ctx.?)), .arena = arena, .call = call, .about = call.run };
     try run.run(HookRun.check);
     if (run.wait) |id| return run.hook.host.awaitOverlay(arena, id);
     return run.reason;
 }
 
 fn changeResult(ctx: ?*anyopaque, arena: Allocator, call: registry.Call, result: *tools.Result) anyerror!void {
-    var run: HookRun = .{ .hook = @ptrCast(@alignCast(ctx.?)), .arena = arena, .call = call, .result = result };
+    var run: HookRun = .{ .hook = @ptrCast(@alignCast(ctx.?)), .arena = arena, .call = call, .result = result, .about = call.run };
     try run.run(HookRun.change);
 }
 
@@ -3455,10 +3475,7 @@ fn jigIndex(state_or_null: ?State) callconv(.c) c_int {
         pushActions(state, host);
         return 1;
     }
-    const current: Host.Selector.Current = if (host.selector) |selector|
-        selector.get(selector.ctx)
-    else
-        .{ .model = host.start_model, .level = host.start_thinking };
+    const current = host.current();
     if (std.mem.eql(u8, key, "model")) {
         lua.pushString(state, current.model);
     } else if (std.mem.eql(u8, key, "thinking")) {
@@ -5570,18 +5587,30 @@ test "a jig.ui.footer of init.lua makes the footer, of rows of segments that are
     try testing.expect(styled.style.bold and !styled.style.italic);
 }
 
-test "every callback gets a context first that tells the time, the working directory and the session" {
+test "every callback gets a context first that tells the time, the working directory, the session and the model" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
     t.host.cwd = "/work";
     t.host.session = "s1";
+    const Chooser = struct {
+        fn get(_: *anyopaque) Host.Selector.Current {
+            return .{ .model = "cloud/big", .level = .high, .reasons = true };
+        }
+        fn set(_: *anyopaque, _: ?[]const u8, _: ?models.Level) Host.Selector.Error!void {}
+    };
+    var chooser: u8 = 0;
+    t.host.selector = .{ .ctx = &chooser, .get = Chooser.get, .set = Chooser.set };
     try t.loadClean(
         \\seen = {}
-        \\local function see(name, ctx) seen[name] = string.format("%s %s %s", ctx.cwd, ctx.session, ctx.now > 1.7e9) end
+        \\local function see(name, ctx)
+        \\  seen[name] = string.format("%s %s %s %s %s", ctx.cwd, ctx.session, ctx.now > 1.7e9, ctx.model, ctx.thinking)
+        \\end
         \\function jig.ui.footer(ctx) return { { tostring(ctx.now) .. " " .. ctx.session } } end
+        \\jig.on("before_request", function(ctx) see("before_request", ctx) end)
         \\jig.on("tool_call", function(ctx) see("tool_call", ctx) end)
         \\jig.on("tool_result", function(ctx) see("tool_result", ctx) end)
+        \\jig.on("run_end", function(ctx) see("run_end", ctx) end)
         \\jig.tool {
         \\  name = "clock",
         \\  execute = function(ctx) see("execute", ctx) return "ok" end,
@@ -5589,10 +5618,17 @@ test "every callback gets a context first that tells the time, the working direc
         \\}
     );
     try expectFooter(&t, &.{&.{"1700000000.5 s1"}}, .{ .model = "m", .cwd = "/", .now_ms = 1_700_000_000_500 });
+    // A run has its own model, such as the model of a subagent.
+    t.dir.metadata = .{ .session = "s1", .model = "local/small" };
     try testing.expectEqualStrings("ok", t.call("clock", "{}").text);
+    _ = t.made.beforeRequest(t.dir.arena(), .{ .system = "", .messages = &.{}, .run = .{ .model = "local/small" } }, null);
+    t.made.runEnd(null);
     try t.host.vm.run(
-        \\for _, name in ipairs({ "tool_call", "tool_result", "execute", "renderresult" }) do
-        \\  assert(seen[name] == "/work s1 true", name .. ": " .. tostring(seen[name]))
+        \\for _, name in ipairs({ "before_request", "tool_call", "tool_result", "execute" }) do
+        \\  assert(seen[name] == "/work s1 true local/small nil", name .. ": " .. tostring(seen[name]))
+        \\end
+        \\for _, name in ipairs({ "run_end", "renderresult" }) do
+        \\  assert(seen[name] == "/work s1 true cloud/big high", name .. ": " .. tostring(seen[name]))
         \\end
     , "=test");
 }

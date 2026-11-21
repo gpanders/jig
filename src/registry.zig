@@ -21,10 +21,20 @@ pub const Dynamic = struct {
 };
 
 /// A call that a model or other code makes.
-pub const Call = struct { name: []const u8, args_json: []const u8 };
+pub const Call = struct {
+    name: []const u8,
+    args_json: []const u8,
+    /// The run that makes the call.
+    run: tools.Context.Metadata = .{},
+};
 
 /// What one request tells the model, apart from the tools.
-pub const Prompt = struct { system: []const u8, messages: []const provider.Message };
+pub const Prompt = struct {
+    system: []const u8,
+    messages: []const provider.Message,
+    /// The run that makes the request.
+    run: tools.Context.Metadata = .{},
+};
 
 /// A UI that attaches: its name and its options as JSON.
 pub const Ui = struct { name: []const u8, options_json: []const u8 };
@@ -127,7 +137,7 @@ pub const Registry = struct {
     }
 
     fn run(self: *const Registry, ctx: tools.Context, arena: Allocator, name: []const u8, found: ?*const Tool, args_json: []const u8) tools.Result {
-        const made: Call = .{ .name = name, .args_json = args_json };
+        const made: Call = .{ .name = name, .args_json = args_json, .run = ctx.metadata };
         for (self.hooks) |hook| {
             const check = hook.tool_call orelse continue;
             const reason = check(hook.ctx, arena, made) catch |err| {

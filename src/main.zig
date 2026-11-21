@@ -125,7 +125,7 @@ fn credentialsFor(io: std.Io, arena: std.mem.Allocator, env: *const std.process.
 fn currentOf(ctx: *anyopaque) extension.Host.Selector.Current {
     const core: *agent.Agent = @ptrCast(@alignCast(ctx));
     const selected = core.current();
-    return .{ .model = selected.model, .level = selected.level };
+    return .{ .model = selected.model, .level = selected.level, .reasons = selected.reasons };
 }
 
 fn openOverlayOf(ctx: *anyopaque, overlay: overlays.Overlay, handler: overlays.Handler) std.mem.Allocator.Error!u32 {

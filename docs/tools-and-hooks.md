@@ -77,6 +77,8 @@ Callbacks invoked by Jig receive a context table `ctx` as their first argument (
 | `ctx.now` | All callbacks | Current Unix time in seconds (with fraction). |
 | `ctx.cwd` | All callbacks | Working directory of the session. |
 | `ctx.session` | All callbacks | Session ID, or `nil` during `init.lua` or with `--no-session`. |
+| `ctx.model` | All callbacks | The model of the run, as `provider/name`. A subagent has its own. Outside a run, the selected model. |
+| `ctx.thinking` | All callbacks | The thinking level of `ctx.model`, or `nil` for a model that does not reason. |
 | `ctx.tools` | Tool `execute`, `rendercall`, `renderresult` | Table of tools callable in the current scope. |
 | `ctx.activity(text)` | Tool `execute` | Displays `text` in place of `"Working"` until the run ends (also in terminal status). Does nothing in subagents. Raises an error if called after `execute` returns. |
 

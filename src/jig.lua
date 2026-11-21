@@ -10,6 +10,8 @@ jig = {}
 ---@field now number Unix time in seconds, with a fraction, when the function is called.
 ---@field cwd string Working directory of the session.
 ---@field session? string Session ID, or nil during init.lua or without a session.
+---@field model? string The model of the run, as `provider/name`. Outside a run, the selected model. Nil when no model can be used.
+---@field thinking? "off"|"low"|"medium"|"high"|"max" The thinking level of `model`. Nil for a model that does not reason.
 
 ---@class jig.RenderContext: jig.Context
 ---@field tools table<string, jig.ToolMethods> Tools callable in this scope, by name. Unavailable tools are nil. The tool's own name refers to the tool it replaced.
