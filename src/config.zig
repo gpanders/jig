@@ -226,7 +226,7 @@ pub fn build(arena: Allocator, input: Input, env: *const Environ.Map) error{OutO
             continue;
         }
         const sorted = try arena.dupe(Model, entry.models);
-        std.sort.insertion(Model, sorted, {}, byName(Model));
+        std.sort.heap(Model, sorted, {}, byName(Model));
         const first = entries.items.len;
         for (sorted) |model| {
             var known: models.Entry = .{

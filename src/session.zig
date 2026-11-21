@@ -511,13 +511,18 @@ const Calls = struct {
     }
 };
 
-/// Writes the records of one session file. Only one task uses it.
 /// The longest name that `safeName` gives.
 pub const max_safe_name = 128;
 
 /// `call_id` as a file name: its first `max_safe_name` bytes, where each
-/// byte that is not a letter, a digit, `-` or `_` becomes `_`.
+/// byte that is not a letter, a digit, `-` or `_` becomes `_`. Returns
+/// `"call"` when `call_id` is empty.
 pub fn safeName(buffer: *[max_safe_name]u8, call_id: []const u8) []const u8 {
+    if (call_id.len == 0) {
+        const fallback = "call";
+        @memcpy(buffer[0..fallback.len], fallback);
+        return buffer[0..fallback.len];
+    }
     const kept = call_id[0..@min(call_id.len, buffer.len)];
     for (kept, buffer[0..kept.len]) |byte, *out| {
         out.* = if (std.ascii.isAlphanumeric(byte) or byte == '-' or byte == '_') byte else '_';
@@ -525,6 +530,7 @@ pub fn safeName(buffer: *[max_safe_name]u8, call_id: []const u8) []const u8 {
     return buffer[0..kept.len];
 }
 
+/// Writes the records of one session file. Only one task uses it.
 pub const Journal = struct {
     io: Io,
     file: Io.File,
@@ -1002,6 +1008,8 @@ test "a new session is private and allows only one writer" {
 }
 
 test "the file of a subagent goes below its session, named after its call" {
+    var empty_buffer: [max_safe_name]u8 = undefined;
+    try testing.expectEqualStrings("call", safeName(&empty_buffer, ""));
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

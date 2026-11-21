@@ -1072,7 +1072,10 @@ pub const Agent = struct {
     fn sendOutput(ctx: *anyopaque, call_id: []const u8, text: []const u8) void {
         const self: *Agent = @ptrCast(@alignCast(ctx));
         const id = self.gpa.dupe(u8, call_id) catch return;
-        const copy = self.gpa.dupe(u8, text) catch return self.gpa.free(id);
+        const copy = if (std.unicode.utf8ValidateSlice(text))
+            self.gpa.dupe(u8, text) catch return self.gpa.free(id)
+        else
+            std.fmt.allocPrint(self.gpa, "{f}", .{std.unicode.fmtUtf8(text)}) catch return self.gpa.free(id);
         const event: Event = .{ .message = .{ .tool_output = .{ .call_id = id, .text = copy } } };
         const put = self.events.putUncancelable(self.io, &.{event}, 0) catch 0;
         if (put == 0) event.message.deinit(self.gpa);
@@ -1547,7 +1550,7 @@ const Run = struct {
         return @max(count, 1);
     }
 
-    fn context(self: *Run, call_id: []const u8, queue: ?*tools.Actions) tools.Context {
+    fn context(self: *Run, raw_call_id: []const u8, scoped_call_id: []const u8, queue: ?*tools.Actions) tools.Context {
         const agent = self.agent;
         const now = self.chosen();
         const metadata: tools.Context.Metadata = .{
@@ -1555,7 +1558,8 @@ const Run = struct {
             .model = now.name,
             .thinking = if (models.reasons(now.entry)) @tagName(now.selection.level) else null,
         };
-        return .{ .io = agent.io, .environ = agent.environ, .abort = &agent.abort, .notify = agent.notifier(), .activity = if (self.parent == null) agent.activitySetter() else null, .sandbox = agent.sandbox, .actions = queue, .jobs = agent.jobs, .call_id = call_id, .hidden = self.hides(call_id), .tools = .{ .registry = agent.registry, .ctx = self, .allows = allows }, .known = &self.known, .output = if (self.hides(call_id)) null else agent.outputSender(), .spill = agent.spill, .metadata = metadata };
+        const hidden = self.hides(raw_call_id);
+        return .{ .io = agent.io, .environ = agent.environ, .abort = &agent.abort, .notify = agent.notifier(), .activity = if (self.parent == null) agent.activitySetter() else null, .sandbox = agent.sandbox, .actions = queue, .jobs = agent.jobs, .call_id = scoped_call_id, .hidden = hidden, .tools = .{ .registry = agent.registry, .ctx = self, .allows = allows }, .known = &self.known, .output = if (hidden) null else agent.outputSender(), .spill = agent.spill, .metadata = metadata };
     }
 
     fn allows(ctx: ?*const anyopaque, name: []const u8) bool {
@@ -1578,8 +1582,12 @@ const Run = struct {
         var arena_state = std.heap.ArenaAllocator.init(agent.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
+        const scoped_id = if (self.parent) |parent|
+            try std.fmt.allocPrint(arena, "{s}/{s}", .{ parent, call.id })
+        else
+            call.id;
         const result = if (self.mayUse(call.name))
-            try self.noteChanges(arena, agent.registry.call(self.context(call.id, queue), arena, call.name, call.args_json))
+            try self.noteChanges(arena, agent.registry.call(self.context(call.id, scoped_id, queue), arena, call.name, call.args_json))
         else
             tools.plainResult(arena, "not run: this agent cannot use the tool", true);
         try self.recordResult(call.id, result);
@@ -1597,10 +1605,15 @@ const Run = struct {
 
             fn work(slot: *@This()) void {
                 const run = slot.run;
-                var ctx = run.context(slot.call.id, null);
+                const arena = slot.arena.allocator();
+                const scoped_id = if (run.parent) |parent|
+                    std.fmt.allocPrint(arena, "{s}/{s}", .{ parent, slot.call.id }) catch slot.call.id
+                else
+                    slot.call.id;
+                var ctx = run.context(slot.call.id, scoped_id, null);
                 // Calls that run at the same time must not change what the run's model knows.
                 ctx.known = null;
-                slot.result = run.agent.registry.call(ctx, slot.arena.allocator(), slot.call.name, slot.call.args_json);
+                slot.result = run.agent.registry.call(ctx, arena, slot.call.name, slot.call.args_json);
             }
         };
         const slots = try gpa.alloc(Slot, calls.len);
@@ -2326,7 +2339,9 @@ const Owner = struct {
                 request.deinit(self.agent.gpa);
                 return self.fail(reply, .not_attached);
             },
-            .restart, .stop => if (!self.isPrimary(request.from)) return self.fail(reply, .not_primary),
+            .restart, .stop => if (!self.isPrimary(request.from)) {
+                return self.fail(reply, if (self.isPending(request.from)) .busy else .not_primary);
+            },
             else => {},
         }
         switch (request.method) {
@@ -2340,16 +2355,21 @@ const Owner = struct {
                 const restart = self.agent.restart orelse return self.fail(reply, .restart_failed);
                 // The UI attaches again, to the new core or to this one when
                 // the restart fails.
-                self.answer(reply, .restart);
+                const sent = self.answerSent(reply, .restart);
                 self.ui = null;
                 self.cancelOverlays();
+                if (!sent) return;
                 const current = self.selection();
                 const err = restart.run(restart.ctx, if (current.isNone()) null else self.agent.full_names[current.model], current.wanted);
                 var buffer: [128]u8 = undefined;
                 self.sendNotice(.err, std.fmt.bufPrint(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
             },
             .detach => self.detach(reply),
-            .stop => self.answer(reply, .stop),
+            .stop => {
+                self.answer(reply, .stop);
+                self.ui = null;
+                self.stop();
+            },
             .press => |binding| self.press(reply, binding),
             .overlay_event => |event| {
                 const index = self.overlayIndex(event.id) orelse {
@@ -2401,6 +2421,11 @@ const Owner = struct {
         if (self.ui) |attached| if (attached.eql(ui)) return true;
         if (self.pending) |pending| if (pending.sink.eql(ui)) return true;
         return false;
+    }
+
+    /// Whether `ui` is the UI whose attach is in progress.
+    fn isPending(self: *Owner, ui: UiSink) bool {
+        return if (self.pending) |pending| pending.sink.eql(ui) else false;
     }
 
     /// Whether `ui` is the primary UI of the session.
@@ -2664,11 +2689,17 @@ const Owner = struct {
         const message: protocol.core.Message = .{ .response = .{ .id = pending.id, .outcome = .{ .result = .{ .attach = session_reply } } } };
         if (pending.sink.send(message)) {
             self.ui = pending.sink;
-            for (notes) |note| self.sendNotice(note.kind, note.text);
             self.sendBindings();
-        } else message.deinit(gpa);
+        } else {
+            message.deinit(gpa);
+        }
+        // Flush replay messages before attach notices so replay_start does not clear them.
         for (queued.items) |queued_message| self.send(queued_message);
-        if (self.ui == null) self.cancelOverlays();
+        if (self.ui != null) {
+            for (notes) |note| self.sendNotice(note.kind, note.text);
+        } else {
+            self.cancelOverlays();
+        }
     }
 
     /// Fails the pending attach. Its UI still gets the responses queued for
@@ -2803,6 +2834,10 @@ const Owner = struct {
     }
 
     fn submit(self: *Owner, reply: Reply, prompt: []const u8) void {
+        if (self.stopping) {
+            self.agent.gpa.free(prompt);
+            return self.fail(reply, .refused);
+        }
         if (self.selection().isNone()) {
             self.agent.gpa.free(prompt);
             return self.fail(reply, .no_model);
@@ -2896,49 +2931,65 @@ const Owner = struct {
 
     /// Answers the request of `reply` with what its method returns.
     fn answer(self: *Owner, reply: Reply, result: protocol.core.Response.Result) void {
-        self.respond(reply, .{ .result = result });
+        _ = self.respond(reply, .{ .result = result });
+    }
+
+    fn answerSent(self: *Owner, reply: Reply, result: protocol.core.Response.Result) bool {
+        return self.respond(reply, .{ .result = result });
     }
 
     fn fail(self: *Owner, reply: Reply, code: protocol.core.Response.Error.Code) void {
-        self.respond(reply, .{ .err = .{ .code = code } });
+        _ = self.respond(reply, .{ .err = .{ .code = code } });
     }
 
     /// Sends a response to the UI that asked. A UI whose attach is not done
-    /// gets it after the attach response.
-    fn respond(self: *Owner, reply: Reply, outcome: protocol.core.Response.Outcome) void {
+    /// gets it after the attach response. Returns false when delivery failed.
+    fn respond(self: *Owner, reply: Reply, outcome: protocol.core.Response.Outcome) bool {
         const message: protocol.core.Message = .{ .response = .{ .id = reply.id, .outcome = outcome } };
-        if (self.isAttached(reply.to)) return self.send(message);
-        if (!reply.to.send(message)) message.deinit(self.agent.gpa);
+        if (self.isAttached(reply.to)) return self.sendTracked(message);
+        if (reply.to.send(message)) return true;
+        message.deinit(self.agent.gpa);
+        return false;
     }
 
     /// Sends a message to the attached UI. Without one, it keeps a few
     /// notices and the returned prompts for the next UI, and drops the rest.
     fn send(self: *Owner, message: protocol.core.Message) void {
+        _ = self.sendTracked(message);
+    }
+
+    fn sendTracked(self: *Owner, message: protocol.core.Message) bool {
         if (self.ui) |ui| {
             if (ui.send(message)) {
-                return;
+                return true;
             }
+            message.deinit(self.agent.gpa);
+            return false;
         } else if (self.pending) |*pending| {
-            if (pending.queued.append(self.agent.gpa, message)) return else |_| {}
+            if (pending.queued.append(self.agent.gpa, message)) return true else |_| {}
         } else switch (message) {
-            .notice => |notice| return self.keepUnseen(notice),
+            .notice => |notice| {
+                self.keepUnseen(notice);
+                return true;
+            },
             .prompts_returned => |returned| {
                 const gpa = self.agent.gpa;
                 const old = self.returned orelse {
                     self.returned = returned.text;
-                    return;
+                    return true;
                 };
                 self.returned = std.mem.join(gpa, "\n\n", &.{ old, returned.text }) catch {
                     gpa.free(returned.text);
-                    return;
+                    return true;
                 };
                 gpa.free(old);
                 gpa.free(returned.text);
-                return;
+                return true;
             },
             else => {},
         }
         message.deinit(self.agent.gpa);
+        return false;
     }
 
     /// Keeps a notice, which it owns, for the next UI, or frees it.
@@ -3652,28 +3703,35 @@ test "a UI that attaches gets its options after the ui_attach hooks, with a noti
     const registry = builder.registry();
     var options = testOptions(&.{});
     options.registry = &registry;
+    var next: EventLog = .{ .skip = helpers.isState };
+    defer next.deinit();
     var harness: Harness = undefined;
     try harness.initOptions(&.{}, options);
     defer harness.deinit();
 
     try harness.send(.detach);
     try harness.log.waitFor(.response, harness.log.count(.response) + 1);
-    var next: EventLog = .{ .skip = helpers.isState };
-    defer next.deinit();
     try harness.sendFrom(next.sink(), .{ .attach = .{
         .name = try testing.allocator.dupe(u8, "tui"),
         .options = try testing.allocator.dupe(u8, "{\"cursor\":{\"blink\":true}}"),
+        .replay = true,
     } });
     try next.waitFor(.notice, 2);
+    const arena = arena_state.allocator();
+    try testing.expectEqualSlices(Tag, &.{ .response, .replay_start, .replay_end, .notice, .notice }, try next.tags(arena));
     try testing.expectEqualStrings("{\"cursor\":{\"blink\":false,\"shape\":1},\"color\":2}", next.events.items[0].response.outcome.result.attach.options);
-    try testing.expectEqualStrings("the UI tui has no option cursor.shape", next.events.items[1].notice.text);
-    try testing.expectEqualStrings("the UI tui has no option color", next.events.items[2].notice.text);
+    try testing.expectEqualStrings("the UI tui has no option cursor.shape", next.events.items[3].notice.text);
+    try testing.expectEqualStrings("the UI tui has no option color", next.events.items[4].notice.text);
 }
 
 test "a UI that attaches binds the default keys of its actions under its name, before the bindings of Lua" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var next: EventLog = .{ .skip = helpers.isState };
+    defer next.deinit();
+    var again: EventLog = .{ .skip = helpers.isState };
+    defer again.deinit();
     var harness: Harness = undefined;
     try harness.init(&.{});
     defer harness.deinit();
@@ -3685,19 +3743,18 @@ test "a UI that attaches binds the default keys of its actions under its name, b
 
     try harness.send(.detach);
     try harness.log.waitFor(.response, harness.log.count(.response) + 1);
-    var next: EventLog = .{ .skip = helpers.isState };
-    defer next.deinit();
     const declared = [_]actions.UiAction{
         .{ .name = "quit", .keys = &.{"ctrl+c"} },
         .{ .name = "suspend", .keys = &.{"ctrl+z"} },
-        .{ .name = "toggle", .keys = &.{"ctrl+o"} },
+        .{ .name = "toggle", .keys = &.{ "ctrl+o", "not-a-key" } },
     };
     try harness.sendFrom(next.sink(), .{ .attach = .{
         .name = try testing.allocator.dupe(u8, "tui"),
         .actions = try actions.dupeUiActions(testing.allocator, &declared),
     } });
-    try next.waitFor(.notice, 1);
-    try testing.expectEqualStrings("the UI tui has no action fly", next.events.items[1].notice.text);
+    try next.waitFor(.notice, 2);
+    try testing.expectEqualStrings("the UI tui binds toggle to a key that jig cannot read: not-a-key", next.events.items[1].notice.text);
+    try testing.expectEqualStrings("the UI tui has no action fly", next.events.items[2].notice.text);
 
     const bound = try bindings.snapshot(arena);
     try testing.expectEqualStrings("tui:quit", bound[0].action.name);
@@ -3713,8 +3770,6 @@ test "a UI that attaches binds the default keys of its actions under its name, b
 
     try harness.sendFrom(next.sink(), .detach);
     try next.waitFor(.response, 2);
-    var again: EventLog = .{ .skip = helpers.isState };
-    defer again.deinit();
     try harness.sendFrom(again.sink(), .{ .attach = .{
         .name = try testing.allocator.dupe(u8, "tui"),
         .actions = try actions.dupeUiActions(testing.allocator, &.{.{ .name = "quit", .keys = &.{"ctrl+q"} }}),
@@ -3960,6 +4015,8 @@ test "an attach that asks for a replay gets the conversation of the session agai
     var options = testOptions(&.{});
     options.journal = &journal;
     options.registry = &registry;
+    var second: EventLog = .{ .skip = helpers.isState };
+    defer second.deinit();
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{ .thinking = &.{"hm"}, .calls = &.{toolCall("call-1", "count", "{}")}, .usage = .{ .input = 10, .output = 2 }, .finish = .tool_calls },
@@ -3979,8 +4036,6 @@ test "an attach that asks for a replay gets the conversation of the session agai
     };
 
     try harness.send(.detach);
-    var second: EventLog = .{ .skip = helpers.isState };
-    defer second.deinit();
     try harness.sendFrom(second.sink(), .{ .attach = .{ .replay = true } });
     try second.waitFor(.replay_end, 1);
 
@@ -4010,12 +4065,12 @@ test "a call that the session file holds without how it was shown replays with i
 
     var options = testOptions(&.{});
     options.journal = &journal;
+    var second: EventLog = .{ .skip = helpers.isState };
+    defer second.deinit();
     var harness: Harness = undefined;
     try harness.initOptions(&.{}, options);
     defer harness.deinit();
     try harness.send(.detach);
-    var second: EventLog = .{ .skip = helpers.isState };
-    defer second.deinit();
     try harness.sendFrom(second.sink(), .{ .attach = .{ .replay = true } });
     try second.waitFor(.replay_end, 1);
 
@@ -4040,6 +4095,8 @@ test "a call that a tool shows as nothing reaches the model and the session file
     var options = testOptions(&.{});
     options.journal = &journal;
     options.registry = &registry;
+    var second: EventLog = .{ .skip = helpers.isState };
+    defer second.deinit();
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{ .calls = &.{toolCall("call-1", "quiet", "{}")}, .finish = .tool_calls },
@@ -4069,8 +4126,6 @@ test "a call that a tool shows as nothing reaches the model and the session file
     try testing.expectEqual(1, quiet);
 
     try harness.send(.detach);
-    var second: EventLog = .{ .skip = helpers.isState };
-    defer second.deinit();
     try harness.sendFrom(second.sink(), .{ .attach = .{ .replay = true } });
     try second.waitFor(.replay_end, 1);
     try testing.expectEqualSlices(Tag, &.{ .response, .replay_start, .user_message, .text_delta, .replay_end }, try second.tags(arena));
@@ -4082,7 +4137,7 @@ fn showNothing(_: *const tools.Tool, _: tools.RenderContext, _: std.mem.Allocato
 
 fn talkTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
     ctx.show("streamed 1\n");
-    ctx.show("streamed 2\n");
+    ctx.show("streamed \xff\n");
     return tools.plainResult(arena, "said", false);
 }
 
@@ -4125,7 +4180,7 @@ test "a call shows its output to the UI while it runs, and the session file keep
         },
         else => {},
     };
-    try testing.expectEqualStrings("streamed 1\nstreamed 2\n", shown.items);
+    try testing.expectEqualStrings("streamed 1\nstreamed \u{fffd}\n", shown.items);
     const text = try tmp.dir.readFileAlloc(testing.io, session_id ++ ".jsonl", arena, .limited(1 << 20));
     try testing.expect(std.mem.indexOf(u8, text, "streamed") == null);
 }
@@ -4232,6 +4287,7 @@ test "a call knows the session, and the model and the level that it runs with no
 }
 
 fn whereTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
+    ctx.show("hi\n");
     return tools.plainResult(arena, if (ctx.spill) |spill| spill.path else "none", false);
 }
 
@@ -4264,6 +4320,13 @@ test "the calls of the session and of its subagents keep long output in the dire
         const expected = if (spill) |given| given.path else "none";
         try testing.expectEqualStrings(expected, harness.request(2).messages[2].tool_result.text);
         try testing.expectEqualStrings(expected, harness.request(3).messages[2].tool_result.text);
+
+        harness.log.collect();
+        var output_ids: std.ArrayList([]const u8) = .empty;
+        for (harness.log.events.items) |event| if (event == .tool_output) {
+            try output_ids.append(arena, event.tool_output.call_id);
+        };
+        try testing.expectEqualDeep(@as([]const []const u8, &.{ "call-1", "call-2/sub-1" }), output_ids.items);
     }
 }
 
@@ -4355,16 +4418,19 @@ test "restart from a UI that is not the primary UI is refused, and the hook does
 }
 
 test "stop from the primary UI is answered, and from another UI it is refused" {
+    var other: EventLog = .{ .skip = helpers.isState };
+    defer other.deinit();
     var harness: Harness = undefined;
     try harness.init(&.{});
     defer harness.deinit();
-    var other: EventLog = .{ .skip = helpers.isState };
-    defer other.deinit();
 
     try harness.sendFrom(other.sink(), .stop);
     try other.waitFor(.response, 1);
     try testing.expectEqual(.not_primary, other.events.items[0].response.outcome.err.code);
     try testing.expectEqual(.ok, try harness.ask(.stop));
+    try harness.sendFrom(other.sink(), .{ .submit = try testing.allocator.dupe(u8, "late") });
+    try other.waitFor(.response, 2);
+    try testing.expectEqual(.refused, other.events.items[1].response.outcome.err.code);
 }
 
 test "restart of a core that cannot restart fails" {
