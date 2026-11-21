@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const provider = @import("provider.zig");
+const system_prompt = @import("prompt.zig");
 const tools = @import("tools.zig");
 
 const Allocator = std.mem.Allocator;
@@ -30,7 +31,8 @@ pub const Call = struct {
 
 /// What one request tells the model, apart from the tools and the messages.
 pub const Prompt = struct {
-    system: []const u8,
+    /// The sections of the system prompt, apart from the guidelines of the tools.
+    sections: []const system_prompt.Section,
     /// The run that makes the request.
     run: tools.Context.Metadata = .{},
 };
@@ -262,7 +264,7 @@ pub const Registry = struct {
             const kept = try self.arena.create(Tool);
             kept.* = tool;
             kept.previous = null;
-            const definition: tools.Definition = .{ .name = tool.name, .description = tool.description, .parameters_json = tool.parameters_json };
+            const definition: tools.Definition = .{ .name = tool.name, .description = tool.description, .parameters_json = tool.parameters_json, .prompt = tool.prompt };
             for (self.tools.items, self.definitions.items) |*slot, *described| {
                 if (std.mem.eql(u8, slot.*.name, tool.name)) {
                     kept.previous = slot.*;
@@ -388,7 +390,9 @@ const TestHook = struct {
     }
 
     fn before(_: ?*anyopaque, arena: Allocator, prompt: *Prompt) anyerror!void {
-        prompt.system = try std.fmt.allocPrint(arena, "{s} Be kind.", .{prompt.system});
+        const first = prompt.sections[0];
+        const lines = try std.mem.concat(arena, []const u8, &.{ first.lines, &.{"Be kind."} });
+        prompt.sections = try arena.dupe(system_prompt.Section, &.{.{ .name = first.name, .lines = lines }});
     }
 
     fn check(ctx: ?*anyopaque, _: Allocator, call: Call) anyerror!?[]const u8 {
@@ -424,7 +428,7 @@ const BrokenHook = struct {
     }
 
     fn before(_: ?*anyopaque, _: Allocator, prompt: *Prompt) anyerror!void {
-        prompt.system = "half done";
+        prompt.sections = &.{};
         return error.Broken;
     }
 
@@ -481,8 +485,8 @@ test "a hook changes the prompt of a request, blocks a call, changes a result an
     try builder.hook(state.hook());
     const registry = builder.registry();
 
-    const prompt = registry.beforeRequest(dir.arena(), .{ .system = "system." }, null);
-    try testing.expectEqualStrings("system. Be kind.", prompt.system);
+    const prompt = registry.beforeRequest(dir.arena(), .{ .sections = &.{.{ .name = "jig", .lines = &.{"system."} }} }, null);
+    try testing.expectEqualDeep(&[_][]const u8{ "system.", "Be kind." }, prompt.sections[0].lines);
 
     const blocked = registry.call(dir.context(), dir.arena(), "bash", "{\"command\":\"touch made\",\"cwd\":\".\",\"timeout\":5}");
     try testing.expect(blocked.is_error);
@@ -512,8 +516,8 @@ test "hooks run in the order they were added, and a hook that fails before a req
     var ctx = dir.context();
     ctx.notify = notices.notify();
 
-    const prompt = registry.beforeRequest(dir.arena(), .{ .system = "system." }, notices.notify());
-    try testing.expectEqualStrings("system. Be kind. Be kind.", prompt.system);
+    const prompt = registry.beforeRequest(dir.arena(), .{ .sections = &.{.{ .name = "jig", .lines = &.{"system."} }} }, notices.notify());
+    try testing.expectEqualDeep(&[_][]const u8{ "system.", "Be kind.", "Be kind." }, prompt.sections[0].lines);
 
     try testing.expectEqualStrings("shout said: shout said: shout!{}", registry.call(ctx, dir.arena(), "shout", "{}").text);
 

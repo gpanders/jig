@@ -26,8 +26,6 @@ pub fn dir(io: Io, arena: Allocator, program: []const u8) Allocator.Error!?[]con
 /// The section of the system prompt that tells the model where the docs are.
 pub fn section(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
     return std.fmt.allocPrint(arena,
-        \\# jig
-        \\
         \\You run inside jig, a coding agent that the user can change with Lua. Its docs are in {s}: start with index.md. Read them when the user asks about jig, its settings or its extensions, or wants to change how jig works. `jig docs <text>` prints the lines of the docs that hold the text.
     , .{path});
 }
@@ -212,8 +210,8 @@ test "every name of the Lua API in the docs is in its types" {
         try names.appendSlice(arena, try declared(arena, try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20))));
     }
     try testing.expect(names.items.len > 20);
-    // Their fields are known only when jig runs.
-    const open = [_][]const u8{ "jig.actions.", "jig.paths.", "jig.tools." };
+    // Their fields are known only when jig runs, or are the user's own.
+    const open = [_][]const u8{ "jig.actions.", "jig.paths.", "jig.prompt.", "jig.tools." };
 
     var docs = try Io.Dir.cwd().openDir(io, "docs", .{ .iterate = true });
     defer docs.close(io);

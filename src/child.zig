@@ -1355,7 +1355,7 @@ test "the built jig holds the tools to the sandbox policy of init.lua and tells 
         \\jig.model = "fake"
         \\jig.sandbox = { write = { deny = { ".", "" } } }
         \\jig.on("before_request", function(_, event)
-        \\  if event.system:find("- Writes are not allowed below: ", 1, true) then jig.notify("the prompt has the policy") end
+        \\  if event.prompt.jig.sandbox[1]:find("- Writes are not allowed below: ", 1, true) then jig.notify("the prompt has the policy") end
         \\end)
     });
     var environ = try testEnviron(arena, tmp.dir);
@@ -1446,7 +1446,7 @@ test "zig build installs the Lua type definitions below the prefix of jig" {
     try testing.expectEqualStrings(@import("extension.zig").types, installed);
 }
 
-test "the built jig has no sandbox unless init.lua turns it on, and its prompt holds the guidelines and sections" {
+test "the built jig has no sandbox unless init.lua turns it on, and its prompt holds the sections of jig and of jig.prompt" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1459,16 +1459,13 @@ test "the built jig has no sandbox unless init.lua turns it on, and its prompt h
     try tmp.dir.createDirPath(io, "jig");
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
         \\jig.model = "fake"
-        \\table.insert(jig.prompt, "Rules of the project.")
+        \\jig.prompt.project = "Rules of the project."
         \\jig.on("before_request", function(_, event)
-        \\  jig.notify(event.system:find("sandbox", 1, true) and "sandbox" or "none")
-        \\  local parts = { "\n# Tools\n", "\n## bash\n", "Rules of the project.", "\nWorking directory: " }
-        \\  local last = 0
-        \\  for _, part in ipairs(parts) do
-        \\    local at = event.system:find(part, 1, true)
-        \\    if not at or at < last then jig.notify("missing or out of order: " .. part) end
-        \\    last = at or last
-        \\  end
+        \\  jig.notify(event.prompt.jig.sandbox and "sandbox" or "none")
+        \\  local prompt = event.prompt
+        \\  if not prompt.jig[1]:find("You are a coding assistant", 1, true) then jig.notify("missing: base") end
+        \\  if not prompt.jig.directory[1]:find("Working directory: ", 1, true) then jig.notify("missing: directory") end
+        \\  if prompt.project[1] ~= "Rules of the project." then jig.notify("missing: project") end
         \\end)
     });
     var environ = try testEnviron(arena, tmp.dir);
@@ -1490,7 +1487,7 @@ test "the built jig has no sandbox unless init.lua turns it on, and its prompt h
     for (messages.events.items) |event| switch (event) {
         .notice => |notice| {
             if (std.mem.eql(u8, notice.text, "sandbox") or std.mem.eql(u8, notice.text, "none")) told = notice.text;
-            try testing.expect(!std.mem.startsWith(u8, notice.text, "missing or out of order"));
+            try testing.expect(!std.mem.startsWith(u8, notice.text, "missing"));
             try testing.expect(std.mem.indexOf(u8, notice.text, "no sandbox for commands") == null);
         },
         else => {},
@@ -1516,7 +1513,7 @@ test "the built jig names its installed docs in the prompt and in jig.paths.docs
         \\jig.model = "fake"
         \\jig.on("before_request", function(_, event)
         \\  local section = jig.paths.docs .. ": start with index.md"
-        \\  jig.notify(event.system:find(section, 1, true) and "docs" or "no docs")
+        \\  jig.notify(event.prompt.jig.docs[1]:find(section, 1, true) and "docs" or "no docs")
         \\end)
     });
     const environ = try testEnviron(arena, tmp.dir);
@@ -1566,10 +1563,11 @@ test "the built jig puts the context files and the skills in the prompt, and tel
             \\jig.model = "fake"
             \\table.insert(jig.context, "NOTES.md")
             \\jig.on("before_request", function(_, event)
+            \\  local text = event.prompt.jig.context[1] .. event.prompt.jig.skills[1]
             \\  for _, part in ipairs({ "GLOBAL RULES", "GLOBAL NOTES", "- demo (", "The data one." }) do
-            \\    if not event.system:find(part, 1, true) then jig.notify("missing: " .. part) end
+            \\    if not text:find(part, 1, true) then jig.notify("missing: " .. part) end
             \\  end
-            \\  if event.system:find("The config one.", 1, true) then jig.notify("both skills") end
+            \\  if text:find("The config one.", 1, true) then jig.notify("both skills") end
             \\end)
         },
     };

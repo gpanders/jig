@@ -38,8 +38,14 @@ jig = {}
 ---@param tool jig.Tool
 function jig.tool(tool) end
 
+---A section of the system prompt: a string, or a table whose list holds its
+---lines and whose other keys are its sections by name. The prompt has each
+---section as a tag with its name, which holds its lines, then its sections by
+---name.
+---@alias jig.Section string|table<string|integer, jig.Section>
+
 ---@class jig.event.BeforeRequest
----@field system string The system prompt of the request.
+---@field prompt table<string, jig.Section> The sections of the system prompt of the request. `jig` holds those of jig: its lines are the base, and its sections are `agents`, `context`, `directory`, `docs`, `sandbox` and `skills`. jig adds `jig.tools` after the hooks.
 
 ---@class jig.Call
 ---@field name string
@@ -62,7 +68,7 @@ function jig.tool(tool) end
 ---outcome, a hook changes `event`, and each hook sees the changes of the
 ---hooks before it.
 ---
----`before_request` can change `event.system` for one request.
+---`before_request` can change the sections in `event.prompt` for one request.
 ---`tool_call` can return a string reason to block the call, or a dialog
 ---handle to wait for user input. A cancelled dialog or failing callback blocks
 ---the call.
@@ -264,10 +270,9 @@ jig.model = ""
 ---@type "off"|"low"|"medium"|"high"|"max"
 jig.thinking = "medium"
 
----Ordered Markdown sections added to the system prompt (after skills and
----before the sandbox section). Starts with a section pointing to installed docs
----when present.
----@type string[]
+---Sections of the system prompt by name, which jig adds to each request. A
+---section named `jig` is an error, because `jig` holds the sections of jig.
+---@type table<string, jig.Section>
 jig.prompt = {}
 
 ---@class jig.Attrs How a span looks. A UI gives each role its colors.

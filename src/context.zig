@@ -76,7 +76,7 @@ fn utf8(arena: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
 pub fn section(arena: Allocator, files: []const File) Allocator.Error![]const u8 {
     if (files.len == 0) return "";
     var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(arena, "# Context files\n\nNotes from the user and the project, nearest last. Follow them.");
+    try out.appendSlice(arena, "Notes from the user and the project, nearest last. Follow them.");
     for (files) |file| {
         try out.print(arena, "\n\n<file path=\"{s}\">\n{s}", .{ file.path, std.mem.trimEnd(u8, file.text, "\n") });
         if (file.cut) try out.print(arena, "\n[cut at {d} bytes]", .{max_bytes});
@@ -189,8 +189,6 @@ test "the section holds each file under its path, and is empty without files" {
     try testing.expectEqualStrings("", try section(arena, &.{}));
     const text = try section(arena, &.{ .{ .path = "/c/AGENTS.md", .text = "# Rules\n\nBe kind.\n" }, .{ .path = "/w/AGENTS.md", .text = "x", .cut = true } });
     try testing.expectEqualStrings(
-        \\# Context files
-        \\
         \\Notes from the user and the project, nearest last. Follow them.
         \\
         \\<file path="/c/AGENTS.md">

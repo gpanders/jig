@@ -1,170 +1,305 @@
-//! The system prompt of a core, made of parts so that it says only what is
-//! true for the session: the base, the context files, the guidelines of the
-//! tools that are registered, the skills, the sections of extensions, the
-//! sandbox and the directory.
+//! The system prompt of each request, made of sections by name, so that it
+//! says only what is true for the request.
 
 const std = @import("std");
+const context = @import("context.zig");
+const skills = @import("skills.zig");
 const tools = @import("tools.zig");
 
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
 
 /// The part that holds for every session. It names no tool, because a
 /// session may not have every tool.
 pub const base = @embedFile("prompt.md");
 
-pub const Parts = struct {
-    base: []const u8 = base,
-    /// The section of the context files.
-    context: []const u8 = "",
-    /// The tools of the session, in the order of the request.
-    tools: []const *const tools.Tool = &.{},
-    /// The section that lists the skills.
-    skills: []const u8 = "",
-    /// What extensions added, in order.
-    sections: []const []const u8 = &.{},
-    /// What the sandbox lets the agent do. Empty without a sandbox.
-    sandbox: []const u8 = "",
-    cwd: []const u8,
+/// A part of the system prompt: its own lines, then its sections.
+pub const Section = struct {
+    name: []const u8,
+    lines: []const []const u8 = &.{},
+    sections: []const Section = &.{},
 };
 
-/// The system prompt: each part that has text, one blank line apart.
-pub fn build(arena: Allocator, parts: Parts) Allocator.Error![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    try add(arena, &out, parts.base);
-    try add(arena, &out, parts.context);
-    var heading = false;
-    for (parts.tools) |tool| {
-        var list: std.ArrayList(u8) = .empty;
+/// What the section `jig` of each request is made of, apart from its base
+/// and its tools.
+pub const Source = struct {
+    io: Io,
+    /// Empty leaves out the section `directory`.
+    cwd: []const u8 = "",
+    config_dir: ?[]const u8 = null,
+    /// The names of the context files, which each request reads again.
+    context: []const []const u8 = &.{},
+    /// The places of skills, highest priority first, which each request
+    /// reads again.
+    skills: []const []const u8 = &.{},
+    /// The text of each section that does not change.
+    agents: []const u8 = "",
+    docs: []const u8 = "",
+    sandbox: []const u8 = "",
+
+    /// The sections of a request: `jig`, with `base_text` as its lines. Only
+    /// a request `with_agents` has the section `agents`.
+    pub fn sections(self: *const Source, arena: Allocator, base_text: []const u8, with_agents: bool) Allocator.Error![]const Section {
+        var parts: std.ArrayList(Section) = .empty;
+        if (with_agents) try add(arena, &parts, "agents", self.agents);
+        const files = try context.find(self.io, arena, self.config_dir, self.cwd, self.context);
+        try add(arena, &parts, "context", try context.section(arena, files));
+        if (self.cwd.len > 0) {
+            try add(arena, &parts, "directory", try std.fmt.allocPrint(arena, "Working directory: {s}", .{self.cwd}));
+        }
+        try add(arena, &parts, "docs", self.docs);
+        try add(arena, &parts, "sandbox", self.sandbox);
+        const found = try skills.find(self.io, arena, self.skills);
+        try add(arena, &parts, "skills", try skills.section(arena, found.skills));
+        return arena.dupe(Section, &.{.{ .name = "jig", .lines = try arena.dupe([]const u8, &.{base_text}), .sections = parts.items }});
+    }
+
+    fn add(arena: Allocator, parts: *std.ArrayList(Section), name: []const u8, text: []const u8) Allocator.Error!void {
+        if (text.len == 0) return;
+        try parts.append(arena, .{ .name = name, .lines = try arena.dupe([]const u8, &.{text}) });
+    }
+};
+
+/// The guidelines of a tool, as a request has them.
+pub const Guide = struct { name: []const u8, prompt: []const []const u8 };
+
+/// `sections` with the section `tools` in `jig`: one section for each tool
+/// in `list` that has guidelines, each guideline a bullet. It replaces a
+/// section `tools` that `jig` had.
+pub fn withTools(arena: Allocator, sections: []const Section, list: []const Guide) Allocator.Error![]const Section {
+    var guides: std.ArrayList(Section) = .empty;
+    for (list) |tool| {
+        var lines: std.ArrayList([]const u8) = .empty;
         for (tool.prompt) |line| {
             const item = std.mem.trim(u8, line, " \n");
-            if (item.len > 0) try list.print(arena, "- {s}\n", .{item});
+            if (item.len > 0) try lines.append(arena, try std.fmt.allocPrint(arena, "- {s}", .{item}));
         }
-        if (list.items.len == 0) continue;
-        if (!heading) {
-            try add(arena, &out, "# Tools");
-            heading = true;
-        }
-        try add(arena, &out, try std.fmt.allocPrint(arena, "## {s}\n\n{s}", .{ tool.name, list.items }));
+        if (lines.items.len > 0) try guides.append(arena, .{ .name = tool.name, .lines = lines.items });
     }
-    try add(arena, &out, parts.skills);
-    for (parts.sections) |section| try add(arena, &out, section);
-    try add(arena, &out, parts.sandbox);
-    try add(arena, &out, try std.fmt.allocPrint(arena, "Working directory: {s}", .{parts.cwd}));
+    const section: Section = .{ .name = "tools", .sections = guides.items };
+    var out: std.ArrayList(Section) = try .initCapacity(arena, sections.len + 1);
+    var found = false;
+    for (sections) |top| {
+        if (!std.mem.eql(u8, top.name, "jig")) {
+            out.appendAssumeCapacity(top);
+            continue;
+        }
+        found = true;
+        var inner: std.ArrayList(Section) = try .initCapacity(arena, top.sections.len + 1);
+        for (top.sections) |part| {
+            if (!std.mem.eql(u8, part.name, "tools")) inner.appendAssumeCapacity(part);
+        }
+        inner.appendAssumeCapacity(section);
+        out.appendAssumeCapacity(.{ .name = top.name, .lines = top.lines, .sections = inner.items });
+    }
+    if (!found) out.appendAssumeCapacity(.{ .name = "jig", .sections = try arena.dupe(Section, &.{section}) });
     return out.items;
 }
 
-fn add(arena: Allocator, out: *std.ArrayList(u8), text: []const u8) Allocator.Error!void {
-    const trimmed = std.mem.trim(u8, text, " \n");
-    if (trimmed.len == 0) return;
+/// The system prompt of `sections`: `jig` first, then the others by name.
+/// Each section is a tag with its name, which holds its lines, then its
+/// sections by name. A section without text is left out.
+pub fn render(arena: Allocator, sections: []const Section) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (try sorted(arena, sections, true)) |section| try write(arena, &out, section);
+    return out.items;
+}
+
+fn sorted(arena: Allocator, sections: []const Section, jig_first: bool) Allocator.Error![]const Section {
+    const copy = try arena.dupe(Section, sections);
+    std.sort.insertion(Section, copy, jig_first, before);
+    return copy;
+}
+
+fn before(jig_first: bool, a: Section, b: Section) bool {
+    if (jig_first and !std.mem.eql(u8, a.name, b.name)) {
+        if (std.mem.eql(u8, a.name, "jig")) return true;
+        if (std.mem.eql(u8, b.name, "jig")) return false;
+    }
+    return std.mem.lessThan(u8, a.name, b.name);
+}
+
+/// Adds `section` to `out`, a blank line after what is there.
+fn write(arena: Allocator, out: *std.ArrayList(u8), section: Section) Allocator.Error!void {
+    var body: std.ArrayList(u8) = .empty;
+    const text = std.mem.trim(u8, try std.mem.join(arena, "\n", section.lines), "\n");
+    if (std.mem.trim(u8, text, " \t\n").len > 0) try body.appendSlice(arena, text);
+    for (try sorted(arena, section.sections, false)) |inner| try write(arena, &body, inner);
+    if (body.items.len == 0) return;
     if (out.items.len > 0) try out.appendSlice(arena, "\n\n");
-    try out.appendSlice(arena, trimmed);
+    try out.appendSlice(arena, "<section name=\"");
+    for (section.name) |byte| switch (byte) {
+        '"' => try out.appendSlice(arena, "&quot;"),
+        '&' => try out.appendSlice(arena, "&amp;"),
+        '<' => try out.appendSlice(arena, "&lt;"),
+        else => try out.append(arena, byte),
+    };
+    try out.print(arena, "\">\n{s}\n</section>", .{body.items});
 }
 
 const testing = std.testing;
 
-fn noop(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
-    return tools.plainResult(arena, "", false);
-}
-
-test "the prompt has the base, the context files, the guidelines of each tool that has them, the skills, the sections, the sandbox and the directory, in that order" {
+test "jig comes first, then the other sections by name, each with its lines and then its sections by name, and a section without text is left out" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const first: tools.Tool = .{ .name = "first", .description = "", .parameters_json = "{}", .execute = noop, .prompt = &.{"Use it first.\n"} };
-    const quiet: tools.Tool = .{ .name = "quiet", .description = "", .parameters_json = "{}", .execute = noop };
-    const second: tools.Tool = .{ .name = "second", .description = "", .parameters_json = "{}", .execute = noop, .prompt = &.{ "one", "", "two" } };
-    const text = try build(arena, .{
-        .base = "You help.\n",
-        .context = "# Context files\n\n<file path=\"/w/AGENTS.md\">\nRules.\n</file>",
-        .tools = &.{ &first, &quiet, &second },
-        .skills = "# Skills\n\n- pdf (/s/pdf/SKILL.md): PDF files.",
-        .sections = &.{ "# Project\n\nKeep it small.", "" },
-        .sandbox = "A sandbox limits the tools.\n",
-        .cwd = "/work",
+    const text = try render(arena, &.{
+        .{ .name = "memory", .lines = &.{ "Remember.", "" }, .sections = &.{
+            .{ .name = "project", .lines = &.{"- p"} },
+            .{ .name = "global", .lines = &.{"- g\n"} },
+            .{ .name = "empty", .lines = &.{ "", " " } },
+        } },
+        .{ .name = "jig", .lines = &.{"You help.\n"}, .sections = &.{.{ .name = "a\"<b&" }} },
+        .{ .name = "blank" },
+        .{ .name = "alpha", .lines = &.{ "one", "", "  two" } },
     });
     try testing.expectEqualStrings(
+        \\<section name="jig">
         \\You help.
+        \\</section>
         \\
-        \\# Context files
+        \\<section name="alpha">
+        \\one
         \\
-        \\<file path="/w/AGENTS.md">
-        \\Rules.
-        \\</file>
+        \\  two
+        \\</section>
         \\
-        \\# Tools
+        \\<section name="memory">
+        \\Remember.
         \\
-        \\## first
+        \\<section name="global">
+        \\- g
+        \\</section>
         \\
-        \\- Use it first.
-        \\
-        \\## second
-        \\
-        \\- one
-        \\- two
-        \\
-        \\# Skills
-        \\
-        \\- pdf (/s/pdf/SKILL.md): PDF files.
-        \\
-        \\# Project
-        \\
-        \\Keep it small.
-        \\
-        \\A sandbox limits the tools.
-        \\
-        \\Working directory: /work
+        \\<section name="project">
+        \\- p
+        \\</section>
+        \\</section>
     , text);
+    try testing.expectEqualStrings("<section name=\"a&quot;&lt;b&amp;\">\nx\n</section>", try render(arena, &.{.{ .name = "a\"<b&", .lines = &.{"x"} }}));
 }
 
-test "a session without tool guidelines, sections or sandbox has the base and the directory" {
+test "the section tools of jig has the guidelines of each tool that has them, one bullet each, in place of one that was there" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
+    const arena = arena_state.allocator();
 
-    const text = try build(arena_state.allocator(), .{ .base = "You help.", .cwd = "/work" });
-    try testing.expectEqualStrings("You help.\n\nWorking directory: /work", text);
+    const guides = [_]Guide{
+        .{ .name = "second", .prompt = &.{ "one", "", "two\n" } },
+        .{ .name = "quiet", .prompt = &.{} },
+        .{ .name = "first", .prompt = &.{"Use it first."} },
+    };
+    const jig: Section = .{ .name = "jig", .lines = &.{"You help."}, .sections = &.{.{ .name = "tools", .lines = &.{"old"} }} };
+    try testing.expectEqualStrings(
+        \\<section name="jig">
+        \\You help.
+        \\
+        \\<section name="tools">
+        \\<section name="first">
+        \\- Use it first.
+        \\</section>
+        \\
+        \\<section name="second">
+        \\- one
+        \\- two
+        \\</section>
+        \\</section>
+        \\</section>
+    , try render(arena, try withTools(arena, &.{jig}, &guides)));
+    // Without jig, a hook removed it, and jig holds only the tools.
+    try testing.expectEqualStrings(
+        \\<section name="jig">
+        \\<section name="tools">
+        \\<section name="first">
+        \\- Use it first.
+        \\</section>
+        \\</section>
+        \\</section>
+    , try render(arena, try withTools(arena, &.{}, guides[1..])));
+}
+
+test "the section jig has the base, the agents only when asked, the context files and the skills as they are at each request, the docs, the sandbox and the directory" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try arena.dupe(u8, buffer[0..try tmp.dir.realPath(testing.io, &buffer)]);
+    const skill_dir = try std.fs.path.join(arena, &.{ root, "skills" });
+
+    const source: Source = .{
+        .io = testing.io,
+        .cwd = root,
+        // No directory above the test has a file of this name.
+        .context = &.{"jig-test-notes.md"},
+        .skills = &.{skill_dir},
+        .agents = "The agents.",
+        .docs = "The docs.",
+        .sandbox = "A sandbox.",
+    };
+    const without = try render(arena, try source.sections(arena, "You help.", false));
+    try testing.expect(std.mem.startsWith(u8, without, "<section name=\"jig\">\nYou help.\n\n<section name=\"directory\">\nWorking directory: "));
+    for ([_][]const u8{ "agents", "context", "skills" }) |name| {
+        try testing.expect(std.mem.indexOf(u8, without, try std.fmt.allocPrint(arena, "<section name=\"{s}\">", .{name})) == null);
+    }
+    try testing.expect(std.mem.indexOf(u8, without, "<section name=\"docs\">\nThe docs.\n</section>\n\n<section name=\"sandbox\">\nA sandbox.\n</section>\n</section>") != null);
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "jig-test-notes.md", .data = "Rules of the project.\n" });
+    try tmp.dir.createDirPath(testing.io, "skills/pdf");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "skills/pdf/SKILL.md", .data = "---\nname: pdf\ndescription: PDF files.\n---\n" });
+    const with = try render(arena, try source.sections(arena, "You help.", true));
+    const order = [_][]const u8{ "<section name=\"agents\">\nThe agents.", "<section name=\"context\">", "Rules of the project.", "<section name=\"directory\">", "<section name=\"docs\">", "<section name=\"sandbox\">", "<section name=\"skills\">", "- pdf (" };
+    var at: usize = 0;
+    for (order) |part| {
+        errdefer std.debug.print("missing or out of order: {s}\n{s}\n", .{ part, with });
+        at = std.mem.indexOfPos(u8, with, at, part).?;
+    }
 }
 
 test "the built-in tools have their guidelines, one bullet each" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
+    const arena = arena_state.allocator();
 
-    const text = try build(arena_state.allocator(), .{ .base = "", .tools = &tools.builtin, .cwd = "/work" });
+    var guides: [tools.builtin.len]Guide = undefined;
+    for (&guides, tools.builtin) |*guide, tool| guide.* = .{ .name = tool.name, .prompt = tool.prompt };
     try testing.expectEqualStrings(
-        \\# Tools
-        \\
-        \\## read
-        \\
-        \\- Read a file before you change it, so that you know what is there.
-        \\- Read several files with several calls in one reply.
-        \\- For a large file, read the lines you need with offset and limit.
-        \\- Read a screenshot or another image to see it.
-        \\
-        \\## write
-        \\
-        \\- Use write for a new file, or to replace all of a file. It replaces what is there.
-        \\- Parent directories are made for you.
-        \\
-        \\## edit
-        \\
-        \\- Read the file first, and copy old from what you read, without the line numbers.
-        \\- Give old enough lines that it occurs once.
-        \\- Put all the changes to one file in one call.
-        \\
-        \\## bash
-        \\
+        \\<section name="jig">
+        \\<section name="tools">
+        \\<section name="bash">
         \\- Use bash for commands. Commands run in cwd (default: session working directory).
         \\- Bash commands are killed when their timeout expires (default: 120 seconds).
         \\- Filter bash command output with tools like grep, head, tail, or sed to only keep relevant output in context.
         \\- Run long bash commands with `background=true`, and check on them with job. An event arrives when a job ends.
         \\- Commands get the session id, the model and the thinking level in `JIG_SESSION_ID`, `JIG_MODEL` and `JIG_THINKING`.
+        \\</section>
         \\
-        \\## job
+        \\<section name="edit">
+        \\- Read the file first, and copy old from what you read, without the line numbers.
+        \\- Give old enough lines that it occurs once.
+        \\- Put all the changes to one file in one call.
+        \\</section>
         \\
+        \\<section name="job">
         \\- Use job to read what a background command wrote since the last time, or to stop it.
+        \\</section>
         \\
-        \\Working directory: /work
-    , text);
+        \\<section name="read">
+        \\- Read a file before you change it, so that you know what is there.
+        \\- Read several files with several calls in one reply.
+        \\- For a large file, read the lines you need with offset and limit.
+        \\- Read a screenshot or another image to see it.
+        \\</section>
+        \\
+        \\<section name="write">
+        \\- Use write for a new file, or to replace all of a file. It replaces what is there.
+        \\- Parent directories are made for you.
+        \\</section>
+        \\</section>
+        \\</section>
+    , try render(arena, try withTools(arena, &.{}, &guides)));
 }
 
 test "the base names no tool, and each built-in tool has guidelines" {

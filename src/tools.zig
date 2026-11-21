@@ -196,6 +196,8 @@ pub const Definition = struct {
     name: []const u8,
     description: []const u8,
     parameters_json: []const u8,
+    /// Guidelines for the model, which go in the system prompt.
+    prompt: []const []const u8 = &.{},
 };
 
 /// Something the user can ask a call to do while it runs, such as stop.
@@ -286,7 +288,7 @@ pub const builtin = blk: {
 pub const definitions = blk: {
     var list: [builtin.len]Definition = undefined;
     for (builtin, 0..) |tool, index| {
-        list[index] = .{ .name = tool.name, .description = tool.description, .parameters_json = tool.parameters_json };
+        list[index] = .{ .name = tool.name, .description = tool.description, .parameters_json = tool.parameters_json, .prompt = tool.prompt };
     }
     break :blk list;
 };

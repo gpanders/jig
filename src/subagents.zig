@@ -27,8 +27,8 @@ pub const Definition = struct {
     prompt: []const u8 = "",
     /// Its file. Empty for the built-in one.
     path: []const u8 = "",
-    /// The whole system prompt, made at start.
-    system: []const u8 = "",
+    /// The lines of the section `jig` of its system prompt, made at start.
+    base: []const u8 = "",
 };
 
 /// The built-in agent, which has the base prompt and every tool.
@@ -229,7 +229,7 @@ fn byName(_: void, a: Definition, b: Definition) bool {
 /// The section of the system prompt that lists the agents.
 pub fn section(arena: Allocator, definitions: []const Definition) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(arena, "# Agents\n\nThe agents that the agent tool can start:\n");
+    try out.appendSlice(arena, "The agents that the agent tool can start:\n");
     for (definitions) |definition| {
         var words = std.mem.tokenizeAny(u8, definition.description, " \n\t");
         try out.print(arena, "\n- {s}:", .{definition.name});

@@ -12,6 +12,7 @@ const models = @import("models.zig");
 const protocol = @import("protocol.zig");
 const provider = @import("provider.zig");
 const registry = @import("registry.zig");
+const system_prompt = @import("prompt.zig");
 const sandbox = @import("sandbox.zig");
 const shims = @import("shims.zig");
 const tools = @import("tools.zig");
@@ -232,6 +233,7 @@ pub const Host = struct {
         self.* = .{ .gpa = gpa, .io = io, .vm = vm, .builder = builder, .kept = .init(gpa), .scratch = .init(gpa) };
         vm.protect(Host, setUp, self) catch return error.OutOfMemory;
         try self.setSettings(.{});
+        try builder.hook(.{ .name = "jig.prompt", .ctx = self, .before_request = addPrompt, .detail = hostDetail });
         return self;
     }
 
@@ -402,8 +404,6 @@ pub const Host = struct {
         agents: []const []const u8 = &.{},
         /// Null: no sandbox.
         sandbox: ?sandbox.Spec = null,
-        /// Sections of the system prompt, in order.
-        prompt: []const []const u8 = &.{},
         providers: []const config.ProviderEntry = &.{},
         /// Where the credential of each provider comes from.
         auth: []const auth.Source = &.{},
@@ -439,7 +439,7 @@ pub const Host = struct {
             c.lua_setfield(state, -2, "skills");
             pushList(state, self.settings.agents);
             c.lua_setfield(state, -2, "agents");
-            pushList(state, self.settings.prompt);
+            c.lua_createtable(state, 0, 0);
             c.lua_setfield(state, -2, "prompt");
             pushProviders(state, self.settings.providers);
             c.lua_setfield(state, -2, "providers");
@@ -3124,17 +3124,15 @@ const HookRun = struct {
         const state = vm.state;
         const prompt = self.prompt.?;
         c.lua_createtable(state, 0, 1);
-        setString(state, "system", prompt.system);
+        pushSections(state, prompt.sections);
+        c.lua_setfield(state, -2, "prompt");
         self.function(state);
         c.lua_pushvalue(state, 1);
         c.lua_callk(state, 2, 0, 0, null);
-        if (c.lua_getfield(state, 1, "system") != c.LUA_TSTRING) {
-            lua.raise(state, "event.system must be a string", .{});
+        if (c.lua_getfield(state, 1, "prompt") != c.LUA_TTABLE) {
+            lua.raise(state, "event.prompt must be a table", .{});
         }
-        const system = lua.string(state, -1).?;
-        if (!std.mem.eql(u8, system, prompt.system)) {
-            prompt.system = std.fmt.allocPrint(self.arena, "{f}", .{std.unicode.fmtUtf8(system)}) catch outOfMemory(state);
-        }
+        prompt.sections = readSections(state, self.arena, c.lua_gettop(state), "event.prompt", 0, 0);
     }
 
     fn attach(vm: *lua.Vm, self: *HookRun) void {
@@ -3245,6 +3243,104 @@ const HookRun = struct {
         }
     }
 };
+
+/// Adds the sections of `jig.prompt` to each request.
+fn addPrompt(ctx: ?*anyopaque, arena: Allocator, prompt: *registry.Prompt) anyerror!void {
+    const host: *Host = @ptrCast(@alignCast(ctx.?));
+    host.enter(host.abort);
+    defer host.leave();
+    var read: PromptRead = .{ .arena = arena, .prompt = prompt };
+    host.vm.protect(PromptRead, PromptRead.body, &read) catch return host.fail();
+    c.lua_settop(host.vm.state, 0);
+}
+
+const PromptRead = struct {
+    arena: Allocator,
+    prompt: *registry.Prompt,
+
+    fn body(vm: *lua.Vm, self: *PromptRead) void {
+        const state = vm.state;
+        _ = c.lua_getglobal(state, "jig");
+        if (c.lua_getfield(state, -1, "prompt") != c.LUA_TTABLE) return;
+        const added = readSections(state, self.arena, c.lua_gettop(state), "jig.prompt", 0, 0);
+        for (added) |section| {
+            if (std.mem.eql(u8, section.name, "jig")) lua.raise(state, "jig.prompt cannot hold a section named jig", .{});
+        }
+        self.prompt.sections = std.mem.concat(self.arena, system_prompt.Section, &.{ self.prompt.sections, added }) catch outOfMemory(state);
+    }
+};
+
+fn hostDetail(ctx: ?*anyopaque) []const u8 {
+    const host: *const Host = @ptrCast(@alignCast(ctx.?));
+    return host.failure;
+}
+
+/// Pushes `sections` as a table of sections by name. A section is a table
+/// whose list holds its lines.
+fn pushSections(state: State, sections: []const system_prompt.Section) void {
+    c.luaL_checkstack(state, 4, "the prompt is nested too deep");
+    c.lua_createtable(state, 0, @intCast(@min(sections.len, std.math.maxInt(c_int))));
+    for (sections) |section| {
+        lua.pushString(state, section.name);
+        pushSections(state, section.sections);
+        for (section.lines, 1..) |line, position| {
+            lua.pushString(state, line);
+            c.lua_rawseti(state, -2, @intCast(position));
+        }
+        c.lua_rawset(state, -3);
+    }
+}
+
+/// The most sections inside each other.
+const max_depth = 16;
+
+/// The sections by name of the table at `index`, whose list holds `lines`
+/// lines. `who` names the table in an error.
+fn readSections(state: State, arena: Allocator, index: c_int, who: []const u8, depth: usize, lines: usize) []const system_prompt.Section {
+    if (depth == max_depth) lua.raise(state, "{s} is nested too deep", .{who});
+    var out: std.ArrayList(system_prompt.Section) = .empty;
+    c.lua_pushnil(state);
+    while (c.lua_next(state, index) != 0) : (c.lua_settop(state, -2)) {
+        if (c.lua_type(state, -2) != c.LUA_TSTRING) {
+            var is_number: c_int = 0;
+            const line = c.lua_tointegerx(state, -2, &is_number);
+            if (is_number != 0 and line >= 1 and line <= lines) continue;
+            if (depth == 0) lua.raise(state, "{s} holds only sections by name", .{who});
+            lua.raise(state, "{s}: a key must be a name or the number of a line", .{who});
+        }
+        const name = utf8Text(state, arena, lua.string(state, -2).?);
+        const inner = std.fmt.allocPrint(arena, "{s}.{s}", .{ who, name }) catch outOfMemory(state);
+        out.append(arena, readSection(state, arena, c.lua_gettop(state), name, inner, depth + 1)) catch outOfMemory(state);
+    }
+    return out.items;
+}
+
+/// The section `name` that the string or the table at `index` gives.
+fn readSection(state: State, arena: Allocator, index: c_int, name: []const u8, who: []const u8, depth: usize) system_prompt.Section {
+    switch (c.lua_type(state, index)) {
+        c.LUA_TSTRING => {
+            const line = utf8Text(state, arena, lua.string(state, index).?);
+            return .{ .name = name, .lines = arena.dupe([]const u8, &.{line}) catch outOfMemory(state) };
+        },
+        c.LUA_TTABLE => {},
+        else => lua.raise(state, "{s} must be a string or a table", .{who}),
+    }
+    const lines = arena.alloc([]const u8, c.lua_rawlen(state, index)) catch outOfMemory(state);
+    for (lines, 1..) |*line, position| {
+        if (c.lua_rawgeti(state, index, @intCast(position)) != c.LUA_TSTRING) {
+            lua.raise(state, "{s}[{d}] must be a string", .{ who, position });
+        }
+        line.* = utf8Text(state, arena, lua.string(state, -1).?);
+        c.lua_settop(state, -2);
+    }
+    return .{ .name = name, .lines = lines, .sections = readSections(state, arena, index, who, depth, lines.len) };
+}
+
+/// `text` in `arena`, with each byte that is not UTF-8 as U+FFFD.
+fn utf8Text(state: State, arena: Allocator, text: []const u8) []const u8 {
+    if (std.unicode.utf8ValidateSlice(text)) return arena.dupe(u8, text) catch outOfMemory(state);
+    return std.fmt.allocPrint(arena, "{f}", .{std.unicode.fmtUtf8(text)}) catch outOfMemory(state);
+}
 
 fn beforeRequest(ctx: ?*anyopaque, arena: Allocator, prompt: *registry.Prompt) anyerror!void {
     var run: HookRun = .{ .hook = @ptrCast(@alignCast(ctx.?)), .arena = arena, .prompt = prompt, .about = prompt.run };
@@ -4202,9 +4298,9 @@ test "Lua hooks change a request, block a call, change a result and hear that a 
         \\ended = 0
         \\jig.on("before_request", function(_, event)
         \\  assert(event.messages == nil)
-        \\  event.system = event.system .. " Be kind."
+        \\  table.insert(event.prompt.jig, "Be kind.")
         \\end)
-        \\jig.on("before_request", function(_, event) event.system = event.system .. " Twice." end)
+        \\jig.on("before_request", function(_, event) table.insert(event.prompt.jig, "Twice.") end)
         \\jig.on("tool_call", function(_, event)
         \\  if event.name == "bash" and event.args.command:find("rm ") then return "no rm here" end
         \\end)
@@ -4220,8 +4316,7 @@ test "Lua hooks change a request, block a call, change a result and hear that a 
     const made = t.builder.registry();
     const arena = t.dir.arena();
 
-    const prompt = made.beforeRequest(arena, .{ .system = "system." }, null);
-    try testing.expectEqualStrings("system. Be kind. Twice.", prompt.system);
+    try testing.expectEqualStrings("<section name=\"jig\">\nYou help.\nBe kind.\nTwice.\n\n<section name=\"context\">\nNotes.\n</section>\n</section>", try renderRequest(made, arena, null));
 
     const blocked = t.call("bash", "{\"command\":\"rm -r x\",\"cwd\":\".\",\"timeout\":5}");
     try testing.expect(blocked.is_error);
@@ -4285,7 +4380,7 @@ test "a Lua hook that fails gives a notice with the place of the hook, and a fai
     defer notices.deinit();
     try t.loadClean(
         \\jig.on("tool_result", function(_, event) error("cannot change " .. event.text, 0) end)
-        \\jig.on("before_request", function(_, event) event.system = 1 end)
+        \\jig.on("before_request", function(_, event) event.prompt = 1 end)
         \\jig.tool { name = "say", execute = function() return "said sk-1" end }
     );
     const made = t.builder.registry();
@@ -4295,24 +4390,87 @@ test "a Lua hook that fails gives a notice with the place of the hook, and a fai
     const withheld = made.call(ctx, t.dir.arena(), "say", "{}");
     try testing.expect(withheld.is_error);
     try testing.expectEqualStrings("the result is withheld: the hook init.lua:1 failed in tool_result", withheld.text);
-    const prompt = made.beforeRequest(t.dir.arena(), .{ .system = "system" }, notices.sink());
-    try testing.expectEqualStrings("system", prompt.system);
+    _ = try renderRequest(made, t.dir.arena(), notices.sink());
 
     try testing.expectEqual(2, notices.lines.items.len);
     // The message of a hook that controls a call can hold its result, so the notice leaves it out.
     try testing.expectEqualStrings("the hook init.lua:1 failed in tool_result: Lua", notices.lines.items[0].text);
-    try testing.expectEqualStrings("the hook init.lua:2 failed in before_request: event.system must be a string", notices.lines.items[1].text);
+    try testing.expectEqualStrings("the hook init.lua:2 failed in before_request: event.prompt must be a table", notices.lines.items[1].text);
 }
 
-test "a before_request hook gives a system prompt that is not UTF-8 as text" {
+/// The system prompt that `made` gives a request whose only section is `jig`,
+/// with one line and a section `context`.
+fn renderRequest(made: registry.Registry, arena: Allocator, notices: ?tools.Notify) ![]const u8 {
+    const sections = [_]system_prompt.Section{.{ .name = "jig", .lines = &.{"You help."}, .sections = &.{.{ .name = "context", .lines = &.{"Notes."} }} }};
+    return system_prompt.render(arena, made.beforeRequest(arena, .{ .sections = &sections }, notices).sections);
+}
+
+test "before_request hooks change the sections of the prompt in event.prompt, and jig.prompt adds its sections to each request" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
     try t.loadClean(
-        \\jig.on("before_request", function(_, event) event.system = "y\xff" end)
+        \\jig.prompt.rules = { "Run the tests." }
+        \\jig.on("before_request", function(_, event)
+        \\  assert(event.prompt.jig[1] == "You help." and event.prompt.jig.context[1] == "Notes.")
+        \\  assert(event.prompt.rules[1] == "Run the tests.")
+        \\  event.prompt.memory = { "Remember.", global = { "- g" }, project = "- p\xff" }
+        \\  event.prompt.jig.context = nil
+        \\  table.insert(event.prompt.jig, "Be kind.")
+        \\end)
+        \\jig.on("before_request", function(_, event)
+        \\  assert(event.prompt.memory.project[1] == "- p\u{FFFD}")
+        \\  event.prompt.rules = nil
+        \\end)
     );
-    const prompt = t.builder.registry().beforeRequest(t.dir.arena(), .{ .system = "system" }, null);
-    try testing.expectEqualStrings("y\u{FFFD}", prompt.system);
+    const made = t.builder.registry();
+    try testing.expectEqualStrings(
+        \\<section name="jig">
+        \\You help.
+        \\Be kind.
+        \\</section>
+        \\
+        \\<section name="memory">
+        \\Remember.
+        \\
+        \\<section name="global">
+        \\- g
+        \\</section>
+        \\
+        \\<section name="project">
+        \\- p�
+        \\</section>
+        \\</section>
+    , try renderRequest(made, t.dir.arena(), null));
+
+    // jig.prompt is read again for each request.
+    try t.loadClean("jig.prompt = { later = 'Later.' }");
+    const later = try renderRequest(made, t.dir.arena(), null);
+    try testing.expect(std.mem.indexOf(u8, later, "<section name=\"later\">\nLater.\n</section>") != null);
+}
+
+test "a section that is not a string or a table of lines and sections by name fails its hook, and changes nothing" {
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "jig.prompt.jig = 'mine'", "the hook jig.prompt failed in before_request: jig.prompt cannot hold a section named jig" },
+        .{ "jig.prompt = { 'loose' }", "the hook jig.prompt failed in before_request: jig.prompt holds only sections by name" },
+        .{ "jig.on('before_request', function(_, event) event.prompt.x = 5 end)", "the hook init.lua:1 failed in before_request: event.prompt.x must be a string or a table" },
+        .{ "jig.on('before_request', function(_, event) event.prompt.x = { 'a', true } end)", "the hook init.lua:1 failed in before_request: event.prompt.x[2] must be a string" },
+        .{ "jig.on('before_request', function(_, event) event.prompt.x = { [5] = 'a' } end)", "the hook init.lua:1 failed in before_request: event.prompt.x: a key must be a name or the number of a line" },
+        .{ "jig.on('before_request', function(_, event) local t = {} t.t = t event.prompt.x = t end)", "the hook init.lua:1 failed in before_request: event.prompt.x.t.t.t.t.t.t.t.t.t.t.t.t.t.t.t is nested too deep" },
+        .{ "jig.on('before_request', function(_, event) event.prompt = nil end)", "the hook init.lua:1 failed in before_request: event.prompt must be a table" },
+    };
+    for (cases) |case| {
+        var t: TestHost = undefined;
+        try t.init(.{});
+        defer t.deinit();
+        var notices: Notices = .{};
+        defer notices.deinit();
+        try t.loadClean(case[0]);
+        const text = try renderRequest(t.builder.registry(), t.dir.arena(), notices.sink());
+        try testing.expectEqualStrings("<section name=\"jig\">\nYou help.\n\n<section name=\"context\">\nNotes.\n</section>\n</section>", text);
+        try testing.expectEqual(1, notices.lines.items.len);
+        try testing.expectEqualStrings(case[1], notices.lines.items[0].text);
+    }
 }
 
 test "a Lua tool_call hook that fails keeps the call from running" {
@@ -4717,14 +4875,12 @@ test "the settings on jig start with the defaults that the core gives, and the c
     };
     try t.host.setSettings(defaults);
     try t.loadClean(
-        \\assert(jig.context[1] == "AGENTS.md" and #jig.skills == 2 and jig.sandbox == nil and #jig.prompt == 0)
+        \\assert(jig.context[1] == "AGENTS.md" and #jig.skills == 2 and jig.sandbox == nil and next(jig.prompt) == nil)
         \\assert(jig.model == "small" and jig.thinking == "medium")
         \\table.insert(jig.context, "AGENTS.user.md")
         \\jig.skills = { "~/team/skills", jig.skills[1] }
         \\jig.sandbox = { write = { allow = { "." } }, network = "none", env = { allow = { "EDITOR" } } }
         \\jig.thinking = "high"
-        \\table.insert(jig.prompt, "# Project\n\nKeep it small.")
-        \\table.insert(jig.prompt, "Answer in English.")
     );
     const read = try t.host.readSettings(arena, defaults);
     try testing.expectEqual(2, read.context.len);
@@ -4738,9 +4894,6 @@ test "the settings on jig start with the defaults that the core gives, and the c
     try testing.expectEqualStrings("EDITOR", spec.env.allow[0]);
     try testing.expectEqualStrings("small", read.model);
     try testing.expectEqual(models.Level.high, read.thinking);
-    try testing.expectEqual(2, read.prompt.len);
-    try testing.expectEqualStrings("# Project\n\nKeep it small.", read.prompt[0]);
-    try testing.expectEqualStrings("Answer in English.", read.prompt[1]);
     try testing.expectEqual(0, t.host.notices.items.len);
 }
 
@@ -4979,12 +5132,10 @@ test "a setting that the core cannot read gives a notice and its default, and a 
         \\jig.context = "AGENTS.md"
         \\jig.skills = { "/a", 5 }
         \\jig.sandbox = { writes = {} }
-        \\jig.prompt = { "fine", {} }
     );
     const read = try t.host.readSettings(arena, defaults);
     try testing.expectEqualStrings("AGENTS.md", read.context[0]);
     try testing.expectEqualStrings("/s", read.skills[0]);
-    try testing.expectEqual(0, read.prompt.len);
     // On, with no rule of the user: the safe side of a mistake.
     const spec = read.sandbox.?;
     try testing.expectEqual(0, spec.write.allow.len);
@@ -4994,14 +5145,12 @@ test "a setting that the core cannot read gives a notice and its default, and a 
     errdefer std.debug.print("{s}\n", .{all});
     try testing.expect(std.mem.indexOf(u8, all, "jig.context must be a list of strings") != null);
     try testing.expect(std.mem.indexOf(u8, all, "jig.skills must be a list of strings") != null);
-    try testing.expect(std.mem.indexOf(u8, all, "jig.prompt must be a list of strings") != null);
     try testing.expect(std.mem.indexOf(u8, all, "jig.sandbox: unknown field writes; the sandbox has no rules") != null);
 
     // A list that is nil is empty.
-    try t.loadClean("jig.context = nil; jig.prompt = nil");
+    try t.loadClean("jig.context = nil");
     const cleared = try t.host.readSettings(arena, defaults);
     try testing.expectEqual(0, cleared.context.len);
-    try testing.expectEqual(0, cleared.prompt.len);
 }
 
 test "jig.paths holds the places of jig, for rules that keep the agent out of them" {
@@ -5134,7 +5283,7 @@ test "the examples load, and their tools and hooks do what they show" {
     try testing.expect(std.mem.indexOf(u8, leaked.text, "[redacted]") != null);
 
     // A hook that tells the user how long a prompt took.
-    _ = made.beforeRequest(arena, .{ .system = "system." }, null);
+    _ = made.beforeRequest(arena, .{ .sections = &.{} }, null);
     made.runEnd(t.host.sink);
     try testing.expect(std.mem.startsWith(u8, t.lastNotice(), "the prompt took "));
     // A footer with the cache hit rate between the usage and the model.
@@ -5452,7 +5601,7 @@ test "every callback gets a context first that tells the time, the working direc
     // A run has its own model, such as the model of a subagent.
     t.dir.metadata = .{ .session = "s1", .model = "local/small" };
     try testing.expectEqualStrings("ok", t.call("clock", "{}").text);
-    _ = t.made.beforeRequest(t.dir.arena(), .{ .system = "", .run = .{ .model = "local/small" } }, null);
+    _ = t.made.beforeRequest(t.dir.arena(), .{ .sections = &.{}, .run = .{ .model = "local/small" } }, null);
     t.made.runEnd(null);
     try t.host.vm.run(
         \\for _, name in ipairs({ "before_request", "tool_call", "tool_result", "execute" }) do
@@ -6161,7 +6310,7 @@ test "the type definitions have an entry for every function of jig" {
         try testing.expect(std.mem.indexOf(u8, types, "\njig." ++ name ++ " = ") != null);
     }
 
-    // And the table has nothing else: the functions, `json`, `ui`, `fs`, `process`, `crypto`, `paths`, `tools` and the settings. `sandbox` is nil,
+    // And the table has nothing else: the functions, `json`, `ui`, `fs`, `process`, `crypto`, `paths`, `tools`, `prompt` and the settings. `sandbox` is nil,
     // and the metatable serves `model` and `thinking`.
     var t: TestHost = undefined;
     try t.init(.{});
@@ -6189,7 +6338,7 @@ test "the type definitions have an entry for every function of jig" {
         \\for _ in pairs(jig.crypto) do count = count + 1 end
         \\assert(count == {d}, count)
     , .{
-        functions.len + 7 + comptime std.meta.fieldNames(Host.Settings).len - 3,
+        functions.len + 8 + comptime std.meta.fieldNames(Host.Settings).len - 3,
         json_functions.len + 1,
         ui_functions.len,
         library.fs_functions.len + 1,
@@ -6211,7 +6360,7 @@ test "in a run, a Lua tool is in the request, its result reaches the model, and 
         \\  jig.notify("adding")
         \\  return tostring(args.a + args.b)
         \\end }
-        \\jig.on("before_request", function(_, event) event.system = event.system .. " (lua)" end)
+        \\jig.on("before_request", function(_, event) table.insert(event.prompt.jig, "(lua)") end)
     );
     const made = t.builder.registry();
 
@@ -6226,7 +6375,7 @@ test "in a run, a Lua tool is in the request, its result reaches the model, and 
     const core = try Agent.init(testing.allocator, testing.io, .{
         .environ = .empty,
         .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
-        .system_prompt = "system",
+        .base_prompt = "system",
         .registry = &made,
         .models = (&model)[0..1],
         .model = 0,
@@ -6242,7 +6391,7 @@ test "in a run, a Lua tool is in the request, its result reaches the model, and 
     try log.waitFor(.agent_end, 1);
 
     const first = script.requests.items[0];
-    try testing.expectEqualStrings("system (lua)", first.system);
+    try testing.expect(std.mem.startsWith(u8, first.system, "<section name=\"jig\">\nsystem\n(lua)\n\n<section name=\"tools\">"));
     try testing.expectEqual(6, first.tools.len);
     try testing.expectEqualStrings("add", first.tools[5]);
     const second = script.requests.items[1];

@@ -500,7 +500,7 @@ pub const TestLink = struct {
         self.agent = try Agent.init(testing.allocator, io, .{
             .environ = .empty,
             .providers = &.{.{ .name = "fake", .provider = self.script.asProvider() }},
-            .system_prompt = "system",
+            .base_prompt = "system",
             .models = (&test_model)[0..1],
             .model = 0,
             .cwd = "/work",

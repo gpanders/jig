@@ -5,6 +5,7 @@ const trace = @import("trace.zig");
 const models = @import("models.zig");
 const tools = @import("tools.zig");
 const Registry = @import("registry.zig").Registry;
+const system_prompt = @import("prompt.zig");
 const Abort = @import("abort.zig").Abort;
 const Sandbox = @import("sandbox.zig").Sandbox;
 const Jobs = tools.Jobs;
@@ -46,7 +47,8 @@ pub const Agent = struct {
     sandbox: ?*const Sandbox,
     jobs: ?*Jobs,
     providers: []const NamedProvider,
-    system_prompt: []const u8,
+    base_prompt: []const u8,
+    prompt: ?*const system_prompt.Source,
     registry: *const Registry,
     notices: []const Notice,
     /// The owner changes it, `full_names` and `selection` together while it
@@ -296,7 +298,11 @@ pub const Agent = struct {
         /// A model can be selected only when its provider is here. The names
         /// must outlive the agent.
         providers: []const NamedProvider,
-        system_prompt: []const u8,
+        /// The lines of the section `jig` of the system prompt.
+        base_prompt: []const u8,
+        /// The other parts of the section `jig`, apart from the tools. Null
+        /// leaves them out. Must outlive the agent.
+        prompt: ?*const system_prompt.Source = null,
         /// The tools and the hooks. Must outlive the agent.
         registry: *const Registry = &Registry.builtin,
         /// The models a UI can select. Must outlive the agent.
@@ -443,7 +449,8 @@ pub const Agent = struct {
             .jobs = options.jobs,
             .providers = providers,
             .notices = options.notices,
-            .system_prompt = options.system_prompt,
+            .base_prompt = options.base_prompt,
+            .prompt = options.prompt,
             .registry = options.registry,
             .models = options.models,
             .full_names = full_names,
@@ -466,7 +473,7 @@ pub const Agent = struct {
                 .agent = self,
                 .history = .fromOwnedSlice(options.history),
                 .journal = options.journal,
-                .system_prompt = options.system_prompt,
+                .base_prompt = options.base_prompt,
                 .known = .init(gpa, options.cwd),
             },
             .compaction = options.compaction,
@@ -1162,7 +1169,7 @@ pub const Agent = struct {
         var run: Run = .{
             .agent = self,
             .journal = if (recorded) &journal else null,
-            .system_prompt = definition.system,
+            .base_prompt = definition.base,
             .model = model,
             .parent = call_id,
             .quiet = hidden,
@@ -1240,7 +1247,8 @@ const Run = struct {
     journaled: ?struct { model: []const u8, wanted: models.Level } = null,
     /// The context of the last request, or a guess after a compaction.
     context_tokens: u64 = 0,
-    system_prompt: []const u8,
+    /// The lines of the section `jig` of each request.
+    base_prompt: []const u8,
     /// The model of a subagent. Null follows the selection of the agent.
     model: ?Agent.Chosen = null,
     /// The call that started this run. Null for the conversation with the user.
@@ -1362,6 +1370,20 @@ const Run = struct {
         return kept.items;
     }
 
+    /// The system prompt of a request of `run` that offers `offered`, after
+    /// the hooks changed its sections.
+    fn systemPrompt(self: *const Run, arena: std.mem.Allocator, run: tools.Context.Metadata, offered: []const tools.Definition) ![]const u8 {
+        const agent = self.agent;
+        const sections = if (agent.prompt) |source|
+            try source.sections(arena, self.base_prompt, self.parent == null)
+        else
+            try arena.dupe(system_prompt.Section, &.{.{ .name = "jig", .lines = try arena.dupe([]const u8, &.{self.base_prompt}) }});
+        const shown = agent.registry.beforeRequest(arena, .{ .sections = sections, .run = run }, agent.notifier());
+        const guides = try arena.alloc(system_prompt.Guide, offered.len);
+        for (guides, offered) |*guide, definition| guide.* = .{ .name = definition.name, .prompt = definition.prompt };
+        return system_prompt.render(arena, try system_prompt.withTools(arena, shown.sections, guides));
+    }
+
     /// Asks the model until it answers without a call, the user interrupts,
     /// or something fails.
     fn loop(self: *Run) !void {
@@ -1413,17 +1435,15 @@ const Run = struct {
             var prompt_arena = std.heap.ArenaAllocator.init(gpa);
             defer prompt_arena.deinit();
             const hooks = trace.begin("agent.before_request");
-            const shown = agent.registry.beforeRequest(prompt_arena.allocator(), .{
-                .system = self.system_prompt,
-                .run = agent.metadata(model, now.name, selection.level),
-            }, agent.notifier());
+            const offered = try self.definitions(prompt_arena.allocator());
+            const system = try self.systemPrompt(prompt_arena.allocator(), agent.metadata(model, now.name, selection.level), offered);
             hooks.end();
             const reply_span = trace.begin("agent.reply");
             const reply = agent.providerOf(model).?.stream(
                 .{
-                    .system = shown.system,
+                    .system = system,
                     .messages = self.history.items,
-                    .tools = try self.definitions(prompt_arena.allocator()),
+                    .tools = offered,
                     .model = model,
                     .level = selection.level,
                 },
@@ -1716,10 +1736,8 @@ const Run = struct {
         const messages = try arena.alloc(Message, at + 1);
         @memcpy(messages[0..at], self.history.items[0..at]);
         messages[at] = .{ .user = try compaction.request(arena, agent.compaction, extra) };
-        const shown = agent.registry.beforeRequest(arena, .{
-            .system = self.system_prompt,
-            .run = agent.metadata(writer.entry, writer.name, writer.level),
-        }, agent.notifier());
+        const offered = try self.definitions(arena);
+        const system = try self.systemPrompt(arena, agent.metadata(writer.entry, writer.name, writer.level), offered);
 
         const shows = self.parent == null;
         if (shows) agent.events.putOneUncancelable(agent.io, .{ .compacting = true }) catch unreachable;
@@ -1728,7 +1746,7 @@ const Run = struct {
         defer summary.deinit();
         var diagnostics: provider.Diagnostics = .{};
         const reply = agent.providerOf(writer.entry).?.stream(
-            .{ .system = shown.system, .messages = messages, .tools = try self.definitions(arena), .model = writer.entry, .level = writer.level },
+            .{ .system = system, .messages = messages, .tools = offered, .model = writer.entry, .level = writer.level },
             summary.sink(),
             &agent.abort,
             &diagnostics,
@@ -3203,7 +3221,7 @@ fn testOptions(providers: []const Agent.NamedProvider) Agent.Options {
     return .{
         .environ = .empty,
         .providers = providers,
-        .system_prompt = "system",
+        .base_prompt = "system",
         .models = (&test_model)[0..1],
         .model = 0,
         .cwd = "/work",
@@ -4566,7 +4584,8 @@ test "the first request holds the system prompt, the prompt and every tool" {
     try harness.run("ping");
 
     const request = harness.request(0);
-    try testing.expectEqualStrings("system", request.system);
+    // The base, then the guidelines of the tools of the request.
+    try testing.expect(std.mem.startsWith(u8, request.system, "<section name=\"jig\">\nsystem\n\n<section name=\"tools\">\n<section name=\"bash\">\n- Use bash"));
     try expectMessages(&.{.{ .user = "ping" }}, request.messages);
     try testing.expectEqual(tools.definitions.len, request.tools.len);
     for (tools.definitions, request.tools) |definition, name| try testing.expectEqualStrings(definition.name, name);
@@ -4763,7 +4782,7 @@ test "a run compacts before a request when the last request was above the limit,
     try harness.run("second");
 
     const asked = harness.request(1);
-    try testing.expectEqualStrings("system", asked.system);
+    try testing.expect(std.mem.startsWith(u8, asked.system, "<section name=\"jig\">\nsystem\n"));
     try expectMessages(&.{ .{ .user = "first" }, .{ .assistant = .{ .text = "answer", .tool_calls = &.{} } }, .{ .user = asked.messages[2].user } }, asked.messages);
     try testing.expect(std.mem.startsWith(u8, asked.messages[2].user, compaction.default_prompt));
     try expectMessages(&.{ .{ .summary = "the summary" }, .{ .user = "second" } }, harness.request(2).messages);
@@ -5143,7 +5162,8 @@ const RunHook = struct {
     }
 
     fn before(_: ?*anyopaque, arena: std.mem.Allocator, prompt: *@import("registry.zig").Prompt) anyerror!void {
-        prompt.system = try std.fmt.allocPrint(arena, "{s} changed", .{prompt.system});
+        const changed: system_prompt.Section = .{ .name = "changed", .lines = &.{"Changed."} };
+        prompt.sections = try std.mem.concat(arena, system_prompt.Section, &.{ prompt.sections, &.{changed} });
     }
 
     fn check(_: ?*anyopaque, _: std.mem.Allocator, call: @import("registry.zig").Call) anyerror!?[]const u8 {
@@ -5178,9 +5198,9 @@ test "in a run, a hook changes each request and not the system prompt of the ses
 
     try harness.run("go");
 
-    const changed = try std.fmt.allocPrint(arena, "{s} changed", .{options.system_prompt});
-    try testing.expectEqualStrings(changed, harness.request(0).system);
-    try testing.expectEqualStrings(changed, harness.request(1).system);
+    const changed = "<section name=\"changed\">\nChanged.\n</section>";
+    try testing.expect(std.mem.endsWith(u8, harness.request(0).system, changed));
+    try testing.expectEqual(1, std.mem.count(u8, harness.request(1).system, changed));
 
     const events = harness.log.events.items;
     try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .tool_call, .tool_start, .tool_result, .text_delta, .notice, .agent_end }, try harness.log.tags(arena));
@@ -5316,7 +5336,7 @@ fn subagentRegistry(arena: std.mem.Allocator, kinds: *subagents.Agents) !Registr
     try builder.register(.{ .name = "reach", .description = "Reaches.", .parameters_json = "{\"type\":\"object\"}", .execute = reachTool });
     try builder.register(kinds.tool());
     var general = subagents.general;
-    general.system = "sub system";
+    general.base = "sub system";
     kinds.definitions = try arena.dupe(subagents.Definition, &.{general});
     return builder.registry();
 }
@@ -5342,7 +5362,7 @@ test "a subagent runs with a fresh context, its own prompt and no agent tool, ev
     try harness.run("go");
 
     const sub = harness.request(1);
-    try testing.expectEqualStrings("sub system", sub.system);
+    try testing.expect(std.mem.startsWith(u8, sub.system, "<section name=\"jig\">\nsub system\n"));
     try expectMessages(&.{.{ .user = "find x" }}, sub.messages);
     for (sub.tools) |name| try testing.expect(!std.mem.eql(u8, name, "agent"));
     try expectMessages(&.{

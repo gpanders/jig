@@ -199,7 +199,7 @@ fn unquote(value: []const u8) []const u8 {
 pub fn section(arena: Allocator, skills: []const Skill) Allocator.Error![]const u8 {
     if (skills.len == 0) return "";
     var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(arena, "# Skills\n\nA skill tells how to do one kind of task. When a task matches the description of a skill, read its file first and follow it.\n");
+    try out.appendSlice(arena, "A skill tells how to do one kind of task. When a task matches the description of a skill, read its file first and follow it.\n");
     for (skills) |skill| {
         var words = std.mem.tokenizeAny(u8, skill.description, " \n\t");
         try out.print(arena, "\n- {s} ({s}):", .{ skill.name, skill.path });

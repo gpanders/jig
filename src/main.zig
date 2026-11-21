@@ -529,7 +529,6 @@ pub fn main(init: std.process.Init) !void {
     const docs_dir = try docs.dir(io, arena, exe);
     // The settings on `jig` before `init.lua` changes them, and all there is without one.
     const defaults: extension.Host.Settings = .{
-        .prompt = if (docs_dir) |path| try arena.dupe([]const u8, &.{try docs.section(arena, path)}) else &.{},
         .context = &context.default_names,
         .skills = try skills.defaults(arena, init.environ_map, config_dir),
         .agents = try subagents.defaults(arena, init.environ_map, config_dir),
@@ -701,25 +700,24 @@ pub fn main(init: std.process.Init) !void {
         .output = if (spill) |found| found.path else null,
     }, &notices, &shim_set);
     defer if (limits) |found| if (found.watch) |watch| watch.stop();
-    const context_files = try context.find(io, arena, config_dir, cwd, settings.context);
-    const found_skills = try skills.find(io, arena, try skills.expand(arena, init.environ_map, cwd, settings.skills));
+    const skill_dirs = try skills.expand(arena, init.environ_map, cwd, settings.skills);
+    const found_skills = try skills.find(io, arena, skill_dirs);
     for (found_skills.notices) |text| try notices.append(arena, .{ .kind = .err, .text = text });
 
     const found_agents = try subagents.find(io, arena, try skills.expand(arena, init.environ_map, cwd, settings.agents));
     for (found_agents.notices) |text| try notices.append(arena, .{ .kind = .err, .text = text });
 
-    const parts: system_prompt.Parts = .{
-        .context = try context.section(arena, context_files),
-        .skills = try skills.section(arena, found_skills.skills),
-        .tools = registry.tools,
-        .sections = settings.prompt,
-        .sandbox = if (limits) |found| try found.policy.describe(arena) else "",
+    const prompt_source: system_prompt.Source = .{
+        .io = io,
         .cwd = cwd,
+        .config_dir = config_dir,
+        .context = settings.context,
+        .skills = skill_dirs,
+        .agents = try subagents.section(arena, found_agents.definitions),
+        .docs = if (docs_dir) |path| try docs.section(arena, path) else "",
+        .sandbox = if (limits) |found| try found.policy.describe(arena) else "",
     };
-    var with_agents = parts;
-    with_agents.sections = try std.mem.concat(arena, []const u8, &.{ settings.prompt, &.{try subagents.section(arena, found_agents.definitions)} });
-    const prompt = try system_prompt.build(arena, with_agents);
-    agent_kinds.definitions = try subagentPrompts(arena, parts, found_agents.definitions);
+    agent_kinds.definitions = try subagentPrompts(arena, found_agents.definitions);
     var replacer: Replacer = .{ .io = io, .arena = arena, .exe = exe, .args = args, .session_id = session_id };
 
     // Requests with the same id reach the instance that holds the prompt
@@ -766,7 +764,7 @@ pub fn main(init: std.process.Init) !void {
         .home = init.environ_map.get("HOME"),
         .sandbox = if (limits) |*found| found else null,
         .environ = if (limits) |*found| try commandEnviron(arena, init.environ_map, &found.policy, if (shim_set) |set| set.bin else null) else init.minimal.environ,
-        .system = prompt,
+        .prompt = &prompt_source,
         .session_id = session_id,
         // std has no portable process ID; use std once it does.
         .pid = @intCast(std.c.getpid()),
@@ -790,22 +788,15 @@ fn spillFor(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, id: []const u
     return .{ .dir = dir, .sub_path = sub_path, .path = path };
 }
 
-/// `definitions` with the system prompt of each: `parts` with the prompt of
-/// the agent as its base, and only the tools that the agent can use.
-fn subagentPrompts(arena: std.mem.Allocator, parts: system_prompt.Parts, definitions: []const subagents.Definition) ![]const subagents.Definition {
+/// `definitions` with the base of the system prompt of each: the prompt of
+/// the agent, or else the base of jig with that of a subagent.
+fn subagentPrompts(arena: std.mem.Allocator, definitions: []const subagents.Definition) ![]const subagents.Definition {
     const made = try arena.dupe(subagents.Definition, definitions);
     for (made) |*definition| {
-        var own = parts;
-        own.base = if (definition.prompt.len > 0)
+        definition.base = if (definition.prompt.len > 0)
             definition.prompt
         else
             try std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ system_prompt.base, subagents.general_prompt });
-        var usable: std.ArrayList(*const tools.Tool) = .empty;
-        for (parts.tools) |tool| {
-            if (subagents.mayUse(definition.tools, tool.name)) try usable.append(arena, tool);
-        }
-        own.tools = usable.items;
-        definition.system = try system_prompt.build(arena, own);
     }
     return made;
 }
@@ -1160,7 +1151,8 @@ const Core = struct {
     sandbox: ?*const sandbox.Sandbox = null,
     /// The environment of the commands.
     environ: std.process.Environ,
-    system: []const u8,
+    /// What the section `jig` of each request is made of.
+    prompt: *const system_prompt.Source,
     session_id: []const u8,
     pid: u32,
     journal: ?*sessions.Journal,
@@ -1190,7 +1182,8 @@ fn runCore(init: std.process.Init, options: Core) !void {
         .sandbox = options.sandbox,
         .jobs = &jobs,
         .providers = options.providers,
-        .system_prompt = options.system,
+        .base_prompt = system_prompt.base,
+        .prompt = options.prompt,
         .registry = options.registry,
         .models = options.models,
         .model = options.model,
@@ -1776,7 +1769,7 @@ test "the models of a catalog reach the agent while it runs, and their copy stan
     const core = try agent.Agent.init(testing.allocator, testing.io, .{
         .environ = .empty,
         .providers = &.{.{ .name = "mock", .provider = script.asProvider() }},
-        .system_prompt = "",
+        .base_prompt = "",
         .models = loaded.models,
         .model = 0,
         .cwd = "/work",
@@ -1841,7 +1834,7 @@ const CatalogTest = struct {
         self.core = try agent.Agent.init(testing.allocator, testing.io, .{
             .environ = .empty,
             .providers = &.{.{ .name = "mock", .provider = self.script.asProvider() }},
-            .system_prompt = "",
+            .base_prompt = "",
             .models = self.loaded.models,
             .model = models.indexOf(self.loaded.models, name).?,
             .cwd = "/work",
@@ -1976,7 +1969,7 @@ test "the tools prompt shows every tool call as done and then the answer" {
     const core = try agent.Agent.init(testing.allocator, testing.io, .{
         .environ = .empty,
         .providers = &.{.{ .name = config.fake_provider, .provider = fake.asProvider() }},
-        .system_prompt = "system",
+        .base_prompt = "system",
         .models = (&fake_model)[0..1],
         .model = 0,
         .cwd = dir.root,
@@ -2088,7 +2081,7 @@ test "a TUI that attaches to a core with an earlier session shows the same rows 
     var options: agent.Agent.Options = .{
         .environ = .empty,
         .providers = &.{.{ .name = config.fake_provider, .provider = fake.asProvider() }},
-        .system_prompt = "system",
+        .base_prompt = "system",
         .models = (&fake_model)[0..1],
         .model = 0,
         .cwd = dir.root,

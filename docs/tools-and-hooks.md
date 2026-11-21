@@ -20,7 +20,7 @@ jig.tool {
 | --- | --- | --- |
 | `name` | Yes | Tool name. Reusing an existing name replaces that tool. |
 | `description` | No | Description shown to the model. Default: `""`. |
-| `prompt` | No | List of Markdown lines added as bullets in the system prompt while the tool is registered. |
+| `prompt` | No | List of Markdown lines added as bullets in the system prompt of each request that offers the tool. |
 | `parameters` | No | JSON Schema object for tool arguments. Default: empty object schema. |
 | `actions` | No | List of `{ name, label }` tables exposed while the tool runs. |
 | `execute` | Yes | Function `execute(ctx, args)` that runs the tool. |
@@ -179,7 +179,7 @@ Every hook is `function(ctx, event)`. `ctx` tells where the hook runs (see [Call
 
 | Event | `event` | To change the outcome |
 | --- | --- | --- |
-| `before_request` | `system` | Change `system`. |
+| `before_request` | `prompt` | Change `prompt`. |
 | `tool_call` | `name`, `args` | Return a reason or a dialog. |
 | `tool_result` | `call`, `text`, `is_error` | Change `text` or `is_error`. |
 | `run_end` | Empty | None. |
@@ -187,13 +187,25 @@ Every hook is `function(ctx, event)`. `ctx` tells where the hook runs (see [Call
 
 ### `before_request`
 
-Runs before every provider request, including main turns, subagents, and compaction. `event.system` is the system prompt. A change applies to that request only.
+Runs before every provider request, including main turns, subagents, and compaction. `event.prompt` holds the sections of the system prompt by name. A change applies to that request only.
+
+A section is a string, or a table whose list holds its lines and whose other keys are its sections by name. The system prompt has each section as a tag with its name. The tag holds the lines of the section, then its sections, sorted by name. `jig` comes first, then the other sections, sorted by name. A section without text is left out.
 
 ```lua
 jig.on("before_request", function(_, event)
-  event.system = event.system .. "\n\nToday is " .. os.date("%A") .. "."
+  event.prompt.today = { "Today is " .. os.date("%A") .. "." }
 end)
 ```
+
+gives:
+
+```
+<section name="today">
+Today is Monday.
+</section>
+```
+
+`event.prompt.jig` holds the sections of jig. Its lines are the base prompt. Its sections are `agents` (not for subagents), `context`, `directory`, `docs`, `sandbox`, and `skills`, each when it has text. Jig reads the context files and the skills again for each request. After the hooks, Jig adds `event.prompt.jig.tools`, with the guidelines of the tools of the request. `event.prompt` also holds the sections of [`jig.prompt`](configuration.md#context-files-and-system-prompt).
 
 ### `tool_call`
 

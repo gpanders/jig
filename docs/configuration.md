@@ -8,7 +8,7 @@ Jig loads `$XDG_CONFIG_HOME/jig/init.lua` (default: `~/.config/jig/init.lua`) on
 jig.model = "local-llm/qwen"
 jig.thinking = "high"
 table.insert(jig.context, "CLAUDE.md")
-table.insert(jig.prompt, "Run the tests before reporting a change as complete.")
+jig.prompt.tests = "Run the tests before reporting a change as complete."
 ```
 
 Structured settings (`jig.providers`, `jig.auth`, `jig.mcp`, `jig.compaction`, and `jig.sandbox`) reject unknown fields. If a top-level setting is invalid, Jig reports a notice and reverts that setting to its default. An invalid `jig.sandbox` instead activates a sandbox with no user rules. Assigning `nil` clears table and list settings (`jig.providers`, `jig.auth`, `jig.mcp`, `jig.context`, `jig.skills`, `jig.agents`, `jig.prompt`) to empty, and resets `jig.compaction` to its defaults.
@@ -237,13 +237,13 @@ jig.providers["local-llm"].models.qwen.compaction = {
 
 ## Context files and system prompt
 
-For each filename in `jig.context` (default: `{ "AGENTS.md" }`), Jig checks the configuration directory and every directory from `/` down to the working directory. Matching files are added to the system prompt. Files larger than 256 KiB are truncated.
+For each filename in `jig.context` (default: `{ "AGENTS.md" }`), Jig checks the configuration directory and every directory from `/` down to the working directory. Matching files are added to the system prompt. Jig reads them again for each request, so a change applies from the next request. Files larger than 256 KiB are truncated.
 
-`jig.prompt` is an ordered list of Markdown sections added to the system prompt. When installed documentation is present next to the `jig` binary, `jig.prompt` starts with one section pointing the model to that documentation. Append to `jig.prompt` to keep that section:
+`jig.prompt` holds sections of the system prompt by name, in the form of `event.prompt` of a [`before_request` hook](tools-and-hooks.md#before_request). Jig adds them to each request, so a change applies from the next request. A section named `jig` is an error, because `jig` holds the sections of Jig, such as one that points the model to the installed documentation.
 
 ```lua
 table.insert(jig.context, "CLAUDE.md")
-table.insert(jig.prompt, "Run `zig build test` before reporting a change as complete.")
+jig.prompt.tests = "Run `zig build test` before reporting a change as complete."
 ```
 
 ## Skills and subagents
