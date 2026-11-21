@@ -79,9 +79,20 @@ pub fn ensurePrivateParent(io: Io, parent: []const u8) !void {
 pub fn verifyPrivateDir(io: Io, path: []const u8) !void {
     var dir = try Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
     defer dir.close(io);
-    if (builtin.os.tag != .windows) {
-        var st: std.posix.Stat = undefined;
-        if (std.posix.errno(std.posix.system.fstat(dir.handle, &st)) != .SUCCESS) {
+    if (builtin.os.tag == .linux) {
+        var st: std.os.linux.Statx = undefined;
+        if (std.c.statx(dir.handle, "", std.os.linux.AT.EMPTY_PATH, .{ .UID = true, .MODE = true }, &st) != 0) {
+            return error.Unexpected;
+        }
+        if (st.uid != std.c.getuid()) {
+            return error.AccessDenied;
+        }
+        if ((st.mode & 0o077) != 0) {
+            try dir.setPermissions(io, .fromMode(0o700));
+        }
+    } else if (builtin.os.tag != .windows) {
+        var st: std.c.Stat = undefined;
+        if (std.c.fstat(dir.handle, &st) != 0) {
             return error.Unexpected;
         }
         if (st.uid != std.c.getuid()) {
@@ -473,9 +484,11 @@ fn runOrFail(io: Io, arena: Allocator, image: []const u8, args: []const []const 
     const name = std.fs.path.basename(image);
     const bin = std.fs.path.dirname(image).?;
     // A command inside a command that has its own sandbox runs in that sandbox.
-    if (sandbox_check(std.c.getpid(), null, 0) == 1) {
-        const path = try find(io, arena, env.get("PATH") orelse "", name, bin) orelse return error.CommandNotFound;
-        return exec(io, arena, path, args, env);
+    if (comptime builtin.os.tag.isDarwin()) {
+        if (sandbox_check(std.c.getpid(), null, 0) == 1) {
+            const path = try find(io, arena, env.get("PATH") orelse "", name, bin) orelse return error.CommandNotFound;
+            return exec(io, arena, path, args, env);
+        }
     }
 
     const socket = try std.fs.path.join(arena, &.{ std.fs.path.dirname(bin).?, socket_name });

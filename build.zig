@@ -85,7 +85,7 @@ pub fn build(b: *std.Build) void {
     b.step("run", "Run jig").dependOn(&run.step);
 
     const test_options = b.addOptions();
-    test_options.addOptionPath("jig_exe", jig);
+    test_options.addOptionPathUntracked("jig_exe", jig);
     test_module.addImport("test_options", test_options.createModule());
     const tests = b.addTest(.{ .root_module = test_module, .filters = test_filters });
     const test_step = b.step("test", "Run tests");
