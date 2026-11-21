@@ -39,6 +39,10 @@ pub fn init(arena: std.mem.Allocator, spill: tools.Context.Spill, call_id: []con
 /// the output.
 pub fn save(self: *OutputFile, io: std.Io, all: []const u8, new: []const u8, total: u64, now: bool) void {
     if (self.failure != null or self.spill.max_bytes == 0) return;
+    // Block cancellation so backgrounding a command neither fails the spill file
+    // nor consumes the cancel signal needed to stop the reader task.
+    const old_cancel = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(old_cancel);
     var bytes = new;
     if (self.file == null) {
         if (!now and total <= tools.max_output_bytes) return;
