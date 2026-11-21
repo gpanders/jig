@@ -1353,10 +1353,8 @@ fn outputOf(arena: std.mem.Allocator, data: Data) std.mem.Allocator.Error!tools.
         try spans.append(arena, .{ .text = text, .style = .{ .role = .muted } });
     }
     if (data.file) |path| {
-        const bytes = data.file_bytes orelse 0;
-        const total = data.file_total orelse (data.omitted orelse 0) + (data.output orelse @as([]const u8, "")).len;
-        const text = if (bytes < total)
-            try std.fmt.allocPrint(arena, "first {s}: {s}\n", .{ try tools.sizeText(arena, bytes), path })
+        const text = if (data.file_total != null)
+            try std.fmt.allocPrint(arena, "first {s}: {s}\n", .{ try tools.sizeText(arena, data.file_bytes orelse 0), path })
         else
             try std.fmt.allocPrint(arena, "all output: {s}\n", .{path});
         try spans.append(arena, .{ .text = text, .style = .{ .role = .muted } });

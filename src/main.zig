@@ -768,7 +768,6 @@ pub fn main(init: std.process.Init) !void {
         .environ = if (limits) |*found| try commandEnviron(arena, init.environ_map, &found.policy, if (shim_set) |set| set.bin else null) else init.minimal.environ,
         .system = prompt,
         .session_id = session_id,
-        .log_file = flags.log_file orelse "",
         // std has no portable process ID; use std once it does.
         .pid = @intCast(std.c.getpid()),
         .journal = if (flags.session != .none) &journal else null,
@@ -1163,7 +1162,6 @@ const Core = struct {
     environ: std.process.Environ,
     system: []const u8,
     session_id: []const u8,
-    log_file: []const u8,
     pid: u32,
     journal: ?*sessions.Journal,
     history: []@import("provider.zig").Message,
@@ -1200,7 +1198,6 @@ fn runCore(init: std.process.Init, options: Core) !void {
         .cwd = options.cwd,
         .home = options.home,
         .session_id = options.session_id,
-        .log_file = options.log_file,
         .pid = options.pid,
         .journal = options.journal,
         .session_dir = options.session_dir,

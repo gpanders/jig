@@ -179,9 +179,6 @@ pub const core = struct {
         /// The options of the UI as JSON, after the `ui_attach` hooks. Empty
         /// when the UI gave none.
         options: []const u8 = "",
-        /// The file that the core writes its problems to. Empty when they go
-        /// to the standard error that the core started with.
-        log: []const u8 = "",
         /// The process ID of the core. Zero when it is unknown.
         pid: u32 = 0,
 
@@ -200,7 +197,6 @@ pub const core = struct {
             gpa.free(self.model);
             gpa.free(self.cwd);
             gpa.free(self.options);
-            gpa.free(self.log);
             for (self.models) |choice| {
                 gpa.free(choice.name);
                 gpa.free(choice.levels);

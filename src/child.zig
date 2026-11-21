@@ -577,7 +577,7 @@ test "the built jig with --stdio is a core that answers a prompt and ends on sto
     var ending: Ending = .{};
     defer ending.deinit();
 
-    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "fake", "--log-file", "core.log" }, .{ .dir = tmp.dir }, &environ, null, messages.sink(), ending.sink());
+    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "fake" }, .{ .dir = tmp.dir }, &environ, null, messages.sink(), ending.sink());
     var stopped = false;
     defer if (!stopped) child.stop();
 
@@ -586,7 +586,6 @@ test "the built jig with --stdio is a core that answers a prompt and ends on sto
     try messages.waitFor(.response, 1);
     const attached = messages.events.items[0].response.outcome.result.attach;
     try testing.expectEqualStrings("fake/fake", attached.model);
-    try testing.expectEqualStrings("core.log", attached.log);
 
     try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
     try messages.waitFor(.agent_end, 1);
