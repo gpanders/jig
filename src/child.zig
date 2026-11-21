@@ -512,6 +512,23 @@ fn testEnviron(arena: Allocator, dir: Io.Dir) !std.process.Environ.Map {
     return environ;
 }
 
+/// A directory in `/tmp` for the runtime of a core. A socket path has at most
+/// 104 bytes on macOS, which a deep checkout leaves no room for.
+const ShortTemp = struct {
+    path: []const u8,
+
+    fn init(arena: Allocator, name: []const u8) !ShortTemp {
+        const path = try std.fmt.allocPrint(arena, "/tmp/jig-{s}-{d}", .{ name, std.c.getpid() });
+        Io.Dir.cwd().deleteTree(testing.io, path) catch {};
+        try Io.Dir.cwd().createDirPath(testing.io, path);
+        return .{ .path = path };
+    }
+
+    fn deinit(self: ShortTemp) void {
+        Io.Dir.cwd().deleteTree(testing.io, self.path) catch {};
+    }
+};
+
 fn builtJig() ![:0]const u8 {
     return helpers.builtJig(testing.allocator);
 }
@@ -1149,9 +1166,14 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     const exe = try temp.path("program");
     try Io.Dir.cwd().copyFile(built, dir, "program", io, .{});
     _ = try temp.write("jig/init.lua", "jig.sandbox = {}\n");
-    const environ = try testEnviron(arena, dir);
-    const sibling = try std.fmt.allocPrint(arena, "runtime/jig/{d}/live", .{std.c.getpid()});
-    _ = try temp.write(sibling, "another live core");
+    var environ = try testEnviron(arena, dir);
+    const short = try ShortTemp.init(arena, "restart");
+    defer short.deinit();
+    try environ.put("TMPDIR", short.path);
+    const live = try std.fmt.allocPrint(arena, "{s}/jig/{d}", .{ short.path, std.c.getpid() });
+    try Io.Dir.cwd().createDirPath(io, live);
+    const sibling = try std.fs.path.join(arena, &.{ live, "live" });
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = sibling, .data = "another live core" });
 
     var messages: Messages = .{ .skip = helpers.isState };
     defer messages.deinit();
@@ -1163,7 +1185,7 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
     try messages.waitFor(.response, 1);
 
-    const root = try std.fmt.allocPrint(arena, "runtime/jig/{d}", .{child.process.id.?});
+    const root = try std.fmt.allocPrint(arena, "{s}/jig/{d}", .{ short.path, child.process.id.? });
     const launcher = try std.fs.path.join(arena, &.{ root, sandbox.launcher_name });
     const socket = try std.fs.path.join(arena, &.{ root, "core.sock" });
     const marker = try std.fs.path.join(arena, &.{ root, "old-runtime" });
@@ -1172,7 +1194,7 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     try testing.expectError(error.FileNotFound, dir.access(io, socket, .{}));
 
     try dir.rename("program", dir, "old-program", io);
-    try expectSigned(arena, try temp.path(launcher));
+    try expectSigned(arena, launcher);
     try Io.Dir.cwd().copyFile(built, dir, "program", io, .{});
     try dir.writeFile(io, .{ .sub_path = marker, .data = "old runtime" });
     const old_launcher = try dir.openFile(io, launcher, .{});
@@ -1186,7 +1208,7 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     try messages.waitFor(.response, 3);
     try testing.expectError(error.FileNotFound, dir.access(io, marker, .{}));
     try testing.expect((try dir.statFile(io, launcher, .{})).inode != signed.inode);
-    try expectSigned(arena, try temp.path(launcher));
+    try expectSigned(arena, launcher);
 
     _ = try temp.write("jig/init.lua", "jig.sandbox = nil\n");
     try testing.expect(core.send(.{ .id = 3, .from = messages.sink(), .method = .restart }));
@@ -1246,11 +1268,9 @@ test "the built jig gives a command its own rules through a shim, denies one wit
         \\}}
     , .{work}) });
     var environ = try testEnviron(arena, tmp.dir);
-    // A socket path has at most 104 bytes on macOS, which a deep checkout leaves no room for.
-    const temp = try std.fmt.allocPrint(arena, "/tmp/jig-shim-{d}", .{std.c.getpid()});
-    try std.Io.Dir.cwd().createDirPath(io, temp);
-    defer std.Io.Dir.cwd().deleteTree(io, temp) catch {};
-    try environ.put("TMPDIR", temp);
+    const temp = try ShortTemp.init(arena, "shim");
+    defer temp.deinit();
+    try environ.put("TMPDIR", temp.path);
 
     var messages: Messages = .{ .skip = helpers.isState };
     defer messages.deinit();
@@ -1282,7 +1302,7 @@ test "the built jig gives a command its own rules through a shim, denies one wit
     // The socket of the core is next to the shims, and no sandboxed process reaches it.
     try testing.expect(std.mem.indexOf(u8, output, "nc=0") == null);
     try testing.expect(std.mem.indexOf(u8, output, "nc=1") != null);
-    const runtime = try std.fmt.allocPrint(arena, "{s}/jig/{d}", .{ temp, child.process.id.? });
+    const runtime = try std.fmt.allocPrint(arena, "{s}/jig/{d}", .{ temp.path, child.process.id.? });
     try expectSigned(arena, try std.fs.path.join(arena, &.{ runtime, sandbox.launcher_name }));
     try expectSigned(arena, try std.fs.path.join(arena, &.{ runtime, "bin/touch" }));
 }
