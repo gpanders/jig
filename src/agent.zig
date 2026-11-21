@@ -2829,6 +2829,16 @@ const Owner = struct {
         }
     }
 
+    /// Gives the runner its next input.
+    fn sendToRunner(self: *Owner, input: Agent.Input) void {
+        // The runner takes each input before it reports `done`, so the slot
+        // is free while no prompt runs. A put that waited would hang the owner.
+        std.debug.assert(!self.running);
+        // Only the owner closes the queue, when it stops.
+        const put = self.agent.prompts.putUncancelable(self.agent.io, &.{input}, 0) catch unreachable;
+        std.debug.assert(put == 1);
+    }
+
     /// Gives the runner `prompts` with the events that wait.
     fn startRun(self: *Owner, prompts: Agent.Prompts) void {
         const gpa = self.agent.gpa;
@@ -2844,8 +2854,7 @@ const Owner = struct {
             if (now.isNone() or !self.agent.models[now.model].pending) break :blk null;
             break :blk gpa.dupe(u8, self.agent.full_names[now.model]) catch null;
         };
-        // The queue is empty while no prompt runs, and only the owner closes it, when it stops.
-        self.agent.prompts.putOneUncancelable(self.agent.io, .{ .prompts = prompts, .events = events, .pending = pending }) catch unreachable;
+        self.sendToRunner(.{ .prompts = prompts, .events = events, .pending = pending });
         self.running = true;
         self.publish();
         self.showActivity();
@@ -2861,7 +2870,7 @@ const Owner = struct {
         const extra = agent.gpa.dupe(u8, args.instructions) catch return false;
         agent.abort.reset();
         self.send(.agent_start);
-        agent.prompts.putOneUncancelable(agent.io, .{ .compact = extra }) catch unreachable;
+        self.sendToRunner(.{ .compact = extra });
         self.running = true;
         self.publish();
         self.showActivity();
