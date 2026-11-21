@@ -1,6 +1,7 @@
 //! The standard library of jig for Lua: files, paths, commands and hashes.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const lua = @import("lua.zig");
 const extension = @import("extension.zig");
 const sandbox = @import("sandbox.zig");
@@ -14,7 +15,6 @@ const Host = extension.Host;
 /// The most bytes that a read gives.
 pub const max_read = 64 * 1024 * 1024;
 
-/// The functions of the `jig.fs` table.
 pub const fs_functions = .{
     .{ "read", fsRead },
     .{ "lines", fsLines },
@@ -29,25 +29,28 @@ pub const fs_functions = .{
     .{ "tempdir", fsTempdir },
 };
 
-/// The functions of the `jig.process` table.
 pub const process_functions = .{
     .{ "run", processRun },
 };
 
-/// The functions of the `jig.crypto` table.
 pub const crypto_functions = .{
     .{ "randomuuid", cryptoRandomUuid },
     .{ "randombytes", cryptoRandomBytes },
     .{ "sha256", cryptoSha256 },
 };
 
+pub const global_functions = .{
+    .{ "loadfile", luaLoadfile },
+    .{ "dofile", luaDofile },
+};
+
 /// The most bytes that `jig.crypto.randombytes` gives.
 const max_random = 1024 * 1024;
 
 /// Seconds that `jig.process.run` waits for a command when it is given no timeout.
-const default_timeout = 30;
+const default_timeout: f64 = 30;
+const max_timeout: f64 = 1e9;
 
-/// The functions of the `jig.fs.path` table.
 pub const path_functions = .{
     .{ "join", pathJoin },
     .{ "resolve", pathResolve },
@@ -85,7 +88,9 @@ const Permissions = std.Io.File.Permissions;
 /// `path` from the working directory of the session.
 fn fromCwd(state: State, path: []const u8) []const u8 {
     const host = Host.of(state);
-    if (std.fs.path.isAbsolute(path) or host.cwd.len == 0) return path;
+    if (path.len == 0 or std.fs.path.isAbsolute(path) or host.cwd.len == 0) {
+        return path;
+    }
     return std.fs.path.join(host.scratch.allocator(), &.{ host.cwd, path }) catch outOfMemory(state);
 }
 
@@ -125,8 +130,90 @@ fn flag(state: State, index: c_int, name: [:0]const u8) bool {
     return c.lua_toboolean(state, at) != 0;
 }
 
-fn permissionsOf(mode: anytype, default: Permissions) Permissions {
+fn permissionsOf(mode: u16, default: Permissions) Permissions {
     return if (@hasDecl(Permissions, "fromMode")) .fromMode(@intCast(mode)) else default;
+}
+
+fn checkMode(state: State, value_index: c_int, arg_index: c_int, default: Permissions) Permissions {
+    const mode = c.luaL_checkinteger(state, value_index);
+    if (mode < 0 or mode > 0o7777) {
+        _ = c.luaL_argerror(state, arg_index, "mode must be from 0 to 0o7777");
+        unreachable;
+    }
+    return permissionsOf(@intCast(mode), default);
+}
+
+fn luaLoadfile(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    const arena = host.scratch.allocator();
+    const path = checkString(state, 1);
+    if (path.len == 0) {
+        _ = c.luaL_argerror(state, 1, "loadfile requires a path");
+        unreachable;
+    }
+    if (c.lua_type(state, 2) > c.LUA_TNIL) {
+        const mode = checkString(state, 2);
+        if (!std.mem.eql(u8, mode, "t")) {
+            _ = c.luaL_argerror(state, 2, "binary chunks are not allowed");
+            unreachable;
+        }
+    }
+    const limit = host.read_limit;
+    const data = Dir.cwd().readFileAlloc(host.io, fromCwd(state, path), arena, .limited(limit)) catch |err| switch (err) {
+        error.OutOfMemory => outOfMemory(state),
+        error.StreamTooLong => {
+            const size = tools.sizeText(arena, limit) catch outOfMemory(state);
+            const reason = std.fmt.allocPrint(arena, "larger than {s}", .{size}) catch outOfMemory(state);
+            return failWith(state, path, reason);
+        },
+        else => return fail(state, path, err),
+    };
+    const chunk_name = std.fmt.allocPrintSentinel(arena, "@{s}", .{path}, 0) catch outOfMemory(state);
+    if (c.luaL_loadbufferx(state, data.ptr, data.len, chunk_name.ptr, "t") != c.LUA_OK) {
+        c.lua_pushnil(state);
+        c.lua_rotate(state, -2, 1);
+        return 2;
+    }
+    if (c.lua_gettop(state) >= 4) {
+        c.lua_pushvalue(state, 3);
+        if (c.lua_setupvalue(state, -2, 1) == null) {
+            c.lua_settop(state, -2);
+        }
+    }
+    return 1;
+}
+
+fn luaDofile(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    const arena = host.scratch.allocator();
+    const path = checkString(state, 1);
+    if (path.len == 0) {
+        _ = c.luaL_argerror(state, 1, "dofile requires a path");
+        unreachable;
+    }
+    const limit = host.read_limit;
+    const data = Dir.cwd().readFileAlloc(host.io, fromCwd(state, path), arena, .limited(limit)) catch |err| switch (err) {
+        error.OutOfMemory => outOfMemory(state),
+        error.StreamTooLong => {
+            const size = tools.sizeText(arena, limit) catch outOfMemory(state);
+            lua.raise(state, "{s}: larger than {s}", .{ path, size });
+        },
+        else => {
+            _ = fail(state, path, err);
+            _ = c.lua_error(state);
+            unreachable;
+        },
+    };
+    const chunk_name = std.fmt.allocPrintSentinel(arena, "@{s}", .{path}, 0) catch outOfMemory(state);
+    if (c.luaL_loadbufferx(state, data.ptr, data.len, chunk_name.ptr, "t") != c.LUA_OK) {
+        _ = c.lua_error(state);
+        unreachable;
+    }
+    const base = c.lua_gettop(state) - 1;
+    c.lua_callk(state, 0, c.LUA_MULTRET, 0, null);
+    return c.lua_gettop(state) - base;
 }
 
 fn typeName(kind: std.Io.File.Kind) []const u8 {
@@ -165,16 +252,35 @@ const LineFile = struct {
     file: ?std.Io.File,
     reader: std.Io.File.Reader,
     buffer: [4096]u8,
+    line: ?std.Io.Writer.Allocating,
+
+    fn close(self: *LineFile) void {
+        if (self.file) |file| {
+            file.close(self.io);
+            self.file = null;
+        }
+        if (self.line) |*line| {
+            line.deinit();
+            self.line = null;
+        }
+    }
 };
 
 fn fsLines(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
     const path = checkString(state, 1);
-    const file = Dir.cwd().openFile(host.io, fromCwd(state, path), .{}) catch |err| return fail(state, path, err);
+    const full = fromCwd(state, path);
+    const top = c.lua_gettop(state);
+    // Attach the metatable before opening so a Lua OOM never leaks the descriptor.
     const lines: *LineFile = @ptrCast(@alignCast(c.lua_newuserdatauv(state, @sizeOf(LineFile), 0)));
-    lines.* = .{ .io = host.io, .file = file, .reader = undefined, .buffer = undefined };
-    lines.reader = file.readerStreaming(host.io, &lines.buffer);
+    lines.* = .{
+        .io = host.io,
+        .file = null,
+        .reader = undefined,
+        .buffer = undefined,
+        .line = .init(host.gpa),
+    };
     if (c.luaL_newmetatable(state, lines_meta) != 0) {
         c.lua_pushcclosure(state, closeLines, 0);
         c.lua_setfield(state, -2, "__close");
@@ -182,6 +288,13 @@ fn fsLines(state_or_null: ?State) callconv(.c) c_int {
         c.lua_setfield(state, -2, "__gc");
     }
     _ = c.lua_setmetatable(state, -2);
+    const file = Dir.cwd().openFile(host.io, full, .{}) catch |err| {
+        lines.close();
+        c.lua_settop(state, top);
+        return fail(state, path, err);
+    };
+    lines.file = file;
+    lines.reader = file.readerStreaming(host.io, &lines.buffer);
     // The iterator, then the state and the control of the loop, then the file to close.
     c.lua_pushlightuserdata(state, host);
     c.lua_pushvalue(state, -2);
@@ -199,7 +312,8 @@ fn nextLine(state_or_null: ?State) callconv(.c) c_int {
     const lines: *LineFile = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(2)).?));
     const path = lua.string(state, c.lua_upvalueindex(3)) orelse "";
     if (lines.file == null) return 0;
-    var line: std.Io.Writer.Allocating = .init(host.scratch.allocator());
+    const line = &lines.line.?;
+    line.clearRetainingCapacity();
     const reader = &lines.reader.interface;
     const size = reader.streamDelimiterLimit(&line.writer, '\n', .limited(host.read_limit)) catch |err| switch (err) {
         error.WriteFailed => outOfMemory(state),
@@ -210,7 +324,10 @@ fn nextLine(state_or_null: ?State) callconv(.c) c_int {
         error.ReadFailed => lua.raise(state, "{s}: cannot read", .{path}),
     };
     _ = reader.takeByte() catch |err| switch (err) {
-        error.EndOfStream => if (size == 0) return 0,
+        error.EndOfStream => if (size == 0) {
+            lines.close();
+            return 0;
+        },
         error.ReadFailed => lua.raise(state, "{s}: cannot read", .{path}),
     };
     lua.pushString(state, line.written());
@@ -220,8 +337,7 @@ fn nextLine(state_or_null: ?State) callconv(.c) c_int {
 fn closeLines(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const lines: *LineFile = @ptrCast(@alignCast(c.luaL_checkudata(state, 1, lines_meta)));
-    if (lines.file) |file| file.close(lines.io);
-    lines.file = null;
+    lines.close();
     return 0;
 }
 
@@ -236,16 +352,20 @@ fn fsWrite(state_or_null: ?State) callconv(.c) c_int {
     const permissions: Permissions = if (c.lua_type(state, at) <= c.LUA_TNIL)
         .default_file
     else
-        permissionsOf(c.luaL_checkinteger(state, at), .default_file);
+        checkMode(state, at, 3, .default_file);
     c.lua_settop(state, at - 1);
     const file = Dir.cwd().createFile(io, fromCwd(state, path), .{
         .truncate = !append,
         .exclusive = exclusive,
         .permissions = permissions,
     }) catch |err| return fail(state, path, err);
-    defer file.close(io);
-    const offset = if (append) file.length(io) catch |err| return fail(state, path, err) else 0;
-    file.writePositionalAll(io, text, offset) catch |err| return fail(state, path, err);
+    const write_err: ?anyerror = write: {
+        const offset = if (append) file.length(io) catch |err| break :write err else 0;
+        file.writePositionalAll(io, text, offset) catch |err| break :write err;
+        break :write null;
+    };
+    file.close(io);
+    if (write_err) |err| return fail(state, path, err);
     c.lua_pushboolean(state, 1);
     return 1;
 }
@@ -290,12 +410,27 @@ fn fsList(state_or_null: ?State) callconv(.c) c_int {
     const arena = host.scratch.allocator();
     const path = checkString(state, 1);
     var dir = Dir.cwd().openDir(host.io, fromCwd(state, path), .{ .iterate = true }) catch |err| return fail(state, path, err);
-    defer dir.close(host.io);
     var entries: std.ArrayList(Entry) = .empty;
     var iterator = dir.iterate();
-    while (iterator.next(host.io) catch |err| return fail(state, path, err)) |entry| {
-        const name = arena.dupe(u8, entry.name) catch outOfMemory(state);
-        entries.append(arena, .{ .name = name, .kind = entry.kind }) catch outOfMemory(state);
+    var read_err: ?anyerror = null;
+    while (true) {
+        const next = iterator.next(host.io) catch |err| {
+            read_err = err;
+            break;
+        } orelse break;
+        const name = arena.dupe(u8, next.name) catch |err| {
+            read_err = err;
+            break;
+        };
+        entries.append(arena, .{ .name = name, .kind = next.kind }) catch |err| {
+            read_err = err;
+            break;
+        };
+    }
+    dir.close(host.io);
+    if (read_err) |err| {
+        if (err == error.OutOfMemory) outOfMemory(state);
+        return fail(state, path, err);
     }
     std.sort.heap(Entry, entries.items, {}, byName);
     c.lua_createtable(state, @intCast(entries.items.len), 0);
@@ -340,6 +475,7 @@ fn fsRemove(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const io = Host.of(state).io;
     const path = checkString(state, 1);
+    if (path.len == 0) return fail(state, path, error.FileNotFound);
     const full = fromCwd(state, path);
     if (flag(state, 2, "recursive")) {
         Dir.cwd().deleteTree(io, full) catch |err| return fail(state, path, err);
@@ -368,12 +504,18 @@ fn fsRename(state_or_null: ?State) callconv(.c) c_int {
 fn fsTempdir(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
+    const arena = host.scratch.allocator();
     const prefix = if (c.lua_type(state, 1) <= c.LUA_TNIL) "jig-" else checkString(state, 1);
+    if (std.mem.indexOfAny(u8, prefix, "/\\") != null or std.mem.indexOf(u8, prefix, "..") != null) {
+        _ = c.luaL_argerror(state, 1, "prefix must not contain path separators or ..");
+        unreachable;
+    }
     const base = tempOf(host);
     for (0..16) |_| {
         var bytes: [8]u8 = undefined;
         host.io.random(&bytes);
-        const path = std.fmt.allocPrint(host.scratch.allocator(), "{s}/{s}{x}", .{ base, prefix, bytes }) catch outOfMemory(state);
+        const leaf = std.fmt.allocPrint(arena, "{s}{x}", .{ prefix, bytes }) catch outOfMemory(state);
+        const path = std.fs.path.join(arena, &.{ base, leaf }) catch outOfMemory(state);
         Dir.cwd().createDir(host.io, path, permissionsOf(0o700, .default_dir)) catch |err| switch (err) {
             error.PathAlreadyExists => continue,
             else => return fail(state, path, err),
@@ -381,26 +523,31 @@ fn fsTempdir(state_or_null: ?State) callconv(.c) c_int {
         lua.pushString(state, path);
         return 1;
     }
-    return failWith(state, base, "no free name for a directory");
+    return failWith(state, base, "could not create a unique directory name");
 }
 
 /// The command of `run` as an argv, and the text that its errors start with.
 fn commandOf(state: State, arena: std.mem.Allocator) struct { []const []const u8, []const u8 } {
     if (c.lua_type(state, 1) == c.LUA_TSTRING) {
-        const script = checkString(state, 1);
-        const argv = arena.dupe([]const u8, &.{ "/bin/sh", "-c", script }) catch outOfMemory(state);
+        const script = arena.dupe(u8, checkString(state, 1)) catch outOfMemory(state);
+        const shell: []const []const u8 = if (builtin.os.tag == .windows)
+            &.{ "cmd.exe", "/c", script }
+        else
+            &.{ "/bin/sh", "-c", script };
+        const argv = arena.dupe([]const u8, shell) catch outOfMemory(state);
         return .{ argv, script };
     }
     c.luaL_checktype(state, 1, c.LUA_TTABLE);
     const count: usize = @intCast(c.lua_rawlen(state, 1));
-    if (count == 0) _ = c.luaL_argerror(state, 1, "the command has no program");
+    if (count == 0) _ = c.luaL_argerror(state, 1, "command table must not be empty");
     const argv = arena.alloc([]const u8, count) catch outOfMemory(state);
     for (argv, 1..) |*arg, index| {
         _ = c.lua_rawgeti(state, 1, @intCast(index));
-        arg.* = lua.string(state, -1) orelse {
-            _ = c.luaL_argerror(state, 1, "each part of the command must be a string");
+        if (c.lua_type(state, -1) != c.LUA_TSTRING) {
+            _ = c.luaL_argerror(state, 1, "command arguments must be strings");
             unreachable;
-        };
+        }
+        arg.* = arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state);
         c.lua_settop(state, -2);
     }
     return .{ argv, argv[0] };
@@ -419,14 +566,24 @@ fn environOf(state: State, index: c_int) ?*std.process.Environ.Map {
     map.* = if (host.environ) |given| given.clone(arena) catch outOfMemory(state) else .init(arena);
     c.lua_pushnil(state);
     while (c.lua_next(state, at) != 0) : (c.lua_settop(state, -2)) {
-        const name = lua.string(state, -2) orelse continue;
+        if (c.lua_type(state, -2) != c.LUA_TSTRING) continue;
+        const name = arena.dupe(u8, lua.string(state, -2).?) catch outOfMemory(state);
         if (c.lua_type(state, -1) == c.LUA_TBOOLEAN and c.lua_toboolean(state, -1) == 0) {
             _ = map.swapRemove(name);
-        } else if (lua.string(state, -1)) |value| {
+        } else if (c.lua_type(state, -1) == c.LUA_TSTRING) {
+            const value = arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state);
             map.put(name, value) catch outOfMemory(state);
         }
     }
     return map;
+}
+
+fn killGroup(pid: std.process.Child.Id) void {
+    if (builtin.os.tag == .windows) {
+        std.os.windows.TerminateProcess(pid, 1) catch {};
+    } else {
+        std.posix.kill(-pid, .KILL) catch {};
+    }
 }
 
 fn readAll(io: std.Io, gpa: std.mem.Allocator, file: std.Io.File, out: *std.ArrayList(u8), limit: usize) !void {
@@ -463,13 +620,23 @@ fn processRun(state_or_null: ?State) callconv(.c) c_int {
     const arena = host.scratch.allocator();
     const argv, const subject = commandOf(state, arena);
     const cwd_at = option(state, 2, "cwd");
-    const cwd = if (c.lua_type(state, cwd_at) <= c.LUA_TNIL) host.cwd else fromCwd(state, checkString(state, cwd_at));
+    const cwd = if (c.lua_type(state, cwd_at) <= c.LUA_TNIL)
+        host.cwd
+    else
+        arena.dupe(u8, fromCwd(state, checkString(state, cwd_at))) catch outOfMemory(state);
     c.lua_settop(state, cwd_at - 1);
     const input_at = option(state, 2, "input");
-    const input = if (c.lua_type(state, input_at) <= c.LUA_TNIL) null else checkString(state, input_at);
+    const input: []const u8 = if (c.lua_type(state, input_at) <= c.LUA_TNIL)
+        ""
+    else
+        arena.dupe(u8, checkString(state, input_at)) catch outOfMemory(state);
     const timeout_at = option(state, 2, "timeout");
     const seconds = if (c.lua_type(state, timeout_at) <= c.LUA_TNIL) default_timeout else c.luaL_checknumber(state, timeout_at);
     c.lua_settop(state, input_at - 1);
+    if (!std.math.isFinite(seconds) or seconds < 0 or seconds > max_timeout) {
+        _ = c.luaL_argerror(state, 2, "timeout must be a non-negative finite number");
+        unreachable;
+    }
     const environ = environOf(state, 2);
 
     var child = std.process.spawn(io, .{
@@ -479,101 +646,137 @@ fn processRun(state_or_null: ?State) callconv(.c) c_int {
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
-        .pgid = 0,
+        .pgid = if (builtin.os.tag == .windows) null else 0,
     }) catch |err| return fail(state, subject, err);
-    const pid = child.id.?;
-    const stdin = child.stdin.?;
-    const stdout = child.stdout.?;
-    const stderr = child.stderr.?;
-    child.stdin = null;
-    child.stdout = null;
-    child.stderr = null;
-    defer stdout.close(io);
-    defer stderr.close(io);
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(host.gpa);
-    var err_out: std.ArrayList(u8) = .empty;
-    defer err_out.deinit(host.gpa);
 
-    const Done = union(enum) {
-        input: void,
-        stdout: anyerror!void,
-        stderr: anyerror!void,
-        exited: std.process.Child.WaitError!std.process.Child.Term,
-        stop: Stop,
+    const RunResult = union(enum) {
+        ok: struct { term: std.process.Child.Term, stdout: []const u8, stderr: []const u8 },
+        stopped: Stop,
+        too_long,
+        oom,
+        err: anyerror,
     };
-    var done_buffer: [5]Done = undefined;
-    var select: std.Io.Select(Done) = .init(io, &done_buffer);
-    defer select.cancelDiscard();
-    const timeout: std.Io.Timeout = .{ .duration = .{
-        .raw = .fromNanoseconds(@intFromFloat(@max(seconds, 0) * std.time.ns_per_s)),
-        .clock = .awake,
-    } };
-    var exited: ?std.process.Child.WaitError!std.process.Child.Term = null;
-    var reads: u2 = 0;
-    var stopped: ?Stop = null;
-    var too_long = false;
-    const started = start: {
-        select.concurrent(.input, writeInput, .{ io, stdin, input orelse "" }) catch break :start false;
-        select.concurrent(.stdout, readAll, .{ io, host.gpa, stdout, &out, host.read_limit }) catch break :start false;
-        select.concurrent(.stderr, readAll, .{ io, host.gpa, stderr, &err_out, host.read_limit }) catch break :start false;
-        select.concurrent(.exited, std.process.Child.wait, .{ &child, io }) catch break :start false;
-        select.concurrent(.stop, waitForStop, .{ io, host.vm.abort, timeout }) catch break :start false;
-        break :start true;
-    };
-    if (!started) {
-        std.posix.kill(-pid, .KILL) catch {};
-        stopped = .aborted;
-    }
-    // A command that is stopped still ends, and its output closes with its group.
-    while (exited == null or reads < 2) {
-        const next = select.await() catch {
-            std.posix.kill(-pid, .KILL) catch {};
-            stopped = .aborted;
-            break;
+
+    // Release descriptors, select tasks, and gpa buffers before any Lua call that can longjmp.
+    const outcome: RunResult = run: {
+        const pid = child.id.?;
+        const stdin = child.stdin.?;
+        const stdout = child.stdout.?;
+        const stderr = child.stderr.?;
+        child.stdin = null;
+        child.stdout = null;
+        child.stderr = null;
+        defer stdout.close(io);
+        defer stderr.close(io);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(host.gpa);
+        var err_out: std.ArrayList(u8) = .empty;
+        defer err_out.deinit(host.gpa);
+
+        const Done = union(enum) {
+            input: void,
+            stdout: anyerror!void,
+            stderr: anyerror!void,
+            exited: std.process.Child.WaitError!std.process.Child.Term,
+            stop: Stop,
         };
-        switch (next) {
-            .input => {},
-            .stdout, .stderr => |result| {
-                reads += 1;
-                result catch |err| if (err == error.StreamTooLong) {
-                    too_long = true;
-                    std.posix.kill(-pid, .KILL) catch {};
-                };
-            },
-            .exited => |result| exited = result,
-            .stop => |why| {
-                stopped = why;
-                std.posix.kill(-pid, .KILL) catch {};
-            },
+        var done_buffer: [5]Done = undefined;
+        var select: std.Io.Select(Done) = .init(io, &done_buffer);
+        defer select.cancelDiscard();
+        const timeout: std.Io.Timeout = .{ .duration = .{
+            .raw = .fromNanoseconds(@intFromFloat(seconds * std.time.ns_per_s)),
+            .clock = .awake,
+        } };
+        var exited: ?std.process.Child.WaitError!std.process.Child.Term = null;
+        var reads: u2 = 0;
+        var stopped: ?Stop = null;
+        var too_long = false;
+        var read_err: ?anyerror = null;
+        var stdin_taken = false;
+        const started = start: {
+            select.concurrent(.input, writeInput, .{ io, stdin, input }) catch break :start false;
+            stdin_taken = true;
+            select.concurrent(.stdout, readAll, .{ io, host.gpa, stdout, &out, host.read_limit }) catch break :start false;
+            select.concurrent(.stderr, readAll, .{ io, host.gpa, stderr, &err_out, host.read_limit }) catch break :start false;
+            select.concurrent(.exited, std.process.Child.wait, .{ &child, io }) catch break :start false;
+            select.concurrent(.stop, waitForStop, .{ io, host.vm.abort, timeout }) catch break :start false;
+            break :start true;
+        };
+        if (!started) {
+            if (!stdin_taken) stdin.close(io);
+            killGroup(pid);
+            select.cancelDiscard();
+            if (child.id != null) _ = child.wait(io) catch {};
+            break :run .{ .stopped = .aborted };
         }
-    }
-    if (stopped) |why| return switch (why) {
-        .aborted => failWith(state, subject, "aborted"),
-        .timed_out => failWith(state, subject, std.fmt.allocPrint(arena, "timed out after {d} s", .{seconds}) catch outOfMemory(state)),
+        // A command that is stopped still ends, and its output closes with its group.
+        while (exited == null or reads < 2) {
+            const next = select.await() catch {
+                if (exited == null) killGroup(pid);
+                select.cancelDiscard();
+                if (child.id != null) _ = child.wait(io) catch {};
+                break :run .{ .stopped = .aborted };
+            };
+            switch (next) {
+                .input => {},
+                .stdout, .stderr => |result| {
+                    reads += 1;
+                    result catch |err| {
+                        if (err == error.StreamTooLong) {
+                            too_long = true;
+                        } else if (read_err == null) {
+                            read_err = err;
+                        }
+                        if (exited == null) killGroup(pid);
+                    };
+                },
+                .exited => |result| exited = result,
+                .stop => |why| {
+                    stopped = why;
+                    if (exited == null) killGroup(pid);
+                },
+            }
+        }
+        if (stopped) |why| break :run .{ .stopped = why };
+        if (too_long) break :run .too_long;
+        if (read_err) |err| break :run if (err == error.OutOfMemory) .oom else .{ .err = err };
+        const term = exited.? catch |err| break :run .{ .err = err };
+        const stdout_text = arena.dupe(u8, out.items) catch break :run .oom;
+        const stderr_text = arena.dupe(u8, err_out.items) catch break :run .oom;
+        break :run .{ .ok = .{ .term = term, .stdout = stdout_text, .stderr = stderr_text } };
     };
-    if (too_long) {
-        const limit = tools.sizeText(arena, host.read_limit) catch outOfMemory(state);
-        return failWith(state, subject, std.fmt.allocPrint(arena, "the output is larger than {s}", .{limit}) catch outOfMemory(state));
-    }
-    const term = exited.? catch |err| return fail(state, subject, err);
-    c.lua_createtable(state, 0, 4);
-    switch (term) {
-        .exited => |code| c.lua_pushinteger(state, code),
-        .signal => |signal| {
-            const number: c.lua_Integer = @intCast(@backingInt(signal));
-            c.lua_pushinteger(state, number);
-            c.lua_setfield(state, -2, "signal");
-            c.lua_pushinteger(state, 128 + number);
+
+    switch (outcome) {
+        .stopped => |why| return switch (why) {
+            .aborted => failWith(state, subject, "aborted"),
+            .timed_out => failWith(state, subject, std.fmt.allocPrint(arena, "timed out after {d} s", .{seconds}) catch outOfMemory(state)),
         },
-        else => c.lua_pushinteger(state, 1),
+        .too_long => {
+            const limit = tools.sizeText(arena, host.read_limit) catch outOfMemory(state);
+            return failWith(state, subject, std.fmt.allocPrint(arena, "the output is larger than {s}", .{limit}) catch outOfMemory(state));
+        },
+        .oom => outOfMemory(state),
+        .err => |err| return fail(state, subject, err),
+        .ok => |ok| {
+            c.lua_createtable(state, 0, 4);
+            switch (ok.term) {
+                .exited => |code| c.lua_pushinteger(state, code),
+                .signal => |signal| {
+                    const number: c.lua_Integer = @intCast(@backingInt(signal));
+                    c.lua_pushinteger(state, number);
+                    c.lua_setfield(state, -2, "signal");
+                    c.lua_pushinteger(state, 128 + number);
+                },
+                else => c.lua_pushinteger(state, 1),
+            }
+            c.lua_setfield(state, -2, "code");
+            lua.pushString(state, ok.stdout);
+            c.lua_setfield(state, -2, "stdout");
+            lua.pushString(state, ok.stderr);
+            c.lua_setfield(state, -2, "stderr");
+            return 1;
+        },
     }
-    c.lua_setfield(state, -2, "code");
-    lua.pushString(state, out.items);
-    c.lua_setfield(state, -2, "stdout");
-    lua.pushString(state, err_out.items);
-    c.lua_setfield(state, -2, "stderr");
-    return 1;
 }
 
 fn randomFill(state: State, buffer: []u8) void {
@@ -663,7 +866,10 @@ fn pathIsAbsolute(state_or_null: ?State) callconv(.c) c_int {
 fn pathExpand(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const path = checkString(state, 1);
-    const home = homeOf(Host.of(state)) orelse path;
+    const home = homeOf(Host.of(state)) orelse {
+        lua.pushString(state, path);
+        return 1;
+    };
     if (std.mem.eql(u8, path, "~")) {
         lua.pushString(state, home);
     } else if (std.mem.startsWith(u8, path, "~/")) {
@@ -695,12 +901,16 @@ fn pathTemp(state_or_null: ?State) callconv(.c) c_int {
 
 fn homeOf(host: *const Host) ?[]const u8 {
     const environ = host.environ orelse return null;
-    return environ.get("HOME");
+    const home = environ.get("HOME") orelse return null;
+    return if (home.len > 0) home else null;
 }
 
 /// The directory for temporary files, without a `/` at its end.
 fn tempOf(host: *const Host) []const u8 {
-    const dir = if (host.environ) |environ| environ.get("TMPDIR") orelse "/tmp" else "/tmp";
+    const dir = if (host.environ) |environ|
+        if (environ.get("TMPDIR")) |value| if (value.len > 0) value else "/tmp" else "/tmp"
+    else
+        "/tmp";
     const trimmed = std.mem.trimEnd(u8, dir, "/");
     return if (trimmed.len == 0) "/" else trimmed;
 }
@@ -741,13 +951,26 @@ test "path functions join, split and resolve paths, and relative paths start at 
         \\assert(path.match("src/**.zig", "src/a/main.zig"))
         \\assert(path.match("?.txt", "a.txt") and not path.match("?.txt", "ab.txt"))
     );
+    try environ.put("HOME", "");
+    try environ.put("TMPDIR", "");
+    try t.loadClean(
+        \\local path = jig.fs.path
+        \\assert(path.home() == nil)
+        \\assert(path.expand("~/notes") == "~/notes", path.expand("~/notes"))
+        \\assert(path.expand("~") == "~", path.expand("~"))
+        \\assert(path.temp() == "/tmp", path.temp())
+    );
 }
 
 test "file functions read, write, list and remove files, and give errors as values" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
+    var environ: std.process.Environ.Map = .init(testing.allocator);
+    defer environ.deinit();
+    try environ.put("TMPDIR", t.dir.root);
     t.host.cwd = t.dir.root;
+    t.host.environ = &environ;
     _ = try t.dir.write("a.txt", "");
     try t.dir.tmp.dir.symLink(testing.io, "a.txt", "link", .{});
     try t.loadClean(
@@ -758,8 +981,12 @@ test "file functions read, write, list and remove files, and give errors as valu
         \\local ok, err = fs.write("a.txt", "x", { exclusive = true })
         \\assert(ok == nil and err == "a.txt: path already exists", err)
         \\assert(fs.write("m.txt", "", { mode = tonumber("600", 8) }))
+        \\assert(not pcall(fs.write, "bad.txt", "", { mode = -1 }))
+        \\assert(not pcall(fs.write, "bad.txt", "", { mode = 0x10000 }))
         \\ok, err = fs.read("none.txt")
         \\assert(ok == nil and err == "none.txt: file not found", err)
+        \\ok, err = fs.remove("", { recursive = true })
+        \\assert(ok == nil and err ~= nil and fs.stat("a.txt") ~= nil)
         \\
         \\local info = fs.stat("a.txt")
         \\assert(info.type == "file" and info.size == 8 and info.mtime > 0)
@@ -785,14 +1012,45 @@ test "file functions read, write, list and remove files, and give errors as valu
         \\local temp = fs.tempdir("jig-test-")
         \\assert(fs.stat(temp).type == "directory" and path.basename(temp):match("^jig%-test%-"), temp)
         \\assert(fs.remove(temp))
+        \\assert(not pcall(fs.tempdir, "../escape-"))
+        \\assert(not pcall(fs.tempdir, "a/b"))
     );
-    const mode = (try t.dir.tmp.dir.statFile(testing.io, "m.txt", .{})).permissions.toMode();
-    try testing.expectEqual(0o600, mode & 0o777);
+    if (@hasDecl(std.Io.File.Permissions, "toMode")) {
+        const mode = (try t.dir.tmp.dir.statFile(testing.io, "m.txt", .{})).permissions.toMode();
+        try testing.expectEqual(0o600, mode & 0o777);
+    }
 
     t.host.read_limit = 4;
     try t.loadClean(
         \\local ok, err = jig.fs.read("a.txt")
         \\assert(ok == nil and err == "a.txt: larger than 4 bytes", err)
+    );
+}
+
+test "dofile and loadfile resolve relative to cwd and reject stdin, bytecode, and oversized files" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    t.host.cwd = t.dir.root;
+    _ = try t.dir.write("mod.lua", "return x or 42");
+    try t.loadClean(
+        \\assert(dofile("mod.lua") == 42)
+        \\local fn = assert(loadfile("mod.lua", "t", { x = 7 }))
+        \\assert(fn() == 7)
+        \\assert(not pcall(dofile))
+        \\assert(not pcall(dofile, ""))
+        \\assert(not pcall(loadfile))
+        \\assert(not pcall(loadfile, ""))
+        \\assert(not pcall(loadfile, "mod.lua", "b"))
+        \\assert(not pcall(loadfile, "mod.lua", "bt"))
+        \\assert(jig.fs.write("bin.luac", string.dump(function() return 1 end)))
+        \\local chunk, err = loadfile("bin.luac")
+        \\assert(chunk == nil and err:match("binary"), err)
+    );
+    t.host.read_limit = 4;
+    try t.loadClean(
+        \\local chunk, err = loadfile("mod.lua")
+        \\assert(chunk == nil and err == "mod.lua: larger than 4 bytes", err)
     );
 }
 
@@ -815,6 +1073,8 @@ test "lines gives the lines of a file and closes it when the loop ends" {
         \\for _ = 1, 1000 do
         \\  for _ in fs.lines("three.txt") do break end
         \\end
+        \\local it = fs.lines("open.txt")
+        \\assert(it() == "a" and it() == "b" and it() == nil and it() == nil)
         \\collectgarbage("restart")
         \\assert(fs.remove("three.txt"))
         \\local ok, err = fs.lines("none.txt")
@@ -846,21 +1106,47 @@ test "run runs a command with input, a directory and an environment, and kills i
         \\assert(run("cat", { input = "in" }).stdout == "in")
         \\assert(jig.fs.mkdir("sub"))
         \\assert(run("pwd", { cwd = "sub" }).stdout:match("/sub\n$"))
-        \\r = run('printf "$A-${HOME-unset}"', { env = { A = "1", HOME = false } })
+        \\r = run('printf "$A-${HOME-unset}"', { env = { "ignored", A = "1", HOME = false } })
         \\assert(r.stdout == "1-unset", r.stdout)
         \\r = run("kill -9 $$")
         \\assert(r.code == 137 and r.signal == 9)
         \\local ok, err = run({ "no-such-program-of-jig" })
         \\assert(ok == nil and err == "no-such-program-of-jig: file not found", err)
+        \\assert(not pcall(run, "true", { timeout = math.huge }))
+        \\assert(not pcall(run, "true", { timeout = -1 }))
+        \\assert(not pcall(run, "true", { timeout = 1e30 }))
     );
     const start = std.Io.Clock.awake.now(testing.io);
     try t.loadClean(
-        \\local ok, err = jig.process.run("sleep 30 & echo $! > pid; wait", { timeout = 1 })
-        \\assert(ok == nil and err:match(": timed out after 1 s$"), err)
-        \\local gone = "for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 $(cat pid) 2>/dev/null || exit 0; sleep 0.1; done; exit 1"
+        \\local ok, err = jig.process.run("sleep 30 & echo $! > pid; wait", { timeout = 0.1 })
+        \\assert(ok == nil and err:match(": timed out after 0%.1 s$"), err)
+        \\local gone = "for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 $(cat pid) 2>/dev/null || exit 0; sleep 0.05; done; exit 1"
         \\assert(jig.process.run(gone).code == 0)
     );
     try testing.expect(start.untilNow(testing.io, .awake).nanoseconds < 5 * std.time.ns_per_s);
+
+    t.host.read_limit = 64;
+    try t.loadClean(
+        \\local ok, err = jig.process.run("printf '%100s' x")
+        \\assert(ok == nil and err:match(": the output is larger than 64 bytes$"), err)
+    );
+    t.host.read_limit = max_read;
+
+    var abort: Abort = .{};
+    t.host.vm.abort = &abort;
+    defer t.host.vm.abort = null;
+    const Setter = struct {
+        fn run(target: *Abort) void {
+            testing.io.sleep(.fromMilliseconds(30), .awake) catch return;
+            target.set(testing.io);
+        }
+    };
+    var setter = try testing.io.concurrent(Setter.run, .{&abort});
+    defer setter.cancel(testing.io);
+    try t.host.vm.run(
+        \\local ok, err = jig.process.run("sleep 30", { timeout = 10 })
+        \\assert(ok == nil and err:match(": aborted$"), err)
+    , "=abort");
 }
 
 test "crypto hashes text and makes random ids and bytes" {

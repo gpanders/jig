@@ -460,46 +460,64 @@ pub fn matches(pattern: []const u8, path: []const u8) bool {
 /// Whether `pattern` matches all of `text`. `*` and `?` stay inside one path
 /// part, `**` goes across parts, and `/**/` also matches one `/`.
 pub fn glob(pattern: []const u8, text: []const u8) bool {
-    if (pattern.len == 0) {
-        return text.len == 0;
-    }
-    if (std.mem.startsWith(u8, pattern, "/**/")) {
-        if (text.len == 0 or text[0] != '/') {
-            return false;
+    const Wildcard = struct { p: usize, t: usize, slash: bool = false };
+    var pi: usize = 0;
+    var ti: usize = 0;
+    var double: ?Wildcard = null;
+    var single: ?Wildcard = null;
+
+    while (pi < pattern.len or ti < text.len) {
+        if (pi < pattern.len) {
+            if (std.mem.startsWith(u8, pattern[pi..], "/**/")) {
+                if (ti < text.len and text[ti] == '/') {
+                    pi += 4;
+                    ti += 1;
+                    double = .{ .p = pi, .t = ti, .slash = true };
+                    single = null;
+                    continue;
+                }
+            } else if (std.mem.startsWith(u8, pattern[pi..], "**")) {
+                pi += 2;
+                double = .{ .p = pi, .t = ti, .slash = false };
+                single = null;
+                continue;
+            } else if (pattern[pi] == '*') {
+                pi += 1;
+                single = .{ .p = pi, .t = ti };
+                continue;
+            } else if (ti < text.len and (if (pattern[pi] == '?') text[ti] != '/' else pattern[pi] == text[ti])) {
+                pi += 1;
+                ti += 1;
+                continue;
+            }
         }
-        if (glob(pattern[4..], text[1..])) {
-            return true;
+        if (single) |*s| {
+            if (s.t < text.len and text[s.t] != '/') {
+                s.t += 1;
+                pi = s.p;
+                ti = s.t;
+                continue;
+            }
+            single = null;
         }
-        for (text[1..], 1..) |byte, index| {
-            if (byte == '/' and glob(pattern[4..], text[index + 1 ..])) {
-                return true;
+        if (double) |*d| {
+            if (d.slash) {
+                if (std.mem.indexOfScalarPos(u8, text, d.t, '/')) |slash| {
+                    d.t = slash + 1;
+                    pi = d.p;
+                    ti = d.t;
+                    continue;
+                }
+            } else if (d.t < text.len) {
+                d.t += 1;
+                pi = d.p;
+                ti = d.t;
+                continue;
             }
         }
         return false;
     }
-    if (std.mem.startsWith(u8, pattern, "**")) {
-        for (0..text.len + 1) |skip| {
-            if (glob(pattern[2..], text[skip..])) {
-                return true;
-            }
-        }
-        return false;
-    }
-    switch (pattern[0]) {
-        '*' => {
-            for (0..text.len + 1) |skip| {
-                if (glob(pattern[1..], text[skip..])) {
-                    return true;
-                }
-                if (skip < text.len and text[skip] == '/') {
-                    break;
-                }
-            }
-            return false;
-        },
-        '?' => return text.len > 0 and text[0] != '/' and glob(pattern[1..], text[1..]),
-        else => |byte| return text.len > 0 and text[0] == byte and glob(pattern[1..], text[1..]),
-    }
+    return true;
 }
 
 fn profileRule(arena: Allocator, out: *std.ArrayList(u8), rule: Rule, operation: []const u8) Allocator.Error!void {
@@ -645,6 +663,16 @@ test "a glob keeps * and ? inside one path part and lets ** cross parts" {
         .{ "AWS_*", "MY_AWS_SECRET", false },
         .{ "", "", true },
         .{ "a", "", false },
+        .{ "/**/", "/", true },
+        .{ "/**/", "/a/b/", true },
+        .{ "/**/", "a", false },
+        .{ "/**/**/", "/", false },
+        .{ "/**/**/", "/a/", true },
+        .{ "a**b*c", "a/x/b/b1c", true },
+        .{ "a**b*c", "a/x/b/b1/c", false },
+        .{ "a*b**c", "abx/y/bc", true },
+        .{ "********x", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", false },
+        .{ "/**/**/**/**/**/x", "/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a", false },
     };
     for (cases) |case| {
         errdefer std.debug.print("{s} against {s}\n", .{ case[0], case[1] });

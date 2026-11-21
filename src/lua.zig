@@ -80,7 +80,8 @@ pub const Vm = struct {
 
     fn setUp(self: *Vm, _: *Vm) void {
         const state = self.state;
-        // Files and processes go through the tools of jig, which the sandbox limits and jig follows.
+        // Omit Lua's io library; extensions use jig.fs and jig.process for direct access,
+        // or ctx.tools for sandboxed access.
         c.luaL_openselectedlibs(state, ~@as(c_int, c.LUA_IOLIBK), 0);
         _ = c.luaL_newmetatable(state, array_key);
         c.lua_settop(state, 0);
@@ -90,6 +91,24 @@ pub const Vm = struct {
             \\package.searchers[4] = nil
             \\package.searchers[3] = nil
             \\os.execute, os.remove, os.rename, os.tmpname, os.exit = nil, nil, nil, nil, nil
+            \\do
+            \\  local raw_loadfile = loadfile
+            \\  local function check_mode(mode)
+            \\    if mode ~= nil and mode ~= "t" then error("binary chunks are not allowed", 3) end
+            \\    return "t"
+            \\  end
+            \\  function loadfile(path, mode, env)
+            \\    if type(path) ~= "string" or path == "" then error("loadfile requires a path", 2) end
+            \\    if env ~= nil then return raw_loadfile(path, check_mode(mode), env) end
+            \\    return raw_loadfile(path, check_mode(mode))
+            \\  end
+            \\  function dofile(path)
+            \\    if type(path) ~= "string" or path == "" then error("dofile requires a path", 2) end
+            \\    local chunk, err = raw_loadfile(path, "t")
+            \\    if not chunk then error(err, 2) end
+            \\    return chunk()
+            \\  end
+            \\end
         ;
         if (c.luaL_loadbufferx(state, limits, limits.len, "=jig", null) != c.LUA_OK) {
             _ = c.lua_error(state);
@@ -459,6 +478,10 @@ test "the standard libraries are there without io and processes, and C modules c
         \\assert(package.cpath == "")
         \\assert(#package.searchers == 2)
         \\assert(not pcall(require, "no_such_module"))
+        \\assert(not pcall(loadfile))
+        \\assert(not pcall(dofile))
+        \\assert(not pcall(loadfile, "chunk.lua", "b"))
+        \\assert(not pcall(loadfile, "chunk.lua", "bt"))
     , "=test");
 }
 

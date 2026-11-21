@@ -66,6 +66,7 @@ jig.tool {
   -- The short summary beside the call, and the whole text once the user opens
   -- the call.
   renderresult = function(_, result)
+    if not result.details then return nil, result.text end
     return string.format("%d open", result.details.open), result.text
   end,
 }

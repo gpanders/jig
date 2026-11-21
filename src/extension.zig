@@ -301,6 +301,11 @@ pub const Host = struct {
             c.lua_setfield(state, -2, entry[0]);
         }
         c.lua_setfield(state, -2, "crypto");
+        inline for (library.global_functions) |entry| {
+            c.lua_pushlightuserdata(state, self);
+            c.lua_pushcclosure(state, entry[1], 1);
+            c.lua_setglobal(state, entry[0]);
+        }
         _ = c.luaL_newmetatable(state, overlay_meta);
         c.lua_createtable(state, 0, 2);
         inline for (.{ .{ "update", overlayUpdate }, .{ "close", overlayClose } }) |entry| {
@@ -6279,6 +6284,8 @@ test "the type definitions have an entry for every function of jig" {
     }
     try testing.expect(std.mem.indexOf(u8, types, "\njig.fs = ") != null);
     try testing.expect(std.mem.indexOf(u8, types, "\njig.fs.path = ") != null);
+    try testing.expect(std.mem.indexOf(u8, types, "\njig.process = ") != null);
+    try testing.expect(std.mem.indexOf(u8, types, "\njig.crypto = ") != null);
     try testing.expect(std.mem.indexOf(u8, types, "\njig.json.null") != null);
     try testing.expect(std.mem.indexOf(u8, types, "\njig.paths = ") != null);
     try testing.expect(std.mem.indexOf(u8, types, "\njig.actions = ") != null);
@@ -6308,12 +6315,20 @@ test "the type definitions have an entry for every function of jig" {
         \\count = 0
         \\for _ in pairs(jig.fs.path) do count = count + 1 end
         \\assert(count == {d}, count)
+        \\count = 0
+        \\for _ in pairs(jig.process) do count = count + 1 end
+        \\assert(count == {d}, count)
+        \\count = 0
+        \\for _ in pairs(jig.crypto) do count = count + 1 end
+        \\assert(count == {d}, count)
     , .{
         functions.len + 7 + comptime std.meta.fieldNames(Host.Settings).len - 3,
         json_functions.len + 1,
         ui_functions.len,
         library.fs_functions.len + 1,
         library.path_functions.len,
+        library.process_functions.len,
+        library.crypto_functions.len,
     }));
 }
 
