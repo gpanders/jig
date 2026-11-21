@@ -3590,7 +3590,7 @@ fn jsonArray(state_or_null: ?State) callconv(.c) c_int {
 
 const testing = std.testing;
 const helpers = @import("testing.zig");
-const Agent = @import("agent.zig").Agent;
+const Agent = @import("agent/agent.zig").Agent;
 
 /// A host with a registry builder. Do not move it after `init`.
 pub const TestHost = struct {

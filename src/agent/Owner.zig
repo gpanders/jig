@@ -1,0 +1,1121 @@
+//! The state of the owner task. No other task can reach it.
+
+const std = @import("std");
+
+const provider = @import("../provider.zig");
+const trace = @import("../trace.zig");
+const models = @import("../models.zig");
+const protocol = @import("../protocol.zig");
+const widgets = @import("../ui/widgets.zig");
+const actions = @import("../ui/actions.zig");
+const overlays = @import("../ui/overlay.zig");
+const keys = @import("../ui/keys.zig");
+const sessions = @import("../session.zig");
+const compaction = @import("../compaction.zig");
+const wire = @import("../wire.zig");
+const Notice = protocol.core.Notice;
+const Request = protocol.ui.Request;
+const UiSink = protocol.Sink(protocol.core.Message);
+
+const Agent = @import("agent.zig").Agent;
+const Notes = @import("agent.zig").Notes;
+
+const Owner = @This();
+
+/// The widgets that the owner keeps for a UI that attaches.
+const kept_names = [_][]const u8{ widgets.footer, widgets.editor };
+
+agent: *Agent,
+ui: ?UiSink = null,
+/// The prompts that wait for the runner.
+queued: std.ArrayList([]const u8),
+/// The runner has a prompt.
+running: bool = false,
+/// The runner writes a summary.
+compacting: bool = false,
+stopping: bool = false,
+/// Currently running tool call as shown to the UI, with its action names.
+call: ?RunningCall = null,
+/// The widgets that were made last, for a UI that attaches.
+kept: [kept_names.len]?protocol.core.Widget = @splat(null),
+/// The overlays that are open, oldest first.
+open_overlays: std.ArrayList(OpenOverlay) = .empty,
+/// The user interrupted the last run, so events wait for their next prompt.
+waiting_for_user: bool = false,
+/// The events that wait for the next prompt of the user.
+held: std.ArrayList(provider.Event) = .empty,
+/// The notices that came while no UI was attached, for the next one.
+unseen: std.ArrayList(Notice) = .empty,
+/// Prompts that an interrupt returned while no UI was attached, for the next one.
+returned: ?[]const u8 = null,
+display: widgets.ActivityDisplay = .{},
+/// The text of the activity of the run, as a tool set it. Null for "Working".
+activity_text: ?[]const u8 = null,
+catalog: Agent.CatalogState = .idle,
+/// Sends `tick` when the activity that shows may change.
+timer: ?std.Io.Future(void) = null,
+/// The UI whose ui_attach hooks run.
+pending: ?PendingAttach = null,
+/// Tells an attach from the attaches before it.
+attach_seq: u32 = 0,
+
+/// Pending attach waiting on `ui_attach` hooks. Buffers events arriving
+/// before hooks finish for delivery after the attach response.
+const PendingAttach = struct {
+    seq: u32,
+    id: protocol.RequestId,
+    sink: UiSink,
+    session: protocol.core.Session,
+    /// The messages for the UI after the response, in order.
+    queued: std.ArrayList(protocol.core.Message) = .empty,
+};
+
+const Reply = struct { id: protocol.RequestId, to: UiSink };
+
+const OpenOverlay = struct { id: u32, handler: Agent.OverlayHandler };
+
+const max_unseen = 16;
+
+const RunningCall = struct {
+    id: []const u8,
+    /// Named `tool.action`.
+    actions: []const actions.Available,
+
+    fn deinit(self: RunningCall, gpa: std.mem.Allocator) void {
+        gpa.free(self.id);
+        actions.freeList(gpa, self.actions);
+    }
+};
+
+pub fn main(agent: *Agent) void {
+    var buffer: [Agent.max_queued][]const u8 = undefined;
+    var self: Owner = .{
+        .agent = agent,
+        .queued = .initBuffer(&buffer),
+        .display = agent.activity_display,
+    };
+    defer for (self.kept) |kept| if (kept) |widget| widget.deinit(agent.gpa);
+    defer self.open_overlays.deinit(agent.gpa);
+    self.publish();
+    // The first footer, which a UI that attaches gets.
+    agent.repaint();
+    while (true) {
+        switch (agent.events.getOneUncancelable(agent.io) catch unreachable) {
+            .request => |request| self.handle(request),
+            .message => |message| {
+                self.observe(message);
+                self.send(message);
+            },
+            .attached => |attached| {
+                defer attached.deinit(agent.gpa);
+                self.finishAttach(
+                    attached.seq,
+                    attached.name,
+                    attached.options,
+                    attached.actions,
+                    attached.notes,
+                );
+            },
+            .done => {
+                self.forgetCall();
+                self.finish();
+            },
+            .stop => self.stop(),
+            .end => break,
+            .wake => |event| self.wake(event),
+            .take => |take| {
+                // After an interrupt, the prompts go back to the user.
+                if (!agent.abort.isSet()) take.prompts = self.takeQueued();
+                take.done.set(agent.io);
+            },
+            .chosen => {
+                const selected = self.selection();
+                self.agent.wanted_level = selected.wanted;
+                self.announce(selected);
+            },
+            .rebound => {
+                self.sendBindings();
+                agent.repaint();
+            },
+            .tick => self.showActivity(),
+            .activity => |text| {
+                self.setActivityText(if (self.running) text else null);
+                if (!self.running) agent.gpa.free(text);
+            },
+            .compacting => |now| {
+                self.compacting = now;
+                self.showActivity();
+            },
+            .models => |list| self.replaceModels(list.entries, list.full_names, list.fallback),
+            .catalog => |state| {
+                self.catalog = state;
+                self.showActivity();
+            },
+            .trigger => |name| {
+                defer agent.gpa.free(name);
+                _ = self.runAction(name, "");
+            },
+            .overlay_open => |open| self.openOverlay(open.overlay, open.handler),
+            .overlay_update => |overlay| {
+                if (self.overlayIndex(overlay.id) == null) {
+                    overlay.deinit(agent.gpa);
+                } else {
+                    self.send(.{ .overlay_update = overlay });
+                }
+            },
+            .overlay_close => |id| if (self.overlayIndex(id)) |index| {
+                _ = self.open_overlays.orderedRemove(index);
+                self.send(.{ .overlay_close = id });
+            },
+        }
+    }
+    self.forgetCall();
+    if (self.pending != null) self.dropAttach();
+    if (self.timer) |*timer| timer.cancel(agent.io);
+    for (self.held.items) |event| event.deinit(agent.gpa);
+    self.held.deinit(agent.gpa);
+    for (self.unseen.items) |notice| agent.gpa.free(notice.text);
+    self.unseen.deinit(agent.gpa);
+    if (self.returned) |text| agent.gpa.free(text);
+    if (self.activity_text) |text| agent.gpa.free(text);
+}
+
+/// Takes ownership of `text` and displays it instead of "Working".
+fn setActivityText(self: *Owner, text: ?[]const u8) void {
+    if (self.activity_text) |old| self.agent.gpa.free(old);
+    self.activity_text = text;
+    self.showActivity();
+}
+
+/// Updates displayed activity according to `ActivityDisplay` timing rules.
+fn showActivity(self: *Owner) void {
+    const agent = self.agent;
+    const wanted: ?widgets.Activity = switch (self.catalog) {
+        .loading => |progress| .{ .text = "Downloading model catalog", .progress = progress },
+        .idle => if (self.compacting) .{ .text = "Compacting" } else if (self.running) .{ .text = self.activity_text orelse "Working" } else null,
+    };
+    const now = std.Io.Clock.awake.now(agent.io).toMilliseconds();
+    const before = self.display.shown;
+    const next = self.display.update(now, wanted);
+    if (self.display.changed(before)) {
+        {
+            agent.status_lock.lockUncancelable(agent.io);
+            defer agent.status_lock.unlock(agent.io);
+            agent.activity = self.display.shown;
+        }
+        self.sendActivity();
+        agent.repaint();
+    }
+    if (self.timer) |*timer| timer.cancel(agent.io);
+    self.timer = null;
+    const at = next orelse return;
+    self.timer = agent.io.concurrent(tickAfter, .{ agent, at - now }) catch {
+        // Without a timer, nothing would show or hide it later.
+        self.display.shown = wanted;
+        self.display.since = now;
+        {
+            agent.status_lock.lockUncancelable(agent.io);
+            defer agent.status_lock.unlock(agent.io);
+            agent.activity = wanted;
+        }
+        self.sendActivity();
+        agent.repaint();
+        return;
+    };
+}
+
+/// Tells the UI the activity that shows.
+fn sendActivity(self: *Owner) void {
+    const shown = self.display.shown orelse return self.send(.{ .activity = null });
+    const text = self.agent.gpa.dupe(u8, shown.text) catch return;
+    self.send(.{ .activity = .{ .text = text, .progress = shown.progress } });
+}
+
+fn tickAfter(agent: *Agent, delay_ms: i64) void {
+    agent.io.sleep(.fromMilliseconds(delay_ms), .awake) catch return;
+    agent.events.putOne(agent.io, .tick) catch {};
+}
+
+/// Tracks the active tool call from runner notifications so actions route
+/// without locking.
+fn observe(self: *Owner, message: protocol.core.Message) void {
+    switch (message) {
+        .tool_start => |start| {
+            self.forgetCall();
+            const gpa = self.agent.gpa;
+            const id = gpa.dupe(u8, start.call_id) catch return;
+            const copy = actions.copyList(gpa, start.actions) catch return gpa.free(id);
+            self.call = .{ .id = id, .actions = copy };
+            self.publish();
+        },
+        .tool_result => |result| if (self.call) |call| {
+            if (std.mem.eql(u8, call.id, result.call_id)) {
+                self.forgetCall();
+                self.publish();
+            }
+        },
+        .usage => self.agent.repaint(),
+        .widget => |widget| for (&self.kept, kept_names) |*kept, name| {
+            if (!std.mem.eql(u8, widget.name, name)) continue;
+            const copy = widget.dupe(self.agent.gpa) catch return;
+            if (kept.*) |old| old.deinit(self.agent.gpa);
+            kept.* = copy;
+        },
+        else => {},
+    }
+}
+
+fn overlayIndex(self: *Owner, id: u32) ?usize {
+    for (self.open_overlays.items, 0..) |open, index| {
+        if (open.id == id) return index;
+    }
+    return null;
+}
+
+/// Shows the overlay, which the owner owns, or tells its handler that it
+/// was cancelled when no UI can show it.
+fn openOverlay(self: *Owner, overlay: overlays.Overlay, handler: Agent.OverlayHandler) void {
+    const gpa = self.agent.gpa;
+    show: {
+        if (self.ui == null and self.pending == null) break :show;
+        if (self.stopping or !overlays.valid(overlay.nodes)) break :show;
+        self.open_overlays.append(gpa, .{ .id = overlay.id, .handler = handler }) catch break :show;
+        if (self.ui) |ui| {
+            if (ui.send(.{ .overlay_open = overlay })) return;
+        } else if (self.pending.?.queued.append(gpa, .{ .overlay_open = overlay })) return else |_| {}
+        _ = self.open_overlays.pop();
+    }
+    overlay.deinit(gpa);
+    self.deliver(handler, .{ .id = overlay.id, .kind = .cancel });
+}
+
+/// Dispatches owned `event` to `handler`. Agent confirm dialogs resolve
+/// inline to avoid deadlocking if the helper is blocked on a confirmation;
+/// other handlers run on the helper task.
+fn deliver(self: *Owner, handler: Agent.OverlayHandler, event: overlays.Event) void {
+    const agent = self.agent;
+    if (Agent.native(handler)) {
+        defer event.deinit(agent.gpa);
+        handler.deliver(handler.ctx, event);
+        if (event.kind == .submit and handler.deliver == Agent.confirmEvent) if (self.overlayIndex(event.id)) |index| {
+            _ = self.open_overlays.orderedRemove(index);
+            self.send(.{ .overlay_close = event.id });
+        };
+        return;
+    }
+    if (!agent.work.put(agent.gpa, agent.io, .{ .deliver = .{ .handler = handler, .event = event } })) event.deinit(agent.gpa);
+}
+
+/// Cancels every open overlay, because no UI shows them.
+fn cancelOverlays(self: *Owner) void {
+    for (self.open_overlays.items) |open| self.deliver(open.handler, .{ .id = open.id, .kind = .cancel });
+    self.open_overlays.clearRetainingCapacity();
+}
+
+fn forgetCall(self: *Owner) void {
+    if (self.call) |call| call.deinit(self.agent.gpa);
+    self.call = null;
+}
+
+/// The actions of the core that can run now: those of the running call,
+/// then `interrupt` while a run goes on.
+fn availableNow(self: *Owner, buffer: []actions.Available) []const actions.Available {
+    var count: usize = 0;
+    if (self.call) |call| for (call.actions) |action| {
+        if (count == buffer.len - 2) break;
+        buffer[count] = action;
+        count += 1;
+    };
+    if (self.selection().isNone()) return buffer[0..count];
+    if (self.queued.items.len > 0) {
+        buffer[count] = actions.recall;
+        count += 1;
+    }
+    buffer[count] = if (self.running) actions.interrupt else actions.compact;
+    count += 1;
+    return buffer[0..count];
+}
+
+/// Tells the agent, the UI and the footer which actions can run now, when
+/// that changed.
+fn publish(self: *Owner) void {
+    const agent = self.agent;
+    var buffer: [16]actions.Available = undefined;
+    const now = self.availableNow(&buffer);
+    if (actions.sameList(now, agent.available)) return;
+    const copy = actions.copyList(agent.gpa, now) catch return;
+    {
+        agent.status_lock.lockUncancelable(agent.io);
+        defer agent.status_lock.unlock(agent.io);
+        actions.freeList(agent.gpa, agent.available);
+        agent.available = copy;
+    }
+    self.sendActions();
+    agent.repaint();
+}
+
+fn sendActions(self: *Owner) void {
+    const copy = actions.copyList(self.agent.gpa, self.agent.available) catch return;
+    self.send(.{ .actions = copy });
+}
+
+fn sendBindings(self: *Owner) void {
+    const gpa = self.agent.gpa;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const all = self.agent.bindings.snapshot(arena) catch return;
+    const list = gpa.alloc(protocol.core.Binding, all.len) catch return;
+    var made: usize = 0;
+    for (all, list) |binding, *out| {
+        const key = actions.spell(gpa, binding.key) catch break;
+        const name = gpa.dupe(u8, switch (binding.action) {
+            .name => |name| name,
+            .function => "",
+        }) catch {
+            gpa.free(key);
+            break;
+        };
+        out.* = .{ .id = binding.id, .key = key, .action = name };
+        made += 1;
+    }
+    if (made < list.len) {
+        (protocol.core.Message{ .bindings = list[0..made] }).deinit(gpa);
+        return;
+    }
+    self.send(.{ .bindings = list });
+}
+
+/// Runs the action `name` of the core with the arguments `args_json`,
+/// which may be empty. Returns false when it cannot run now.
+fn runAction(self: *Owner, name: []const u8, args_json: []const u8) bool {
+    const agent = self.agent;
+    if (std.mem.eql(u8, name, actions.interrupt.name)) {
+        if (!self.running) return false;
+        agent.abort.set(agent.io);
+        return true;
+    }
+    if (std.mem.eql(u8, name, actions.recall.name)) {
+        if (self.queued.items.len == 0) return false;
+        self.returnQueued();
+        self.publish();
+        return true;
+    }
+    if (std.mem.eql(u8, name, actions.compact.name)) {
+        if (self.running or self.stopping or self.selection().isNone()) return false;
+        return self.startCompact(args_json);
+    }
+    const call = self.call orelse return false;
+    for (call.actions, 0..) |action, index| {
+        if (!std.mem.eql(u8, action.name, name)) continue;
+        const put = agent.actions.putUncancelable(agent.io, &.{@intCast(index)}, 0) catch 0;
+        return put == 1;
+    }
+    return false;
+}
+
+/// Executes the action bound to `binding_id`.
+fn press(self: *Owner, reply: Reply, binding_id: u32) void {
+    const agent = self.agent;
+    var arena_state: std.heap.ArenaAllocator = .init(agent.gpa);
+    defer arena_state.deinit();
+    const binding = (agent.bindings.get(arena_state.allocator(), binding_id) catch null) orelse
+        return self.fail(reply, .unknown_action);
+    switch (binding.action) {
+        .function => |function| {
+            if (agent.caller == null) return self.fail(reply, .unknown_action);
+            const args = agent.gpa.dupe(u8, binding.args_json) catch return self.fail(reply, .busy);
+            if (!agent.work.put(agent.gpa, agent.io, .{ .call = .{ .function = function, .args_json = args } })) {
+                agent.gpa.free(args);
+                return self.fail(reply, .busy);
+            }
+            self.answer(reply, .press);
+        },
+        .name => |name| if (self.runAction(name, binding.args_json)) self.answer(reply, .press) else self.fail(reply, .unknown_action),
+    }
+}
+
+fn handle(self: *Owner, request: Request) void {
+    const reply: Reply = .{ .id = request.id, .to = request.from };
+    switch (request.method) {
+        .press, .overlay_event, .pick_model => if (!self.isAttached(request.from)) {
+            request.deinit(self.agent.gpa);
+            return self.fail(reply, .not_attached);
+        },
+        .restart, .stop => if (!self.isPrimary(request.from)) {
+            return self.fail(reply, if (self.isPending(request.from)) .busy else .not_primary);
+        },
+        else => {},
+    }
+    switch (request.method) {
+        .attach => |ui| self.attach(reply, ui),
+        .restart => {
+            // A new core cannot go on with a prompt that runs, nor with a job.
+            const jobs_run = if (self.agent.jobs) |jobs| jobs.running() > 0 else false;
+            if (self.running or self.queued.items.len > 0 or jobs_run) {
+                return self.fail(reply, .busy);
+            }
+            const restart = self.agent.restart orelse return self.fail(reply, .restart_failed);
+            // The UI attaches again, to the new core or to this one when
+            // the restart fails.
+            const sent = self.answerSent(reply, .restart);
+            self.ui = null;
+            self.cancelOverlays();
+            if (!sent) return;
+            const current = self.selection();
+            const err = restart.run(restart.ctx, if (current.isNone()) null else self.agent.full_names[current.model], current.wanted);
+            var buffer: [128]u8 = undefined;
+            self.sendNotice(.err, std.fmt.bufPrint(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
+        },
+        .detach => self.detach(reply),
+        .stop => {
+            self.answer(reply, .stop);
+            self.ui = null;
+            self.stop();
+        },
+        .press => |binding| self.press(reply, binding),
+        .overlay_event => |event| {
+            const index = self.overlayIndex(event.id) orelse {
+                event.deinit(self.agent.gpa);
+                return self.fail(reply, .unknown_action);
+            };
+            const handler = self.open_overlays.items[index].handler;
+            if (handler.deliver == Agent.pickerEvent) return self.pick(reply, index, event);
+            if (event.kind == .cancel) _ = self.open_overlays.orderedRemove(index);
+            self.answer(reply, .overlay_event);
+            self.deliver(handler, event);
+        },
+        .pick_model => {
+            self.answer(reply, .pick_model);
+            self.openPicker() catch {};
+        },
+        // Only the shims ask, on the socket of the core.
+        .sandbox_run => {
+            request.deinit(self.agent.gpa);
+            self.fail(reply, .unsupported);
+        },
+        .submit => |prompt| self.submit(reply, prompt),
+        .interrupt => {
+            self.answer(reply, .interrupt);
+            if (self.running) {
+                self.agent.abort.set(self.agent.io);
+            }
+        },
+        .set_model => |name| {
+            defer self.agent.gpa.free(name);
+            const index = models.indexOf(self.agent.models, name) orelse return self.fail(reply, .unknown_model);
+            if (!self.selectable(index)) {
+                return self.fail(reply, .unknown_model);
+            }
+            self.selectModel(reply, .set_model, index);
+        },
+        .set_thinking => |level| {
+            const current = self.selection();
+            if (current.isNone()) return self.fail(reply, .no_model);
+            self.agent.wanted_level = level;
+            const entry = &self.agent.models[current.model];
+            self.select(reply, .set_thinking, .{ .model = current.model, .level = models.clamp(entry, level), .wanted = level });
+        },
+    }
+}
+
+/// Whether `ui` is the attached UI, or the UI whose attach is not done.
+fn isAttached(self: *Owner, ui: UiSink) bool {
+    if (self.ui) |attached| if (attached.eql(ui)) return true;
+    if (self.pending) |pending| if (pending.sink.eql(ui)) return true;
+    return false;
+}
+
+/// Whether `ui` is the UI whose attach is in progress.
+fn isPending(self: *Owner, ui: UiSink) bool {
+    return if (self.pending) |pending| pending.sink.eql(ui) else false;
+}
+
+/// Whether `ui` is the primary UI of the session.
+fn isPrimary(self: *Owner, ui: UiSink) bool {
+    return if (self.ui) |attached| attached.eql(ui) else false;
+}
+
+fn selection(self: *Owner) Agent.Selection {
+    return .unpack(self.agent.selection.load(.acquire));
+}
+
+fn selectable(self: *Owner, index: usize) bool {
+    return self.agent.usable(&self.agent.models[index]);
+}
+
+/// Takes the place of the models with `entries`, as `Agent.replaceModels` says.
+fn replaceModels(self: *Owner, entries: []const models.Entry, full_names: []const []const u8, fallback: []const u8) void {
+    const agent = self.agent;
+    if (entries.len > std.math.maxInt(u16)) return self.sendNotice(.err, "the new list has too many models");
+    const old_name, const kept, const selected = swap: {
+        agent.status_lock.lockUncancelable(agent.io);
+        defer agent.status_lock.unlock(agent.io);
+        const now = self.selection();
+        const old_name = if (now.isNone()) "" else agent.full_names[now.model];
+        // A model whose catalog has not come yet keeps waiting.
+        const kept = for (full_names, entries, 0..) |name, *entry, at| {
+            if (std.mem.eql(u8, name, old_name)) break if (agent.providerOf(entry) != null) at else null;
+        } else null;
+        const given = if (models.indexOf(entries, fallback)) |at| if (agent.usable(&entries[at])) at else null else null;
+        const index = kept orelse given orelse for (entries, 0..) |*entry, at| {
+            if (agent.usable(entry)) break at;
+        } else break :swap .{ old_name, kept, null };
+        const selected: Agent.Selection = .{ .model = @intCast(index), .level = models.clamp(&entries[index], now.wanted), .wanted = now.wanted };
+        agent.models = entries;
+        agent.full_names = full_names;
+        agent.selection.store(selected.pack(), .release);
+        break :swap .{ old_name, kept, selected };
+    };
+    const now = selected orelse return self.sendNotice(.err, "the new list of models has none that can be used");
+    if (kept == null and old_name.len > 0) {
+        var buffer: [512]u8 = undefined;
+        self.sendNotice(.err, std.fmt.bufPrint(&buffer, "the model {s} is not known any more; using {s}", .{ old_name, full_names[now.model] }) catch "the model is not known any more");
+    }
+    self.closePicker();
+    if (self.choices()) |list| self.send(.{ .models = list }) else |_| {}
+    self.announce(now);
+    self.publish();
+}
+
+/// Opens the model picker highlighting the current selection. Items index
+/// into currently selectable models; replacing the model list closes it.
+fn openPicker(self: *Owner) std.mem.Allocator.Error!void {
+    const agent = self.agent;
+    var arena_state: std.heap.ArenaAllocator = .init(agent.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const shown = try agent.selectableModels(arena);
+    const now = self.selection();
+    const items = try arena.alloc(overlays.Item, shown.len);
+    var selected: u32 = 0;
+    for (shown, items, 0..) |index, *item, position| {
+        item.* = .{ .label = agent.full_names[index] };
+        if (index == now.model) selected = @intCast(position);
+    }
+    const overlay: overlays.Overlay = .{ .id = agent.next_overlay.fetchAdd(1, .monotonic), .nodes = try overlays.selectNodes(arena, "Model", items, selected) };
+    self.openOverlay(try overlay.dupe(agent.gpa), agent.pickerHandler());
+}
+
+/// Applies the model chosen at `index` in the open picker.
+fn pick(self: *Owner, reply: Reply, index: usize, event: overlays.Event) void {
+    const agent = self.agent;
+    defer event.deinit(agent.gpa);
+    _ = self.open_overlays.orderedRemove(index);
+    if (event.kind != .submit) return self.answer(reply, .overlay_event);
+    self.send(.{ .overlay_close = event.id });
+    var arena_state: std.heap.ArenaAllocator = .init(agent.gpa);
+    defer arena_state.deinit();
+    const shown = agent.selectableModels(arena_state.allocator()) catch return self.fail(reply, .busy);
+    const position = event.index orelse return self.answer(reply, .overlay_event);
+    if (position >= shown.len) return self.answer(reply, .overlay_event);
+    self.selectModel(reply, .overlay_event, shown[position]);
+}
+
+/// Closes the picker, whose items are positions in the list of models.
+fn closePicker(self: *Owner) void {
+    var index: usize = 0;
+    while (index < self.open_overlays.items.len) {
+        const open = self.open_overlays.items[index];
+        if (open.handler.deliver != Agent.pickerEvent) {
+            index += 1;
+            continue;
+        }
+        _ = self.open_overlays.orderedRemove(index);
+        self.send(.{ .overlay_close = open.id });
+    }
+}
+
+/// Selects a model, at the level nearest to the one the user asked for.
+fn selectModel(self: *Owner, reply: Reply, method: std.meta.Tag(Request.Method), index: usize) void {
+    self.select(reply, method, .{
+        .model = @intCast(index),
+        .level = models.clamp(&self.agent.models[index], self.agent.wanted_level),
+        .wanted = self.agent.wanted_level,
+    });
+}
+
+/// Makes `selected` the selection of the next request, tells the UI and
+/// then answers the request that asked for it.
+fn select(self: *Owner, reply: Reply, method: std.meta.Tag(Request.Method), selected: Agent.Selection) void {
+    self.agent.selection.store(selected.pack(), .release);
+    defer self.answer(reply, .done(method));
+    self.announce(selected);
+}
+
+fn announce(self: *Owner, selected: Agent.Selection) void {
+    self.agent.repaint();
+    if (selected.isNone()) return;
+    const entry = &self.agent.models[selected.model];
+    const model = self.agent.gpa.dupe(u8, self.agent.full_names[selected.model]) catch return;
+    self.send(.{ .selection = .{ .model = model, .level = if (models.reasons(entry)) selected.level else null } });
+}
+
+/// Replays session history, queued prompts, and active run state to the UI.
+fn replay(self: *Owner) void {
+    self.send(.replay_start);
+    defer self.send(.replay_end);
+    self.replayFile() catch |err| {
+        var text: [128]u8 = undefined;
+        self.sendNotice(.err, std.fmt.bufPrint(&text, "cannot show the earlier conversation: {t}", .{err}) catch unreachable);
+    };
+    const gpa = self.agent.gpa;
+    if (self.agent.usageReport()) |report| self.send(.{ .usage = report });
+    for (self.queued.items) |prompt| self.send(.{ .queued_prompt = gpa.dupe(u8, prompt) catch continue });
+    if (self.running) self.send(.agent_start);
+}
+
+fn replayFile(self: *Owner) !void {
+    const span = trace.begin("session.replay");
+    defer span.end();
+    const agent = self.agent;
+    const gpa = agent.gpa;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const file = (try agent.readEarlier(arena)) orelse return;
+    var hidden: std.ArrayList([]const u8) = .empty;
+    for (file.path) |record| switch (record) {
+        .user => |user| self.send(.{ .user_message = try gpa.dupe(u8, user.text) }),
+        .assistant => |assistant| {
+            if (assistant.thinking.len > 0) self.send(.{ .thinking_delta = try gpa.dupe(u8, assistant.thinking) });
+            if (assistant.text.len > 0) self.send(.{ .text_delta = try gpa.dupe(u8, assistant.text) });
+            for (assistant.calls) |call| {
+                const raw: sessions.Assistant.Shown = .{ .view = .{ .summary = .{ .text = call.args } } };
+                const shown = switch (call.shown orelse raw) {
+                    .view => |view| view,
+                    .nothing => {
+                        try hidden.append(arena, call.id);
+                        continue;
+                    },
+                };
+                self.send(.{ .tool_call = try wire.own(gpa, @FieldType(protocol.core.Message, "tool_call"), .{
+                    .id = call.id,
+                    .name = shown.name orelse call.name,
+                    .summary = shown.summary,
+                    .expanded = shown.expanded,
+                }) });
+            }
+        },
+        .tool_result => |result| {
+            for (hidden.items) |id| {
+                if (std.mem.eql(u8, id, result.call_id)) break;
+            } else self.send(.{ .tool_result = try wire.own(gpa, @FieldType(protocol.core.Message, "tool_result"), .{
+                .call_id = result.call_id,
+                .is_error = result.is_error,
+                .summary = result.summary,
+                .expanded = result.expanded,
+            }) });
+        },
+        .event => |event| self.send(.{ .event = try wire.own(gpa, @FieldType(protocol.core.Message, "event"), .{ .source = event.source, .text = event.text }) }),
+        .compaction => |done| {
+            var buffer: [64]u8 = undefined;
+            self.sendNotice(.info, compaction.describe(&buffer, done.tokens_before, done.tokens_after));
+        },
+        .selection, .usage => {},
+    };
+}
+
+/// Answers after the ui_attach hooks ran. The messages for the UI that
+/// come meanwhile follow the response.
+fn attach(self: *Owner, reply: Reply, request: @FieldType(Request.Method, "attach")) void {
+    const agent = self.agent;
+    const gpa = agent.gpa;
+    const id = reply.id;
+    const ui = reply.to;
+    const refused: ?protocol.core.Response.Error.Code = if (request.version != protocol.version)
+        .incompatible
+    else if (self.ui != null or self.pending != null)
+        .already_attached
+    else
+        null;
+    if (refused) |code| {
+        (Request{ .id = id, .from = ui, .method = .{ .attach = request } }).deinit(gpa);
+        return self.fail(reply, code);
+    }
+    self.attach_seq +%= 1;
+    const seq = self.attach_seq;
+    self.pending = .{ .seq = seq, .id = id, .sink = ui, .session = self.session() };
+    self.greet(request.replay);
+    if (request.options.len > 0 or request.actions.len > 0) {
+        if (agent.work.put(gpa, agent.io, .{ .attach = .{
+            .seq = seq,
+            .name = request.name,
+            .options = request.options,
+            .actions = request.actions,
+        } })) return;
+    }
+    defer (Request{ .id = id, .from = ui, .method = .{ .attach = request } }).deinit(gpa);
+    self.finishAttach(seq, request.name, request.options, request.actions, &.{});
+}
+
+/// Sends initial state notifications to a newly attached UI.
+fn greet(self: *Owner, with_replay: bool) void {
+    for (self.kept) |kept| if (kept) |widget| {
+        if (widget.dupe(self.agent.gpa)) |copy| self.send(.{ .widget = copy }) else |_| {}
+    };
+    if (self.display.shown != null) self.sendActivity();
+    if (with_replay) self.replay();
+    if (self.returned) |text| {
+        self.returned = null;
+        self.send(.{ .prompts_returned = .{ .count = 0, .text = text } });
+    }
+    for (self.agent.notices) |notice| self.sendNotice(notice.kind, notice.text);
+    for (self.unseen.items) |notice| self.send(.{ .notice = notice });
+    self.unseen.clearRetainingCapacity();
+    self.sendActions();
+}
+
+/// Registers default `ui_actions` keys, replies to attach `seq` with
+/// `options` and bindings, then attaches the UI. No-op if no longer pending.
+fn finishAttach(
+    self: *Owner,
+    seq: u32,
+    name: []const u8,
+    options: []const u8,
+    ui_actions: []const actions.UiAction,
+    notes: []const Notes.Note,
+) void {
+    const gpa = self.agent.gpa;
+    const pending = self.pending orelse return;
+    if (pending.seq != seq) return;
+    self.pending = null;
+    self.agent.bindings.bindUi(name, ui_actions) catch {};
+    var queued = pending.queued;
+    defer queued.deinit(gpa);
+    var session_reply = pending.session;
+    session_reply.options = gpa.dupe(u8, options) catch "";
+    const message: protocol.core.Message = .{ .response = .{ .id = pending.id, .outcome = .{ .result = .{ .attach = session_reply } } } };
+    if (pending.sink.send(message)) {
+        self.ui = pending.sink;
+        self.sendBindings();
+    } else {
+        message.deinit(gpa);
+    }
+    // Flush replay messages before attach notices so replay_start does not clear them.
+    for (queued.items) |queued_message| self.send(queued_message);
+    if (self.ui != null) {
+        for (notes) |note| self.sendNotice(note.kind, note.text);
+    } else {
+        self.cancelOverlays();
+    }
+}
+
+/// Fails the pending attach. Its UI still gets the responses queued for
+/// it. The notices and returned prompts wait for the next UI.
+fn dropAttach(self: *Owner) void {
+    const gpa = self.agent.gpa;
+    const pending = self.pending.?;
+    self.pending = null;
+    var queued = pending.queued;
+    defer queued.deinit(gpa);
+    pending.session.deinit(gpa);
+    _ = pending.sink.send(.{ .response = .{ .id = pending.id, .outcome = .{ .err = .{ .code = .detached } } } });
+    for (queued.items) |message| switch (message) {
+        .response => if (!pending.sink.send(message)) message.deinit(gpa),
+        else => self.send(message),
+    };
+    self.cancelOverlays();
+}
+
+/// A copy of the session for a UI. Empty when memory runs out, because
+/// the attach must still get its answer.
+fn session(self: *Owner) protocol.core.Session {
+    const gpa = self.agent.gpa;
+    const selected = self.selection();
+    const entry: ?*const models.Entry = if (selected.isNone()) null else &self.agent.models[selected.model];
+    const name = if (selected.isNone()) "" else self.agent.full_names[selected.model];
+    const model = gpa.dupe(u8, name) catch return .{ .model = "", .cwd = "" };
+    const cwd = gpa.dupe(u8, self.agent.cwd) catch {
+        gpa.free(model);
+        return .{ .model = "", .cwd = "" };
+    };
+    const id = gpa.dupe(u8, self.agent.session_id) catch "";
+    return .{
+        .id = id,
+        .pid = self.agent.pid,
+        .model = model,
+        .level = if (entry) |known| if (models.reasons(known)) selected.level else null else null,
+        .cwd = cwd,
+        .models = self.choices() catch &.{},
+    };
+}
+
+/// The models that can be selected, with their levels, in `gpa`.
+fn choices(self: *Owner) std.mem.Allocator.Error![]const protocol.core.Session.Choice {
+    const gpa = self.agent.gpa;
+    var list: std.ArrayList(protocol.core.Session.Choice) = .empty;
+    errdefer {
+        for (list.items) |choice| {
+            gpa.free(choice.name);
+            gpa.free(choice.levels);
+        }
+        list.deinit(gpa);
+    }
+    for (self.agent.models, 0..) |*entry, index| {
+        if (!self.selectable(index)) continue;
+        var levels: std.ArrayList(models.Level) = .empty;
+        defer levels.deinit(gpa);
+        if (models.reasons(entry)) {
+            for (std.enums.values(models.Level)) |level| {
+                if (entry.levels.get(level) != null) try levels.append(gpa, level);
+            }
+        }
+        const name = try gpa.dupe(u8, self.agent.full_names[index]);
+        errdefer gpa.free(name);
+        try list.append(gpa, .{ .name = name, .levels = try levels.toOwnedSlice(gpa), .cost = entry.cost });
+    }
+    return list.toOwnedSlice(gpa);
+}
+
+fn detach(self: *Owner, reply: Reply) void {
+    if (self.pending) |pending| if (pending.sink.eql(reply.to)) self.dropAttach();
+    if (self.ui) |attached| {
+        if (attached.eql(reply.to)) {
+            self.ui = null;
+            self.cancelOverlays();
+        }
+    }
+    _ = reply.to.send(.{ .response = .{ .id = reply.id, .outcome = .{ .result = .detach } } });
+}
+
+/// Displays an event to the user and delivers it to the model per `raise`.
+fn wake(self: *Owner, event: provider.Event) void {
+    const gpa = self.agent.gpa;
+    if (event.dupe(gpa)) |shown| {
+        self.send(.{ .event = .{ .source = shown.source, .text = shown.text } });
+    } else |_| {}
+    if (self.stopping) return event.deinit(gpa);
+    if (self.running) {
+        const put = self.agent.wakes.putUncancelable(self.agent.io, &.{event}, 0) catch 0;
+        if (put == 1) return;
+    }
+    self.held.append(gpa, event) catch return event.deinit(gpa);
+    if (!self.running and !self.waiting_for_user and !self.selection().isNone()) {
+        self.send(.agent_start);
+        self.startRun(.{});
+    }
+}
+
+/// Gives the runner its next input.
+fn sendToRunner(self: *Owner, input: Agent.Input) void {
+    // The runner takes each input before it reports `done`, so the slot
+    // is free while no prompt runs. A put that waited would hang the owner.
+    std.debug.assert(!self.running);
+    // Only the owner closes the queue, when it stops.
+    const put = self.agent.prompts.putUncancelable(self.agent.io, &.{input}, 0) catch unreachable;
+    std.debug.assert(put == 1);
+}
+
+/// Gives the runner `prompts` with the events that wait.
+fn startRun(self: *Owner, prompts: Agent.Prompts) void {
+    const gpa = self.agent.gpa;
+    self.setActivityText(null);
+    const events = self.held.toOwnedSlice(gpa) catch blk: {
+        for (self.held.items) |event| event.deinit(gpa);
+        self.held.clearRetainingCapacity();
+        break :blk &.{};
+    };
+    self.agent.abort.reset();
+    const pending = blk: {
+        const now = self.selection();
+        if (now.isNone() or !self.agent.models[now.model].pending) { 
+            break :blk null;
+        }
+
+        break :blk gpa.dupe(u8, self.agent.full_names[now.model]) catch null;
+    };
+    self.sendToRunner(.{ .prompts = prompts, .events = events, .pending = pending });
+    self.running = true;
+    self.publish();
+    self.showActivity();
+}
+
+/// Gives the runner a compaction, with what `args_json` asks of it.
+fn startCompact(self: *Owner, args_json: []const u8) bool {
+    const agent = self.agent;
+    const Args = struct { instructions: []const u8 = "" };
+    var arena_state: std.heap.ArenaAllocator = .init(agent.gpa);
+    defer arena_state.deinit();
+    const args: Args = if (args_json.len == 0) .{} else std.json.parseFromSliceLeaky(Args, arena_state.allocator(), args_json, .{ .ignore_unknown_fields = true }) catch .{};
+    const extra = agent.gpa.dupe(u8, args.instructions) catch return false;
+    agent.abort.reset();
+    self.send(.agent_start);
+    self.sendToRunner(.{ .compact = extra });
+    self.running = true;
+    self.publish();
+    self.showActivity();
+    return true;
+}
+
+fn submit(self: *Owner, reply: Reply, prompt: []const u8) void {
+    if (self.stopping) {
+        self.agent.gpa.free(prompt);
+        return self.fail(reply, .refused);
+    }
+    if (self.selection().isNone()) {
+        self.agent.gpa.free(prompt);
+        return self.fail(reply, .no_model);
+    }
+    self.waiting_for_user = false;
+    self.queued.appendBounded(prompt) catch {
+        self.agent.gpa.free(prompt);
+        return self.fail(reply, .refused);
+    };
+    if (self.running) self.publish();
+    self.answer(reply, .submit);
+    if (!self.running) {
+        self.send(.agent_start);
+        self.startRun(self.takeQueued());
+    }
+}
+
+/// Drains all queued prompts and emits `prompt_start` for each.
+fn takeQueued(self: *Owner) Agent.Prompts {
+    var taken: Agent.Prompts = .{ .len = self.queued.items.len };
+    @memcpy(taken.buffer[0..taken.len], self.queued.items);
+    self.queued.clearRetainingCapacity();
+    for (taken.items()) |_| self.send(.prompt_start);
+    self.publish();
+    return taken;
+}
+
+fn finish(self: *Owner) void {
+    self.running = false;
+    self.setActivityText(null);
+    defer self.showActivity();
+    defer self.publish();
+    if (self.agent.abort.isSet()) {
+        self.returnQueued();
+        self.waiting_for_user = true;
+    }
+    // Events that came after the runner last looked.
+    var buffer: [8]provider.Event = undefined;
+    while (true) {
+        const got = self.agent.wakes.getUncancelable(self.agent.io, &buffer, 0) catch 0;
+        if (got == 0) break;
+        for (buffer[0..got]) |event| self.held.append(self.agent.gpa, event) catch event.deinit(self.agent.gpa);
+    }
+    if (self.queued.items.len > 0) {
+        return self.startRun(self.takeQueued());
+    }
+    if (self.held.items.len > 0 and !self.waiting_for_user and !self.stopping) {
+        return self.startRun(.{});
+    }
+    self.send(.agent_end);
+}
+
+/// Ends the run and the waits of the helper. The owner goes on until
+/// the runner and the helper are done, because both can still send to it.
+fn stop(self: *Owner) void {
+    const agent = self.agent;
+    self.stopping = true;
+    for (self.queued.items) |prompt| agent.gpa.free(prompt);
+    self.queued.clearRetainingCapacity();
+    self.cancelOverlays();
+    agent.abort.set(agent.io);
+    agent.prompts.close(agent.io);
+}
+
+/// Sends the text of every queued prompt back and takes them off the queue.
+fn returnQueued(self: *Owner) void {
+    const gpa = self.agent.gpa;
+    const taken = self.queued.items;
+    if (taken.len == 0) {
+        return;
+    }
+    defer {
+        for (taken) |prompt| gpa.free(prompt);
+        self.queued.clearRetainingCapacity();
+    }
+    var parts: [Agent.max_queued][]const u8 = undefined;
+    var kept: usize = 0;
+    for (taken) |prompt| {
+        if (std.mem.trim(u8, prompt, &std.ascii.whitespace).len == 0) {
+            continue;
+        }
+        parts[kept] = prompt;
+        kept += 1;
+    }
+    const text = std.mem.join(gpa, "\n\n", parts[0..kept]) catch text: {
+        self.sendNotice(.err, "out of memory; the queued prompts were lost");
+        break :text "";
+    };
+    self.send(.{ .prompts_returned = .{ .count = taken.len, .text = text } });
+}
+
+/// Sends the method result for `reply`.
+fn answer(self: *Owner, reply: Reply, result: protocol.core.Response.Result) void {
+    _ = self.respond(reply, .{ .result = result });
+}
+
+fn answerSent(self: *Owner, reply: Reply, result: protocol.core.Response.Result) bool {
+    return self.respond(reply, .{ .result = result });
+}
+
+fn fail(self: *Owner, reply: Reply, code: protocol.core.Response.Error.Code) void {
+    _ = self.respond(reply, .{ .err = .{ .code = code } });
+}
+
+/// Sends a response to the UI that asked. A UI whose attach is not done
+/// gets it after the attach response. Returns false when delivery failed.
+fn respond(self: *Owner, reply: Reply, outcome: protocol.core.Response.Outcome) bool {
+    const message: protocol.core.Message = .{ .response = .{ .id = reply.id, .outcome = outcome } };
+    if (self.isAttached(reply.to)) return self.sendTracked(message);
+    if (reply.to.send(message)) return true;
+    message.deinit(self.agent.gpa);
+    return false;
+}
+
+/// Sends a message to the attached UI. When detached, buffers recent
+/// notices and returned prompts for the next UI and drops other messages.
+fn send(self: *Owner, message: protocol.core.Message) void {
+    _ = self.sendTracked(message);
+}
+
+fn sendTracked(self: *Owner, message: protocol.core.Message) bool {
+    if (self.ui) |ui| {
+        if (ui.send(message)) {
+            return true;
+        }
+        message.deinit(self.agent.gpa);
+        return false;
+    } else if (self.pending) |*pending| {
+        if (pending.queued.append(self.agent.gpa, message)) return true else |_| {}
+    } else switch (message) {
+        .notice => |notice| {
+            self.keepUnseen(notice);
+            return true;
+        },
+        .prompts_returned => |returned| {
+            const gpa = self.agent.gpa;
+            const old = self.returned orelse {
+                self.returned = returned.text;
+                return true;
+            };
+            self.returned = std.mem.join(gpa, "\n\n", &.{ old, returned.text }) catch {
+                gpa.free(returned.text);
+                return true;
+            };
+            gpa.free(old);
+            gpa.free(returned.text);
+            return true;
+        },
+        else => {},
+    }
+    message.deinit(self.agent.gpa);
+    return false;
+}
+
+/// Keeps a notice, which it owns, for the next UI, or frees it.
+fn keepUnseen(self: *Owner, notice: Notice) void {
+    if (self.unseen.items.len < max_unseen) {
+        if (self.unseen.append(self.agent.gpa, notice)) return else |_| {}
+    }
+    self.agent.gpa.free(notice.text);
+}
+
+fn sendNotice(self: *Owner, kind: Notice.Kind, text: []const u8) void {
+    const copy = self.agent.gpa.dupe(u8, text) catch return;
+    self.send(.{ .notice = .{ .kind = kind, .text = copy } });
+}

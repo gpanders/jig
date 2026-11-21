@@ -232,7 +232,7 @@ fn nextLine(in: *Io.Reader, line: *Io.Writer.Allocating) ReadError!?[]const u8 {
 const testing = std.testing;
 const helpers = @import("testing.zig");
 const models = @import("models.zig");
-const Agent = @import("agent.zig").Agent;
+const Agent = @import("agent/agent.zig").Agent;
 
 const Requests = helpers.EventLog(Request);
 const Messages = helpers.EventLog(Message);

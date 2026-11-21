@@ -18,6 +18,38 @@ pub const Available = struct {
     label: []const u8,
 };
 
+/// Whether two lists name the same actions with the same labels, in order.
+pub fn sameList(a: []const Available, b: []const Available) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (!std.mem.eql(u8, x.name, y.name) or !std.mem.eql(u8, x.label, y.label)) return false;
+    }
+    return true;
+}
+
+/// Copies a list of actions with their names and labels.
+pub fn copyList(gpa: Allocator, list: []const Available) Allocator.Error![]Available {
+    const copied = try gpa.alloc(Available, list.len);
+    var made: usize = 0;
+    errdefer freeList(gpa, copied[0..made]);
+    for (list, copied) |action, *out| {
+        const name = try gpa.dupe(u8, action.name);
+        errdefer gpa.free(name);
+        out.* = .{ .name = name, .label = try gpa.dupe(u8, action.label) };
+        made += 1;
+    }
+    return copied;
+}
+
+/// Frees a list that `copyList` made.
+pub fn freeList(gpa: Allocator, list: []const Available) void {
+    for (list) |action| {
+        gpa.free(action.name);
+        gpa.free(action.label);
+    }
+    gpa.free(list);
+}
+
 /// An action that a UI runs itself, with the keys that it binds by default.
 pub const UiAction = struct {
     name: []const u8,

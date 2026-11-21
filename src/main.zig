@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const agent = @import("agent.zig");
+const agent = @import("agent/agent.zig");
 const actions = @import("ui/actions.zig");
 const widgets = @import("ui/widgets.zig");
 const overlays = @import("ui/overlay.zig");
@@ -1431,7 +1431,7 @@ test {
     _ = @import("ui/actions.zig");
     _ = @import("ui/overlay.zig");
     _ = @import("ui/options.zig");
-    _ = @import("agent.zig");
+    _ = @import("agent/agent.zig");
     _ = @import("child.zig");
     _ = @import("denials.zig");
     _ = @import("compaction.zig");
