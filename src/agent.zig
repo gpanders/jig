@@ -4335,6 +4335,7 @@ const FailingRestart = struct {
     asked: bool = false,
     model: ?[]const u8 = null,
     level: ?models.Level = null,
+    called: std.Io.Event = .unset,
 
     fn hook(self: *FailingRestart) Agent.Restart {
         return .{ .ctx = self, .run = run };
@@ -4345,6 +4346,7 @@ const FailingRestart = struct {
         self.asked = true;
         self.model = model;
         self.level = level;
+        self.called.set(testing.io);
         return error.FileNotFound;
     }
 };
@@ -4369,7 +4371,7 @@ test "restart while a prompt runs is busy, and the prompt goes on" {
     try testing.expectEqualStrings("pong", try harness.log.text(arena_state.allocator()));
 }
 
-test "restart of an idle core answers, then runs the hook with the selection, and a hook that fails tells the next UI why" {
+test "idle restart runs hook with selection and reports failure" {
     var restart: FailingRestart = .{};
     var options = testOptions(&.{});
     options.restart = restart.hook();
@@ -4383,6 +4385,7 @@ test "restart of an idle core answers, then runs the hook with the selection, an
     _ = try harness.ask(.{ .set_model = try testing.allocator.dupe(u8, "plain") });
     try testing.expectEqual(.ok, try harness.ask(.restart));
 
+    try restart.called.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
     try testing.expect(restart.asked);
     // The full name, because the name alone can be in more than one provider.
     try testing.expectEqualStrings("fake/plain", restart.model.?);
@@ -4399,11 +4402,11 @@ test "restart from a UI that is not the primary UI is refused, and the hook does
     var restart: FailingRestart = .{};
     var options = testOptions(&.{});
     options.restart = restart.hook();
+    var other: EventLog = .{ .skip = helpers.isState };
+    defer other.deinit();
     var harness: Harness = undefined;
     try harness.initOptions(&.{}, options);
     defer harness.deinit();
-    var other: EventLog = .{ .skip = helpers.isState };
-    defer other.deinit();
 
     try harness.sendFrom(other.sink(), .restart);
     try other.waitFor(.response, 1);
