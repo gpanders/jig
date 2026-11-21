@@ -682,7 +682,7 @@ test "a glob keeps * and ? inside one path part and lets ** cross parts" {
     }
 }
 
-test "a pattern matches the path itself and what is below it, and no path that only starts with the same text" {
+test "path pattern matches target and descendants without sibling prefix matches" {
     try testing.expect(matches("/a/b", "/a/b"));
     try testing.expect(matches("/a/b", "/a/b/c/d"));
     try testing.expect(!matches("/a/b", "/a/bc"));
@@ -697,7 +697,7 @@ test "with no rule a read is allowed and a write is not" {
     try testing.expect(!policy.allows(.write, "/etc/hosts"));
 }
 
-test "the rule with the longer fixed part wins, and a deny wins over an allow of the same length" {
+test "longer fixed prefix wins and deny wins ties over allow" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -728,7 +728,7 @@ test "the rule with the longer fixed part wins, and a deny wins over an allow of
     try testing.expectEqual(0, fixture.problems.items.len);
 }
 
-test "the rules of a command win a tie with the base, a broad grant never lifts a narrower deny, and jig's own rules win over both" {
+test "command rules beat base on ties, narrower denies hold and jig rules override both" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -810,7 +810,7 @@ test "the last network setting wins and the default is open" {
     try testing.expectEqual(.open, (try fixture.policy(&.{ .{ .network = .none }, .{ .network = .open } })).network);
 }
 
-test "a command gets only the variables that the allow-list names, and calls add to the list" {
+test "sandbox passes only allow-listed env vars with additive calls" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -904,7 +904,7 @@ test "resolve follows links, also for a path that ends in nothing or in a link t
     try testing.expect(std.meta.isError(resolve(io, arena, fixture.root, "loop-a/x")));
 }
 
-test "the profile lists the rules in their order, stops a rename above a write deny, and sets the network" {
+test "Seatbelt profile emits ordered rules, blocks ancestor renames and sets network" {
     const policy: Policy = .{
         .write = &.{
             .{ .pattern = "/work", .effect = .allow },
@@ -935,7 +935,7 @@ test "the profile lists the rules in their order, stops a rename above a write d
     , try tagged(arena_state.allocator(), try policy.profile(arena_state.allocator()), "jig-1-2"));
 }
 
-test "the text for the model names where it can write, what is closed, and the network" {
+test "sandbox summary describes writable paths, closed paths and network policy" {
     const policy: Policy = .{
         .write = &.{
             .{ .pattern = "/work", .effect = .allow },

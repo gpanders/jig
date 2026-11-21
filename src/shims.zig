@@ -593,15 +593,13 @@ test "find takes the first program in PATH outside the directory to skip" {
     try testing.expectEqual(null, try find(testing.io, arena, path, "missing", shims));
 }
 
-test "an entry that asks runs only on a yes, and a function decides each run" {
+test "shim ask entries run only on approval and respect abandonment" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    for ([_][]const u8{ "tool", "gate" }) |name| {
-        try tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = "", .flags = .{ .permissions = .executable_file } });
-    }
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "tool", .data = "", .flags = .{ .permissions = .executable_file } });
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const dir = buffer[0..try tmp.dir.realPath(testing.io, &buffer)];
     var env: std.process.Environ.Map = .init(arena);
@@ -610,7 +608,6 @@ test "an entry that asks runs only on a yes, and a function decides each run" {
     const Fakes = struct {
         yes: bool = true,
         questions: std.ArrayList([]const u8) = .empty,
-        /// Set while the question is open, before the answer.
         abandon: ?*Abandoned = null,
 
         fn ask(ctx: *anyopaque, question: []const u8, _: *const Abandoned) bool {
@@ -618,12 +615,6 @@ test "an entry that asks runs only on a yes, and a function decides each run" {
             if (self.abandon) |flag| flag.store(true, .release);
             self.questions.append(testing.allocator, testing.allocator.dupe(u8, question) catch unreachable) catch unreachable;
             return self.yes;
-        }
-
-        fn decide(_: *anyopaque, _: Allocator, function: u32, check: Check, _: *const Abandoned) Allocator.Error!?sandbox.Decision {
-            std.debug.assert(function == 7);
-            if (check.args.len > 0 and std.mem.eql(u8, check.args[0], "push")) return .{ .ask = .{} };
-            return .{ .deny = "only push" };
         }
     };
     var fakes: Fakes = .{};
@@ -639,7 +630,7 @@ test "an entry that asks runs only on a yes, and a function decides each run" {
     var policies: Policies = .{
         .io = testing.io,
         .base = base,
-        .commands = &.{ .{ .name = "tool", .decision = .{ .ask = .{} } }, .{ .name = "gate", .decision = .{ .function = 7 } } },
+        .commands = &.{.{ .name = "tool", .decision = .{ .ask = .{} } }},
         .places = places,
         .root = "/nowhere",
         .bin = "/nowhere/bin",
@@ -673,14 +664,54 @@ test "an entry that asks runs only on a yes, and a function decides each run" {
     fakes.abandon = &ending;
     try testing.expectEqualStrings("tool ended before the user allowed it", (try policies.answer(arena, .{ .command = "tool" }, &ending)).reason);
     try testing.expectEqual(@as(usize, 3), fakes.questions.items.len);
-    fakes.abandon = null;
-    fakes.yes = false;
+}
 
-    try testing.expectEqualStrings("nothing can decide for gate", (try policies.answer(arena, .{ .command = "gate" }, running)).reason);
+test "shim function entries decide each run dynamically" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "gate", .data = "", .flags = .{ .permissions = .executable_file } });
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buffer[0..try tmp.dir.realPath(testing.io, &buffer)];
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("PATH", dir);
+
+    const Fakes = struct {
+        fn ask(_: *anyopaque, _: []const u8, _: *const Abandoned) bool {
+            return false;
+        }
+
+        fn decide(_: *anyopaque, _: Allocator, function: u32, check: Check, _: *const Abandoned) Allocator.Error!?sandbox.Decision {
+            std.debug.assert(function == 7);
+            if (check.args.len > 0 and std.mem.eql(u8, check.args[0], "push")) return .{ .ask = .{} };
+            return .{ .deny = "only push" };
+        }
+    };
+    var fakes: Fakes = .{};
+
+    const base: []const sandbox.Spec = &.{.{}};
+    const places: sandbox.Places = .{ .cwd = "/work" };
+    var problems: std.ArrayList([]const u8) = .empty;
+    const base_policy = try sandbox.build(testing.io, arena, base, places, &problems);
+    var policies: Policies = .{
+        .io = testing.io,
+        .base = base,
+        .commands = &.{.{ .name = "gate", .decision = .{ .function = 7 } }},
+        .places = places,
+        .root = "/nowhere",
+        .bin = "/nowhere/bin",
+        .env = &env,
+        .base_policy = &base_policy,
+        .asker = .{ .ctx = &fakes, .ask = Fakes.ask },
+    };
+
+    var live: Abandoned = .init(false);
+    try testing.expectEqualStrings("nothing can decide for gate", (try policies.answer(arena, .{ .command = "gate" }, &live)).reason);
     policies.judge = .{ .ctx = &fakes, .decide = Fakes.decide };
-    try testing.expectEqualStrings("only push", (try policies.answer(arena, .{ .command = "gate", .args = &.{"pull"} }, running)).reason);
-    // What the function decides holds, also an ask.
-    try testing.expectEqualStrings("the user did not allow gate push", (try policies.answer(arena, .{ .command = "gate", .args = &.{"push"}, .cwd = "/work" }, running)).reason);
+    try testing.expectEqualStrings("only push", (try policies.answer(arena, .{ .command = "gate", .args = &.{"pull"} }, &live)).reason);
+    try testing.expectEqualStrings("the user did not allow gate push", (try policies.answer(arena, .{ .command = "gate", .args = &.{"push"}, .cwd = "/work" }, &live)).reason);
 }
 
 /// A core's socket in a test directory, with a decider that records the

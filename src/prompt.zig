@@ -156,7 +156,7 @@ fn write(arena: Allocator, out: *std.ArrayList(u8), section: Section, depth: usi
 
 const testing = std.testing;
 
-test "jig comes first, then the other sections by name, each a tag with its lines and then its sections by name as headings, and a section without text is left out" {
+test "render orders jig first, sorts sections and subsections as headings, drops empty" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -209,7 +209,7 @@ test "jig comes first, then the other sections by name, each a tag with its line
     try testing.expect(std.mem.endsWith(u8, try render(arena, &.{deep}), "\n###### 7\n\n###### 8\n\ndeep\n</section>"));
 }
 
-test "the section tools of jig has the guidelines of each tool that has them, one bullet each, in place of one that was there" {
+test "tools section renders bulleted tool guidelines replacing any previous tools section" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -248,7 +248,7 @@ test "the section tools of jig has the guidelines of each tool that has them, on
     , try render(arena, try withTools(arena, &.{}, guides[1..])));
 }
 
-test "the section jig has the base, the agents only when asked, the context files and the skills as they are at each request, the docs, the sandbox and the directory" {
+test "jig section assembles base, optional agents, context, skills, docs, sandbox and cwd" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -337,7 +337,7 @@ test "the built-in tools have their guidelines, one bullet each" {
     , try render(arena, try withTools(arena, &.{}, &guides)));
 }
 
-test "the base names no tool, and each built-in tool has guidelines" {
+test "base prompt names no tools while every built-in tool defines guidelines" {
     var words = std.mem.tokenizeAny(u8, base, " \n\t.,;:!?()`'\"-*_/");
     while (words.next()) |word| {
         for (tools.builtin) |tool| {

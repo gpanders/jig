@@ -312,7 +312,7 @@ const sample: Status = .{
     .context = .{ .tokens = 45_000, .window = 1_048_576 },
 };
 
-test "the footer of jig shows the directory, then what the session used and how full the context is, with the model and the level at the right" {
+test "default footer shows cwd, usage, context fullness, model and level" {
     try expectRows(&.{ &.{"/work"}, &.{ "", "fake/model" } }, .{ .model = "fake/model", .cwd = "/work" });
     // The actions are in the editor.
     var acting = sample;
@@ -363,7 +363,7 @@ fn expectEditor(top: []const []const u8, status: Status) !void {
     try testing.expectEqual(@as(usize, 0), borders[1].len);
 }
 
-test "the editor of jig shows a spinner and the activity, and the key and the label of each action with a key at the right" {
+test "default editor shows spinner with activity on left and bound actions on right" {
     try expectEditor(&.{ "", "" }, sample);
     var status = sample;
     status.activity = .{ .text = "Working" };
@@ -386,7 +386,7 @@ test "the editor of jig shows a spinner and the activity, and the key and the la
     try expectEditor(&.{ "  Downloading model catalog (45%) ", " alt+x stop · esc interrupt " }, status);
 }
 
-test "an activity shows only once it lasted a moment, and stays a moment once shown" {
+test "activity display debounces show and holds visible briefly" {
     const working: Activity = .{ .text = "Working" };
     var display: ActivityDisplay = .{};
     try testing.expectEqual(@as(?i64, 200), display.update(0, working));

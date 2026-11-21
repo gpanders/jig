@@ -287,7 +287,7 @@ test "an agent file gives its name, description, tools, model, level and prompt"
     try testing.expectEqual(1, notices.items.len);
 }
 
-test "an agent in a place of higher priority wins, with a notice unless both are one file, general is there unless a file replaces it, and the list is by name" {
+test "higher-priority agent wins, general defaults unless overridden and list sorts by name" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -327,7 +327,7 @@ test "an agent in a place of higher priority wins, with a notice unless both are
     try testing.expectEqualStrings("Mine.", replaced.definitions[1].description);
 }
 
-test "no agent can start another, and a list of tools limits an agent" {
+test "subagents cannot spawn subagents and honor their tool allowlist" {
     try testing.expect(mayUse(null, "bash"));
     try testing.expect(!mayUse(null, tool_name));
     try testing.expect(mayUse(&.{"read"}, "read"));

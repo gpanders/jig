@@ -760,7 +760,7 @@ const testing = std.testing;
 const Recorder = http.Recorder;
 const expectJson = http.expectJson;
 
-test "the images of a tool result follow its text in the output for a model that sees them, and a note stands for them otherwise" {
+test "tool result images follow text in output for vision models or become notes" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -796,7 +796,7 @@ const test_model: models.Entry = .{
     .max_output = 4096,
 };
 
-test "the body holds the model, the instructions, the input items in order and the tools, and is not stored" {
+test "request body includes model, instructions, input items and tools with store false" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -846,7 +846,7 @@ test "the body holds the model, the instructions, the input items in order and t
     }
 }
 
-test "a stored reply still asks for encrypted reasoning, and an empty system prompt and empty text are left out" {
+test "stored reply still requests encrypted reasoning while omitting empty system/text" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -963,7 +963,7 @@ test "a text reply reaches the sink with its usage, cached input apart" {
     try testing.expectEqual(null, recorder.state);
 }
 
-test "reasoning summaries and calls reach the sink, and the encrypted reasoning becomes the state" {
+test "reasoning summaries and calls reach sink while encrypted reasoning saves to state" {
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
 
@@ -1018,7 +1018,7 @@ test "reasoning without encrypted content is not kept" {
     try testing.expectEqual(null, recorder.state);
 }
 
-test "an incomplete reply maps its reason to how the reply ended, and another reason is named" {
+test "incomplete reply reasons map to Finish variants or name unknown reasons" {
     const cases = [_]struct { []const u8, provider.Finish }{
         .{ "max_output_tokens", .length },
         .{ "content_filter", .filtered },
@@ -1055,7 +1055,7 @@ test "a stream that ends before the reply completes is an error" {
     try testing.expectEqual(@as(usize, 0), recorder.calls.items.len);
 }
 
-test "an error event, a failed response, bad call arguments and an event that is not JSON are errors with a detail" {
+test "error events, failed responses, bad call arguments and invalid JSON report details" {
     const cases = [_]struct { []const u8, []const u8 }{
         .{ "{\"type\":\"error\",\"code\":\"rate_limit_exceeded\",\"message\":\"Slow down\",\"param\":null}", "Slow down" },
         .{ "{\"type\":\"error\",\"error\":{\"message\":\"Overloaded\"}}", "Overloaded" },
@@ -1087,7 +1087,7 @@ test "unknown events are ignored" {
     ));
 }
 
-test "summary parts and reasoning items are apart in the thinking, and two reasoning items go back in order" {
+test "reasoning summaries separate cleanly and multiple reasoning items preserve order" {
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
     try testing.expectEqual(provider.Finish.tool_calls, try http.replay(Parser, &recorder,
@@ -1184,7 +1184,7 @@ test "a call that the reply cut off reaches the sink with the arguments that cam
     try testing.expectEqualStrings("{\"path\":", recorder.calls.items[0].args_json);
 }
 
-test "message items keep their order, phase and reasoning, and edited text goes back as one message" {
+test "message items keep order, phase and reasoning while edited text flattens" {
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
     try testing.expectEqual(provider.Finish.stop, try http.replay(Parser, &recorder,
@@ -1406,7 +1406,7 @@ test "the state and the calls keep the order of the reply when its items end in 
     );
 }
 
-test "a message keeps its place among the calls, and a call that a hook removed takes its reasoning with it" {
+test "message keeps order among tool calls and removed call drops its reasoning" {
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
     try testing.expectEqual(provider.Finish.tool_calls, try http.replay(Parser, &recorder,
@@ -1477,7 +1477,7 @@ fn chainedReply(recorder: *Recorder, chain: *const Chain, events: []const u8) !?
 const test_url = "https://api.example/v1/responses";
 const test_headers = [_]std.http.Header{.{ .name = "authorization", .value = "Bearer secret" }};
 
-test "a stored reply is continued by its ID only while the account, the model and the history after hooks match" {
+test "stored reply continues by ID while account, model and history match" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

@@ -812,7 +812,7 @@ fn actionIndex(name: []const u8) u8 {
     unreachable;
 }
 
-test "the stop action ends the command and its process group, and the result says so" {
+test "stop action kills command process group and reports it in result" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     var buffer: [4]u8 = undefined;
@@ -1419,7 +1419,7 @@ test "bash runs its command inside the sandbox" {
     _ = try expectStatus(result.text, "[exit code 0, elapsed ");
 }
 
-test "the result of a command says what the sandbox denied it, and which command may do it" {
+test "bash result reports sandbox denials and which command is allowed" {
     if (!sandbox.supported) {
         return error.SkipZigTest;
     }
@@ -1489,7 +1489,7 @@ fn sleepMs(ms: u64) void {
     std.Io.sleep(testing.io, .fromMilliseconds(@intCast(ms)), .awake) catch {};
 }
 
-test "a command started in the background returns at once with its job, and output gives what it wrote since the last read" {
+test "background bash returns job immediately and streams incremental output" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     var jobs: Jobs = .init(testing.allocator, testing.io);
@@ -1604,7 +1604,7 @@ test "a job finishes when its leader exits but another writer holds the pipe ope
     try testing.expect(std.mem.indexOf(u8, result.text, "output may be incomplete") != null);
 }
 
-test "stop ends a job, and its output says it was stopped" {
+test "job stop terminates job and marks output as stopped" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     var jobs: Jobs = .init(testing.allocator, testing.io);
@@ -1751,7 +1751,7 @@ test "a job reads again the start of a character that the output before it ends 
     try testing.expectEqual(0, report.omitted);
 }
 
-test "run needs only command, and runs it in the working directory" {
+test "bash requires only command and defaults to working directory" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
 
@@ -1763,7 +1763,7 @@ test "run needs only command, and runs it in the working directory" {
     _ = try expectStatus(result.text, "[exit code 0, elapsed ");
 }
 
-test "bash and job check their arguments, and need jobs for a job" {
+test "bash and job validate arguments and require a Jobs instance" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     const cases = [_]struct { []const u8, []const u8, []const u8 }{
@@ -1786,7 +1786,7 @@ test "bash and job check their arguments, and need jobs for a job" {
     try testing.expectEqualStrings("there is no job 9", dir.call("job", .{ .action = "output", .id = 9 }).text);
 }
 
-test "ending the jobs ends the commands that still run, and each job that ends is reported once" {
+test "Jobs.deinit kills running jobs and reports each completion once" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     const Heard = struct {

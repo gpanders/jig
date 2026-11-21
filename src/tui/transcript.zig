@@ -353,7 +353,7 @@ test "text deltas join one assistant item" {
     try testing.expectEqualStrings("pong", transcript.items.items[0].assistant.items);
 }
 
-test "the calls of a subagent go after its call and the calls it made before, and other items go at the end" {
+test "subagent calls nest after their parent call while other items append at end" {
     const gpa = testing.allocator;
     var transcript = Transcript.init(gpa);
     defer transcript.deinit();
@@ -421,7 +421,7 @@ test "thinking deltas join their own item" {
     try testing.expectEqualStrings("answer", transcript.items.items[1].assistant.items);
 }
 
-test "thinking starts folded, a click opens one block, and the key opens every block and those that follow" {
+test "thinking starts folded; click toggles one block while key toggles all" {
     const gpa = testing.allocator;
     var transcript = Transcript.init(gpa);
     defer transcript.deinit();
@@ -463,7 +463,7 @@ test "a tool result finds its call and sets the state" {
     try testing.expect(!tool.open);
 }
 
-test "a started call keeps its start time and its actions until its result, and a start with no call frees its strings" {
+test "tool start keeps start time and actions until result or frees strings if unmatched" {
     const gpa = testing.allocator;
     var transcript = Transcript.init(gpa);
     defer transcript.deinit();

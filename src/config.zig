@@ -547,7 +547,7 @@ const builtin_credentials = [_]Credential{
     .{ .provider = "cloudflare-ai-gateway", .token = "secret" },
 };
 
-test "the built-in config gives the Workers AI models and their provider, and no model to start with" {
+test "built-in config provides Workers AI models with no default selection" {
     var fixture: Fixture = undefined;
     try fixture.init(&cloudflare);
     defer fixture.deinit();
@@ -591,7 +591,7 @@ test "the built-in config gives the Workers AI models and their provider, and no
     try testing.expectEqual(null, provider.credential_header);
 }
 
-test "the built-in AI Gateway provider names the gateway, takes its id from a variable, and asks Anthropic and OpenAI models through their own APIs" {
+test "built-in AI Gateway provider expands id and routes Anthropic and OpenAI models" {
     var fixture: Fixture = undefined;
     try fixture.init(&cloudflare);
     defer fixture.deinit();
@@ -663,7 +663,7 @@ test "only models that accept images see them" {
     }
 }
 
-test "the providers and their models are in the order of their names, and two providers can have a model with the same name" {
+test "providers and models sort by name while allowing duplicate model names across providers" {
     var fixture: Fixture = undefined;
     try fixture.init(&.{.{ "LOCAL_KEY", "k" }});
     defer fixture.deinit();
@@ -711,7 +711,7 @@ test "the providers and their models are in the order of their names, and two pr
     try testing.expectEqual(null, built.provider("gateway").?.token);
 }
 
-test "a variable that is not set and a credential with a problem make their provider unavailable with a notice, a missing credential without one, and the others still work" {
+test "unavailable providers emit notices except for missing credentials while others stay usable" {
     var fixture: Fixture = undefined;
     try fixture.init(&.{.{ "CLOUDFLARE_ACCOUNT_ID", "acct" }});
     defer fixture.deinit();
@@ -752,7 +752,7 @@ test "a provider with the name fake and a provider with a bad url are left out w
     try testing.expectEqual(0, built.providers.len);
 }
 
-test "a variable is replaced wherever it is named, and text without one stays as it is" {
+test "expand replaces referenced env vars and leaves plain text unchanged" {
     var fixture: Fixture = undefined;
     try fixture.init(&.{ .{ "A", "1" }, .{ "EMPTY", "" } });
     defer fixture.deinit();
@@ -776,7 +776,7 @@ test "a variable that is not set or empty gives its fallback" {
     try testing.expectEqualStrings("/", try expand(arena, "${B:-}/", &fixture.env, &missing));
 }
 
-test "a model's url is resolved against the url of its provider, and its options win over those of the provider" {
+test "model url resolves against provider url and model options override provider options" {
     var fixture: Fixture = undefined;
     try fixture.init(&.{.{ "ACCOUNT", "a1" }});
     defer fixture.deinit();
@@ -819,7 +819,7 @@ test "a model url with a variable that is not set makes its provider unavailable
     try testing.expectEqualStrings("NOT_SET is not set", built.whyNot("unset").?);
 }
 
-test "a header, a credential or a credential header that is not valid makes its provider unavailable, and no reason shows a value" {
+test "invalid header or credential disables provider without leaking secret values" {
     var fixture: Fixture = undefined;
     try fixture.init(&.{.{ "EVIL", "sec\r\nx-injected: ret" }});
     defer fixture.deinit();
@@ -855,7 +855,7 @@ test "a header, a credential or a credential header that is not valid makes its 
     }
 }
 
-test "a model of a catalog whose url jig cannot use is left out with a notice, and its provider stays available" {
+test "catalog model with unusable url is dropped with notice while provider stays usable" {
     var fixture: Fixture = undefined;
     try fixture.init(&.{});
     defer fixture.deinit();
@@ -886,7 +886,7 @@ test "a model of a catalog stays marked as one" {
     try testing.expect(!built.models[1].remote);
 }
 
-test "a catalog url is resolved against its provider, and only a url of the same origin gets the headers and the credential of the provider" {
+test "catalog url resolves against provider and sends credentials only to same origin" {
     var fixture: Fixture = undefined;
     try fixture.init(&.{.{ "ORG", "o1" }});
     defer fixture.deinit();

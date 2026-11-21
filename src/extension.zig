@@ -3644,7 +3644,7 @@ pub const TestHost = struct {
     }
 };
 
-test "a Lua tool is listed with its schema, gets its arguments as a table and returns the text for the model" {
+test "Lua tool exposes schema, receives table args and returns text" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -3679,7 +3679,7 @@ test "a Lua tool is listed with its schema, gets its arguments as a table and re
     try testing.expectEqual(0, c.lua_gettop(t.host.vm.state));
 }
 
-test "execute fails without an error by returning nil and a message, with details, and passes on what ctx.tools returns" {
+test "execute returns nil with message/details on soft failure and forwards ctx.tools" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -3698,7 +3698,7 @@ test "execute fails without an error by returning nil and a message, with detail
     try testing.expect(std.mem.indexOf(u8, passed.text, "traceback") == null);
 }
 
-test "an error in execute is a failed result with a traceback, and the next call works" {
+test "execute error returns traceback and leaves VM usable" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -3721,7 +3721,7 @@ test "an error in execute is a failed result with a traceback, and the next call
     try testing.expectEqual(0, c.lua_gettop(t.host.vm.state));
 }
 
-test "a file with an error gives a notice, and what was registered before the error stays" {
+test "init file error reports notice while keeping earlier registrations" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -3761,7 +3761,7 @@ test "a wrong argument to a jig function is an error that names the function and
     try testing.expectEqual(5, t.builder.registry().tools.len);
 }
 
-test "a tool that never ends stops soon after the interrupt, and the next call works" {
+test "interrupted Lua tool stops promptly and leaves VM usable" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -3789,7 +3789,7 @@ test "a tool that never ends stops soon after the interrupt, and the next call w
     try testing.expectEqualStrings("done", t.call("spin", "{}").text);
 }
 
-test "a tool that needs more memory than the limit gets an error, and the next call works" {
+test "Lua tool exceeding memory limit fails cleanly and leaves VM usable" {
     var t: TestHost = undefined;
     try t.init(.{ .memory_limit = 512 * 1024 });
     defer t.deinit();
@@ -3806,7 +3806,7 @@ test "a tool that needs more memory than the limit gets an error, and the next c
     try testing.expectEqualStrings("kept 10", t.call("hoard", "{\"count\":10}").text);
 }
 
-test "jig.json makes text from values and values from text, and both ways agree" {
+test "jig.json round-trips Lua values and JSON text" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -3866,7 +3866,7 @@ test "the output of a tool that a Lua tool runs shows in the call of the Lua too
     try testing.expectEqualStrings("call-outer: part\n", shown.calls.items);
 }
 
-test "a Lua tool that takes the place of another without renderers shows calls and results as the other does" {
+test "replacement Lua tool inherits renderers from replaced tool" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -3904,7 +3904,7 @@ test "a Lua tool that returns what ctx.tools gave passes on its images" {
     try testing.expectEqual(@as(usize, 1), shot.images.len);
 }
 
-test "ctx.tools gives the renderers of a tool as functions that return spans, so a Lua tool can extend them" {
+test "ctx.tools exposes tool renderers as functions returning spans" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -3939,7 +3939,7 @@ test "ctx.tools gives the renderers of a tool as functions that return spans, so
     try testing.expectEqual(0, t.host.notices.items.len);
 }
 
-test "the own name of a tool in ctx.tools renders as the tool it replaced, and a tool without renderers shows its raw arguments and text" {
+test "ctx.tools own name renders as replaced tool and defaults to raw without renderers" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -3982,7 +3982,7 @@ test "the own name of a tool in ctx.tools renders as the tool it replaced, and a
     try testing.expectEqual(0, t.host.notices.items.len);
 }
 
-test "execute of ctx.tools fails in a render function with why, and a render function sees only the tools that the call may use" {
+test "ctx.tools in a render function blocks execute and filters to allowed tools" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -4011,7 +4011,7 @@ test "execute of ctx.tools fails in a render function with why, and a render fun
     try testing.expect(std.mem.endsWith(u8, t.lastNotice(), "ctx.tools.read.execute works only in execute, not in renderresult"));
 }
 
-test "a Lua tool that replaces read runs in its stead, and its own name in ctx.tools is the tool it replaced, without the hooks again" {
+test "replacement Lua tool runs in place of read and calls original via ctx.tools" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -4046,7 +4046,7 @@ test "a Lua tool that replaces read runs in its stead, and its own name in ctx.t
     try testing.expectEqual(0, c.lua_gettop(t.host.vm.state));
 }
 
-test "ctx.tools runs the tools that the call may use through the hooks, hidden, and gives their text, data and failure" {
+test "ctx.tools runs allowed tools through hooks without UI output" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -4089,7 +4089,7 @@ test "ctx.tools runs the tools that the call may use through the hooks, hidden, 
     try testing.expectEqualStrings("[1 file you read changed since you read it: a.txt. Read it again before you edit it.]", (try known.check(testing.io, t.dir.arena())) orelse "");
 }
 
-test "ctx.activity sets the text of the activity of the run, and does nothing when the run has none" {
+test "ctx.activity updates run activity text and is a no-op outside runs" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -4114,7 +4114,7 @@ test "ctx.activity sets the text of the activity of the run, and does nothing wh
     try testing.expectEqualStrings("ok", t.call("busy", "{}").text);
 }
 
-test "jig.tools describes a registered tool with a fresh schema on each access, so a replacement can extend it" {
+test "jig.tools returns a fresh schema copy on each access" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -4150,7 +4150,7 @@ test "jig.tools describes a registered tool with a fresh schema on each access, 
     try testing.expectEqualStrings("init.lua:1: jig.tool: actions must be a list of { name, label }", t.lastNotice());
 }
 
-test "rendercall and renderresult set what a UI shows collapsed and open, nil shows nothing, and a tool without them shows its raw arguments and text" {
+test "rendercall and renderresult customize collapsed, open, nil and default tool display" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -4259,7 +4259,7 @@ test "rendercall runs once the task in the VM leaves it or waits in a call of ct
     try testing.expectEqualStrings("[inner call]", t.call("inner", "{}").text);
 }
 
-test "a render that waits for the VM gives up when its task is canceled, and the task stays canceled" {
+test "canceled render task gives up waiting for VM and stays canceled" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -4313,7 +4313,7 @@ test "a Lua tool runs while another waits in a call of ctx.tools, from the task 
     try testing.expectEqualStrings("leaf done, leaf done", t.call("outer", "{}").text);
 }
 
-test "a Lua hook of a call runs while a Lua tool waits in a call of ctx.tools, from the task that waits or another" {
+test "Lua tool hook runs while another Lua tool waits in ctx.tools" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -4366,7 +4366,7 @@ const Notices = struct {
     }
 };
 
-test "Lua hooks change a request, block a call, change a result and hear that a run ended, each through an event" {
+test "Lua hooks handle request, tool_call, tool_result and run_end events" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -4411,7 +4411,7 @@ test "Lua hooks change a request, block a call, change a result and hear that a 
     try testing.expectEqual(0, c.lua_gettop(t.host.vm.state));
 }
 
-test "ui_attach hooks read the default options of a UI and change them in order, and one that fails changes nothing" {
+test "ui_attach hooks update default UI options in order and ignore failing hooks" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -4448,7 +4448,7 @@ test "ui_attach hooks read the default options of a UI and change them in order,
     try testing.expectEqualStrings("the hook init.lua:9 failed in ui_attach: broken", notices.lines.items[0].text);
 }
 
-test "a Lua hook that fails gives a notice with the place of the hook, and a failed result hook withholds the result" {
+test "failing Lua hook reports its location and failed tool_result withholds result" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -4481,7 +4481,7 @@ fn renderRequest(made: registry.Registry, arena: Allocator, notices: ?tools.Noti
     return system_prompt.render(arena, made.beforeRequest(arena, .{ .sections = &sections }, notices).sections);
 }
 
-test "before_request hooks change the sections of the prompt in event.prompt, and jig.prompt adds its sections to each request" {
+test "before_request hooks edit event.prompt and jig.prompt adds sections per request" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -4525,7 +4525,7 @@ test "before_request hooks change the sections of the prompt in event.prompt, an
     try testing.expect(std.mem.indexOf(u8, later, "<section name=\"later\">\nLater.\n</section>") != null);
 }
 
-test "before_request hooks see the tools of the request in event.tools, remove one, and change what the model sees of another" {
+test "before_request hooks remove or edit tools in event.tools" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -4560,7 +4560,7 @@ test "before_request hooks see the tools of the request in event.tools, remove o
     try testing.expectEqualStrings(offered[2].parameters_json, shown.tools[1].parameters_json);
 }
 
-test "a section that is not a string or a table of lines and sections by name fails its hook, and changes nothing" {
+test "invalid prompt section fails before_request hook without mutating prompt" {
     const cases = [_]struct { []const u8, []const u8 }{
         .{ "jig.prompt.jig = 'mine'", "the hook jig.prompt failed in before_request: jig.prompt cannot hold a section named jig" },
         .{ "jig.prompt = { 'loose' }", "the hook jig.prompt failed in before_request: jig.prompt holds only sections by name" },
@@ -4612,7 +4612,7 @@ fn interruptAndLeak(tool_: *const tools.Tool, _: tools.Context, arena: Allocator
     return tools.plainResult(arena, "partial output sk-1", true);
 }
 
-test "a short Lua tool_result hook changes the result of a call that the user interrupted, and a long one withholds it" {
+test "short tool_result hook runs after interrupt while slow hook withholds result" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -4658,7 +4658,7 @@ test "a Lua tool_result hook that catches the interrupt withholds the result" {
     }
 }
 
-test "jig.notify keeps a line for the UI while the file loads, and sends it at once when the core runs" {
+test "jig.notify buffers notices during init and sends immediately once running" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -4682,7 +4682,7 @@ test "jig.notify keeps a line for the UI while the file loads, and sends it at o
     try testing.expectEqual(tools.Notify.Level.info, notices.lines.items[0].level);
 }
 
-test "jig.providers starts with the providers that the core gives, and Lua adds, changes and removes providers and models" {
+test "jig.providers seeds core defaults and lets Lua add, edit or remove entries" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -4776,7 +4776,7 @@ test "jig.providers starts with the providers that the core gives, and Lua adds,
     try testing.expectEqual(null, models.indexOf(built.models, "old"));
 }
 
-test "a provider can have a catalog, whose parse function makes models of the decoded body and survives a round trip" {
+test "provider catalog parse function builds models and survives round trip" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -4838,7 +4838,7 @@ test "a provider can have a catalog, whose parse function makes models of the de
     };
 }
 
-test "jig.auth starts with the sources that the core gives, and Lua adds and changes them" {
+test "jig.auth seeds core sources and lets Lua add or edit them" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -4871,7 +4871,7 @@ test "jig.auth starts with the sources that the core gives, and Lua adds and cha
     try testing.expectEqual(null, refused.auth[0].command);
 }
 
-test "jig.model and jig.thinking are what a new session starts with until the core starts, and a wrong value is an error where it is written" {
+test "jig.model and jig.thinking set startup defaults and reject bad values" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -4895,7 +4895,7 @@ test "jig.model and jig.thinking are what a new session starts with until the co
     try testing.expectEqualStrings("local/small", (try t.host.readSettings(arena, .{})).model);
 }
 
-test "once the core runs, jig.model and jig.thinking are the selection, and writing them selects" {
+test "jig.model and jig.thinking read and update active core selection" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -4948,7 +4948,7 @@ test "once the core runs, jig.model and jig.thinking are the selection, and writ
     try testing.expectEqualStrings("local/small", chooser.model);
 }
 
-test "a provider or a model that the core cannot read gives a notice that names it, and the providers keep their default" {
+test "unreadable provider or model emits notice and keeps defaults" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -4975,7 +4975,7 @@ test "a provider or a model that the core cannot read gives a notice that names 
     }
 }
 
-test "the settings on jig start with the defaults that the core gives, and the core reads what init.lua made of them" {
+test "jig settings seed defaults and read back init.lua changes" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -5009,7 +5009,7 @@ test "the settings on jig start with the defaults that the core gives, and the c
     try testing.expectEqual(0, t.host.notices.items.len);
 }
 
-test "jig.compaction starts with its defaults, a model can set its own limits, and the core reads both" {
+test "jig.compaction reads defaults and per-model overrides" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -5030,7 +5030,7 @@ test "jig.compaction starts with its defaults, a model can set its own limits, a
     try testing.expectEqual(0, t.host.notices.items.len);
 }
 
-test "jig.mcp gives the servers sorted by name, and a server without a url, or with a command, gives a notice" {
+test "jig.mcp sorts servers by name and reports missing url or command field" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -5207,7 +5207,7 @@ test "a function of the sandbox decides while a Lua tool runs the tool that it r
     try testing.expectEqualStrings("[no log]", t.call("inner", "{}").text);
 }
 
-test "a command of the sandbox that jig cannot read gives a notice, and the sandbox has no rules" {
+test "unreadable sandbox command emits notice and clears rules" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -5233,7 +5233,7 @@ test "a command of the sandbox that jig cannot read gives a notice, and the sand
     }
 }
 
-test "a setting that the core cannot read gives a notice and its default, and a sandbox that it cannot read has no rules" {
+test "invalid settings fall back to defaults with notices and nil clears lists" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -5243,26 +5243,36 @@ test "a setting that the core cannot read gives a notice and its default, and a 
     try t.loadClean(
         \\jig.context = "AGENTS.md"
         \\jig.skills = { "/a", 5 }
-        \\jig.sandbox = { writes = {} }
     );
     const read = try t.host.readSettings(arena, defaults);
     try testing.expectEqualStrings("AGENTS.md", read.context[0]);
     try testing.expectEqualStrings("/s", read.skills[0]);
-    // On, with no rule of the user: the safe side of a mistake.
-    const spec = read.sandbox.?;
-    try testing.expectEqual(0, spec.write.allow.len);
     var texts: std.ArrayList([]const u8) = .empty;
     for (t.host.notices.items) |notice| try texts.append(arena, notice.text);
     const all = try std.mem.join(arena, "\n", texts.items);
     errdefer std.debug.print("{s}\n", .{all});
     try testing.expect(std.mem.indexOf(u8, all, "jig.context must be a list of strings") != null);
     try testing.expect(std.mem.indexOf(u8, all, "jig.skills must be a list of strings") != null);
-    try testing.expect(std.mem.indexOf(u8, all, "jig.sandbox: unknown field writes; the sandbox has no rules") != null);
 
     // A list that is nil is empty.
     try t.loadClean("jig.context = nil");
     const cleared = try t.host.readSettings(arena, defaults);
     try testing.expectEqual(0, cleared.context.len);
+}
+
+test "invalid jig.sandbox enables sandbox with no rules and reports notice" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const arena = t.dir.arena();
+    const defaults: Host.Settings = .{ .model = "small" };
+    try t.host.setSettings(defaults);
+    try t.loadClean("jig.sandbox = { writes = {} }");
+    const read = try t.host.readSettings(arena, defaults);
+    // On, with no rule of the user: the safe side of a mistake.
+    const spec = read.sandbox.?;
+    try testing.expectEqual(0, spec.write.allow.len);
+    try testing.expect(std.mem.indexOf(u8, t.lastNotice(), "jig.sandbox: unknown field writes; the sandbox has no rules") != null);
 }
 
 test "jig.paths holds the places of jig, for rules that keep the agent out of them" {
@@ -5334,7 +5344,7 @@ test "init.lua loads from a file and requires modules from the module directorie
     try testing.expect(std.mem.startsWith(u8, t.lastNotice(), "bad.lua:1: module 'no_such' not found"));
 }
 
-test "the examples load, and their tools and hooks do what they show" {
+test "example extensions load and run their tools and hooks" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -5553,7 +5563,7 @@ test "Lua code can make the widgets of jig from what jig gives it" {
     }
 }
 
-test "a spinner joins with text into a segment, and a segment that .. made joins on" {
+test "spinner concatenates with text and chains into segments" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -5624,7 +5634,7 @@ const FixedUsage = struct {
     }
 };
 
-test "jig.usage gives the tokens, the cost, the cache hit rate and the context of the session, and of each model, and zeros before the core runs" {
+test "jig.usage reports session and per-model metrics and zeros before core runs" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -5659,7 +5669,7 @@ test "jig.usage gives the tokens, the cost, the cache hit rate and the context o
     try t.loadClean("local usage = jig.usage() assert(usage.cache_hit == nil and usage.context == nil)");
 }
 
-test "a jig.ui.footer of init.lua makes the footer, of rows of segments that are strings or styled spans, and can add to the default" {
+test "jig.ui.footer builds custom footer rows and extends the default" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -5679,7 +5689,7 @@ test "a jig.ui.footer of init.lua makes the footer, of rows of segments that are
     try testing.expect(styled.style.bold and !styled.style.italic);
 }
 
-test "every callback gets a context first that tells the time, the working directory, the session and the model" {
+test "callbacks receive context with time, cwd, session and model" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -5808,7 +5818,7 @@ const FakeActor = struct {
     }
 };
 
-test "jig.bind binds a key to an action or a function, jig.unbind removes bindings, and jig.bindings lists them" {
+test "jig.bind, jig.unbind and jig.bindings manage key bindings" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -5850,6 +5860,15 @@ test "jig.bind binds a key to an action or a function, jig.unbind removes bindin
     const caller = t.host.caller();
     caller.call(caller.ctx, f5.action.function, f5.args_json);
     try testing.expectEqualStrings("f5 2", t.lastNotice());
+}
+
+test "jig.bind and jig.unbind report invalid arguments" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
+    defer bindings.deinit();
+    t.host.bindings = &bindings;
 
     const wrong = [_]struct { []const u8, []const u8 }{
         .{ "jig.bind('ctrl+b>c', 'quit')", "jig.bind: cannot read the key ctrl+b>c" },
@@ -5878,7 +5897,7 @@ test "a function bound to a key that fails gives a notice" {
     try testing.expect(std.mem.indexOf(u8, t.lastNotice(), "no luck") != null);
 }
 
-test "jig.actions lists the actions that can run now at their names, and trigger runs one" {
+test "jig.actions lists active actions and runs them via trigger" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -5955,7 +5974,7 @@ fn deliver(t: *TestHost, event: overlays.Event) void {
     handler.deliver(handler.ctx, event);
 }
 
-test "jig.ui.open opens a tree of widgets, on hears what the user did, and the handle changes and closes the overlay" {
+test "jig.ui.open handles overlay widget events, updates and close" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -6016,7 +6035,7 @@ test "jig.ui.open opens a tree of widgets, on hears what the user did, and the h
     try testing.expectEqualDeep(@as([]const u32, &.{2}), fake.closed.items);
 }
 
-test "jig.ui.open shows text that is not UTF-8 as text, and an item keeps its own value" {
+test "jig.ui.open preserves non-UTF-8 text and item values" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -6172,7 +6191,7 @@ test "the dialogs of jig are made of jig.ui.open and the widgets" {
     try testing.expectEqualDeep(ask, opened[4].nodes);
 }
 
-test "a tool_call hook that returns a dialog waits for its answer, and what the function returns is the answer" {
+test "tool_call hook returning a dialog awaits and applies its answer" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -6322,7 +6341,7 @@ test "a dialog that a hook cannot wait for is closed and blocks the call" {
     try testing.expectEqual(null, t.host.awaitedBy(1));
 }
 
-test "a tool_call hook that catches the interrupt and returns a dialog blocks the call and closes the dialog" {
+test "tool_call hook catching interrupt to open a dialog closes it and blocks call" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -6363,7 +6382,7 @@ test "an answer that cannot be kept blocks the call" {
     try testing.expectEqualStrings("out of memory", t.host.awaitOverlay(t.dir.arena(), 7).?);
 }
 
-test "a wrapper that fails after the tool it wraps ran ends the call, and nothing runs again" {
+test "wrapper failing after calling wrapped tool stops without re-running" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -6460,7 +6479,7 @@ test "the type definitions have an entry for every function of jig" {
     }));
 }
 
-test "in a run, a Lua tool is in the request, its result reaches the model, and a Lua hook changes the request" {
+test "Lua tool and hook participate in an agent run" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

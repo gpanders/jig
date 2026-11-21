@@ -157,7 +157,7 @@ test "a cut needs more than an earlier summary before it" {
     try testing.expectEqual(@as(?usize, null), cut(&history, 200));
 }
 
-test "a model's own limits win over the settings, and an unknown window never compacts" {
+test "per-model compaction limits override defaults while unknown window skips compaction" {
     const settings: Settings = .{ .reserve = 100 };
     var model: models.Entry = .{ .name = "m", .id = "m", .provider = "p", .max_output = 0, .context_window = 1000 };
     try testing.expect(!overLimit(settings, &model, 900));

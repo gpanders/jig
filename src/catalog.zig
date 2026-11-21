@@ -225,7 +225,7 @@ test "the copy of a catalog is in the XDG cache directory, or below the home dir
     try testing.expectEqualStrings("/cache/jig/catalogs/p.json", try cachePath(arena, &env, "p"));
 }
 
-test "a saved copy loads with its tag, and a copy without a tag drops the old tag" {
+test "saved catalog copy loads its etag and drops old tag when missing" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -246,7 +246,7 @@ test "a saved copy loads with its tag, and a copy without a tag drops the old ta
     try testing.expectEqual(null, second.etag);
 }
 
-test "the OpenAI form gives one model for each id, and another form is an error" {
+test "OpenAI catalog parser extracts models by id and rejects invalid shapes" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -341,7 +341,7 @@ fn fetchFrom(arena: Allocator, server: *TestServer, etag: ?[]const u8, progress:
     return fetch(testing.io, &client, arena, request, etag, progress, .fromSeconds(5), reason);
 }
 
-test "a fetch sends the credential, the headers and the tag, and gets the body, its new tag and its progress" {
+test "catalog fetch sends credentials, headers and etag while reporting progress" {
     const body = "{\"data\":[{\"id\":\"a\"}]}";
     var server: TestServer = undefined;
     try server.start(std.fmt.comptimePrint("HTTP/1.1 200 OK\r\netag: \"v2\"\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}", .{ body.len, body }));
@@ -364,7 +364,7 @@ test "a fetch sends the credential, the headers and the tag, and gets the body, 
     try testing.expect(std.mem.indexOf(u8, request, "\r\nif-none-match: \"v1\"\r\n") != null);
 }
 
-test "a fetch of a current copy is not modified, and a failed one tells why" {
+test "catalog fetch handles 304 not modified and reports failure reasons" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

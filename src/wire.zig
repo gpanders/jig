@@ -679,7 +679,7 @@ const Waiting = struct {
     }
 };
 
-test "a response answers its request once, and a result that cannot be read fails the request" {
+test "wire response settles request once and fails on unreadable result" {
     var waiting: Waiting = .{};
     const waiting_methods = waiting.methods;
     const methods: Methods = .{ .ctx = &waiting, .of = Waiting.of };

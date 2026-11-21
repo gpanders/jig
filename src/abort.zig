@@ -58,7 +58,7 @@ test "a waiter in another task wakes when the signal is set" {
     try testing.expect(waiter.await(testing.io));
 }
 
-test "a wait times out while the signal is unset, and reset clears the signal" {
+test "abort wait times out while unset and reset clears it" {
     var abort: Abort = .{};
     try testing.expect(!abort.isSet());
 

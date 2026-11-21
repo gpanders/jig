@@ -457,7 +457,7 @@ test "an error carries a traceback after its first line" {
     try testing.expect(std.mem.indexOf(u8, full, "inner") != null);
 }
 
-test "the standard libraries are there without io and processes, and C modules cannot be loaded" {
+test "Lua stdlibs exclude io/os and block loading C modules" {
     const vm = try Vm.create(testing.allocator, 16 * megabyte);
     defer vm.destroy();
     var tmp = testing.tmpDir(.{});
@@ -485,7 +485,7 @@ test "the standard libraries are there without io and processes, and C modules c
     , "=test");
 }
 
-test "code that needs more memory than the limit gets an error, and the VM works after it" {
+test "memory-limit error leaves Lua VM usable" {
     const vm = try Vm.create(testing.allocator, 512 * 1024);
     defer vm.destroy();
     try testing.expectError(error.Lua, vm.run("local t = {} for i = 1, 1e9 do t[i] = string.rep('x', 1000) .. i end", "=test"));
@@ -531,7 +531,7 @@ fn encoded(vm: *Vm, arena: Allocator, comptime expression: []const u8) ![]const 
     };
 }
 
-test "Lua values become JSON: an empty table is an object, and a table with a first element is an array" {
+test "JSON encoding maps empty tables to objects and 1-indexed tables to arrays" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -554,7 +554,7 @@ test "Lua values become JSON: an empty table is an object, and a table with a fi
     try testing.expectEqual(0, c.lua_gettop(vm.state));
 }
 
-test "JSON becomes Lua values and back: arrays stay arrays, also empty ones, and null in an array stays" {
+test "JSON round-trip preserves empty arrays and null array elements" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

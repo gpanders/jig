@@ -132,7 +132,7 @@ const Tree = struct {
     }
 };
 
-test "the context files come from the config directory, then from the root down to the working directory, in the order of the names" {
+test "context files load from config dir then root to cwd in name order" {
     var tree: Tree = undefined;
     try tree.init();
     defer tree.deinit();
@@ -154,7 +154,7 @@ test "the context files come from the config directory, then from the root down 
     try testing.expectEqualStrings(try tree.path("a/b/AGENTS.user.md"), last[2].path);
 }
 
-test "a file is read once when the working directory is below the config directory, and a large file is cut" {
+test "context deduplicates files under config dir and truncates oversized files" {
     var tree: Tree = undefined;
     try tree.init();
     defer tree.deinit();
@@ -198,7 +198,7 @@ test "a context file is UTF-8 text, also when it holds other bytes or is cut ins
     try testing.expectEqual(max_bytes, stray[stray.len - 1].text.len);
 }
 
-test "the section holds each file under its path, and is empty without files" {
+test "context section formats files under paths or stays empty without files" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

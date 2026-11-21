@@ -272,7 +272,7 @@ fn spawnLog(io: Io, predicate: []const u8) !std.process.Child {
 
 const testing = std.testing;
 
-test "log stream ends once nothing holds the other end of its input, as when the process that started it dies" {
+test "log stream ends on EOF when parent writer closes" {
     if (!builtin.os.tag.isDarwin()) return error.SkipZigTest;
     const io = testing.io;
     var process = try spawnLog(io, "eventMessage CONTAINS \"jig-test-input-closed\"");
@@ -342,7 +342,7 @@ test "an oversized log line does not hide the next denial" {
     try testing.expectEqualStrings("/x", found[0].target);
 }
 
-test "a record keeps each denial of a call once, and a call takes its own" {
+test "denial record deduplicates entries and partitions them by call id" {
     var record: Record = .init(testing.allocator, testing.io);
     defer record.deinit();
     const denial: Denial = .{ .process = "touch", .operation = "file-write-create", .target = "/x" };

@@ -592,7 +592,7 @@ const fruit = [_]Node{
     .{ .kind = .field, .value = "hi", .placeholder = "note" },
 };
 
-test "a list moves its selection, typing filters it, and enter submits the item that matches" {
+test "overlay list moves selection, filters on typing and submits on enter" {
     var set: Overlays = .init(testing.allocator);
     defer set.deinit();
     try testing.expectEqual(Outcome.none, try press(&set, typed("a")));
@@ -617,7 +617,7 @@ test "a list moves its selection, typing filters it, and enter submits the item 
     try testing.expectEqual(@as(?u32, 1), outcome.event.index);
 }
 
-test "tab moves the focus to the field, which edits locally and submits its text, and esc cancels" {
+test "tab focuses input field to edit and submit while esc cancels" {
     var set: Overlays = .init(testing.allocator);
     defer set.deinit();
     try set.show(try openMessage(testing.allocator, 7, &fruit));
@@ -649,7 +649,7 @@ test "a field shows and submits text that is not UTF-8 as text" {
     _ = try set.draw(ctx, owner, &@import("theme.zig").default, .{ .width = 20, .height = 5 });
 }
 
-test "an update keeps what the user did in a widget of the same kind at the same place, and close takes the overlay away" {
+test "overlay update preserves matching widget state and close removes overlay" {
     var set: Overlays = .init(testing.allocator);
     defer set.deinit();
     try set.show(try openMessage(testing.allocator, 7, &fruit));

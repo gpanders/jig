@@ -323,7 +323,7 @@ const test_model: models.Entry = .{
     .max_output = 4096,
 };
 
-test "the images of tool results follow the last of them in a user message, and a note stands for them for a model that does not see images" {
+test "tool result images follow in a user message or become notes without vision" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -505,7 +505,7 @@ test "recorded replies of the other Workers AI models give the same text, calls,
     }
 }
 
-test "each finish reason maps to how the reply ended, and an unknown one is named" {
+test "finish reasons map to Finish variants and unknown ones report their name" {
     const cases = [_]struct { []const u8, provider.Finish }{
         .{ "stop", .stop },
         .{ "length", .length },

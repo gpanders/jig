@@ -114,7 +114,7 @@ const Prefix = struct {
     }
 };
 
-test "the docs are found below the prefix of the program, also through a link, and not when they are missing" {
+test "docs resolve under executable prefix including symlinks or return null if missing" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

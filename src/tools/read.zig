@@ -411,7 +411,7 @@ test "read fails for a binary file" {
     try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "{s}: binary file", .{path}), result.text);
 }
 
-test "read gives an image to the model as an image, whatever the file is named, with its type and size as text" {
+test "read detects images by content and returns type and size text" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     const cases = [_]struct { []const u8, []const u8 }{

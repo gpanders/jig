@@ -108,7 +108,7 @@ fn fail(self: *OutputFile, io: std.Io, err: anyerror) void {
 
 const testing = std.testing;
 
-test "OutputFile disambiguates colliding call ids, skips empty spills, and deletes partial files on write failure" {
+test "OutputFile disambiguates ids, skips empty spills and removes partial files on error" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

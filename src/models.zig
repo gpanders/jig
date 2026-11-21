@@ -271,7 +271,7 @@ test "a model is found by provider/name, or by its name alone when one provider 
     try testing.expectEqual(null, indexOf(&list, ""));
 }
 
-test "a name alone that a model of a catalog shares with a given model of another provider is the given model" {
+test "short model name prefers static model over catalog model from another provider" {
     const list = [_]Entry{
         .{ .name = "b", .id = "listed", .provider = "gateway", .remote = true, .max_output = 0 },
         .{ .name = "b", .id = "given", .provider = "p", .max_output = 0 },

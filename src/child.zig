@@ -496,7 +496,7 @@ fn killListed(dir: Io.Dir, path: []const u8) !void {
     std.posix.kill(try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, text, "\n"), 10), .KILL) catch {};
 }
 
-test "a core that ended is reported with its error output, also while a process that it started keeps the error output open" {
+test "exited core reports stderr even while child keeps stderr open" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -512,7 +512,7 @@ test "a core that ended is reported with its error output, also while a process 
     try testing.expectEqualStrings("boom", try ending.wait());
 }
 
-test "stop gives up on output that a process the core started keeps open, and reports no end" {
+test "stop gives up on held stdout without reporting an unexpected end" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -681,7 +681,7 @@ test "the built jig ends when the UI hangs up" {
     try testing.expectEqualStrings("", try ending.wait());
 }
 
-test "an adopted core answers, and stop reaps it by the process ID of its attach answer" {
+test "adopted core answers requests and stop reaps its PID" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -750,7 +750,7 @@ test "a core that writes its problems to a log file reports them when it ends" {
     try testing.expect(std.mem.indexOf(u8, try ending.wait(), "cannot continue session nope") != null);
 }
 
-test "the built jig starts when the provider of its model has no key, says why, and refuses prompts" {
+test "built jig starts without key, reports notice and refuses prompts" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const exe = try builtJig();
@@ -920,7 +920,7 @@ test "the built jig restarts into a new core that goes on with the session and s
     try messages.waitFor(.agent_end, 2);
 }
 
-test "the built jig tells a UI which provider cannot be used, and works with another" {
+test "built jig reports unusable provider while working with another" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -990,7 +990,7 @@ test "a core that restarts before the first prompt keeps the model that it start
     }
 }
 
-test "the built jig runs init.lua: its defaults, its notices and its hooks work, and --no-init skips it" {
+test "built jig runs init.lua defaults, notices and hooks" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1015,48 +1015,61 @@ test "the built jig runs init.lua: its defaults, its notices and its hooks work,
     try environ.put("CLOUDFLARE_ACCOUNT_ID", "a");
     try environ.put("CLOUDFLARE_API_TOKEN", "t");
 
-    {
-        var messages: Messages = .{ .skip = helpers.isState };
-        defer messages.deinit();
-        var ending: Ending = .{};
-        defer ending.deinit();
-        const child = try Child.start(testing.allocator, io, &.{ exe, "--stdio", "--no-session" }, .{ .dir = tmp.dir }, &environ, null, messages.sink(), ending.sink());
-        defer child.stop();
-        const core = child.sink();
+    var messages: Messages = .{ .skip = helpers.isState };
+    defer messages.deinit();
+    var ending: Ending = .{};
+    defer ending.deinit();
+    const child = try Child.start(testing.allocator, io, &.{ exe, "--stdio", "--no-session" }, .{ .dir = tmp.dir }, &environ, null, messages.sink(), ending.sink());
+    defer child.stop();
+    const core = child.sink();
 
-        try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
-        try messages.waitFor(.notice, 2);
-        try testing.expectEqualStrings("fake/fake", messages.events.items[0].response.outcome.result.attach.model);
-        try testing.expectEqualStrings("loaded", messages.events.items[1].notice.text);
-        try testing.expectEqual(.info, messages.events.items[1].notice.kind);
-        try testing.expectEqualStrings("init.lua:7: the rest is skipped", messages.events.items[2].notice.text);
+    try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try messages.waitFor(.notice, 2);
+    try testing.expectEqualStrings("fake/fake", messages.events.items[0].response.outcome.result.attach.model);
+    try testing.expectEqualStrings("loaded", messages.events.items[1].notice.text);
+    try testing.expectEqual(.info, messages.events.items[1].notice.kind);
+    try testing.expectEqualStrings("init.lua:7: the rest is skipped", messages.events.items[2].notice.text);
 
-        try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "tools") } }));
-        try messages.waitFor(.agent_end, 1);
-        messages.collect();
-        // The hook blocks every call, so the script of the fake model writes no file here.
-        var blocked: usize = 0;
-        var ended = false;
-        for (messages.events.items) |event| switch (event) {
-            .tool_result => |result| {
-                try testing.expect(result.is_error);
-                blocked += 1;
-            },
-            .notice => |notice| ended = ended or std.mem.eql(u8, notice.text, "the run ended"),
-            else => {},
-        };
-        try testing.expect(blocked >= 1);
-        try testing.expect(ended);
+    try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "tools") } }));
+    try messages.waitFor(.agent_end, 1);
+    messages.collect();
+    // The hook blocks every call, so the script of the fake model writes no file here.
+    var blocked: usize = 0;
+    var ended = false;
+    for (messages.events.items) |event| switch (event) {
+        .tool_result => |result| {
+            try testing.expect(result.is_error);
+            blocked += 1;
+        },
+        .notice => |notice| ended = ended or std.mem.eql(u8, notice.text, "the run ended"),
+        else => {},
+    };
+    try testing.expect(blocked >= 1);
+    try testing.expect(ended);
 
-        // The hook selected a model, as a UI does.
-        try messages.waitFor(.selection, 1);
-        messages.collect();
-        const selected = for (messages.events.items) |event| switch (event) {
-            .selection => |selection| break selection,
-            else => {},
-        } else unreachable;
-        try testing.expectEqualStrings("local/small", selected.model);
-    }
+    // The hook selected a model, as a UI does.
+    try messages.waitFor(.selection, 1);
+    messages.collect();
+    const selected = for (messages.events.items) |event| switch (event) {
+        .selection => |selection| break selection,
+        else => {},
+    } else unreachable;
+    try testing.expectEqualStrings("local/small", selected.model);
+}
+
+test "built jig --no-init skips init.lua" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    const exe = try builtJig();
+    defer testing.allocator.free(exe);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "jig");
+    try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data = "jig.notify('loaded')" });
+    var environ = try testEnviron(arena, tmp.dir);
 
     var messages: Messages = .{ .skip = helpers.isState };
     defer messages.deinit();
@@ -1129,7 +1142,7 @@ fn waitForFooter(messages: *Messages, rows: usize) !protocol.core.Widget {
     }
 }
 
-test "the built jig sends its footer to a UI, and a jig.ui.footer of init.lua adds to it" {
+test "built jig sends footer and includes jig.ui.footer additions" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1274,7 +1287,7 @@ test "the built jig refuses to start a sandbox without a pinned launcher" {
     try testing.expect(std.mem.indexOf(u8, result.stderr, "cannot pin the sandbox launcher") != null);
 }
 
-test "the built jig gives a command its own rules through a shim, denies one with a reason, and leaves the rest to the base" {
+test "built jig applies per-command shim rules, denies with reason and falls back to base" {
     if (!sandbox.supported) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1446,7 +1459,7 @@ test "zig build installs the Lua type definitions below the prefix of jig" {
     try testing.expectEqualStrings(@import("extension.zig").types, installed);
 }
 
-test "the built jig has no sandbox unless init.lua turns it on, and its prompt holds the sections of jig and of jig.prompt" {
+test "built jig leaves sandbox off by default and includes jig.prompt sections" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1495,7 +1508,7 @@ test "the built jig has no sandbox unless init.lua turns it on, and its prompt h
     try testing.expectEqualStrings("none", told.?);
 }
 
-test "the built jig names its installed docs in the prompt and in jig.paths.docs, and jig docs searches them" {
+test "built jig exposes installed docs in prompt, jig.paths.docs and jig docs" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1543,7 +1556,7 @@ test "the built jig names its installed docs in the prompt and in jig.paths.docs
     try testing.expect(std.mem.indexOf(u8, found.stdout, "index.md:") != null);
 }
 
-test "the built jig puts the context files and the skills in the prompt, and tells the user of a skill in two places" {
+test "built jig includes context files and skills in prompt and warns on duplicate skill" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

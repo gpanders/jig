@@ -282,7 +282,7 @@ test "schema descriptions are JSON escaped" {
     );
 }
 
-test "an enum lists its values in the schema, parses one of them, and refuses another" {
+test "schema enum lists values, parses valid entries and rejects others" {
     const Mode = enum { run, output, stop };
     const Args = struct {
         action: ?Enum(Mode, .{ .description = "What to do." }) = null,

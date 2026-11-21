@@ -252,7 +252,7 @@ test "the front matter gives the name and the description, quoted, plain or as a
     try testing.expectEqual(null, none.name);
 }
 
-test "a skill in a place of higher priority wins over one of the same name, with a notice unless both are one file, and the list is by name" {
+test "higher-priority skill wins with notice for distinct files and sorts by name" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -315,7 +315,7 @@ test "a skill with a long body is listed" {
     try testing.expectEqualStrings("PDF files.", found.skills[0].description);
 }
 
-test "the default places of skills follow the priority, and a place from Lua starts at home or at the working directory" {
+test "default skill places follow priority while Lua paths resolve from home or cwd" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

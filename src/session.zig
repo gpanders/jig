@@ -901,7 +901,7 @@ test "a session that was written loads with the same history, selection and tota
     try testing.expectEqual(1, spent.unpriced);
 }
 
-test "a session goes on after it was opened again, and its records keep one chain" {
+test "reopened session continues appending to one parent chain" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -933,7 +933,7 @@ test "a session goes on after it was opened again, and its records keep one chai
     try testing.expectEqual(null, loaded.selection);
 }
 
-test "a compaction puts its summary in the place of all but the messages it kept, and a later one replaces it" {
+test "compaction replaces earlier messages with summary and subsequent ones replace it" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -1024,7 +1024,7 @@ test "the file of a subagent goes below its session, named after its call" {
     try testing.expect(std.mem.indexOf(u8, text, "find x") != null);
 }
 
-test "a file that ends inside a line loads without that line, and the next record starts a new line" {
+test "truncated trailing line is ignored on load and next record starts cleanly" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -1052,7 +1052,7 @@ test "a file that ends inside a line loads without that line, and the next recor
     try testing.expectEqual(text.len, loaded.valid_len);
 }
 
-test "a file that ends after tool calls gives each call without a result one, and opening it writes them" {
+test "dangling tool calls get synthetic error results persisted on reopen" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const calls = [_]provider.ToolCall{
@@ -1099,7 +1099,7 @@ test "a file that ends after tool calls gives each call without a result one, an
     try testing.expectEqualStrings("interrupted", written.summary.text);
 }
 
-test "a complete record that is not valid stops the open, names its line, and leaves the file as it was" {
+test "invalid complete record fails open with line number without altering file" {
     const header = "{\"type\":\"session\",\"version\":1,\"id\":\"" ++ test_id ++ "\",\"cwd\":\"/work\",\"time\":1}\n";
     const user = "{\"type\":\"user\",\"id\":0,\"parent\":null,\"time\":2,\"text\":\"one\"}\n";
     const calls = "{\"type\":\"assistant\",\"id\":1,\"parent\":0,\"time\":3,\"model\":\"fake\",\"text\":\"\",\"calls\":[{\"id\":\"c1\",\"name\":\"bash\",\"args\":\"{}\"},{\"id\":\"c2\",\"name\":\"bash\",\"args\":\"{}\"}]}\n";
@@ -1129,7 +1129,7 @@ test "a complete record that is not valid stops the open, names its line, and le
     }
 }
 
-test "the conversation is the path from the last record, and the usage counts every branch" {
+test "conversation follows active branch while usage aggregates all branches" {
     const text =
         \\{"type":"session","version":1,"id":"20260102T030405-0123abcd","cwd":"/work","time":1}
         \\{"type":"user","id":0,"parent":null,"time":2,"text":"root"}
@@ -1248,7 +1248,7 @@ test "the sessions are below XDG_STATE_HOME, or below the home directory" {
     try testing.expectEqualStrings("/state/jig/sessions", try root(arena, &env));
 }
 
-test "two paths to one directory give the same session directory, and another directory gives another" {
+test "equivalent cwd paths map to same session directory while distinct paths differ" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1348,7 +1348,7 @@ test "two paths to one directory give the same session directory, and another di
     try testing.expectEqualStrings(project, try tmp.dir.readFileAlloc(io, try std.fs.path.join(arena, &.{ "state", &name, "path" }), arena, .limited(4096)));
 }
 
-test "a snapshot of the journal holds what was written, and reads as records with what a UI showed" {
+test "journal snapshot captures written records including UI display metadata" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

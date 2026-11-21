@@ -546,7 +546,7 @@ const test_model: models.Entry = .{
 
 const expectJson = http.expectJson;
 
-test "the images of a tool result follow its text for a model that sees them, and a note stands for them otherwise" {
+test "tool result images follow text for vision models or become notes otherwise" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -572,7 +572,7 @@ test "the images of a tool result follow its text for a model that sees them, an
     try testing.expectEqualStrings("a.png: image/png, 3 bytes\n" ++ provider.image_left_out, result.object.get("content").?.string);
 }
 
-test "the body holds the model, the system prompt with a cache breakpoint, the messages in turns and the tools" {
+test "request body includes model, cached system prompt, turns and tools" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -694,7 +694,7 @@ test "a text reply reaches the sink with its usage, cache reads and writes apart
     try testing.expectEqual(null, recorder.state);
 }
 
-test "tool input fragments join for each call, and a call without input gets an empty object" {
+test "tool input fragments concatenate per call with empty object default" {
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
 
@@ -709,7 +709,7 @@ test "tool input fragments join for each call, and a call without input gets an 
     try testing.expectEqual(provider.Usage{ .input = 472, .output = 89 }, recorder.usage.?);
 }
 
-test "thinking reaches the sink, and the signed and redacted blocks become the state" {
+test "thinking streams to sink while signed and redacted blocks persist in state" {
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
 
@@ -737,7 +737,7 @@ test "thinking reaches the sink, and the signed and redacted blocks become the s
     try testing.expectEqualStrings("redacted_thinking", content[1].object.get("type").?.string);
 }
 
-test "each stop reason maps to how the reply ended, and another one is named" {
+test "stop reasons map to Finish variants and unknown ones report their name" {
     const cases = [_]struct { []const u8, provider.Finish }{
         .{ "end_turn", .stop },
         .{ "stop_sequence", .stop },
@@ -896,7 +896,7 @@ fn chainedReply(recorder: *Recorder, chain: *const Chain, events: []const u8) !?
 const test_url = "https://api.example/v1/messages";
 const test_headers = [_]std.http.Header{.{ .name = "x-api-key", .value = "secret" }};
 
-test "a thread is continued with only the new messages while the account, the fixed fields and the history after hooks match" {
+test "thread continuation sends only new messages while fixed fields and history match" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

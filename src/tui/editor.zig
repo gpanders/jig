@@ -656,7 +656,7 @@ test "ctrl+w deletes back to a space, alt+backspace and alt+d delete a word" {
     try testing.expectEqual(@as(usize, 3), editor.cursor);
 }
 
-test "ctrl+k and ctrl+u delete to the line edge, and join lines at the edge" {
+test "ctrl+k and ctrl+u delete to line edge or join lines at edge" {
     var editor = Editor.init(testing.allocator);
     defer editor.deinit();
     try editor.insert("one\ntwo three\nfour");

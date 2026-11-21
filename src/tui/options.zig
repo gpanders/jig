@@ -270,7 +270,7 @@ test "the defaults written as JSON read back as the defaults" {
     try testing.expectEqualDeep(Options{}, try read(arena, json, &problem));
 }
 
-test "a mark reads from a string or a span as Lua writes it, and options left out keep their defaults" {
+test "mark parses string or span while omitted options keep defaults" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

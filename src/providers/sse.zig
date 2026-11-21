@@ -117,7 +117,7 @@ test "an event is the data of its lines up to a blank line, joined by LF, with o
     try expectEvents("\nx", "data\ndata: x\n\n");
 }
 
-test "comments, other fields and events without a data field are skipped, and an empty data field is an event" {
+test "SSE skips comments and data-less events while empty data yields an event" {
     try expectEvents("a||b", ": ping\n\nevent: message\nid: 7\nretry: 10\nfield: z\ndata: a\n\n\n\nevent: only\n\ndata:\n\ndata: b\n\n");
 }
 

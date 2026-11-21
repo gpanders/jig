@@ -491,7 +491,7 @@ test "markup shows as styles, not as its characters" {
     try testing.expectEqual(vaxis.Style.Underline.single, link.style.ul_style);
 }
 
-test "a paragraph wraps at the width, and a soft break joins its lines" {
+test "paragraph wraps at width while soft breaks join lines" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -504,7 +504,7 @@ test "a paragraph wraps at the width, and a soft break joins its lines" {
     try testing.expectEqualStrings("three", try rowText(arena, narrow, 1));
 }
 
-test "lists hang their lines under the text, and nest" {
+test "lists hang wrapped lines under text and nest" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -521,7 +521,7 @@ test "lists hang their lines under the text, and nest" {
     try testing.expectEqualStrings("10. ten", try rowText(arena, ordered, 1));
 }
 
-test "code blocks keep their lines and show their language, and quotes get a gutter" {
+test "code blocks preserve lines with language while quotes get a gutter" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -537,7 +537,7 @@ test "code blocks keep their lines and show their language, and quotes get a gut
     try testing.expectEqualStrings("\u{2500}", cellAt(surface, 29, 6).?.char.grapheme);
 }
 
-test "a table that fits shows in columns, and one that does not shows row by row" {
+test "table renders in columns when wide enough or row by row when narrow" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

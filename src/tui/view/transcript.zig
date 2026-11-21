@@ -450,7 +450,7 @@ test "items after the first start with a blank separator row" {
     try testing.expectEqual(@as(i17, 1), second_surface.children[0].origin.row);
 }
 
-test "a prompt is Markdown behind its mark that keeps its line breaks, and a reply is behind its own" {
+test "prompts preserve line breaks behind prompt mark while replies use reply mark" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -620,7 +620,7 @@ fn rowOf(arena: std.mem.Allocator, surface: vxfw.Surface, row: u16) ![]const u8 
     return std.mem.trimEnd(u8, text.items, " ");
 }
 
-test "the finished blocks of a growing reply are memoized, and only its tail is laid out again" {
+test "growing reply memoizes finished blocks and relays only its tail" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -657,7 +657,7 @@ test "the finished blocks of a growing reply are memoized, and only its tail is 
     try testing.expectEqualStrings("  dos", try rowOf(arena, other, 2));
 }
 
-test "the blocks of a reply are memoized from its second layout, and stay while it does" {
+test "reply blocks memoize on second layout and persist while unchanged" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -693,7 +693,7 @@ test "the blocks of a reply are memoized from its second layout, and stay while 
     try testing.expectEqual(0, memo.entries.count());
 }
 
-test "a running call is laid out again each second, and not between" {
+test "running tool call relays once per second without extra work between" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -720,7 +720,7 @@ test "a running call is laid out again each second, and not between" {
     try testing.expectEqualStrings("1", cellAt(later, 18, 0).?.char.grapheme);
 }
 
-test "a running call shows the frame of the spinner as its mark, and is not laid out again for it" {
+test "running call updates spinner mark without re-laying out its body" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

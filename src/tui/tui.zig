@@ -1891,7 +1891,7 @@ test "ctrl c interrupts a run, else clears the prompt, else quits" {
     try testing.expectEqual(Tui.Outcome.quit, tui.outcome);
 }
 
-test "esc interrupts while the core can interrupt, and goes to the editor otherwise" {
+test "esc interrupts active run and otherwise goes to editor" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var harness: Harness = undefined;
@@ -1905,7 +1905,7 @@ test "esc interrupts while the core can interrupt, and goes to the editor otherw
     try testing.expectEqualDeep(@as([]const []const u8, &.{"interrupt"}), try harness.pressed(arena_state.allocator()));
 }
 
-test "enter submits, shift enter and alt enter start a new line, and page keys and ctrl o reach the view" {
+test "enter submits, modified enter inserts newline and page/ctrl+o reach view" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
@@ -1924,7 +1924,7 @@ test "enter submits, shift enter and alt enter start a new line, and page keys a
     try testing.expectEqual(!expanded, tui.transcript.expanded_all);
 }
 
-test "bindings from the core take the place of the ones before, a newer binding of a key comes first, and a function binding is always pressed" {
+test "core bindings replace prior ones, latest key wins and function bindings fire" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1959,7 +1959,7 @@ fn overlayOpen(id: u32, nodes: []const @import("../ui/overlay.zig").Node) !proto
     return .{ .overlay_open = try (protocol.core.Overlay{ .id = id, .nodes = nodes }).dupe(testing.allocator) };
 }
 
-test "an open overlay gets the keys first: what it submits goes to the core, esc closes it, and typing never reaches the prompt" {
+test "open overlay intercepts keys, submits to core and closes on esc" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var harness: Harness = undefined;
@@ -2081,7 +2081,7 @@ test "a paste goes only to the widget that had the focus when it started" {
     try testing.expectEqualStrings("", tui.overlays.open.items[0].states[0].list.filter.items);
 }
 
-test "ctrl l asks the core for the model picker, and the core closes an overlay by its id" {
+test "ctrl+l opens model picker and core closes overlays by id" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
@@ -2119,7 +2119,7 @@ test "a tick runs its widget and arms the timer the widget asks for" {
     try testing.expectEqual(@as(usize, 2), widget.calls);
 }
 
-test "a core send that waits for room fails once the queue closes, and deinit frees every event" {
+test "blocked core send fails on queue close and deinit frees events" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
@@ -2144,7 +2144,7 @@ fn sendUntilRefused(sink: protocol.Sink(protocol.core.Message)) void {
     }
 }
 
-test "spinners in widgets and running calls redraw at the interval of the fastest, and stop when none shows" {
+test "spinners redraw at the fastest active interval and stop when none show" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
@@ -2167,7 +2167,7 @@ test "spinners in widgets and running calls redraw at the interval of the fastes
     try testing.expectEqual(@as(?u16, null), animation.interval_ms);
 }
 
-test "ctrl t and ctrl p set the next level and the next model of the session, and wrap around" {
+test "ctrl+t and ctrl+p cycle reasoning level and model with wraparound" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
@@ -2359,7 +2359,7 @@ test "an interrupt puts the returned prompts before the draft in the editor" {
     try testing.expectEqualStrings("the agent is busy; try again", tui.transcript.items.items[0].notice.text);
 }
 
-test "the footer shows the rows that the core set last, and a widget with another name changes nothing" {
+test "footer shows latest core rows while ignoring unknown widget names" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2397,7 +2397,7 @@ test "an attach that finds another UI attached ends the TUI" {
     try testing.expectError(error.AlreadyAttached, tui.handle(.{ .core = .{ .response = .{ .id = id, .outcome = .{ .err = .{ .code = .already_attached } } } } }));
 }
 
-test "a TUI with inbox_capacity - 1 unanswered requests keeps the prompt and refuses an interrupt, and detach still fits" {
+test "full inbox refuses interrupt while preserving prompt and detach slot" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
@@ -2424,7 +2424,7 @@ test "a TUI with inbox_capacity - 1 unanswered requests keeps the prompt and ref
     try testing.expectEqual(1, harness.sent.count(.detach));
 }
 
-test "when the core ends, a notice shows its last output, the waiting prompts go back to the editor and the spinner stops" {
+test "core exit shows stderr notice, restores queued prompts and stops spinner" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
@@ -2521,7 +2521,7 @@ test "ctrl r without shift does not restart" {
     try testing.expect(harness.tui.outcome != .restart);
 }
 
-test "ctrl shift r asks the core to restart, and the TUI ends once the core answers" {
+test "ctrl+shift+r requests restart and exits TUI once answered" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
@@ -2557,7 +2557,7 @@ test "ctrl z suspends the TUI, which runs on after it and asks nothing of the co
     try testing.expectEqual(sent, harness.sent.requests.items.len);
 }
 
-test "the TUI attaches with its default options, and draws with the options that the core answers" {
+test "TUI attaches with default options and renders with core-returned options" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
@@ -2586,7 +2586,7 @@ test "the TUI attaches with its default options, and draws with the options that
     try testing.expectEqualStrings("the options of the TUI: cursor.style must be \"block\", \"beam\" or \"underline\"", items[items.len - 1].notice.text);
 }
 
-test "a restart that the core refuses says why, and jig goes on" {
+test "refused restart reports reason without exiting TUI" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
@@ -2659,7 +2659,7 @@ test "a replay brings back the prompts that wait and the run that goes on" {
     try testing.expectEqualStrings("next", items[2].user);
 }
 
-test "a response answers the request with its id, in any order, and an unknown id changes nothing" {
+test "responses match requests by id out of order and ignore unknown ids" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
@@ -2695,7 +2695,7 @@ test "a result the UI could not read fails its request" {
     try testing.expectEqual(0, tui.pending.items.len);
 }
 
-test "an attach after a detach asks for a replay, and the detach closes the overlays" {
+test "detach closes overlays and subsequent attach requests replay" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
@@ -2824,7 +2824,7 @@ fn click(tui: *Tui, row: i16, col: i16) !void {
     try testing.expect(try tui.handle(.{ .mouse = .{ .col = col, .row = row, .button = .left, .mods = .{}, .type = .release } }));
 }
 
-test "a click on the first row of a tool call opens or closes it, and a click or a drag in its output does not" {
+test "clicking tool call header toggles it while clicks or drags in output do not" {
     const tui = try Tui.init(testing.allocator, testing.io);
     defer tui.deinit();
     try appendTool(tui);
@@ -2921,7 +2921,7 @@ fn appendCall(tui: *Tui, id: []const u8, name: []const u8, call: []const u8) !vo
     } });
 }
 
-test "the wheel keeps a selection, and a key clears it" {
+test "wheel scrolling preserves selection while key input clears it" {
     const tui = try Tui.init(testing.allocator, testing.io);
     defer tui.deinit();
     try appendTool(tui);
@@ -2940,7 +2940,7 @@ test "the wheel keeps a selection, and a key clears it" {
     try testing.expect(tui.view.selection == null);
 }
 
-test "the pointer is a hand over what a click opens, a text cursor over text, and the arrow elsewhere" {
+test "pointer shape switches between hand, text cursor and arrow by target" {
     const tui = try Tui.init(testing.allocator, testing.io);
     defer tui.deinit();
     try appendTool(tui);
@@ -3109,7 +3109,7 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
     }
 }
 
-test "a click on the icon of an open call shows all its rows, and a second click shows its limit again" {
+test "clicking open call icon toggles between full output and row limit" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -3142,7 +3142,7 @@ test "a click on the icon of an open call shows all its rows, and a second click
     }
 }
 
-test "while a call offers an action, its key presses it, and otherwise the key goes to the editor" {
+test "tool action key triggers action when offered and goes to editor otherwise" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var harness: Harness = undefined;

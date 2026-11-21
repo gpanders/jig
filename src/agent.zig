@@ -3343,7 +3343,7 @@ fn expectActivity(log: *EventLog, text: ?[]const u8) !void {
     }
 }
 
-test "the editor borders show the activity of a run, and are told to the next UI that attaches" {
+test "editor borders show run activity and replay to next UI" {
     var options = testOptions(&.{});
     options.widgets = .{ .footerFn = noFooter, .editorFn = statusEditor };
     var harness: Harness = undefined;
@@ -3368,7 +3368,7 @@ test "the editor borders show the activity of a run, and are told to the next UI
     try next.waitFor(.response, 2);
 }
 
-test "the footer tells the session to a UI, again when the usage or the selection changes, and to the next UI that attaches" {
+test "footer updates on usage or selection change and replays on attach" {
     var options = testOptions(&.{});
     options.models = &choices;
     options.level = .high;
@@ -3744,7 +3744,7 @@ fn changeLook(_: ?*anyopaque, _: std.mem.Allocator, ui: *@import("registry.zig")
     if (std.mem.eql(u8, ui.name, "tui")) ui.options_json = "{\"cursor\":{\"blink\":false,\"shape\":1},\"color\":2}";
 }
 
-test "a UI that attaches gets its options after the ui_attach hooks, with a notice for each option it does not have" {
+test "attach applies ui_attach hooks and warns on unknown options" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var builder: Registry.Builder = try .init(arena_state.allocator());
@@ -3846,7 +3846,7 @@ const Gate = struct {
     }
 };
 
-test "the core goes on while the ui_attach hooks run, and the UI gets what came meanwhile after the response" {
+test "core stays responsive during ui_attach hooks and delivers queued events after" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var gate: Gate = .{};
@@ -3883,7 +3883,7 @@ test "the core goes on while the ui_attach hooks run, and the UI gets what came 
     try testing.expectEqualStrings("meanwhile", last.notice.text);
 }
 
-test "a UI that detaches before its attach is done gets a failed attach, the responses to its other requests, and another UI can attach" {
+test "detaching during attach fails attach, answers pending requests, allows next UI" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var gate: Gate = .{};
@@ -3943,7 +3943,7 @@ test "a prompt that was interrupted is recorded without the partial answer" {
     try testing.expectEqualDeep(@as([]const Message, &.{.{ .user = "go" }}), loaded.history);
 }
 
-test "an agent that starts with an earlier conversation sends it with the next request and goes on with what it used" {
+test "agent resumes earlier history and usage on next request" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const gpa = testing.allocator;
@@ -4128,7 +4128,7 @@ test "a call that the session file holds without how it was shown replays with i
     try testing.expectEqualStrings("{\"a\":1}", call.summary.text);
 }
 
-test "a call that a tool shows as nothing reaches the model and the session file, and the UI gets none of it, live or on replay" {
+test "hidden tool calls reach model and session but not UI live or on replay" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -4190,7 +4190,7 @@ fn talkTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, 
     return tools.plainResult(arena, "said", false);
 }
 
-test "a call shows its output to the UI while it runs, and the session file keeps only its result" {
+test "streaming tool output reaches UI while session keeps only final result" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -4306,7 +4306,7 @@ fn metadataTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocat
     return tools.plainResult(arena, text catch "", false);
 }
 
-test "a call knows the session, and the model and the level that it runs with now" {
+test "tool call metadata includes session, model and level" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var builder: Registry.Builder = try .init(arena_state.allocator());
@@ -4405,7 +4405,7 @@ const FailingRestart = struct {
     }
 };
 
-test "restart while a prompt runs is busy, and the prompt goes on" {
+test "restart while busy returns busy without interrupting the prompt" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var restart: FailingRestart = .{};
@@ -4452,7 +4452,7 @@ test "idle restart runs hook with selection and reports failure" {
     try testing.expect(hasNotice(&harness, "cannot restart: FileNotFound"));
 }
 
-test "restart from a UI that is not the primary UI is refused, and the hook does not run" {
+test "restart from a non-primary UI is refused without running the hook" {
     var restart: FailingRestart = .{};
     var options = testOptions(&.{});
     options.restart = restart.hook();
@@ -4469,7 +4469,7 @@ test "restart from a UI that is not the primary UI is refused, and the hook does
     try testing.expect(!restart.asked);
 }
 
-test "stop from the primary UI is answered, and from another UI it is refused" {
+test "stop succeeds from primary UI and is refused from another UI" {
     var other: EventLog = .{ .skip = helpers.isState };
     defer other.deinit();
     var harness: Harness = undefined;
@@ -4524,7 +4524,7 @@ test "a second attach is answered on its own sink and leaves the first UI attach
     try testing.expectEqualStrings("pong", try harness.log.text(arena_state.allocator()));
 }
 
-test "the detach response is the last message to the sink, and the running prompt continues for the next UI" {
+test "detach is the last message on a sink while the run continues for the next UI" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -4651,7 +4651,7 @@ fn echoTool(tool: *const tools.Tool, _: tools.Context, arena: std.mem.Allocator,
     return tools.plainResult(arena, std.fmt.allocPrint(arena, "{s} got {s}", .{ tool.name, args_json }) catch "", false);
 }
 
-test "a registered tool is in the request, runs, and its result reaches the UI and the model" {
+test "registered tool runs and sends its result to UI and model" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -4723,7 +4723,7 @@ fn bindingOf(harness: *Harness, name: []const u8) !u32 {
     return error.TestUnexpectedResult;
 }
 
-test "while a call runs, its actions and interrupt can run, named after the tool, and a key or trigger runs one" {
+test "running call exposes namespaced tool actions and interrupt via key or trigger" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -4792,7 +4792,7 @@ fn hasNotice(harness: *Harness, prefix: []const u8) bool {
     return false;
 }
 
-test "a run compacts before a request when the last request was above the limit, and the summary stands for what it replaced" {
+test "auto-compaction summarizes history above the token limit before the next request" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{ .text = &.{"answer"}, .usage = .{ .input = 900 } },
@@ -4817,7 +4817,7 @@ test "a run compacts before a request when the last request was above the limit,
     try testing.expect(std.mem.indexOf(u8, shown, "the summary") == null);
 }
 
-test "the compact action summarizes with what its binding asks, and the next prompt goes on from the summary" {
+test "compact action summarizes with binding instructions for subsequent prompts" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{ .text = &.{"answer"} },
@@ -4858,7 +4858,7 @@ test "a request that the provider refused for its size compacts once and goes ag
     try expectMessages(&.{ .{ .summary = "the summary" }, .{ .user = "second" } }, harness.request(3).messages);
 }
 
-test "a summary that is a tool call fails, leaves the history as it was, and is not tried again in the run" {
+test "tool-call compaction summary fails once without altering history" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{ .text = &.{"answer"}, .usage = .{ .input = 900 } },
@@ -4875,7 +4875,7 @@ test "a summary that is a tool call fails, leaves the history as it was, and is 
     try testing.expectEqualStrings("first", harness.request(2).messages[0].user);
 }
 
-test "interrupt can run while a run goes on, and its trigger interrupts it; compact can run while none does" {
+test "interrupt runs only during a run while compact runs only while idle" {
     var harness: Harness = undefined;
     try harness.init(&.{.{ .text = &.{"partial"}, .wait_for_abort = true }});
     defer harness.deinit();
@@ -4925,7 +4925,7 @@ const Heard = struct {
 
 const picked_nodes = [_]overlays.Node{.{ .kind = .list, .items = &.{ .{ .label = "a" }, .{ .label = "b" } } }};
 
-test "an overlay goes to the UI, what the user does in it goes to its handler, and a cancel or a close ends it" {
+test "overlay events route to handler until cancel or close" {
     var heard: Heard = .{};
     defer heard.deinit();
     var harness: Harness = undefined;
@@ -4998,20 +4998,21 @@ test "an overlay is cancelled if it cannot be displayed or the UI detaches" {
     try testing.expectEqual(.unknown_action, try harness.askFrom(reject, .{ .overlay_event = .{ .id = rejected, .kind = .submit } }));
 }
 
-test "confirm waits for the answer of a dialog: yes is its first item, and another item, a cancel, an interrupt or no UI is a no" {
+const ConfirmAsk = struct {
+    fn run(agent: *Agent, answer: *?bool, abandoned: ?*const std.atomic.Value(bool)) void {
+        answer.* = agent.confirm("Run jj?", abandoned);
+    }
+};
+
+test "confirm maps yes, no and cancel dialog answers" {
     var harness: Harness = undefined;
     try harness.init(&.{});
     defer harness.deinit();
-    const Asking = struct {
-        fn run(agent: *Agent, answer: *?bool, abandoned: ?*const std.atomic.Value(bool)) void {
-            answer.* = agent.confirm("Run jj?", abandoned);
-        }
-    };
 
     const cases = [_]struct { ?u32, bool }{ .{ 0, true }, .{ 1, false }, .{ null, false } };
     for (cases, 1..) |case, round| {
         var answer: ?bool = null;
-        var task = try testing.io.concurrent(Asking.run, .{ harness.agent, &answer, null });
+        var task = try testing.io.concurrent(ConfirmAsk.run, .{ harness.agent, &answer, null });
         try harness.log.waitFor(.overlay_open, round);
         const shown = harness.log.events.items[harness.log.events.items.len - 1].overlay_open;
         try testing.expectEqualStrings("Run jj?", shown.nodes[2].text.text);
@@ -5021,28 +5022,41 @@ test "confirm waits for the answer of a dialog: yes is its first item, and anoth
         try testing.expectEqual(case[1], answer.?);
     }
     try testing.expectEqual(@as(usize, 2), harness.log.count(.overlay_close));
+}
+
+test "confirm returns false on interrupt, abandon or missing UI" {
+    var harness: Harness = undefined;
+    try harness.init(&.{});
+    defer harness.deinit();
 
     var answer: ?bool = null;
-    var task = try testing.io.concurrent(Asking.run, .{ harness.agent, &answer, null });
-    try harness.log.waitFor(.overlay_open, 4);
+    var task = try testing.io.concurrent(ConfirmAsk.run, .{ harness.agent, &answer, null });
+    try harness.log.waitFor(.overlay_open, 1);
     harness.agent.abort.set(testing.io);
     task.await(testing.io);
     try testing.expectEqual(false, answer.?);
-    try harness.log.waitFor(.overlay_close, 3);
+    try harness.log.waitFor(.overlay_close, 1);
     harness.agent.abort.reset();
 
-    // A dialog that no one waits for any more closes, and a late yes allows nothing.
     var gone: std.atomic.Value(bool) = .init(false);
-    var abandoned = try testing.io.concurrent(Asking.run, .{ harness.agent, &answer, &gone });
-    try harness.log.waitFor(.overlay_open, 5);
+    var abandoned = try testing.io.concurrent(ConfirmAsk.run, .{ harness.agent, &answer, &gone });
+    try harness.log.waitFor(.overlay_open, 2);
     const late = harness.log.events.items[harness.log.events.items.len - 1].overlay_open.id;
     gone.store(true, .release);
     abandoned.await(testing.io);
     try testing.expectEqual(false, answer.?);
-    try harness.log.waitFor(.overlay_close, 4);
+    try harness.log.waitFor(.overlay_close, 2);
     try testing.expectEqual(.unknown_action, try harness.ask(.{ .overlay_event = .{ .id = late, .kind = .submit, .widget = 3, .index = 0 } }));
 
-    // The answer does not wait for the helper.
+    try harness.send(.detach);
+    try testing.expect(!harness.agent.confirm("Run jj?", null));
+}
+
+test "confirm answers without waiting for a blocked helper" {
+    var harness: Harness = undefined;
+    try harness.init(&.{});
+    defer harness.deinit();
+
     const Stuck = struct {
         entered: std.Io.Event = .unset,
         release: std.Io.Event = .unset,
@@ -5071,19 +5085,15 @@ test "confirm waits for the answer of a dialog: yes is its first item, and anoth
         stuck.release.set(testing.io);
         blocked.await(testing.io);
     }
-    try harness.log.waitFor(.overlay_open, 6);
+    try harness.log.waitFor(.overlay_open, 1);
     const shown = harness.log.events.items[harness.log.events.items.len - 1].overlay_open;
     try testing.expectEqual(.ok, try harness.ask(.{ .overlay_event = .{ .id = shown.id, .kind = .submit, .widget = 3, .index = 0 } }));
-    try harness.log.waitFor(.overlay_close, 5);
+    try harness.log.waitFor(.overlay_close, 1);
     try answering.done.waitTimeout(testing.io, within);
     try testing.expect(answering.answer);
-    stuck.release.set(testing.io);
-
-    try harness.send(.detach);
-    try testing.expect(!harness.agent.confirm("Run jj?", null));
 }
 
-test "pick_model opens a list of the models that can be selected, and picking one selects it" {
+test "pick_model lists selectable models and applies the picked choice" {
     var harness: Harness = undefined;
     try harness.initModels(&.{}, &choices, .high);
     defer harness.deinit();
@@ -5107,7 +5117,7 @@ test "pick_model opens a list of the models that can be selected, and picking on
     try expectSelection(&harness, "fake/narrow", .medium);
 }
 
-test "a UI that attaches gets the bindings and the actions, and again when they change" {
+test "UI receives bindings and actions on attach and on change" {
     var log: EventLog = .{};
     defer log.deinit();
     var harness: Harness = undefined;
@@ -5200,7 +5210,7 @@ const RunHook = struct {
     }
 };
 
-test "in a run, a hook changes each request and not the system prompt of the session, blocks a call with its reason, and a hook that fails gives a notice" {
+test "run hooks mutate requests without changing session prompt, block calls and report errors" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -5245,7 +5255,7 @@ fn hideBash(_: ?*anyopaque, arena: std.mem.Allocator, prompt: *@import("registry
     prompt.tools = kept.items;
 }
 
-test "a request does not offer a tool that a hook removed, nor its guidelines, and a call to it does not run" {
+test "tool removed by before_request hook is hidden from prompt and blocked if called" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var builder: Registry.Builder = try .init(arena_state.allocator());
@@ -5401,7 +5411,7 @@ fn subagentRegistry(arena: std.mem.Allocator, kinds: *subagents.Agents) !Registr
     return builder.registry();
 }
 
-test "a subagent runs with a fresh context, its own prompt and no agent tool, even through a tool, shows its calls under its own, and its last reply is the result" {
+test "subagent runs in fresh context without agent tool and reports calls under parent" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -5443,7 +5453,7 @@ test "a subagent runs with a fresh context, its own prompt and no agent tool, ev
     try testing.expectEqualStrings("call-1", harness.log.events.items[11].tool_result.call_id);
 }
 
-test "the agent calls of one reply run at the same time, and each result goes to its call" {
+test "parallel subagent calls run concurrently and match each result to its call" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -5487,7 +5497,7 @@ test "the agent calls of one reply run at the same time, and each result goes to
     }, harness.request(3).messages);
 }
 
-test "a subagent that the user interrupts returns what it said with a line, and the run ends" {
+test "interrupted subagent returns partial reply with notice and ends run" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -5589,7 +5599,7 @@ const OneFailure = struct {
     }
 };
 
-test "a failed allocation ends the run with the error or keeps the whole reply, and leaks nothing" {
+test "allocation failure during a run leaks nothing" {
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
         var failing: OneFailure = .{ .fail_index = fail_index };
@@ -5948,7 +5958,7 @@ fn noticeTexts(harness: *Harness, arena: std.mem.Allocator) ![]const []const u8 
     return texts.items;
 }
 
-test "a new list of models keeps the selection by its full name, and the UI hears the models that it can select" {
+test "replaceModels keeps selection by full name and notifies UI of selectable models" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -5976,15 +5986,13 @@ test "a new list of models keeps the selection by its full name, and the UI hear
     try testing.expectEqualStrings("b", harness.request(0).model);
 }
 
-test "a core without a model refuses prompts, levels and compaction until a list of models brings one, and restarts without one" {
+test "core without a model refuses work until models arrive" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var restart: FailingRestart = .{};
     var options = testOptions(&.{});
     options.models = &.{};
     options.model = null;
-    options.restart = restart.hook();
     var harness: Harness = undefined;
     try harness.initOptions(&.{.{ .text = &.{"hi"} }}, options);
     defer harness.deinit();
@@ -5994,15 +6002,6 @@ test "a core without a model refuses prompts, levels and compaction until a list
     try testing.expectEqual(.no_model, try harness.ask(.{ .set_thinking = .high }));
     try testing.expectError(error.NoModel, harness.agent.choose(null, .high));
     try testing.expect(!harness.agent.trigger(actions.compact.name));
-    try testing.expectEqual(.ok, try harness.ask(.restart));
-    try restart.called.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
-    try testing.expect(restart.asked);
-    try testing.expectEqual(null, restart.model);
-    try testing.expectEqual(.ok, try harness.ask(.{ .attach = .{} }));
-    try testing.expectEqual(.ok, try harness.ask(.interrupt));
-    harness.log.collect();
-    for (harness.log.events.items) |event| event.deinit(testing.allocator);
-    harness.log.events.clearRetainingCapacity();
 
     try replaceWith(arena, harness.agent, &catalog_models, "fake/b");
     _ = try lastModels(&harness, arena);
@@ -6017,10 +6016,26 @@ test "a core without a model refuses prompts, levels and compaction until a list
     try testing.expectEqualStrings("b", harness.request(0).model);
 }
 
+test "core without a model restarts with null model" {
+    var restart: FailingRestart = .{};
+    var options = testOptions(&.{});
+    options.models = &.{};
+    options.model = null;
+    options.restart = restart.hook();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{}, options);
+    defer harness.deinit();
+
+    try testing.expectEqual(.ok, try harness.ask(.restart));
+    try restart.called.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    try testing.expect(restart.asked);
+    try testing.expectEqual(null, restart.model);
+}
+
 const late_pending: models.Entry = .{ .name = "late", .id = "late", .provider = "fake", .pending = true, .max_output = 0 };
 const late_came: models.Entry = .{ .name = "late", .id = "vendor/late", .provider = "fake", .max_output = 0 };
 
-test "a prompt for a model that is still to come waits for it, also through a list where it still waits, and runs with it once it came" {
+test "prompt waits for a pending model and runs once it arrives" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -6049,7 +6064,7 @@ test "a prompt for a model that is still to come waits for it, also through a li
     try testing.expectEqual(0, (try noticeTexts(&harness, arena)).len);
 }
 
-test "a prompt for a model that did not come ends with a notice, and the default model is selected" {
+test "prompt for a missing pending model emits notice and falls back to default" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -6092,7 +6107,7 @@ test "a new list of models closes the open picker, whose positions are of the ol
     try testing.expectEqual(.unknown_action, try harness.ask(.{ .overlay_event = .{ .id = id, .kind = .submit, .index = 0 } }));
 }
 
-test "a UI that attaches after an interrupt without a UI gets the notice of the interrupt once, and the returned prompts" {
+test "attaching after a detached interrupt delivers the notice once and returns queued prompts" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -6153,7 +6168,7 @@ const Holding = struct {
     }
 };
 
-test "a pick selects the model that the picker showed, also when a new list of models comes before the pick takes effect" {
+test "model picker selects the shown model even if models change before apply" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -6217,7 +6232,7 @@ const Late = struct {
     }
 };
 
-test "a stop cancels the open overlays, and the owner takes what the helper sends until the helper is done" {
+test "stop cancels open overlays and drains helper messages before exiting" {
     var heard: Heard = .{};
     defer heard.deinit();
     var late: Late = .{};
@@ -6374,7 +6389,7 @@ test "the session lists the models that can be selected, with their levels, for 
     try testing.expectEqualSlices(models.Level, &.{ .low, .medium }, listed[2].levels);
 }
 
-test "a model without reasoning stays off, and the level the user chose comes back with the next model" {
+test "non-reasoning model stays off while preserving requested level for later models" {
     var harness: Harness = undefined;
     try harness.initModels(&.{}, &choices, .low);
     defer harness.deinit();
@@ -6385,7 +6400,7 @@ test "a model without reasoning stays off, and the level the user chose comes ba
     try expectSelection(&harness, "fake/narrow", .low);
 }
 
-test "a model is selected by its full name or its name alone, and an unknown name or a missing provider is refused" {
+test "model selection accepts full or short name and rejects unknown or unavailable models" {
     var harness: Harness = undefined;
     try harness.initModels(&.{}, &choices, .high);
     defer harness.deinit();
@@ -6404,7 +6419,7 @@ test "a model is selected by its full name or its name alone, and an unknown nam
     try expectSelection(&harness, "fake/narrow", .medium);
 }
 
-test "a choice from outside the owner selects like a UI: the UI hears it, and the next request uses it" {
+test "external model choice notifies UI and applies to next request" {
     var harness: Harness = undefined;
     try harness.initModels(&.{.{ .text = &.{"a"} }}, &choices, .high);
     defer harness.deinit();
@@ -6636,7 +6651,7 @@ const Stating = struct {
     }
 };
 
-test "a tool sets the activity text of the run, which the next run does not keep, and a UI hears it, also one that attaches" {
+test "tool activity text reaches current and attaching UIs without persisting across runs" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var stating: Stating = .{};
@@ -6758,7 +6773,7 @@ test "an interrupt during a call returns the prompts that wait for its next requ
     try testing.expectEqualStrings("left\n\nright", returned.text);
 }
 
-test "recall gives the prompts that wait back to the editor, and the run goes on" {
+test "recall returns queued prompts to editor while run continues" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

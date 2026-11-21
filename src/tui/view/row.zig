@@ -130,7 +130,7 @@ fn pieceOf(ctx: vxfw.DrawContext, theme: *const Theme, block: Block, now_ms: i64
 
 const testing = std.testing;
 
-test "a spinner span shows the frame of the time in the spinner style of the theme, in the room of its widest frame" {
+test "spinner span renders current frame in widest-frame width" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

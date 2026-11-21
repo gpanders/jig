@@ -251,7 +251,7 @@ fn expectProblem(credentials: []const config.Credential, provider: []const u8, t
     return error.NoProvider;
 }
 
-test "a command wins over the file, the file wins over the variable, a provider with only a file entry has it, and a key that is not there is missing" {
+test "credential resolution prioritizes command over file over env var" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -329,7 +329,7 @@ test "a command that fails, prints nothing or takes too long gives a problem and
     try expectProblem(timed_out, "slow", "its auth command did not end within 0.1 seconds", false);
 }
 
-test "the credential file is private, survives a round trip, and no file is no entries" {
+test "credential file is private, round-trips entries and defaults to empty" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -393,7 +393,7 @@ const Cli = struct {
     }
 };
 
-test "jig auth login stores the key that the user types, and keeps the other entries" {
+test "jig auth login stores entered key while preserving other entries" {
     var cli: Cli = undefined;
     try cli.init();
     defer cli.deinit();
@@ -413,7 +413,7 @@ test "jig auth login stores the key that the user types, and keeps the other ent
     try testing.expect(std.mem.indexOf(u8, cli.out.written(), "secret") == null);
 }
 
-test "jig auth logout removes the entry, and a wrong use says how to use it" {
+test "jig auth logout removes entry and prints usage on bad args" {
     var cli: Cli = undefined;
     try cli.init();
     defer cli.deinit();

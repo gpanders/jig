@@ -662,7 +662,7 @@ fn settled(servers: *Servers) void {
     servers.dynamic().settle(servers, &abort, .fromSeconds(10));
 }
 
-test "a server's tools come after its handshake, named after the server, and a call gives the text of its result" {
+test "MCP handshake discovers prefixed tools and executes tool calls" {
     var fake: FakeServer = undefined;
     try fake.start();
     defer fake.deinit();
@@ -740,7 +740,7 @@ test "an interrupt ends a call that waits for its server" {
     try testing.expectEqualStrings("aborted by user", result.text);
 }
 
-test "a server that cannot be reached, or that needs a variable that is not set, gives a notice and no tools" {
+test "unreachable MCP server or unset header env var reports notice with no tools" {
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
     const servers = try Servers.init(testing.allocator, testing.io, &.{
@@ -762,7 +762,7 @@ test "a server that cannot be reached, or that needs a variable that is not set,
     try testing.expect(std.mem.indexOf(u8, both, "the MCP server secret cannot be used: its header authorization needs ${NOPE_TOKEN}, which is not set") != null);
 }
 
-test "a tool name keeps only the characters that the APIs take, and at most 64 of them" {
+test "MCP toolName sanitizes unsupported characters and caps length at 64" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

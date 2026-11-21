@@ -918,7 +918,7 @@ fn tempOf(host: *const Host) []const u8 {
 const testing = std.testing;
 const TestHost = extension.TestHost;
 
-test "path functions join, split and resolve paths, and relative paths start at the working directory" {
+test "path helpers join, split and resolve paths relative to cwd" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -962,7 +962,7 @@ test "path functions join, split and resolve paths, and relative paths start at 
     );
 }
 
-test "file functions read, write, list and remove files, and give errors as values" {
+test "file helpers read, write, list, remove and return errors as values" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -1027,7 +1027,7 @@ test "file functions read, write, list and remove files, and give errors as valu
     );
 }
 
-test "dofile and loadfile resolve relative to cwd and reject stdin, bytecode, and oversized files" {
+test "dofile and loadfile resolve relative to cwd and reject stdin, bytecode or huge files" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -1087,7 +1087,7 @@ test "lines gives the lines of a file and closes it when the loop ends" {
     );
 }
 
-test "run runs a command with input, a directory and an environment, and kills its group at the timeout" {
+test "run passes stdin, cwd and env and kills its process group on timeout" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();

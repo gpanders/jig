@@ -326,7 +326,7 @@ test "the edit result counts the changed lines and shows them in a hunk with thr
     try testing.expectEqualStrings(" 7    8    9   10 - 10 + 11   12   13   ", gutter.items);
 }
 
-test "edits near each other share a hunk, and edits far apart have their own" {
+test "nearby edits share a hunk while distant edits get separate hunks" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     const arena = dir.arena();

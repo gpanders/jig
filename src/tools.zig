@@ -837,7 +837,7 @@ test "write and edit refuse a path or a link target that ends with a separator" 
     try testing.expectEqualStrings("old", try dir.read("f.txt"));
 }
 
-test "write and edit refuse a file that is not a writable regular file with one link, and change nothing" {
+test "write and edit reject non-regular, read-only or hard-linked files unchanged" {
     var dir = try TestDir.init();
     defer dir.deinit();
     const io = testing.io;
@@ -899,7 +899,7 @@ test "a read of a SKILL.md shows as skill and the name of its directory" {
     try testing.expectEqualStrings("README.md", try content.plain(arena, file.summary));
 }
 
-test "a bash call shows the command, and the command in bold after a $ once open" {
+test "bash call renders command collapsed and bold after $ when open" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

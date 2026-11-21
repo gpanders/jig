@@ -503,7 +503,7 @@ test "a hook changes the prompt of a request, blocks a call, changes a result an
     try testing.expectEqual(1, state.ended);
 }
 
-test "hooks run in the order they were added, and a hook that fails before a request or at the end gives a notice and changes nothing" {
+test "hooks run in registration order while failing request/end hooks emit notices" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     var notices: Notices = .{};
@@ -541,7 +541,7 @@ test "hooks run in the order they were added, and a hook that fails before a req
     for (want, notices.texts.items) |expected, text| try testing.expectEqualStrings(expected, text);
 }
 
-test "a tool_call hook that fails blocks the call, and a tool_result hook that fails withholds the result" {
+test "failing tool_call hook blocks call while failing tool_result withholds result" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     var notices: Notices = .{};
@@ -599,7 +599,7 @@ const Coming = struct {
     }
 };
 
-test "tools that come while the core runs are listed after the others, run, and do not take the place of one with their name" {
+test "dynamic tools append after static tools without shadowing existing names" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     const remote: Tool = .{ .name = "work__search", .description = "Finds.", .parameters_json = "{}", .execute = shout };

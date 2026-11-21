@@ -332,7 +332,7 @@ test "the defaults bind the actions of the core that jig has" {
     }
 }
 
-test "the key of an action is the newest that is bound to it, and unbind removes all bindings of a key or those to one action" {
+test "keyOf returns newest binding while unbind removes key or specific action" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -414,7 +414,7 @@ const Counter = struct {
     }
 };
 
-test "a change of the bindings is heard, and an unbind that removes nothing is not" {
+test "binding changes notify listener while no-op unbind does not" {
     var bindings: Bindings = try .init(testing.allocator, testing.io);
     defer bindings.deinit();
     var counter: Counter = .{};

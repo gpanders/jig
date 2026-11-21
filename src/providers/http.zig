@@ -781,7 +781,7 @@ test "a provider header replaces the header of the shape with the same name" {
     try testing.expectEqual(null, std.mem.indexOf(u8, request, "secret"));
 }
 
-test "the credential goes in the header the provider names on every shape, in the default header of the shape without one, and a provider header with that name wins" {
+test "credential header uses provider override, shape default or winning extra header" {
     const Case = struct { shape: models.Shape, options: Options, sent: []const u8, unsent: []const []const u8 };
     const custom: models.CredentialHeader = .{ .name = "x-gateway-key" };
     const bearer: models.CredentialHeader = .{ .name = "authorization", .scheme = "Bearer" };
@@ -822,7 +822,7 @@ test "the credential goes in the header the provider names on every shape, in th
     }
 }
 
-test "each shape reads standard event framing, skips an empty event, and an event that the end of the stream cuts off does not complete the reply" {
+test "every shape parses SSE framing, skips empty events and rejects truncated streams" {
     const Case = struct { shape: models.Shape, events: []const u8, finish: ?provider.Finish };
     const cases = [_]Case{
         .{ .shape = .chat_completions, .events = ": ping\r\n\r\nevent: message\r\ndata: {\"choices\":[{\"delta\":\r\ndata: {\"content\":\"hi\"}}]}\r\n\r\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\r\rdata: [DONE]\r\r", .finish = .stop },
@@ -974,7 +974,7 @@ test "a reply that is complete does not wait for the rest of a body that stays o
     try testing.expectEqualStrings("a", recorder.text.items);
 }
 
-test "a reply that is complete does not wait for a chunk that has not fully arrived, even when its bytes look like the last chunk" {
+test "complete reply returns without waiting for an incomplete trailing chunk" {
     const events = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
     const cases = [_][]const u8{
         std.fmt.comptimePrint("{x}\r\n", .{events.len}) ++ events ++ "\r\n100\r\nab0\r\n\r\n",
@@ -1318,7 +1318,7 @@ test "a thread that the server cannot continue is created again, with the beta h
     try testing.expectEqual(null, std.mem.indexOf(u8, requests.items[3], "\"thread\""));
 }
 
-test "a stored reply that the server refuses is sent once more as the full history, with one rate limit wait in all" {
+test "rejected continuation retries full history once with a single rate-limit wait" {
     const stored = stream_head ++
         "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"hi\"}\n\n" ++
         "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"store\":true,\"previous_response_id\":null}}\n\n";

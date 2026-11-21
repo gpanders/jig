@@ -1009,7 +1009,7 @@ test "the status rows show borders, the spinner and the footer" {
     try testing.expectEqual(theme.editor_border.fg, draw_state.fixture.style(0, 8).fg);
 }
 
-test "the borders of the prompt show their segments over a line with one cell of it at each end, and a spinner span shows its frame" {
+test "prompt borders render segments over a rule with spinner frames" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1044,7 +1044,7 @@ test "a footer without content is one empty row" {
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(8, arena), "────"));
 }
 
-test "the footer spreads the segments of a row evenly: one at the left, two at the edges, three with equal room between" {
+test "footer distributes one, two or three segments evenly across a row" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1113,7 +1113,7 @@ test "a window too short for every row of the footer keeps the prompt and shows 
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(4, arena), "one"));
 }
 
-test "a span of the footer has the look of its role, and a segment shows its first line" {
+test "footer span uses its role style and segments show only their first line" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1442,7 +1442,7 @@ test "a selection from the call of a box into its result copies both" {
     try testing.expectEqualStrings("cd src\nseq 6\n1\n2", ctx.cmds.items[0].copy_to_clipboard);
 }
 
-test "a selection stays with its text while the view scrolls, and copies what scrolled out of view" {
+test "selection tracks text across scrolling and copies off-screen rows" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1484,7 +1484,7 @@ test "a selection stays with its text while the view scrolls, and copies what sc
     );
 }
 
-test "a double click copies the word under it, and a triple click or more all of its paragraph" {
+test "double click copies word while triple click copies paragraph" {
     var draw_state: Draw = undefined;
     try draw_state.init(8, 30);
     defer draw_state.deinit();

@@ -1601,7 +1601,7 @@ test "logPath wipes the process directory when fresh and keeps it when reused" {
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, reset, .{}));
 }
 
-test "the first core gets the flags of the UI, and the next core goes on with the session and the selection" {
+test "initial core gets UI flags while restarted core resumes session and selection" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1659,7 +1659,7 @@ const Loaded = struct {
     }
 };
 
-test "fake is a model only when a session starts with it, and it needs no variable" {
+test "fake model is enabled only when requested at startup without env vars" {
     var loaded: Loaded = undefined;
     try loaded.init(&.{}, .{});
     defer loaded.deinit();
@@ -1667,7 +1667,7 @@ test "fake is a model only when a session starts with it, and it needs no variab
     try testing.expectEqual(null, models.indexOf(try entriesFor(loaded.arena_state.allocator(), &loaded.config, "deepseek-v4.1-flash"), "fake"));
 }
 
-test "an unknown model gives a notice that lists the known ones, and the first model that can be used starts" {
+test "unknown model warns with known names and selects first usable model" {
     var loaded: Loaded = undefined;
     try loaded.init(&.{}, .{ .providers = &.{.{ .name = "local", .url = "http://localhost/v1", .models = &.{ .{ .name = "a", .id = "a" }, .{ .name = "b", .id = "b" } } }} });
     defer loaded.deinit();
@@ -1676,7 +1676,7 @@ test "an unknown model gives a notice that lists the known ones, and the first m
     try testing.expectEqualStrings("a", started.id);
 }
 
-test "without a model to start with, the first model that can be used starts, and none when no model can be used" {
+test "missing initial model selects first usable model or none when unavailable" {
     var loaded: Loaded = undefined;
     try loaded.init(&.{}, .{ .providers = &.{
         .{ .name = "away", .url = "https://${AWAY_HOST}/v1", .models = &.{.{ .name = "a", .id = "away-a" }} },
@@ -1693,7 +1693,7 @@ test "without a model to start with, the first model that can be used starts, an
     try testing.expectEqualStrings("", none.notice);
 }
 
-test "a name that two providers have gives a notice that lists the full names, and a full name starts the model" {
+test "ambiguous short model name lists full names while full name selects it" {
     var loaded: Loaded = undefined;
     try loaded.init(&.{}, .{ .providers = &.{
         .{ .name = "local", .url = "http://localhost/v1", .models = &.{.{ .name = "kimi", .id = "local-kimi" }} },
@@ -1705,7 +1705,7 @@ test "a name that two providers have gives a notice that lists the full names, a
     try testing.expectEqualStrings("gateway-kimi", (try loaded.start("gateway/kimi")).id);
 }
 
-test "a model of a provider that lacks a variable or a key gives a notice that says which, and the core starts without a model" {
+test "model whose provider lacks env var or key reports why and starts without a model" {
     var loaded: Loaded = undefined;
     try loaded.init(&.{.{ "CLOUDFLARE_API_TOKEN", "t" }}, .{});
     defer loaded.deinit();
@@ -1722,7 +1722,7 @@ test "a model of a provider that lacks a variable or a key gives a notice that s
     try testing.expectEqualStrings("@cf/deepseek-ai/deepseek-v4.1-flash-1017", (try loaded.start("workers-ai/deepseek-v4.1-flash")).id);
 }
 
-test "a model of a catalog that has not come yet stands in for itself, by its full name or by its name when one catalog waits" {
+test "pending catalog model uses placeholder by full name or unique short name" {
     var loaded: Loaded = undefined;
     try loaded.init(&.{}, .{ .providers = &.{
         .{ .name = "gw", .url = "https://gw.example/", .catalog = .{ .url = "models" } },
@@ -1745,7 +1745,7 @@ test "a model of a catalog that has not come yet stands in for itself, by its fu
     try testing.expectEqual(null, pendingModel(&loaded.config, &.{"gw"}, ""));
 }
 
-test "the models of a catalog reach the agent while it runs, and their copy stands in for them at the next start" {
+test "fetched catalog updates running agent and caches copy for next start" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1877,7 +1877,7 @@ const CatalogTest = struct {
 const failing_head = "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
 const listed_copy: catalog.Cached = .{ .body = "{\"data\":[{\"id\":\"m1\"}]}", .etag = "\"v1\"" };
 
-test "a catalog that cannot be fetched without a copy ends the wait for its model, and with a copy keeps the copy" {
+test "failed catalog fetch clears pending wait or falls back to cached copy" {
     {
         var t: CatalogTest = undefined;
         try t.init(failing_head, null);
@@ -2124,7 +2124,7 @@ test "a TUI that attaches to a core with an earlier session shows the same rows 
     try testing.expect(filled >= 7);
 }
 
-test "a sandbox seals its launcher, and command rules get a checker even when no command has a shim" {
+test "sandbox seals launcher and checks command rules even without shims" {
     if (!sandbox.supported) return error.SkipZigTest;
     var temp = try tools.TestDir.init();
     defer temp.deinit();

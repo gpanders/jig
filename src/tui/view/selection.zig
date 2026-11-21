@@ -434,7 +434,7 @@ test "a selection inside one region copies its text as it was before it wrapped"
     try testing.expectEqualStrings("fox jumps", try drawn.frame.text(arena, .{ .anchor = .{ .row = 1, .col = 6 }, .head = .{ .row = 2, .col = 9 } }));
 }
 
-test "a word runs between whitespace, also where it wraps, and the whole region is all of its text" {
+test "word selection spans wrapped whitespace while region selection takes all text" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -449,7 +449,7 @@ test "a word runs between whitespace, also where it wraps, and the whole region 
     try testing.expectEqualStrings("the quick brown fox jumps\nover abcdefghijkl", try drawn.frame.text(arena, drawn.frame.whole(.{ .row = 2, .col = 1 }).?));
 }
 
-test "a selection across regions takes each one in order, a line each, and not what is between them" {
+test "selection across regions copies each region in order without gaps" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

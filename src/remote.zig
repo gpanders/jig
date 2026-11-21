@@ -322,7 +322,7 @@ fn refuseRequest(_: *anyopaque, _: Request) bool {
     return false;
 }
 
-test "a request that the core refuses is freed and reported, and ends the connection" {
+test "refused request frees resources, reports error and closes connection" {
     var fixture: CoreFixture = undefined;
     fixture.init();
     defer fixture.deinit();
@@ -362,7 +362,7 @@ test "the UI's end writes each request as one line and frees it" {
     try testing.expectEqualStrings("{\"id\":4,\"method\":\"submit\",\"params\":\"hi\"}\n", out.written());
 }
 
-test "the UI's end gives each message to the UI, and stops at a line it cannot read" {
+test "UI remote forwards messages and stops on unreadable line" {
     var out: Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     var end: UiEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out.writer };
@@ -538,7 +538,7 @@ pub const TestLink = struct {
     }
 };
 
-test "a restart that more input follows is answered busy, and the input is served" {
+test "restart followed by trailing input answers busy and continues serving" {
     var fixture: CoreFixture = undefined;
     fixture.init();
     defer fixture.deinit();
@@ -632,7 +632,7 @@ test "a restart whose answer cannot be written ends the wait of the core's end" 
     try serving.await(io);
 }
 
-test "a stop that the core accepts ends the core's end, and one that it refuses does not" {
+test "accepted stop closes core remote while refused stop keeps it open" {
     const io = testing.io;
     var messages: Messages = .{};
     defer messages.deinit();
