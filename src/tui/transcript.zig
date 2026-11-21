@@ -36,7 +36,7 @@ pub const ToolResult = struct {
     /// Counts the changes of `output`.
     revision: u32 = 0,
 
-    /// The output that keeps up to twice this, from the start of a line.
+    /// Bytes of streaming output kept after trimming; trims on a line boundary once `output` exceeds twice this.
     const max_kept = 50 * 1024;
 
     /// Whether the open body shows `output` in place of `expanded`.
@@ -131,7 +131,13 @@ pub const Transcript = struct {
                 const from = kept.len - ToolResult.max_kept;
                 const start = if (kept[from - 1] == '\n')
                     from
-                else if (std.mem.indexOfScalarPos(u8, kept, from, '\n')) |newline| newline + 1 else kept.len;
+                else if (std.mem.indexOfScalarPos(u8, kept, from, '\n')) |newline|
+                    newline + 1
+                else blk: {
+                    var cut = from;
+                    while (cut < kept.len and kept[cut] & 0xc0 == 0x80) cut += 1;
+                    break :blk cut;
+                };
                 tool.output.replaceRangeAssumeCapacity(0, start, &.{});
             },
             .tool_result => |result| {
@@ -139,6 +145,7 @@ pub const Transcript = struct {
                 freeActions(self.gpa, tool.actions);
                 tool.actions = &.{};
                 tool.output.clearAndFree(self.gpa);
+                tool.revision +%= 1;
                 tool.scroll = 0;
                 self.gpa.free(result.call_id);
                 tool.summary.deinit(self.gpa);
@@ -495,6 +502,7 @@ test "the output of a running call grows until its result, which shows from its 
     try testing.expectEqual(2, tool.revision);
 
     transcript.apply(try makeResult(gpa, "call-1", "done", "out", false));
+    try testing.expectEqual(3, tool.revision);
     try testing.expectEqual(0, tool.output.items.len);
     try testing.expectEqual(0, tool.scroll);
     transcript.apply(try makeOutput(gpa, "call-1", "late\n"));
@@ -516,6 +524,21 @@ test "the output of a running call keeps its last lines" {
     try testing.expect(output.len >= 50 * 1024);
     try testing.expectEqual(0, output.len % line.len);
     try testing.expectStringEndsWith(output, "249\n");
+
+    // A single line longer than 2 * max_kept without newlines trims on a UTF-8 boundary without emptying.
+    transcript.apply(try makeCall(gpa, "call-2"));
+    const chunk = try gpa.alloc(u8, 60 * 1024);
+    defer gpa.free(chunk);
+    for (0..chunk.len / 2) |i| {
+        chunk[2 * i] = 0xc3;
+        chunk[2 * i + 1] = 0xa9; // "é"
+    }
+    transcript.apply(try makeOutput(gpa, "call-2", chunk));
+    transcript.apply(try makeOutput(gpa, "call-2", chunk));
+    const single = transcript.items.items[1].tool.output.items;
+    try testing.expect(single.len >= 50 * 1024 - 4);
+    try testing.expect(single.len <= 50 * 1024);
+    try testing.expect(std.unicode.utf8ValidateSlice(single));
 }
 
 test "an event is an item of its own, with where it came from" {

@@ -428,7 +428,7 @@ pub const Tui = struct {
     /// Gives the terminal back and stops jig until the shell continues it,
     /// then takes the terminal again and draws all of it.
     fn suspendProcess(self: *Tui) !void {
-        if (vaxis.Tty != vaxis.tty.PosixTty) {
+        if (vaxis.Tty != vaxis.tty.PosixTty or !self.opened) {
             return;
         }
         const writer = self.tty.writer();
@@ -507,8 +507,8 @@ pub const Tui = struct {
     /// Attaches to `core`, then reads input and core messages and draws until
     /// the user quits or the core ends. Call it after `open`. After `quit` it
     /// has stopped the session and `sink` takes no more messages. After `core_ended`,
-    /// call it again with a new core. After `restart`, call it again with
-    /// the same core.
+    /// call it again with a new core. After `restart`, close the TUI and re-exec
+    /// to attach to the restarting core on the same connection.
     pub fn run(self: *Tui, core: protocol.Sink(protocol.ui.Request)) !Outcome {
         // A core that waits for room in the queue could not stop otherwise.
         errdefer self.loop.queue.close(error.Closed);
@@ -823,9 +823,9 @@ pub const Tui = struct {
                     .busy => try self.notify(busy),
                     // The core sent a notice with the reason.
                     .restart_failed => {},
-                    // The action or the overlay ended before the key reached the core.
                     .unreadable => try self.notify("the core sent an answer that this UI cannot read"),
-                    .not_primary => try self.notify("only the first UI of the session can do that"),
+                    .not_primary => try self.notify("only the primary UI of the session can do that"),
+                    // The action or the overlay ended before the key reached the core.
                     .unknown_action, .unknown_model, .unsupported, .detached, .not_attached => {},
                 }
             },
@@ -961,6 +961,7 @@ pub const Tui = struct {
 
     /// Forgets the requests without a response. A detached core does not answer them.
     fn clearPending(self: *Tui) void {
+        self.restart_id = null;
         for (self.pending.items) |sent| {
             if (sent.prompt) |prompt| {
                 self.gpa.free(prompt);
@@ -2532,6 +2533,15 @@ test "ctrl shift r asks the core to restart, and the TUI ends once the core answ
     const sent = harness.sent.requests.items[harness.sent.requests.items.len - 1];
     try testing.expect(!try tui.handle(.{ .core = .{ .response = .{ .id = sent.id, .outcome = .{ .result = .restart } } } }));
     try testing.expectEqual(.restart, tui.outcome);
+
+    // If the core dies while a restart is in flight, restart_id clears so the next core accepts requests.
+    var dead: Harness = undefined;
+    try dead.init();
+    defer dead.deinit();
+    try testing.expect(try dead.tui.handle(restart_key));
+    try testing.expect(!dead.tui.canRequest());
+    try testing.expect(!try dead.tui.handle(.{ .core_ended = try testing.allocator.dupe(u8, "") }));
+    try testing.expect(dead.tui.canRequest());
 }
 
 test "ctrl z suspends the TUI, which runs on after it and asks nothing of the core" {
@@ -2593,7 +2603,7 @@ test "a restart that the core refuses says why, and jig goes on" {
     try testing.expectEqual(1, harness.sent.count(.submit));
     try testing.expect(try tui.handle(restart_key));
     try harness.respond(.{ .err = .not_primary });
-    try testing.expectEqualStrings("only the first UI of the session can do that", items.items[items.items.len - 1].notice.text);
+    try testing.expectEqualStrings("only the primary UI of the session can do that", items.items[items.items.len - 1].notice.text);
     try testing.expect(tui.outcome != .restart);
 }
 
@@ -3060,7 +3070,7 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
         },
     };
     for (turns) |turn| {
-        tui.wheel = null;
+        if (tui.wheel) |*wheel| wheel.at_ms -= Tui.Wheel.gap_ms + 1;
         for (turn) |step| {
             try testing.expect(try tui.handle(.{ .mouse = .{ .col = 4, .row = 4, .button = step[0], .mods = .{}, .type = .press } }));
             try tui.draw(screen.win);
@@ -3068,6 +3078,15 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
             try testing.expect(std.mem.startsWith(u8, try screen.row(4, arena), step[2]));
         }
     }
+
+    // Starting a wheel_down turn from the bottom of an open call scrolls the transcript, not the call.
+    tui.transcript.items.items[1].tool.scroll = 6;
+    try tui.draw(screen.win);
+    if (tui.wheel) |*wheel| wheel.at_ms -= Tui.Wheel.gap_ms + 1;
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 4, .row = 4, .button = .wheel_down, .mods = .{}, .type = .press } }));
+    try tui.draw(screen.win);
+    try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "  12 "));
+    try testing.expectEqual(@as(u32, 6), tui.transcript.items.items[1].tool.scroll);
 
     // A running call follows the end of its output. A turn up stops that, and a
     // turn down to the end follows the end again.

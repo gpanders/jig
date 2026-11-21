@@ -35,7 +35,7 @@ pub fn mark(tool: *const transcripts.ToolResult, look: *const Look) gutters.Mark
 }
 
 /// A tool call right of the gutter: one row while it is collapsed, and the
-/// expanded call and its result behind a line once it is open, also while it
+/// expanded call and its result inside a box once it is open, also while it
 /// runs. The open body shows at most `options.rows` rows, from the offset
 /// that the call keeps, unless the call shows all of it. When the body is
 /// taller, an icon on the row shows all of it or the limit again. A failed call that
@@ -56,7 +56,7 @@ pub fn widget(
         const call = try arena.create(OpenCall);
         call.* = .{ .header = header, .region = .{
             .body = .{ .tool = tool, .theme = theme },
-            .rows = if (options.rows == 0) most else @min(options.rows, most),
+            .rows = if (options.rows == 0) 0 else @min(options.rows, most),
             .scroll = tool.scroll,
             .full = tool.full or options.whole or options.rows == 0,
             .scope = options.scope,
@@ -108,8 +108,9 @@ pub const Scrolled = struct {
     top: u16,
 };
 
-/// How the body of `surface` scrolls, when `surface` is a body in a box.
-/// The box has a row below the body.
+/// Scroll state for a boxed tool body, or null if `surface` is not a scrolled
+/// box. `top` is the border or divider row directly above the body; one bottom
+/// border row follows the body.
 pub fn scrolledOf(surface: vxfw.Surface) ?Scrolled {
     if (surface.widget.drawFn != Region.typeErasedDrawFn) return null;
     const region: *const Region = @ptrCast(@alignCast(surface.widget.userdata));
@@ -136,7 +137,6 @@ pub fn callOf(widget_in: vxfw.Widget) ?usize {
     return place.index;
 }
 
-/// The rows that the wheel moves.
 const wheel_rows = 3;
 
 /// The open body of a call: its whole call, when the row does not show it,
@@ -172,8 +172,10 @@ const Body = struct {
     fn shownResult(arena: std.mem.Allocator, tool: *const transcripts.ToolResult) std.mem.Allocator.Error!content.Block {
         if (!tool.streams()) return tool.expanded;
         const output = std.mem.cutSuffix(u8, tool.output.items, "\n") orelse tool.output.items;
-        const runs = try arena.dupe(content.Block.Run, &.{.{ .start = 0, .len = @intCast(output.len), .style = .{} }});
-        return .{ .text = output, .runs = runs };
+        // Duplicate into the frame arena so mid-batch tool_output/tool_result updates cannot invalidate drawn cells.
+        const copy = try arena.dupe(u8, output);
+        const runs = try arena.dupe(content.Block.Run, &.{.{ .start = 0, .len = @intCast(copy.len), .style = .{} }});
+        return .{ .text = copy, .runs = runs };
     }
 
     pub fn layout(self: *const Body, ctx: vxfw.DrawContext, width: u16, _: ?Memo.Scope) std.mem.Allocator.Error!vxfw.Surface {
@@ -298,19 +300,29 @@ const Region = struct {
             .tool => |*tool| tool,
             else => return,
         };
+        if (self.max == 0) return;
         const now = @min(tool.scroll, self.max);
-        const next = switch (mouse.button) {
+        const next: u32 = switch (mouse.button) {
             .wheel_up => now -| wheel_rows,
-            .wheel_down => if (now + wheel_rows >= self.max and tool.state == .running)
-                std.math.maxInt(u32)
-            else
-                now + wheel_rows,
+            .wheel_down => blk: {
+                if (now == self.max and (tool.state != .running or tool.scroll == std.math.maxInt(u32))) {
+                    return;
+                }
+                const stepped = now +| wheel_rows;
+                break :blk if (stepped >= self.max and tool.state == .running)
+                    std.math.maxInt(u32)
+                else
+                    @min(stepped, self.max);
+            },
             else => return,
         };
-        if (next == now) return;
+        if (next == now and tool.scroll == next) return;
         tool.scroll = next;
         ctx.consumeAndRedraw();
     }
+
+    // Reserve room for OpenCall's header row and the transcript's separator row.
+    const max_box_height: u16 = std.math.maxInt(u16) - 2;
 
     fn draw(self: *Region, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
         const plain: vxfw.Widget = .{ .userdata = self, .drawFn = typeErasedDrawFn };
@@ -326,13 +338,14 @@ const Region = struct {
         const result_text = if (tool.streams()) tool.output.items else tool.expanded.text;
         const result = try self.layoutPart(ctx, inner, .result, body_part, .{ "", "", result_text });
         const above = call.size.height;
-        const height = above + result.size.height;
+        const height: u32 = @as(u32, above) + result.size.height;
         if (height == 0) return vxfw.Surface.empty(plain);
         self.max = 0;
-        const header = above > 0 and result.size.height > 0 and above <= self.rows / 2;
+        const cap: u16 = if (self.rows == 0) std.math.maxInt(u16) / columns else self.rows;
+        const header = above > 0 and result.size.height > 0 and above <= cap / 2;
         const shown = if (header) result else try stack(ctx.arena, inner, call, result);
-        const limit = if (header) self.rows - above else self.rows;
-        self.taller = shown.size.height > limit;
+        const limit = if (header) cap - above else cap;
+        self.taller = self.rows > 0 and shown.size.height > limit;
         const visible = if (self.full) shown.size.height else @min(shown.size.height, limit);
         return self.boxed(ctx, width, if (header) call else null, shown, visible);
     }
@@ -350,7 +363,12 @@ const Region = struct {
         const scope = self.scope orelse return body.layout(ctx, width, null);
         return scope.memo.memoize(
             .{ .item = scope.id.item, .part = id },
-            .{ .width = width, .width_method = scope.memo.width_method, .texts = texts, .revision = self.body.tool.revision },
+            .{
+                .width = width,
+                .width_method = scope.memo.width_method,
+                .texts = texts,
+                .revision = if (part == .result) self.body.tool.revision else 0,
+            },
             ctx,
             width,
             body,
@@ -365,15 +383,8 @@ const Region = struct {
         width: u16,
         head: ?vxfw.Surface,
         body: vxfw.Surface,
-        visible: u16,
+        requested_visible: u16,
     ) std.mem.Allocator.Error!vxfw.Surface {
-        const height = body.size.height;
-        self.visible = visible;
-        self.max = height - visible;
-        const scroll: u16 = @intCast(@min(self.scroll, self.max));
-        const clipped = try ctx.arena.dupe(vxfw.SubSurface, &.{
-            .{ .origin = .{ .row = -@as(i17, scroll), .col = 1 }, .surface = body },
-        });
         const style = self.theme.decoration;
         var children: std.ArrayList(vxfw.SubSurface) = try .initCapacity(ctx.arena, 10);
         children.appendAssumeCapacity(.{
@@ -391,6 +402,14 @@ const Region = struct {
             });
             row += 1;
         }
+        const visible = @min(requested_visible, max_box_height -| (row + 1));
+        const height = body.size.height;
+        self.visible = visible;
+        self.max = height -| visible;
+        const scroll: u16 = @intCast(@min(self.scroll, self.max));
+        const clipped = try ctx.arena.dupe(vxfw.SubSurface, &.{
+            .{ .origin = .{ .row = -@as(i17, scroll), .col = 1 }, .surface = body },
+        });
         self.start = row;
         try sides(ctx.arena, &children, width, row, visible, style);
         children.appendAssumeCapacity(.{
@@ -471,14 +490,14 @@ fn longCall(tool: *const transcripts.ToolResult) bool {
 
 /// Whether opening the call shows more than its row.
 pub fn expandable(tool: *const transcripts.ToolResult) bool {
-    return tool.call_expanded.runs.len > 0 or longCall(tool) or tool.expanded.runs.len > 0;
+    return tool.call_expanded.runs.len > 0 or longCall(tool) or tool.expanded.runs.len > 0 or tool.streams();
 }
 
-/// `top` over `bottom`, `width` wide.
 fn stack(arena: std.mem.Allocator, width: u16, top: vxfw.Surface, bottom: vxfw.Surface) std.mem.Allocator.Error!vxfw.Surface {
     const drawn = try arena.create(Drawn);
+    const height: u16 = @intCast(@min(@as(u32, top.size.height) + bottom.size.height, Region.max_box_height));
     drawn.* = .{ .surface = .{
-        .size = .{ .width = width, .height = top.size.height + bottom.size.height },
+        .size = .{ .width = width, .height = height },
         .widget = drawn.widget(),
         .buffer = &.{},
         .children = try arena.dupe(vxfw.SubSurface, &.{
@@ -859,6 +878,7 @@ test "an open call taller than its limit shows the rows from its offset in a box
     var running = try TestTool.init(arena, .running, "seq 10", &.{}, "", true);
     running.rows = 4;
     running.tool.output = .fromOwnedSlice(try arena.dupe(u8, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n"));
+    try testing.expect(expandable(&running.tool));
     for ([_]struct { u32, u8 }{ .{ std.math.maxInt(u32), 7 }, .{ 3, 4 } }) |case| {
         running.tool.scroll = case[0];
         const surface = try running.draw(arena, 20);
@@ -870,6 +890,8 @@ test "an open call taller than its limit shows the rows from its offset in a box
             );
         }
     }
+    // Narrow widths at or below the box chrome width render empty without crashing.
+    try testing.expectEqual(@as(u16, 1), (try running.draw(arena, 4)).size.height);
     running.tool.state = .ok;
     running.tool.expanded = try .init(arena, &.{.{ .text = "done" }});
     running.tool.scroll = 0;

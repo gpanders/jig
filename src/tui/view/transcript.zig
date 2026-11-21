@@ -173,7 +173,7 @@ pub const Heights = struct {
             .thinking => |thinking| .{ thinking.text.items, thinking.open },
             .notice => |notice| .{ notice.text, true },
             .event => |event| .{ event.text, true },
-            .tool => |tool| .{ tool.expanded.text, tool.open },
+            .tool => |tool| .{ if (tool.streams()) tool.output.items else tool.expanded.text, tool.open },
         };
     }
 
@@ -185,8 +185,8 @@ pub const Heights = struct {
         const rows: u32 = switch (item) {
             .thinking => if (open) lines else 1,
             .notice => 1,
-            // A body taller than its limit shows in a box.
-            .tool => if (!open) 1 else if (limit > 0 and lines > limit) 3 + limit else 1 + lines,
+            // Open tool bodies render inside a box (2 border rows plus the call row).
+            .tool => if (!open) 1 else if (limit > 0 and lines > limit) 3 + limit else 3 + lines,
             else => lines,
         };
         return 1 + rows;

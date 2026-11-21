@@ -169,7 +169,11 @@ fn spotAt(shown: []const Shown, point: selections.Point) ?Spot {
         return .{ .item = item.index, .row = row, .col = col };
     }
     const last = shown[shown.len - 1];
-    return .{ .item = last.index, .row = last.height - 1, .col = std.math.maxInt(u16) };
+    const row, const col = if (last.box) |box|
+        box.wholeRow(last.height - 1, std.math.maxInt(u16))
+    else
+        .{ last.height - 1, std.math.maxInt(u16) };
+    return .{ .item = last.index, .row = row, .col = col };
 }
 
 /// Where a place in the transcript is on the screen. A place in an item that
@@ -1399,6 +1403,18 @@ test "a selection in a scrolled tool call stays with its text while the call scr
 
     try root.captureEvent(&ctx, .{ .mouse = .{ .row = 3, .col = 4, .button = .left, .mods = .{}, .type = .release } });
     try testing.expectEqualStrings("1\n2", ctx.cmds.items[0].copy_to_clipboard);
+
+    // Dragging past the bottom of a scrolled last item maps through its box rather than raw height.
+    draw_state.view.selection = null;
+    draw_state.view.last_press = null;
+    draw_state.transcript.items.items[0].tool.scroll = 3;
+    try draw_state.redraw();
+    ctx.cmds.clearRetainingCapacity();
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 2, .col = 4, .button = .left, .mods = .{}, .type = .press } });
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 7, .col = 4, .button = .left, .mods = .{}, .type = .drag } });
+    try draw_state.redraw();
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 7, .col = 4, .button = .left, .mods = .{}, .type = .release } });
+    try testing.expectEqualStrings("4\n5\n6", ctx.cmds.items[0].copy_to_clipboard);
 }
 
 test "a selection from the call of a box into its result copies both" {
