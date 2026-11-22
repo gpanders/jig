@@ -1,0 +1,11 @@
+[tools]
+zig = "0.17"
+"github:baskingspot/bs" = "latest"
+"github:rockorager/ziglint" = "latest"
+zls = "0.17"
+
+[tasks]
+build = "bs build"
+test = "bs build test"
+test-unit = "bs build test-unit"
+lint = "ziglint"
