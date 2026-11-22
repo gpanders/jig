@@ -49,6 +49,8 @@ Ensure docs and examples are kept up to date with source changes. Reviews should
 
 ## Zig
 
+- Target Zig 0.17 (see `zig-017` skill).
+
 - Use Zig cross platform APIs and avoid `std.posix` and `std.c`. Use `std.Io`. Use comptime to do computation at compile time when possible.
 
 - Keep lines under 100 columns long when possible. Append commas after function arguments or struct fields to have `zig fmt` break up long lines.
@@ -58,6 +60,8 @@ Ensure docs and examples are kept up to date with source changes. Reviews should
 - Prefer `std.sort.insertion` (small slices that need stability) or `std.sort.heap` (O(n log n) when equal-element order does not matter) over `std.mem.sort`. `std.mem.sort` monomorphizes `std.sort.block` per `(T, Context, lessThanFn)` and adds ~40 KB of debug code per call site.
 
 - Watch monomorphization in debug builds. Single-threaded LLVM codegen dominates debug compile time, so avoid multiplying generic instantiations when a concrete helper works.
+
+- Follow Tiger Style (see `tiger-style` skill).
 
 ## Lua API
 
