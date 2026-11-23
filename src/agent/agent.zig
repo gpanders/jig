@@ -1603,7 +1603,11 @@ test "a text reply streams between agent_start and agent_end" {
 
     try harness.run("ping");
 
-    try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .text_delta, .agent_end }, try joinedTags(arena, &harness.log));
+    try testing.expectEqualSlices(
+        Tag,
+        &.{ .response, .agent_start, .prompt_start, .text_delta, .agent_end },
+        try joinedTags(arena, &harness.log),
+    );
     try testing.expectEqual(protocol.core.Response{ .id = 1, .outcome = .{ .result = .submit } }, harness.log.events.items[0].response);
     try testing.expectEqualStrings("pong", try harness.log.text(arena));
 }
@@ -2368,6 +2372,87 @@ test "an attach during a call gets the call and its result once" {
         .tool_result, .text_delta,   .agent_end,
     }, try joinedTags(arena, &second));
     try testing.expectEqualStrings("call-1", second.events.items[6].tool_result.call_id);
+}
+
+test "an attach after a failed stream does not replay partial deltas" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var journal: sessions.Journal = undefined;
+    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    defer journal.close();
+    var options = testOptions(&.{});
+    options.journal = &journal;
+    var second: EventLog = .{ .skip = helpers.isState };
+    defer second.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .text = &.{"half"}, .fail = error.Provider },
+    }, options);
+    defer harness.deinit();
+
+    try harness.run("go");
+    try harness.send(.detach);
+    try harness.sendFrom(second.sink(), .{ .attach = .{ .replay = true } });
+    try second.waitFor(.replay_end, 1);
+
+    try testing.expectEqualSlices(
+        Tag,
+        &.{ .response, .replay_start, .user_message, .replay_end },
+        try joinedTags(arena, &second),
+    );
+}
+
+test "an attach while a wake event waits in held replays the event" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var journal: sessions.Journal = undefined;
+    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    defer journal.close();
+    var held: HeldTool = .{};
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{
+        .name = "held",
+        .description = "",
+        .parameters_json = "{}",
+        .ctx = &held,
+        .execute = HeldTool.execute,
+    });
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.journal = &journal;
+    options.registry = &registry;
+    var second: EventLog = .{ .skip = helpers.isState };
+    defer second.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{toolCall("call-1", "held", "{}")}, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+    defer held.open.set(testing.io);
+
+    try harness.submit("go");
+    held.entered.waitUncancelable(testing.io);
+    harness.agent.raise("bg", "job 1 ended");
+    try harness.log.waitFor(.event, 1);
+    try harness.send(.detach);
+    try harness.sendFrom(second.sink(), .{ .attach = .{ .replay = true } });
+    try second.waitFor(.replay_end, 1);
+    held.open.set(testing.io);
+    try second.waitFor(.agent_end, 1);
+
+    var replayed_events: usize = 0;
+    for (second.events.items) |event| {
+        if (event == .replay_end) break;
+        if (event == .event and std.mem.eql(u8, event.event.text, "job 1 ended")) replayed_events += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), replayed_events);
 }
 
 test "an attach after a steered prompt started replays the prompt once" {
@@ -3167,7 +3252,7 @@ test "an interrupted compact action keeps the history" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{ .text = &.{"answer"} },
-        .{ .text = &.{"half"}, .wait_for_abort = true },
+        .{ .text = &.{"half"}, .usage = .{ .input = 10, .output = 4 }, .wait_for_abort = true },
         .{ .text = &.{"done"} },
     }, compactingOptions());
     defer harness.deinit();
@@ -3183,6 +3268,10 @@ test "an interrupted compact action keeps the history" {
     try harness.log.waitFor(.agent_end, 2);
     try testing.expect(hasNotice(&harness, "interrupted"));
     try testing.expect(!hasNotice(&harness, "compact"));
+    const used = harness.agent.usageReport().?;
+    defer (protocol.core.Message{ .usage = used }).deinit(testing.allocator);
+    try testing.expectEqual(@as(u64, 10), used.request.input);
+    try testing.expectEqual(@as(u64, 4), used.request.output);
 
     try harness.run("next");
     try expectMessages(&.{
@@ -4045,6 +4134,10 @@ fn callBatch(run: *Run, calls: []const ToolCall, index: u32) Turn.Event {
     var batch: Run.Batch = Run.Batch.init(run, calls[index..][0..Run.together(calls[index..])]) catch
         return .out_of_memory;
     defer batch.deinit();
+    for (batch.calls) |call| {
+        // ziglint-ignore: Z026
+        run.sendStart(call) catch {};
+    }
     run.runBatch(&batch);
     run.recordBatch(&batch) catch return .out_of_memory;
     return .{ .called = @intCast(batch.calls.len) };
@@ -4321,7 +4414,17 @@ test "thinking and the state of the provider go back to the model with their rep
     try harness.run("first");
     try testing.expectEqualSlices(
         Tag,
-        &.{ .response, .agent_start, .prompt_start, .thinking_delta, .tool_call, .tool_start, .tool_result, .text_delta, .agent_end },
+        &.{
+            .response,
+            .agent_start,
+            .prompt_start,
+            .thinking_delta,
+            .tool_call,
+            .tool_start,
+            .tool_result,
+            .text_delta,
+            .agent_end,
+        },
         try joinedTags(arena, &harness.log),
     );
     const sent = harness.request(1).messages;

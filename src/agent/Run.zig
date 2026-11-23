@@ -1,5 +1,5 @@
-//! Conversation state and the commands of its turn, for the main session or
-//! a subagent.
+//! Conversation state and its turn's commands, for the main session or a
+//! subagent.
 //! Subagent runs nest tool calls under their parent call and return errors as
 //! tool results instead of UI notices.
 
@@ -92,7 +92,7 @@ fn sendNotice(self: *const Run, kind: Notice.Kind, text: []const u8) void {
 }
 
 /// Tells the user, or keeps the problem of a subagent for its result.
-fn say(self: *Run, kind: Notice.Kind, text: []const u8) void {
+pub fn say(self: *Run, kind: Notice.Kind, text: []const u8) void {
     if (self.parent == null) return self.sendNotice(kind, text);
     if (kind != .err) return;
     self.problem.clearRetainingCapacity();
@@ -230,7 +230,7 @@ pub fn carry(self: *Run, exchange: *Exchange, command: Turn.Command) !?Turn.Even
             const ok = try self.summarize(exchange, why);
             return .{ .compacted = if (ok) .ok else .failed };
         },
-        .record_summary => try self.keepSummary(exchange),
+        .record_summary => self.keepSummary(exchange),
         .wait_tools => {
             // Wait for still-connecting MCP servers to list their tools.
             agent.registry.settle(&agent.abort, tools_wait);
@@ -244,7 +244,7 @@ pub fn carry(self: *Run, exchange: *Exchange, command: Turn.Command) !?Turn.Even
         .record_usage => if (exchange.stream.?.usage) |usage| {
             self.recordUsage(exchange.now.entry, exchange.now.name, usage);
         },
-        .drop_shown => self.dropShown(&exchange.stream.?),
+        .drop_shown => if (exchange.stream) |*stream| self.dropShown(stream),
         .keep_reply => try self.keepReply(exchange),
         .answer_calls => |why| for (exchange.calls) |call| try self.recordPlain(call.id, switch (why) {
             .ended_early => "not run: the reply ended early",
@@ -654,7 +654,7 @@ fn summarize(self: *Run, exchange: *Exchange, why: Turn.Compaction) !bool {
 
 /// Records the kept summary's usage. Replaces the older history with the
 /// summary when one came.
-fn keepSummary(self: *Run, exchange: *Exchange) !void {
+fn keepSummary(self: *Run, exchange: *Exchange) void {
     const gpa = self.agent.gpa;
     const summarized = exchange.summary orelse return;
     exchange.summary = null;
@@ -669,10 +669,7 @@ fn keepSummary(self: *Run, exchange: *Exchange) !void {
         self.reportUsage(summarized.writer.entry, summarized.writer.name, usage, self.context_tokens);
     }
     const text = summarized.text orelse return;
-    self.history.ensureUnusedCapacity(gpa, 1) catch |err| {
-        gpa.free(text);
-        return err;
-    };
+    assert(summarized.at >= 1);
     for (self.history.items[0..summarized.at]) |message| message.deinit(gpa);
     self.history.replaceRangeAssumeCapacity(0, summarized.at, &.{.{ .summary = text }});
     if (self.journal) |journal| {

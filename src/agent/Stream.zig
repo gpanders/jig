@@ -134,3 +134,29 @@ fn renderCall(arena: std.mem.Allocator, run: *const Run, name: []const u8, args_
         .expanded = try .init(arena, rendered.expanded),
     } };
 }
+
+test "onState replaces an earlier state without leaking it" {
+    const testing = std.testing;
+    const Agent = @import("agent.zig").Agent;
+    var fake_agent: Agent = undefined;
+    fake_agent.gpa = testing.allocator;
+    var run: Run = .{
+        .agent = &fake_agent,
+        .base_prompt = "",
+        .known = .init(testing.allocator, ""),
+    };
+    defer run.known.deinit();
+    var stream: Stream = .{
+        .run = &run,
+        .arena = .init(testing.allocator),
+        .model = "fake/model",
+    };
+    defer stream.deinit();
+
+    const s = stream.sink();
+    s.state(s.ctx, .{ .shape = .anthropic_messages, .model = "", .json = "{\"id\":1}" });
+    s.state(s.ctx, .{ .shape = .anthropic_messages, .model = "", .json = "{\"id\":2}" });
+    try testing.expect(!stream.out_of_memory);
+    try testing.expectEqualStrings("{\"id\":2}", stream.state.?.json);
+    try testing.expectEqualStrings("fake/model", stream.state.?.model);
+}

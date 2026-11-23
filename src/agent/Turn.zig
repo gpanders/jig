@@ -53,7 +53,7 @@ pub const Compaction = enum {
     auto,
     /// The provider refused the request as too long.
     overflow,
-    /// The user asked for it. Only the loop gives it, outside a turn.
+    /// The user asked for it. Only the owner gives it, outside a turn.
     manual,
 };
 
