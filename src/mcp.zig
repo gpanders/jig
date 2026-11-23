@@ -233,6 +233,7 @@ const StdioPending = struct {
 
 const StdioClient = struct {
     owner: *Servers,
+    name: []const u8,
     command: []const []const u8,
     env: std.process.Environ.Map,
     extra_env: []const config.Header,
@@ -404,15 +405,14 @@ const StdioClient = struct {
         {
             self.state_lock.lockUncancelable(io);
             defer self.state_lock.unlock(io);
-            if (!self.running or self.closed) return self.failClosedLocked(diagnostics);
+            if (!self.running or self.closed) return failHttp(diagnostics, "stdio server disconnected", .{});
             try self.pending.put(self.owner.gpa, id, &wait);
         }
         self.writeLine(body) catch {
             self.state_lock.lockUncancelable(io);
             _ = self.pending.remove(id);
-            const err = self.failClosedLocked(diagnostics);
             self.state_lock.unlock(io);
-            return err;
+            return failHttp(diagnostics, "stdio server disconnected", .{});
         };
 
         const got_reply = waitEventOrAbort(io, &wait.done, abort);
@@ -427,9 +427,7 @@ const StdioClient = struct {
             return error.Aborted;
         }
         if (wait.failed or wait.raw_json == null) {
-            self.state_lock.lockUncancelable(io);
-            defer self.state_lock.unlock(io);
-            return self.failClosedLocked(diagnostics);
+            return failHttp(diagnostics, "stdio server disconnected", .{});
         }
         const raw = wait.raw_json.?;
         defer self.owner.gpa.free(raw);
@@ -447,14 +445,6 @@ const StdioClient = struct {
         }, .{}) catch return;
         // ziglint-ignore: Z026
         self.writeLine(body) catch {};
-    }
-
-    fn failClosedLocked(self: *const StdioClient, diagnostics: *Diagnostics) error{Http} {
-        const tail = std.mem.trim(u8, self.stderr_tail[0..self.stderr_len], &std.ascii.whitespace);
-        if (tail.len > 0) {
-            return failHttp(diagnostics, "stdio server disconnected: {s}", .{tail});
-        }
-        return failHttp(diagnostics, "stdio server disconnected", .{});
     }
 
     fn stdoutReader(self: *StdioClient, stdout: Io.File) void {
@@ -555,6 +545,31 @@ const StdioClient = struct {
             self.stderr_len = keep + take.len;
             self.state_lock.unlock(io);
         }
+        self.emitStderrNotice();
+    }
+
+    /// Reports buffered server stderr to the user when a stdio process exits
+    /// unexpectedly, keeping stderr out of tool results sent to the model.
+    fn emitStderrNotice(self: *StdioClient) void {
+        const notify = self.owner.notify orelse return;
+        const io = self.owner.io;
+        var raw_buf: [512]u8 = undefined;
+        const tail_len = blk: {
+            self.state_lock.lockUncancelable(io);
+            defer self.state_lock.unlock(io);
+            if (self.closed) return;
+            const trimmed = std.mem.trim(u8, self.stderr_tail[0..self.stderr_len], &std.ascii.whitespace);
+            self.stderr_len = 0;
+            if (trimmed.len == 0) return;
+            const keep = trimmed[trimmed.len - @min(trimmed.len, raw_buf.len) ..];
+            @memcpy(raw_buf[0..keep.len], keep);
+            break :blk keep.len;
+        };
+        var msg_buf: [640]u8 = undefined;
+        var writer: Io.Writer = .fixed(&msg_buf);
+        // ziglint-ignore: Z026
+        writer.print("MCP server {s} stderr: {f}", .{ self.name, std.unicode.fmtUtf8(raw_buf[0..tail_len]) }) catch {};
+        notify.send(notify.ctx, .err, writer.buffered());
     }
 
     fn failPendingLocked(self: *StdioClient) void {
@@ -881,6 +896,7 @@ const Connection = struct {
         const cloned_env = try env.clone(arena);
         self.stdio = .{
             .owner = self.owner,
+            .name = self.name,
             .command = argv,
             .env = cloned_env,
             .extra_env = extra,
@@ -2521,7 +2537,8 @@ test "MCP stdio server handles handshake, ping, calls, abort, crash auto-restart
 
     const crashed = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"crash\"}");
     try testing.expect(crashed.is_error);
-    try testing.expect(std.mem.find(u8, crashed.text, "boom on stderr") != null);
+    try testing.expect(std.mem.find(u8, crashed.text, "boom on stderr") == null);
+    _ = try heard.waitForSubstring("MCP server local stderr: boom on stderr", 0);
 
     const after_restart = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"ok\"}");
     try testing.expect(!after_restart.is_error);

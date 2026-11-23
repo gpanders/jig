@@ -236,7 +236,7 @@ jig.mcp["github"] = {
 - `sandbox` configures sandboxing when `jig.sandbox` is enabled. Omit it or set `true` to inherit the agent's sandbox policy. Pass a sandbox rules table to add server-specific rules. Set `sandbox = false` to disable sandboxing for the server. When `jig.sandbox` is `nil`, stdio servers run unsandboxed. On platforms without kernel sandbox support, stdio servers run without a kernel sandbox, while `env` filtering still applies when `jig.sandbox` is set.
 - `tools` filters exposed tools the same way as for HTTP servers.
 
-If a stdio server exits during a session, Jig restarts it on the next tool call (stopping after 3 consecutive startup failures). On shutdown, Jig closes standard input, sends `SIGTERM`, and then sends `SIGKILL` if the process stays alive.
+If a stdio server exits during a session, Jig shows any buffered standard error to the user as a notice (without sending it to the model) and restarts the server on the next tool call (stopping after 3 consecutive startup failures). On shutdown, Jig closes standard input, sends `SIGTERM`, and then sends `SIGKILL` if the process stays alive.
 
 ### Startup and hooks
 
