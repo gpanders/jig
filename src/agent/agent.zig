@@ -3996,6 +3996,220 @@ test "parallel subagent calls run concurrently and match each result to its call
     }, harness.request(3).messages);
 }
 
+test "consecutive read-only tool calls run concurrently while mutating calls run serially" {
+    const State = struct {
+        const Self = @This();
+        active: std.atomic.Value(u32) = .init(0),
+        overlap_during_mutate: std.atomic.Value(bool) = .init(false),
+        batch1_ready: std.Io.Event = .unset,
+        batch1_arrived: std.atomic.Value(u32) = .init(0),
+        batch2_ready: std.Io.Event = .unset,
+        batch2_arrived: std.atomic.Value(u32) = .init(0),
+        lock: std.Io.Mutex = .init,
+        events: [10]u8 = undefined,
+        event_count: usize = 0,
+
+        fn record(self: *Self, io: std.Io, tag: u8) void {
+            self.lock.lockUncancelable(io);
+            defer self.lock.unlock(io);
+            self.events[self.event_count] = tag;
+            self.event_count += 1;
+        }
+
+        fn lookup(
+            tool: *const tools.Tool,
+            ctx: tools.Context,
+            arena: std.mem.Allocator,
+            args_json: []const u8,
+        ) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
+            _ = self.active.fetchAdd(1, .acq_rel);
+            defer _ = self.active.fetchSub(1, .acq_rel);
+            const first_batch = std.mem.find(u8, args_json, "1") != null;
+            const arrived = if (first_batch) &self.batch1_arrived else &self.batch2_arrived;
+            const ready = if (first_batch) &self.batch1_ready else &self.batch2_ready;
+            self.record(ctx.io, if (first_batch) '1' else '2');
+            if (arrived.fetchAdd(1, .acq_rel) + 1 == 2) {
+                ready.set(ctx.io);
+            } else {
+                ready.waitTimeout(ctx.io, .{ .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake } }) catch
+                    return tools.plainResult(arena, "timed out waiting for peer", true);
+            }
+            return tools.plainResult(arena, arena.dupe(u8, args_json) catch "", false);
+        }
+
+        fn mutate(
+            tool: *const tools.Tool,
+            ctx: tools.Context,
+            arena: std.mem.Allocator,
+            args_json: []const u8,
+        ) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
+            if (self.active.fetchAdd(1, .acq_rel) != 0) self.overlap_during_mutate.store(true, .release);
+            defer _ = self.active.fetchSub(1, .acq_rel);
+            self.record(ctx.io, 'm');
+            return tools.plainResult(arena, arena.dupe(u8, args_json) catch "", false);
+        }
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var state: State = .{};
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{
+        .name = "lookup",
+        .description = "Reads.",
+        .parameters_json = "{}",
+        .annotations = .{ .read_only = true },
+        .ctx = &state,
+        .execute = State.lookup,
+    });
+    try builder.register(.{
+        .name = "mutate",
+        .description = "Writes.",
+        .parameters_json = "{}",
+        .ctx = &state,
+        .execute = State.mutate,
+    });
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+
+    const calls = [_]ToolCall{
+        toolCall("c1", "lookup", "{\"b\":\"1a\"}"),
+        toolCall("c2", "lookup", "{\"b\":\"1b\"}"),
+        toolCall("c3", "mutate", "{\"m\":1}"),
+        toolCall("c4", "lookup", "{\"b\":\"2a\"}"),
+        toolCall("c5", "lookup", "{\"b\":\"2b\"}"),
+    };
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &calls, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+
+    try harness.run("go");
+
+    try testing.expect(!state.overlap_during_mutate.load(.acquire));
+    try testing.expectEqualStrings("11m22", state.events[0..state.event_count]);
+    try expectMessages(&.{
+        .{ .user = "go" },
+        .{ .assistant = .{ .text = "", .tool_calls = &calls } },
+        .{ .tool_result = .{ .call_id = "c1", .text = "{\"b\":\"1a\"}" } },
+        .{ .tool_result = .{ .call_id = "c2", .text = "{\"b\":\"1b\"}" } },
+        .{ .tool_result = .{ .call_id = "c3", .text = "{\"m\":1}" } },
+        .{ .tool_result = .{ .call_id = "c4", .text = "{\"b\":\"2a\"}" } },
+        .{ .tool_result = .{ .call_id = "c5", .text = "{\"b\":\"2b\"}" } },
+    }, harness.request(1).messages);
+}
+
+test "parallel read calls record known files for stale-edit detection" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const a_path = try dir.write("a.txt", "alpha\n");
+    const b_path = try dir.write("b.txt", "beta\n");
+
+    const Mutator = struct {
+        const Self = @This();
+        path: []const u8,
+
+        fn run(
+            tool: *const tools.Tool,
+            ctx: tools.Context,
+            out_arena: std.mem.Allocator,
+            _: []const u8,
+        ) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
+            std.Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = self.path, .data = "changed!\n" }) catch
+                return tools.plainResult(out_arena, "write failed", true);
+            return tools.plainResult(out_arena, "touched", false);
+        }
+    };
+    var mutator: Mutator = .{ .path = b_path };
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{
+        .name = "touch",
+        .description = "Mutates b.txt externally.",
+        .parameters_json = "{}",
+        .ctx = &mutator,
+        .execute = Mutator.run,
+    });
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.cwd = dir.root;
+
+    const a_args = try std.json.Stringify.valueAlloc(arena, .{ .path = a_path }, .{});
+    const b_args = try std.json.Stringify.valueAlloc(arena, .{ .path = b_path }, .{});
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{
+            toolCall("r1", "read", a_args),
+            toolCall("r2", "read", b_args),
+        }, .finish = .tool_calls },
+        .{ .calls = &.{toolCall("t1", "touch", "{}")}, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+
+    try harness.run("go");
+
+    const req2 = harness.request(2).messages;
+    const touch_result = req2[req2.len - 1].tool_result.text;
+    try testing.expect(std.mem.find(u8, touch_result, "b.txt") != null);
+    try testing.expect(std.mem.find(u8, touch_result, "changed since you read it") != null);
+}
+
+test "read-only tool with interactive actions runs serially with action queue" {
+    const State = struct {
+        const Self = @This();
+        saw_queue: std.atomic.Value(u32) = .init(0),
+        active: std.atomic.Value(u32) = .init(0),
+        overlapped: std.atomic.Value(bool) = .init(false),
+
+        fn run(tool: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
+            if (self.active.fetchAdd(1, .acq_rel) != 0) self.overlapped.store(true, .release);
+            defer _ = self.active.fetchSub(1, .acq_rel);
+            if (ctx.actions != null) _ = self.saw_queue.fetchAdd(1, .acq_rel);
+            return tools.plainResult(arena, "ok", false);
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var state: State = .{};
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{
+        .name = "watch",
+        .description = "Watches.",
+        .parameters_json = "{}",
+        .actions = &.{.{ .name = "stop", .label = "Stop" }},
+        .annotations = .{ .read_only = true },
+        .ctx = &state,
+        .execute = State.run,
+    });
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{ toolCall("w1", "watch", "{}"), toolCall("w2", "watch", "{}") }, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+
+    try harness.run("go");
+
+    try testing.expect(!state.overlapped.load(.acquire));
+    try testing.expectEqual(@as(u32, 2), state.saw_queue.load(.acquire));
+}
+
 test "interrupted subagent returns partial reply with notice and ends run" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -4128,7 +4342,7 @@ fn driveTurn(run: *Run) !void {
 }
 
 fn callBatch(run: *Run, calls: []const ToolCall, index: u32) Turn.Event {
-    var batch: Run.Batch = Run.Batch.init(run, calls[index..][0..Run.together(calls[index..])]) catch
+    var batch: Run.Batch = Run.Batch.init(run, calls[index..][0..run.together(calls[index..])]) catch
         return .out_of_memory;
     defer batch.deinit();
     for (batch.calls) |call| {

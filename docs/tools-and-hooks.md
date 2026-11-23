@@ -23,7 +23,7 @@ jig.tool {
 | `prompt` | No | List of Markdown lines added as bullets to the system prompt whenever the request offers the tool. |
 | `parameters` | No | JSON Schema object for tool arguments. Default: empty object schema. |
 | `actions` | No | List of `{ name, label }` tables exposed while the tool runs. |
-| `read_only` | No | Whether the tool does not modify state. Default: `false`. |
+| `read_only` | No | Whether the tool does not modify state. Consecutive read-only calls in one reply run concurrently unless the tool declares `actions`. Default: `false`. |
 | `execute` | Yes | Function `execute(ctx, args)` that runs the tool. |
 | `rendercall` | No | Function `rendercall(ctx, args)` that formats the call in the UI. |
 | `renderresult` | No | Function `renderresult(ctx, result)` that formats the result in the UI. |

@@ -159,7 +159,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     } else if (more) {
         try out.print(arena, "[continue with offset={d}]\n", .{line});
     }
-    if (ctx.known) |known| known.record(path, stat) catch {};
+    if (ctx.known) |known| known.record(ctx.io, path, stat) catch {};
     return .{ .text = out.items, .details = .{ .first = first, .last = last, .newline = newline, .truncated = cut or more } };
 }
 

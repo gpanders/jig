@@ -117,7 +117,7 @@ pub const Command = union(enum) {
     keep_reply,
     /// Gives each of the reply's calls this result.
     answer_calls: Unrun,
-    /// Runs the call at this index. Consecutive `agent` calls run together.
+    /// Runs the call at this index. Consecutive concurrency-safe calls run together.
     /// Answers with `called`.
     call: u32,
     /// Gives the calls from this index on "not run: aborted by user".

@@ -252,13 +252,24 @@ pub const Tool = struct {
     /// The tool that this one took the place of. A registry sets it.
     previous: ?*const Tool = null,
 
+    pub const Concurrency = enum {
+        /// Runs alone in call order.
+        serial,
+        /// Safe to run concurrently with other read-only tools.
+        read_only,
+        /// Safe to run concurrently with other calls of the same tool (such as `agent`).
+        same_tool,
+    };
+
     pub fn isReadOnly(self: *const Tool) bool {
         return self.annotations.read_only == true;
     }
 
-    pub fn isConcurrent(self: *const Tool) bool {
-        if (self.actions.len > 0) return false;
-        return self.concurrent or self.isReadOnly();
+    pub fn concurrency(self: *const Tool) Concurrency {
+        if (self.actions.len > 0) return .serial;
+        if (self.isReadOnly()) return .read_only;
+        if (self.concurrent) return .same_tool;
+        return .serial;
     }
 };
 

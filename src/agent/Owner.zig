@@ -1389,7 +1389,7 @@ fn startCalls(self: *Owner, driven: *Driven, index: u32) ?Turn.Event {
     std.debug.assert(driven.batch == null);
     std.debug.assert(index < calls.len);
     std.debug.assert(!agent.abort.isSet());
-    driven.batch = Run.Batch.init(run, calls[index..][0..Run.together(calls[index..])]) catch return .out_of_memory;
+    driven.batch = Run.Batch.init(run, calls[index..][0..run.together(calls[index..])]) catch return .out_of_memory;
     const batch = &driven.batch.?;
     for (batch.calls) |call| {
         // ziglint-ignore: Z026

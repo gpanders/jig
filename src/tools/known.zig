@@ -8,6 +8,7 @@ pub const Known = struct {
     gpa: Allocator,
     /// The directory that relative paths start from.
     cwd: []const u8,
+    lock: std.Io.Mutex = .init,
     files: std.array_hash_map.String(Version) = .empty,
 
     const Version = struct {
@@ -31,8 +32,10 @@ pub const Known = struct {
     }
 
     /// Records that the model knows `path` as `stat` describes it.
-    pub fn record(self: *Known, path: []const u8, stat: std.Io.File.Stat) Allocator.Error!void {
+    pub fn record(self: *Known, io: std.Io, path: []const u8, stat: std.Io.File.Stat) Allocator.Error!void {
         const key = try std.Io.Dir.path.resolveAlloc(self.gpa, &.{ self.cwd, path });
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
         const entry = self.files.getOrPut(self.gpa, key) catch |err| {
             self.gpa.free(key);
             return err;
@@ -44,12 +47,14 @@ pub const Known = struct {
     /// Records that the model knows `path` as it is now.
     pub fn recordNow(self: *Known, io: std.Io, path: []const u8) Allocator.Error!void {
         const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return;
-        try self.record(path, stat);
+        try self.record(io, path, stat);
     }
 
     /// Forgets the files that changed or are gone since they were recorded.
     /// Returns a note for the model that names them, or null when none did.
     pub fn check(self: *Known, io: std.Io, arena: Allocator) Allocator.Error!?[]const u8 {
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
         var names: std.ArrayList(u8) = .empty;
         var count: usize = 0;
         var index: usize = 0;

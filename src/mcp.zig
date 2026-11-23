@@ -2188,7 +2188,7 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
     try testing.expectEqual(@as(?bool, true), listed[0].annotations.idempotent);
     try testing.expectEqual(@as(?bool, false), listed[0].annotations.open_world);
     try testing.expect(listed[0].isReadOnly());
-    try testing.expect(listed[0].isConcurrent());
+    try testing.expectEqual(tools.Tool.Concurrency.read_only, listed[0].concurrency());
     try testing.expectEqualStrings("work__drop_all", listed[1].name);
     try testing.expectEqual(@as(?[]const u8, null), listed[1].annotations.title);
     try testing.expectEqual(@as(?bool, false), listed[1].annotations.read_only);
@@ -2196,7 +2196,7 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
     try testing.expectEqual(@as(?bool, null), listed[1].annotations.idempotent);
     try testing.expectEqual(@as(?bool, null), listed[1].annotations.open_world);
     try testing.expect(!listed[1].isReadOnly());
-    try testing.expect(!listed[1].isConcurrent());
+    try testing.expectEqual(tools.Tool.Concurrency.serial, listed[1].concurrency());
 
     var abort: Abort = .{};
     const context: tools.Context = .{ .io = testing.io, .environ = .empty, .abort = &abort };

@@ -388,12 +388,29 @@ fn hides(self: *const Run, call_id: []const u8) bool {
     return false;
 }
 
-/// How many calls at the start of `calls` run at the same time: the
-/// subagents that follow each other, or else one call.
-pub fn together(calls: []const ToolCall) usize {
-    var count: usize = 0;
-    while (count < calls.len and std.mem.eql(u8, calls[count].name, subagents.tool_name)) count += 1;
-    return @max(count, 1);
+/// Upper bound on concurrent tool calls executed in one batch.
+pub const max_concurrent_calls: u32 = 16;
+
+/// How many calls at the start of `calls` run at the same time: consecutive
+/// read-only calls, or consecutive calls of a same-tool concurrent tool (such
+/// as `agent`), up to `max_concurrent_calls`; otherwise one call.
+pub fn together(self: *const Run, calls: []const ToolCall) usize {
+    if (calls.len == 0) return 0;
+    const registry = self.agent.registry;
+    const first = registry.find(calls[0].name) orelse return 1;
+    const mode = first.concurrency();
+    if (mode == .serial) return 1;
+    const limit = @min(calls.len, max_concurrent_calls);
+    var count: usize = 1;
+    while (count < limit) : (count += 1) {
+        const next = registry.find(calls[count].name) orelse break;
+        switch (mode) {
+            .serial => unreachable,
+            .read_only => if (next.concurrency() != .read_only) break,
+            .same_tool => if (!std.mem.eql(u8, next.name, first.name)) break,
+        }
+    }
+    return count;
 }
 
 fn context(self: *Run, raw_call_id: []const u8, scoped_call_id: []const u8, queue: ?*tools.Actions) tools.Context {
@@ -494,15 +511,8 @@ fn runCall(
         call.id;
     if (!self.mayUse(call.name)) return tools.plainResult(arena, "not run: this agent cannot use the tool", true);
     if (!self.offers(call.name)) return tools.plainResult(arena, "not run: the request did not offer the tool", true);
-    var ctx = self.context(call.id, scoped_id, queue);
-    const result = switch (sharing) {
-        .alone => agent.registry.call(ctx, arena, call.name, call.args_json),
-        .together => together: {
-            // Calls that run at the same time must not change what the run's model knows.
-            ctx.known = null;
-            break :together agent.registry.call(ctx, arena, call.name, call.args_json);
-        },
-    };
+    const ctx = self.context(call.id, scoped_id, queue);
+    const result = agent.registry.call(ctx, arena, call.name, call.args_json);
     return switch (sharing) {
         .alone => self.noteChanges(arena, result),
         // The batch notes the changes once every call ended.
