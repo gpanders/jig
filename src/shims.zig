@@ -424,10 +424,33 @@ pub fn find(io: Io, arena: Allocator, path: []const u8, name: []const u8, skip: 
     while (dirs.next()) |dir| {
         if (skip) |other| if (std.mem.eql(u8, dir, other)) continue;
         const candidate = try Io.Dir.path.join(arena, &.{ dir, name });
-        Io.Dir.cwd().access(io, candidate, .{ .execute = true }) catch continue;
+        if (!isExecutableFile(io, candidate)) continue;
         return candidate;
     }
     return null;
+}
+
+/// Finds all executable files named `name` in `PATH` (`path`).
+pub fn findAll(
+    arena: Allocator,
+    io: Io,
+    path: []const u8,
+    name: []const u8,
+) Allocator.Error![]const []const u8 {
+    var matches: std.ArrayList([]const u8) = .empty;
+    var dirs = std.mem.tokenizeScalar(u8, path, ':');
+    while (dirs.next()) |dir| {
+        const candidate = try Io.Dir.path.join(arena, &.{ dir, name });
+        if (!isExecutableFile(io, candidate)) continue;
+        try matches.append(arena, candidate);
+    }
+    return matches.items;
+}
+
+fn isExecutableFile(io: Io, path: []const u8) bool {
+    Io.Dir.cwd().access(io, path, .{ .execute = true }) catch return false;
+    const stat = Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+    return stat.kind != .directory;
 }
 
 extern "c" fn proc_pidpath(pid: c_int, buffer: [*]u8, size: u32) c_int;
@@ -575,6 +598,12 @@ test "find takes the first program in PATH outside the directory to skip" {
     try testing.expectEqualStrings(try Io.Dir.path.join(arena, &.{ root, "a/tool" }), (try find(testing.io, arena, path, "tool", shims)).?);
     try testing.expectEqualStrings(try Io.Dir.path.join(arena, &.{ shims, "tool" }), (try find(testing.io, arena, path, "tool", null)).?);
     try testing.expectEqual(null, try find(testing.io, arena, path, "missing", shims));
+    try tmp.dir.createDirPath(testing.io, "c/tool");
+    const with_dir = try arena.print("{s}/a:{s}/b:{s}/c", .{ root, root, root });
+    const all = try findAll(arena, testing.io, with_dir, "tool");
+    try testing.expectEqual(@as(usize, 2), all.len);
+    try testing.expectEqualStrings(try Io.Dir.path.join(arena, &.{ root, "a/tool" }), all[0]);
+    try testing.expectEqualStrings(try Io.Dir.path.join(arena, &.{ root, "b/tool" }), all[1]);
 }
 
 test "shim ask entries run only on approval and respect abandonment" {

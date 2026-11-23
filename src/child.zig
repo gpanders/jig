@@ -6,6 +6,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const protocol = @import("protocol.zig");
 const sandbox = @import("sandbox.zig");
+const shims = @import("shims.zig");
 const remote = @import("remote.zig");
 const sessions = @import("sessions.zig");
 const tools = @import("tools.zig");
@@ -1327,9 +1328,17 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
     defer child.stop();
     const core = child.sink();
     try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    const touch_path = (try shims.find(io, arena, environ.get("PATH") orelse "", "touch", null)).?;
+    const mkdir_path = (try shims.find(io, arena, environ.get("PATH") orelse "", "mkdir", null)).?;
     const script = try arena.print(
-        \\$ touch {0s}/guarded/a; echo touch=$?; mkdir {0s}/new; echo mkdir=$?; printf x | tee {0s}/guarded/b > /dev/null; echo tee=$?; echo '{{"id":1,"method":"pick_model"}}' | nc -U "$(dirname "$(dirname "$(command -v touch)")")/core.sock"; echo nc=$?
-    , .{work});
+        \\$ touch {0s}/guarded/a; echo touch=$?;
+        \\ mkdir {0s}/new; echo mkdir=$?;
+        \\ {1s} {0s}/direct_touch; echo direct_touch=$?;
+        \\ {2s} {0s}/direct_mkdir; echo direct_mkdir=$?;
+        \\ printf x | tee {0s}/guarded/b > /dev/null; echo tee=$?;
+        \\ echo '{{"id":1,"method":"pick_model"}}' | nc -U "$(dirname "$(dirname "$(command -v touch)")")/core.sock";
+        \\ echo nc=$?
+    , .{ work, touch_path, mkdir_path });
     try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, script) } }));
     try messages.waitFor(.agent_end, 1);
     messages.collect();
@@ -1344,6 +1353,10 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
     try testing.expect(std.mem.find(u8, output, "jig: use the write tool") != null);
     try testing.expect(std.mem.find(u8, output, "mkdir=1") != null);
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "work/new", .{}));
+    try testing.expect(std.mem.find(u8, output, "direct_touch=0") == null);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "work/direct_touch", .{}));
+    try testing.expect(std.mem.find(u8, output, "direct_mkdir=0") == null);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "work/direct_mkdir", .{}));
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "work/guarded/b", .{}));
     try testing.expect(std.mem.find(u8, output, "tee=1") != null);
     // The socket of the core is next to the shims, and no sandboxed process reaches it.

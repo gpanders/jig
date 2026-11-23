@@ -580,6 +580,8 @@ pub fn explain(
             .read => "a read of",
         } else if (std.mem.startsWith(u8, denial.operation, "network"))
             "a connection to"
+        else if (std.mem.startsWith(u8, denial.operation, "process-exec"))
+            "running"
         else
             denial.operation;
         const target = render.path(denial.target);
@@ -1649,6 +1651,21 @@ test "bash result reports sandbox denials and which command is allowed" {
     // Each call hears only its own denials.
     const clean = bash(&dir, "echo ok", 20);
     try testing.expect(std.mem.find(u8, clean.text, "sandbox denied") == null);
+}
+
+test "explain formats process-exec denials as running" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var abort: Abort = .{};
+    const ctx: tools.Context = .{ .io = testing.io, .environ = .empty, .abort = &abort };
+    const lines = try explain(ctx, arena, &.{.{
+        .process = "bash",
+        .operation = "process-exec",
+        .target = "/usr/bin/curl",
+    }});
+    try testing.expectEqual(@as(usize, 1), lines.len);
+    try testing.expectEqualStrings("sandbox denied running /usr/bin/curl by bash", lines[0]);
 }
 
 test "bash says why a command did not start when the sandbox profile is bad" {

@@ -1020,19 +1020,15 @@ fn sandboxFor(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, inpu
     const staged = inputs.runtime.?;
     if (commands.len > 0) {
         const dir = staged.root;
-        // A command whose program the sandbox can write would give its rights to what is written there.
-        var names: std.ArrayList([]const u8) = .empty;
-        for (commands) |command| {
-            if (command.decision != .deny) {
-                const path = try shims.find(io, arena, inputs.environ.get("PATH") orelse "", command.name, null) orelse continue;
-                const real = sandbox.resolve(io, arena, inputs.cwd, path) catch path;
-                if (policy.allows(.write, path) or policy.allows(.write, real)) {
-                    try notices.append(arena, .{ .kind = .err, .text = try arena.print("the sandbox can write {s}, so {s} gets no rules of its own", .{ real, command.name }) });
-                    continue;
-                }
-            }
-            try names.append(arena, command.name);
-        }
+        const resolved = try resolveShims(
+            arena,
+            io,
+            inputs.cwd,
+            inputs.environ.get("PATH") orelse "",
+            &policy,
+            commands,
+            notices,
+        );
         const base_policy = try arena.create(sandbox.Policy);
         base_policy.* = policy;
         const policies = try arena.create(shims.Policies);
@@ -1047,9 +1043,10 @@ fn sandboxFor(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, inpu
             .base_policy = base_policy,
             .judge = inputs.judge,
         };
-        if (shims.Shims.create(gpa, io, staged, policies.bin, names.items, policies.decider())) |set| {
+        if (shims.Shims.create(gpa, io, staged, policies.bin, resolved.names, policies.decider())) |set| {
             shim_set.* = set;
             policy.shims = set.bin;
+            policy.blocked_exec = resolved.blocked_exec;
             policy.hidden_sockets = try arena.dupe([]const u8, &.{dir});
         } else |err| {
             try notices.append(arena, .{ .kind = .err, .text = try arena.print("the commands of the sandbox get no rules of their own: cannot make their shims in {s}: {t}", .{ dir, err }) });
@@ -1070,6 +1067,78 @@ fn sandboxFor(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, inpu
         .watch = watch,
         .hints = if (shim_set.*) |set| @as(*shims.Policies, @ptrCast(@alignCast(set.decider.ctx))).hints() else null,
     };
+}
+
+const ResolvedShims = struct {
+    names: []const []const u8,
+    blocked_exec: []const []const u8,
+};
+
+fn resolvePathOrKeep(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    cwd: []const u8,
+    path: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    return sandbox.resolve(io, arena, cwd, path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => path,
+    };
+}
+
+/// Resolves the symlink's parent directory without following the final component,
+/// so a symlink inside a symlinked writable directory still matches write rules.
+fn resolveLinkParent(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    cwd: []const u8,
+    path: []const u8,
+) std.mem.Allocator.Error![]const u8 {
+    const dir = std.Io.Dir.path.dirname(path) orelse return path;
+    const real_dir = try resolvePathOrKeep(arena, io, cwd, dir);
+    return std.Io.Dir.path.join(arena, &.{ real_dir, std.Io.Dir.path.basename(path) });
+}
+
+fn resolveShims(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    cwd: []const u8,
+    path_env: []const u8,
+    policy: *const sandbox.Policy,
+    commands: []const sandbox.Command,
+    notices: *std.ArrayList(protocol.core.Notice),
+) std.mem.Allocator.Error!ResolvedShims {
+    var names: std.ArrayList([]const u8) = .empty;
+    var blocked: std.ArrayList([]const u8) = .empty;
+    for (commands) |command| {
+        const matches = try shims.findAll(arena, io, path_env, command.name);
+        if (command.decision != .deny) {
+            if (matches.len == 0) continue;
+            const path = matches[0];
+            const link_path = try resolveLinkParent(arena, io, cwd, path);
+            const real = try resolvePathOrKeep(arena, io, cwd, path);
+            // A writable binary or symlink would grant the command's elevated rules to agent-written code.
+            if (policy.allows(.write, link_path) or policy.allows(.write, real)) {
+                try notices.append(arena, .{
+                    .kind = .err,
+                    .text = try arena.print(
+                        "the sandbox can write {s}, so {s} gets no rules of its own",
+                        .{ if (policy.allows(.write, real)) real else link_path, command.name },
+                    ),
+                });
+                continue;
+            }
+        }
+        try names.append(arena, command.name);
+        for (matches) |path| {
+            const real = try resolvePathOrKeep(arena, io, cwd, path);
+            const duplicate = for (blocked.items) |known| {
+                if (std.mem.eql(u8, known, real)) break true;
+            } else false;
+            if (!duplicate) try blocked.append(arena, real);
+        }
+    }
+    return .{ .names = names.items, .blocked_exec = blocked.items };
 }
 
 /// The environment of commands: the variables that the policy lets through,
@@ -2339,4 +2408,45 @@ test "sandbox seals launcher and checks command rules even without shims" {
         try testing.expectEqual(case[1], shim_set != null or unbound);
         try testing.expectEqual(shim_set != null, limits.hints != null);
     }
+}
+
+test "resolveShims collects resolved executable paths for shimmed commands and skips writable ones" {
+    var temp = try tools.TestDir.init();
+    defer temp.deinit();
+    const arena = temp.arena();
+    const io = testing.io;
+    for ([_][]const u8{ "ro1", "ro2", "rw" }) |dir| try temp.tmp.dir.createDirPath(io, dir);
+    for ([_][]const u8{ "ro1/target", "ro2/allowed_cmd", "ro1/denied_cmd", "rw/writable_cmd" }) |sub| {
+        try temp.tmp.dir.writeFile(io, .{ .sub_path = sub, .data = "", .flags = .{ .permissions = .executable_file } });
+    }
+    try temp.tmp.dir.symLink(io, "target", "ro1/allowed_cmd", .{});
+    try temp.tmp.dir.symLink(io, "rw", "rw_link", .{ .is_directory = true });
+    try temp.tmp.dir.symLink(io, "../ro1/target", "rw/link_to_ro", .{});
+
+    const ro1 = try std.Io.Dir.path.join(arena, &.{ temp.root, "ro1" });
+    const ro2 = try std.Io.Dir.path.join(arena, &.{ temp.root, "ro2" });
+    const rw = try std.Io.Dir.path.join(arena, &.{ temp.root, "rw" });
+    const rw_link = try std.Io.Dir.path.join(arena, &.{ temp.root, "rw_link" });
+    const path_env = try arena.print("{s}:{s}:{s}", .{ ro1, ro2, rw_link });
+
+    var problems: std.ArrayList([]const u8) = .empty;
+    const spec: sandbox.Spec = .{ .write = .{ .allow = &.{rw} } };
+    const policy = try sandbox.build(io, arena, &.{spec}, .{ .cwd = temp.root }, &problems);
+    const commands: []const sandbox.Command = &.{
+        .{ .name = "allowed_cmd", .decision = .{ .rules = .{} } },
+        .{ .name = "denied_cmd", .decision = .{ .deny = "nope" } },
+        .{ .name = "writable_cmd", .decision = .{ .rules = .{} } },
+        .{ .name = "link_to_ro", .decision = .{ .rules = .{} } },
+    };
+    var notices: std.ArrayList(protocol.core.Notice) = .empty;
+    const resolved = try resolveShims(arena, io, temp.root, path_env, &policy, commands, &notices);
+
+    try testing.expectEqual(@as(usize, 2), resolved.names.len);
+    try testing.expectEqualStrings("allowed_cmd", resolved.names[0]);
+    try testing.expectEqualStrings("denied_cmd", resolved.names[1]);
+    try testing.expectEqual(@as(usize, 3), resolved.blocked_exec.len);
+    try testing.expectEqualStrings(try std.Io.Dir.path.join(arena, &.{ ro1, "target" }), resolved.blocked_exec[0]);
+    try testing.expectEqualStrings(try std.Io.Dir.path.join(arena, &.{ ro2, "allowed_cmd" }), resolved.blocked_exec[1]);
+    try testing.expectEqualStrings(try std.Io.Dir.path.join(arena, &.{ ro1, "denied_cmd" }), resolved.blocked_exec[2]);
+    try testing.expectEqual(@as(usize, 2), notices.items.len);
 }

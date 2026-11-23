@@ -91,6 +91,8 @@ pub const Policy = struct {
     env: []const []const u8 = &.{},
     /// A directory whose programs start outside the sandbox: the shims.
     shims: ?[]const u8 = null,
+    /// Resolved executable paths denied direct `process-exec` in the base profile.
+    blocked_exec: []const []const u8 = &.{},
     /// Directories of sockets that no process in the sandbox may connect to.
     hidden_sockets: []const []const u8 = &.{},
 
@@ -157,6 +159,12 @@ pub const Policy = struct {
             try out.appendSlice(arena, "(deny network-outbound (remote unix-socket (subpath ");
             try quote(arena, &out, dir);
             try out.appendSlice(arena, "))" ++ logged ++ ")\n");
+        }
+        for (self.blocked_exec) |path| {
+            if (hasControl(path)) continue;
+            try out.appendSlice(arena, "(deny process-exec (literal ");
+            try quote(arena, &out, path);
+            try out.appendSlice(arena, ")" ++ logged ++ ")\n");
         }
         if (self.shims) |dir| {
             try out.appendSlice(arena, "(allow process-exec (with no-sandbox) (subpath ");
@@ -649,6 +657,13 @@ fn endRule(arena: Allocator, out: *std.ArrayList(u8), effect: Effect) Allocator.
     try out.appendSlice(arena, if (effect == .deny) logged ++ ")\n" else ")\n");
 }
 
+fn hasControl(text: []const u8) bool {
+    for (text) |byte| {
+        if (byte < 0x20 or byte == 0x7f) return true;
+    }
+    return false;
+}
+
 fn quote(arena: Allocator, out: *std.ArrayList(u8), text: []const u8) Allocator.Error!void {
     try out.append(arena, '"');
     for (text) |byte| {
@@ -842,15 +857,31 @@ test "command rules beat base on ties, narrower denies hold and jig rules overri
 }
 
 test "the profile lets the shims start outside the sandbox and keeps the sandbox from the hidden sockets" {
-    const policy: Policy = .{ .shims = "/run/jig/1/bin", .hidden_sockets = &.{"/run/jig/1"} };
+    const policy: Policy = .{
+        .shims = "/run/jig/1/bin",
+        .blocked_exec = &.{ "/usr/bin/curl", "/bad\npath" },
+        .hidden_sockets = &.{"/run/jig/1"},
+    };
     const profile = try policy.profile(testing.allocator);
     defer testing.allocator.free(profile);
-    try testing.expect(std.mem.find(u8, profile, "(allow process-exec (with no-sandbox) (subpath \"/run/jig/1/bin\"))") != null);
+    const deny_exec = std.mem.find(
+        u8,
+        profile,
+        "(deny process-exec (literal \"/usr/bin/curl\") (with message jig-call))",
+    ) orelse return error.TestUnexpectedResult;
+    const allow_shims = std.mem.find(
+        u8,
+        profile,
+        "(allow process-exec (with no-sandbox) (subpath \"/run/jig/1/bin\"))",
+    ) orelse return error.TestUnexpectedResult;
+    try testing.expect(deny_exec < allow_shims);
+    try testing.expect(std.mem.find(u8, profile, "/bad") == null);
     try testing.expect(std.mem.find(u8, profile, "(deny network-outbound (remote unix-socket (subpath \"/run/jig/1\")) (with message jig-call))") != null);
     const plain: Policy = .{};
     const without = try plain.profile(testing.allocator);
     defer testing.allocator.free(without);
     try testing.expect(std.mem.find(u8, without, "no-sandbox") == null);
+    try testing.expect(std.mem.find(u8, without, "process-exec") == null);
 }
 
 test "a read rule denies a path and a narrower rule opens a part of it" {

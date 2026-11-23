@@ -11,6 +11,7 @@ const sandbox = @import("sandbox.zig");
 const tools = @import("tools.zig");
 const registry = @import("registry.zig");
 const sse = @import("providers/sse.zig");
+const helpers = @import("testing.zig");
 const Abort = @import("abort.zig").Abort;
 
 const Allocator = std.mem.Allocator;
@@ -311,7 +312,6 @@ const StdioClient = struct {
         if (self.owner.sandbox != null and self.sandbox_mode != .disabled) {
             const sb = self.owner.sandbox.?;
             var policy = sb.policy;
-            sb_profile = sb.profile;
             if (self.sandbox_mode == .rules) {
                 const places = sb.places orelse return failHttp(diagnostics, "sandbox places unavailable", .{});
                 var problems: std.ArrayList([]const u8) = .empty;
@@ -319,8 +319,12 @@ const StdioClient = struct {
                 if (self.owner.notify) |notify| {
                     for (problems.items) |text| notify.send(notify.ctx, .err, text);
                 }
-                if (sandbox.supported) sb_profile = try policy.profile(arena);
+            } else {
+                // MCP servers do not get the shim directory on PATH, so strip shim rules.
+                policy.shims = null;
+                policy.blocked_exec = &.{};
             }
+            if (sandbox.supported) sb_profile = try policy.profile(arena);
             sb_policy = policy;
             env_map = .init(arena);
             for (self.env.keys(), self.env.values()) |k, v| {
@@ -2527,4 +2531,60 @@ test "MCP toolName sanitizes unsupported characters and caps length at 64" {
     try testing.expectEqualStrings("my_server__a_b_c", try toolName(arena, "my server", "a.b/c"));
     const long: [100]u8 = @splat('x');
     try testing.expectEqual(64, (try toolName(arena, "s", &long)).len);
+}
+
+test "MCP stdio server with inherited sandbox runs even when its executable is in blocked_exec" {
+    if (!sandbox.supported) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const exe = try helpers.builtJig(arena);
+    const script =
+        "while IFS= read -r line; do\n" ++
+        "  case \"$line\" in\n" ++
+        "    *'\"method\":\"initialize\"'*)\n" ++
+        "      id=$(printf '%s' \"$line\" | sed 's/.*\"id\":\\([0-9]*\\).*/\\1/')\n" ++
+        "      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":" ++
+        "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}}}}\\n' \"$id\"\n" ++
+        "      ;;\n" ++
+        "    *'\"method\":\"tools/list\"'*)\n" ++
+        "      id=$(printf '%s' \"$line\" | sed 's/.*\"id\":\\([0-9]*\\).*/\\1/')\n" ++
+        "      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":" ++
+        "{\"tools\":[{\"name\":\"ok\",\"description\":\"ok\"," ++
+        "\"inputSchema\":{\"type\":\"object\"}}]}}\\n' \"$id\"\n" ++
+        "      ;;\n" ++
+        "  esac\n" ++
+        "done\n";
+
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+
+    const policy: sandbox.Policy = .{
+        .shims = "/tmp/fake-shims/bin",
+        .blocked_exec = &.{"/bin/sh"},
+        .env = &.{"PATH"},
+    };
+    const sb: sandbox.Sandbox = .{
+        .policy = policy,
+        .cwd = "/tmp",
+        .launcher = exe,
+        .profile = try policy.profile(arena),
+    };
+    const servers = try Servers.init(testing.allocator, testing.io, &.{.{
+        .name = "shimmed",
+        .transport = .{ .stdio = .{
+            .command = &.{ "/bin/sh", "-c", script },
+            .sandbox = .inherit,
+        } },
+    }}, &env, .{ .sandbox = &sb, .shutdown_wait = .fromMilliseconds(200) });
+    defer servers.deinit();
+    var heard: Heard = .{};
+    defer heard.deinit();
+    servers.start(heard.notify());
+    settled(servers);
+
+    const listed = try servers.dynamic().list(servers, arena);
+    try testing.expectEqual(@as(usize, 1), listed.len);
+    try testing.expectEqualStrings("shimmed__ok", listed[0].name);
 }
