@@ -13,7 +13,8 @@ const base64url = std.base64.url_safe_no_pad;
 
 const max_metadata_bytes = 256 * 1024;
 const max_token_bytes = 256 * 1024;
-const max_callback_attempts = 16;
+const callback_read_timeout: Io.Duration = .fromSeconds(5);
+const max_concurrent_callbacks: u32 = 16;
 
 pub const Diagnostics = struct {
     buffer: [512]u8 = undefined,
@@ -131,6 +132,7 @@ pub const Flow = struct {
         expected_state: *const [43]u8,
         lock: Io.Mutex = .init,
         ready: Io.Event = .unset,
+        active: std.atomic.Value(u32) = .init(0),
         params: ?CallbackParams = null,
         arena_state: std.heap.ArenaAllocator,
 
@@ -152,10 +154,15 @@ pub const Flow = struct {
     };
 
     fn acceptLoop(self: *Flow, slot: *CallbackSlot, group: *Io.Group) void {
-        var accepted: u32 = 0;
-        while (accepted < max_callback_attempts) : (accepted += 1) {
+        while (!slot.ready.isSet()) {
             const stream = self.server.accept(self.io) catch return;
+            if (slot.active.fetchAdd(1, .acq_rel) >= max_concurrent_callbacks) {
+                _ = slot.active.fetchSub(1, .acq_rel);
+                stream.close(self.io);
+                continue;
+            }
             group.concurrent(self.io, handleCallbackTask, .{ self.gpa, self.io, stream, slot }) catch {
+                _ = slot.active.fetchSub(1, .acq_rel);
                 stream.close(self.io);
             };
         }
@@ -422,15 +429,16 @@ pub fn canonicalResource(arena: Allocator, mcp_url: []const u8) error{ OutOfMemo
     const host_comp = uri.host orelse return error.BadUrl;
     var host_buf: [256]u8 = undefined;
     const raw_host = host_comp.toRaw(&host_buf) catch return error.BadUrl;
-    if (raw_host.len == 0) return error.BadUrl;
+    const host = unbracketHost(raw_host);
+    if (host.len == 0) return error.BadUrl;
 
     var out: std.ArrayList(u8) = .empty;
     const scheme_lower = if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) "https" else "http";
     try out.appendSlice(arena, scheme_lower);
     try out.appendSlice(arena, "://");
-    const has_colon = std.mem.findScalar(u8, raw_host, ':') != null;
+    const has_colon = std.mem.findScalar(u8, host, ':') != null;
     if (has_colon) try out.append(arena, '[');
-    for (raw_host) |b| try out.append(arena, std.ascii.toLower(b));
+    for (host) |b| try out.append(arena, std.ascii.toLower(b));
     if (has_colon) try out.append(arena, ']');
     if (uri.port) |p| {
         const default_port: u16 = if (scheme_lower.len == 5) 443 else 80;
@@ -443,11 +451,19 @@ pub fn canonicalResource(arena: Allocator, mcp_url: []const u8) error{ OutOfMemo
     return out.items;
 }
 
+fn unbracketHost(host: []const u8) []const u8 {
+    if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') {
+        return host[1 .. host.len - 1];
+    }
+    return host;
+}
+
 /// Allows `https://` for any host, or `http://` strictly for loopback hosts.
 pub fn isAllowedEndpoint(uri: std.Uri) bool {
     const host_comp = uri.host orelse return false;
     var host_buf: [256]u8 = undefined;
-    const host = host_comp.toRaw(&host_buf) catch return false;
+    const raw_host = host_comp.toRaw(&host_buf) catch return false;
+    const host = unbracketHost(raw_host);
     if (host.len == 0) return false;
     if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) return true;
     if (std.ascii.eqlIgnoreCase(uri.scheme, "http")) {
@@ -876,7 +892,21 @@ fn mapHttpError(
 }
 
 fn handleCallbackTask(gpa: Allocator, io: Io, stream: Io.net.Stream, slot: *Flow.CallbackSlot) void {
+    defer _ = slot.active.fetchSub(1, .acq_rel);
     defer stream.close(io);
+    const Done = union(enum) {
+        handled: void,
+        late: Io.Cancelable!void,
+    };
+    var buf: [2]Done = undefined;
+    var select: Io.Select(Done) = .init(io, &buf);
+    defer select.cancelDiscard();
+    select.concurrent(.handled, handleCallbackBody, .{ gpa, io, stream, slot }) catch return;
+    select.concurrent(.late, Io.sleep, .{ io, callback_read_timeout, .awake }) catch return;
+    _ = select.await() catch return;
+}
+
+fn handleCallbackBody(gpa: Allocator, io: Io, stream: Io.net.Stream, slot: *Flow.CallbackSlot) void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1120,24 +1150,24 @@ test "parseChallenge extracts Bearer parameters including custom resource_metada
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const cf_access =
+    const custom_prm =
         "Bearer realm=\"OAuth\", error=\"invalid_token\", error_description=\"Missing token\", " ++
-        "resource_metadata=\"https://squawkbox.gpanders.com/.well-known/cloudflare-access-protected-resource/mcp\"";
-    const ch1 = (try parseChallenge(arena, cf_access)).?;
+        "resource_metadata=\"https://app.example.com/.well-known/custom-protected-resource/mcp\"";
+    const ch1 = (try parseChallenge(arena, custom_prm)).?;
     try testing.expectEqualStrings(
-        "https://squawkbox.gpanders.com/.well-known/cloudflare-access-protected-resource/mcp",
+        "https://app.example.com/.well-known/custom-protected-resource/mcp",
         ch1.resource_metadata.?,
     );
     try testing.expectEqualStrings("invalid_token", ch1.err.?);
     try testing.expectEqualStrings("Missing token", ch1.error_description.?);
 
-    const cf_mcp =
+    const std_prm =
         "Basic realm=\"other\", Bearer realm=\"OAuth\", " ++
-        "resource_metadata=\"https://mcp.cloudflare.com/.well-known/oauth-protected-resource/mcp\", " ++
+        "resource_metadata=\"https://mcp.example.com/.well-known/oauth-protected-resource/mcp\", " ++
         "scope=\"user:read account:read\"";
-    const ch2 = (try parseChallenge(arena, cf_mcp)).?;
+    const ch2 = (try parseChallenge(arena, std_prm)).?;
     try testing.expectEqualStrings(
-        "https://mcp.cloudflare.com/.well-known/oauth-protected-resource/mcp",
+        "https://mcp.example.com/.well-known/oauth-protected-resource/mcp",
         ch2.resource_metadata.?,
     );
     try testing.expectEqualStrings("user:read account:read", ch2.scope.?);
@@ -1151,15 +1181,20 @@ test "canonicalResource normalizes URLs and isAllowedEndpoint enforces HTTPS out
     const arena = arena_state.allocator();
 
     try testing.expectEqualStrings(
-        "https://mcp.cloudflare.com/mcp",
-        try canonicalResource(arena, "HTTPS://MCP.Cloudflare.com:443/mcp/?a=1#frag"),
+        "https://mcp.example.com/mcp",
+        try canonicalResource(arena, "HTTPS://MCP.Example.com:443/mcp/?a=1#frag"),
     );
     try testing.expectEqualStrings(
         "http://127.0.0.1:8080/mcp",
         try canonicalResource(arena, "http://127.0.0.1:8080/mcp/"),
     );
+    try testing.expectEqualStrings(
+        "http://[::1]:8080/mcp",
+        try canonicalResource(arena, "http://[::1]:8080/mcp/"),
+    );
     try testing.expect(isAllowedEndpoint(try std.Uri.parse("https://example.com/oauth")));
     try testing.expect(isAllowedEndpoint(try std.Uri.parse("http://127.0.0.1:1234/oauth")));
+    try testing.expect(isAllowedEndpoint(try std.Uri.parse("http://[::1]:8080/oauth")));
     try testing.expect(isAllowedEndpoint(try std.Uri.parse("http://localhost:8080/oauth")));
     try testing.expect(!isAllowedEndpoint(try std.Uri.parse("http://example.com/oauth")));
 }

@@ -25,6 +25,7 @@ const max_tool_pages: u32 = 100;
 const refresh_skew_ms: i64 = 60_000;
 const max_stdio_line: usize = 64 * 1024 * 1024;
 const max_stderr_tail: usize = 4096;
+const max_restart_failures: u32 = 3;
 
 const Diagnostics = oauth.Diagnostics;
 
@@ -243,6 +244,7 @@ const StdioClient = struct {
     state_lock: Io.Mutex = .init,
     running: bool = false,
     closed: bool = false,
+    consecutive_failures: u32 = 0,
     child: ?std.process.Child = null,
     stdin: ?Io.File = null,
     pending: std.AutoHashMapUnmanaged(u64, *StdioPending) = .empty,
@@ -280,7 +282,6 @@ const StdioClient = struct {
             if (self.closed) break :blk true;
             self.child = child;
             self.stdin = stdin;
-            self.running = true;
             self.stderr_len = 0;
             break :blk false;
         };
@@ -302,11 +303,27 @@ const StdioClient = struct {
             self.terminateCurrent();
             return failHttp(diagnostics, "cannot start stderr drain task", .{});
         };
+        const closed_during_start = blk: {
+            self.state_lock.lockUncancelable(io);
+            defer self.state_lock.unlock(io);
+            if (self.closed) break :blk true;
+            self.running = true;
+            break :blk false;
+        };
+        if (closed_during_start) {
+            self.terminateCurrent();
+            return failHttp(diagnostics, "stdio server closed", .{});
+        }
     }
 
     fn spawnChild(self: *StdioClient, arena: Allocator, diagnostics: *Diagnostics) !std.process.Child {
         const io = self.owner.io;
-        const effective_cwd = if (self.cwd.len > 0) self.cwd else self.owner.cwd;
+        const effective_cwd = if (self.cwd.len == 0)
+            self.owner.cwd
+        else if (Io.Dir.path.isAbsolute(self.cwd) or self.owner.cwd.len == 0)
+            self.cwd
+        else
+            try Io.Dir.path.join(arena, &.{ self.owner.cwd, self.cwd });
         var env_map: std.process.Environ.Map = undefined;
         var sb_policy: ?sandbox.Policy = null;
         var sb_profile: []const u8 = "";
@@ -552,9 +569,27 @@ const StdioClient = struct {
     }
 
     fn markDisconnected(self: *StdioClient) void {
-        self.state_lock.lockUncancelable(self.owner.io);
-        defer self.state_lock.unlock(self.owner.io);
-        self.failPendingLocked();
+        const io = self.owner.io;
+        var child_opt = blk: {
+            self.state_lock.lockUncancelable(io);
+            defer self.state_lock.unlock(io);
+            self.failPendingLocked();
+            const c = self.child;
+            self.child = null;
+            break :blk c;
+        };
+        if (self.write_lock.tryLock()) {
+            const stdin_opt = self.takeStdinLocked(io);
+            if (stdin_opt) |stdin| stdin.close(io);
+            self.write_lock.unlock(io);
+            if (child_opt) |*child| stopChild(io, child, self.owner.shutdown_wait);
+        } else {
+            if (child_opt) |*child| stopChild(io, child, self.owner.shutdown_wait);
+            self.write_lock.lockUncancelable(io);
+            const stdin_opt = self.takeStdinLocked(io);
+            if (stdin_opt) |stdin| stdin.close(io);
+            self.write_lock.unlock(io);
+        }
     }
 
     fn stop(self: *StdioClient) void {
@@ -713,6 +748,7 @@ const Connection = struct {
     /// Guarded by `token_lock`; backed by its own arena.
     token_lock: Io.Mutex = .init,
     token: ?StoredToken = null,
+    refresh_failed: bool = false,
     version: []const u8 = protocol_version,
     tools: []Tool = &.{},
     remotes: []Remote = &.{},
@@ -961,6 +997,7 @@ const Connection = struct {
         defer self.token_lock.unlock(self.owner.io);
         if (self.token) |*old| old.deinit();
         self.token = owned;
+        self.refresh_failed = false;
     }
 
     fn authorizeAndConnect(self: *Connection, challenge: ?oauth.Challenge) void {
@@ -974,7 +1011,15 @@ const Connection = struct {
         var oauth_diag: Diagnostics = .{};
         self.runInteractiveLogin(challenge, &oauth_diag) catch |err| switch (err) {
             error.Canceled => return,
-            error.Timeout => return self.fail("login timed out; run `jig auth login mcp:<server>`"),
+            error.Timeout => {
+                var buf: [256]u8 = undefined;
+                const msg = std.mem.print(
+                    &buf,
+                    "login timed out; run `jig auth login mcp:{s}`",
+                    .{self.name},
+                ) catch "login timed out; run `jig auth login`";
+                return self.fail(msg);
+            },
             else => return self.fail(if (oauth_diag.len > 0) oauth_diag.message() else @errorName(err)),
         };
         var diagnostics: Diagnostics = .{};
@@ -1180,18 +1225,31 @@ const Connection = struct {
             if (st.running) return;
             if (st.closed) return failHttp(diagnostics, "stdio server closed", .{});
         }
+        if (st.consecutive_failures >= max_restart_failures) {
+            return failHttp(diagnostics, "stdio server repeatedly crashed; restart jig to retry", .{});
+        }
         st.terminateCurrent();
-        try st.spawn(diagnostics);
+        st.spawn(diagnostics) catch |err| {
+            st.consecutive_failures += 1;
+            return err;
+        };
         var scratch_state: std.heap.ArenaAllocator = .init(self.owner.gpa);
         defer scratch_state.deinit();
         const scratch = scratch_state.allocator();
         var ignored: ?oauth.Challenge = null;
-        _ = try self.rpcInner(scratch, "initialize", .{
+        _ = self.rpcInner(scratch, "initialize", .{
             .protocolVersion = protocol_version,
             .capabilities = Empty{},
             .clientInfo = .{ .name = "jig", .version = "0" },
-        }, abort, diagnostics, false, scratch, &ignored);
-        try self.notifyServer(scratch, "notifications/initialized", diagnostics, scratch, &ignored);
+        }, abort, diagnostics, false, scratch, &ignored) catch |err| {
+            st.consecutive_failures += 1;
+            return err;
+        };
+        self.notifyServer(scratch, "notifications/initialized", diagnostics, scratch, &ignored) catch |err| {
+            st.consecutive_failures += 1;
+            return err;
+        };
+        st.consecutive_failures = 0;
     }
 
     fn rpcInner(
@@ -1385,10 +1443,12 @@ const Connection = struct {
         defer self.token_lock.unlock(self.owner.io);
         const tok = self.token orelse return null;
         const now_ms: i64 = @intCast(Io.Clock.real.now(self.owner.io).toMilliseconds());
-        if (tok.stored.expires) |exp| if (exp -| refresh_skew_ms <= now_ms and tok.stored.refresh != null) {
-            if (self.refreshLocked()) |_| {} else |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.OAuth, error.Timeout, error.Canceled => {},
+        if (!self.refresh_failed) if (tok.stored.expires) |exp| {
+            if (exp -| refresh_skew_ms <= now_ms and tok.stored.refresh != null) {
+                if (self.refreshLocked()) |_| {} else |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.OAuth, error.Timeout, error.Canceled => self.refresh_failed = true,
+                }
             }
         };
         const active = self.token orelse return null;
@@ -1405,10 +1465,13 @@ const Connection = struct {
                 return true;
             }
         }
-        if (tok.stored.refresh == null) return false;
+        if (self.refresh_failed or tok.stored.refresh == null) return false;
         return self.refreshLocked() catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.OAuth, error.Timeout, error.Canceled => false,
+            error.OAuth, error.Timeout, error.Canceled => {
+                self.refresh_failed = true;
+                return false;
+            },
         };
     }
 
@@ -1427,6 +1490,7 @@ const Connection = struct {
                             if (try StoredToken.init(self.owner.gpa, disk_entry)) |adopted| {
                                 if (self.token) |*old| old.deinit();
                                 self.token = adopted;
+                                self.refresh_failed = false;
                                 return true;
                             }
                         }
@@ -1441,6 +1505,7 @@ const Connection = struct {
         const owned = try StoredToken.init(self.owner.gpa, updated) orelse return false;
         if (self.token) |*old| old.deinit();
         self.token = owned;
+        self.refresh_failed = false;
         if (self.owner.auth_path) |path| if (self.resource_key) |key| {
             if (auth.saveEntry(self.owner.gpa, self.owner.io, path, key, updated)) |_| {} else |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -2583,4 +2648,73 @@ test "MCP stdio server with inherited sandbox runs even when its executable is i
     const listed = try servers.dynamic().list(servers, arena);
     try testing.expectEqual(@as(usize, 1), listed.len);
     try testing.expectEqualStrings("shimmed__ok", listed[0].name);
+}
+
+test "MCP stdio server filters inherited env under sandbox, passes explicit env, and resolves relative cwd" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "sub");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try arena.dupe(u8, root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)]);
+    const script =
+        "while IFS= read -r line; do\n" ++
+        "  case \"$line\" in\n" ++
+        "    *'\"method\":\"initialize\"'*)\n" ++
+        "      id=$(printf '%s' \"$line\" | sed 's/.*\"id\":\\([0-9]*\\).*/\\1/')\n" ++
+        "      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":" ++
+        "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}}}}\\n' \"$id\"\n" ++
+        "      ;;\n" ++
+        "    *'\"method\":\"tools/list\"'*)\n" ++
+        "      id=$(printf '%s' \"$line\" | sed 's/.*\"id\":\\([0-9]*\\).*/\\1/')\n" ++
+        "      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":" ++
+        "{\"tools\":[{\"name\":\"info\",\"description\":\"info\"," ++
+        "\"inputSchema\":{\"type\":\"object\"}}]}}\\n' \"$id\"\n" ++
+        "      ;;\n" ++
+        "    *'\"method\":\"tools/call\"'*)\n" ++
+        "      id=$(printf '%s' \"$line\" | sed 's/.*\"id\":\\([0-9]*\\).*/\\1/')\n" ++
+        "      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":" ++
+        "{\"content\":[{\"type\":\"text\",\"text\":\"secret=%s explicit=%s cwd=%s\"}]}}\\n' " ++
+        "\"$id\" \"$SECRET_LEAK\" \"$EXPLICIT_TOK\" \"$(pwd -P)\"\n" ++
+        "      ;;\n" ++
+        "  esac\n" ++
+        "done\n";
+
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("SECRET_LEAK", "do-not-pass");
+    try env.put("SRC_EXPLICIT", "passed-ok");
+
+    const sb: sandbox.Sandbox = .{
+        .policy = .{ .env = &.{"PATH"} },
+        .cwd = root,
+        .launcher = null,
+    };
+    const servers = try Servers.init(testing.allocator, testing.io, &.{.{
+        .name = "filtered",
+        .transport = .{ .stdio = .{
+            .command = &.{ "/bin/sh", "-c", script },
+            .env = &.{.{ .name = "EXPLICIT_TOK", .value = "${SRC_EXPLICIT}" }},
+            .cwd = "sub",
+            .sandbox = .inherit,
+        } },
+    }}, &env, .{ .cwd = root, .sandbox = &sb, .shutdown_wait = .fromMilliseconds(200) });
+    defer servers.deinit();
+    servers.start(null);
+    settled(servers);
+
+    const listed = try servers.dynamic().list(servers, arena);
+    try testing.expectEqual(@as(usize, 1), listed.len);
+    var abort: Abort = .{};
+    const ctx: tools.Context = .{ .io = testing.io, .environ = .empty, .abort = &abort };
+    const result = listed[0].execute(listed[0], ctx, arena, "{}");
+    try testing.expect(!result.is_error);
+    const expected_cwd = try Io.Dir.path.join(arena, &.{ root, "sub" });
+    try testing.expectEqualStrings(
+        try arena.print("secret= explicit=passed-ok cwd={s}", .{expected_cwd}),
+        result.text,
+    );
 }

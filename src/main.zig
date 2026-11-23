@@ -210,15 +210,37 @@ fn loadMcpSettings(
     } else null;
     const init_source = source orelse return &.{};
     var builder: Registry.Builder = try .init(arena);
+    var bindings: actions.Bindings = try .init(gpa, io);
+    defer bindings.deinit();
     const lua_host = try extension.Host.create(gpa, io, &builder, .{});
     defer lua_host.destroy();
     lua_host.cwd = cwd;
     lua_host.environ = env;
+    lua_host.bindings = &bindings;
     const modules_dir: ?[]const u8 = config.modulesDir(arena, env) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NoHome => null,
     };
     try lua_host.setModuleDirs(if (modules_dir) |dir| &.{ dir, config_dir.? } else &.{config_dir.?});
+    var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const exe: ?[]const u8 = if (std.process.executablePath(io, &exe_buffer)) |len|
+        exe_buffer[0..len]
+    else |_|
+        null;
+    const docs_dir: ?[]const u8 = if (exe) |program| try docs.dir(io, arena, program) else null;
+    try lua_host.setPaths(.{
+        .config = config_dir,
+        .sessions = sessions.root(arena, env) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NoHome => null,
+        },
+        .program = exe,
+        .docs = docs_dir,
+        .data = config.dataDir(arena, env) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NoHome => null,
+        },
+    });
     const defaults: extension.Host.Settings = .{
         .providers = config.builtin_providers,
         .auth = &auth.default_sources,
@@ -2466,4 +2488,23 @@ test "resolveShims collects resolved executable paths for shimmed commands and s
     try testing.expectEqualStrings(try std.Io.Dir.path.join(arena, &.{ ro2, "allowed_cmd" }), resolved.blocked_exec[1]);
     try testing.expectEqualStrings(try std.Io.Dir.path.join(arena, &.{ ro1, "denied_cmd" }), resolved.blocked_exec[2]);
     try testing.expectEqual(@as(usize, 2), notices.items.len);
+}
+
+test "loadMcpSettings runs init.lua with jig.paths and jig.bind available" {
+    var temp = try tools.TestDir.init();
+    defer temp.deinit();
+    const arena = temp.arena();
+    const io = testing.io;
+    _ = try temp.write("cfg/jig/init.lua",
+        \\assert(type(jig.paths.config) == "string")
+        \\jig.bind("alt+x", function() end)
+        \\jig.mcp["work"] = { url = "https://mcp.example.com/mcp" }
+    );
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("XDG_CONFIG_HOME", try std.Io.Dir.path.join(arena, &.{ temp.root, "cfg" }));
+    try env.put("HOME", temp.root);
+    const list = try loadMcpSettings(testing.allocator, arena, io, &env, temp.root);
+    try testing.expectEqual(@as(usize, 1), list.len);
+    try testing.expectEqualStrings("work", list[0].name);
+    try testing.expectEqualStrings("https://mcp.example.com/mcp", list[0].transport.http.url);
 }

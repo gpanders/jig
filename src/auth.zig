@@ -70,7 +70,6 @@ pub fn load(io: Io, arena: Allocator, path: []const u8) LoadError!Store {
     };
     return std.json.parseFromSliceLeaky(Store, arena, text, .{
         .allocate = .alloc_always,
-        .ignore_unknown_fields = true,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.BadFile,
@@ -79,8 +78,19 @@ pub fn load(io: Io, arena: Allocator, path: []const u8) LoadError!Store {
 
 var file_lock: Io.Mutex = .init;
 
-/// Replaces the entry for `key` in the file at `path`. Calls in one process
-/// do not overwrite each other's entries.
+fn lockFile(arena: Allocator, io: Io, path: []const u8) !Io.File {
+    const dir_path = Io.Dir.path.dirname(path) orelse ".";
+    _ = try Io.Dir.cwd().createDirPathStatus(io, dir_path, private_dir);
+    const lock_path = try arena.print("{s}.lock", .{path});
+    return Io.Dir.cwd().createFile(io, lock_path, .{
+        .truncate = false,
+        .lock = .exclusive,
+        .permissions = private_file,
+    });
+}
+
+/// Replaces the entry for `key` in the file at `path`. Serializes updates
+/// across threads and concurrent jig processes.
 pub fn saveEntry(
     gpa: Allocator,
     io: Io,
@@ -93,6 +103,8 @@ pub fn saveEntry(
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const guard = try lockFile(arena, io, path);
+    defer guard.close(io);
     var store = try load(io, arena, path);
     try store.map.put(arena, try arena.dupe(u8, key), entry);
     try save(io, arena, path, store);
@@ -106,6 +118,8 @@ pub fn removeEntry(gpa: Allocator, io: Io, path: []const u8, key: []const u8) !b
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const guard = try lockFile(arena, io, path);
+    defer guard.close(io);
     var store = try load(io, arena, path);
     if (!store.map.orderedRemove(key)) return false;
     try save(io, arena, path, store);

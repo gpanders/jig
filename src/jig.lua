@@ -247,7 +247,7 @@ jig.compaction = { auto = true, reserve = 16384, keep_recent = 20000 }
 ---@field oauth? jig.McpOAuth OAuth 2.1 overrides for HTTP servers.
 ---@field command? string[] Command and arguments for a stdio server. Mutually exclusive with `url`.
 ---@field env? table<string, string> Extra environment variables for stdio servers. Values expand `${NAME}`. Always passed even when sandboxed.
----@field cwd? string Working directory for a stdio server. Defaults to the session working directory.
+---@field cwd? string Working directory for a stdio server. Relative paths resolve from the session working directory. Defaults to the session working directory.
 ---@field sandbox? boolean|jig.SandboxRules Sandbox override for a stdio server when `jig.sandbox` is active. Defaults to the agent sandbox. `false` disables sandboxing.
 ---@field tools? string[] Raw server tool names to expose. Default exposes all tools.
 

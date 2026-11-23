@@ -197,7 +197,7 @@ SSL_CERT_FILE="$HOME/certs/gateway.pem" jig
 
 ## MCP servers
 
-Configure Model Context Protocol (MCP) servers in `jig.mcp`. Jig supports HTTP/HTTPS servers with OAuth 2.1 and local stdio servers. A tool named `search` on server `work` is registered as `work__search`. Characters outside `A-Z`, `a-z`, `0-9`, `_`, and `-` become `_`. Names are truncated to 64 characters.
+Configure Model Context Protocol (MCP) servers in `jig.mcp`. Jig supports HTTP and HTTPS servers (with OAuth 2.1) and local stdio servers. A tool named `search` on server `work` is registered as `work__search`. Characters outside `A-Z`, `a-z`, `0-9`, `_`, and `-` become `_`. Names are truncated to 64 characters.
 
 ### HTTP servers and OAuth 2.1
 
@@ -218,7 +218,7 @@ jig.mcp["work"] = {
 - `oauth` is optional: `{ client_id?, client_secret?, scopes? }`. Without it, Jig uses Dynamic Client Registration and server-advertised scopes. `client_secret` supports `${NAME}` expansion.
 - `tools` is an optional list of raw server tool names to expose. Omit it to expose all tools, or set `tools = jig.json.array()` to expose none.
 
-Run `jig auth login mcp:<server>` to authenticate from the command line, or start Jig directly. If an HTTP server returns HTTP 401 without a static `Authorization` header, Jig starts a localhost callback listener and emits a notice with the login URL. Jig does not open a browser automatically. Prompts do not wait while login is pending. After you complete login, Jig stores credentials in `auth.json` under the server's canonical resource URL, connects the server, and refreshes tokens automatically. Remove stored credentials with `jig auth logout mcp:<server>`.
+Run `jig auth login mcp:<server>` to authenticate a server configured in `init.lua` from the command line, or start Jig directly. If an HTTP server returns HTTP 401 without a static `Authorization` header, Jig starts a localhost callback listener and emits a notice with the login URL. Jig does not open a browser automatically. Prompts do not wait while login is pending, and tool calls against the server return `disconnected (authentication required)` until login finishes. The login listener times out after 300 seconds. If a server returns HTTP 403 with `insufficient_scope`, Jig emits a notice prompting you to run `jig auth login mcp:<server>`. After you complete login, Jig stores credentials in `auth.json` under the server's canonical resource URL, connects the server, and refreshes tokens automatically. Remove stored credentials with `jig auth logout mcp:<server>`.
 
 ### Stdio servers
 
@@ -231,12 +231,12 @@ jig.mcp["github"] = {
 ```
 
 - `command` is required for stdio servers and must be a non-empty list of strings. Do not set both `url` and `command`.
-- `env` is optional and supports `${NAME}` expansion. When `jig.sandbox` is set, inherited variables are filtered by the sandbox policy, while entries in `env` are always passed. Without a sandbox, the full parent environment is inherited.
-- `cwd` sets the server's working directory. Omit it to use the session working directory.
-- `sandbox` configures sandboxing when `jig.sandbox` is enabled. Omit it or set `true` to inherit the agent's sandbox policy. Pass a sandbox rules table to add server-specific rules. Set `sandbox = false` to disable sandboxing for the server. When `jig.sandbox` is `nil`, or on platforms without kernel sandbox support, stdio servers run without a kernel sandbox.
+- `env` is optional and supports `${NAME}` expansion. When `jig.sandbox` is set, the sandbox policy filters inherited variables. Jig always passes the variables in `env`. Without a sandbox, the full parent environment is inherited.
+- `cwd` sets the server's working directory. Relative paths resolve from the session working directory. Omit it to use the session working directory.
+- `sandbox` configures sandboxing when `jig.sandbox` is enabled. Omit it or set `true` to inherit the agent's sandbox policy. Pass a sandbox rules table to add server-specific rules. Set `sandbox = false` to disable sandboxing for the server. When `jig.sandbox` is `nil`, stdio servers run unsandboxed. On platforms without kernel sandbox support, stdio servers run without a kernel sandbox, while `env` filtering still applies when `jig.sandbox` is set.
 - `tools` filters exposed tools the same way as for HTTP servers.
 
-If a stdio server exits during a session, Jig restarts it on the next tool call. On shutdown, Jig closes standard input, sends `SIGTERM`, and then sends `SIGKILL` if the process stays alive.
+If a stdio server exits during a session, Jig restarts it on the next tool call (stopping after 3 consecutive startup failures). On shutdown, Jig closes standard input, sends `SIGTERM`, and then sends `SIGKILL` if the process stays alive.
 
 ### Startup and hooks
 

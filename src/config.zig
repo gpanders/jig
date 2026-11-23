@@ -357,6 +357,7 @@ fn byName(comptime T: type) fn (void, T, T) bool {
     }.lessThan;
 }
 
+/// `over` with each null field taken from `base`.
 fn merge(comptime T: type, base: T, over: T) T {
     var merged = over;
     inline for (@typeInfo(T).@"struct".field_names) |name| {
