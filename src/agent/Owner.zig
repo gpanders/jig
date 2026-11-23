@@ -174,6 +174,8 @@ pub fn main(agent: *Agent) void {
         .display = agent.activity_display,
         .conversation = .{ .run = &agent.conversation },
     };
+    std.debug.assert(agent.activity == null);
+    std.debug.assert(self.display.shown == null);
     defer self.children.deinit(agent.gpa);
     defer self.streaming.deinit(agent.gpa);
     defer for (self.kept) |kept| if (kept) |widget| widget.deinit(agent.gpa);
@@ -378,16 +380,31 @@ fn showActivity(self: *Owner) void {
         .idle => if (self.compacting) .{ .text = "Compacting" } else if (self.running) .{ .text = self.activity_text orelse "Working" } else null,
     };
     const now = std.Io.Clock.awake.now(agent.io).toMilliseconds();
-    const before = self.display.shown;
+    const before = self.display;
     const next = self.display.update(now, wanted);
-    if (self.display.changed(before)) {
-        {
+    if (self.display.changed(before.shown)) {
+        const owned: ?widgets.Activity = if (self.display.shown) |shown| blk: {
+            const copy = agent.gpa.dupe(u8, shown.text) catch {
+                self.display = before;
+                self.tick_at = if (next) |at| fromNow(agent.io, at - now) else null;
+                return;
+            };
+            break :blk .{ .text = copy, .progress = shown.progress };
+        } else null;
+        const old = swap: {
             agent.status_lock.lockUncancelable(agent.io);
             defer agent.status_lock.unlock(agent.io);
-            agent.activity = self.display.shown;
-        }
+            const old = agent.activity;
+            agent.activity = owned;
+            break :swap old;
+        };
+        if (old) |prev| agent.gpa.free(prev.text);
+        self.display.shown = owned;
         self.sendActivity();
         self.repaint();
+    } else {
+        // Keep `display.shown` pointing to `agent.activity`'s owned slice.
+        self.display.shown = before.shown;
     }
     self.tick_at = if (next) |at| fromNow(agent.io, at - now) else null;
 }

@@ -108,7 +108,7 @@ pub const Agent = struct {
     /// The actions of the core that can run now. The owner writes it.
     /// Guarded by `status_lock`.
     available: []actions.Available = &.{},
-    /// The activity that the widgets show. Guarded by `status_lock`.
+    /// Activity shown by widgets. Guarded by `status_lock` and owned by the agent.
     activity: ?widgets.Activity = null,
     /// The key bindings. Must outlive the agent.
     bindings: *actions.Bindings,
@@ -594,6 +594,7 @@ pub const Agent = struct {
             self.gpa.free(action.label);
         }
         self.gpa.free(self.available);
+        if (self.activity) |activity| self.gpa.free(activity.text);
         self.conversation.deinit();
         models.freeUsed(self.gpa, &self.used);
         if (self.last) |last| self.gpa.free(last.model);
@@ -923,7 +924,12 @@ pub const Agent = struct {
         {
             self.status_lock.lockUncancelable(self.io);
             defer self.status_lock.unlock(self.io);
-            status.activity = self.activity;
+            if (self.activity) |activity| {
+                status.activity = .{
+                    .text = try arena.dupe(u8, activity.text),
+                    .progress = activity.progress,
+                };
+            }
         }
         var expires: ?i64 = null;
         if (self.widgets.footer(arena, status)) |made| {
@@ -5288,6 +5294,148 @@ test "tool activity text reaches current and attaching UIs without persisting ac
     try next.waitFor(.response, 1);
     try expectActivity(&next, "Working");
     try testing.expect(harness.agent.trigger("interrupt"));
+    try harness.sendFrom(next.sink(), .detach);
+    try next.waitFor(.response, 2);
+}
+
+test "activity text stays valid while widgets paint concurrently with an update" {
+    const PausingWidgets = struct {
+        const Self = @This();
+        paused: std.Io.Event = .unset,
+        go: std.Io.Event = .unset,
+        observed: ?[]const u8 = null,
+        gpa: std.mem.Allocator,
+
+        fn footer(ctx: ?*anyopaque, _: std.mem.Allocator, status: widgets.Status) ?widgets.Made([]const widgets.Row) {
+            const self: *Self = @ptrCast(@alignCast(ctx.?));
+            const activity = status.activity orelse return null;
+            if (!self.paused.isSet() and std.mem.eql(u8, activity.text, "First step")) {
+                self.paused.set(testing.io);
+                self.go.waitUncancelable(testing.io);
+            }
+            return null;
+        }
+
+        fn editor(ctx: ?*anyopaque, arena: std.mem.Allocator, status: widgets.Status) ?widgets.Made([2]widgets.Row) {
+            const self: *Self = @ptrCast(@alignCast(ctx.?));
+            if (self.paused.isSet() and self.observed == null) {
+                if (status.activity) |activity| {
+                    self.observed = self.gpa.dupe(u8, activity.text) catch null;
+                }
+            }
+            return statusEditor(null, arena, status);
+        }
+    };
+    const Stepping = struct {
+        const Self = @This();
+        second: std.Io.Event = .unset,
+        done: std.Io.Event = .unset,
+
+        fn execute(tool: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
+            if (ctx.activity) |activity| activity.set(activity.ctx, "First step");
+            self.second.waitUncancelable(testing.io);
+            if (ctx.activity) |activity| activity.set(activity.ctx, "Second step");
+            self.done.waitUncancelable(testing.io);
+            return tools.plainResult(arena, "ok", false);
+        }
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var stepping: Stepping = .{};
+    var pausing: PausingWidgets = .{ .gpa = testing.allocator };
+    defer if (pausing.observed) |text| testing.allocator.free(text);
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    try builder.register(.{
+        .name = "status",
+        .description = "",
+        .parameters_json = "{\"type\":\"object\"}",
+        .ctx = &stepping,
+        .execute = Stepping.execute,
+    });
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.widgets = .{ .ctx = &pausing, .footerFn = PausingWidgets.footer, .editorFn = PausingWidgets.editor };
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{toolCall("call-1", "status", "{}")}, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+    defer pausing.go.set(testing.io);
+    defer stepping.second.set(testing.io);
+    defer stepping.done.set(testing.io);
+    harness.log.skip = null;
+
+    try harness.submit("go");
+    try pausing.paused.waitTimeout(testing.io, within);
+    stepping.second.set(testing.io);
+    try expectActivity(&harness.log, "Second step");
+    pausing.go.set(testing.io);
+    try expectWidget(&harness.log, widgets.editor, "Second step");
+    try testing.expectEqualStrings("First step", pausing.observed.?);
+    stepping.done.set(testing.io);
+    try harness.log.waitFor(.agent_end, 1);
+}
+
+test "activity text stays valid during hold window after run ends and across identical updates" {
+    const Repeating = struct {
+        const Self = @This();
+        go: std.Io.Event = .unset,
+
+        fn execute(tool: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
+            if (ctx.activity) |activity| activity.set(activity.ctx, "Reading tests");
+            self.go.waitUncancelable(testing.io);
+            if (ctx.activity) |activity| activity.set(activity.ctx, "Reading tests");
+            return tools.plainResult(arena, "ok", false);
+        }
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var repeating: Repeating = .{};
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    try builder.register(.{
+        .name = "status",
+        .description = "",
+        .parameters_json = "{\"type\":\"object\"}",
+        .ctx = &repeating,
+        .execute = Repeating.execute,
+    });
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.widgets = .{ .footerFn = noFooter, .editorFn = statusEditor };
+    options.activity_display = .{ .delay_ms = 0, .hold_ms = 5000 };
+    var next: EventLog = .{ .skip = helpers.isWidgetless };
+    defer next.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{toolCall("call-1", "status", "{}")}, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+    defer repeating.go.set(testing.io);
+    harness.log.skip = null;
+
+    try harness.submit("go");
+    try expectActivity(&harness.log, "Reading tests");
+    repeating.go.set(testing.io);
+    try harness.log.waitFor(.agent_end, 1);
+
+    try harness.send(.detach);
+    try harness.log.waitFor(.response, harness.log.count(.response) + 1);
+    try harness.sendFrom(next.sink(), .{ .attach = .{} });
+    try next.waitFor(.response, 1);
+    try expectActivity(&next, "Reading tests");
+    // Repaint during hold_ms so paintWorker reads agent.activity.
+    const widgets_before = next.count(.widget);
+    try harness.agent.choose("fake/model", .low);
+    try next.waitFor(.widget, widgets_before + 1);
+    try expectWidget(&next, widgets.editor, "Reading tests");
     try harness.sendFrom(next.sink(), .detach);
     try next.waitFor(.response, 2);
 }
