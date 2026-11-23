@@ -5,6 +5,7 @@ const std = @import("std");
 const auth = @import("auth.zig");
 const config = @import("config.zig");
 const http_client = @import("http.zig");
+const provider = @import("provider.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -16,26 +17,11 @@ const max_token_bytes = 256 * 1024;
 const callback_read_timeout: Io.Duration = .fromSeconds(5);
 const max_concurrent_callbacks: u32 = 16;
 
-pub const Diagnostics = struct {
-    buffer: [512]u8 = undefined,
-    len: usize = 0,
+pub const Diagnostics = provider.Diagnostics;
 
-    pub fn message(self: *const Diagnostics) []const u8 {
-        return self.buffer[0..self.len];
-    }
-
-    pub fn print(self: *Diagnostics, comptime fmt: []const u8, args: anytype) void {
-        var writer: Io.Writer = .fixed(&self.buffer);
-        // ziglint-ignore: Z026
-        writer.print(fmt, args) catch {};
-        self.len = writer.end;
-    }
-
-    pub fn fail(self: *Diagnostics, comptime fmt: []const u8, args: anytype) error{OAuth} {
-        self.print(fmt, args);
-        return error.OAuth;
-    }
-};
+fn fail(diagnostics: *Diagnostics, comptime fmt: []const u8, args: anytype) error{OAuth} {
+    return diagnostics.failWith(error.OAuth, fmt, args);
+}
 
 pub const Error = error{
     OutOfMemory,
@@ -111,18 +97,18 @@ pub const Flow = struct {
         const callback = try self.waitForCallback(scratch, timeout, diagnostics);
         if (callback.err) |code| {
             if (callback.error_description) |desc| {
-                return diagnostics.fail("authorization failed ({s}): {s}", .{ code, desc });
+                return fail(diagnostics, "authorization failed ({s}): {s}", .{ code, desc });
             }
-            return diagnostics.fail("authorization failed: {s}", .{code});
+            return fail(diagnostics, "authorization failed: {s}", .{code});
         }
         if (callback.iss) |iss| {
             if (!sameIssuer(iss, self.server_meta.issuer)) {
-                return diagnostics.fail("callback issuer mismatch", .{});
+                return fail(diagnostics, "callback issuer mismatch", .{});
             }
         } else if (self.server_meta.iss_parameter_supported) {
-            return diagnostics.fail("callback missing required iss parameter", .{});
+            return fail(diagnostics, "callback missing required iss parameter", .{});
         }
-        const code = callback.code orelse return diagnostics.fail("callback missing authorization code", .{});
+        const code = callback.code orelse return fail(diagnostics, "callback missing authorization code", .{});
         return exchangeCode(self, out_arena, code, now_ms, diagnostics);
     }
 
@@ -185,7 +171,7 @@ pub const Flow = struct {
         var group: Io.Group = .init;
         defer group.cancel(self.io);
         var acceptor = self.io.concurrent(acceptLoop, .{ self, &slot, &group }) catch
-            return diagnostics.fail("cannot start callback listener", .{});
+            return fail(diagnostics, "cannot start callback listener", .{});
         defer acceptor.cancel(self.io);
 
         slot.ready.waitTimeout(
@@ -223,8 +209,7 @@ pub fn probeChallenge(
 ) Allocator.Error!?Challenge {
     const uri = std.Uri.parse(mcp_url) catch return null;
     if (!isAllowedEndpoint(uri)) return null;
-    var req = client.request(.GET, uri, .{
-    }) catch return null;
+    var req = client.request(.GET, uri, .{}) catch return null;
     defer req.deinit();
     req.sendBodiless() catch return null;
     var response = req.receiveHead() catch return null;
@@ -257,7 +242,7 @@ pub fn startLogin(
     const address: Io.net.IpAddress = Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
     var server = address.listen(io, .{}) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
-        else => return diagnostics.fail("cannot bind localhost callback: {t}", .{err}),
+        else => return fail(diagnostics, "cannot bind localhost callback: {t}", .{err}),
     };
     errdefer server.deinit(io);
     const port = server.socket.address.getPort();
@@ -310,11 +295,11 @@ pub fn refresh(
     now_ms: i64,
     diagnostics: *Diagnostics,
 ) Error!auth.Stored {
-    const refresh_token = stored.refresh orelse return diagnostics.fail("no refresh token stored", .{});
-    const token_endpoint = stored.token_endpoint orelse return diagnostics.fail("no token endpoint stored", .{});
-    const client_id = stored.client_id orelse return diagnostics.fail("no client_id stored", .{});
-    const uri = std.Uri.parse(token_endpoint) catch return diagnostics.fail("invalid token endpoint", .{});
-    if (!isAllowedEndpoint(uri)) return diagnostics.fail("token endpoint must use HTTPS", .{});
+    const refresh_token = stored.refresh orelse return fail(diagnostics, "no refresh token stored", .{});
+    const token_endpoint = stored.token_endpoint orelse return fail(diagnostics, "no token endpoint stored", .{});
+    const client_id = stored.client_id orelse return fail(diagnostics, "no client_id stored", .{});
+    const uri = std.Uri.parse(token_endpoint) catch return fail(diagnostics, "invalid token endpoint", .{});
+    if (!isAllowedEndpoint(uri)) return fail(diagnostics, "token endpoint must use HTTPS", .{});
 
     var form: std.ArrayList(u8) = .empty;
     try appendFormParam(out_arena, &form, "grant_type", "refresh_token", true);
@@ -481,9 +466,9 @@ pub fn discoverResource(
     challenge: ?Challenge,
     diagnostics: *Diagnostics,
 ) Error!ResourceMetadata {
-    const canonical = canonicalResource(arena, mcp_url) catch return diagnostics.fail("invalid MCP URL", .{});
-    const mcp_uri = std.Uri.parse(canonical) catch return diagnostics.fail("invalid MCP URL", .{});
-    if (!isAllowedEndpoint(mcp_uri)) return diagnostics.fail("OAuth requires HTTPS (or localhost)", .{});
+    const canonical = canonicalResource(arena, mcp_url) catch return fail(diagnostics, "invalid MCP URL", .{});
+    const mcp_uri = std.Uri.parse(canonical) catch return fail(diagnostics, "invalid MCP URL", .{});
+    if (!isAllowedEndpoint(mcp_uri)) return fail(diagnostics, "OAuth requires HTTPS (or localhost)", .{});
 
     var candidates: [3][]const u8 = undefined;
     var count: usize = 0;
@@ -511,7 +496,7 @@ pub fn discoverResource(
         if (doc != .object) continue;
         return parseResourceMetadata(arena, doc.object, canonical, diagnostics);
     }
-    return diagnostics.fail("protected resource metadata not found for {s}", .{canonical});
+    return fail(diagnostics, "protected resource metadata not found for {s}", .{canonical});
 }
 
 fn isResourcePrefix(arena: Allocator, advertised: []const u8, canonical: []const u8) Allocator.Error!bool {
@@ -532,26 +517,26 @@ fn parseResourceMetadata(
 ) Error!ResourceMetadata {
     const resource = if (obj.get("resource")) |v| blk: {
         if (v != .string or v.string.len == 0) {
-            return diagnostics.fail("protected resource metadata has invalid resource", .{});
+            return fail(diagnostics, "protected resource metadata has invalid resource", .{});
         }
         if (!try isResourcePrefix(arena, v.string, canonical)) {
-            return diagnostics.fail("protected resource metadata resource does not match server URL", .{});
+            return fail(diagnostics, "protected resource metadata resource does not match server URL", .{});
         }
         break :blk try arena.dupe(u8, v.string);
     } else canonical;
     const servers = obj.get("authorization_servers") orelse
-        return diagnostics.fail("protected resource metadata missing authorization_servers", .{});
+        return fail(diagnostics, "protected resource metadata missing authorization_servers", .{});
     if (servers != .array or servers.array.items.len == 0) {
-        return diagnostics.fail("protected resource metadata has no authorization servers", .{});
+        return fail(diagnostics, "protected resource metadata has no authorization servers", .{});
     }
     const first = servers.array.items[0];
     if (first != .string or first.string.len == 0) {
-        return diagnostics.fail("invalid authorization server URL in metadata", .{});
+        return fail(diagnostics, "invalid authorization server URL in metadata", .{});
     }
     const as_uri = std.Uri.parse(first.string) catch
-        return diagnostics.fail("invalid authorization server URL in metadata", .{});
+        return fail(diagnostics, "invalid authorization server URL in metadata", .{});
     if (!isAllowedEndpoint(as_uri)) {
-        return diagnostics.fail("authorization server must use HTTPS", .{});
+        return fail(diagnostics, "authorization server must use HTTPS", .{});
     }
     var scopes: ?[]const u8 = null;
     if (obj.get("scopes_supported")) |sc| if (sc == .array and sc.array.items.len > 0) {
@@ -570,8 +555,8 @@ pub fn discoverServer(
     issuer_url: []const u8,
     diagnostics: *Diagnostics,
 ) Error!ServerMetadata {
-    const issuer_uri = std.Uri.parse(issuer_url) catch return diagnostics.fail("invalid issuer URL", .{});
-    if (!isAllowedEndpoint(issuer_uri)) return diagnostics.fail("issuer must use HTTPS", .{});
+    const issuer_uri = std.Uri.parse(issuer_url) catch return fail(diagnostics, "invalid issuer URL", .{});
+    if (!isAllowedEndpoint(issuer_uri)) return fail(diagnostics, "issuer must use HTTPS", .{});
 
     const origin = try formatOrigin(arena, issuer_uri);
     const path = std.mem.trimEnd(u8, issuer_uri.path.percent_encoded, "/");
@@ -594,7 +579,7 @@ pub fn discoverServer(
         if (doc != .object) continue;
         return parseServerMetadata(arena, doc.object, issuer_url, diagnostics);
     }
-    return diagnostics.fail("authorization server metadata not found for {s}", .{issuer_url});
+    return fail(diagnostics, "authorization server metadata not found for {s}", .{issuer_url});
 }
 
 fn parseServerMetadata(
@@ -603,18 +588,18 @@ fn parseServerMetadata(
     expected_issuer: []const u8,
     diagnostics: *Diagnostics,
 ) Error!ServerMetadata {
-    const issuer_val = obj.get("issuer") orelse return diagnostics.fail("AS metadata missing issuer", .{});
+    const issuer_val = obj.get("issuer") orelse return fail(diagnostics, "AS metadata missing issuer", .{});
     if (issuer_val != .string or !sameIssuer(issuer_val.string, expected_issuer)) {
-        return diagnostics.fail("AS metadata issuer mismatch", .{});
+        return fail(diagnostics, "AS metadata issuer mismatch", .{});
     }
     const auth_ep = try requireEndpoint(arena, obj, "authorization_endpoint", diagnostics);
     const token_ep = try requireEndpoint(arena, obj, "token_endpoint", diagnostics);
     const reg_ep = try optionalEndpoint(arena, obj, "registration_endpoint", diagnostics);
 
     const methods = obj.get("code_challenge_methods_supported") orelse
-        return diagnostics.fail("authorization server does not advertise PKCE S256", .{});
+        return fail(diagnostics, "authorization server does not advertise PKCE S256", .{});
     if (!arrayContainsString(methods, "S256")) {
-        return diagnostics.fail("authorization server does not support PKCE S256", .{});
+        return fail(diagnostics, "authorization server does not support PKCE S256", .{});
     }
 
     const iss_supported = if (obj.get("authorization_response_iss_parameter_supported")) |v|
@@ -667,7 +652,7 @@ fn resolveClient(
         };
     }
     const reg_url = meta.registration_endpoint orelse
-        return diagnostics.fail("server has no registration_endpoint; set oauth.client_id", .{});
+        return fail(diagnostics, "server has no registration_endpoint; set oauth.client_id", .{});
     const auth_method: []const u8 = if (meta.supports_none_auth)
         "none"
     else if (meta.supports_post_auth)
@@ -682,13 +667,13 @@ fn resolveClient(
         .response_types = [_][]const u8{"code"},
         .token_endpoint_auth_method = auth_method,
     }, .{});
-    const uri = std.Uri.parse(reg_url) catch return diagnostics.fail("invalid registration endpoint", .{});
+    const uri = std.Uri.parse(reg_url) catch return fail(diagnostics, "invalid registration endpoint", .{});
     const doc = try postJson(arena, client, uri, body, diagnostics);
-    if (doc != .object) return diagnostics.fail("invalid dynamic registration response", .{});
+    if (doc != .object) return fail(diagnostics, "invalid dynamic registration response", .{});
     const cid = doc.object.get("client_id") orelse
-        return diagnostics.fail("dynamic registration response missing client_id", .{});
+        return fail(diagnostics, "dynamic registration response missing client_id", .{});
     if (cid != .string or cid.string.len == 0) {
-        return diagnostics.fail("dynamic registration response has invalid client_id", .{});
+        return fail(diagnostics, "dynamic registration response has invalid client_id", .{});
     }
     const secret = if (doc.object.get("client_secret")) |v|
         if (v == .string and v.string.len > 0) try arena.dupe(u8, v.string) else null
@@ -715,7 +700,7 @@ fn exchangeCode(
     diagnostics: *Diagnostics,
 ) Error!auth.Stored {
     const uri = std.Uri.parse(self.server_meta.token_endpoint) catch
-        return diagnostics.fail("invalid token endpoint", .{});
+        return fail(diagnostics, "invalid token endpoint", .{});
     var form: std.ArrayList(u8) = .empty;
     try appendFormParam(out_arena, &form, "grant_type", "authorization_code", true);
     try appendFormParam(out_arena, &form, "code", code, false);
@@ -754,6 +739,38 @@ const TokenResult = struct {
     scope: ?[]const u8 = null,
 };
 
+const HttpResponse = struct {
+    status: std.http.Status,
+    body: []u8,
+};
+
+fn sendHttp(
+    arena: Allocator,
+    client: *http_client.Client,
+    method: std.http.Method,
+    uri: std.Uri,
+    options: http_client.Client.RequestOptions,
+    body: ?[]const u8,
+    max_bytes: usize,
+    diagnostics: *Diagnostics,
+) Error!HttpResponse {
+    var req = client.request(method, uri, options) catch |err| return mapHttpError(null, err, diagnostics);
+    defer req.deinit();
+    if (body) |bytes| {
+        req.sendBodyComplete(bytes) catch |err| return mapHttpError(req.connection, err, diagnostics);
+    } else {
+        req.sendBodiless() catch |err| return mapHttpError(req.connection, err, diagnostics);
+    }
+    var response = req.receiveHead() catch |err| return mapHttpError(req.connection, err, diagnostics);
+    var transfer: [8192]u8 = undefined;
+    const reader = response.reader(&transfer);
+    const resp_body = reader.allocRemaining(arena, .limited(max_bytes)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return mapHttpError(req.connection, err, diagnostics),
+    };
+    return .{ .status = response.head.status, .body = resp_body };
+}
+
 fn postTokenRequest(
     arena: Allocator,
     client: *http_client.Client,
@@ -770,36 +787,32 @@ fn postTokenRequest(
         extra[1] = .{ .name = "authorization", .value = val };
         extra_len = 2;
     }
-    var req = client.request(.POST, uri, .{
-        .content_type = "application/x-www-form-urlencoded",
-        .extra_headers = extra[0..extra_len],
-    }) catch |err| return mapHttpError(null, err, diagnostics);
-    defer req.deinit();
-    req.sendBodyComplete(form_body) catch |err| return mapHttpError(req.connection, err, diagnostics);
-    var response = req.receiveHead() catch |err| return mapHttpError(req.connection, err, diagnostics);
-    var transfer: [8192]u8 = undefined;
-    const reader = response.reader(&transfer);
-    const body = reader.allocRemaining(arena, .limited(max_token_bytes)) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return mapHttpError(req.connection, err, diagnostics),
-    };
-    const status = response.head.status;
-    if (status.class() != .success) {
-        const msg = extractOAuthError(arena, body) orelse std.mem.trim(u8, body, &std.ascii.whitespace);
-        return diagnostics.fail("token endpoint HTTP {d}: {s}", .{ @backingInt(status), msg });
+    const resp = try sendHttp(
+        arena,
+        client,
+        .POST,
+        uri,
+        .{ .content_type = "application/x-www-form-urlencoded", .extra_headers = extra[0..extra_len] },
+        form_body,
+        max_token_bytes,
+        diagnostics,
+    );
+    if (resp.status.class() != .success) {
+        const msg = extractOAuthError(arena, resp.body) orelse std.mem.trim(u8, resp.body, &std.ascii.whitespace);
+        return fail(diagnostics, "token endpoint HTTP {d}: {s}", .{ @backingInt(resp.status), msg });
     }
-    const doc = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch |err| switch (err) {
+    const doc = std.json.parseFromSliceLeaky(std.json.Value, arena, resp.body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return diagnostics.fail("token response is not valid JSON", .{}),
+        else => return fail(diagnostics, "token response is not valid JSON", .{}),
     };
-    if (doc != .object) return diagnostics.fail("token response is not a JSON object", .{});
+    if (doc != .object) return fail(diagnostics, "token response is not a JSON object", .{});
     const access = doc.object.get("access_token") orelse
-        return diagnostics.fail("token response missing access_token", .{});
+        return fail(diagnostics, "token response missing access_token", .{});
     if (access != .string or access.string.len == 0 or !config.isValue(access.string)) {
-        return diagnostics.fail("token response has invalid access_token", .{});
+        return fail(diagnostics, "token response has invalid access_token", .{});
     }
     if (doc.object.get("token_type")) |tt| if (tt == .string and !std.ascii.eqlIgnoreCase(tt.string, "bearer")) {
-        return diagnostics.fail("unsupported token_type: {s}", .{tt.string});
+        return fail(diagnostics, "unsupported token_type: {s}", .{tt.string});
     };
     const refresh_tok = if (doc.object.get("refresh_token")) |v|
         if (v == .string and v.string.len > 0) try arena.dupe(u8, v.string) else null
@@ -828,20 +841,18 @@ fn fetchJsonOptional(
     uri: std.Uri,
     diagnostics: *Diagnostics,
 ) Error!?std.json.Value {
-    var req = client.request(.GET, uri, .{
-        .extra_headers = &.{.{ .name = "accept", .value = "application/json" }},
-    }) catch |err| return mapHttpError(null, err, diagnostics);
-    defer req.deinit();
-    req.sendBodiless() catch |err| return mapHttpError(req.connection, err, diagnostics);
-    var response = req.receiveHead() catch |err| return mapHttpError(req.connection, err, diagnostics);
-    var transfer: [8192]u8 = undefined;
-    const reader = response.reader(&transfer);
-    const body = reader.allocRemaining(arena, .limited(max_metadata_bytes)) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return mapHttpError(req.connection, err, diagnostics),
-    };
-    if (response.head.status.class() != .success) return null;
-    return std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch |err| switch (err) {
+    const resp = try sendHttp(
+        arena,
+        client,
+        .GET,
+        uri,
+        .{ .extra_headers = &.{.{ .name = "accept", .value = "application/json" }} },
+        null,
+        max_metadata_bytes,
+        diagnostics,
+    );
+    if (resp.status.class() != .success) return null;
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, resp.body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => null,
     };
@@ -854,26 +865,26 @@ fn postJson(
     body: []const u8,
     diagnostics: *Diagnostics,
 ) Error!std.json.Value {
-    var req = client.request(.POST, uri, .{
-        .content_type = "application/json",
-        .extra_headers = &.{.{ .name = "accept", .value = "application/json" }},
-    }) catch |err| return mapHttpError(null, err, diagnostics);
-    defer req.deinit();
-    req.sendBodyComplete(body) catch |err| return mapHttpError(req.connection, err, diagnostics);
-    var response = req.receiveHead() catch |err| return mapHttpError(req.connection, err, diagnostics);
-    var transfer: [8192]u8 = undefined;
-    const reader = response.reader(&transfer);
-    const resp_body = reader.allocRemaining(arena, .limited(max_metadata_bytes)) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return mapHttpError(req.connection, err, diagnostics),
-    };
-    if (response.head.status.class() != .success) {
-        const msg = extractOAuthError(arena, resp_body) orelse std.mem.trim(u8, resp_body, &std.ascii.whitespace);
-        return diagnostics.fail("registration HTTP {d}: {s}", .{ @backingInt(response.head.status), msg });
+    const resp = try sendHttp(
+        arena,
+        client,
+        .POST,
+        uri,
+        .{
+            .content_type = "application/json",
+            .extra_headers = &.{.{ .name = "accept", .value = "application/json" }},
+        },
+        body,
+        max_metadata_bytes,
+        diagnostics,
+    );
+    if (resp.status.class() != .success) {
+        const msg = extractOAuthError(arena, resp.body) orelse std.mem.trim(u8, resp.body, &std.ascii.whitespace);
+        return fail(diagnostics, "registration HTTP {d}: {s}", .{ @backingInt(resp.status), msg });
     }
-    return std.json.parseFromSliceLeaky(std.json.Value, arena, resp_body, .{}) catch |err| switch (err) {
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, resp.body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return diagnostics.fail("registration response is not valid JSON", .{}),
+        else => return fail(diagnostics, "registration response is not valid JSON", .{}),
     };
 }
 
@@ -882,13 +893,10 @@ fn mapHttpError(
     err: anyerror,
     diagnostics: *Diagnostics,
 ) Error {
-    const cause: anyerror = if (connection) |conn| cause: {
-        conn.closing = true;
-        break :cause conn.cause(err);
-    } else err;
+    const cause = http_client.Connection.unwrapError(connection, err);
     if (cause == error.Canceled) return error.Canceled;
     if (cause == error.OutOfMemory) return error.OutOfMemory;
-    return diagnostics.fail("HTTP request failed: {s}", .{@errorName(cause)});
+    return fail(diagnostics, "HTTP request failed: {s}", .{@errorName(cause)});
 }
 
 fn handleCallbackTask(gpa: Allocator, io: Io, stream: Io.net.Stream, slot: *Flow.CallbackSlot) void {
@@ -1014,7 +1022,7 @@ fn selectScope(
 
 fn randomToken(io: Io, out: *[43]u8, diagnostics: *Diagnostics) Error!void {
     var raw: [32]u8 = undefined;
-    io.randomSecure(&raw) catch return diagnostics.fail("system random source unavailable", .{});
+    io.randomSecure(&raw) catch return fail(diagnostics, "system random source unavailable", .{});
     _ = base64url.Encoder.encode(out, &raw);
 }
 
@@ -1048,10 +1056,10 @@ fn requireEndpoint(
     name: []const u8,
     diagnostics: *Diagnostics,
 ) Error![]const u8 {
-    const val = obj.get(name) orelse return diagnostics.fail("AS metadata missing {s}", .{name});
-    if (val != .string or val.string.len == 0) return diagnostics.fail("AS metadata has invalid {s}", .{name});
-    const uri = std.Uri.parse(val.string) catch return diagnostics.fail("AS metadata has invalid {s}", .{name});
-    if (!isAllowedEndpoint(uri)) return diagnostics.fail("{s} must use HTTPS", .{name});
+    const val = obj.get(name) orelse return fail(diagnostics, "AS metadata missing {s}", .{name});
+    if (val != .string or val.string.len == 0) return fail(diagnostics, "AS metadata has invalid {s}", .{name});
+    const uri = std.Uri.parse(val.string) catch return fail(diagnostics, "AS metadata has invalid {s}", .{name});
+    if (!isAllowedEndpoint(uri)) return fail(diagnostics, "{s} must use HTTPS", .{name});
     return try arena.dupe(u8, val.string);
 }
 
@@ -1064,8 +1072,8 @@ fn optionalEndpoint(
     const val = obj.get(name) orelse return null;
     if (val == .null) return null;
     if (val != .string or val.string.len == 0) return null;
-    const uri = std.Uri.parse(val.string) catch return diagnostics.fail("AS metadata has invalid {s}", .{name});
-    if (!isAllowedEndpoint(uri)) return diagnostics.fail("{s} must use HTTPS", .{name});
+    const uri = std.Uri.parse(val.string) catch return fail(diagnostics, "AS metadata has invalid {s}", .{name});
+    if (!isAllowedEndpoint(uri)) return fail(diagnostics, "{s} must use HTTPS", .{name});
     return try arena.dupe(u8, val.string);
 }
 

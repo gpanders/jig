@@ -385,56 +385,16 @@ fn spawnSession(
     defer null_file.close(ctx.io);
 
     if (builtin.os.tag.isDarwin()) {
-        const c = std.c;
-        var actions: c.posix_spawn_file_actions_t = undefined;
-        if (c.posix_spawn_file_actions_init(&actions) != 0) {
-            return error.SystemResources;
-        }
-        defer _ = c.posix_spawn_file_actions_destroy(&actions);
-        var attr: c.posix_spawnattr_t = undefined;
-        if (c.posix_spawnattr_init(&attr) != 0) {
-            return error.SystemResources;
-        }
-        defer _ = c.posix_spawnattr_destroy(&attr);
-        if (c.posix_spawnattr_setflags(&attr, .{ .SETSID = true }) != 0 or
-            c.posix_spawn_file_actions_addfchdir_np(&actions, dir.handle) != 0 or
-            c.posix_spawn_file_actions_adddup2(&actions, null_file.handle, 0) != 0 or
-            c.posix_spawn_file_actions_adddup2(&actions, output, 1) != 0 or
-            c.posix_spawn_file_actions_adddup2(&actions, output, 2) != 0)
-        {
-            return error.SystemResources;
-        }
-        // The profile goes through a pipe, so it is not on the command line.
-        var profile: ?[2]std.Io.File = null;
-        defer if (profile) |ends| for (ends) |end| if (end.handle != -1) end.close(ctx.io);
-        if (launcher != null) {
-            const fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
-            profile = .{
-                .{ .handle = fds[0], .flags = .{ .nonblocking = false } },
-                .{ .handle = fds[1], .flags = .{ .nonblocking = false } },
-            };
-            // Set last, because the descriptor that it replaces can be one of the others.
-            if (c.posix_spawn_file_actions_adddup2(&actions, fds[0], sandbox.profile_fd) != 0) {
-                return error.SystemResources;
-            }
-        }
-        var pid: std.posix.pid_t = undefined;
-        const rc = c.posix_spawn(&pid, exe, &actions, &attr, argv, envp);
-        if (rc != 0) {
-            return switch (@as(std.posix.E, @fromBackingInt(@intCast(rc)))) {
-                .AGAIN, .NOMEM => error.SystemResources,
-                .NOENT => error.FileNotFound,
-                .ACCES => error.AccessDenied,
-                else => |err| std.posix.unexpectedErrno(err),
-            };
-        }
-        if (profile) |*ends| {
-            ends[0].close(ctx.io);
-            ends[0].handle = -1;
-            // A launcher that fails early closes its end, and says why in the output.
-            ends[1].writeStreamingAll(ctx.io, profile_text) catch {};
-        }
-        return pid;
+        return sandbox.spawnDarwin(ctx.io, .{
+            .exe = exe,
+            .argv = argv,
+            .envp = envp,
+            .dir = dir.handle,
+            .stdin = null_file.handle,
+            .stdout = output,
+            .stderr = output,
+            .profile = if (launcher != null) profile_text else null,
+        });
     }
 
     // The launcher exists only on systems that take the branch above.

@@ -61,8 +61,6 @@ quiet: bool = false,
 /// The files whose contents the model of the run knows. Only the calls of
 /// the run change it, one at a time.
 known: tools.Known,
-/// Whether the prompts that the user submits during the run join it.
-steered: bool = false,
 /// Takes the run's messages for the UI. Null uses the agent's sink.
 out: ?UiSink = null,
 

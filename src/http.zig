@@ -264,6 +264,15 @@ pub const Connection = struct {
         };
     }
 
+    /// Marks `connection` closing and returns the underlying transport cause.
+    pub fn unwrapError(connection: ?*Connection, err: anyerror) anyerror {
+        if (connection) |conn| {
+            conn.closing = true;
+            return conn.cause(err);
+        }
+        return err;
+    }
+
     pub fn getReadError(self: *const Connection) ?anyerror {
         return switch (self.protocol) {
             .plain => self.stream_reader.err,

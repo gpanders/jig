@@ -132,7 +132,6 @@ pub const Agent = struct {
         calls_ended: *Owner.Driven,
         /// A subagent waits for the owner to drive its turn.
         spawn: *Spawn,
-        stop,
         /// Something happened that the model should hear. The owner owns it.
         wake: provider.Event,
         /// `choose` changed the selection.
@@ -434,7 +433,6 @@ pub const Agent = struct {
     /// the prompts they submit. No UI is attached yet.
     pub fn start(self: *Agent) !void {
         errdefer self.stop();
-        self.conversation.steered = true;
         self.owner_task = try self.io.concurrent(Owner.main, .{self});
         if (self.jobs) |jobs| jobs.listen(.{ .ctx = self, .send = jobEnded });
     }
@@ -528,7 +526,7 @@ pub const Agent = struct {
     /// replacing invalid UTF-8 with U+FFFD.
     pub fn raise(self: *Agent, source: []const u8, text: []const u8) void {
         const event = self.textEvent(source, text) catch return;
-        self.events.putUncancelable(self.io, .{ .wake = event }) catch event.deinit(self.gpa);
+        self.events.putUncancelable(self.io, .{ .wake = event }) catch unreachable;
     }
 
     fn textEvent(self: *Agent, source: []const u8, text: []const u8) !provider.Event {
@@ -565,7 +563,6 @@ pub const Agent = struct {
         // The owner takes the queued requests before `stop`.
         self.inbox.close(self.io);
         if (self.owner_task) |*task| {
-            self.events.putUncancelable(self.io, .stop) catch unreachable;
             self.events.putUncancelable(self.io, .end) catch unreachable;
             task.await(self.io);
             self.owner_task = null;
@@ -582,7 +579,7 @@ pub const Agent = struct {
             .overlay_open => |open| open.overlay.deinit(self.gpa),
             .overlay_update => |overlay| overlay.deinit(self.gpa),
             .attached => |attached| attached.deinit(self.gpa),
-            .done, .turn, .calls_ended, .stop, .end, .chosen, .rebound => {},
+            .done, .turn, .calls_ended, .end, .chosen, .rebound => {},
             .spawn => |spawned| spawned.ended.set(self.io),
             .overlay_close, .catalog, .models, .compacting => {},
             .key_ended, .delivered, .painted, .outbox => {},
@@ -690,10 +687,7 @@ pub const Agent = struct {
             } else return false;
         }
         const copy = self.gpa.dupe(u8, name) catch return false;
-        self.events.putUncancelable(self.io, .{ .trigger = copy }) catch {
-            self.gpa.free(copy);
-            return false;
-        };
+        self.events.putUncancelable(self.io, .{ .trigger = copy }) catch unreachable;
         return true;
     }
 
@@ -707,13 +701,16 @@ pub const Agent = struct {
         return id;
     }
 
-    fn openOverlayAs(self: *Agent, id: u32, overlay: overlays.Overlay, handler: OverlayHandler) std.mem.Allocator.Error!void {
+    fn openOverlayAs(
+        self: *Agent,
+        id: u32,
+        overlay: overlays.Overlay,
+        handler: OverlayHandler,
+    ) std.mem.Allocator.Error!void {
         var copy = try overlay.dupe(self.gpa);
         copy.id = id;
-        self.events.putUncancelable(self.io, .{ .overlay_open = .{ .overlay = copy, .handler = handler } }) catch {
-            copy.deinit(self.gpa);
-            return error.OutOfMemory;
-        };
+        const open: Event = .{ .overlay_open = .{ .overlay = copy, .handler = handler } };
+        self.events.putUncancelable(self.io, open) catch unreachable;
     }
 
     /// Whether the owner handles the events of an overlay itself, at once.
@@ -811,7 +808,7 @@ pub const Agent = struct {
     pub fn updateOverlay(self: *Agent, id: u32, overlay: overlays.Overlay) std.mem.Allocator.Error!void {
         var copy = try overlay.dupe(self.gpa);
         copy.id = id;
-        self.events.putUncancelable(self.io, .{ .overlay_update = copy }) catch copy.deinit(self.gpa);
+        self.events.putUncancelable(self.io, .{ .overlay_update = copy }) catch unreachable;
     }
 
     /// Closes the overlay `id`, from any task. Its handler hears nothing more.
@@ -942,13 +939,7 @@ pub const Agent = struct {
 
     fn postWidget(self: *Agent, name: []const u8, rows: []const widgets.Row) std.mem.Allocator.Error!void {
         const widget = try protocol.core.Widget.init(self.gpa, name, rows);
-        self.events.putUncancelable(self.io, .{ .message = .{ .widget = widget } }) catch widget.deinit(self.gpa);
-    }
-
-    /// Runs the `run_end` hooks and tells the owner.
-    pub fn workEnd(self: *Agent) void {
-        self.registry.runEnd(self.notifier());
-        self.events.putUncancelable(self.io, .done) catch unreachable;
+        self.events.putUncancelable(self.io, .{ .message = .{ .widget = widget } }) catch unreachable;
     }
 
     fn post(ctx: *anyopaque, message: protocol.core.Message) bool {

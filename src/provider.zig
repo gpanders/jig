@@ -248,10 +248,20 @@ pub const Diagnostics = struct {
         self.len = writer.end;
     }
 
+    /// Replaces the message and returns `err`.
+    pub fn failWith(
+        self: *Diagnostics,
+        comptime err: anytype,
+        comptime fmt: []const u8,
+        args: anytype,
+    ) @TypeOf(err) {
+        self.print(fmt, args);
+        return err;
+    }
+
     /// Replaces the message and returns `error.Provider`.
     pub fn fail(self: *Diagnostics, comptime fmt: []const u8, args: anytype) StreamError {
-        self.print(fmt, args);
-        return error.Provider;
+        return self.failWith(error.Provider, fmt, args);
     }
 
     /// Maps a transport error to a `StreamError`. Errors other than cancel or

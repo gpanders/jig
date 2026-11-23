@@ -30,8 +30,7 @@ const max_restart_failures: u32 = 3;
 const Diagnostics = oauth.Diagnostics;
 
 fn failHttp(diagnostics: *Diagnostics, comptime fmt: []const u8, args: anytype) error{Http} {
-    diagnostics.print(fmt, args);
-    return error.Http;
+    return diagnostics.failWith(error.Http, fmt, args);
 }
 
 /// Encodes as `{}`, which an empty tuple does not.
@@ -1063,7 +1062,7 @@ const Connection = struct {
         challenge: ?oauth.Challenge,
         diagnostics: *Diagnostics,
     ) oauth.Error!void {
-        const url = self.url orelse return diagnostics.fail("missing server URL", .{});
+        const url = self.url orelse return diagnostics.failWith(error.OAuth, "missing server URL", .{});
         self.owner.auth_lock.lockUncancelable(self.owner.io);
         defer self.owner.auth_lock.unlock(self.owner.io);
         var flow = try oauth.startLogin(
@@ -1087,7 +1086,7 @@ const Connection = struct {
             diagnostics,
         );
         const owned = try StoredToken.init(self.owner.gpa, stored) orelse
-            return diagnostics.fail("token response missing access token", .{});
+            return diagnostics.failWith(error.OAuth, "token response missing access token", .{});
         {
             self.token_lock.lockUncancelable(self.owner.io);
             defer self.token_lock.unlock(self.owner.io);
@@ -1660,13 +1659,9 @@ const Connection = struct {
         diagnostics: *Diagnostics,
         err: anyerror,
     ) error{ Http, Canceled } {
-        const cause: anyerror = if (connection) |conn| cause: {
-            conn.closing = true;
-            break :cause conn.cause(err);
-        } else err;
+        const cause = http_client.Connection.unwrapError(connection, err);
         if (cause == error.Canceled) return error.Canceled;
-        diagnostics.print("{s}", .{@errorName(cause)});
-        return error.Http;
+        return failHttp(diagnostics, "{s}", .{@errorName(cause)});
     }
 
     /// The message in `text` when it is the response with the id `id`.

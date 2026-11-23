@@ -239,12 +239,8 @@ pub const Http = struct {
         response.* = req.receiveHead() catch |err| return drop(req, err);
     }
 
-    /// Frees a failed request and returns the cause of the failure. A failed
-    /// read or write, a cancel included, keeps its cause on the connection.
     fn drop(req: *http_client.Request, err: anyerror) anyerror {
-        const connection = req.connection.?;
-        const cause = connection.cause(err);
-        connection.closing = true;
+        const cause = http_client.Connection.unwrapError(req.connection, err);
         req.deinit();
         return cause;
     }

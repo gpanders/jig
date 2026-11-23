@@ -227,8 +227,10 @@ pub fn main(agent: *Agent) void {
                 self.jobAnswered(driven, self.recordCalls(driven));
             },
             .spawn => |spawn| self.startChild(spawn),
-            .stop => self.stop(),
-            .end => self.ending = true,
+            .end => {
+                self.ending = true;
+                self.stop();
+            },
             .key_ended => {
                 self.keys -= 1;
                 self.publish();
@@ -1291,7 +1293,7 @@ fn carryOut(self: *Owner, driven: *Driven, commands: []const Turn.Command) ?Step
         },
         .take_prompts => {
             // After an interrupt, queued prompts return to the user instead of steering.
-            if (run.steered and !self.agent.abort.isSet()) {
+            if (driven == &self.conversation and !self.agent.abort.isSet()) {
                 run.addPrompts(self.takeQueued().items()) catch return .{ .next = .out_of_memory };
             }
         },
@@ -1339,6 +1341,11 @@ fn workBatch(driven: *Driven) void {
     const agent = driven.run.agent;
     driven.run.runBatch(&driven.batch.?);
     agent.events.putUncancelable(agent.io, .{ .calls_ended = driven }) catch unreachable;
+}
+
+fn workEnd(agent: *Agent) void {
+    agent.registry.runEnd(agent.notifier());
+    agent.events.putUncancelable(agent.io, .done) catch unreachable;
 }
 
 /// Gives each turn an interrupt. While a job runs, the turn gets the
@@ -1456,7 +1463,7 @@ fn endTurn(self: *Owner, driven: *Driven, outcome: Turn.Outcome) void {
     self.streaming.clear(agent.gpa);
     if (self.waited) |name| agent.gpa.free(name);
     self.waited = null;
-    self.workers.concurrent(agent.io, Agent.workEnd, .{agent}) catch return self.finish();
+    self.workers.concurrent(agent.io, workEnd, .{agent}) catch return self.finish();
     self.working += 1;
 }
 
