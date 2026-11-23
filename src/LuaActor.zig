@@ -18,15 +18,12 @@ const LuaActor = @This();
 
 io: Io,
 vm: *lua.Vm,
-inbox: Io.Queue(*Request),
-inbox_buffer: [inbox_capacity]*Request,
+inbox: Inbox,
 task: Io.Future(void),
 /// The request whose Lua code runs now.
 running: ?*Request,
 /// The requests that started and did not end. Only the actor uses it.
 active: u32,
-
-const inbox_capacity = 64;
 
 /// What a request does, which sets how long its Lua code may run.
 pub const Kind = enum {
@@ -82,6 +79,12 @@ pub const Request = struct {
     used: Io.Duration = .zero,
     /// The work that the thread waits for.
     wait: ?*Wait = null,
+    /// Runs on the actor once a request of `post` ended, in place of
+    /// setting `done`. No Lua code runs meanwhile. It can free the request,
+    /// and must not `call`.
+    ended: ?*const fn (request: *Request) void = null,
+    /// The next request in the inbox.
+    next: ?*Request = null,
 
     const Phase = enum { queued, running, waiting, done };
 
@@ -105,17 +108,16 @@ pub fn init(self: *LuaActor, io: Io, vm: *lua.Vm) Io.ConcurrentError!void {
     self.* = .{
         .io = io,
         .vm = vm,
-        .inbox = undefined,
-        .inbox_buffer = undefined,
+        .inbox = .{},
         .task = undefined,
         .running = null,
         .active = 0,
     };
-    self.inbox = .init(&self.inbox_buffer);
     self.task = try io.concurrent(main, .{self});
 }
 
-/// Ends the task of the actor. Every request must have ended.
+/// Ends the task of the actor once the requests that it has ended. No
+/// request may come from now on.
 pub fn deinit(self: *LuaActor) void {
     self.inbox.close(self.io);
     self.task.await(self.io);
@@ -126,14 +128,21 @@ pub fn deinit(self: *LuaActor) void {
 /// canceled, the request is canceled, and the wait goes on until it ended.
 pub fn call(self: *LuaActor, request: *Request) void {
     assert(request.phase == .queued);
+    assert(request.ended == null);
     assert(!request.done.isSet());
-    // The inbox closes only after every caller returned.
-    self.inbox.putOneUncancelable(self.io, request) catch unreachable;
+    self.inbox.put(self.io, request);
     request.done.wait(self.io) catch {
         request.cancel.set(self.io);
         request.done.waitUncancelable(self.io);
         self.io.recancel();
     };
+}
+
+/// Runs `request` without waiting. Its `ended` runs once it ended.
+pub fn post(self: *LuaActor, request: *Request) void {
+    assert(request.phase == .queued);
+    assert(request.ended != null);
+    self.inbox.put(self.io, request);
 }
 
 /// Whether the Lua code that runs on `state` now can `wait`. Code that
@@ -167,22 +176,68 @@ pub fn wait(self: *LuaActor, state: State, work: *Wait, k: c.lua_KFunction, cont
 
 fn runWait(self: *LuaActor, request: *Request, work: *Wait) void {
     work.run(work.ctx, self.io);
-    // The request has not ended, so the inbox is open.
-    self.inbox.putOneUncancelable(self.io, request) catch unreachable;
+    self.inbox.put(self.io, request);
 }
 
 fn main(self: *LuaActor) void {
-    while (self.inbox.getOneUncancelable(self.io)) |request| {
+    while (self.inbox.take(self.io, self.active)) |request| {
         switch (request.phase) {
             .queued => self.begin(request),
             .waiting => self.proceed(request),
             .running, .done => unreachable,
         }
-    } else |err| switch (err) {
-        error.Closed => {},
     }
     assert(self.active == 0);
 }
+
+/// The requests for the actor, in order. A put never waits, so a task that
+/// the actor waits for can put.
+const Inbox = struct {
+    mutex: Io.Mutex = .init,
+    ready: Io.Condition = .init,
+    first: ?*Request = null,
+    last: ?*Request = null,
+    closed: bool = false,
+
+    /// After `close`, only a request that waits comes back.
+    fn put(self: *Inbox, io: Io, request: *Request) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        assert(!self.closed or request.phase == .waiting);
+        assert(request.next == null);
+        if (self.last) |last| {
+            last.next = request;
+        } else {
+            self.first = request;
+        }
+        self.last = request;
+        self.ready.signal(io);
+    }
+
+    /// The next request. Null once the inbox closed and is empty, and no
+    /// request of the `active` ones can come back.
+    fn take(self: *Inbox, io: Io, active: u32) ?*Request {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        while (true) {
+            if (self.first) |request| {
+                self.first = request.next;
+                if (self.first == null) self.last = null;
+                request.next = null;
+                return request;
+            }
+            if (self.closed and active == 0) return null;
+            self.ready.waitUncancelable(io, &self.mutex);
+        }
+    }
+
+    fn close(self: *Inbox, io: Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.closed = true;
+        self.ready.signal(io);
+    }
+};
 
 fn begin(self: *LuaActor, request: *Request) void {
     // A request whose abort is set still runs, so that a short hook can
@@ -212,7 +267,6 @@ fn proceedWith(self: *LuaActor, request: *Request, args: c_int) void {
     assert(request.phase == .running);
     assert(self.running == null);
     self.running = request;
-    defer self.running = null;
     const started = Io.Timestamp.now(self.io, .awake);
     self.vm.abort = request.abort;
     self.vm.cancel = &request.cancel;
@@ -221,6 +275,7 @@ fn proceedWith(self: *LuaActor, request: *Request, args: c_int) void {
     }) else null;
     self.vm.stopped = null;
     const resumed = self.vm.resumeThread(request.thread, args);
+    self.running = null;
     request.used.nanoseconds += started.untilNow(self.io, .awake).nanoseconds;
     if (self.vm.stopped) |stop| request.stopped = stop;
     self.vm.abort = null;
@@ -250,7 +305,11 @@ fn end(self: *LuaActor, request: *Request, failure: ?[]const u8) void {
     request.failure = failure;
     request.phase = .done;
     // The caller may free the request from here on.
-    request.done.set(self.io);
+    if (request.ended) |ended| {
+        ended(request);
+    } else {
+        request.done.set(self.io);
+    }
 }
 
 fn requestMain(state_or_null: ?State) callconv(.c) c_int {
@@ -403,6 +462,38 @@ test "Lua code cannot wait inside a coroutine of its own or yield to jig" {
     try testing.expectEqual(2, next.result.?);
 }
 
+test "a posted request runs while its caller goes on, and tells when it ended" {
+    var t: TestActor = undefined;
+    try t.init();
+    defer t.deinit();
+
+    var waiting: Script = .{ .source = "return pause() + 1" };
+    t.post(&waiting);
+    t.pause.started.waitUncancelable(testing.io);
+
+    var other: Script = .{ .source = "return 2" };
+    t.run(&other);
+    try testing.expectEqual(2, other.result.?);
+
+    t.pause.gate.set(testing.io);
+    waiting.finished.waitUncancelable(testing.io);
+    try testing.expectEqual(null, waiting.request.failure);
+    try testing.expectEqual(8, waiting.result.?);
+}
+
+test "the actor ends once a posted request that waits ended" {
+    var t: TestActor = undefined;
+    try t.init();
+
+    var waiting: Script = .{ .source = "return pause()" };
+    t.post(&waiting);
+    t.pause.started.waitUncancelable(testing.io);
+    var ending = try testing.io.concurrent(TestActor.deinitAfter, .{ &t, &t.pause.gate });
+    ending.await(testing.io);
+    try testing.expect(waiting.finished.isSet());
+    try testing.expectEqual(7, waiting.result.?);
+}
+
 /// An actor of a VM with `pause`, a function that waits until the test opens
 /// its gate and then returns 7.
 const TestActor = struct {
@@ -443,11 +534,28 @@ const TestActor = struct {
         self.* = undefined;
     }
 
+    /// Opens `gate` once the actor began to end, and ends it.
+    fn deinitAfter(self: *TestActor, gate: *Io.Event) void {
+        self.actor.inbox.close(testing.io);
+        gate.set(testing.io);
+        self.deinit();
+    }
+
     fn run(self: *TestActor, script: *Script) void {
+        self.prepare(script);
+        self.actor.call(&script.request);
+    }
+
+    fn post(self: *TestActor, script: *Script) void {
+        self.prepare(script);
+        script.request.ended = Script.ended;
+        self.actor.post(&script.request);
+    }
+
+    fn prepare(self: *TestActor, script: *Script) void {
         script.request.ctx = script;
         script.request.kind = script.kind;
         script.request.arena = self.arena_state.allocator();
-        self.actor.call(&script.request);
     }
 
     fn pauseFunction(state_or_null: ?State) callconv(.c) c_int {
@@ -468,6 +576,13 @@ const Script = struct {
     kind: Kind = .task,
     result: ?i64 = null,
     request: Request = .{ .kind = .task, .ctx = undefined, .start = start, .finish = finish, .arena = undefined },
+    /// Set once a posted script ended.
+    finished: Io.Event = .unset,
+
+    fn ended(request: *Request) void {
+        const self: *Script = @fieldParentPtr("request", request);
+        self.finished.set(testing.io);
+    }
 
     fn start(ctx: *anyopaque, state: State) ?u16 {
         const self: *Script = @ptrCast(@alignCast(ctx));

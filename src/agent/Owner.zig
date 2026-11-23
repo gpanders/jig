@@ -33,6 +33,13 @@ running: bool = false,
 /// The runner writes a summary.
 compacting: bool = false,
 stopping: bool = false,
+/// The runner and the helper are done.
+ending: bool = false,
+/// The functions of keys that run.
+keys: u32 = 0,
+/// The events that handlers of overlays, other than those of the agent, have
+/// not handled yet.
+deliveries: u32 = 0,
 /// Currently running tool call as shown to the UI, with its action names.
 call: ?RunningCall = null,
 /// The widgets that were made last, for a UI that attaches.
@@ -98,7 +105,7 @@ pub fn main(agent: *Agent) void {
     self.publish();
     // The first footer, which a UI that attaches gets.
     agent.repaint();
-    while (true) {
+    while (!self.ending or self.keys > 0 or self.deliveries > 0) {
         switch (agent.events.getOneUncancelable(agent.io) catch unreachable) {
             .request => |request| self.handle(request),
             .message => |message| {
@@ -120,7 +127,12 @@ pub fn main(agent: *Agent) void {
                 self.finish();
             },
             .stop => self.stop(),
-            .end => break,
+            .end => self.ending = true,
+            .key_ended => {
+                self.keys -= 1;
+                self.publish();
+            },
+            .delivered => self.deliveries -= 1,
             .wake => |event| self.wake(event),
             .take => |take| {
                 // After an interrupt, the prompts go back to the user.
@@ -288,21 +300,21 @@ fn openOverlay(self: *Owner, overlay: overlays.Overlay, handler: Agent.OverlayHa
     self.deliver(handler, .{ .id = overlay.id, .kind = .cancel });
 }
 
-/// Dispatches owned `event` to `handler`. Agent confirm dialogs resolve
-/// inline to avoid deadlocking if the helper is blocked on a confirmation;
-/// other handlers run on the helper task.
+/// Gives owned `event` to `handler`. The owner ends only after each handler
+/// that is not its own handled its event.
 fn deliver(self: *Owner, handler: Agent.OverlayHandler, event: overlays.Event) void {
     const agent = self.agent;
+    defer event.deinit(agent.gpa);
     if (Agent.native(handler)) {
-        defer event.deinit(agent.gpa);
-        handler.deliver(handler.ctx, event);
+        handler.deliver(handler.ctx, event, .nobody);
         if (event.kind == .submit and handler.deliver == Agent.confirmEvent) if (self.overlayIndex(event.id)) |index| {
             _ = self.open_overlays.orderedRemove(index);
             self.send(.{ .overlay_close = event.id });
         };
         return;
     }
-    if (!agent.work.put(agent.gpa, agent.io, .{ .deliver = .{ .handler = handler, .event = event } })) event.deinit(agent.gpa);
+    self.deliveries += 1;
+    handler.deliver(handler.ctx, event, agent.endedDelivery());
 }
 
 /// Cancels every open overlay, because no UI shows them.
@@ -325,12 +337,18 @@ fn availableNow(self: *Owner, buffer: []actions.Available) []const actions.Avail
         buffer[count] = action;
         count += 1;
     };
-    if (self.selection().isNone()) return buffer[0..count];
+    if (self.selection().isNone()) {
+        if (self.keys > 0) {
+            buffer[count] = actions.interrupt;
+            count += 1;
+        }
+        return buffer[0..count];
+    }
     if (self.queued.items.len > 0) {
         buffer[count] = actions.recall;
         count += 1;
     }
-    buffer[count] = if (self.running) actions.interrupt else actions.compact;
+    buffer[count] = if (self.running or self.keys > 0) actions.interrupt else actions.compact;
     count += 1;
     return buffer[0..count];
 }
@@ -389,11 +407,7 @@ fn sendBindings(self: *Owner) void {
 /// which may be empty. Returns false when it cannot run now.
 fn runAction(self: *Owner, name: []const u8, args_json: []const u8) bool {
     const agent = self.agent;
-    if (std.mem.eql(u8, name, actions.interrupt.name)) {
-        if (!self.running) return false;
-        agent.abort.set(agent.io);
-        return true;
-    }
+    if (std.mem.eql(u8, name, actions.interrupt.name)) return self.interrupt();
     if (std.mem.eql(u8, name, actions.recall.name)) {
         if (self.queued.items.len == 0) return false;
         self.returnQueued();
@@ -413,6 +427,15 @@ fn runAction(self: *Owner, name: []const u8, args_json: []const u8) bool {
     return false;
 }
 
+/// Ends the run and stops the functions of keys. False when neither runs.
+fn interrupt(self: *Owner) bool {
+    const agent = self.agent;
+    if (!self.running and self.keys == 0) return false;
+    if (self.keys > 0) if (agent.caller) |caller| caller.stop(caller.ctx);
+    if (self.running) agent.abort.set(agent.io);
+    return true;
+}
+
 /// Executes the action bound to `binding_id`.
 fn press(self: *Owner, reply: Reply, binding_id: u32) void {
     const agent = self.agent;
@@ -422,12 +445,12 @@ fn press(self: *Owner, reply: Reply, binding_id: u32) void {
         return self.fail(reply, .unknown_action);
     switch (binding.action) {
         .function => |function| {
-            if (agent.caller == null) return self.fail(reply, .unknown_action);
-            const args = agent.gpa.dupe(u8, binding.args_json) catch return self.fail(reply, .busy);
-            if (!agent.work.put(agent.gpa, agent.io, .{ .call = .{ .function = function, .args_json = args } })) {
-                agent.gpa.free(args);
+            const caller = agent.caller orelse return self.fail(reply, .unknown_action);
+            caller.call(caller.ctx, function, binding.args_json, agent.endedKey()) catch {
                 return self.fail(reply, .busy);
-            }
+            };
+            self.keys += 1;
+            self.publish();
             self.answer(reply, .press);
         },
         .name => |name| if (self.runAction(name, binding.args_json)) self.answer(reply, .press) else self.fail(reply, .unknown_action),
@@ -496,9 +519,7 @@ fn handle(self: *Owner, request: Request) void {
         .submit => |prompt| self.submit(reply, prompt),
         .interrupt => {
             self.answer(reply, .interrupt);
-            if (self.running) {
-                self.agent.abort.set(self.agent.io);
-            }
+            _ = self.interrupt();
         },
         .set_model => |name| {
             defer self.agent.gpa.free(name);
@@ -1013,6 +1034,7 @@ fn stop(self: *Owner) void {
     self.queued.clearRetainingCapacity();
     self.cancelOverlays();
     agent.abort.set(agent.io);
+    if (agent.caller) |caller| caller.stop(caller.ctx);
     agent.prompts.close(agent.io);
 }
 

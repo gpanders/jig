@@ -26,7 +26,7 @@ jig.unbind("ctrl+l")
 jig.bind("ctrl+l", "compact")
 ```
 
-Function bindings always handle their key and receive `(ctx, args)`. The optional `args` table must be JSON-encodable. Jig clones it on each call.
+Function bindings always handle their key and receive `(ctx, args)`. The optional `args` table must be JSON-encodable. Jig clones it on each call. Jig does not wait for the function: the editor and other keys keep working while it runs, and `interrupt` stops it.
 
 `jig.unbind(key)` removes all bindings for `key`. `jig.unbind(key, action)` removes only bindings to the named string `action`. To remove a function binding, omit `action`. A UI that attaches later does not bind the removed key, or the key to the removed action, either.
 
@@ -66,7 +66,7 @@ The TUI has these actions, with their default keys:
 
 Core actions are available only in specific states:
 
-- `interrupt`: available while a run is active.
+- `interrupt`: available while a run is active or a function bound to a key runs. Stops both.
 - `recall`: available while prompts are queued. Returns queued prompts to the editor while the run continues.
 - `compact`: available while idle with a usable model. Unbound by default. Accepts `{ instructions = "..." }` to guide the summary:
 

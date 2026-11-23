@@ -7,6 +7,7 @@
 const std = @import("std");
 
 const keys = @import("keys.zig");
+pub const Ended = @import("Ended.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -133,7 +134,12 @@ pub const Binding = struct {
 /// arguments of the binding.
 pub const Caller = struct {
     ctx: *anyopaque,
-    call: *const fn (ctx: *anyopaque, function: i32, args_json: []const u8) void,
+    /// Starts the function `function` with the arguments `args_json`, which
+    /// can be empty, and returns without waiting. Once the function ended,
+    /// `ended` runs on any task.
+    call: *const fn (ctx: *anyopaque, function: i32, args_json: []const u8, ended: Ended) error{OutOfMemory}!void,
+    /// Stops each function that runs.
+    stop: *const fn (ctx: *anyopaque) void,
 };
 
 /// The key bindings. Safe to use from any task.

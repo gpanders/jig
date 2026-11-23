@@ -162,8 +162,13 @@ pub const Agent = struct {
         overlay_close: u32,
         /// The ui_attach hooks ran. The owner owns it.
         attached: Attached,
-        /// The runner and the helper are done, so the owner ends.
+        /// The runner and the helper are done, so the owner ends once the
+        /// Lua code that it started ended.
         end,
+        /// A function of a key ended.
+        key_ended,
+        /// A handler of an overlay handled its event.
+        delivered,
     };
 
     /// Resolved UI options after `ui_attach` hooks, its actions and notices.
@@ -210,10 +215,6 @@ pub const Agent = struct {
 
     const Work = union(enum) {
         paint,
-        /// The helper owns `args_json`.
-        call: struct { function: i32, args_json: []const u8 },
-        /// The helper owns the event.
-        deliver: struct { handler: OverlayHandler, event: overlays.Event },
         /// Runs the ui_attach hooks for the attach `seq`. The helper owns
         /// `name`, `options` and `actions`.
         attach: struct {
@@ -225,8 +226,6 @@ pub const Agent = struct {
 
         fn deinit(self: Work, gpa: std.mem.Allocator) void {
             switch (self) {
-                .call => |call| gpa.free(call.args_json),
-                .deliver => |deliver| deliver.event.deinit(gpa),
                 .attach => |attach| {
                     gpa.free(attach.name);
                     gpa.free(attach.options);
@@ -671,6 +670,7 @@ pub const Agent = struct {
             .overlay_update => |overlay| overlay.deinit(self.gpa),
             .attached => |attached| attached.deinit(self.gpa),
             .done, .stop, .end, .chosen, .rebound, .tick, .overlay_close, .catalog, .models, .compacting, .take => {},
+            .key_ended, .delivered => {},
         };
         self.work.deinit(self.gpa);
         self.bindings.changed = null;
@@ -859,12 +859,33 @@ pub const Agent = struct {
     }
 
     /// Runs on the owner, which closes the dialog on a submit.
-    pub fn confirmEvent(ctx: *anyopaque, event: overlays.Event) void {
+    pub fn confirmEvent(ctx: *anyopaque, event: overlays.Event, ended: overlays.Ended) void {
         const self: *Agent = @ptrCast(@alignCast(ctx));
+        defer ended.call();
         const yes = event.kind == .submit and event.index == 0;
         self.confirms_lock.lockUncancelable(self.io);
         defer self.confirms_lock.unlock(self.io);
         if (self.confirms.getPtr(event.id)) |answer| answer.* = yes;
+    }
+
+    /// Tells the owner that a function of a key ended.
+    pub fn endedKey(self: *Agent) overlays.Ended {
+        return .{ .ctx = self, .run = postKeyEnded };
+    }
+
+    fn postKeyEnded(ctx: *anyopaque) void {
+        const self: *Agent = @ptrCast(@alignCast(ctx));
+        self.events.putOneUncancelable(self.io, .key_ended) catch unreachable;
+    }
+
+    /// Tells the owner that a handler of an overlay handled its event.
+    pub fn endedDelivery(self: *Agent) overlays.Ended {
+        return .{ .ctx = self, .run = postDelivered };
+    }
+
+    fn postDelivered(ctx: *anyopaque) void {
+        const self: *Agent = @ptrCast(@alignCast(ctx));
+        self.events.putOneUncancelable(self.io, .delivered) catch unreachable;
     }
 
     /// Gives the open overlay `id` the widgets of `overlay`, from any task.
@@ -893,7 +914,9 @@ pub const Agent = struct {
     }
 
     /// Marks the picker, whose events the owner handles itself.
-    pub fn pickerEvent(_: *anyopaque, _: overlays.Event) void {}
+    pub fn pickerEvent(_: *anyopaque, _: overlays.Event, ended: overlays.Ended) void {
+        ended.call();
+    }
 
     /// Does the work that can wait long, so that the owner does not.
     fn helperMain(self: *Agent) void {
@@ -906,14 +929,6 @@ pub const Agent = struct {
                 .paint => {
                     self.paint_queued.store(false, .release);
                     self.paint(arena_state.allocator()) catch {};
-                },
-                .call => |call| {
-                    defer self.gpa.free(call.args_json);
-                    if (self.caller) |caller| caller.call(caller.ctx, call.function, call.args_json);
-                },
-                .deliver => |deliver| {
-                    defer deliver.event.deinit(self.gpa);
-                    deliver.handler.deliver(deliver.handler.ctx, deliver.event);
                 },
                 .attach => |attach| {
                     defer work.deinit(self.gpa);
@@ -2985,8 +3000,9 @@ const Heard = struct {
         return .{ .ctx = self, .deliver = deliver };
     }
 
-    fn deliver(ctx: *anyopaque, event: overlays.Event) void {
+    fn deliver(ctx: *anyopaque, event: overlays.Event, ended: overlays.Ended) void {
         const self: *Heard = @ptrCast(@alignCast(ctx));
+        defer ended.call();
         self.mutex.lockUncancelable(testing.io);
         defer self.mutex.unlock(testing.io);
         self.events.append(testing.allocator, event.dupe(testing.allocator) catch return) catch {};
@@ -3143,23 +3159,15 @@ test "confirm returns false on interrupt, abandon or missing UI" {
     try testing.expect(!harness.agent.confirm("Run jj?", null));
 }
 
-test "confirm answers without waiting for a blocked helper" {
+test "confirm answers while a function bound to a key runs" {
+    var holding: Holding = .{};
+    var options = testOptions(&.{});
+    options.caller = holding.caller();
     var harness: Harness = undefined;
-    try harness.init(&.{});
+    try harness.initOptions(&.{}, options);
     defer harness.deinit();
+    defer holding.finish();
 
-    const Stuck = struct {
-        entered: std.Io.Event = .unset,
-        release: std.Io.Event = .unset,
-
-        const Self = @This();
-
-        fn call(ctx: *anyopaque, _: i32, _: []const u8) void {
-            const self: *Self = @ptrCast(@alignCast(ctx));
-            self.entered.set(testing.io);
-            self.release.waitUncancelable(testing.io);
-        }
-    };
     const Answering = struct {
         answer: bool = false,
         done: std.Io.Event = .unset,
@@ -3171,23 +3179,39 @@ test "confirm answers without waiting for a blocked helper" {
             self.done.set(testing.io);
         }
     };
-    var stuck: Stuck = .{};
-    defer stuck.release.set(testing.io);
-    harness.agent.caller = .{ .ctx = &stuck, .call = Stuck.call };
-    try testing.expect(harness.agent.work.put(testing.allocator, testing.io, .{ .call = .{ .function = 1, .args_json = try testing.allocator.dupe(u8, "") } }));
-    try stuck.entered.waitTimeout(testing.io, within);
+    _ = try holdKey(&harness, &holding);
     var answering: Answering = .{};
-    var blocked = try testing.io.concurrent(Answering.run, .{ &answering, harness.agent });
-    defer {
-        stuck.release.set(testing.io);
-        blocked.await(testing.io);
-    }
+    var asking = try testing.io.concurrent(Answering.run, .{ &answering, harness.agent });
+    defer asking.await(testing.io);
     try harness.log.waitFor(.overlay_open, 1);
     const shown = harness.log.events.items[harness.log.events.items.len - 1].overlay_open;
-    try testing.expectEqual(.ok, try harness.ask(.{ .overlay_event = .{ .id = shown.id, .kind = .submit, .widget = 3, .index = 0 } }));
+    const submit: Request.Method = .{ .overlay_event = .{
+        .id = shown.id,
+        .kind = .submit,
+        .widget = 3,
+        .index = 0,
+    } };
+    try testing.expectEqual(.ok, try harness.ask(submit));
     try harness.log.waitFor(.overlay_close, 1);
     try answering.done.waitTimeout(testing.io, within);
     try testing.expect(answering.answer);
+}
+
+test "esc stops a function bound to a key while no prompt runs" {
+    var holding: Holding = .{};
+    var options = testOptions(&.{});
+    options.caller = holding.caller();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{}, options);
+    defer harness.deinit();
+    defer holding.finish();
+
+    try expectActions(&harness, &.{"compact"});
+    _ = try holdKey(&harness, &holding);
+    try expectActions(&harness, &.{"interrupt"});
+    try testing.expectEqual(.ok, try harness.ask(.{ .press = try bindingOf(&harness, "interrupt") }));
+    try holding.stopped.waitTimeout(testing.io, within);
+    try expectActions(&harness, &.{"compact"});
 }
 
 test "pick_model lists selectable models and applies the picked choice" {
@@ -3245,15 +3269,18 @@ const Calls = struct {
     seen: std.ArrayList(u8) = .empty,
 
     fn caller(self: *Calls) actions.Caller {
-        return .{ .ctx = self, .call = call };
+        return .{ .ctx = self, .call = call, .stop = ignoreStop };
     }
 
-    fn call(ctx: *anyopaque, function: i32, args_json: []const u8) void {
+    fn call(ctx: *anyopaque, function: i32, args_json: []const u8, ended: actions.Ended) error{OutOfMemory}!void {
         const self: *Calls = @ptrCast(@alignCast(ctx));
+        defer ended.call();
         self.mutex.lockUncancelable(testing.io);
         defer self.mutex.unlock(testing.io);
-        self.seen.print(testing.allocator, "{d}:{s};", .{ function, args_json }) catch {};
+        try self.seen.print(testing.allocator, "{d}:{s};", .{ function, args_json });
     }
+
+    fn ignoreStop(_: *anyopaque) void {}
 };
 
 test "a key bound to a function runs it with the arguments of the binding" {
@@ -4259,19 +4286,43 @@ test "the calls of a reply that failed show as not run" {
     try testing.expectEqualStrings("not run", result.summary.text);
 }
 
-/// A function of a key that holds the helper until `go` is set.
+/// A function of a key that runs until `finish` or a stop ends it.
 const Holding = struct {
     entered: std.Io.Event = .unset,
-    go: std.Io.Event = .unset,
+    stopped: std.Io.Event = .unset,
+    mutex: std.Io.Mutex = .init,
+    ended: ?actions.Ended = null,
 
     fn caller(self: *Holding) actions.Caller {
-        return .{ .ctx = self, .call = call };
+        return .{ .ctx = self, .call = call, .stop = stop };
     }
 
-    fn call(ctx: *anyopaque, _: i32, _: []const u8) void {
+    fn call(ctx: *anyopaque, _: i32, _: []const u8, ended: actions.Ended) error{OutOfMemory}!void {
         const self: *Holding = @ptrCast(@alignCast(ctx));
+        {
+            self.mutex.lockUncancelable(testing.io);
+            defer self.mutex.unlock(testing.io);
+            self.ended = ended;
+        }
         self.entered.set(testing.io);
-        self.go.waitUncancelable(testing.io);
+    }
+
+    fn stop(ctx: *anyopaque) void {
+        const self: *Holding = @ptrCast(@alignCast(ctx));
+        self.stopped.set(testing.io);
+        self.finish();
+    }
+
+    /// Ends the function that runs, if one runs.
+    fn finish(self: *Holding) void {
+        const ended = ended: {
+            self.mutex.lockUncancelable(testing.io);
+            defer self.mutex.unlock(testing.io);
+            const ended = self.ended orelse return;
+            self.ended = null;
+            break :ended ended;
+        };
+        ended.call();
     }
 };
 
@@ -4286,13 +4337,13 @@ test "model picker selects the shown model even if models change before apply" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{}, options);
     defer harness.deinit();
-    defer holding.go.set(testing.io);
+    defer holding.finish();
     try testing.expectEqual(.ok, try harness.ask(.pick_model));
     try harness.log.waitFor(.overlay_open, 1);
     const picker = harness.log.events.items[harness.log.events.items.len - 1].overlay_open;
     try testing.expectEqualStrings("fake/b", picker.nodes[1].items[1].label);
 
-    // The helper is busy with the function of a key.
+    // A function of a key runs.
     try harness.agent.bindings.bind(keys.parse("f5") catch unreachable, .{ .function = 1 }, "");
     const all = try harness.agent.bindings.snapshot(arena);
     try testing.expectEqual(.ok, try harness.ask(.{ .press = all[all.len - 1].id }));
@@ -4302,7 +4353,7 @@ test "model picker selects the shown model even if models change before apply" {
     const next = [_]models.Entry{ .{ .name = "c", .id = "c", .provider = "fake", .max_output = 0 }, catalog_models[0], catalog_models[1] };
     try replaceWith(arena, harness.agent, &next, "fake/c");
     _ = try lastModels(&harness, arena);
-    holding.go.set(testing.io);
+    holding.finish();
     try harness.log.waitFor(.selection, 2);
     try testing.io.sleep(.fromMilliseconds(50), .awake);
 
@@ -4311,8 +4362,8 @@ test "model picker selects the shown model even if models change before apply" {
 
 const within: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
 
-/// Binds a key to a function and presses it, so that the helper holds.
-fn holdHelper(harness: *Harness, holding: *Holding) !u32 {
+/// Binds a key to a function and presses it, so that the function runs.
+fn holdKey(harness: *Harness, holding: *Holding) !u32 {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     try harness.agent.bindings.bind(keys.parse("f5") catch unreachable, .{ .function = 1 }, "");
@@ -4323,23 +4374,33 @@ fn holdHelper(harness: *Harness, holding: *Holding) !u32 {
     return key;
 }
 
-/// A function of a key that holds the helper until `go` is set, then raises an event.
+/// A function of a key that a stop does not end. It raises an event when
+/// `finish` ends it.
 const Late = struct {
     holding: Holding = .{},
     agent: ?*Agent = null,
 
     fn caller(self: *Late) actions.Caller {
-        return .{ .ctx = self, .call = call };
+        return .{ .ctx = self, .call = call, .stop = stop };
     }
 
-    fn call(ctx: *anyopaque, function: i32, args_json: []const u8) void {
+    fn call(ctx: *anyopaque, function: i32, args_json: []const u8, ended: actions.Ended) error{OutOfMemory}!void {
         const self: *Late = @ptrCast(@alignCast(ctx));
-        Holding.call(&self.holding, function, args_json);
+        try Holding.call(&self.holding, function, args_json, ended);
+    }
+
+    fn stop(ctx: *anyopaque) void {
+        const self: *Late = @ptrCast(@alignCast(ctx));
+        self.holding.stopped.set(testing.io);
+    }
+
+    fn finish(self: *Late) void {
         self.agent.?.raise("test", "late");
+        self.holding.finish();
     }
 };
 
-test "stop cancels open overlays and drains helper messages before exiting" {
+test "stop cancels open overlays and waits for the functions of keys" {
     var heard: Heard = .{};
     defer heard.deinit();
     var late: Late = .{};
@@ -4349,19 +4410,18 @@ test "stop cancels open overlays and drains helper messages before exiting" {
     try harness.initOptions(&.{}, options);
     defer harness.deinit();
     late.agent = harness.agent;
-    defer late.holding.go.set(testing.io);
 
     const open = try harness.agent.openOverlay(.{ .id = 0, .nodes = &picked_nodes }, heard.handler());
     try harness.log.waitFor(.overlay_open, 1);
-    _ = try holdHelper(&harness, &late.holding);
+    _ = try holdKey(&harness, &late.holding);
     var stopping = try testing.io.concurrent(Agent.stop, .{harness.agent});
     var stopped = false;
     defer if (!stopped) {
-        late.holding.go.set(testing.io);
+        late.finish();
         stopping.await(testing.io);
     };
-    try testing.expect(harness.agent.abort.wait(testing.io, within));
-    late.holding.go.set(testing.io);
+    try late.holding.stopped.waitTimeout(testing.io, within);
+    late.finish();
     stopping.await(testing.io);
     stopped = true;
 

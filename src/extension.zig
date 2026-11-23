@@ -22,6 +22,7 @@ const overlays = @import("ui/overlay.zig");
 const actions = @import("ui/actions.zig");
 const keys = @import("ui/keys.zig");
 const Abort = @import("abort.zig").Abort;
+const Ended = @import("ui/Ended.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -96,6 +97,9 @@ pub const Host = struct {
     /// Runs the Lua code of every job.
     lua_actor: LuaActor,
     stage: Stage = .serving,
+    /// The Lua code that runs without its caller waiting, which has not ended.
+    posted: std.DoublyLinkedList = .{},
+    posted_lock: Io.Mutex = .init,
     /// What Lua code and failed loads told the user before `sink` was set.
     notices: std.ArrayList(Notice) = .empty,
     /// Where `jig.notify` sends a line once the core runs.
@@ -370,12 +374,13 @@ pub const Host = struct {
     }
 
     pub fn destroy(self: *Host) void {
+        self.stopPosted(null);
+        self.lua_actor.deinit();
+        self.stage = .ending;
         var waits = self.waits.valueIterator();
         while (waits.next()) |wait| if (wait.reason) |reason| self.gpa.free(reason);
         self.waits.deinit(self.gpa);
         self.parse_refs.deinit(self.gpa);
-        self.lua_actor.deinit();
-        self.stage = .ending;
         self.vm.destroy();
         self.kept.deinit();
         self.scratch.deinit();
@@ -1317,21 +1322,26 @@ pub const Host = struct {
 
     /// Runs the functions that `jig.bind` bound to keys.
     pub fn caller(self: *Host) actions.Caller {
-        return .{ .ctx = self, .call = callBound };
+        return .{ .ctx = self, .call = callBound, .stop = stopKeys };
     }
 
-    fn callBound(ctx: *anyopaque, function: i32, args_json: []const u8) void {
+    fn callBound(ctx: *anyopaque, function: i32, args_json: []const u8, ended: Ended) error{OutOfMemory}!void {
         const self: *Host = @ptrCast(@alignCast(ctx));
-        var work: Job = undefined;
-        work.init(self, .task, self.abort);
-        defer work.deinit();
-        var run: BoundRun = .{
+        const posted = try Posted.create(self, null, ended);
+        errdefer posted.destroy();
+        const arena = posted.work.scratch.allocator();
+        posted.run = .{ .key = .{
             .host = self,
             .function = function,
-            .args_json = args_json,
-            .arena = work.scratch.allocator(),
-        };
-        self.runWith(&work, BoundRun, &run) catch self.tell(.err, work.message());
+            .args_json = try arena.dupe(u8, args_json),
+            .arena = arena,
+        } };
+        self.post(posted, BoundRun, &posted.run.key);
+    }
+
+    fn stopKeys(ctx: *anyopaque) void {
+        const self: *Host = @ptrCast(@alignCast(ctx));
+        self.stopPosted(.key);
     }
 
     /// Dispatches user events for Lua-created overlays.
@@ -1339,30 +1349,109 @@ pub const Host = struct {
         return .{ .ctx = self, .deliver = deliverEvent };
     }
 
-    fn deliverEvent(ctx: *anyopaque, event: overlays.Event) void {
+    fn deliverEvent(ctx: *anyopaque, event: overlays.Event, ended: Ended) void {
         const self: *Host = @ptrCast(@alignCast(ctx));
-        var run: DeliverRun = .{ .host = self, .event = event };
-        var work: Job = undefined;
-        work.init(self, .task, self.abort);
-        defer work.deinit();
-        work.delivering = event.id;
-        self.runWith(&work, DeliverRun, &run) catch {
-            const message = work.message();
-            const hook = self.awaitedBy(event.id);
-            // The message of a dialog that a hook waits for can hold the arguments of the call.
-            if (hook) |name| {
-                var buffer: [256]u8 = undefined;
-                self.tell(
-                    .err,
-                    std.mem.print(&buffer, "the dialog of the hook {s} failed", .{name}) catch "the dialog of a hook failed",
-                );
-            } else self.tell(.err, message);
-            // A hook must not wait for an answer that cannot come.
-            if (event.kind == .cancel or hook != null) {
-                if (event.kind != .cancel) if (self.overlayer) |overlayer| overlayer.close(overlayer.ctx, event.id);
-                self.forgetOverlay(event.id);
-            }
+        const posted = Posted.create(self, self.abort, ended) catch {
+            self.tell(.err, "out of memory");
+            return ended.call();
         };
+        const copy = event.dupe(posted.work.scratch.allocator()) catch {
+            posted.destroy();
+            self.tell(.err, "out of memory");
+            return ended.call();
+        };
+        posted.run = .{ .delivery = .{ .host = self, .event = copy } };
+        posted.work.delivering = event.id;
+        self.post(posted, DeliverRun, &posted.run.delivery);
+    }
+
+    /// Lua code that runs on the actor without its caller waiting.
+    const Posted = struct {
+        work: Job,
+        node: std.DoublyLinkedList.Node = .{},
+        ended: Ended,
+        run: union(enum) { key: BoundRun, delivery: DeliverRun },
+
+        fn create(host: *Host, abort: ?*const Abort, ended: Ended) error{OutOfMemory}!*Posted {
+            const self = try host.gpa.create(Posted);
+            self.* = .{ .work = undefined, .ended = ended, .run = undefined };
+            self.work.init(host, .task, abort);
+            return self;
+        }
+
+        fn destroy(self: *Posted) void {
+            const gpa = self.work.host.gpa;
+            self.work.deinit();
+            gpa.destroy(self);
+        }
+
+        /// Runs on the actor once the Lua code ended, while no Lua code runs.
+        fn end(request: *LuaActor.Request) void {
+            const work: *Job = @fieldParentPtr("request", request);
+            const self: *Posted = @fieldParentPtr("work", work);
+            const host = work.host;
+            {
+                host.posted_lock.lockUncancelable(host.io);
+                defer host.posted_lock.unlock(host.io);
+                host.posted.remove(&self.node);
+            }
+            if (request.failure != null) switch (self.run) {
+                .key => host.tell(.err, work.message()),
+                .delivery => |delivery| host.failedDelivery(delivery.event, work.message()),
+            };
+            const ended = self.ended;
+            self.destroy();
+            ended.call();
+        }
+    };
+
+    /// Runs `ctx` on the actor in `posted` without waiting. `T` has the
+    /// `start` and the `finish` of a `LuaActor.Request`.
+    fn post(self: *Host, posted: *Posted, comptime T: type, ctx: *anyopaque) void {
+        const request = &posted.work.request;
+        request.ctx = ctx;
+        request.start = T.start;
+        request.finish = T.finish;
+        request.ended = Posted.end;
+        {
+            self.posted_lock.lockUncancelable(self.io);
+            defer self.posted_lock.unlock(self.io);
+            self.posted.append(&posted.node);
+        }
+        self.lua_actor.post(request);
+    }
+
+    /// Stops the posted Lua code of the kind `only`, or all of it.
+    fn stopPosted(self: *Host, only: ?std.meta.Tag(@FieldType(Posted, "run"))) void {
+        self.posted_lock.lockUncancelable(self.io);
+        defer self.posted_lock.unlock(self.io);
+        var next = self.posted.first;
+        while (next) |node| : (next = node.next) {
+            const posted: *Posted = @alignCast(@fieldParentPtr("node", node));
+            if (only == null or posted.run == only.?) posted.work.request.cancel.set(self.io);
+        }
+    }
+
+    /// Reports the `on` function of an overlay that failed on `event`, on
+    /// the actor while no Lua code runs.
+    fn failedDelivery(self: *Host, event: overlays.Event, message: []const u8) void {
+        const hook = self.awaitedBy(event.id);
+        // The message of a dialog that a hook waits for can hold the arguments of the call.
+        if (hook) |name| {
+            var buffer: [256]u8 = undefined;
+            const text = std.mem.print(&buffer, "the dialog of the hook {s} failed", .{name}) catch
+                "the dialog of a hook failed";
+            self.tell(.err, text);
+        } else self.tell(.err, message);
+        // A hook must not wait for an answer that cannot come.
+        if (event.kind == .cancel or hook != null) {
+            if (event.kind != .cancel) if (self.overlayer) |overlayer| overlayer.close(overlayer.ctx, event.id);
+            var forget: OverlayForget = .{ .host = self, .id = event.id };
+            self.vm.protect(OverlayForget, OverlayForget.body, &forget) catch |err| switch (err) {
+                // Only a finalizer can fail, and the overlay is forgotten all the same.
+                error.Lua => _ = self.vm.takeError(),
+            };
+        }
     }
 
     /// Forgets the open overlay `id`, and a hook that waits for it gets no
@@ -4073,16 +4162,21 @@ pub const CommandGate = struct {
 
     /// Waits until the command started, then opens the gate from Lua code.
     pub fn open(_: *CommandGate, t: *TestHost) !void {
-        const started = try Io.Dir.path.join(testing.allocator, &.{ t.dir.root, "started" });
-        defer testing.allocator.free(started);
-        const deadline = Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(5));
-        while (Io.Dir.cwd().access(testing.io, started, .{})) |_| break else |_| {
-            if (Io.Clock.awake.now(testing.io).compare(.gt, deadline)) return error.TestUnexpectedResult;
-            try testing.io.sleep(.fromMilliseconds(1), .awake);
-        }
+        try waitForFile(t, "started");
         try t.loadClean("assert(jig.fs.write('gate', ''))");
     }
 };
+
+/// Waits up to 5 s until the file `name` of the test directory exists.
+pub fn waitForFile(t: *TestHost, name: []const u8) !void {
+    const path = try Io.Dir.path.join(testing.allocator, &.{ t.dir.root, name });
+    defer testing.allocator.free(path);
+    const deadline = Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(5));
+    while (Io.Dir.cwd().access(testing.io, path, .{})) |_| break else |_| {
+        if (Io.Clock.awake.now(testing.io).compare(.gt, deadline)) return error.TestUnexpectedResult;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+}
 
 test "Lua tool exposes schema, receives table args and returns text" {
     var t: TestHost = undefined;
@@ -6343,8 +6437,7 @@ test "jig.bind, jig.unbind and jig.bindings manage key bindings" {
     const f5 = for (all) |binding| {
         if (binding.action == .function) break binding;
     } else return error.TestUnexpectedResult;
-    const caller = t.host.caller();
-    caller.call(caller.ctx, f5.action.function, f5.args_json);
+    try callKey(&t, f5.action.function, f5.args_json);
     try testing.expectEqualStrings("f5 2", t.lastNotice());
 }
 
@@ -6378,14 +6471,66 @@ test "a function bound to a key that fails gives a notice" {
     t.host.bindings = &bindings;
     try t.loadClean("jig.bind('f6', function() error('no luck') end)");
     const all = try bindings.snapshot(t.dir.arena());
-    const caller = t.host.caller();
-    caller.call(caller.ctx, all[all.len - 1].action.function, "");
+    try callKey(&t, all[all.len - 1].action.function, "");
     try testing.expect(std.mem.find(u8, t.lastNotice(), "no luck") != null);
 }
 
-fn callKey(t: *TestHost, function: i32) void {
+/// Runs the function `function` of a key and waits until it ended.
+fn callKey(t: *TestHost, function: i32, args_json: []const u8) !void {
+    var ended: Io.Event = .unset;
     const caller = t.host.caller();
-    caller.call(caller.ctx, function, "");
+    try caller.call(caller.ctx, function, args_json, endedBy(&ended));
+    try ended.wait(testing.io);
+}
+
+/// Sets `event` once the work ended.
+fn endedBy(event: *Io.Event) Ended {
+    const Set = struct {
+        fn run(ctx: *anyopaque) void {
+            const set: *Io.Event = @ptrCast(@alignCast(ctx));
+            set.set(testing.io);
+        }
+    };
+    return .{ .ctx = event, .run = Set.run };
+}
+
+test "a function bound to a key runs until it is stopped" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
+    defer bindings.deinit();
+    t.host.bindings = &bindings;
+    t.host.cwd = t.dir.root;
+    try t.loadClean("jig.bind('f8', function() assert(jig.fs.write('started', '')); while true do end end)");
+    const all = try bindings.snapshot(t.dir.arena());
+    var ended: Io.Event = .unset;
+    const caller = t.host.caller();
+    try caller.call(caller.ctx, all[all.len - 1].action.function, "", endedBy(&ended));
+    try waitForFile(&t, "started");
+    caller.stop(caller.ctx);
+    try ended.wait(testing.io);
+    try testing.expect(std.mem.find(u8, t.lastNotice(), "interrupted") != null);
+}
+
+test "the host stops the functions of keys that run when it ends" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
+    defer bindings.deinit();
+    t.host.bindings = &bindings;
+    try t.loadClean("jig.bind('f8', function() while true do end end)");
+    const all = try bindings.snapshot(testing.allocator);
+    defer testing.allocator.free(all);
+    defer for (all) |binding| {
+        testing.allocator.free(binding.args_json);
+        if (binding.action == .name) testing.allocator.free(binding.action.name);
+    };
+    var ended: Io.Event = .unset;
+    const caller = t.host.caller();
+    try caller.call(caller.ctx, all[all.len - 1].action.function, "", endedBy(&ended));
+    t.deinit();
+    try testing.expect(ended.isSet());
 }
 
 test "a function bound to a key waits for a command while other Lua code runs" {
@@ -6400,9 +6545,9 @@ test "a function bound to a key waits for a command while other Lua code runs" {
     defer gate.deinit();
     try t.loadClean("jig.bind('f7', function() code = jig.process.run(gate).code end)");
     const all = try bindings.snapshot(t.dir.arena());
-    var calling = try testing.io.concurrent(callKey, .{ &t, all[all.len - 1].action.function });
+    var calling = try testing.io.concurrent(callKey, .{ &t, all[all.len - 1].action.function, "" });
     try gate.open(&t);
-    calling.await(testing.io);
+    try calling.await(testing.io);
     try t.loadClean("assert(code == 0)");
 }
 
@@ -6479,9 +6624,13 @@ const FakeOverlayer = struct {
     }
 };
 
+/// Gives `event` to the handler of the overlays of Lua and waits until it
+/// handled it.
 fn deliver(t: *TestHost, event: overlays.Event) void {
+    var ended: Io.Event = .unset;
     const handler = t.host.overlayHandler();
-    handler.deliver(handler.ctx, event);
+    handler.deliver(handler.ctx, event, endedBy(&ended));
+    ended.waitUncancelable(testing.io);
 }
 
 test "jig.ui.open handles overlay widget events, updates and close" {

@@ -5,6 +5,7 @@
 const std = @import("std");
 
 const content = @import("content.zig");
+pub const Ended = @import("Ended.zig");
 
 const Allocator = std.mem.Allocator;
 const Block = content.Block;
@@ -138,7 +139,9 @@ pub const Overlay = struct {
 /// Receives overlay submit/cancel events. A cancel closes the overlay.
 pub const Handler = struct {
     ctx: *anyopaque,
-    deliver: *const fn (ctx: *anyopaque, event: Event) void,
+    /// Handles `event`, which it copies to keep, without waiting for long.
+    /// Calls `ended` once, on any task, when it handled the event.
+    deliver: *const fn (ctx: *anyopaque, event: Event, ended: Ended) void,
 };
 
 /// User submit or cancel event from an overlay.

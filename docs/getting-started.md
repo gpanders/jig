@@ -60,7 +60,7 @@ If the core stops unexpectedly during a saved session, the terminal UI starts a 
 | --- | --- |
 | `enter` | Send the prompt. |
 | `shift+enter`, `alt+enter` | Insert a new line. |
-| `esc` | Stop the current run. |
+| `esc` | Stop the current run, or a function bound to a key that runs. |
 | `alt+up` | Return queued prompts to the editor without stopping the run. |
 | `ctrl+c` | Stop the run, or clear the editor if idle, or quit if the editor is empty. |
 | `ctrl+l` | Open the model picker. |
