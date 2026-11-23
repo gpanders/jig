@@ -1462,12 +1462,7 @@ pub const Host = struct {
     fn awaitOverlay(self: *Host, arena: Allocator, id: u32, answered: *Io.Event) ?[]const u8 {
         if (self.abort) |abort| {
             if (!self.answeredFirst(answered, abort)) {
-                if (self.overlayer) |overlayer| overlayer.close(overlayer.ctx, id);
-                self.forgetOverlay(id);
-                self.waits_lock.lockUncancelable(self.io);
-                defer self.waits_lock.unlock(self.io);
-                const ended = self.waits.fetchRemove(id).?.value;
-                if (ended.reason) |text| self.gpa.free(text);
+                self.dropWait(id);
                 return "interrupted by the user";
             }
         } else {
@@ -1480,6 +1475,16 @@ pub const Host = struct {
         const text = ended.reason orelse return ended.refused;
         defer self.gpa.free(text);
         return arena.dupe(u8, text) catch "out of memory";
+    }
+
+    /// Closes the overlay `id` and ends its hook's wait. Runs outside the VM.
+    fn dropWait(self: *Host, id: u32) void {
+        if (self.overlayer) |overlayer| overlayer.close(overlayer.ctx, id);
+        self.forgetOverlay(id);
+        self.waits_lock.lockUncancelable(self.io);
+        defer self.waits_lock.unlock(self.io);
+        const ended = self.waits.fetchRemove(id).?.value;
+        if (ended.reason) |text| self.gpa.free(text);
     }
 
     /// Waits until `answered` or `abort` is set; returns true if `answered` won.
@@ -3657,18 +3662,28 @@ const HookRun = struct {
             self.reason = Host.no_answer;
             return;
         }
-        const kept = kept: {
+        const kept: error{ Interrupted, Taken, OutOfMemory }!void = kept: {
             // Skip registering a wait if the hook is already stopping.
             if (host.vm.stopped != null) break :kept error.Interrupted;
+            if (host.lua_actor.running.?.stopped != null) break :kept error.Interrupted;
             host.waits_lock.lockUncancelable(host.io);
             defer host.waits_lock.unlock(host.io);
-            break :kept host.waits.put(host.gpa, id, .{ .hook = self.hook.name, .answered = &self.answered });
+            const entry = host.waits.getOrPut(host.gpa, id) catch |err| break :kept err;
+            if (entry.found_existing) break :kept error.Taken;
+            entry.value_ptr.* = .{ .hook = self.hook.name, .answered = &self.answered };
+            break :kept {};
         };
-        kept catch {
-            if (host.overlayer) |overlayer| overlayer.close(overlayer.ctx, id);
-            host.finishOverlay(state, id, null, false);
-            self.reason = "out of memory";
-            return;
+        kept catch |err| switch (err) {
+            error.Taken => {
+                self.reason = "another hook waits for this dialog";
+                return;
+            },
+            error.Interrupted, error.OutOfMemory => {
+                if (host.overlayer) |overlayer| overlayer.close(overlayer.ctx, id);
+                host.finishOverlay(state, id, null, false);
+                self.reason = "out of memory";
+                return;
+            },
         };
         self.wait = id;
     }
@@ -3723,6 +3738,11 @@ const HookRun = struct {
             }
         };
         const host = self.hook.host;
+        // The hook fails, so nothing waits for its dialog.
+        errdefer if (self.wait) |id| {
+            host.dropWait(id);
+            self.wait = null;
+        };
         var work: Host.Job = undefined;
         work.init(host, .hook, host.abort);
         defer work.deinit();
@@ -7043,29 +7063,33 @@ test "a dialog that a hook cannot wait for is closed and blocks the call" {
 }
 
 test "tool_call hook catching interrupt to open a dialog closes it and blocks call" {
-    var t: TestHost = undefined;
-    try t.init(.{});
-    defer t.deinit();
-    var fake: FakeOverlayer = .{};
-    defer fake.deinit();
-    t.host.overlayer = fake.overlayer();
-    t.host.abort = &t.dir.abort;
-    try t.loadClean(
-        \\ran = false
-        \\jig.tool { name = "act", execute = function() ran = true end }
-        \\jig.on("tool_call", function()
-        \\  pcall(function() while true do end end)
-        \\  return jig.ui.confirm("Act?")
-        \\end)
-    );
-    t.dir.abort.set(testing.io);
-    const blocked = t.call("act", "{}");
-    try testing.expectEqualStrings("not run: the hook init.lua:3 failed in tool_call", blocked.text);
-    try testing.expectEqual(1, fake.opened.items.len);
-    try testing.expectEqualSlices(u32, &.{1}, fake.closed.items);
-    try testing.expectEqual(0, t.host.waits.count());
-    t.dir.abort.reset();
-    try t.loadClean("assert(not ran)");
+    for ([_][]const u8{ "", "jig.process.run('true')" }) |waits| {
+        var t: TestHost = undefined;
+        try t.init(.{});
+        defer t.deinit();
+        var fake: FakeOverlayer = .{};
+        defer fake.deinit();
+        t.host.overlayer = fake.overlayer();
+        t.host.abort = &t.dir.abort;
+        const source = try t.dir.arena().print(
+            \\ran = false
+            \\jig.tool {{ name = "act", execute = function() ran = true end }}
+            \\jig.on("tool_call", function()
+            \\  pcall(function() while true do end end)
+            \\  {s}
+            \\  return jig.ui.confirm("Act?")
+            \\end)
+        , .{waits});
+        try t.loadClean(source);
+        t.dir.abort.set(testing.io);
+        const blocked = t.call("act", "{}");
+        try testing.expectEqualStrings("not run: the hook init.lua:3 failed in tool_call", blocked.text);
+        try testing.expectEqual(1, fake.opened.items.len);
+        try testing.expectEqual(1, fake.closed.items.len);
+        try testing.expectEqual(0, t.host.waits.count());
+        t.dir.abort.reset();
+        try t.loadClean("assert(not ran)");
+    }
 }
 
 test "an answer that cannot be kept blocks the call" {
