@@ -2370,6 +2370,58 @@ test "an attach during a call gets the call and its result once" {
     try testing.expectEqualStrings("call-1", second.events.items[6].tool_result.call_id);
 }
 
+test "an attach after a steered prompt started replays the prompt once" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var journal: sessions.Journal = undefined;
+    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    defer journal.close();
+    var held: HeldTool = .{};
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{
+        .name = "held",
+        .description = "",
+        .parameters_json = "{}",
+        .ctx = &held,
+        .execute = HeldTool.execute,
+    });
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.journal = &journal;
+    options.registry = &registry;
+    var second: EventLog = .{ .skip = helpers.isState };
+    defer second.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{toolCall("call-1", "held", "{}")}, .finish = .tool_calls },
+        .{ .text = &.{"done"}, .hold = true },
+    }, options);
+    defer harness.deinit();
+    defer held.open.set(testing.io);
+
+    try harness.submit("go");
+    held.entered.waitUncancelable(testing.io);
+    try harness.submit("more");
+    held.open.set(testing.io);
+    try harness.log.waitFor(.prompt_start, 2);
+    try harness.send(.detach);
+    try harness.sendFrom(second.sink(), .{ .attach = .{ .replay = true } });
+    try second.waitFor(.replay_end, 1);
+    harness.script.release();
+    try second.waitFor(.agent_end, 1);
+
+    var prompts: usize = 0;
+    for (second.events.items) |event| switch (event) {
+        .user_message => |text| prompts += @intFromBool(std.mem.eql(u8, text, "more")),
+        .queued_prompt, .prompt_start => return error.TestUnexpectedResult,
+        else => {},
+    };
+    try testing.expectEqual(1, prompts);
+}
+
 test "a call that the session file holds without how it was shown replays with its raw arguments" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
