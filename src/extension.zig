@@ -26,6 +26,7 @@ const Ended = @import("ui/Ended.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
+const assert = std.debug.assert;
 const c = lua.c;
 const State = lua.State;
 const library = @import("library.zig");
@@ -321,6 +322,8 @@ pub const Host = struct {
     const Wait = struct {
         /// Names the hook in a notice.
         hook: []const u8,
+        /// Set once the answer came. The hook that waits owns it.
+        answered: *Io.Event,
         done: bool = false,
         /// Hook result value (owned by `gpa`).
         reason: ?[]const u8 = null,
@@ -1497,6 +1500,7 @@ pub const Host = struct {
         const wait = self.waits.getPtr(id) orelse return;
         if (wait.done) return;
         wait.done = true;
+        defer wait.answered.set(self.io);
         if (reason) |text| {
             wait.reason = self.gpa.dupe(u8, text) catch {
                 wait.refused = "out of memory";
@@ -1507,22 +1511,12 @@ pub const Host = struct {
 
     const no_answer = "the dialog ended without an answer";
 
-    /// Blocks outside the VM until overlay `id` produces a hook answer (returned
-    /// in `arena`). Aborting ends the wait and closes the overlay.
-    fn awaitOverlay(self: *Host, arena: Allocator, id: u32) ?[]const u8 {
-        while (true) {
-            {
-                self.waits_lock.lockUncancelable(self.io);
-                defer self.waits_lock.unlock(self.io);
-                const wait = self.waits.getPtr(id).?;
-                if (wait.done) {
-                    const ended = self.waits.fetchRemove(id).?.value;
-                    const text = ended.reason orelse return ended.refused;
-                    defer self.gpa.free(text);
-                    return arena.dupe(u8, text) catch "out of memory";
-                }
-            }
-            if (self.abort) |abort| if (abort.isSet()) {
+    /// Waits outside the VM until the overlay `id` gives a hook its answer,
+    /// which `answered` tells, and returns the answer in `arena`. An abort
+    /// ends the wait and closes the overlay.
+    fn awaitOverlay(self: *Host, arena: Allocator, id: u32, answered: *Io.Event) ?[]const u8 {
+        if (self.abort) |abort| {
+            if (!self.answeredFirst(answered, abort)) {
                 if (self.overlayer) |overlayer| overlayer.close(overlayer.ctx, id);
                 self.forgetOverlay(id);
                 self.waits_lock.lockUncancelable(self.io);
@@ -1530,9 +1524,48 @@ pub const Host = struct {
                 const ended = self.waits.fetchRemove(id).?.value;
                 if (ended.reason) |text| self.gpa.free(text);
                 return "interrupted by the user";
-            };
-            Io.sleep(self.io, .fromMilliseconds(10), .awake) catch {};
+            }
+        } else {
+            answered.waitUncancelable(self.io);
         }
+        self.waits_lock.lockUncancelable(self.io);
+        defer self.waits_lock.unlock(self.io);
+        const ended = self.waits.fetchRemove(id).?.value;
+        assert(ended.done);
+        const text = ended.reason orelse return ended.refused;
+        defer self.gpa.free(text);
+        return arena.dupe(u8, text) catch "out of memory";
+    }
+
+    /// Waits until `answered` or `abort` is set. True when the answer came
+    /// first.
+    fn answeredFirst(self: *Host, answered: *Io.Event, abort: *const Abort) bool {
+        const Woke = union(enum) { answered: Io.Cancelable!void, aborted: bool };
+        var buffer: [2]Woke = undefined;
+        var select: Io.Select(Woke) = .init(self.io, &buffer);
+        defer select.cancelDiscard();
+        const started = start: {
+            select.concurrent(.answered, Io.Event.wait, .{ answered, self.io }) catch break :start false;
+            select.concurrent(.aborted, Abort.wait, .{ @constCast(abort), self.io, .none }) catch break :start false;
+            break :start true;
+        };
+        if (!started) {
+            // Without tasks, wait for the answer in steps, between which the abort shows.
+            while (!abort.isSet()) {
+                answered.waitTimeout(self.io, .{ .duration = .{
+                    .raw = .fromMilliseconds(10),
+                    .clock = .awake,
+                } }) catch |err| switch (err) {
+                    error.Timeout, error.Canceled => continue,
+                };
+                return true;
+            }
+            return answered.isSet();
+        }
+        const woke = select.await() catch return answered.isSet();
+        return switch (woke) {
+            .answered, .aborted => answered.isSet(),
+        };
     }
 
     /// A source of widgets that this host makes.
@@ -3546,6 +3579,8 @@ const HookRun = struct {
     reason: ?[]const u8 = null,
     /// The overlay whose answer the hook waits for.
     wait: ?u32 = null,
+    /// Set once that overlay gave its answer.
+    answered: Io.Event = .unset,
     /// The JSON of the parameters of each tool, as `before_request` got it.
     given: []const []const u8 = &.{},
 
@@ -3707,7 +3742,7 @@ const HookRun = struct {
             if (host.vm.stopped != null) break :kept error.Interrupted;
             host.waits_lock.lockUncancelable(host.io);
             defer host.waits_lock.unlock(host.io);
-            break :kept host.waits.put(host.gpa, id, .{ .hook = self.hook.name });
+            break :kept host.waits.put(host.gpa, id, .{ .hook = self.hook.name, .answered = &self.answered });
         };
         kept catch {
             if (host.overlayer) |overlayer| overlayer.close(overlayer.ctx, id);
@@ -3902,7 +3937,7 @@ fn beforeRequest(ctx: ?*anyopaque, arena: Allocator, prompt: *registry.Prompt) a
 fn checkCall(ctx: ?*anyopaque, arena: Allocator, call: registry.Call) anyerror!?[]const u8 {
     var run: HookRun = .{ .hook = @ptrCast(@alignCast(ctx.?)), .arena = arena, .call = call, .about = call.run };
     try run.run(HookRun.checkStart, HookRun.checkFinish);
-    if (run.wait) |id| return run.hook.host.awaitOverlay(arena, id);
+    if (run.wait) |id| return run.hook.host.awaitOverlay(arena, id, &run.answered);
     return run.reason;
 }
 
@@ -6975,6 +7010,37 @@ test "a dialog that a tool_call hook waits for blocks the call once unless it ga
     try testing.expectEqualStrings("the dialog of the hook init.lua:3 failed", t.host.notices.items[0].text);
 }
 
+test "an interrupt ends the wait of a tool_call hook for its dialog and closes it" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    var fake: FakeOverlayer = .{};
+    defer fake.deinit();
+    t.host.overlayer = fake.overlayer();
+    var abort: Abort = .{};
+    t.host.abort = &abort;
+    try t.loadClean(
+        \\jig.tool { name = "act", execute = function() return "acted" end }
+        \\jig.on("tool_call", function() return jig.ui.confirm("Act?", function() end) end)
+    );
+    const Check = struct {
+        fn run(host: *TestHost, out: *tools.Result) void {
+            out.* = host.call("act", "{}");
+        }
+    };
+    var answer: tools.Result = .{ .text = "unset", .is_error = false };
+    var waiting = try testing.io.concurrent(Check.run, .{ &t, &answer });
+    for (0..2000) |_| {
+        if (fake.opened.items.len == 1) break;
+        try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+    }
+    try testing.expectEqual(1, fake.opened.items.len);
+    abort.set(testing.io);
+    waiting.await(testing.io);
+    try testing.expectEqualStrings("interrupted by the user", answer.text);
+    try testing.expectEqualDeep(@as([]const u32, &.{1}), fake.closed.items);
+}
+
 test "a tool_call hook that returns a dialog that already ended blocks the call" {
     var t: TestHost = undefined;
     try t.init(.{});
@@ -7053,7 +7119,8 @@ test "an answer that cannot be kept blocks the call" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
-    try t.host.waits.put(t.host.gpa, 7, .{ .hook = "test" });
+    var answered: Io.Event = .unset;
+    try t.host.waits.put(t.host.gpa, 7, .{ .hook = "test", .answered = &answered });
     const gpa = t.host.gpa;
     var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
     const Finish = struct {
@@ -7072,7 +7139,7 @@ test "an answer that cannot be kept blocks the call" {
     t.host.gpa = failing.allocator();
     try t.host.runBody(&work, Finish, Finish.body, &finish);
     t.host.gpa = gpa;
-    try testing.expectEqualStrings("out of memory", t.host.awaitOverlay(t.dir.arena(), 7).?);
+    try testing.expectEqualStrings("out of memory", t.host.awaitOverlay(t.dir.arena(), 7, &answered).?);
 }
 
 test "wrapper failing after calling wrapped tool stops without re-running" {
