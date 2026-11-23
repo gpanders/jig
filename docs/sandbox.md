@@ -109,7 +109,11 @@ jig.sandbox = {
 ```
 
 - `"ask"` opens a confirmation dialog each time the command starts. Confirming runs the command with the base rules, or with `rules` for `{ "ask", rules }`. Declining, or running with no UI attached, denies the command. If the command exits before the user answers (for example, on timeout), the dialog closes.
-- A function receives `ctx` and `run = { args, cwd }` (where `args` are the arguments after the command name). It may return `nil` (use base rules), `"deny"`, `{ "deny", { reason? } }`, `"ask"`, `{ "ask", rules }`, or a rules table. It cannot return another function.
+- A function receives `ctx` and `run = { command, args, cwd, call }`. `args` holds the arguments after the command name. `call` holds the tool call ID when started from `bash`, or `nil` when unset.
+- The function yields on waiting calls (such as `jig.process.run`) without blocking the UI or other hooks.
+- The function may return `nil` (use base rules), `"deny"`, `{ "deny", { reason? } }`, `"ask"`, `{ "ask", rules }`, an overlay handle (from `jig.ui.open`, `confirm`, `select`, or `ask`), `{ overlay, rules }`, or a rules table. It cannot return another function.
+- When returning an overlay, a `nil` callback result allows the command with base rules (or `rules` for `{ overlay, rules }`). A string result, a cancel, or running with no UI attached denies the command.
+- If the command exits while the function or overlay waits, Jig stops the wait and closes the overlay.
 - If the function raises an error or returns an invalid value, Jig denies the command. Jig also reports the error as a notice and writes it to the command's standard error.
 
 ## Protecting Jig itself

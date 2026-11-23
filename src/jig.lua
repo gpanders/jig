@@ -180,8 +180,19 @@ function jig.notify(text, level) end
 ---@field network? "open"|"none" Default: "open".
 ---@field env? { allow?: string[] } Additional environment variables passed to commands (supports `*`, `?`, and `**`), beyond PATH, HOME, TMPDIR, LANG, the seven POSIX LC_* variables, and JIG_SESSION_ID, JIG_MODEL, and JIG_THINKING.
 
+---@class jig.SandboxRun Details passed to a per-command sandbox callback.
+---@field command string Command name.
+---@field args string[] Arguments after the command name.
+---@field cwd string Command's working directory.
+---@field call? integer Tool call ID when started from `bash`, or nil when unset.
+
+---@alias jig.SandboxCallbackDecision
+---| jig.SandboxDecision
+---| jig.Overlay # Pauses until the overlay closes. Runs with base rules if allowed. Canceling or running without a UI denies the command.
+---| { [1]: jig.Overlay, [2]?: jig.SandboxRules } # Pauses until the overlay closes. Runs with these rules merged with the base policy if allowed. Canceling or running without a UI denies the command.
+
 ---@class jig.Sandbox: jig.SandboxRules
----@field commands? table<string, jig.SandboxDecision|fun(ctx: jig.Context, run: { args: string[], cwd: string }): jig.SandboxDecision?> Per-command rules by command name. A function decides each time the command starts and returns a decision or nil for base rules.
+---@field commands? table<string, jig.SandboxDecision|fun(ctx: jig.Context, run: jig.SandboxRun): jig.SandboxCallbackDecision?> Per-command rules by command name. A function decides each time the command starts, may yield on waiting calls, and returns a decision, an overlay handle, `{ overlay, rules }`, or nil for base rules.
 
 ---@alias jig.SandboxDecision
 ---| jig.SandboxRules # Rules merged with the base policy. On equal prefix length, command rules override base rules.
@@ -389,12 +400,12 @@ function jig.ui.editor(ctx) end
 ---@field place? "center"|"top"|"bottom" The default is "center".
 ---@field width? integer|string Cells, or a part of the screen such as "60%", the default.
 ---@field height? integer|string Cells or a part of the screen. The default fits the widgets.
----@field on? fun(ctx: jig.Context, event: jig.Event): string? Handles overlay events. Its return value on close becomes the answer to a hook awaiting the overlay.
+---@field on? fun(ctx: jig.Context, event: jig.Event): string? Handles overlay events. Its return value on close becomes the answer to a `tool_call` hook or `jig.sandbox.commands` callback awaiting the overlay.
 
 ---Opens an overlay above others with focus. Typing and navigation happen in
 ---the UI. `on` receives submit and cancel events. Without an attached UI, the
----overlay cancels immediately. A `tool_call` hook may return the handle to
----wait for user input.
+---overlay cancels immediately. A `tool_call` hook or `jig.sandbox.commands`
+---callback may return the handle to wait for user input.
 ---@param tree jig.Widget|jig.Segment
 ---@param opts? jig.OverlayOptions
 ---@return jig.Overlay

@@ -844,9 +844,18 @@ pub const Host = struct {
             },
             else => {},
         }
+        if (entry) {
+            lua.raise(
+                state,
+                "{s} must be a table of rules, \"deny\", {{ \"deny\", {{ reason = ... }} }}, " ++
+                    "\"ask\", {{ \"ask\", rules }} or a function",
+                .{who},
+            );
+        }
         lua.raise(
             state,
-            "{s} must be a table of rules, \"deny\", {{ \"deny\", {{ reason = ... }} }}, \"ask\", {{ \"ask\", rules }} or a function",
+            "{s} must be nil, a table of rules, \"deny\", {{ \"deny\", {{ reason = ... }} }}, " ++
+                "\"ask\", {{ \"ask\", rules }}, an overlay, or {{ overlay, rules }}",
             .{who},
         );
     }
@@ -1503,15 +1512,61 @@ pub const Host = struct {
 
     const no_answer = "the dialog ended without an answer";
 
+    /// Registers a wait on open overlay `id` for `hook_name`. Returns null on
+    /// success, or a refusal reason on failure. Must run on the VM actor.
+    fn registerWait(
+        self: *Host,
+        state: State,
+        id: u32,
+        hook_name: []const u8,
+        answered: *Io.Event,
+    ) ?[]const u8 {
+        _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.open_overlays);
+        const open = c.lua_rawgeti(state, -1, id) == c.LUA_TTABLE;
+        c.lua_settop(state, -3);
+        if (!open) return no_answer;
+        const kept: error{ Interrupted, Taken, OutOfMemory }!void = kept: {
+            if (self.vm.stopped != null) break :kept error.Interrupted;
+            if (self.lua_actor.running.?.stopped != null) break :kept error.Interrupted;
+            self.waits_lock.lockUncancelable(self.io);
+            defer self.waits_lock.unlock(self.io);
+            const entry = self.waits.getOrPut(self.gpa, id) catch |err| break :kept err;
+            if (entry.found_existing) break :kept error.Taken;
+            entry.value_ptr.* = .{ .hook = hook_name, .answered = answered };
+            break :kept {};
+        };
+        kept catch |err| switch (err) {
+            error.Taken => return "another hook waits for this dialog",
+            error.Interrupted, error.OutOfMemory => {
+                self.closeOverlayOnActor(state, id);
+                return if (err == error.Interrupted) "interrupted by the user" else "out of memory";
+            },
+        };
+        return null;
+    }
+
+    fn closeOverlayOnActor(self: *Host, state: State, id: u32) void {
+        if (self.awaitedBy(id) != null) return;
+        if (self.overlayer) |overlayer| overlayer.close(overlayer.ctx, id);
+        self.finishOverlay(state, id, null, false);
+    }
+
     /// Waits outside the VM for overlay `id` to resolve and returns its block
-    /// reason in `arena` (or null if allowed). Closes the overlay on abort.
-    fn awaitOverlay(self: *Host, arena: Allocator, id: u32, answered: *Io.Event) ?[]const u8 {
-        if (self.abort) |abort| {
+    /// reason in `arena` (or null if allowed). Closes the overlay on `stop` or cancel.
+    fn awaitOverlay(
+        self: *Host,
+        arena: Allocator,
+        id: u32,
+        answered: *Io.Event,
+        stop: ?*const Abort,
+    ) ?[]const u8 {
+        var canceled = false;
+        if (stop) |flag| {
             var listener: Abort.Listener = .{ .event = answered };
-            abort.listen(self.io, &listener);
-            defer abort.unlisten(self.io, &listener);
+            flag.listen(self.io, &listener);
+            defer flag.unlisten(self.io, &listener);
             answered.wait(self.io) catch |err| switch (err) {
-                error.Canceled => self.io.recancel(),
+                error.Canceled => canceled = true,
             };
         } else {
             answered.waitUncancelable(self.io);
@@ -1523,9 +1578,12 @@ pub const Host = struct {
             if (!wait.done) break :blk null;
             break :blk self.waits.fetchRemove(id).?.value;
         } orelse {
+            // Drop before recanceling so `forgetOverlay` runs on the actor.
             self.dropWait(id);
+            if (canceled) self.io.recancel();
             return "interrupted by the user";
         };
+        if (canceled) self.io.recancel();
         const text = ended.reason orelse return ended.refused;
         defer self.gpa.free(text);
         return arena.dupe(u8, text) catch "out of memory";
@@ -1596,17 +1654,43 @@ pub const Host = struct {
         const self: *Host = @ptrCast(@alignCast(ctx));
         if (abandoned.isSet()) return null;
         var run: SandboxRun = .{ .host = self, .arena = arena, .function = function, .check = check };
+        defer {
+            if (run.wait) |id| self.dropWait(id);
+            if (run.pending_overlay) |id| if (self.awaitedBy(id) == null) {
+                if (self.overlayer) |overlayer| overlayer.close(overlayer.ctx, id);
+                self.forgetOverlay(id);
+            };
+        }
         var work: Job = undefined;
-        work.init(self, .rule, abandoned);
+        work.init(self, .hook, abandoned);
         defer work.deinit();
-        self.runBody(&work, SandboxRun, SandboxRun.body, &run) catch {
-            // A run that no one waits for gets no decision.
-            if (work.request.stopped == .interrupted) return null;
-            const message = work.message();
+        self.runWith(&work, SandboxRun, &run) catch {
+            if (work.request.stopped == .interrupted or abandoned.isSet()) return null;
+            const message = try commandError(arena, check.command, work.message());
             self.tell(.err, message);
-            return .{ .deny = try arena.dupe(u8, message) };
+            return .{ .deny = message };
         };
+        if (abandoned.isSet()) return null;
+        if (work.request.stopped) |stop| {
+            if (stop == .interrupted) return null;
+            const message = try commandError(arena, check.command, "timed out");
+            self.tell(.err, message);
+            return .{ .deny = message };
+        }
+        if (run.wait) |id| {
+            run.wait = null;
+            const reason = self.awaitOverlay(arena, id, &run.answered, abandoned);
+            if (abandoned.isSet()) return null;
+            if (reason) |text| return .{ .deny = text };
+            return .{ .rules = run.overlay_rules };
+        }
         return run.decision;
+    }
+
+    fn commandError(arena: Allocator, command: []const u8, detail: []const u8) Allocator.Error![]const u8 {
+        const prefix = try arena.print("jig.sandbox.commands.{s}", .{command});
+        if (std.mem.startsWith(u8, detail, prefix)) return arena.dupe(u8, detail);
+        return arena.print("{s}: {s}", .{ prefix, detail });
     }
 
     pub fn of(state: State) *Host {
@@ -2290,36 +2374,88 @@ fn pushContent(state: State, text: tools.content.Content) void {
     }
 }
 
-/// Runs an entry of `jig.sandbox.commands` that is a function, with the run
-/// as `{ args, cwd }`.
+/// Runs a `jig.sandbox.commands` function on `LuaActor` with `{ command, args, cwd, call? }`.
 const SandboxRun = struct {
-    host: *const Host,
+    host: *Host,
     arena: Allocator,
     function: u32,
     check: shims.Check,
     decision: sandbox.Decision = undefined,
+    wait: ?u32 = null,
+    /// Overlay ID being validated alongside rules; closed if `readRules` raises.
+    pending_overlay: ?u32 = null,
+    answered: Io.Event = .unset,
+    overlay_rules: sandbox.Spec = .{},
 
-    fn body(vm: *lua.Vm, self: *SandboxRun) void {
-        const state = vm.state;
-        const who = self.arena.print("jig.sandbox.commands.{s}", .{self.check.command}) catch outOfMemory(state);
+    fn start(ctx: *anyopaque, state: State) ?u16 {
+        const self: *SandboxRun = @ptrCast(@alignCast(ctx));
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
         pushBase(state, self.host, .{}, 0);
-        c.lua_createtable(state, 0, 2);
+        c.lua_createtable(state, 0, 4);
+        setString(state, "command", self.check.command);
         c.lua_createtable(state, @intCast(self.check.args.len), 0);
         for (self.check.args, 1..) |arg, index| {
             lua.pushString(state, arg);
             c.lua_rawseti(state, -2, @intCast(index));
         }
         c.lua_setfield(state, -2, "args");
-        lua.pushString(state, self.check.cwd);
-        c.lua_setfield(state, -2, "cwd");
-        if (c.lua_pcallk(state, 2, 1, 0, 0, null) != c.LUA_OK) {
-            lua.raise(state, "{s}: {s}", .{ who, lua.string(state, -1) orelse "an error that is no text" });
+        setString(state, "cwd", self.check.cwd);
+        if (self.check.call > 0) if (std.math.cast(c.lua_Integer, self.check.call)) |call_id| {
+            c.lua_pushinteger(state, call_id);
+            c.lua_setfield(state, -2, "call");
+        };
+        return 2;
+    }
+
+    fn finish(ctx: *anyopaque, state: State, results: c_int) void {
+        const self: *SandboxRun = @ptrCast(@alignCast(ctx));
+        keepFirst(state, results);
+        const top = c.lua_gettop(state);
+        const who = self.arena.print("jig.sandbox.commands.{s}()", .{self.check.command}) catch outOfMemory(state);
+        if (overlayId(state, top)) |id| {
+            self.awaitOverlayHandle(state, id, .{});
+            return;
         }
-        const returned = self.arena.print("{s}()", .{who}) catch outOfMemory(state);
-        self.decision = Host.readDecision(state, self.arena, c.lua_gettop(state), self.check.command, returned, false);
+        if (c.lua_type(state, top) == c.LUA_TTABLE) {
+            _ = c.lua_rawgeti(state, top, 1);
+            const first_overlay = overlayId(state, -1);
+            c.lua_settop(state, -2);
+            if (first_overlay) |id| {
+                self.pending_overlay = id;
+                const second = c.lua_rawgeti(state, top, 2);
+                defer c.lua_settop(state, -2);
+                const rules: sandbox.Spec = switch (second) {
+                    c.LUA_TNIL => .{},
+                    c.LUA_TTABLE => Host.readRules(state, self.arena, c.lua_gettop(state), who),
+                    else => lua.raise(state, "{s}: an overlay takes a table of rules after it", .{who}),
+                };
+                self.pending_overlay = null;
+                self.awaitOverlayHandle(state, id, rules);
+                return;
+            }
+        }
+        self.decision = Host.readDecision(state, self.arena, top, self.check.command, who, false);
+    }
+
+    fn awaitOverlayHandle(self: *SandboxRun, state: State, id: u32, rules: sandbox.Spec) void {
+        if (self.host.registerWait(state, id, "sandbox.commands", &self.answered)) |reason| {
+            self.decision = .{ .deny = reason };
+        } else {
+            self.wait = id;
+            self.overlay_rules = rules;
+        }
     }
 };
+
+fn overlayId(state: State, index: c_int) ?u32 {
+    if (c.lua_type(state, index) != c.LUA_TTABLE) return null;
+    if (c.lua_getmetatable(state, index) == 0) return null;
+    _ = c.luaL_getmetatable(state, overlay_meta);
+    const matches = c.lua_rawequal(state, -1, -2) != 0;
+    c.lua_settop(state, -3);
+    if (!matches) return null;
+    return handleId(state, index);
+}
 
 const CallShow = struct {
     host: *const Host,
@@ -3694,47 +3830,13 @@ const HookRun = struct {
         keepFirst(state, results);
         if (c.lua_type(state, -1) == c.LUA_TSTRING) {
             self.reason = self.dupe(state, lua.string(state, -1).?);
-        } else if (c.lua_type(state, -1) == c.LUA_TTABLE and c.lua_getmetatable(state, -1) != 0) {
-            _ = c.luaL_getmetatable(state, overlay_meta);
-            const overlay = c.lua_rawequal(state, -1, -2) != 0;
-            c.lua_settop(state, -3);
-            if (overlay) self.awaitAnswer(state, handleId(state, -1));
+        } else if (overlayId(state, -1)) |id| {
+            if (self.hook.host.registerWait(state, id, self.hook.name, &self.answered)) |reason| {
+                self.reason = reason;
+            } else {
+                self.wait = id;
+            }
         }
-    }
-
-    fn awaitAnswer(self: *HookRun, state: State, id: u32) void {
-        const host = self.hook.host;
-        _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, host.open_overlays);
-        const open = c.lua_rawgeti(state, -1, id) == c.LUA_TTABLE;
-        c.lua_settop(state, -3);
-        if (!open) {
-            self.reason = Host.no_answer;
-            return;
-        }
-        const kept: error{ Interrupted, Taken, OutOfMemory }!void = kept: {
-            // Skip registering a wait if the hook is already stopping.
-            if (host.vm.stopped != null) break :kept error.Interrupted;
-            if (host.lua_actor.running.?.stopped != null) break :kept error.Interrupted;
-            host.waits_lock.lockUncancelable(host.io);
-            defer host.waits_lock.unlock(host.io);
-            const entry = host.waits.getOrPut(host.gpa, id) catch |err| break :kept err;
-            if (entry.found_existing) break :kept error.Taken;
-            entry.value_ptr.* = .{ .hook = self.hook.name, .answered = &self.answered };
-            break :kept {};
-        };
-        kept catch |err| switch (err) {
-            error.Taken => {
-                self.reason = "another hook waits for this dialog";
-                return;
-            },
-            error.Interrupted, error.OutOfMemory => {
-                if (host.overlayer) |overlayer| overlayer.close(overlayer.ctx, id);
-                host.finishOverlay(state, id, null, false);
-                self.reason = "out of memory";
-                return;
-            },
-        };
-        self.wait = id;
     }
 
     fn changeStart(self: *HookRun, state: State) u16 {
@@ -3941,7 +4043,7 @@ fn checkCall(
         .about = call.run,
     };
     try run.run(HookRun.checkStart, HookRun.checkFinish);
-    if (run.wait) |id| return run.hook.host.awaitOverlay(arena, id, &run.answered);
+    if (run.wait) |id| return run.hook.host.awaitOverlay(arena, id, &run.answered, run.hook.host.abort);
     return run.reason;
 }
 
@@ -6671,6 +6773,7 @@ test "jig.actions lists active actions and runs them via trigger" {
 
 /// Records the overlays that a host opens, changes and closes.
 const FakeOverlayer = struct {
+    lock: Io.Mutex = .init,
     arena: std.heap.ArenaAllocator = .init(testing.allocator),
     next: u32 = 1,
     opened: std.ArrayList(overlays.Overlay) = .empty,
@@ -6683,6 +6786,8 @@ const FakeOverlayer = struct {
 
     fn open(ctx: *anyopaque, overlay: overlays.Overlay, _: overlays.Handler) Allocator.Error!u32 {
         const self: *FakeOverlayer = @ptrCast(@alignCast(ctx));
+        self.lock.lockUncancelable(testing.io);
+        defer self.lock.unlock(testing.io);
         var copy = try overlay.dupe(self.arena.allocator());
         copy.id = self.next;
         self.next += 1;
@@ -6692,6 +6797,8 @@ const FakeOverlayer = struct {
 
     fn update(ctx: *anyopaque, id: u32, overlay: overlays.Overlay) Allocator.Error!void {
         const self: *FakeOverlayer = @ptrCast(@alignCast(ctx));
+        self.lock.lockUncancelable(testing.io);
+        defer self.lock.unlock(testing.io);
         var copy = try overlay.dupe(self.arena.allocator());
         copy.id = id;
         try self.updated.append(self.arena.allocator(), copy);
@@ -6699,6 +6806,8 @@ const FakeOverlayer = struct {
 
     fn close(ctx: *anyopaque, id: u32) void {
         const self: *FakeOverlayer = @ptrCast(@alignCast(ctx));
+        self.lock.lockUncancelable(testing.io);
+        defer self.lock.unlock(testing.io);
         self.closed.append(self.arena.allocator(), id) catch {};
     }
 
@@ -6708,7 +6817,21 @@ const FakeOverlayer = struct {
     }
 
     fn last(self: *FakeOverlayer) overlays.Overlay {
+        self.lock.lockUncancelable(testing.io);
+        defer self.lock.unlock(testing.io);
         return self.opened.items[self.opened.items.len - 1];
+    }
+
+    fn openedCount(self: *FakeOverlayer) usize {
+        self.lock.lockUncancelable(testing.io);
+        defer self.lock.unlock(testing.io);
+        return self.opened.items.len;
+    }
+
+    fn closedContains(self: *FakeOverlayer, id: u32) bool {
+        self.lock.lockUncancelable(testing.io);
+        defer self.lock.unlock(testing.io);
+        return std.mem.findScalar(u32, self.closed.items, id) != null;
     }
 };
 
@@ -7206,7 +7329,7 @@ test "an answer that cannot be kept blocks the call" {
     t.host.gpa = failing.allocator();
     try t.host.runBody(&work, Finish, Finish.body, &finish);
     t.host.gpa = gpa;
-    try testing.expectEqualStrings("out of memory", t.host.awaitOverlay(t.dir.arena(), 7, &answered).?);
+    try testing.expectEqualStrings("out of memory", t.host.awaitOverlay(t.dir.arena(), 7, &answered, null).?);
 }
 
 test "a canceled wait for a dialog's answer stays canceled" {
@@ -7218,7 +7341,7 @@ test "a canceled wait for a dialog's answer stays canceled" {
     try t.host.waits.put(t.host.gpa, 7, .{ .hook = "test", .answered = &answered });
     const Waiter = struct {
         fn run(host: *Host, answer: *Io.Event) error{Canceled}!void {
-            _ = host.awaitOverlay(testing.allocator, 7, answer);
+            _ = host.awaitOverlay(testing.allocator, 7, answer, host.abort);
             try testing.io.sleep(.fromSeconds(10), .awake);
         }
     };
@@ -7243,7 +7366,7 @@ test "without memory for an overlay event, the delivery fails and the waiting ho
     try testing.expectError(error.OutOfMemory, delivered);
     try testing.expect(!ended.isSet());
     try testing.expect(answered.isSet());
-    try testing.expectEqualStrings("out of memory", t.host.awaitOverlay(t.dir.arena(), 7, &answered).?);
+    try testing.expectEqualStrings("out of memory", t.host.awaitOverlay(t.dir.arena(), 7, &answered, null).?);
 }
 
 test "wrapper failing after calling wrapped tool stops without re-running" {
@@ -7412,4 +7535,255 @@ test "Lua tool and hook participate in an agent run" {
     try testing.expectEqualStrings("adding", log.events.items[6].notice.text);
     try testing.expectEqual(protocol.core.Notice.Kind.info, log.events.items[6].notice.kind);
     try testing.expect(!log.events.items[7].tool_result.is_error);
+}
+
+test "sandbox command function receives command and call, yields on wait, and stops on abandon" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const arena = t.dir.arena();
+    const ready = try Io.Dir.path.join(arena, &.{ t.dir.root, "ready" });
+    const go = try Io.Dir.path.join(arena, &.{ t.dir.root, "go" });
+    const sleep_ready = try Io.Dir.path.join(arena, &.{ t.dir.root, "sleep_ready" });
+
+    try t.loadClean(try arena.print(
+        \\jig.ui.footer = function() return {{ {{ "alive" }} }} end
+        \\jig.sandbox = {{
+        \\  commands = {{
+        \\    jj = function(_, run)
+        \\      assert(run.command == "jj", "missing command")
+        \\      if run.args[1] == "meta" then
+        \\        return {{ "deny", {{ reason = run.command .. ":" .. tostring(run.call) }} }}
+        \\      end
+        \\      if run.args[1] == "wait" then
+        \\        local cmd = 'printf x > "$1"; i=0; '
+        \\          .. 'while [ ! -f "$2" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i+1)); done; printf ok'
+        \\        local res, err = jig.process.run(
+        \\          {{ "/bin/sh", "-c", cmd, "_", {f}, {f} }},
+        \\          {{ timeout = 5 }}
+        \\        )
+        \\        if not res then return {{ "deny", {{ reason = "run failed: " .. tostring(err) }} }} end
+        \\        return {{ "deny", {{ reason = res.stdout .. ":" .. tostring(run.call) }} }}
+        \\      end
+        \\      if run.args[1] == "sleep" then
+        \\        local _, err = jig.process.run(
+        \\          {{ "/bin/sh", "-c", 'printf x > "$1"; exec /bin/sleep 30', "_", {f} }},
+        \\          {{ timeout = 30 }}
+        \\        )
+        \\        return {{ "deny", {{ reason = tostring(err) }} }}
+        \\      end
+        \\      return nil
+        \\    end,
+        \\  }},
+        \\}}
+    , .{ std.json.fmt(ready, .{}), std.json.fmt(go, .{}), std.json.fmt(sleep_ready, .{}) }));
+
+    const function = (try t.host.readSettings(arena, .{})).sandbox.?.commands[0].decision.function;
+    const judge = t.host.judge();
+    var live: shims.Abandoned = .{};
+
+    const with_call = (try judge.decide(
+        judge.ctx,
+        arena,
+        function,
+        .{ .command = "jj", .args = &.{"meta"}, .cwd = "/w", .call = 42 },
+        &live,
+    )).?;
+    try testing.expectEqualStrings("jj:42", with_call.deny);
+    for ([_]u64{ 0, std.math.maxInt(u64) }) |call_id| {
+        const without_call = (try judge.decide(
+            judge.ctx,
+            arena,
+            function,
+            .{ .command = "jj", .args = &.{"meta"}, .cwd = "/w", .call = call_id },
+            &live,
+        )).?;
+        try testing.expectEqualStrings("jj:nil", without_call.deny);
+    }
+
+    const waitFile = struct {
+        fn wait(path: []const u8) !void {
+            for (0..300) |_| {
+                if (Io.Dir.cwd().access(testing.io, path, .{})) |_| return else |_| {}
+                try testing.io.sleep(.fromMilliseconds(10), .awake);
+            }
+            return error.TestUnexpectedResult;
+        }
+    }.wait;
+
+    var wait_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer wait_arena.deinit();
+    var waiting = try testing.io.concurrent(Host.judgeRun, .{
+        judge.ctx,
+        wait_arena.allocator(),
+        function,
+        shims.Check{ .command = "jj", .args = &.{"wait"}, .cwd = "/w", .call = 7 },
+        &live,
+    });
+    try waitFile(ready);
+    try testing.expect(t.host.footer(arena, .{ .model = "m", .cwd = t.dir.root }) != null);
+    try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = go, .data = "go" });
+    try testing.expectEqualStrings("ok:7", (try waiting.await(testing.io)).?.deny);
+
+    var sleep_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer sleep_arena.deinit();
+    var abandoned: shims.Abandoned = .{};
+    var sleeping = try testing.io.concurrent(Host.judgeRun, .{
+        judge.ctx,
+        sleep_arena.allocator(),
+        function,
+        shims.Check{ .command = "jj", .args = &.{"sleep"}, .cwd = "/w", .call = 9 },
+        &abandoned,
+    });
+    try waitFile(sleep_ready);
+    abandoned.set(testing.io);
+    try testing.expectEqual(@as(?sandbox.Decision, null), try sleeping.await(testing.io));
+}
+
+test "sandbox command function can return an overlay with or without rules and closes it on abandon" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    var fake: FakeOverlayer = .{};
+    defer fake.deinit();
+    t.host.overlayer = fake.overlayer();
+    const arena = t.dir.arena();
+
+    try t.loadClean(
+        \\jig.sandbox = {
+        \\  commands = {
+        \\    jj = function(_, run)
+        \\      local mode = run.args[1]
+        \\      if mode == "bad_rules" then
+        \\        return { jig.ui.confirm("Bad?"), "not-a-table" }
+        \\      end
+        \\      if mode == "bad_field" then
+        \\        return { jig.ui.confirm("Bad?"), { unknown_key = true } }
+        \\      end
+        \\      local overlay = jig.ui.select({
+        \\        { label = "Allow", value = "allow" },
+        \\        { label = "Deny", value = "deny" },
+        \\      }, { title = "Check " .. run.command }, function(_, choice)
+        \\        if choice ~= "allow" then return "denied by user" end
+        \\      end)
+        \\      if mode == "with_rules" then
+        \\        return { overlay, { write = { allow = { "/w/.jj" } } } }
+        \\      end
+        \\      return overlay
+        \\    end,
+        \\  },
+        \\}
+    );
+
+    const function = (try t.host.readSettings(arena, .{})).sandbox.?.commands[0].decision.function;
+    const judge = t.host.judge();
+
+    const RunOverlay = struct {
+        fn waitForWait(host: *Host, id: u32) !void {
+            for (0..500) |_| {
+                host.waits_lock.lockUncancelable(testing.io);
+                const waiting = host.waits.contains(id);
+                host.waits_lock.unlock(testing.io);
+                if (waiting) return;
+                try testing.io.sleep(.fromMilliseconds(2), .awake);
+            }
+            return error.TestUnexpectedResult;
+        }
+
+        fn waitOpen(f: *FakeOverlayer, before: usize) !u32 {
+            for (0..500) |_| {
+                if (f.openedCount() > before) return f.last().id;
+                try testing.io.sleep(.fromMilliseconds(2), .awake);
+            }
+            return error.TestUnexpectedResult;
+        }
+
+        fn ask(
+            host_test: *TestHost,
+            f: *FakeOverlayer,
+            j: shims.Judge,
+            fn_id: u32,
+            mode: []const u8,
+            event_kind: @FieldType(overlays.Event, "kind"),
+            index: u32,
+        ) !sandbox.Decision {
+            var live: shims.Abandoned = .{};
+            var call_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer call_arena.deinit();
+            const before = f.openedCount();
+            var task = try testing.io.concurrent(Host.judgeRun, .{
+                j.ctx,
+                call_arena.allocator(),
+                fn_id,
+                shims.Check{ .command = "jj", .args = &.{mode}, .cwd = "/w" },
+                &live,
+            });
+            const id = waitOpen(f, before) catch |err| {
+                _ = try task.await(testing.io);
+                return err;
+            };
+            deliver(host_test, .{ .id = id, .kind = event_kind, .widget = 1, .index = index });
+            const decision = (try task.await(testing.io)).?;
+            return switch (decision) {
+                .rules => |rules| .{ .rules = .{ .write = .{ .allow = blk: {
+                    const out = try host_test.dir.arena().alloc([]const u8, rules.write.allow.len);
+                    for (rules.write.allow, out) |item, *dst| dst.* = try host_test.dir.arena().dupe(u8, item);
+                    break :blk out;
+                } } } },
+                .deny => |reason| .{ .deny = try host_test.dir.arena().dupe(u8, reason) },
+                else => decision,
+            };
+        }
+    };
+
+    const plain_ok = try RunOverlay.ask(&t, &fake, judge, function, "plain", .submit, 0);
+    try testing.expectEqual(@as(usize, 0), plain_ok.rules.write.allow.len);
+    const rules_ok = try RunOverlay.ask(&t, &fake, judge, function, "with_rules", .submit, 0);
+    try testing.expectEqualStrings("/w/.jj", rules_ok.rules.write.allow[0]);
+    const rules_deny = try RunOverlay.ask(&t, &fake, judge, function, "with_rules", .submit, 1);
+    try testing.expectEqualStrings("denied by user", rules_deny.deny);
+    const canceled = try RunOverlay.ask(&t, &fake, judge, function, "plain", .cancel, 0);
+    try testing.expectEqualStrings("denied by user", canceled.deny);
+
+    {
+        var abandoned: shims.Abandoned = .{};
+        var call_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer call_arena.deinit();
+        const before = fake.openedCount();
+        var task = try testing.io.concurrent(Host.judgeRun, .{
+            judge.ctx,
+            call_arena.allocator(),
+            function,
+            shims.Check{ .command = "jj", .args = &.{"plain"}, .cwd = "/w" },
+            &abandoned,
+        });
+        const id = RunOverlay.waitOpen(&fake, before) catch |err| {
+            abandoned.set(testing.io);
+            _ = try task.await(testing.io);
+            return err;
+        };
+        try RunOverlay.waitForWait(t.host, id);
+        abandoned.set(testing.io);
+        try testing.expectEqual(@as(?sandbox.Decision, null), try task.await(testing.io));
+        try testing.expect(fake.closedContains(id));
+        try testing.expectEqual(@as(usize, 0), t.host.waits.count());
+    }
+
+    for ([_][]const u8{ "bad_rules", "bad_field" }) |mode| {
+        var live: shims.Abandoned = .{};
+        const notices_before = t.host.notices.items.len;
+        const opened_before = fake.openedCount();
+        const decision = (try judge.decide(
+            judge.ctx,
+            arena,
+            function,
+            .{ .command = "jj", .args = &.{mode}, .cwd = "/w" },
+            &live,
+        )).?;
+        try testing.expectStringStartsWith(decision.deny, "jig.sandbox.commands.jj");
+        try testing.expectEqual(notices_before + 1, t.host.notices.items.len);
+        try testing.expectEqual(opened_before + 1, fake.openedCount());
+        try testing.expect(fake.closedContains(fake.last().id));
+        try testing.expectEqual(@as(usize, 0), t.host.waits.count());
+    }
 }
