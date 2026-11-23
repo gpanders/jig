@@ -13,8 +13,8 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Tool = tools.Tool;
 
-/// How long a cancel waits for the server to take it.
 const cancel_wait: Io.Duration = .fromSeconds(2);
+const max_tool_pages: u32 = 100;
 
 /// Encodes as `{}`, which an empty tuple does not.
 const Empty = struct {};
@@ -138,7 +138,8 @@ const Connection = struct {
     client: std.http.Client,
     /// Guarded by `Servers.lock`.
     state: enum { connecting, ready, failed } = .connecting,
-    /// Set while it connects, read after.
+    /// Guarded by `session_lock`; allocated on `owner.gpa`.
+    session_lock: Io.Mutex = .init,
     session: ?[]const u8 = null,
     version: []const u8 = protocol_version,
     tools: []Tool = &.{},
@@ -171,39 +172,59 @@ const Connection = struct {
                 return;
             },
         };
-        self.uri = std.Uri.parse(try arena.dupe(u8, url)) catch {
+        const valid_url = config.httpUrl(url) catch {
+            self.problem = "its url is not valid";
+            return;
+        };
+        self.uri = std.Uri.parse(try arena.dupe(u8, valid_url)) catch {
             self.problem = "its url is not valid";
             return;
         };
         const headers = try arena.alloc(std.http.Header, server.headers.len);
         for (headers, server.headers) |*header, given| {
+            if (!config.isToken(given.name)) {
+                self.problem = "a header name is not valid";
+                return;
+            }
             const value = config.expand(arena, given.value, env, &missing) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.NotSet => {
-                    self.problem = try arena.print("its header {s} needs ${{{s}}}, which is not set", .{ given.name, missing });
+                    self.problem = try arena.print(
+                        "its header {s} needs ${{{s}}}, which is not set",
+                        .{ given.name, missing },
+                    );
                     return;
                 },
             };
+            if (!config.isValue(value)) {
+                self.problem = try arena.print("the value of its header {s} is not valid", .{given.name});
+                return;
+            }
             header.* = .{ .name = try arena.dupe(u8, given.name), .value = try arena.dupe(u8, value) };
         }
         self.headers = headers;
     }
 
     fn deinit(self: *Connection) void {
+        if (self.session) |session| self.owner.gpa.free(session);
         self.client.deinit();
         self.arena_state.deinit();
         self.* = undefined;
     }
 
     fn fail(self: *Connection, why: []const u8) void {
-        {
-            self.owner.lock.lockUncancelable(self.owner.io);
-            defer self.owner.lock.unlock(self.owner.io);
-            self.state = .failed;
+        if (self.owner.notify) |notify| {
+            var buffer: [512]u8 = undefined;
+            const text = std.mem.print(
+                &buffer,
+                "the MCP server {s} cannot be used: {s}",
+                .{ self.name, why },
+            ) catch "an MCP server cannot be used";
+            notify.send(notify.ctx, .err, text);
         }
-        const notify = self.owner.notify orelse return;
-        var buffer: [512]u8 = undefined;
-        notify.send(notify.ctx, .err, std.mem.print(&buffer, "the MCP server {s} cannot be used: {s}", .{ self.name, why }) catch "an MCP server cannot be used");
+        self.owner.lock.lockUncancelable(self.owner.io);
+        defer self.owner.lock.unlock(self.owner.io);
+        self.state = .failed;
     }
 
     fn connect(self: *Connection) void {
@@ -237,7 +258,8 @@ const Connection = struct {
         var found: std.ArrayList(Tool) = .empty;
         var remotes: std.ArrayList(Remote) = .empty;
         var cursor: ?[]const u8 = null;
-        while (true) {
+        var pages: u32 = 0;
+        while (pages < max_tool_pages) : (pages += 1) {
             const page = if (cursor) |next|
                 try self.rpc(scratch, "tools/list", .{ .cursor = next }, null, diagnostics)
             else
@@ -250,7 +272,8 @@ const Connection = struct {
                 try remotes.append(arena, tool.remote);
             }
             const next = page.object.get("nextCursor") orelse break;
-            if (next != .string) break;
+            if (next != .string or next.string.len == 0) break;
+            if (cursor) |prev| if (std.mem.eql(u8, prev, next.string)) break;
             cursor = try scratch.dupe(u8, next.string);
         }
         self.tools = found.items;
@@ -269,7 +292,10 @@ const Connection = struct {
                 if (std.mem.eql(u8, kept, name.string)) break;
             } else return null;
         }
-        const description = if (item.object.get("description")) |text| if (text == .string) text.string else "" else "";
+        const description = if (item.object.get("description")) |text|
+            if (text == .string) text.string else ""
+        else
+            "";
         const schema: std.json.Value = item.object.get("inputSchema") orelse .{ .object = .empty };
         return .{
             .tool = .{
@@ -282,11 +308,20 @@ const Connection = struct {
         };
     }
 
-    /// Sends a request and gives the `result` of its response, which `arena`
-    /// owns. With `abort`, a set abort ends the wait with `error.Aborted`.
-    fn rpc(self: *Connection, arena: Allocator, method: []const u8, params: anytype, abort: ?*Abort, diagnostics: *Diagnostics) !std.json.Value {
+    fn rpc(
+        self: *Connection,
+        arena: Allocator,
+        method: []const u8,
+        params: anytype,
+        abort: ?*Abort,
+        diagnostics: *Diagnostics,
+    ) !std.json.Value {
         const id = self.next_id.fetchAdd(1, .monotonic);
-        const body = try std.json.Stringify.valueAlloc(arena, .{ .jsonrpc = "2.0", .id = id, .method = method, .params = params }, .{});
+        const body = try std.json.Stringify.valueAlloc(
+            arena,
+            .{ .jsonrpc = "2.0", .id = id, .method = method, .params = params },
+            .{},
+        );
         const message = if (abort) |set|
             self.postAbortable(arena, body, id, set, null, diagnostics) catch |err| {
                 if (err == error.Aborted) self.cancelRequest(arena, id);
@@ -296,10 +331,20 @@ const Connection = struct {
             try self.post(arena, body, id, diagnostics);
         const reply = message orelse return diagnostics.fail("{s}: the server sent no response", .{method});
         if (reply.object.get("error")) |failure| {
-            const text = if (failure == .object) if (failure.object.get("message")) |found| if (found == .string) found.string else "" else "" else "";
-            return diagnostics.fail("{s}: {s}", .{ method, if (text.len > 0) text else "the server gave an error" });
+            const text = if (failure == .object)
+                if (failure.object.get("message")) |found|
+                    if (found == .string) found.string else ""
+                else
+                    ""
+            else
+                "";
+            return diagnostics.fail(
+                "{s}: {s}",
+                .{ method, if (text.len > 0) text else "the server gave an error" },
+            );
         }
-        const result = reply.object.get("result") orelse return diagnostics.fail("{s}: the response has no result", .{method});
+        const result = reply.object.get("result") orelse
+            return diagnostics.fail("{s}: the response has no result", .{method});
         if (result != .object) return diagnostics.fail("{s}: the result is not an object", .{method});
         return result;
     }
@@ -309,7 +354,6 @@ const Connection = struct {
         _ = try self.post(arena, body, null, diagnostics);
     }
 
-    /// Tells the server that jig no longer waits for the request `id`.
     fn cancelRequest(self: *Connection, arena: Allocator, id: u64) void {
         const body = std.json.Stringify.valueAlloc(arena, .{
             .jsonrpc = "2.0",
@@ -318,11 +362,20 @@ const Connection = struct {
         }, .{}) catch return;
         var diagnostics: Diagnostics = .{};
         var never: Abort = .{};
-        _ = self.postAbortable(arena, body, null, &never, cancel_wait, &diagnostics) catch {};
+        _ = self.postAbortable(arena, body, null, &never, cancel_wait, &diagnostics) catch |err| switch (err) {
+            else => {},
+        };
     }
 
-    /// Posts as `post` does, until `abort` is set or `timeout` is over.
-    fn postAbortable(self: *Connection, arena: Allocator, body: []const u8, id: ?u64, abort: *Abort, timeout: ?Io.Duration, diagnostics: *Diagnostics) !?std.json.Value {
+    fn postAbortable(
+        self: *Connection,
+        arena: Allocator,
+        body: []const u8,
+        id: ?u64,
+        abort: *Abort,
+        timeout: ?Io.Duration,
+        diagnostics: *Diagnostics,
+    ) !?std.json.Value {
         // A blocked socket read does not see the abort, so the request runs
         // in its own task and the abort cancels it.
         const Done = union(enum) {
@@ -339,18 +392,46 @@ const Connection = struct {
         while (true) switch (try select.await()) {
             .reply => |result| return result,
             .stop => |set| if (set) return error.Aborted,
-            .late => return diagnostics.fail("the server did not answer in time", .{}),
+            .late => |result| {
+                // Join `post` before touching `diagnostics` so it cannot race on the buffer.
+                select.cancelDiscard();
+                result catch return error.Canceled;
+                return diagnostics.fail("the server did not answer in time", .{});
+            },
         };
     }
 
     const PostError = error{ OutOfMemory, Http, Canceled };
 
-    /// Posts one message. For a request, gives the response with the id `id`.
-    fn post(self: *Connection, arena: Allocator, body: []const u8, id: ?u64, diagnostics: *Diagnostics) PostError!?std.json.Value {
+    fn currentSession(self: *Connection, arena: Allocator) Allocator.Error!?[]const u8 {
+        self.session_lock.lockUncancelable(self.owner.io);
+        defer self.session_lock.unlock(self.owner.io);
+        const session = self.session orelse return null;
+        return try arena.dupe(u8, session);
+    }
+
+    fn updateSession(self: *Connection, value: []const u8) Allocator.Error!void {
+        self.session_lock.lockUncancelable(self.owner.io);
+        defer self.session_lock.unlock(self.owner.io);
+        if (self.session) |existing| if (std.mem.eql(u8, existing, value)) return;
+        const owned = try self.owner.gpa.dupe(u8, value);
+        if (self.session) |existing| self.owner.gpa.free(existing);
+        self.session = owned;
+    }
+
+    fn post(
+        self: *Connection,
+        arena: Allocator,
+        body: []const u8,
+        id: ?u64,
+        diagnostics: *Diagnostics,
+    ) PostError!?std.json.Value {
         var headers: std.ArrayList(std.http.Header) = .empty;
         try headers.append(arena, .{ .name = "accept", .value = "application/json, text/event-stream" });
         try headers.append(arena, .{ .name = "mcp-protocol-version", .value = self.version });
-        if (self.session) |session| try headers.append(arena, .{ .name = "mcp-session-id", .value = session });
+        if (try self.currentSession(arena)) |session| {
+            try headers.append(arena, .{ .name = "mcp-session-id", .value = session });
+        }
         try headers.appendSlice(arena, self.headers);
 
         var req = self.client.request(.POST, self.uri.?, .{
@@ -368,11 +449,14 @@ const Connection = struct {
         var it = response.head.iterateHeaders();
         while (it.next()) |header| {
             if (std.ascii.eqlIgnoreCase(header.name, "mcp-session-id")) {
-                self.session = try self.arena_state.allocator().dupe(u8, header.value);
+                try self.updateSession(header.value);
             }
         }
         const status = response.head.status;
-        const streams = if (response.head.content_type) |kind| std.ascii.startsWithIgnoreCase(kind, "text/event-stream") else false;
+        const streams = if (response.head.content_type) |kind|
+            std.ascii.startsWithIgnoreCase(kind, "text/event-stream")
+        else
+            false;
         var transfer: [16 * 1024]u8 = undefined;
         const reader = response.reader(&transfer);
         if (status.class() != .success) {
@@ -401,7 +485,11 @@ const Connection = struct {
         return null;
     }
 
-    fn httpFail(connection: ?*std.http.Client.Connection, diagnostics: *Diagnostics, err: anyerror) error{ Http, Canceled } {
+    fn httpFail(
+        connection: ?*std.http.Client.Connection,
+        diagnostics: *Diagnostics,
+        err: anyerror,
+    ) error{ Http, Canceled } {
         const cause: anyerror = if (connection) |conn| cause: {
             conn.closing = true;
             break :cause switch (err) {
@@ -450,16 +538,28 @@ pub fn toolName(arena: Allocator, server: []const u8, tool: []const u8) Allocato
 
 fn call(tool: *const Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
     const remote: *const Remote = @ptrCast(@alignCast(tool.ctx.?));
-    const arguments = std.json.parseFromSliceLeaky(std.json.Value, arena, if (args_json.len == 0) "{}" else args_json, .{}) catch
+    const raw = if (args_json.len == 0) "{}" else args_json;
+    const arguments = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch
         return tools.fail(arena, "the arguments are not JSON", .{});
     var diagnostics: Diagnostics = .{};
-    const result = remote.connection.rpc(arena, "tools/call", .{ .name = remote.name, .arguments = arguments }, ctx.abort, &diagnostics) catch |err| switch (err) {
+    const result = remote.connection.rpc(
+        arena,
+        "tools/call",
+        .{ .name = remote.name, .arguments = arguments },
+        ctx.abort,
+        &diagnostics,
+    ) catch |err| switch (err) {
         error.Aborted => return tools.plainResult(arena, "aborted by user", true),
         error.OutOfMemory => return tools.fail(arena, "out of memory", .{}),
-        else => return tools.fail(arena, "{s}", .{if (diagnostics.len > 0) diagnostics.message() else @errorName(err)}),
+        else => return tools.fail(
+            arena,
+            "{s}",
+            .{if (diagnostics.len > 0) diagnostics.message() else @errorName(err)},
+        ),
     };
     const failed = if (result.object.get("isError")) |flag| flag == .bool and flag.bool else false;
-    var output = tools.plainResult(arena, resultText(arena, result) catch return tools.fail(arena, "out of memory", .{}), failed);
+    const text = resultText(arena, result) catch return tools.fail(arena, "out of memory", .{});
+    var output = tools.plainResult(arena, text, failed);
     if (result.object.get("structuredContent")) |structured| {
         output.details_json = std.json.Stringify.valueAlloc(arena, structured, .{}) catch "";
     }
@@ -510,7 +610,9 @@ const Diagnostics = struct {
 
     fn print(self: *Diagnostics, comptime fmt: []const u8, args: anytype) void {
         var writer: Io.Writer = .fixed(&self.buffer);
-        writer.print(fmt, args) catch {};
+        writer.print(fmt, args) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
         self.len = writer.end;
     }
 
@@ -527,11 +629,15 @@ const testing = std.testing;
 const FakeServer = struct {
     server: Io.net.Server,
     task: Io.Future(void),
+    clients: Io.Group = .init,
     stopped: std.atomic.Value(bool) = .init(false),
     lock: Io.Mutex = .init,
     /// One line for each request: its method, its session and its `x-team` header.
     seen: std.ArrayList(u8) = .empty,
     url_buffer: [64]u8 = undefined,
+    repeat_cursor: bool = false,
+    rotate_session: bool = false,
+    session_seq: std.atomic.Value(u32) = .init(1),
 
     fn start(self: *FakeServer) !void {
         const address: Io.net.IpAddress = try .parse("127.0.0.1", 0);
@@ -548,6 +654,7 @@ const FakeServer = struct {
     fn deinit(self: *FakeServer) void {
         self.stopped.store(true, .release);
         self.task.cancel(testing.io);
+        self.clients.cancel(testing.io);
         self.server.deinit(testing.io);
         self.seen.deinit(testing.allocator);
         self.* = undefined;
@@ -564,9 +671,17 @@ const FakeServer = struct {
     fn serve(self: *FakeServer) void {
         while (!self.stopped.load(.acquire)) {
             const connection = self.server.accept(testing.io) catch return;
-            defer connection.close(testing.io);
-            self.answer(connection) catch {};
+            self.clients.concurrent(testing.io, handleClient, .{ self, connection }) catch {
+                connection.close(testing.io);
+            };
         }
+    }
+
+    fn handleClient(self: *FakeServer, connection: Io.net.Stream) void {
+        defer connection.close(testing.io);
+        self.answer(connection) catch |err| switch (err) {
+            else => {},
+        };
     }
 
     fn answer(self: *FakeServer, connection: Io.net.Stream) !void {
@@ -583,8 +698,12 @@ const FakeServer = struct {
             var team_buffer: [64]u8 = undefined;
             var it = request.iterateHeaders();
             while (it.next()) |header| {
-                if (std.ascii.eqlIgnoreCase(header.name, "mcp-session-id")) session = try copyInto(&session_buffer, header.value);
-                if (std.ascii.eqlIgnoreCase(header.name, "x-team")) team = try copyInto(&team_buffer, header.value);
+                if (std.ascii.eqlIgnoreCase(header.name, "mcp-session-id")) {
+                    session = try copyInto(&session_buffer, header.value);
+                }
+                if (std.ascii.eqlIgnoreCase(header.name, "x-team")) {
+                    team = try copyInto(&team_buffer, header.value);
+                }
             }
             var body_buffer: [4096]u8 = undefined;
             const body_reader = request.readerExpectNone(&body_buffer);
@@ -604,34 +723,67 @@ const FakeServer = struct {
                 continue;
             };
             if (std.mem.eql(u8, method, "initialize")) {
-                try request.respond(
-                    try arena.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"fake\",\"version\":\"1\"}}}}}}", .{id}),
-                    .{ .extra_headers = &.{ .{ .name = "content-type", .value = "application/json" }, .{ .name = "mcp-session-id", .value = "s-1" } } },
+                const init_body = try arena.print(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"protocolVersion\":\"2025-06-18\"," ++
+                        "\"capabilities\":{{\"tools\":{{}}}}," ++
+                        "\"serverInfo\":{{\"name\":\"fake\",\"version\":\"1\"}}}}}}",
+                    .{id},
                 );
+                try request.respond(init_body, .{ .extra_headers = &.{
+                    .{ .name = "content-type", .value = "application/json" },
+                    .{ .name = "mcp-session-id", .value = "s-1" },
+                } });
             } else if (std.mem.eql(u8, method, "tools/list")) {
-                const page = if (message.object.get("params").?.object.get("cursor") == null)
-                    "{\"tools\":[{\"name\":\"search\",\"description\":\"Finds things.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}}],\"nextCursor\":\"2\"}"
+                const page = if (self.repeat_cursor)
+                    "{\"tools\":[{\"name\":\"search\",\"inputSchema\":{\"type\":\"object\"}}],\"nextCursor\":\"loop\"}"
+                else if (message.object.get("params").?.object.get("cursor") == null)
+                    "{\"tools\":[{\"name\":\"search\",\"description\":\"Finds things.\"," ++
+                        "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}}]," ++
+                        "\"nextCursor\":\"2\"}"
                 else
-                    "{\"tools\":[{\"name\":\"drop.all\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"hidden\",\"inputSchema\":{\"type\":\"object\"}}]}";
-                try request.respond(
-                    try arena.print("event: message\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{}}}}\n\ndata: {{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{s}}}\n\n", .{ id, page }),
-                    .{ .extra_headers = &.{.{ .name = "content-type", .value = "text/event-stream" }} },
+                    "{\"tools\":[{\"name\":\"drop.all\",\"inputSchema\":{\"type\":\"object\"}}," ++
+                        "{\"name\":\"hidden\",\"inputSchema\":{\"type\":\"object\"}}]}";
+                const sse_body = try arena.print(
+                    "event: message\n" ++
+                        "data: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{}}}}\n\n" ++
+                        "data: {{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{s}}}\n\n",
+                    .{ id, page },
                 );
+                try request.respond(sse_body, .{
+                    .extra_headers = &.{.{ .name = "content-type", .value = "text/event-stream" }},
+                });
             } else if (std.mem.eql(u8, method, "tools/call")) {
                 const params = message.object.get("params").?.object;
                 const q = params.get("arguments").?.object.get("q").?.string;
                 if (std.mem.eql(u8, q, "wait")) {
                     try Io.sleep(testing.io, .fromSeconds(10), .awake);
                 }
-                try request.respond(
-                    try arena.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"found {s}\"}},{{\"type\":\"image\",\"data\":\"\",\"mimeType\":\"image/png\"}}],\"structuredContent\":{{\"q\":\"{s}\"}},\"isError\":{}}}}}", .{ id, q, q, std.mem.eql(u8, q, "bad") }),
-                    .{ .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} },
+                const next_session = if (self.rotate_session)
+                    try arena.print("s-{d}", .{self.session_seq.fetchAdd(1, .monotonic)})
+                else
+                    null;
+                const resp_headers: []const std.http.Header = if (next_session) |s| &.{
+                    .{ .name = "content-type", .value = "application/json" },
+                    .{ .name = "mcp-session-id", .value = s },
+                } else &.{
+                    .{ .name = "content-type", .value = "application/json" },
+                };
+                const call_body = try arena.print(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"content\":[" ++
+                        "{{\"type\":\"text\",\"text\":\"found {s}\"}}," ++
+                        "{{\"type\":\"image\",\"data\":\"\",\"mimeType\":\"image/png\"}}]," ++
+                        "\"structuredContent\":{{\"q\":\"{s}\"}},\"isError\":{}}}}}",
+                    .{ id, q, q, std.mem.eql(u8, q, "bad") },
                 );
+                try request.respond(call_body, .{ .extra_headers = resp_headers });
             } else {
-                try request.respond(
-                    try arena.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32601,\"message\":\"no such method\"}}}}", .{id}),
-                    .{ .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} },
+                const err_body = try arena.print(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32601,\"message\":\"no such method\"}}}}",
+                    .{id},
                 );
+                try request.respond(err_body, .{
+                    .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                });
             }
         }
     }
@@ -650,6 +802,7 @@ const FakeServer = struct {
 };
 
 const Heard = struct {
+    lock: Io.Mutex = .init,
     texts: std.ArrayList([]const u8) = .empty,
 
     fn notify(self: *Heard) tools.Notify {
@@ -658,7 +811,13 @@ const Heard = struct {
 
     fn send(ctx: *anyopaque, _: tools.Notify.Level, text: []const u8) void {
         const self: *Heard = @ptrCast(@alignCast(ctx));
-        self.texts.append(testing.allocator, testing.allocator.dupe(u8, text) catch return) catch return;
+        self.lock.lockUncancelable(testing.io);
+        defer self.lock.unlock(testing.io);
+        const duped = testing.allocator.dupe(u8, text) catch return;
+        self.texts.append(testing.allocator, duped) catch {
+            testing.allocator.free(duped);
+            return;
+        };
     }
 
     fn deinit(self: *Heard) void {
@@ -699,7 +858,10 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
     try testing.expectEqual(2, listed.len);
     try testing.expectEqualStrings("work__search", listed[0].name);
     try testing.expectEqualStrings("Finds things.", listed[0].description);
-    try testing.expectEqualStrings("{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}", listed[0].parameters_json);
+    try testing.expectEqualStrings(
+        "{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}",
+        listed[0].parameters_json,
+    );
     try testing.expectEqualStrings("work__drop_all", listed[1].name);
 
     var abort: Abort = .{};
@@ -746,7 +908,12 @@ test "an interrupt ends a call that waits for its server" {
     };
     var interrupting = try testing.io.concurrent(Interrupt.after, .{&abort});
     defer interrupting.cancel(testing.io);
-    const result = tool.execute(tool, .{ .io = testing.io, .environ = .empty, .abort = &abort }, arena, "{\"q\":\"wait\"}");
+    const result = tool.execute(
+        tool,
+        .{ .io = testing.io, .environ = .empty, .abort = &abort },
+        arena,
+        "{\"q\":\"wait\"}",
+    );
     try testing.expect(result.is_error);
     try testing.expectEqualStrings("aborted by user", result.text);
 }
@@ -756,7 +923,11 @@ test "unreachable MCP server or unset header env var reports notice with no tool
     defer env.deinit();
     const servers = try Servers.init(testing.allocator, testing.io, &.{
         .{ .name = "gone", .url = "http://127.0.0.1:1/mcp" },
-        .{ .name = "secret", .url = "http://127.0.0.1:1/mcp", .headers = &.{.{ .name = "authorization", .value = "Bearer ${NOPE_TOKEN}" }} },
+        .{
+            .name = "secret",
+            .url = "http://127.0.0.1:1/mcp",
+            .headers = &.{.{ .name = "authorization", .value = "Bearer ${NOPE_TOKEN}" }},
+        },
     }, &env);
     defer servers.deinit();
     var heard: Heard = .{};
@@ -770,7 +941,90 @@ test "unreachable MCP server or unset header env var reports notice with no tool
     const both = try std.mem.join(testing.allocator, "|", heard.texts.items);
     defer testing.allocator.free(both);
     try testing.expect(std.mem.find(u8, both, "the MCP server gone cannot be used: ") != null);
-    try testing.expect(std.mem.find(u8, both, "the MCP server secret cannot be used: its header authorization needs ${NOPE_TOKEN}, which is not set") != null);
+    const expected_missing =
+        "the MCP server secret cannot be used: its header authorization needs ${NOPE_TOKEN}, which is not set";
+    try testing.expect(std.mem.find(u8, both, expected_missing) != null);
+}
+
+test "MCP rejects invalid URLs and headers without leaking secret values" {
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("BAD_SECRET", "top\r\nsecret");
+    const servers = try Servers.init(testing.allocator, testing.io, &.{
+        .{ .name = "scheme", .url = "ftp://example.com/mcp" },
+        .{ .name = "empty_hdr", .url = "http://127.0.0.1:1/mcp", .headers = &.{.{ .name = "", .value = "x" }} },
+        .{
+            .name = "crlf_hdr",
+            .url = "http://127.0.0.1:1/mcp",
+            .headers = &.{.{ .name = "authorization", .value = "Bearer ${BAD_SECRET}" }},
+        },
+    }, &env);
+    defer servers.deinit();
+    var heard: Heard = .{};
+    defer heard.deinit();
+    servers.start(heard.notify());
+    settled(servers);
+
+    try testing.expectEqual(3, heard.texts.items.len);
+    for (heard.texts.items) |notice| {
+        try testing.expect(std.mem.find(u8, notice, "top") == null);
+        try testing.expect(std.mem.find(u8, notice, "secret") == null);
+    }
+    const all = try std.mem.join(testing.allocator, "|", heard.texts.items);
+    defer testing.allocator.free(all);
+    try testing.expect(std.mem.find(u8, all, "the MCP server scheme cannot be used: its url is not valid") != null);
+    const bad_name = "the MCP server empty_hdr cannot be used: a header name is not valid";
+    const bad_val = "the MCP server crlf_hdr cannot be used: the value of its header authorization is not valid";
+    try testing.expect(std.mem.find(u8, all, bad_name) != null);
+    try testing.expect(std.mem.find(u8, all, bad_val) != null);
+}
+
+test "MCP tools/list stops on repeated nextCursor" {
+    var fake: FakeServer = undefined;
+    try fake.start();
+    defer fake.deinit();
+    fake.repeat_cursor = true;
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    const servers = try Servers.init(testing.allocator, testing.io, &.{.{ .name = "work", .url = fake.url() }}, &env);
+    defer servers.deinit();
+    servers.start(null);
+    settled(servers);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const listed = try servers.dynamic().list(servers, arena_state.allocator());
+    try testing.expectEqual(2, listed.len);
+}
+
+test "MCP concurrent tool calls update mcp-session-id safely without leaking" {
+    var fake: FakeServer = undefined;
+    try fake.start();
+    defer fake.deinit();
+    fake.rotate_session = true;
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    const servers = try Servers.init(testing.allocator, testing.io, &.{.{ .name = "work", .url = fake.url() }}, &env);
+    defer servers.deinit();
+    servers.start(null);
+    settled(servers);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const tool = (try servers.dynamic().list(servers, arena_state.allocator()))[0];
+
+    const Runner = struct {
+        fn run(t: *const Tool) void {
+            var local_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer local_arena.deinit();
+            var abort: Abort = .{};
+            const ctx: tools.Context = .{ .io = testing.io, .environ = .empty, .abort = &abort };
+            const res = t.execute(t, ctx, local_arena.allocator(), "{\"q\":\"ok\"}");
+            std.debug.assert(!res.is_error);
+        }
+    };
+    var group: Io.Group = .init;
+    defer group.cancel(testing.io);
+    for (0..6) |_| group.concurrent(testing.io, Runner.run, .{tool}) catch Runner.run(tool);
+    try group.await(testing.io);
 }
 
 test "MCP toolName sanitizes unsupported characters and caps length at 64" {

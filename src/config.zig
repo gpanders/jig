@@ -357,10 +357,9 @@ fn byName(comptime T: type) fn (void, T, T) bool {
     }.lessThan;
 }
 
-/// `over` with each null field taken from `base`.
 fn merge(comptime T: type, base: T, over: T) T {
     var merged = over;
-    inline for (comptime std.meta.fieldNames(T)) |name| {
+    inline for (@typeInfo(T).@"struct".field_names) |name| {
         if (@field(merged, name) == null) {
             @field(merged, name) = @field(base, name);
         }
@@ -462,7 +461,7 @@ fn resolve(
         var sent: std.ArrayList(Header) = .empty;
         if (trusted) try sent.appendSlice(arena, headers);
         try sent.appendSlice(arena, own);
-        const placement = entry.credential_header orelse models.defaultCredentialHeader(.chat_completions);
+        const placement = entry.credential_header orelse models.defaultCredentialHeader(entry.shape);
         var with: ?Header = null;
         if (trusted and !hasHeader(sent.items, placement.name)) if (token) |value| {
             with = .{
@@ -523,7 +522,7 @@ fn modelUrl(
 }
 
 /// `text` when it is an http or https url.
-fn httpUrl(text: []const u8) error{BadUrl}![]const u8 {
+pub fn httpUrl(text: []const u8) error{BadUrl}![]const u8 {
     const uri = std.Uri.parse(text) catch return error.BadUrl;
 
     if (!std.mem.eql(u8, uri.scheme, "http") and !std.mem.eql(u8, uri.scheme, "https")) {
@@ -566,7 +565,7 @@ fn expandHeaders(
 }
 
 /// Whether `text` is an HTTP token, as a header name or a scheme must be.
-fn isToken(text: []const u8) bool {
+pub fn isToken(text: []const u8) bool {
     if (text.len == 0) return false;
     for (text) |c| {
         if (!std.ascii.isAlphanumeric(c) and
@@ -579,7 +578,7 @@ fn isToken(text: []const u8) bool {
 }
 
 /// Whether `text` can be the value of a header.
-fn isValue(text: []const u8) bool {
+pub fn isValue(text: []const u8) bool {
     for (text) |c| {
         if ((c < 0x20 and c != '\t') or c == 0x7f) return false;
     }
@@ -1213,6 +1212,12 @@ test "catalog url resolves against provider and sends credentials only to same o
                 .catalog = .{ .url = "https://gw.example:8443/models" },
             },
             .{
+                .name = "anthropic",
+                .url = "https://gw.example/v1/messages",
+                .shape = .anthropic_messages,
+                .catalog = .{ .url = "models" },
+            },
+            .{
                 .name = "plain",
                 .url = "https://gw.example/v1/",
             },
@@ -1223,6 +1228,7 @@ test "catalog url resolves against provider and sends credentials only to same o
             .{ .provider = "explicit", .token = "secret" },
             .{ .provider = "other", .token = "secret" },
             .{ .provider = "port", .token = "secret" },
+            .{ .provider = "anthropic", .token = "secret" },
         },
     });
 
@@ -1250,6 +1256,10 @@ test "catalog url resolves against provider and sends credentials only to same o
     try testing.expectEqualStrings("x-list", other.headers[0].name);
 
     try testing.expectEqual(null, built.provider("port").?.catalog.?.credential);
+
+    const anthropic = built.provider("anthropic").?.catalog.?;
+    try testing.expectEqualStrings("x-api-key", anthropic.credential.?.name);
+    try testing.expectEqualStrings("secret", anthropic.credential.?.value);
 
     try testing.expectEqual(null, built.provider("plain").?.catalog);
 }
