@@ -2285,6 +2285,111 @@ test "an attach that asks for a replay gets the conversation of the session agai
     try testing.expectEqual(30, again[7].usage.context_tokens);
 }
 
+test "an attach during a streaming reply replays the reply so far" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var journal: sessions.Journal = undefined;
+    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    defer journal.close();
+    var options = testOptions(&.{});
+    options.journal = &journal;
+    var second: EventLog = .{ .skip = helpers.isState };
+    defer second.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .thinking = &.{ "h", "m" },
+            .text = &.{ "par", "tial" },
+            .calls = &.{toolCall("call-1", "nope", "{}")},
+            .hold = true,
+            .finish = .tool_calls,
+        },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+
+    try harness.submit("go");
+    try harness.log.waitFor(.tool_call, 1);
+    try harness.send(.detach);
+    try harness.sendFrom(second.sink(), .{ .attach = .{ .replay = true } });
+    try second.waitFor(.replay_end, 1);
+    harness.script.release();
+    try second.waitFor(.agent_end, 1);
+
+    try testing.expectEqualSlices(Tag, &.{
+        .response,   .replay_start, .user_message, .agent_start, .thinking_delta, .text_delta, .tool_call,
+        .replay_end, .tool_start,   .tool_result,  .text_delta,  .agent_end,
+    }, try joinedTags(arena, &second));
+    const events = second.events.items;
+    try testing.expectEqualStrings("hm", events[4].thinking_delta);
+    try testing.expectEqualStrings("partial", events[5].text_delta);
+    try testing.expectEqualStrings("call-1", events[6].tool_call.id);
+    try testing.expectEqualStrings("done", events[10].text_delta);
+}
+
+/// Holds its call until the test sets `open`.
+const HeldTool = struct {
+    entered: std.Io.Event = .unset,
+    open: std.Io.Event = .unset,
+
+    fn execute(tool: *const tools.Tool, _: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
+        const self: *HeldTool = @ptrCast(@alignCast(tool.ctx.?));
+        self.entered.set(testing.io);
+        self.open.waitUncancelable(testing.io);
+        return tools.plainResult(arena, "held", false);
+    }
+};
+
+test "an attach during a call gets the call and its result once" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var journal: sessions.Journal = undefined;
+    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    defer journal.close();
+    var held: HeldTool = .{};
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{
+        .name = "held",
+        .description = "",
+        .parameters_json = "{}",
+        .ctx = &held,
+        .execute = HeldTool.execute,
+    });
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.journal = &journal;
+    options.registry = &registry;
+    var second: EventLog = .{ .skip = helpers.isState };
+    defer second.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{toolCall("call-1", "held", "{}")}, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+    defer held.open.set(testing.io);
+
+    try harness.submit("go");
+    held.entered.waitUncancelable(testing.io);
+    try harness.send(.detach);
+    try harness.sendFrom(second.sink(), .{ .attach = .{ .replay = true } });
+    try second.waitFor(.replay_end, 1);
+    held.open.set(testing.io);
+    try second.waitFor(.agent_end, 1);
+
+    try testing.expectEqualSlices(Tag, &.{
+        .response,    .replay_start, .user_message, .tool_call, .agent_start, .replay_end,
+        .tool_result, .text_delta,   .agent_end,
+    }, try joinedTags(arena, &second));
+    try testing.expectEqualStrings("call-1", second.events.items[6].tool_result.call_id);
+}
+
 test "a call that the session file holds without how it was shown replays with its raw arguments" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

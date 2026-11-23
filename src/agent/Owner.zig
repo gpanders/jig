@@ -47,6 +47,8 @@ running: bool = false,
 conversation: Driven,
 /// The subagents' turns.
 children: std.ArrayList(*Driven) = .empty,
+/// The conversation's reply so far, as sent to the UI, for a replay.
+streaming: Streaming = .{},
 /// Pending model's full name as selected when the run started. Replacing it
 /// before its catalog loads counts as the model disappearing.
 waited: ?[]const u8 = null,
@@ -124,6 +126,28 @@ pub const Driven = struct {
     spawn: ?*Agent.Spawn = null,
 };
 
+const Streaming = struct {
+    thinking: std.ArrayList(u8) = .empty,
+    text: std.ArrayList(u8) = .empty,
+    /// `tool_call` messages.
+    calls: std.ArrayList(protocol.core.Message) = .empty,
+
+    fn clear(self: *Streaming, gpa: std.mem.Allocator) void {
+        self.thinking.clearRetainingCapacity();
+        self.text.clearRetainingCapacity();
+        for (self.calls.items) |call| call.deinit(gpa);
+        self.calls.clearRetainingCapacity();
+    }
+
+    fn deinit(self: *Streaming, gpa: std.mem.Allocator) void {
+        self.clear(gpa);
+        self.thinking.deinit(gpa);
+        self.text.deinit(gpa);
+        self.calls.deinit(gpa);
+        self.* = undefined;
+    }
+};
+
 /// A worker's answer to one of `driven`'s jobs.
 pub const Answer = struct { driven: *Driven, event: Turn.Event };
 
@@ -151,6 +175,7 @@ pub fn main(agent: *Agent) void {
         .conversation = .{ .run = &agent.conversation },
     };
     defer self.children.deinit(agent.gpa);
+    defer self.streaming.deinit(agent.gpa);
     defer for (self.kept) |kept| if (kept) |widget| widget.deinit(agent.gpa);
     defer self.open_overlays.deinit(agent.gpa);
     self.publish();
@@ -445,6 +470,14 @@ fn observe(self: *Owner, message: protocol.core.Message) void {
             }
         },
         .usage => self.repaint(),
+        // Only the conversation's reply sends deltas.
+        .thinking_delta => |delta| self.streaming.thinking.appendSlice(self.agent.gpa, delta) catch return,
+        .text_delta => |delta| self.streaming.text.appendSlice(self.agent.gpa, delta) catch return,
+        .tool_call => |call| if (call.parent == null) {
+            const gpa = self.agent.gpa;
+            const copy: protocol.core.Message = .{ .tool_call = wire.own(gpa, @TypeOf(call), call) catch return };
+            self.streaming.calls.append(gpa, copy) catch copy.deinit(gpa);
+        },
         .widget => |widget| for (&self.kept, kept_names) |*kept, name| {
             if (!std.mem.eql(u8, widget.name, name)) continue;
             const copy = widget.dupe(self.agent.gpa) catch return;
@@ -878,6 +911,17 @@ fn replay(self: *Owner) void {
     if (self.agent.usageReport()) |report| self.send(.{ .usage = report });
     for (self.queued.items) |prompt| self.send(.{ .queued_prompt = gpa.dupe(u8, prompt) catch continue });
     if (self.running) self.send(.agent_start);
+    const streaming = &self.streaming;
+    if (streaming.thinking.items.len > 0) {
+        self.send(.{ .thinking_delta = gpa.dupe(u8, streaming.thinking.items) catch return });
+    }
+    if (streaming.text.items.len > 0) {
+        self.send(.{ .text_delta = gpa.dupe(u8, streaming.text.items) catch return });
+    }
+    for (streaming.calls.items) |call| {
+        const shown = call.tool_call;
+        self.send(.{ .tool_call = wire.own(gpa, @TypeOf(shown), shown) catch return });
+    }
 }
 
 fn replayFile(self: *Owner) !void {
@@ -1320,6 +1364,8 @@ fn jobAnswered(self: *Owner, driven: *Driven, event: Turn.Event) void {
     std.debug.assert(driven.job_out);
     driven.job_out = false;
     driven.run.out = self.ownSink();
+    // The reply goes to the session file in this step, or is dropped.
+    if (driven == &self.conversation and event == .streamed) self.streaming.clear(self.agent.gpa);
     if (driven.turn == null) return self.compacted(event);
     if (self.agent.abort.isSet() and !driven.turn.?.interrupted and event != .out_of_memory) {
         self.advance(driven, .interrupt);
@@ -1367,6 +1413,7 @@ fn endTurn(self: *Owner, driven: *Driven, outcome: Turn.Outcome) void {
         return endSpawn(spawn, outcome);
     }
     if (outcome == .out_of_memory) self.sendNotice(.err, "out of memory");
+    self.streaming.clear(agent.gpa);
     if (self.waited) |name| agent.gpa.free(name);
     self.waited = null;
     self.workers.concurrent(agent.io, Agent.workEnd, .{agent}) catch return self.finish();
