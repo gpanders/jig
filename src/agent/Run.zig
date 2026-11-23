@@ -284,7 +284,6 @@ pub const Carried = union(enum) {
     ended: Turn.Outcome,
 };
 
-/// Runs one of the turn's commands.
 pub fn carry(self: *Run, exchange: *Exchange, command: Turn.Command) !Carried {
     const agent = self.agent;
     switch (command) {
@@ -300,7 +299,7 @@ pub fn carry(self: *Run, exchange: *Exchange, command: Turn.Command) !Carried {
         },
         .cancel => {},
         .wait_tools => {
-            // The first prompt waits for the tools of servers that still connect.
+            // Wait for still-connecting MCP servers to list their tools.
             agent.registry.settle(&agent.abort, tools_wait);
             return .{ .answer = .tools_ready };
         },
@@ -331,7 +330,7 @@ pub fn carry(self: *Run, exchange: *Exchange, command: Turn.Command) !Carried {
 /// The selected model, or `pending` while its catalog has not come.
 pub fn checkModel(self: *Run, exchange: *Exchange) Turn.Model {
     const agent = self.agent;
-    // A change of the selection applies from the next request.
+    // Selection changes apply on the next request.
     const now = self.chosen();
     if (exchange.waited == null and now.entry.pending) exchange.waited = now.name;
     if (exchange.waited) |wanted| {
@@ -432,17 +431,18 @@ fn keepReply(self: *Run, exchange: *Exchange) !void {
     self.hidden = try hiddenCalls(stream.arena.allocator(), calls, stream.shown.items);
 }
 
-/// Runs the call at `index`, with the subagent calls after it. Returns how many ran.
 fn callAt(self: *Run, calls: []const ToolCall, index: u32) !u32 {
     // The flag can be set between two calls, so it is checked before each one.
     if (self.agent.abort.isSet()) return 0;
-    const count = together(calls[index..]);
-    if (count > 1) {
-        try self.callAll(calls[index..][0..count]);
-    } else {
-        try self.callOne(calls[index]);
+    var batch: Batch = try .init(self, calls[index..][0..together(calls[index..])]);
+    defer batch.deinit();
+    for (batch.calls) |call| {
+        // ziglint-ignore: Z026
+        self.sendStart(call) catch {};
     }
-    return @intCast(count);
+    self.runBatch(&batch);
+    try self.recordBatch(&batch);
+    return @intCast(batch.calls.len);
 }
 
 fn tell(self: *Run, exchange: *const Exchange, problem: Turn.Problem) void {
@@ -487,7 +487,7 @@ fn hides(self: *const Run, call_id: []const u8) bool {
 
 /// How many calls at the start of `calls` run at the same time: the
 /// subagents that follow each other, or else one call.
-fn together(calls: []const ToolCall) usize {
+pub fn together(calls: []const ToolCall) usize {
     var count: usize = 0;
     while (count < calls.len and std.mem.eql(u8, calls[count].name, subagents.tool_name)) count += 1;
     return @max(count, 1);
@@ -506,73 +506,105 @@ pub fn allows(ctx: ?*const anyopaque, name: []const u8) bool {
     return self.mayUse(name);
 }
 
-fn callOne(self: *Run, call: ToolCall) !void {
+/// Concurrent tool calls from one reply and their results. A worker executes
+/// them. The driver records results in order.
+pub const Batch = struct {
+    run: *Run,
+    calls: []const ToolCall,
+    results: []Outcome,
+
+    pub const Outcome = struct {
+        arena: std.heap.ArenaAllocator,
+        /// Null when the call ran out of memory.
+        result: ?tools.Result = null,
+    };
+
+    pub fn init(run: *Run, calls: []const ToolCall) !Batch {
+        const gpa = run.agent.gpa;
+        const results = try gpa.alloc(Outcome, calls.len);
+        for (results) |*outcome| outcome.* = .{ .arena = .init(gpa) };
+        return .{ .run = run, .calls = calls, .results = results };
+    }
+
+    pub fn deinit(self: *Batch) void {
+        for (self.results) |*outcome| outcome.arena.deinit();
+        self.run.agent.gpa.free(self.results);
+        self.* = undefined;
+    }
+};
+
+/// Executes `batch`'s calls and populates each result. Mutates only `self.known`.
+pub fn runBatch(self: *Run, batch: *Batch) void {
+    const agent = self.agent;
+    if (batch.calls.len == 1) {
+        // Only the top-level conversation forwards running-call actions.
+        const queue: ?*tools.Actions = if (self.parent == null) &agent.actions else null;
+        const outcome = &batch.results[0];
+        outcome.result = self.runCall(outcome.arena.allocator(), batch.calls[0], queue, .alone) catch null;
+        return;
+    }
+    const Slot = struct {
+        fn work(run: *Run, outcome: *Batch.Outcome, call: ToolCall) void {
+            outcome.result = run.runCall(outcome.arena.allocator(), call, null, .together) catch null;
+        }
+    };
+    var group: std.Io.Group = .init;
+    defer group.cancel(agent.io);
+    for (batch.results, batch.calls) |*outcome, call| {
+        group.concurrent(agent.io, Slot.work, .{ self, outcome, call }) catch Slot.work(self, outcome, call);
+    }
+    group.await(agent.io) catch |err| switch (err) {
+        error.Canceled => agent.io.recancel(),
+    };
+    for (batch.results) |*outcome| {
+        const result = outcome.result orelse continue;
+        outcome.result = self.noteChanges(outcome.arena.allocator(), result) catch null;
+    }
+}
+
+pub fn recordBatch(self: *Run, batch: *const Batch) !void {
+    for (batch.calls, batch.results) |call, outcome| {
+        try self.recordResult(call.id, outcome.result orelse return error.OutOfMemory);
+    }
+}
+
+const Sharing = enum { alone, together };
+
+fn runCall(
+    self: *Run,
+    arena: std.mem.Allocator,
+    call: ToolCall,
+    queue: ?*tools.Actions,
+    sharing: Sharing,
+) !tools.Result {
     const span = trace.begin("agent.tool");
     defer span.end();
     const agent = self.agent;
-    // Only the conversation with the user gets the actions of a running call.
-    const queue: ?*tools.Actions = if (self.parent == null) &agent.actions else null;
     if (queue) |found| {
         // An action that came after its call ended is not for this one.
         var stale: [4]u8 = undefined;
         _ = found.getUncancelable(agent.io, &stale, 0) catch 0;
     }
-    self.sendStart(call) catch {};
-    var arena_state = std.heap.ArenaAllocator.init(agent.gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
     const scoped_id = if (self.parent) |parent|
         try arena.print("{s}/{s}", .{ parent, call.id })
     else
         call.id;
-    const result = if (!self.mayUse(call.name))
-        tools.plainResult(arena, "not run: this agent cannot use the tool", true)
-    else if (!self.offers(call.name))
-        tools.plainResult(arena, "not run: the request did not offer the tool", true)
-    else
-        try self.noteChanges(
-            arena,
-            agent.registry.call(self.context(call.id, scoped_id, queue), arena, call.name, call.args_json),
-        );
-    try self.recordResult(call.id, result);
-}
-
-/// Runs `calls` concurrently and records their results in order.
-fn callAll(self: *Run, calls: []const ToolCall) !void {
-    const agent = self.agent;
-    const gpa = agent.gpa;
-    const Slot = struct {
-        run: *Run,
-        call: ToolCall,
-        arena: std.heap.ArenaAllocator,
-        result: tools.Result = undefined,
-
-        const Self = @This();
-
-        fn work(slot: *Self) void {
-            const run = slot.run;
-            const arena = slot.arena.allocator();
-            const scoped_id = if (run.parent) |parent|
-                arena.print("{s}/{s}", .{ parent, slot.call.id }) catch slot.call.id
-            else
-                slot.call.id;
-            var ctx = run.context(slot.call.id, scoped_id, null);
+    if (!self.mayUse(call.name)) return tools.plainResult(arena, "not run: this agent cannot use the tool", true);
+    if (!self.offers(call.name)) return tools.plainResult(arena, "not run: the request did not offer the tool", true);
+    var ctx = self.context(call.id, scoped_id, queue);
+    const result = switch (sharing) {
+        .alone => agent.registry.call(ctx, arena, call.name, call.args_json),
+        .together => together: {
             // Calls that run at the same time must not change what the run's model knows.
             ctx.known = null;
-            slot.result = run.agent.registry.call(ctx, arena, slot.call.name, slot.call.args_json);
-        }
+            break :together agent.registry.call(ctx, arena, call.name, call.args_json);
+        },
     };
-    const slots = try gpa.alloc(Slot, calls.len);
-    defer gpa.free(slots);
-    for (slots, calls) |*slot, call| slot.* = .{ .run = self, .call = call, .arena = .init(gpa) };
-    defer for (slots) |*slot| slot.arena.deinit();
-    var group: std.Io.Group = .init;
-    for (slots) |*slot| {
-        self.sendStart(slot.call) catch {};
-        group.concurrent(agent.io, Slot.work, .{slot}) catch slot.work();
-    }
-    group.await(agent.io) catch {};
-    for (slots) |*slot| try self.recordResult(slot.call.id, try self.noteChanges(slot.arena.allocator(), slot.result));
+    return switch (sharing) {
+        .alone => self.noteChanges(arena, result),
+        // The batch notes the changes once every call ended.
+        .together => result,
+    };
 }
 
 /// `result` with a note at the end of its text, for the model, when files
@@ -594,7 +626,7 @@ pub fn uiId(self: *const Run, call_id: []const u8) ![]u8 {
 }
 
 /// Notifies the UI that a tool call has started along with its actions.
-fn sendStart(self: *Run, call: ToolCall) !void {
+pub fn sendStart(self: *Run, call: ToolCall) !void {
     if (self.hides(call.id)) return;
     const agent = self.agent;
     const gpa = agent.gpa;

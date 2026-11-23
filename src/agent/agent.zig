@@ -789,7 +789,7 @@ pub const Agent = struct {
         const canceled = if (reply.done.wait(self.io)) false else |err| switch (err) {
             error.Canceled => true,
         };
-        // An interrupt or an abandoned question wins over an answer that came with it.
+        // Interrupt or abandonment overrides a concurrent answer.
         if (canceled or self.abort.isSet() or if (abandoned) |flag| flag.isSet() else false) {
             if (canceled) self.io.recancel();
             self.closeOverlay(id);
@@ -798,7 +798,6 @@ pub const Agent = struct {
         return reply.yes;
     }
 
-    /// The answer to a `confirm` dialog.
     const Reply = struct {
         yes: bool = false,
         done: std.Io.Event = .unset,
@@ -3700,6 +3699,37 @@ test "subagent runs in fresh context without agent tool and reports calls under 
     try testing.expectEqualStrings("call-1", harness.log.events.items[11].tool_result.call_id);
 }
 
+test "parallel disallowed tool calls do not run in a subagent" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: subagents.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    const task = "{\"description\":\"look\",\"prompt\":\"find x\"}";
+    const nested = "{\"description\":\"d\",\"prompt\":\"p\"}";
+    const calls = [_]ToolCall{ toolCall("sub-1", "agent", nested), toolCall("sub-2", "agent", nested) };
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{toolCall("call-1", "agent", task)}, .finish = .tool_calls },
+        .{ .calls = &calls, .finish = .tool_calls },
+        .{ .text = &.{"x is here"} },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.agent.spawner();
+
+    try harness.run("go");
+
+    try expectMessages(&.{
+        .{ .user = "find x" },
+        .{ .assistant = .{ .text = "", .tool_calls = &calls } },
+        .{ .tool_result = .{ .call_id = "sub-1", .text = "not run: this agent cannot use the tool" } },
+        .{ .tool_result = .{ .call_id = "sub-2", .text = "not run: this agent cannot use the tool" } },
+    }, harness.request(2).messages);
+}
+
 test "parallel subagent calls run concurrently and match each result to its call" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -4336,7 +4366,7 @@ test "prompt for a missing pending model emits notice and falls back to default"
     try testing.expectEqualStrings("fake/a", harness.agent.current().model);
 }
 
-test "an interrupt ends a prompt that waits for a pending model" {
+test "interrupt ends a prompt waiting on a pending model" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
