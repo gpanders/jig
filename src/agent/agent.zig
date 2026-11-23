@@ -112,17 +112,6 @@ pub const Agent = struct {
     own_bindings: ?*actions.Bindings = null,
     /// Runs the functions that keys are bound to.
     caller: ?actions.Caller,
-    /// Work executed by the helper task (building widgets, running bound
-    /// functions, forwarding overlay events) so blocking calls do not stall
-    /// the owner.
-    work: WorkQueue = .{},
-    /// A paint waits in `work`. The helper reads the status after it took
-    /// the paint, so one is enough.
-    paint_queued: std.atomic.Value(bool) = .init(false),
-    /// The paint that a widget that expires asks for. Only the helper
-    /// touches it.
-    refresh: ?std.Io.Future(void) = null,
-    helper_task: ?std.Io.Future(void) = null,
     next_overlay: std.atomic.Value(u32) = .init(1),
     /// Pending `confirm` dialogs keyed by id, paired with their user answer.
     confirms: std.AutoHashMapUnmanaged(u32, ?bool) = .empty,
@@ -162,9 +151,14 @@ pub const Agent = struct {
         overlay_close: u32,
         /// The ui_attach hooks ran. The owner owns it.
         attached: Attached,
-        /// The runner and the helper are done, so the owner ends once the
-        /// Lua code that it started ended.
+        /// The runner is done, so the owner ends once the work that it
+        /// started ended.
         end,
+        /// A paint ended. It holds when the widgets expire, in ms since the
+        /// epoch, or null when they do not.
+        painted: ?i64,
+        /// The widgets expired.
+        repaint,
         /// A function of a key ended.
         key_ended,
         /// A handler of an overlay handled its event.
@@ -213,70 +207,17 @@ pub const Agent = struct {
         loading: ?u8,
     };
 
-    const Work = union(enum) {
-        paint,
-        /// Runs the ui_attach hooks for the attach `seq`. The helper owns
-        /// `name`, `options` and `actions`.
-        attach: struct {
-            seq: u32,
-            name: []const u8,
-            options: []const u8,
-            actions: []const actions.UiAction,
-        },
+    /// The ui_attach hooks to run for the attach `seq`, which owns the rest.
+    pub const Attach = struct {
+        seq: u32,
+        name: []const u8,
+        options: []const u8,
+        actions: []const actions.UiAction,
 
-        fn deinit(self: Work, gpa: std.mem.Allocator) void {
-            switch (self) {
-                .attach => |attach| {
-                    gpa.free(attach.name);
-                    gpa.free(attach.options);
-                    actions.freeUiActions(gpa, attach.actions);
-                },
-                .paint => {},
-            }
-        }
-    };
-
-    /// The work of the helper, in order. It grows, so that the owner never
-    /// waits for the helper.
-    const WorkQueue = struct {
-        mutex: std.Io.Mutex = .init,
-        ready: std.Io.Condition = .init,
-        items: std.Deque(Work) = .empty,
-        closed: bool = false,
-
-        /// False when the queue closed or memory ran out. Then `work` is not
-        /// taken.
-        pub fn put(self: *WorkQueue, gpa: std.mem.Allocator, io: std.Io, work: Work) bool {
-            self.mutex.lockUncancelable(io);
-            defer self.mutex.unlock(io);
-            if (self.closed) return false;
-            self.items.pushBack(gpa, work) catch return false;
-            self.ready.signal(io);
-            return true;
-        }
-
-        /// Waits for the next work. Null once the queue closed and is empty.
-        fn take(self: *WorkQueue, io: std.Io) ?Work {
-            self.mutex.lockUncancelable(io);
-            defer self.mutex.unlock(io);
-            while (true) {
-                if (self.items.popFront()) |work| return work;
-                if (self.closed) return null;
-                self.ready.waitUncancelable(io, &self.mutex);
-            }
-        }
-
-        fn close(self: *WorkQueue, io: std.Io) void {
-            self.mutex.lockUncancelable(io);
-            defer self.mutex.unlock(io);
-            self.closed = true;
-            self.ready.signal(io);
-        }
-
-        fn deinit(self: *WorkQueue, gpa: std.mem.Allocator) void {
-            while (self.items.popFront()) |work| work.deinit(gpa);
-            self.items.deinit(gpa);
-            self.* = undefined;
+        pub fn deinit(self: Attach, gpa: std.mem.Allocator) void {
+            gpa.free(self.name);
+            gpa.free(self.options);
+            actions.freeUiActions(gpa, self.actions);
         }
     };
 
@@ -495,7 +436,6 @@ pub const Agent = struct {
     pub fn start(self: *Agent) !void {
         errdefer self.stop();
         self.conversation.steered = true;
-        self.helper_task = try self.io.concurrent(helperMain, .{self});
         self.runner_task = try self.io.concurrent(runnerMain, .{self});
         self.owner_task = try self.io.concurrent(Owner.main, .{self});
         self.forwarder_task = try self.io.concurrent(forwarderMain, .{self});
@@ -638,18 +578,13 @@ pub const Agent = struct {
             task.await(self.io);
             self.forwarder_task = null;
         }
-        // The owner takes what the runner and the helper send until both are done.
+        // The owner takes what the runner sends until it is done.
         if (self.owner_task != null) {
             self.events.putOneUncancelable(self.io, .stop) catch unreachable;
         } else self.prompts.close(self.io);
         if (self.runner_task) |*task| {
             task.await(self.io);
             self.runner_task = null;
-        }
-        self.work.close(self.io);
-        if (self.helper_task) |*task| {
-            task.await(self.io);
-            self.helper_task = null;
         }
         if (self.owner_task) |*task| {
             self.events.putOneUncancelable(self.io, .end) catch unreachable;
@@ -670,9 +605,8 @@ pub const Agent = struct {
             .overlay_update => |overlay| overlay.deinit(self.gpa),
             .attached => |attached| attached.deinit(self.gpa),
             .done, .stop, .end, .chosen, .rebound, .tick, .overlay_close, .catalog, .models, .compacting, .take => {},
-            .key_ended, .delivered => {},
+            .key_ended, .delivered, .painted, .repaint => {},
         };
-        self.work.deinit(self.gpa);
         self.bindings.changed = null;
         if (self.own_bindings) |own| {
             own.deinit();
@@ -748,12 +682,6 @@ pub const Agent = struct {
             return null;
         };
         return .{ .model = model, .request = last.request, .session = session, .context_tokens = last.context_tokens, .context_window = last.context_window };
-    }
-
-    /// Has the footer made again, soon. Never waits.
-    pub fn repaint(self: *Agent) void {
-        if (self.paint_queued.swap(true, .acq_rel)) return;
-        if (!self.work.put(self.gpa, self.io, .paint)) self.paint_queued.store(false, .release);
     }
 
     fn rebound(ctx: *anyopaque) void {
@@ -918,30 +846,21 @@ pub const Agent = struct {
         ended.call();
     }
 
-    /// Does the work that can wait long, so that the owner does not.
-    fn helperMain(self: *Agent) void {
+    /// Makes the widgets and tells the owner when they expire. Runs on a
+    /// task of its own, which the owner started.
+    pub fn paintWorker(self: *Agent) void {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
-        defer if (self.refresh) |*task| task.cancel(self.io);
-        while (self.work.take(self.io)) |work| {
-            _ = arena_state.reset(.retain_capacity);
-            switch (work) {
-                .paint => {
-                    self.paint_queued.store(false, .release);
-                    self.paint(arena_state.allocator()) catch {};
-                },
-                .attach => |attach| {
-                    defer work.deinit(self.gpa);
-                    const attached = self.hookAttach(
-                        attach.seq,
-                        attach.name,
-                        attach.options,
-                        attach.actions,
-                    );
-                    self.events.putOneUncancelable(self.io, .{ .attached = attached }) catch unreachable;
-                },
-            }
-        }
+        const expires = self.paint(arena_state.allocator()) catch null;
+        self.events.putOneUncancelable(self.io, .{ .painted = expires }) catch unreachable;
+    }
+
+    /// Runs the ui_attach hooks of `attach` and gives the owner what they
+    /// made. Runs on a task of its own, which the owner started.
+    pub fn attachWorker(self: *Agent, attach: Attach) void {
+        defer attach.deinit(self.gpa);
+        const attached = self.hookAttach(attach.seq, attach.name, attach.options, attach.actions);
+        self.events.putOneUncancelable(self.io, .{ .attached = attached }) catch unreachable;
     }
 
     fn hookAttach(
@@ -1002,7 +921,8 @@ pub const Agent = struct {
         }
     }
 
-    fn paint(self: *Agent, arena: std.mem.Allocator) std.mem.Allocator.Error!void {
+    /// Makes the widgets. Returns when they expire, in ms since the epoch.
+    fn paint(self: *Agent, arena: std.mem.Allocator) std.mem.Allocator.Error!?i64 {
         const span = trace.begin("agent.paint");
         defer span.end();
         const now = self.chosen();
@@ -1026,15 +946,7 @@ pub const Agent = struct {
             try self.postWidget(widgets.editor, &made.content);
             if (made.expires_ms) |at| expires = @min(at, expires orelse at);
         }
-        if (self.refresh) |*task| task.cancel(self.io);
-        self.refresh = null;
-        const at = expires orelse return;
-        self.refresh = self.io.concurrent(repaintAfter, .{ self, @max(at - status.now_ms, min_refresh_ms) }) catch null;
-    }
-
-    fn repaintAfter(self: *Agent, delay_ms: i64) void {
-        self.io.sleep(.fromMilliseconds(delay_ms), .awake) catch return;
-        self.repaint();
+        return expires;
     }
 
     fn postWidget(self: *Agent, name: []const u8, rows: []const widgets.Row) std.mem.Allocator.Error!void {
@@ -1430,6 +1342,8 @@ fn expectActivity(log: *EventLog, text: ?[]const u8) !void {
 test "editor borders show run activity and replay to next UI" {
     var options = testOptions(&.{});
     options.widgets = .{ .footerFn = noFooter, .editorFn = statusEditor };
+    var next: EventLog = .{ .skip = helpers.isWidgetless };
+    defer next.deinit();
     var harness: Harness = undefined;
     try harness.initOptions(&.{.{ .text = &.{"partial"}, .wait_for_abort = true }}, options);
     defer harness.deinit();
@@ -1442,8 +1356,6 @@ test "editor borders show run activity and replay to next UI" {
 
     try harness.send(.detach);
     try harness.log.waitFor(.response, harness.log.count(.response) + 1);
-    var next: EventLog = .{ .skip = helpers.isWidgetless };
-    defer next.deinit();
     try harness.sendFrom(next.sink(), .{ .attach = .{} });
     try next.waitFor(.response, 1);
     try expectWidget(&next, widgets.editor, "idle");
@@ -1457,6 +1369,8 @@ test "footer updates on usage or selection change and replays on attach" {
     options.models = &choices;
     options.level = .high;
     options.widgets = .{ .footerFn = statusFooter, .editorFn = noEditor };
+    var next: EventLog = .{ .skip = helpers.isWidgetless };
+    defer next.deinit();
     var harness: Harness = undefined;
     try harness.initOptions(&.{.{ .text = &.{"hi"}, .usage = .{ .input = 7, .output = 2 } }}, options);
     defer harness.deinit();
@@ -1477,8 +1391,6 @@ test "footer updates on usage or selection change and replays on attach" {
 
     try harness.send(.detach);
     try harness.log.waitFor(.response, harness.log.count(.response) + 1);
-    var next: EventLog = .{ .skip = helpers.isWidgetless };
-    defer next.deinit();
     try harness.sendFrom(next.sink(), .{ .attach = .{} });
     try next.waitFor(.response, 1);
     try expectFooter(&next, "fake/narrow low /work 7");
@@ -2058,12 +1970,12 @@ test "agent resumes earlier history and usage on next request" {
     options.used = earlier;
     options.last_request = .{ .model = "fake/model", .usage = .{ .input = 60, .output = 5 } };
     options.session_id = session_id;
+    var replayed: EventLog = .{ .skip = helpers.isState };
+    defer replayed.deinit();
     var harness: Harness = undefined;
     try harness.initOptions(&.{.{ .text = &.{"second"}, .usage = .{ .input = 7 } }}, options);
     defer harness.deinit();
 
-    var replayed: EventLog = .{ .skip = helpers.isState };
-    defer replayed.deinit();
     try harness.send(.detach);
     try harness.sendFrom(replayed.sink(), .{ .attach = .{ .replay = true } });
     try replayed.waitFor(.replay_end, 1);
@@ -2610,11 +2522,11 @@ fn lastFailure(harness: *Harness) []const u8 {
 test "a second attach is answered on its own sink and leaves the first UI attached" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
+    var second: EventLog = .{ .skip = helpers.isState };
+    defer second.deinit();
     var harness: Harness = undefined;
     try harness.init(&.{.{ .text = &.{"pong"} }});
     defer harness.deinit();
-    var second: EventLog = .{ .skip = helpers.isState };
-    defer second.deinit();
 
     try harness.sendFrom(second.sink(), .{ .attach = .{} });
     try second.waitFor(.response, 1);
@@ -2630,6 +2542,8 @@ test "detach is the last message on a sink while the run continues for the next 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var next: EventLog = .{ .skip = helpers.isState };
+    defer next.deinit();
     var harness: Harness = undefined;
     try harness.init(&.{.{ .text = &.{"pong"}, .hold = true }});
     defer harness.deinit();
@@ -2638,8 +2552,6 @@ test "detach is the last message on a sink while the run continues for the next 
     try harness.log.waitFor(.text_delta, 1);
     try harness.send(.detach);
     try harness.log.waitFor(.response, 2);
-    var next: EventLog = .{ .skip = helpers.isState };
-    defer next.deinit();
     try harness.sendFrom(next.sink(), .{ .attach = .{} });
     try next.waitFor(.response, 1);
     harness.script.release();
@@ -4245,6 +4157,8 @@ test "attaching after a detached interrupt delivers the notice once and returns 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var second: EventLog = .{ .skip = helpers.isState };
+    defer second.deinit();
     var harness: Harness = undefined;
     try harness.init(&.{.{ .text = &.{"par"}, .wait_for_abort = true }});
     defer harness.deinit();
@@ -4257,8 +4171,6 @@ test "attaching after a detached interrupt delivers the notice once and returns 
     // The run ends before the next UI asks.
     try testing.io.sleep(.fromMilliseconds(100), .awake);
 
-    var second: EventLog = .{ .skip = helpers.isState };
-    defer second.deinit();
     try harness.sendFrom(second.sink(), .{ .attach = .{ .replay = true } });
     try second.waitFor(.prompts_returned, 1);
 
@@ -4461,6 +4373,8 @@ test "notices that come while no UI is attached reach the next UI that attaches"
     var options = testOptions(&.{});
     options.models = &waiting;
     options.model = 1;
+    var next: EventLog = .{ .skip = helpers.isState };
+    defer next.deinit();
     var harness: Harness = undefined;
     try harness.initOptions(&.{}, options);
     defer harness.deinit();
@@ -4472,8 +4386,6 @@ test "notices that come while no UI is attached reach the next UI that attaches"
     // The notices are on their way before the next UI asks.
     try testing.io.sleep(.fromMilliseconds(50), .awake);
 
-    var next: EventLog = .{ .skip = helpers.isState };
-    defer next.deinit();
     try harness.sendFrom(next.sink(), .{ .attach = .{} });
     try next.waitFor(.notice, 2);
     var texts: std.ArrayList([]const u8) = .empty;
@@ -4504,11 +4416,11 @@ fn expectSelection(harness: *Harness, model: []const u8, level: ?models.Level) !
 }
 
 test "attach answers with the reasoning level of a model that reasons" {
+    var log: EventLog = .{ .skip = helpers.isState };
+    defer log.deinit();
     var harness: Harness = undefined;
     try harness.initModels(&.{}, &choices, .medium);
     defer harness.deinit();
-    var log: EventLog = .{ .skip = helpers.isState };
-    defer log.deinit();
 
     try harness.send(.detach);
     try harness.log.waitFor(.response, 1);
@@ -4535,11 +4447,11 @@ test "set_thinking selects the level, or the nearest one that the model supports
 }
 
 test "the session lists the models that can be selected, with their levels, for a UI to cycle through" {
+    var log: EventLog = .{ .skip = helpers.isState };
+    defer log.deinit();
     var harness: Harness = undefined;
     try harness.initModels(&.{}, &choices, .high);
     defer harness.deinit();
-    var log: EventLog = .{ .skip = helpers.isState };
-    defer log.deinit();
 
     try harness.send(.detach);
     try harness.log.waitFor(.response, 1);
@@ -4828,6 +4740,8 @@ test "tool activity text reaches current and attaching UIs without persisting ac
     var options = testOptions(&.{});
     options.registry = &registry;
     options.widgets = .{ .footerFn = noFooter, .editorFn = statusEditor };
+    var next: EventLog = .{ .skip = helpers.isWidgetless };
+    defer next.deinit();
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{ .calls = &.{toolCall("call-1", "status", "{}")}, .finish = .tool_calls },
@@ -4851,8 +4765,6 @@ test "tool activity text reaches current and attaching UIs without persisting ac
 
     try harness.send(.detach);
     try harness.log.waitFor(.response, harness.log.count(.response) + 1);
-    var next: EventLog = .{ .skip = helpers.isWidgetless };
-    defer next.deinit();
     try harness.sendFrom(next.sink(), .{ .attach = .{} });
     try next.waitFor(.response, 1);
     try expectActivity(&next, "Working");

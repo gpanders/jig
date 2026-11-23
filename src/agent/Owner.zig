@@ -33,8 +33,18 @@ running: bool = false,
 /// The runner writes a summary.
 compacting: bool = false,
 stopping: bool = false,
-/// The runner and the helper are done.
+/// The runner is done.
 ending: bool = false,
+/// The tasks that the owner started to paint or to attach a UI.
+workers: std.Io.Group = .init,
+/// The workers that have not told that they ended.
+working: u32 = 0,
+/// A worker paints.
+painting: bool = false,
+/// The widgets changed while a worker painted.
+paint_again: bool = false,
+/// Asks for a paint once the widgets expired.
+refresh: ?std.Io.Future(void) = null,
 /// The functions of keys that run.
 keys: u32 = 0,
 /// The events that handlers of overlays, other than those of the agent, have
@@ -104,8 +114,8 @@ pub fn main(agent: *Agent) void {
     defer self.open_overlays.deinit(agent.gpa);
     self.publish();
     // The first footer, which a UI that attaches gets.
-    agent.repaint();
-    while (!self.ending or self.keys > 0 or self.deliveries > 0) {
+    self.repaint();
+    while (!self.ending or self.keys > 0 or self.deliveries > 0 or self.working > 0) {
         switch (agent.events.getOneUncancelable(agent.io) catch unreachable) {
             .request => |request| self.handle(request),
             .message => |message| {
@@ -114,6 +124,7 @@ pub fn main(agent: *Agent) void {
             },
             .attached => |attached| {
                 defer attached.deinit(agent.gpa);
+                self.working -= 1;
                 self.finishAttach(
                     attached.seq,
                     attached.name,
@@ -133,6 +144,8 @@ pub fn main(agent: *Agent) void {
                 self.publish();
             },
             .delivered => self.deliveries -= 1,
+            .painted => |expires| self.painted(expires),
+            .repaint => self.repaint(),
             .wake => |event| self.wake(event),
             .take => |take| {
                 // After an interrupt, the prompts go back to the user.
@@ -146,7 +159,7 @@ pub fn main(agent: *Agent) void {
             },
             .rebound => {
                 self.sendBindings();
-                agent.repaint();
+                self.repaint();
             },
             .tick => self.showActivity(),
             .activity => |text| {
@@ -180,9 +193,13 @@ pub fn main(agent: *Agent) void {
             },
         }
     }
+    self.workers.await(agent.io) catch |err| switch (err) {
+        error.Canceled => unreachable,
+    };
     self.forgetCall();
     if (self.pending != null) self.dropAttach();
     if (self.timer) |*timer| timer.cancel(agent.io);
+    if (self.refresh) |*refresh| refresh.cancel(agent.io);
     for (self.held.items) |event| event.deinit(agent.gpa);
     self.held.deinit(agent.gpa);
     for (self.unseen.items) |notice| agent.gpa.free(notice.text);
@@ -215,7 +232,7 @@ fn showActivity(self: *Owner) void {
             agent.activity = self.display.shown;
         }
         self.sendActivity();
-        agent.repaint();
+        self.repaint();
     }
     if (self.timer) |*timer| timer.cancel(agent.io);
     self.timer = null;
@@ -230,7 +247,7 @@ fn showActivity(self: *Owner) void {
             agent.activity = wanted;
         }
         self.sendActivity();
-        agent.repaint();
+        self.repaint();
         return;
     };
 }
@@ -244,7 +261,48 @@ fn sendActivity(self: *Owner) void {
 
 fn tickAfter(agent: *Agent, delay_ms: i64) void {
     agent.io.sleep(.fromMilliseconds(delay_ms), .awake) catch return;
-    agent.events.putOne(agent.io, .tick) catch {};
+    agent.events.putOne(agent.io, .tick) catch |err| switch (err) {
+        error.Canceled, error.Closed => {},
+    };
+}
+
+/// Has the widgets made again on a worker. A paint that comes while one
+/// runs makes one more after it.
+fn repaint(self: *Owner) void {
+    if (self.painting) {
+        self.paint_again = true;
+        return;
+    }
+    if (self.ending) return;
+    const agent = self.agent;
+    // Without a task, the widgets stay as they are.
+    self.workers.concurrent(agent.io, Agent.paintWorker, .{agent}) catch return;
+    self.working += 1;
+    self.painting = true;
+}
+
+/// A worker made the widgets, which expire at `expires`, in ms since the epoch.
+fn painted(self: *Owner, expires: ?i64) void {
+    const agent = self.agent;
+    self.working -= 1;
+    self.painting = false;
+    if (self.refresh) |*refresh| refresh.cancel(agent.io);
+    self.refresh = null;
+    if (self.paint_again) {
+        self.paint_again = false;
+        return self.repaint();
+    }
+    const at = expires orelse return;
+    const now: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(agent.io).nanoseconds, std.time.ns_per_ms));
+    const delay_ms = @max(at - now, Agent.min_refresh_ms);
+    self.refresh = agent.io.concurrent(refreshAfter, .{ agent, delay_ms }) catch null;
+}
+
+fn refreshAfter(agent: *Agent, delay_ms: i64) void {
+    agent.io.sleep(.fromMilliseconds(delay_ms), .awake) catch return;
+    agent.events.putOne(agent.io, .repaint) catch |err| switch (err) {
+        error.Canceled, error.Closed => {},
+    };
 }
 
 /// Tracks the active tool call from runner notifications so actions route
@@ -265,7 +323,7 @@ fn observe(self: *Owner, message: protocol.core.Message) void {
                 self.publish();
             }
         },
-        .usage => self.agent.repaint(),
+        .usage => self.repaint(),
         .widget => |widget| for (&self.kept, kept_names) |*kept, name| {
             if (!std.mem.eql(u8, widget.name, name)) continue;
             const copy = widget.dupe(self.agent.gpa) catch return;
@@ -368,7 +426,7 @@ fn publish(self: *Owner) void {
         agent.available = copy;
     }
     self.sendActions();
-    agent.repaint();
+    self.repaint();
 }
 
 fn sendActions(self: *Owner) void {
@@ -664,7 +722,7 @@ fn select(self: *Owner, reply: Reply, method: std.meta.Tag(Request.Method), sele
 }
 
 fn announce(self: *Owner, selected: Agent.Selection) void {
-    self.agent.repaint();
+    self.repaint();
     if (selected.isNone()) return;
     const entry = &self.agent.models[selected.model];
     const model = self.agent.gpa.dupe(u8, self.agent.full_names[selected.model]) catch return;
@@ -758,12 +816,19 @@ fn attach(self: *Owner, reply: Reply, request: @FieldType(Request.Method, "attac
     self.pending = .{ .seq = seq, .id = id, .sink = ui, .session = self.session() };
     self.greet(request.replay);
     if (request.options.len > 0 or request.actions.len > 0) {
-        if (agent.work.put(gpa, agent.io, .{ .attach = .{
+        const hooks: Agent.Attach = .{
             .seq = seq,
             .name = request.name,
             .options = request.options,
             .actions = request.actions,
-        } })) return;
+        };
+        if (self.workers.concurrent(agent.io, Agent.attachWorker, .{ agent, hooks })) {
+            self.working += 1;
+            return;
+        } else |err| switch (err) {
+            // Without a task, the UI attaches without the hooks.
+            error.ConcurrencyUnavailable => {},
+        }
     }
     defer (Request{ .id = id, .from = ui, .method = .{ .attach = request } }).deinit(gpa);
     self.finishAttach(seq, request.name, request.options, request.actions, &.{});
@@ -1025,8 +1090,8 @@ fn finish(self: *Owner) void {
     self.send(.agent_end);
 }
 
-/// Ends the run and the waits of the helper. The owner goes on until
-/// the runner and the helper are done, because both can still send to it.
+/// Ends the run and stops the functions of keys. The owner goes on until
+/// the runner and its workers are done, because they can still send to it.
 fn stop(self: *Owner) void {
     const agent = self.agent;
     self.stopping = true;
