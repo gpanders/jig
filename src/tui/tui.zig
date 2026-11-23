@@ -701,8 +701,10 @@ pub const Tui = struct {
                     },
                     .prompts_returned => |returned| {
                         defer self.gpa.free(returned.text);
-                        for (self.queued.items[0..returned.count]) |prompt| self.gpa.free(prompt);
-                        self.queued.replaceRangeAssumeCapacity(0, returned.count, &.{});
+                        // The prompts can outnumber the queue after a resync.
+                        const count = @min(returned.count, self.queued.items.len);
+                        for (self.queued.items[0..count]) |prompt| self.gpa.free(prompt);
+                        self.queued.replaceRangeAssumeCapacity(0, count, &.{});
                         try self.restore(returned.text);
                     },
                     .replay_start => {

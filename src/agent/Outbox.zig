@@ -3,13 +3,12 @@
 //! The owner queues messages without waiting while a dedicated writer task drains
 //! them to the UI sink. Adjacent text, thinking, and same-call tool output deltas
 //! coalesce in place. When queued bytes exceed `limit_bytes`, droppable messages
-//! are discarded (preserving responses and overlay messages) until the writer
-//! catches up and requests a full state resync.
+//! are discarded (preserving responses, returned prompts, overlay messages and
+//! exempt state) until the writer catches up and requests a full state resync.
 
 const std = @import("std");
 
 const protocol = @import("../protocol.zig");
-const wire = @import("../wire.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -61,6 +60,7 @@ pub const Report = struct {
 
 const Entry = struct {
     message: Message,
+    budget: Budget,
     bytes: u32,
     /// Coalesced delta text replacing `message`'s text slice when non-empty.
     joined: std.ArrayList(u8) = .empty,
@@ -112,20 +112,21 @@ pub fn destroy(self: *Outbox) void {
 
 /// Takes ownership of `message` and queues it for the UI without waiting on the writer.
 pub fn put(self: *Outbox, message: Message, budget: Budget) void {
-    const size: u32 = if (budget == .limited) sizeOf(message) else 0;
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
     assert(self.phase != .closed);
-    const droppable = canDrop(message);
+    const droppable = budget == .limited and canDrop(message);
     if (droppable and self.sync != .current) return message.deinit(self.gpa);
+    const size: u32 = if (budget == .limited) sizeOf(message) else 0;
     if (self.limit_bytes -| self.bytes < size) {
-        self.dropAll();
+        const dropped = self.dropAll();
+        if (dropped > 0 or droppable) self.lose();
         if (droppable) return message.deinit(self.gpa);
     }
     defer self.changed.signal(self.io);
-    if (self.join(message, size)) return;
-    self.entries.append(self.gpa, .{ .message = message, .bytes = size }) catch {
-        if (droppable) self.sync = .lost;
+    if (self.join(message, budget, size)) return;
+    self.entries.append(self.gpa, .{ .message = message, .budget = budget, .bytes = size }) catch {
+        if (droppable) self.lose();
         return message.deinit(self.gpa);
     };
     self.bytes +|= size;
@@ -136,7 +137,8 @@ pub fn putFirst(self: *Outbox, message: Message) void {
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
     assert(self.phase == .held);
-    self.entries.insert(self.gpa, 0, .{ .message = message, .bytes = 0 }) catch message.deinit(self.gpa);
+    const entry: Entry = .{ .message = message, .budget = .exempt, .bytes = 0 };
+    self.entries.insert(self.gpa, 0, entry) catch message.deinit(self.gpa);
 }
 
 /// Drains and returns all queued messages from a held outbox. Caller owns the slice and messages.
@@ -228,12 +230,15 @@ fn next(self: *Outbox, batch: *std.ArrayList(Entry)) Next {
     }
 }
 
-fn dropAll(self: *Outbox) void {
+/// Returns how many limited messages it dropped.
+fn dropAll(self: *Outbox) u32 {
     var kept: u32 = 0;
+    var dropped: u32 = 0;
     self.bytes = 0;
     for (self.entries.items) |*entry| {
-        if (canDrop(entry.message)) {
+        if (entry.budget == .limited and canDrop(entry.message)) {
             entry.settle(self.gpa).deinit(self.gpa);
+            dropped += 1;
             continue;
         }
         self.entries.items[kept] = entry.*;
@@ -241,12 +246,19 @@ fn dropAll(self: *Outbox) void {
         kept += 1;
     }
     self.entries.shrinkRetainingCapacity(kept);
-    self.sync = .lost;
+    return dropped;
 }
 
-fn join(self: *Outbox, message: Message, size: u32) bool {
+/// Notes that the UI misses messages. Once the writer reported `stale`,
+/// the state that the owner sends covers them.
+fn lose(self: *Outbox) void {
+    if (self.sync == .current) self.sync = .lost;
+}
+
+fn join(self: *Outbox, message: Message, budget: Budget, size: u32) bool {
     if (self.entries.items.len == 0) return false;
     const last = &self.entries.items[self.entries.items.len - 1];
+    if (last.budget != budget) return false;
     if (!joins(last.message, message)) return false;
     var copy = message;
     const text = textOf(&copy).?.*;
@@ -285,21 +297,41 @@ fn textOf(message: *Message) ?*[]const u8 {
     };
 }
 
-/// Responses and overlay messages cannot be reconstructed during resync.
+/// Responses, returned prompts and overlay messages cannot be reconstructed
+/// during resync.
 fn canDrop(message: Message) bool {
     return switch (message) {
-        .response, .overlay_open, .overlay_update, .overlay_close => false,
+        .response, .prompts_returned, .overlay_open, .overlay_update, .overlay_close => false,
         else => true,
     };
 }
 
-fn sizeOf(message: Message) u32 {
-    var buffer: [64]u8 = undefined;
-    var counter: Io.Writer.Discarding = .init(&buffer);
-    wire.writeMessage(&counter.writer, message) catch |err| switch (err) {
-        error.WriteFailed => unreachable,
+/// Estimates the wire size of `value` from its text length, plus a few bytes
+/// for each other field. This is much cheaper than encoding it.
+fn sizeOf(value: anytype) u32 {
+    const T = @TypeOf(value);
+    return switch (@typeInfo(T)) {
+        .pointer => |pointer| if (pointer.size != .slice)
+            8
+        else if (pointer.child == u8)
+            std.math.lossyCast(u32, value.len) +| 2
+        else items: {
+            var size: u32 = 2;
+            for (value) |item| size +|= sizeOf(item);
+            break :items size;
+        },
+        .@"struct" => |info| fields: {
+            var size: u32 = 2;
+            inline for (info.field_names) |name| size +|= sizeOf(@field(value, name));
+            break :fields size;
+        },
+        .optional => if (value) |inner| sizeOf(inner) else 4,
+        .@"union" => switch (value) {
+            inline else => |payload| sizeOf(payload),
+        },
+        .void => 0,
+        else => 8,
     };
-    return std.math.lossyCast(u32, counter.fullCount());
 }
 
 const testing = std.testing;
@@ -366,7 +398,7 @@ test "deltas that wait join the delta of their kind before them" {
     try testing.expectEqualSlices(News, &.{.ended}, reports.news.items);
 }
 
-test "an outbox over its limit keeps responses and overlay messages, and reports stale once the UI reads" {
+test "an outbox over its limit keeps undroppable messages and reports stale once the UI reads" {
     var log: EventLog = .{};
     defer log.deinit();
     var reports: Reports = .{};
@@ -374,6 +406,7 @@ test "an outbox over its limit keeps responses and overlay messages, and reports
     const outbox: *Outbox = try .create(testing.allocator, testing.io, log.sink(), 7, 64, reports.report());
     outbox.put(.{ .response = .{ .id = 1, .outcome = .{ .result = .submit } } }, .limited);
     outbox.put(.{ .notice = .{ .kind = .info, .text = dupe("dropped") } }, .limited);
+    outbox.put(.{ .prompts_returned = .{ .count = 1, .text = dupe("hi") } }, .limited);
     outbox.put(.{ .text_delta = dupe("a") }, .limited);
     outbox.put(.{ .text_delta = dupe(&@as([64]u8, @splat('b'))) }, .limited);
     outbox.put(.{ .overlay_close = 3 }, .limited);
@@ -390,12 +423,36 @@ test "an outbox over its limit keeps responses and overlay messages, and reports
 
     log.collect();
     const events = log.events.items;
-    try testing.expectEqual(4, events.len);
+    try testing.expectEqual(5, events.len);
     try testing.expect(events[0] == .response);
-    try testing.expectEqual(3, events[1].overlay_close);
-    try testing.expect(events[2] == .resync);
-    try testing.expectEqual(128, events[3].text_delta.len);
+    try testing.expectEqualStrings("hi", events[1].prompts_returned.text);
+    try testing.expectEqual(3, events[2].overlay_close);
+    try testing.expect(events[3] == .resync);
+    try testing.expectEqual(128, events[4].text_delta.len);
     try testing.expectEqualSlices(News, &.{ .stale, .ended }, reports.news.items);
+}
+
+test "an outbox over its limit keeps the UI's state and reports stale only when it drops messages" {
+    var log: EventLog = .{};
+    defer log.deinit();
+    var reports: Reports = .{};
+    defer reports.deinit();
+    const outbox: *Outbox = try .create(testing.allocator, testing.io, log.sink(), 7, 16, reports.report());
+    outbox.put(.resync, .exempt);
+    outbox.put(.{ .user_message = dupe("state") }, .exempt);
+    const failure: protocol.core.Response.Error = .{ .code = .detached, .message = dupe(&@as([32]u8, @splat('e'))) };
+    outbox.put(.{ .response = .{ .id = 1, .outcome = .{ .err = failure } } }, .limited);
+    outbox.release();
+    outbox.close();
+    outbox.write();
+
+    log.collect();
+    const events = log.events.items;
+    try testing.expectEqual(3, events.len);
+    try testing.expect(events[0] == .resync);
+    try testing.expectEqualStrings("state", events[1].user_message);
+    try testing.expect(events[2] == .response);
+    try testing.expectEqualSlices(News, &.{.ended}, reports.news.items);
 }
 
 fn refuse(_: *anyopaque, _: Message) bool {
