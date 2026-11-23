@@ -124,57 +124,90 @@ pub const Activity = struct {
     text: []const u8,
     /// In percent, when it is known.
     progress: ?u8 = null,
-
-    fn eql(a: ?Activity, b: ?Activity) bool {
-        const left = a orelse return b == null;
-        const right = b orelse return false;
-        return left.progress == right.progress and std.mem.eql(u8, left.text, right.text);
-    }
 };
 
 /// Debounces activity display to prevent flicker: waits `delay_ms` before
-/// showing and keeps visible for at least `hold_ms`.
+/// showing and keeps visible for at least `hold_ms`. Stores the shown text
+/// inline so it never borrows caller memory.
 pub const ActivityDisplay = struct {
-    shown: ?Activity = null,
-    /// When `shown` started to show, or when the activity that waits to
-    /// show started.
+    pub const max_text_bytes = 256;
+
+    stored: ?Stored = null,
+    /// When `stored` started to show, or when the waiting activity started.
     since: ?i64 = null,
     delay_ms: i64 = 200,
     hold_ms: i64 = 500,
 
-    /// Takes the activity at `now_ms`. Returns when to call it again, or
-    /// null when nothing waits.
-    pub fn update(self: *ActivityDisplay, now_ms: i64, wanted: ?Activity) ?i64 {
-        if (self.shown != null) {
-            if (wanted != null) {
-                self.shown = wanted;
-                return null;
+    pub const Outcome = struct {
+        changed: bool,
+        next_ms: ?i64,
+    };
+
+    const Stored = struct {
+        buffer: [max_text_bytes]u8 = undefined,
+        len: u16 = 0,
+        progress: ?u8 = null,
+
+        fn from(activity: Activity) Stored {
+            var stored: Stored = .{ .progress = activity.progress };
+            const cut = utf8Prefix(activity.text, max_text_bytes);
+            @memcpy(stored.buffer[0..cut], activity.text[0..cut]);
+            stored.len = @intCast(cut);
+            return stored;
+        }
+
+        fn view(self: *const Stored) Activity {
+            return .{ .text = self.buffer[0..self.len], .progress = self.progress };
+        }
+
+        fn eql(self: *const Stored, other: *const Stored) bool {
+            return self.progress == other.progress and
+                std.mem.eql(u8, self.buffer[0..self.len], other.buffer[0..other.len]);
+        }
+    };
+
+    /// Currently displayed activity, borrowing from `self`.
+    pub fn current(self: *const ActivityDisplay) ?Activity {
+        return if (self.stored) |*shown| shown.view() else null;
+    }
+
+    /// Takes the activity at `now_ms`. Reports whether the displayed activity
+    /// changed and when to call `update` again, or null when nothing waits.
+    pub fn update(self: *ActivityDisplay, now_ms: i64, wanted: ?Activity) Outcome {
+        if (self.stored) |*existing| {
+            if (wanted) |next| {
+                const updated: Stored = .from(next);
+                if (existing.eql(&updated)) return .{ .changed = false, .next_ms = null };
+                existing.* = updated;
+                return .{ .changed = true, .next_ms = null };
             }
             const until = self.since.? + self.hold_ms;
-            if (now_ms < until) return until;
-            self.shown = null;
+            if (now_ms < until) return .{ .changed = false, .next_ms = until };
+            self.stored = null;
             self.since = null;
-            return null;
+            return .{ .changed = true, .next_ms = null };
         }
-        if (wanted == null) {
+        const next = wanted orelse {
             self.since = null;
-            return null;
-        }
+            return .{ .changed = false, .next_ms = null };
+        };
         const started = self.since orelse now_ms;
         self.since = started;
         if (now_ms < started + self.delay_ms) {
-            return started + self.delay_ms;
+            return .{ .changed = false, .next_ms = started + self.delay_ms };
         }
-        self.shown = wanted;
+        self.stored = .from(next);
         self.since = now_ms;
-        return null;
-    }
-
-    /// Returns true if displayed activity changed since `before`.
-    pub fn changed(self: *const ActivityDisplay, before: ?Activity) bool {
-        return !Activity.eql(before, self.shown);
+        return .{ .changed = true, .next_ms = null };
     }
 };
+
+fn utf8Prefix(text: []const u8, limit: usize) usize {
+    if (text.len <= limit) return text.len;
+    var end = limit;
+    while (end > 0 and (text[end] & 0xC0) == 0x80) end -= 1;
+    return end;
+}
 
 /// Default footer: cwd on row 1, followed by usage, cost, context and model.
 /// Omits unknown values and zero usage or cost.
@@ -396,35 +429,79 @@ test "default editor shows spinner with activity on left and bound actions on ri
 }
 
 test "activity display debounces show and holds visible briefly" {
+    const Outcome = ActivityDisplay.Outcome;
     const working: Activity = .{ .text = "Working" };
     var display: ActivityDisplay = .{};
-    try testing.expectEqual(@as(?i64, 200), display.update(0, working));
-    try testing.expectEqual(null, display.shown);
+    try testing.expectEqual(Outcome{ .changed = false, .next_ms = 200 }, display.update(0, working));
+    try testing.expectEqual(null, display.current());
     // It ended before it showed.
-    try testing.expectEqual(@as(?i64, null), display.update(150, null));
-    try testing.expectEqual(null, display.shown);
+    try testing.expectEqual(Outcome{ .changed = false, .next_ms = null }, display.update(150, null));
+    try testing.expectEqual(null, display.current());
 
-    try testing.expectEqual(@as(?i64, 1200), display.update(1000, working));
-    try testing.expectEqual(@as(?i64, null), display.update(1200, working));
-    try testing.expectEqualStrings("Working", display.shown.?.text);
-    try testing.expectEqual(@as(?i64, 1700), display.update(1300, null));
-    try testing.expectEqualStrings("Working", display.shown.?.text);
+    try testing.expectEqual(Outcome{ .changed = false, .next_ms = 1200 }, display.update(1000, working));
+    try testing.expectEqual(Outcome{ .changed = true, .next_ms = null }, display.update(1200, working));
+    try testing.expectEqualStrings("Working", display.current().?.text);
+    try testing.expectEqual(Outcome{ .changed = false, .next_ms = 1700 }, display.update(1300, null));
+    try testing.expectEqualStrings("Working", display.current().?.text);
     // It came back while it still showed.
-    try testing.expectEqual(@as(?i64, null), display.update(1400, working));
-    try testing.expectEqual(@as(?i64, 1700), display.update(1500, null));
-    try testing.expectEqual(@as(?i64, null), display.update(1700, null));
-    try testing.expectEqual(null, display.shown);
+    try testing.expectEqual(Outcome{ .changed = false, .next_ms = null }, display.update(1400, working));
+    try testing.expectEqual(Outcome{ .changed = false, .next_ms = 1700 }, display.update(1500, null));
+    try testing.expectEqual(Outcome{ .changed = true, .next_ms = null }, display.update(1700, null));
+    try testing.expectEqual(null, display.current());
 }
 
 test "a shown activity takes a new text or progress at once" {
+    const Outcome = ActivityDisplay.Outcome;
     var display: ActivityDisplay = .{};
     _ = display.update(0, .{ .text = "Downloading", .progress = 10 });
     _ = display.update(200, .{ .text = "Downloading", .progress = 10 });
-    try testing.expectEqual(@as(?i64, null), display.update(210, .{ .text = "Downloading", .progress = 60 }));
-    try testing.expectEqual(@as(?u8, 60), display.shown.?.progress);
-    try testing.expectEqual(@as(?i64, null), display.update(220, .{ .text = "Working" }));
-    try testing.expectEqualStrings("Working", display.shown.?.text);
-    try testing.expectEqual(null, display.shown.?.progress);
+    try testing.expectEqual(
+        Outcome{ .changed = false, .next_ms = null },
+        display.update(205, .{ .text = "Downloading", .progress = 10 }),
+    );
+    try testing.expectEqual(
+        Outcome{ .changed = true, .next_ms = null },
+        display.update(210, .{ .text = "Downloading", .progress = 60 }),
+    );
+    try testing.expectEqual(@as(?u8, 60), display.current().?.progress);
+    try testing.expectEqual(
+        Outcome{ .changed = true, .next_ms = null },
+        display.update(220, .{ .text = "Working" }),
+    );
+    try testing.expectEqualStrings("Working", display.current().?.text);
+    try testing.expectEqual(null, display.current().?.progress);
+}
+
+test "activity display copies text inline and truncates on UTF-8 boundaries" {
+    const max = ActivityDisplay.max_text_bytes;
+    var display: ActivityDisplay = .{ .delay_ms = 0, .hold_ms = 500 };
+    var buf = "Reading tests".*;
+    _ = display.update(0, .{ .text = &buf });
+    @memset(&buf, 'X');
+    try testing.expectEqualStrings("Reading tests", display.current().?.text);
+    _ = display.update(100, null);
+    try testing.expectEqualStrings("Reading tests", display.current().?.text);
+
+    // 2-byte ('é'), 3-byte ('€'), and 4-byte ('😀') sequences straddling max_text_bytes.
+    const cases = [_]struct { pad: usize, glyph: []const u8, expect_len: usize }{
+        .{ .pad = max - 1, .glyph = "é", .expect_len = max - 1 },
+        .{ .pad = max - 2, .glyph = "é", .expect_len = max },
+        .{ .pad = max - 2, .glyph = "€", .expect_len = max - 2 },
+        .{ .pad = max - 1, .glyph = "😀", .expect_len = max - 1 },
+        .{ .pad = max - 3, .glyph = "😀", .expect_len = max - 3 },
+        .{ .pad = max - 4, .glyph = "😀", .expect_len = max },
+    };
+    var long: [max + 8]u8 = undefined;
+    for (cases, 0..) |case, idx| {
+        @memset(long[0..case.pad], 'a');
+        @memcpy(long[case.pad..][0..case.glyph.len], case.glyph);
+        long[case.pad + case.glyph.len] = 'z';
+        const input = long[0 .. case.pad + case.glyph.len + 1];
+        _ = display.update(@intCast(200 + idx), .{ .text = input });
+        const shown = display.current().?.text;
+        try testing.expectEqual(case.expect_len, shown.len);
+        try testing.expect(std.unicode.utf8ValidateSlice(shown));
+    }
 }
 
 test "the footer of jig warns about a context that is nearly full with the role of the percent" {

@@ -174,8 +174,7 @@ pub fn main(agent: *Agent) void {
         .display = agent.activity_display,
         .conversation = .{ .run = &agent.conversation },
     };
-    std.debug.assert(agent.activity == null);
-    std.debug.assert(self.display.shown == null);
+    std.debug.assert(self.display.current() == null);
     defer self.children.deinit(agent.gpa);
     defer self.streaming.deinit(agent.gpa);
     defer for (self.kept) |kept| if (kept) |widget| widget.deinit(agent.gpa);
@@ -380,33 +379,12 @@ fn showActivity(self: *Owner) void {
         .idle => if (self.compacting) .{ .text = "Compacting" } else if (self.running) .{ .text = self.activity_text orelse "Working" } else null,
     };
     const now = std.Io.Clock.awake.now(agent.io).toMilliseconds();
-    const before = self.display;
-    const next = self.display.update(now, wanted);
-    if (self.display.changed(before.shown)) {
-        const owned: ?widgets.Activity = if (self.display.shown) |shown| blk: {
-            const copy = agent.gpa.dupe(u8, shown.text) catch {
-                self.display = before;
-                self.tick_at = if (next) |at| fromNow(agent.io, at - now) else null;
-                return;
-            };
-            break :blk .{ .text = copy, .progress = shown.progress };
-        } else null;
-        const old = swap: {
-            agent.status_lock.lockUncancelable(agent.io);
-            defer agent.status_lock.unlock(agent.io);
-            const old = agent.activity;
-            agent.activity = owned;
-            break :swap old;
-        };
-        if (old) |prev| agent.gpa.free(prev.text);
-        self.display.shown = owned;
+    const outcome = self.display.update(now, wanted);
+    if (outcome.changed) {
         self.sendActivity();
         self.repaint();
-    } else {
-        // Keep `display.shown` pointing to `agent.activity`'s owned slice.
-        self.display.shown = before.shown;
     }
-    self.tick_at = if (next) |at| fromNow(agent.io, at - now) else null;
+    self.tick_at = if (outcome.next_ms) |at| fromNow(agent.io, at - now) else null;
 }
 
 fn fromNow(io: std.Io, delay_ms: i64) std.Io.Clock.Timestamp {
@@ -433,7 +411,7 @@ fn timersExpired(self: *Owner) void {
 
 /// Tells the UI the activity that shows.
 fn sendActivity(self: *Owner) void {
-    const shown = self.display.shown orelse return self.send(.{ .activity = null });
+    const shown = self.display.current() orelse return self.send(.{ .activity = null });
     const text = self.agent.gpa.dupe(u8, shown.text) catch return;
     self.send(.{ .activity = .{ .text = text, .progress = shown.progress } });
 }
@@ -447,10 +425,44 @@ fn repaint(self: *Owner) void {
     }
     if (self.ending) return;
     const agent = self.agent;
+    const job = self.makePaintJob() catch return;
     // Without a task, the widgets stay as they are.
-    self.workers.concurrent(agent.io, Agent.paintWorker, .{agent}) catch return;
+    self.workers.concurrent(agent.io, Agent.paintWorker, .{ agent, job }) catch {
+        job.deinit(agent.gpa);
+        return;
+    };
     self.working += 1;
     self.painting = true;
+}
+
+fn makePaintJob(self: *Owner) std.mem.Allocator.Error!*Agent.PaintJob {
+    const agent = self.agent;
+    const job = try agent.gpa.create(Agent.PaintJob);
+    job.arena = .init(agent.gpa);
+    errdefer job.deinit(agent.gpa);
+    const arena = job.arena.allocator();
+    const now = agent.chosen();
+    const level: ?models.Level = if (now) |known| if (models.reasons(known.entry))
+        known.selection.level
+    else
+        null else null;
+    var status: widgets.Status = .{
+        .model = if (now) |known| known.name else "",
+        .level = level,
+        .cwd = agent.cwd,
+        .home = agent.home,
+        .now_ms = @intCast(@divTrunc(std.Io.Clock.real.now(agent.io).nanoseconds, std.time.ns_per_ms)),
+    };
+    try agent.fillUsage(arena, &status);
+    status.actions = try agent.actionList(arena);
+    if (self.display.current()) |activity| {
+        status.activity = .{
+            .text = try arena.dupe(u8, activity.text),
+            .progress = activity.progress,
+        };
+    }
+    job.status = status;
+    return job;
 }
 
 /// A worker made the widgets, which expire at `expires`, in ms since the epoch.

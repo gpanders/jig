@@ -108,8 +108,6 @@ pub const Agent = struct {
     /// The actions of the core that can run now. The owner writes it.
     /// Guarded by `status_lock`.
     available: []actions.Available = &.{},
-    /// Activity shown by widgets. Guarded by `status_lock` and owned by the agent.
-    activity: ?widgets.Activity = null,
     /// The key bindings. Must outlive the agent.
     bindings: *actions.Bindings,
     /// The bindings that the agent made itself, when none were given.
@@ -594,7 +592,6 @@ pub const Agent = struct {
             self.gpa.free(action.label);
         }
         self.gpa.free(self.available);
-        if (self.activity) |activity| self.gpa.free(activity.text);
         self.conversation.deinit();
         models.freeUsed(self.gpa, &self.used);
         if (self.last) |last| self.gpa.free(last.model);
@@ -835,12 +832,22 @@ pub const Agent = struct {
         ended.call();
     }
 
-    /// Makes the widgets and tells the owner when they expire. Runs on a
-    /// task of its own, which the owner started.
-    pub fn paintWorker(self: *Agent) void {
-        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
-        defer arena_state.deinit();
-        const expires = self.paint(arena_state.allocator()) catch null;
+    /// Self-contained snapshot handed from `Owner` to `paintWorker`.
+    pub const PaintJob = struct {
+        arena: std.heap.ArenaAllocator,
+        status: widgets.Status,
+
+        pub fn deinit(self: *PaintJob, gpa: std.mem.Allocator) void {
+            self.arena.deinit();
+            gpa.destroy(self);
+        }
+    };
+
+    /// Renders widgets from `job`'s snapshot and tells the owner when they expire.
+    /// Owns `job` and frees it before returning.
+    pub fn paintWorker(self: *Agent, job: *PaintJob) void {
+        defer job.deinit(self.gpa);
+        const expires = self.paint(job.arena.allocator(), job.status) catch null;
         self.events.putUncancelable(self.io, .{ .painted = expires }) catch unreachable;
     }
 
@@ -910,27 +917,10 @@ pub const Agent = struct {
         }
     }
 
-    /// Makes the widgets. Returns when they expire, in ms since the epoch.
-    fn paint(self: *Agent, arena: std.mem.Allocator) std.mem.Allocator.Error!?i64 {
+    /// Makes the widgets from `status`. Returns when they expire, in ms since the epoch.
+    fn paint(self: *Agent, arena: std.mem.Allocator, status: widgets.Status) std.mem.Allocator.Error!?i64 {
         const span = trace.begin("agent.paint");
         defer span.end();
-        const now = self.chosen();
-        const level: ?models.Level = if (now) |known| if (models.reasons(known.entry)) known.selection.level else null else null;
-        var status: widgets.Status = .{ .model = if (now) |known| known.name else "", .level = level, .cwd = self.cwd };
-        try self.fillUsage(arena, &status);
-        status.actions = try self.actionList(arena);
-        status.home = self.home;
-        status.now_ms = @intCast(@divTrunc(std.Io.Clock.real.now(self.io).nanoseconds, std.time.ns_per_ms));
-        {
-            self.status_lock.lockUncancelable(self.io);
-            defer self.status_lock.unlock(self.io);
-            if (self.activity) |activity| {
-                status.activity = .{
-                    .text = try arena.dupe(u8, activity.text),
-                    .progress = activity.progress,
-                };
-            }
-        }
         var expires: ?i64 = null;
         if (self.widgets.footer(arena, status)) |made| {
             try self.postWidget(widgets.footer, made.content);
