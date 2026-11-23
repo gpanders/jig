@@ -150,10 +150,14 @@ pub fn wait(self: *LuaActor, state: State, work: *Wait, k: c.lua_KFunction, cont
         lua.raise(state, "cannot wait here", .{});
     }
     assert(request.wait == null);
+    // The work can put the request back before `concurrent` returns.
+    request.wait = work;
+    request.phase = .waiting;
     work.future = self.io.concurrent(runWait, .{ self, request, work }) catch {
+        request.wait = null;
+        request.phase = .running;
         lua.raise(state, "cannot wait: no task is free", .{});
     };
-    request.wait = work;
     return c.lua_yieldk(state, 0, context, k);
 }
 
@@ -267,7 +271,7 @@ fn proceedWith(self: *LuaActor, request: *Request, args: c_int) void {
         .yielded => if (request.wait == null) {
             self.end(request, "Lua code yielded outside a coroutine");
         } else {
-            request.phase = .waiting;
+            assert(request.phase == .waiting);
         },
     }
 }
