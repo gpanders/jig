@@ -1784,7 +1784,7 @@ test "attach applies ui_attach hooks and warns on unknown options" {
     try testing.expectEqualStrings("the UI tui has no option color", next.events.items[4].notice.text);
 }
 
-test "a UI that attaches binds the default keys of its actions under its name, before the bindings of Lua" {
+test "an attach binds the UI's action keys under its name, before Lua's bindings" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

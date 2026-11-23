@@ -25,7 +25,7 @@ const Turn = @import("Turn.zig");
 
 const Owner = @This();
 
-/// The widgets that the owner keeps for a UI that attaches.
+/// The owner keeps these widgets for each new UI.
 const kept_names = [_][]const u8{ widgets.footer, widgets.editor };
 
 agent: *Agent,
@@ -74,7 +74,7 @@ keys: u32 = 0,
 deliveries: u32 = 0,
 /// Currently running tool call as shown to the UI, with its action names.
 call: ?RunningCall = null,
-/// The widgets that were made last, for a UI that attaches.
+/// The last widgets made, for each new UI.
 kept: [kept_names.len]?protocol.core.Widget = @splat(null),
 /// The overlays that are open, oldest first.
 open_overlays: std.ArrayList(OpenOverlay) = .empty,
@@ -179,7 +179,7 @@ pub fn main(agent: *Agent) void {
     defer for (self.kept) |kept| if (kept) |widget| widget.deinit(agent.gpa);
     defer self.open_overlays.deinit(agent.gpa);
     self.publish();
-    // The first footer, which a UI that attaches gets.
+    // The first footer, kept for a new UI.
     self.repaint();
     while (self.goesOn()) {
         const queues = .{ .requests = &agent.inbox, .events = &agent.events };
@@ -1021,7 +1021,7 @@ fn attach(self: *Owner, reply: Reply, request: @FieldType(Request.Method, "attac
     self.finishAttach(seq, request.name, request.options, request.actions, &.{});
 }
 
-/// Sends the state of the core to a UI that attaches or resyncs.
+/// Sends the core's state to a UI on attach or resync.
 fn greet(self: *Owner, with_replay: bool) void {
     for (self.kept) |kept| if (kept) |widget| {
         if (widget.dupe(self.agent.gpa)) |copy| self.send(.{ .widget = copy }) else |_| {}
