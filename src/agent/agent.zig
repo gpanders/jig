@@ -121,8 +121,8 @@ pub const Agent = struct {
     /// Runs the functions that keys are bound to.
     caller: ?actions.Caller,
     next_overlay: std.atomic.Value(u32) = .init(1),
-    /// Pending `confirm` dialogs keyed by id, paired with their user answer.
-    confirms: std.AutoHashMapUnmanaged(u32, ?bool) = .empty,
+    /// Pending `confirm` dialogs keyed by id.
+    confirms: std.AutoHashMapUnmanaged(u32, *Reply) = .empty,
     confirms_lock: std.Io.Mutex = .init,
     runner_task: ?std.Io.Future(void) = null,
     owner_task: ?std.Io.Future(void) = null,
@@ -767,10 +767,11 @@ pub const Agent = struct {
         defer arena_state.deinit();
         const nodes = overlays.confirmNodes(arena_state.allocator(), &.{.{ .text = question }}) catch return false;
         const id = self.next_overlay.fetchAdd(1, .monotonic);
+        var reply: Reply = .{};
         {
             self.confirms_lock.lockUncancelable(self.io);
             defer self.confirms_lock.unlock(self.io);
-            self.confirms.put(self.gpa, id, null) catch return false;
+            self.confirms.put(self.gpa, id, &reply) catch return false;
         }
         // The answer of a dialog that no one waits for any more is dropped.
         defer {
@@ -778,25 +779,30 @@ pub const Agent = struct {
             defer self.confirms_lock.unlock(self.io);
             _ = self.confirms.remove(id);
         }
+        var interrupted: Abort.Listener = .{ .event = &reply.done };
+        self.abort.listen(self.io, &interrupted);
+        defer self.abort.unlisten(self.io, &interrupted);
+        var gone: Abort.Listener = .{ .event = &reply.done };
+        if (abandoned) |flag| flag.listen(self.io, &gone);
+        defer if (abandoned) |flag| flag.unlisten(self.io, &gone);
         self.openOverlayAs(id, .{ .id = id, .nodes = nodes }, .{ .ctx = self, .deliver = confirmEvent }) catch return false;
-        while (true) {
-            const answer = answer: {
-                self.confirms_lock.lockUncancelable(self.io);
-                defer self.confirms_lock.unlock(self.io);
-                break :answer self.confirms.get(id).?;
-            };
-            // An interrupt or an abandoned question wins over an answer that came with it.
-            if (self.abort.isSet() or if (abandoned) |flag| flag.isSet() else false) {
-                self.closeOverlay(id);
-                return false;
-            }
-            if (answer) |yes| return yes;
-            std.Io.sleep(self.io, .fromMilliseconds(10), .awake) catch {
-                self.closeOverlay(id);
-                return false;
-            };
+        const canceled = if (reply.done.wait(self.io)) false else |err| switch (err) {
+            error.Canceled => true,
+        };
+        // An interrupt or an abandoned question wins over an answer that came with it.
+        if (canceled or self.abort.isSet() or if (abandoned) |flag| flag.isSet() else false) {
+            if (canceled) self.io.recancel();
+            self.closeOverlay(id);
+            return false;
         }
+        return reply.yes;
     }
+
+    /// The answer to a `confirm` dialog.
+    const Reply = struct {
+        yes: bool = false,
+        done: std.Io.Event = .unset,
+    };
 
     /// Runs on the owner, which closes the dialog on a submit.
     pub fn confirmEvent(ctx: *anyopaque, event: overlays.Event, ended: overlays.Ended) error{OutOfMemory}!void {
@@ -805,7 +811,9 @@ pub const Agent = struct {
         const yes = event.kind == .submit and event.index == 0;
         self.confirms_lock.lockUncancelable(self.io);
         defer self.confirms_lock.unlock(self.io);
-        if (self.confirms.getPtr(event.id)) |answer| answer.* = yes;
+        const reply = self.confirms.get(event.id) orelse return;
+        reply.yes = yes;
+        reply.done.set(self.io);
     }
 
     /// Tells the owner that a function of a key ended.
