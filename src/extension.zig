@@ -876,10 +876,13 @@ pub const Host = struct {
         };
         const Fields = struct {
             url: ?[]const u8 = null,
-            command: ?std.json.Value = null,
             headers: ?std.json.ArrayHashMap([]const u8) = null,
-            tools: ?[]const []const u8 = null,
             oauth: ?OAuthFields = null,
+            command: ?[]const []const u8 = null,
+            env: ?std.json.ArrayHashMap([]const u8) = null,
+            cwd: ?[]const u8 = null,
+            sandbox: ?std.json.Value = null,
+            tools: ?[]const []const u8 = null,
         };
 
         var servers: std.ArrayList(mcp.Server) = .empty;
@@ -891,26 +894,46 @@ pub const Host = struct {
             if (name.len == 0) lua.raise(state, "jig.mcp: a server needs a name", .{});
             if (c.lua_type(state, at) != c.LUA_TTABLE) lua.raise(state, "{s} must be a table", .{who});
             const fields = readAt(state, arena, at, Fields, who);
-            if (fields.command != null) {
-                lua.raise(
-                    state,
-                    "{s}: jig speaks to MCP servers over HTTP only for now; give a url",
-                    .{who},
-                );
+            if (fields.url != null and fields.command != null) {
+                lua.raise(state, "{s}: give either url or command, not both", .{who});
             }
-
-            const oauth_cfg: mcp.OAuthConfig = if (fields.oauth) |cfg| .{
-                .client_id = cfg.client_id,
-                .client_secret = cfg.client_secret,
-                .scopes = cfg.scopes orelse &.{},
-            } else .{};
-            servers.append(arena, .{
-                .name = name,
-                .url = fields.url orelse lua.raise(state, "{s} needs a url", .{who}),
-                .headers = headersOf(state, arena, fields.headers),
-                .tools = fields.tools,
-                .oauth = oauth_cfg,
-            }) catch outOfMemory(state);
+            if (fields.command) |cmd| {
+                if (cmd.len == 0) lua.raise(state, "{s}.command must not be empty", .{who});
+                if (fields.headers != null or fields.oauth != null) {
+                    lua.raise(state, "{s}: headers and oauth apply only to HTTP MCP servers", .{who});
+                }
+                const sb_mode = readMcpSandbox(state, arena, at, who);
+                servers.append(arena, .{
+                    .name = name,
+                    .transport = .{ .stdio = .{
+                        .command = cmd,
+                        .env = headersOf(state, arena, fields.env),
+                        .cwd = fields.cwd,
+                        .sandbox = sb_mode,
+                    } },
+                    .tools = fields.tools,
+                }) catch outOfMemory(state);
+            } else if (fields.url) |url| {
+                if (fields.env != null or fields.cwd != null or fields.sandbox != null) {
+                    lua.raise(state, "{s}: env, cwd, and sandbox apply only to stdio MCP servers", .{who});
+                }
+                const oauth_cfg: mcp.OAuthConfig = if (fields.oauth) |cfg| .{
+                    .client_id = cfg.client_id,
+                    .client_secret = cfg.client_secret,
+                    .scopes = cfg.scopes orelse &.{},
+                } else .{};
+                servers.append(arena, .{
+                    .name = name,
+                    .transport = .{ .http = .{
+                        .url = url,
+                        .headers = headersOf(state, arena, fields.headers),
+                        .oauth = oauth_cfg,
+                    } },
+                    .tools = fields.tools,
+                }) catch outOfMemory(state);
+            } else {
+                lua.raise(state, "{s} needs a url or command", .{who});
+            }
         }
         std.sort.heap(mcp.Server, servers.items, {}, struct {
             fn lessThan(_: void, a: mcp.Server, b: mcp.Server) bool {
@@ -918,6 +941,22 @@ pub const Host = struct {
             }
         }.lessThan);
         return servers.items;
+    }
+
+    fn readMcpSandbox(state: State, arena: Allocator, index: c_int, who: []const u8) mcp.SandboxMode {
+        const kind = c.lua_getfield(state, index, "sandbox");
+        defer c.lua_settop(state, -2);
+        return switch (kind) {
+            c.LUA_TNIL => .inherit,
+            c.LUA_TBOOLEAN => if (c.lua_toboolean(state, -1) != 0) .inherit else .disabled,
+            c.LUA_TTABLE => .{ .rules = readRules(
+                state,
+                arena,
+                c.lua_gettop(state),
+                arena.print("{s}.sandbox", .{who}) catch outOfMemory(state),
+            ) },
+            else => lua.raise(state, "{s}.sandbox must be a boolean or a table of sandbox rules", .{who}),
+        };
     }
 
     /// The table of providers at `index`, in no order.
@@ -5663,24 +5702,30 @@ test "jig.mcp sorts servers by name and reports missing url or command field" {
         \\assert(next(jig.mcp) == nil)
         \\jig.mcp.work = { url = "http://localhost:8800/mcp", headers = { authorization = "Bearer ${WORK_TOKEN}" }, tools = { "search" } }
         \\jig.mcp.docs = { url = "https://example.com/mcp", oauth = { client_id = "cid", client_secret = "${SEC}", scopes = { "read", "write" } } }
+        \\jig.mcp.gh = { command = { "github-mcp-server", "stdio" }, env = { GITHUB_TOKEN = "${GH}" }, sandbox = false }
     );
     const read = try t.host.readSettings(arena, .{});
-    try testing.expectEqual(2, read.mcp.len);
+    try testing.expectEqual(3, read.mcp.len);
     try testing.expectEqualStrings("docs", read.mcp[0].name);
     try testing.expectEqual(null, read.mcp[0].tools);
-    try testing.expectEqualStrings("cid", read.mcp[0].oauth.client_id.?);
-    try testing.expectEqualStrings("${SEC}", read.mcp[0].oauth.client_secret.?);
-    try testing.expectEqual(2, read.mcp[0].oauth.scopes.len);
-    try testing.expectEqualStrings("read", read.mcp[0].oauth.scopes[0]);
-    try testing.expectEqualStrings("work", read.mcp[1].name);
-    try testing.expectEqualStrings("http://localhost:8800/mcp", read.mcp[1].url);
-    try testing.expectEqualStrings("authorization", read.mcp[1].headers[0].name);
-    try testing.expectEqualStrings("Bearer ${WORK_TOKEN}", read.mcp[1].headers[0].value);
-    try testing.expectEqualStrings("search", read.mcp[1].tools.?[0]);
+    try testing.expectEqualStrings("cid", read.mcp[0].transport.http.oauth.client_id.?);
+    try testing.expectEqualStrings("${SEC}", read.mcp[0].transport.http.oauth.client_secret.?);
+    try testing.expectEqual(2, read.mcp[0].transport.http.oauth.scopes.len);
+    try testing.expectEqualStrings("read", read.mcp[0].transport.http.oauth.scopes[0]);
+    try testing.expectEqualStrings("gh", read.mcp[1].name);
+    try testing.expectEqualStrings("github-mcp-server", read.mcp[1].transport.stdio.command[0]);
+    try testing.expectEqualStrings("GITHUB_TOKEN", read.mcp[1].transport.stdio.env[0].name);
+    try testing.expectEqual(mcp.SandboxMode.disabled, read.mcp[1].transport.stdio.sandbox);
+    try testing.expectEqualStrings("work", read.mcp[2].name);
+    try testing.expectEqualStrings("http://localhost:8800/mcp", read.mcp[2].transport.http.url);
+    try testing.expectEqualStrings("authorization", read.mcp[2].transport.http.headers[0].name);
+    try testing.expectEqualStrings("Bearer ${WORK_TOKEN}", read.mcp[2].transport.http.headers[0].value);
+    try testing.expectEqualStrings("search", read.mcp[2].tools.?[0]);
 
     for ([_][2][]const u8{
-        .{ "jig.mcp.x = { headers = {} }", "jig.mcp.x needs a url" },
-        .{ "jig.mcp.x = { command = { \"srv\" } }", "jig.mcp.x: jig speaks to MCP servers over HTTP only for now" },
+        .{ "jig.mcp.x = { headers = {} }", "jig.mcp.x needs a url or command" },
+        .{ "jig.mcp.x = { url = \"https://a.example\", command = { \"srv\" } }", "give either url or command, not both" },
+        .{ "jig.mcp.x = { command = { \"srv\" }, headers = {} }", "apply only to HTTP MCP servers" },
     }) |case| {
         try t.host.setSettings(.{});
         try t.loadClean(case[0]);

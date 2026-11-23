@@ -101,8 +101,15 @@ fn mcpAuthCommand(
         try out.print("MCP server `{s}` is not configured in init.lua\n", .{server_name});
         return 1;
     };
+    const http_cfg = switch (target.transport) {
+        .http => |h| h,
+        .stdio => {
+            try out.print("MCP server `{s}` uses stdio transport and does not use OAuth\n", .{server_name});
+            return 1;
+        },
+    };
     var missing: []const u8 = undefined;
-    const expanded_url = config.expand(arena, target.url, env, &missing) catch |err| switch (err) {
+    const expanded_url = config.expand(arena, http_cfg.url, env, &missing) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NotSet => {
             try out.print("MCP server `{s}` URL needs ${{{s}}}, which is not set\n", .{ server_name, missing });
@@ -126,7 +133,7 @@ fn mcpAuthCommand(
         try out.print("removed credential for MCP server {s}\n", .{server_name});
         return 0;
     }
-    for (target.headers) |hdr| {
+    for (http_cfg.headers) |hdr| {
         if (std.ascii.eqlIgnoreCase(hdr.name, "authorization")) {
             try out.print(
                 "MCP server `{s}` uses a static Authorization header; remove it to use OAuth\n",
@@ -135,7 +142,7 @@ fn mcpAuthCommand(
             return 1;
         }
     }
-    var client_cfg = target.oauth;
+    var client_cfg = http_cfg.oauth;
     if (client_cfg.client_secret) |raw_secret| {
         client_cfg.client_secret = config.expand(arena, raw_secret, env, &missing) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -732,16 +739,6 @@ pub fn main(init: std.process.Init) !void {
         settings = try lua_host.readSettings(arena, defaults);
     }
     var registry = builder.registry();
-    const auth_path: ?[]const u8 = auth.filePath(arena, init.environ_map) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.NoHome => null,
-    };
-    const servers: ?*mcp.Servers = if (settings.mcp.len > 0)
-        try mcp.Servers.init(gpa, io, settings.mcp, init.environ_map, .{ .auth_path = auth_path })
-    else
-        null;
-    defer if (servers) |found| found.deinit();
-    if (servers) |found| registry.dynamic = found.dynamic();
     if (host) |lua_host| lua_host.tool_registry = &registry;
     defer if (host) |lua_host| {
         lua_host.tool_registry = null;
@@ -863,6 +860,20 @@ pub fn main(init: std.process.Init) !void {
         .output = if (spill) |found| found.path else null,
     }, &notices, &shim_set);
     defer if (limits) |found| if (found.watch) |watch| watch.stop();
+    const auth_path: ?[]const u8 = auth.filePath(arena, init.environ_map) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NoHome => null,
+    };
+    const servers: ?*mcp.Servers = if (settings.mcp.len > 0)
+        try mcp.Servers.init(gpa, io, settings.mcp, init.environ_map, .{
+            .auth_path = auth_path,
+            .cwd = cwd,
+            .sandbox = if (limits) |*found| found else null,
+        })
+    else
+        null;
+    defer if (servers) |found| found.deinit();
+    if (servers) |found| registry.dynamic = found.dynamic();
     const skill_dirs = try skills.expand(arena, init.environ_map, cwd, settings.skills);
     var skill_cache: FileCache = .{ .gpa = gpa };
     defer skill_cache.deinit();
@@ -1004,7 +1015,7 @@ fn sandboxFor(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, inpu
     for (problems.items) |text| try notices.append(arena, .{ .kind = .err, .text = text });
     if (!sandbox.supported) {
         try notices.append(arena, .{ .kind = .info, .text = "this system has no sandbox for commands yet; the limits hold only for read, write and edit" });
-        return .{ .policy = policy, .cwd = inputs.cwd };
+        return .{ .policy = policy, .cwd = inputs.cwd, .specs = inputs.specs, .places = places };
     }
     const staged = inputs.runtime.?;
     if (commands.len > 0) {
@@ -1052,6 +1063,8 @@ fn sandboxFor(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, inpu
     return .{
         .policy = policy,
         .cwd = inputs.cwd,
+        .specs = inputs.specs,
+        .places = places,
         .launcher = staged.launcher,
         .profile = profile,
         .watch = watch,

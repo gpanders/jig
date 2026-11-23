@@ -200,6 +200,8 @@ pub const Policy = struct {
 pub const Sandbox = struct {
     policy: Policy,
     cwd: []const u8,
+    specs: []const Spec = &.{},
+    places: ?Places = null,
     /// The jig program, on a system where it can put a command in a kernel sandbox.
     launcher: ?[:0]const u8 = null,
     /// What every command runs under, once `tagged`.
@@ -275,6 +277,90 @@ pub const LaunchFailure = struct {
     stage: enum { sandbox, start },
     err: anyerror,
 };
+
+/// Spawns `args` under the Seatbelt `profile` via `launcher` in a new session
+/// with separate stdin, stdout, and stderr pipes.
+pub fn spawnPiped(
+    arena: Allocator,
+    io: Io,
+    launcher: [:0]const u8,
+    profile: [:0]const u8,
+    args: []const []const u8,
+    cwd: []const u8,
+    envp: [*:null]const ?[*:0]const u8,
+) !std.process.Child {
+    if (comptime !supported) return error.Unsupported;
+    const c = std.c;
+    const argv = try arena.allocSentinel(?[*:0]const u8, args.len + 1, null);
+    argv[0] = launcher_name;
+    for (args, 1..) |arg, idx| argv[idx] = try arena.dupeSentinel(u8, arg, 0);
+
+    var dir = try Io.Dir.cwd().openDir(io, if (cwd.len > 0) cwd else ".", .{});
+    defer dir.close(io);
+
+    const stdin_fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    var stdin_r: Io.File = .{ .handle = stdin_fds[0], .flags = .{ .nonblocking = false } };
+    var stdin_w: Io.File = .{ .handle = stdin_fds[1], .flags = .{ .nonblocking = false } };
+    defer if (stdin_r.handle != -1) stdin_r.close(io);
+    errdefer if (stdin_w.handle != -1) stdin_w.close(io);
+
+    const stdout_fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    var stdout_r: Io.File = .{ .handle = stdout_fds[0], .flags = .{ .nonblocking = false } };
+    var stdout_w: Io.File = .{ .handle = stdout_fds[1], .flags = .{ .nonblocking = false } };
+    errdefer if (stdout_r.handle != -1) stdout_r.close(io);
+    defer if (stdout_w.handle != -1) stdout_w.close(io);
+
+    const stderr_fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    var stderr_r: Io.File = .{ .handle = stderr_fds[0], .flags = .{ .nonblocking = false } };
+    var stderr_w: Io.File = .{ .handle = stderr_fds[1], .flags = .{ .nonblocking = false } };
+    errdefer if (stderr_r.handle != -1) stderr_r.close(io);
+    defer if (stderr_w.handle != -1) stderr_w.close(io);
+
+    const prof_fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    var prof_r: Io.File = .{ .handle = prof_fds[0], .flags = .{ .nonblocking = false } };
+    var prof_w: Io.File = .{ .handle = prof_fds[1], .flags = .{ .nonblocking = false } };
+    defer if (prof_r.handle != -1) prof_r.close(io);
+    defer if (prof_w.handle != -1) prof_w.close(io);
+
+    var actions: c.posix_spawn_file_actions_t = undefined;
+    if (c.posix_spawn_file_actions_init(&actions) != 0) return error.SystemResources;
+    defer _ = c.posix_spawn_file_actions_destroy(&actions);
+    var attr: c.posix_spawnattr_t = undefined;
+    if (c.posix_spawnattr_init(&attr) != 0) return error.SystemResources;
+    defer _ = c.posix_spawnattr_destroy(&attr);
+    if (c.posix_spawnattr_setflags(&attr, .{ .SETSID = true }) != 0 or
+        c.posix_spawn_file_actions_addfchdir_np(&actions, dir.handle) != 0 or
+        c.posix_spawn_file_actions_adddup2(&actions, stdin_r.handle, 0) != 0 or
+        c.posix_spawn_file_actions_adddup2(&actions, stdout_w.handle, 1) != 0 or
+        c.posix_spawn_file_actions_adddup2(&actions, stderr_w.handle, 2) != 0 or
+        c.posix_spawn_file_actions_adddup2(&actions, prof_r.handle, profile_fd) != 0)
+    {
+        return error.SystemResources;
+    }
+
+    var pid: std.posix.pid_t = undefined;
+    const rc = c.posix_spawn(&pid, launcher, &actions, &attr, argv.ptr, envp);
+    if (rc != 0) {
+        return switch (@as(std.posix.E, @fromBackingInt(@intCast(rc)))) {
+            .AGAIN, .NOMEM => error.SystemResources,
+            .NOENT => error.FileNotFound,
+            .ACCES => error.AccessDenied,
+            else => |err| std.posix.unexpectedErrno(err),
+        };
+    }
+    prof_r.close(io);
+    prof_r.handle = -1;
+    // ziglint-ignore: Z026
+    prof_w.writeStreamingAll(io, profile) catch {};
+    return .{
+        .id = pid,
+        .thread_handle = {},
+        .stdin = stdin_w,
+        .stdout = stdout_r,
+        .stderr = stderr_r,
+        .request_resource_usage_statistics = false,
+    };
+}
 
 /// Runs `args` in the sandbox of the profile on `profile_fd`, in the place
 /// of this process. Returns only when it fails, with the reason in `detail`.

@@ -1,11 +1,13 @@
-//! Model Context Protocol servers as a source of tools. jig speaks to each
-//! server over Streamable HTTP and uses only its tools. A tool of the server
-//! `work` named `search` is the tool `work__search`.
+//! Model Context Protocol servers as a source of tools. Supports Streamable
+//! HTTP (with OAuth 2.1 PKCE) and stdio transports. Tools are prefixed as
+//! `<server>__<tool>`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const auth = @import("auth.zig");
 const config = @import("config.zig");
 const oauth = @import("oauth.zig");
+const sandbox = @import("sandbox.zig");
 const tools = @import("tools.zig");
 const registry = @import("registry.zig");
 const sse = @import("providers/sse.zig");
@@ -16,8 +18,18 @@ const Io = std.Io;
 const Tool = tools.Tool;
 
 const cancel_wait: Io.Duration = .fromSeconds(2);
+const refresh_timeout: Io.Duration = .fromSeconds(30);
 const max_tool_pages: u32 = 100;
 const refresh_skew_ms: i64 = 60_000;
+const max_stdio_line: usize = 64 * 1024 * 1024;
+const max_stderr_tail: usize = 4096;
+
+const Diagnostics = oauth.Diagnostics;
+
+fn failHttp(diagnostics: *Diagnostics, comptime fmt: []const u8, args: anytype) error{Http} {
+    diagnostics.print(fmt, args);
+    return error.Http;
+}
 
 /// Encodes as `{}`, which an empty tuple does not.
 const Empty = struct {};
@@ -27,26 +39,48 @@ pub const protocol_version = "2025-11-25";
 
 pub const OAuthConfig = oauth.ClientConfig;
 
-/// One server, as `jig.mcp` gives it.
-pub const Server = struct {
-    name: []const u8,
-    /// Expanded as the url of a provider.
+pub const SandboxMode = union(enum) {
+    inherit,
+    disabled,
+    rules: sandbox.Spec,
+};
+
+pub const HttpTransport = struct {
     url: []const u8,
-    /// Sent with every request. A value is expanded as `url` is.
     headers: []const config.Header = &.{},
-    /// The names of the tools to keep, as the server names them. Null keeps all.
-    tools: ?[]const []const u8 = null,
     oauth: OAuthConfig = .{},
 };
 
-/// The servers of a core and their tools. It must outlive every user of its
-/// tools.
+pub const StdioTransport = struct {
+    command: []const []const u8,
+    env: []const config.Header = &.{},
+    cwd: ?[]const u8 = null,
+    sandbox: SandboxMode = .inherit,
+};
+
+pub const Transport = union(enum) {
+    http: HttpTransport,
+    stdio: StdioTransport,
+};
+
+/// One server configured in `jig.mcp`.
+pub const Server = struct {
+    name: []const u8,
+    transport: Transport,
+    /// Raw server tool names to expose. Null keeps all tools.
+    tools: ?[]const []const u8 = null,
+};
+
+/// The servers of a core and their tools. Must outlive every user of its tools.
 pub const Servers = struct {
     gpa: Allocator,
     io: Io,
     connections: []Connection,
     auth_path: ?[]const u8 = null,
     login_timeout: Io.Duration = .fromSeconds(300),
+    shutdown_wait: Io.Duration = .fromSeconds(2),
+    cwd: []const u8 = "",
+    sandbox: ?*const sandbox.Sandbox = null,
     /// Guards the state of each connection.
     lock: Io.Mutex = .init,
     /// Serializes interactive OAuth login flows so only one prompts at a time.
@@ -57,10 +91,13 @@ pub const Servers = struct {
     pub const Options = struct {
         auth_path: ?[]const u8 = null,
         login_timeout: Io.Duration = .fromSeconds(300),
+        shutdown_wait: Io.Duration = .fromSeconds(2),
+        cwd: []const u8 = "",
+        sandbox: ?*const sandbox.Sandbox = null,
     };
 
-    /// Expands the urls and headers with `env`. A server whose url or
-    /// headers name a variable that is not set gives a notice when it starts.
+    /// Expands URLs, headers, and env vars with `env`. Config errors are
+    /// reported as notices when `start` runs.
     pub fn init(
         gpa: Allocator,
         io: Io,
@@ -77,8 +114,12 @@ pub const Servers = struct {
             .connections = connections,
             .auth_path = if (options.auth_path) |p| try gpa.dupe(u8, p) else null,
             .login_timeout = options.login_timeout,
+            .shutdown_wait = options.shutdown_wait,
+            .cwd = if (options.cwd.len > 0) try gpa.dupe(u8, options.cwd) else "",
+            .sandbox = options.sandbox,
         };
         errdefer if (self.auth_path) |p| gpa.free(p);
+        errdefer if (self.cwd.len > 0) gpa.free(self.cwd);
         var made: usize = 0;
         errdefer {
             for (connections[0..made]) |*connection| connection.deinit();
@@ -91,8 +132,8 @@ pub const Servers = struct {
         return self;
     }
 
-    /// Connects to each server in the background. `notify` hears why a
-    /// server cannot be used.
+    /// Connects to each server in the background. `notify` receives errors and
+    /// login prompts.
     pub fn start(self: *Servers, notify: ?tools.Notify) void {
         self.notify = notify;
         for (self.connections) |*connection| {
@@ -102,8 +143,11 @@ pub const Servers = struct {
         }
     }
 
-    /// Stops background connect and auth tasks. They emit no notices after this.
+    /// Stops background tasks and terminates stdio child processes.
     pub fn stop(self: *Servers) void {
+        for (self.connections) |*connection| {
+            if (connection.stdio) |*st| st.stop();
+        }
         self.connecting.cancel(self.io);
         self.notify = null;
     }
@@ -113,6 +157,7 @@ pub const Servers = struct {
         for (self.connections) |*connection| connection.deinit();
         self.gpa.free(self.connections);
         if (self.auth_path) |p| self.gpa.free(p);
+        if (self.cwd.len > 0) self.gpa.free(self.cwd);
         self.gpa.destroy(self);
     }
 
@@ -154,63 +199,490 @@ pub const Servers = struct {
     }
 };
 
-const OwnedToken = struct {
-    access: []const u8,
-    refresh: ?[]const u8 = null,
-    expires: ?i64 = null,
-    issuer: ?[]const u8 = null,
-    resource: ?[]const u8 = null,
-    token_endpoint: ?[]const u8 = null,
-    client_id: ?[]const u8 = null,
-    client_secret: ?[]const u8 = null,
-    token_auth_method: ?[]const u8 = null,
-    scope: ?[]const u8 = null,
+const StoredToken = struct {
+    arena_state: std.heap.ArenaAllocator,
+    stored: auth.Stored,
 
-    fn fromStored(gpa: Allocator, stored: auth.Stored) Allocator.Error!?OwnedToken {
-        if (stored.type != .oauth) return null;
-        const raw_access = stored.access orelse return null;
-        var out: OwnedToken = .{ .access = try gpa.dupe(u8, raw_access), .expires = stored.expires };
-        errdefer out.deinit(gpa);
-        if (stored.refresh) |v| out.refresh = try gpa.dupe(u8, v);
-        if (stored.issuer) |v| out.issuer = try gpa.dupe(u8, v);
-        if (stored.resource) |v| out.resource = try gpa.dupe(u8, v);
-        if (stored.token_endpoint) |v| out.token_endpoint = try gpa.dupe(u8, v);
-        if (stored.client_id) |v| out.client_id = try gpa.dupe(u8, v);
-        if (stored.client_secret) |v| out.client_secret = try gpa.dupe(u8, v);
-        if (stored.token_auth_method) |v| out.token_auth_method = try gpa.dupe(u8, v);
-        if (stored.scope) |v| out.scope = try gpa.dupe(u8, v);
-        return out;
+    fn init(gpa: Allocator, src: auth.Stored) Allocator.Error!?StoredToken {
+        if (src.type != .oauth or src.access == null) return null;
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        errdefer arena_state.deinit();
+        const a = arena_state.allocator();
+        var copy = src;
+        inline for (@typeInfo(auth.Stored).@"struct".field_names) |name| {
+            if (@TypeOf(@field(copy, name)) == ?[]const u8) {
+                if (@field(copy, name)) |s| @field(copy, name) = try a.dupe(u8, s);
+            }
+        }
+        return .{ .arena_state = arena_state, .stored = copy };
     }
 
-    fn toStored(self: OwnedToken) auth.Stored {
-        return .{
-            .type = .oauth,
-            .access = self.access,
-            .refresh = self.refresh,
-            .expires = self.expires,
-            .issuer = self.issuer,
-            .resource = self.resource,
-            .token_endpoint = self.token_endpoint,
-            .client_id = self.client_id,
-            .client_secret = self.client_secret,
-            .token_auth_method = self.token_auth_method,
-            .scope = self.scope,
-        };
-    }
-
-    fn deinit(self: *OwnedToken, gpa: Allocator) void {
-        gpa.free(self.access);
-        if (self.refresh) |v| gpa.free(v);
-        if (self.issuer) |v| gpa.free(v);
-        if (self.resource) |v| gpa.free(v);
-        if (self.token_endpoint) |v| gpa.free(v);
-        if (self.client_id) |v| gpa.free(v);
-        if (self.client_secret) |v| gpa.free(v);
-        if (self.token_auth_method) |v| gpa.free(v);
-        if (self.scope) |v| gpa.free(v);
+    fn deinit(self: *StoredToken) void {
+        self.arena_state.deinit();
         self.* = undefined;
     }
 };
+
+const StdioPending = struct {
+    done: Io.Event = .unset,
+    raw_json: ?[]u8 = null,
+    failed: bool = false,
+};
+
+const StdioClient = struct {
+    owner: *Servers,
+    command: []const []const u8,
+    env: std.process.Environ.Map,
+    extra_env: []const config.Header,
+    cwd: []const u8,
+    sandbox_mode: SandboxMode,
+    write_lock: Io.Mutex = .init,
+    restart_lock: Io.Mutex = .init,
+    state_lock: Io.Mutex = .init,
+    running: bool = false,
+    closed: bool = false,
+    child: ?std.process.Child = null,
+    stdin: ?Io.File = null,
+    pending: std.AutoHashMapUnmanaged(u64, *StdioPending) = .empty,
+    stderr_tail: [max_stderr_tail]u8 = undefined,
+    stderr_len: usize = 0,
+    tasks: Io.Group = .init,
+
+    fn deinit(self: *StdioClient) void {
+        self.stop();
+        self.pending.deinit(self.owner.gpa);
+        self.* = undefined;
+    }
+
+    fn spawn(self: *StdioClient, diagnostics: *Diagnostics) !void {
+        const io = self.owner.io;
+        var scratch_state: std.heap.ArenaAllocator = .init(self.owner.gpa);
+        defer scratch_state.deinit();
+        const scratch = scratch_state.allocator();
+
+        var child = self.spawnChild(scratch, diagnostics) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Http => return error.Http,
+            else => return failHttp(diagnostics, "cannot start stdio MCP server: {t}", .{err}),
+        };
+        const stdin = child.stdin.?;
+        const stdout = child.stdout.?;
+        const stderr = child.stderr.?;
+        child.stdin = null;
+        child.stdout = null;
+        child.stderr = null;
+
+        const aborted_by_stop = blk: {
+            self.state_lock.lockUncancelable(io);
+            defer self.state_lock.unlock(io);
+            if (self.closed) break :blk true;
+            self.child = child;
+            self.stdin = stdin;
+            self.running = true;
+            self.stderr_len = 0;
+            break :blk false;
+        };
+        if (aborted_by_stop) {
+            stdin.close(io);
+            stdout.close(io);
+            stderr.close(io);
+            stopChild(io, &child, self.owner.shutdown_wait);
+            return failHttp(diagnostics, "stdio server closed", .{});
+        }
+        self.tasks.concurrent(io, stdoutReader, .{ self, stdout }) catch {
+            stdout.close(io);
+            stderr.close(io);
+            self.terminateCurrent();
+            return failHttp(diagnostics, "cannot start stdio reader task", .{});
+        };
+        self.tasks.concurrent(io, stderrReader, .{ self, stderr }) catch {
+            stderr.close(io);
+            self.terminateCurrent();
+            return failHttp(diagnostics, "cannot start stderr drain task", .{});
+        };
+    }
+
+    fn spawnChild(self: *StdioClient, arena: Allocator, diagnostics: *Diagnostics) !std.process.Child {
+        const io = self.owner.io;
+        const effective_cwd = if (self.cwd.len > 0) self.cwd else self.owner.cwd;
+        var env_map: std.process.Environ.Map = undefined;
+        var sb_policy: ?sandbox.Policy = null;
+        var sb_profile: []const u8 = "";
+        if (self.owner.sandbox != null and self.sandbox_mode != .disabled) {
+            const sb = self.owner.sandbox.?;
+            var policy = sb.policy;
+            sb_profile = sb.profile;
+            if (self.sandbox_mode == .rules) {
+                const places = sb.places orelse return failHttp(diagnostics, "sandbox places unavailable", .{});
+                var problems: std.ArrayList([]const u8) = .empty;
+                policy = try sandbox.buildFor(io, arena, sb.specs, self.sandbox_mode.rules, places, &problems);
+                if (self.owner.notify) |notify| {
+                    for (problems.items) |text| notify.send(notify.ctx, .err, text);
+                }
+                if (sandbox.supported) sb_profile = try policy.profile(arena);
+            }
+            sb_policy = policy;
+            env_map = .init(arena);
+            for (self.env.keys(), self.env.values()) |k, v| {
+                if (policy.passes(k)) try env_map.put(k, v);
+            }
+        } else {
+            env_map = try self.env.clone(arena);
+        }
+        for (self.extra_env) |entry| try env_map.put(entry.name, entry.value);
+
+        if (sandbox.supported and sb_policy != null) {
+            if (self.owner.sandbox.?.launcher) |launcher| {
+                const tagged_profile = try sandbox.tagged(arena, sb_profile, "mcp");
+                const env_block = try env_map.createPosixBlock(arena, .{});
+                return sandbox.spawnPiped(
+                    arena,
+                    io,
+                    launcher,
+                    tagged_profile,
+                    self.command,
+                    effective_cwd,
+                    env_block.slice.ptr,
+                );
+            }
+        }
+        return std.process.spawn(io, .{
+            .argv = self.command,
+            .cwd = if (effective_cwd.len > 0) .{ .path = effective_cwd } else .inherit,
+            .environ_map = &env_map,
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .pipe,
+            .pgid = if (builtin.os.tag == .windows) null else 0,
+        });
+    }
+
+    fn writeLine(self: *StdioClient, line: []const u8) !void {
+        const io = self.owner.io;
+        self.write_lock.lockUncancelable(io);
+        defer self.write_lock.unlock(io);
+        const stdin = blk: {
+            self.state_lock.lockUncancelable(io);
+            defer self.state_lock.unlock(io);
+            break :blk self.stdin orelse return error.Disconnected;
+        };
+        try stdin.writeStreamingAll(io, line);
+        try stdin.writeStreamingAll(io, "\n");
+    }
+
+    fn request(
+        self: *StdioClient,
+        arena: Allocator,
+        id: u64,
+        body: []const u8,
+        abort: ?*Abort,
+        diagnostics: *Diagnostics,
+    ) !std.json.Value {
+        const io = self.owner.io;
+        var wait: StdioPending = .{};
+        {
+            self.state_lock.lockUncancelable(io);
+            defer self.state_lock.unlock(io);
+            if (!self.running or self.closed) return self.failClosedLocked(diagnostics);
+            try self.pending.put(self.owner.gpa, id, &wait);
+        }
+        self.writeLine(body) catch {
+            self.state_lock.lockUncancelable(io);
+            _ = self.pending.remove(id);
+            const err = self.failClosedLocked(diagnostics);
+            self.state_lock.unlock(io);
+            return err;
+        };
+
+        const got_reply = waitEventOrAbort(io, &wait.done, abort);
+        if (!got_reply) {
+            self.state_lock.lockUncancelable(io);
+            _ = self.pending.remove(id);
+            const late_raw = wait.raw_json;
+            wait.raw_json = null;
+            self.state_lock.unlock(io);
+            if (late_raw) |buf| self.owner.gpa.free(buf);
+            self.sendCancel(arena, id);
+            return error.Aborted;
+        }
+        if (wait.failed or wait.raw_json == null) {
+            self.state_lock.lockUncancelable(io);
+            defer self.state_lock.unlock(io);
+            return self.failClosedLocked(diagnostics);
+        }
+        const raw = wait.raw_json.?;
+        defer self.owner.gpa.free(raw);
+        return std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return failHttp(diagnostics, "stdio server sent invalid JSON", .{}),
+        };
+    }
+
+    fn sendCancel(self: *StdioClient, arena: Allocator, id: u64) void {
+        const body = std.json.Stringify.valueAlloc(arena, .{
+            .jsonrpc = "2.0",
+            .method = "notifications/cancelled",
+            .params = .{ .requestId = id, .reason = "the user interrupted" },
+        }, .{}) catch return;
+        // ziglint-ignore: Z026
+        self.writeLine(body) catch {};
+    }
+
+    fn failClosedLocked(self: *const StdioClient, diagnostics: *Diagnostics) error{Http} {
+        const tail = std.mem.trim(u8, self.stderr_tail[0..self.stderr_len], &std.ascii.whitespace);
+        if (tail.len > 0) {
+            return failHttp(diagnostics, "stdio server disconnected: {s}", .{tail});
+        }
+        return failHttp(diagnostics, "stdio server disconnected", .{});
+    }
+
+    fn stdoutReader(self: *StdioClient, stdout: Io.File) void {
+        const io = self.owner.io;
+        defer stdout.close(io);
+        var read_buf: [8192]u8 = undefined;
+        var reader = stdout.readerStreaming(io, &read_buf);
+        var line: Io.Writer.Allocating = .init(self.owner.gpa);
+        defer line.deinit();
+        while (true) {
+            line.clearRetainingCapacity();
+            _ = reader.interface.streamDelimiterLimit(
+                &line.writer,
+                '\n',
+                .limited(max_stdio_line),
+            ) catch break;
+            _ = reader.interface.takeByte() catch |err| switch (err) {
+                error.EndOfStream => {
+                    if (line.written().len > 0) self.dispatchLine(line.written());
+                    break;
+                },
+                else => break,
+            };
+            self.dispatchLine(line.written());
+        }
+        self.markDisconnected();
+    }
+
+    fn dispatchLine(self: *StdioClient, raw: []const u8) void {
+        const trimmed = std.mem.trimEnd(u8, raw, "\r");
+        if (trimmed.len == 0) return;
+        var scratch_state: std.heap.ArenaAllocator = .init(self.owner.gpa);
+        defer scratch_state.deinit();
+        const scratch = scratch_state.allocator();
+        const doc = std.json.parseFromSliceLeaky(std.json.Value, scratch, trimmed, .{}) catch return;
+        if (doc != .object) return;
+
+        // Dispatch replies asynchronously so stdoutReader never blocks on write_lock.
+        if (doc.object.get("method")) |method_val| if (doc.object.get("id")) |id_val| {
+            const reply = if (method_val == .string and std.mem.eql(u8, method_val.string, "ping"))
+                std.json.Stringify.valueAlloc(
+                    self.owner.gpa,
+                    .{ .jsonrpc = "2.0", .id = id_val, .result = Empty{} },
+                    .{},
+                ) catch return
+            else
+                std.json.Stringify.valueAlloc(
+                    self.owner.gpa,
+                    .{ .jsonrpc = "2.0", .id = id_val, .@"error" = .{ .code = -32601, .message = "method not found" } },
+                    .{},
+                ) catch return;
+            self.tasks.concurrent(self.owner.io, sendReplyLine, .{ self, reply }) catch {
+                self.owner.gpa.free(reply);
+            };
+            return;
+        };
+
+        const id_val = doc.object.get("id") orelse return;
+        const id: u64 = switch (id_val) {
+            .integer => |n| if (n >= 0) @intCast(n) else return,
+            .string => |s| std.fmt.parseInt(u64, s, 10) catch return,
+            else => return,
+        };
+        const io = self.owner.io;
+        self.state_lock.lockUncancelable(io);
+        defer self.state_lock.unlock(io);
+        const entry = self.pending.fetchRemove(id) orelse return;
+        const waiter = entry.value;
+        waiter.raw_json = self.owner.gpa.dupe(u8, trimmed) catch {
+            waiter.failed = true;
+            waiter.done.set(io);
+            return;
+        };
+        waiter.done.set(io);
+    }
+
+    fn sendReplyLine(self: *StdioClient, line: []u8) void {
+        defer self.owner.gpa.free(line);
+        // ziglint-ignore: Z026
+        self.writeLine(line) catch {};
+    }
+
+    fn stderrReader(self: *StdioClient, stderr: Io.File) void {
+        const io = self.owner.io;
+        defer stderr.close(io);
+        var buf: [2048]u8 = undefined;
+        while (true) {
+            const n = stderr.readStreaming(io, &.{&buf}) catch break;
+            if (n == 0) break;
+            self.state_lock.lockUncancelable(io);
+            const chunk = buf[0..n];
+            const take = chunk[chunk.len - @min(chunk.len, max_stderr_tail) ..];
+            const keep = @min(self.stderr_len, max_stderr_tail - take.len);
+            if (keep > 0 and keep < self.stderr_len) {
+                @memmove(self.stderr_tail[0..keep], self.stderr_tail[self.stderr_len - keep .. self.stderr_len]);
+            }
+            @memcpy(self.stderr_tail[keep..][0..take.len], take);
+            self.stderr_len = keep + take.len;
+            self.state_lock.unlock(io);
+        }
+    }
+
+    fn failPendingLocked(self: *StdioClient) void {
+        self.running = false;
+        var it = self.pending.valueIterator();
+        while (it.next()) |waiter| {
+            waiter.*.failed = true;
+            waiter.*.done.set(self.owner.io);
+        }
+        self.pending.clearRetainingCapacity();
+    }
+
+    fn markDisconnected(self: *StdioClient) void {
+        self.state_lock.lockUncancelable(self.owner.io);
+        defer self.state_lock.unlock(self.owner.io);
+        self.failPendingLocked();
+    }
+
+    fn stop(self: *StdioClient) void {
+        const io = self.owner.io;
+        {
+            self.state_lock.lockUncancelable(io);
+            defer self.state_lock.unlock(io);
+            self.closed = true;
+        }
+        self.terminateCurrent();
+    }
+
+    fn terminateCurrent(self: *StdioClient) void {
+        const io = self.owner.io;
+        var child_opt = blk: {
+            self.state_lock.lockUncancelable(io);
+            defer self.state_lock.unlock(io);
+            self.failPendingLocked();
+            const c = self.child;
+            self.child = null;
+            break :blk c;
+        };
+        // Close stdin under `write_lock` so concurrent writers never touch a reused fd.
+        // If a writer is blocked on a full pipe, terminate the child first to wake it with EPIPE.
+        if (self.write_lock.tryLock()) {
+            const stdin_opt = self.takeStdinLocked(io);
+            if (stdin_opt) |stdin| stdin.close(io);
+            self.write_lock.unlock(io);
+            if (child_opt) |*child| stopChild(io, child, self.owner.shutdown_wait);
+        } else {
+            if (child_opt) |*child| stopChild(io, child, self.owner.shutdown_wait);
+            self.write_lock.lockUncancelable(io);
+            const stdin_opt = self.takeStdinLocked(io);
+            if (stdin_opt) |stdin| stdin.close(io);
+            self.write_lock.unlock(io);
+        }
+        self.tasks.cancel(io);
+    }
+
+    fn takeStdinLocked(self: *StdioClient, io: Io) ?Io.File {
+        self.state_lock.lockUncancelable(io);
+        defer self.state_lock.unlock(io);
+        const s = self.stdin;
+        self.stdin = null;
+        return s;
+    }
+
+    /// Waits for `child` to exit after stdin closes, escalating to SIGTERM then
+    /// SIGKILL without canceling `Child.wait` so the child is always reaped.
+    fn stopChild(io: Io, child: *std.process.Child, wait_dur: Io.Duration) void {
+        const pid = child.id orelse return;
+        const Done = union(enum) {
+            exited: std.process.Child.WaitError!std.process.Child.Term,
+            tick: Io.Cancelable!void,
+        };
+        var buf: [2]Done = undefined;
+        var select: Io.Select(Done) = .init(io, &buf);
+        defer select.cancelDiscard();
+        select.concurrent(.exited, std.process.Child.wait, .{ child, io }) catch {
+            signalGroup(pid, .KILL);
+            // ziglint-ignore: Z026
+            _ = child.wait(io) catch {};
+            return;
+        };
+        var stage: u2 = 0;
+        select.concurrent(.tick, Io.sleep, .{ io, wait_dur, .awake }) catch {
+            signalGroup(pid, .KILL);
+            stage = 2;
+        };
+        while (true) {
+            const done = select.await() catch {
+                signalGroup(pid, .KILL);
+                continue;
+            };
+            switch (done) {
+                .exited => return,
+                .tick => {
+                    if (stage == 0) {
+                        signalGroup(pid, .TERM);
+                        stage = 1;
+                        select.concurrent(.tick, Io.sleep, .{ io, wait_dur, .awake }) catch {
+                            signalGroup(pid, .KILL);
+                            stage = 2;
+                        };
+                    } else if (stage == 1) {
+                        signalGroup(pid, .KILL);
+                        stage = 2;
+                    }
+                },
+            }
+        }
+    }
+
+    fn signalGroup(pid: std.process.Child.Id, sig: std.posix.SIG) void {
+        if (builtin.os.tag == .windows) {
+            // ziglint-ignore: Z026
+            std.os.windows.TerminateProcess(pid, 1) catch {};
+        } else {
+            // ziglint-ignore: Z026
+            std.posix.kill(-pid, sig) catch {};
+        }
+    }
+};
+
+fn waitEventOrAbort(io: Io, done: *Io.Event, abort: ?*Abort) bool {
+    const stop = abort orelse {
+        done.wait(io) catch return done.isSet();
+        return true;
+    };
+    if (stop.isSet()) return done.isSet();
+    const Woke = union(enum) { answered: Io.Cancelable!void, aborted: bool };
+    var buffer: [2]Woke = undefined;
+    var select: Io.Select(Woke) = .init(io, &buffer);
+    defer select.cancelDiscard();
+    const started = blk: {
+        select.concurrent(.answered, Io.Event.wait, .{ done, io }) catch break :blk false;
+        select.concurrent(.aborted, Abort.wait, .{ stop, io, .none }) catch break :blk false;
+        break :blk true;
+    };
+    if (!started) {
+        while (!stop.isSet()) {
+            const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(10), .clock = .awake } };
+            done.waitTimeout(io, timeout) catch |err| switch (err) {
+                error.Timeout => continue,
+                error.Canceled => return done.isSet(),
+            };
+            return true;
+        }
+        return done.isSet();
+    }
+    _ = select.await() catch return done.isSet();
+    return done.isSet();
+}
 
 const Connection = struct {
     owner: *Servers,
@@ -219,11 +691,12 @@ const Connection = struct {
     name: []const u8,
     url: ?[]const u8 = null,
     resource_key: ?[]const u8 = null,
-    uri: ?std.Uri,
-    headers: []const std.http.Header,
+    uri: ?std.Uri = null,
+    headers: []const std.http.Header = &.{},
     has_static_auth: bool = false,
     oauth_cfg: OAuthConfig = .{},
-    keep: ?[]const []const u8,
+    stdio: ?StdioClient = null,
+    keep: ?[]const []const u8 = null,
     /// Why the config cannot be used, before it connects.
     problem: ?[]const u8 = null,
     client: std.http.Client,
@@ -232,9 +705,9 @@ const Connection = struct {
     /// Guarded by `session_lock`; allocated on `owner.gpa`.
     session_lock: Io.Mutex = .init,
     session: ?[]const u8 = null,
-    /// Guarded by `token_lock`; allocated on `owner.gpa`.
+    /// Guarded by `token_lock`; backed by its own arena.
     token_lock: Io.Mutex = .init,
-    token: ?OwnedToken = null,
+    token: ?StoredToken = null,
     version: []const u8 = protocol_version,
     tools: []Tool = &.{},
     remotes: []Remote = &.{},
@@ -245,9 +718,6 @@ const Connection = struct {
             .owner = owner,
             .arena_state = .init(owner.gpa),
             .name = undefined,
-            .uri = null,
-            .headers = &.{},
-            .keep = server.tools,
             .client = .{ .allocator = owner.gpa, .io = owner.io },
         };
         errdefer self.arena_state.deinit();
@@ -258,8 +728,20 @@ const Connection = struct {
             for (kept, names) |*copy, name| copy.* = try arena.dupe(u8, name);
             self.keep = kept;
         }
+        switch (server.transport) {
+            .http => |http| try self.initHttp(arena, http, env),
+            .stdio => |stdio_cfg| try self.initStdio(arena, stdio_cfg, env),
+        }
+    }
+
+    fn initHttp(
+        self: *Connection,
+        arena: Allocator,
+        http: HttpTransport,
+        env: *const std.process.Environ.Map,
+    ) !void {
         var missing: []const u8 = undefined;
-        const url = config.expand(arena, server.url, env, &missing) catch |err| switch (err) {
+        const url = config.expand(arena, http.url, env, &missing) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.NotSet => {
                 self.problem = try arena.print("its url needs ${{{s}}}, which is not set", .{missing});
@@ -277,8 +759,8 @@ const Connection = struct {
             self.problem = "its url is not valid";
             return;
         };
-        const headers = try arena.alloc(std.http.Header, server.headers.len);
-        for (headers, server.headers) |*header, given| {
+        const headers = try arena.alloc(std.http.Header, http.headers.len);
+        for (headers, http.headers) |*header, given| {
             if (!config.isToken(given.name)) {
                 self.problem = "a header name is not valid";
                 return;
@@ -303,8 +785,8 @@ const Connection = struct {
         self.headers = headers;
 
         var oauth_cfg: OAuthConfig = .{};
-        if (server.oauth.client_id) |id| oauth_cfg.client_id = try arena.dupe(u8, id);
-        if (server.oauth.client_secret) |raw_secret| {
+        if (http.oauth.client_id) |id| oauth_cfg.client_id = try arena.dupe(u8, id);
+        if (http.oauth.client_secret) |raw_secret| {
             const expanded = config.expand(arena, raw_secret, env, &missing) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.NotSet => {
@@ -317,17 +799,86 @@ const Connection = struct {
             };
             oauth_cfg.client_secret = try arena.dupe(u8, expanded);
         }
-        if (server.oauth.scopes.len > 0) {
-            const scopes = try arena.alloc([]const u8, server.oauth.scopes.len);
-            for (scopes, server.oauth.scopes) |*slot, sc| slot.* = try arena.dupe(u8, sc);
+        if (http.oauth.scopes.len > 0) {
+            const scopes = try arena.alloc([]const u8, http.oauth.scopes.len);
+            for (scopes, http.oauth.scopes) |*slot, sc| slot.* = try arena.dupe(u8, sc);
             oauth_cfg.scopes = scopes;
         }
         self.oauth_cfg = oauth_cfg;
     }
 
+    fn initStdio(
+        self: *Connection,
+        arena: Allocator,
+        stdio_cfg: StdioTransport,
+        env: *const std.process.Environ.Map,
+    ) !void {
+        if (stdio_cfg.command.len == 0) {
+            self.problem = "its command is empty";
+            return;
+        }
+        const argv = try arena.alloc([]const u8, stdio_cfg.command.len);
+        for (argv, stdio_cfg.command) |*slot, arg| slot.* = try arena.dupe(u8, arg);
+        var missing: []const u8 = undefined;
+        const extra = try arena.alloc(config.Header, stdio_cfg.env.len);
+        for (extra, stdio_cfg.env) |*slot, entry| {
+            const val = config.expand(arena, entry.value, env, &missing) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.NotSet => {
+                    self.problem = try arena.print(
+                        "its env {s} needs ${{{s}}}, which is not set",
+                        .{ entry.name, missing },
+                    );
+                    return;
+                },
+            };
+            slot.* = .{ .name = try arena.dupe(u8, entry.name), .value = try arena.dupe(u8, val) };
+        }
+        const cwd = if (stdio_cfg.cwd) |c| try arena.dupe(u8, c) else "";
+        const cloned_env = try env.clone(arena);
+        self.stdio = .{
+            .owner = self.owner,
+            .command = argv,
+            .env = cloned_env,
+            .extra_env = extra,
+            .cwd = cwd,
+            .sandbox_mode = try dupeSandboxMode(arena, stdio_cfg.sandbox),
+        };
+    }
+
+    fn dupeSandboxMode(arena: Allocator, mode: SandboxMode) Allocator.Error!SandboxMode {
+        return switch (mode) {
+            .inherit => .inherit,
+            .disabled => .disabled,
+            .rules => |spec| .{ .rules = try dupeSandboxSpec(arena, spec) },
+        };
+    }
+
+    fn dupeSandboxSpec(arena: Allocator, spec: sandbox.Spec) Allocator.Error!sandbox.Spec {
+        return .{
+            .read = .{
+                .allow = try dupeStrings(arena, spec.read.allow),
+                .deny = try dupeStrings(arena, spec.read.deny),
+            },
+            .write = .{
+                .allow = try dupeStrings(arena, spec.write.allow),
+                .deny = try dupeStrings(arena, spec.write.deny),
+            },
+            .network = spec.network,
+            .env = .{ .allow = try dupeStrings(arena, spec.env.allow) },
+        };
+    }
+
+    fn dupeStrings(arena: Allocator, items: []const []const u8) Allocator.Error![]const []const u8 {
+        const out = try arena.alloc([]const u8, items.len);
+        for (out, items) |*slot, s| slot.* = try arena.dupe(u8, s);
+        return out;
+    }
+
     fn deinit(self: *Connection) void {
+        if (self.stdio) |*st| st.deinit();
         if (self.session) |session| self.owner.gpa.free(session);
-        if (self.token) |*tok| tok.deinit(self.owner.gpa);
+        if (self.token) |*tok| tok.deinit();
         self.client.deinit();
         self.arena_state.deinit();
         self.* = undefined;
@@ -356,8 +907,24 @@ const Connection = struct {
 
     fn connect(self: *Connection) void {
         if (self.problem) |why| return self.fail(why);
-        if (!self.has_static_auth) self.loadStoredToken();
         var diagnostics: Diagnostics = .{};
+        if (self.stdio) |*st| {
+            st.spawn(&diagnostics) catch |err| {
+                return self.fail(if (diagnostics.len > 0) diagnostics.message() else @errorName(err));
+            };
+            var scratch: std.heap.ArenaAllocator = .init(self.owner.gpa);
+            defer scratch.deinit();
+            var ignored: ?oauth.Challenge = null;
+            self.handshake(&diagnostics, scratch.allocator(), &ignored) catch |err| switch (err) {
+                error.Canceled => return,
+                else => return self.fail(if (diagnostics.len > 0) diagnostics.message() else @errorName(err)),
+            };
+            self.owner.lock.lockUncancelable(self.owner.io);
+            defer self.owner.lock.unlock(self.owner.io);
+            self.state = .ready;
+            return;
+        }
+        if (!self.has_static_auth) self.loadStoredToken();
         var challenge_arena: std.heap.ArenaAllocator = .init(self.owner.gpa);
         defer challenge_arena.deinit();
         var challenge: ?oauth.Challenge = null;
@@ -381,10 +948,10 @@ const Connection = struct {
         defer arena_state.deinit();
         const store = auth.load(self.owner.io, arena_state.allocator(), auth_path) catch return;
         const stored = store.map.get(key) orelse return;
-        const owned = OwnedToken.fromStored(self.owner.gpa, stored) catch return orelse return;
+        const owned = StoredToken.init(self.owner.gpa, stored) catch return orelse return;
         self.token_lock.lockUncancelable(self.owner.io);
         defer self.token_lock.unlock(self.owner.io);
-        if (self.token) |*old| old.deinit(self.owner.gpa);
+        if (self.token) |*old| old.deinit();
         self.token = owned;
     }
 
@@ -396,7 +963,7 @@ const Connection = struct {
             defer self.owner.lock.unlock(self.owner.io);
             self.state = .authorizing;
         }
-        var oauth_diag: oauth.Diagnostics = .{};
+        var oauth_diag: Diagnostics = .{};
         self.runInteractiveLogin(challenge, &oauth_diag) catch |err| switch (err) {
             error.Canceled => return,
             error.Timeout => return self.fail("login timed out; run `jig auth login mcp:<server>`"),
@@ -419,7 +986,7 @@ const Connection = struct {
     }
 
     fn reauthorize(self: *Connection) void {
-        var oauth_diag: oauth.Diagnostics = .{};
+        var oauth_diag: Diagnostics = .{};
         var probe_arena: std.heap.ArenaAllocator = .init(self.owner.gpa);
         defer probe_arena.deinit();
         const challenge = if (self.url) |u|
@@ -441,7 +1008,7 @@ const Connection = struct {
     fn runInteractiveLogin(
         self: *Connection,
         challenge: ?oauth.Challenge,
-        diagnostics: *oauth.Diagnostics,
+        diagnostics: *Diagnostics,
     ) oauth.Error!void {
         const url = self.url orelse return diagnostics.fail("missing server URL", .{});
         self.owner.auth_lock.lockUncancelable(self.owner.io);
@@ -466,12 +1033,12 @@ const Connection = struct {
             self.owner.login_timeout,
             diagnostics,
         );
-        const owned = try OwnedToken.fromStored(self.owner.gpa, stored) orelse
+        const owned = try StoredToken.init(self.owner.gpa, stored) orelse
             return diagnostics.fail("token response missing access token", .{});
         {
             self.token_lock.lockUncancelable(self.owner.io);
             defer self.token_lock.unlock(self.owner.io);
-            if (self.token) |*old| old.deinit(self.owner.gpa);
+            if (self.token) |*old| old.deinit();
             self.token = owned;
         }
         if (self.owner.auth_path) |path| if (self.resource_key) |key| {
@@ -530,8 +1097,9 @@ const Connection = struct {
                     challenge_arena,
                     challenge_out,
                 );
-            const listed = page.object.get("tools") orelse return diagnostics.fail("tools/list gave no tools", .{});
-            if (listed != .array) return diagnostics.fail("tools/list gave no list of tools", .{});
+            const listed = page.object.get("tools") orelse
+                return failHttp(diagnostics, "tools/list gave no tools", .{});
+            if (listed != .array) return failHttp(diagnostics, "tools/list gave no list of tools", .{});
             for (listed.array.items) |item| {
                 const tool = try self.toolOf(arena, item) orelse continue;
                 try found.append(arena, tool.tool);
@@ -582,8 +1150,40 @@ const Connection = struct {
         abort: ?*Abort,
         diagnostics: *Diagnostics,
     ) !std.json.Value {
+        if (self.stdio != null) try self.ensureStdioRunning(abort, diagnostics);
         var challenge: ?oauth.Challenge = null;
         return self.rpcInner(arena, method, params, abort, diagnostics, true, arena, &challenge);
+    }
+
+    fn ensureStdioRunning(self: *Connection, abort: ?*Abort, diagnostics: *Diagnostics) !void {
+        const st = &(self.stdio orelse return);
+        const io = self.owner.io;
+        {
+            st.state_lock.lockUncancelable(io);
+            defer st.state_lock.unlock(io);
+            if (st.running) return;
+            if (st.closed) return failHttp(diagnostics, "stdio server closed", .{});
+        }
+        st.restart_lock.lockUncancelable(io);
+        defer st.restart_lock.unlock(io);
+        {
+            st.state_lock.lockUncancelable(io);
+            defer st.state_lock.unlock(io);
+            if (st.running) return;
+            if (st.closed) return failHttp(diagnostics, "stdio server closed", .{});
+        }
+        st.terminateCurrent();
+        try st.spawn(diagnostics);
+        var scratch_state: std.heap.ArenaAllocator = .init(self.owner.gpa);
+        defer scratch_state.deinit();
+        const scratch = scratch_state.allocator();
+        var ignored: ?oauth.Challenge = null;
+        _ = try self.rpcInner(scratch, "initialize", .{
+            .protocolVersion = protocol_version,
+            .capabilities = Empty{},
+            .clientInfo = .{ .name = "jig", .version = "0" },
+        }, abort, diagnostics, false, scratch, &ignored);
+        try self.notifyServer(scratch, "notifications/initialized", diagnostics, scratch, &ignored);
     }
 
     fn rpcInner(
@@ -603,20 +1203,23 @@ const Connection = struct {
             .{ .jsonrpc = "2.0", .id = id, .method = method, .params = params },
             .{},
         );
-        const message = self.sendWithAuthRetry(
-            arena,
-            body,
-            id,
-            abort,
-            diagnostics,
-            mid_session,
-            challenge_arena,
-            challenge_out,
-        ) catch |err| {
-            if (err == error.Aborted) self.cancelRequest(arena, id);
-            return err;
-        };
-        const reply = message orelse return diagnostics.fail("{s}: the server sent no response", .{method});
+        const message: ?std.json.Value = if (self.stdio) |*st|
+            try st.request(arena, id, body, abort, diagnostics)
+        else
+            self.sendWithAuthRetry(
+                arena,
+                body,
+                id,
+                abort,
+                diagnostics,
+                mid_session,
+                challenge_arena,
+                challenge_out,
+            ) catch |err| {
+                if (err == error.Aborted) self.cancelRequest(arena, id);
+                return err;
+            };
+        const reply = message orelse return failHttp(diagnostics, "{s}: the server sent no response", .{method});
         if (reply.object.get("error")) |failure| {
             const text = if (failure == .object)
                 if (failure.object.get("message")) |found|
@@ -625,14 +1228,15 @@ const Connection = struct {
                     ""
             else
                 "";
-            return diagnostics.fail(
+            return failHttp(
+                diagnostics,
                 "{s}: {s}",
                 .{ method, if (text.len > 0) text else "the server gave an error" },
             );
         }
         const result = reply.object.get("result") orelse
-            return diagnostics.fail("{s}: the response has no result", .{method});
-        if (result != .object) return diagnostics.fail("{s}: the result is not an object", .{method});
+            return failHttp(diagnostics, "{s}: the response has no result", .{method});
+        if (result != .object) return failHttp(diagnostics, "{s}: the result is not an object", .{method});
         return result;
     }
 
@@ -694,6 +1298,10 @@ const Connection = struct {
         challenge_out: *?oauth.Challenge,
     ) !void {
         const body = try std.json.Stringify.valueAlloc(arena, .{ .jsonrpc = "2.0", .method = method }, .{});
+        if (self.stdio) |*st| {
+            st.writeLine(body) catch return failHttp(diagnostics, "stdio server disconnected", .{});
+            return;
+        }
         _ = try self.sendWithAuthRetry(arena, body, null, null, diagnostics, false, challenge_arena, challenge_out);
     }
 
@@ -717,9 +1325,7 @@ const Connection = struct {
             &diagnostics,
             arena,
             &ignored,
-        ) catch |err| switch (err) {
-            else => {},
-        };
+        ) catch {}; // ziglint-ignore: Z026
     }
 
     fn postAbortable(
@@ -758,7 +1364,7 @@ const Connection = struct {
                 // Join `post` before touching `diagnostics` so it cannot race on the buffer.
                 select.cancelDiscard();
                 result catch return error.Canceled;
-                return diagnostics.fail("the server did not answer in time", .{});
+                return failHttp(diagnostics, "the server did not answer in time", .{});
             },
         };
     }
@@ -771,14 +1377,14 @@ const Connection = struct {
         defer self.token_lock.unlock(self.owner.io);
         const tok = self.token orelse return null;
         const now_ms: i64 = @intCast(Io.Clock.real.now(self.owner.io).toMilliseconds());
-        if (tok.expires) |exp| if (exp -| refresh_skew_ms <= now_ms and tok.refresh != null) {
-            _ = self.refreshLocked() catch |err| switch (err) {
+        if (tok.stored.expires) |exp| if (exp -| refresh_skew_ms <= now_ms and tok.stored.refresh != null) {
+            if (self.refreshLocked()) |_| {} else |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => {},
-            };
+                error.OAuth, error.Timeout, error.Canceled => {},
+            }
         };
         const active = self.token orelse return null;
-        return try arena.print("Bearer {s}", .{active.access});
+        return try arena.print("Bearer {s}", .{active.stored.access.?});
     }
 
     fn refreshAfter401(self: *Connection, sent_bearer: ?[]const u8) Allocator.Error!bool {
@@ -786,35 +1392,82 @@ const Connection = struct {
         defer self.token_lock.unlock(self.owner.io);
         const tok = self.token orelse return false;
         if (sent_bearer) |sent| {
-            if (std.mem.startsWith(u8, sent, "Bearer ") and !std.mem.eql(u8, sent["Bearer ".len..], tok.access)) {
-                // Another concurrent request already refreshed the token.
+            const current_access = tok.stored.access.?;
+            if (std.mem.startsWith(u8, sent, "Bearer ") and !std.mem.eql(u8, sent["Bearer ".len..], current_access)) {
                 return true;
             }
         }
-        if (tok.refresh == null) return false;
+        if (tok.stored.refresh == null) return false;
         return self.refreshLocked() catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => false,
+            error.OAuth, error.Timeout, error.Canceled => false,
         };
     }
 
     fn refreshLocked(self: *Connection) oauth.Error!bool {
         const tok = self.token orelse return false;
+        const now_ms: i64 = @intCast(Io.Clock.real.now(self.owner.io).toMilliseconds());
+        // Check if another jig process already rotated the token in auth.json.
+        if (self.owner.auth_path) |path| if (self.resource_key) |key| {
+            var disk_arena: std.heap.ArenaAllocator = .init(self.owner.gpa);
+            defer disk_arena.deinit();
+            if (auth.load(self.owner.io, disk_arena.allocator(), path)) |store| {
+                if (store.map.get(key)) |disk_entry| {
+                    if (disk_entry.type == .oauth) if (disk_entry.access) |disk_access| {
+                        const fresh = if (disk_entry.expires) |exp| exp -| refresh_skew_ms > now_ms else true;
+                        if (fresh and !std.mem.eql(u8, disk_access, tok.stored.access.?)) {
+                            if (try StoredToken.init(self.owner.gpa, disk_entry)) |adopted| {
+                                if (self.token) |*old| old.deinit();
+                                self.token = adopted;
+                                return true;
+                            }
+                        }
+                    };
+                }
+            } else |_| {}
+        };
         var scratch: std.heap.ArenaAllocator = .init(self.owner.gpa);
         defer scratch.deinit();
-        var diag: oauth.Diagnostics = .{};
-        const now_ms: i64 = @intCast(Io.Clock.real.now(self.owner.io).toMilliseconds());
-        const updated = try oauth.refresh(scratch.allocator(), &self.client, tok.toStored(), now_ms, &diag);
-        const owned = try OwnedToken.fromStored(self.owner.gpa, updated) orelse return false;
-        if (self.token) |*old| old.deinit(self.owner.gpa);
+        var diag: Diagnostics = .{};
+        const updated = try self.refreshWithTimeout(scratch.allocator(), tok.stored, now_ms, &diag);
+        const owned = try StoredToken.init(self.owner.gpa, updated) orelse return false;
+        if (self.token) |*old| old.deinit();
         self.token = owned;
         if (self.owner.auth_path) |path| if (self.resource_key) |key| {
-            auth.saveEntry(self.owner.gpa, self.owner.io, path, key, updated) catch |err| switch (err) {
+            if (auth.saveEntry(self.owner.gpa, self.owner.io, path, key, updated)) |_| {} else |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => {},
-            };
+                else => self.notifyErr("MCP server {s}: could not save refreshed credentials", .{self.name}),
+            }
         };
         return true;
+    }
+
+    fn refreshWithTimeout(
+        self: *Connection,
+        arena: Allocator,
+        stored: auth.Stored,
+        now_ms: i64,
+        diag: *Diagnostics,
+    ) oauth.Error!auth.Stored {
+        const Done = union(enum) {
+            refreshed: oauth.Error!auth.Stored,
+            late: Io.Cancelable!void,
+        };
+        var buf: [2]Done = undefined;
+        var select: Io.Select(Done) = .init(self.owner.io, &buf);
+        defer select.cancelDiscard();
+        select.concurrent(.refreshed, oauth.refresh, .{ arena, &self.client, stored, now_ms, diag }) catch
+            return oauth.refresh(arena, &self.client, stored, now_ms, diag);
+        select.concurrent(.late, Io.sleep, .{ self.owner.io, refresh_timeout, .awake }) catch
+            return oauth.refresh(arena, &self.client, stored, now_ms, diag);
+        return switch (try select.await()) {
+            .refreshed => |res| res,
+            .late => |res| {
+                select.cancelDiscard();
+                res catch return error.Canceled;
+                return error.Timeout;
+            },
+        };
     }
 
     fn currentSession(self: *Connection, arena: Allocator) Allocator.Error!?[]const u8 {
@@ -883,18 +1536,16 @@ const Connection = struct {
         var transfer: [16 * 1024]u8 = undefined;
         const reader = response.reader(&transfer);
         if (status == .unauthorized) {
-            _ = reader.discardRemaining() catch |err| switch (err) {
-                else => {},
-            };
+            // ziglint-ignore: Z026
+            _ = reader.discardRemaining() catch {};
             challenge_out.* = www_auth;
             diagnostics.print("HTTP 401: authentication required", .{});
             return error.Unauthorized;
         }
         if (status == .forbidden) if (www_auth) |ch| if (ch.err) |code| {
             if (std.mem.eql(u8, code, "insufficient_scope")) {
-                _ = reader.discardRemaining() catch |err| switch (err) {
-                    else => {},
-                };
+                // ziglint-ignore: Z026
+                _ = reader.discardRemaining() catch {};
                 if (ch.scope) |sc| {
                     self.notifyErr(
                         "MCP server {s} requires additional scopes ({s}); run `jig auth login mcp:{s}`",
@@ -906,7 +1557,7 @@ const Connection = struct {
                         .{ self.name, self.name },
                     );
                 }
-                return diagnostics.fail("HTTP 403: insufficient_scope", .{});
+                return failHttp(diagnostics, "HTTP 403: insufficient_scope", .{});
             }
         };
         if (status.class() != .success) {
@@ -1055,29 +1706,6 @@ fn resultText(arena: Allocator, result: std.json.Value) Allocator.Error![]const 
     return out.written();
 }
 
-/// Why a request failed. Text beyond the buffer is cut off.
-const Diagnostics = struct {
-    buffer: [512]u8 = undefined,
-    len: usize = 0,
-
-    fn message(self: *const Diagnostics) []const u8 {
-        return self.buffer[0..self.len];
-    }
-
-    fn print(self: *Diagnostics, comptime fmt: []const u8, args: anytype) void {
-        var writer: Io.Writer = .fixed(&self.buffer);
-        writer.print(fmt, args) catch |err| switch (err) {
-            error.WriteFailed => {},
-        };
-        self.len = writer.end;
-    }
-
-    fn fail(self: *Diagnostics, comptime fmt: []const u8, args: anytype) error{Http} {
-        self.print(fmt, args);
-        return error.Http;
-    }
-};
-
 const testing = std.testing;
 
 /// Local HTTP MCP server handling `initialize`, SSE `tools/list` and
@@ -1146,9 +1774,8 @@ const FakeServer = struct {
 
     fn handleClient(self: *FakeServer, connection: Io.net.Stream) void {
         defer connection.close(testing.io);
-        self.answer(connection) catch |err| switch (err) {
-            else => {},
-        };
+        // ziglint-ignore: Z026
+        self.answer(connection) catch {};
     }
 
     fn answer(self: *FakeServer, connection: Io.net.Stream) !void {
@@ -1194,9 +1821,8 @@ const FakeServer = struct {
                 const expected = try arena.print("Bearer {s}", .{tok});
                 if (!std.mem.eql(u8, auth_hdr, expected)) {
                     var body_buf: [1024]u8 = undefined;
-                    _ = request.readerExpectNone(&body_buf).discardRemaining() catch |err| switch (err) {
-                        else => {},
-                    };
+                    // ziglint-ignore: Z026
+                    _ = request.readerExpectNone(&body_buf).discardRemaining() catch {};
                     const www = try arena.print(
                         "Bearer realm=\"OAuth\", resource_metadata=\"{s}/.well-known/custom-prm/mcp\"",
                         .{self.baseUrl()},
@@ -1431,8 +2057,10 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
     try env.put("TEAM", "core");
     const servers = try Servers.init(testing.allocator, testing.io, &.{.{
         .name = "work",
-        .url = fake.url(),
-        .headers = &.{.{ .name = "x-team", .value = "${TEAM}" }},
+        .transport = .{ .http = .{
+            .url = fake.url(),
+            .headers = &.{.{ .name = "x-team", .value = "${TEAM}" }},
+        } },
         .tools = &.{ "search", "drop.all" },
     }}, &env, .{});
     defer servers.deinit();
@@ -1483,7 +2111,7 @@ test "an interrupt ends a call that waits for its server" {
     const servers = try Servers.init(
         testing.allocator,
         testing.io,
-        &.{.{ .name = "work", .url = fake.url() }},
+        &.{.{ .name = "work", .transport = .{ .http = .{ .url = fake.url() } } }},
         &env,
         .{},
     );
@@ -1518,11 +2146,13 @@ test "unreachable MCP server or unset header env var reports notice with no tool
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
     const servers = try Servers.init(testing.allocator, testing.io, &.{
-        .{ .name = "gone", .url = "http://127.0.0.1:1/mcp" },
+        .{ .name = "gone", .transport = .{ .http = .{ .url = "http://127.0.0.1:1/mcp" } } },
         .{
             .name = "secret",
-            .url = "http://127.0.0.1:1/mcp",
-            .headers = &.{.{ .name = "authorization", .value = "Bearer ${NOPE_TOKEN}" }},
+            .transport = .{ .http = .{
+                .url = "http://127.0.0.1:1/mcp",
+                .headers = &.{.{ .name = "authorization", .value = "Bearer ${NOPE_TOKEN}" }},
+            } },
         },
     }, &env, .{});
     defer servers.deinit();
@@ -1547,12 +2177,20 @@ test "MCP rejects invalid URLs and headers without leaking secret values" {
     defer env.deinit();
     try env.put("BAD_SECRET", "top\r\nsecret");
     const servers = try Servers.init(testing.allocator, testing.io, &.{
-        .{ .name = "scheme", .url = "ftp://example.com/mcp" },
-        .{ .name = "empty_hdr", .url = "http://127.0.0.1:1/mcp", .headers = &.{.{ .name = "", .value = "x" }} },
+        .{ .name = "scheme", .transport = .{ .http = .{ .url = "ftp://example.com/mcp" } } },
+        .{
+            .name = "empty_hdr",
+            .transport = .{ .http = .{
+                .url = "http://127.0.0.1:1/mcp",
+                .headers = &.{.{ .name = "", .value = "x" }},
+            } },
+        },
         .{
             .name = "crlf_hdr",
-            .url = "http://127.0.0.1:1/mcp",
-            .headers = &.{.{ .name = "authorization", .value = "Bearer ${BAD_SECRET}" }},
+            .transport = .{ .http = .{
+                .url = "http://127.0.0.1:1/mcp",
+                .headers = &.{.{ .name = "authorization", .value = "Bearer ${BAD_SECRET}" }},
+            } },
         },
     }, &env, .{});
     defer servers.deinit();
@@ -1585,7 +2223,7 @@ test "MCP tools/list stops on repeated nextCursor" {
     const servers = try Servers.init(
         testing.allocator,
         testing.io,
-        &.{.{ .name = "work", .url = fake.url() }},
+        &.{.{ .name = "work", .transport = .{ .http = .{ .url = fake.url() } } }},
         &env,
         .{},
     );
@@ -1608,7 +2246,7 @@ test "MCP concurrent tool calls update mcp-session-id safely without leaking" {
     const servers = try Servers.init(
         testing.allocator,
         testing.io,
-        &.{.{ .name = "work", .url = fake.url() }},
+        &.{.{ .name = "work", .transport = .{ .http = .{ .url = fake.url() } } }},
         &env,
         .{},
     );
@@ -1692,7 +2330,7 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
     const servers = try Servers.init(
         testing.allocator,
         testing.io,
-        &.{.{ .name = "work", .url = fake.url() }},
+        &.{.{ .name = "work", .transport = .{ .http = .{ .url = fake.url() } } }},
         &env,
         .{ .auth_path = auth_path, .login_timeout = .fromSeconds(5) },
     );
@@ -1715,11 +2353,9 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
     const listed = try servers.dynamic().list(servers, arena);
     try testing.expectEqual(3, listed.len);
 
-    // Verify token persisted to auth.json under canonical resource URL.
     const saved = try auth.load(testing.io, arena, auth_path);
     try testing.expectEqualStrings("acc-1", saved.map.get(fake.url()).?.access.?);
 
-    // Rotate required token on server to trigger silent 401 refresh + single retry.
     {
         fake.lock.lockUncancelable(testing.io);
         fake.required_token = "acc-2";
@@ -1734,7 +2370,6 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
     const saved2 = try auth.load(testing.io, arena, auth_path);
     try testing.expectEqualStrings("acc-2", saved2.map.get(fake.url()).?.access.?);
 
-    // Now break refresh to verify model gets disconnect error and user gets a new login URL.
     const notice_count = blk: {
         heard.lock.lockUncancelable(testing.io);
         defer heard.lock.unlock(testing.io);
@@ -1760,6 +2395,129 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
     const after_relogin = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"birds\"}");
     try testing.expect(!after_relogin.is_error);
     try testing.expectEqualStrings("found birds\n[image left out]", after_relogin.text);
+}
+
+test "MCP stdio server handles handshake, ping, calls, abort, crash auto-restart, and shutdown" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const script =
+        "while IFS= read -r line; do\n" ++
+        "  case \"$line\" in\n" ++
+        "    *'\"method\":\"initialize\"'*)\n" ++
+        "      id=$(printf '%s' \"$line\" | sed 's/.*\"id\":\\([0-9]*\\).*/\\1/')\n" ++
+        "      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":" ++
+        "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}}}}\\n' \"$id\"\n" ++
+        "      ;;\n" ++
+        "    *'\"method\":\"tools/list\"'*)\n" ++
+        "      id=$(printf '%s' \"$line\" | sed 's/.*\"id\":\\([0-9]*\\).*/\\1/')\n" ++
+        "      printf '{\"jsonrpc\":\"2.0\",\"id\":999,\"method\":\"ping\"}\\n'\n" ++
+        "      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":" ++
+        "{\"tools\":[{\"name\":\"echo\",\"description\":\"Echoes\"," ++
+        "\"inputSchema\":{\"type\":\"object\"}}]}}\\n' \"$id\"\n" ++
+        "      ;;\n" ++
+        "    *'\"method\":\"tools/call\"'*)\n" ++
+        "      id=$(printf '%s' \"$line\" | sed 's/.*\"id\":\\([0-9]*\\).*/\\1/')\n" ++
+        "      case \"$line\" in\n" ++
+        "        *'\"crash\"'*) echo \"boom on stderr\" >&2; exit 1 ;;\n" ++
+        "        *'\"wait\"'*) sleep 10 ;;\n" ++
+        "        *) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":" ++
+        "{\"content\":[{\"type\":\"text\",\"text\":\"pid=%s env=%s\"}]}}\\n' \"$id\" \"$$\" \"$MY_TOKEN\" ;;\n" ++
+        "      esac\n" ++
+        "      ;;\n" ++
+        "  esac\n" ++
+        "done\n";
+
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("SRC_TOK", "hello42");
+
+    const servers = try Servers.init(testing.allocator, testing.io, &.{.{
+        .name = "local",
+        .transport = .{ .stdio = .{
+            .command = &.{ "/bin/sh", "-c", script },
+            .env = &.{.{ .name = "MY_TOKEN", .value = "${SRC_TOK}" }},
+            .sandbox = .disabled,
+        } },
+    }}, &env, .{ .shutdown_wait = .fromMilliseconds(200) });
+    defer servers.deinit();
+    var heard: Heard = .{};
+    defer heard.deinit();
+    servers.start(heard.notify());
+    settled(servers);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const listed = try servers.dynamic().list(servers, arena);
+    try testing.expectEqual(1, listed.len);
+    try testing.expectEqualStrings("local__echo", listed[0].name);
+    try testing.expectEqual(0, heard.texts.items.len);
+
+    var abort: Abort = .{};
+    const ctx: tools.Context = .{ .io = testing.io, .environ = .empty, .abort = &abort };
+    const first = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"ok\"}");
+    try testing.expect(!first.is_error);
+    try testing.expect(std.mem.find(u8, first.text, "env=hello42") != null);
+
+    const crashed = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"crash\"}");
+    try testing.expect(crashed.is_error);
+    try testing.expect(std.mem.find(u8, crashed.text, "boom on stderr") != null);
+
+    const after_restart = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"ok\"}");
+    try testing.expect(!after_restart.is_error);
+    try testing.expect(!std.mem.eql(u8, first.text, after_restart.text));
+    try testing.expect(std.mem.find(u8, after_restart.text, "env=hello42") != null);
+
+    const Interrupt = struct {
+        fn after(set: *Abort) void {
+            Io.sleep(testing.io, .fromMilliseconds(100), .awake) catch return;
+            set.set(testing.io);
+        }
+    };
+    var interrupting = try testing.io.concurrent(Interrupt.after, .{&abort});
+    defer interrupting.cancel(testing.io);
+    const aborted = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"wait\"}");
+    try testing.expect(aborted.is_error);
+    try testing.expectEqualStrings("aborted by user", aborted.text);
+}
+
+test "MCP stdio shutdown escalates to SIGKILL when server ignores stdin EOF and SIGTERM" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const stubborn =
+        "trap '' TERM\n" ++
+        "while IFS= read -r line; do\n" ++
+        "  case \"$line\" in\n" ++
+        "    *'\"method\":\"initialize\"'*)\n" ++
+        "      id=$(printf '%s' \"$line\" | sed 's/.*\"id\":\\([0-9]*\\).*/\\1/')\n" ++
+        "      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":" ++
+        "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}}}}\\n' \"$id\"\n" ++
+        "      ;;\n" ++
+        "    *'\"method\":\"tools/list\"'*)\n" ++
+        "      id=$(printf '%s' \"$line\" | sed 's/.*\"id\":\\([0-9]*\\).*/\\1/')\n" ++
+        "      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"tools\":[]}}\\n' \"$id\"\n" ++
+        "      ;;\n" ++
+        "  esac\n" ++
+        "done\n" ++
+        "sleep 30\n";
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+
+    const servers = try Servers.init(testing.allocator, testing.io, &.{.{
+        .name = "stubborn",
+        .transport = .{ .stdio = .{
+            .command = &.{ "/bin/sh", "-c", stubborn },
+            .sandbox = .disabled,
+        } },
+    }}, &env, .{ .shutdown_wait = .fromMilliseconds(50) });
+    servers.start(null);
+    settled(servers);
+    const pid = servers.connections[0].stdio.?.child.?.id.?;
+    const started = Io.Clock.awake.now(testing.io);
+    servers.deinit();
+    const elapsed_ms = started.untilNow(testing.io, .awake).toMilliseconds();
+    try testing.expect(elapsed_ms < 2000);
+    try testing.expectError(error.ProcessNotFound, std.posix.kill(pid, @fromBackingInt(0)));
 }
 
 test "MCP toolName sanitizes unsupported characters and caps length at 64" {
