@@ -34,8 +34,15 @@ pub const Stored = struct {
     /// For `oauth`.
     access: ?[]const u8 = null,
     refresh: ?[]const u8 = null,
-    /// When `access` expires, in milliseconds since the epoch.
+    /// Expiry timestamp in milliseconds since the Unix epoch.
     expires: ?i64 = null,
+    issuer: ?[]const u8 = null,
+    resource: ?[]const u8 = null,
+    token_endpoint: ?[]const u8 = null,
+    client_id: ?[]const u8 = null,
+    client_secret: ?[]const u8 = null,
+    token_auth_method: ?[]const u8 = null,
+    scope: ?[]const u8 = null,
 
     pub const Kind = enum { api_key, oauth };
 };
@@ -61,10 +68,48 @@ pub fn load(io: Io, arena: Allocator, path: []const u8) LoadError!Store {
         error.FileNotFound => return .{},
         else => return error.Unreadable,
     };
-    return std.json.parseFromSliceLeaky(Store, arena, text, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    return std.json.parseFromSliceLeaky(Store, arena, text, .{
+        .allocate = .alloc_always,
+        .ignore_unknown_fields = true,
+    }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.BadFile,
     };
+}
+
+var file_lock: Io.Mutex = .init;
+
+/// Replaces the entry for `key` in the file at `path`. Calls in one process
+/// do not overwrite each other's entries.
+pub fn saveEntry(
+    gpa: Allocator,
+    io: Io,
+    path: []const u8,
+    key: []const u8,
+    entry: Stored,
+) !void {
+    file_lock.lockUncancelable(io);
+    defer file_lock.unlock(io);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store = try load(io, arena, path);
+    try store.map.put(arena, try arena.dupe(u8, key), entry);
+    try save(io, arena, path, store);
+}
+
+/// Removes the entry for `key` from the file at `path`. Returns whether an
+/// entry existed.
+pub fn removeEntry(gpa: Allocator, io: Io, path: []const u8, key: []const u8) !bool {
+    file_lock.lockUncancelable(io);
+    defer file_lock.unlock(io);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store = try load(io, arena, path);
+    if (!store.map.orderedRemove(key)) return false;
+    try save(io, arena, path, store);
+    return true;
 }
 
 /// Replaces the file at `path` with `store`, readable by its owner alone.
@@ -432,4 +477,43 @@ test "jig auth logout removes entry and prints usage on bad args" {
         try testing.expectEqual(2, try cli.run(args, ""));
         try testing.expect(std.mem.find(u8, cli.out.written(), "jig auth login <provider>") != null);
     }
+}
+
+test "saveEntry and removeEntry preserve sibling entries and OAuth metadata" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buffer[0..try tmp.dir.realPath(testing.io, &buffer)];
+    const path = try Io.Dir.path.join(arena, &.{ root, "jig", "auth.json" });
+
+    try saveEntry(testing.allocator, testing.io, path, "workers-ai", .{ .type = .api_key, .key = "k1" });
+    try saveEntry(testing.allocator, testing.io, path, "https://mcp.example/mcp", .{
+        .type = .oauth,
+        .access = "tok-1",
+        .refresh = "ref-1",
+        .expires = 9999,
+        .issuer = "https://auth.example",
+        .resource = "https://mcp.example/mcp",
+        .token_endpoint = "https://auth.example/token",
+        .client_id = "cid-1",
+        .token_auth_method = "none",
+        .scope = "read",
+    });
+
+    const loaded = try load(testing.io, arena, path);
+    try testing.expectEqual(2, loaded.map.count());
+    try testing.expectEqualStrings("k1", loaded.map.get("workers-ai").?.key.?);
+    const mcp_entry = loaded.map.get("https://mcp.example/mcp").?;
+    try testing.expectEqualStrings("tok-1", mcp_entry.access.?);
+    try testing.expectEqualStrings("https://auth.example", mcp_entry.issuer.?);
+    try testing.expectEqualStrings("cid-1", mcp_entry.client_id.?);
+
+    try testing.expect(try removeEntry(testing.allocator, testing.io, path, "https://mcp.example/mcp"));
+    try testing.expect(!try removeEntry(testing.allocator, testing.io, path, "https://mcp.example/mcp"));
+    const after = try load(testing.io, arena, path);
+    try testing.expectEqual(1, after.map.count());
+    try testing.expectEqualStrings("k1", after.map.get("workers-ai").?.key.?);
 }

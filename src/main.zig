@@ -1453,6 +1453,7 @@ test {
     _ = @import("provider.zig");
     _ = @import("registry.zig");
     _ = @import("mcp.zig");
+    _ = @import("oauth.zig");
     _ = @import("remote.zig");
     _ = @import("sandbox.zig");
     _ = @import("sessions.zig");
