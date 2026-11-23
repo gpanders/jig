@@ -5,6 +5,11 @@ const trace = @import("../trace.zig");
 const models = @import("../models.zig");
 const tools = @import("../tools.zig");
 const Registry = @import("../registry.zig").Registry;
+const Hook = @import("../registry.zig").Hook;
+const Diagnostics = @import("../registry.zig").Diagnostics;
+const HookCall = @import("../registry.zig").Call;
+const Prompt = @import("../registry.zig").Prompt;
+const Ui = @import("../registry.zig").Ui;
 const system_prompt = @import("../prompt.zig");
 const Abort = @import("../abort.zig").Abort;
 const Sandbox = @import("../sandbox.zig").Sandbox;
@@ -1712,7 +1717,13 @@ fn leakKey(_: *const tools.Tool, _: tools.Context, arena: std.mem.Allocator, _: 
     return tools.plainResult(arena, "key sk-1", false);
 }
 
-fn failRedaction(_: ?*anyopaque, _: std.mem.Allocator, _: @import("../registry.zig").Call, result: *tools.Result) anyerror!void {
+fn failRedaction(
+    _: ?*anyopaque,
+    _: std.mem.Allocator,
+    _: HookCall,
+    result: *tools.Result,
+    _: *Diagnostics,
+) anyerror!void {
     result.text = "half redacted sk-1";
     return error.Broken;
 }
@@ -1751,7 +1762,7 @@ test "a result that a hook failed to change reaches neither the model nor the jo
     try testing.expect(std.mem.find(u8, text, "sk-1") == null);
 }
 
-fn changeLook(_: ?*anyopaque, _: std.mem.Allocator, ui: *@import("../registry.zig").Ui) anyerror!void {
+fn changeLook(_: ?*anyopaque, _: std.mem.Allocator, ui: *Ui, _: *Diagnostics) anyerror!void {
     if (std.mem.eql(u8, ui.name, "tui")) ui.options_json = "{\"cursor\":{\"blink\":false,\"shape\":1},\"color\":2}";
 }
 
@@ -1849,7 +1860,7 @@ const Gate = struct {
     entered: std.Io.Event = .unset,
     open: std.Io.Event = .unset,
 
-    fn hook(ctx: ?*anyopaque, _: std.mem.Allocator, ui: *@import("../registry.zig").Ui) anyerror!void {
+    fn hook(ctx: ?*anyopaque, _: std.mem.Allocator, ui: *Ui, _: *Diagnostics) anyerror!void {
         const self: *Gate = @ptrCast(@alignCast(ctx.?));
         self.entered.set(testing.io);
         self.open.waitUncancelable(testing.io);
@@ -3226,11 +3237,11 @@ test "a key bound to a function runs it with the arguments of the binding" {
 const RunHook = struct {
     ended: usize = 0,
 
-    fn hook(self: *RunHook) @import("../registry.zig").Hook {
+    fn hook(self: *RunHook) Hook {
         return .{ .name = "run", .ctx = self, .before_request = before, .tool_call = check, .run_end = end };
     }
 
-    fn before(_: ?*anyopaque, arena: std.mem.Allocator, prompt: *@import("../registry.zig").Prompt) anyerror!void {
+    fn before(_: ?*anyopaque, arena: std.mem.Allocator, prompt: *Prompt, _: *Diagnostics) anyerror!void {
         const changed: system_prompt.Section = .{
             .name = "changed",
             .lines = &.{"Changed."},
@@ -3242,11 +3253,11 @@ const RunHook = struct {
         );
     }
 
-    fn check(_: ?*anyopaque, _: std.mem.Allocator, call: @import("../registry.zig").Call) anyerror!?[]const u8 {
+    fn check(_: ?*anyopaque, _: std.mem.Allocator, call: HookCall, _: *Diagnostics) anyerror!?[]const u8 {
         return if (std.mem.eql(u8, call.name, "bash")) "no bash today" else null;
     }
 
-    fn end(ctx: ?*anyopaque) anyerror!void {
+    fn end(ctx: ?*anyopaque, _: *Diagnostics) anyerror!void {
         const self: *RunHook = @ptrCast(@alignCast(ctx.?));
         self.ended += 1;
         return error.Tired;
@@ -3290,7 +3301,7 @@ test "run hooks mutate requests without changing session prompt, block calls and
     try testing.expectEqual(2, state.ended);
 }
 
-fn hideBash(_: ?*anyopaque, arena: std.mem.Allocator, prompt: *@import("../registry.zig").Prompt) anyerror!void {
+fn hideBash(_: ?*anyopaque, arena: std.mem.Allocator, prompt: *Prompt, _: *Diagnostics) anyerror!void {
     var kept: std.ArrayList(tools.Definition) = .empty;
     for (prompt.tools) |definition| {
         if (!std.mem.eql(u8, definition.name, "bash")) try kept.append(arena, definition);
@@ -5025,11 +5036,11 @@ const Raiser = struct {
         return tools.plainResult(arena, "raised", false);
     }
 
-    fn hook(self: *Raiser) @import("../registry.zig").Hook {
+    fn hook(self: *Raiser) Hook {
         return .{ .name = "raiser", .ctx = self, .run_end = end };
     }
 
-    fn end(ctx: ?*anyopaque) anyerror!void {
+    fn end(ctx: ?*anyopaque, _: *Diagnostics) anyerror!void {
         const self: *Raiser = @ptrCast(@alignCast(ctx.?));
         if (!self.at_end) return;
         self.at_end = false;

@@ -136,8 +136,6 @@ pub const Host = struct {
     abort: ?*const Abort = null,
     /// What `jig.tools` describes once the core runs. Before that, the builder.
     tool_registry: ?*const registry.Registry = null,
-    failure_buffer: [256]u8 = undefined,
-    failure: []const u8 = "",
     /// Hash of the last failure for each widget. Zero after a successful render.
     failures: std.EnumArray(WidgetRun.Kind, u64) = .initFill(0),
 
@@ -361,7 +359,7 @@ pub const Host = struct {
         try self.lua_actor.init(io, vm);
         errdefer self.lua_actor.deinit();
         try self.setSettings(.{});
-        try builder.hook(.{ .name = "jig.prompt", .ctx = self, .before_request = addPrompt, .detail = hostDetail });
+        try builder.hook(.{ .name = "jig.prompt", .ctx = self, .before_request = addPrompt });
         return self;
     }
 
@@ -1624,13 +1622,6 @@ pub const Host = struct {
             return .{ .deny = try arena.dupe(u8, message) };
         };
         return run.decision;
-    }
-
-    fn fail(self: *Host, message: []const u8) error{Lua} {
-        const len = @min(message.len, self.failure_buffer.len);
-        @memcpy(self.failure_buffer[0..len], message[0..len]);
-        self.failure = self.failure_buffer[0..len];
-        return error.Lua;
     }
 
     pub fn of(state: State) *Host {
@@ -3527,7 +3518,7 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
 
     const kept = arena.create(LuaHook) catch outOfMemory(state);
     kept.* = .{ .host = host, .name = name, .function = c.luaL_ref(state, c.LUA_REGISTRYINDEX) };
-    var hook: registry.Hook = .{ .name = name, .ctx = kept, .detail = hookDetail };
+    var hook: registry.Hook = .{ .name = name, .ctx = kept };
     switch (event) {
         0 => hook.before_request = beforeRequest,
         1 => hook.tool_call = checkCall,
@@ -3537,11 +3528,6 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
     }
     builder.hook(hook) catch outOfMemory(state);
     return 0;
-}
-
-fn hookDetail(ctx: ?*anyopaque) []const u8 {
-    const hook: *const LuaHook = @ptrCast(@alignCast(ctx.?));
-    return hook.host.failure;
 }
 
 fn setString(state: State, comptime key: [:0]const u8, text: []const u8) void {
@@ -3570,6 +3556,8 @@ fn pushCall(state: State, arena: Allocator, call: registry.Call) void {
 const HookRun = struct {
     hook: *const LuaHook,
     arena: Allocator,
+    /// Why the hook failed.
+    diagnostics: *registry.Diagnostics,
     /// The run that the hook is for. Empty outside a run.
     about: tools.Context.Metadata = .{},
     prompt: ?*registry.Prompt = null,
@@ -3809,13 +3797,16 @@ const HookRun = struct {
         var work: Host.Job = undefined;
         work.init(host, .hook, host.abort);
         defer work.deinit();
-        host.runWith(&work, Steps, self) catch return host.fail(work.message());
+        host.runWith(&work, Steps, self) catch |err| {
+            self.diagnostics.set(work.message());
+            return err;
+        };
         // A hook that controls a call and caught the stop did not finish its work.
         if (self.call != null) if (work.request.stopped) |stop| {
-            host.failure = switch (stop) {
+            self.diagnostics.set(switch (stop) {
                 .interrupted => "interrupted",
                 .timed_out => "timed out",
-            };
+            });
             return error.Lua;
         };
     }
@@ -3832,13 +3823,21 @@ fn keepFirst(state: State, results: u16) void {
 }
 
 /// Adds the sections of `jig.prompt` to each request.
-fn addPrompt(ctx: ?*anyopaque, arena: Allocator, prompt: *registry.Prompt) anyerror!void {
+fn addPrompt(
+    ctx: ?*anyopaque,
+    arena: Allocator,
+    prompt: *registry.Prompt,
+    diagnostics: *registry.Diagnostics,
+) anyerror!void {
     const host: *Host = @ptrCast(@alignCast(ctx.?));
     var work: Host.Job = undefined;
     work.init(host, .hook, host.abort);
     defer work.deinit();
     var read: PromptRead = .{ .arena = arena, .prompt = prompt };
-    host.runBody(&work, PromptRead, PromptRead.body, &read) catch return host.fail(work.message());
+    host.runBody(&work, PromptRead, PromptRead.body, &read) catch |err| {
+        diagnostics.set(work.message());
+        return err;
+    };
 }
 
 const PromptRead = struct {
@@ -3856,11 +3855,6 @@ const PromptRead = struct {
         self.prompt.sections = std.mem.concat(self.arena, system_prompt.Section, &.{ self.prompt.sections, added }) catch outOfMemory(state);
     }
 };
-
-fn hostDetail(ctx: ?*anyopaque) []const u8 {
-    const host: *const Host = @ptrCast(@alignCast(ctx.?));
-    return host.failure;
-}
 
 /// Pushes `sections` as a table of sections by name. A section is a table
 /// whose list holds its lines.
@@ -3929,33 +3923,73 @@ fn utf8Text(state: State, arena: Allocator, text: []const u8) []const u8 {
     return arena.print("{f}", .{std.unicode.fmtUtf8(text)}) catch outOfMemory(state);
 }
 
-fn beforeRequest(ctx: ?*anyopaque, arena: Allocator, prompt: *registry.Prompt) anyerror!void {
-    var run: HookRun = .{ .hook = @ptrCast(@alignCast(ctx.?)), .arena = arena, .prompt = prompt, .about = prompt.run };
+fn beforeRequest(
+    ctx: ?*anyopaque,
+    arena: Allocator,
+    prompt: *registry.Prompt,
+    diagnostics: *registry.Diagnostics,
+) anyerror!void {
+    var run: HookRun = .{
+        .hook = @ptrCast(@alignCast(ctx.?)),
+        .arena = arena,
+        .diagnostics = diagnostics,
+        .prompt = prompt,
+        .about = prompt.run,
+    };
     try run.run(HookRun.beforeStart, HookRun.beforeFinish);
 }
 
-fn checkCall(ctx: ?*anyopaque, arena: Allocator, call: registry.Call) anyerror!?[]const u8 {
-    var run: HookRun = .{ .hook = @ptrCast(@alignCast(ctx.?)), .arena = arena, .call = call, .about = call.run };
+fn checkCall(
+    ctx: ?*anyopaque,
+    arena: Allocator,
+    call: registry.Call,
+    diagnostics: *registry.Diagnostics,
+) anyerror!?[]const u8 {
+    var run: HookRun = .{
+        .hook = @ptrCast(@alignCast(ctx.?)),
+        .arena = arena,
+        .diagnostics = diagnostics,
+        .call = call,
+        .about = call.run,
+    };
     try run.run(HookRun.checkStart, HookRun.checkFinish);
     if (run.wait) |id| return run.hook.host.awaitOverlay(arena, id, &run.answered);
     return run.reason;
 }
 
-fn changeResult(ctx: ?*anyopaque, arena: Allocator, call: registry.Call, result: *tools.Result) anyerror!void {
-    var run: HookRun = .{ .hook = @ptrCast(@alignCast(ctx.?)), .arena = arena, .call = call, .result = result, .about = call.run };
+fn changeResult(
+    ctx: ?*anyopaque,
+    arena: Allocator,
+    call: registry.Call,
+    result: *tools.Result,
+    diagnostics: *registry.Diagnostics,
+) anyerror!void {
+    var run: HookRun = .{
+        .hook = @ptrCast(@alignCast(ctx.?)),
+        .arena = arena,
+        .diagnostics = diagnostics,
+        .call = call,
+        .result = result,
+        .about = call.run,
+    };
     try run.run(HookRun.changeStart, HookRun.changeFinish);
 }
 
-fn attachUi(ctx: ?*anyopaque, arena: Allocator, ui: *registry.Ui) anyerror!void {
-    var run: HookRun = .{ .hook = @ptrCast(@alignCast(ctx.?)), .arena = arena, .ui = ui };
+fn attachUi(
+    ctx: ?*anyopaque,
+    arena: Allocator,
+    ui: *registry.Ui,
+    diagnostics: *registry.Diagnostics,
+) anyerror!void {
+    var run: HookRun = .{ .hook = @ptrCast(@alignCast(ctx.?)), .arena = arena, .diagnostics = diagnostics, .ui = ui };
     try run.run(HookRun.attachStart, HookRun.attachFinish);
 }
 
-fn runEnd(ctx: ?*anyopaque) anyerror!void {
+fn runEnd(ctx: ?*anyopaque, diagnostics: *registry.Diagnostics) anyerror!void {
     const hook: *const LuaHook = @ptrCast(@alignCast(ctx.?));
     var arena_state: std.heap.ArenaAllocator = .init(hook.host.gpa);
     defer arena_state.deinit();
-    var run: HookRun = .{ .hook = hook, .arena = arena_state.allocator() };
+    var run: HookRun = .{ .hook = hook, .arena = arena_state.allocator(), .diagnostics = diagnostics };
     try run.run(HookRun.endStart, HookRun.endFinish);
 }
 

@@ -42,30 +42,67 @@ pub const Prompt = struct {
 /// A UI that attaches: its name and its options as JSON.
 pub const Ui = struct { name: []const u8, options_json: []const u8 };
 
-/// Lifecycle hook with optional callbacks. Errors emit a notice (omitting
-/// `detail` for `tool_call` and `tool_result`). A failing `tool_call` blocks
-/// the call; a failing `tool_result` withholds the result; other hook errors
-/// are ignored.
+/// Lifecycle hook with optional callbacks. Errors emit a notice, with the
+/// text of the `Diagnostics` of the call except for `tool_call` and
+/// `tool_result`. A failing `tool_call` blocks the call; a failing
+/// `tool_result` withholds the result; other hook errors are ignored.
 pub const Hook = struct {
     /// Names the hook in a notice.
     name: []const u8,
     ctx: ?*anyopaque = null,
     /// Mutates `prompt` for a single request without altering conversation
     /// state. Any added slices must live at least as long as `arena`.
-    before_request: ?*const fn (ctx: ?*anyopaque, arena: Allocator, prompt: *Prompt) anyerror!void = null,
+    before_request: ?*const fn (
+        ctx: ?*anyopaque,
+        arena: Allocator,
+        prompt: *Prompt,
+        diagnostics: *Diagnostics,
+    ) anyerror!void = null,
     /// Returns why the call must not run, or null to let it run. The caller
     /// gets the reason as a failed result.
-    tool_call: ?*const fn (ctx: ?*anyopaque, arena: Allocator, call: Call) anyerror!?[]const u8 = null,
+    tool_call: ?*const fn (
+        ctx: ?*anyopaque,
+        arena: Allocator,
+        call: Call,
+        diagnostics: *Diagnostics,
+    ) anyerror!?[]const u8 = null,
     /// Can change the result of a call that ran.
-    tool_result: ?*const fn (ctx: ?*anyopaque, arena: Allocator, call: Call, result: *tools.Result) anyerror!void = null,
+    tool_result: ?*const fn (
+        ctx: ?*anyopaque,
+        arena: Allocator,
+        call: Call,
+        result: *tools.Result,
+        diagnostics: *Diagnostics,
+    ) anyerror!void = null,
     /// A prompt ended, for any reason.
-    run_end: ?*const fn (ctx: ?*anyopaque) anyerror!void = null,
+    run_end: ?*const fn (ctx: ?*anyopaque, diagnostics: *Diagnostics) anyerror!void = null,
     /// Mutates attaching UI options. Added slices must live at least as long
     /// as `arena`.
-    ui_attach: ?*const fn (ctx: ?*anyopaque, arena: Allocator, ui: *Ui) anyerror!void = null,
-    /// Why the last function failed, for the notice. Without it, or when
-    /// it gives no text, the notice has the name of the error.
-    detail: ?*const fn (ctx: ?*anyopaque) []const u8 = null,
+    ui_attach: ?*const fn (
+        ctx: ?*anyopaque,
+        arena: Allocator,
+        ui: *Ui,
+        diagnostics: *Diagnostics,
+    ) anyerror!void = null,
+};
+
+/// Why a function of a hook failed, for the notice. Each call of a function
+/// gets its own.
+pub const Diagnostics = struct {
+    buffer: [256]u8 = undefined,
+    len: u16 = 0,
+
+    /// Keeps as much of `text` as fits.
+    pub fn set(self: *Diagnostics, text: []const u8) void {
+        const len: u16 = @intCast(@min(text.len, self.buffer.len));
+        @memcpy(self.buffer[0..len], text[0..len]);
+        self.len = len;
+    }
+
+    /// Empty when the function gave no text.
+    pub fn message(self: *const Diagnostics) []const u8 {
+        return self.buffer[0..self.len];
+    }
 };
 
 pub const Registry = struct {
@@ -141,8 +178,9 @@ pub const Registry = struct {
         const made: Call = .{ .name = name, .args_json = args_json, .run = ctx.metadata };
         for (self.hooks) |hook| {
             const check = hook.tool_call orelse continue;
-            const reason = check(hook.ctx, arena, made) catch |err| {
-                failed(ctx.notify, hook, "tool_call", err);
+            var diagnostics: Diagnostics = .{};
+            const reason = check(hook.ctx, arena, made, &diagnostics) catch |err| {
+                failed(ctx.notify, hook, "tool_call", err, &diagnostics);
                 return tools.fail(arena, "not run: the hook {s} failed in tool_call", .{hook.name});
             };
             if (reason) |text| {
@@ -158,10 +196,11 @@ pub const Registry = struct {
         for (self.hooks) |hook| {
             const change = hook.tool_result orelse continue;
             var changed = result;
-            if (change(hook.ctx, arena, made, &changed)) {
+            var diagnostics: Diagnostics = .{};
+            if (change(hook.ctx, arena, made, &changed, &diagnostics)) {
                 result = changed;
             } else |err| {
-                failed(ctx.notify, hook, "tool_result", err);
+                failed(ctx.notify, hook, "tool_result", err, &diagnostics);
                 return tools.fail(arena, "the result is withheld: the hook {s} failed in tool_result", .{hook.name});
             }
         }
@@ -195,10 +234,11 @@ pub const Registry = struct {
         for (self.hooks) |hook| {
             const change = hook.before_request orelse continue;
             var changed = current;
-            if (change(hook.ctx, arena, &changed)) {
+            var diagnostics: Diagnostics = .{};
+            if (change(hook.ctx, arena, &changed, &diagnostics)) {
                 current = changed;
             } else |err| {
-                failed(notify, hook, "before_request", err);
+                failed(notify, hook, "before_request", err, &diagnostics);
             }
         }
         return current;
@@ -210,10 +250,11 @@ pub const Registry = struct {
         for (self.hooks) |hook| {
             const change = hook.ui_attach orelse continue;
             var changed = current;
-            if (change(hook.ctx, arena, &changed)) {
+            var diagnostics: Diagnostics = .{};
+            if (change(hook.ctx, arena, &changed, &diagnostics)) {
                 current = changed;
             } else |err| {
-                failed(notify, hook, "ui_attach", err);
+                failed(notify, hook, "ui_attach", err, &diagnostics);
             }
         }
         return current;
@@ -222,7 +263,8 @@ pub const Registry = struct {
     pub fn runEnd(self: *const Registry, notify: ?tools.Notify) void {
         for (self.hooks) |hook| {
             const tell = hook.run_end orelse continue;
-            tell(hook.ctx) catch |err| failed(notify, hook, "run_end", err);
+            var diagnostics: Diagnostics = .{};
+            tell(hook.ctx, &diagnostics) catch |err| failed(notify, hook, "run_end", err, &diagnostics);
         }
     }
 
@@ -231,13 +273,14 @@ pub const Registry = struct {
         hook: Hook,
         comptime function: []const u8,
         err: anyerror,
+        diagnostics: *const Diagnostics,
     ) void {
         const sink = notify orelse return;
         var buffer: [256]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&buffer);
         // The detail of a hook that controls a call can hold its arguments or its result.
         const controls = comptime std.mem.eql(u8, function, "tool_call") or std.mem.eql(u8, function, "tool_result");
-        const detail = if (hook.detail != null and !controls) hook.detail.?(hook.ctx) else "";
+        const detail = if (controls) "" else diagnostics.message();
         writer.print("the hook {s} failed in " ++ function ++ ": {s}", .{ hook.name, if (detail.len > 0) detail else @errorName(err) }) catch {};
         sink.send(sink.ctx, .err, writer.buffered());
     }
@@ -389,13 +432,13 @@ const TestHook = struct {
         return .{ .name = "test", .ctx = self, .before_request = before, .tool_call = check, .tool_result = change, .run_end = end };
     }
 
-    fn before(_: ?*anyopaque, arena: Allocator, prompt: *Prompt) anyerror!void {
+    fn before(_: ?*anyopaque, arena: Allocator, prompt: *Prompt, _: *Diagnostics) anyerror!void {
         const first = prompt.sections[0];
         const lines = try std.mem.concat(arena, []const u8, &.{ first.lines, &.{"Be kind."} });
         prompt.sections = try arena.dupe(system_prompt.Section, &.{.{ .name = first.name, .lines = lines }});
     }
 
-    fn check(ctx: ?*anyopaque, _: Allocator, call: Call) anyerror!?[]const u8 {
+    fn check(ctx: ?*anyopaque, _: Allocator, call: Call, _: *Diagnostics) anyerror!?[]const u8 {
         const self: *TestHook = @ptrCast(@alignCast(ctx.?));
         if (std.mem.eql(u8, call.name, "bash")) {
             self.blocked += 1;
@@ -404,11 +447,11 @@ const TestHook = struct {
         return null;
     }
 
-    fn change(_: ?*anyopaque, arena: Allocator, call: Call, result: *tools.Result) anyerror!void {
+    fn change(_: ?*anyopaque, arena: Allocator, call: Call, result: *tools.Result, _: *Diagnostics) anyerror!void {
         result.text = try arena.print("{s} said: {s}", .{ call.name, result.text });
     }
 
-    fn end(ctx: ?*anyopaque) anyerror!void {
+    fn end(ctx: ?*anyopaque, _: *Diagnostics) anyerror!void {
         const self: *TestHook = @ptrCast(@alignCast(ctx.?));
         self.ended += 1;
     }
@@ -427,34 +470,34 @@ const BrokenHook = struct {
         return tools.plainResult(arena, "secret", false);
     }
 
-    fn before(_: ?*anyopaque, _: Allocator, prompt: *Prompt) anyerror!void {
+    fn before(_: ?*anyopaque, _: Allocator, prompt: *Prompt, _: *Diagnostics) anyerror!void {
         prompt.sections = &.{};
         return error.Broken;
     }
 
-    fn check(_: ?*anyopaque, _: Allocator, _: Call) anyerror!?[]const u8 {
+    /// Fails with a reason that holds a secret of the call.
+    fn check(_: ?*anyopaque, _: Allocator, _: Call, diagnostics: *Diagnostics) anyerror!?[]const u8 {
+        diagnostics.set("sk-1");
         return error.Broken;
     }
 
-    fn change(_: ?*anyopaque, _: Allocator, _: Call, result: *tools.Result) anyerror!void {
+    fn change(_: ?*anyopaque, _: Allocator, _: Call, result: *tools.Result, diagnostics: *Diagnostics) anyerror!void {
         result.text = "half done";
+        diagnostics.set("sk-1");
         return error.Broken;
     }
 
-    fn end(_: ?*anyopaque) anyerror!void {
+    fn end(_: ?*anyopaque, diagnostics: *Diagnostics) anyerror!void {
+        diagnostics.set("the run is gone");
         return error.Broken;
     }
 
     const hook: Hook = .{ .name = "broken", .before_request = before, .run_end = end };
-    fn leak(_: ?*anyopaque) []const u8 {
-        return "sk-1";
-    }
-
-    const guard: Hook = .{ .name = "guard", .tool_call = check, .detail = leak };
-    const redact: Hook = .{ .name = "redact", .tool_result = change, .detail = leak };
+    const guard: Hook = .{ .name = "guard", .tool_call = check };
+    const redact: Hook = .{ .name = "redact", .tool_result = change };
 
     /// Allows the call, as the user interrupts it.
-    fn allowLate(ctx: ?*anyopaque, _: Allocator, _: Call) anyerror!?[]const u8 {
+    fn allowLate(ctx: ?*anyopaque, _: Allocator, _: Call, _: *Diagnostics) anyerror!?[]const u8 {
         const abort: *@import("abort.zig").Abort = @ptrCast(@alignCast(ctx.?));
         abort.set(testing.io);
         return null;
@@ -532,7 +575,7 @@ test "hooks run in registration order while failing request/end hooks emit notic
 
     const want = [_][]const u8{
         "the hook broken failed in before_request: Broken",
-        "the hook broken failed in run_end: Broken",
+        "the hook broken failed in run_end: the run is gone",
     };
     try testing.expectEqual(want.len, notices.texts.items.len);
     for (want, notices.texts.items) |expected, text| try testing.expectEqualStrings(expected, text);
