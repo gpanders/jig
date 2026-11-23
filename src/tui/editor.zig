@@ -497,7 +497,7 @@ fn lineStart(text: []const u8, from: usize) usize {
 }
 
 fn lineEnd(text: []const u8, from: usize) usize {
-    return std.mem.findPos(u8, text, from, '\n') orelse text.len;
+    return std.mem.findScalarPos(u8, text, from, '\n') orelse text.len;
 }
 
 fn previousBoundary(text: []const u8, from: usize) usize {
@@ -824,7 +824,7 @@ test "a twenty line prompt keeps eight visible rows and follows the cursor" {
     defer editor.deinit();
     for (0..20) |line| {
         try editor.insert("l");
-        try editor.insert(arena.print("{d}", .{line}));
+        try editor.insert(try arena.print("{d}", .{line}));
         if (line < 19) {
             try editor.newline();
         }
