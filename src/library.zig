@@ -743,6 +743,11 @@ const CommandRun = struct {
         stopped: ?Stop = null,
         too_long: bool = false,
         read_err: ?anyerror = null,
+
+        /// The output does not matter once the command failed.
+        fn failed(self: *const Collected) bool {
+            return self.stopped != null or self.too_long or self.read_err != null;
+        }
     };
 
     const Done = union(enum) {
@@ -753,6 +758,8 @@ const CommandRun = struct {
         stop: Stop,
     };
 
+    /// After a stop or a failed read, it stops reading, since the command's
+    /// child processes can keep the output open.
     fn collect(
         self: *const CommandRun,
         io: std.Io,
@@ -771,6 +778,7 @@ const CommandRun = struct {
             .clock = .awake,
         } };
         var stdin_taken = false;
+        var waiting = false;
         const started = start: {
             select.concurrent(.input, writeInput, .{ io, stdin, self.input }) catch break :start false;
             stdin_taken = true;
@@ -778,17 +786,34 @@ const CommandRun = struct {
             select.concurrent(.stdout, readAll, .{ self.gpa, io, outputs[0], into[0], limit }) catch break :start false;
             select.concurrent(.stderr, readAll, .{ self.gpa, io, outputs[1], into[1], limit }) catch break :start false;
             select.concurrent(.exited, std.process.Child.wait, .{ child, io }) catch break :start false;
+            waiting = true;
             select.concurrent(.stop, waitForStop, .{ io, self.abort, timeout }) catch break :start false;
-            select.concurrent(.stop, waitForStop, .{ io, self.cancel, .none }) catch break :start false;
+            if (self.cancel) |cancel| {
+                select.concurrent(.stop, waitForStop, .{ io, cancel, .none }) catch break :start false;
+            }
             break :start true;
         };
         if (!started) {
             if (!stdin_taken) stdin.close(io);
-            return stopNow(io, child, &select, collected);
+            collected.stopped = .aborted;
+            killGroup(pid);
+            if (!waiting) {
+                collected.exited = child.wait(io);
+                return;
+            }
         }
         var reads: u2 = 0;
-        while (collected.exited == null or reads < 2) {
-            const next = select.await() catch return stopNow(io, child, &select, collected);
+        var canceled = false;
+        while (collected.exited == null or (reads < 2 and !collected.failed())) {
+            const next = select.await() catch |err| switch (err) {
+                // Once killed, the command ends soon. Its exit is awaited to reap it.
+                error.Canceled => {
+                    canceled = true;
+                    if (collected.stopped == null) collected.stopped = .aborted;
+                    if (collected.exited == null) killGroup(pid);
+                    continue;
+                },
+            };
             switch (next) {
                 .input => {},
                 .stdout, .stderr => |result| {
@@ -809,20 +834,7 @@ const CommandRun = struct {
                 },
             }
         }
-    }
-
-    fn stopNow(
-        io: std.Io,
-        child: *std.process.Child,
-        select: *std.Io.Select(Done),
-        collected: *Collected,
-    ) void {
-        if (collected.exited == null) killGroup(child.id.?);
-        select.cancelDiscard();
-        if (child.id != null) _ = child.wait(io) catch |err| switch (err) {
-            else => {},
-        };
-        collected.stopped = .aborted;
+        if (canceled) io.recancel();
     }
 
     fn push(self: *const CommandRun, state: State) c_int {
@@ -1233,6 +1245,9 @@ test "run passes stdin, cwd and env and kills its process group on timeout" {
         \\assert(ok == nil and err:match(": timed out after 0%.1 s$"), err)
         \\local gone = "for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 $(cat pid) 2>/dev/null || exit 0; sleep 0.05; done; exit 1"
         \\assert(jig.process.run(gone).code == 0)
+        \\ok, err = jig.process.run("set -m; sleep 30 & echo $! > pid", { timeout = 0.1 })
+        \\jig.process.run("kill $(cat pid)")
+        \\assert(ok == nil and err:match(": timed out after 0%.1 s$"), err)
     );
     try testing.expect(start.untilNow(testing.io, .awake).nanoseconds < 5 * std.time.ns_per_s);
 
