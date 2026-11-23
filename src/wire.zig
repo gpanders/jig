@@ -433,6 +433,7 @@ test "every message is one line and reads back as the same message" {
         .replay_start,
         .{ .user_message = tricky },
         .replay_end,
+        .resync,
         .{ .response = .{ .id = std.math.maxInt(protocol.RequestId), .outcome = .{ .result = .interrupt } } },
         .{ .text_delta = tricky },
         .{ .text_delta = "" },

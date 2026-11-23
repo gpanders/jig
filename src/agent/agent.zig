@@ -30,6 +30,7 @@ const UiSink = protocol.Sink(protocol.core.Message, .blocking);
 const Message = provider.Message;
 const ToolCall = provider.ToolCall;
 const Owner = @import("Owner.zig");
+const Outbox = @import("Outbox.zig");
 const Run = @import("Run.zig");
 
 pub const Agent = struct {
@@ -104,6 +105,7 @@ pub const Agent = struct {
     /// Makes the content of the widgets.
     widgets: widgets.Source,
     activity_display: widgets.ActivityDisplay = .{},
+    outbox_bytes: u32,
     /// Guards the models and the fields that name it.
     status_lock: std.Io.Mutex = .init,
     /// The actions of the core that can run now. The owner writes it.
@@ -168,6 +170,8 @@ pub const Agent = struct {
         key_ended,
         /// A handler of an overlay handled its event.
         delivered,
+        /// The writer of the outbox `seq` reports.
+        outbox: struct { seq: u32, news: Outbox.News },
     };
 
     /// Resolved UI options after `ui_attach` hooks, its actions and notices.
@@ -290,6 +294,9 @@ pub const Agent = struct {
         /// Runs the functions that keys are bound to.
         caller: ?actions.Caller = null,
         compaction: compaction.Settings = .{},
+        /// How many bytes of messages wait for a UI before it misses
+        /// messages and gets the whole state again.
+        outbox_bytes: u32 = 1 << 20,
     };
 
     /// Callback that replaces the core process. `run` receives the selected
@@ -422,6 +429,7 @@ pub const Agent = struct {
             .actions = .init(&self.actions_buffer),
             .widgets = options.widgets,
             .activity_display = options.activity_display,
+            .outbox_bytes = options.outbox_bytes,
             .bindings = options.bindings orelse own_bindings.?,
             .own_bindings = own_bindings,
             .caller = options.caller,
@@ -610,7 +618,7 @@ pub const Agent = struct {
             .overlay_update => |overlay| overlay.deinit(self.gpa),
             .attached => |attached| attached.deinit(self.gpa),
             .done, .stop, .end, .chosen, .rebound, .tick, .overlay_close, .catalog, .models, .compacting, .take => {},
-            .key_ended, .delivered, .painted, .repaint => {},
+            .key_ended, .delivered, .painted, .repaint, .outbox => {},
         };
         self.bindings.changed = null;
         if (self.own_bindings) |own| {
@@ -809,6 +817,16 @@ pub const Agent = struct {
     fn postKeyEnded(ctx: *anyopaque) void {
         const self: *Agent = @ptrCast(@alignCast(ctx));
         self.events.putOneUncancelable(self.io, .key_ended) catch unreachable;
+    }
+
+    /// Tells the owner what the writers of the outboxes report.
+    pub fn outboxReport(self: *Agent) Outbox.Report {
+        return .{ .ctx = self, .run = postOutbox };
+    }
+
+    fn postOutbox(ctx: *anyopaque, seq: u32, news: Outbox.News) void {
+        const self: *Agent = @ptrCast(@alignCast(ctx));
+        self.events.putOneUncancelable(self.io, .{ .outbox = .{ .seq = seq, .news = news } }) catch unreachable;
     }
 
     /// Tells the owner that a handler of an overlay handled its event.
@@ -1941,6 +1959,155 @@ test "detaching during attach fails attach, answers pending requests, allows nex
     try testing.expectEqual(3, gone.events.items.len);
 }
 
+/// A UI that takes no message while it is shut, as a terminal that stops
+/// reading.
+const Valve = struct {
+    log: *EventLog,
+    open: std.Io.Event = .unset,
+
+    fn sink(self: *Valve) UiSink {
+        return .{ .ctx = self, .sendFn = send };
+    }
+
+    fn send(ctx: *anyopaque, message: protocol.core.Message) bool {
+        const self: *Valve = @ptrCast(@alignCast(ctx));
+        self.open.waitUncancelable(testing.io);
+        return self.log.sink().send(message);
+    }
+
+    /// Attaches in place of the log of `harness`, then shuts.
+    fn attach(self: *Valve, harness: *Harness) !void {
+        try testing.expectEqual(.ok, try harness.ask(.detach));
+        self.open.set(testing.io);
+        try harness.sendFrom(self.sink(), .{ .attach = .{} });
+        try self.log.waitFor(.response, 1);
+        self.open.reset();
+    }
+};
+
+/// A run_end hook that tells when a run ended.
+const RunEnded = struct {
+    ended: std.Io.Event = .unset,
+
+    fn hook(self: *RunEnded) Hook {
+        return .{ .name = "ended", .ctx = self, .run_end = end };
+    }
+
+    fn end(ctx: ?*anyopaque, _: *Diagnostics) anyerror!void {
+        const self: *RunEnded = @ptrCast(@alignCast(ctx.?));
+        self.ended.set(testing.io);
+    }
+
+    fn wait(self: *RunEnded) !void {
+        try self.ended.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+    }
+};
+
+const many_deltas: [200][]const u8 = @splat("a");
+
+test "a UI that stops reading does not slow a run, and gets the reply in fewer deltas" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var ended: RunEnded = .{};
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    try builder.hook(ended.hook());
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var shut: EventLog = .{ .skip = helpers.isState };
+    defer shut.deinit();
+    var valve: Valve = .{ .log = &shut };
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{.{ .text = &many_deltas }}, options);
+    defer harness.deinit();
+    defer valve.open.set(testing.io);
+    try valve.attach(&harness);
+
+    try harness.sendFrom(valve.sink(), .{ .submit = try testing.allocator.dupe(u8, "go") });
+    try ended.wait();
+    valve.open.set(testing.io);
+    try shut.waitFor(.agent_end, 1);
+
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    for (shut.events.items) |event| if (event == .text_delta) try text.appendSlice(testing.allocator, event.text_delta);
+    const expected: [many_deltas.len]u8 = @splat('a');
+    try testing.expectEqualStrings(&expected, text.items);
+    try testing.expect(shut.count(.text_delta) < many_deltas.len);
+}
+
+test "a UI whose outbox overflows gets resync and then a replay of the session" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var journal: sessions.Journal = undefined;
+    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    defer journal.close();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var ended: RunEnded = .{};
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    try builder.hook(ended.hook());
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.journal = &journal;
+    options.outbox_bytes = 64;
+    var shut: EventLog = .{ .skip = helpers.isState };
+    defer shut.deinit();
+    var valve: Valve = .{ .log = &shut };
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{.{ .text = &many_deltas }}, options);
+    defer harness.deinit();
+    defer valve.open.set(testing.io);
+    try valve.attach(&harness);
+
+    try harness.sendFrom(valve.sink(), .{ .submit = try testing.allocator.dupe(u8, "go") });
+    try ended.wait();
+    valve.open.set(testing.io);
+    try shut.waitFor(.replay_end, 1);
+
+    const events = shut.events.items;
+    const at = for (events, 0..) |event, index| {
+        if (event == .resync) break index;
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqual(1, shut.count(.resync));
+    try testing.expect(events[at + 1] == .replay_start);
+    try testing.expectEqualStrings("go", events[at + 2].user_message);
+    const expected: [many_deltas.len]u8 = @splat('a');
+    try testing.expectEqualStrings(&expected, events[at + 3].text_delta);
+    try testing.expect(events[at + 4] == .replay_end);
+}
+
+test "the messages for a UI whose ui_attach hooks run wait in its outbox, with its limit" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var gate: Gate = .{};
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    try builder.hook(.{ .name = "gate", .ctx = &gate, .ui_attach = Gate.hook });
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.outbox_bytes = 64;
+    var next: EventLog = .{ .skip = helpers.isState };
+    defer next.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{}, options);
+    defer harness.deinit();
+    defer gate.open.set(testing.io);
+
+    try testing.expectEqual(.ok, try harness.ask(.detach));
+    try harness.sendFrom(next.sink(), .{ .attach = .{ .options = try testing.allocator.dupe(u8, "{}") } });
+    gate.entered.waitUncancelable(testing.io);
+    const sent = 8;
+    for (0..sent) |_| harness.agent.notifier().send(harness.agent, .info, "meanwhile");
+
+    gate.open.set(testing.io);
+    try next.waitFor(.replay_end, 1);
+    try testing.expect(next.events.items[0] == .response);
+    try testing.expectEqual(1, next.count(.resync));
+    try testing.expect(next.count(.notice) < sent);
+}
+
 test "a prompt that was interrupted is recorded without the partial answer" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3022,7 +3189,9 @@ test "an overlay is cancelled if it cannot be displayed or the UI detaches" {
     const cancelled = try heard.waitFor(4);
     try testing.expectEqual(rejected, cancelled.id);
     try testing.expectEqual(.cancel, cancelled.kind);
-    try testing.expectEqual(.unknown_action, try harness.askFrom(reject, .{ .overlay_event = .{ .id = rejected, .kind = .submit } }));
+    // A UI that refuses a message is detached.
+    const late: overlays.Event = .{ .id = rejected, .kind = .submit };
+    try testing.expectEqual(.not_attached, try harness.askFrom(reject, .{ .overlay_event = late }));
 }
 
 const ConfirmAsk = struct {

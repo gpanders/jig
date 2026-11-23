@@ -310,6 +310,9 @@ pub const core = struct {
         /// transcript and queue state on receipt.
         replay_start,
         replay_end,
+        /// Messages for the UI were lost, because it read too slowly. The
+        /// state of the core follows, with a replay.
+        resync,
         /// A prompt of the user, in a replay.
         user_message: []const u8,
         /// A prompt that waits to run, in a replay, in queue order.
@@ -453,7 +456,7 @@ pub const core = struct {
                     var session = report.session;
                     models.freeUsed(gpa, &session);
                 },
-                .replay_start, .replay_end, .prompt_start, .agent_start, .agent_end => {},
+                .replay_start, .replay_end, .resync, .prompt_start, .agent_start, .agent_end => {},
             }
         }
     };

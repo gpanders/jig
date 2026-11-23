@@ -162,7 +162,25 @@ pub const Transcript = struct {
                 self.running = false;
                 self.release();
             },
-            .response, .selection, .models, .usage, .widget, .activity, .bindings, .actions, .overlay_open, .overlay_update, .overlay_close, .replay_start, .replay_end, .user_message, .queued_prompt, .prompt_start, .prompts_returned => event.deinit(self.gpa),
+            .response,
+            .selection,
+            .models,
+            .usage,
+            .widget,
+            .activity,
+            .bindings,
+            .actions,
+            .overlay_open,
+            .overlay_update,
+            .overlay_close,
+            .replay_start,
+            .replay_end,
+            .resync,
+            .user_message,
+            .queued_prompt,
+            .prompt_start,
+            .prompts_returned,
+            => event.deinit(self.gpa),
         }
     }
 

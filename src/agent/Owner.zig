@@ -18,6 +18,7 @@ const UiSink = protocol.Sink(protocol.core.Message, .blocking);
 
 const Agent = @import("agent.zig").Agent;
 const Notes = @import("agent.zig").Notes;
+const Outbox = @import("Outbox.zig");
 
 const Owner = @This();
 
@@ -25,7 +26,16 @@ const Owner = @This();
 const kept_names = [_][]const u8{ widgets.footer, widgets.editor };
 
 agent: *Agent,
-ui: ?UiSink = null,
+/// The outbox of the attached UI.
+ui: ?*Outbox = null,
+/// Whether the messages that the owner sends now count toward the limit
+/// of the outbox.
+budget: Outbox.Budget = .limited,
+/// The writers of outboxes that have not reported `ended`.
+writers: u32 = 0,
+/// The outbox whose writer sends the response to a restart, after which
+/// the restart runs.
+restarting: ?Restarting = null,
 /// The prompts that wait for the runner.
 queued: std.ArrayList([]const u8),
 /// The runner has a prompt.
@@ -75,15 +85,18 @@ pending: ?PendingAttach = null,
 /// Tells an attach from the attaches before it.
 attach_seq: u32 = 0,
 
-/// Pending attach waiting on `ui_attach` hooks. Buffers events arriving
-/// before hooks finish for delivery after the attach response.
+/// Pending attach waiting on `ui_attach` hooks. Its outbox holds the
+/// messages for the UI until the response goes first.
 const PendingAttach = struct {
-    seq: u32,
     id: protocol.RequestId,
-    sink: UiSink,
+    outbox: *Outbox,
     session: protocol.core.Session,
-    /// The messages for the UI after the response, in order.
-    queued: std.ArrayList(protocol.core.Message) = .empty,
+};
+
+const Restarting = struct {
+    seq: u32,
+    /// The UI refused a message, so it may not have the response.
+    refused: bool = false,
 };
 
 const Reply = struct { id: protocol.RequestId, to: UiSink };
@@ -115,7 +128,7 @@ pub fn main(agent: *Agent) void {
     self.publish();
     // The first footer, which a UI that attaches gets.
     self.repaint();
-    while (!self.ending or self.keys > 0 or self.deliveries > 0 or self.working > 0) {
+    while (self.goesOn()) {
         switch (agent.events.getOneUncancelable(agent.io) catch unreachable) {
             .request => |request| self.handle(request),
             .message => |message| {
@@ -144,6 +157,7 @@ pub fn main(agent: *Agent) void {
                 self.publish();
             },
             .delivered => self.deliveries -= 1,
+            .outbox => |report| self.outboxNews(report.seq, report.news),
             .painted => |expires| self.painted(expires),
             .repaint => self.repaint(),
             .wake => |event| self.wake(event),
@@ -197,7 +211,6 @@ pub fn main(agent: *Agent) void {
         error.Canceled => unreachable,
     };
     self.forgetCall();
-    if (self.pending != null) self.dropAttach();
     if (self.timer) |*timer| timer.cancel(agent.io);
     if (self.refresh) |*refresh| refresh.cancel(agent.io);
     for (self.held.items) |event| event.deinit(agent.gpa);
@@ -206,6 +219,73 @@ pub fn main(agent: *Agent) void {
     self.unseen.deinit(agent.gpa);
     if (self.returned) |text| agent.gpa.free(text);
     if (self.activity_text) |text| agent.gpa.free(text);
+}
+
+/// Whether the owner takes more events. Once the work that it waits for
+/// ended, it closes the outboxes and takes events until their writers ended.
+fn goesOn(self: *Owner) bool {
+    if (!self.ending) return true;
+    if (self.keys > 0 or self.deliveries > 0 or self.working > 0) return true;
+    if (self.pending != null) self.dropAttach().close();
+    if (self.ui) |outbox| {
+        outbox.close();
+        self.ui = null;
+    }
+    return self.writers > 0;
+}
+
+fn outboxNews(self: *Owner, seq: u32, news: Outbox.News) void {
+    switch (news) {
+        .stale => if (self.ui) |outbox| if (outbox.seq == seq) self.resync(),
+        .gone => {
+            if (self.restarting) |*restarting| if (restarting.seq == seq) {
+                restarting.refused = true;
+            };
+            if (self.ui) |outbox| if (outbox.seq == seq) self.detachUi().close();
+        },
+        .ended => {
+            self.writers -= 1;
+            const restarting = self.restarting orelse return;
+            if (restarting.seq != seq) return;
+            self.restarting = null;
+            if (!restarting.refused) self.restart();
+        },
+    }
+}
+
+/// Gives the attached UI the whole state again, after it missed messages.
+fn resync(self: *Owner) void {
+    self.ui.?.synced();
+    self.budget = .exempt;
+    defer self.budget = .limited;
+    self.send(.resync);
+    self.greet(true);
+    self.sendBindings();
+    if (self.choices()) |list| self.send(.{ .models = list }) else |_| {}
+    self.announce(self.selection());
+}
+
+/// An outbox for `sink` whose writer runs, or null when no task is free.
+fn openOutbox(self: *Owner, sink: UiSink, seq: u32) ?*Outbox {
+    const agent = self.agent;
+    const report = agent.outboxReport();
+    const outbox = Outbox.create(agent.gpa, agent.io, sink, seq, agent.outbox_bytes, report) catch return null;
+    self.workers.concurrent(agent.io, Outbox.write, .{outbox}) catch |err| switch (err) {
+        error.ConcurrencyUnavailable => {
+            outbox.destroy();
+            return null;
+        },
+    };
+    self.writers += 1;
+    return outbox;
+}
+
+/// Forgets the attached UI and returns its outbox, which the caller closes.
+fn detachUi(self: *Owner) *Outbox {
+    const outbox = self.ui.?;
+    self.ui = null;
+    self.cancelOverlays();
+    return outbox;
 }
 
 /// Takes ownership of `text` and displays it instead of "Working".
@@ -349,10 +429,7 @@ fn openOverlay(self: *Owner, overlay: overlays.Overlay, handler: Agent.OverlayHa
         if (self.ui == null and self.pending == null) break :show;
         if (self.stopping or !overlays.valid(overlay.nodes)) break :show;
         self.open_overlays.append(gpa, .{ .id = overlay.id, .handler = handler }) catch break :show;
-        if (self.ui) |ui| {
-            if (ui.send(.{ .overlay_open = overlay })) return;
-        } else if (self.pending.?.queued.append(gpa, .{ .overlay_open = overlay })) return else |_| {}
-        _ = self.open_overlays.pop();
+        return self.send(.{ .overlay_open = overlay });
     }
     overlay.deinit(gpa);
     self.deliver(handler, .{ .id = overlay.id, .kind = .cancel });
@@ -435,12 +512,17 @@ fn sendActions(self: *Owner) void {
 }
 
 fn sendBindings(self: *Owner) void {
+    if (self.bindingsMessage()) |message| self.send(message);
+}
+
+/// The key bindings for the UI, or null when memory runs out.
+fn bindingsMessage(self: *Owner) ?protocol.core.Message {
     const gpa = self.agent.gpa;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const all = self.agent.bindings.snapshot(arena) catch return;
-    const list = gpa.alloc(protocol.core.Binding, all.len) catch return;
+    const all = self.agent.bindings.snapshot(arena) catch return null;
+    const list = gpa.alloc(protocol.core.Binding, all.len) catch return null;
     var made: usize = 0;
     for (all, list) |binding, *out| {
         const key = actions.spell(gpa, binding.key) catch break;
@@ -456,9 +538,9 @@ fn sendBindings(self: *Owner) void {
     }
     if (made < list.len) {
         (protocol.core.Message{ .bindings = list[0..made] }).deinit(gpa);
-        return;
+        return null;
     }
-    self.send(.{ .bindings = list });
+    return .{ .bindings = list };
 }
 
 /// Runs the action `name` of the core with the arguments `args_json`,
@@ -530,26 +612,20 @@ fn handle(self: *Owner, request: Request) void {
     switch (request.method) {
         .attach => |ui| self.attach(reply, ui),
         .restart => {
-            // A new core cannot go on with a prompt that runs, nor with a job.
-            const jobs_run = if (self.agent.jobs) |jobs| jobs.running() > 0 else false;
-            if (self.running or self.queued.items.len > 0 or jobs_run) {
-                return self.fail(reply, .busy);
-            }
-            const restart = self.agent.restart orelse return self.fail(reply, .restart_failed);
+            if (self.busy()) return self.fail(reply, .busy);
+            if (self.agent.restart == null) return self.fail(reply, .restart_failed);
             // The UI attaches again, to the new core or to this one when
-            // the restart fails.
-            const sent = self.answerSent(reply, .restart);
-            self.ui = null;
-            self.cancelOverlays();
-            if (!sent) return;
-            const current = self.selection();
-            const err = restart.run(restart.ctx, if (current.isNone()) null else self.agent.full_names[current.model], current.wanted);
-            var buffer: [128]u8 = undefined;
-            self.sendNotice(.err, std.mem.print(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
+            // the restart fails. The restart runs once the UI has the
+            // response.
+            self.answer(reply, .restart);
+            const outbox = self.detachUi();
+            self.restarting = .{ .seq = outbox.seq };
+            outbox.close();
         },
         .detach => self.detach(reply),
         .stop => {
             self.answer(reply, .stop);
+            self.ui.?.close();
             self.ui = null;
             self.stop();
         },
@@ -599,19 +675,35 @@ fn handle(self: *Owner, request: Request) void {
 
 /// Whether `ui` is the attached UI, or the UI whose attach is not done.
 fn isAttached(self: *Owner, ui: UiSink) bool {
-    if (self.ui) |attached| if (attached.eql(ui)) return true;
-    if (self.pending) |pending| if (pending.sink.eql(ui)) return true;
-    return false;
+    return self.isPrimary(ui) or self.isPending(ui);
 }
 
 /// Whether `ui` is the UI whose attach is in progress.
 fn isPending(self: *Owner, ui: UiSink) bool {
-    return if (self.pending) |pending| pending.sink.eql(ui) else false;
+    return if (self.pending) |pending| pending.outbox.sink.eql(ui) else false;
 }
 
 /// Whether `ui` is the primary UI of the session.
 fn isPrimary(self: *Owner, ui: UiSink) bool {
-    return if (self.ui) |attached| attached.eql(ui) else false;
+    return if (self.ui) |attached| attached.sink.eql(ui) else false;
+}
+
+/// Whether a prompt runs or waits, or a job runs. A new core cannot go on
+/// with them.
+fn busy(self: *Owner) bool {
+    const jobs_run = if (self.agent.jobs) |jobs| jobs.running() > 0 else false;
+    return self.running or self.queued.items.len > 0 or jobs_run;
+}
+
+/// Replaces the core, or tells why it cannot.
+fn restart(self: *Owner) void {
+    var buffer: [128]u8 = undefined;
+    if (self.busy()) return self.sendNotice(.err, "cannot restart: busy");
+    const replace = self.agent.restart.?;
+    const current = self.selection();
+    const model = if (current.isNone()) null else self.agent.full_names[current.model];
+    const err = replace.run(replace.ctx, model, current.wanted);
+    self.sendNotice(.err, std.mem.print(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
 }
 
 fn selection(self: *Owner) Agent.Selection {
@@ -813,8 +905,16 @@ fn attach(self: *Owner, reply: Reply, request: @FieldType(Request.Method, "attac
     }
     self.attach_seq +%= 1;
     const seq = self.attach_seq;
-    self.pending = .{ .seq = seq, .id = id, .sink = ui, .session = self.session() };
-    self.greet(request.replay);
+    const outbox = self.openOutbox(ui, seq) orelse {
+        (Request{ .id = id, .from = ui, .method = .{ .attach = request } }).deinit(gpa);
+        return self.fail(reply, .busy);
+    };
+    self.pending = .{ .id = id, .outbox = outbox, .session = self.session() };
+    {
+        self.budget = .exempt;
+        defer self.budget = .limited;
+        self.greet(request.replay);
+    }
     if (request.options.len > 0 or request.actions.len > 0) {
         const hooks: Agent.Attach = .{
             .seq = seq,
@@ -834,7 +934,7 @@ fn attach(self: *Owner, reply: Reply, request: @FieldType(Request.Method, "attac
     self.finishAttach(seq, request.name, request.options, request.actions, &.{});
 }
 
-/// Sends initial state notifications to a newly attached UI.
+/// Sends the state of the core to a UI that attaches or resyncs.
 fn greet(self: *Owner, with_replay: bool) void {
     for (self.kept) |kept| if (kept) |widget| {
         if (widget.dupe(self.agent.gpa)) |copy| self.send(.{ .widget = copy }) else |_| {}
@@ -863,44 +963,41 @@ fn finishAttach(
 ) void {
     const gpa = self.agent.gpa;
     const pending = self.pending orelse return;
-    if (pending.seq != seq) return;
+    if (pending.outbox.seq != seq) return;
     self.pending = null;
     self.agent.bindings.bindUi(name, ui_actions) catch {};
-    var queued = pending.queued;
-    defer queued.deinit(gpa);
     var session_reply = pending.session;
     session_reply.options = gpa.dupe(u8, options) catch "";
-    const message: protocol.core.Message = .{ .response = .{ .id = pending.id, .outcome = .{ .result = .{ .attach = session_reply } } } };
-    if (pending.sink.send(message)) {
-        self.ui = pending.sink;
-        self.sendBindings();
-    } else {
-        message.deinit(gpa);
-    }
-    // Flush replay messages before attach notices so replay_start does not clear them.
-    for (queued.items) |queued_message| self.send(queued_message);
-    if (self.ui != null) {
-        for (notes) |note| self.sendNotice(note.kind, note.text);
-    } else {
-        self.cancelOverlays();
-    }
+    if (self.bindingsMessage()) |bindings| pending.outbox.putFirst(bindings);
+    const outcome: protocol.core.Response.Outcome = .{ .result = .{ .attach = session_reply } };
+    pending.outbox.putFirst(.{ .response = .{ .id = pending.id, .outcome = outcome } });
+    pending.outbox.release();
+    self.ui = pending.outbox;
+    self.budget = .exempt;
+    defer self.budget = .limited;
+    // After the replay, so that replay_start does not clear them.
+    for (notes) |note| self.sendNotice(note.kind, note.text);
 }
 
-/// Fails the pending attach. Its UI still gets the responses queued for
-/// it. The notices and returned prompts wait for the next UI.
-fn dropAttach(self: *Owner) void {
+/// Fails the pending attach and returns its outbox, which the caller
+/// closes. Its UI still gets the responses queued for it. The notices and
+/// returned prompts wait for the next UI.
+fn dropAttach(self: *Owner) *Outbox {
     const gpa = self.agent.gpa;
     const pending = self.pending.?;
     self.pending = null;
-    var queued = pending.queued;
-    defer queued.deinit(gpa);
     pending.session.deinit(gpa);
-    _ = pending.sink.send(.{ .response = .{ .id = pending.id, .outcome = .{ .err = .{ .code = .detached } } } });
-    for (queued.items) |message| switch (message) {
-        .response => if (!pending.sink.send(message)) message.deinit(gpa),
+    const outbox = pending.outbox;
+    const held = outbox.takeHeld(gpa) catch &.{};
+    defer gpa.free(held);
+    outbox.putFirst(.{ .response = .{ .id = pending.id, .outcome = .{ .err = .{ .code = .detached } } } });
+    outbox.release();
+    for (held) |message| switch (message) {
+        .response => outbox.put(message, .exempt),
         else => self.send(message),
     };
     self.cancelOverlays();
+    return outbox;
 }
 
 /// A copy of the session for a UI. Empty when memory runs out, because
@@ -954,14 +1051,17 @@ fn choices(self: *Owner) std.mem.Allocator.Error![]const protocol.core.Session.C
 }
 
 fn detach(self: *Owner, reply: Reply) void {
-    if (self.pending) |pending| if (pending.sink.eql(reply.to)) self.dropAttach();
-    if (self.ui) |attached| {
-        if (attached.eql(reply.to)) {
-            self.ui = null;
-            self.cancelOverlays();
-        }
-    }
-    _ = reply.to.send(.{ .response = .{ .id = reply.id, .outcome = .{ .result = .detach } } });
+    const response: protocol.core.Message = .{ .response = .{ .id = reply.id, .outcome = .{ .result = .detach } } };
+    const outbox = if (self.isPending(reply.to))
+        self.dropAttach()
+    else if (self.isPrimary(reply.to))
+        self.detachUi()
+    else {
+        _ = reply.to.send(response);
+        return;
+    };
+    outbox.put(response, .exempt);
+    outbox.close();
 }
 
 /// Displays an event to the user and delivers it to the model per `raise`.
@@ -1132,65 +1232,44 @@ fn returnQueued(self: *Owner) void {
 
 /// Sends the method result for `reply`.
 fn answer(self: *Owner, reply: Reply, result: protocol.core.Response.Result) void {
-    _ = self.respond(reply, .{ .result = result });
-}
-
-fn answerSent(self: *Owner, reply: Reply, result: protocol.core.Response.Result) bool {
-    return self.respond(reply, .{ .result = result });
+    self.respond(reply, .{ .result = result });
 }
 
 fn fail(self: *Owner, reply: Reply, code: protocol.core.Response.Error.Code) void {
-    _ = self.respond(reply, .{ .err = .{ .code = code } });
+    self.respond(reply, .{ .err = .{ .code = code } });
 }
 
 /// Sends a response to the UI that asked. A UI whose attach is not done
-/// gets it after the attach response. Returns false when delivery failed.
-fn respond(self: *Owner, reply: Reply, outcome: protocol.core.Response.Outcome) bool {
+/// gets it after the attach response.
+fn respond(self: *Owner, reply: Reply, outcome: protocol.core.Response.Outcome) void {
     const message: protocol.core.Message = .{ .response = .{ .id = reply.id, .outcome = outcome } };
-    if (self.isAttached(reply.to)) return self.sendTracked(message);
-    if (reply.to.send(message)) return true;
-    message.deinit(self.agent.gpa);
-    return false;
+    if (self.isAttached(reply.to)) return self.send(message);
+    if (!reply.to.send(message)) message.deinit(self.agent.gpa);
 }
 
-/// Sends a message to the attached UI. When detached, buffers recent
-/// notices and returned prompts for the next UI and drops other messages.
+/// Sends a message to the attached UI, or to the UI whose attach is not
+/// done. Without them, keeps recent notices and returned prompts for the
+/// next UI and drops other messages.
 fn send(self: *Owner, message: protocol.core.Message) void {
-    _ = self.sendTracked(message);
+    if (self.ui) |outbox| return outbox.put(message, self.budget);
+    if (self.pending) |pending| return pending.outbox.put(message, self.budget);
+    switch (message) {
+        .notice => |notice| self.keepUnseen(notice),
+        .prompts_returned => |returned| self.keepReturned(returned.text),
+        else => message.deinit(self.agent.gpa),
+    }
 }
 
-fn sendTracked(self: *Owner, message: protocol.core.Message) bool {
-    if (self.ui) |ui| {
-        if (ui.send(message)) {
-            return true;
-        }
-        message.deinit(self.agent.gpa);
-        return false;
-    } else if (self.pending) |*pending| {
-        if (pending.queued.append(self.agent.gpa, message)) return true else |_| {}
-    } else switch (message) {
-        .notice => |notice| {
-            self.keepUnseen(notice);
-            return true;
-        },
-        .prompts_returned => |returned| {
-            const gpa = self.agent.gpa;
-            const old = self.returned orelse {
-                self.returned = returned.text;
-                return true;
-            };
-            self.returned = std.mem.join(gpa, "\n\n", &.{ old, returned.text }) catch {
-                gpa.free(returned.text);
-                return true;
-            };
-            gpa.free(old);
-            gpa.free(returned.text);
-            return true;
-        },
-        else => {},
-    }
-    message.deinit(self.agent.gpa);
-    return false;
+/// Keeps returned prompts, which it owns, for the next UI.
+fn keepReturned(self: *Owner, text: []const u8) void {
+    const gpa = self.agent.gpa;
+    const old = self.returned orelse {
+        self.returned = text;
+        return;
+    };
+    defer gpa.free(text);
+    self.returned = std.mem.join(gpa, "\n\n", &.{ old, text }) catch return;
+    gpa.free(old);
 }
 
 /// Keeps a notice, which it owns, for the next UI, or frees it.

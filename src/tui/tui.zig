@@ -761,6 +761,8 @@ pub const Tui = struct {
                         }
                         self.transcript.apply(update);
                     },
+                    // The replay that follows clears the transcript.
+                    .resync => {},
                     .text_delta,
                     .thinking_delta,
                     .tool_call,
