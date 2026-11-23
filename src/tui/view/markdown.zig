@@ -157,7 +157,7 @@ fn blockWidget(arena: Allocator, block: Block, ctx: Context) Allocator.Error!vxf
             for (list.items, 0..) |item, index| {
                 if (!list.tight and index > 0) try items.append(arena, try blank(arena));
                 const marker = if (list.ordered)
-                    try std.fmt.allocPrint(arena, "{d: >[1]}. ", .{ list.start + index, number_width })
+                    try arena.print("{d: >[1]}. ", .{ list.start + index, number_width })
                 else
                     bullets[ctx.depth % bullets.len];
                 const content = if (item.len == 0) try blank(arena) else try column(arena, item, inner, !list.tight);
@@ -418,6 +418,7 @@ pub const Parse = struct {
 
     pub fn deinit(self: *Parse) void {
         self.arena.deinit();
+        self.* = undefined;
     }
 
     /// The blocks of `text`. The blocks of its last part go to `frame`.

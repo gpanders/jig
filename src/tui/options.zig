@@ -89,7 +89,7 @@ pub fn read(arena: std.mem.Allocator, json: []const u8, problem: *[]const u8) er
 fn readInto(comptime T: type, arena: std.mem.Allocator, out: *T, value: std.json.Value, path: []const u8, problem: *[]const u8) error{ Invalid, OutOfMemory }!void {
     const bad = struct {
         fn at(gpa: std.mem.Allocator, slot: *[]const u8, where: []const u8, comptime what: []const u8) error{ Invalid, OutOfMemory } {
-            slot.* = try std.fmt.allocPrint(gpa, "{s} must be {s}", .{ if (where.len == 0) "the options" else where, what });
+            slot.* = try gpa.print("{s} must be {s}", .{ if (where.len == 0) "the options" else where, what });
             return error.Invalid;
         }
     };
@@ -120,7 +120,7 @@ fn readInto(comptime T: type, arena: std.mem.Allocator, out: *T, value: std.json
             .@"struct" => |info| {
                 if (value != .object) return bad.at(arena, problem, path, "a table");
                 inline for (info.field_names, info.field_types) |field, Field| if (value.object.get(field)) |inner| {
-                    const at = if (path.len == 0) field else try std.fmt.allocPrint(arena, "{s}.{s}", .{ path, field });
+                    const at = if (path.len == 0) field else try arena.print("{s}.{s}", .{ path, field });
                     try readInto(Field, arena, &@field(out, field), inner, at, problem);
                 };
             },
@@ -231,7 +231,7 @@ pub const Look = struct {
     }
 
     fn firstLine(text: []const u8) []const u8 {
-        return text[0 .. std.mem.indexOfScalar(u8, text, '\n') orelse text.len];
+        return text[0 .. std.mem.findScalar(u8, text, '\n') orelse text.len];
     }
 };
 
@@ -240,12 +240,12 @@ const testing = std.testing;
 test "the Lua annotations name each option" {
     const annotations = @embedFile("options.lua");
     inline for (.{ .{ Options, "jig.ui.TuiOptions" }, .{ Marks, "jig.ui.TuiMarks" }, .{ Cursor, "jig.ui.TuiCursor" } }) |pair| {
-        const start = std.mem.indexOf(u8, annotations, "---@class " ++ pair[1]) orelse return error.TestUnexpectedResult;
+        const start = std.mem.find(u8, annotations, "---@class " ++ pair[1]) orelse return error.TestUnexpectedResult;
         const rest = annotations[start..];
-        const block = rest[0 .. std.mem.indexOf(u8, rest, "\n\n") orelse rest.len];
+        const block = rest[0 .. std.mem.find(u8, rest, "\n\n") orelse rest.len];
         const names = @typeInfo(pair[0]).@"struct".field_names;
         inline for (names) |field| {
-            try testing.expect(std.mem.indexOf(u8, block, "\n---@field " ++ field ++ " ") != null);
+            try testing.expect(std.mem.find(u8, block, "\n---@field " ++ field ++ " ") != null);
         }
         try testing.expectEqual(names.len, std.mem.count(u8, block, "\n---@field "));
     }
@@ -256,7 +256,7 @@ test "the Lua annotations name each option" {
         }
         break :blk text;
     };
-    try testing.expect(std.mem.indexOf(u8, annotations, "---@field style " ++ styles ++ "\n") != null);
+    try testing.expect(std.mem.find(u8, annotations, "---@field style " ++ styles ++ "\n") != null);
 }
 
 test "the defaults written as JSON read back as the defaults" {
@@ -285,7 +285,7 @@ test "mark parses string or span while omitted options keep defaults" {
     try testing.expectEqualStrings("\u{25c6}", options.marks.event.span.text);
     try testing.expectEqual(@as(u16, 200), options.marks.running.span.style.spinner.?.interval_ms);
     const written = try std.json.Stringify.valueAlloc(arena, options, .{});
-    try testing.expect(std.mem.indexOf(u8, written, "\"role\":\"error\"") != null);
+    try testing.expect(std.mem.find(u8, written, "\"role\":\"error\"") != null);
     try testing.expectEqualDeep(options, try read(arena, written, &problem));
 
     const look: Look = .of(options, &themes.default);

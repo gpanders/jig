@@ -620,19 +620,33 @@ pub const Host = struct {
 
             const who = "jig." ++ name;
 
-            fn body(vm: *lua.Vm, self: *@This()) void {
+            const Self = @This();
+
+            fn body(vm: *lua.Vm, self: *Self) void {
                 const state = vm.state;
                 _ = c.lua_getglobal(state, "jig");
                 const kind = c.lua_getfield(state, -1, name ++ "");
                 const index = c.lua_gettop(state);
                 const field = &@field(self.into, name);
                 switch (@TypeOf(field.*)) {
-                    ?sandbox.Spec => field.* = if (kind == c.LUA_TNIL) null else readSandbox(state, self.arena, index),
-                    []const config.ProviderEntry => field.* = if (kind == c.LUA_TNIL) &.{} else readProviders(state, self.arena, index),
-                    []const auth.Source => field.* = if (kind == c.LUA_TNIL) &.{} else readSources(state, self.arena, index),
+                    ?sandbox.Spec => field.* = if (kind == c.LUA_TNIL)
+                        null
+                    else
+                        readSandbox(state, self.arena, index),
+                    []const config.ProviderEntry => field.* = if (kind == c.LUA_TNIL)
+                        &.{}
+                    else
+                        readProviders(state, self.arena, index),
+                    []const auth.Source => field.* = if (kind == c.LUA_TNIL)
+                        &.{}
+                    else
+                        readSources(state, self.arena, index),
                     []const []const u8 => field.* = readList(state, self.arena, index, kind) orelse
                         lua.raise(state, who ++ " must be a list of strings", .{}),
-                    []const mcp.Server => field.* = if (kind == c.LUA_TNIL) &.{} else readServers(state, self.arena, index),
+                    []const mcp.Server => field.* = if (kind == c.LUA_TNIL)
+                        &.{}
+                    else
+                        readServers(state, self.arena, index),
                     compaction.Settings => field.* = switch (kind) {
                         c.LUA_TNIL => .{},
                         c.LUA_TTABLE => readAt(state, self.arena, index, compaction.Settings, who),
@@ -666,10 +680,10 @@ pub const Host = struct {
         c.lua_pushnil(state);
         while (c.lua_next(state, index) != 0) : (c.lua_settop(state, -2)) {
             const name = keyAt(state, arena, -2, "jig.sandbox.commands");
-            if (name.len == 0 or std.mem.indexOfScalar(u8, name, '/') != null) {
+            if (name.len == 0 or std.mem.findScalar(u8, name, '/') != null) {
                 lua.raise(state, "jig.sandbox.commands: {s} is not the name of a command", .{name});
             }
-            const who = std.fmt.allocPrint(arena, "jig.sandbox.commands.{s}", .{name}) catch outOfMemory(state);
+            const who = arena.print("jig.sandbox.commands.{s}", .{name}) catch outOfMemory(state);
             const decision = readDecision(state, arena, c.lua_gettop(state), name, who, true);
             commands.append(arena, .{ .name = name, .decision = decision }) catch outOfMemory(state);
         }
@@ -683,7 +697,14 @@ pub const Host = struct {
 
     /// The decision for the command `name` at `index`, which a function of
     /// the sandbox returned when `entry` is false.
-    fn readDecision(state: State, arena: Allocator, index: c_int, name: []const u8, who: []const u8, entry: bool) sandbox.Decision {
+    fn readDecision(
+        state: State,
+        arena: Allocator,
+        index: c_int,
+        name: []const u8,
+        who: []const u8,
+        entry: bool,
+    ) sandbox.Decision {
         switch (c.lua_type(state, index)) {
             c.LUA_TNIL => if (!entry) return .{ .rules = .{} },
             c.LUA_TSTRING => {
@@ -704,7 +725,11 @@ pub const Host = struct {
                     const given: Deny = switch (c.lua_rawgeti(state, index, 2)) {
                         c.LUA_TNIL => .{},
                         c.LUA_TTABLE => readAt(state, arena, c.lua_gettop(state), Deny, who),
-                        else => lua.raise(state, "{s}: a deny takes a table such as {{ reason = \"...\" }} after it", .{who}),
+                        else => lua.raise(
+                            state,
+                            "{s}: a deny takes a table such as {{ reason = \"...\" }} after it",
+                            .{who},
+                        ),
                     };
                     return .{ .deny = given.reason orelse plainDeny(state, arena, name) };
                 }
@@ -720,38 +745,55 @@ pub const Host = struct {
             },
             else => {},
         }
-        lua.raise(state, "{s} must be a table of rules, \"deny\", {{ \"deny\", {{ reason = ... }} }}, \"ask\", {{ \"ask\", rules }} or a function", .{who});
+        lua.raise(
+            state,
+            "{s} must be a table of rules, \"deny\", {{ \"deny\", {{ reason = ... }} }}, \"ask\", {{ \"ask\", rules }} or a function",
+            .{who},
+        );
     }
 
     fn plainDeny(state: State, arena: Allocator, name: []const u8) []const u8 {
-        return std.fmt.allocPrint(arena, "the sandbox does not run {s}", .{name}) catch outOfMemory(state);
+        return arena.print("the sandbox does not run {s}", .{name}) catch outOfMemory(state);
     }
 
     fn readRules(state: State, arena: Allocator, index: c_int, who: []const u8) sandbox.Spec {
-        if (c.lua_getfield(state, index, "commands") != c.LUA_TNIL) lua.raise(state, "{s}: a command has no commands of its own", .{who});
+        if (c.lua_getfield(state, index, "commands") != c.LUA_TNIL) {
+            lua.raise(state, "{s}: a command has no commands of its own", .{who});
+        }
         c.lua_settop(state, -2);
         return readAt(state, arena, index, sandbox.Spec, who);
     }
 
     /// The table of MCP servers at `index`, sorted by name.
     fn readServers(state: State, arena: Allocator, index: c_int) []const mcp.Server {
-        if (c.lua_type(state, index) != c.LUA_TTABLE) lua.raise(state, "jig.mcp must be a table of servers by name", .{});
+        if (c.lua_type(state, index) != c.LUA_TTABLE) {
+            lua.raise(state, "jig.mcp must be a table of servers by name", .{});
+        }
+
         const Fields = struct {
             url: ?[]const u8 = null,
             command: ?std.json.Value = null,
             headers: ?std.json.ArrayHashMap([]const u8) = null,
             tools: ?[]const []const u8 = null,
         };
+
         var servers: std.ArrayList(mcp.Server) = .empty;
         c.lua_pushnil(state);
         while (c.lua_next(state, index) != 0) : (c.lua_settop(state, -2)) {
             const at = c.lua_gettop(state);
             const name = keyAt(state, arena, at - 1, "jig.mcp");
-            const who = std.fmt.allocPrint(arena, "jig.mcp.{s}", .{name}) catch outOfMemory(state);
+            const who = arena.print("jig.mcp.{s}", .{name}) catch outOfMemory(state);
             if (name.len == 0) lua.raise(state, "jig.mcp: a server needs a name", .{});
             if (c.lua_type(state, at) != c.LUA_TTABLE) lua.raise(state, "{s} must be a table", .{who});
             const fields = readAt(state, arena, at, Fields, who);
-            if (fields.command != null) lua.raise(state, "{s}: jig speaks to MCP servers over HTTP only for now; give a url", .{who});
+            if (fields.command != null) {
+                lua.raise(
+                    state,
+                    "{s}: jig speaks to MCP servers over HTTP only for now; give a url",
+                    .{who},
+                );
+            }
+
             servers.append(arena, .{
                 .name = name,
                 .url = fields.url orelse lua.raise(state, "{s} needs a url", .{who}),
@@ -769,7 +811,10 @@ pub const Host = struct {
 
     /// The table of providers at `index`, in no order.
     fn readProviders(state: State, arena: Allocator, index: c_int) []const config.ProviderEntry {
-        if (c.lua_type(state, index) != c.LUA_TTABLE) lua.raise(state, "jig.providers must be a table of providers by name", .{});
+        if (c.lua_type(state, index) != c.LUA_TTABLE) {
+            lua.raise(state, "jig.providers must be a table of providers by name", .{});
+        }
+
         const Fields = struct {
             shape: models.Shape = .chat_completions,
             url: []const u8,
@@ -781,12 +826,13 @@ pub const Host = struct {
             anthropic: models.AnthropicOptions = .{},
             models: ?std.json.Value = null,
         };
+
         var providers: std.ArrayList(config.ProviderEntry) = .empty;
         c.lua_pushnil(state);
         while (c.lua_next(state, index) != 0) {
             const at = c.lua_gettop(state);
             const name = keyAt(state, arena, at - 1, "jig.providers");
-            const who = std.fmt.allocPrint(arena, "jig.providers.{s}", .{name}) catch outOfMemory(state);
+            const who = arena.print("jig.providers.{s}", .{name}) catch outOfMemory(state);
             if (c.lua_type(state, at) != c.LUA_TTABLE) lua.raise(state, "{s} must be a table", .{who});
             const catalog = readCatalog(state, arena, at, who);
             const fields = readAt(state, arena, copyWithout(state, at, "catalog"), Fields, who);
@@ -809,7 +855,7 @@ pub const Host = struct {
     }
 
     fn readModels(state: State, arena: Allocator, owner: c_int, provider_who: []const u8) []const config.Model {
-        const table_who = std.fmt.allocPrint(arena, "{s}.models", .{provider_who}) catch outOfMemory(state);
+        const table_who = arena.print("{s}.models", .{provider_who}) catch outOfMemory(state);
         if (c.lua_getfield(state, owner, "models") == c.LUA_TNIL) return &.{};
         return readModelTable(state, arena, c.lua_gettop(state), table_who);
     }
@@ -830,13 +876,15 @@ pub const Host = struct {
             cost: ?models.Cost = null,
             images: bool = false,
         };
-        if (c.lua_type(state, table) != c.LUA_TTABLE) lua.raise(state, "{s} must be a table of models by name", .{table_who});
+        if (c.lua_type(state, table) != c.LUA_TTABLE) {
+            lua.raise(state, "{s} must be a table of models by name", .{table_who});
+        }
         var list: std.ArrayList(config.Model) = .empty;
         c.lua_pushnil(state);
         while (c.lua_next(state, table) != 0) {
             const at = c.lua_gettop(state);
             const name = keyAt(state, arena, at - 1, table_who);
-            const who = std.fmt.allocPrint(arena, "{s}.{s}", .{ table_who, name }) catch outOfMemory(state);
+            const who = arena.print("{s}.{s}", .{ table_who, name }) catch outOfMemory(state);
             if (c.lua_type(state, at) != c.LUA_TTABLE) lua.raise(state, "{s} must be a table", .{who});
             const fields = readAt(state, arena, at, Fields, who);
             list.append(arena, .{
@@ -860,7 +908,7 @@ pub const Host = struct {
     }
 
     fn readCatalog(state: State, arena: Allocator, provider_at: c_int, provider_who: []const u8) ?config.Catalog {
-        const who = std.fmt.allocPrint(arena, "{s}.catalog", .{provider_who}) catch outOfMemory(state);
+        const who = arena.print("{s}.catalog", .{provider_who}) catch outOfMemory(state);
         const kind = c.lua_getfield(state, provider_at, "catalog");
         const at = c.lua_gettop(state);
         defer c.lua_settop(state, at - 1);
@@ -903,7 +951,13 @@ pub const Host = struct {
 
     /// The models that the function `function` makes of the decoded `body`
     /// of a catalog, from any task. With `error.Invalid`, `reason` tells why.
-    pub fn parseCatalog(self: *Host, arena: Allocator, function: i32, body: []const u8, reason: *[]const u8) error{ Invalid, OutOfMemory }![]const config.Model {
+    pub fn parseCatalog(
+        self: *Host,
+        arena: Allocator,
+        function: i32,
+        body: []const u8,
+        reason: *[]const u8,
+    ) error{ Invalid, OutOfMemory }![]const config.Model {
         const span = trace.begin("lua.catalog");
         defer span.end();
         // Each level of nesting takes native stack when Lua gets the value.
@@ -980,17 +1034,22 @@ pub const Host = struct {
 
     /// The table of auth sources at `index`, in no order.
     fn readSources(state: State, arena: Allocator, index: c_int) []const auth.Source {
-        if (c.lua_type(state, index) != c.LUA_TTABLE) lua.raise(state, "jig.auth must be a table of providers by name", .{});
+        if (c.lua_type(state, index) != c.LUA_TTABLE) {
+            lua.raise(state, "jig.auth must be a table of providers by name", .{});
+        }
         const Fields = struct { command: ?[]const u8 = null, env: ?[]const u8 = null };
         var sources: std.ArrayList(auth.Source) = .empty;
         c.lua_pushnil(state);
         while (c.lua_next(state, index) != 0) {
             const at = c.lua_gettop(state);
             const name = keyAt(state, arena, at - 1, "jig.auth");
-            const who = std.fmt.allocPrint(arena, "jig.auth.{s}", .{name}) catch outOfMemory(state);
+            const who = arena.print("jig.auth.{s}", .{name}) catch outOfMemory(state);
             if (c.lua_type(state, at) != c.LUA_TTABLE) lua.raise(state, "{s} must be a table", .{who});
             const fields = readAt(state, arena, at, Fields, who);
-            sources.append(arena, .{ .provider = name, .command = fields.command, .env = fields.env }) catch outOfMemory(state);
+            sources.append(
+                arena,
+                .{ .provider = name, .command = fields.command, .env = fields.env },
+            ) catch outOfMemory(state);
             c.lua_settop(state, at - 1);
         }
         return sources.items;
@@ -1047,14 +1106,19 @@ pub const Host = struct {
     pub fn loadFile(self: *Host, path: []const u8) error{OutOfMemory}!void {
         const span = trace.begin("lua.load");
         defer span.end();
-        const source = Io.Dir.cwd().readFileAlloc(self.io, path, self.gpa, .limited(16 * 1024 * 1024)) catch |err| switch (err) {
+        const source = Io.Dir.cwd().readFileAlloc(
+            self.io,
+            path,
+            self.gpa,
+            .limited(16 * 1024 * 1024),
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.FileNotFound => return,
             else => return self.note(.err, "cannot read {s}: {t}", .{ path, err }),
         };
         defer self.gpa.free(source);
         // A message names the file and not the long path to it.
-        const name = try std.fmt.allocPrintSentinel(self.gpa, "@{s}", .{std.fs.path.basename(path)}, 0);
+        const name = try self.gpa.printSentinel("@{s}", .{Io.Dir.path.basename(path)}, 0);
         defer self.gpa.free(name);
         try self.loadSource(source, name);
     }
@@ -1137,7 +1201,10 @@ pub const Host = struct {
             // The message of a dialog that a hook waits for can hold the arguments of the call.
             if (hook) |name| {
                 var buffer: [256]u8 = undefined;
-                self.tell(.err, std.fmt.bufPrint(&buffer, "the dialog of the hook {s} failed", .{name}) catch "the dialog of a hook failed");
+                self.tell(
+                    .err,
+                    std.mem.print(&buffer, "the dialog of the hook {s} failed", .{name}) catch "the dialog of a hook failed",
+                );
             } else self.tell(.err, message);
             // A hook must not wait for an answer that cannot come.
             if (event.kind == .cancel or hook != null) {
@@ -1234,7 +1301,7 @@ pub const Host = struct {
 
     fn note(self: *Host, level: tools.Notify.Level, comptime format: []const u8, args: anytype) error{OutOfMemory}!void {
         const arena = self.kept.allocator();
-        try self.notices.append(arena, .{ .level = level, .text = try std.fmt.allocPrint(arena, format, args) });
+        try self.notices.append(arena, .{ .level = level, .text = try arena.print(format, args) });
     }
 
     /// Runs the entries of `jig.sandbox.commands` that are functions, from
@@ -1301,7 +1368,14 @@ fn outOfMemory(state: State) noreturn {
 
 /// Reads string field `key` from the table at `index` into `arena`. Raises a
 /// Lua error on type mismatch or when a required field is nil.
-fn stringField(state: State, arena: Allocator, index: c_int, comptime who: []const u8, comptime key: [:0]const u8, required: bool) ?[]const u8 {
+fn stringField(
+    state: State,
+    arena: Allocator,
+    index: c_int,
+    comptime who: []const u8,
+    comptime key: [:0]const u8,
+    required: bool,
+) ?[]const u8 {
     const kind = c.lua_getfield(state, index, key);
     defer c.lua_settop(state, -2);
     if (kind == c.LUA_TNIL and !required) {
@@ -1314,16 +1388,33 @@ fn stringField(state: State, arena: Allocator, index: c_int, comptime who: []con
 }
 
 /// `stringField` for human-readable text: bytes that are not UTF-8 become U+FFFD.
-fn textField(state: State, arena: Allocator, index: c_int, comptime who: []const u8, comptime key: [:0]const u8, required: bool) ?[]const u8 {
+fn textField(
+    state: State,
+    arena: Allocator,
+    index: c_int,
+    comptime who: []const u8,
+    comptime key: [:0]const u8,
+    required: bool,
+) ?[]const u8 {
     const bytes = stringField(state, arena, index, who, key, required) orelse return null;
     if (std.unicode.utf8ValidateSlice(bytes)) return bytes;
-    return std.fmt.allocPrint(arena, "{f}", .{std.unicode.fmtUtf8(bytes)}) catch outOfMemory(state);
+    return arena.print("{f}", .{std.unicode.fmtUtf8(bytes)}) catch outOfMemory(state);
 }
 
 /// `stringField` for a value that must be UTF-8.
-fn utf8Field(state: State, arena: Allocator, index: c_int, comptime who: []const u8, comptime key: [:0]const u8, required: bool) ?[]const u8 {
+fn utf8Field(
+    state: State,
+    arena: Allocator,
+    index: c_int,
+    comptime who: []const u8,
+    comptime key: [:0]const u8,
+    required: bool,
+) ?[]const u8 {
     const bytes = stringField(state, arena, index, who, key, required) orelse return null;
-    if (!std.unicode.utf8ValidateSlice(bytes)) lua.raise(state, who ++ ": " ++ key ++ " must be UTF-8", .{});
+    if (!std.unicode.utf8ValidateSlice(bytes)) {
+        lua.raise(state, who ++ ": " ++ key ++ " must be UTF-8", .{});
+    }
+
     return bytes;
 }
 
@@ -1495,7 +1586,13 @@ const ResultShow = struct {
 
 /// A copy of the text that a render function returned at `index`: a string
 /// in `role`, a span or a list of spans. Null for nil; raises for another type.
-fn returnedContent(state: State, arena: Allocator, index: c_int, comptime who: []const u8, role: tools.content.Role) ?tools.content.Content {
+fn returnedContent(
+    state: State,
+    arena: Allocator,
+    index: c_int,
+    comptime who: []const u8,
+    role: tools.content.Role,
+) ?tools.content.Content {
     switch (c.lua_type(state, index)) {
         c.LUA_TNIL => return null,
         c.LUA_TSTRING, c.LUA_TNUMBER => {
@@ -1542,8 +1639,16 @@ fn luaTool(of: *const tools.Tool) ?*const LuaTool {
     return if (of.execute == runTool) @ptrCast(@alignCast(of.ctx.?)) else null;
 }
 
-fn renderFailure(arena: Allocator, name: []const u8, comptime function: []const u8, message: []const u8) []const u8 {
-    return std.fmt.allocPrint(arena, "the tool {s} failed in " ++ function ++ ": {s}", .{ name, message }) catch "a tool failed in " ++ function;
+fn renderFailure(
+    arena: Allocator,
+    name: []const u8,
+    comptime function: []const u8,
+    message: []const u8,
+) []const u8 {
+    return arena.print(
+        "the tool {s} failed in " ++ function ++ ": {s}",
+        .{ name, message },
+    ) catch "a tool failed in " ++ function;
 }
 
 fn runTool(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
@@ -1892,7 +1997,7 @@ const SandboxRun = struct {
 
     fn body(vm: *lua.Vm, self: *SandboxRun) void {
         const state = vm.state;
-        const who = std.fmt.allocPrint(self.arena, "jig.sandbox.commands.{s}", .{self.check.command}) catch outOfMemory(state);
+        const who = self.arena.print("jig.sandbox.commands.{s}", .{self.check.command}) catch outOfMemory(state);
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
         pushBase(state, self.host, .{}, 0);
         c.lua_createtable(state, 0, 2);
@@ -1907,7 +2012,7 @@ const SandboxRun = struct {
         if (c.lua_pcallk(state, 2, 1, 0, 0, null) != c.LUA_OK) {
             lua.raise(state, "{s}: {s}", .{ who, lua.string(state, -1) orelse "an error that is no text" });
         }
-        const returned = std.fmt.allocPrint(self.arena, "{s}()", .{who}) catch outOfMemory(state);
+        const returned = self.arena.print("{s}()", .{who}) catch outOfMemory(state);
         self.decision = Host.readDecision(state, self.arena, c.lua_gettop(state), self.check.command, returned, false);
     }
 };
@@ -1949,7 +2054,9 @@ fn showCall(
         .none => return try rawCall(arena, args_json),
     };
     const host = luaTool(self).?.host;
-    const args = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch return try rawCall(arena, args_json);
+    const args = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch {
+        return try rawCall(arena, args_json);
+    };
     var show: CallShow = .{ .host = host, .function = renderer.function, .of = renderer.of, .ctx = ctx, .arena = arena, .args = args };
     host.lock.lock(host.io) catch {
         host.io.recancel();
@@ -2197,7 +2304,7 @@ fn uiSpinner(state_or_null: ?State) callconv(.c) c_int {
             while (index <= count) : (index += 1) {
                 if (index > 1) lua.pushString(state, "\n");
                 if (c.lua_rawgeti(state, list, index) != c.LUA_TSTRING) lua.raise(state, "jig.ui.spinner: frame {d} must be a string", .{index});
-                if (std.mem.indexOfScalar(u8, lua.string(state, -1).?, '\n') != null) lua.raise(state, "jig.ui.spinner: frame {d} has a newline", .{index});
+                if (std.mem.findScalar(u8, lua.string(state, -1).?, '\n') != null) lua.raise(state, "jig.ui.spinner: frame {d} has a newline", .{index});
             }
             c.lua_concat(state, 2 * count - 1);
         },
@@ -2526,7 +2633,7 @@ const TreeReader = struct {
     }
 
     fn text(self: *TreeReader, state: State, index: c_int) []const u8 {
-        return std.fmt.allocPrint(self.arena, "{f}", .{std.unicode.fmtUtf8(lua.string(state, index).?)}) catch outOfMemory(state);
+        return self.arena.print("{f}", .{std.unicode.fmtUtf8(lua.string(state, index).?)}) catch outOfMemory(state);
     }
 
     /// A string, a span or a list of spans.
@@ -2966,7 +3073,7 @@ const WidgetRun = struct {
                 for (rows, 1..) |*row, number| {
                     var buffer: [32]u8 = undefined;
                     _ = c.lua_rawgeti(state, -1, @intCast(number));
-                    row.* = self.readRow(state, std.fmt.bufPrint(&buffer, "row {d}", .{number}) catch unreachable);
+                    row.* = self.readRow(state, std.mem.print(&buffer, "row {d}", .{number}) catch unreachable);
                     c.lua_settop(state, -2);
                 }
                 self.rows = rows;
@@ -3068,7 +3175,7 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
     const host = Host.of(state);
     const builder = host.builder orelse lua.raise(state, "jig.on: only available during init", .{});
     const arena = host.kept.allocator();
-    const event = c.luaL_checkoption(state, 1, null, &[_:null]?[*:0]const u8{ events[0], events[1], events[2], events[3], events[4] });
+    const event = c.luaL_checkoption(state, 1, null, &[_:null][*c]const u8{ events[0], events[1], events[2], events[3], events[4] });
     c.luaL_checktype(state, 2, c.LUA_TFUNCTION);
 
     // The hook has the name of the place that added it.
@@ -3205,7 +3312,7 @@ const HookRun = struct {
             if (kind == c.LUA_TNIL) continue;
             if (kind != c.LUA_TTABLE) lua.raise(state, "event.tools.{s} must be a table", .{name});
             const entry = c.lua_gettop(state);
-            const who = std.fmt.allocPrint(self.arena, "event.tools.{s}", .{name}) catch outOfMemory(state);
+            const who = self.arena.print("event.tools.{s}", .{name}) catch outOfMemory(state);
             var changed = definition;
             if (c.lua_getfield(state, entry, "description") != c.LUA_TSTRING) {
                 lua.raise(state, "{s}.description must be a string", .{who});
@@ -3407,7 +3514,7 @@ fn readSections(state: State, arena: Allocator, index: c_int, who: []const u8, d
             lua.raise(state, "{s}: a key must be a name or the number of a line", .{who});
         }
         const name = utf8Text(state, arena, lua.string(state, -2).?);
-        const inner = std.fmt.allocPrint(arena, "{s}.{s}", .{ who, name }) catch outOfMemory(state);
+        const inner = arena.print("{s}.{s}", .{ who, name }) catch outOfMemory(state);
         out.append(arena, readSection(state, arena, c.lua_gettop(state), name, inner, depth + 1)) catch outOfMemory(state);
     }
     return out.items;
@@ -3437,7 +3544,7 @@ fn readSection(state: State, arena: Allocator, index: c_int, name: []const u8, w
 /// `text` in `arena`, with each byte that is not UTF-8 as U+FFFD.
 fn utf8Text(state: State, arena: Allocator, text: []const u8) []const u8 {
     if (std.unicode.utf8ValidateSlice(text)) return arena.dupe(u8, text) catch outOfMemory(state);
-    return std.fmt.allocPrint(arena, "{f}", .{std.unicode.fmtUtf8(text)}) catch outOfMemory(state);
+    return arena.print("{f}", .{std.unicode.fmtUtf8(text)}) catch outOfMemory(state);
 }
 
 fn beforeRequest(ctx: ?*anyopaque, arena: Allocator, prompt: *registry.Prompt) anyerror!void {
@@ -3473,7 +3580,7 @@ fn notify(state_or_null: ?State) callconv(.c) c_int {
     const host = Host.of(state);
     var len: usize = 0;
     const text = c.luaL_checklstring(state, 1, &len)[0..len];
-    const level: tools.Notify.Level = switch (c.luaL_checkoption(state, 2, "info", &[_:null]?[*:0]const u8{ "info", "error" })) {
+    const level: tools.Notify.Level = switch (c.luaL_checkoption(state, 2, "info", &[_:null][*c]const u8{ "info", "error" })) {
         0 => .info,
         else => .err,
     };
@@ -3636,6 +3743,7 @@ pub const TestHost = struct {
         self.dir.deinit();
         self.host.destroy();
         self.arena_state.deinit();
+        self.* = undefined;
     }
 
     /// Runs `source` as `init.lua`.
@@ -3716,8 +3824,8 @@ test "execute returns nil with message/details on soft failure and forwards ctx.
 
     const passed = t.call("pass", "{}");
     try testing.expect(passed.is_error);
-    try testing.expect(std.mem.indexOf(u8, passed.text, "missing.txt") != null);
-    try testing.expect(std.mem.indexOf(u8, passed.text, "traceback") == null);
+    try testing.expect(std.mem.find(u8, passed.text, "missing.txt") != null);
+    try testing.expect(std.mem.find(u8, passed.text, "traceback") == null);
 }
 
 test "execute error returns traceback and leaves VM usable" {
@@ -3779,7 +3887,7 @@ test "a wrong argument to a jig function is an error that names the function and
         try testing.expectEqualStrings(case[1], t.lastNotice());
     }
     try t.load("jig.on('nope', function() end)");
-    try testing.expect(std.mem.indexOf(u8, t.lastNotice(), "invalid option 'nope'") != null);
+    try testing.expect(std.mem.find(u8, t.lastNotice(), "invalid option 'nope'") != null);
     try testing.expectEqual(5, t.builder.registry().tools.len);
 }
 
@@ -3824,7 +3932,7 @@ test "Lua tool exceeding memory limit fails cleanly and leaves VM usable" {
     );
     const result = t.call("hoard", "{\"count\":100000000}");
     try testing.expect(result.is_error);
-    try testing.expect(std.mem.indexOf(u8, result.text, "not enough memory") != null);
+    try testing.expect(std.mem.find(u8, result.text, "not enough memory") != null);
     try testing.expectEqualStrings("kept 10", t.call("hoard", "{\"count\":10}").text);
 }
 
@@ -3902,7 +4010,7 @@ test "replacement Lua tool inherits renderers from replaced tool" {
         \\assert(jig.tools.read.renderresult == nil and jig.tools.read.rendercall == nil)
     );
     const arena = t.dir.arena();
-    const args = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\"}}", .{path});
+    const args = try arena.print("{{\"path\":\"{s}\"}}", .{path});
     const replaced = t.call("read", args);
     try testing.expectEqualStrings("1 line", try tools.content.plain(arena, replaced.summary));
     try testing.expectEqualStrings("1│ HELLO\n", replaced.text);
@@ -3922,7 +4030,7 @@ test "a Lua tool that returns what ctx.tools gave passes on its images" {
     try t.loadClean(
         \\jig.tool { name = "look", execute = function(ctx, args) return ctx.tools.read.execute(args) end }
     );
-    const shot = t.call("look", try std.fmt.allocPrint(t.dir.arena(), "{{\"path\":\"{s}\"}}", .{image}));
+    const shot = t.call("look", try t.dir.arena().print("{{\"path\":\"{s}\"}}", .{image}));
     try testing.expectEqual(@as(usize, 1), shot.images.len);
 }
 
@@ -3948,7 +4056,7 @@ test "ctx.tools exposes tool renderers as functions returning spans" {
         \\}
     );
     const arena = t.dir.arena();
-    const args = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\"}}", .{path});
+    const args = try arena.print("{{\"path\":\"{s}\"}}", .{path});
     const result = t.call("look", args);
     try testing.expectEqualStrings("1 line via look", try tools.content.plain(arena, result.summary));
     try testing.expectEqual(tools.content.Role.muted, result.summary[0].style.role);
@@ -3996,7 +4104,7 @@ test "ctx.tools own name renders as replaced tool and defaults to raw without re
         \\}
     );
     const arena = t.dir.arena();
-    const args = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\"}}", .{path});
+    const args = try arena.print("{{\"path\":\"{s}\"}}", .{path});
     const made = t.builder.registry();
     const call = (try made.renderCall(arena, .{ .cwd = t.dir.root }, "read", args)).?;
     try testing.expectEqualStrings("[a.txt {\"a\":1}]", try tools.content.plain(arena, call.summary));
@@ -4055,10 +4163,10 @@ test "replacement Lua tool runs in place of read and calls original via ctx.tool
     try testing.expectEqual(5, made.tools.len);
     try testing.expectEqualStrings("read", made.definitions[0].name);
 
-    const result = t.call("read", try std.fmt.allocPrint(t.dir.arena(), "{{\"path\":\"{s}\"}}", .{path}));
+    const result = t.call("read", try t.dir.arena().print("{{\"path\":\"{s}\"}}", .{path}));
     try testing.expect(!result.is_error);
     try testing.expectStringStartsWith(result.text, "[");
-    try testing.expect(std.mem.indexOf(u8, result.text, "HELLO") != null);
+    try testing.expect(std.mem.find(u8, result.text, "HELLO") != null);
     try t.host.vm.run("assert(reads == 1, reads)", "=test");
 
     // The replaced tool fails for arguments without a path, and the call does not raise.
@@ -4075,7 +4183,7 @@ test "ctx.tools runs allowed tools through hooks without UI output" {
     const path = try t.dir.write("a.txt", "hello\n");
     const Native = struct {
         fn seen(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
-            return tools.plainResult(arena, std.fmt.allocPrint(arena, "{s} {s}", .{ if (ctx.hidden) "hidden" else "shown", args_json }) catch "", false);
+            return tools.plainResult(arena, arena.print("{s} {s}", .{ if (ctx.hidden) "hidden" else "shown", args_json }) catch "", false);
         }
         fn allows(_: ?*const anyopaque, name: []const u8) bool {
             return !std.mem.eql(u8, name, "edit");
@@ -4104,7 +4212,7 @@ test "ctx.tools runs allowed tools through hooks without UI output" {
     var ctx = t.dir.context();
     ctx.tools = .{ .registry = &made, .allows = Native.allows };
     ctx.known = &known;
-    const result = made.call(ctx, t.dir.arena(), "probe", try std.fmt.allocPrint(t.dir.arena(), "{{\"path\":\"{s}\"}}", .{path}));
+    const result = made.call(ctx, t.dir.arena(), "probe", try t.dir.arena().print("{{\"path\":\"{s}\"}}", .{path}));
     try testing.expectEqualStrings("ok", result.text);
     try testing.expectEqualStrings("hello\n", try t.dir.read("a.txt"));
     _ = try t.dir.write("a.txt", "hello again\n");
@@ -4117,8 +4225,11 @@ test "ctx.activity updates run activity text and is a no-op outside runs" {
     defer t.deinit();
     const Recorder = struct {
         text: []const u8 = "",
+
+        const Self = @This();
+
         fn set(ctx: *anyopaque, text: []const u8) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const self: *Self = @ptrCast(@alignCast(ctx));
             self.text = testing.allocator.dupe(u8, text) catch "";
         }
     };
@@ -4158,10 +4269,10 @@ test "jig.tools returns a fresh schema copy on each access" {
         \\  end }
         \\assert(jig.tools.bash.parameters.properties.reason.type == "string")
     );
-    const ran = t.call("bash", try std.fmt.allocPrint(t.dir.arena(), "{{\"command\":\"echo hi\",\"timeout\":5,\"cwd\":\"{s}\",\"reason\":\"greet\"}}", .{t.dir.root}));
+    const ran = t.call("bash", try t.dir.arena().print("{{\"command\":\"echo hi\",\"timeout\":5,\"cwd\":\"{s}\",\"reason\":\"greet\"}}", .{t.dir.root}));
     try testing.expect(!ran.is_error);
-    try testing.expect(std.mem.indexOf(u8, ran.text, "hi") != null);
-    try testing.expect(std.mem.indexOf(u8, ran.details_json, "\"code\":0") != null);
+    try testing.expect(std.mem.find(u8, ran.text, "hi") != null);
+    try testing.expect(std.mem.find(u8, ran.details_json, "\"code\":0") != null);
     try testing.expect(t.call("bash", "{\"command\":5}").is_error);
     const offered = t.builder.registry().find("bash").?.actions;
     try testing.expectEqual(2, offered.len);
@@ -4313,7 +4424,7 @@ test "a Lua tool runs while another waits in a call of ctx.tools, from the task 
             const here = made.call(ctx, arena, "leaf", "{}");
             var task = ctx.io.concurrent(elsewhere, .{ctx}) catch return tools.plainResult(arena, "no task", true);
             const there = task.await(ctx.io);
-            return tools.plainResult(arena, std.fmt.allocPrint(arena, "{s}, {s}", .{ here.text, there }) catch "", false);
+            return tools.plainResult(arena, arena.print("{s}, {s}", .{ here.text, there }) catch "", false);
         }
         fn elsewhere(ctx: tools.Context) []const u8 {
             var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -4385,6 +4496,7 @@ const Notices = struct {
     fn deinit(self: *Notices) void {
         for (self.lines.items) |line| testing.allocator.free(line.text);
         self.lines.deinit(testing.allocator);
+        self.* = undefined;
     }
 };
 
@@ -4544,7 +4656,7 @@ test "before_request hooks edit event.prompt and jig.prompt adds sections per re
     // jig.prompt is read again for each request.
     try t.loadClean("jig.prompt = { later = 'Later.' }");
     const later = try renderRequest(made, t.dir.arena(), null);
-    try testing.expect(std.mem.indexOf(u8, later, "<section name=\"later\">\nLater.\n</section>") != null);
+    try testing.expect(std.mem.find(u8, later, "<section name=\"later\">\nLater.\n</section>") != null);
 }
 
 test "before_request hooks remove or edit tools in event.tools" {
@@ -4847,7 +4959,7 @@ test "provider catalog parse function builds models and survives round trip" {
     @memset(deep[100..], ']');
     try testing.expectError(error.Invalid, t.host.parseCatalog(arena, gw.catalog.?.parse.?, deep, &reason));
     try testing.expectEqualStrings("it is nested deeper than 64 levels", reason);
-    const quoted = try std.fmt.allocPrint(arena, "{{\"models\":[{{\"name\":\"{s}\\\"{s}\",\"slug\":\"s\"}}]}}", .{ deep[0..100], deep[0..100] });
+    const quoted = try arena.print("{{\"models\":[{{\"name\":\"{s}\\\"{s}\",\"slug\":\"s\"}}]}}", .{ deep[0..100], deep[0..100] });
     try testing.expectEqual(1, (try t.host.parseCatalog(arena, gw.catalog.?.parse.?, quoted, &reason)).len);
 
     try t.host.setSettings(read);
@@ -4926,13 +5038,15 @@ test "jig.model and jig.thinking read and update active core selection" {
         level: models.Level = .medium,
         calls: usize = 0,
 
+        const Self = @This();
+
         fn get(ctx: *anyopaque) Host.Selector.Current {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const self: *Self = @ptrCast(@alignCast(ctx));
             return .{ .model = self.model, .level = self.level };
         }
 
         fn set(ctx: *anyopaque, model: ?[]const u8, level: ?models.Level) Host.Selector.Error!void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const self: *Self = @ptrCast(@alignCast(ctx));
             self.calls += 1;
             if (model) |name| {
                 if (std.mem.eql(u8, name, "nope")) return error.UnknownModel;
@@ -4962,10 +5076,10 @@ test "jig.model and jig.thinking read and update active core selection" {
         .{ "away/m", "jig.model: the provider of away/m is not available" },
     };
     for (cases) |case| {
-        const failed = t.call("switch", try std.fmt.allocPrint(t.dir.arena(), "{{\"model\":\"{s}\"}}", .{case[0]}));
+        const failed = t.call("switch", try t.dir.arena().print("{{\"model\":\"{s}\"}}", .{case[0]}));
         errdefer std.debug.print("{s}\n", .{failed.text});
         try testing.expect(failed.is_error);
-        try testing.expect(std.mem.indexOf(u8, failed.text, case[1]) != null);
+        try testing.expect(std.mem.find(u8, failed.text, case[1]) != null);
     }
     try testing.expectEqualStrings("local/small", chooser.model);
 }
@@ -5081,7 +5195,7 @@ test "jig.mcp sorts servers by name and reports missing url or command field" {
         try t.loadClean(case[0]);
         const failed = try t.host.readSettings(arena, .{});
         try testing.expectEqual(0, failed.mcp.len);
-        try testing.expect(std.mem.indexOf(u8, t.lastNotice(), case[1]) != null);
+        try testing.expect(std.mem.find(u8, t.lastNotice(), case[1]) != null);
     }
 }
 
@@ -5172,7 +5286,7 @@ test "a function of the sandbox decides each run from its arguments and director
     const judge = t.host.judge();
     const arena = t.dir.arena();
     const decide = struct {
-        fn decide(j: @import("shims.zig").Judge, a: Allocator, f: u32, args: []const []const u8, cwd: []const u8) !sandbox.Decision {
+        fn decide(j: shims.Judge, a: Allocator, f: u32, args: []const []const u8, cwd: []const u8) !sandbox.Decision {
             var live: shims.Abandoned = .init(false);
             return (try j.decide(j.ctx, a, f, .{ .command = "jj", .args = args, .cwd = cwd }, &live)).?;
         }
@@ -5191,7 +5305,7 @@ test "a function of the sandbox decides each run from its arguments and director
     }
     // The user hears of each mistake too, not only the model.
     try testing.expectEqual(before + 3, t.host.notices.items.len);
-    try testing.expect(std.mem.indexOf(u8, t.lastNotice(), "must be") != null);
+    try testing.expect(std.mem.find(u8, t.lastNotice(), "must be") != null);
 
     // A run that no one waits for gets no decision, also while the VM is busy.
     var gone: shims.Abandoned = .init(true);
@@ -5248,7 +5362,7 @@ test "unreadable sandbox command emits notice and clears rules" {
         try t.loadClean(case[0]);
         const read = try t.host.readSettings(t.dir.arena(), .{});
         try testing.expectEqual(@as(usize, 0), read.sandbox.?.commands.len);
-        if (std.mem.indexOf(u8, t.lastNotice(), case[1]) == null) {
+        if (std.mem.find(u8, t.lastNotice(), case[1]) == null) {
             std.debug.print("got: {s}\n", .{t.lastNotice()});
             return error.TestUnexpectedResult;
         }
@@ -5273,8 +5387,8 @@ test "invalid settings fall back to defaults with notices and nil clears lists" 
     for (t.host.notices.items) |notice| try texts.append(arena, notice.text);
     const all = try std.mem.join(arena, "\n", texts.items);
     errdefer std.debug.print("{s}\n", .{all});
-    try testing.expect(std.mem.indexOf(u8, all, "jig.context must be a list of strings") != null);
-    try testing.expect(std.mem.indexOf(u8, all, "jig.skills must be a list of strings") != null);
+    try testing.expect(std.mem.find(u8, all, "jig.context must be a list of strings") != null);
+    try testing.expect(std.mem.find(u8, all, "jig.skills must be a list of strings") != null);
 
     // A list that is nil is empty.
     try t.loadClean("jig.context = nil");
@@ -5294,7 +5408,7 @@ test "invalid jig.sandbox enables sandbox with no rules and reports notice" {
     // On, with no rule of the user: the safe side of a mistake.
     const spec = read.sandbox.?;
     try testing.expectEqual(0, spec.write.allow.len);
-    try testing.expect(std.mem.indexOf(u8, t.lastNotice(), "jig.sandbox: unknown field writes; the sandbox has no rules") != null);
+    try testing.expect(std.mem.find(u8, t.lastNotice(), "jig.sandbox: unknown field writes; the sandbox has no rules") != null);
 }
 
 test "jig.paths holds the places of jig, for rules that keep the agent out of them" {
@@ -5385,7 +5499,7 @@ test "example extensions load and run their tools and hooks" {
     try testing.expectStringStartsWith(settings.auth[0].command.?, "security ");
 
     // A tool with no arguments.
-    try testing.expect(std.mem.indexOf(u8, t.call("now", "{}").text, "T") != null);
+    try testing.expect(std.mem.find(u8, t.call("now", "{}").text, "T") != null);
 
     // A tool that keeps state between calls and shows itself in short.
     try testing.expectEqualStrings("added 1: write the docs", t.call("todo", "{\"action\":\"add\",\"text\":\"write the docs\"}").text);
@@ -5401,15 +5515,15 @@ test "example extensions load and run their tools and hooks" {
 
     // A tool that takes the place of bash and runs the built-in one.
     try testing.expect(made.find("bash").?.previous != null);
-    const failed_pipe = t.call("bash", try std.fmt.allocPrint(arena, "{{\"command\":\"false | true\",\"timeout\":10,\"cwd\":\"{s}\"}}", .{t.dir.root}));
-    try testing.expect(std.mem.indexOf(u8, failed_pipe.text, "[exit code 1,") != null);
+    const failed_pipe = t.call("bash", try arena.print("{{\"command\":\"false | true\",\"timeout\":10,\"cwd\":\"{s}\"}}", .{t.dir.root}));
+    try testing.expect(std.mem.find(u8, failed_pipe.text, "[exit code 1,") != null);
 
     // A tool that extends bash with a description that the call shows.
-    try testing.expect(std.mem.indexOf(u8, made.find("bash").?.parameters_json, "\"description\":{") != null);
+    try testing.expect(std.mem.find(u8, made.find("bash").?.parameters_json, "\"description\":{") != null);
     const bash_prompt = made.find("bash").?.prompt;
     try testing.expectEqualStrings("Give each bash command a short `description` for the user.", bash_prompt[bash_prompt.len - 1]);
-    const described_pipe = t.call("bash", try std.fmt.allocPrint(arena, "{{\"command\":\"false | true\",\"timeout\":10,\"cwd\":\"{s}\",\"description\":\"Fail a pipe\"}}", .{t.dir.root}));
-    try testing.expect(std.mem.indexOf(u8, described_pipe.text, "[exit code 1,") != null);
+    const described_pipe = t.call("bash", try arena.print("{{\"command\":\"false | true\",\"timeout\":10,\"cwd\":\"{s}\",\"description\":\"Fail a pipe\"}}", .{t.dir.root}));
+    try testing.expect(std.mem.find(u8, described_pipe.text, "[exit code 1,") != null);
     const described = (try made.renderCall(arena, .{}, "bash", "{\"command\":\"ls\",\"description\":\"List files\"}")).?;
     try testing.expectEqualStrings("List files", try tools.content.plain(arena, described.summary));
     try testing.expectEqualStrings("$ ls", try tools.content.plain(arena, described.expanded));
@@ -5417,14 +5531,14 @@ test "example extensions load and run their tools and hooks" {
     try testing.expectEqual(2, made.find("bash").?.actions.len);
 
     // A hook that refuses a call and says why.
-    const pushed = t.call("bash", try std.fmt.allocPrint(arena, "{{\"command\":\"git push --force\",\"timeout\":10,\"cwd\":\"{s}\"}}", .{t.dir.root}));
+    const pushed = t.call("bash", try arena.print("{{\"command\":\"git push --force\",\"timeout\":10,\"cwd\":\"{s}\"}}", .{t.dir.root}));
     try testing.expect(pushed.is_error);
-    try testing.expect(std.mem.indexOf(u8, pushed.text, "push") != null);
+    try testing.expect(std.mem.find(u8, pushed.text, "push") != null);
 
     // A hook that hides secrets from the model.
-    const leaked = t.call("bash", try std.fmt.allocPrint(arena, "{{\"command\":\"echo token=sk-abcdefghijklmnopqrstuvwxyz\",\"timeout\":10,\"cwd\":\"{s}\"}}", .{t.dir.root}));
-    try testing.expect(std.mem.indexOf(u8, leaked.text, "sk-abc") == null);
-    try testing.expect(std.mem.indexOf(u8, leaked.text, "[redacted]") != null);
+    const leaked = t.call("bash", try arena.print("{{\"command\":\"echo token=sk-abcdefghijklmnopqrstuvwxyz\",\"timeout\":10,\"cwd\":\"{s}\"}}", .{t.dir.root}));
+    try testing.expect(std.mem.find(u8, leaked.text, "sk-abc") == null);
+    try testing.expect(std.mem.find(u8, leaked.text, "[redacted]") != null);
 
     // A hook that tells the user how long a prompt took.
     _ = made.beforeRequest(arena, .{ .sections = &.{} }, null);
@@ -5916,7 +6030,7 @@ test "a function bound to a key that fails gives a notice" {
     const all = try bindings.snapshot(t.dir.arena());
     const caller = t.host.caller();
     caller.call(caller.ctx, all[all.len - 1].action.function, "");
-    try testing.expect(std.mem.indexOf(u8, t.lastNotice(), "no luck") != null);
+    try testing.expect(std.mem.find(u8, t.lastNotice(), "no luck") != null);
 }
 
 test "jig.actions lists active actions and runs them via trigger" {
@@ -5984,6 +6098,7 @@ const FakeOverlayer = struct {
 
     fn deinit(self: *FakeOverlayer) void {
         self.arena.deinit();
+        self.* = undefined;
     }
 
     fn last(self: *FakeOverlayer) overlays.Overlay {
@@ -6307,7 +6422,7 @@ test "a dialog that a tool_call hook waits for blocks the call once unless it ga
         waiting.await(testing.io);
         try testing.expectEqualStrings(case.want, answer.text);
         try testing.expectEqual(!std.mem.eql(u8, case.want, "acted"), answer.is_error);
-        const check = try std.fmt.allocPrint(t.dir.arena(), "assert(ran == {d} and answered == {d}, ran .. answered)", .{ case.ran, case.answered });
+        const check = try t.dir.arena().print("assert(ran == {d} and answered == {d}, ran .. answered)", .{ case.ran, case.answered });
         try t.loadClean(check);
     }
     // The failed function gave one notice, without its message: it can hold the arguments.
@@ -6350,7 +6465,7 @@ test "a dialog that a hook cannot wait for is closed and blocks the call" {
         \\jig.on("tool_call", function() return jig.ui.confirm("Act?") end)
     );
     const gpa = t.host.gpa;
-    var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
+    var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
     t.host.gpa = failing.allocator();
     const blocked = t.call("act", "{}");
     t.host.gpa = gpa;
@@ -6395,7 +6510,7 @@ test "an answer that cannot be kept blocks the call" {
     defer t.deinit();
     try t.host.waits.put(t.host.gpa, 7, .{ .hook = "test" });
     const gpa = t.host.gpa;
-    var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
+    var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
     t.host.gpa = failing.allocator();
     t.host.enter(null);
     t.host.finishOverlay(t.host.vm.state, 7, "the reason", true);
@@ -6431,36 +6546,36 @@ test "wrapper failing after calling wrapped tool stops without re-running" {
 
 test "the type definitions have an entry for every function of jig" {
     inline for (functions) |entry| {
-        try testing.expect(std.mem.indexOf(u8, types, "\nfunction jig." ++ entry[0] ++ "(") != null);
+        try testing.expect(std.mem.find(u8, types, "\nfunction jig." ++ entry[0] ++ "(") != null);
     }
     inline for (json_functions) |entry| {
-        try testing.expect(std.mem.indexOf(u8, types, "\nfunction jig.json." ++ entry[0] ++ "(") != null);
+        try testing.expect(std.mem.find(u8, types, "\nfunction jig.json." ++ entry[0] ++ "(") != null);
     }
     inline for (ui_functions) |entry| {
-        try testing.expect(std.mem.indexOf(u8, types, "\nfunction jig.ui." ++ entry[0] ++ "(") != null);
+        try testing.expect(std.mem.find(u8, types, "\nfunction jig.ui." ++ entry[0] ++ "(") != null);
     }
     inline for (library.fs_functions) |entry| {
-        try testing.expect(std.mem.indexOf(u8, types, "\nfunction jig.fs." ++ entry[0] ++ "(") != null);
+        try testing.expect(std.mem.find(u8, types, "\nfunction jig.fs." ++ entry[0] ++ "(") != null);
     }
     inline for (library.path_functions) |entry| {
-        try testing.expect(std.mem.indexOf(u8, types, "\nfunction jig.fs.path." ++ entry[0] ++ "(") != null);
+        try testing.expect(std.mem.find(u8, types, "\nfunction jig.fs.path." ++ entry[0] ++ "(") != null);
     }
     inline for (library.process_functions) |entry| {
-        try testing.expect(std.mem.indexOf(u8, types, "\nfunction jig.process." ++ entry[0] ++ "(") != null);
+        try testing.expect(std.mem.find(u8, types, "\nfunction jig.process." ++ entry[0] ++ "(") != null);
     }
     inline for (library.crypto_functions) |entry| {
-        try testing.expect(std.mem.indexOf(u8, types, "\nfunction jig.crypto." ++ entry[0] ++ "(") != null);
+        try testing.expect(std.mem.find(u8, types, "\nfunction jig.crypto." ++ entry[0] ++ "(") != null);
     }
-    try testing.expect(std.mem.indexOf(u8, types, "\njig.fs = ") != null);
-    try testing.expect(std.mem.indexOf(u8, types, "\njig.fs.path = ") != null);
-    try testing.expect(std.mem.indexOf(u8, types, "\njig.process = ") != null);
-    try testing.expect(std.mem.indexOf(u8, types, "\njig.crypto = ") != null);
-    try testing.expect(std.mem.indexOf(u8, types, "\njig.json.null") != null);
-    try testing.expect(std.mem.indexOf(u8, types, "\njig.paths = ") != null);
-    try testing.expect(std.mem.indexOf(u8, types, "\njig.actions = ") != null);
-    try testing.expect(std.mem.indexOf(u8, types, "\njig.tools = ") != null);
+    try testing.expect(std.mem.find(u8, types, "\njig.fs = ") != null);
+    try testing.expect(std.mem.find(u8, types, "\njig.fs.path = ") != null);
+    try testing.expect(std.mem.find(u8, types, "\njig.process = ") != null);
+    try testing.expect(std.mem.find(u8, types, "\njig.crypto = ") != null);
+    try testing.expect(std.mem.find(u8, types, "\njig.json.null") != null);
+    try testing.expect(std.mem.find(u8, types, "\njig.paths = ") != null);
+    try testing.expect(std.mem.find(u8, types, "\njig.actions = ") != null);
+    try testing.expect(std.mem.find(u8, types, "\njig.tools = ") != null);
     inline for (comptime std.meta.fieldNames(Host.Settings)) |name| {
-        try testing.expect(std.mem.indexOf(u8, types, "\njig." ++ name ++ " = ") != null);
+        try testing.expect(std.mem.find(u8, types, "\njig." ++ name ++ " = ") != null);
     }
 
     // And the table has nothing else: the functions, `json`, `ui`, `fs`, `process`, `crypto`, `paths`, `tools`, `prompt` and the settings. `sandbox` is nil,
@@ -6551,7 +6666,22 @@ test "Lua tool and hook participate in an agent run" {
     try testing.expectEqualStrings("5", second.messages[2].tool_result.text);
 
     const Tag = helpers.EventLog(protocol.core.Message).Tag;
-    try testing.expectEqualSlices(Tag, &.{ .response, .response, .agent_start, .prompt_start, .tool_call, .tool_start, .notice, .tool_result, .text_delta, .agent_end }, try log.tags(arena));
+    try testing.expectEqualSlices(
+        Tag,
+        &.{
+            .response,
+            .response,
+            .agent_start,
+            .prompt_start,
+            .tool_call,
+            .tool_start,
+            .notice,
+            .tool_result,
+            .text_delta,
+            .agent_end,
+        },
+        try log.tags(arena),
+    );
     try testing.expectEqualStrings("adding", log.events.items[6].notice.text);
     try testing.expectEqual(protocol.core.Notice.Kind.info, log.events.items[6].notice.kind);
     try testing.expect(!log.events.items[7].tool_result.is_error);

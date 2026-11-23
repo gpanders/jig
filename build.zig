@@ -3,7 +3,11 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const test_filters = b.option([]const []const u8, "test-filter", "Run only the tests whose names contain this text") orelse &.{};
+    const test_filters = b.option(
+        []const []const u8,
+        "test-filter",
+        "Run only the tests whose names contain this text",
+    ) orelse &.{};
     const trace = b.option(bool, "trace", "Emit signposts for Instruments (macOS)") orelse false;
 
     const vaxis = b.dependency("vaxis", .{ .target = target, .optimize = optimize });
@@ -63,7 +67,14 @@ pub fn build(b: *std.Build) void {
             \\<plist version="1.0"><dict/></plist>
             \\
         );
-        const sign = b.addSystemCommand(&.{ "/bin/sh", "-c", "cp \"$1\" \"$3\" && out=$(/usr/bin/codesign --force --sign - --options runtime --entitlements \"$2\" \"$3\" 2>&1) || { echo \"$out\" >&2; exit 1; }", "sign" });
+        const sign = b.addSystemCommand(
+            &.{
+                "/bin/sh",
+                "-c",
+                "cp \"$1\" \"$3\" && out=$(/usr/bin/codesign --force --sign - --options runtime --entitlements \"$2\" \"$3\" 2>&1) || { echo \"$out\" >&2; exit 1; }",
+                "sign",
+            },
+        );
         sign.addFileArg(exe.getEmittedBin());
         sign.addFileArg(entitlements);
         const signed = sign.addOutputFileArg("jig");
@@ -75,8 +86,12 @@ pub fn build(b: *std.Build) void {
     b.installFile("src/jig.lua", "share/jig/types/jig.lua");
     b.installFile("src/tui/options.lua", "share/jig/types/tui.lua");
     // The docs that jig names in its system prompt and that `jig docs` searches.
-    b.installDirectory(.{ .source_dir = b.path("docs"), .install_dir = .prefix, .install_subdir = "share/jig/doc" });
-    b.installDirectory(.{ .source_dir = b.path("examples"), .install_dir = .prefix, .install_subdir = "share/jig/doc/examples" });
+    b.installDirectory(
+        .{ .source_dir = b.path("docs"), .install_dir = .prefix, .install_subdir = "share/jig/doc" },
+    );
+    b.installDirectory(
+        .{ .source_dir = b.path("examples"), .install_dir = .prefix, .install_subdir = "share/jig/doc/examples" },
+    );
 
     const jig: std.Build.LazyPath = .{ .relative = .{ .base = .install_bin, .sub_path = "jig" } };
     const run = b.addRunFile(jig);
@@ -111,7 +126,11 @@ pub fn build(b: *std.Build) void {
 /// Makes every file below `dir` an input of `run`.
 fn addFileInputs(b: *std.Build, run: *std.Build.Step.Run, dir: []const u8) void {
     const io = b.graph.io;
-    var root = b.root.root_dir.handle.openDir(io, b.pathJoin(&.{ b.root.sub_path, dir }), .{ .iterate = true }) catch return;
+    var root = b.root.root_dir.handle.openDir(
+        io,
+        b.pathJoin(&.{ b.root.sub_path, dir }),
+        .{ .iterate = true },
+    ) catch return;
     defer root.close(io);
     var walker = root.walk(b.allocator) catch @panic("out of memory");
     defer walker.deinit();

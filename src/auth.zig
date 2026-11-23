@@ -46,10 +46,10 @@ pub const Store = std.json.ArrayHashMap(Stored);
 /// The path of the credential file.
 pub fn filePath(arena: Allocator, env: *const Environ.Map) error{ OutOfMemory, NoHome }![]const u8 {
     if (env.get("XDG_STATE_HOME")) |state| if (state.len > 0) {
-        return std.fs.path.join(arena, &.{ state, "jig", "auth.json" });
+        return Io.Dir.path.join(arena, &.{ state, "jig", "auth.json" });
     };
     const home = env.get("HOME") orelse return error.NoHome;
-    return std.fs.path.join(arena, &.{ home, ".local", "state", "jig", "auth.json" });
+    return Io.Dir.path.join(arena, &.{ home, ".local", "state", "jig", "auth.json" });
 }
 
 pub const LoadError = error{ OutOfMemory, BadFile, Unreadable };
@@ -70,7 +70,7 @@ pub fn load(io: Io, arena: Allocator, path: []const u8) LoadError!Store {
 /// Replaces the file at `path` with `store`, readable by its owner alone.
 /// A crash leaves the old file.
 pub fn save(io: Io, arena: Allocator, path: []const u8, store: Store) !void {
-    const dir_path = std.fs.path.dirname(path) orelse ".";
+    const dir_path = Io.Dir.path.dirname(path) orelse ".";
     _ = try Io.Dir.cwd().createDirPathStatus(io, dir_path, private_dir);
     var text: Io.Writer.Allocating = .init(arena);
     try std.json.Stringify.value(store, .{ .whitespace = .indent_2, .emit_null_optional_fields = false }, &text.writer);
@@ -138,7 +138,7 @@ fn absent(arena: Allocator, provider: []const u8, comptime format: []const u8, a
 }
 
 fn problem(arena: Allocator, provider: []const u8, comptime format: []const u8, args: anytype) Allocator.Error!config.Credential {
-    return .{ .provider = provider, .problem = try std.fmt.allocPrint(arena, format, args) };
+    return .{ .provider = provider, .problem = try arena.print(format, args) };
 }
 
 fn run(io: Io, arena: Allocator, options: Options, provider: []const u8, line: []const u8) Allocator.Error!config.Credential {
@@ -338,7 +338,7 @@ test "credential file is private, round-trips entries and defaults to empty" {
     const arena = arena_state.allocator();
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const root = buffer[0..try tmp.dir.realPath(testing.io, &buffer)];
-    const path = try std.fs.path.join(arena, &.{ root, "state", "jig", "auth.json" });
+    const path = try Io.Dir.path.join(arena, &.{ root, "state", "jig", "auth.json" });
 
     try testing.expectEqual(0, (try load(testing.io, arena, path)).map.count());
     var store: Store = .{};
@@ -354,7 +354,7 @@ test "credential file is private, round-trips entries and defaults to empty" {
     if (@hasDecl(Permissions, "toMode")) {
         const file_stat = try Io.Dir.cwd().statFile(testing.io, path, .{});
         try testing.expectEqual(0o600, file_stat.permissions.toMode() & 0o777);
-        const dir_stat = try Io.Dir.cwd().statFile(testing.io, std.fs.path.dirname(path).?, .{});
+        const dir_stat = try Io.Dir.cwd().statFile(testing.io, Io.Dir.path.dirname(path).?, .{});
         try testing.expectEqual(0o700, dir_stat.permissions.toMode() & 0o777);
     }
 
@@ -373,7 +373,7 @@ const Cli = struct {
         self.arena_state = .init(testing.allocator);
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
         const root = buffer[0..try self.tmp.dir.realPath(testing.io, &buffer)];
-        self.path = try std.fs.path.join(self.arena_state.allocator(), &.{ root, "jig", "auth.json" });
+        self.path = try Io.Dir.path.join(self.arena_state.allocator(), &.{ root, "jig", "auth.json" });
         self.out = .init(testing.allocator);
     }
 
@@ -381,6 +381,7 @@ const Cli = struct {
         self.out.deinit();
         self.arena_state.deinit();
         self.tmp.cleanup();
+        self.* = undefined;
     }
 
     fn run(self: *Cli, args: []const []const u8, typed: []const u8) !u8 {
@@ -401,7 +402,7 @@ test "jig auth login stores entered key while preserving other entries" {
 
     try testing.expectEqual(0, try cli.run(&.{ "login", "workers-ai" }, "secret-one\n"));
     try testing.expectEqual(0, try cli.run(&.{ "login", "local" }, "  secret-two \r\n"));
-    try testing.expect(std.mem.indexOf(u8, cli.out.written(), "local") != null);
+    try testing.expect(std.mem.find(u8, cli.out.written(), "local") != null);
     // A second login replaces the key.
     try testing.expectEqual(0, try cli.run(&.{ "login", "workers-ai" }, "secret-three"));
 
@@ -411,7 +412,7 @@ test "jig auth login stores entered key while preserving other entries" {
     try testing.expectEqualStrings("secret-three", store.map.get("workers-ai").?.key.?);
     try testing.expectEqualStrings("secret-two", store.map.get("local").?.key.?);
     // The key is not shown.
-    try testing.expect(std.mem.indexOf(u8, cli.out.written(), "secret") == null);
+    try testing.expect(std.mem.find(u8, cli.out.written(), "secret") == null);
 }
 
 test "jig auth logout removes entry and prints usage on bad args" {
@@ -423,12 +424,12 @@ test "jig auth logout removes entry and prints usage on bad args" {
     try testing.expectEqual(0, try cli.run(&.{ "logout", "local" }, ""));
     try testing.expectEqual(0, (try cli.stored()).map.count());
     try testing.expectEqual(1, try cli.run(&.{ "logout", "local" }, ""));
-    try testing.expect(std.mem.indexOf(u8, cli.out.written(), "no credential") != null);
+    try testing.expect(std.mem.find(u8, cli.out.written(), "no credential") != null);
 
     try testing.expectEqual(1, try cli.run(&.{ "login", "local" }, "\n"));
     try testing.expectEqual(0, (try cli.stored()).map.count());
     for ([_][]const []const u8{ &.{}, &.{"login"}, &.{ "login", "a", "b" }, &.{ "dance", "a" } }) |args| {
         try testing.expectEqual(2, try cli.run(args, ""));
-        try testing.expect(std.mem.indexOf(u8, cli.out.written(), "jig auth login <provider>") != null);
+        try testing.expect(std.mem.find(u8, cli.out.written(), "jig auth login <provider>") != null);
     }
 }

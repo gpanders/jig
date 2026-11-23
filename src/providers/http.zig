@@ -2,7 +2,6 @@
 
 const std = @import("std");
 const models = @import("../models.zig");
-const config = @import("../config.zig");
 const provider = @import("../provider.zig");
 const Abort = @import("../abort.zig").Abort;
 const chat_completions = @import("chat_completions.zig");
@@ -46,6 +45,7 @@ pub const Http = struct {
 
     pub fn deinit(self: *Http) void {
         self.client.deinit();
+        self.* = undefined;
     }
 
     pub fn asProvider(self: *Http) provider.Provider {
@@ -119,7 +119,7 @@ pub const Http = struct {
         if (self.options.token) |token| if (token.len > 0) {
             const placement = self.options.credential_header orelse api.credential_header;
             if (!self.given(placement.name)) {
-                credential = if (placement.scheme) |scheme| try std.fmt.allocPrint(self.gpa, "{s} {s}", .{ scheme, token }) else try self.gpa.dupe(u8, token);
+                credential = if (placement.scheme) |scheme| try self.gpa.print("{s} {s}", .{ scheme, token }) else try self.gpa.dupe(u8, token);
                 try headers.append(self.gpa, .{ .name = placement.name, .value = credential.? });
             }
         };
@@ -486,6 +486,7 @@ pub const Recorder = struct {
         for (self.calls.items) |call| call.deinit(self.gpa);
         self.calls.deinit(self.gpa);
         if (self.state) |state| state.deinit(self.gpa);
+        self.* = undefined;
     }
 
     pub fn sink(self: *Recorder) provider.StreamSink {
@@ -552,6 +553,7 @@ const TestServer = struct {
         self.task.cancel(testing.io) catch {};
         self.server.deinit(testing.io);
         self.request.deinit(testing.allocator);
+        self.* = undefined;
     }
 
     /// Waits for the response to be sent and returns the request.
@@ -561,7 +563,7 @@ const TestServer = struct {
     }
 
     fn url(self: *TestServer) []const u8 {
-        return std.fmt.bufPrint(&self.url_buffer, "http://127.0.0.1:{d}/chat", .{self.server.socket.address.getPort()}) catch unreachable;
+        return std.mem.print(&self.url_buffer, "http://127.0.0.1:{d}/chat", .{self.server.socket.address.getPort()}) catch unreachable;
     }
 
     fn respond(self: *TestServer) anyerror!void {
@@ -659,7 +661,7 @@ test "a streamed reply reaches the sink and the request carries the token and th
 
     const request = try server.received();
     try testing.expect(std.mem.startsWith(u8, request, "POST /chat HTTP/1.1\r\n"));
-    try testing.expect(std.mem.indexOf(u8, request, "\r\nauthorization: Bearer secret\r\n") != null);
+    try testing.expect(std.mem.find(u8, request, "\r\nauthorization: Bearer secret\r\n") != null);
     try testing.expect(std.mem.endsWith(u8, request, "\"reasoning_effort\":\"none\",\"max_completion_tokens\":4096,\"messages\":[{\"role\":\"system\",\"content\":\"\"},{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[]}"));
 }
 
@@ -715,7 +717,7 @@ test "a request without a token carries no authorization header" {
 
     _ = try askWithin(&recorder, .{ .url = server.url(), .token = null }, &abort, &diagnostics);
     try testing.expectEqualStrings("hi", recorder.text.items);
-    try testing.expectEqual(null, std.mem.indexOf(u8, try server.received(), "uthorization"));
+    try testing.expectEqual(null, std.mem.find(u8, try server.received(), "uthorization"));
 }
 
 test "a model of the Anthropic shape is asked with its API version and the token in x-api-key" {
@@ -742,10 +744,10 @@ test "a model of the Anthropic shape is asked with its API version and the token
     const messages = [_]provider.Message{.{ .user = "hi" }};
     try testing.expectEqual(provider.Finish.stop, try client.asProvider().stream(.{ .system = "", .messages = &messages, .tools = &.{}, .model = &model }, recorder.sink(), &abort, &diagnostics));
     const request = try server.received();
-    try testing.expect(std.mem.indexOf(u8, request, "\r\nx-api-key: secret\r\n") != null);
-    try testing.expect(std.mem.indexOf(u8, request, "\r\nanthropic-version: ") != null);
-    try testing.expectEqual(null, std.mem.indexOf(u8, request, "uthorization"));
-    try testing.expect(std.mem.indexOf(u8, request, "\"max_tokens\":4096") != null);
+    try testing.expect(std.mem.find(u8, request, "\r\nx-api-key: secret\r\n") != null);
+    try testing.expect(std.mem.find(u8, request, "\r\nanthropic-version: ") != null);
+    try testing.expectEqual(null, std.mem.find(u8, request, "uthorization"));
+    try testing.expect(std.mem.find(u8, request, "\"max_tokens\":4096") != null);
 }
 
 test "a provider header replaces the header of the shape with the same name" {
@@ -775,10 +777,10 @@ test "a provider header replaces the header of the shape with the same name" {
     const messages = [_]provider.Message{.{ .user = "hi" }};
     _ = try client.asProvider().stream(.{ .system = "", .messages = &messages, .tools = &.{}, .model = &model }, recorder.sink(), &abort, &diagnostics);
     const request = try server.received();
-    try testing.expect(std.mem.indexOf(u8, request, "\r\nAnthropic-Version: 2099-01-01\r\n") != null);
-    try testing.expect(std.mem.indexOf(u8, request, "\r\nX-API-Key: other\r\n") != null);
-    try testing.expectEqual(null, std.mem.indexOf(u8, request, ": 2026-"));
-    try testing.expectEqual(null, std.mem.indexOf(u8, request, "secret"));
+    try testing.expect(std.mem.find(u8, request, "\r\nAnthropic-Version: 2099-01-01\r\n") != null);
+    try testing.expect(std.mem.find(u8, request, "\r\nX-API-Key: other\r\n") != null);
+    try testing.expectEqual(null, std.mem.find(u8, request, ": 2026-"));
+    try testing.expectEqual(null, std.mem.find(u8, request, "secret"));
 }
 
 test "credential header uses provider override, shape default or winning extra header" {
@@ -816,7 +818,7 @@ test "credential header uses provider override, shape default or winning extra h
         const messages = [_]provider.Message{.{ .user = "hi" }};
         try testing.expectEqual(provider.Finish.stop, try client.asProvider().stream(.{ .system = "", .messages = &messages, .tools = &.{}, .model = &model }, recorder.sink(), &abort, &diagnostics));
         const request = try server.received();
-        try testing.expect(std.mem.indexOf(u8, request, case.sent) != null);
+        try testing.expect(std.mem.find(u8, request, case.sent) != null);
         for (case.unsent) |text| try testing.expectEqual(null, std.ascii.findIgnoreCase(request, text));
         try testing.expectEqual(1, std.mem.count(u8, request, case.sent));
     }
@@ -879,9 +881,9 @@ test "the request carries the extra headers" {
     _ = try askWithin(&recorder, options, &abort, &diagnostics);
 
     const request = try server.received();
-    try testing.expect(std.mem.indexOf(u8, request, "\r\nx-one: 1\r\n") != null);
-    try testing.expect(std.mem.indexOf(u8, request, "\r\nx-two: 2\r\n") != null);
-    try testing.expect(std.mem.indexOf(u8, request, "\r\naccept: text/event-stream\r\n") != null);
+    try testing.expect(std.mem.find(u8, request, "\r\nx-one: 1\r\n") != null);
+    try testing.expect(std.mem.find(u8, request, "\r\nx-two: 2\r\n") != null);
+    try testing.expect(std.mem.find(u8, request, "\r\naccept: text/event-stream\r\n") != null);
 }
 
 test "an error status gives the message from the error body" {
@@ -1050,7 +1052,7 @@ test "a stream that keeps sending runs longer than the idle timeout" {
     var server = try listen();
     defer server.deinit(testing.io);
     var url_buffer: [64]u8 = undefined;
-    const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
+    const url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
     var task = try testing.io.concurrent(servePaced, .{ &server, 6, std.Io.Duration.fromMilliseconds(100) });
     defer task.cancel(testing.io) catch {};
     var recorder: Recorder = .{ .gpa = testing.allocator };
@@ -1093,7 +1095,7 @@ test "a generation request reuses the connection without resending after a lost 
     var task = try testing.io.concurrent(dropSecondReply, .{ &server, response, &requests });
     defer task.cancel(testing.io) catch {};
     var url_buffer: [64]u8 = undefined;
-    const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
+    const url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
 
     var chat = try Http.init(testing.allocator, testing.io, .{ .url = url, .token = "secret", .idle_timeout = .fromSeconds(2) });
     defer chat.deinit();
@@ -1131,7 +1133,7 @@ test "an invalid response head fails without a retry" {
     var server = try listen();
     defer server.deinit(testing.io);
     var url_buffer: [64]u8 = undefined;
-    const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
+    const url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
     var requests: usize = 0;
     var task = try testing.io.concurrent(serveResponses, .{ &server, &.{"nonsense\r\n\r\n"}, &requests });
     defer task.cancel(testing.io) catch {};
@@ -1176,7 +1178,7 @@ test "a generation request retries once after a rate limit with a short Retry-Af
         var task = try testing.io.concurrent(serveResponses, .{ &server, &.{ case.first, case.second }, &requests });
         defer task.cancel(testing.io) catch {};
         var url_buffer: [64]u8 = undefined;
-        const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
+        const url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
         var abort: Abort = .{};
@@ -1280,7 +1282,7 @@ test "a thread that the server cannot continue is created again, with the beta h
     var task = try testing.io.concurrent(serveKept, .{ &server, &.{ created, gone, success, created }, &requests });
     defer task.cancel(testing.io) catch {};
     var url_buffer: [64]u8 = undefined;
-    const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/messages", .{server.socket.address.getPort()});
+    const url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}/messages", .{server.socket.address.getPort()});
     var client = try Http.init(testing.allocator, testing.io, .{ .url = url, .token = "secret" });
     defer client.deinit();
     var model = test_model;
@@ -1310,13 +1312,13 @@ test "a thread that the server cannot continue is created again, with the beta h
 
     task.cancel(testing.io) catch |err| if (err != error.Canceled) return err;
     try testing.expectEqual(4, requests.items.len);
-    for (requests.items[0..3]) |request| try testing.expect(std.mem.indexOf(u8, request, "\r\nanthropic-beta: message-threads-2026-08-12\r\n") != null);
-    try testing.expectEqual(null, std.mem.indexOf(u8, requests.items[3], "anthropic-beta"));
-    try testing.expect(std.mem.indexOf(u8, requests.items[1], "\"thread\":{\"type\":\"continue\",\"previous_message_id\":\"msg_1\"}") != null);
-    try testing.expectEqual(null, std.mem.indexOf(u8, requests.items[1], "hello"));
-    try testing.expect(std.mem.indexOf(u8, requests.items[2], "\"thread\":{\"type\":\"create\"}") != null);
-    try testing.expect(std.mem.indexOf(u8, requests.items[2], "hello") != null);
-    try testing.expectEqual(null, std.mem.indexOf(u8, requests.items[3], "\"thread\""));
+    for (requests.items[0..3]) |request| try testing.expect(std.mem.find(u8, request, "\r\nanthropic-beta: message-threads-2026-08-12\r\n") != null);
+    try testing.expectEqual(null, std.mem.find(u8, requests.items[3], "anthropic-beta"));
+    try testing.expect(std.mem.find(u8, requests.items[1], "\"thread\":{\"type\":\"continue\",\"previous_message_id\":\"msg_1\"}") != null);
+    try testing.expectEqual(null, std.mem.find(u8, requests.items[1], "hello"));
+    try testing.expect(std.mem.find(u8, requests.items[2], "\"thread\":{\"type\":\"create\"}") != null);
+    try testing.expect(std.mem.find(u8, requests.items[2], "hello") != null);
+    try testing.expectEqual(null, std.mem.find(u8, requests.items[3], "\"thread\""));
 }
 
 test "rejected continuation retries full history once with a single rate-limit wait" {
@@ -1353,7 +1355,7 @@ test "rejected continuation retries full history once with a single rate-limit w
         var task = try testing.io.concurrent(serveKept, .{ &server, &.{ stored, case.second, case.third, case.fourth }, &requests });
         defer task.cancel(testing.io) catch {};
         var url_buffer: [64]u8 = undefined;
-        const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/responses", .{server.socket.address.getPort()});
+        const url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}/responses", .{server.socket.address.getPort()});
         var client = try Http.init(testing.allocator, testing.io, .{ .url = url, .token = "secret" });
         defer client.deinit();
         var model = test_model;
@@ -1367,7 +1369,7 @@ test "rejected continuation retries full history once with a single rate-limit w
         const prompt = [_]provider.Message{.{ .user = "hello" }};
         try testing.expectEqual(provider.Finish.stop, try client.asProvider().stream(.{ .system = "", .messages = &prompt, .tools = &.{}, .model = &model }, first.sink(), &abort, &diagnostics));
         var state = first.state.?;
-        try testing.expectEqual(null, std.mem.indexOf(u8, state.json, "secret"));
+        try testing.expectEqual(null, std.mem.find(u8, state.json, "secret"));
         state.model = "fake/model";
 
         var second: Recorder = .{ .gpa = testing.allocator };
@@ -1383,22 +1385,22 @@ test "rejected continuation retries full history once with a single rate-limit w
         }
         task.cancel(testing.io) catch |err| if (err != error.Canceled) return err;
         try testing.expectEqual(case.requests, requests.items.len);
-        try testing.expectEqual(null, std.mem.indexOf(u8, requests.items[1], "\"content\":\"hello\""));
+        try testing.expectEqual(null, std.mem.find(u8, requests.items[1], "\"content\":\"hello\""));
         for (requests.items[1..], 1..) |request, at| {
             const full = if (case.full) |first_full| at >= first_full else false;
-            try testing.expectEqual(!full, std.mem.indexOf(u8, request, "\"previous_response_id\":\"resp_1\",") != null);
+            try testing.expectEqual(!full, std.mem.find(u8, request, "\"previous_response_id\":\"resp_1\",") != null);
         }
         if (case.full) |at| {
-            try testing.expect(std.mem.indexOf(u8, requests.items[at], "\"input\":[{\"role\":\"user\",\"content\":\"hello\"},{\"role\":\"assistant\",\"content\":\"hi\"},{\"role\":\"user\",\"content\":\"next\"}]") != null);
+            try testing.expect(std.mem.find(u8, requests.items[at], "\"input\":[{\"role\":\"user\",\"content\":\"hello\"},{\"role\":\"assistant\",\"content\":\"hi\"},{\"role\":\"user\",\"content\":\"next\"}]") != null);
         }
-        try testing.expectEqual(null, std.mem.indexOf(u8, diagnostics.message(), "secret"));
+        try testing.expectEqual(null, std.mem.find(u8, diagnostics.message(), "secret"));
     }
 }
 
 test "a refused connection is an HTTP error with a detail" {
     var closed = try listen();
     var url_buffer: [64]u8 = undefined;
-    const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/chat", .{closed.socket.address.getPort()});
+    const url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}/chat", .{closed.socket.address.getPort()});
     closed.deinit(testing.io);
 
     var recorder: Recorder = .{ .gpa = testing.allocator };

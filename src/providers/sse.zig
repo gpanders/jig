@@ -23,6 +23,7 @@ pub const Events = struct {
     pub fn deinit(self: *Events, gpa: Allocator) void {
         self.line.deinit(gpa);
         self.data.deinit(gpa);
+        self.* = undefined;
     }
 
     /// The next line, without its end. Null at the end of the stream; a line
@@ -42,7 +43,7 @@ pub const Events = struct {
                     continue;
                 }
             }
-            const end = std.mem.indexOfAny(u8, buffered, "\r\n");
+            const end = std.mem.findAny(u8, buffered, "\r\n");
             const part = buffered[0 .. end orelse buffered.len];
             if (self.line.items.len + self.data.items.len + part.len > max_event_bytes) return error.EventTooLong;
             try self.line.appendSlice(gpa, part);
@@ -68,7 +69,7 @@ pub const Events = struct {
         }
         if (!self.has_data) self.data.clearRetainingCapacity();
         if (line[0] == ':') return null;
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse line.len;
+        const colon = std.mem.findScalar(u8, line, ':') orelse line.len;
         if (!std.mem.eql(u8, line[0..colon], "data")) return null;
         var value = line[@min(colon + 1, line.len)..];
         if (value.len > 0 and value[0] == ' ') value = value[1..];
@@ -92,9 +93,9 @@ pub const Events = struct {
 const testing = std.testing;
 
 /// The data of each event in `calls`, read with a buffer of `size` bytes, joined by "|".
-fn collect(calls: []const std.testing.Reader.Call, size: usize) ![]u8 {
+fn collect(calls: []const testing.Reader.Call, size: usize) ![]u8 {
     var buffer: [64]u8 = undefined;
-    var reader: std.testing.Reader = .init(buffer[0..size], calls);
+    var reader: testing.Reader = .init(buffer[0..size], calls);
     var events: Events = .{};
     defer events.deinit(testing.allocator);
     var out: std.ArrayList(u8) = .empty;
@@ -152,7 +153,7 @@ test "an event longer than the limit fails, also when its lines are short" {
     const long = try testing.allocator.alloc(u8, max_event_bytes + 1);
     defer testing.allocator.free(long);
     @memset(long, 'x');
-    var reader: std.testing.Reader = .init(&buffer, &.{ .{ .buffer = "data: " }, .{ .buffer = long } });
+    var reader: testing.Reader = .init(&buffer, &.{ .{ .buffer = "data: " }, .{ .buffer = long } });
     var events: Events = .{};
     defer events.deinit(testing.allocator);
     try testing.expectError(error.EventTooLong, events.next(testing.allocator, &reader.interface));

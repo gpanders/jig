@@ -5,7 +5,7 @@ const std = @import("std");
 const provider = @import("../provider.zig");
 const trace = @import("../trace.zig");
 const tools = @import("../tools.zig");
-const sessions = @import("../session.zig");
+const sessions = @import("../sessions.zig");
 
 const ToolCall = provider.ToolCall;
 const Run = @import("Run.zig");
@@ -34,6 +34,7 @@ pub fn deinit(self: *Stream) void {
     self.calls.deinit(gpa);
     if (self.state) |state| state.deinit(gpa);
     self.arena.deinit();
+    self.* = undefined;
 }
 
 pub fn sink(self: *Stream) provider.StreamSink {

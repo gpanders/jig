@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const vaxis = @import("vaxis");
 
 const agent = @import("agent/agent.zig");
 const actions = @import("ui/actions.zig");
@@ -7,6 +8,7 @@ const widgets = @import("ui/widgets.zig");
 const overlays = @import("ui/overlay.zig");
 const Child = @import("child.zig").Child;
 const auth = @import("auth.zig");
+const compaction = @import("compaction.zig");
 const config = @import("config.zig");
 const catalog = @import("catalog.zig");
 const extension = @import("extension.zig");
@@ -16,7 +18,7 @@ const Registry = @import("registry.zig").Registry;
 const mcp = @import("mcp.zig");
 const providers = @import("providers.zig");
 const remote = @import("remote.zig");
-const sessions = @import("session.zig");
+const sessions = @import("sessions.zig");
 const sandbox = @import("sandbox.zig");
 const context = @import("context.zig");
 const skills = @import("skills.zig");
@@ -28,7 +30,6 @@ const shims = @import("shims.zig");
 const denials = @import("denials.zig");
 const trace = @import("trace.zig");
 const tui = @import("tui/tui.zig");
-const vaxis = @import("vaxis");
 
 /// Restores the terminal before the default panic output when the program panics.
 pub const panic = std.debug.FullPanic(panicHandler);
@@ -109,11 +110,11 @@ fn credentialsFor(io: std.Io, arena: std.mem.Allocator, env: *const std.process.
         break :store auth.load(io, arena, path) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.BadFile => {
-                notice = try std.fmt.allocPrint(arena, "the credential file {s} is not valid; it is not used", .{path});
+                notice = try arena.print("the credential file {s} is not valid; it is not used", .{path});
                 break :store .{};
             },
             error.Unreadable => {
-                notice = try std.fmt.allocPrint(arena, "cannot read the credential file {s}", .{path});
+                notice = try arena.print("cannot read the credential file {s}", .{path});
                 break :store .{};
             },
         };
@@ -319,7 +320,7 @@ fn explainStart(arena: std.mem.Allocator, loaded: *const config.Config, entries:
             for (entries, 0..) |entry, index| {
                 try known.print(arena, "{s}{s}/{s}", .{ if (index == 0) "" else ", ", entry.provider, entry.name });
             }
-            return std.fmt.allocPrint(arena, "unknown model {s}; known models: {s}", .{ name, known.items });
+            return arena.print("unknown model {s}; known models: {s}", .{ name, known.items });
         },
         error.AmbiguousModel => {
             var known: std.ArrayList(u8) = .empty;
@@ -327,11 +328,11 @@ fn explainStart(arena: std.mem.Allocator, loaded: *const config.Config, entries:
                 if (!std.mem.eql(u8, entry.name, name)) continue;
                 try known.print(arena, "{s}{s}/{s}", .{ if (known.items.len == 0) "" else ", ", entry.provider, entry.name });
             }
-            return std.fmt.allocPrint(arena, "the model {s} is in more than one provider; name one of {s}", .{ name, known.items });
+            return arena.print("the model {s} is in more than one provider; name one of {s}", .{ name, known.items });
         },
         error.ProviderUnavailable => {
             const provider = entries[models.indexOf(entries, name).?].provider;
-            return std.fmt.allocPrint(arena, "the model {s} cannot be used: the provider {s} is not available: {s}", .{
+            return arena.print("the model {s} cannot be used: the provider {s} is not available: {s}", .{
                 name, provider, loaded.whyNot(provider) orelse "the config does not have it",
             });
         },
@@ -384,7 +385,7 @@ pub fn coreArgs(arena: std.mem.Allocator, exe: []const u8, args: []const []const
 /// `fd`. The core tells the UI its session and selection, so they are left
 /// out.
 pub fn uiArgs(arena: std.mem.Allocator, exe: []const u8, fd: std.Io.File.Handle, args: []const []const u8) ![]const []const u8 {
-    const start = .{ exe, "attach", try std.fmt.allocPrint(arena, "fd://{d}", .{fd}) };
+    const start = .{ exe, "attach", try arena.print("fd://{d}", .{fd}) };
     return (try kept(arena, &start, args, true, true)).items;
 }
 
@@ -464,7 +465,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.len > 1 and std.mem.eql(u8, args[1], "docs")) {
         std.process.exit(try docsCommand(io, arena, args[2..]));
     }
-    if (std.mem.eql(u8, std.fs.path.basename(args[0]), sandbox.launcher_name)) {
+    if (std.mem.eql(u8, std.Io.Dir.path.basename(args[0]), sandbox.launcher_name)) {
         var detail: []const u8 = "";
         const failure = sandbox.launch(io, arena, args[1..], &detail);
         switch (failure.stage) {
@@ -512,7 +513,7 @@ pub fn main(init: std.process.Init) !void {
         error.OutOfMemory => return error.OutOfMemory,
         error.NoHome => null,
     };
-    const init_path: ?[]const u8 = if (config_dir != null and !flags.no_init) try std.fs.path.join(arena, &.{ config_dir.?, "init.lua" }) else null;
+    const init_path: ?[]const u8 = if (config_dir != null and !flags.no_init) try std.Io.Dir.path.join(arena, &.{ config_dir.?, "init.lua" }) else null;
     const init_source: ?[]const u8 = if (init_path) |path| std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(16 * 1024 * 1024)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.FileNotFound => null,
@@ -631,9 +632,9 @@ pub fn main(init: std.process.Init) !void {
             earlier = journal.open(gpa, io, dir, id, &damage) catch |err| switch (err) {
                 error.WouldBlock => fail("session {s} is already in use", .{id}),
                 error.Invalid, error.UnsupportedVersion => {
-                    const name = try std.fmt.allocPrint(arena, "{s}{s}", .{ id, sessions.extension });
+                    const name = try arena.print("{s}{s}", .{ id, sessions.extension });
                     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-                    const path = if (dir.realPath(io, &path_buffer)) |len| try std.fs.path.join(arena, &.{ path_buffer[0..len], name }) else |_| name;
+                    const path = if (dir.realPath(io, &path_buffer)) |len| try std.Io.Dir.path.join(arena, &.{ path_buffer[0..len], name }) else |_| name;
                     fail("cannot continue session {s}: line {d} of {s} is {s}; jig did not change the file", .{
                         id,
                         damage.line,
@@ -665,7 +666,7 @@ pub fn main(init: std.process.Init) !void {
             if (models.indexOf(loaded.models, selection.model) != null or isFake(selection.model)) {
                 name = try arena.dupe(u8, selection.model);
             } else {
-                try notices.append(arena, .{ .kind = .err, .text = try std.fmt.allocPrint(arena, "the model {s} of the session is not known", .{selection.model}) });
+                try notices.append(arena, .{ .kind = .err, .text = try arena.print("the model {s} of the session is not known", .{selection.model}) });
             }
             gpa.free(selection.model);
         }
@@ -790,8 +791,8 @@ pub fn main(init: std.process.Init) !void {
 /// Where the calls of session `id` in `dir` keep long output.
 fn spillFor(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, id: []const u8) !tools.Context.Spill {
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const sub_path = try std.fs.path.join(arena, &.{ id, "output" });
-    const path = try std.fs.path.join(arena, &.{ buffer[0..try dir.realPath(io, &buffer)], sub_path });
+    const sub_path = try std.Io.Dir.path.join(arena, &.{ id, "output" });
+    const path = try std.Io.Dir.path.join(arena, &.{ buffer[0..try dir.realPath(io, &buffer)], sub_path });
     return .{ .dir = dir, .sub_path = sub_path, .path = path };
 }
 
@@ -803,7 +804,7 @@ fn subagentPrompts(arena: std.mem.Allocator, definitions: []const subagents.Defi
         definition.base = if (definition.prompt.len > 0)
             definition.prompt
         else
-            try std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ system_prompt.base, subagents.general_prompt });
+            try arena.print("{s}\n\n{s}", .{ system_prompt.base, subagents.general_prompt });
     }
     return made;
 }
@@ -837,7 +838,7 @@ fn sandboxFor(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, inpu
     var commands: []const sandbox.Command = &.{};
     for (inputs.specs) |spec| commands = try std.mem.concat(arena, sandbox.Command, &.{ commands, spec.commands });
     // Protect other cores that share the same runtime parent.
-    if (inputs.runtime) |staged| places.sealed = try arena.dupe([]const u8, &.{std.fs.path.dirname(staged.root).?});
+    if (inputs.runtime) |staged| places.sealed = try arena.dupe([]const u8, &.{std.Io.Dir.path.dirname(staged.root).?});
     var policy = try sandbox.build(io, arena, inputs.specs, places, &problems);
     for (problems.items) |text| try notices.append(arena, .{ .kind = .err, .text = text });
     if (!sandbox.supported) {
@@ -854,7 +855,7 @@ fn sandboxFor(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, inpu
                 const path = try shims.find(io, arena, inputs.environ.get("PATH") orelse "", command.name, null) orelse continue;
                 const real = sandbox.resolve(io, arena, inputs.cwd, path) catch path;
                 if (policy.allows(.write, path) or policy.allows(.write, real)) {
-                    try notices.append(arena, .{ .kind = .err, .text = try std.fmt.allocPrint(arena, "the sandbox can write {s}, so {s} gets no rules of its own", .{ real, command.name }) });
+                    try notices.append(arena, .{ .kind = .err, .text = try arena.print("the sandbox can write {s}, so {s} gets no rules of its own", .{ real, command.name }) });
                     continue;
                 }
             }
@@ -869,7 +870,7 @@ fn sandboxFor(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, inpu
             .commands = commands,
             .places = places,
             .root = dir,
-            .bin = try std.fs.path.join(arena, &.{ dir, "bin" }),
+            .bin = try std.Io.Dir.path.join(arena, &.{ dir, "bin" }),
             .env = inputs.environ,
             .base_policy = base_policy,
             .judge = inputs.judge,
@@ -879,12 +880,12 @@ fn sandboxFor(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, inpu
             policy.shims = set.bin;
             policy.hidden_sockets = try arena.dupe([]const u8, &.{dir});
         } else |err| {
-            try notices.append(arena, .{ .kind = .err, .text = try std.fmt.allocPrint(arena, "the commands of the sandbox get no rules of their own: cannot make their shims in {s}: {t}", .{ dir, err }) });
+            try notices.append(arena, .{ .kind = .err, .text = try arena.print("the commands of the sandbox get no rules of their own: cannot make their shims in {s}: {t}", .{ dir, err }) });
         }
     }
     const profile = try policy.profile(arena);
     const watch = denials.Watch.start(gpa, io) catch |err| watch: {
-        try notices.append(arena, .{ .kind = .err, .text = try std.fmt.allocPrint(arena, "the results of commands do not say what the sandbox denied: cannot read the system log: {t}", .{err}) });
+        try notices.append(arena, .{ .kind = .err, .text = try arena.print("the results of commands do not say what the sandbox denied: cannot read the system log: {t}", .{err}) });
         break :watch null;
     };
     return .{
@@ -903,7 +904,7 @@ fn commandEnviron(arena: std.mem.Allocator, env: *const std.process.Environ.Map,
     const dir = bin orelse return sandbox.environ(arena, env, policy);
     var copy = try env.clone(arena);
     const path = env.get("PATH") orelse "";
-    try copy.put("PATH", if (path.len == 0) dir else try std.fmt.allocPrint(arena, "{s}:{s}", .{ dir, path }));
+    try copy.put("PATH", if (path.len == 0) dir else try arena.print("{s}:{s}", .{ dir, path }));
     return sandbox.environ(arena, &copy, policy);
 }
 
@@ -990,8 +991,8 @@ const Catalogs = struct {
         var states: std.ArrayList(State) = .empty;
         for (self.given, self.merged, 0..) |entry, *merged, index| {
             const source = entry.catalog orelse continue;
-            if (std.mem.indexOfAny(u8, entry.name, "/\\") != null or std.mem.indexOf(u8, entry.name, "..") != null) {
-                try notices.append(arena, .{ .kind = .err, .text = try std.fmt.allocPrint(arena, "the catalog of {s} is not used: the name of its provider cannot name a file", .{entry.name}) });
+            if (std.mem.findAny(u8, entry.name, "/\\") != null or std.mem.find(u8, entry.name, "..") != null) {
+                try notices.append(arena, .{ .kind = .err, .text = try arena.print("the catalog of {s} is not used: the name of its provider cannot name a file", .{entry.name}) });
                 continue;
             }
             var state: State = .{ .index = index, .path = catalog.cachePath(arena, env, entry.name) catch |err| switch (err) {
@@ -1008,7 +1009,7 @@ const Catalogs = struct {
                     merged.models = try catalog.merge(arena, entry.models, parsed.list);
                 } else |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    error.Invalid => try notices.append(arena, .{ .kind = .err, .text = try std.fmt.allocPrint(arena, "the copy of the catalog of {s} cannot be read: {s}", .{ entry.name, reason }) }),
+                    error.Invalid => try notices.append(arena, .{ .kind = .err, .text = try arena.print("the copy of the catalog of {s} cannot be read: {s}", .{ entry.name, reason }) }),
                 }
             };
             try states.append(arena, state);
@@ -1018,6 +1019,7 @@ const Catalogs = struct {
 
     fn deinit(self: *Catalogs) void {
         self.kept.deinit();
+        self.* = undefined;
     }
 
     /// The names of the providers whose catalog has no copy.
@@ -1047,7 +1049,7 @@ const Catalogs = struct {
     }
 
     fn cutText(arena: std.mem.Allocator, name: []const u8) ![]const u8 {
-        return std.fmt.allocPrint(arena, "the catalog of {s} has more than {d} models; jig keeps the first {d}", .{ name, catalog.max_models, catalog.max_models });
+        return arena.print("the catalog of {s} has more than {d} models; jig keeps the first {d}", .{ name, catalog.max_models, catalog.max_models });
     }
 
     /// Fetches each provider catalog (uncached providers first) and pushes
@@ -1069,7 +1071,7 @@ const Catalogs = struct {
         const notify = core.notifier();
         var buffer: [256]u8 = undefined;
         for (self.pending.items) |entry| {
-            notify.send(notify.ctx, .err, std.fmt.bufPrint(&buffer, "the catalog of {s} could not be fetched: {s}; it has no models yet", .{ entry.provider, reason }) catch "a catalog could not be fetched");
+            notify.send(notify.ctx, .err, std.mem.print(&buffer, "the catalog of {s} could not be fetched: {s}; it has no models yet", .{ entry.provider, reason }) catch "a catalog could not be fetched");
         }
         self.give(core, null) catch {};
     }
@@ -1089,7 +1091,7 @@ const Catalogs = struct {
         var reason: []const u8 = "";
         const fetched = catalog.fetch(self.io, client, scratch, request, state.etag, if (first) .{ .ctx = core, .report = report } else null, timeout, &reason) catch |err| switch (err) {
             error.Failed => {
-                notify.send(notify.ctx, .err, try std.fmt.allocPrint(scratch, "the catalog of {s} could not be fetched: {s}; {s}", .{ name, reason, after }));
+                notify.send(notify.ctx, .err, try scratch.print("the catalog of {s} could not be fetched: {s}; {s}", .{ name, reason, after }));
                 return if (first) self.give(core, name) else {};
             },
             else => |e| return e,
@@ -1101,14 +1103,14 @@ const Catalogs = struct {
         const parsed = self.parse(self.kept.allocator(), request.parse, got.body, &reason) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Invalid => {
-                notify.send(notify.ctx, .err, try std.fmt.allocPrint(scratch, "the catalog of {s} cannot be read: {s}; {s}", .{ name, reason, after }));
+                notify.send(notify.ctx, .err, try scratch.print("the catalog of {s} cannot be read: {s}; {s}", .{ name, reason, after }));
                 return if (first) self.give(core, name) else {};
             },
         };
         if (parsed.cut) notify.send(notify.ctx, .err, try cutText(scratch, name));
         state.remote = parsed.list;
         if (state.path) |path| catalog.save(self.io, scratch, path, got) catch |err| {
-            notify.send(notify.ctx, .err, try std.fmt.allocPrint(scratch, "cannot keep a copy of the catalog of {s}: {t}", .{ name, err }));
+            notify.send(notify.ctx, .err, try scratch.print("cannot keep a copy of the catalog of {s}: {t}", .{ name, err }));
         };
         try self.give(core, name);
     }
@@ -1165,7 +1167,7 @@ const Core = struct {
     history: []@import("provider.zig").Message,
     used: models.Used,
     last_request: ?sessions.Request,
-    compaction: @import("compaction.zig").Settings = .{},
+    compaction: compaction.Settings = .{},
     /// The MCP servers, which connect once the core runs.
     servers: ?*mcp.Servers = null,
     /// The directory of the session files. Null when the session is not recorded.
@@ -1275,7 +1277,7 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
 
     // A TUI that started again keeps the log of the TUI before it.
     const own_log = if (flags.log_file == null) logPath(io, gpa, arena, init.environ_map, adopted == null) else null;
-    defer if (own_log) |path| shims.removeRoot(io, std.fs.path.dirname(path).?);
+    defer if (own_log) |path| shims.removeRoot(io, std.Io.Dir.path.dirname(path).?);
     const args = if (own_log) |path| try std.mem.concat(arena, []const u8, &.{ ui_args, &.{ "--log-file", path } }) else ui_args;
 
     var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -1315,7 +1317,7 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
                 const argv = try uiArgs(arena, exe, child.connection.handle, ui_args);
                 ui.close();
                 const err = replaceUi(io, argv, child.connection);
-                const what = try std.fmt.allocPrint(arena, "cannot restart the TUI: {t}", .{err});
+                const what = try arena.print("cannot restart the TUI: {t}", .{err});
                 return .{ .failed = try stopReason(arena, what, "", ui.editor.slice()) };
             },
             .core_ended => {
@@ -1345,7 +1347,7 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
 /// place for one. A `fresh` directory is empty.
 fn logPath(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, env: *const std.process.Environ.Map, fresh: bool) ?[]const u8 {
     const root = shims.rootPath(io, arena, env) catch return null;
-    const parent = std.fs.path.dirname(root).?;
+    const parent = std.Io.Dir.path.dirname(root).?;
     shims.ensurePrivateParent(io, parent) catch return null;
     if (fresh) {
         shims.removeStale(io, gpa, parent);
@@ -1360,7 +1362,7 @@ fn logPath(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, env: *c
         }
         shims.verifyPrivateDir(io, root) catch return null;
     };
-    return std.fs.path.join(arena, &.{ root, "core.log" }) catch null;
+    return std.Io.Dir.path.join(arena, &.{ root, "core.log" }) catch null;
 }
 
 /// The arguments of `jig attach ADDRESS`.
@@ -1404,7 +1406,7 @@ fn replaceUi(io: std.Io, argv: []const []const u8, connection: std.Io.File) anye
 /// Exit reason for jig, carrying the core's final output and any unsent prompt.
 fn stopReason(arena: std.mem.Allocator, what: []const u8, output: []const u8, draft: []const u8) ![]const u8 {
     const shown = std.mem.trim(u8, output, &std.ascii.whitespace);
-    return std.fmt.allocPrint(arena, "{s}{s}{s}{s}{s}", .{
+    return arena.print("{s}{s}{s}{s}{s}", .{
         what,
         if (shown.len == 0) "" else ": ",
         shown,
@@ -1449,7 +1451,7 @@ test {
     _ = @import("mcp.zig");
     _ = @import("remote.zig");
     _ = @import("sandbox.zig");
-    _ = @import("session.zig");
+    _ = @import("sessions.zig");
     _ = @import("providers.zig");
     _ = @import("testing.zig");
     _ = @import("tools.zig");
@@ -1468,7 +1470,7 @@ test {
     _ = @import("tui/tui.zig");
     _ = @import("tui/view/row.zig");
     _ = @import("tui/view/overlay.zig");
-    _ = @import("tui/view/prompt.zig");
+    _ = @import("tui/view/Prompt.zig");
     _ = @import("tui/view/root.zig");
     _ = @import("tui/view/testing.zig");
     _ = @import("tui/view/text.zig");
@@ -1646,6 +1648,7 @@ const Loaded = struct {
     fn deinit(self: *Loaded) void {
         self.env.deinit();
         self.arena_state.deinit();
+        self.* = undefined;
     }
 
     /// Selected model id for `name` (empty if none) and any notice explaining
@@ -1803,7 +1806,7 @@ test "fetched catalog updates running agent and caches copy for next start" {
 /// A refresh of the catalog of the provider `mock` against a local server,
 /// with an agent that waits for `mock/late` when there is no copy.
 const CatalogTest = struct {
-    tmp: std.testing.TmpDir,
+    tmp: testing.TmpDir,
     arena_state: std.heap.ArenaAllocator,
     env: std.process.Environ.Map,
     server: catalog.TestServer,
@@ -1860,6 +1863,7 @@ const CatalogTest = struct {
         self.env.deinit();
         self.arena_state.deinit();
         self.tmp.cleanup();
+        self.* = undefined;
     }
 
     /// The notices of the UI once `count` came.
@@ -1920,7 +1924,7 @@ test "a catalog whose copy is current changes nothing" {
     try t.init("HTTP/1.1 304 Not Modified\r\nconnection: close\r\n\r\n", listed_copy);
     defer t.deinit();
     try testing.expectEqual(0, (try t.noticesAfterRun(0)).len);
-    try testing.expect(std.mem.indexOf(u8, try t.server.received(), "\r\nif-none-match: \"v1\"\r\n") != null);
+    try testing.expect(std.mem.find(u8, try t.server.received(), "\r\nif-none-match: \"v1\"\r\n") != null);
     try testing.expectEqual(0, t.log.count(.models));
     try t.core.choose("mock/m1", null);
 }
@@ -2151,7 +2155,7 @@ test "sandbox seals launcher and checks command rules even without shims" {
         try testing.expect(!limits.policy.allows(.write, runtime.launcher));
         // Where the socket cannot be bound, the attempt shows as a notice.
         const unbound = for (notices.items) |notice| {
-            if (std.mem.indexOf(u8, notice.text, "cannot make their shims") != null) break true;
+            if (std.mem.find(u8, notice.text, "cannot make their shims") != null) break true;
         } else false;
         try testing.expectEqual(case[1], shim_set != null or unbound);
         try testing.expectEqual(shim_set != null, limits.hints != null);

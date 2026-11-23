@@ -176,6 +176,7 @@ pub const Bindings = struct {
             if (entry.action) |action| self.gpa.free(action);
         }
         self.removed.deinit(self.gpa);
+        self.* = undefined;
     }
 
     fn free(self: *Bindings, binding: Binding) void {
@@ -187,7 +188,12 @@ pub const Bindings = struct {
     }
 
     /// Binds `key` to `action`. Copies the strings.
-    pub fn bind(self: *Bindings, key: keys.Key, action: Action, args_json: []const u8) Allocator.Error!void {
+    pub fn bind(
+        self: *Bindings,
+        key: keys.Key,
+        action: Action,
+        args_json: []const u8,
+    ) Allocator.Error!void {
         const owned: Action = switch (action) {
             .name => |name| .{ .name = try self.gpa.dupe(u8, name) },
             .function => action,
@@ -198,7 +204,12 @@ pub const Bindings = struct {
         {
             self.lock.lockUncancelable(self.io);
             defer self.lock.unlock(self.io);
-            try self.list.append(self.gpa, .{ .id = self.next_id, .key = key, .action = owned, .args_json = args });
+            try self.list.append(self.gpa, .{
+                .id = self.next_id,
+                .key = key,
+                .action = owned,
+                .args_json = args,
+            });
             self.next_id += 1;
         }
         self.notify();
@@ -224,7 +235,7 @@ pub const Bindings = struct {
         for (list) |action| {
             for (action.keys) |text| {
                 const key = keys.parse(text) catch continue;
-                const name = try std.fmt.allocPrint(self.gpa, "{s}:{s}", .{ ui, action.name });
+                const name = try self.gpa.print("{s}:{s}", .{ ui, action.name });
                 errdefer self.gpa.free(name);
                 if (self.isRemoved(key, name)) {
                     self.gpa.free(name);
@@ -310,14 +321,21 @@ pub const Bindings = struct {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
         for (self.list.items) |binding| {
-            if (binding.id == id) return try dupe(arena, binding);
+            if (binding.id == id) {
+                const value = try dupe(arena, binding);
+                return value;
+            }
         }
         return null;
     }
 
     /// The key of the newest binding to the action `name`, in `arena`. Null
     /// when no key is bound to it.
-    pub fn keyOf(self: *Bindings, arena: Allocator, name: []const u8) Allocator.Error!?[]const u8 {
+    pub fn keyOf(
+        self: *Bindings,
+        arena: Allocator,
+        name: []const u8,
+    ) Allocator.Error!?[]const u8 {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
         var index = self.list.items.len;
@@ -325,7 +343,9 @@ pub const Bindings = struct {
             index -= 1;
             const binding = self.list.items[index];
             switch (binding.action) {
-                .name => |bound| if (std.mem.eql(u8, bound, name)) return try spell(arena, binding.key),
+                .name => |bound| if (std.mem.eql(u8, bound, name)) {
+                    return try spell(arena, binding.key);
+                },
                 .function => {},
             }
         }
@@ -335,7 +355,9 @@ pub const Bindings = struct {
     fn dupe(arena: Allocator, binding: Binding) Allocator.Error!Binding {
         var copy = binding;
         copy.args_json = try arena.dupe(u8, binding.args_json);
-        if (binding.action == .name) copy.action = .{ .name = try arena.dupe(u8, binding.action.name) };
+        if (binding.action == .name) {
+            copy.action = .{ .name = try arena.dupe(u8, binding.action.name) };
+        }
         return copy;
     }
 };
@@ -407,9 +429,18 @@ test "unbind keeps a UI from binding the key, or the key to one action, when it 
     const bound = try bindings.snapshot(arena);
     var names: std.ArrayList([]const u8) = .empty;
     for (bound) |binding| {
-        try names.append(arena, try std.fmt.allocPrint(arena, "{s} {s}", .{ try spell(arena, binding.key), binding.action.name }));
+        try names.append(
+            arena,
+            try arena.print("{s} {s}", .{
+                try spell(arena, binding.key),
+                binding.action.name,
+            }),
+        );
     }
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ "enter tui:newline", "alt+enter tui:newline" }), names.items[0..2]);
+    try testing.expectEqualDeep(
+        @as([]const []const u8, &.{ "enter tui:newline", "alt+enter tui:newline" }),
+        names.items[0..2],
+    );
     try testing.expectEqualStrings("ctrl+z tui:quit", names.items[names.items.len - 2]);
     try testing.expectEqualStrings("f2 noop", names.items[names.items.len - 1]);
     try testing.expectEqualStrings("f2", (try bindings.keyOf(arena, "noop")).?);

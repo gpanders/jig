@@ -46,14 +46,14 @@ pub fn find(
     try dirs.append(arena, "/");
     var end: usize = 1;
     while (end < real.len) {
-        end = std.mem.indexOfScalarPos(u8, real, end, '/') orelse real.len;
+        end = std.mem.findScalarPos(u8, real, end, '/') orelse real.len;
         try dirs.append(arena, real[0..end]);
         end += 1;
     }
 
     var seen: std.ArrayList([]const u8) = .empty;
     for (dirs.items) |dir| for (names) |name| {
-        const path = try std.fs.path.join(arena, &.{ dir, name });
+        const path = try Io.Dir.path.join(arena, &.{ dir, name });
         const entry = try cache.get(io, arena, path, read) orelse continue;
         const known = for (seen.items) |other| {
             if (std.mem.eql(u8, other, entry.real)) break true;
@@ -78,7 +78,7 @@ fn read(io: Io, arena: Allocator, file: Io.File, stat: Io.File.Stat) Allocator.E
 
 fn utf8(arena: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
     if (std.unicode.utf8ValidateSlice(bytes)) return bytes;
-    return std.fmt.allocPrint(arena, "{f}", .{std.unicode.fmtUtf8(bytes)});
+    return arena.print("{f}", .{std.unicode.fmtUtf8(bytes)});
 }
 
 /// The section of the system prompt that holds `files`, or "" without any.
@@ -115,15 +115,16 @@ const Tree = struct {
         self.cache.deinit();
         self.tmp.cleanup();
         self.arena_state.deinit();
+        self.* = undefined;
     }
 
     fn write(self: *Tree, sub: []const u8, text: []const u8) !void {
-        if (std.fs.path.dirname(sub)) |parent| try self.tmp.dir.createDirPath(testing.io, parent);
+        if (Io.Dir.path.dirname(sub)) |parent| try self.tmp.dir.createDirPath(testing.io, parent);
         try self.tmp.dir.writeFile(testing.io, .{ .sub_path = sub, .data = text });
     }
 
     fn path(self: *Tree, sub: []const u8) ![]const u8 {
-        return std.fs.path.join(self.arena_state.allocator(), &.{ self.root, sub });
+        return Io.Dir.path.join(self.arena_state.allocator(), &.{ self.root, sub });
     }
 
     fn find(self: *Tree, config: []const u8, cwd: []const u8, names: []const []const u8) ![]const File {

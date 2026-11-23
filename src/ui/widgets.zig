@@ -179,7 +179,10 @@ pub const ActivityDisplay = struct {
 /// Default footer: cwd on row 1, followed by usage, cost, context and model.
 /// Omits unknown values and zero usage or cost.
 pub fn defaultFooter(arena: Allocator, status: Status) Allocator.Error![]const Row {
-    const first = try arena.dupe(content.Content, &.{try content.text(arena, try tildePath(arena, status.cwd, status.home))});
+    const first = try arena.dupe(
+        content.Content,
+        &.{try content.text(arena, try tildePath(arena, status.cwd, status.home))},
+    );
 
     var used: std.ArrayList(content.Span) = try .initCapacity(arena, 3);
     var out: std.Io.Writer.Allocating = .init(arena);
@@ -197,7 +200,7 @@ pub fn defaultFooter(arena: Allocator, status: Status) Allocator.Error![]const R
         });
     }
     const model = if (status.level) |level|
-        try std.fmt.allocPrint(arena, "{s} • {t}", .{ status.model, level })
+        try arena.print("{s} • {t}", .{ status.model, level })
     else
         status.model;
     const second = try arena.dupe(content.Content, &.{ used.items, try content.text(arena, model) });
@@ -219,9 +222,9 @@ fn tildePath(arena: Allocator, path: []const u8, home: ?[]const u8) Allocator.Er
 pub fn defaultEditor(arena: Allocator, status: Status) Allocator.Error![2]Row {
     const working: content.Content = if (status.activity) |activity| working: {
         const text = if (activity.progress) |percent|
-            try std.fmt.allocPrint(arena, " {s} ({d}%) ", .{ activity.text, percent })
+            try arena.print(" {s} ({d}%) ", .{ activity.text, percent })
         else
-            try std.fmt.allocPrint(arena, " {s} ", .{activity.text});
+            try arena.print(" {s} ", .{activity.text});
         break :working try content.spans(arena, &.{ .{ .text = " " }, content.default_spinner, .{ .text = text } });
     } else try content.text(arena, "");
     var hints: std.Io.Writer.Allocating = .init(arena);
@@ -318,7 +321,10 @@ test "default footer shows cwd, usage, context fullness, model and level" {
     var acting = sample;
     acting.actions = &.{.{ .name = "interrupt", .label = "interrupt", .key = "esc" }};
     try expectRows(&.{ &.{"/work"}, &.{ "↑12k ↓1.2k R8.3k $0.012 4.3%/1M", "fake/model" } }, acting);
-    try expectRows(&.{ &.{"/work"}, &.{ "", "fake/model • high" } }, .{ .model = "fake/model", .level = .high, .cwd = "/work" });
+    try expectRows(
+        &.{ &.{"/work"}, &.{ "", "fake/model • high" } },
+        .{ .model = "fake/model", .level = .high, .cwd = "/work" },
+    );
     try expectRows(&.{ &.{"/work"}, &.{ "↑12k ↓1.2k R8.3k $0.012 4.3%/1M", "fake/model" } }, sample);
 
     // A cost without the requests of unknown price is at least that much.
@@ -347,7 +353,10 @@ test "the footer of jig shows the home directory as ~" {
         .{ "", "/home/u", "/home/u" },
     };
     for (cases) |case| {
-        try expectRows(&.{ &.{case[2]}, &.{ "", "fake/model" } }, .{ .model = "fake/model", .cwd = case[1], .home = case[0] });
+        try expectRows(
+            &.{ &.{case[2]}, &.{ "", "fake/model" } },
+            .{ .model = "fake/model", .cwd = case[1], .home = case[0] },
+        );
     }
 }
 
@@ -432,5 +441,8 @@ test "the footer of jig warns about a context that is nearly full with the role 
 
 test "the cache hit rate is the part of the prompt tokens that a cache gave" {
     try testing.expectEqual(null, cacheHit(.{ .output = 5 }));
-    try testing.expectEqual(@as(?f64, 0.75), cacheHit(.{ .input = 20, .cache_read = 75, .cache_write = 5, .output = 400 }));
+    try testing.expectEqual(
+        @as(?f64, 0.75),
+        cacheHit(.{ .input = 20, .cache_read = 75, .cache_write = 5, .output = 400 }),
+    );
 }

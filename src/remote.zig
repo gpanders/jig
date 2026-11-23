@@ -150,6 +150,7 @@ pub const UiEnd = struct {
 
     pub fn deinit(self: *UiEnd) void {
         self.waiting.deinit(self.gpa);
+        self.* = undefined;
     }
 
     /// Request sink for the UI. Once `send` returns true, the request is in
@@ -192,11 +193,18 @@ pub const UiEnd = struct {
             if (text.len == 0) {
                 continue;
             }
-            const message = wire.readMessage(self.gpa, text, .{ .ctx = self, .of = methodOf }) catch |err| switch (err) {
+            const message = wire.readMessage(
+                self.gpa,
+                text,
+                .{ .ctx = self, .of = methodOf },
+            ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Invalid => return error.Untrusted,
             };
-            if (message == .response and message.response.outcome == .result and message.response.outcome.result == .restart) {
+            if (message == .response and
+                message.response.outcome == .result and
+                message.response.outcome.result == .restart)
+            {
                 self.lock.lockUncancelable(self.io);
                 defer self.lock.unlock(self.io);
                 self.waiting.clearRetainingCapacity();
@@ -256,6 +264,7 @@ const CoreFixture = struct {
     fn deinit(self: *CoreFixture) void {
         self.out.deinit();
         self.log.deinit();
+        self.* = undefined;
     }
 };
 
@@ -358,7 +367,13 @@ test "the UI's end writes each request as one line and frees it" {
     var end: UiEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out.writer };
     defer end.deinit();
 
-    try testing.expect(end.sink().send(.{ .id = 4, .from = no_reply, .method = .{ .submit = try testing.allocator.dupe(u8, "hi") } }));
+    try testing.expect(
+        end.sink().send(.{
+            .id = 4,
+            .from = no_reply,
+            .method = .{ .submit = try testing.allocator.dupe(u8, "hi") },
+        }),
+    );
 
     try testing.expectEqualStrings("{\"id\":4,\"method\":\"submit\",\"params\":\"hi\"}\n", out.written());
 }
@@ -490,6 +505,7 @@ pub const TestLink = struct {
     ui_in: Io.File.Reader,
     ui_out: Io.File.Writer,
     ui_end: UiEnd,
+    pumping: ?Io.Future(ReadError!void),
     // Small, so that most lines are longer than a buffer.
     buffers: [4][64]u8,
 
@@ -512,11 +528,34 @@ pub const TestLink = struct {
         self.core_in = self.to_core.read.readerStreaming(io, &self.buffers[0]);
         self.core_out = self.to_ui.write.writerStreaming(io, &self.buffers[1]);
         self.core_log = .init(testing.allocator);
-        self.core_end = .{ .gpa = testing.allocator, .io = testing.io, .out = &self.core_out.interface, .log = &self.core_log.writer };
-        self.serving = try io.concurrent(CoreEnd.serve, .{ &self.core_end, &self.core_in.interface, self.agent.sink() });
+        self.core_end = .{
+            .gpa = testing.allocator,
+            .io = testing.io,
+            .out = &self.core_out.interface,
+            .log = &self.core_log.writer,
+        };
+        self.serving = try io.concurrent(CoreEnd.serve, .{
+            &self.core_end,
+            &self.core_in.interface,
+            self.agent.sink(),
+        });
         self.ui_in = self.to_ui.read.readerStreaming(io, &self.buffers[2]);
         self.ui_out = self.to_core.write.writerStreaming(io, &self.buffers[3]);
-        self.ui_end = .{ .gpa = testing.allocator, .io = testing.io, .out = &self.ui_out.interface };
+        self.ui_end = .{
+            .gpa = testing.allocator,
+            .io = testing.io,
+            .out = &self.ui_out.interface,
+        };
+        self.pumping = null;
+    }
+
+    /// Starts the task that reads `ui_in` and gives its messages to `ui`.
+    pub fn pump(self: *TestLink, ui: protocol.Sink(Message, .blocking)) !void {
+        self.pumping = try testing.io.concurrent(UiEnd.pump, .{
+            &self.ui_end,
+            &self.ui_in.interface,
+            ui,
+        });
     }
 
     /// Ends the input of the core and waits until the core's end stops.
@@ -527,15 +566,18 @@ pub const TestLink = struct {
         return serving.await(testing.io);
     }
 
-    /// Call it before the task that reads `ui_in` is awaited.
     pub fn deinit(self: *TestLink) void {
         self.script.release();
         self.hangUp() catch {};
         self.agent.deinit();
         self.to_ui.write.close(testing.io);
+        if (self.pumping) |*pumping| pumping.await(testing.io) catch {};
+        self.ui_end.deinit();
+        self.to_ui.read.close(testing.io);
         self.to_core.read.close(testing.io);
         self.core_log.deinit();
         self.script.deinit();
+        self.* = undefined;
     }
 };
 
@@ -556,20 +598,19 @@ test "restart followed by trailing input answers busy and continues serving" {
     requests.collect();
     try testing.expectEqual(1, requests.events.items.len);
     try testing.expectEqual(2, requests.events.items[0].id);
-    try testing.expectEqualStrings("{\"id\":1,\"error\":{\"code\":\"busy\",\"message\":\"\"}}\n", fixture.out.written());
+    try testing.expectEqualStrings(
+        "{\"id\":1,\"error\":{\"code\":\"busy\",\"message\":\"\"}}\n",
+        fixture.out.written(),
+    );
 }
 
 test "after a restart that the core refuses, the core's end reads on" {
-    const io = testing.io;
     var messages: Messages = .{};
     defer messages.deinit();
     var link: TestLink = undefined;
     try link.init(&.{});
-    defer link.to_ui.read.close(io);
-    defer link.ui_end.deinit();
-    var pumping = try io.concurrent(UiEnd.pump, .{ &link.ui_end, &link.ui_in.interface, messages.sink() });
-    defer pumping.await(io) catch {};
     defer link.deinit();
+    try link.pump(messages.sink());
 
     const core = link.ui_end.sink();
     try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
@@ -580,9 +621,14 @@ test "after a restart that the core refuses, the core's end reads on" {
 
     var responses: std.ArrayList(protocol.core.Response) = .empty;
     defer responses.deinit(testing.allocator);
-    for (messages.events.items) |message| if (message == .response) try responses.append(testing.allocator, message.response);
+    for (messages.events.items) |message| {
+        if (message == .response) try responses.append(testing.allocator, message.response);
+    }
     try testing.expectEqual(.restart_failed, responses.items[1].outcome.err.code);
-    try testing.expectEqual(protocol.core.Response{ .id = 2, .outcome = .{ .result = .interrupt } }, responses.items[2]);
+    try testing.expectEqual(
+        protocol.core.Response{ .id = 2, .outcome = .{ .result = .interrupt } },
+        responses.items[2],
+    );
 }
 
 test "after a restart, the core's end reads nothing more until it reads on" {
@@ -639,11 +685,8 @@ test "accepted stop closes core remote while refused stop keeps it open" {
     defer messages.deinit();
     var link: TestLink = undefined;
     try link.init(&.{});
-    defer link.to_ui.read.close(io);
-    defer link.ui_end.deinit();
-    var pumping = try io.concurrent(UiEnd.pump, .{ &link.ui_end, &link.ui_in.interface, messages.sink() });
-    defer pumping.await(io) catch {};
     defer link.deinit();
+    try link.pump(messages.sink());
 
     const core = link.ui_end.sink();
     try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .stop }));
@@ -661,18 +704,13 @@ test "accepted stop closes core remote while refused stop keeps it open" {
 test "a core behind pipes answers an attach, runs a prompt and stops when its input ends" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const io = testing.io;
 
     var messages: Messages = .{};
     defer messages.deinit();
     var link: TestLink = undefined;
     try link.init(&.{.{ .text = &.{ "po", "ng" } }});
-    defer link.to_ui.read.close(io);
-    // After the pump ends, which reads the methods of the requests.
-    defer link.ui_end.deinit();
-    var pumping = try io.concurrent(UiEnd.pump, .{ &link.ui_end, &link.ui_in.interface, messages.sink() });
-    defer pumping.await(io) catch {};
     defer link.deinit();
+    try link.pump(messages.sink());
 
     const core = link.ui_end.sink();
     try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
@@ -700,12 +738,8 @@ test "a TUI behind pipes shows the prompt and the reply of the core" {
     defer tui.deinit();
     var link: TestLink = undefined;
     try link.init(&.{.{ .text = &.{ "po", "ng" } }});
-    defer link.to_ui.read.close(io);
-    // After the pump ends, which reads the methods of the requests.
-    defer link.ui_end.deinit();
-    var pumping = try io.concurrent(UiEnd.pump, .{ &link.ui_end, &link.ui_in.interface, tui.sink() });
-    defer pumping.await(io) catch {};
     defer link.deinit();
+    try link.pump(tui.sink());
 
     try tui.attach(link.ui_end.sink());
     try tui.awaitBindings();

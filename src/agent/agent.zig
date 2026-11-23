@@ -15,7 +15,7 @@ const actions = @import("../ui/actions.zig");
 const overlays = @import("../ui/overlay.zig");
 const ui_options = @import("../ui/options.zig");
 const keys = @import("../ui/keys.zig");
-const sessions = @import("../session.zig");
+const sessions = @import("../sessions.zig");
 const compaction = @import("../compaction.zig");
 const subagents = @import("../subagents.zig");
 const Notice = protocol.core.Notice;
@@ -277,6 +277,7 @@ pub const Agent = struct {
         fn deinit(self: *WorkQueue, gpa: std.mem.Allocator) void {
             while (self.items.popFront()) |work| work.deinit(gpa);
             self.items.deinit(gpa);
+            self.* = undefined;
         }
     };
 
@@ -604,9 +605,9 @@ pub const Agent = struct {
     }
 
     fn textEvent(self: *Agent, source: []const u8, text: []const u8) !provider.Event {
-        const clean_source = try std.fmt.allocPrint(self.gpa, "{f}", .{std.unicode.fmtUtf8(source)});
+        const clean_source = try self.gpa.print("{f}", .{std.unicode.fmtUtf8(source)});
         errdefer self.gpa.free(clean_source);
-        return .{ .source = clean_source, .text = try std.fmt.allocPrint(self.gpa, "{f}", .{std.unicode.fmtUtf8(text)}) };
+        return .{ .source = clean_source, .text = try self.gpa.print("{f}", .{std.unicode.fmtUtf8(text)}) };
     }
 
     fn jobEnded(ctx: *anyopaque, _: u32, text: []const u8) void {
@@ -940,7 +941,7 @@ pub const Agent = struct {
         var notes: Notes = .{ .arena = arena.allocator() };
         const changed = self.registry.uiAttach(notes.arena, .{ .name = name, .options_json = options }, notes.notify());
         const unknown = ui_options.unknown(notes.arena, options, changed.options_json) catch &.{};
-        for (unknown) |path| notes.add(.err, std.fmt.allocPrint(notes.arena, "the UI {s} has no option {s}", .{ name, path }) catch continue);
+        for (unknown) |path| notes.add(.err, notes.arena.print("the UI {s} has no option {s}", .{ name, path }) catch continue);
         self.noteActions(&notes, name, declared);
         return .{
             .seq = seq,
@@ -962,8 +963,7 @@ pub const Agent = struct {
     ) void {
         for (declared) |action| {
             for (action.keys) |key| {
-                _ = keys.parse(key) catch notes.add(.err, std.fmt.allocPrint(
-                    notes.arena,
+                _ = keys.parse(key) catch notes.add(.err, notes.arena.print(
                     "the UI {s} binds {s} to a key that jig cannot read: {s}",
                     .{ ui, action.name, key },
                 ) catch continue);
@@ -980,8 +980,7 @@ pub const Agent = struct {
             const wanted = name[ui.len + 1 ..];
             for (declared) |action| {
                 if (std.mem.eql(u8, action.name, wanted)) break;
-            } else notes.add(.err, std.fmt.allocPrint(
-                notes.arena,
+            } else notes.add(.err, notes.arena.print(
                 "the UI {s} has no action {s}",
                 .{ ui, wanted },
             ) catch continue);
@@ -1058,7 +1057,7 @@ pub const Agent = struct {
 
     pub fn sendNotice(self: *Agent, kind: Notice.Kind, text: []const u8) void {
         // A provider detail can hold server text that is not UTF-8, or end inside a code point.
-        const copy = std.fmt.allocPrint(self.gpa, "{f}", .{std.unicode.fmtUtf8(text)}) catch return;
+        const copy = self.gpa.print("{f}", .{std.unicode.fmtUtf8(text)}) catch return;
         self.send(.{ .notice = .{ .kind = kind, .text = copy } });
     }
 
@@ -1074,7 +1073,7 @@ pub const Agent = struct {
         const copy = if (std.unicode.utf8ValidateSlice(text))
             self.gpa.dupe(u8, text) catch return self.gpa.free(id)
         else
-            std.fmt.allocPrint(self.gpa, "{f}", .{std.unicode.fmtUtf8(text)}) catch return self.gpa.free(id);
+            self.gpa.print("{f}", .{std.unicode.fmtUtf8(text)}) catch return self.gpa.free(id);
         const event: Event = .{ .message = .{ .tool_output = .{ .call_id = id, .text = copy } } };
         const put = self.events.putUncancelable(self.io, &.{event}, 0) catch 0;
         if (put == 0) event.message.deinit(self.gpa);
@@ -1156,7 +1155,7 @@ pub const Agent = struct {
     ) tools.Result {
         const self: *Agent = @ptrCast(@alignCast(ctx));
         const model = self.modelOf(definition) orelse {
-            const text = std.fmt.allocPrint(arena, "not run: the model {s} of the agent {s} is not available", .{ definition.model.?, definition.name }) catch "not run: the model of the agent is not available";
+            const text = arena.print("not run: the model {s} of the agent {s} is not available", .{ definition.model.?, definition.name }) catch "not run: the model of the agent is not available";
             return tools.plainResult(arena, text, true);
         };
         var journal: sessions.Journal = undefined;
@@ -1287,9 +1286,9 @@ fn subagentResult(arena: std.mem.Allocator, run: *const Run, interrupted: bool) 
         "";
     if (ending.len == 0) return tools.plainResult(arena, if (reply.len > 0) reply else "(the subagent gave no reply)", false);
     const text = if (reply.len > 0)
-        std.fmt.allocPrint(arena, "{s}\n\n[{s}]", .{ reply, ending }) catch reply
+        arena.print("{s}\n\n[{s}]", .{ reply, ending }) catch reply
     else
-        std.fmt.allocPrint(arena, "[{s}]", .{ending}) catch ending;
+        arena.print("[{s}]", .{ending}) catch ending;
     return tools.plainResult(arena, text, reply.len == 0);
 }
 
@@ -1340,7 +1339,7 @@ fn statusEditor(_: ?*anyopaque, arena: std.mem.Allocator, status: widgets.Status
 
 /// A footer of one segment that tells the status.
 fn statusFooter(_: ?*anyopaque, arena: std.mem.Allocator, status: widgets.Status) ?widgets.Made([]const widgets.Row) {
-    const text = std.fmt.allocPrint(arena, "{s} {?t} {s} {d}", .{ status.model, status.level, status.cwd, status.usage.input }) catch return null;
+    const text = arena.print("{s} {?t} {s} {d}", .{ status.model, status.level, status.cwd, status.usage.input }) catch return null;
     const segment = tools.content.text(arena, text) catch return null;
     return .{ .content = arena.dupe(widgets.Row, &.{arena.dupe(tools.content.Content, &.{segment}) catch return null}) catch return null };
 }
@@ -1349,7 +1348,7 @@ fn statusFooter(_: ?*anyopaque, arena: std.mem.Allocator, status: widgets.Status
 fn countingFooter(ctx: ?*anyopaque, arena: std.mem.Allocator, status: widgets.Status) ?widgets.Made([]const widgets.Row) {
     const count: *usize = @ptrCast(@alignCast(ctx.?));
     count.* += 1;
-    const segment = tools.content.text(arena, std.fmt.allocPrint(arena, "{d}", .{count.*}) catch return null) catch return null;
+    const segment = tools.content.text(arena, arena.print("{d}", .{count.*}) catch return null) catch return null;
     const rows = arena.dupe(widgets.Row, &.{arena.dupe(tools.content.Content, &.{segment}) catch return null}) catch return null;
     return .{ .content = rows, .expires_ms = if (count.* < 3) status.now_ms else null };
 }
@@ -1533,6 +1532,7 @@ const Harness = struct {
         self.agent.deinit();
         self.script.deinit();
         self.log.deinit();
+        self.* = undefined;
     }
 
     /// Submits a prompt and waits until the agent is idle again.
@@ -1552,12 +1552,12 @@ const Harness = struct {
     }
 
     /// Sends a request and returns whether it was done, or why it failed.
-    fn ask(self: *Harness, method: protocol.ui.Request.Method) !Answered {
+    fn ask(self: *Harness, method: Request.Method) !Answered {
         return self.askFrom(self.log.sink(), method);
     }
 
     /// `ask` from `from`, whose responses reach the log.
-    fn askFrom(self: *Harness, from: UiSink, method: protocol.ui.Request.Method) !Answered {
+    fn askFrom(self: *Harness, from: UiSink, method: Request.Method) !Answered {
         self.log.collect();
         const answered = self.log.count(.response);
         const id = self.next_id;
@@ -1593,13 +1593,13 @@ const Harness = struct {
     }
 
     /// Sends a request from the attached log and takes ownership of its method.
-    fn send(self: *Harness, method: protocol.ui.Request.Method) !void {
+    fn send(self: *Harness, method: Request.Method) !void {
         return self.sendFrom(self.log.sink(), method);
     }
 
     /// Sends a request from `from` and takes ownership of its method.
-    fn sendFrom(self: *Harness, from: UiSink, method: protocol.ui.Request.Method) !void {
-        const message: protocol.ui.Request = .{ .id = self.next_id, .from = from, .method = method };
+    fn sendFrom(self: *Harness, from: UiSink, method: Request.Method) !void {
+        const message: Request = .{ .id = self.next_id, .from = from, .method = method };
         self.next_id += 1;
         if (!self.agent.sink().send(message)) {
             message.deinit(testing.allocator);
@@ -1778,7 +1778,7 @@ test "the agent records the conversation, the usage and the selection in its jou
     defer testing.allocator.free(text);
     try testing.expectEqual(1, std.mem.count(u8, text, "\"type\":\"selection\""));
     try testing.expectEqual(1, std.mem.count(u8, text, "\"type\":\"tool_result\""));
-    try testing.expect(std.mem.indexOf(u8, text, "\"summary\":{\"text\":\"") != null);
+    try testing.expect(std.mem.find(u8, text, "\"summary\":{\"text\":\"") != null);
 }
 
 fn leakKey(_: *const tools.Tool, _: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
@@ -1820,8 +1820,8 @@ test "a result that a hook failed to change reaches neither the model nor the jo
     try testing.expectEqualStrings("the result is withheld: the hook redact failed in tool_result", sent);
     const text = try tmp.dir.readFileAlloc(testing.io, session_id ++ ".jsonl", testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(text);
-    try testing.expect(std.mem.indexOf(u8, text, "the result is withheld") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "sk-1") == null);
+    try testing.expect(std.mem.find(u8, text, "the result is withheld") != null);
+    try testing.expect(std.mem.find(u8, text, "sk-1") == null);
 }
 
 fn changeLook(_: ?*anyopaque, _: std.mem.Allocator, ui: *@import("../registry.zig").Ui) anyerror!void {
@@ -2125,7 +2125,7 @@ const Counting = struct {
         renders += 1;
         return .{
             .name = "Counted",
-            .summary = try tools.content.text(arena, try std.fmt.allocPrint(arena, "render {d}", .{renders})),
+            .summary = try tools.content.text(arena, try arena.print("render {d}", .{renders})),
             .expanded = try tools.content.text(arena, "details"),
         };
     }
@@ -2315,7 +2315,7 @@ test "streaming tool output reaches UI while session keeps only final result" {
     };
     try testing.expectEqualStrings("streamed 1\nstreamed \u{fffd}\n", shown.items);
     const text = try tmp.dir.readFileAlloc(testing.io, session_id ++ ".jsonl", arena, .limited(1 << 20));
-    try testing.expect(std.mem.indexOf(u8, text, "streamed") == null);
+    try testing.expect(std.mem.find(u8, text, "streamed") == null);
 }
 
 test "a call that a tool shows as nothing shows no result when the reply is cut off or interrupted" {
@@ -2338,7 +2338,7 @@ test "a call that a tool shows as nothing shows no result when the reply is cut 
         harness.log.collect();
         try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .text_delta, .agent_end }, try harness.log.tags(arena));
         const messages = harness.request(1).messages;
-        try testing.expect(std.mem.indexOf(u8, messages[messages.len - 1].tool_result.text, "truncated") != null);
+        try testing.expect(std.mem.find(u8, messages[messages.len - 1].tool_result.text, "truncated") != null);
     }
     var harness: Harness = undefined;
     try harness.initOptions(&.{
@@ -2386,7 +2386,7 @@ test "the calls of a subagent that a call shown as nothing starts show nothing e
 
 fn metadataTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
     const about = ctx.metadata;
-    const text = std.fmt.allocPrint(arena, "{s} {s} {s}", .{ about.session orelse "none", about.model orelse "none", about.thinking orelse "none" });
+    const text = arena.print("{s} {s} {s}", .{ about.session orelse "none", about.model orelse "none", about.thinking orelse "none" });
     return tools.plainResult(arena, text catch "", false);
 }
 
@@ -2657,7 +2657,7 @@ test "a UI that is not attached cannot act on the state of a UI" {
     var other: EventLog = .{ .skip = helpers.isState };
     defer other.deinit();
 
-    const methods = [_]protocol.ui.Request.Method{
+    const methods = [_]Request.Method{
         .{ .press = 0 },
         .{ .overlay_event = .{ .id = 0, .kind = .cancel } },
         .pick_model,
@@ -2722,7 +2722,7 @@ test "a tool call runs and its result goes back to the model" {
     try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .tool_call, .tool_start, .tool_result, .text_delta, .agent_end }, try harness.log.tags(arena));
     try testing.expectEqualStrings("hi", try dir.read("out.txt"));
 
-    const wrote = try std.fmt.allocPrint(arena, "wrote 2 bytes to {s}", .{path});
+    const wrote = try arena.print("wrote 2 bytes to {s}", .{path});
     const result = harness.log.events.items[5].tool_result;
     try testing.expectEqualStrings("call-1", result.call_id);
     try testing.expect(!result.is_error);
@@ -2735,7 +2735,7 @@ test "a tool call runs and its result goes back to the model" {
 }
 
 fn echoTool(tool: *const tools.Tool, _: tools.Context, arena: std.mem.Allocator, args_json: []const u8) tools.Result {
-    return tools.plainResult(arena, std.fmt.allocPrint(arena, "{s} got {s}", .{ tool.name, args_json }) catch "", false);
+    return tools.plainResult(arena, arena.print("{s} got {s}", .{ tool.name, args_json }) catch "", false);
 }
 
 test "registered tool runs and sends its result to UI and model" {
@@ -2777,7 +2777,7 @@ test "registered tool runs and sends its result to UI and model" {
 
 fn waitForAction(tool: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
     const index = ctx.actions.?.getOneUncancelable(ctx.io) catch return tools.fail(arena, "no action", .{});
-    return tools.plainResult(arena, std.fmt.allocPrint(arena, "got {s}", .{tool.actions[index].name}) catch "", false);
+    return tools.plainResult(arena, arena.print("got {s}", .{tool.actions[index].name}) catch "", false);
 }
 
 /// Waits until the actions of the core that can run now are `names`.
@@ -2901,7 +2901,7 @@ test "auto-compaction summarizes history above the token limit before the next r
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const shown = try harness.log.text(arena_state.allocator());
-    try testing.expect(std.mem.indexOf(u8, shown, "the summary") == null);
+    try testing.expect(std.mem.find(u8, shown, "the summary") == null);
 }
 
 test "compact action summarizes with binding instructions for subsequent prompts" {
@@ -2995,6 +2995,7 @@ const Heard = struct {
     fn deinit(self: *Heard) void {
         for (self.events.items) |event| event.deinit(testing.allocator);
         self.events.deinit(testing.allocator);
+        self.* = undefined;
     }
 
     /// Waits until `count` events arrive and returns the last one.
@@ -3150,8 +3151,11 @@ test "confirm answers without waiting for a blocked helper" {
     const Stuck = struct {
         entered: std.Io.Event = .unset,
         release: std.Io.Event = .unset,
+
+        const Self = @This();
+
         fn call(ctx: *anyopaque, _: i32, _: []const u8) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const self: *Self = @ptrCast(@alignCast(ctx));
             self.entered.set(testing.io);
             self.release.waitUncancelable(testing.io);
         }
@@ -3159,7 +3163,10 @@ test "confirm answers without waiting for a blocked helper" {
     const Answering = struct {
         answer: bool = false,
         done: std.Io.Event = .unset,
-        fn run(self: *@This(), agent: *Agent) void {
+
+        const Self = @This();
+
+        fn run(self: *Self, agent: *Agent) void {
             self.answer = agent.confirm("Run jj?", null);
             self.done.set(testing.io);
         }
@@ -3372,8 +3379,8 @@ test "tool removed by before_request hook is hidden from prompt and blocked if c
     const first = harness.request(0);
     for (first.tools) |name| try testing.expect(!std.mem.eql(u8, name, "bash"));
     try testing.expectEqual(tools.definitions.len - 1, first.tools.len);
-    try testing.expect(std.mem.indexOf(u8, first.system, "\n## bash\n") == null);
-    try testing.expect(std.mem.indexOf(u8, first.system, "\n## read\n") != null);
+    try testing.expect(std.mem.find(u8, first.system, "\n## bash\n") == null);
+    try testing.expect(std.mem.find(u8, first.system, "\n## read\n") != null);
     try expectMessages(&.{
         .{ .user = "go" },
         .{ .assistant = .{ .text = "", .tool_calls = &.{toolCall("call-1", "bash", "{\"command\":\"true\"}")} } },
@@ -3404,8 +3411,8 @@ test "calls in one reply run in order and each gets its own result" {
     try expectMessages(&.{
         .{ .user = "go" },
         .{ .assistant = .{ .text = "writing", .tool_calls = &.{ toolCall("call-a", "write", first), toolCall("call-b", "write", second) } } },
-        .{ .tool_result = .{ .call_id = "call-a", .text = try std.fmt.allocPrint(arena, "wrote 5 bytes to {s}", .{path}) } },
-        .{ .tool_result = .{ .call_id = "call-b", .text = try std.fmt.allocPrint(arena, "wrote 7 bytes to {s}", .{path}) } },
+        .{ .tool_result = .{ .call_id = "call-a", .text = try arena.print("wrote 5 bytes to {s}", .{path}) } },
+        .{ .tool_result = .{ .call_id = "call-b", .text = try arena.print("wrote 7 bytes to {s}", .{path}) } },
     }, harness.request(1).messages);
 }
 
@@ -3446,12 +3453,12 @@ test "a result tells the model which files that it read changed or are gone sinc
     try harness.run("go");
 
     const messages = harness.request(3).messages;
-    try testing.expect(std.mem.endsWith(u8, resultText(messages, "b1"), try std.fmt.allocPrint(arena, "\n\n[2 files you read changed since you read them: {s}, {s}. Read them again before you edit them.]", .{ paths[0], paths[2] })));
+    try testing.expect(std.mem.endsWith(u8, resultText(messages, "b1"), try arena.print("\n\n[2 files you read changed since you read them: {s}, {s}. Read them again before you edit them.]", .{ paths[0], paths[2] })));
     for ([_][]const u8{ "r1", "r2", "r3", "r4", "e", "b2" }) |id| {
-        try testing.expect(std.mem.indexOf(u8, resultText(messages, id), "changed since") == null);
+        try testing.expect(std.mem.find(u8, resultText(messages, id), "changed since") == null);
     }
     for (harness.log.events.items) |event| {
-        if (event == .tool_result) try testing.expect(std.mem.indexOf(u8, event.tool_result.expanded.text, "changed since") == null);
+        if (event == .tool_result) try testing.expect(std.mem.find(u8, event.tool_result.expanded.text, "changed since") == null);
     }
 }
 
@@ -3480,9 +3487,9 @@ test "the result of a subagent tells the parent which files that it read the sub
 
     try harness.run("go");
 
-    try testing.expect(std.mem.indexOf(u8, resultText(harness.request(2).messages, "e"), "changed since") == null);
+    try testing.expect(std.mem.find(u8, resultText(harness.request(2).messages, "e"), "changed since") == null);
     try testing.expectEqualStrings(
-        try std.fmt.allocPrint(arena, "edited\n\n[1 file you read changed since you read it: {s}. Read it again before you edit it.]", .{path}),
+        try arena.print("edited\n\n[1 file you read changed since you read it: {s}. Read it again before you edit it.]", .{path}),
         resultText(harness.request(3).messages, "a"),
     );
 }
@@ -3492,7 +3499,7 @@ fn reachTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator,
     const available = ctx.tools.?;
     const echo = if (available.find("echo") != null) "yes" else "no";
     const agent = if (available.find("agent") != null) "yes" else "no";
-    return tools.plainResult(arena, std.fmt.allocPrint(arena, "echo {s}, agent {s}", .{ echo, agent }) catch "", false);
+    return tools.plainResult(arena, arena.print("echo {s}, agent {s}", .{ echo, agent }) catch "", false);
 }
 
 /// A registry with `echo`, `reach` and the `agent` tool of `kinds`, whose
@@ -3644,9 +3651,9 @@ test "invalid UTF-8 in a tool result reaches the model and the UI as U+FFFD" {
     const shown = harness.log.events.items[5].tool_result.expanded.text;
     const sent = harness.request(1).messages[2].tool_result.text;
     try testing.expect(std.unicode.utf8ValidateSlice(shown));
-    try testing.expect(std.mem.indexOf(u8, shown, "1  caf\u{fffd}\n") != null);
+    try testing.expect(std.mem.find(u8, shown, "1  caf\u{fffd}\n") != null);
     try testing.expect(std.unicode.utf8ValidateSlice(sent));
-    try testing.expect(std.mem.indexOf(u8, sent, "1│ caf\u{fffd}\n") != null);
+    try testing.expect(std.mem.find(u8, sent, "1│ caf\u{fffd}\n") != null);
 }
 
 test "a failed tool call is a result for the model, not the end of the run" {
@@ -3752,7 +3759,7 @@ test "a reply cut off by the length limit answers its calls without running them
     try testing.expectError(error.FileNotFound, dir.read("out.txt"));
     const result = harness.log.events.items[4].tool_result;
     try testing.expect(result.is_error);
-    try testing.expect(std.mem.indexOf(u8, result.expanded.text, "truncated") != null);
+    try testing.expect(std.mem.find(u8, result.expanded.text, "truncated") != null);
     const messages = harness.request(1).messages;
     try testing.expectEqual(@as(usize, 3), messages.len);
     try testing.expectEqualStrings("call-1", messages[2].tool_result.call_id);

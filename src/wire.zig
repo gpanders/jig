@@ -72,7 +72,11 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
 
 /// Reads one request from a line without its line break. The caller owns the
 /// request. `channel` becomes its sender.
-pub fn readRequest(gpa: Allocator, line: []const u8, channel: protocol.Sink(Message, .blocking)) ReadError!Request {
+pub fn readRequest(
+    gpa: Allocator,
+    line: []const u8,
+    channel: protocol.Sink(Message, .blocking),
+) ReadError!Request {
     const span = trace.begin("wire.read");
     defer span.end();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -81,7 +85,10 @@ pub fn readRequest(gpa: Allocator, line: []const u8, channel: protocol.Sink(Mess
 
     const envelope = try parse(Envelope, arena, line);
     const id = envelope.id orelse return error.Invalid;
-    const tag = std.meta.stringToEnum(std.meta.Tag(Request.Method), envelope.method orelse return error.Invalid) orelse return error.Invalid;
+    const tag = std.meta.stringToEnum(
+        std.meta.Tag(Request.Method),
+        envelope.method orelse return error.Invalid,
+    ) orelse return error.Invalid;
     const method: Request.Method = switch (tag) {
         .attach => attach: {
             const params = try fromValue(struct {
@@ -104,13 +111,23 @@ pub fn readRequest(gpa: Allocator, line: []const u8, channel: protocol.Sink(Mess
             } };
         },
         .detach => .detach,
-        .submit => .{ .submit = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)) },
-        .set_model => .{ .set_model = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)) },
-        .set_thinking => .{ .set_thinking = try fromValue(protocol.core.Level, arena, envelope.params) },
+        .submit => .{
+            .submit = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)),
+        },
+        .set_model => .{
+            .set_model = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)),
+        },
+        .set_thinking => .{
+            .set_thinking = try fromValue(protocol.core.Level, arena, envelope.params),
+        },
         .press => .{ .press = try fromValue(u32, arena, envelope.params) },
-        .overlay_event => .{ .overlay_event = try (try fromValue(@import("ui/overlay.zig").Event, arena, envelope.params)).dupe(gpa) },
+        .overlay_event => .{
+            .overlay_event = try (try fromValue(@import("ui/overlay.zig").Event, arena, envelope.params)).dupe(gpa),
+        },
         .pick_model => .pick_model,
-        .sandbox_run => .{ .sandbox_run = try own(gpa, protocol.ui.SandboxRun, try fromValue(protocol.ui.SandboxRun, arena, envelope.params)) },
+        .sandbox_run => .{
+            .sandbox_run = try own(gpa, protocol.ui.SandboxRun, try fromValue(protocol.ui.SandboxRun, arena, envelope.params)),
+        },
         .interrupt => .interrupt,
         .restart => .restart,
         .stop => .stop,
@@ -229,7 +246,7 @@ pub fn readMessage(gpa: Allocator, line: []const u8, methods: Methods) ReadError
 fn readMethodFirst(gpa: Allocator, arena: Allocator, line: []const u8) ReadError!?Message {
     const start = "{\"method\":\"";
     if (!std.mem.startsWith(u8, line, start)) return null;
-    const end = std.mem.indexOfAnyPos(u8, line, start.len, "\"\\") orelse return null;
+    const end = std.mem.findAnyPos(u8, line, start.len, "\"\\") orelse return null;
     if (line[end] != '"') return null;
     const tag = std.meta.stringToEnum(std.meta.Tag(Message), line[start.len..end]) orelse return null;
     switch (tag) {
@@ -379,7 +396,7 @@ fn encodeRequest(arena: Allocator, request: Request) ![]const u8 {
 fn oneLine(encoded: []const u8) ![]const u8 {
     try testing.expect(encoded.len > 0 and encoded[encoded.len - 1] == '\n');
     const line = encoded[0 .. encoded.len - 1];
-    try testing.expect(std.mem.indexOfScalar(u8, line, '\n') == null);
+    try testing.expect(std.mem.findScalar(u8, line, '\n') == null);
     return line;
 }
 

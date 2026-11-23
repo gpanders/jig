@@ -88,10 +88,10 @@ const Permissions = std.Io.File.Permissions;
 /// `path` from the working directory of the session.
 fn fromCwd(state: State, path: []const u8) []const u8 {
     const host = Host.of(state);
-    if (path.len == 0 or std.fs.path.isAbsolute(path) or host.cwd.len == 0) {
+    if (path.len == 0 or Dir.path.isAbsolute(path) or host.cwd.len == 0) {
         return path;
     }
-    return std.fs.path.join(host.scratch.allocator(), &.{ host.cwd, path }) catch outOfMemory(state);
+    return Dir.path.join(host.scratch.allocator(), &.{ host.cwd, path }) catch outOfMemory(state);
 }
 
 /// Returns `nil, "<subject>: <reason>"`, where the reason is the name of `err` in words.
@@ -108,7 +108,7 @@ fn fail(state: State, subject: []const u8, err: anyerror) c_int {
 
 fn failWith(state: State, subject: []const u8, reason: []const u8) c_int {
     c.lua_pushnil(state);
-    const text = std.fmt.allocPrint(Host.of(state).scratch.allocator(), "{s}: {s}", .{ subject, reason });
+    const text = Host.of(state).scratch.allocator().print("{s}: {s}", .{ subject, reason });
     lua.pushString(state, text catch outOfMemory(state));
     return 2;
 }
@@ -164,12 +164,12 @@ fn luaLoadfile(state_or_null: ?State) callconv(.c) c_int {
         error.OutOfMemory => outOfMemory(state),
         error.StreamTooLong => {
             const size = tools.sizeText(arena, limit) catch outOfMemory(state);
-            const reason = std.fmt.allocPrint(arena, "larger than {s}", .{size}) catch outOfMemory(state);
+            const reason = arena.print("larger than {s}", .{size}) catch outOfMemory(state);
             return failWith(state, path, reason);
         },
         else => return fail(state, path, err),
     };
-    const chunk_name = std.fmt.allocPrintSentinel(arena, "@{s}", .{path}, 0) catch outOfMemory(state);
+    const chunk_name = arena.printSentinel("@{s}", .{path}, 0) catch outOfMemory(state);
     if (c.luaL_loadbufferx(state, data.ptr, data.len, chunk_name.ptr, "t") != c.LUA_OK) {
         c.lua_pushnil(state);
         c.lua_rotate(state, -2, 1);
@@ -206,7 +206,7 @@ fn luaDofile(state_or_null: ?State) callconv(.c) c_int {
             unreachable;
         },
     };
-    const chunk_name = std.fmt.allocPrintSentinel(arena, "@{s}", .{path}, 0) catch outOfMemory(state);
+    const chunk_name = arena.printSentinel("@{s}", .{path}, 0) catch outOfMemory(state);
     if (c.luaL_loadbufferx(state, data.ptr, data.len, chunk_name.ptr, "t") != c.LUA_OK) {
         _ = c.lua_error(state);
         unreachable;
@@ -234,7 +234,7 @@ fn fsRead(state_or_null: ?State) callconv(.c) c_int {
         error.OutOfMemory => outOfMemory(state),
         error.StreamTooLong => {
             const size = tools.sizeText(host.scratch.allocator(), limit) catch outOfMemory(state);
-            const reason = std.fmt.allocPrint(host.scratch.allocator(), "larger than {s}", .{size}) catch outOfMemory(state);
+            const reason = host.scratch.allocator().print("larger than {s}", .{size}) catch outOfMemory(state);
             return failWith(state, path, reason);
         },
         else => return fail(state, path, err),
@@ -506,7 +506,7 @@ fn fsTempdir(state_or_null: ?State) callconv(.c) c_int {
     const host = Host.of(state);
     const arena = host.scratch.allocator();
     const prefix = if (c.lua_type(state, 1) <= c.LUA_TNIL) "jig-" else checkString(state, 1);
-    if (std.mem.indexOfAny(u8, prefix, "/\\") != null or std.mem.indexOf(u8, prefix, "..") != null) {
+    if (std.mem.findAny(u8, prefix, "/\\") != null or std.mem.find(u8, prefix, "..") != null) {
         _ = c.luaL_argerror(state, 1, "prefix must not contain path separators or ..");
         unreachable;
     }
@@ -514,8 +514,8 @@ fn fsTempdir(state_or_null: ?State) callconv(.c) c_int {
     for (0..16) |_| {
         var bytes: [8]u8 = undefined;
         host.io.random(&bytes);
-        const leaf = std.fmt.allocPrint(arena, "{s}{x}", .{ prefix, bytes }) catch outOfMemory(state);
-        const path = std.fs.path.join(arena, &.{ base, leaf }) catch outOfMemory(state);
+        const leaf = arena.print("{s}{x}", .{ prefix, bytes }) catch outOfMemory(state);
+        const path = Dir.path.join(arena, &.{ base, leaf }) catch outOfMemory(state);
         Dir.cwd().createDir(host.io, path, permissionsOf(0o700, .default_dir)) catch |err| switch (err) {
             error.PathAlreadyExists => continue,
             else => return fail(state, path, err),
@@ -631,7 +631,10 @@ fn processRun(state_or_null: ?State) callconv(.c) c_int {
     else
         arena.dupe(u8, checkString(state, input_at)) catch outOfMemory(state);
     const timeout_at = option(state, 2, "timeout");
-    const seconds = if (c.lua_type(state, timeout_at) <= c.LUA_TNIL) default_timeout else c.luaL_checknumber(state, timeout_at);
+    const seconds = if (c.lua_type(state, timeout_at) <= c.LUA_TNIL)
+        default_timeout
+    else
+        c.luaL_checknumber(state, timeout_at);
     c.lua_settop(state, input_at - 1);
     if (!std.math.isFinite(seconds) or seconds < 0 or seconds > max_timeout) {
         _ = c.luaL_argerror(state, 2, "timeout must be a non-negative finite number");
@@ -749,11 +752,19 @@ fn processRun(state_or_null: ?State) callconv(.c) c_int {
     switch (outcome) {
         .stopped => |why| return switch (why) {
             .aborted => failWith(state, subject, "aborted"),
-            .timed_out => failWith(state, subject, std.fmt.allocPrint(arena, "timed out after {d} s", .{seconds}) catch outOfMemory(state)),
+            .timed_out => failWith(
+                state,
+                subject,
+                arena.print("timed out after {d} s", .{seconds}) catch outOfMemory(state),
+            ),
         },
         .too_long => {
             const limit = tools.sizeText(arena, host.read_limit) catch outOfMemory(state);
-            return failWith(state, subject, std.fmt.allocPrint(arena, "the output is larger than {s}", .{limit}) catch outOfMemory(state));
+            return failWith(
+                state,
+                subject,
+                arena.print("the output is larger than {s}", .{limit}) catch outOfMemory(state),
+            );
         },
         .oom => outOfMemory(state),
         .err => |err| return fail(state, subject, err),
@@ -791,7 +802,11 @@ fn cryptoRandomUuid(state_or_null: ?State) callconv(.c) c_int {
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     const hex = std.fmt.bytesToHex(bytes, .lower);
     var text: [36]u8 = undefined;
-    _ = std.fmt.bufPrint(&text, "{s}-{s}-{s}-{s}-{s}", .{ hex[0..8], hex[8..12], hex[12..16], hex[16..20], hex[20..32] }) catch unreachable;
+    _ = std.mem.print(
+        &text,
+        "{s}-{s}-{s}-{s}-{s}",
+        .{ hex[0..8], hex[8..12], hex[12..16], hex[16..20], hex[20..32] },
+    ) catch unreachable;
     lua.pushString(state, &text);
     return 1;
 }
@@ -817,7 +832,10 @@ fn cryptoSha256(state_or_null: ?State) callconv(.c) c_int {
 fn pathJoin(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const arena = Host.of(state).scratch.allocator();
-    lua.pushString(state, std.fs.path.join(arena, checkStrings(state, arena, 1)) catch outOfMemory(state));
+    lua.pushString(
+        state,
+        Dir.path.join(arena, checkStrings(state, arena, 1)) catch outOfMemory(state),
+    );
     return 1;
 }
 
@@ -826,40 +844,54 @@ fn pathResolve(state_or_null: ?State) callconv(.c) c_int {
     const host = Host.of(state);
     const arena = host.scratch.allocator();
     const given = checkStrings(state, arena, 1);
-    const paths = std.mem.concat(arena, []const u8, &.{ &.{host.cwd}, given }) catch outOfMemory(state);
-    lua.pushString(state, std.fs.path.resolveAlloc(arena, paths) catch outOfMemory(state));
+    const paths = std.mem.concat(
+        arena,
+        []const u8,
+        &.{ &.{host.cwd}, given },
+    ) catch outOfMemory(state);
+    lua.pushString(state, Dir.path.resolveAlloc(arena, paths) catch outOfMemory(state));
     return 1;
 }
 
 fn pathRelative(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
-    const relative = std.fs.path.relativeAlloc(host.scratch.allocator(), host.cwd, null, checkString(state, 1), checkString(state, 2));
+    const relative = Dir.path.relativeAlloc(
+        host.scratch.allocator(),
+        host.cwd,
+        null,
+        checkString(state, 1),
+        checkString(state, 2),
+    );
     lua.pushString(state, relative catch outOfMemory(state));
     return 1;
 }
 
 fn pathDirname(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
-    if (std.fs.path.dirname(checkString(state, 1))) |dir| lua.pushString(state, dir) else c.lua_pushnil(state);
+    if (Dir.path.dirname(checkString(state, 1))) |dir| {
+        lua.pushString(state, dir);
+    } else {
+        c.lua_pushnil(state);
+    }
     return 1;
 }
 
 fn pathBasename(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
-    lua.pushString(state, std.fs.path.basename(checkString(state, 1)));
+    lua.pushString(state, Dir.path.basename(checkString(state, 1)));
     return 1;
 }
 
 fn pathExtname(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
-    lua.pushString(state, std.fs.path.extension(checkString(state, 1)));
+    lua.pushString(state, Dir.path.extension(checkString(state, 1)));
     return 1;
 }
 
 fn pathIsAbsolute(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
-    c.lua_pushboolean(state, @intFromBool(std.fs.path.isAbsolute(checkString(state, 1))));
+    c.lua_pushboolean(state, @intFromBool(Dir.path.isAbsolute(checkString(state, 1))));
     return 1;
 }
 
@@ -874,7 +906,7 @@ fn pathExpand(state_or_null: ?State) callconv(.c) c_int {
         lua.pushString(state, home);
     } else if (std.mem.startsWith(u8, path, "~/")) {
         const arena = Host.of(state).scratch.allocator();
-        lua.pushString(state, std.fs.path.join(arena, &.{ home, path[2..] }) catch outOfMemory(state));
+        lua.pushString(state, Dir.path.join(arena, &.{ home, path[2..] }) catch outOfMemory(state));
     } else {
         lua.pushString(state, path);
     }
@@ -1015,7 +1047,7 @@ test "file helpers read, write, list, remove and return errors as values" {
         \\assert(not pcall(fs.tempdir, "../escape-"))
         \\assert(not pcall(fs.tempdir, "a/b"))
     );
-    if (@hasDecl(std.Io.File.Permissions, "toMode")) {
+    if (@hasDecl(Permissions, "toMode")) {
         const mode = (try t.dir.tmp.dir.statFile(testing.io, "m.txt", .{})).permissions.toMode();
         try testing.expectEqual(0o600, mode & 0o777);
     }

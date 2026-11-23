@@ -135,7 +135,7 @@ pub fn count(list: []const Entry, name: []const u8) usize {
 
 /// `provider/name`, which names the model among all providers.
 pub fn fullName(gpa: std.mem.Allocator, entry: *const Entry) std.mem.Allocator.Error![]u8 {
-    return std.fmt.allocPrint(gpa, "{s}/{s}", .{ entry.provider, entry.name });
+    return gpa.print("{s}/{s}", .{ entry.provider, entry.name });
 }
 
 /// `provider/name` of each model of `list`, in its order.

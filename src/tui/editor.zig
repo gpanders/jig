@@ -167,8 +167,12 @@ pub const Editor = struct {
     pub fn pasteLabel(self: *const Editor, gpa: std.mem.Allocator, len: usize, lines: usize) !?[]u8 {
         if (lines <= max_paste_lines and len <= max_paste_chars) return null;
         const id = self.next_paste_id;
-        if (lines > max_paste_lines) return try std.fmt.allocPrint(gpa, "[paste #{d} +{d} lines]", .{ id, lines });
-        return try std.fmt.allocPrint(gpa, "[paste #{d} {d} chars]", .{ id, len });
+
+        if (lines > max_paste_lines) {
+            return try gpa.print("[paste #{d} +{d} lines]", .{ id, lines });
+        }
+
+        return try gpa.print("[paste #{d} {d} chars]", .{ id, len });
     }
 
     /// Returns the expanded text and clears the buffer. The caller owns the text.
@@ -201,7 +205,7 @@ pub const Editor = struct {
     fn nextPasteOffset(self: *const Editor, offset: usize) usize {
         var next = self.text.items.len;
         for (self.pastes.items) |paste| {
-            if (std.mem.indexOfPos(u8, self.text.items, offset, paste.label)) |index| {
+            if (std.mem.findPos(u8, self.text.items, offset, paste.label)) |index| {
                 next = @min(next, index);
             }
         }
@@ -228,7 +232,7 @@ pub const Editor = struct {
         while (index > 0) {
             index -= 1;
             const paste = self.pastes.items[index];
-            if (std.mem.indexOf(u8, self.text.items, paste.label) == null) {
+            if (std.mem.find(u8, self.text.items, paste.label) == null) {
                 self.gpa.free(paste.label);
                 self.gpa.free(paste.content);
                 _ = self.pastes.orderedRemove(index);
@@ -323,8 +327,8 @@ pub const Editor = struct {
     fn markerAround(self: *const Editor, offset: usize) ?Range {
         const text = self.text.items;
         for (self.pastes.items) |paste| {
-            var start = std.mem.indexOf(u8, text, paste.label);
-            while (start) |index| : (start = std.mem.indexOfPos(u8, text, index + 1, paste.label)) {
+            var start = std.mem.find(u8, text, paste.label);
+            while (start) |index| : (start = std.mem.findPos(u8, text, index + 1, paste.label)) {
                 const end = index + paste.label.len;
                 if (offset > index and offset < end) {
                     return .{ .start = index, .end = end };
@@ -488,12 +492,12 @@ fn alignToGrapheme(text: []const u8, offset: usize, forward: bool) usize {
 }
 
 fn lineStart(text: []const u8, from: usize) usize {
-    const newline = std.mem.lastIndexOfScalar(u8, text[0..from], '\n') orelse return 0;
+    const newline = std.mem.findScalarLast(u8, text[0..from], '\n') orelse return 0;
     return newline + 1;
 }
 
 fn lineEnd(text: []const u8, from: usize) usize {
-    return std.mem.indexOfScalarPos(u8, text, from, '\n') orelse text.len;
+    return std.mem.findPos(u8, text, from, '\n') orelse text.len;
 }
 
 fn previousBoundary(text: []const u8, from: usize) usize {
@@ -820,7 +824,7 @@ test "a twenty line prompt keeps eight visible rows and follows the cursor" {
     defer editor.deinit();
     for (0..20) |line| {
         try editor.insert("l");
-        try editor.insert(try std.fmt.allocPrint(arena, "{d}", .{line}));
+        try editor.insert(arena.print("{d}", .{line}));
         if (line < 19) {
             try editor.newline();
         }
@@ -968,8 +972,8 @@ test "paste ids count up and restart after submit" {
     const second = try testing.allocator.dupe(u8, "[paste #2 +11 lines]");
     defer testing.allocator.free(second);
     try editor.insertPaste("0\n1\n2\n3\n4\n5\n6\n7\n8\n9\nX");
-    try testing.expect(std.mem.indexOf(u8, editor.slice(), "[paste #1 +11 lines]") != null);
-    try testing.expect(std.mem.indexOf(u8, editor.slice(), second) != null);
+    try testing.expect(std.mem.find(u8, editor.slice(), "[paste #1 +11 lines]") != null);
+    try testing.expect(std.mem.find(u8, editor.slice(), second) != null);
 
     const display = try editor.take();
     testing.allocator.free(display);

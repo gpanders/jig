@@ -21,15 +21,15 @@ pub const Tagged = struct { call: u64, denial: Denial };
 /// The denial in a kernel log message of the sandbox, when the message has
 /// the tag of a call of the core `pid`. The result points into `message`.
 pub fn parse(message: []const u8, pid: std.posix.pid_t) ?Tagged {
-    const start = std.mem.indexOf(u8, message, "Sandbox: ") orelse return null;
-    const newline = std.mem.indexOfScalarPos(u8, message, start, '\n') orelse return null;
+    const start = std.mem.find(u8, message, "Sandbox: ") orelse return null;
+    const newline = std.mem.findScalarPos(u8, message, start, '\n') orelse return null;
     const call = callOf(std.mem.trim(u8, message[newline + 1 ..], " \n"), pid) orelse return null;
     const line = message[start + "Sandbox: ".len .. newline];
-    const open = std.mem.indexOfScalar(u8, line, '(') orelse return null;
-    const deny = std.mem.indexOf(u8, line, ") deny(") orelse return null;
-    const after = std.mem.indexOfScalarPos(u8, line, deny + ") deny(".len, ')') orelse return null;
+    const open = std.mem.findScalar(u8, line, '(') orelse return null;
+    const deny = std.mem.find(u8, line, ") deny(") orelse return null;
+    const after = std.mem.findScalarPos(u8, line, deny + ") deny(".len, ')') orelse return null;
     const rest = std.mem.trimStart(u8, line[after + 1 ..], " ");
-    const space = std.mem.indexOfScalar(u8, rest, ' ') orelse rest.len;
+    const space = std.mem.findScalar(u8, rest, ' ') orelse rest.len;
     if (space == 0) return null;
     return .{ .call = call, .denial = .{
         .process = line[0..open],
@@ -40,14 +40,14 @@ pub fn parse(message: []const u8, pid: std.posix.pid_t) ?Tagged {
 
 /// The tag of `call` of the core `pid`, in `buffer`.
 pub fn tag(buffer: []u8, pid: std.posix.pid_t, call: u64) []const u8 {
-    return std.fmt.bufPrint(buffer, "jig-{d}-{d}", .{ pid, call }) catch unreachable;
+    return std.mem.print(buffer, "jig-{d}-{d}", .{ pid, call }) catch unreachable;
 }
 
 pub const max_tag = "jig--".len + 20 + 20;
 
 fn callOf(text: []const u8, pid: std.posix.pid_t) ?u64 {
     var buffer: [max_tag]u8 = undefined;
-    const prefix = std.fmt.bufPrint(&buffer, "jig-{d}-", .{pid}) catch return null;
+    const prefix = std.mem.print(&buffer, "jig-{d}-", .{pid}) catch return null;
     if (!std.mem.startsWith(u8, text, prefix)) return null;
     return std.fmt.parseInt(u64, text[prefix.len..], 10) catch null;
 }
@@ -77,6 +77,7 @@ pub const Record = struct {
     pub fn deinit(self: *Record) void {
         for (self.calls.items) |*call| call.arena.deinit();
         self.calls.deinit(self.gpa);
+        self.* = undefined;
     }
 
     /// Keeps `denial` for `call`, once.
@@ -159,7 +160,7 @@ pub const Watch = struct {
         if (!builtin.os.tag.isDarwin()) return error.Unsupported;
         const pid = std.c.getpid();
         var buffer: [128]u8 = undefined;
-        const predicate = try std.fmt.bufPrint(&buffer, "sender == \"Sandbox\" AND eventMessage CONTAINS \"jig-{d}-\"", .{pid});
+        const predicate = try std.mem.print(&buffer, "sender == \"Sandbox\" AND eventMessage CONTAINS \"jig-{d}-\"", .{pid});
         var process = try spawnLog(io, predicate);
         errdefer {
             process.stdin.?.close(io);

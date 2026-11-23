@@ -3,9 +3,13 @@
 
 const std = @import("std");
 
+const builtin = @import("builtin");
 const protocol = @import("protocol.zig");
 const sandbox = @import("sandbox.zig");
 const remote = @import("remote.zig");
+const sessions = @import("sessions.zig");
+const tools = @import("tools.zig");
+const extension = @import("extension.zig");
 const Request = protocol.ui.Request;
 const Message = protocol.core.Message;
 
@@ -118,7 +122,7 @@ pub const Child = struct {
             return;
         }
         const pid = std.math.cast(std.process.Child.Id, id) orelse return;
-        if (@import("builtin").os.tag == .windows) {
+        if (builtin.os.tag == .windows) {
             return;
         }
         if (pid <= 0) {
@@ -290,7 +294,7 @@ pub const Child = struct {
 
 /// Suppresses SIGPIPE on socket writes on Darwin; no-op on pipes or other OSes.
 pub fn noSigpipe(fd: std.c.fd_t) void {
-    if (@import("builtin").os.tag.isDarwin()) {
+    if (builtin.os.tag.isDarwin()) {
         const one: c_int = 1;
         _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
     }
@@ -299,7 +303,7 @@ pub fn noSigpipe(fd: std.c.fd_t) void {
 /// The two ends of a connected Unix stream socket, closed on exec.
 fn socketPair() ![2]Io.File {
     // std.Io.net.Socket.createPair has no Unix family; use std once it does.
-    const atomic = !@import("builtin").os.tag.isDarwin();
+    const atomic = !builtin.os.tag.isDarwin();
     var fds: [2]std.c.fd_t = undefined;
     const kind = std.c.SOCK.STREAM | if (atomic) std.c.SOCK.CLOEXEC else 0;
     if (std.c.socketpair(std.c.AF.UNIX, kind, 0, &fds) != 0) {
@@ -329,7 +333,7 @@ fn readTail(io: Io, tail: *Tail, path: []const u8) void {
 
 /// Immediately kills and reaps `process` (including processes ignoring SIGTERM).
 pub fn killNow(process: *std.process.Child, io: Io) void {
-    if (@import("builtin").os.tag == .windows) return process.kill(io);
+    if (builtin.os.tag == .windows) return process.kill(io);
     const protection = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(protection);
     std.posix.kill(process.id.?, .KILL) catch {};
@@ -362,7 +366,7 @@ const Tail = struct {
         const text = std.mem.trim(u8, tail.buffer[0..tail.length], &std.ascii.whitespace);
         var start = text.len;
         for (0..count) |_| {
-            start = std.mem.lastIndexOfScalar(u8, text[0..start], '\n') orelse return text;
+            start = std.mem.findScalarLast(u8, text[0..start], '\n') orelse return text;
         }
         return text[start + 1 ..];
     }
@@ -414,6 +418,7 @@ const Ending = struct {
 
     fn deinit(self: *Ending) void {
         if (self.text) |text| testing.allocator.free(text);
+        self.* = undefined;
     }
 
     fn sink(self: *Ending) protocol.Sink([]const u8, .blocking) {
@@ -434,7 +439,7 @@ const Ending = struct {
 };
 
 test "a core that does not end after its input closed is killed and reaped once its time is up" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var messages: Messages = .{};
     defer messages.deinit();
     var ending: Ending = .{};
@@ -470,7 +475,7 @@ const LimitedIo = struct {
 };
 
 test "a core whose stop cannot start a timer is killed and reaped at once" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var messages: Messages = .{};
     defer messages.deinit();
     var ending: Ending = .{};
@@ -494,7 +499,7 @@ fn killListed(dir: Io.Dir, path: []const u8) !void {
 }
 
 test "exited core reports stderr even while child keeps stderr open" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var messages: Messages = .{};
@@ -510,7 +515,7 @@ test "exited core reports stderr even while child keeps stderr open" {
 }
 
 test "stop gives up on held stdout without reporting an unexpected end" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var messages: Messages = .{};
@@ -534,7 +539,7 @@ fn testEnviron(arena: Allocator, dir: Io.Dir) !std.process.Environ.Map {
     var environ: std.process.Environ.Map = .init(arena);
     for ([_][]const u8{ "HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME" }) |name| try environ.put(name, root);
     try dir.createDirPath(testing.io, "runtime");
-    try environ.put("TMPDIR", try std.fs.path.join(arena, &.{ root, "runtime" }));
+    try environ.put("TMPDIR", try Io.Dir.path.join(arena, &.{ root, "runtime" }));
     try environ.put("PATH", "/usr/bin:/bin");
     try environ.put("LC_ALL", "C");
     return environ;
@@ -546,7 +551,7 @@ const ShortTemp = struct {
     path: []const u8,
 
     fn init(arena: Allocator, name: []const u8) !ShortTemp {
-        const path = try std.fmt.allocPrint(arena, "/tmp/jig-{s}-{d}", .{ name, std.c.getpid() });
+        const path = try arena.print("/tmp/jig-{s}-{d}", .{ name, std.c.getpid() });
         Io.Dir.cwd().deleteTree(testing.io, path) catch {};
         try Io.Dir.cwd().createDirPath(testing.io, path);
         return .{ .path = path };
@@ -597,7 +602,7 @@ test "the built jig with --stdio is a core that answers a prompt and ends on sto
 }
 
 test "a core runs in a process group of its own" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var messages: Messages = .{};
     defer messages.deinit();
     var ending: Ending = .{};
@@ -735,7 +740,7 @@ test "a core that writes its problems to a log file reports them when it ends" {
     const environ = try testEnviron(arena, tmp.dir);
     const exe = try builtJig();
     defer testing.allocator.free(exe);
-    const log = try std.fs.path.join(arena, &.{ try tmp.dir.realPathFileAlloc(testing.io, ".", arena), "core.log" });
+    const log = try Io.Dir.path.join(arena, &.{ try tmp.dir.realPathFileAlloc(testing.io, ".", arena), "core.log" });
     var messages: Messages = .{ .skip = helpers.isState };
     defer messages.deinit();
     var ending: Ending = .{};
@@ -744,7 +749,7 @@ test "a core that writes its problems to a log file reports them when it ends" {
     const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--stdio", "--no-init", "--session", "nope", "--log-file", log }, .{ .dir = tmp.dir }, &environ, log, messages.sink(), ending.sink());
     defer child.stop();
 
-    try testing.expect(std.mem.indexOf(u8, try ending.wait(), "cannot continue session nope") != null);
+    try testing.expect(std.mem.find(u8, try ending.wait(), "cannot continue session nope") != null);
 }
 
 test "built jig starts without key, reports notice and refuses prompts" {
@@ -800,7 +805,7 @@ test "a child whose reader cannot start is stopped before start fails" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const ready = try std.fs.path.join(testing.allocator, &.{ buffer[0..try tmp.dir.realPath(testing.io, &buffer)], "ready" });
+    const ready = try Io.Dir.path.join(testing.allocator, &.{ buffer[0..try tmp.dir.realPath(testing.io, &buffer)], "ready" });
     defer testing.allocator.free(ready);
     Limited.vtable = testing.io.vtable.*;
     Limited.vtable.concurrent = Limited.concurrent;
@@ -821,7 +826,6 @@ test "a child whose reader cannot start is stopped before start fails" {
 }
 
 test "a new core goes on with the session file of an earlier core" {
-    const sessions = @import("session.zig");
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -863,9 +867,9 @@ test "a new core goes on with the session file of an earlier core" {
         try messages.waitFor(.agent_end, 1);
     }
 
-    const dir = try sessions.openDir(io, try std.fs.path.join(arena, &.{ state, "jig", "sessions" }), state);
+    const dir = try sessions.openDir(io, try Io.Dir.path.join(arena, &.{ state, "jig", "sessions" }), state);
     defer dir.close(io);
-    const text = try dir.readFileAlloc(io, try std.fmt.allocPrint(arena, "{s}.jsonl", .{id}), arena, .limited(1 << 20));
+    const text = try dir.readFileAlloc(io, try arena.print("{s}.jsonl", .{id}), arena, .limited(1 << 20));
     const loaded = try sessions.parse(testing.allocator, text);
     defer loaded.deinit(testing.allocator);
     try testing.expectEqual(4, loaded.history.len);
@@ -1081,7 +1085,7 @@ test "built jig --no-init skips init.lua" {
 }
 
 test "the built jig freezes Lua tool and hook registration after init" {
-    var temp = try @import("tools.zig").TestDir.init();
+    var temp = try tools.TestDir.init();
     defer temp.deinit();
     const io = testing.io;
     const dir = temp.tmp.dir;
@@ -1191,7 +1195,7 @@ fn expectSigned(arena: Allocator, path: []const u8) !void {
 
 test "the built jig pins the signed launcher without shims and replaces it on restart" {
     if (!sandbox.supported) return error.SkipZigTest;
-    var temp = try @import("tools.zig").TestDir.init();
+    var temp = try tools.TestDir.init();
     defer temp.deinit();
     const arena = temp.arena();
     const io = testing.io;
@@ -1205,13 +1209,13 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     const short = try ShortTemp.init(arena, "restart");
     defer short.deinit();
     try environ.put("TMPDIR", short.path);
-    const runtime_name = if (@import("builtin").os.tag.isDarwin())
-        try std.fmt.allocPrint(arena, "jig-{d}", .{std.c.getuid()})
+    const runtime_name = if (builtin.os.tag.isDarwin())
+        try arena.print("jig-{d}", .{std.c.getuid()})
     else
         "jig";
-    const live = try std.fmt.allocPrint(arena, "{s}/{s}/{d}", .{ short.path, runtime_name, std.c.getpid() });
+    const live = try arena.print("{s}/{s}/{d}", .{ short.path, runtime_name, std.c.getpid() });
     try Io.Dir.cwd().createDirPath(io, live);
-    const sibling = try std.fs.path.join(arena, &.{ live, "live" });
+    const sibling = try Io.Dir.path.join(arena, &.{ live, "live" });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = sibling, .data = "another live core" });
 
     var messages: Messages = .{ .skip = helpers.isState };
@@ -1224,10 +1228,10 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
     try messages.waitFor(.response, 1);
 
-    const root = try std.fmt.allocPrint(arena, "{s}/{s}/{d}", .{ short.path, runtime_name, child.process.id.? });
-    const launcher = try std.fs.path.join(arena, &.{ root, sandbox.launcher_name });
-    const socket = try std.fs.path.join(arena, &.{ root, "core.sock" });
-    const marker = try std.fs.path.join(arena, &.{ root, "old-runtime" });
+    const root = try arena.print("{s}/{s}/{d}", .{ short.path, runtime_name, child.process.id.? });
+    const launcher = try Io.Dir.path.join(arena, &.{ root, sandbox.launcher_name });
+    const socket = try Io.Dir.path.join(arena, &.{ root, "core.sock" });
+    const marker = try Io.Dir.path.join(arena, &.{ root, "old-runtime" });
     const signed = try dir.statFile(io, launcher, .{});
     try testing.expect(signed.inode != (try dir.statFile(io, "program", .{})).inode);
     try testing.expectError(error.FileNotFound, dir.access(io, socket, .{}));
@@ -1261,7 +1265,7 @@ test "the built jig pins the signed launcher without shims and replaces it on re
 
 test "the built jig refuses to start a sandbox without a pinned launcher" {
     if (!sandbox.supported) return error.SkipZigTest;
-    var temp = try @import("tools.zig").TestDir.init();
+    var temp = try tools.TestDir.init();
     defer temp.deinit();
     const arena = temp.arena();
     const io = testing.io;
@@ -1269,8 +1273,8 @@ test "the built jig refuses to start a sandbox without a pinned launcher" {
     const exe = try builtJig();
     defer testing.allocator.free(exe);
     _ = try temp.write("jig/init.lua", "jig.sandbox = {}\n");
-    const blocked = if (@import("builtin").os.tag.isDarwin())
-        try std.fmt.allocPrint(arena, "runtime/jig-{d}", .{std.c.getuid()})
+    const blocked = if (builtin.os.tag.isDarwin())
+        try arena.print("runtime/jig-{d}", .{std.c.getuid()})
     else
         "runtime/jig";
     _ = try temp.write(blocked, "cannot create the runtime directory here");
@@ -1281,7 +1285,7 @@ test "the built jig refuses to start a sandbox without a pinned launcher" {
         .environ_map = &environ,
     });
     try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, result.term);
-    try testing.expect(std.mem.indexOf(u8, result.stderr, "cannot pin the sandbox launcher") != null);
+    try testing.expect(std.mem.find(u8, result.stderr, "cannot pin the sandbox launcher") != null);
 }
 
 test "built jig applies per-command shim rules, denies with reason and falls back to base" {
@@ -1299,8 +1303,8 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
     try tmp.dir.createDirPath(io, "work/guarded");
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const root = try arena.dupe(u8, buffer[0..try tmp.dir.realPath(io, &buffer)]);
-    const work = try std.fs.path.join(arena, &.{ root, "work" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data = try std.fmt.allocPrint(arena,
+    const work = try Io.Dir.path.join(arena, &.{ root, "work" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data = try arena.print(
         \\jig.model = "fake"
         \\jig.sandbox = {{
         \\  write = {{ allow = {{ "{0s}" }}, deny = {{ "{0s}/guarded" }} }},
@@ -1323,7 +1327,7 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
     defer child.stop();
     const core = child.sink();
     try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
-    const script = try std.fmt.allocPrint(arena,
+    const script = try arena.print(
         \\$ touch {0s}/guarded/a; echo touch=$?; mkdir {0s}/new; echo mkdir=$?; printf x | tee {0s}/guarded/b > /dev/null; echo tee=$?; echo '{{"id":1,"method":"pick_model"}}' | nc -U "$(dirname "$(dirname "$(command -v touch)")")/core.sock"; echo nc=$?
     , .{work});
     try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, script) } }));
@@ -1335,19 +1339,19 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
         else => {},
     } else return error.TestUnexpectedResult;
     errdefer std.debug.print("the command printed:\n{s}\n", .{output});
-    try testing.expect(std.mem.indexOf(u8, output, "touch=0") != null);
+    try testing.expect(std.mem.find(u8, output, "touch=0") != null);
     try tmp.dir.access(io, "work/guarded/a", .{});
-    try testing.expect(std.mem.indexOf(u8, output, "jig: use the write tool") != null);
-    try testing.expect(std.mem.indexOf(u8, output, "mkdir=1") != null);
+    try testing.expect(std.mem.find(u8, output, "jig: use the write tool") != null);
+    try testing.expect(std.mem.find(u8, output, "mkdir=1") != null);
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "work/new", .{}));
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "work/guarded/b", .{}));
-    try testing.expect(std.mem.indexOf(u8, output, "tee=1") != null);
+    try testing.expect(std.mem.find(u8, output, "tee=1") != null);
     // The socket of the core is next to the shims, and no sandboxed process reaches it.
-    try testing.expect(std.mem.indexOf(u8, output, "nc=0") == null);
-    try testing.expect(std.mem.indexOf(u8, output, "nc=1") != null);
-    const runtime = try std.fmt.allocPrint(arena, "{s}/jig-{d}/{d}", .{ temp.path, std.c.getuid(), child.process.id.? });
-    try expectSigned(arena, try std.fs.path.join(arena, &.{ runtime, sandbox.launcher_name }));
-    try expectSigned(arena, try std.fs.path.join(arena, &.{ runtime, "bin/touch" }));
+    try testing.expect(std.mem.find(u8, output, "nc=0") == null);
+    try testing.expect(std.mem.find(u8, output, "nc=1") != null);
+    const runtime = try arena.print("{s}/jig-{d}/{d}", .{ temp.path, std.c.getuid(), child.process.id.? });
+    try expectSigned(arena, try Io.Dir.path.join(arena, &.{ runtime, sandbox.launcher_name }));
+    try expectSigned(arena, try Io.Dir.path.join(arena, &.{ runtime, "bin/touch" }));
 }
 
 test "the built jig holds the tools to the sandbox policy of init.lua and tells the model about it" {
@@ -1407,7 +1411,7 @@ test "the built jig holds the tools to the sandbox policy of init.lua and tells 
 }
 
 test "jig named jig-sandbox runs a program in the sandbox of the profile on fd 3" {
-    if (!@import("sandbox.zig").supported) {
+    if (!sandbox.supported) {
         return error.SkipZigTest;
     }
     const io = testing.io;
@@ -1420,22 +1424,22 @@ test "jig named jig-sandbox runs a program in the sandbox of the profile on fd 3
     defer tmp.cleanup();
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const root = buffer[0..try tmp.dir.realPath(io, &buffer)];
-    const blocked = try std.fs.path.join(arena, &.{ root, "blocked" });
-    const jig = try std.Io.Dir.cwd().realPathFileAlloc(io, exe, arena);
+    const blocked = try Io.Dir.path.join(arena, &.{ root, "blocked" });
+    const jig = try Io.Dir.cwd().realPathFileAlloc(io, exe, arena);
     const profile = "(version 1)(allow default)(deny file-write*)(allow file-write* (literal \"/dev/null\"))";
 
-    const script = try std.fmt.allocPrint(arena, "exec 3>&- ; printf '%s' '{s}' > profile; exec 3<profile; exec -a jig-sandbox {s} /bin/sh -c 'touch {s} 2>&1; echo \"fd3: $(ls /dev/fd/3 2>&1 | head -c 2)\"'", .{ profile, jig, blocked });
+    const script = try arena.print("exec 3>&- ; printf '%s' '{s}' > profile; exec 3<profile; exec -a jig-sandbox {s} /bin/sh -c 'touch {s} 2>&1; echo \"fd3: $(ls /dev/fd/3 2>&1 | head -c 2)\"'", .{ profile, jig, blocked });
     const environ = try testEnviron(arena, tmp.dir);
     const sandboxed = try std.process.run(arena, io, .{ .argv = &.{ "/bin/bash", "-c", script }, .cwd = .{ .dir = tmp.dir }, .environ_map = &environ });
     errdefer std.debug.print("{s}{s}\n", .{ sandboxed.stdout, sandboxed.stderr });
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, sandboxed.term);
-    try testing.expect(std.mem.indexOf(u8, sandboxed.stdout, "Operation not permitted") != null);
+    try testing.expect(std.mem.find(u8, sandboxed.stdout, "Operation not permitted") != null);
     // The program does not get the profile's descriptor.
-    try testing.expect(std.mem.indexOf(u8, sandboxed.stdout, "fd3: ls") != null);
+    try testing.expect(std.mem.find(u8, sandboxed.stdout, "fd3: ls") != null);
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "blocked", .{}));
 
     const bad = try std.process.run(arena, io, .{
-        .argv = &.{ "/bin/bash", "-c", try std.fmt.allocPrint(arena, "exec -a jig-sandbox {s} /bin/true 3</dev/null", .{jig}) },
+        .argv = &.{ "/bin/bash", "-c", try arena.print("exec -a jig-sandbox {s} /bin/true 3</dev/null", .{jig}) },
         .cwd = .{ .dir = tmp.dir },
         .environ_map = &environ,
     });
@@ -1450,10 +1454,10 @@ test "zig build installs the Lua type definitions below the prefix of jig" {
     const arena = arena_state.allocator();
     const exe = try builtJig();
     defer testing.allocator.free(exe);
-    const prefix = std.fs.path.dirname(std.fs.path.dirname(exe).?).?;
-    const path = try std.fs.path.join(arena, &.{ prefix, "share", "jig", "types", "jig.lua" });
-    const installed = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20));
-    try testing.expectEqualStrings(@import("extension.zig").types, installed);
+    const prefix = Io.Dir.path.dirname(Io.Dir.path.dirname(exe).?).?;
+    const path = try Io.Dir.path.join(arena, &.{ prefix, "share", "jig", "types", "jig.lua" });
+    const installed = try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20));
+    try testing.expectEqualStrings(extension.types, installed);
 }
 
 test "built jig leaves sandbox off by default and includes jig.prompt sections" {
@@ -1498,7 +1502,7 @@ test "built jig leaves sandbox off by default and includes jig.prompt sections" 
         .notice => |notice| {
             if (std.mem.eql(u8, notice.text, "sandbox") or std.mem.eql(u8, notice.text, "none")) told = notice.text;
             try testing.expect(!std.mem.startsWith(u8, notice.text, "missing"));
-            try testing.expect(std.mem.indexOf(u8, notice.text, "no sandbox for commands") == null);
+            try testing.expect(std.mem.find(u8, notice.text, "no sandbox for commands") == null);
         },
         else => {},
     };
@@ -1512,8 +1516,8 @@ test "built jig exposes installed docs in prompt, jig.paths.docs and jig docs" {
     const io = testing.io;
     const exe = try builtJig();
     defer testing.allocator.free(exe);
-    const prefix = std.fs.path.dirname(std.fs.path.dirname(exe).?).?;
-    const docs = try std.fs.path.join(arena, &.{ prefix, "share", "jig", "doc" });
+    const prefix = Io.Dir.path.dirname(Io.Dir.path.dirname(exe).?).?;
+    const docs = try Io.Dir.path.join(arena, &.{ prefix, "share", "jig", "doc" });
     const root = try Io.Dir.cwd().realPathFileAlloc(io, docs, arena);
 
     var tmp = testing.tmpDir(.{});
@@ -1548,9 +1552,9 @@ test "built jig exposes installed docs in prompt, jig.paths.docs and jig docs" {
     try testing.expectEqualStrings("docs", told.?);
 
     const run = try std.process.run(arena, io, .{ .cwd = .{ .dir = tmp.dir }, .environ_map = &environ, .argv = &.{ exe, "docs" } });
-    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{s}\n", .{root}), run.stdout);
+    try testing.expectEqualStrings(try arena.print("{s}\n", .{root}), run.stdout);
     const found = try std.process.run(arena, io, .{ .cwd = .{ .dir = tmp.dir }, .environ_map = &environ, .argv = &.{ exe, "docs", "jig docs" } });
-    try testing.expect(std.mem.indexOf(u8, found.stdout, "index.md:") != null);
+    try testing.expect(std.mem.find(u8, found.stdout, "index.md:") != null);
 }
 
 test "built jig includes context files and skills in prompt and warns on duplicate skill" {
@@ -1582,14 +1586,14 @@ test "built jig includes context files and skills in prompt and warns on duplica
         },
     };
     for (files) |file| {
-        try tmp.dir.createDirPath(io, std.fs.path.dirname(file[0]).?);
+        try tmp.dir.createDirPath(io, Io.Dir.path.dirname(file[0]).?);
         try tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
     }
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const root = buffer[0..try tmp.dir.realPath(io, &buffer)];
     var environ = try testEnviron(arena, tmp.dir);
-    try environ.put("XDG_CONFIG_HOME", try std.fs.path.join(arena, &.{ root, "config" }));
-    try environ.put("XDG_DATA_HOME", try std.fs.path.join(arena, &.{ root, "data" }));
+    try environ.put("XDG_CONFIG_HOME", try Io.Dir.path.join(arena, &.{ root, "config" }));
+    try environ.put("XDG_DATA_HOME", try Io.Dir.path.join(arena, &.{ root, "data" }));
     try environ.put("CLOUDFLARE_ACCOUNT_ID", "a");
     try environ.put("CLOUDFLARE_API_TOKEN", "t");
 
@@ -1612,7 +1616,7 @@ test "built jig includes context files and skills in prompt and warns on duplica
             try testing.expect(!std.mem.eql(u8, notice.text, "both skills"));
             if (std.mem.startsWith(u8, notice.text, "the skill demo is in more than one place; using ")) {
                 duplicate = true;
-                try testing.expect(std.mem.indexOf(u8, notice.text, "/data/jig/skills/demo/SKILL.md, not ") != null);
+                try testing.expect(std.mem.find(u8, notice.text, "/data/jig/skills/demo/SKILL.md, not ") != null);
             }
         },
         else => {},

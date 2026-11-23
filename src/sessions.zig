@@ -251,7 +251,7 @@ fn readLines(arena: Allocator, text: []const u8, damage: ?*Damage) ParseError!Fi
     var nodes: std.ArrayList(Node) = .empty;
     var header: ?Header = null;
     var valid_len: usize = 0;
-    while (std.mem.indexOfScalarPos(u8, text, valid_len, '\n')) |end| {
+    while (std.mem.findScalarPos(u8, text, valid_len, '\n')) |end| {
         const line = text[valid_len..end];
         valid_len = end + 1;
         line_number += 1;
@@ -413,7 +413,7 @@ fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage) ParseError!Loa
 fn kindOf(arena: Allocator, line: []const u8) ParseError![]const u8 {
     const start = "{\"type\":\"";
     if (std.mem.startsWith(u8, line, start)) {
-        if (std.mem.indexOfAnyPos(u8, line, start.len, "\"\\")) |end| {
+        if (std.mem.findAnyPos(u8, line, start.len, "\"\\")) |end| {
             if (line[end] == '"') return line[start.len..end];
         }
     }
@@ -719,7 +719,7 @@ fn fileName(buffer: *[id_len + extension.len]u8, id: []const u8) error{InvalidSe
     for (id) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '-') {
         return error.InvalidSessionId;
     };
-    return std.fmt.bufPrint(buffer, "{s}" ++ extension, .{id}) catch unreachable;
+    return std.mem.print(buffer, "{s}" ++ extension, .{id}) catch unreachable;
 }
 
 /// A new session id for a session that starts now. Ids sort by their time.
@@ -735,7 +735,7 @@ fn idAt(unix_seconds: i64, random: [4]u8) [id_len]u8 {
     const month_day = year_day.calculateMonthDay();
     const day_seconds = seconds.getDaySeconds();
     var id: [id_len]u8 = undefined;
-    _ = std.fmt.bufPrint(&id, "{d:0>4}{d:0>2}{d:0>2}T{d:0>2}{d:0>2}{d:0>2}-{x}", .{
+    _ = std.mem.print(&id, "{d:0>4}{d:0>2}{d:0>2}T{d:0>2}{d:0>2}{d:0>2}-{x}", .{
         year_day.year,
         month_day.month.numeric(),
         @as(u8, month_day.day_index) + 1,
@@ -750,10 +750,10 @@ fn idAt(unix_seconds: i64, random: [4]u8) [id_len]u8 {
 /// The directory that holds the session directories of all projects.
 pub fn root(arena: Allocator, env: *const std.process.Environ.Map) error{ OutOfMemory, NoHome }![]const u8 {
     if (env.get("XDG_STATE_HOME")) |state| if (state.len > 0) {
-        return std.fs.path.join(arena, &.{ state, "jig", "sessions" });
+        return Io.Dir.path.join(arena, &.{ state, "jig", "sessions" });
     };
     const home = env.get("HOME") orelse return error.NoHome;
-    return std.fs.path.join(arena, &.{ home, ".local", "state", "jig", "sessions" });
+    return Io.Dir.path.join(arena, &.{ home, ".local", "state", "jig", "sessions" });
 }
 
 /// The name of the session directory of the project at this real path.
@@ -770,7 +770,7 @@ pub fn openDir(io: Io, root_path: []const u8, cwd: []const u8) !Io.Dir {
     var real_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const real = real_buffer[0..try Io.Dir.cwd().realPathFile(io, cwd, &real_buffer)];
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buffer, "{s}{c}{s}", .{ root_path, std.fs.path.sep, dirName(real) });
+    const path = try std.mem.print(&path_buffer, "{s}{c}{s}", .{ root_path, Io.Dir.path.sep, dirName(real) });
     _ = try Io.Dir.cwd().createDirPathStatus(io, path, private_dir);
     const dir = try Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
     errdefer dir.close(io);
@@ -818,7 +818,7 @@ fn isEmpty(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8) bool {
     var reader = file.reader(io, &buffer);
     const text = reader.interface.allocRemaining(gpa, .limited(max_header_len + 1)) catch return false;
     defer gpa.free(text);
-    if (text.len == 0 or text.len > max_header_len or std.mem.indexOfScalar(u8, text, '\n') != text.len - 1) return false;
+    if (text.len == 0 or text.len > max_header_len or std.mem.findScalar(u8, text, '\n') != text.len - 1) return false;
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     checkHeader(parseLine(Header, arena.allocator(), text[0 .. text.len - 1]) catch return false) catch return false;
@@ -922,7 +922,7 @@ test "reopened session continues appending to one parent chain" {
         .{ .user = "two" },
     }, loaded.history);
     try testing.expectEqual(2, loaded.leaf.?);
-    try testing.expect(std.mem.indexOf(u8, text, "\"id\":2,\"parent\":1,") != null);
+    try testing.expect(std.mem.find(u8, text, "\"id\":2,\"parent\":1,") != null);
     try testing.expectEqual(null, loaded.selection);
 }
 
@@ -975,7 +975,7 @@ test "a new session is private and allows only one writer" {
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const cwd = buffer[0..try tmp.dir.realPath(io, &buffer)];
     var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const session_root = try std.fmt.bufPrint(&root_buffer, "{s}/sessions", .{cwd});
+    const session_root = try std.mem.print(&root_buffer, "{s}/sessions", .{cwd});
     const dir = try openDir(io, session_root, cwd);
     defer dir.close(io);
     var first: Journal = undefined;
@@ -989,7 +989,7 @@ test "a new session is private and allows only one writer" {
             defer second.close();
             return error.SessionOpenedTwice;
         } else |err| try testing.expectEqual(error.WouldBlock, err);
-        if (@hasDecl(Io.File.Permissions, "toMode")) {
+        if (@hasDecl(Permissions, "toMode")) {
             try testing.expectEqual(0o600, (try first.file.stat(io)).permissions.toMode() & 0o777);
             try testing.expectEqual(0o700, (try dir.stat(io)).permissions.toMode() & 0o777);
         }
@@ -1013,8 +1013,8 @@ test "the file of a subagent goes below its session, named after its call" {
 
     const text = try tmp.dir.readFileAlloc(io, test_id ++ "/agents/toolu_01_a.jsonl", testing.allocator, .limited(4096));
     defer testing.allocator.free(text);
-    try testing.expect(std.mem.indexOf(u8, text, "\"id\":\"toolu/01:a\"") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "find x") != null);
+    try testing.expect(std.mem.find(u8, text, "\"id\":\"toolu/01:a\"") != null);
+    try testing.expect(std.mem.find(u8, text, "find x") != null);
 }
 
 test "truncated trailing line is ignored on load and next record starts cleanly" {
@@ -1253,8 +1253,8 @@ test "equivalent cwd paths map to same session directory while distinct paths di
     try tmp.dir.createDirPath(io, "project");
     try tmp.dir.createDirPath(io, "other");
     try tmp.dir.symLink(io, "project", "link", .{});
-    const sessions = try std.fs.path.join(arena, &.{ base, "state" });
-    const project = try std.fs.path.join(arena, &.{ base, "project" });
+    const sessions = try Io.Dir.path.join(arena, &.{ base, "state" });
+    const project = try Io.Dir.path.join(arena, &.{ base, "project" });
 
     var journal: Journal = undefined;
     {
@@ -1270,7 +1270,7 @@ test "equivalent cwd paths map to same session directory while distinct paths di
         }
     }
     {
-        const dir = try openDir(io, sessions, try std.fs.path.join(arena, &.{ base, "link" }));
+        const dir = try openDir(io, sessions, try Io.Dir.path.join(arena, &.{ base, "link" }));
         defer dir.close(io);
         try testing.expectEqualStrings("20260101T235959-ffffffff", &(try lastUsed(testing.allocator, io, dir)).?);
 
@@ -1282,7 +1282,7 @@ test "equivalent cwd paths map to same session directory while distinct paths di
         try testing.expectEqualStrings("20260102T030405-0123abcd", &(try lastUsed(testing.allocator, io, dir)).?);
     }
     {
-        const dir = try openDir(io, sessions, try std.fs.path.join(arena, &.{ base, "other" }));
+        const dir = try openDir(io, sessions, try Io.Dir.path.join(arena, &.{ base, "other" }));
         defer dir.close(io);
         try testing.expectEqual(null, try lastUsed(testing.allocator, io, dir));
 
@@ -1338,7 +1338,7 @@ test "equivalent cwd paths map to same session directory while distinct paths di
     }
 
     const name = dirName(project);
-    try testing.expectEqualStrings(project, try tmp.dir.readFileAlloc(io, try std.fs.path.join(arena, &.{ "state", &name, "path" }), arena, .limited(4096)));
+    try testing.expectEqualStrings(project, try tmp.dir.readFileAlloc(io, try Io.Dir.path.join(arena, &.{ "state", &name, "path" }), arena, .limited(4096)));
 }
 
 test "journal snapshot captures written records including UI display metadata" {

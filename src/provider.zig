@@ -1,6 +1,7 @@
 const std = @import("std");
 const models = @import("models.zig");
 const tools = @import("tools.zig");
+const compaction = @import("compaction.zig");
 const Abort = @import("abort.zig").Abort;
 
 pub const ToolCall = struct {
@@ -145,7 +146,7 @@ pub const Message = union(enum) {
 /// The parts of the text that a model reads for a summary, which every API
 /// shape sends as a user message.
 pub fn summaryParts(text: []const u8) [4][]const u8 {
-    return .{ @import("compaction.zig").summary_intro, "<summary>\n", text, "\n</summary>" };
+    return .{ compaction.summary_intro, "<summary>\n", text, "\n</summary>" };
 }
 
 pub const Request = struct {

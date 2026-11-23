@@ -68,6 +68,7 @@ pub const Transcript = struct {
         self.items.deinit(self.gpa);
         for (self.held.items) |item| item.deinit(self.gpa);
         self.held.deinit(self.gpa);
+        self.* = undefined;
     }
 
     /// Removes every item.
@@ -131,7 +132,7 @@ pub const Transcript = struct {
                 const from = kept.len - ToolResult.max_kept;
                 const start = if (kept[from - 1] == '\n')
                     from
-                else if (std.mem.indexOfScalarPos(u8, kept, from, '\n')) |newline|
+                else if (std.mem.findScalarPos(u8, kept, from, '\n')) |newline|
                     newline + 1
                 else blk: {
                     var cut = from;
@@ -517,7 +518,7 @@ test "the output of a running call keeps its last lines" {
     transcript.apply(try makeCall(gpa, "call-1"));
     var line: [1000]u8 = undefined;
     for (0..250) |number| {
-        transcript.apply(try makeOutput(gpa, "call-1", try std.fmt.bufPrint(&line, "{d:0>999}\n", .{number})));
+        transcript.apply(try makeOutput(gpa, "call-1", try std.mem.print(&line, "{d:0>999}\n", .{number})));
     }
     const output = transcript.items.items[0].tool.output.items;
     try testing.expect(output.len <= 100 * 1024);

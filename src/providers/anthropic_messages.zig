@@ -371,6 +371,7 @@ pub const Parser = struct {
         self.blocks.deinit(self.gpa);
         self.id.deinit(self.gpa);
         self.arena.deinit();
+        self.* = undefined;
     }
 
     /// Applies the data of one event. Returns true when the message has stopped.
@@ -753,7 +754,7 @@ test "stop reasons map to Finish variants and unknown ones report their name" {
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
         var buffer: [160]u8 = undefined;
-        const event = try std.fmt.bufPrint(&buffer, "{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":3}}}}", .{case[0]});
+        const event = try std.mem.print(&buffer, "{{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{s}\"}},\"usage\":{{\"output_tokens\":3}}}}", .{case[0]});
 
         _ = try parser.apply(event, recorder.sink());
         try testing.expect(try parser.apply("{\"type\":\"message_stop\"}", recorder.sink()));
@@ -929,8 +930,8 @@ test "thread continuation sends only new messages while fixed fields and history
         \\
         \\
     )).?;
-    try testing.expectEqual(null, std.mem.indexOf(u8, state.json, "secret"));
-    try testing.expectEqual(null, std.mem.indexOf(u8, state.json, &std.fmt.bytesToHex(chain.account, .lower)));
+    try testing.expectEqual(null, std.mem.find(u8, state.json, "secret"));
+    try testing.expectEqual(null, std.mem.find(u8, state.json, &std.fmt.bytesToHex(chain.account, .lower)));
 
     const result: provider.Message = .{ .tool_result = .{ .call_id = "call_A", .text = "A" } };
     const history = [_]provider.Message{ first[0], .{ .assistant = .{ .text = "", .tool_calls = recorder.calls.items, .state = state } }, result };
@@ -1028,7 +1029,7 @@ test "a reply is kept in a thread only after it stops cleanly" {
         _ = try chainedBody(arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = case.model }, &chain);
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
-        const events = try std.fmt.allocPrint(arena,
+        const events = try arena.print(
             \\data: {{"type":"message_start","message":{s}}}
             \\
             \\data: {{"type":"content_block_start","index":0,"content_block":{{"type":"text","text":"ok"}}}}

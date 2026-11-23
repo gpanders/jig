@@ -105,7 +105,9 @@ pub fn parse(text: []const u8) ParseError!Key {
 }
 
 fn base(part: []const u8) ParseError!Key.Base {
-    const len = std.unicode.utf8ByteSequenceLength(if (part.len == 0) return error.InvalidKey else part[0]) catch return error.InvalidKey;
+    const len = std.unicode.utf8ByteSequenceLength(
+        if (part.len == 0) return error.InvalidKey else part[0],
+    ) catch return error.InvalidKey;
     if (len == part.len) {
         const char = std.unicode.utf8Decode(part) catch return error.InvalidKey;
         if (char < ' ' or char == 0x7f) return error.InvalidKey;
@@ -157,7 +159,19 @@ test "two spellings of one key are the same key" {
 }
 
 test "a key that cannot be read is an error" {
-    for ([_][]const u8{ "", "ctrl+", "+", "ctrl++", "ctrl+ctrl+a", "hyper+a", "ab", "ctrl+b>c", "[KeyA]", "\x01", "f13" }) |text| {
+    for ([_][]const u8{
+        "",
+        "ctrl+",
+        "+",
+        "ctrl++",
+        "ctrl+ctrl+a",
+        "hyper+a",
+        "ab",
+        "ctrl+b>c",
+        "[KeyA]",
+        "\x01",
+        "f13",
+    }) |text| {
         try testing.expectError(error.InvalidKey, parse(text));
     }
 }

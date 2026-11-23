@@ -94,7 +94,9 @@ pub const builtin_providers: []const ProviderEntry = blk: {
         if (std.mem.eql(u8, entry.name, "workers-ai")) break entry;
     } else unreachable;
     for (&all) |*entry| {
-        if (std.mem.eql(u8, entry.name, "cloudflare-ai-gateway")) entry.models = workers_ai.models ++ entry.models;
+        if (std.mem.eql(u8, entry.name, "cloudflare-ai-gateway")) {
+            entry.models = workers_ai.models ++ entry.models;
+        }
     }
     const built = all;
     break :blk &built;
@@ -184,31 +186,44 @@ pub const Config = struct {
 };
 
 /// The directory of the user's config.
-pub fn dir(arena: Allocator, env: *const Environ.Map) error{ OutOfMemory, NoHome }![]const u8 {
+pub fn dir(
+    arena: Allocator,
+    env: *const Environ.Map,
+) error{ OutOfMemory, NoHome }![]const u8 {
     if (env.get("XDG_CONFIG_HOME")) |home| if (home.len > 0) {
-        return std.fs.path.join(arena, &.{ home, "jig" });
+        return std.Io.Dir.path.join(arena, &.{ home, "jig" });
     };
     const home = env.get("HOME") orelse return error.NoHome;
-    return std.fs.path.join(arena, &.{ home, ".config", "jig" });
+    return std.Io.Dir.path.join(arena, &.{ home, ".config", "jig" });
 }
 
 /// The directory of the user's data, for things that belong to one machine.
-pub fn dataDir(arena: Allocator, env: *const Environ.Map) error{ OutOfMemory, NoHome }![]const u8 {
+pub fn dataDir(
+    arena: Allocator,
+    env: *const Environ.Map,
+) error{ OutOfMemory, NoHome }![]const u8 {
     if (env.get("XDG_DATA_HOME")) |home| if (home.len > 0) {
-        return std.fs.path.join(arena, &.{ home, "jig" });
+        return std.Io.Dir.path.join(arena, &.{ home, "jig" });
     };
     const home = env.get("HOME") orelse return error.NoHome;
-    return std.fs.path.join(arena, &.{ home, ".local", "share", "jig" });
+    return std.Io.Dir.path.join(arena, &.{ home, ".local", "share", "jig" });
 }
 
 /// The directory of the user's Lua modules in the data directory.
-pub fn modulesDir(arena: Allocator, env: *const Environ.Map) error{ OutOfMemory, NoHome }![]const u8 {
-    return std.fs.path.join(arena, &.{ try dataDir(arena, env), "lua" });
+pub fn modulesDir(
+    arena: Allocator,
+    env: *const Environ.Map,
+) error{ OutOfMemory, NoHome }![]const u8 {
+    return std.Io.Dir.path.join(arena, &.{ try dataDir(arena, env), "lua" });
 }
 
 /// The config of `input`, with providers and models in the order of their
 /// names. The result lives in `arena`, in `input` and in `env`.
-pub fn build(arena: Allocator, input: Input, env: *const Environ.Map) error{OutOfMemory}!Config {
+pub fn build(
+    arena: Allocator,
+    input: Input,
+    env: *const Environ.Map,
+) error{OutOfMemory}!Config {
     const span = trace.begin("config.build");
     defer span.end();
     var notices: std.ArrayList([]const u8) = .empty;
@@ -221,7 +236,12 @@ pub fn build(arena: Allocator, input: Input, env: *const Environ.Map) error{OutO
     var unavailable: std.ArrayList(Config.Unavailable) = .empty;
     for (given) |entry| {
         if (std.mem.eql(u8, entry.name, fake_provider)) {
-            try notices.append(arena, try std.fmt.allocPrint(arena, "the provider name {s} is taken; choose another", .{fake_provider}));
+            try notices.append(
+                arena,
+                try arena.print("the provider name {s} is taken; choose another", .{
+                    fake_provider,
+                }),
+            );
             continue;
         }
         const sorted = try arena.dupe(Model, entry.models);
@@ -233,7 +253,11 @@ pub fn build(arena: Allocator, input: Input, env: *const Environ.Map) error{OutO
                 .id = model.id,
                 .provider = entry.name,
                 .shape = model.shape orelse entry.shape,
-                .chat_completions = merge(models.ChatCompletionsOptions, entry.chat_completions, model.chat_completions),
+                .chat_completions = merge(
+                    models.ChatCompletionsOptions,
+                    entry.chat_completions,
+                    model.chat_completions,
+                ),
                 .responses = merge(models.ResponsesOptions, entry.responses, model.responses),
                 .anthropic = merge(models.AnthropicOptions, entry.anthropic, model.anthropic),
                 .context_window = model.context_window,
@@ -254,7 +278,16 @@ pub fn build(arena: Allocator, input: Input, env: *const Environ.Map) error{OutO
         } else .{ .provider = entry.name };
         var missing: []const u8 = undefined;
         var left_out: std.ArrayList(LeftOut) = .empty;
-        const resolved = resolve(arena, entry, sorted, entries.items[first..], credential, env, &missing, &left_out);
+        const resolved = resolve(
+            arena,
+            entry,
+            sorted,
+            entries.items[first..],
+            credential,
+            env,
+            &missing,
+            &left_out,
+        );
         var kept = first;
         for (entries.items[first..], 0..) |known, at| {
             const dropped = for (left_out.items) |out| {
@@ -266,25 +299,44 @@ pub fn build(arena: Allocator, input: Input, env: *const Environ.Map) error{OutO
         }
         entries.shrinkRetainingCapacity(kept);
         for (left_out.items) |out| {
-            try notices.append(arena, try std.fmt.allocPrint(arena, "the model {s} of the catalog of {s} is left out: {s}", .{ sorted[out.at].name, entry.name, out.reason }));
+            try notices.append(
+                arena,
+                try arena.print("the model {s} of the catalog of {s} is left out: {s}", .{
+                    sorted[out.at].name,
+                    entry.name,
+                    out.reason,
+                }),
+            );
         }
         if (resolved) |provider| {
             try usable.append(arena, provider);
         } else |err| {
             const reason = switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                error.NotSet => try std.fmt.allocPrint(arena, "{s} is not set", .{missing}),
-                error.BadUrl => if (missing.len > 0) try std.fmt.allocPrint(arena, "the url of its model {s} is not valid", .{missing}) else "its url is not valid",
+                error.NotSet => try arena.print("{s} is not set", .{missing}),
+                error.BadUrl => if (missing.len > 0)
+                    try arena.print("the url of its model {s} is not valid", .{missing})
+                else
+                    "its url is not valid",
                 error.NoCredential => credential.problem.?,
                 error.BadCatalogUrl => "the url of its catalog is not valid",
                 error.BadHeaderName => "a header name is not valid",
-                error.BadHeaderValue => try std.fmt.allocPrint(arena, "the value of its header {s} is not valid", .{missing}),
+                error.BadHeaderValue => try arena.print(
+                    "the value of its header {s} is not valid",
+                    .{missing},
+                ),
                 error.BadToken => "its credential is not a valid header value",
                 error.BadScheme => "the scheme of its credential header is not valid",
             };
             try unavailable.append(arena, .{ .name = entry.name, .reason = reason });
             if (err == error.NoCredential and credential.missing) continue;
-            try notices.append(arena, try std.fmt.allocPrint(arena, "the provider {s} is not available: {s}", .{ entry.name, reason }));
+            try notices.append(
+                arena,
+                try arena.print("the provider {s} is not available: {s}", .{
+                    entry.name,
+                    reason,
+                }),
+            );
         }
     }
     return .{
@@ -309,7 +361,9 @@ fn byName(comptime T: type) fn (void, T, T) bool {
 fn merge(comptime T: type, base: T, over: T) T {
     var merged = over;
     inline for (comptime std.meta.fieldNames(T)) |name| {
-        if (@field(merged, name) == null) @field(merged, name) = @field(base, name);
+        if (@field(merged, name) == null) {
+            @field(merged, name) = @field(base, name);
+        }
     }
     return merged;
 }
@@ -317,7 +371,17 @@ fn merge(comptime T: type, base: T, over: T) T {
 /// A model of a catalog that jig cannot use, by its place among the models.
 const LeftOut = struct { at: usize, reason: []const u8 };
 
-const ResolveError = error{ OutOfMemory, NotSet, BadUrl, BadCatalogUrl, NoCredential, BadHeaderName, BadHeaderValue, BadToken, BadScheme };
+const ResolveError = error{
+    OutOfMemory,
+    NotSet,
+    BadUrl,
+    BadCatalogUrl,
+    NoCredential,
+    BadHeaderName,
+    BadHeaderValue,
+    BadToken,
+    BadScheme,
+};
 
 /// Resolves provider `entry` and the URLs of its `models` in `known`. On
 /// `error.NotSet`, sets `missing` to the unset env var; on `error.BadUrl`, to
@@ -351,7 +415,14 @@ fn resolve(
     for (given, urls, 0..) |model, *slot, at| {
         slot.* = null;
         const reference = model.url orelse continue;
-        slot.* = modelUrl(arena, base, reference, env, model.remote and sends_credentials, missing) catch |err| {
+        slot.* = modelUrl(
+            arena,
+            base,
+            reference,
+            env,
+            model.remote and sends_credentials,
+            missing,
+        ) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             if (!model.remote) return switch (err) {
                 error.NotSet => error.NotSet,
@@ -363,7 +434,7 @@ fn resolve(
                 error.OutOfMemory => error.OutOfMemory,
             };
             const reason = switch (err) {
-                error.NotSet => try std.fmt.allocPrint(arena, "{s} is not set", .{missing.*}),
+                error.NotSet => try arena.print("{s} is not set", .{missing.*}),
                 error.OtherOrigin => "it is at another origin than its provider",
                 else => "its url is not valid",
             };
@@ -374,26 +445,46 @@ fn resolve(
     missing.* = "";
     var catalog: ?Provider.CatalogRequest = null;
     if (entry.catalog) |source| {
-        const resolved = resolveUrl(arena, base, try expand(arena, source.url, env, missing)) catch |err| switch (err) {
+        const resolved = resolveUrl(
+            arena,
+            base,
+            try expand(arena, source.url, env, missing),
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.BadUrl => return error.BadCatalogUrl,
         };
         const catalog_url = httpUrl(resolved) catch return error.BadCatalogUrl;
         const own = try expandHeaders(arena, source.headers, env, missing);
-        const trusted = sameOrigin(base, std.Uri.parse(catalog_url) catch return error.BadCatalogUrl);
+        const trusted = sameOrigin(
+            base,
+            std.Uri.parse(catalog_url) catch return error.BadCatalogUrl,
+        );
         var sent: std.ArrayList(Header) = .empty;
         if (trusted) try sent.appendSlice(arena, headers);
         try sent.appendSlice(arena, own);
         const placement = entry.credential_header orelse models.defaultCredentialHeader(.chat_completions);
         var with: ?Header = null;
         if (trusted and !hasHeader(sent.items, placement.name)) if (token) |value| {
-            with = .{ .name = placement.name, .value = if (placement.scheme) |scheme| try std.fmt.allocPrint(arena, "{s} {s}", .{ scheme, value }) else value };
+            with = .{
+                .name = placement.name,
+                .value = if (placement.scheme) |scheme|
+                    try arena.print("{s} {s}", .{ scheme, value })
+                else
+                    value,
+            };
         };
-        catalog = .{ .url = catalog_url, .credential = with, .headers = sent.items, .parse = source.parse };
+        catalog = .{
+            .url = catalog_url,
+            .credential = with,
+            .headers = sent.items,
+            .parse = source.parse,
+        };
     }
+
     for (urls, known) |resolved, *slot| if (resolved) |text| {
         slot.url = text;
     };
+
     return .{
         .name = entry.name,
         .url = url,
@@ -407,17 +498,40 @@ fn resolve(
 
 /// The url of a model at `reference`. With `guarded`, only one with the
 /// origin of `base`.
-fn modelUrl(arena: Allocator, base: std.Uri, reference: []const u8, env: *const Environ.Map, guarded: bool, missing: *[]const u8) error{ OutOfMemory, NotSet, BadUrl, OtherOrigin }![]const u8 {
-    const resolved = try httpUrl(try resolveUrl(arena, base, try expand(arena, reference, env, missing)));
-    if (guarded and !sameOrigin(base, std.Uri.parse(resolved) catch unreachable)) return error.OtherOrigin;
+fn modelUrl(
+    arena: Allocator,
+    base: std.Uri,
+    reference: []const u8,
+    env: *const Environ.Map,
+    guarded: bool,
+    missing: *[]const u8,
+) error{
+    OutOfMemory,
+    NotSet,
+    BadUrl,
+    OtherOrigin,
+}![]const u8 {
+    const resolved = try httpUrl(
+        try resolveUrl(arena, base, try expand(arena, reference, env, missing)),
+    );
+
+    if (guarded and !sameOrigin(base, std.Uri.parse(resolved) catch unreachable)) {
+        return error.OtherOrigin;
+    }
+
     return resolved;
 }
 
 /// `text` when it is an http or https url.
 fn httpUrl(text: []const u8) error{BadUrl}![]const u8 {
     const uri = std.Uri.parse(text) catch return error.BadUrl;
-    if (!std.mem.eql(u8, uri.scheme, "http") and !std.mem.eql(u8, uri.scheme, "https")) return error.BadUrl;
+
+    if (!std.mem.eql(u8, uri.scheme, "http") and !std.mem.eql(u8, uri.scheme, "https")) {
+        return error.BadUrl;
+    }
+
     if (uri.host == null) return error.BadUrl;
+
     return text;
 }
 
@@ -430,11 +544,19 @@ pub fn hasHeader(headers: []const Header, name: []const u8) bool {
 }
 
 /// `headers` with their values expanded and checked.
-fn expandHeaders(arena: Allocator, headers: []const Header, env: *const Environ.Map, missing: *[]const u8) ResolveError![]const Header {
+fn expandHeaders(
+    arena: Allocator,
+    headers: []const Header,
+    env: *const Environ.Map,
+    missing: *[]const u8,
+) ResolveError![]const Header {
     const out = try arena.alloc(Header, headers.len);
     for (out, headers) |*header, source| {
         if (!isToken(source.name)) return error.BadHeaderName;
-        header.* = .{ .name = source.name, .value = try expand(arena, source.value, env, missing) };
+        header.* = .{
+            .name = source.name,
+            .value = try expand(arena, source.value, env, missing),
+        };
         if (!isValue(header.value)) {
             missing.* = source.name;
             return error.BadHeaderValue;
@@ -447,7 +569,11 @@ fn expandHeaders(arena: Allocator, headers: []const Header, env: *const Environ.
 fn isToken(text: []const u8) bool {
     if (text.len == 0) return false;
     for (text) |c| {
-        if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", c) == null) return false;
+        if (!std.ascii.isAlphanumeric(c) and
+            std.mem.findScalar(u8, "!#$%&'*+-.^_`|~", c) == null)
+        {
+            return false;
+        }
     }
     return true;
 }
@@ -470,15 +596,24 @@ pub fn sameOrigin(a: std.Uri, b: std.Uri) bool {
 }
 
 fn portOf(uri: std.Uri) ?u16 {
-    return uri.port orelse if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) 443 else if (std.ascii.eqlIgnoreCase(uri.scheme, "http")) 80 else null;
+    return uri.port orelse if (std.ascii.eqlIgnoreCase(uri.scheme, "https"))
+        443
+    else if (std.ascii.eqlIgnoreCase(uri.scheme, "http"))
+        80
+    else
+        null;
 }
 
 /// `reference` resolved against `base`, as a browser resolves a link.
-fn resolveUrl(arena: Allocator, base: std.Uri, reference: []const u8) error{ OutOfMemory, BadUrl }![]const u8 {
+fn resolveUrl(
+    arena: Allocator,
+    base: std.Uri,
+    reference: []const u8,
+) error{ OutOfMemory, BadUrl }![]const u8 {
     var buffer = try arena.alloc(u8, reference.len * 2 + base.path.percent_encoded.len + 1);
     @memcpy(buffer[0..reference.len], reference);
     const resolved = base.resolveInPlace(reference.len, &buffer) catch return error.BadUrl;
-    return std.fmt.allocPrint(arena, "{f}", .{resolved});
+    return arena.print("{f}", .{resolved});
 }
 
 /// `text` with the value of the environment variable NAME in the place of
@@ -490,16 +625,16 @@ pub fn expand(
     env: *const Environ.Map,
     missing: *[]const u8,
 ) error{ OutOfMemory, NotSet }![]const u8 {
-    if (std.mem.indexOf(u8, text, "${") == null) {
+    if (std.mem.find(u8, text, "${") == null) {
         return text;
     }
     var out: std.ArrayList(u8) = .empty;
     var rest = text;
-    while (std.mem.indexOf(u8, rest, "${")) |start| {
-        const end = std.mem.indexOfScalarPos(u8, rest, start, '}') orelse break;
+    while (std.mem.find(u8, rest, "${")) |start| {
+        const end = std.mem.findScalarPos(u8, rest, start, '}') orelse break;
         try out.appendSlice(arena, rest[0..start]);
         const inner = rest[start + 2 .. end];
-        const split = std.mem.indexOf(u8, inner, ":-");
+        const split = std.mem.find(u8, inner, ":-");
         const name = inner[0 .. split orelse inner.len];
         const fallback = if (split) |at| inner[at + 2 ..] else null;
         const value = env.get(name);
@@ -532,6 +667,7 @@ const Fixture = struct {
     fn deinit(self: *Fixture) void {
         self.env.deinit();
         self.arena_state.deinit();
+        self.* = undefined;
     }
 
     fn build(self: *Fixture, input: Input) !Config {
@@ -540,7 +676,10 @@ const Fixture = struct {
 };
 
 const config = @This();
-const cloudflare = [_][2][]const u8{ .{ "CLOUDFLARE_ACCOUNT_ID", "acct" }, .{ "CLOUDFLARE_API_TOKEN", "secret" } };
+const cloudflare = [_][2][]const u8{
+    .{ "CLOUDFLARE_ACCOUNT_ID", "acct" },
+    .{ "CLOUDFLARE_API_TOKEN", "secret" },
+};
 const builtin_credentials = [_]Credential{
     .{ .provider = "workers-ai", .token = "secret" },
     .{ .provider = "cloudflare-ai-gateway", .token = "secret" },
@@ -560,7 +699,10 @@ test "built-in config provides Workers AI models with no default selection" {
     try testing.expectEqualStrings("@cf/deepseek-ai/deepseek-v4.1-flash-1017", deepseek.id);
     try testing.expectEqual(1_048_576, deepseek.context_window);
     try testing.expectEqual(16 * 1024, deepseek.max_output);
-    try testing.expectEqual(models.Cost{ .input = 0.30, .output = 1.20, .cache_read = 0.006 }, deepseek.cost.?);
+    try testing.expectEqual(
+        models.Cost{ .input = 0.30, .output = 1.20, .cache_read = 0.006 },
+        deepseek.cost.?,
+    );
     try testing.expectEqualStrings("none", deepseek.levels.get(.off).?);
     try testing.expectEqual(null, deepseek.levels.get(.medium));
     try testing.expectEqualStrings("max", deepseek.levels.get(.max).?);
@@ -584,7 +726,10 @@ test "built-in config provides Workers AI models with no default selection" {
 
     try testing.expectEqual(models.Shape.chat_completions, oss.shape);
     const provider = built.provider("workers-ai").?;
-    try testing.expectEqualStrings("https://api.cloudflare.com/client/v4/accounts/acct/ai/v1/chat/completions", provider.url);
+    try testing.expectEqualStrings(
+        "https://api.cloudflare.com/client/v4/accounts/acct/ai/v1/chat/completions",
+        provider.url,
+    );
     try testing.expectEqualStrings("secret", provider.token.?);
     try testing.expectEqualStrings("x-session-affinity", provider.session_header.?);
     try testing.expectEqual(null, provider.credential_header);
@@ -596,7 +741,10 @@ test "built-in AI Gateway provider expands id and routes Anthropic and OpenAI mo
     defer fixture.deinit();
     const built = try fixture.build(.{ .credentials = &builtin_credentials });
     const gateway = built.provider("cloudflare-ai-gateway").?;
-    try testing.expectEqualStrings("https://api.cloudflare.com/client/v4/accounts/acct/ai/v1/chat/completions", gateway.url);
+    try testing.expectEqualStrings(
+        "https://api.cloudflare.com/client/v4/accounts/acct/ai/v1/chat/completions",
+        gateway.url,
+    );
     try testing.expectEqualStrings("x-session-affinity", gateway.session_header.?);
     try testing.expectEqualStrings("secret", gateway.token.?);
     // Also for the Messages API, which would send the credential in x-api-key.
@@ -675,11 +823,24 @@ test "providers and models sort by name while allowing duplicate model names acr
                 .url = "http://localhost:8080/v1/chat/completions",
                 .headers = &.{.{ .name = "x-key", .value = "key ${LOCAL_KEY}!" }},
                 .models = &.{
-                    .{ .name = "qwen", .id = "qwen3", .levels = .{ .high = "high" }, .max_output = 4096 },
-                    .{ .name = "kimi", .id = "kimi-local" },
+                    .{
+                        .name = "qwen",
+                        .id = "qwen3",
+                        .levels = .{ .high = "high" },
+                        .max_output = 4096,
+                    },
+                    .{
+                        .name = "kimi",
+                        .id = "kimi-local",
+                    },
                 },
             },
-            .{ .name = "gateway", .url = "https://gateway.example/v1", .session_header = "x-s", .models = &.{.{ .name = "kimi", .id = "vendor/kimi" }} },
+            .{
+                .name = "gateway",
+                .url = "https://gateway.example/v1",
+                .session_header = "x-s",
+                .models = &.{.{ .name = "kimi", .id = "vendor/kimi" }},
+            },
         },
         .credentials = &.{.{ .provider = "local", .token = "plain" }},
     });
@@ -715,12 +876,27 @@ test "unavailable providers emit notices except for missing credentials while ot
     try fixture.init(&.{.{ "CLOUDFLARE_ACCOUNT_ID", "acct" }});
     defer fixture.deinit();
     const providers = builtin_providers ++ [_]ProviderEntry{
-        .{ .name = "local", .url = "http://localhost/v1", .models = &.{.{ .name = "qwen", .id = "q" }} },
-        .{ .name = "far", .url = "https://${FAR_HOST}/v1", .models = &.{.{ .name = "big", .id = "b" }} },
+        .{
+            .name = "local",
+            .url = "http://localhost/v1",
+            .models = &.{.{ .name = "qwen", .id = "q" }},
+        },
+        .{
+            .name = "far",
+            .url = "https://${FAR_HOST}/v1",
+            .models = &.{.{ .name = "big", .id = "b" }},
+        },
     };
     const built = try fixture.build(.{ .providers = providers, .credentials = &.{
-        .{ .provider = "workers-ai", .problem = "CLOUDFLARE_API_TOKEN is not set", .missing = true },
-        .{ .provider = "cloudflare-ai-gateway", .problem = "its auth command failed" },
+        .{
+            .provider = "workers-ai",
+            .problem = "CLOUDFLARE_API_TOKEN is not set",
+            .missing = true,
+        },
+        .{
+            .provider = "cloudflare-ai-gateway",
+            .problem = "its auth command failed",
+        },
     } });
     try testing.expectEqual(1, built.providers.len);
     try testing.expectEqual(null, built.provider("local").?.token);
@@ -729,8 +905,14 @@ test "unavailable providers emit notices except for missing credentials while ot
     try testing.expectEqualStrings("CLOUDFLARE_API_TOKEN is not set", built.whyNot("workers-ai").?);
     try testing.expectEqualStrings("FAR_HOST is not set", built.whyNot("far").?);
     try testing.expectEqual(2, built.notices.len);
-    try testing.expectEqualStrings("the provider cloudflare-ai-gateway is not available: its auth command failed", built.notices[0]);
-    try testing.expectEqualStrings("the provider far is not available: FAR_HOST is not set", built.notices[1]);
+    try testing.expectEqualStrings(
+        "the provider cloudflare-ai-gateway is not available: its auth command failed",
+        built.notices[0],
+    );
+    try testing.expectEqualStrings(
+        "the provider far is not available: FAR_HOST is not set",
+        built.notices[1],
+    );
     // The models stay known.
     try testing.expect(models.indexOf(built.models, "workers-ai/deepseek-v4.1-flash") != null);
     try testing.expect(models.indexOf(built.models, "far/big") != null);
@@ -741,12 +923,26 @@ test "a provider with the name fake and a provider with a bad url are left out w
     try fixture.init(&cloudflare);
     defer fixture.deinit();
     const built = try fixture.build(.{ .providers = &.{
-        .{ .name = "fake", .url = "http://localhost/v1", .models = &.{.{ .name = "mine", .id = "m" }} },
-        .{ .name = "odd", .url = "://", .models = &.{.{ .name = "odd-one", .id = "o" }} },
+        .{
+            .name = "fake",
+            .url = "http://localhost/v1",
+            .models = &.{.{ .name = "mine", .id = "m" }},
+        },
+        .{
+            .name = "odd",
+            .url = "://",
+            .models = &.{.{ .name = "odd-one", .id = "o" }},
+        },
     } });
     try testing.expectEqual(2, built.notices.len);
-    try testing.expectEqualStrings("the provider name fake is taken; choose another", built.notices[0]);
-    try testing.expectEqualStrings("the provider odd is not available: its url is not valid", built.notices[1]);
+    try testing.expectEqualStrings(
+        "the provider name fake is taken; choose another",
+        built.notices[0],
+    );
+    try testing.expectEqualStrings(
+        "the provider odd is not available: its url is not valid",
+        built.notices[1],
+    );
     try testing.expectEqual(null, models.indexOf(built.models, "mine"));
     try testing.expectEqual(0, built.providers.len);
 }
@@ -758,7 +954,10 @@ test "expand replaces referenced env vars and leaves plain text unchanged" {
     const arena = fixture.arena_state.allocator();
     var missing: []const u8 = "";
     try testing.expectEqualStrings("plain", try expand(arena, "plain", &fixture.env, &missing));
-    try testing.expectEqualStrings("1-1/", try expand(arena, "${A}-${A}/${EMPTY}", &fixture.env, &missing));
+    try testing.expectEqualStrings(
+        "1-1/",
+        try expand(arena, "${A}-${A}/${EMPTY}", &fixture.env, &missing),
+    );
     try testing.expectEqualStrings("1 ${A", try expand(arena, "${A} ${A", &fixture.env, &missing));
     try testing.expectEqualStrings("$A {A}", try expand(arena, "$A {A}", &fixture.env, &missing));
     try testing.expectError(error.NotSet, expand(arena, "${A}${B}", &fixture.env, &missing));
@@ -771,7 +970,10 @@ test "a variable that is not set or empty gives its fallback" {
     defer fixture.deinit();
     const arena = fixture.arena_state.allocator();
     var missing: []const u8 = "";
-    try testing.expectEqualStrings("1/default/x", try expand(arena, "${A:-2}/${B:-default}/${EMPTY:-x}", &fixture.env, &missing));
+    try testing.expectEqualStrings(
+        "1/default/x",
+        try expand(arena, "${A:-2}/${B:-default}/${EMPTY:-x}", &fixture.env, &missing),
+    );
     try testing.expectEqualStrings("/", try expand(arena, "${B:-}/", &fixture.env, &missing));
 }
 
@@ -786,19 +988,47 @@ test "model url resolves against provider url and model options override provide
         .responses = .{ .store = true },
         .anthropic = .{ .threads = true },
         .models = &.{
-            .{ .name = "a", .id = "a", .url = "workers-ai/v1/chat/completions", .chat_completions = .{ .include_usage = false } },
-            .{ .name = "anthropic", .id = "claude", .url = "anthropic/v1/messages", .shape = .anthropic_messages, .anthropic = .{ .threads = false } },
-            .{ .name = "b", .id = "b", .url = "https://other.example/${ACCOUNT}/chat", .responses = .{ .store = false } },
-            .{ .name = "c", .id = "c" },
+            .{
+                .name = "a",
+                .id = "a",
+                .url = "workers-ai/v1/chat/completions",
+                .chat_completions = .{ .include_usage = false },
+            },
+            .{
+                .name = "anthropic",
+                .id = "claude",
+                .url = "anthropic/v1/messages",
+                .shape = .anthropic_messages,
+                .anthropic = .{ .threads = false },
+            },
+            .{
+                .name = "b",
+                .id = "b",
+                .url = "https://other.example/${ACCOUNT}/chat",
+                .responses = .{ .store = false },
+            },
+            .{
+                .name = "c",
+                .id = "c",
+            },
         },
     }} });
     try testing.expectEqual(0, built.notices.len);
-    try testing.expectEqualStrings("https://gateway.example/v1/a1/default/", built.provider("gateway").?.url);
-    try testing.expectEqualStrings("https://gateway.example/v1/a1/default/workers-ai/v1/chat/completions", built.models[0].url);
+    try testing.expectEqualStrings(
+        "https://gateway.example/v1/a1/default/",
+        built.provider("gateway").?.url,
+    );
+    try testing.expectEqualStrings(
+        "https://gateway.example/v1/a1/default/workers-ai/v1/chat/completions",
+        built.models[0].url,
+    );
     try testing.expectEqual(false, built.models[0].chat_completions.include_usage.?);
     try testing.expectEqual(models.Shape.chat_completions, built.models[0].shape);
     try testing.expectEqual(models.Shape.anthropic_messages, built.models[1].shape);
-    try testing.expectEqualStrings("https://gateway.example/v1/a1/default/anthropic/v1/messages", built.models[1].url);
+    try testing.expectEqualStrings(
+        "https://gateway.example/v1/a1/default/anthropic/v1/messages",
+        built.models[1].url,
+    );
     try testing.expectEqualStrings("https://other.example/a1/chat", built.models[2].url);
     try testing.expectEqual(true, built.models[2].chat_completions.include_usage.?);
     try testing.expectEqual(false, built.models[2].responses.store.?);
@@ -812,9 +1042,15 @@ test "a model url with a variable that is not set makes its provider unavailable
     var fixture: Fixture = undefined;
     try fixture.init(&.{});
     defer fixture.deinit();
-    const built = try fixture.build(.{ .providers = &.{
-        .{ .name = "unset", .url = "https://unset.example/", .models = &.{.{ .name = "u", .id = "u", .url = "${NOT_SET}/chat" }} },
-    } });
+    const built = try fixture.build(.{
+        .providers = &.{
+            .{
+                .name = "unset",
+                .url = "https://unset.example/",
+                .models = &.{.{ .name = "u", .id = "u", .url = "${NOT_SET}/chat" }},
+            },
+        },
+    });
     try testing.expectEqualStrings("NOT_SET is not set", built.whyNot("unset").?);
 }
 
@@ -824,14 +1060,49 @@ test "invalid header or credential disables provider without leaking secret valu
     defer fixture.deinit();
     const built = try fixture.build(.{
         .providers = &.{
-            .{ .name = "name", .url = "https://p.example/", .headers = &.{.{ .name = "x key", .value = "v" }} },
-            .{ .name = "value", .url = "https://p.example/", .headers = &.{.{ .name = "x-evil", .value = "${EVIL}" }} },
-            .{ .name = "catalog", .url = "https://p.example/", .catalog = .{ .url = "models", .headers = &.{.{ .name = "x-list", .value = "a\x00b" }} } },
-            .{ .name = "session", .url = "https://p.example/", .session_header = "x-session:" },
-            .{ .name = "token", .url = "https://p.example/" },
-            .{ .name = "placement", .url = "https://p.example/", .credential_header = .{ .name = "" } },
-            .{ .name = "scheme", .url = "https://p.example/", .credential_header = .{ .name = "authorization", .scheme = "Bear er" } },
-            .{ .name = "fine", .url = "https://p.example/", .headers = &.{.{ .name = "x-tab", .value = "a\tb \xe2\x9c\x93" }}, .credential_header = .{ .name = "x-key" } },
+            .{
+                .name = "name",
+                .url = "https://p.example/",
+                .headers = &.{.{ .name = "x key", .value = "v" }},
+            },
+            .{
+                .name = "value",
+                .url = "https://p.example/",
+                .headers = &.{.{ .name = "x-evil", .value = "${EVIL}" }},
+            },
+            .{
+                .name = "catalog",
+                .url = "https://p.example/",
+                .catalog = .{
+                    .url = "models",
+                    .headers = &.{.{ .name = "x-list", .value = "a\x00b" }},
+                },
+            },
+            .{
+                .name = "session",
+                .url = "https://p.example/",
+                .session_header = "x-session:",
+            },
+            .{
+                .name = "token",
+                .url = "https://p.example/",
+            },
+            .{
+                .name = "placement",
+                .url = "https://p.example/",
+                .credential_header = .{ .name = "" },
+            },
+            .{
+                .name = "scheme",
+                .url = "https://p.example/",
+                .credential_header = .{ .name = "authorization", .scheme = "Bear er" },
+            },
+            .{
+                .name = "fine",
+                .url = "https://p.example/",
+                .headers = &.{.{ .name = "x-tab", .value = "a\tb \xe2\x9c\x93" }},
+                .credential_header = .{ .name = "x-key" },
+            },
         },
         .credentials = &.{
             .{ .provider = "token", .token = "sec\nret" },
@@ -849,8 +1120,8 @@ test "invalid header or credential disables provider without leaking secret valu
     try testing.expectEqualStrings("the scheme of its credential header is not valid", built.whyNot("scheme").?);
     try testing.expectEqualStrings("x-key", built.provider("fine").?.credential_header.?.name);
     for (built.notices) |notice| {
-        try testing.expect(std.mem.indexOf(u8, notice, "sec") == null);
-        try testing.expect(std.mem.indexOf(u8, notice, "ret") == null);
+        try testing.expect(std.mem.find(u8, notice, "sec") == null);
+        try testing.expect(std.mem.find(u8, notice, "ret") == null);
     }
 }
 
@@ -872,15 +1143,34 @@ test "catalog model with unusable url is dropped with notice while provider stay
     try testing.expectEqualStrings("https://p.example/v1/chat", built.models[0].url);
     try testing.expectEqualStrings("https://p.example/v1/near/chat", built.models[1].url);
     try testing.expectEqual(2, built.notices.len);
-    try testing.expectEqualStrings("the model far of the catalog of p is left out: it is at another origin than its provider", built.notices[0]);
-    try testing.expectEqualStrings("the model unset of the catalog of p is left out: NOT_SET is not set", built.notices[1]);
+    try testing.expectEqualStrings(
+        "the model far of the catalog of p is left out: it is at another origin than its provider",
+        built.notices[0],
+    );
+    try testing.expectEqualStrings(
+        "the model unset of the catalog of p is left out: NOT_SET is not set",
+        built.notices[1],
+    );
 }
 
 test "a model of a catalog stays marked as one" {
     var fixture: Fixture = undefined;
     try fixture.init(&.{});
     defer fixture.deinit();
-    const built = try fixture.build(.{ .providers = &.{.{ .name = "p", .url = "https://p.example/", .models = &.{ .{ .name = "a", .id = "a", .remote = true }, .{ .name = "b", .id = "b" } } }} });
+    const built = try fixture.build(
+        .{
+            .providers = &.{
+                .{
+                    .name = "p",
+                    .url = "https://p.example/",
+                    .models = &.{
+                        .{ .name = "a", .id = "a", .remote = true },
+                        .{ .name = "b", .id = "b" },
+                    },
+                },
+            },
+        },
+    );
     try testing.expect(built.models[0].remote);
     try testing.expect(!built.models[1].remote);
 }
@@ -893,12 +1183,39 @@ test "catalog url resolves against provider and sends credentials only to same o
     const list = [_]Header{.{ .name = "x-list", .value = "all" }};
     const built = try fixture.build(.{
         .providers = &.{
-            .{ .name = "same", .url = "https://gw.example/v1/chat/completions", .headers = &headers, .catalog = .{ .url = "../models", .headers = &list, .parse = 7 } },
-            .{ .name = "custom", .url = "https://gw.example:443/v1/", .credential_header = .{ .name = "x-key" }, .catalog = .{ .url = "https://GW.example/v1/models" } },
-            .{ .name = "explicit", .url = "https://gw.example/v1/", .headers = &.{.{ .name = "Authorization", .value = "Basic abc" }}, .catalog = .{ .url = "models" } },
-            .{ .name = "other", .url = "https://gw.example/v1/", .headers = &headers, .catalog = .{ .url = "https://list.example/${ORG}.json", .headers = &list } },
-            .{ .name = "port", .url = "https://gw.example/v1/", .catalog = .{ .url = "https://gw.example:8443/models" } },
-            .{ .name = "plain", .url = "https://gw.example/v1/" },
+            .{
+                .name = "same",
+                .url = "https://gw.example/v1/chat/completions",
+                .headers = &headers,
+                .catalog = .{ .url = "../models", .headers = &list, .parse = 7 },
+            },
+            .{
+                .name = "custom",
+                .url = "https://gw.example:443/v1/",
+                .credential_header = .{ .name = "x-key" },
+                .catalog = .{ .url = "https://GW.example/v1/models" },
+            },
+            .{
+                .name = "explicit",
+                .url = "https://gw.example/v1/",
+                .headers = &.{.{ .name = "Authorization", .value = "Basic abc" }},
+                .catalog = .{ .url = "models" },
+            },
+            .{
+                .name = "other",
+                .url = "https://gw.example/v1/",
+                .headers = &headers,
+                .catalog = .{ .url = "https://list.example/${ORG}.json", .headers = &list },
+            },
+            .{
+                .name = "port",
+                .url = "https://gw.example/v1/",
+                .catalog = .{ .url = "https://gw.example:8443/models" },
+            },
+            .{
+                .name = "plain",
+                .url = "https://gw.example/v1/",
+            },
         },
         .credentials = &.{
             .{ .provider = "same", .token = "secret" },

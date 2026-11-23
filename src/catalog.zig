@@ -14,12 +14,12 @@ pub const max_models = 4096;
 
 /// Where the copy of the catalog of `provider` is kept.
 pub fn cachePath(arena: Allocator, env: *const std.process.Environ.Map, provider: []const u8) error{ OutOfMemory, NoHome }![]const u8 {
-    const name = try std.fmt.allocPrint(arena, "{s}.json", .{provider});
+    const name = try arena.print("{s}.json", .{provider});
     if (env.get("XDG_CACHE_HOME")) |home| if (home.len > 0) {
-        return std.fs.path.join(arena, &.{ home, "jig", "catalogs", name });
+        return Io.Dir.path.join(arena, &.{ home, "jig", "catalogs", name });
     };
     const home = env.get("HOME") orelse return error.NoHome;
-    return std.fs.path.join(arena, &.{ home, ".cache", "jig", "catalogs", name });
+    return Io.Dir.path.join(arena, &.{ home, ".cache", "jig", "catalogs", name });
 }
 
 pub const Cached = struct {
@@ -46,7 +46,7 @@ pub fn load(io: Io, arena: Allocator, path: []const u8) error{OutOfMemory}!?Cach
 /// Keeps `cached` at `path`. A reader sees the old copy or the new one.
 pub fn save(io: Io, arena: Allocator, path: []const u8, cached: Cached) !void {
     const cwd = Io.Dir.cwd();
-    _ = try cwd.createDirPathStatus(io, std.fs.path.dirname(path) orelse ".", .default_dir);
+    _ = try cwd.createDirPathStatus(io, Io.Dir.path.dirname(path) orelse ".", .default_dir);
     try writeAtomic(io, path, cached.body);
     // An old tag with a new body only costs one more download.
     const etag_path = try etagPath(arena, path);
@@ -64,8 +64,8 @@ fn writeAtomic(io: Io, path: []const u8, bytes: []const u8) !void {
 }
 
 fn etagPath(arena: Allocator, path: []const u8) error{OutOfMemory}![]const u8 {
-    const stem = path[0 .. path.len - std.fs.path.extension(path).len];
-    return std.fmt.allocPrint(arena, "{s}.etag", .{stem});
+    const stem = path[0 .. path.len - Io.Dir.path.extension(path).len];
+    return arena.print("{s}.etag", .{stem});
 }
 
 /// Hears how much of the body arrived, in whole percents, each time that
@@ -114,7 +114,7 @@ pub fn fetch(
 }
 
 fn fail(arena: Allocator, reason: *[]const u8, comptime format: []const u8, args: anytype) FetchError {
-    reason.* = try std.fmt.allocPrint(arena, format, args);
+    reason.* = try arena.print(format, args);
     return error.Failed;
 }
 
@@ -232,7 +232,7 @@ test "saved catalog copy loads its etag and drops old tag when missing" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
-    const path = try std.fs.path.join(arena, &.{ dir, "catalogs", "p.json" });
+    const path = try Io.Dir.path.join(arena, &.{ dir, "catalogs", "p.json" });
 
     try testing.expectEqual(null, try load(testing.io, arena, path));
     try save(testing.io, arena, path, .{ .body = "{\"data\":[]}", .etag = "\"v1\"" });
@@ -297,6 +297,7 @@ pub const TestServer = struct {
         self.task.cancel(testing.io) catch {};
         self.server.deinit(testing.io);
         self.request.deinit(testing.allocator);
+        self.* = undefined;
     }
 
     pub fn received(self: *TestServer) ![]const u8 {
@@ -305,7 +306,7 @@ pub const TestServer = struct {
     }
 
     pub fn url(self: *TestServer) []const u8 {
-        return std.fmt.bufPrint(&self.url_buffer, "http://127.0.0.1:{d}/v1/models", .{self.server.socket.address.getPort()}) catch unreachable;
+        return std.mem.print(&self.url_buffer, "http://127.0.0.1:{d}/v1/models", .{self.server.socket.address.getPort()}) catch unreachable;
     }
 
     fn respond(self: *TestServer) anyerror!void {
@@ -359,9 +360,9 @@ test "catalog fetch sends credentials, headers and etag while reporting progress
 
     const request = try server.received();
     try testing.expect(std.mem.startsWith(u8, request, "GET /v1/models HTTP/1.1\r\n"));
-    try testing.expect(std.mem.indexOf(u8, request, "\r\nauthorization: Bearer secret\r\n") != null);
-    try testing.expect(std.mem.indexOf(u8, request, "\r\nx-list: all\r\n") != null);
-    try testing.expect(std.mem.indexOf(u8, request, "\r\nif-none-match: \"v1\"\r\n") != null);
+    try testing.expect(std.mem.find(u8, request, "\r\nauthorization: Bearer secret\r\n") != null);
+    try testing.expect(std.mem.find(u8, request, "\r\nx-list: all\r\n") != null);
+    try testing.expect(std.mem.find(u8, request, "\r\nif-none-match: \"v1\"\r\n") != null);
 }
 
 test "catalog fetch handles 304 not modified and reports failure reasons" {

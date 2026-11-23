@@ -5,7 +5,11 @@ const std = @import("std");
 /// The paths of the keys in `options` that `defaults` does not have, such as
 /// `cursor.shape`. Only objects in both are compared. Invalid JSON has no
 /// unknown keys.
-pub fn unknown(arena: std.mem.Allocator, defaults: []const u8, options: []const u8) error{OutOfMemory}![]const []const u8 {
+pub fn unknown(
+    arena: std.mem.Allocator,
+    defaults: []const u8,
+    options: []const u8,
+) error{OutOfMemory}![]const []const u8 {
     const known = try parse(arena, defaults) orelse return &.{};
     const given = try parse(arena, options) orelse return &.{};
     var paths: std.ArrayList([]const u8) = .empty;
@@ -20,12 +24,21 @@ fn parse(arena: std.mem.Allocator, json: []const u8) error{OutOfMemory}!?std.jso
     };
 }
 
-fn walk(arena: std.mem.Allocator, known: std.json.Value, given: std.json.Value, path: []const u8, paths: *std.ArrayList([]const u8)) error{OutOfMemory}!void {
+fn walk(
+    arena: std.mem.Allocator,
+    known: std.json.Value,
+    given: std.json.Value,
+    path: []const u8,
+    paths: *std.ArrayList([]const u8),
+) error{OutOfMemory}!void {
     if (known != .object or given != .object) return;
     var fields = given.object.iterator();
     while (fields.next()) |field| {
         const key = field.key_ptr.*;
-        const at = if (path.len == 0) key else try std.fmt.allocPrint(arena, "{s}.{s}", .{ path, key });
+        const at = if (path.len == 0)
+            key
+        else
+            try arena.print("{s}.{s}", .{ path, key });
         if (known.object.get(key)) |inner| {
             try walk(arena, inner, field.value_ptr.*, at, paths);
         } else {

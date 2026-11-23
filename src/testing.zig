@@ -5,8 +5,11 @@ const std = @import("std");
 
 const protocol = @import("protocol.zig");
 const provider = @import("provider.zig");
+const models = @import("models.zig");
 const Abort = @import("abort.zig").Abort;
 const expired = @import("abort.zig").expired;
+
+const test_options = @import("test_options");
 
 const io = std.testing.io;
 
@@ -45,7 +48,7 @@ pub const Scripted = struct {
         model: []const u8,
         /// The name the provider knows the model by.
         id: []const u8,
-        level: @import("models.zig").Level,
+        level: models.Level,
     };
 
     pub fn init(steps: []const Step) Scripted {
@@ -54,6 +57,7 @@ pub const Scripted = struct {
 
     pub fn deinit(self: *Scripted) void {
         self.arena_state.deinit();
+        self.* = undefined;
     }
 
     pub fn asProvider(self: *Scripted) provider.Provider {
@@ -287,11 +291,13 @@ pub fn Watchdog(comptime Queue: type) type {
     return struct {
         future: std.Io.Future(void),
 
-        pub fn start(queue: *Queue) !@This() {
+        const Self = @This();
+
+        pub fn start(queue: *Queue) !Self {
             return .{ .future = try io.concurrent(closeLater, .{queue}) };
         }
 
-        pub fn stop(self: *@This()) void {
+        pub fn stop(self: *Self) void {
             self.future.cancel(io);
         }
 
@@ -315,7 +321,7 @@ pub fn builtJig(gpa: std.mem.Allocator) ![:0]u8 {
     }
     return std.Io.Dir.cwd().realPathFileAlloc(
         io,
-        @import("test_options").jig_exe,
+        test_options.jig_exe,
         gpa,
     );
 }

@@ -223,6 +223,7 @@ pub const Parser = struct {
         }
         self.calls.deinit(self.gpa);
         self.arena.deinit();
+        self.* = undefined;
     }
 
     /// Applies the data of one event. Returns true when the stream has ended.
@@ -498,7 +499,7 @@ test "recorded replies of the other Workers AI models give the same text, calls,
         try testing.expectEqual(case.calls.len, recorder.calls.items.len);
         for (case.calls, recorder.calls.items) |want, got| {
             var buffer: [256]u8 = undefined;
-            try testing.expectEqualStrings(want, try std.fmt.bufPrint(&buffer, "{s} {s} {s}", .{ got.id, got.name, got.args_json }));
+            try testing.expectEqualStrings(want, try std.mem.print(&buffer, "{s} {s} {s}", .{ got.id, got.name, got.args_json }));
         }
         try testing.expectEqual(case.usage, recorder.usage.?);
     }
@@ -519,7 +520,7 @@ test "finish reasons map to Finish variants and unknown ones report their name" 
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
         var buffer: [128]u8 = undefined;
-        const event = try std.fmt.bufPrint(&buffer, "{{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"{s}\"}}]}}", .{case[0]});
+        const event = try std.mem.print(&buffer, "{{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"{s}\"}}]}}", .{case[0]});
 
         _ = try parser.apply(event, recorder.sink());
         try testing.expectEqual(case[1], try parser.end(recorder.sink()));
@@ -595,7 +596,7 @@ test "the body asks for usage only when the provider needs to be asked" {
     const arena = arena_state.allocator();
     var quiet: std.Io.Writer.Allocating = .init(arena);
     try writeBody(&quiet.writer, .{ .system = "", .messages = &.{}, .tools = &.{}, .model = &test_model });
-    try testing.expect(std.mem.indexOf(u8, quiet.written(), "stream_options") == null);
+    try testing.expect(std.mem.find(u8, quiet.written(), "stream_options") == null);
 
     var asking = test_model;
     asking.chat_completions.include_usage = true;

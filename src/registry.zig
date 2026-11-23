@@ -2,7 +2,6 @@
 //! during startup.
 
 const std = @import("std");
-const provider = @import("provider.zig");
 const system_prompt = @import("prompt.zig");
 const tools = @import("tools.zig");
 
@@ -306,12 +305,13 @@ const Notices = struct {
     fn deinit(self: *Notices) void {
         for (self.texts.items) |text| testing.allocator.free(text);
         self.texts.deinit(testing.allocator);
+        self.* = undefined;
     }
 };
 
 fn shout(tool: *const Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
     _ = ctx;
-    return tools.plainResult(arena, std.fmt.allocPrint(arena, "{s}!{s}", .{ tool.name, args_json }) catch "", false);
+    return tools.plainResult(arena, arena.print("{s}!{s}", .{ tool.name, args_json }) catch "", false);
 }
 
 test "the built-in registry has the five tools and runs them" {
@@ -322,9 +322,9 @@ test "the built-in registry has the five tools and runs them" {
     try testing.expectEqual(5, Registry.builtin.tools.len);
     try testing.expectEqualStrings("read", Registry.builtin.definitions[0].name);
     try testing.expectEqual(null, Registry.builtin.find("nope"));
-    const result = Registry.builtin.call(dir.context(), dir.arena(), "read", try std.fmt.allocPrint(dir.arena(), "{{\"path\":\"{s}\"}}", .{path}));
+    const result = Registry.builtin.call(dir.context(), dir.arena(), "read", try dir.arena().print("{{\"path\":\"{s}\"}}", .{path}));
     try testing.expect(!result.is_error);
-    try testing.expect(std.mem.indexOf(u8, result.text, "hello") != null);
+    try testing.expect(std.mem.find(u8, result.text, "hello") != null);
     try testing.expect(Registry.builtin.call(dir.context(), dir.arena(), "nope", "{}").is_error);
 }
 
@@ -352,7 +352,7 @@ fn countingRead(tool: *const Tool, ctx: tools.Context, arena: Allocator, args_js
     const count: *usize = @ptrCast(@alignCast(tool.ctx.?));
     count.* += 1;
     var result = tool.previous.?.execute(tool.previous.?, ctx, arena, args_json);
-    result.text = std.fmt.allocPrint(arena, "[{d}] {s}", .{ count.*, result.text }) catch result.text;
+    result.text = arena.print("[{d}] {s}", .{ count.*, result.text }) catch result.text;
     return result;
 }
 
@@ -360,7 +360,7 @@ test "a tool that replaces read keeps its place, runs in its stead and can run t
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     const path = try dir.write("a.txt", "hello\n");
-    const args = try std.fmt.allocPrint(dir.arena(), "{{\"path\":\"{s}\"}}", .{path});
+    const args = try dir.arena().print("{{\"path\":\"{s}\"}}", .{path});
     var count: usize = 0;
 
     var builder: Registry.Builder = try .init(dir.arena());
@@ -376,7 +376,7 @@ test "a tool that replaces read keeps its place, runs in its stead and can run t
     try testing.expectEqual(2, count);
     // Each of the two replacements ran once and added its mark.
     try testing.expect(std.mem.startsWith(u8, result.text, "[2] [2] "));
-    try testing.expect(std.mem.indexOf(u8, result.text, "hello") != null);
+    try testing.expect(std.mem.find(u8, result.text, "hello") != null);
     // The replacement has no form of its own, and the first read still has one.
     try testing.expect(registry.find("read").?.previous.?.previous.?.render_call != null);
 }
@@ -405,7 +405,7 @@ const TestHook = struct {
     }
 
     fn change(_: ?*anyopaque, arena: Allocator, call: Call, result: *tools.Result) anyerror!void {
-        result.text = try std.fmt.allocPrint(arena, "{s} said: {s}", .{ call.name, result.text });
+        result.text = try arena.print("{s} said: {s}", .{ call.name, result.text });
     }
 
     fn end(ctx: ?*anyopaque) anyerror!void {

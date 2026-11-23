@@ -26,6 +26,8 @@ pub fn String(comptime options: StringOptions) type {
     return struct {
         value: []const u8 = "",
 
+        const Self = @This();
+
         pub const expected = "a string" ++ if (options.min_length != null and options.max_length != null)
             std.fmt.comptimePrint(" of {d} to {d} character(s)", .{ options.min_length.?, options.max_length.? })
         else if (options.min_length) |min|
@@ -35,7 +37,11 @@ pub fn String(comptime options: StringOptions) type {
         else
             "";
 
-        pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, parse_options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!@This() {
+        pub fn jsonParse(
+            allocator: std.mem.Allocator,
+            source: anytype,
+            parse_options: std.json.ParseOptions,
+        ) std.json.ParseError(@TypeOf(source.*))!Self {
             const value = try std.json.innerParse([]const u8, allocator, source, parse_options);
             if (options.min_length != null or options.max_length != null) {
                 // The JSON scanner rejects invalid UTF-8 and unpaired surrogates.
@@ -57,6 +63,8 @@ pub fn Integer(comptime options: IntegerOptions) type {
     return struct {
         value: i64 = 0,
 
+        const Self = @This();
+
         pub const expected = "an integer" ++ if (options.min != null and options.max != null)
             std.fmt.comptimePrint(" from {d} to {d}", .{ options.min.?, options.max.? })
         else if (options.min) |min|
@@ -66,7 +74,11 @@ pub fn Integer(comptime options: IntegerOptions) type {
         else
             "";
 
-        pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, parse_options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!@This() {
+        pub fn jsonParse(
+            allocator: std.mem.Allocator,
+            source: anytype,
+            parse_options: std.json.ParseOptions,
+        ) std.json.ParseError(@TypeOf(source.*))!Self {
             const value = try std.json.innerParse(i64, allocator, source, parse_options);
             // Overflow is the only parse error the JSON layer offers for a number out of range.
             if (options.min) |min| {
@@ -92,10 +104,16 @@ pub fn Array(comptime Item: type, comptime options: ArrayOptions) type {
     return struct {
         items: []const Item = &.{},
 
+        const Self = @This();
+
         pub const Element = Item;
         pub const expected = "an array" ++ if (options.min_items) |min| std.fmt.comptimePrint(" of at least {d} item(s)", .{min}) else "";
 
-        pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, parse_options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!@This() {
+        pub fn jsonParse(
+            allocator: std.mem.Allocator,
+            source: anytype,
+            parse_options: std.json.ParseOptions,
+        ) std.json.ParseError(@TypeOf(source.*))!Self {
             const items = try std.json.innerParse([]const Item, allocator, source, parse_options);
             if (options.min_items) |min| {
                 if (items.len < min) {
@@ -128,13 +146,19 @@ pub fn Enum(comptime E: type, comptime options: Options) type {
     return struct {
         value: E = @fromBackingInt(@intCast(0)),
 
+        const Self = @This();
+
         pub const expected = "one of " ++ blk: {
             var text: []const u8 = "";
             for (names, 0..) |name, index| text = text ++ (if (index > 0) ", " else "") ++ name;
             break :blk text;
         };
 
-        pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, parse_options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!@This() {
+        pub fn jsonParse(
+            allocator: std.mem.Allocator,
+            source: anytype,
+            parse_options: std.json.ParseOptions,
+        ) std.json.ParseError(@TypeOf(source.*))!Self {
             return .{ .value = try std.json.innerParse(E, allocator, source, parse_options) };
         }
 
@@ -158,7 +182,13 @@ pub fn Boolean(comptime options: Options) type {
 
         pub const expected = "true or false";
 
-        pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, parse_options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!@This() {
+        const Self = @This();
+
+        pub fn jsonParse(
+            allocator: std.mem.Allocator,
+            source: anytype,
+            parse_options: std.json.ParseOptions,
+        ) std.json.ParseError(@TypeOf(source.*))!Self {
             return .{ .value = try std.json.innerParse(bool, allocator, source, parse_options) };
         }
 
@@ -263,11 +293,11 @@ test "string length limits count characters, not bytes" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     for ([_][]const u8{ "\u{e9}\u{e9}", "\u{e9}\u{e9}\u{e9}" }) |value| {
-        const json = try std.fmt.allocPrint(arena, "{{\"value\":\"{s}\"}}", .{value});
+        const json = try arena.print("{{\"value\":\"{s}\"}}", .{value});
         try std.testing.expectEqualStrings(value, (try std.json.parseFromSliceLeaky(Limited, arena, json, .{})).value.value);
     }
     for ([_][]const u8{ "\u{e9}", "abcd" }) |value| {
-        const json = try std.fmt.allocPrint(arena, "{{\"value\":\"{s}\"}}", .{value});
+        const json = try arena.print("{{\"value\":\"{s}\"}}", .{value});
         try std.testing.expectError(error.LengthMismatch, std.json.parseFromSliceLeaky(Limited, arena, json, .{}));
     }
 }

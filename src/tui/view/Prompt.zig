@@ -10,7 +10,7 @@ const editors = @import("../editor.zig");
 
 const testing = std.testing;
 
-pub const Prompt = @This();
+const Prompt = @This();
 
 editor: *editors.Editor,
 rows: u16,
@@ -78,7 +78,7 @@ test "the prompt draws the visible rows and places the cursor" {
     defer editor.deinit();
     for (0..20) |line| {
         try editor.insert("l");
-        try editor.insert(try std.fmt.allocPrint(arena, "{d}", .{line}));
+        try editor.insert(try arena.print("{d}", .{line}));
         if (line < 19) {
             try editor.newline();
         }

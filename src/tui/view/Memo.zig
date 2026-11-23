@@ -11,7 +11,7 @@ const Allocator = std.mem.Allocator;
 const Memo = @This();
 
 gpa: Allocator,
-entries: std.AutoArrayHashMapUnmanaged(Id, *Entry) = .empty,
+entries: std.array_hash_map.Auto(Id, *Entry) = .empty,
 /// The arenas of swept entries, for new entries, so that scrolling does
 /// not map and unmap memory on each frame.
 spare: std.ArrayList(std.heap.ArenaAllocator) = .empty,
@@ -75,10 +75,17 @@ pub fn init(gpa: Allocator) Memo {
 }
 
 pub fn deinit(self: *Memo) void {
+    self.reset();
+    self.* = undefined;
+}
+
+pub fn reset(self: *Memo) void {
     self.clear();
     self.entries.deinit(self.gpa);
+    self.entries = .empty;
     for (self.spare.items) |*arena| arena.deinit();
     self.spare.deinit(self.gpa);
+    self.spare = .empty;
 }
 
 /// Forgets every surface.

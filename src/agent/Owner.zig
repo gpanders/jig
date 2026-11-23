@@ -9,8 +9,7 @@ const protocol = @import("../protocol.zig");
 const widgets = @import("../ui/widgets.zig");
 const actions = @import("../ui/actions.zig");
 const overlays = @import("../ui/overlay.zig");
-const keys = @import("../ui/keys.zig");
-const sessions = @import("../session.zig");
+const sessions = @import("../sessions.zig");
 const compaction = @import("../compaction.zig");
 const wire = @import("../wire.zig");
 const Notice = protocol.core.Notice;
@@ -465,7 +464,7 @@ fn handle(self: *Owner, request: Request) void {
             const current = self.selection();
             const err = restart.run(restart.ctx, if (current.isNone()) null else self.agent.full_names[current.model], current.wanted);
             var buffer: [128]u8 = undefined;
-            self.sendNotice(.err, std.fmt.bufPrint(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
+            self.sendNotice(.err, std.mem.print(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
         },
         .detach => self.detach(reply),
         .stop => {
@@ -570,7 +569,7 @@ fn replaceModels(self: *Owner, entries: []const models.Entry, full_names: []cons
     const now = selected orelse return self.sendNotice(.err, "the new list of models has none that can be used");
     if (kept == null and old_name.len > 0) {
         var buffer: [512]u8 = undefined;
-        self.sendNotice(.err, std.fmt.bufPrint(&buffer, "the model {s} is not known any more; using {s}", .{ old_name, full_names[now.model] }) catch "the model is not known any more");
+        self.sendNotice(.err, std.mem.print(&buffer, "the model {s} is not known any more; using {s}", .{ old_name, full_names[now.model] }) catch "the model is not known any more");
     }
     self.closePicker();
     if (self.choices()) |list| self.send(.{ .models = list }) else |_| {}
@@ -657,7 +656,7 @@ fn replay(self: *Owner) void {
     defer self.send(.replay_end);
     self.replayFile() catch |err| {
         var text: [128]u8 = undefined;
-        self.sendNotice(.err, std.fmt.bufPrint(&text, "cannot show the earlier conversation: {t}", .{err}) catch unreachable);
+        self.sendNotice(.err, std.mem.print(&text, "cannot show the earlier conversation: {t}", .{err}) catch unreachable);
     };
     const gpa = self.agent.gpa;
     if (self.agent.usageReport()) |report| self.send(.{ .usage = report });
@@ -919,7 +918,7 @@ fn startRun(self: *Owner, prompts: Agent.Prompts) void {
     self.agent.abort.reset();
     const pending = blk: {
         const now = self.selection();
-        if (now.isNone() or !self.agent.models[now.model].pending) { 
+        if (now.isNone() or !self.agent.models[now.model].pending) {
             break :blk null;
         }
 

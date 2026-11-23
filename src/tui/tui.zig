@@ -13,7 +13,6 @@ const content = @import("../ui/content.zig");
 const editors = @import("editor.zig");
 const transcripts = @import("transcript.zig");
 const View = @import("view/root.zig").View;
-const transcript_view = @import("view/transcript.zig");
 const view_tool = @import("view/tool.zig");
 const tui_options = @import("options.zig");
 const ProgramStatus = vaxis.Vaxis.ProgramStatus;
@@ -141,6 +140,7 @@ const PasteBuffer = struct {
 
     fn deinit(self: *PasteBuffer) void {
         self.text.deinit(self.gpa);
+        self.* = undefined;
     }
 
     /// Handles paste events. Returns true when the event belongs to a paste and
@@ -709,8 +709,7 @@ pub const Tui = struct {
                         self.replaying = true;
                         // The memo and the last frame point into the items.
                         self.view.last = null;
-                        self.view.memo.deinit();
-                        self.view.memo = .init(self.view.memo.gpa);
+                        self.view.memo.reset();
                         self.transcript.clear();
                         for (self.queued.items) |prompt| self.gpa.free(prompt);
                         self.queued.clearRetainingCapacity();
@@ -758,7 +757,7 @@ pub const Tui = struct {
                     } else update.deinit(self.gpa),
                     .notice => |notice| {
                         if (notice.kind == .err and self.view.working and self.failure == null) {
-                            self.failure = try self.gpa.dupe(u8, notice.text[0 .. std.mem.indexOfScalar(u8, notice.text, '\n') orelse notice.text.len]);
+                            self.failure = try self.gpa.dupe(u8, notice.text[0 .. std.mem.findScalar(u8, notice.text, '\n') orelse notice.text.len]);
                         }
                         self.transcript.apply(update);
                     },
@@ -901,7 +900,7 @@ pub const Tui = struct {
         const text = if (shown.len == 0)
             try self.gpa.dupe(u8, "the core stopped")
         else
-            try std.fmt.allocPrint(self.gpa, "the core stopped: {s}", .{shown});
+            try self.gpa.print("the core stopped: {s}", .{shown});
         errdefer self.gpa.free(text);
         const copy = try self.gpa.dupe(u8, text);
         errdefer self.gpa.free(copy);
@@ -1078,7 +1077,7 @@ pub const Tui = struct {
         session.level = selection.level;
 
         const text = if (selection.level) |level|
-            try std.fmt.allocPrint(self.gpa, "{s} • {t}", .{ selection.model, level })
+            try self.gpa.print("{s} • {t}", .{ selection.model, level })
         else
             try self.gpa.dupe(u8, selection.model);
         errdefer self.gpa.free(text);
@@ -1093,7 +1092,7 @@ pub const Tui = struct {
         const options = if (json.len == 0) tui_options.Options{} else tui_options.read(self.look_arena.allocator(), json, &problem) catch |err| switch (err) {
             error.OutOfMemory => return err,
             error.Invalid => blk: {
-                try self.notify(try std.fmt.allocPrint(self.look_arena.allocator(), "the options of the TUI: {s}", .{problem}));
+                try self.notify(try self.look_arena.allocator().print("the options of the TUI: {s}", .{problem}));
                 break :blk tui_options.Options{};
             },
         };
@@ -1311,7 +1310,7 @@ pub const Tui = struct {
             if (std.mem.eql(u8, choice.name, session.model)) break choice.levels;
         } else return;
         if (levels.len < 2) return;
-        const at = std.mem.indexOfScalar(protocol.core.Level, levels, current) orelse levels.len - 1;
+        const at = std.mem.findScalar(protocol.core.Level, levels, current) orelse levels.len - 1;
         try self.ask(.{ .set_thinking = levels[(at + 1) % levels.len] });
     }
 
@@ -1383,6 +1382,7 @@ const Timers = struct {
     fn deinit(self: *Timers) void {
         self.stop();
         self.armed.deinit(self.gpa);
+        self.* = undefined;
     }
 
     /// Starts posting ticks to `queue`.
@@ -1657,6 +1657,7 @@ const TimerTest = struct {
         self.watchdog.stop();
         self.queue.close(error.Closed);
         self.timers.deinit();
+        self.* = undefined;
     }
 
     fn expectTick(self: *TimerTest, widget: vxfw.Widget) !void {
@@ -1722,6 +1723,7 @@ const Sent = struct {
     fn deinit(self: *Sent) void {
         for (self.requests.items) |request| request.deinit(testing.allocator);
         self.requests.deinit(testing.allocator);
+        self.* = undefined;
     }
 
     fn sink(self: *Sent) protocol.Sink(protocol.ui.Request, .blocking) {
@@ -1781,6 +1783,7 @@ const Harness = struct {
     fn deinit(self: *Harness) void {
         self.tui.deinit();
         self.sent.deinit();
+        self.* = undefined;
     }
 
     fn apply(self: *Harness, message: protocol.core.Message) !void {
@@ -1849,7 +1852,7 @@ fn defaultBindings() !protocol.core.Message {
     var list: std.ArrayList(protocol.core.Binding) = .empty;
     for (own_actions) |action| {
         for (action.keys) |key| {
-            const name = try std.fmt.allocPrint(testing.allocator, "tui:{s}", .{action.name});
+            const name = try testing.allocator.print("tui:{s}", .{action.name});
             try list.append(testing.allocator, .{ .id = @intCast(list.items.len + 1), .key = try dupe(key), .action = name });
         }
     }
@@ -1987,7 +1990,7 @@ test "open overlay intercepts keys, submits to core and closes on esc" {
     var found = false;
     for (0..16) |row| {
         const text = try screen.row(@intCast(row), arena_state.allocator());
-        found = found or std.mem.indexOf(u8, text, "╭─ Model ") != null;
+        found = found or std.mem.find(u8, text, "╭─ Model ") != null;
     }
     try testing.expect(found);
 
@@ -2971,7 +2974,7 @@ test "a drag of the scrollbar's thumb scrolls the transcript and stops it follow
     const tui = try Tui.init(testing.allocator, testing.io);
     defer tui.deinit();
     for (0..30) |index| {
-        const text = try std.fmt.allocPrint(testing.allocator, "reply {d}", .{index});
+        const text = try testing.allocator.print("reply {d}", .{index});
         try tui.transcript.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(text) });
     }
     var screen: Fixture = undefined;
@@ -3127,7 +3130,7 @@ test "clicking open call icon toggles between full output and row limit" {
     for ([_]bool{ true, false }) |full| {
         try tui.draw(screen.win);
         const row: i16 = for (0..16) |row| {
-            if (std.mem.indexOf(u8, try screen.row(@intCast(row), arena), "seq 6") != null) break @intCast(row);
+            if (std.mem.find(u8, try screen.row(@intCast(row), arena), "seq 6") != null) break @intCast(row);
         } else return error.TestUnexpectedResult;
         for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
             _ = try tui.handle(.{ .mouse = .{ .col = 16, .row = row, .button = .left, .mods = .{}, .type = kind } });

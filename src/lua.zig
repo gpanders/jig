@@ -451,7 +451,7 @@ test "an error carries a traceback after its first line" {
     try testing.expectError(error.Lua, vm.run("local function inner() error('deep') end\ninner()", "=test"));
     const full = vm.takeError();
     try testing.expect(std.mem.startsWith(u8, full, "test:1: deep\nstack traceback:"));
-    try testing.expect(std.mem.indexOf(u8, full, "inner") != null);
+    try testing.expect(std.mem.find(u8, full, "inner") != null);
 }
 
 test "Lua stdlibs exclude io/os and block loading C modules" {
@@ -462,7 +462,7 @@ test "Lua stdlibs exclude io/os and block loading C modules" {
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "chunk.lua", .data = "return 42" });
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const path = path_buffer[0..try tmp.dir.realPathFile(testing.io, "chunk.lua", &path_buffer)];
-    const load = try std.fmt.allocPrint(testing.allocator, "assert(dofile('{s}') == 42 and loadfile('{s}')() == 42)", .{ path, path });
+    const load = try testing.allocator.print("assert(dofile('{s}') == 42 and loadfile('{s}')() == 42)", .{ path, path });
     defer testing.allocator.free(load);
     try vm.run(load, "=test");
     try vm.run(
@@ -486,7 +486,7 @@ test "memory-limit error leaves Lua VM usable" {
     const vm = try Vm.create(testing.allocator, 512 * 1024);
     defer vm.destroy();
     try testing.expectError(error.Lua, vm.run("local t = {} for i = 1, 1e9 do t[i] = string.rep('x', 1000) .. i end", "=test"));
-    try testing.expect(std.mem.indexOf(u8, vm.takeMessage(), "not enough memory") != null);
+    try testing.expect(std.mem.find(u8, vm.takeMessage(), "not enough memory") != null);
     try testing.expect(vm.used <= vm.limit);
     try vm.run("collectgarbage() assert(1 + 1 == 2)", "=test");
 }
@@ -523,7 +523,7 @@ fn encoded(vm: *Vm, arena: Allocator, comptime expression: []const u8) ![]const 
     defer c.lua_settop(vm.state, 0);
     var problem: []const u8 = "";
     return toJson(arena, vm.state, -1, &problem) catch |err| switch (err) {
-        error.Unsupported => try std.fmt.allocPrint(arena, "error: {s}", .{problem}),
+        error.Unsupported => try arena.print("error: {s}", .{problem}),
         else => |other| return other,
     };
 }

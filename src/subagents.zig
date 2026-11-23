@@ -103,7 +103,7 @@ fn execute(self_tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, a
         return tools.plainResult(arena, "invalid arguments for agent: it needs a description and a prompt", true);
     const name = if (args.agent) |agent| agent.value else general.name;
     const definition = self.find(name) orelse {
-        const text = std.fmt.allocPrint(arena, "there is no agent named {s}", .{name}) catch "there is no agent of that name";
+        const text = arena.print("there is no agent named {s}", .{name}) catch "there is no agent of that name";
         return tools.plainResult(arena, text, true);
     };
     const spawner = self.spawner orelse return tools.plainResult(arena, "subagents cannot run here", true);
@@ -115,7 +115,7 @@ fn render(_: *const tools.Tool, _: tools.RenderContext, arena: Allocator, args_j
         return .{ .summary = try tools.content.text(arena, args_json) };
     const name = if (args.agent) |agent| agent.value else general.name;
     return .{
-        .summary = try tools.content.text(arena, try std.fmt.allocPrint(arena, "{s}: {s}", .{ name, args.description.value })),
+        .summary = try tools.content.text(arena, try arena.print("{s}: {s}", .{ name, args.description.value })),
         .expanded = try tools.content.text(arena, args.prompt.value),
     };
 }
@@ -151,7 +151,7 @@ pub fn find(io: Io, arena: Allocator, dirs: []const []const u8) Allocator.Error!
         }
         std.sort.heap([]const u8, names.items, {}, lessThan);
         for (names.items) |file_name| {
-            const path = try std.fs.path.join(arena, &.{ dir_path, file_name });
+            const path = try Io.Dir.path.join(arena, &.{ dir_path, file_name });
             const text = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(256 * 1024)) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => continue,
@@ -162,7 +162,7 @@ pub fn find(io: Io, arena: Allocator, dirs: []const []const u8) Allocator.Error!
             } else null;
             if (known) |other| {
                 if (try skills.samePlace(io, arena, other.path, path)) continue;
-                try notices.append(arena, try std.fmt.allocPrint(arena, "the agent {s} is in more than one place; using {s}, not {s}", .{ other.name, other.path, path }));
+                try notices.append(arena, try arena.print("the agent {s} is in more than one place; using {s}, not {s}", .{ other.name, other.path, path }));
                 continue;
             }
             try definitions.append(arena, definition);
@@ -197,7 +197,7 @@ fn parse(arena: Allocator, text: []const u8, stem: []const u8, path: []const u8,
     if (front.tools) |list| definition.tools = try toolList(arena, list);
     if (front.thinking) |level| {
         definition.thinking = std.meta.stringToEnum(models.Level, level) orelse thinking: {
-            try notices.append(arena, try std.fmt.allocPrint(arena, "the agent {s} has the thinking level {s}, which is not known; it uses the level of the session", .{ definition.name, level }));
+            try notices.append(arena, try arena.print("the agent {s} has the thinking level {s}, which is not known; it uses the level of the session", .{ definition.name, level }));
             break :thinking null;
         };
     }
@@ -299,17 +299,17 @@ test "higher-priority agent wins, general defaults unless overridden and list so
         .{ "global/notes.txt", "not an agent" },
     };
     for (files) |file| {
-        if (std.fs.path.dirname(file[0])) |dir| try tmp.dir.createDirPath(io, dir);
+        if (Io.Dir.path.dirname(file[0])) |dir| try tmp.dir.createDirPath(io, dir);
         try tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
     }
     var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
     const dirs: []const []const u8 = &.{
-        try std.fs.path.join(arena, &.{ root, "project" }),
-        try std.fs.path.join(arena, &.{ root, "missing" }),
-        try std.fs.path.join(arena, &.{ root, "global" }),
-        try std.fs.path.join(arena, &.{ root, "project" }),
-        try std.fs.path.join(arena, &.{ root, "global", "..", "project" }),
+        try Io.Dir.path.join(arena, &.{ root, "project" }),
+        try Io.Dir.path.join(arena, &.{ root, "missing" }),
+        try Io.Dir.path.join(arena, &.{ root, "global" }),
+        try Io.Dir.path.join(arena, &.{ root, "project" }),
+        try Io.Dir.path.join(arena, &.{ root, "global", "..", "project" }),
     };
     const found = try find(io, arena, dirs);
     try testing.expectEqual(3, found.definitions.len);

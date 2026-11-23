@@ -33,16 +33,16 @@ pub fn defaults(arena: Allocator, env: *const std.process.Environ.Map, config_di
 /// The directories named `leaf` in the places that `defaults` lists.
 pub fn places(arena: Allocator, env: *const std.process.Environ.Map, config_dir: ?[]const u8, leaf: []const u8) Allocator.Error![]const []const u8 {
     var dirs: std.ArrayList([]const u8) = .empty;
-    try dirs.append(arena, try std.fs.path.join(arena, &.{ ".agents", leaf }));
+    try dirs.append(arena, try Io.Dir.path.join(arena, &.{ ".agents", leaf }));
     const home = env.get("HOME");
     if (config.dataDir(arena, env)) |dir| {
-        try dirs.append(arena, try std.fs.path.join(arena, &.{ dir, leaf }));
+        try dirs.append(arena, try Io.Dir.path.join(arena, &.{ dir, leaf }));
     } else |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NoHome => {},
     }
-    if (config_dir) |dir| try dirs.append(arena, try std.fs.path.join(arena, &.{ dir, leaf }));
-    if (home) |dir| try dirs.append(arena, try std.fs.path.join(arena, &.{ dir, ".agents", leaf }));
+    if (config_dir) |dir| try dirs.append(arena, try Io.Dir.path.join(arena, &.{ dir, leaf }));
+    if (home) |dir| try dirs.append(arena, try Io.Dir.path.join(arena, &.{ dir, ".agents", leaf }));
     return dirs.items;
 }
 
@@ -53,11 +53,11 @@ pub fn expand(arena: Allocator, env: *const std.process.Environ.Map, cwd: []cons
     const home = env.get("HOME");
     for (paths) |path| {
         if (std.mem.eql(u8, path, "~") or std.mem.startsWith(u8, path, "~/")) {
-            if (home) |dir| try dirs.append(arena, try std.fs.path.join(arena, &.{ dir, path[1..] }));
-        } else if (std.fs.path.isAbsolute(path)) {
+            if (home) |dir| try dirs.append(arena, try Io.Dir.path.join(arena, &.{ dir, path[1..] }));
+        } else if (Io.Dir.path.isAbsolute(path)) {
             try dirs.append(arena, path);
         } else {
-            try dirs.append(arena, try std.fs.path.join(arena, &.{ cwd, path }));
+            try dirs.append(arena, try Io.Dir.path.join(arena, &.{ cwd, path }));
         }
     }
     return dirs.items;
@@ -85,7 +85,7 @@ pub fn find(
         }
         std.sort.heap([]const u8, entries.items, {}, lessThan);
         for (entries.items) |entry| {
-            const path = try std.fs.path.join(arena, &.{ dir_path, entry, "SKILL.md" });
+            const path = try Io.Dir.path.join(arena, &.{ dir_path, entry, "SKILL.md" });
             const file = try cache.get(io, arena, path, readFront) orelse continue;
             const front = frontMatter(Front, file.bytes);
             const skill: Skill = .{ .name = front.name orelse entry, .description = front.description orelse "", .path = path };
@@ -105,7 +105,7 @@ pub fn find(
     for (skills.items, also.items) |skill, others| {
         if (others.items.len == 0) continue;
         const list = try std.mem.join(arena, ", ", others.items);
-        try notices.append(arena, try std.fmt.allocPrint(arena, "the skill {s} is in more than one place; using {s}, not {s}", .{ skill.name, skill.path, list }));
+        try notices.append(arena, try arena.print("the skill {s} is in more than one place; using {s}, not {s}", .{ skill.name, skill.path, list }));
     }
     std.sort.heap(Skill, skills.items, {}, byName);
     return .{ .skills = skills.items, .notices = notices.items };
@@ -170,7 +170,7 @@ pub fn frontMatter(comptime Fields: type, text: []const u8) Fields {
         }
         if (block) |slot| slot.* = if (block_start == 0) "" else text[block_start..block_end];
         block = null;
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const colon = std.mem.findScalar(u8, line, ':') orelse continue;
         const key = std.mem.trim(u8, line[0..colon], " ");
         const slot = fieldOf(Fields, &front, key) orelse continue;
         const value = std.mem.trim(u8, line[colon + 1 ..], " ");
@@ -264,18 +264,18 @@ test "higher-priority skill wins with notice for distinct files and sorts by nam
         .{ "global/empty/README.md", "not a skill" },
     };
     for (files) |file| {
-        try tmp.dir.createDirPath(io, std.fs.path.dirname(file[0]).?);
+        try tmp.dir.createDirPath(io, Io.Dir.path.dirname(file[0]).?);
         try tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
     }
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const root = buffer[0..try tmp.dir.realPath(io, &buffer)];
-    const project = try std.fs.path.join(arena, &.{ root, "project" });
-    const global = try std.fs.path.join(arena, &.{ root, "global" });
+    const project = try Io.Dir.path.join(arena, &.{ root, "project" });
+    const global = try Io.Dir.path.join(arena, &.{ root, "global" });
 
-    const again = try std.fs.path.join(arena, &.{ root, "project", "..", "project" });
+    const again = try Io.Dir.path.join(arena, &.{ root, "project", "..", "project" });
     var cache: FileCache = .{ .gpa = testing.allocator };
     defer cache.deinit();
-    const missing = try std.fs.path.join(arena, &.{ root, "missing" });
+    const missing = try Io.Dir.path.join(arena, &.{ root, "missing" });
     const found = try find(io, arena, &cache, &.{ project, missing, global, project, again });
     try testing.expectEqual(2, found.skills.len);
     try testing.expectEqualStrings("pdf", found.skills[0].name);
@@ -283,7 +283,7 @@ test "higher-priority skill wins with notice for distinct files and sorts by nam
     try testing.expectEqualStrings("zig", found.skills[1].name);
     try testing.expectEqualStrings("The project's own.", found.skills[1].description);
     try testing.expectEqual(1, found.notices.len);
-    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "the skill zig is in more than one place; using {s}/zig/SKILL.md, not {s}/zig/SKILL.md", .{ project, global }), found.notices[0]);
+    try testing.expectEqualStrings(try arena.print("the skill zig is in more than one place; using {s}/zig/SKILL.md, not {s}/zig/SKILL.md", .{ project, global }), found.notices[0]);
 }
 
 test "a skill with a long body is listed" {

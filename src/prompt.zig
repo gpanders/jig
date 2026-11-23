@@ -53,7 +53,7 @@ pub const Source = struct {
         );
         try add(arena, &parts, "context", try context.section(arena, files));
         if (self.cwd.len > 0) {
-            try add(arena, &parts, "directory", try std.fmt.allocPrint(arena, "Working directory: {s}", .{self.cwd}));
+            try add(arena, &parts, "directory", try arena.print("Working directory: {s}", .{self.cwd}));
         }
         try add(arena, &parts, "docs", self.docs);
         try add(arena, &parts, "sandbox", self.sandbox);
@@ -80,7 +80,7 @@ pub fn withTools(arena: Allocator, sections: []const Section, list: []const Guid
         var lines: std.ArrayList([]const u8) = .empty;
         for (tool.prompt) |line| {
             const item = std.mem.trim(u8, line, " \n");
-            if (item.len > 0) try lines.append(arena, try std.fmt.allocPrint(arena, "- {s}", .{item}));
+            if (item.len > 0) try lines.append(arena, try arena.print("- {s}", .{item}));
         }
         if (lines.items.len > 0) try guides.append(arena, .{ .name = tool.name, .lines = lines.items });
     }
@@ -202,7 +202,7 @@ test "render orders jig first, sorts sections and subsections as headings, drops
     var level: u8 = 7;
     while (level > 0) : (level -= 1) {
         const inner = try arena.dupe(Section, &.{deep});
-        deep = .{ .name = try std.fmt.allocPrint(arena, "{d}", .{level}), .sections = inner };
+        deep = .{ .name = try arena.print("{d}", .{level}), .sections = inner };
     }
     try testing.expect(std.mem.endsWith(u8, try render(arena, &.{deep}), "\n###### 7\n\n###### 8\n\ndeep\n</section>"));
 }
@@ -254,7 +254,7 @@ test "jig section assembles base, optional agents, context, skills, docs, sandbo
     defer tmp.cleanup();
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const root = try arena.dupe(u8, buffer[0..try tmp.dir.realPath(testing.io, &buffer)]);
-    const skill_dir = try std.fs.path.join(arena, &.{ root, "skills" });
+    const skill_dir = try Io.Dir.path.join(arena, &.{ root, "skills" });
     var context_cache: FileCache = .{ .gpa = testing.allocator };
     defer context_cache.deinit();
     var skill_cache: FileCache = .{ .gpa = testing.allocator };
@@ -275,9 +275,9 @@ test "jig section assembles base, optional agents, context, skills, docs, sandbo
     const without = try render(arena, try source.sections(arena, "You help.", false));
     try testing.expect(std.mem.startsWith(u8, without, "<section name=\"jig\">\nYou help.\n\n# directory\n\nWorking directory: "));
     for ([_][]const u8{ "agents", "context", "skills" }) |name| {
-        try testing.expect(std.mem.indexOf(u8, without, try std.fmt.allocPrint(arena, "\n# {s}\n", .{name})) == null);
+        try testing.expect(std.mem.find(u8, without, try arena.print("\n# {s}\n", .{name})) == null);
     }
-    try testing.expect(std.mem.indexOf(u8, without, "# docs\n\nThe docs.\n\n# sandbox\n\nA sandbox.\n</section>") != null);
+    try testing.expect(std.mem.find(u8, without, "# docs\n\nThe docs.\n\n# sandbox\n\nA sandbox.\n</section>") != null);
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "jig-test-notes.md", .data = "Rules of the project.\n" });
     try tmp.dir.createDirPath(testing.io, "skills/pdf");
@@ -287,7 +287,7 @@ test "jig section assembles base, optional agents, context, skills, docs, sandbo
     var at: usize = 0;
     for (order) |part| {
         errdefer std.debug.print("missing or out of order: {s}\n{s}\n", .{ part, with });
-        at = std.mem.indexOfPos(u8, with, at, part).?;
+        at = std.mem.findPos(u8, with, at, part).?;
     }
 }
 

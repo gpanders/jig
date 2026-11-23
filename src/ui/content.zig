@@ -59,7 +59,10 @@ pub fn spinner(frames: []const u8, interval_ms: u16) Span {
 }
 
 /// The spinner that shows unless one is chosen.
-pub const default_spinner = spinner("\u{28f6}\n\u{28e7}\n\u{28cf}\n\u{285f}\n\u{283f}\n\u{28bb}\n\u{28f9}\n\u{28fc}", 83);
+pub const default_spinner = spinner(
+    "\u{28f6}\n\u{28e7}\n\u{28cf}\n\u{285f}\n\u{283f}\n\u{28bb}\n\u{28f9}\n\u{28fc}",
+    83,
+);
 
 /// The frame of a spinner that shows at `now_ms`, so that spinners alike
 /// turn together.
@@ -77,7 +80,11 @@ pub fn text(arena: std.mem.Allocator, value: []const u8) std.mem.Allocator.Error
 }
 
 /// One span in a role.
-pub fn role(arena: std.mem.Allocator, value: []const u8, which: Role) std.mem.Allocator.Error!Content {
+pub fn role(
+    arena: std.mem.Allocator,
+    value: []const u8,
+    which: Role,
+) std.mem.Allocator.Error!Content {
     return spans(arena, &.{.{ .text = value, .style = .{ .role = which } }});
 }
 
@@ -151,7 +158,11 @@ pub const Block = struct {
             }
             out.shrinkRetainingCapacity(write);
             if (write > start or span.style.spinner != null) {
-                runs.appendAssumeCapacity(.{ .start = @intCast(start), .len = @intCast(write - start), .style = span.style });
+                runs.appendAssumeCapacity(.{
+                    .start = @intCast(start),
+                    .len = @intCast(write - start),
+                    .style = span.style,
+                });
             }
         }
         const owned = try out.toOwnedSlice(gpa);

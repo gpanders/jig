@@ -41,7 +41,7 @@ pub const count = Impl.count;
 
 const Off = struct {
     const Span = struct {
-        pub inline fn end(_: @This()) void {}
+        pub inline fn end(_: Off.Span) void {}
     };
 
     inline fn init() void {}
@@ -89,7 +89,7 @@ const Signposts = struct {
         name: [*:0]const u8,
         id: Id,
 
-        pub fn end(self: @This()) void {
+        fn end(self: Signposts.Span) void {
             if (self.id == .none) {
                 return;
             }

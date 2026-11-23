@@ -13,7 +13,7 @@ const wire = @import("wire.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const net = std.Io.net;
+const net = Io.net;
 
 /// The name of the socket in the directory of a core's shims.
 const socket_name = "core.sock";
@@ -57,13 +57,13 @@ pub const Runtime = struct {
 
     pub fn create(io: Io, gpa: Allocator, arena: Allocator, env: *const std.process.Environ.Map, program: []const u8) !Runtime {
         const root = try rootPath(io, arena, env);
-        const parent = std.fs.path.dirname(root).?;
+        const parent = Io.Dir.path.dirname(root).?;
         try ensurePrivateParent(io, parent);
         removeStale(io, gpa, parent);
         try Io.Dir.cwd().deleteTree(io, root);
         try Io.Dir.cwd().createDir(io, root, .fromMode(0o700));
         errdefer removeRoot(io, root);
-        const launcher = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ root, sandbox.launcher_name }, 0);
+        const launcher = try arena.printSentinel("{s}/{s}", .{ root, sandbox.launcher_name }, 0);
         try clone(io, gpa, program, launcher);
         return .{ .root = root, .launcher = launcher };
     }
@@ -124,12 +124,12 @@ pub const Shims = struct {
         try Io.Dir.cwd().createDir(io, bin, .fromMode(0o700));
         errdefer removeRoot(io, bin);
         for (names) |name| {
-            const shim = try std.fs.path.join(gpa, &.{ bin, name });
+            const shim = try Io.Dir.path.join(gpa, &.{ bin, name });
             defer gpa.free(shim);
             try clone(io, gpa, runtime.launcher, shim);
         }
 
-        const socket = try std.fs.path.join(gpa, &.{ runtime.root, socket_name });
+        const socket = try Io.Dir.path.join(gpa, &.{ runtime.root, socket_name });
         defer gpa.free(socket);
         errdefer Io.Dir.cwd().deleteFile(io, socket) catch {};
         const address = try net.UnixAddress.init(socket);
@@ -250,12 +250,12 @@ pub fn rootPath(io: Io, arena: Allocator, env: *const std.process.Environ.Map) !
         };
         var real_buffer: [std.fs.max_path_bytes]u8 = undefined;
         const real = real_buffer[0..try Io.Dir.cwd().realPathFile(io, base, &real_buffer)];
-        return std.fmt.allocPrint(arena, "{s}/jig-{d}/{d}", .{ real, std.c.getuid(), pid });
+        return arena.print("{s}/jig-{d}/{d}", .{ real, std.c.getuid(), pid });
     }
     if (env.get("XDG_RUNTIME_DIR")) |dir| if (dir.len > 0) {
-        return std.fmt.allocPrint(arena, "{s}/jig/{d}", .{ dir, pid });
+        return arena.print("{s}/jig/{d}", .{ dir, pid });
     };
-    return std.fmt.allocPrint(arena, "/tmp/jig-{d}/{d}", .{ std.c.getuid(), pid });
+    return arena.print("/tmp/jig-{d}/{d}", .{ std.c.getuid(), pid });
 }
 
 /// Evaluates per-command sandbox policies against base rules.
@@ -314,9 +314,9 @@ pub const Policies = struct {
 
                 const here = std.mem.eql(u8, std.mem.trimEnd(u8, request.cwd, "/"), std.mem.trimEnd(u8, self.places.cwd, "/"));
                 const question = if (here)
-                    try std.fmt.allocPrint(arena, "Run {s}?", .{line})
+                    try arena.print("Run {s}?", .{line})
                 else
-                    try std.fmt.allocPrint(arena, "Run {s} in {s}?", .{ line, request.cwd });
+                    try arena.print("Run {s} in {s}?", .{ line, request.cwd });
                 const yes = !abandoned.load(.acquire) and asker.ask(asker.ctx, question, abandoned);
                 // A yes after the command ended allows nothing.
                 if (abandoned.load(.acquire)) return denied(arena, "{s} ended before the user allowed it", .{command.name});
@@ -336,7 +336,7 @@ pub const Policies = struct {
         var env: std.ArrayList([]const u8) = .empty;
         for (self.env.keys(), self.env.values()) |variable, value| {
             if (!policy.passes(variable) or self.base_policy.passes(variable)) continue;
-            try env.append(arena, try std.fmt.allocPrint(arena, "{s}={s}", .{ variable, value }));
+            try env.append(arena, try arena.print("{s}={s}", .{ variable, value }));
         }
         var tag_buffer: [denials.max_tag]u8 = undefined;
         const profile = try sandbox.tagged(arena, try policy.profile(arena), denials.tag(&tag_buffer, std.c.getpid(), call));
@@ -366,7 +366,7 @@ pub const Policies = struct {
 };
 
 fn denied(arena: Allocator, comptime format: []const u8, args: anytype) Allocator.Error!Checked {
-    return .{ .verdict = .deny, .reason = try std.fmt.allocPrint(arena, format, args) };
+    return .{ .verdict = .deny, .reason = try arena.print(format, args) };
 }
 
 /// The command and its arguments as a shell would read them.
@@ -376,7 +376,7 @@ fn commandLine(arena: Allocator, request: Check) Allocator.Error![]const u8 {
     for (request.args) |arg| {
         try line.append(arena, ' ');
         const plain = arg.len > 0 and for (arg) |char| {
-            if (!std.ascii.isAlphanumeric(char) and std.mem.indexOfScalar(u8, "-_./=:,+@%", char) == null) break false;
+            if (!std.ascii.isAlphanumeric(char) and std.mem.findScalar(u8, "-_./=:,+@%", char) == null) break false;
         } else true;
         if (plain) {
             try line.appendSlice(arena, arg);
@@ -434,7 +434,7 @@ pub fn find(io: Io, arena: Allocator, path: []const u8, name: []const u8, skip: 
     var dirs = std.mem.tokenizeScalar(u8, path, ':');
     while (dirs.next()) |dir| {
         if (skip) |other| if (std.mem.eql(u8, dir, other)) continue;
-        const candidate = try std.fs.path.join(arena, &.{ dir, name });
+        const candidate = try Io.Dir.path.join(arena, &.{ dir, name });
         Io.Dir.cwd().access(io, candidate, .{ .execute = true }) catch continue;
         return candidate;
     }
@@ -457,11 +457,11 @@ pub fn imagePath(buffer: []u8) ?[]const u8 {
 /// Whether the program at `image` is a shim: it is in the `bin` directory
 /// of a core's shims, next to its socket.
 pub fn isShim(io: Io, image: []const u8) bool {
-    const bin = std.fs.path.dirname(image) orelse return false;
-    if (!std.mem.eql(u8, std.fs.path.basename(bin), "bin")) return false;
-    const root = std.fs.path.dirname(bin) orelse return false;
+    const bin = Io.Dir.path.dirname(image) orelse return false;
+    if (!std.mem.eql(u8, Io.Dir.path.basename(bin), "bin")) return false;
+    const root = Io.Dir.path.dirname(bin) orelse return false;
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const socket = std.fmt.bufPrint(&buffer, "{s}/{s}", .{ root, socket_name }) catch return false;
+    const socket = std.mem.print(&buffer, "{s}/{s}", .{ root, socket_name }) catch return false;
     Io.Dir.cwd().access(io, socket, .{}) catch return false;
     return true;
 }
@@ -471,15 +471,15 @@ pub fn isShim(io: Io, image: []const u8) bool {
 /// code on denial or error.
 pub fn run(io: Io, arena: Allocator, image: []const u8, args: []const []const u8, env: *std.process.Environ.Map, err: *Io.Writer) u8 {
     return runOrFail(io, arena, image, args, env, err) catch |failure| {
-        err.print("jig: cannot run {s}: {t}\n", .{ std.fs.path.basename(image), failure }) catch {};
+        err.print("jig: cannot run {s}: {t}\n", .{ Io.Dir.path.basename(image), failure }) catch {};
         err.flush() catch {};
         return 126;
     };
 }
 
 fn runOrFail(io: Io, arena: Allocator, image: []const u8, args: []const []const u8, env: *std.process.Environ.Map, err: *Io.Writer) !u8 {
-    const name = std.fs.path.basename(image);
-    const bin = std.fs.path.dirname(image).?;
+    const name = Io.Dir.path.basename(image);
+    const bin = Io.Dir.path.dirname(image).?;
     // A command inside a command that has its own sandbox runs in that sandbox.
     if (comptime builtin.os.tag.isDarwin()) {
         if (sandbox_check(std.c.getpid(), null, 0) == 1) {
@@ -488,7 +488,7 @@ fn runOrFail(io: Io, arena: Allocator, image: []const u8, args: []const []const 
         }
     }
 
-    const socket = try std.fs.path.join(arena, &.{ std.fs.path.dirname(bin).?, socket_name });
+    const socket = try Io.Dir.path.join(arena, &.{ Io.Dir.path.dirname(bin).?, socket_name });
     var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const cwd = cwd_buffer[0..try std.process.currentPath(io, &cwd_buffer)];
     const call = std.fmt.parseInt(u64, env.get(sandbox.call_variable) orelse "0", 10) catch 0;
@@ -557,7 +557,7 @@ fn checkOf(_: ?*anyopaque, _: protocol.RequestId) ?std.meta.Tag(protocol.ui.Requ
 
 fn putAll(env: *std.process.Environ.Map, pairs: []const []const u8) !void {
     for (pairs) |pair| {
-        const equals = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+        const equals = std.mem.findScalar(u8, pair, '=') orelse continue;
         try env.put(pair[0..equals], pair[equals + 1 ..]);
     }
 }
@@ -579,14 +579,14 @@ test "find takes the first program in PATH outside the directory to skip" {
     defer tmp.cleanup();
     for ([_][]const u8{ "shims", "a", "b" }) |dir| {
         try tmp.dir.createDirPath(testing.io, dir);
-        try tmp.dir.writeFile(testing.io, .{ .sub_path = try std.fs.path.join(arena, &.{ dir, "tool" }), .data = "", .flags = .{ .permissions = .executable_file } });
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = try Io.Dir.path.join(arena, &.{ dir, "tool" }), .data = "", .flags = .{ .permissions = .executable_file } });
     }
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const root = buffer[0..try tmp.dir.realPath(testing.io, &buffer)];
-    const shims = try std.fs.path.join(arena, &.{ root, "shims" });
-    const path = try std.fmt.allocPrint(arena, "{s}:{s}/a:{s}/b", .{ shims, root, root });
-    try testing.expectEqualStrings(try std.fs.path.join(arena, &.{ root, "a/tool" }), (try find(testing.io, arena, path, "tool", shims)).?);
-    try testing.expectEqualStrings(try std.fs.path.join(arena, &.{ shims, "tool" }), (try find(testing.io, arena, path, "tool", null)).?);
+    const shims = try Io.Dir.path.join(arena, &.{ root, "shims" });
+    const path = try arena.print("{s}:{s}/a:{s}/b", .{ shims, root, root });
+    try testing.expectEqualStrings(try Io.Dir.path.join(arena, &.{ root, "a/tool" }), (try find(testing.io, arena, path, "tool", shims)).?);
+    try testing.expectEqualStrings(try Io.Dir.path.join(arena, &.{ shims, "tool" }), (try find(testing.io, arena, path, "tool", null)).?);
     try testing.expectEqual(null, try find(testing.io, arena, path, "missing", shims));
 }
 
@@ -607,10 +607,15 @@ test "shim ask entries run only on approval and respect abandonment" {
         questions: std.ArrayList([]const u8) = .empty,
         abandon: ?*Abandoned = null,
 
+        const Self = @This();
+
         fn ask(ctx: *anyopaque, question: []const u8, _: *const Abandoned) bool {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const self: *Self = @ptrCast(@alignCast(ctx));
             if (self.abandon) |flag| flag.store(true, .release);
-            self.questions.append(testing.allocator, testing.allocator.dupe(u8, question) catch unreachable) catch unreachable;
+            self.questions.append(
+                testing.allocator,
+                testing.allocator.dupe(u8, question) catch unreachable,
+            ) catch unreachable;
             return self.yes;
         }
     };
@@ -714,7 +719,7 @@ test "shim function entries decide each run dynamically" {
 /// A core's socket in a test directory, with a decider that records the
 /// checks and allows each with `env`.
 const TestCore = struct {
-    tmp: std.testing.TmpDir,
+    tmp: testing.TmpDir,
     shims: *Shims,
     socket: []const u8,
     env: []const []const u8 = &.{},
@@ -729,14 +734,15 @@ const TestCore = struct {
         errdefer self.tmp.cleanup();
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
         const root = try arena.dupe(u8, buffer[0..try self.tmp.dir.realPath(testing.io, &buffer)]);
-        self.socket = try std.fs.path.join(arena, &.{ root, socket_name });
+        self.socket = try Io.Dir.path.join(arena, &.{ root, socket_name });
         const runtime: Runtime = .{ .root = root, .launcher = "" };
-        self.shims = try Shims.create(testing.allocator, testing.io, runtime, try std.fs.path.join(arena, &.{ root, "bin" }), &.{}, .{ .ctx = self, .decide = decide });
+        self.shims = try Shims.create(testing.allocator, testing.io, runtime, try Io.Dir.path.join(arena, &.{ root, "bin" }), &.{}, .{ .ctx = self, .decide = decide });
     }
 
     fn deinit(self: *TestCore) void {
         self.shims.destroy();
         self.tmp.cleanup();
+        self.* = undefined;
     }
 
     fn decide(ctx: *anyopaque, _: Allocator, check: Check, abandoned: *const Abandoned) Allocator.Error!Checked {
@@ -853,11 +859,17 @@ test "stop ends the checks that wait" {
     const Waiter = struct {
         entered: Io.Event = .unset,
 
+        const Self = @This();
+
         /// Waits as a dialog does, until a cancel ends the wait.
         fn decide(ctx: *anyopaque, _: Allocator, _: Check, _: *const Abandoned) Allocator.Error!Checked {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const self: *Self = @ptrCast(@alignCast(ctx));
             self.entered.set(testing.io);
-            while (true) Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch return .{ .verdict = .deny };
+            while (true) {
+                Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {
+                    return .{ .verdict = .deny };
+                };
+            }
         }
     };
     var waiter: Waiter = .{};
@@ -884,7 +896,7 @@ test "a shim reports a missing answer" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const socket = try std.fs.path.join(arena, &.{ path_buffer[0..try tmp.dir.realPath(io, &path_buffer)], socket_name });
+    const socket = try Io.Dir.path.join(arena, &.{ path_buffer[0..try tmp.dir.realPath(io, &path_buffer)], socket_name });
     var server = try (try net.UnixAddress.init(socket)).listen(io, .{});
     defer server.deinit(io);
 

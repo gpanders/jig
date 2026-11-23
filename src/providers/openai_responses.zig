@@ -197,6 +197,7 @@ const StateItems = struct {
 
     fn deinit(self: *StateItems) void {
         if (self.started) self.scanner.deinit();
+        self.* = undefined;
     }
 
     fn next(self: *StateItems) ?StateItem {
@@ -520,6 +521,7 @@ pub const Parser = struct {
         self.message_texts.deinit(self.gpa);
         self.state.deinit();
         self.arena.deinit();
+        self.* = undefined;
     }
 
     /// Applies the data of one event. Returns true when the reply has ended.
@@ -780,7 +782,10 @@ test "tool result images follow text in output for vision models or become notes
     );
     const unseen = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &blind });
     const items = unseen.get("input").?.array.items;
-    try testing.expectEqualStrings("a.png: image/png, 3 bytes\n" ++ provider.image_left_out, items[items.len - 1].object.get("output").?.string);
+    try testing.expectEqualStrings(
+        "a.png: image/png, 3 bytes\n" ++ provider.image_left_out,
+        items[items.len - 1].object.get("output").?.string,
+    );
 }
 
 const test_model: models.Entry = .{
@@ -1027,7 +1032,7 @@ test "incomplete reply reasons map to Finish variants or name unknown reasons" {
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
         var buffer: [200]u8 = undefined;
-        const event = try std.fmt.bufPrint(&buffer, "{{\"type\":\"response.incomplete\",\"response\":{{\"status\":\"incomplete\",\"incomplete_details\":{{\"reason\":\"{s}\"}},\"usage\":{{\"input_tokens\":5,\"output_tokens\":3}}}}}}", .{case[0]});
+        const event = try std.mem.print(&buffer, "{{\"type\":\"response.incomplete\",\"response\":{{\"status\":\"incomplete\",\"incomplete_details\":{{\"reason\":\"{s}\"}},\"usage\":{{\"input_tokens\":5,\"output_tokens\":3}}}}}}", .{case[0]});
 
         try testing.expect(try parser.apply(event, recorder.sink()));
         try testing.expectEqual(case[1], try parser.end(recorder.sink()));
@@ -1203,7 +1208,7 @@ test "message items keep order, phase and reasoning while edited text flattens" 
     try testing.expectEqualStrings("Plan.\n\nDone.", recorder.text.items);
     var state = recorder.state.?;
     var expected: [512]u8 = undefined;
-    try testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "[{{\"type\":\"message\",\"phase\":\"commentary\",\"ranges\":[0,5],\"sha256\":\"{s}\"}}," ++
+    try testing.expectEqualStrings(try std.mem.print(&expected, "[{{\"type\":\"message\",\"phase\":\"commentary\",\"ranges\":[0,5],\"sha256\":\"{s}\"}}," ++
         "{{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"encrypted_content\":\"e1\"}}," ++
         "{{\"type\":\"message\",\"phase\":\"final_answer\",\"ranges\":[7,5],\"sha256\":\"{s}\"}}]", .{ &sha256Hex("Plan."), &sha256Hex("Done.") }), state.json);
     state.model = "fake/gpt";
@@ -1324,7 +1329,7 @@ test "message ranges go back apart only when they are flat pairs inside the text
         .{ "[]", false, "" },
         .{ "[0,1]", false, ",{\"type\":\"message\",\"ranges\":null}" },
     }) |case| {
-        const json = try std.fmt.allocPrint(arena, "[{{\"type\":\"message\",\"phase\":\"commentary\",\"ranges\":{s},\"sha256\":\"{s}\"}}{s}]", .{ case[0], &hash, case[2] });
+        const json = try arena.print("[{{\"type\":\"message\",\"phase\":\"commentary\",\"ranges\":{s},\"sha256\":\"{s}\"}}{s}]", .{ case[0], &hash, case[2] });
         const messages = [_]provider.Message{.{ .assistant = .{ .text = "a", .tool_calls = &.{}, .state = .{ .shape = .openai_responses, .model = "fake/gpt", .json = json } } }};
         const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
         const input = body.get("input").?.array.items;
@@ -1497,8 +1502,8 @@ test "stored reply continues by ID while account, model and history match" {
         \\
         \\
     )).?;
-    try testing.expectEqual(null, std.mem.indexOf(u8, state.json, "secret"));
-    try testing.expectEqual(null, std.mem.indexOf(u8, state.json, &std.fmt.bytesToHex(chain.account, .lower)));
+    try testing.expectEqual(null, std.mem.find(u8, state.json, "secret"));
+    try testing.expectEqual(null, std.mem.find(u8, state.json, &std.fmt.bytesToHex(chain.account, .lower)));
 
     const result: provider.Message = .{ .tool_result = .{ .call_id = "call_A", .text = "A" } };
     const history = [_]provider.Message{ first[0], .{ .assistant = .{ .text = "", .tool_calls = recorder.calls.items, .state = state } }, result };
@@ -1535,11 +1540,11 @@ test "stored reply continues by ID while account, model and history match" {
     edited_state.json = try std.mem.replaceOwned(u8, arena, state.json, "\"e1\"", "\"e2\"");
     var swapped_id = state;
     swapped_id.json = try std.mem.replaceOwned(u8, arena, state.json, "resp_1", "resp_9");
-    const trailer = state.json[std.mem.indexOf(u8, state.json, "{\"type\":\"response\"").? .. state.json.len - 1];
+    const trailer = state.json[std.mem.find(u8, state.json, "{\"type\":\"response\"").? .. state.json.len - 1];
     var suffixed = state;
-    suffixed.json = try std.fmt.allocPrint(arena, "{s},{{\"type\":\"reasoning\",\"id\":\"rs_x\",\"encrypted_content\":\"x\"}}]", .{state.json[0 .. state.json.len - 1]});
+    suffixed.json = try arena.print("{s},{{\"type\":\"reasoning\",\"id\":\"rs_x\",\"encrypted_content\":\"x\"}}]", .{state.json[0 .. state.json.len - 1]});
     var twice = state;
-    twice.json = try std.fmt.allocPrint(arena, "{s},{s}]", .{ state.json[0 .. state.json.len - 1], trailer });
+    twice.json = try arena.print("{s},{s}]", .{ state.json[0 .. state.json.len - 1], trailer });
     const Case = struct { messages: []const provider.Message, url: []const u8 = test_url, token: []const u8 = "Bearer secret", allowed: bool = true };
     const cases = [_]Case{
         .{ .messages = &.{ .{ .user = "read [redacted]" }, history[1], result } },
@@ -1583,7 +1588,7 @@ test "a reply is kept for continuation only when the server confirms that it sto
         _ = try chainedBody(arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = case.model }, &chain);
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
-        const events = try std.fmt.allocPrint(arena, "data: {{\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"ok\"}}\n\ndata: {{\"type\":\"response.completed\",\"response\":{s}}}\n\n", .{case.response});
+        const events = try arena.print("data: {{\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"ok\"}}\n\ndata: {{\"type\":\"response.completed\",\"response\":{s}}}\n\n", .{case.response});
         try testing.expectEqual(null, try chainedReply(&recorder, &chain, events));
     }
 }

@@ -68,6 +68,7 @@ pub const Jobs = struct {
             job.deinit(self.gpa);
         }
         self.jobs.deinit(self.gpa);
+        self.* = undefined;
     }
 
     /// Adopts process group `pid` (running `command`) and its output pipe.
@@ -134,7 +135,7 @@ pub const Jobs = struct {
         self.ended = ended;
         while (self.sending > 0) {
             self.mutex.unlock(self.io);
-            std.Io.sleep(self.io, .fromMilliseconds(1), .awake) catch {};
+            Io.sleep(self.io, .fromMilliseconds(1), .awake) catch {};
             self.mutex.lockUncancelable(self.io);
         }
         self.mutex.unlock(self.io);
@@ -311,7 +312,7 @@ const Job = struct {
             const seconds = @as(f64, @floatFromInt(self.ended.?.nanoseconds)) / std.time.ns_per_s;
             const description = describe(&line_buffer, self.id, self.command, status, seconds);
             if (!incomplete) break :line description;
-            const suffix = std.fmt.bufPrint(line_buffer[description.len..], Jobs.incomplete_note, .{}) catch break :line description;
+            const suffix = std.mem.print(line_buffer[description.len..], Jobs.incomplete_note, .{}) catch break :line description;
             break :line line_buffer[0 .. description.len + suffix.len];
         };
         const ended = listener orelse return;
@@ -388,8 +389,8 @@ pub fn describe(buffer: []u8, id: u32, command: []const u8, status: Jobs.Status,
     const shown = command[0..content.cut(command, 80)];
     const ellipsis = if (shown.len < command.len) "\u{2026}" else "";
     return switch (status) {
-        .exited => |code| std.fmt.bufPrint(buffer, "job {d} (`{s}{s}`) ended with exit code {d} after {d:.1}s", .{ id, shown, ellipsis, code, seconds }),
-        .signal => |signal| std.fmt.bufPrint(buffer, "job {d} (`{s}{s}`) was killed by signal {d} after {d:.1}s", .{ id, shown, ellipsis, signal, seconds }),
-        .stopped => std.fmt.bufPrint(buffer, "job {d} (`{s}{s}`) was stopped after {d:.1}s", .{ id, shown, ellipsis, seconds }),
+        .exited => |code| std.mem.print(buffer, "job {d} (`{s}{s}`) ended with exit code {d} after {d:.1}s", .{ id, shown, ellipsis, code, seconds }),
+        .signal => |signal| std.mem.print(buffer, "job {d} (`{s}{s}`) was killed by signal {d} after {d:.1}s", .{ id, shown, ellipsis, signal, seconds }),
+        .stopped => std.mem.print(buffer, "job {d} (`{s}{s}`) was stopped after {d:.1}s", .{ id, shown, ellipsis, seconds }),
     } catch buffer[0..0];
 }

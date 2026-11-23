@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const tools = @import("../../tools.zig");
-const session = @import("../../session.zig");
+const session = @import("../../sessions.zig");
 
 const OutputFile = @This();
 
@@ -30,7 +30,7 @@ pub const Spilled = struct {
 pub fn init(arena: std.mem.Allocator, spill: tools.Context.Spill, call_id: []const u8) std.mem.Allocator.Error!OutputFile {
     var name: [session.max_safe_name]u8 = undefined;
     const safe = session.safeName(&name, call_id);
-    return .{ .spill = spill, .name = try std.fmt.allocPrint(arena, "{s}/{s}", .{ spill.sub_path, safe }) };
+    return .{ .spill = spill, .name = try arena.print("{s}/{s}", .{ spill.sub_path, safe }) };
 }
 
 /// Appends `new` bytes to the spill file for an output of `total` bytes. Opens
@@ -67,7 +67,7 @@ pub fn spilled(self: *const OutputFile, arena: std.mem.Allocator, total: u64) st
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const sub_name = self.filePath(&path_buf);
     return .{
-        .path = try std.fs.path.join(arena, &.{ self.spill.path, std.fs.path.basename(sub_name) }),
+        .path = try std.Io.Dir.path.join(arena, &.{ self.spill.path, std.Io.Dir.path.basename(sub_name) }),
         .bytes = self.bytes,
         .total = total,
     };
@@ -75,9 +75,9 @@ pub fn spilled(self: *const OutputFile, arena: std.mem.Allocator, total: u64) st
 
 fn filePath(self: *const OutputFile, buffer: *[std.fs.max_path_bytes]u8) []const u8 {
     return if (self.suffix == 0)
-        std.fmt.bufPrint(buffer, "{s}.txt", .{self.name}) catch unreachable
+        std.mem.print(buffer, "{s}.txt", .{self.name}) catch unreachable
     else
-        std.fmt.bufPrint(buffer, "{s}-{d}.txt", .{ self.name, self.suffix }) catch unreachable;
+        std.mem.print(buffer, "{s}-{d}.txt", .{ self.name, self.suffix }) catch unreachable;
 }
 
 fn create(self: *OutputFile, io: std.Io) !std.Io.File {

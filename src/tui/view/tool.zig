@@ -18,7 +18,6 @@ const gutters = @import("gutter.zig");
 const Prefixed = view_text.Prefixed;
 const Column = view_text.Column;
 const text = view_text.text;
-const layout = view_text.layout;
 const segmentsOf = view_text.segmentsOf;
 
 const testing = std.testing;
@@ -166,12 +165,15 @@ const Body = struct {
     }
 
     /// The output of a call that streams, or else its result.
-    fn shownResult(arena: std.mem.Allocator, tool: *const transcripts.ToolResult) std.mem.Allocator.Error!content.Block {
+    fn shownResult(
+        arena: std.mem.Allocator,
+        tool: *const transcripts.ToolResult,
+    ) std.mem.Allocator.Error!Block {
         if (!tool.streams()) return tool.expanded;
         const output = std.mem.cutSuffix(u8, tool.output.items, "\n") orelse tool.output.items;
         // Duplicate into the frame arena so mid-batch tool_output/tool_result updates cannot invalidate drawn cells.
         const copy = try arena.dupe(u8, output);
-        const runs = try arena.dupe(content.Block.Run, &.{.{ .start = 0, .len = @intCast(copy.len), .style = .{} }});
+        const runs = try arena.dupe(Block.Run, &.{.{ .start = 0, .len = @intCast(copy.len), .style = .{} }});
         return .{ .text = copy, .runs = runs };
     }
 
@@ -481,7 +483,7 @@ const Region = struct {
 };
 
 fn longCall(tool: *const transcripts.ToolResult) bool {
-    return std.mem.indexOfScalar(u8, tool.call.text, '\n') != null or tool.call.text.len > 60;
+    return std.mem.findScalar(u8, tool.call.text, '\n') != null or tool.call.text.len > 60;
 }
 
 /// Whether opening the call shows more than its row.
@@ -644,14 +646,14 @@ const Header = struct {
 /// A duration for a person: "3s", "1m 05s", "2h 01m".
 fn elapsed(arena: std.mem.Allocator, ms: i64) std.mem.Allocator.Error![]const u8 {
     const seconds: u64 = @intCast(@max(ms, 0) / std.time.ms_per_s);
-    if (seconds < 60) return std.fmt.allocPrint(arena, "{d}s", .{seconds});
-    if (seconds < 3600) return std.fmt.allocPrint(arena, "{d}m {d:0>2}s", .{ seconds / 60, seconds % 60 });
-    return std.fmt.allocPrint(arena, "{d}h {d:0>2}m", .{ seconds / 3600, seconds % 3600 / 60 });
+    if (seconds < 60) return arena.print("{d}s", .{seconds});
+    if (seconds < 3600) return arena.print("{d}m {d:0>2}s", .{ seconds / 60, seconds % 60 });
+    return arena.print("{d}h {d:0>2}m", .{ seconds / 3600, seconds % 3600 / 60 });
 }
 
 /// The first line of the block.
 fn oneLine(arena: std.mem.Allocator, block: Block) std.mem.Allocator.Error!Block {
-    const end = std.mem.indexOfScalar(u8, block.text, '\n') orelse return block;
+    const end = std.mem.findScalar(u8, block.text, '\n') orelse return block;
     var runs: std.ArrayList(Block.Run) = .empty;
     for (block.runs) |run| {
         if (run.start >= end) break;
@@ -845,13 +847,13 @@ test "an open call taller than its limit shows the rows from its offset in a box
         try testing.expectEqual(@as(u16, 7), surface.size.height);
         try testing.expectEqualStrings("\u{2713} bash  seq 10 \u{25be} \u{2195}", try rowText(arena, surface, 0));
         try testing.expect(cellAt(surface, 17, 0).?.style.dim);
-        const thumb: u16 = @intCast(std.mem.indexOfScalar(bool, &case[2], true).?);
+        const thumb: u16 = @intCast(std.mem.findScalar(bool, &case[2], true).?);
         try testing.expectEqual(default_theme.scrollbar.fg, cellAt(surface, 18, 2 + thumb).?.style.fg);
         try testing.expectEqualStrings("  \u{256d}────────────────\u{256e}", try rowText(arena, surface, 1));
         // The marks are inside the box, against its right side.
         for (case[2], 0..) |marked, row| {
             const mark_text = if (marked) "\u{2590}" else " ";
-            const expected = try std.fmt.allocPrint(arena, "  \u{2502} {d: <14}{s}\u{2502}", .{ case[1] + row, mark_text });
+            const expected = try arena.print("  \u{2502} {d: <14}{s}\u{2502}", .{ case[1] + row, mark_text });
             try testing.expectEqualStrings(expected, try rowText(arena, surface, @intCast(row + 2)));
         }
         try testing.expectEqualStrings("  \u{2570}────────────────\u{256f}", try rowText(arena, surface, 6));
@@ -881,7 +883,7 @@ test "an open call taller than its limit shows the rows from its offset in a box
         for (0..4) |row| {
             try testing.expectStringStartsWith(
                 try rowText(arena, surface, @intCast(row + 2)),
-                try std.fmt.allocPrint(arena, "  \u{2502} {d} ", .{case[1] + row}),
+                try arena.print("  \u{2502} {d} ", .{case[1] + row}),
             );
         }
     }
@@ -913,7 +915,7 @@ test "the call of a body in a box keeps its part of the box while the result scr
         try testing.expectEqualStrings("  \u{251c}────────────────\u{2524}", try rowText(arena, surface, 4));
         for (0..4) |row| {
             const marked = if (scroll == 0) row < 2 else row >= 2;
-            const expected = try std.fmt.allocPrint(arena, "  \u{2502} {d: <14}{s}\u{2502}", .{
+            const expected = try arena.print("  \u{2502} {d: <14}{s}\u{2502}", .{
                 scroll + row + 1,
                 if (marked) "\u{2590}" else " ",
             });

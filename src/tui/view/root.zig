@@ -10,7 +10,7 @@ const Memo = @import("Memo.zig");
 const editors = @import("../editor.zig");
 const row_view = @import("row.zig");
 const overlay_view = @import("overlay.zig");
-const prompt_view = @import("prompt.zig");
+const Prompt = @import("Prompt.zig");
 const protocol = @import("../../protocol.zig");
 const transcript_view = @import("transcript.zig");
 const transcripts = @import("../transcript.zig");
@@ -234,7 +234,7 @@ pub const View = struct {
     memo: Memo,
     look: Look = .default,
     heights: transcript_view.Heights,
-    prompt: prompt_view.Prompt,
+    prompt: Prompt,
     animation: Animation,
     /// A run goes on.
     working: bool = false,
@@ -295,6 +295,7 @@ pub const View = struct {
         self.memo.deinit();
         self.heights.deinit();
         self.arena.deinit();
+        self.* = undefined;
     }
 
     pub fn widget(self: *View) vxfw.Widget {
@@ -497,7 +498,7 @@ pub const View = struct {
         try children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = bars });
         for (self.queued[self.queued.len - queued_rows ..], list_rows..) |prompt, row| {
             const segments = try ctx.arena.dupe(vaxis.Segment, &.{
-                .{ .text = prompt[0 .. std.mem.indexOfScalar(u8, prompt, '\n') orelse prompt.len], .style = theme.queued },
+                .{ .text = prompt[0 .. std.mem.findScalar(u8, prompt, '\n') orelse prompt.len], .style = theme.queued },
             });
             const text: *vxfw.RichText = try ctx.arena.create(vxfw.RichText);
             text.* = .{ .text = segments, .softwrap = false, .overflow = .clip, .width_basis = .parent };
@@ -688,6 +689,7 @@ const Draw = struct {
         self.transcript.deinit();
         self.editor.deinit();
         self.fixture.deinit();
+        self.* = undefined;
     }
 
     fn redraw(self: *Draw) !void {
@@ -730,7 +732,7 @@ const Draw = struct {
         self.transcript.items.append(testing.allocator, .{ .tool = item }) catch unreachable;
     }
 
-    fn notice(self: *Draw, kind: @import("../../protocol.zig").core.Notice.Kind, text: []const u8) void {
+    fn notice(self: *Draw, kind: protocol.core.Notice.Kind, text: []const u8) void {
         const copy = testing.allocator.dupe(u8, text) catch unreachable;
         self.transcript.items.append(testing.allocator, .{ .notice = .{ .kind = kind, .text = copy } }) catch unreachable;
     }
@@ -908,7 +910,7 @@ test "a collapsed call shows its summary and hides the output" {
     const row = try draw_state.fixture.row(0, arena);
     try testing.expect(std.mem.startsWith(u8, row, "\u{2713} bash  echo hi"));
     try testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, row, " "), "1.23s"));
-    try testing.expect(std.mem.indexOf(u8, try draw_state.fixture.row(1, arena), "hi") == null);
+    try testing.expect(std.mem.find(u8, try draw_state.fixture.row(1, arena), "hi") == null);
 }
 
 test "notices are red for errors and yellow when interrupted" {
@@ -1170,7 +1172,7 @@ test "an expanded tool shows every line of its output" {
     var row: u16 = 0;
     while (row < 20) : (row += 1) {
         const text = try draw_state.fixture.row(row, arena);
-        if (std.mem.indexOf(u8, text, "line ") != null) {
+        if (std.mem.find(u8, text, "line ") != null) {
             seen += 1;
         }
     }
@@ -1199,10 +1201,10 @@ test "an open call shows its expanded call above its output, also while it runs"
             if (line.len > 0) try rows.append(arena, line);
         }
         const all = try std.mem.join(arena, "\n", rows.items);
-        const command = std.mem.indexOf(u8, all, "seq 2") orelse return error.TestExpectedCommand;
-        const output = std.mem.indexOf(u8, all, "\u{2502} 1") orelse return error.TestExpectedOutput;
+        const command = std.mem.find(u8, all, "seq 2") orelse return error.TestExpectedCommand;
+        const output = std.mem.find(u8, all, "\u{2502} 1") orelse return error.TestExpectedOutput;
         try testing.expect(command < output);
-        try testing.expect(std.mem.indexOf(u8, all, "Count to two") != null);
+        try testing.expect(std.mem.find(u8, all, "Count to two") != null);
     }
 }
 
@@ -1220,7 +1222,7 @@ test "a notice stays on one line and ends in an ellipsis" {
 
     const row = try draw_state.fixture.row(0, arena);
     try testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, row, " "), "…"));
-    try testing.expect(std.mem.indexOf(u8, try draw_state.fixture.row(1, arena), "second") == null);
+    try testing.expect(std.mem.find(u8, try draw_state.fixture.row(1, arena), "second") == null);
 }
 
 test "the wheel and the page keys move the view and it follows the bottom again" {
@@ -1371,7 +1373,7 @@ test "the text regions of a drawn transcript come in the order of their rows" {
     try root.captureEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 2, .button = .left, .mods = .{}, .type = .press } });
     try root.captureEvent(&ctx, .{ .mouse = .{ .row = 30, .col = 9, .button = .left, .mods = .{}, .type = .drag } });
     try root.captureEvent(&ctx, .{ .mouse = .{ .row = 30, .col = 9, .button = .left, .mods = .{}, .type = .release } });
-    try testing.expect(std.mem.indexOf(u8, ctx.cmds.items[0].copy_to_clipboard, "after") != null);
+    try testing.expect(std.mem.find(u8, ctx.cmds.items[0].copy_to_clipboard, "after") != null);
 }
 
 test "a selection in a scrolled tool call stays with its text while the call scrolls" {
@@ -1448,7 +1450,7 @@ test "selection tracks text across scrolling and copies off-screen rows" {
     var draw_state: Draw = undefined;
     try draw_state.init(8, 30);
     defer draw_state.deinit();
-    for (0..12) |index| draw_state.assistant(try std.fmt.allocPrint(arena, "line {d}", .{index}));
+    for (0..12) |index| draw_state.assistant(try arena.print("line {d}", .{index}));
     draw_state.view.scrollUp(100);
     try draw_state.redraw();
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "\u{25b6} line 0"));
@@ -1607,7 +1609,7 @@ test "a twenty line prompt draws eight rows and keeps the transcript height" {
     defer draw_state.deinit();
     for (0..20) |line| {
         try draw_state.editor.insert("l");
-        try draw_state.editor.insert(try std.fmt.allocPrint(arena, "{d}", .{line}));
+        try draw_state.editor.insert(try arena.print("{d}", .{line}));
         if (line < 19) {
             try draw_state.editor.newline();
         }
@@ -1621,7 +1623,7 @@ test "a twenty line prompt draws eight rows and keeps the transcript height" {
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(17, arena), "l19"));
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(10, arena), "l12"));
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(9, arena), "────"));
-    try testing.expect(std.mem.indexOf(u8, try draw_state.fixture.row(8, arena), "─") == null);
+    try testing.expect(std.mem.find(u8, try draw_state.fixture.row(8, arena), "─") == null);
 }
 
 test "the prompt wraps by the width method of the screen" {

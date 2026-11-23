@@ -21,7 +21,10 @@ pub const definition = .{
     },
     .Args = Args,
     .execute = execute,
-    .actions = &[_]tools.Action{ .{ .name = "stop", .label = "stop" }, .{ .name = "background", .label = "run in background" } },
+    .actions = &[_]tools.Action{
+        .{ .name = "stop", .label = "stop" },
+        .{ .name = "background", .label = "run in background" },
+    },
 };
 
 /// Seconds that a command runs when the call gives no timeout.
@@ -29,9 +32,17 @@ const default_timeout = 120;
 
 pub const Args = struct {
     command: schema.String(.{ .description = "The command to run with bash." }),
-    timeout: ?schema.Integer(.{ .description = "Seconds before the process group is killed. Default: 120. A background job has none.", .min = 1, .max = 1800 }) = null,
-    cwd: ?schema.String(.{ .description = "The working directory of the command. Default: the working directory of the session." }) = null,
-    background: ?schema.Boolean(.{ .description = "Start the command as a background job and return at once." }) = null,
+    timeout: ?schema.Integer(.{
+        .description = "Seconds before the process group is killed. Default: 120. A background job has none.",
+        .min = 1,
+        .max = 1800,
+    }) = null,
+    cwd: ?schema.String(.{
+        .description = "The working directory of the command. Default: the working directory of the session.",
+    }) = null,
+    background: ?schema.Boolean(.{
+        .description = "Start the command as a background job and return at once.",
+    }) = null,
 };
 
 pub const Details = struct {
@@ -86,7 +97,10 @@ pub fn resultData(_: std.mem.Allocator, output: Output) std.mem.Allocator.Error!
     const omitted = if (output.omitted == 0) null else output.omitted;
     const denied = if (output.denied.len == 0) null else output.denied;
     const file_bytes = if (output.file != null) output.file_bytes else null;
-    const file_total = if (output.file != null and output.file_total > output.file_bytes) output.file_total else null;
+    const file_total = if (output.file != null and output.file_total > output.file_bytes)
+        output.file_total
+    else
+        null;
     const job = output.job orelse return .{
         .output = output.output,
         .code = output.details.exit_code,
@@ -98,7 +112,15 @@ pub fn resultData(_: std.mem.Allocator, output: Output) std.mem.Allocator.Error!
         .file_bytes = file_bytes,
         .file_total = file_total,
     };
-    var result: Data = .{ .output = output.output, .job = job.id, .omitted = omitted, .denied = denied, .file = output.file, .file_bytes = file_bytes, .file_total = file_total };
+    var result: Data = .{
+        .output = output.output,
+        .job = job.id,
+        .omitted = omitted,
+        .denied = denied,
+        .file = output.file,
+        .file_bytes = file_bytes,
+        .file_total = file_total,
+    };
     switch (job.state) {
         .started => {},
         .running => result.running = true,
@@ -155,14 +177,23 @@ const Tail = struct {
                 tail.length = keep.len;
                 tail.pending -|= tail.buffer.len - keep.len;
             }
-            const size = file.readStreaming(io, &.{tail.buffer[tail.length..]}) catch |err| switch (err) {
+            const size = file.readStreaming(
+                io,
+                &.{tail.buffer[tail.length..]},
+            ) catch |err| switch (err) {
                 error.EndOfStream => return,
                 else => |e| return e,
             };
             tail.length += size;
             tail.total += size;
             if (tail.file) |*kept| {
-                kept.save(io, tail.buffer[0..tail.length], tail.buffer[tail.length - size .. tail.length], tail.total, false);
+                kept.save(
+                    io,
+                    tail.buffer[0..tail.length],
+                    tail.buffer[tail.length - size .. tail.length],
+                    tail.total,
+                    false,
+                );
             }
             tail.show();
         }
@@ -171,7 +202,7 @@ const Tail = struct {
     fn show(tail: *Tail) void {
         const context = tail.context orelse return;
         const unshown = tail.buffer[tail.pending..tail.length];
-        const end = (std.mem.lastIndexOfScalar(u8, unshown, '\n') orelse return) + 1;
+        const end = (std.mem.findScalarLast(u8, unshown, '\n') orelse return) + 1;
         var scratch: std.heap.FixedBufferAllocator = .init(tail.scratch);
         const cleaned = dropOverwritten(
             scratch.allocator(),
@@ -190,7 +221,7 @@ fn waitForStop(io: std.Io, abort: *Abort, timeout: std.Io.Timeout) Killed {
 
 /// Removes terminal escape sequences: CSI, OSC and the other ESC sequences.
 fn stripEscapes(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
-    if (std.mem.indexOfScalar(u8, text, 0x1b) == null) {
+    if (std.mem.findScalar(u8, text, 0x1b) == null) {
         return text;
     }
     var out: std.ArrayList(u8) = try .initCapacity(arena, text.len);
@@ -215,7 +246,12 @@ fn stripEscapes(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
             // Ends with BEL or with ESC backslash.
             ']' => {
                 i += 1;
-                while (i < text.len and text[i] != 0x07 and !std.mem.startsWith(u8, text[i..], "\x1b\\")) i += 1;
+                while (i < text.len and
+                    text[i] != 0x07 and
+                    !std.mem.startsWith(u8, text[i..], "\x1b\\"))
+                {
+                    i += 1;
+                }
                 i += if (i < text.len and text[i] == 0x1b) 2 else 1;
             },
             // Intermediates, then one final byte.
@@ -230,14 +266,16 @@ fn stripEscapes(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
 
 /// Keeps the text after the last carriage return of each line, as a terminal shows it.
 fn dropOverwritten(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
-    if (std.mem.indexOfScalar(u8, text, '\r') == null) {
+    if (std.mem.findScalar(u8, text, '\r') == null) {
         return text;
     }
     var out: std.ArrayList(u8) = try .initCapacity(arena, text.len);
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
         const shown = std.mem.trimEnd(u8, line, "\r");
-        out.appendSliceAssumeCapacity(shown[if (std.mem.lastIndexOfScalar(u8, shown, '\r')) |i| i + 1 else 0..]);
+        out.appendSliceAssumeCapacity(
+            shown[if (std.mem.findScalarLast(u8, shown, '\r')) |i| i + 1 else 0..],
+        );
         if (lines.index != null) {
             out.appendAssumeCapacity('\n');
         }
@@ -247,7 +285,7 @@ fn dropOverwritten(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
 
 fn lastLines(text: []const u8, max: usize) []const u8 {
     var end = text.len;
-    for (0..max) |_| end = std.mem.lastIndexOfScalar(u8, text[0..end], '\n') orelse return text;
+    for (0..max) |_| end = std.mem.findScalarLast(u8, text[0..end], '\n') orelse return text;
     return text[end + 1 ..];
 }
 
@@ -255,10 +293,10 @@ fn findBash(io: std.Io, arena: std.mem.Allocator, path_env: []const u8) ![:0]con
     var dirs = std.mem.tokenizeScalar(u8, path_env, ':');
     while (dirs.next()) |dir| {
         // The child runs in its own cwd, where a relative entry names another directory.
-        if (!std.fs.path.isAbsolute(dir)) {
+        if (!std.Io.Dir.path.isAbsolute(dir)) {
             continue;
         }
-        const path = try std.fmt.allocPrintSentinel(arena, "{s}/bash", .{dir}, 0);
+        const path = try arena.printSentinel("{s}/bash", .{dir}, 0);
         std.Io.Dir.cwd().access(io, path, .{ .execute = true }) catch continue;
         return path;
     }
@@ -267,24 +305,38 @@ fn findBash(io: std.Io, arena: std.mem.Allocator, path_env: []const u8) ![:0]con
 
 /// Builds the command environment from the call environment plus jig metadata.
 /// Commands with per-command sandbox rules include `call` to tag denials.
-fn environOf(ctx: tools.Context, arena: std.mem.Allocator, call: ?u64) ![*:null]const ?[*:0]const u8 {
+fn environOf(
+    ctx: tools.Context,
+    arena: std.mem.Allocator,
+    call: ?u64,
+) ![*:null]const ?[*:0]const u8 {
     const names = [_][]const u8{ "JIG_SESSION_ID", "JIG_MODEL", "JIG_THINKING" };
-    const values = [_]?[]const u8{ ctx.metadata.session, ctx.metadata.model, ctx.metadata.thinking };
+    const values = [_]?[]const u8{
+        ctx.metadata.session,
+        ctx.metadata.model,
+        ctx.metadata.thinking,
+    };
     const given = ctx.environ.block.slice;
     var out: std.ArrayList(?[*:0]const u8) = try .initCapacity(arena, given.len + names.len + 1);
     next: for (given) |entry| {
         const text = std.mem.span(entry.?);
         for (names ++ [_][]const u8{sandbox.call_variable}) |name| {
-            if (std.mem.startsWith(u8, text, name) and std.mem.startsWith(u8, text[name.len..], "=")) continue :next;
+            if (std.mem.startsWith(u8, text, name) and
+                std.mem.startsWith(u8, text[name.len..], "="))
+            {
+                continue :next;
+            }
         }
         out.appendAssumeCapacity(entry);
     }
     for (names, values) |name, value| {
         const shown = value orelse continue;
-        out.appendAssumeCapacity(try std.fmt.allocPrintSentinel(arena, "{s}={s}", .{ name, shown }, 0));
+        out.appendAssumeCapacity(try arena.printSentinel("{s}={s}", .{ name, shown }, 0));
     }
     if (call) |id| {
-        out.appendAssumeCapacity(try std.fmt.allocPrintSentinel(arena, "{s}={d}", .{ sandbox.call_variable, id }, 0));
+        out.appendAssumeCapacity(
+            try arena.printSentinel("{s}={d}", .{ sandbox.call_variable, id }, 0),
+        );
     }
     return (try out.toOwnedSliceSentinel(arena, null)).ptr;
 }
@@ -292,7 +344,14 @@ fn environOf(ctx: tools.Context, arena: std.mem.Allocator, call: ?u64) ![*:null]
 /// Starts `bash -c command` as the leader of a new session, so it has no
 /// controlling terminal and its pid is its process group id.
 // std.process.spawn has no setsid option; replace this with std once it does.
-fn spawnSession(ctx: tools.Context, arena: std.mem.Allocator, command: []const u8, cwd: []const u8, output: std.posix.fd_t, call: u64) !std.posix.pid_t {
+fn spawnSession(
+    ctx: tools.Context,
+    arena: std.mem.Allocator,
+    command: []const u8,
+    cwd: []const u8,
+    output: std.posix.fd_t,
+    call: u64,
+) !std.posix.pid_t {
     const shell = try findBash(ctx.io, arena, ctx.environ.getPosix("PATH") orelse "/usr/bin:/bin");
     const script = try arena.dupeSentinel(u8, command, 0);
     var exe = shell;
@@ -312,9 +371,15 @@ fn spawnSession(ctx: tools.Context, arena: std.mem.Allocator, command: []const u
         var tag_buffer: [denials.max_tag]u8 = undefined;
         const limits = ctx.sandbox.?;
         const pid = if (limits.watch) |watch| watch.pid else std.c.getpid();
-        profile_text = try sandbox.tagged(arena, limits.profile, denials.tag(&tag_buffer, pid, call));
+        profile_text = try sandbox.tagged(
+            arena,
+            limits.profile,
+            denials.tag(&tag_buffer, pid, call),
+        );
     }
-    var dir = std.Io.Dir.cwd().openDir(ctx.io, cwd, .{}) catch |err| return tools.pathError(ctx, arena, cwd, err);
+    var dir = std.Io.Dir.cwd().openDir(ctx.io, cwd, .{}) catch |err| {
+        return tools.pathError(ctx, arena, cwd, err);
+    };
     defer dir.close(ctx.io);
     const null_file = try std.Io.Dir.cwd().openFile(ctx.io, "/dev/null", .{});
     defer null_file.close(ctx.io);
@@ -344,7 +409,10 @@ fn spawnSession(ctx: tools.Context, arena: std.mem.Allocator, command: []const u
         defer if (profile) |ends| for (ends) |end| if (end.handle != -1) end.close(ctx.io);
         if (launcher != null) {
             const fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
-            profile = .{ .{ .handle = fds[0], .flags = .{ .nonblocking = false } }, .{ .handle = fds[1], .flags = .{ .nonblocking = false } } };
+            profile = .{
+                .{ .handle = fds[0], .flags = .{ .nonblocking = false } },
+                .{ .handle = fds[1], .flags = .{ .nonblocking = false } },
+            };
             // Set last, because the descriptor that it replaces can be one of the others.
             if (c.posix_spawn_file_actions_adddup2(&actions, fds[0], sandbox.profile_fd) != 0) {
                 return error.SystemResources;
@@ -493,7 +561,11 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
 const max_explained = 8;
 
 /// A line for each thing that the sandbox denied.
-pub fn explain(ctx: tools.Context, arena: std.mem.Allocator, denied: []const denials.Denial) std.mem.Allocator.Error![]const []const u8 {
+pub fn explain(
+    ctx: tools.Context,
+    arena: std.mem.Allocator,
+    denied: []const denials.Denial,
+) std.mem.Allocator.Error![]const []const u8 {
     var lines: std.ArrayList([]const u8) = .empty;
     const render: tools.RenderContext = .{ .cwd = if (ctx.sandbox) |limits| limits.cwd else "" };
     for (denied[0..@min(denied.len, max_explained)]) |denial| {
@@ -512,27 +584,35 @@ pub fn explain(ctx: tools.Context, arena: std.mem.Allocator, denied: []const den
             denial.operation;
         const target = render.path(denial.target);
         var out: std.ArrayList(u8) = .empty;
-        try out.print(arena, "sandbox denied {s}{s}{s} by {s}", .{ what, if (target.len == 0) "" else " ", target, denial.process });
+        try out.print(
+            arena,
+            "sandbox denied {s}{s}{s} by {s}",
+            .{ what, if (target.len == 0) "" else " ", target, denial.process },
+        );
         const hints = if (ctx.sandbox) |limits| limits.hints else null;
         if (access != null and hints != null and denial.target.len > 0) {
             const names = try hints.?.may(hints.?.ctx, arena, access.?, denial.target);
             if (names.len > 0) {
-                try out.print(arena, "; {s} may {s} there", .{ try std.mem.join(arena, ", ", names), if (access.? == .write) "write" else "read" });
+                try out.print(
+                    arena,
+                    "; {s} may {s} there",
+                    .{ try std.mem.join(arena, ", ", names), if (access.? == .write) "write" else "read" },
+                );
             }
         }
         try lines.append(arena, out.items);
     }
     if (denied.len > max_explained) {
-        try lines.append(arena, try std.fmt.allocPrint(arena, "sandbox denied {d} more", .{denied.len - max_explained}));
+        try lines.append(arena, try arena.print("sandbox denied {d} more", .{denied.len - max_explained}));
     }
     return lines.items;
 }
 
 pub fn statusLine(buffer: []u8, id: u32, status: Jobs.Status, seconds: f64) []const u8 {
     return switch (status) {
-        .exited => |code| std.fmt.bufPrint(buffer, "job {d} ended with exit code {d}, elapsed {d:.2}s", .{ id, code, seconds }),
-        .signal => |signal| std.fmt.bufPrint(buffer, "job {d} was killed by signal {d}, elapsed {d:.2}s", .{ id, signal, seconds }),
-        .stopped => std.fmt.bufPrint(buffer, "job {d} was stopped after {d:.2}s", .{ id, seconds }),
+        .exited => |code| std.mem.print(buffer, "job {d} ended with exit code {d}, elapsed {d:.2}s", .{ id, code, seconds }),
+        .signal => |signal| std.mem.print(buffer, "job {d} was killed by signal {d}, elapsed {d:.2}s", .{ id, signal, seconds }),
+        .stopped => std.mem.print(buffer, "job {d} was stopped after {d:.2}s", .{ id, seconds }),
     } catch buffer[0..0];
 }
 
@@ -544,11 +624,23 @@ const Spawned = struct {
     call: u64,
 
     fn child(self: Spawned) std.process.Child {
-        return .{ .id = self.pid, .thread_handle = {}, .stdin = null, .stdout = null, .stderr = null, .request_resource_usage_statistics = false };
+        return .{
+            .id = self.pid,
+            .thread_handle = {},
+            .stdin = null,
+            .stdout = null,
+            .stderr = null,
+            .request_resource_usage_statistics = false,
+        };
     }
 };
 
-fn spawn(ctx: tools.Context, arena: std.mem.Allocator, command: []const u8, cwd: []const u8) !Spawned {
+fn spawn(
+    ctx: tools.Context,
+    arena: std.mem.Allocator,
+    command: []const u8,
+    cwd: []const u8,
+) !Spawned {
     const watch = if (ctx.sandbox) |limits| limits.watch else null;
     const call = if (watch) |found| found.nextCall() else 0;
     const fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
@@ -568,8 +660,20 @@ fn startJob(
     cwd: []const u8,
 ) !Output {
     const spawned = try spawn(ctx, arena, command, cwd);
-    const file: ?OutputFile = if (ctx.spill) |spill| try .init(arena, spill, ctx.call_id) else null;
-    const id = jobs.adopt(command, spawned.pid, spawned.output, "", 0, std.Io.Clock.awake.now(ctx.io), spawned.call, file) catch |err| {
+    const file: ?OutputFile = if (ctx.spill) |spill|
+        try .init(arena, spill, ctx.call_id)
+    else
+        null;
+    const id = jobs.adopt(
+        command,
+        spawned.pid,
+        spawned.output,
+        "",
+        0,
+        std.Io.Clock.awake.now(ctx.io),
+        spawned.call,
+        file,
+    ) catch |err| {
         std.posix.kill(-spawned.pid, .KILL) catch {};
         var child = spawned.child();
         child.kill(ctx.io);
@@ -577,8 +681,7 @@ fn startJob(
         return err;
     };
     return .{
-        .text = try std.fmt.allocPrint(
-            arena,
+        .text = try arena.print(
             "[started job {d} in the background; read or stop it with the job tool]",
             .{id},
         ),
@@ -608,7 +711,10 @@ fn runCommand(
     var tail: Tail = .{
         .buffer = try arena.alloc(u8, 2 * tools.max_output_bytes),
         .context = if (ctx.output != null) &ctx else null,
-        .scratch = if (ctx.output != null) try arena.alloc(u8, 2 * 2 * tools.max_output_bytes) else &.{},
+        .scratch = if (ctx.output != null)
+            try arena.alloc(u8, 2 * 2 * tools.max_output_bytes)
+        else
+            &.{},
         .file = if (ctx.spill) |spill| try .init(arena, spill, ctx.call_id) else null,
     };
     defer if (tail.file) |*file| file.close(ctx.io);
@@ -654,41 +760,44 @@ fn runCommand(
 
     // A background job can hold the pipe open after the command exits, so the
     // read ends a short time after the exit, or at a stop.
-    while (exited == null or (read == null and killed == .none and !graced)) switch (try select.await()) {
-        .output => |result| read = result,
-        .exited => |result| {
-            exited = result;
-            if (read == null) {
-                try select.concurrent(
-                    .grace,
-                    std.Io.sleep,
-                    .{ ctx.io, .fromMilliseconds(200), .awake },
-                );
-            }
-        },
-        .stop => |why| if (exited == null) {
-            killed = why;
-            std.posix.kill(-pid, .KILL) catch {};
-        } else {
-            graced = true;
-        },
-        .grace => graced = true,
-        .action => |got| {
-            const index = got catch continue;
-            const name = if (index < definition.actions.len)
-                definition.actions[index].name
-            else
-                "";
-            if (std.mem.eql(u8, name, "stop") and exited == null) {
-                killed = .stopped;
+    while (exited == null or (read == null and killed == .none and !graced)) {
+        switch (try select.await()) {
+            .output => |result| read = result,
+            .exited => |result| {
+                exited = result;
+                if (read == null) {
+                    try select.concurrent(
+                        .grace,
+                        std.Io.sleep,
+                        .{ ctx.io, .fromMilliseconds(200), .awake },
+                    );
+                }
+            },
+            .stop => |why| if (exited == null) {
+                killed = why;
                 std.posix.kill(-pid, .KILL) catch {};
-            } else if (std.mem.eql(u8, name, "background") and exited == null and ctx.jobs != null) {
-                break;
             } else {
-                try select.concurrent(.action, nextAction, .{ ctx.actions.?, ctx.io });
-            }
-        },
-    };
+                graced = true;
+            },
+            .grace => graced = true,
+            .action => |got| {
+                const index = got catch continue;
+                const name = if (index < definition.actions.len)
+                    definition.actions[index].name
+                else
+                    "";
+                if (std.mem.eql(u8, name, "stop") and exited == null) {
+                    killed = .stopped;
+                    std.posix.kill(-pid, .KILL) catch {};
+                } else if (std.mem.eql(u8, name, "background") and exited == null and ctx.jobs != null) {
+                    break;
+                } else {
+                    try select.concurrent(.action, nextAction, .{ ctx.actions.?, ctx.io });
+                }
+            },
+        }
+    }
+
     // A wait that won the race with the background action already reaped the child.
     while (select.cancel()) |pending| switch (pending) {
         .exited => |result| if (result != error.Canceled) {
@@ -699,6 +808,7 @@ fn runCommand(
         },
         else => {},
     };
+
     waiting = false;
     const elapsed_ns: u64 = @intCast(start.untilNow(ctx.io, .awake).nanoseconds);
     const seconds = @as(f64, @floatFromInt(elapsed_ns)) / std.time.ns_per_s;
@@ -711,11 +821,19 @@ fn runCommand(
             }
         }
         const spilled = if (tail.file) |*file| try file.spilled(arena, tail.total) else null;
-        const id = try ctx.jobs.?.adopt(command, pid, stdout, seen, tail.total, start, spawned.call, tail.file);
+        const id = try ctx.jobs.?.adopt(
+            command,
+            pid,
+            stdout,
+            seen,
+            tail.total,
+            start,
+            spawned.call,
+            tail.file,
+        );
         tail.file = null;
         handed = true;
-        const status = try std.fmt.allocPrint(
-            arena,
+        const status = try arena.print(
             "[moved to the background as job {d} after {d:.2}s; read more with the job tool]",
             .{ id, seconds },
         );
@@ -749,15 +867,13 @@ fn runCommand(
         else => 1,
     };
     const ended = switch (killed) {
-        .aborted => try std.fmt.allocPrint(arena, "[aborted by user, elapsed {d:.2}s]", .{seconds}),
-        .stopped => try std.fmt.allocPrint(arena, "[stopped by user, elapsed {d:.2}s]", .{seconds}),
-        .timed_out => try std.fmt.allocPrint(
-            arena,
+        .aborted => try arena.print("[aborted by user, elapsed {d:.2}s]", .{seconds}),
+        .stopped => try arena.print("[stopped by user, elapsed {d:.2}s]", .{seconds}),
+        .timed_out => try arena.print(
             "[timed out after {d}s, killed, elapsed {d:.2}s]",
             .{ timeout_seconds, seconds },
         ),
-        .none => try std.fmt.allocPrint(
-            arena,
+        .none => try arena.print(
             "[exit code {d}, elapsed {d:.2}s{s}]",
             .{ code, seconds, if (read == null) Jobs.incomplete_note else "" },
         ),
@@ -765,14 +881,26 @@ fn runCommand(
     const watch = if (ctx.sandbox) |limits| limits.watch else null;
     const shown = tail.buffer[tail.length -| tools.max_output_bytes..tail.length];
     // What a command prints when the sandbox denies it something.
-    const expected = std.mem.indexOf(u8, shown, "Operation not permitted") != null;
+    const expected = std.mem.find(u8, shown, "Operation not permitted") != null;
     const denied = if (watch) |found| try found.take(arena, spawned.call, expected) else &.{};
     const lines = try explain(ctx, arena, denied);
     var shaped = try shape(arena, shown, tail.total, lines, ended, null);
     // Lines that the text left out of a short output are all in the buffer.
-    if (tail.file) |*file| if (shaped.omitted > 0) file.save(ctx.io, tail.buffer[0..tail.length], "", tail.total, true);
-    const spilled = if (tail.file) |*file| try file.spilled(arena, tail.total) else null;
-    if (spilled != null) shaped = try shape(arena, shown, tail.total, lines, ended, spilled);
+    if (tail.file) |*file| {
+        if (shaped.omitted > 0) {
+            file.save(ctx.io, tail.buffer[0..tail.length], "", tail.total, true);
+        }
+    }
+
+    const spilled = if (tail.file) |*file|
+        try file.spilled(arena, tail.total)
+    else
+        null;
+
+    if (spilled != null) {
+        shaped = try shape(arena, shown, tail.total, lines, ended, spilled);
+    }
+
     return .{
         .text = shaped.text,
         .output = shaped.output,
@@ -788,6 +916,7 @@ fn runCommand(
         },
     };
 }
+
 const testing = std.testing;
 
 fn bash(dir: *tools.TestDir, command: []const u8, timeout: u32) tools.Result {
@@ -795,13 +924,13 @@ fn bash(dir: *tools.TestDir, command: []const u8, timeout: u32) tools.Result {
 }
 
 fn setFlagAfter(flag: *Abort, ms: u64) void {
-    std.Io.sleep(std.testing.io, .fromMilliseconds(@intCast(ms)), .awake) catch {};
-    flag.set(std.testing.io);
+    std.Io.sleep(testing.io, .fromMilliseconds(@intCast(ms)), .awake) catch {};
+    flag.set(testing.io);
 }
 
 fn actionAfter(actions: *tools.Actions, index: u8, ms: u64) void {
-    std.Io.sleep(std.testing.io, .fromMilliseconds(@intCast(ms)), .awake) catch {};
-    actions.putOneUncancelable(std.testing.io, index) catch {};
+    std.Io.sleep(testing.io, .fromMilliseconds(@intCast(ms)), .awake) catch {};
+    actions.putOneUncancelable(testing.io, index) catch {};
 }
 
 fn actionIndex(name: []const u8) u8 {
@@ -827,7 +956,7 @@ test "stop action kills command process group and reports it in result" {
     try testing.expect(!result.is_error);
     try testing.expect(std.mem.startsWith(u8, result.text, "before\n"));
     const elapsed = try expectStatus(result.text, "[stopped by user, elapsed ");
-    try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "stopped after {d:.2}s", .{elapsed}), try tools.content.plain(dir.arena(), result.summary));
+    try testing.expectEqualStrings(try dir.arena().print("stopped after {d:.2}s", .{elapsed}), try tools.content.plain(dir.arena(), result.summary));
     try testing.expectEqual(tools.content.Role.warning, result.summary[0].style.role);
 }
 
@@ -835,8 +964,8 @@ test "stop action kills command process group and reports it in result" {
 fn expectStatus(text: []const u8, prefix: []const u8) !f64 {
     var it = std.mem.splitBackwardsScalar(u8, text, '\n');
     const last = it.first();
-    try std.testing.expect(std.mem.startsWith(u8, last, prefix));
-    try std.testing.expect(std.mem.endsWith(u8, last, "s]"));
+    try testing.expect(std.mem.startsWith(u8, last, prefix));
+    try testing.expect(std.mem.endsWith(u8, last, "s]"));
     return std.fmt.parseFloat(f64, last[prefix.len .. last.len - 2]);
 }
 
@@ -898,7 +1027,7 @@ fn spillTo(dir: *tools.TestDir) !void {
     dir.spill = .{
         .dir = dir.tmp.dir,
         .sub_path = "session/output",
-        .path = try std.fs.path.join(dir.arena(), &.{ dir.root, "session/output" }),
+        .path = try std.Io.Dir.path.join(dir.arena(), &.{ dir.root, "session/output" }),
     };
 }
 
@@ -914,27 +1043,27 @@ test "bash keeps all of a long output in a file that its text names" {
     defer dir.deinit();
     const arena = dir.arena();
     try spillTo(&dir);
-    const path = try std.fs.path.join(arena, &.{ dir.spill.?.path, "call_1.txt" });
+    const path = try std.Io.Dir.path.join(arena, &.{ dir.spill.?.path, "call_1.txt" });
 
     const expected = try seqText(arena, 15000);
     const long = bash(&dir, "seq 1 15000", 10);
     try testing.expect(!long.is_error);
     try testing.expectEqualStrings(expected, try dir.read("session/output/call_1.txt"));
-    const note = try std.fmt.allocPrint(arena, ", last 2000 lines kept; all output is in {s}]\n13001\n", .{path});
-    try testing.expect(std.mem.indexOf(u8, long.text, note) != null);
-    try testing.expect(std.mem.indexOf(u8, long.details_json, try std.fmt.allocPrint(arena, "\"file\":\"{s}\",\"file_bytes\":{d}", .{ path, expected.len })) != null);
+    const note = try arena.print(", last 2000 lines kept; all output is in {s}]\n13001\n", .{path});
+    try testing.expect(std.mem.find(u8, long.text, note) != null);
+    try testing.expect(std.mem.find(u8, long.details_json, try arena.print("\"file\":\"{s}\",\"file_bytes\":{d}", .{ path, expected.len })) != null);
     const shown = try tools.content.plain(arena, long.expanded);
-    try testing.expect(std.mem.indexOf(u8, shown, try std.fmt.allocPrint(arena, "all output: {s}\n13001\n", .{path})) != null);
+    try testing.expect(std.mem.find(u8, shown, try arena.print("all output: {s}\n13001\n", .{path})) != null);
 
     // More lines than the text keeps, in fewer bytes.
     try dir.tmp.dir.deleteFile(testing.io, "session/output/call_1.txt");
     const lines = bash(&dir, "seq 1 3000", 10);
-    try testing.expect(std.mem.indexOf(u8, lines.text, "; all output is in ") != null);
+    try testing.expect(std.mem.find(u8, lines.text, "; all output is in ") != null);
     try testing.expectEqualStrings(try seqText(arena, 3000), try dir.read("session/output/call_1.txt"));
 
     const short = bash(&dir, "seq 1 3", 10);
-    try testing.expect(std.mem.indexOf(u8, short.details_json, "\"file\"") == null);
-    try testing.expect(std.mem.indexOf(u8, short.text, "output is in") == null);
+    try testing.expect(std.mem.find(u8, short.details_json, "\"file\"") == null);
+    try testing.expect(std.mem.find(u8, short.text, "output is in") == null);
 }
 
 test "the file of a long output keeps its first bytes up to a cap" {
@@ -947,10 +1076,10 @@ test "the file of a long output keeps its first bytes up to a cap" {
     const expected = try seqText(arena, 15000);
     const result = bash(&dir, "seq 1 15000", 10);
     try testing.expectEqualStrings(expected[0..1000], try dir.read("session/output/call_1.txt"));
-    const note = try std.fmt.allocPrint(arena, "; the first 1000 bytes of {s} is in {s}/call_1.txt]", .{ try tools.sizeText(arena, expected.len), dir.spill.?.path });
-    try testing.expect(std.mem.indexOf(u8, result.text, note) != null);
+    const note = try arena.print("; the first 1000 bytes of {s} is in {s}/call_1.txt]", .{ try tools.sizeText(arena, expected.len), dir.spill.?.path });
+    try testing.expect(std.mem.find(u8, result.text, note) != null);
     const shown = try tools.content.plain(arena, result.expanded);
-    try testing.expect(std.mem.indexOf(u8, shown, "first 1000 bytes: ") != null);
+    try testing.expect(std.mem.find(u8, shown, "first 1000 bytes: ") != null);
 }
 
 test "a file of a long output that fails leaves the text without a file" {
@@ -961,8 +1090,8 @@ test "a file of a long output that fails leaves the text without a file" {
 
     const result = bash(&dir, "seq 1 15000", 10);
     try testing.expect(!result.is_error);
-    try testing.expect(std.mem.indexOf(u8, result.text, ", last 2000 lines kept; the output file failed: ") != null);
-    try testing.expect(std.mem.indexOf(u8, result.details_json, "\"file\"") == null);
+    try testing.expect(std.mem.find(u8, result.text, ", last 2000 lines kept; the output file failed: ") != null);
+    try testing.expect(std.mem.find(u8, result.details_json, "\"file\"") == null);
 }
 
 test "bash shows all of a long output while it runs" {
@@ -1013,7 +1142,10 @@ test "bash reports a non-zero exit code as a normal result" {
     try testing.expect(!result.is_error);
     try testing.expect(std.mem.startsWith(u8, result.details_json, "{\"output\":\"\",\"code\":3,\"elapsed\":"));
     const elapsed = try expectStatus(result.text, "[exit code 3, elapsed ");
-    try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "exit 3, {d:.2}s", .{elapsed}), try tools.content.plain(dir.arena(), result.summary));
+    try testing.expectEqualStrings(
+        try dir.arena().print("exit 3, {d:.2}s", .{elapsed}),
+        try tools.content.plain(dir.arena(), result.summary),
+    );
     try testing.expectEqual(tools.content.Role.err, result.summary[0].style.role);
 }
 
@@ -1026,7 +1158,7 @@ test "bash merges stderr into the output in order, including a syntax error on t
     try testing.expectStringStartsWith(merged.text, "out\nerr\nout2\n[exit code 0, elapsed ");
 
     const syntax = bash(&dir, "if then", 10);
-    try testing.expect(std.mem.indexOf(u8, syntax.text, "syntax error") != null);
+    try testing.expect(std.mem.find(u8, syntax.text, "syntax error") != null);
 }
 
 test "bash runs the command in a session of its own with no terminal" {
@@ -1058,13 +1190,13 @@ test "bash keeps the last lines of a long output and says how much it dropped" {
     var it = std.mem.splitScalar(u8, result.text, '\n');
     try testing.expectEqualStrings("[3893 earlier bytes omitted, last 2000 lines kept]", it.next().?);
     try testing.expectEqualStrings("1001", it.next().?);
-    try testing.expect(std.mem.indexOf(u8, result.text, "\n3000\n[exit code 0, elapsed ") != null);
+    try testing.expect(std.mem.find(u8, result.text, "\n3000\n[exit code 0, elapsed ") != null);
 
     try testing.expectEqualStrings("3893 earlier bytes omitted\n", result.expanded[0].text);
     try testing.expectEqual(tools.content.Role.muted, result.expanded[0].style.role);
     const shown = try tools.content.plain(dir.arena(), result.expanded);
     try testing.expectStringEndsWith(shown, "\n2999\n3000\n");
-    try testing.expect(std.mem.indexOf(u8, shown, "[") == null);
+    try testing.expect(std.mem.find(u8, shown, "[") == null);
 }
 
 test "a bash result shows its output from the data of the call, not from its text" {
@@ -1072,7 +1204,11 @@ test "a bash result shows its output from the data of the call, not from its tex
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const shown = try renderResult(arena, "text\n[exit code 0, elapsed 1.00s]", .{ .output = "out\n", .code = 0, .elapsed = 1 });
+    const shown = try renderResult(
+        arena,
+        "text\n[exit code 0, elapsed 1.00s]",
+        .{ .output = "out\n", .code = 0, .elapsed = 1 },
+    );
     try testing.expectEqualStrings("out\n", try tools.content.plain(arena, shown.expanded));
 }
 
@@ -1085,7 +1221,7 @@ test "bash keeps a tail of one long line without newlines and says how much it d
     _ = try expectStatus(result.text, "[exit code 0, elapsed ");
     const marker = "[148800 earlier bytes omitted]\n";
     try testing.expectStringStartsWith(result.text, marker);
-    const output = result.text[marker.len..std.mem.lastIndexOfScalar(u8, result.text, '\n').?];
+    const output = result.text[marker.len..std.mem.findScalarLast(u8, result.text, '\n').?];
     try testing.expectEqual(tools.max_output_bytes, output.len);
     try testing.expectEqual(output.len, std.mem.countScalar(u8, output, 'x'));
 }
@@ -1125,7 +1261,10 @@ test "bash reports a missing cwd as an error" {
 
     const result = dir.call("bash", .{ .command = "pwd", .timeout = @as(u32, 10), .cwd = missing });
     try testing.expect(result.is_error);
-    try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "{s}: FileNotFound", .{missing}), result.text);
+    try testing.expectEqualStrings(
+        try dir.arena().print("{s}: FileNotFound", .{missing}),
+        result.text,
+    );
 }
 
 test "bash accepts a cwd relative to the working directory" {
@@ -1149,7 +1288,7 @@ test "bash elapsed time is measured" {
     try testing.expect(elapsed >= 0.1);
     try testing.expect(elapsed <= 5.0);
 
-    const status = try std.fmt.allocPrint(dir.arena(), "{d:.2}s", .{elapsed});
+    const status = try dir.arena().print("{d:.2}s", .{elapsed});
     try testing.expectEqualStrings(status, try tools.content.plain(dir.arena(), result.summary));
 }
 
@@ -1171,9 +1310,9 @@ fn running(pid: std.posix.pid_t) bool {
     }
     var path_buffer: [32]u8 = undefined;
     var stat_buffer: [512]u8 = undefined;
-    const path = std.fmt.bufPrint(&path_buffer, "/proc/{d}/stat", .{pid}) catch unreachable;
+    const path = std.mem.print(&path_buffer, "/proc/{d}/stat", .{pid}) catch unreachable;
     const stat = std.Io.Dir.cwd().readFile(testing.io, path, &stat_buffer) catch return false;
-    const state = std.mem.lastIndexOfScalar(u8, stat, ')') orelse return true;
+    const state = std.mem.findScalarLast(u8, stat, ')') orelse return true;
     return state + 2 >= stat.len or stat[state + 2] != 'Z';
 }
 
@@ -1202,7 +1341,11 @@ test "a timeout or an interrupt stops the command, its children and a held outpu
         if (interrupt) {
             try group.concurrent(testing.io, setFlagAfter, .{ &run.dir.abort, 300 });
         }
-        try group.concurrent(testing.io, Stopped.run, .{ run, commands[index % commands.len], if (interrupt) 60 else 1 });
+        try group.concurrent(
+            testing.io,
+            Stopped.run,
+            .{ run, commands[index % commands.len], if (interrupt) 60 else 1 },
+        );
     }
     try group.await(testing.io);
     const wall: f64 = @as(f64, @floatFromInt(started.untilNow(testing.io, .awake).nanoseconds)) / std.time.ns_per_s;
@@ -1216,11 +1359,22 @@ test "a timeout or an interrupt stops the command, its children and a held outpu
     for (&runs, 0..) |*run, index| {
         const interrupt = index >= commands.len;
         try testing.expect(!run.result.is_error);
-        const elapsed = try expectStatus(run.result.text, if (interrupt) "[aborted by user, elapsed " else "[timed out after 1s, killed, elapsed ");
-        const summary = try std.fmt.allocPrint(run.dir.arena(), "{s} {d:.2}s", .{ if (interrupt) "aborted after" else "timed out after", elapsed });
-        try testing.expectEqualStrings(summary, try tools.content.plain(run.dir.arena(), run.result.summary));
+        const elapsed = try expectStatus(
+            run.result.text,
+            if (interrupt) "[aborted by user, elapsed " else "[timed out after 1s, killed, elapsed ",
+        );
+        const summary = try run.dir.arena().print(
+            "{s} {d:.2}s",
+            .{ if (interrupt) "aborted after" else "timed out after", elapsed },
+        );
+        try testing.expectEqualStrings(
+            summary,
+            try tools.content.plain(run.dir.arena(), run.result.summary),
+        );
         try testing.expectEqual(tools.content.Role.warning, run.result.summary[0].style.role);
-        try testing.expect(std.mem.indexOf(u8, run.result.details_json, if (interrupt) ",\"killed\":\"aborted\"," else ",\"killed\":\"timed_out\",") != null);
+        try testing.expect(
+            std.mem.find(u8, run.result.details_json, if (interrupt) ",\"killed\":\"aborted\"," else ",\"killed\":\"timed_out\",") != null,
+        );
 
         if (index % commands.len != 3) {
             continue;
@@ -1256,7 +1410,7 @@ pub fn renderCall(
             std.mem.eql(u8, cwd, std.mem.trimEnd(u8, ctx.cwd, "/"));
         if (!here) {
             try spans.append(arena, .{
-                .text = try std.fmt.allocPrint(arena, "  in {s}", .{ctx.path(cwd)}),
+                .text = try arena.print("  in {s}", .{ctx.path(cwd)}),
                 .style = .{ .role = .muted },
             });
         }
@@ -1284,7 +1438,7 @@ pub fn renderResult(
             return .{
                 .summary = try tools.content.role(
                     arena,
-                    try std.fmt.allocPrint(arena, "job {d}", .{id}),
+                    try arena.print("job {d}", .{id}),
                     .accent,
                 ),
                 .expanded = expanded,
@@ -1294,7 +1448,7 @@ pub fn renderResult(
         else if (data.signal) |signal|
             try tools.content.role(
                 arena,
-                try std.fmt.allocPrint(arena, "signal {d}", .{signal}),
+                try arena.print("signal {d}", .{signal}),
                 .warning,
             )
         else if (data.killed == .stopped)
@@ -1302,7 +1456,7 @@ pub fn renderResult(
         else
             try tools.content.role(
                 arena,
-                try std.fmt.allocPrint(arena, "exit {d}", .{data.code orelse 0}),
+                try arena.print("exit {d}", .{data.code orelse 0}),
                 if (data.code orelse 0 == 0) .muted else .err,
             );
         return .{ .summary = summary, .expanded = expanded };
@@ -1311,33 +1465,29 @@ pub fn renderResult(
     const summary = switch (data.killed orelse .none) {
         .aborted => try tools.content.role(
             arena,
-            try std.fmt.allocPrint(arena, "aborted after {d:.2}s", .{seconds}),
+            try arena.print("aborted after {d:.2}s", .{seconds}),
             .warning,
         ),
         .stopped => try tools.content.role(
             arena,
-            try std.fmt.allocPrint(arena, "stopped after {d:.2}s", .{seconds}),
+            try arena.print("stopped after {d:.2}s", .{seconds}),
             .warning,
         ),
         .timed_out => try tools.content.role(
             arena,
-            try std.fmt.allocPrint(arena, "timed out after {d:.2}s", .{seconds}),
+            try arena.print("timed out after {d:.2}s", .{seconds}),
             .warning,
         ),
         .none => if (data.code == 0)
             try tools.content.role(
                 arena,
-                try std.fmt.allocPrint(arena, "{d:.2}s", .{seconds}),
+                try arena.print("{d:.2}s", .{seconds}),
                 .muted,
             )
         else
             try tools.content.role(
                 arena,
-                try std.fmt.allocPrint(
-                    arena,
-                    "exit {d}, {d:.2}s",
-                    .{ data.code orelse 1, seconds },
-                ),
+                try arena.print("exit {d}, {d:.2}s", .{ data.code orelse 1, seconds }),
                 .err,
             ),
     };
@@ -1347,14 +1497,17 @@ pub fn renderResult(
 fn outputOf(arena: std.mem.Allocator, data: Data) std.mem.Allocator.Error!tools.content.Content {
     var spans: std.ArrayList(tools.content.Span) = .empty;
     if (data.omitted) |bytes| {
-        const text = try std.fmt.allocPrint(arena, "{d} earlier bytes omitted\n", .{bytes});
+        const text = try arena.print("{d} earlier bytes omitted\n", .{bytes});
         try spans.append(arena, .{ .text = text, .style = .{ .role = .muted } });
     }
     if (data.file) |path| {
         const text = if (data.file_total != null)
-            try std.fmt.allocPrint(arena, "first {s}: {s}\n", .{ try tools.sizeText(arena, data.file_bytes orelse 0), path })
+            try arena.print("first {s}: {s}\n", .{
+                try tools.sizeText(arena, data.file_bytes orelse 0),
+                path,
+            })
         else
-            try std.fmt.allocPrint(arena, "all output: {s}\n", .{path});
+            try arena.print("all output: {s}\n", .{path});
         try spans.append(arena, .{ .text = text, .style = .{ .role = .muted } });
     }
     const output = data.output orelse "";
@@ -1382,13 +1535,18 @@ test "bash runs its command inside the sandbox" {
     _ = try dir.write("secret/output/o.txt", "LONG OUTPUT");
 
     var problems: std.ArrayList([]const u8) = .empty;
-    const readable = try std.fs.path.join(arena, &.{ dir.root, "secret/output" });
+    const readable = try std.Io.Dir.path.join(arena, &.{ dir.root, "secret/output" });
     const policy = try sandbox.build(io, arena, &.{.{
         .write = .{ .allow = &.{ "open", "/dev" }, .deny = &.{"open/fixed"} },
         .read = .{ .deny = &.{"secret"} },
         .network = .none,
     }}, .{ .cwd = dir.root, .readable = &.{readable} }, &problems);
-    const limits: sandbox.Sandbox = .{ .cwd = dir.root, .policy = policy, .launcher = exe, .profile = try policy.profile(arena) };
+    const limits: sandbox.Sandbox = .{
+        .cwd = dir.root,
+        .policy = policy,
+        .launcher = exe,
+        .profile = try policy.profile(arena),
+    };
     dir.sandbox = &limits;
 
     const result = bash(&dir,
@@ -1407,13 +1565,13 @@ test "bash runs its command inside the sandbox" {
     try testing.expectError(error.FileNotFound, dir.tmp.dir.statFile(io, "closed/b.txt", .{}));
     try testing.expectError(error.FileNotFound, dir.tmp.dir.statFile(io, "open/fixed/c.txt", .{}));
     try testing.expectError(error.FileNotFound, dir.tmp.dir.statFile(io, "secret/output/w.txt", .{}));
-    try testing.expect(std.mem.indexOf(u8, result.text, "TOPSECRET") == null);
-    try testing.expect(std.mem.indexOf(u8, result.text, "LONG OUTPUT") != null);
+    try testing.expect(std.mem.find(u8, result.text, "TOPSECRET") == null);
+    try testing.expect(std.mem.find(u8, result.text, "LONG OUTPUT") != null);
     try testing.expectEqual(5, std.mem.count(u8, result.text, "Operation not permitted"));
     // The command line of the command holds the shell and the script, and no profile.
-    try testing.expect(std.mem.indexOf(u8, result.text, "args: /") != null);
-    try testing.expect(std.mem.indexOf(u8, result.text, "bash 0\n") != null);
-    try testing.expect(std.mem.indexOf(u8, result.text, "version 1") == null);
+    try testing.expect(std.mem.find(u8, result.text, "args: /") != null);
+    try testing.expect(std.mem.find(u8, result.text, "bash 0\n") != null);
+    try testing.expect(std.mem.find(u8, result.text, "version 1") == null);
     _ = try expectStatus(result.text, "[exit code 0, elapsed ");
 }
 
@@ -1434,36 +1592,63 @@ test "bash result reports sandbox denials and which command is allowed" {
         .read = .{ .deny = &.{"secret"} },
     }}, .{ .cwd = dir.root }, &problems);
     const Hints = struct {
-        fn may(_: *anyopaque, a: std.mem.Allocator, access: sandbox.Access, path: []const u8) std.mem.Allocator.Error![]const []const u8 {
-            if (access == .write and std.mem.endsWith(u8, path, "/closed")) return a.dupe([]const u8, &.{"jj"});
+        fn may(
+            _: *anyopaque,
+            a: std.mem.Allocator,
+            access: sandbox.Access,
+            path: []const u8,
+        ) std.mem.Allocator.Error![]const []const u8 {
+            if (access == .write and std.mem.endsWith(u8, path, "/closed")) {
+                return a.dupe([]const u8, &.{"jj"});
+            }
+
             return &.{};
         }
     };
     const watch = try denials.Watch.start(testing.allocator, io);
     defer watch.stop();
-    var limits: sandbox.Sandbox = .{ .cwd = dir.root, .policy = policy, .launcher = exe, .profile = try policy.profile(arena), .watch = watch };
+    var limits: sandbox.Sandbox = .{
+        .cwd = dir.root,
+        .policy = policy,
+        .launcher = exe,
+        .profile = try policy.profile(arena),
+        .watch = watch,
+    };
     limits.hints = .{ .ctx = &limits, .may = Hints.may };
     dir.sandbox = &limits;
     // The system log can miss a denial in the first moments of the watch.
     for (0..50) |_| {
-        if (std.mem.indexOf(u8, bash(&dir, "touch warm", 20).text, "sandbox denied") != null) break;
-    } else return error.TestNoDenialHeard;
+        if (std.mem.find(u8, bash(&dir, "touch warm", 20).text, "sandbox denied") != null) {
+            break;
+        }
+    } else {
+        return error.TestNoDenialHeard;
+    }
 
     const result = bash(&dir, "touch closed; cat secret/s.txt; true", 20);
     errdefer std.debug.print("{s}\n", .{result.text});
-    try testing.expect(std.mem.indexOf(u8, result.text, "[sandbox denied a write to closed by touch; jj may write there]\n") != null);
-    try testing.expect(std.mem.indexOf(u8, result.text, "[sandbox denied a read of secret/s.txt by cat]\n") != null);
+    try testing.expect(
+        std.mem.find(u8, result.text, "[sandbox denied a write to closed by touch; jj may write there]\n") != null,
+    );
+    try testing.expect(
+        std.mem.find(u8, result.text, "[sandbox denied a read of secret/s.txt by cat]\n") != null,
+    );
     // The noise of every process stays out.
-    try testing.expect(std.mem.indexOf(u8, result.text, "/dev/") == null);
+    try testing.expect(std.mem.find(u8, result.text, "/dev/") == null);
     _ = try expectStatus(result.text, "[exit code 0, elapsed ");
     const shown = try tools.content.plain(dir.arena(), result.expanded);
-    try testing.expect(std.mem.indexOf(u8, shown, "\nsandbox denied a read of secret/s.txt by cat\n") != null);
-    try testing.expect(std.mem.indexOf(u8, shown, "[") == null);
-    try testing.expectEqual(tools.content.Role.warning, result.expanded[result.expanded.len - 1].style.role);
+    try testing.expect(
+        std.mem.find(u8, shown, "\nsandbox denied a read of secret/s.txt by cat\n") != null,
+    );
+    try testing.expect(std.mem.find(u8, shown, "[") == null);
+    try testing.expectEqual(
+        tools.content.Role.warning,
+        result.expanded[result.expanded.len - 1].style.role,
+    );
 
     // Each call hears only its own denials.
     const clean = bash(&dir, "echo ok", 20);
-    try testing.expect(std.mem.indexOf(u8, clean.text, "sandbox denied") == null);
+    try testing.expect(std.mem.find(u8, clean.text, "sandbox denied") == null);
 }
 
 test "bash says why a command did not start when the sandbox profile is bad" {
@@ -1474,12 +1659,17 @@ test "bash says why a command did not start when the sandbox profile is bad" {
     defer dir.deinit();
     const arena = dir.arena();
     const exe = try @import("../testing.zig").builtJig(arena);
-    const limits: sandbox.Sandbox = .{ .cwd = dir.root, .policy = .{}, .launcher = exe, .profile = "(version 1)(nonsense)" };
+    const limits: sandbox.Sandbox = .{
+        .cwd = dir.root,
+        .policy = .{},
+        .launcher = exe,
+        .profile = "(version 1)(nonsense)",
+    };
     dir.sandbox = &limits;
 
     const result = bash(&dir, "echo ran", 20);
-    try testing.expect(std.mem.indexOf(u8, result.text, "ran") == null);
-    try testing.expect(std.mem.indexOf(u8, result.text, "jig: cannot apply the sandbox") != null);
+    try testing.expect(std.mem.find(u8, result.text, "ran") == null);
+    try testing.expect(std.mem.find(u8, result.text, "jig: cannot apply the sandbox") != null);
     _ = try expectStatus(result.text, "[exit code 126, elapsed ");
 }
 
@@ -1495,11 +1685,17 @@ test "background bash returns job immediately and streams incremental output" {
     dir.jobs = &jobs;
 
     const start = std.Io.Clock.awake.now(testing.io);
-    const started = dir.call("bash", .{ .command = "echo one; sleep 0.5; echo two", .cwd = dir.root, .background = true });
+    const started = dir.call(
+        "bash",
+        .{ .command = "echo one; sleep 0.5; echo two", .cwd = dir.root, .background = true },
+    );
     try testing.expect(start.untilNow(testing.io, .awake).nanoseconds < 400 * std.time.ns_per_ms);
     try testing.expect(!started.is_error);
-    try testing.expect(std.mem.indexOf(u8, started.text, "job 1") != null);
-    try testing.expectEqualStrings("job 1", try tools.content.plain(dir.arena(), started.summary));
+    try testing.expect(std.mem.find(u8, started.text, "job 1") != null);
+    try testing.expectEqualStrings(
+        "job 1",
+        try tools.content.plain(dir.arena(), started.summary),
+    );
     try testing.expectEqualStrings("{\"job\":1}", started.details_json);
 
     for (0..200) |_| {
@@ -1510,12 +1706,15 @@ test "background bash returns job immediately and streams incremental output" {
     }
     const first = dir.call("job", .{ .action = "output", .id = 1 });
     try testing.expect(!first.is_error);
-    try testing.expect(std.mem.startsWith(u8, first.text, "one\ntwo\n"));
-    try testing.expect(std.mem.indexOf(u8, first.text, "[job 1 ended with exit code 0") != null);
-    try testing.expect(std.mem.indexOf(u8, first.text, "output may be incomplete") == null);
-    try testing.expectEqualStrings("{\"output\":\"one\\ntwo\\n\",\"code\":0,\"job\":1,\"running\":false}", first.details_json);
+    try testing.expectStringStartsWith(first.text, "one\ntwo\n");
+    try testing.expect(std.mem.find(u8, first.text, "[job 1 ended with exit code 0") != null);
+    try testing.expect(std.mem.find(u8, first.text, "output may be incomplete") == null);
+    try testing.expectEqualStrings(
+        "{\"output\":\"one\\ntwo\\n\",\"code\":0,\"job\":1,\"running\":false}",
+        first.details_json,
+    );
     const again = dir.call("job", .{ .action = "output", .id = 1 });
-    try testing.expect(std.mem.startsWith(u8, again.text, "[job 1 ended with exit code 0"));
+    try testing.expectStringStartsWith(again.text, "[job 1 ended with exit code 0");
     try testing.expectEqualStrings("output of job 1", try tools.content.plain(dir.arena(), (try Registry.builtin.renderCall(dir.arena(), .{}, "job", "{\"action\":\"output\",\"id\":1}")).?.summary));
 }
 
@@ -1565,9 +1764,11 @@ test "a job finishes when its leader exits but another writer holds the pipe ope
         done: std.Io.Event = .unset,
         incomplete: bool = false,
 
+        const Self = @This();
+
         fn send(ctx: *anyopaque, _: u32, text: []const u8) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.incomplete = std.mem.indexOf(u8, text, "output may be incomplete") != null;
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.incomplete = std.mem.find(u8, text, "output may be incomplete") != null;
             self.done.set(testing.io);
         }
     };
@@ -1599,7 +1800,7 @@ test "a job finishes when its leader exits but another writer holds the pipe ope
     try testing.expectEqual(0, jobs.running());
     const result = dir.call("job", .{ .action = "output", .id = id });
     try testing.expect(std.mem.startsWith(u8, result.text, "one\n"));
-    try testing.expect(std.mem.indexOf(u8, result.text, "output may be incomplete") != null);
+    try testing.expect(std.mem.find(u8, result.text, "output may be incomplete") != null);
 }
 
 test "job stop terminates job and marks output as stopped" {
@@ -1617,11 +1818,11 @@ test "job stop terminates job and marks output as stopped" {
     // The job ends once its command is gone, which a busy machine can take a while for.
     var out = dir.call("job", .{ .action = "output", .id = 1 });
     for (0..1000) |_| {
-        if (std.mem.indexOf(u8, out.text, "[job 1 was stopped after") != null) break;
+        if (std.mem.find(u8, out.text, "[job 1 was stopped after") != null) break;
         sleepMs(10);
         out = dir.call("job", .{ .action = "output", .id = 1 });
     }
-    try testing.expect(std.mem.indexOf(u8, out.text, "[job 1 was stopped after") != null);
+    try testing.expect(std.mem.find(u8, out.text, "[job 1 was stopped after") != null);
     try testing.expectEqualStrings("job 1 is not running", dir.call("job", .{ .action = "stop", .id = 1 }).text);
 }
 
@@ -1671,8 +1872,10 @@ test "a command in the background keeps all of its long output in a file" {
         seen: usize = 0,
         sent: bool = false,
 
+        const Self = @This();
+
         fn send(ctx: *anyopaque, _: []const u8, text: []const u8) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const self: *Self = @ptrCast(@alignCast(ctx));
             self.seen += text.len;
             if (!self.sent and self.seen > tools.max_output_bytes) {
                 self.sent = true;
@@ -1684,8 +1887,8 @@ test "a command in the background keeps all of its long output in a file" {
     dir.output = .{ .ctx = &trigger, .send = Trigger.send };
     const moved = bash(&dir, "seq 1 20000; while [ ! -f go ]; do sleep 0.02; done; seq 20001 40000", 30);
     dir.output = null;
-    try testing.expect(std.mem.indexOf(u8, moved.text, "[moved to the background as job 1") != null);
-    try testing.expect(std.mem.indexOf(u8, moved.text, "; all output is in ") != null);
+    try testing.expect(std.mem.find(u8, moved.text, "[moved to the background as job 1") != null);
+    try testing.expect(std.mem.find(u8, moved.text, "; all output is in ") != null);
     _ = try dir.write("go", "");
     for (0..500) |_| {
         if (jobs.running() == 0) break;
@@ -1693,7 +1896,7 @@ test "a command in the background keeps all of its long output in a file" {
     }
     try testing.expectEqualStrings(try seqText(arena, 40000), try dir.read("session/output/call_1.txt"));
     const out = dir.call("job", .{ .action = "output", .id = 1 });
-    try testing.expect(std.mem.indexOf(u8, out.text, "; all output is in ") != null);
+    try testing.expect(std.mem.find(u8, out.text, "; all output is in ") != null);
 
     // A command that starts in the background has a file once its output is long,
     // and a capped file still reports "first ..." on small later job reads.
@@ -1706,18 +1909,20 @@ test "a command in the background keeps all of its long output in a file" {
     }
     const capped = dir.call("job", .{ .action = "output", .id = 2 });
     const capped_shown = try tools.content.plain(arena, capped.expanded);
-    try testing.expect(std.mem.indexOf(u8, capped_shown, "first 1000 bytes: ") != null);
+    try testing.expect(std.mem.find(u8, capped_shown, "first 1000 bytes: ") != null);
     const tail_read = dir.call("job", .{ .action = "output", .id = 2 });
     const tail_shown = try tools.content.plain(arena, tail_read.expanded);
-    try testing.expect(std.mem.indexOf(u8, tail_shown, "first 1000 bytes: ") != null);
+    try testing.expect(std.mem.find(u8, tail_shown, "first 1000 bytes: ") != null);
 }
 
 test "a job reads again the start of a character that the output before it ends with" {
     const Heard = struct {
         done: std.Io.Event = .unset,
 
+        const Self = @This();
+
         fn send(ctx: *anyopaque, _: u32, _: []const u8) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const self: *Self = @ptrCast(@alignCast(ctx));
             self.done.set(testing.io);
         }
     };
@@ -1789,8 +1994,11 @@ test "Jobs.deinit kills running jobs and reports each completion once" {
     defer dir.deinit();
     const Heard = struct {
         lines: std.ArrayList([]const u8) = .empty,
+
+        const Self = @This();
+
         fn send(ctx: *anyopaque, id: u32, text: []const u8) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const self: *Self = @ptrCast(@alignCast(ctx));
             _ = id;
             self.lines.append(testing.allocator, testing.allocator.dupe(u8, text) catch return) catch {};
         }

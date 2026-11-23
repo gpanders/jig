@@ -16,6 +16,7 @@ out_of_memory: bool = false,
 
 pub fn deinit(self: *Summary) void {
     self.text.deinit(self.gpa);
+    self.* = undefined;
 }
 
 pub fn sink(self: *Summary) provider.StreamSink {

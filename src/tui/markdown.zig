@@ -55,7 +55,7 @@ pub fn parse(arena: Allocator, text: []const u8) Allocator.Error![]const Block {
     var lines: std.ArrayList([]const u8) = .empty;
     var rest = text;
     while (rest.len > 0) {
-        const end = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
+        const end = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
         try lines.append(arena, try expandTabs(arena, std.mem.trimEnd(u8, rest[0..end], "\r")));
         rest = rest[@min(end + 1, rest.len)..];
     }
@@ -71,7 +71,7 @@ pub fn stableEnd(text: []const u8) usize {
     var blank = false;
     var start: usize = 0;
     while (start < text.len) {
-        const end = std.mem.indexOfScalarPos(u8, text, start, '\n') orelse break;
+        const end = std.mem.findScalarPos(u8, text, start, '\n') orelse break;
         const line = text[start..end];
         if (fence) |open| {
             if (closesFence(line, open)) fence = null;
@@ -96,8 +96,8 @@ const Parsed = struct {
 };
 
 fn expandTabs(arena: Allocator, line: []const u8) Allocator.Error![]const u8 {
-    const lead = std.mem.indexOfNone(u8, line, " \t") orelse line.len;
-    if (std.mem.indexOfScalar(u8, line[0..lead], '\t') == null) return line;
+    const lead = std.mem.findNone(u8, line, " \t") orelse line.len;
+    if (std.mem.findScalar(u8, line[0..lead], '\t') == null) return line;
     var out: std.ArrayList(u8) = .empty;
     for (line[0..lead]) |char| {
         if (char == '\t') {
@@ -111,11 +111,11 @@ fn expandTabs(arena: Allocator, line: []const u8) Allocator.Error![]const u8 {
 }
 
 fn isBlank(line: []const u8) bool {
-    return std.mem.indexOfNone(u8, line, " \t\r") == null;
+    return std.mem.findNone(u8, line, " \t\r") == null;
 }
 
 fn indentOf(line: []const u8) usize {
-    return std.mem.indexOfNone(u8, line, " ") orelse line.len;
+    return std.mem.findNone(u8, line, " ") orelse line.len;
 }
 
 /// `line` without up to `count` spaces at its start.
@@ -130,10 +130,10 @@ fn openFence(line: []const u8) ?Fence {
     if (indent > 3 or indent == line.len) return null;
     const char = line[indent];
     if (char != '`' and char != '~') return null;
-    const run = (std.mem.indexOfNone(u8, line[indent..], &.{char}) orelse line.len - indent);
+    const run = (std.mem.findNone(u8, line[indent..], &.{char}) orelse line.len - indent);
     if (run < 3) return null;
     const info = std.mem.trim(u8, line[indent + run ..], " ");
-    if (char == '`' and std.mem.indexOfScalar(u8, info, '`') != null) return null;
+    if (char == '`' and std.mem.findScalar(u8, info, '`') != null) return null;
     return .{ .char = char, .len = run, .indent = indent, .info = info };
 }
 
@@ -141,7 +141,7 @@ fn closesFence(line: []const u8, fence: Fence) bool {
     const indent = indentOf(line);
     if (indent > 3) return false;
     const rest = line[indent..];
-    const run = std.mem.indexOfNone(u8, rest, &.{fence.char}) orelse rest.len;
+    const run = std.mem.findNone(u8, rest, &.{fence.char}) orelse rest.len;
     return run >= fence.len and isBlank(rest[run..]);
 }
 
@@ -167,7 +167,7 @@ fn atxHeading(line: []const u8) ?Atx {
     const indent = indentOf(line);
     if (indent > 3) return null;
     const rest = line[indent..];
-    const level = std.mem.indexOfNone(u8, rest, "#") orelse rest.len;
+    const level = std.mem.findNone(u8, rest, "#") orelse rest.len;
     if (level == 0 or level > 6) return null;
     if (level < rest.len and rest[level] != ' ' and rest[level] != '\t') return null;
     var text = std.mem.trim(u8, rest[level..], " \t");
@@ -187,7 +187,7 @@ fn setextLevel(line: []const u8) ?u8 {
     if (rest.len == 0) return null;
     const char = rest[0];
     if (char != '=' and char != '-') return null;
-    if (std.mem.indexOfNone(u8, rest, &.{char}) != null) return null;
+    if (std.mem.findNone(u8, rest, &.{char}) != null) return null;
     return if (char == '=') 1 else 2;
 }
 
@@ -210,7 +210,7 @@ fn listMarker(line: []const u8) ?Marker {
     switch (line[indent]) {
         '-', '+', '*' => {},
         '0'...'9' => {
-            const digits = std.mem.indexOfNone(u8, line[indent..], "0123456789") orelse return null;
+            const digits = std.mem.findNone(u8, line[indent..], "0123456789") orelse return null;
             if (digits > 9 or indent + digits >= line.len) return null;
             const delimiter = line[indent + digits];
             if (delimiter != '.' and delimiter != ')') return null;
@@ -294,7 +294,12 @@ fn parseBlocks(arena: Allocator, lines: []const []const u8) Allocator.Error!Pars
             continue;
         }
         if (atxHeading(line)) |heading| {
-            try blocks.append(arena, .{ .heading = .{ .level = heading.level, .content = try parseInlines(arena, heading.text) } });
+            try blocks.append(arena, .{
+                .heading = .{
+                    .level = heading.level,
+                    .content = try parseInlines(arena, heading.text),
+                },
+            });
             index += 1;
             continue;
         }
@@ -328,7 +333,7 @@ fn parseBlocks(arena: Allocator, lines: []const []const u8) Allocator.Error!Pars
             index = list.end;
             continue;
         }
-        if (index + 1 < lines.len and std.mem.indexOfScalar(u8, line, '|') != null) {
+        if (index + 1 < lines.len and std.mem.findScalar(u8, line, '|') != null) {
             if (try parseTable(arena, lines, index)) |table| {
                 try blocks.append(arena, .{ .table = table.table });
                 index = table.end;
@@ -345,7 +350,7 @@ fn parseBlocks(arena: Allocator, lines: []const []const u8) Allocator.Error!Pars
                 break;
             }
             if (interruptsParagraph(lines[end])) break;
-            if (std.mem.indexOfScalar(u8, lines[end], '|') != null and end + 1 < lines.len and isDelimiterRow(lines[end + 1])) break;
+            if (std.mem.findScalar(u8, lines[end], '|') != null and end + 1 < lines.len and isDelimiterRow(lines[end + 1])) break;
         }
         var text: std.ArrayList(u8) = .empty;
         for (lines[index..end], 0..) |paragraph_line, at| {
@@ -448,11 +453,11 @@ fn isDelimiterRow(line: []const u8) bool {
     while (iterator.next()) |cell| {
         const trimmed = std.mem.trim(u8, cell, " ");
         const inner = std.mem.trim(u8, trimmed, ":");
-        if (inner.len == 0 or std.mem.indexOfNone(u8, inner, "-") != null) return false;
+        if (inner.len == 0 or std.mem.findNone(u8, inner, "-") != null) return false;
         if (trimmed.len - inner.len > 2) return false;
         dashes = true;
     }
-    return dashes and std.mem.indexOfScalar(u8, line, '|') != null;
+    return dashes and std.mem.findScalar(u8, line, '|') != null;
 }
 
 /// The cells of a table row: split at each `|` that is not escaped, without
@@ -627,7 +632,7 @@ pub fn parseInlines(arena: Allocator, text: []const u8) Allocator.Error![]const 
                 }
             },
             '`' => {
-                const run = (std.mem.indexOfNone(u8, text[index..], "`") orelse text.len - index);
+                const run = (std.mem.findNone(u8, text[index..], "`") orelse text.len - index);
                 if (findCodeClose(text, index + run, run)) |close| {
                     try flush(arena, &tokens, text[plain_start..index]);
                     try tokens.append(arena, .{ .node = .{ .code = try codeContent(arena, text[index + run .. close]) } });
@@ -639,7 +644,7 @@ pub fn parseInlines(arena: Allocator, text: []const u8) Allocator.Error![]const 
                 continue;
             },
             '*', '_', '~' => {
-                const run = std.mem.indexOfNone(u8, text[index..], &.{char}) orelse text.len - index;
+                const run = std.mem.findNone(u8, text[index..], &.{char}) orelse text.len - index;
                 try flush(arena, &tokens, text[plain_start..index]);
                 const before = classBefore(text, index);
                 const after = classAt(text, index + run);
@@ -716,8 +721,8 @@ fn flush(arena: Allocator, tokens: *std.ArrayList(Token), text: []const u8) Allo
 
 fn findCodeClose(text: []const u8, from: usize, run: usize) ?usize {
     var index = from;
-    while (std.mem.indexOfScalarPos(u8, text, index, '`')) |start| {
-        const length = std.mem.indexOfNone(u8, text[start..], "`") orelse text.len - start;
+    while (std.mem.findScalarPos(u8, text, index, '`')) |start| {
+        const length = std.mem.findNone(u8, text[start..], "`") orelse text.len - start;
         if (length == run) return start;
         index = start + length;
     }
@@ -726,7 +731,7 @@ fn findCodeClose(text: []const u8, from: usize, run: usize) ?usize {
 
 fn codeContent(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
     const joined = try std.mem.replaceOwned(u8, arena, raw, "\n", " ");
-    if (joined.len >= 2 and joined[0] == ' ' and joined[joined.len - 1] == ' ' and std.mem.indexOfNone(u8, joined, " ") != null) {
+    if (joined.len >= 2 and joined[0] == ' ' and joined[joined.len - 1] == ' ' and std.mem.findNone(u8, joined, " ") != null) {
         return joined[1 .. joined.len - 1];
     }
     return joined;
@@ -735,18 +740,18 @@ fn codeContent(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
 const Autolink = struct { len: usize, email: bool };
 
 fn autolink(text: []const u8) ?Autolink {
-    const close = std.mem.indexOfScalar(u8, text, '>') orelse return null;
+    const close = std.mem.findScalar(u8, text, '>') orelse return null;
     const inside = text[1..close];
-    if (inside.len == 0 or std.mem.indexOfAny(u8, inside, " <\n\t") != null) return null;
-    if (std.mem.indexOfScalar(u8, inside, ':')) |colon| {
+    if (inside.len == 0 or std.mem.findAny(u8, inside, " <\n\t") != null) return null;
+    if (std.mem.findScalar(u8, inside, ':')) |colon| {
         const scheme = inside[0..colon];
         if (scheme.len < 2 or scheme.len > 32 or !std.ascii.isAlphabetic(scheme[0])) return null;
         for (scheme) |char| if (!std.ascii.isAlphanumeric(char) and char != '+' and char != '.' and char != '-') return null;
         return .{ .len = close + 1, .email = false };
     }
-    const at = std.mem.indexOfScalar(u8, inside, '@') orelse return null;
-    if (at == 0 or at + 1 == inside.len or std.mem.indexOfScalar(u8, inside[at + 1 ..], '.') == null) return null;
-    for (inside[0..at]) |char| if (!std.ascii.isAlphanumeric(char) and std.mem.indexOfScalar(u8, ".!#$%&'*+/=?^_`{|}~-", char) == null) return null;
+    const at = std.mem.findScalar(u8, inside, '@') orelse return null;
+    if (at == 0 or at + 1 == inside.len or std.mem.findScalar(u8, inside[at + 1 ..], '.') == null) return null;
+    for (inside[0..at]) |char| if (!std.ascii.isAlphanumeric(char) and std.mem.findScalar(u8, ".!#$%&'*+/=?^_`{|}~-", char) == null) return null;
     for (inside[at + 1 ..]) |char| if (!std.ascii.isAlphanumeric(char) and char != '.' and char != '-') return null;
     return .{ .len = close + 1, .email = true };
 }
@@ -761,7 +766,7 @@ const named_entities = std.StaticStringMap([]const u8).initComptime(.{
 });
 
 fn entity(arena: Allocator, text: []const u8) Allocator.Error!?Entity {
-    const semicolon = std.mem.indexOfScalar(u8, text[0..@min(text.len, 34)], ';') orelse return null;
+    const semicolon = std.mem.findScalar(u8, text[0..@min(text.len, 34)], ';') orelse return null;
     const name = text[1..semicolon];
     if (name.len == 0) return null;
     if (name[0] == '#') {
@@ -872,7 +877,7 @@ fn encodeUrl(arena: Allocator, url: []const u8) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (url, 0..) |char, index| {
         const escaped = char == '%' and index + 2 < url.len + 0 and std.ascii.isHex(url[index + 1]) and std.ascii.isHex(url[index + 2]);
-        if (std.ascii.isAlphanumeric(char) or std.mem.indexOfScalar(u8, safe, char) != null or escaped) {
+        if (std.ascii.isAlphanumeric(char) or std.mem.findScalar(u8, safe, char) != null or escaped) {
             try out.append(arena, char);
         } else {
             try out.print(arena, "%{X:0>2}", .{char});
@@ -889,7 +894,7 @@ fn skipSpace(text: []const u8, from: usize) usize {
 
 /// `text` with backslash escapes and entities resolved.
 fn unescape(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
-    if (std.mem.indexOfAny(u8, text, "\\&") == null) return text;
+    if (std.mem.findAny(u8, text, "\\&") == null) return text;
     var out: std.ArrayList(u8) = .empty;
     var index: usize = 0;
     while (index < text.len) {
@@ -1445,7 +1450,7 @@ const missing_examples = [_]struct { why: Missing, examples: []const u32 }{
 
 fn missing(example: u32) ?Missing {
     for (missing_examples) |group| {
-        if (std.mem.indexOfScalar(u32, group.examples, example) != null) return group.why;
+        if (std.mem.findScalar(u32, group.examples, example) != null) return group.why;
     }
     return null;
 }

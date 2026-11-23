@@ -8,7 +8,7 @@ pub const Known = struct {
     gpa: Allocator,
     /// The directory that relative paths start from.
     cwd: []const u8,
-    files: std.StringArrayHashMapUnmanaged(Version) = .empty,
+    files: std.array_hash_map.String(Version) = .empty,
 
     const Version = struct {
         mtime: i96,
@@ -27,11 +27,12 @@ pub const Known = struct {
     pub fn deinit(self: *Known) void {
         for (self.files.keys()) |path| self.gpa.free(path);
         self.files.deinit(self.gpa);
+        self.* = undefined;
     }
 
     /// Records that the model knows `path` as `stat` describes it.
     pub fn record(self: *Known, path: []const u8, stat: std.Io.File.Stat) Allocator.Error!void {
-        const key = try std.fs.path.resolveAlloc(self.gpa, &.{ self.cwd, path });
+        const key = try std.Io.Dir.path.resolveAlloc(self.gpa, &.{ self.cwd, path });
         const entry = self.files.getOrPut(self.gpa, key) catch |err| {
             self.gpa.free(key);
             return err;
@@ -66,8 +67,21 @@ pub const Known = struct {
             self.gpa.free(path);
             self.files.swapRemoveAt(index);
         }
-        if (count == 0) return null;
-        if (count == 1) return try std.fmt.allocPrint(arena, "[1 file you read changed since you read it: {s}. Read it again before you edit it.]", .{names.items});
-        return try std.fmt.allocPrint(arena, "[{d} files you read changed since you read them: {s}. Read them again before you edit them.]", .{ count, names.items });
+
+        if (count == 0) {
+            return null;
+        }
+
+        if (count == 1) {
+            return try arena.print(
+                "[1 file you read changed since you read it: {s}. Read it again before you edit it.]",
+                .{names.items},
+            );
+        }
+
+        return try arena.print(
+            "[{d} files you read changed since you read them: {s}. Read them again before you edit them.]",
+            .{ count, names.items },
+        );
     }
 };

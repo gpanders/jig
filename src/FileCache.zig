@@ -35,6 +35,7 @@ pub fn deinit(self: *FileCache) void {
         self.gpa.free(entry.value_ptr.bytes);
     }
     self.entries.deinit(self.gpa);
+    self.* = undefined;
 }
 
 /// The entry of the file at `path`, in `arena`. `read` gives its bytes the
@@ -112,7 +113,7 @@ test "a file is read again only when its inode, its size or its modification tim
     const io = testing.io;
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const root = buffer[0..try tmp.dir.realPath(io, &buffer)];
-    const path = try std.fs.path.join(arena, &.{ root, "notes" });
+    const path = try Io.Dir.path.join(arena, &.{ root, "notes" });
     var cache: FileCache = .{ .gpa = testing.allocator };
     defer cache.deinit();
 

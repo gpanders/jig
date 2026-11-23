@@ -126,6 +126,7 @@ pub const Heights = struct {
 
     pub fn deinit(self: *Heights) void {
         self.items.deinit(self.gpa);
+        self.* = undefined;
     }
 
     /// The rows of the items at a text width of `width`, with the open body

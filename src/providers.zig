@@ -1,3 +1,5 @@
+const std = @import("std");
+
 pub const fake = @import("providers/fake.zig");
 pub const http = @import("providers/http.zig");
 pub const sse = @import("providers/sse.zig");
@@ -7,5 +9,5 @@ pub const anthropic_messages = @import("providers/anthropic_messages.zig");
 pub const openai_responses = @import("providers/openai_responses.zig");
 
 test {
-    @import("std").testing.refAllDecls(@This());
+    std.testing.refAllDecls(@This());
 }

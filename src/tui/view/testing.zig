@@ -29,6 +29,7 @@ pub const Fixture = struct {
 
     pub fn deinit(self: *Fixture) void {
         self.screen.deinit(testing.allocator);
+        self.* = undefined;
     }
 
     pub fn row(self: *Fixture, line: u16, arena: std.mem.Allocator) ![]const u8 {

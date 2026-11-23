@@ -102,12 +102,12 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
         _ = encoder.encode(data, bytes);
         const images = try arena.dupe(tools.Image, &.{.{ .media_type = media_type, .data = data }});
         return .{
-            .text = try std.fmt.allocPrint(arena, "{s}: {s}, {s}", .{ path, media_type, try tools.sizeText(arena, bytes.len) }),
+            .text = try arena.print("{s}: {s}, {s}", .{ path, media_type, try tools.sizeText(arena, bytes.len) }),
             .details = .{ .first = 1, .last = 0, .newline = false, .truncated = false, .bytes = bytes.len },
             .images = images,
         };
     }
-    if (std.mem.indexOfScalar(u8, in.buffered()[0..@min(8192, in.bufferedLen())], 0) != null) {
+    if (std.mem.findScalar(u8, in.buffered()[0..@min(8192, in.bufferedLen())], 0) != null) {
         return fail(ctx, arena, "{s}: binary file", .{path});
     }
 
@@ -181,7 +181,7 @@ pub fn resultData(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Er
     var at: usize = 0;
     for (details.first..details.last + 1) |number| {
         const start = at + std.fmt.count("{d}│ ", .{number});
-        const newline = std.mem.indexOfScalarPos(u8, text, start, '\n') orelse text.len;
+        const newline = std.mem.findScalarPos(u8, text, start, '\n') orelse text.len;
         const end = if (number < details.last or details.newline) newline + 1 else newline;
         lines.appendSliceAssumeCapacity(text[start..end]);
         at = newline + 1;
@@ -198,7 +198,7 @@ fn reserve(line: usize) usize {
 
 fn fail(ctx: tools.Context, arena: std.mem.Allocator, comptime fmt: []const u8, args: anytype) error{ReadFailed} {
     if (ctx.detail) |slot| {
-        slot.* = std.fmt.allocPrint(arena, fmt, args) catch null;
+        slot.* = arena.print(fmt, args) catch null;
     }
     return error.ReadFailed;
 }
@@ -311,7 +311,7 @@ test "read output capped in bytes names the line to continue from" {
     try testing.expect(!result.is_error);
     try testing.expect(result.text.len <= tools.max_output_bytes);
     const shown = std.mem.count(u8, result.text, "│ ");
-    const note = try std.fmt.allocPrint(dir.arena(), "{d}│ {s}\n[output capped at 50 KB; continue with offset={d}]\n", .{ shown, &row, shown + 1 });
+    const note = try dir.arena().print("{d}│ {s}\n[output capped at 50 KB; continue with offset={d}]\n", .{ shown, &row, shown + 1 });
     try testing.expectStringEndsWith(result.text, note);
 }
 
@@ -377,7 +377,7 @@ test "read returns lines past the end of a file larger than the edit limit" {
     const path = try dir.path("big.txt");
 
     const result = dir.call("read", .{ .path = path, .offset = @as(u32, rows) });
-    try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "{d}│ {s}\n", .{ rows, &row }), result.text);
+    try testing.expectEqualStrings(try dir.arena().print("{d}│ {s}\n", .{ rows, &row }), result.text);
 }
 
 test "read fails for an offset past the end of the file" {
@@ -387,7 +387,7 @@ test "read fails for an offset past the end of the file" {
 
     const result = dir.call("read", .{ .path = path, .offset = @as(u32, 4) });
     try testing.expect(result.is_error);
-    try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "{s}: offset 4 is past the last line 3", .{path}), result.text);
+    try testing.expectEqualStrings(try dir.arena().print("{s}: offset 4 is past the last line 3", .{path}), result.text);
 }
 
 test "read fails for a missing file" {
@@ -397,7 +397,7 @@ test "read fails for a missing file" {
 
     const result = dir.call("read", .{ .path = path });
     try testing.expect(result.is_error);
-    try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "{s}: FileNotFound", .{path}), result.text);
+    try testing.expectEqualStrings(try dir.arena().print("{s}: FileNotFound", .{path}), result.text);
     try testing.expectEqualStrings("", result.details_json);
 }
 
@@ -408,7 +408,7 @@ test "read fails for a binary file" {
 
     const result = dir.call("read", .{ .path = path });
     try testing.expect(result.is_error);
-    try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "{s}: binary file", .{path}), result.text);
+    try testing.expectEqualStrings(try dir.arena().print("{s}: binary file", .{path}), result.text);
 }
 
 test "read detects images by content and returns type and size text" {
@@ -430,9 +430,9 @@ test "read detects images by content and returns type and size text" {
         const decoded = try dir.arena().alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(result.images[0].data));
         try std.base64.standard.Decoder.decode(decoded, result.images[0].data);
         try testing.expectEqualStrings(bytes, decoded);
-        try testing.expect(std.mem.indexOf(u8, result.text, media_type) != null);
-        try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "{{\"media_type\":\"{s}\",\"bytes\":{d}}}", .{ media_type, bytes.len }), result.details_json);
-        try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "{s}, {d} bytes", .{ media_type, bytes.len }), try tools.content.plain(dir.arena(), result.summary));
+        try testing.expect(std.mem.find(u8, result.text, media_type) != null);
+        try testing.expectEqualStrings(try dir.arena().print("{{\"media_type\":\"{s}\",\"bytes\":{d}}}", .{ media_type, bytes.len }), result.details_json);
+        try testing.expectEqualStrings(try dir.arena().print("{s}, {d} bytes", .{ media_type, bytes.len }), try tools.content.plain(dir.arena(), result.summary));
     }
 }
 
@@ -446,7 +446,7 @@ test "read fails for an image larger than a model takes" {
 
     const result = dir.call("read", .{ .path = path });
     try testing.expect(result.is_error);
-    try testing.expect(std.mem.indexOf(u8, result.text, "MB") != null);
+    try testing.expect(std.mem.find(u8, result.text, "MB") != null);
     try testing.expectEqual(@as(usize, 0), result.images.len);
 }
 
@@ -458,7 +458,7 @@ test "read fails for a file that is not a regular file" {
     for ([_][]const u8{ try dir.path("pipe"), dir.root }) |path| {
         const result = dir.call("read", .{ .path = path });
         try testing.expect(result.is_error);
-        try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "{s}: not a regular file", .{path}), result.text);
+        try testing.expectEqualStrings(try dir.arena().print("{s}: not a regular file", .{path}), result.text);
     }
 }
 
@@ -483,17 +483,17 @@ pub fn renderCall(
     ctx: tools.RenderContext,
     args: Args,
 ) std.mem.Allocator.Error!tools.RenderedCall {
-    if (std.mem.eql(u8, std.fs.path.basename(args.path.value), "SKILL.md")) {
-        if (std.fs.path.dirname(args.path.value)) |dir| {
-            return .{ .name = "skill", .summary = try tools.content.text(arena, std.fs.path.basename(dir)) };
+    if (std.mem.eql(u8, std.Io.Dir.path.basename(args.path.value), "SKILL.md")) {
+        if (std.Io.Dir.path.dirname(args.path.value)) |dir| {
+            return .{ .name = "skill", .summary = try tools.content.text(arena, std.Io.Dir.path.basename(dir)) };
         }
     }
     const path = ctx.path(args.path.value);
     const first = if (args.offset) |offset| offset.value else 1;
     const range = if (args.limit) |limit|
-        try std.fmt.allocPrint(arena, "  lines {d}-{d}", .{ first, first +| (limit.value - 1) })
+        try arena.print("  lines {d}-{d}", .{ first, first +| (limit.value - 1) })
     else if (args.offset != null)
-        try std.fmt.allocPrint(arena, "  from line {d}", .{first})
+        try arena.print("  from line {d}", .{first})
     else
         return .{ .summary = try tools.content.text(arena, path) };
     return .{ .summary = try tools.content.spans(arena, &.{
@@ -506,7 +506,7 @@ pub fn renderCall(
 /// type and size for images).
 pub fn renderResult(arena: std.mem.Allocator, text: []const u8, data: Data) std.mem.Allocator.Error!tools.RenderedResult {
     if (data.media_type) |media_type| {
-        const about = try std.fmt.allocPrint(arena, "{s}, {s}", .{ media_type, try tools.sizeText(arena, data.bytes orelse 0) });
+        const about = try arena.print("{s}, {s}", .{ media_type, try tools.sizeText(arena, data.bytes orelse 0) });
         return .{ .summary = try tools.content.role(arena, about, .muted) };
     }
     const lines_read = data.content orelse return .{ .expanded = try tools.content.text(arena, text) };
@@ -518,14 +518,14 @@ pub fn renderResult(arena: std.mem.Allocator, text: []const u8, data: Data) std.
     try tools.appendNumberedLines(arena, &spans, lines_read, first);
     // Every line of the file starts with its number, so a line that starts with `[` is the note.
     const tail = std.mem.trimEnd(u8, text, "\n");
-    const note_start = if (std.mem.lastIndexOfScalar(u8, tail, '\n')) |newline| newline + 1 else 0;
+    const note_start = if (std.mem.findScalarLast(u8, tail, '\n')) |newline| newline + 1 else 0;
     if (std.mem.startsWith(u8, text[note_start..], "[")) {
         const gap = lines_read.len > 0 and lines_read[lines_read.len - 1] != '\n';
         const note = if (gap) try std.mem.concat(arena, u8, &.{ "\n", text[note_start..] }) else text[note_start..];
         try spans.append(arena, .{ .text = note, .style = .{ .role = .muted } });
     }
     return .{
-        .summary = try tools.content.role(arena, try std.fmt.allocPrint(arena, "{d} line{s}", .{ lines, if (lines == 1) "" else "s" }), .muted),
+        .summary = try tools.content.role(arena, try arena.print("{d} line{s}", .{ lines, if (lines == 1) "" else "s" }), .muted),
         .expanded = spans.items,
     };
 }

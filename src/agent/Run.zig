@@ -10,7 +10,7 @@ const models = @import("../models.zig");
 const tools = @import("../tools.zig");
 const protocol = @import("../protocol.zig");
 const actions = @import("../ui/actions.zig");
-const sessions = @import("../session.zig");
+const sessions = @import("../sessions.zig");
 const compaction = @import("../compaction.zig");
 const subagents = @import("../subagents.zig");
 const system_prompt = @import("../prompt.zig");
@@ -65,6 +65,7 @@ pub fn deinit(self: *Run) void {
     self.history.deinit(gpa);
     self.problem.deinit(gpa);
     self.known.deinit();
+    self.* = undefined;
 }
 
 pub fn chosen(self: *Run) Agent.Chosen {
@@ -208,7 +209,7 @@ pub fn loop(self: *Run, pending_model: ?[]const u8) !void {
             }
             if (!std.mem.eql(u8, now.name, wanted)) {
                 var buffer: [256]u8 = undefined;
-                self.say(.err, std.fmt.bufPrint(&buffer, "the prompt did not run: the model {s} is not available", .{wanted}) catch "the prompt did not run: its model is not available");
+                self.say(.err, std.mem.print(&buffer, "the prompt did not run: the model {s} is not available", .{wanted}) catch "the prompt did not run: its model is not available");
                 return;
             }
         }
@@ -311,7 +312,7 @@ pub fn loop(self: *Run, pending_model: ?[]const u8) !void {
             } else {
                 const prefix = "the reply ended early: ";
                 var buffer: [prefix.len + diagnostics.buffer.len]u8 = undefined;
-                self.say(.err, std.fmt.bufPrint(&buffer, prefix ++ "{s}", .{diagnostics.message()}) catch unreachable);
+                self.say(.err, std.mem.print(&buffer, prefix ++ "{s}", .{diagnostics.message()}) catch unreachable);
             }
             return;
         }
@@ -410,7 +411,7 @@ fn callOne(self: *Run, call: ToolCall) !void {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const scoped_id = if (self.parent) |parent|
-        try std.fmt.allocPrint(arena, "{s}/{s}", .{ parent, call.id })
+        try arena.print("{s}/{s}", .{ parent, call.id })
     else
         call.id;
     const result = if (!self.mayUse(call.name))
@@ -435,11 +436,13 @@ fn callAll(self: *Run, calls: []const ToolCall) !void {
         arena: std.heap.ArenaAllocator,
         result: tools.Result = undefined,
 
-        fn work(slot: *@This()) void {
+        const Self = @This();
+
+        fn work(slot: *Self) void {
             const run = slot.run;
             const arena = slot.arena.allocator();
             const scoped_id = if (run.parent) |parent|
-                std.fmt.allocPrint(arena, "{s}/{s}", .{ parent, slot.call.id }) catch slot.call.id
+                arena.print("{s}/{s}", .{ parent, slot.call.id }) catch slot.call.id
             else
                 slot.call.id;
             var ctx = run.context(slot.call.id, scoped_id, null);
@@ -476,7 +479,7 @@ fn noteChanges(self: *Run, arena: std.mem.Allocator, result: tools.Result) !tool
 pub fn uiId(self: *const Run, call_id: []const u8) ![]u8 {
     const gpa = self.agent.gpa;
     const parent = self.parent orelse return gpa.dupe(u8, call_id);
-    return std.fmt.allocPrint(gpa, "{s}/{s}", .{ parent, call_id });
+    return gpa.print("{s}/{s}", .{ parent, call_id });
 }
 
 /// Notifies the UI that a tool call has started along with its actions.
@@ -491,7 +494,7 @@ fn sendStart(self: *Run, call: ToolCall) !void {
     var done: usize = 0;
     errdefer actions.freeList(gpa, offered[0..done]);
     for (declared, offered) |source, *action| {
-        const name = try std.fmt.allocPrint(gpa, "{s}.{s}", .{ call.name, source.name });
+        const name = try gpa.print("{s}.{s}", .{ call.name, source.name });
         errdefer gpa.free(name);
         action.* = .{ .name = name, .label = try gpa.dupe(u8, source.label) };
         done += 1;
@@ -518,21 +521,27 @@ fn reportUsage(self: *Run, model: *const models.Entry, name: []const u8, usage: 
     if (self.journal) |journal| self.keep(journal.usage(name, usage));
 }
 
-const Reason = enum { manual, auto, overflow };
-
 /// Replaces older history with a summary. Returns whether compaction
 /// succeeded. `extra` holds optional user instructions for the summary.
-pub fn compact(self: *Run, now: Agent.Chosen, extra: []const u8, reason: Reason) !bool {
+pub fn compact(
+    self: *Run,
+    now: Agent.Chosen,
+    extra: []const u8,
+    reason: enum { manual, auto, overflow },
+) !bool {
     const agent = self.agent;
     const gpa = agent.gpa;
     const limits = compaction.limits(agent.compaction, now.entry);
     const at = compaction.cut(self.history.items, limits.keep_recent) orelse {
-        self.say(if (reason == .manual) .info else .err, "nothing to compact: the conversation is not longer than what compaction keeps");
+        self.say(
+            if (reason == .manual) .info else .err,
+            "nothing to compact: the conversation is not longer than what compaction keeps",
+        );
         return false;
     };
     const writer = agent.summaryWriter(now) orelse {
         var buffer: [256]u8 = undefined;
-        self.say(.err, std.fmt.bufPrint(&buffer, "cannot compact: the model {s} is not available", .{agent.compaction.model.?}) catch "cannot compact: its model is not available");
+        self.say(.err, std.mem.print(&buffer, "cannot compact: the model {s} is not available", .{agent.compaction.model.?}) catch "cannot compact: its model is not available");
         return false;
     };
 
@@ -590,7 +599,7 @@ pub fn compact(self: *Run, now: Agent.Chosen, extra: []const u8, reason: Reason)
             (if (summary.calls > 0) "the model called a tool instead of writing a summary" else "the model wrote no summary")
         else |_| if (detail.len == 0) "provider error" else detail;
         var buffer: [64 + diagnostics.buffer.len]u8 = undefined;
-        self.say(.err, std.fmt.bufPrint(&buffer, "compaction failed: {s}", .{why}) catch "compaction failed");
+        self.say(.err, std.mem.print(&buffer, "compaction failed: {s}", .{why}) catch "compaction failed");
         return false;
     }
 
@@ -628,7 +637,7 @@ fn recordResult(self: *Run, call_id: []const u8, result: tools.Result) !void {
     const text = if (std.unicode.utf8ValidateSlice(result.text))
         try gpa.dupe(u8, result.text)
     else
-        try std.fmt.allocPrint(gpa, "{f}", .{std.unicode.fmtUtf8(result.text)});
+        try gpa.print("{f}", .{std.unicode.fmtUtf8(result.text)});
     errdefer gpa.free(text);
     const images = try provider.dupeImages(gpa, result.images);
     self.history.appendAssumeCapacity(.{

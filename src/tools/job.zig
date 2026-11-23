@@ -34,28 +34,28 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !bash.O
     if (args.action.value == .stop) {
         if (jobs.stop(id)) {
             return .{
-                .text = try std.fmt.allocPrint(arena, "stopped job {d}", .{id}),
+                .text = try arena.print("stopped job {d}", .{id}),
                 .job = .{ .id = id, .state = .{ .ended = .stopped } },
             };
         }
         if (!jobs.exists(id)) {
-            return bash.invalid(ctx, try std.fmt.allocPrint(arena, "there is no job {d}", .{id}));
+            return bash.invalid(ctx, try arena.print("there is no job {d}", .{id}));
         }
-        return bash.invalid(ctx, try std.fmt.allocPrint(arena, "job {d} is not running", .{id}));
+        return bash.invalid(ctx, try arena.print("job {d} is not running", .{id}));
     }
 
     const report = try jobs.read(arena, id) orelse {
-        return bash.invalid(ctx, try std.fmt.allocPrint(arena, "there is no job {d}", .{id}));
+        return bash.invalid(ctx, try arena.print("there is no job {d}", .{id}));
     };
     const seconds = @as(f64, @floatFromInt(report.elapsed_ms)) / std.time.ms_per_s;
     var line_buffer: [256]u8 = undefined;
     const line = if (report.status) |ended|
-        try std.fmt.allocPrint(arena, "[{s}{s}]", .{
+        try arena.print("[{s}{s}]", .{
             bash.statusLine(&line_buffer, id, ended, seconds),
             if (report.incomplete) Jobs.incomplete_note else "",
         })
     else
-        try std.fmt.allocPrint(arena, "[job {d} is running, elapsed {d:.2}s]", .{ id, seconds });
+        try arena.print("[job {d} is running, elapsed {d:.2}s]", .{ id, seconds });
     const watch = if (ctx.sandbox) |limits| limits.watch else null;
     const denied = if (watch) |found| try found.record.take(arena, report.call) else &.{};
     const lines = try bash.explain(ctx, arena, denied);
@@ -79,5 +79,5 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !bash.O
 /// Action performed on the target background job.
 pub fn renderCall(arena: std.mem.Allocator, _: tools.RenderContext, args: Args) std.mem.Allocator.Error!tools.RenderedCall {
     const verb = if (args.action.value == .output) "output of job" else "stop job";
-    return .{ .summary = try tools.content.text(arena, try std.fmt.allocPrint(arena, "{s} {d}", .{ verb, args.id.value })) };
+    return .{ .summary = try tools.content.text(arena, try arena.print("{s} {d}", .{ verb, args.id.value })) };
 }

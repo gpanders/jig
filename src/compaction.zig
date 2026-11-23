@@ -102,13 +102,13 @@ pub const default_prompt =
 pub fn request(arena: std.mem.Allocator, settings: Settings, extra: []const u8) std.mem.Allocator.Error![]const u8 {
     const prompt = settings.prompt orelse default_prompt;
     if (extra.len == 0) return prompt;
-    return std.fmt.allocPrint(arena, "{s}\n\nAlso: {s}", .{ prompt, extra });
+    return arena.print("{s}\n\nAlso: {s}", .{ prompt, extra });
 }
 
 /// The line that tells the user that a conversation was compacted, such as
 /// `compacted 182k to 9k tokens`.
 pub fn describe(buffer: []u8, before: u64, after: u64) []const u8 {
-    return std.fmt.bufPrint(buffer, "compacted {d}k to {d}k tokens", .{ thousands(before), thousands(after) }) catch "compacted";
+    return std.mem.print(buffer, "compacted {d}k to {d}k tokens", .{ thousands(before), thousands(after) }) catch "compacted";
 }
 
 fn thousands(tokens: u64) u64 {

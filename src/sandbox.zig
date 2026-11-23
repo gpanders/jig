@@ -116,9 +116,15 @@ pub const Policy = struct {
     /// The Seatbelt profile that gives a process the limits of the policy.
     pub fn profile(self: *const Policy, arena: Allocator) Allocator.Error![:0]const u8 {
         var out: std.ArrayList(u8) = .empty;
-        try out.appendSlice(arena, "(version 1)\n(allow default)\n(deny file-write*" ++ logged ++ ")\n");
+        try out.appendSlice(
+            arena,
+            "(version 1)\n(allow default)\n(deny file-write*" ++ logged ++ ")\n",
+        );
         // Every process opens these, and a denial of them says nothing.
-        try out.appendSlice(arena, "(deny file-write* (literal \"/dev/dtracehelper\") (literal \"/dev/tty\") (with no-log))\n");
+        try out.appendSlice(
+            arena,
+            "(deny file-write* (literal \"/dev/dtracehelper\") (literal \"/dev/tty\") (with no-log))\n",
+        );
         for (self.write) |rule| try profileRule(arena, &out, rule, "file-write*");
         for (self.read) |rule| try profileRule(arena, &out, rule, "file-read*");
         // A rename of a directory above a write deny would move what it
@@ -129,10 +135,10 @@ pub const Policy = struct {
             const fixed = rule.pattern[0..rule.prefixLength()];
             // A pattern with a wildcard closes paths inside the directory of its fixed part.
             var parent: ?[]const u8 = if (fixed.len < rule.pattern.len)
-                fixed[0 .. std.mem.lastIndexOfScalar(u8, fixed, '/') orelse 0]
+                fixed[0 .. std.mem.findScalarLast(u8, fixed, '/') orelse 0]
             else
-                std.fs.path.dirname(fixed);
-            while (parent) |dir| : (parent = std.fs.path.dirname(dir)) {
+                Io.Dir.path.dirname(fixed);
+            while (parent) |dir| : (parent = Io.Dir.path.dirname(dir)) {
                 if (dir.len <= 1) break;
                 for (above.items) |known| {
                     if (std.mem.eql(u8, known, dir)) break;
@@ -375,7 +381,7 @@ fn addRules(
                     error.NoHome => "HOME is not set",
                     else => @errorName(err),
                 };
-                try problems.append(arena, try std.fmt.allocPrint(arena, "the sandbox pattern {s} is not used: {s}", .{ given, why }));
+                try problems.append(arena, try arena.print("the sandbox pattern {s} is not used: {s}", .{ given, why }));
                 continue;
             },
         };
@@ -386,7 +392,7 @@ fn addRules(
 const wildcards = "*?";
 
 fn fixedLength(pattern: []const u8) usize {
-    return std.mem.indexOfAny(u8, pattern, wildcards) orelse pattern.len;
+    return std.mem.findAny(u8, pattern, wildcards) orelse pattern.len;
 }
 
 /// Sort order of the rules: the rule that decides comes later.
@@ -416,17 +422,17 @@ fn absolute(io: Io, arena: Allocator, given: []const u8, places: Places) ![]cons
     }
     var text = given;
     if (text[0] == '~' and (text.len == 1 or text[1] == '/')) {
-        text = try std.fs.path.join(arena, &.{ places.home orelse return error.NoHome, text[1..] });
-    } else if (!std.fs.path.isAbsolute(text)) {
-        text = try std.fs.path.join(arena, &.{ places.cwd, text });
+        text = try Io.Dir.path.join(arena, &.{ places.home orelse return error.NoHome, text[1..] });
+    } else if (!Io.Dir.path.isAbsolute(text)) {
+        text = try Io.Dir.path.join(arena, &.{ places.cwd, text });
     }
     const fixed = fixedLength(text);
     if (fixed == text.len) {
         return resolve(io, arena, places.cwd, text);
     }
-    const cut = std.mem.lastIndexOfScalar(u8, text[0..fixed], '/').?;
+    const cut = std.mem.findScalarLast(u8, text[0..fixed], '/').?;
     const head = try resolve(io, arena, places.cwd, if (cut == 0) "/" else text[0..cut]);
-    return std.fmt.allocPrint(arena, "{s}{s}", .{ if (head.len == 1) "" else head, text[cut..] });
+    return arena.print("{s}{s}", .{ if (head.len == 1) "" else head, text[cut..] });
 }
 
 /// Whether `path` is `dir` or is below it.
@@ -446,7 +452,7 @@ pub fn matches(pattern: []const u8, path: []const u8) bool {
         return true;
     }
     var end = path.len;
-    while (std.mem.lastIndexOfScalar(u8, path[0..end], '/')) |slash| : (end = slash) {
+    while (std.mem.findScalarLast(u8, path[0..end], '/')) |slash| : (end = slash) {
         if (slash == 0) {
             break;
         }
@@ -502,7 +508,7 @@ pub fn glob(pattern: []const u8, text: []const u8) bool {
         }
         if (double) |*d| {
             if (d.slash) {
-                if (std.mem.indexOfScalarPos(u8, text, d.t, '/')) |slash| {
+                if (std.mem.findScalarPos(u8, text, d.t, '/')) |slash| {
                     d.t = slash + 1;
                     pi = d.p;
                     ti = d.t;
@@ -571,7 +577,7 @@ fn quote(arena: Allocator, out: *std.ArrayList(u8), text: []const u8) Allocator.
 /// Resolves all symlinks in `path`. Missing trailing components or dangling
 /// links resolve to their target path.
 pub fn resolve(io: Io, arena: Allocator, cwd: []const u8, path: []const u8) ![]const u8 {
-    const full = if (std.fs.path.isAbsolute(path)) path else try std.fs.path.join(arena, &.{ cwd, path });
+    const full = if (Io.Dir.path.isAbsolute(path)) path else try Io.Dir.path.join(arena, &.{ cwd, path });
     return walk(io, arena, full, 0);
 }
 
@@ -592,10 +598,10 @@ fn walk(io: Io, arena: Allocator, full: []const u8, depth: usize) ![]const u8 {
             continue;
         }
         if (std.mem.eql(u8, part, "..")) {
-            current = std.fs.path.dirname(current) orelse "/";
+            current = Io.Dir.path.dirname(current) orelse "/";
             continue;
         }
-        const next = try std.fs.path.join(arena, &.{ current, part });
+        const next = try Io.Dir.path.join(arena, &.{ current, part });
         if (Io.Dir.realPathFileAbsoluteAlloc(io, next, arena)) |real| {
             current = real;
             continue;
@@ -606,7 +612,7 @@ fn walk(io: Io, arena: Allocator, full: []const u8, depth: usize) ![]const u8 {
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
         if (Io.Dir.readLinkAbsolute(io, next, &buffer)) |length| {
             const target = buffer[0..length];
-            const from = if (std.fs.path.isAbsolute(target)) try arena.dupe(u8, target) else try std.fs.path.join(arena, &.{ current, target });
+            const from = if (Io.Dir.path.isAbsolute(target)) try arena.dupe(u8, target) else try Io.Dir.path.join(arena, &.{ current, target });
             current = try walk(io, arena, from, depth + 1);
         } else |_| {
             current = next;
@@ -633,6 +639,7 @@ const Fixture = struct {
     fn deinit(self: *Fixture) void {
         self.tmp.cleanup();
         self.arena_state.deinit();
+        self.* = undefined;
     }
 
     fn arena(self: *Fixture) Allocator {
@@ -640,7 +647,7 @@ const Fixture = struct {
     }
 
     fn path(self: *Fixture, sub: []const u8) ![]const u8 {
-        return std.fs.path.join(self.arena(), &.{ self.root, sub });
+        return Io.Dir.path.join(self.arena(), &.{ self.root, sub });
     }
 
     fn policy(self: *Fixture, specs: []const Spec) !Policy {
@@ -719,7 +726,7 @@ test "longer fixed prefix wins and deny wins ties over allow" {
         };
         for (cases) |case| {
             errdefer std.debug.print("{s}\n", .{case[0]});
-            try testing.expectEqual(case[1], policy.allows(.write, try std.fs.path.join(fixture.arena(), &.{ root, case[0] })));
+            try testing.expectEqual(case[1], policy.allows(.write, try Io.Dir.path.join(fixture.arena(), &.{ root, case[0] })));
         }
         try testing.expect(!policy.allows(.write, "/etc/hosts"));
     }
@@ -733,31 +740,31 @@ test "command rules beat base on ties, narrower denies hold and jig rules overri
     const home = try fixture.path("home");
     const base: Spec = .{ .write = .{ .allow = &.{"."}, .deny = &.{ "~/**/.jj", "~/.ssh" } } };
     const sealed = try fixture.path("runtime/jig");
-    const shim = try std.fs.path.join(fixture.arena(), &.{ sealed, "bin/jj" });
+    const shim = try Io.Dir.path.join(fixture.arena(), &.{ sealed, "bin/jj" });
     const jj: Spec = .{ .write = .{ .allow = &.{ "~/**/.jj", "~", shim } } };
     const policy = try buildFor(testing.io, fixture.arena(), &.{base}, jj, .{ .cwd = fixture.root, .home = home, .sealed = &.{sealed} }, &fixture.problems);
 
-    try testing.expect(policy.allows(.write, try std.fs.path.join(fixture.arena(), &.{ home, "repo/.jj/store" })));
-    try testing.expect(!policy.allows(.write, try std.fs.path.join(fixture.arena(), &.{ home, ".ssh/id" })));
-    try testing.expect(policy.allows(.write, try std.fs.path.join(fixture.arena(), &.{ home, "notes" })));
+    try testing.expect(policy.allows(.write, try Io.Dir.path.join(fixture.arena(), &.{ home, "repo/.jj/store" })));
+    try testing.expect(!policy.allows(.write, try Io.Dir.path.join(fixture.arena(), &.{ home, ".ssh/id" })));
+    try testing.expect(policy.allows(.write, try Io.Dir.path.join(fixture.arena(), &.{ home, "notes" })));
     try testing.expect(!policy.allows(.write, shim));
     try testing.expect(policy.allows(.read, shim));
 
     // Without the command the base holds.
     const plain = try build(testing.io, fixture.arena(), &.{base}, .{ .cwd = fixture.root, .home = home }, &fixture.problems);
-    try testing.expect(!plain.allows(.write, try std.fs.path.join(fixture.arena(), &.{ home, "repo/.jj/store" })));
+    try testing.expect(!plain.allows(.write, try Io.Dir.path.join(fixture.arena(), &.{ home, "repo/.jj/store" })));
 }
 
 test "the profile lets the shims start outside the sandbox and keeps the sandbox from the hidden sockets" {
     const policy: Policy = .{ .shims = "/run/jig/1/bin", .hidden_sockets = &.{"/run/jig/1"} };
     const profile = try policy.profile(testing.allocator);
     defer testing.allocator.free(profile);
-    try testing.expect(std.mem.indexOf(u8, profile, "(allow process-exec (with no-sandbox) (subpath \"/run/jig/1/bin\"))") != null);
-    try testing.expect(std.mem.indexOf(u8, profile, "(deny network-outbound (remote unix-socket (subpath \"/run/jig/1\")) (with message jig-call))") != null);
+    try testing.expect(std.mem.find(u8, profile, "(allow process-exec (with no-sandbox) (subpath \"/run/jig/1/bin\"))") != null);
+    try testing.expect(std.mem.find(u8, profile, "(deny network-outbound (remote unix-socket (subpath \"/run/jig/1\")) (with message jig-call))") != null);
     const plain: Policy = .{};
     const without = try plain.profile(testing.allocator);
     defer testing.allocator.free(without);
-    try testing.expect(std.mem.indexOf(u8, without, "no-sandbox") == null);
+    try testing.expect(std.mem.find(u8, without, "no-sandbox") == null);
 }
 
 test "a read rule denies a path and a narrower rule opens a part of it" {
@@ -958,10 +965,10 @@ test "sandbox summary describes writable paths, closed paths and network policy"
         "lists what the sandbox denied",
     }) |part| {
         errdefer std.debug.print("{s}", .{text});
-        try testing.expect(std.mem.indexOf(u8, text, part) != null);
+        try testing.expect(std.mem.find(u8, text, part) != null);
     }
-    try testing.expect(std.mem.indexOf(u8, text, "But reads") == null);
-    try testing.expect(std.mem.indexOf(u8, text, "session-1") == null);
+    try testing.expect(std.mem.find(u8, text, "But reads") == null);
+    try testing.expect(std.mem.find(u8, text, "session-1") == null);
 }
 
 test "the environment of a command has only the allowed variables" {

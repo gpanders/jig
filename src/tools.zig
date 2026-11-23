@@ -24,11 +24,11 @@ pub const max_output_bytes = 50 * 1024;
 pub const max_spill_bytes = 64 * 1024 * 1024;
 
 /// `bytes` as a short size, such as `12 KB`.
-pub fn sizeText(arena: std.mem.Allocator, bytes: u64) std.mem.Allocator.Error![]const u8 {
-    if (bytes == 1) return std.fmt.allocPrint(arena, "1 byte", .{});
-    if (bytes < 1024) return std.fmt.allocPrint(arena, "{d} bytes", .{bytes});
-    if (bytes < 1024 * 1024) return std.fmt.allocPrint(arena, "{d} KB", .{bytes / 1024});
-    return std.fmt.allocPrint(arena, "{d:.1} MB", .{@as(f64, @floatFromInt(bytes)) / (1024 * 1024)});
+pub fn sizeText(arena: Allocator, bytes: u64) Allocator.Error![]const u8 {
+    if (bytes == 1) return arena.print("1 byte", .{});
+    if (bytes < 1024) return arena.print("{d} bytes", .{bytes});
+    if (bytes < 1024 * 1024) return arena.print("{d} KB", .{bytes / 1024});
+    return arena.print("{d:.1} MB", .{@as(f64, @floatFromInt(bytes)) / (1024 * 1024)});
 }
 /// The largest file that edit changes.
 pub const max_file_bytes = 64 * 1024 * 1024;
@@ -216,13 +216,28 @@ pub const Tool = struct {
     ctx: ?*anyopaque = null,
     /// Executes the tool call. Allocates into `arena` and returns slices backed
     /// by it.
-    execute: *const fn (tool: *const Tool, ctx: Context, arena: Allocator, args_json: []const u8) Result,
+    execute: *const fn (
+        tool: *const Tool,
+        ctx: Context,
+        arena: Allocator,
+        args_json: []const u8,
+    ) Result,
     /// How a UI shows a call, or null when it shows nothing of the call: no
     /// arguments and no result. Without it, a UI shows the raw arguments.
-    render_call: ?*const fn (tool: *const Tool, ctx: RenderContext, arena: Allocator, args_json: []const u8) Allocator.Error!?RenderedCall = null,
+    render_call: ?*const fn (
+        tool: *const Tool,
+        ctx: RenderContext,
+        arena: Allocator,
+        args_json: []const u8,
+    ) Allocator.Error!?RenderedCall = null,
     /// How a UI shows a result of this tool that did not fail, from its text
     /// and details, or null when only `execute` knows.
-    render_result: ?*const fn (tool: *const Tool, arena: Allocator, text: []const u8, details_json: []const u8) Allocator.Error!RenderedResult = null,
+    render_result: ?*const fn (
+        tool: *const Tool,
+        arena: Allocator,
+        text: []const u8,
+        details_json: []const u8,
+    ) Allocator.Error!RenderedResult = null,
     /// Interactive actions offered while a call of this tool runs.
     actions: []const Action = &.{},
     /// The tool that this one took the place of. A registry sets it.
@@ -255,7 +270,12 @@ fn Builtin(comptime module: type) type {
             arena: Allocator,
             args_json: []const u8,
         ) Allocator.Error!?RenderedCall {
-            if (std.json.parseFromSliceLeaky(module.definition.Args, arena, args_json, .{ .ignore_unknown_fields = true })) |args| {
+            if (std.json.parseFromSliceLeaky(
+                module.definition.Args,
+                arena,
+                args_json,
+                .{ .ignore_unknown_fields = true },
+            )) |args| {
                 const shown = try module.renderCall(arena, ctx, args);
                 return if (@TypeOf(shown) == RenderedCall) shown else .{ .summary = shown };
             } else |_| {}
@@ -268,7 +288,12 @@ fn Builtin(comptime module: type) type {
             text: []const u8,
             details_json: []const u8,
         ) Allocator.Error!RenderedResult {
-            const data = std.json.parseFromSliceLeaky(module.Data, arena, details_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            const data = std.json.parseFromSliceLeaky(
+                module.Data,
+                arena,
+                details_json,
+                .{ .ignore_unknown_fields = true },
+            ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return .{ .expanded = try content.text(arena, text) },
             };
@@ -287,20 +312,44 @@ pub const builtin = blk: {
 pub const definitions = blk: {
     var list: [builtin.len]Definition = undefined;
     for (builtin, 0..) |tool, index| {
-        list[index] = .{ .name = tool.name, .description = tool.description, .parameters_json = tool.parameters_json, .prompt = tool.prompt };
+        list[index] = .{
+            .name = tool.name,
+            .description = tool.description,
+            .parameters_json = tool.parameters_json,
+            .prompt = tool.prompt,
+        };
     }
     break :blk list;
 };
 
-fn executeTool(comptime module: type, ctx: Context, arena: Allocator, args_json: []const u8) Result {
+fn executeTool(
+    comptime module: type,
+    ctx: Context,
+    arena: Allocator,
+    args_json: []const u8,
+) Result {
     const tool = module.definition;
     var detail: ?[]const u8 = null;
     var inner = ctx;
     inner.detail = &detail;
 
-    const args = std.json.parseFromSliceLeaky(tool.Args, arena, args_json, .{ .ignore_unknown_fields = true }) catch |err| {
-        const value = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |syntax| {
-            return fail(arena, "invalid arguments for {s}: {s}", .{ tool.name, @errorName(syntax) });
+    const args = std.json.parseFromSliceLeaky(
+        tool.Args,
+        arena,
+        args_json,
+        .{ .ignore_unknown_fields = true },
+    ) catch |err| {
+        const value = std.json.parseFromSliceLeaky(
+            std.json.Value,
+            arena,
+            args_json,
+            .{},
+        ) catch |syntax| {
+            return fail(
+                arena,
+                "invalid arguments for {s}: {s}",
+                .{ tool.name, @errorName(syntax) },
+            );
         };
         const text = (argumentError(tool.Args, arena, value, "") catch null) orelse @errorName(err);
         return fail(arena, "invalid arguments for {s}: {s}", .{ tool.name, text });
@@ -315,8 +364,14 @@ fn executeTool(comptime module: type, ctx: Context, arena: Allocator, args_json:
 
     // Details and content only reach Lua and the UI, so running out of memory leaves them out.
     const data = module.resultData(arena, output) catch null;
-    const details_json = if (data) |found| std.json.Stringify.valueAlloc(arena, found, .{ .emit_null_optional_fields = false }) catch "" else "";
-    const shown: RenderedResult = if (data) |found| module.renderResult(arena, output.text, found) catch .{} else .{};
+    const details_json = if (data) |found|
+        std.json.Stringify.valueAlloc(arena, found, .{ .emit_null_optional_fields = false }) catch ""
+    else
+        "";
+    const shown: RenderedResult = if (data) |found|
+        module.renderResult(arena, output.text, found) catch .{}
+    else
+        .{};
     return .{
         .text = output.text,
         .images = if (@hasField(@TypeOf(output), "images")) output.images else &.{},
@@ -327,52 +382,74 @@ fn executeTool(comptime module: type, ctx: Context, arena: Allocator, args_json:
 }
 
 /// Names the first argument at `path` that does not match its schema type `T`.
-fn argumentError(comptime T: type, arena: Allocator, value: std.json.Value, path: []const u8) Allocator.Error!?[]const u8 {
+fn argumentError(
+    comptime T: type,
+    arena: Allocator,
+    value: std.json.Value,
+    path: []const u8,
+) Allocator.Error!?[]const u8 {
     if (@typeInfo(T) == .optional) {
         return if (value == .null) null else argumentError(@typeInfo(T).optional.child, arena, value, path);
     }
     if (@hasDecl(T, "Element")) {
         if (value == .array) {
             for (value.array.items, 0..) |item, index| {
-                if (try argumentError(T.Element, arena, item, try std.fmt.allocPrint(arena, "{s}[{d}]", .{ path, index }))) |text| {
+                if (try argumentError(
+                    T.Element,
+                    arena,
+                    item,
+                    try arena.print("{s}[{d}]", .{ path, index }),
+                )) |text| {
                     return text;
                 }
             }
         }
     } else if (!@hasDecl(T, "expected")) {
         if (value != .object) {
-            return try std.fmt.allocPrint(arena, "{s} must be an object", .{if (path.len == 0) "the arguments" else path});
+            return try arena.print("{s} must be an object", .{
+                if (path.len == 0) "the arguments" else path,
+            });
         }
         const info = @typeInfo(T).@"struct";
         inline for (info.field_names, info.field_types, info.field_attrs) |name, FieldType, attrs| {
-            const field_path = if (path.len == 0) name else try std.fmt.allocPrint(arena, "{s}.{s}", .{ path, name });
+            const field_path = if (path.len == 0)
+                name
+            else
+                try arena.print("{s}.{s}", .{ path, name });
             if (value.object.get(name)) |field| {
                 if (try argumentError(FieldType, arena, field, field_path)) |text| {
                     return text;
                 }
             } else if (attrs.defaultValue(FieldType) == null) {
-                return try std.fmt.allocPrint(arena, "missing {s}", .{field_path});
+                return try arena.print("missing {s}", .{field_path});
             }
         }
         return null;
     }
     // The schema types parse only from JSON text.
     const json = try std.json.Stringify.valueAlloc(arena, value, .{});
-    _ = std.json.parseFromSliceLeaky(T, arena, json, .{ .ignore_unknown_fields = true }) catch
-        return try std.fmt.allocPrint(arena, "{s} must be {s}", .{ path, T.expected });
+    _ = std.json.parseFromSliceLeaky(T, arena, json, .{ .ignore_unknown_fields = true }) catch {
+        return try arena.print("{s} must be {s}", .{ path, T.expected });
+    };
+
     return null;
 }
 
 /// Records `path` as the detail of a failed call and returns `err`.
 pub fn pathError(ctx: Context, arena: Allocator, path: []const u8, err: anytype) @TypeOf(err) {
     if (ctx.detail) |slot| {
-        slot.* = std.fmt.allocPrint(arena, "{s}: {s}", .{ path, @errorName(err) }) catch null;
+        slot.* = arena.print("{s}: {s}", .{ path, @errorName(err) }) catch null;
     }
     return err;
 }
 
 /// Why the sandbox refuses `access` to `path`, or null when it allows it.
-pub fn refusal(ctx: Context, arena: Allocator, access: sandbox.Access, path: []const u8) Allocator.Error!?[]const u8 {
+pub fn refusal(
+    ctx: Context,
+    arena: Allocator,
+    access: sandbox.Access,
+    path: []const u8,
+) Allocator.Error!?[]const u8 {
     const limits = ctx.sandbox orelse return null;
     const allowed = limits.permits(ctx.io, arena, access, path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -389,16 +466,21 @@ pub fn refusal(ctx: Context, arena: Allocator, access: sandbox.Access, path: []c
 }
 
 /// Fails, with the reason as the detail of the call, when the sandbox refuses `access` to `path`.
-pub fn permit(ctx: Context, arena: Allocator, access: sandbox.Access, path: []const u8) error{ OutOfMemory, SandboxDenied }!void {
+pub fn permit(
+    ctx: Context,
+    arena: Allocator,
+    access: sandbox.Access,
+    path: []const u8,
+) error{ OutOfMemory, SandboxDenied }!void {
     const reason = try refusal(ctx, arena, access, path) orelse return;
     if (ctx.detail) |slot| {
-        slot.* = try std.fmt.allocPrint(arena, "{s}: {s}", .{ path, reason });
+        slot.* = try arena.print("{s}: {s}", .{ path, reason });
     }
     return error.SandboxDenied;
 }
 
 pub fn fail(arena: Allocator, comptime fmt: []const u8, args: anytype) Result {
-    const text = std.fmt.allocPrint(arena, fmt, args) catch "out of memory";
+    const text = arena.print(fmt, args) catch "out of memory";
     return plainResult(arena, text, true);
 }
 
@@ -426,9 +508,9 @@ pub fn appendNumberedLines(
     var rest = text;
     var number = first;
     while (rest.len > 0) : (number += 1) {
-        const end = if (std.mem.indexOfScalar(u8, rest, '\n')) |newline| newline + 1 else rest.len;
+        const end = if (std.mem.findScalar(u8, rest, '\n')) |newline| newline + 1 else rest.len;
         out.appendAssumeCapacity(.{
-            .text = try std.fmt.allocPrint(arena, "{d: >[1]}  ", .{ number, width }),
+            .text = try arena.print("{d: >[1]}  ", .{ number, width }),
             .style = .{ .role = .muted, .gutter = true },
         });
         out.appendAssumeCapacity(.{ .text = rest[0..end] });
@@ -454,24 +536,39 @@ pub const Target = struct {
         var current = path;
         for (0..32) |_| {
             // A trailing separator asks for a directory, which basename would drop.
-            if (current.len > 0 and std.fs.path.isSep(current[current.len - 1])) return error.IsDir;
-            const name = std.fs.path.basename(current);
-            if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.IsDir;
-            const parent = std.fs.path.dirname(current) orelse ".";
+            if (current.len > 0 and std.Io.Dir.path.isSep(current[current.len - 1])) {
+                return error.IsDir;
+            }
+            const name = std.Io.Dir.path.basename(current);
+            if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) {
+                return error.IsDir;
+            }
+            const parent = std.Io.Dir.path.dirname(current) orelse ".";
             var dir = try std.Io.Dir.cwd().openDir(io, parent, .{});
             errdefer dir.close(io);
-            const entry = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            const entry = dir.statFile(
+                io,
+                name,
+                .{ .follow_symlinks = false },
+            ) catch |err| switch (err) {
                 error.FileNotFound => null,
                 else => return err,
             };
             if (entry == null or entry.?.kind != .sym_link) {
                 var buffer: [std.fs.max_path_bytes]u8 = undefined;
                 const real = buffer[0..try dir.realPath(io, &buffer)];
-                return .{ .dir = dir, .name = name, .path = try std.fs.path.join(arena, &.{ real, name }) };
+                return .{
+                    .dir = dir,
+                    .name = name,
+                    .path = try std.Io.Dir.path.join(arena, &.{ real, name }),
+                };
             }
             var buffer: [std.fs.max_path_bytes]u8 = undefined;
             const link = buffer[0..try dir.readLink(io, name, &buffer)];
-            current = if (std.fs.path.isAbsolute(link)) try arena.dupe(u8, link) else try std.fs.path.join(arena, &.{ parent, link });
+            current = if (std.Io.Dir.path.isAbsolute(link))
+                try arena.dupe(u8, link)
+            else
+                try std.Io.Dir.path.join(arena, &.{ parent, link });
             dir.close(io);
         }
         return error.SymLinkLoop;
@@ -479,12 +576,17 @@ pub const Target = struct {
 
     pub fn deinit(self: *Target, io: std.Io) void {
         self.dir.close(io);
+        self.* = undefined;
     }
 
     /// Finds the file to replace, if there is one. Fails when it is not a
     /// writable regular file with one link.
     pub fn open(self: *Target, io: std.Io) !void {
-        const entry = self.dir.statFile(io, self.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        const entry = self.dir.statFile(
+            io,
+            self.name,
+            .{ .follow_symlinks = false },
+        ) catch |err| switch (err) {
             error.FileNotFound => return,
             else => return err,
         };
@@ -518,7 +620,7 @@ pub const Target = struct {
 /// Temporary directory used by the tool tests. Paths handed to the tools are
 /// absolute, so the process working directory does not have to change.
 pub const TestDir = struct {
-    tmp: std.testing.TmpDir,
+    tmp: testing.TmpDir,
     arena_state: std.heap.ArenaAllocator,
     root: []const u8,
     abort: Abort = .{},
@@ -531,15 +633,13 @@ pub const TestDir = struct {
     metadata: Context.Metadata = .{},
     environ: std.process.Environ = .empty,
 
-    const io = std.testing.io;
-
     pub fn init() !TestDir {
-        var tmp = std.testing.tmpDir(.{});
+        var tmp = testing.tmpDir(.{});
         errdefer tmp.cleanup();
-        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         errdefer arena_state.deinit();
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const length = try tmp.dir.realPath(io, &buffer);
+        const length = try tmp.dir.realPath(io_for_tests, &buffer);
 
         // The arena is filled after it is in place in this struct.
         var dir: TestDir = .{ .tmp = tmp, .arena_state = arena_state, .root = &.{} };
@@ -550,31 +650,32 @@ pub const TestDir = struct {
     pub fn deinit(self: *TestDir) void {
         self.tmp.cleanup();
         self.arena_state.deinit();
+        self.* = undefined;
     }
 
-    pub fn arena(self: *TestDir) std.mem.Allocator {
+    pub fn arena(self: *TestDir) Allocator {
         return self.arena_state.allocator();
     }
 
     pub fn path(self: *TestDir, sub: []const u8) ![]const u8 {
-        return std.fs.path.join(self.arena(), &.{ self.root, sub });
+        return std.Io.Dir.path.join(self.arena(), &.{ self.root, sub });
     }
 
     /// Path relative to the process working directory.
     pub fn relative(self: *TestDir, sub: []const u8) ![]const u8 {
-        return std.fs.path.join(self.arena(), &.{ ".zig-cache", "tmp", &self.tmp.sub_path, sub });
+        return std.Io.Dir.path.join(self.arena(), &.{ ".zig-cache", "tmp", &self.tmp.sub_path, sub });
     }
 
     pub fn write(self: *TestDir, sub: []const u8, data: []const u8) ![]const u8 {
-        if (std.fs.path.dirname(sub)) |parent| {
-            try self.tmp.dir.createDirPath(io, parent);
+        if (std.Io.Dir.path.dirname(sub)) |parent| {
+            try self.tmp.dir.createDirPath(io_for_tests, parent);
         }
-        try self.tmp.dir.writeFile(io, .{ .sub_path = sub, .data = data });
+        try self.tmp.dir.writeFile(io_for_tests, .{ .sub_path = sub, .data = data });
         return self.path(sub);
     }
 
     pub fn read(self: *TestDir, sub: []const u8) ![]u8 {
-        return self.tmp.dir.readFileAlloc(io, sub, self.arena(), .limited(1 << 22));
+        return self.tmp.dir.readFileAlloc(io_for_tests, sub, self.arena(), .limited(1 << 22));
     }
 
     pub fn call(self: *TestDir, name: []const u8, args: anytype) Result {
@@ -587,7 +688,18 @@ pub const TestDir = struct {
     }
 
     pub fn context(self: *TestDir) Context {
-        return .{ .io = io, .environ = self.environ, .abort = &self.abort, .sandbox = self.sandbox, .actions = self.actions, .jobs = self.jobs, .output = self.output, .spill = self.spill, .call_id = self.call_id, .metadata = self.metadata };
+        return .{
+            .io = io_for_tests,
+            .environ = self.environ,
+            .abort = &self.abort,
+            .sandbox = self.sandbox,
+            .actions = self.actions,
+            .jobs = self.jobs,
+            .output = self.output,
+            .spill = self.spill,
+            .call_id = self.call_id,
+            .metadata = self.metadata,
+        };
     }
 };
 
@@ -622,13 +734,24 @@ test "each schema lists the tool's arguments and requires those without a defaul
     const arena = arena_state.allocator();
 
     inline for (modules, definitions) |module, definition| {
-        const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, definition.parameters_json, .{});
+        const root = try std.json.parseFromSliceLeaky(
+            std.json.Value,
+            arena,
+            definition.parameters_json,
+            .{},
+        );
         try testing.expectEqualStrings("object", root.object.get("type").?.string);
         const properties = root.object.get("properties").?.object;
         var required: std.ArrayList([]const u8) = .empty;
         const info = @typeInfo(module.definition.Args).@"struct";
         try testing.expectEqual(info.field_names.len, properties.count());
-        inline for (info.field_names, info.field_types, info.field_attrs, properties.keys(), properties.values()) |name, FieldType, attrs, key, property| {
+        inline for (
+            info.field_names,
+            info.field_types,
+            info.field_attrs,
+            properties.keys(),
+            properties.values(),
+        ) |name, FieldType, attrs, key, property| {
             try testing.expectEqualStrings(name, key);
             try testing.expect(property.object.get("type") != null);
             try testing.expect(property.object.get("description").?.string.len > 0);
@@ -638,7 +761,9 @@ test "each schema lists the tool's arguments and requires those without a defaul
         }
         const listed = root.object.get("required").?.array.items;
         try testing.expectEqual(required.items.len, listed.len);
-        for (required.items, listed) |name, value| try testing.expectEqualStrings(name, value.string);
+        for (required.items, listed) |name, value| {
+            try testing.expectEqualStrings(name, value.string);
+        }
     }
 }
 
@@ -657,7 +782,7 @@ test "bad calls are error results" {
 
     const unknown = dir.callJson("nope", "{}");
     try testing.expect(unknown.is_error);
-    try testing.expect(std.mem.indexOf(u8, unknown.text, "unknown tool") != null);
+    try testing.expect(std.mem.find(u8, unknown.text, "unknown tool") != null);
 
     try testing.expect(dir.callJson("read", "{").is_error);
     const calls = [_][3][]const u8{
@@ -688,7 +813,7 @@ test "read, write and edit accept paths relative to the working directory" {
 
     const read_back = dir.call("read", .{ .path = relative });
     try testing.expect(!read_back.is_error);
-    try testing.expect(std.mem.indexOf(u8, read_back.text, "1│ abc") != null);
+    try testing.expect(std.mem.find(u8, read_back.text, "1│ abc") != null);
 
     const edits = &.{.{ .old = "a", .new = "A" }};
     const edited = dir.call("edit", .{ .path = relative, .edits = edits });
@@ -716,17 +841,32 @@ test "read, write and edit refuse a path that the sandbox closes, also through a
     dir.sandbox = &limits;
     const edits = &.{.{ .old = "a", .new = "A" }};
 
-    try testing.expect(!dir.call("write", .{ .path = try dir.path("open/new.txt"), .content = "x" }).is_error);
-    try testing.expect(!dir.call("edit", .{ .path = try dir.path("open/a.txt"), .edits = edits }).is_error);
+    try testing.expect(
+        !dir.call("write", .{ .path = try dir.path("open/new.txt"), .content = "x" }).is_error,
+    );
+    try testing.expect(
+        !dir.call("edit", .{ .path = try dir.path("open/a.txt"), .edits = edits }).is_error,
+    );
     try testing.expect(!dir.call("read", .{ .path = try dir.path("closed/b.txt") }).is_error);
 
-    for ([_][]const u8{ "closed/new.txt", "open/link/new.txt", "open/dangling", "open/../closed/new.txt" }) |sub| {
+    for ([_][]const u8{
+        "closed/new.txt",
+        "open/link/new.txt",
+        "open/dangling",
+        "open/../closed/new.txt",
+    }) |sub| {
         const path = try dir.path(sub);
         const wrote = dir.call("write", .{ .path = path, .content = "x" });
         try testing.expect(wrote.is_error);
-        try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "{s}: the sandbox does not allow a write here", .{path}), wrote.text);
+        try testing.expectEqualStrings(
+            try dir.arena().print("{s}: the sandbox does not allow a write here", .{path}),
+            wrote.text,
+        );
     }
-    try testing.expectError(error.FileNotFound, dir.tmp.dir.statFile(io_for_tests, "closed/new.txt", .{}));
+    try testing.expectError(
+        error.FileNotFound,
+        dir.tmp.dir.statFile(io_for_tests, "closed/new.txt", .{}),
+    );
 
     const edited = dir.call("edit", .{ .path = try dir.path("open/link/b.txt"), .edits = edits });
     try testing.expect(edited.is_error);
@@ -734,14 +874,20 @@ test "read, write and edit refuse a path that the sandbox closes, also through a
     // A file that edit cannot read is not edited, although its place is open to writes.
     const secret = try dir.path("secret/c.txt");
     try testing.expectEqualStrings(
-        try std.fmt.allocPrint(dir.arena(), "{s}: the sandbox does not allow a read here", .{secret}),
+        try dir.arena().print("{s}: the sandbox does not allow a read here", .{secret}),
         dir.call("edit", .{ .path = secret, .edits = edits }).text,
     );
 
     const refused = dir.call("read", .{ .path = secret });
     try testing.expect(refused.is_error);
-    try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "{s}: the sandbox does not allow a read here", .{secret}), refused.text);
-    try testing.expectEqualStrings("1│ Abc\n", dir.call("read", .{ .path = try dir.path("open/a.txt") }).text);
+    try testing.expectEqualStrings(
+        try dir.arena().print("{s}: the sandbox does not allow a read here", .{secret}),
+        refused.text,
+    );
+    try testing.expectEqualStrings(
+        "1│ Abc\n",
+        dir.call("read", .{ .path = try dir.path("open/a.txt") }).text,
+    );
 }
 
 const io_for_tests = std.testing.io;
@@ -772,22 +918,41 @@ test "write and edit replace a file in one step and keep its permissions and a s
 
         // A file opened before the call keeps the old contents only if the call replaced the file.
         var kept: [8]u8 = undefined;
-        try testing.expectEqualStrings(old[0..old_len], kept[0..try before.readPositional(io, &.{&kept}, 0)]);
+        try testing.expectEqualStrings(
+            old[0..old_len],
+            kept[0..try before.readPositional(io, &.{&kept}, 0)],
+        );
         var target: [64]u8 = undefined;
-        try testing.expectEqualStrings("f.txt", target[0..try dir.tmp.dir.readLink(io, "link.txt", &target)]);
-        try testing.expectEqual(0o751, (try dir.tmp.dir.statFile(io, "f.txt", .{})).permissions.toMode() & 0o777);
+        try testing.expectEqualStrings(
+            "f.txt",
+            target[0..try dir.tmp.dir.readLink(io, "link.txt", &target)],
+        );
+        try testing.expectEqual(
+            0o751,
+            (try dir.tmp.dir.statFile(io, "f.txt", .{})).permissions.toMode() & 0o777,
+        );
     }
 
     try dir.tmp.dir.symLink(io, "missing.txt", "dangling.txt", .{});
-    try testing.expect(!dir.call("write", .{ .path = try dir.path("dangling.txt"), .content = "x" }).is_error);
+    try testing.expect(
+        !dir.call("write", .{ .path = try dir.path("dangling.txt"), .content = "x" }).is_error,
+    );
     try testing.expectEqualStrings("x", try dir.read("missing.txt"));
-    try testing.expectEqual(.sym_link, (try dir.tmp.dir.statFile(io, "dangling.txt", .{ .follow_symlinks = false })).kind);
+    try testing.expectEqual(
+        .sym_link,
+        (try dir.tmp.dir.statFile(io, "dangling.txt", .{ .follow_symlinks = false })).kind,
+    );
 
     try dir.tmp.dir.symLink(io, "second.txt", "first.txt", .{});
     try dir.tmp.dir.symLink(io, "end.txt", "second.txt", .{});
-    try testing.expect(!dir.call("write", .{ .path = try dir.path("first.txt"), .content = "y" }).is_error);
+    try testing.expect(
+        !dir.call("write", .{ .path = try dir.path("first.txt"), .content = "y" }).is_error,
+    );
     try testing.expectEqualStrings("y", try dir.read("end.txt"));
-    try testing.expectEqual(.sym_link, (try dir.tmp.dir.statFile(io, "second.txt", .{ .follow_symlinks = false })).kind);
+    try testing.expectEqual(
+        .sym_link,
+        (try dir.tmp.dir.statFile(io, "second.txt", .{ .follow_symlinks = false })).kind,
+    );
 }
 
 test "write creates no directory that a later .. in the path cancels" {
@@ -795,7 +960,9 @@ test "write creates no directory that a later .. in the path cancels" {
     defer dir.deinit();
     try dir.tmp.dir.createDir(testing.io, "a", .default_dir);
 
-    try testing.expect(dir.call("write", .{ .path = try dir.path("a/missing/../f.txt"), .content = "x" }).is_error);
+    try testing.expect(
+        dir.call("write", .{ .path = try dir.path("a/missing/../f.txt"), .content = "x" }).is_error,
+    );
     try testing.expectError(error.FileNotFound, dir.tmp.dir.statFile(testing.io, "a/missing", .{}));
     try testing.expectError(error.FileNotFound, dir.tmp.dir.statFile(testing.io, "a/f.txt", .{}));
 }
@@ -815,10 +982,13 @@ test "write makes no parent directory that the sandbox closes, also when it open
 
     const missing = try dir.path("open/closed");
     try testing.expectEqualStrings(
-        try std.fmt.allocPrint(dir.arena(), "{s}: the sandbox does not allow a write here", .{missing}),
+        try dir.arena().print("{s}: the sandbox does not allow a write here", .{missing}),
         dir.call("write", .{ .path = try dir.path("open/closed/f.txt"), .content = "x" }).text,
     );
-    try testing.expectError(error.FileNotFound, dir.tmp.dir.statFile(io_for_tests, "open/closed", .{}));
+    try testing.expectError(
+        error.FileNotFound,
+        dir.tmp.dir.statFile(io_for_tests, "open/closed", .{}),
+    );
 }
 
 test "write and edit refuse a path or a link target that ends with a separator" {
@@ -832,7 +1002,9 @@ test "write and edit refuse a path or a link target that ends with a separator" 
     const link = try dir.path("slash.txt");
     try testing.expect(dir.call("write", .{ .path = link, .content = "new" }).is_error);
     try testing.expect(dir.call("edit", .{ .path = link, .edits = edits }).is_error);
-    try testing.expect(dir.call("edit", .{ .path = try dir.path("f.txt/"), .edits = edits }).is_error);
+    try testing.expect(
+        dir.call("edit", .{ .path = try dir.path("f.txt/"), .edits = edits }).is_error,
+    );
     try testing.expectEqualStrings("old", try dir.read("f.txt"));
 }
 
@@ -840,7 +1012,11 @@ test "write and edit reject non-regular, read-only or hard-linked files unchange
     var dir = try TestDir.init();
     defer dir.deinit();
     const io = testing.io;
-    try testing.expect(!dir.call("bash", .{ .command = "mkfifo pipe", .timeout = @as(u32, 10), .cwd = dir.root }).is_error);
+    try testing.expect(!dir.call("bash", .{
+        .command = "mkfifo pipe",
+        .timeout = @as(u32, 10),
+        .cwd = dir.root,
+    }).is_error);
     try dir.tmp.dir.symLink(io, "pipe", "pipe-link", .{});
     try dir.tmp.dir.createDir(io, "sub", .default_dir);
     _ = try dir.write("locked.txt", "old");
@@ -858,16 +1034,31 @@ test "write and edit reject non-regular, read-only or hard-linked files unchange
     };
     for (cases) |case| {
         const path = try dir.path(case[0]);
-        const expected = try std.fmt.allocPrint(dir.arena(), "{s}: {s}", .{ path, case[1] });
-        try testing.expectEqualStrings(expected, dir.call("write", .{ .path = path, .content = "new" }).text);
-        try testing.expectEqualStrings(expected, dir.call("edit", .{ .path = path, .edits = edits }).text);
+        const expected = try dir.arena().print("{s}: {s}", .{ path, case[1] });
+        try testing.expectEqualStrings(
+            expected,
+            dir.call("write", .{ .path = path, .content = "new" }).text,
+        );
+        try testing.expectEqualStrings(
+            expected,
+            dir.call("edit", .{ .path = path, .edits = edits }).text,
+        );
     }
 
-    try testing.expectEqual(.named_pipe, (try dir.tmp.dir.statFile(io, "pipe", .{ .follow_symlinks = false })).kind);
-    try testing.expectEqual(.sym_link, (try dir.tmp.dir.statFile(io, "pipe-link", .{ .follow_symlinks = false })).kind);
+    try testing.expectEqual(
+        .named_pipe,
+        (try dir.tmp.dir.statFile(io, "pipe", .{ .follow_symlinks = false })).kind,
+    );
+    try testing.expectEqual(
+        .sym_link,
+        (try dir.tmp.dir.statFile(io, "pipe-link", .{ .follow_symlinks = false })).kind,
+    );
     try testing.expectEqual(.directory, (try dir.tmp.dir.statFile(io, "sub", .{})).kind);
     try testing.expectEqualStrings("old", try dir.read("locked.txt"));
-    try testing.expectEqual(0o444, (try dir.tmp.dir.statFile(io, "locked.txt", .{})).permissions.toMode() & 0o777);
+    try testing.expectEqual(
+        0o444,
+        (try dir.tmp.dir.statFile(io, "locked.txt", .{})).permissions.toMode() & 0o777,
+    );
     try testing.expectEqualStrings("old", try dir.read("linked.txt"));
     try testing.expectEqualStrings("old", try dir.read("other.txt"));
     try testing.expectEqual(2, (try dir.tmp.dir.statFile(io, "linked.txt", .{})).nlink);
@@ -889,7 +1080,12 @@ test "a read of a SKILL.md shows as skill and the name of its directory" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const skill = (try Registry.builtin.renderCall(arena, .{ .cwd = "/work" }, "read", "{\"path\":\"/home/u/.agents/skills/pdf/SKILL.md\"}")).?;
+    const skill = (try Registry.builtin.renderCall(
+        arena,
+        .{ .cwd = "/work" },
+        "read",
+        "{\"path\":\"/home/u/.agents/skills/pdf/SKILL.md\"}",
+    )).?;
     try testing.expectEqualStrings("skill", skill.name.?);
     try testing.expectEqualStrings("pdf", try content.plain(arena, skill.summary));
 
@@ -903,7 +1099,10 @@ test "bash call renders command collapsed and bold after $ when open" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    for ([_][]const u8{ "{\"command\":\"ls\",\"cwd\":\"sub\"}", "{\"command\":\"ls\",\"cwd\":\"sub\",\"description\":\"List files\"}" }) |args| {
+    for ([_][]const u8{
+        "{\"command\":\"ls\",\"cwd\":\"sub\"}",
+        "{\"command\":\"ls\",\"cwd\":\"sub\",\"description\":\"List files\"}",
+    }) |args| {
         const call = (try Registry.builtin.renderCall(arena, .{ .cwd = "/work" }, "bash", args)).?;
         try testing.expectEqualStrings("ls  in sub", try content.plain(arena, call.summary));
         try testing.expectEqualStrings("$ ls  in sub", try content.plain(arena, call.expanded));
@@ -956,5 +1155,5 @@ test "each tool's call line sums up its arguments" {
 }
 
 test {
-    @import("std").testing.refAllDecls(@This());
+    testing.refAllDecls(@This());
 }

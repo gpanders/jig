@@ -3,6 +3,10 @@
 
 const std = @import("std");
 
+const models = @import("models.zig");
+const tools = @import("tools.zig");
+const provider = @import("provider.zig");
+
 /// Picked by the UI. The response to a request carries the same id.
 pub const RequestId = u32;
 
@@ -25,8 +29,8 @@ pub const core = struct {
 
     pub const Block = @import("ui/content.zig").Block;
     pub const Content = @import("ui/content.zig").Content;
-    pub const Usage = @import("provider.zig").Usage;
-    pub const Used = @import("models.zig").Used;
+    pub const Usage = provider.Usage;
+    pub const Used = models.Used;
 
     /// Usage for one provider request and cumulative session totals. UIs price
     /// them using each model's `cost`.
@@ -117,8 +121,8 @@ pub const core = struct {
         }
     };
 
-    pub const Level = @import("models.zig").Level;
-    pub const Action = @import("tools.zig").Action;
+    pub const Level = models.Level;
+    pub const Action = tools.Action;
     pub const Overlay = @import("ui/overlay.zig").Overlay;
     /// An action of the core that can run now.
     pub const Available = @import("ui/actions.zig").Available;
@@ -189,7 +193,7 @@ pub const core = struct {
             /// without reasoning.
             levels: []const Level = &.{},
             /// Its prices. Null when they are unknown.
-            cost: ?@import("models.zig").Cost = null,
+            cost: ?models.Cost = null,
         };
 
         pub fn deinit(self: Session, gpa: std.mem.Allocator) void {
@@ -447,7 +451,7 @@ pub const core = struct {
                 .usage => |report| {
                     gpa.free(report.model);
                     var session = report.session;
-                    @import("models.zig").freeUsed(gpa, &session);
+                    models.freeUsed(gpa, &session);
                 },
                 .replay_start, .replay_end, .prompt_start, .agent_start, .agent_end => {},
             }
@@ -572,16 +576,18 @@ pub fn Sink(comptime T: type, comptime mode: SinkMode) type {
         ctx: *anyopaque,
         sendFn: *const fn (ctx: *anyopaque, message: T) bool,
 
-        pub fn send(self: @This(), message: T) bool {
+        const Self = @This();
+
+        pub fn send(self: Self, message: T) bool {
             return self.sendFn(self.ctx, message);
         }
 
-        pub fn eql(self: @This(), other: @This()) bool {
+        pub fn eql(self: Self, other: Self) bool {
             return self.ctx == other.ctx and self.sendFn == other.sendFn;
         }
 
         /// This sink, where a sink that may wait is taken.
-        pub fn mayBlock(self: @This()) Sink(T, .blocking) {
+        pub fn mayBlock(self: Self) Sink(T, .blocking) {
             if (mode != .nonblocking) @compileError("this sink may wait already");
             return .{ .ctx = self.ctx, .sendFn = self.sendFn };
         }

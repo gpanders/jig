@@ -410,6 +410,7 @@ const Drawn = struct {
 
     fn deinit(self: *Drawn) void {
         self.fixture.deinit();
+        self.* = undefined;
     }
 };
 

@@ -64,7 +64,12 @@ pub const Node = struct {
     }
 
     fn dupe(self: Node, gpa: Allocator) Allocator.Error!Node {
-        var copy: Node = .{ .kind = self.kind, .children = self.children, .filter = self.filter, .selected = self.selected };
+        var copy: Node = .{
+            .kind = self.kind,
+            .children = self.children,
+            .filter = self.filter,
+            .selected = self.selected,
+        };
         errdefer copy.deinit(gpa);
         copy.text = try self.text.dupe(gpa);
         copy.title = try gpa.dupe(u8, self.title);
@@ -182,7 +187,12 @@ pub fn subtree(nodes: []const Node, start: usize) ?usize {
 
 /// The widgets of a dialog that picks one of `items`: a box titled `title`
 /// around a list that typing filters. In `arena`.
-pub fn selectNodes(arena: Allocator, title: []const u8, items: []const Item, selected: u32) Allocator.Error![]const Node {
+pub fn selectNodes(
+    arena: Allocator,
+    title: []const u8,
+    items: []const Item,
+    selected: u32,
+) Allocator.Error![]const Node {
     return arena.dupe(Node, &.{
         .{ .kind = .box, .children = 1, .title = title },
         .{ .kind = .list, .items = items, .filter = true, .selected = selected },
@@ -214,7 +224,12 @@ const testing = std.testing;
 test "a tree in preorder is valid only when every node has the children it says" {
     const list: Node = .{ .kind = .list };
     try testing.expect(valid(&.{list}));
-    try testing.expect(valid(&.{ .{ .kind = .box, .children = 1 }, .{ .kind = .column, .children = 2 }, .{ .kind = .text }, list }));
+    try testing.expect(valid(&.{
+        .{ .kind = .box, .children = 1 },
+        .{ .kind = .column, .children = 2 },
+        .{ .kind = .text },
+        list,
+    }));
     try testing.expect(!valid(&.{}));
     try testing.expect(!valid(&.{ .{ .kind = .column, .children = 2 }, list }));
     try testing.expect(!valid(&.{ list, list }));

@@ -1,4 +1,6 @@
 const std = @import("std");
+const builtin = @import("builtin");
+
 const tools = @import("../tools.zig");
 const Registry = @import("../registry.zig").Registry;
 const schema = @import("schema.zig");
@@ -43,11 +45,11 @@ pub fn resultData(_: std.mem.Allocator, output: Output) std.mem.Allocator.Error!
 
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
     const path = args.path.value;
-    if (path.len > 0 and std.fs.path.isSep(path[path.len - 1])) {
+    if (path.len > 0 and std.Io.Dir.path.isSep(path[path.len - 1])) {
         return tools.pathError(ctx, arena, path, error.IsDir);
     }
     try tools.permit(ctx, arena, .write, path);
-    makeParents(ctx, arena, std.fs.path.dirname(path) orelse ".") catch |err| switch (err) {
+    makeParents(ctx, arena, std.Io.Dir.path.dirname(path) orelse ".") catch |err| switch (err) {
         error.SandboxDenied => return err,
         else => return tools.pathError(ctx, arena, path, err),
     };
@@ -58,7 +60,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     target.replace(ctx.io, args.content.value) catch |err| return tools.pathError(ctx, arena, path, err);
     if (ctx.known) |known| known.recordNow(ctx.io, path) catch {};
 
-    const text = try std.fmt.allocPrint(arena, "wrote {d} bytes to {s}", .{ args.content.value.len, path });
+    const text = try arena.print("wrote {d} bytes to {s}", .{ args.content.value.len, path });
     return .{ .text = text, .path = path, .bytes = args.content.value.len };
 }
 /// Makes the missing directories of `path` one at a time. Like a path lookup,
@@ -67,11 +69,11 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
 /// directory must be open to writes in the sandbox.
 fn makeParents(ctx: tools.Context, arena: std.mem.Allocator, path: []const u8) !void {
     const io = ctx.io;
-    const root_len = if (std.fs.path.isAbsolute(path)) std.fs.path.diskDesignator(path).len + 1 else 0;
+    const root_len = if (std.Io.Dir.path.isAbsolute(path)) std.Io.Dir.path.diskDesignator(path).len + 1 else 0;
     var dir = if (root_len > 0) try std.Io.Dir.openDirAbsolute(io, path[0..root_len], .{}) else std.Io.Dir.cwd();
     var owned = root_len > 0;
     defer if (owned) dir.close(io);
-    var parts = std.mem.tokenizeAny(u8, path[root_len..], if (@import("builtin").os.tag == .windows) "/\\" else "/");
+    var parts = std.mem.tokenizeAny(u8, path[root_len..], if (builtin.os.tag == .windows) "/\\" else "/");
     while (parts.next()) |part| {
         if (std.mem.eql(u8, part, ".")) continue;
         const next = dir.openDir(io, part, .{}) catch |err| switch (err) {
@@ -82,7 +84,7 @@ fn makeParents(ctx: tools.Context, arena: std.mem.Allocator, path: []const u8) !
                 }
                 var buffer: [std.fs.max_path_bytes]u8 = undefined;
                 const parent = buffer[0..try dir.realPath(io, &buffer)];
-                try tools.permit(ctx, arena, .write, try std.fs.path.join(arena, &.{ parent, part }));
+                try tools.permit(ctx, arena, .write, try std.Io.Dir.path.join(arena, &.{ parent, part }));
                 dir.createDir(io, part, .default_dir) catch |e| switch (e) {
                     error.PathAlreadyExists => {},
                     else => return e,
@@ -106,9 +108,9 @@ test "write creates parents, follows parent symlinks, overwrites and rejects dir
 
     const created = dir.call("write", .{ .path = path, .content = "hi" });
     try testing.expect(!created.is_error);
-    try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "wrote 2 bytes to {s}", .{path}), created.text);
+    try testing.expectEqualStrings(try dir.arena().print("wrote 2 bytes to {s}", .{path}), created.text);
     try testing.expectEqualStrings("2 bytes", try tools.content.plain(dir.arena(), created.summary));
-    try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "{{\"path\":\"{s}\",\"bytes\":2}}", .{path}), created.details_json);
+    try testing.expectEqualStrings(try dir.arena().print("{{\"path\":\"{s}\",\"bytes\":2}}", .{path}), created.details_json);
     try testing.expectEqualStrings("hi", try dir.read("a/b/c.txt"));
 
     const overwritten = dir.call("write", .{ .path = path, .content = "yo" });
@@ -128,7 +130,7 @@ test "write displays written content when open or error on failure" {
     defer dir.deinit();
     const arena = dir.arena();
     const path = try dir.path("a.txt");
-    const args = try std.fmt.allocPrint(arena, "{f}", .{std.json.fmt(.{ .path = path, .content = "hi\nthere\n" }, .{})});
+    const args = try arena.print("{f}", .{std.json.fmt(.{ .path = path, .content = "hi\nthere\n" }, .{})});
     const call = (try Registry.builtin.renderCall(arena, .{ .cwd = dir.root }, "write", args)).?;
     try testing.expectEqualStrings("a.txt", try tools.content.plain(arena, call.summary));
     try testing.expectEqualStrings("1  hi\n2  there\n", try tools.content.plain(arena, call.expanded));
@@ -141,7 +143,7 @@ test "write displays written content when open or error on failure" {
 
     var long: std.ArrayList(u8) = .empty;
     for (0..tools.max_output_lines + 5) |_| try long.appendSlice(arena, "x\n");
-    const long_args = try std.fmt.allocPrint(arena, "{f}", .{std.json.fmt(.{ .path = path, .content = long.items }, .{})});
+    const long_args = try arena.print("{f}", .{std.json.fmt(.{ .path = path, .content = long.items }, .{})});
     const capped = (try Registry.builtin.renderCall(arena, .{}, "write", long_args)).?.expanded;
     try testing.expectEqualStrings("5 more lines\n", capped[capped.len - 1].text);
     try testing.expectEqual(tools.content.Role.muted, capped[capped.len - 1].style.role);
@@ -164,7 +166,7 @@ pub fn renderCall(arena: std.mem.Allocator, ctx: tools.RenderContext, args: Args
     var end: usize = 0;
     var lines: usize = 0;
     while (end < text.len and lines < tools.max_output_lines) : (lines += 1) {
-        const next = if (std.mem.indexOfScalarPos(u8, text, end, '\n')) |newline| newline + 1 else text.len;
+        const next = if (std.mem.findScalarPos(u8, text, end, '\n')) |newline| newline + 1 else text.len;
         if (next > tools.max_output_bytes) {
             if (end == 0) end = tools.content.cut(text, tools.max_output_bytes);
             break;
@@ -177,7 +179,7 @@ pub fn renderCall(arena: std.mem.Allocator, ctx: tools.RenderContext, args: Args
     if (rest.len > 0) {
         const more = std.mem.countScalar(u8, rest, '\n') + @intFromBool(rest[rest.len - 1] != '\n');
         try spans.append(arena, .{
-            .text = try std.fmt.allocPrint(arena, "{d} more line{s}\n", .{ more, if (more == 1) "" else "s" }),
+            .text = try arena.print("{d} more line{s}\n", .{ more, if (more == 1) "" else "s" }),
             .style = .{ .role = .muted },
         });
     }
@@ -187,6 +189,6 @@ pub fn renderCall(arena: std.mem.Allocator, ctx: tools.RenderContext, args: Args
 /// How many bytes were written. The open call shows the content.
 pub fn renderResult(arena: std.mem.Allocator, _: []const u8, data: Data) std.mem.Allocator.Error!tools.RenderedResult {
     return .{
-        .summary = try tools.content.role(arena, try std.fmt.allocPrint(arena, "{d} byte{s}", .{ data.bytes, if (data.bytes == 1) "" else "s" }), .muted),
+        .summary = try tools.content.role(arena, try arena.print("{d} byte{s}", .{ data.bytes, if (data.bytes == 1) "" else "s" }), .muted),
     };
 }

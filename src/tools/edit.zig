@@ -88,9 +88,9 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     const starts = try arena.alloc(usize, edits.len);
     for (edits, starts, 1..) |edit, *start, number| {
         const old = edit.old.value;
-        start.* = std.mem.indexOf(u8, data, old) orelse
+        start.* = std.mem.find(u8, data, old) orelse
             return fail(ctx, arena, "edit {d}: old was not found in the file", .{number});
-        if (std.mem.indexOfPos(u8, data, start.* + 1, old) != null) {
+        if (std.mem.findPos(u8, data, start.* + 1, old) != null) {
             return fail(ctx, arena, "edit {d}: old occurs more than once in the file; include more of the surrounding text", .{number});
         }
     }
@@ -129,7 +129,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     target.replace(ctx.io, content.items) catch |err| return tools.pathError(ctx, arena, path, err);
     if (ctx.known) |known| known.recordNow(ctx.io, path) catch {};
     return .{
-        .text = try std.fmt.allocPrint(arena, "edited {s}: {d} edit(s)", .{ path, edits.len }),
+        .text = try arena.print("edited {s}: {d} edit(s)", .{ path, edits.len }),
         .path = path,
         .hunks = hunks,
     };
@@ -230,13 +230,13 @@ fn appendContext(arena: std.mem.Allocator, lines: *std.ArrayList([]const u8), te
 
 /// The start of the line that holds `at`.
 fn lineStart(data: []const u8, at: usize) usize {
-    return if (std.mem.lastIndexOfScalar(u8, data[0..at], '\n')) |newline| newline + 1 else 0;
+    return if (std.mem.findScalarLast(u8, data[0..at], '\n')) |newline| newline + 1 else 0;
 }
 
 /// The end of the line that holds the byte before `at`, after its newline.
 fn lineEnd(data: []const u8, at: usize) usize {
     if (at > 0 and data[at - 1] == '\n') return at;
-    return if (std.mem.indexOfScalarPos(u8, data, at, '\n')) |newline| newline + 1 else data.len;
+    return if (std.mem.findScalarPos(u8, data, at, '\n')) |newline| newline + 1 else data.len;
 }
 
 /// The start of the context before the line at `start`.
@@ -259,9 +259,14 @@ fn contextEnd(data: []const u8, end: usize) usize {
     return at;
 }
 
-fn fail(ctx: tools.Context, arena: std.mem.Allocator, comptime fmt: []const u8, args: anytype) error{InvalidEdit} {
+fn fail(
+    ctx: tools.Context,
+    arena: std.mem.Allocator,
+    comptime fmt: []const u8,
+    args: anytype,
+) error{InvalidEdit} {
     if (ctx.detail) |slot| {
-        slot.* = std.fmt.allocPrint(arena, fmt, args) catch null;
+        slot.* = arena.print(fmt, args) catch null;
     }
     return error.InvalidEdit;
 }
@@ -276,7 +281,7 @@ test "edit replaces text that occurs once" {
     const edits = &.{.{ .old = "world", .new = "there" }};
     const result = dir.call("edit", .{ .path = path, .edits = edits });
     try testing.expect(!result.is_error);
-    try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "edited {s}: 1 edit(s)", .{path}), result.text);
+    try testing.expectEqualStrings(try dir.arena().print("edited {s}: 1 edit(s)", .{path}), result.text);
     try testing.expectEqualStrings("hello there", try dir.read("f.txt"));
 }
 
@@ -306,7 +311,7 @@ test "the edit result counts the changed lines and shows them in a hunk with thr
     try testing.expectEqualStrings("+1/-1", try tools.content.plain(arena, result.summary));
     try testing.expectEqual(.added, result.summary[0].style.role);
     try testing.expectEqual(.removed, result.summary[result.summary.len - 1].style.role);
-    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\",\"added\":1,\"removed\":1,\"hunks\":[{{\"old_start\":7,\"new_start\":7,\"old_lines\":7,\"new_lines\":7,\"lines\":[\" l7\",\" l8\",\" l9\",\"-l10\",\"+L10\",\" l11\",\" l12\",\" l13\"]}}]}}", .{path}), result.details_json);
+    try testing.expectEqualStrings(try arena.print("{{\"path\":\"{s}\",\"added\":1,\"removed\":1,\"hunks\":[{{\"old_start\":7,\"new_start\":7,\"old_lines\":7,\"new_lines\":7,\"lines\":[\" l7\",\" l8\",\" l9\",\"-l10\",\"+L10\",\" l11\",\" l12\",\" l13\"]}}]}}", .{path}), result.details_json);
     try testing.expectEqualStrings(
         "@@ -7,7 +7,7 @@\n 7   l7\n 8   l8\n 9   l9\n10 - l10\n10 + L10\n11   l11\n12   l12\n13   l13",
         try tools.content.plain(arena, result.expanded),
@@ -341,7 +346,7 @@ test "nearby edits share a hunk while distant edits get separate hunks" {
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings("+4/-3", try tools.content.plain(arena, result.summary));
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "@@ -2,11 +2,12 @@", "@@ -27,7 +28,7 @@" }), try headers(arena, result));
-    try testing.expect(std.mem.indexOf(u8, try tools.content.plain(arena, result.expanded), "\n\n@@ -27") != null);
+    try testing.expect(std.mem.find(u8, try tools.content.plain(arena, result.expanded), "\n\n@@ -27") != null);
 }
 
 test "an edit at an end of the file has less context" {
@@ -424,8 +429,8 @@ test "deleting a line's trailing newline merges with the next line in the hunk a
     try testing.expectEqualStrings("ab\nc\nd\ne\nf\ng\nh\ni\nJ\n", try dir.read("m.txt"));
     try testing.expectEqualStrings("+2/-3", try tools.content.plain(arena, merged.summary));
     const shown = try tools.content.plain(arena, merged.expanded);
-    try testing.expect(std.mem.indexOf(u8, shown, "@@ -1,5 +1,4 @@\n 1 - a\n 2 - b\n 1 + ab\n") != null);
-    try testing.expect(std.mem.indexOf(u8, shown, "@@ -7,4 +6,4 @@\n") != null);
+    try testing.expect(std.mem.find(u8, shown, "@@ -1,5 +1,4 @@\n 1 - a\n 2 - b\n 1 + ab\n") != null);
+    try testing.expect(std.mem.find(u8, shown, "@@ -7,4 +6,4 @@\n") != null);
 
     const partial = try dir.write("p.txt", "foo\nbar\n");
     const joined = dir.call("edit", .{ .path = partial, .edits = &.{.{ .old = "o\n", .new = "" }} });
@@ -490,10 +495,10 @@ test "edit and write name the path they cannot open" {
 
     const edits = &.{.{ .old = "x", .new = "y" }};
     const edited = dir.call("edit", .{ .path = missing, .edits = edits });
-    try testing.expectEqualStrings(try std.fmt.allocPrint(dir.arena(), "{s}: FileNotFound", .{missing}), edited.text);
+    try testing.expectEqualStrings(try dir.arena().print("{s}: FileNotFound", .{missing}), edited.text);
     const written = dir.call("write", .{ .path = under_file, .content = "x" });
     try testing.expect(written.is_error);
-    try testing.expectStringStartsWith(written.text, try std.fmt.allocPrint(dir.arena(), "{s}: ", .{under_file}));
+    try testing.expectStringStartsWith(written.text, try dir.arena().print("{s}: ", .{under_file}));
 }
 
 /// The edited path and how many edits it makes.
@@ -516,7 +521,7 @@ pub fn renderResult(arena: std.mem.Allocator, _: []const u8, data: Data) std.mem
     var spans: std.ArrayList(tools.content.Span) = .empty;
     for (data.hunks, 0..) |hunk, index| {
         if (index > 0) try spans.append(arena, .{ .text = "\n\n" });
-        const header = try std.fmt.allocPrint(arena, "@@ -{d},{d} +{d},{d} @@", .{ hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines });
+        const header = try arena.print("@@ -{d},{d} +{d},{d} @@", .{ hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines });
         try spans.append(arena, .{ .text = header, .style = .{ .role = .muted } });
         const partners = try partnersOf(arena, hunk.lines);
         var old_number = hunk.old_start;
@@ -532,8 +537,8 @@ pub fn renderResult(arena: std.mem.Allocator, _: []const u8, data: Data) std.mem
             new_number += @intFromBool(line[0] != '-');
             try spans.appendSlice(arena, &.{
                 .{ .text = "\n" },
-                .{ .text = try std.fmt.allocPrint(arena, "{d: >[1]} ", .{ number, width }), .style = .{ .role = .muted, .gutter = true } },
-                .{ .text = try std.fmt.allocPrint(arena, "{c} ", .{line[0]}), .style = .{ .role = role, .gutter = true } },
+                .{ .text = try arena.print("{d: >[1]} ", .{ number, width }), .style = .{ .role = .muted, .gutter = true } },
+                .{ .text = try arena.print("{c} ", .{line[0]}), .style = .{ .role = role, .gutter = true } },
             });
             const text = std.mem.trimEnd(u8, line[1..], "\r");
             const other = if (partner) |at| std.mem.trimEnd(u8, hunk.lines[at][1..], "\r") else "";
@@ -552,9 +557,9 @@ pub fn renderResult(arena: std.mem.Allocator, _: []const u8, data: Data) std.mem
     }
     return .{
         .summary = try tools.content.spans(arena, &.{
-            .{ .text = try std.fmt.allocPrint(arena, "+{d}", .{data.added}), .style = .{ .role = .added } },
+            .{ .text = try arena.print("+{d}", .{data.added}), .style = .{ .role = .added } },
             .{ .text = "/", .style = .{ .role = .muted } },
-            .{ .text = try std.fmt.allocPrint(arena, "-{d}", .{data.removed}), .style = .{ .role = .removed } },
+            .{ .text = try arena.print("-{d}", .{data.removed}), .style = .{ .role = .removed } },
         }),
         .expanded = spans.items,
     };

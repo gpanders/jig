@@ -167,7 +167,7 @@ const Connection = struct {
         const url = config.expand(arena, server.url, env, &missing) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.NotSet => {
-                self.problem = try std.fmt.allocPrint(arena, "its url needs ${{{s}}}, which is not set", .{missing});
+                self.problem = try arena.print("its url needs ${{{s}}}, which is not set", .{missing});
                 return;
             },
         };
@@ -180,7 +180,7 @@ const Connection = struct {
             const value = config.expand(arena, given.value, env, &missing) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.NotSet => {
-                    self.problem = try std.fmt.allocPrint(arena, "its header {s} needs ${{{s}}}, which is not set", .{ given.name, missing });
+                    self.problem = try arena.print("its header {s} needs ${{{s}}}, which is not set", .{ given.name, missing });
                     return;
                 },
             };
@@ -192,6 +192,7 @@ const Connection = struct {
     fn deinit(self: *Connection) void {
         self.client.deinit();
         self.arena_state.deinit();
+        self.* = undefined;
     }
 
     fn fail(self: *Connection, why: []const u8) void {
@@ -202,7 +203,7 @@ const Connection = struct {
         }
         const notify = self.owner.notify orelse return;
         var buffer: [512]u8 = undefined;
-        notify.send(notify.ctx, .err, std.fmt.bufPrint(&buffer, "the MCP server {s} cannot be used: {s}", .{ self.name, why }) catch "an MCP server cannot be used");
+        notify.send(notify.ctx, .err, std.mem.print(&buffer, "the MCP server {s} cannot be used: {s}", .{ self.name, why }) catch "an MCP server cannot be used");
     }
 
     fn connect(self: *Connection) void {
@@ -376,12 +377,17 @@ const Connection = struct {
         const reader = response.reader(&transfer);
         if (status.class() != .success) {
             const text = reader.allocRemaining(arena, .limited(16 * 1024)) catch "";
-            diagnostics.print("HTTP {d}: {s}", .{ @backingInt(status), std.mem.trim(u8, text, &std.ascii.whitespace) });
+            diagnostics.print("HTTP {d}: {s}", .{
+                @backingInt(status),
+                std.mem.trim(u8, text, &std.ascii.whitespace),
+            });
             return error.Http;
         }
         const wanted = id orelse return null;
         if (!streams) {
-            const text = reader.allocRemaining(arena, .limited(64 * 1024 * 1024)) catch |err| return httpFail(req.connection, diagnostics, err);
+            const text = reader.allocRemaining(arena, .limited(64 * 1024 * 1024)) catch |err| {
+                return httpFail(req.connection, diagnostics, err);
+            };
             return try responseTo(arena, text, wanted);
         }
         var events: sse.Events = .{};
@@ -435,7 +441,7 @@ const Remote = struct {
 /// Formats an MCP tool name as `server__tool`, replacing disallowed characters
 /// with `_` and truncating to 64 characters.
 pub fn toolName(arena: Allocator, server: []const u8, tool: []const u8) Allocator.Error![]const u8 {
-    const name = try std.fmt.allocPrint(arena, "{s}__{s}", .{ server, tool });
+    const name = try arena.print("{s}__{s}", .{ server, tool });
     for (name) |*byte| {
         if (!std.ascii.isAlphanumeric(byte.*) and byte.* != '_' and byte.* != '-') byte.* = '_';
     }
@@ -462,7 +468,7 @@ fn call(tool: *const Tool, ctx: tools.Context, arena: Allocator, args_json: []co
 
 /// The text of a `tools/call` result for a model.
 fn resultText(arena: Allocator, result: std.json.Value) Allocator.Error![]const u8 {
-    var out: std.Io.Writer.Allocating = .init(arena);
+    var out: Io.Writer.Allocating = .init(arena);
     if (result.object.get("content")) |items| if (items == .array) for (items.array.items) |item| {
         if (item != .object) continue;
         const kind = if (item.object.get("type")) |found| if (found == .string) found.string else "" else "";
@@ -519,7 +525,7 @@ const testing = std.testing;
 /// Local HTTP MCP server handling `initialize`, SSE `tools/list` and
 /// `tools/call` while recording received requests.
 const FakeServer = struct {
-    server: std.Io.net.Server,
+    server: Io.net.Server,
     task: Io.Future(void),
     stopped: std.atomic.Value(bool) = .init(false),
     lock: Io.Mutex = .init,
@@ -528,7 +534,7 @@ const FakeServer = struct {
     url_buffer: [64]u8 = undefined,
 
     fn start(self: *FakeServer) !void {
-        const address: std.Io.net.IpAddress = try .parse("127.0.0.1", 0);
+        const address: Io.net.IpAddress = try .parse("127.0.0.1", 0);
         self.* = .{
             .server = address.listen(testing.io, .{}) catch |err| switch (err) {
                 error.Unexpected => return error.SkipZigTest,
@@ -544,10 +550,15 @@ const FakeServer = struct {
         self.task.cancel(testing.io);
         self.server.deinit(testing.io);
         self.seen.deinit(testing.allocator);
+        self.* = undefined;
     }
 
     fn url(self: *FakeServer) []const u8 {
-        return std.fmt.bufPrint(&self.url_buffer, "http://127.0.0.1:{d}/mcp", .{self.server.socket.address.getPort()}) catch unreachable;
+        return std.mem.print(
+            &self.url_buffer,
+            "http://127.0.0.1:{d}/mcp",
+            .{self.server.socket.address.getPort()},
+        ) catch unreachable;
     }
 
     fn serve(self: *FakeServer) void {
@@ -558,7 +569,7 @@ const FakeServer = struct {
         }
     }
 
-    fn answer(self: *FakeServer, connection: std.Io.net.Stream) !void {
+    fn answer(self: *FakeServer, connection: Io.net.Stream) !void {
         var read_buffer: [8192]u8 = undefined;
         var write_buffer: [8192]u8 = undefined;
         var reader = connection.reader(testing.io, &read_buffer);
@@ -594,7 +605,7 @@ const FakeServer = struct {
             };
             if (std.mem.eql(u8, method, "initialize")) {
                 try request.respond(
-                    try std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"fake\",\"version\":\"1\"}}}}}}", .{id}),
+                    try arena.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"fake\",\"version\":\"1\"}}}}}}", .{id}),
                     .{ .extra_headers = &.{ .{ .name = "content-type", .value = "application/json" }, .{ .name = "mcp-session-id", .value = "s-1" } } },
                 );
             } else if (std.mem.eql(u8, method, "tools/list")) {
@@ -603,7 +614,7 @@ const FakeServer = struct {
                 else
                     "{\"tools\":[{\"name\":\"drop.all\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"hidden\",\"inputSchema\":{\"type\":\"object\"}}]}";
                 try request.respond(
-                    try std.fmt.allocPrint(arena, "event: message\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{}}}}\n\ndata: {{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{s}}}\n\n", .{ id, page }),
+                    try arena.print("event: message\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{}}}}\n\ndata: {{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{s}}}\n\n", .{ id, page }),
                     .{ .extra_headers = &.{.{ .name = "content-type", .value = "text/event-stream" }} },
                 );
             } else if (std.mem.eql(u8, method, "tools/call")) {
@@ -613,12 +624,12 @@ const FakeServer = struct {
                     try Io.sleep(testing.io, .fromSeconds(10), .awake);
                 }
                 try request.respond(
-                    try std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"found {s}\"}},{{\"type\":\"image\",\"data\":\"\",\"mimeType\":\"image/png\"}}],\"structuredContent\":{{\"q\":\"{s}\"}},\"isError\":{}}}}}", .{ id, q, q, std.mem.eql(u8, q, "bad") }),
+                    try arena.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"found {s}\"}},{{\"type\":\"image\",\"data\":\"\",\"mimeType\":\"image/png\"}}],\"structuredContent\":{{\"q\":\"{s}\"}},\"isError\":{}}}}}", .{ id, q, q, std.mem.eql(u8, q, "bad") }),
                     .{ .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} },
                 );
             } else {
                 try request.respond(
-                    try std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32601,\"message\":\"no such method\"}}}}", .{id}),
+                    try arena.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32601,\"message\":\"no such method\"}}}}", .{id}),
                     .{ .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} },
                 );
             }
@@ -653,6 +664,7 @@ const Heard = struct {
     fn deinit(self: *Heard) void {
         for (self.texts.items) |text| testing.allocator.free(text);
         self.texts.deinit(testing.allocator);
+        self.* = undefined;
     }
 };
 
@@ -757,8 +769,8 @@ test "unreachable MCP server or unset header env var reports notice with no tool
     try testing.expectEqual(2, heard.texts.items.len);
     const both = try std.mem.join(testing.allocator, "|", heard.texts.items);
     defer testing.allocator.free(both);
-    try testing.expect(std.mem.indexOf(u8, both, "the MCP server gone cannot be used: ") != null);
-    try testing.expect(std.mem.indexOf(u8, both, "the MCP server secret cannot be used: its header authorization needs ${NOPE_TOKEN}, which is not set") != null);
+    try testing.expect(std.mem.find(u8, both, "the MCP server gone cannot be used: ") != null);
+    try testing.expect(std.mem.find(u8, both, "the MCP server secret cannot be used: its header authorization needs ${NOPE_TOKEN}, which is not set") != null);
 }
 
 test "MCP toolName sanitizes unsupported characters and caps length at 64" {

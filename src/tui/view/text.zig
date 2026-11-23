@@ -27,7 +27,7 @@ pub fn segmentsOf(arena: std.mem.Allocator, block: Block, theme: *const Theme) s
     for (block.runs, segments) |run, *segment| {
         const whole = block.slice(run);
         // Only a row animates a spinner. Elsewhere it shows its first frame.
-        const shown = if (run.style.spinner != null) whole[0 .. std.mem.indexOfScalar(u8, whole, '\n') orelse whole.len] else whole;
+        const shown = if (run.style.spinner != null) whole[0 .. std.mem.findScalar(u8, whole, '\n') orelse whole.len] else whole;
         segment.* = .{ .text = shown, .style = styleOf(theme, run.style) };
     }
     return segments;
@@ -36,20 +36,26 @@ pub fn segmentsOf(arena: std.mem.Allocator, block: Block, theme: *const Theme) s
 /// Builds a wrapped text block, or null if empty. Newlines start new lines
 /// wrapped to the available width. Lines starting with gutter spans indent
 /// wrapped continuations past the gutter and exclude it from selection.
-pub fn layout(arena: std.mem.Allocator, block: Block, theme: *const Theme) std.mem.Allocator.Error!?vxfw.Widget {
+pub fn layout(
+    arena: std.mem.Allocator,
+    block: Block,
+    theme: *const Theme,
+) std.mem.Allocator.Error!?vxfw.Widget {
     if (block.runs.len == 0) {
         return null;
     }
     const segments = try segmentsOf(arena, block, theme);
     for (block.runs) |run| {
         if (run.style.gutter) break;
-    } else return try text(arena, segments, .{}, true);
+    } else {
+        return try text(arena, segments, .{}, true);
+    }
 
     var lines: Lines = .{ .arena = arena };
     for (block.runs, segments) |run, segment| {
         var rest = segment.text;
         while (true) {
-            const newline = std.mem.indexOfScalar(u8, rest, '\n');
+            const newline = std.mem.findScalar(u8, rest, '\n');
             const piece = rest[0 .. newline orelse rest.len];
             if (piece.len > 0) {
                 const line = if (run.style.gutter and lines.body.items.len == 0) &lines.prefix else &lines.body;
@@ -210,7 +216,7 @@ pub fn text(
         var rest = segment.text;
         while (rest.len > 0) {
             const window = rest[0..@min(rest.len, chunk_bytes - line_bytes + 1)];
-            const end = if (std.mem.indexOfScalar(u8, window, '\n')) |n| n + 1 else rest.len;
+            const end = if (std.mem.findScalar(u8, window, '\n')) |n| n + 1 else rest.len;
             if (line_bytes + end > chunk_bytes) {
                 // Only a line longer than a whole chunk is cut.
                 var cut = chunk_bytes - line_bytes;

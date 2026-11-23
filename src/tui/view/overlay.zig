@@ -36,6 +36,7 @@ const State = union(enum) {
             .list => |*list| list.filter.deinit(gpa),
             .field => |*field| field.deinit(),
         }
+        self.* = undefined;
     }
 };
 
@@ -57,6 +58,7 @@ const Open = struct {
         for (self.states) |*state| state.deinit(gpa);
         gpa.free(self.states);
         self.message.deinit(gpa);
+        self.* = undefined;
     }
 };
 
@@ -83,6 +85,7 @@ pub const Overlays = struct {
     pub fn deinit(self: *Overlays) void {
         for (self.open.items) |*open| open.deinit(self.gpa);
         self.open.deinit(self.gpa);
+        self.* = undefined;
     }
 
     pub fn isEmpty(self: *const Overlays) bool {
@@ -161,7 +164,7 @@ pub const Overlays = struct {
                 .field => field: {
                     var editor: editors.Editor = .init(self.gpa);
                     errdefer editor.deinit();
-                    const value = try std.fmt.allocPrint(self.gpa, "{f}", .{std.unicode.fmtUtf8(node.value)});
+                    const value = try self.gpa.print("{f}", .{std.unicode.fmtUtf8(node.value)});
                     defer self.gpa.free(value);
                     try editor.insert(value);
                     break :field .{ .field = editor };
@@ -252,9 +255,9 @@ pub const Overlays = struct {
         if (!std.meta.eql(self.focused(), to)) return;
         const open = self.top().?;
         const widget = to.widget orelse return;
-        const raw = text[0 .. std.mem.indexOfScalar(u8, text, '\n') orelse text.len];
+        const raw = text[0 .. std.mem.findScalar(u8, text, '\n') orelse text.len];
         if (raw.len == 0) return;
-        const line = try std.fmt.allocPrint(self.gpa, "{f}", .{std.unicode.fmtUtf8(raw)});
+        const line = try self.gpa.print("{f}", .{std.unicode.fmtUtf8(raw)});
         defer self.gpa.free(line);
         switch (open.states[widget]) {
             .none => {},
@@ -459,7 +462,7 @@ const Drawer = struct {
                 var children: std.ArrayList(vxfw.SubSurface) = .empty;
                 try children.append(arena, .{ .origin = .{ .row = 1, .col = 2 }, .surface = child.surface });
                 if (this.title.len > 0 and width > 6) {
-                    const title = try std.fmt.allocPrint(arena, " {s} ", .{this.title});
+                    const title = try arena.print(" {s} ", .{this.title});
                     const label = try self.line(try arena.dupe(vaxis.Segment, &.{.{ .text = title, .style = .{ .bold = true } }}), @min(width - 4, @as(u16, @intCast(@min(self.ctx.stringWidth(title), width - 4)))));
                     try children.append(arena, .{ .origin = .{ .row = 0, .col = 2 }, .surface = label });
                 }
@@ -514,7 +517,7 @@ const Drawer = struct {
             if (matches(this, state.filter.items, @intCast(item))) try shown.append(arena, @intCast(item));
         }
         const room: usize = @max(@min(@as(usize, list_rows), @as(usize, height -| row)), 1);
-        const at = std.mem.indexOfScalar(u32, shown.items, state.selected) orelse 0;
+        const at = std.mem.findScalar(u32, shown.items, state.selected) orelse 0;
         var top: usize = @min(state.top, shown.items.len);
         if (at < top) top = at;
         if (at >= top + room) top = at + 1 - room;
@@ -642,7 +645,12 @@ test "a field shows and submits text that is not UTF-8 as text" {
     try set.open.items[0].states[0].field.insert("\xe2");
     _ = try press(&set, .{ .codepoint = vaxis.Key.left });
     const owner: vxfw.Widget = .{ .userdata = &set, .drawFn = undefined };
-    const ctx: vxfw.DrawContext = .{ .arena = arena_state.allocator(), .min = .{}, .max = .{ .width = 20, .height = 5 }, .cell_size = .{} };
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena_state.allocator(),
+        .min = .{},
+        .max = .{ .width = 20, .height = 5 },
+        .cell_size = .{},
+    };
     _ = try set.draw(ctx, owner, &@import("theme.zig").default, .{ .width = 20, .height = 5 });
 }
 

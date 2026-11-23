@@ -14,9 +14,12 @@ const below_prefix = "share/jig/doc";
 /// linked from another directory finds the docs it was installed with.
 pub fn dir(io: Io, arena: Allocator, program: []const u8) Allocator.Error!?[]const u8 {
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const real = if (Io.Dir.cwd().realPathFile(io, program, &buffer)) |len| buffer[0..len] else |_| program;
-    const bin = std.fs.path.dirname(real) orelse return null;
-    const path = try std.fs.path.resolve(arena, &.{ bin, "..", below_prefix });
+    const real = if (Io.Dir.cwd().realPathFile(io, program, &buffer)) |len|
+        buffer[0..len]
+    else |_|
+        program;
+    const bin = Io.Dir.path.dirname(real) orelse return null;
+    const path = try Io.Dir.path.resolve(arena, &.{ bin, "..", below_prefix });
     var docs = Io.Dir.cwd().openDir(io, path, .{}) catch return null;
     defer docs.close(io);
     docs.access(io, "index.md", .{}) catch return null;
@@ -25,7 +28,7 @@ pub fn dir(io: Io, arena: Allocator, program: []const u8) Allocator.Error!?[]con
 
 /// The section of the system prompt that tells the model where the docs are.
 pub fn section(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(arena,
+    return arena.print(
         \\You run inside jig, a coding agent that the user can change with Lua. Its docs are in {s}: start with index.md. Read them when the user asks about jig, its settings or its extensions, or wants to change how jig works. `jig docs <text>` prints the lines of the docs that hold the text.
     , .{path});
 }
@@ -60,7 +63,7 @@ pub fn search(io: Io, arena: Allocator, root: []const u8, query: []const u8) ![]
         while (lines.next()) |line| {
             number += 1;
             if (std.ascii.findIgnoreCase(line, query) == null) continue;
-            try matches.append(arena, .{ .path = try std.fs.path.join(arena, &.{ root, page }), .line = number, .text = line });
+            try matches.append(arena, .{ .path = try Io.Dir.path.join(arena, &.{ root, page }), .line = number, .text = line });
         }
     }
     return matches.items;
@@ -96,7 +99,7 @@ const testing = std.testing;
 
 /// A prefix with a program in `bin` and the docs where `zig build` puts them.
 const Prefix = struct {
-    tmp: std.testing.TmpDir,
+    tmp: testing.TmpDir,
     root: []const u8,
 
     fn init(arena: Allocator) !Prefix {
@@ -121,16 +124,16 @@ test "docs resolve under executable prefix including symlinks or return null if 
     var prefix: Prefix = try .init(arena);
     defer prefix.tmp.cleanup();
 
-    const expected = try std.fs.path.join(arena, &.{ prefix.root, below_prefix });
-    try testing.expectEqualStrings(expected, (try dir(testing.io, arena, try std.fs.path.join(arena, &.{ prefix.root, "bin/jig" }))).?);
+    const expected = try Io.Dir.path.join(arena, &.{ prefix.root, below_prefix });
+    try testing.expectEqualStrings(expected, (try dir(testing.io, arena, try Io.Dir.path.join(arena, &.{ prefix.root, "bin/jig" }))).?);
 
     try prefix.tmp.dir.createDirPath(testing.io, "elsewhere/bin");
     try prefix.tmp.dir.symLink(testing.io, "../../bin/jig", "elsewhere/bin/jig", .{});
-    try testing.expectEqualStrings(expected, (try dir(testing.io, arena, try std.fs.path.join(arena, &.{ prefix.root, "elsewhere/bin/jig" }))).?);
+    try testing.expectEqualStrings(expected, (try dir(testing.io, arena, try Io.Dir.path.join(arena, &.{ prefix.root, "elsewhere/bin/jig" }))).?);
 
     try prefix.tmp.dir.createDirPath(testing.io, "bare/bin");
     try prefix.tmp.dir.writeFile(testing.io, .{ .sub_path = "bare/bin/jig", .data = "" });
-    try testing.expectEqual(null, try dir(testing.io, arena, try std.fs.path.join(arena, &.{ prefix.root, "bare/bin/jig" })));
+    try testing.expectEqual(null, try dir(testing.io, arena, try Io.Dir.path.join(arena, &.{ prefix.root, "bare/bin/jig" })));
 }
 
 test "jig docs prints the path, or the lines that hold the text in every page, whatever the case" {
@@ -139,25 +142,25 @@ test "jig docs prints the path, or the lines that hold the text in every page, w
     const arena = arena_state.allocator();
     var prefix: Prefix = try .init(arena);
     defer prefix.tmp.cleanup();
-    const root = try std.fs.path.join(arena, &.{ prefix.root, below_prefix });
+    const root = try Io.Dir.path.join(arena, &.{ prefix.root, below_prefix });
 
     var out: Io.Writer.Allocating = .init(arena);
     var err: Io.Writer.Allocating = .init(arena);
     try testing.expectEqual(@as(u8, 0), try command(testing.io, arena, root, &.{}, &out.writer, &err.writer));
-    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{s}\n", .{root}), out.written());
+    try testing.expectEqualStrings(try arena.print("{s}\n", .{root}), out.written());
 
     out.clearRetainingCapacity();
     try testing.expectEqual(@as(u8, 0), try command(testing.io, arena, root, &.{"JIG.SANDBOX"}, &out.writer, &err.writer));
-    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{s}/sandbox.md:3: jig.sandbox = {{}}\n", .{root}), out.written());
+    try testing.expectEqualStrings(try arena.print("{s}/sandbox.md:3: jig.sandbox = {{}}\n", .{root}), out.written());
 
     // The words are one text.
     out.clearRetainingCapacity();
     try testing.expectEqual(@as(u8, 0), try command(testing.io, arena, root, &.{ "the", "sandbox" }, &out.writer, &err.writer));
-    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{s}/index.md:3: See the Sandbox page.\n", .{root}), out.written());
+    try testing.expectEqualStrings(try arena.print("{s}/index.md:3: See the Sandbox page.\n", .{root}), out.written());
 
     out.clearRetainingCapacity();
     try testing.expectEqual(@as(u8, 0), try command(testing.io, arena, root, &.{"sandbox"}, &out.writer, &err.writer));
-    try testing.expectEqualStrings(try std.fmt.allocPrint(arena,
+    try testing.expectEqualStrings(try arena.print(
         \\{0s}/index.md:3: See the Sandbox page.
         \\{0s}/sandbox.md:1: # Sandbox
         \\{0s}/sandbox.md:3: jig.sandbox = {{}}
@@ -178,8 +181,8 @@ test "jig docs prints the path, or the lines that hold the text in every page, w
 test "the section of the prompt names the docs and how to search them" {
     const text = try section(testing.allocator, "/opt/jig/share/jig/doc");
     defer testing.allocator.free(text);
-    try testing.expect(std.mem.indexOf(u8, text, "/opt/jig/share/jig/doc: start with index.md") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "`jig docs <text>`") != null);
+    try testing.expect(std.mem.find(u8, text, "/opt/jig/share/jig/doc: start with index.md") != null);
+    try testing.expect(std.mem.find(u8, text, "`jig docs <text>`") != null);
 }
 
 /// The names of the Lua API that `types` declares: `jig.name = ` and
@@ -194,7 +197,7 @@ fn declared(arena: Allocator, types: []const u8) ![]const []const u8 {
             "---@class ".len
         else if (std.mem.startsWith(u8, line, "jig.")) 0 else continue;
         const rest = line[start..];
-        const end = std.mem.indexOfAny(u8, rest, " (:") orelse rest.len;
+        const end = std.mem.findAny(u8, rest, " (:") orelse rest.len;
         try names.append(arena, rest[0..end]);
     }
     return names.items;
@@ -222,7 +225,7 @@ test "every name of the Lua API in the docs is in its types" {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".md")) continue;
         const text = try docs.readFileAlloc(io, entry.path, arena, .limited(1 << 20));
         var index: usize = 0;
-        while (std.mem.indexOfPos(u8, text, index, "jig.")) |at| {
+        while (std.mem.findPos(u8, text, index, "jig.")) |at| {
             var end = at + "jig.".len;
             while (end < text.len and (std.ascii.isAlphanumeric(text[end]) or text[end] == '_' or text[end] == '.')) end += 1;
             index = end;

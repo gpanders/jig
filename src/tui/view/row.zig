@@ -117,7 +117,7 @@ fn pieceOf(ctx: vxfw.DrawContext, theme: *const Theme, block: Block, now_ms: i64
             continue;
         }
         const whole = block.slice(run);
-        const line = whole[0 .. std.mem.indexOfScalar(u8, whole, '\n') orelse whole.len];
+        const line = whole[0 .. std.mem.findScalar(u8, whole, '\n') orelse whole.len];
         if (line.len > 0) {
             text.appendAssumeCapacity(.{ .text = line, .style = style });
             width += ctx.stringWidth(line);
