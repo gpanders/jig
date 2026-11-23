@@ -108,12 +108,13 @@ pub const Vm = struct {
         }
         c.lua_xmove(thread.state, self.main, 1);
         c.lua_pushcclosure(self.main, threadTraceback, 0);
-        c.lua_rotate(self.main, -2, 1);
+        c.lua_pushvalue(self.main, -2);
         c.lua_pushlightuserdata(self.main, thread.state);
-        // Keep the raw error if building a traceback runs out of memory.
-        if (c.lua_pcallk(self.main, 2, 1, 0, 0, null) != c.LUA_OK) {
-            c.lua_settop(self.main, -2);
+        // Keep the raw error if building a traceback fails.
+        if (c.lua_pcallk(self.main, 2, 1, 0, 0, null) == c.LUA_OK) {
+            c.lua_copy(self.main, -1, -2);
         }
+        c.lua_settop(self.main, -2);
         return error.Lua;
     }
 
@@ -628,6 +629,20 @@ test "a thread that fails gives its message with a traceback, and the VM goes on
     try testing.expect(std.mem.find(u8, full, "inner") != null);
     try testing.expectEqual(vm.main, vm.state);
     try vm.run("answer = 1", "=test");
+}
+
+test "a thread whose error cannot become text leaves the error for takeError" {
+    const vm = try Vm.create(testing.allocator, testing.io, 16 * megabyte);
+    defer vm.destroy();
+    const thread = try threadOf(vm, "error(setmetatable({}, { __tostring = function() error('no text') end }))");
+    defer vm.release(thread);
+
+    const top = c.lua_gettop(vm.main);
+    try testing.expectError(error.Lua, vm.resumeThread(thread, 0));
+    try testing.expectEqual(top + 1, c.lua_gettop(vm.main));
+    try testing.expect(c.lua_type(vm.main, -1) == c.LUA_TTABLE);
+    try testing.expectEqualStrings("error", vm.takeError());
+    try testing.expectEqual(top, c.lua_gettop(vm.main));
 }
 
 test "Lua code that runs past its deadline stops with an error" {
