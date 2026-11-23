@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const lua = @import("lua.zig");
 const extension = @import("extension.zig");
+const LuaActor = @import("LuaActor.zig");
 const sandbox = @import("sandbox.zig");
 const tools = @import("tools.zig");
 const Abort = @import("abort.zig").Abort;
@@ -580,13 +581,18 @@ fn environOf(state: State, index: c_int) ?*std.process.Environ.Map {
 
 fn killGroup(pid: std.process.Child.Id) void {
     if (builtin.os.tag == .windows) {
-        std.os.windows.TerminateProcess(pid, 1) catch {};
+        // A process that already ended cannot be killed, and needs no kill.
+        std.os.windows.TerminateProcess(pid, 1) catch |err| switch (err) {
+            else => {},
+        };
     } else {
-        std.posix.kill(-pid, .KILL) catch {};
+        std.posix.kill(-pid, .KILL) catch |err| switch (err) {
+            error.ProcessNotFound, error.PermissionDenied, error.Unexpected => {},
+        };
     }
 }
 
-fn readAll(io: std.Io, gpa: std.mem.Allocator, file: std.Io.File, out: *std.ArrayList(u8), limit: usize) !void {
+fn readAll(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, out: *std.ArrayList(u8), limit: usize) !void {
     var buffer: [4096]u8 = undefined;
     while (true) {
         const size = file.readStreaming(io, &.{&buffer}) catch |err| switch (err) {
@@ -599,7 +605,10 @@ fn readAll(io: std.Io, gpa: std.mem.Allocator, file: std.Io.File, out: *std.Arra
 }
 
 fn writeInput(io: std.Io, file: std.Io.File, input: []const u8) void {
-    file.writeStreamingAll(io, input) catch {};
+    // A command can end without reading all of its input.
+    file.writeStreamingAll(io, input) catch |err| switch (err) {
+        else => {},
+    };
     file.close(io);
 }
 
@@ -607,7 +616,9 @@ const Stop = enum { timed_out, aborted };
 
 fn waitForStop(io: std.Io, abort: ?*const Abort, timeout: std.Io.Timeout) Stop {
     const given = abort orelse {
-        timeout.sleep(io) catch {};
+        timeout.sleep(io) catch |err| switch (err) {
+            error.Canceled => {},
+        };
         return .timed_out;
     };
     return if (@constCast(given).wait(io, timeout)) .aborted else .timed_out;
@@ -616,7 +627,6 @@ fn waitForStop(io: std.Io, abort: ?*const Abort, timeout: std.Io.Timeout) Stop {
 fn processRun(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
-    const io = host.io;
     const arena = host.jobArena();
     const argv, const subject = commandOf(state, arena);
     const cwd_at = option(state, 2, "cwd");
@@ -640,19 +650,54 @@ fn processRun(state_or_null: ?State) callconv(.c) c_int {
         _ = c.luaL_argerror(state, 2, "timeout must be a non-negative finite number");
         unreachable;
     }
-    const environ = environOf(state, 2);
-
-    var child = std.process.spawn(io, .{
+    const environ: ?*const std.process.Environ.Map = environOf(state, 2) orelse host.environ;
+    const command = arena.create(CommandRun) catch outOfMemory(state);
+    command.* = .{
+        .gpa = host.gpa,
+        .arena = arena,
         .argv = argv,
-        .cwd = if (cwd.len > 0) .{ .path = cwd } else .inherit,
-        .environ_map = if (environ) |map| map else host.environ,
-        .stdin = .pipe,
-        .stdout = .pipe,
-        .stderr = .pipe,
-        .pgid = if (builtin.os.tag == .windows) null else 0,
-    }) catch |err| return fail(state, subject, err);
+        .subject = subject,
+        .cwd = cwd,
+        .environ = environ,
+        .input = input,
+        .seconds = seconds,
+        .read_limit = host.read_limit,
+        .abort = host.vm.abort,
+        .cancel = host.vm.cancel,
+        .wait = .{ .ctx = command, .run = CommandRun.run },
+    };
+    if (host.lua_actor.canWait(state)) {
+        return host.lua_actor.wait(state, &command.wait, ranCommand, @intCast(@intFromPtr(command)));
+    }
+    command.outcome = command.execute(host.io);
+    return command.push(state);
+}
 
-    const RunResult = union(enum) {
+fn ranCommand(state: ?State, _: c_int, context: c.lua_KContext) callconv(.c) c_int {
+    const command: *CommandRun = @ptrFromInt(@as(usize, @intCast(context)));
+    return command.push(state.?);
+}
+
+/// A command of `jig.process.run`, which runs while its Lua code waits.
+const CommandRun = struct {
+    gpa: std.mem.Allocator,
+    /// Holds the output.
+    arena: std.mem.Allocator,
+    argv: []const []const u8,
+    /// Names the command in a failure.
+    subject: []const u8,
+    cwd: []const u8,
+    environ: ?*const std.process.Environ.Map,
+    input: []const u8,
+    seconds: f64,
+    read_limit: usize,
+    /// Either one stops the command.
+    abort: ?*const Abort,
+    cancel: ?*const Abort,
+    outcome: Outcome = undefined,
+    wait: LuaActor.Wait,
+
+    const Outcome = union(enum) {
         ok: struct { term: std.process.Child.Term, stdout: []const u8, stderr: []const u8 },
         stopped: Stop,
         too_long,
@@ -660,9 +705,21 @@ fn processRun(state_or_null: ?State) callconv(.c) c_int {
         err: anyerror,
     };
 
-    // Release descriptors, select tasks, and gpa buffers before any Lua call that can longjmp.
-    const outcome: RunResult = run: {
-        const pid = child.id.?;
+    fn run(ctx: *anyopaque, io: std.Io) void {
+        const self: *CommandRun = @ptrCast(@alignCast(ctx));
+        self.outcome = self.execute(io);
+    }
+
+    fn execute(self: *const CommandRun, io: std.Io) Outcome {
+        var child = std.process.spawn(io, .{
+            .argv = self.argv,
+            .cwd = if (self.cwd.len > 0) .{ .path = self.cwd } else .inherit,
+            .environ_map = self.environ,
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .pipe,
+            .pgid = if (builtin.os.tag == .windows) null else 0,
+        }) catch |err| return .{ .err = err };
         const stdin = child.stdin.?;
         const stdout = child.stdout.?;
         const stderr = child.stderr.?;
@@ -672,123 +729,154 @@ fn processRun(state_or_null: ?State) callconv(.c) c_int {
         defer stdout.close(io);
         defer stderr.close(io);
         var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(host.gpa);
+        defer out.deinit(self.gpa);
         var err_out: std.ArrayList(u8) = .empty;
-        defer err_out.deinit(host.gpa);
+        defer err_out.deinit(self.gpa);
+        var collected: Collected = .{};
+        self.collect(io, &child, stdin, .{ stdout, stderr }, .{ &out, &err_out }, &collected);
+        if (collected.stopped) |why| return .{ .stopped = why };
+        if (collected.too_long) return .too_long;
+        if (collected.read_err) |err| return if (err == error.OutOfMemory) .oom else .{ .err = err };
+        const term = collected.exited.? catch |err| return .{ .err = err };
+        const stdout_text = self.arena.dupe(u8, out.items) catch return .oom;
+        const stderr_text = self.arena.dupe(u8, err_out.items) catch return .oom;
+        return .{ .ok = .{ .term = term, .stdout = stdout_text, .stderr = stderr_text } };
+    }
 
-        const Done = union(enum) {
-            input: void,
-            stdout: anyerror!void,
-            stderr: anyerror!void,
-            exited: std.process.Child.WaitError!std.process.Child.Term,
-            stop: Stop,
-        };
-        var done_buffer: [5]Done = undefined;
+    const Collected = struct {
+        exited: ?std.process.Child.WaitError!std.process.Child.Term = null,
+        stopped: ?Stop = null,
+        too_long: bool = false,
+        read_err: ?anyerror = null,
+    };
+
+    const Done = union(enum) {
+        input: void,
+        stdout: anyerror!void,
+        stderr: anyerror!void,
+        exited: std.process.Child.WaitError!std.process.Child.Term,
+        stop: Stop,
+    };
+
+    /// Writes the input, reads the output and waits until the command
+    /// ended, or kills its process group when it is stopped.
+    fn collect(
+        self: *const CommandRun,
+        io: std.Io,
+        child: *std.process.Child,
+        stdin: std.Io.File,
+        outputs: [2]std.Io.File,
+        into: [2]*std.ArrayList(u8),
+        collected: *Collected,
+    ) void {
+        const pid = child.id.?;
+        var done_buffer: [6]Done = undefined;
         var select: std.Io.Select(Done) = .init(io, &done_buffer);
         defer select.cancelDiscard();
         const timeout: std.Io.Timeout = .{ .duration = .{
-            .raw = .fromNanoseconds(@intFromFloat(seconds * std.time.ns_per_s)),
+            .raw = .fromNanoseconds(@intFromFloat(self.seconds * std.time.ns_per_s)),
             .clock = .awake,
         } };
-        var exited: ?std.process.Child.WaitError!std.process.Child.Term = null;
-        var reads: u2 = 0;
-        var stopped: ?Stop = null;
-        var too_long = false;
-        var read_err: ?anyerror = null;
         var stdin_taken = false;
         const started = start: {
-            select.concurrent(.input, writeInput, .{ io, stdin, input }) catch break :start false;
+            select.concurrent(.input, writeInput, .{ io, stdin, self.input }) catch break :start false;
             stdin_taken = true;
-            select.concurrent(.stdout, readAll, .{ io, host.gpa, stdout, &out, host.read_limit }) catch break :start false;
-            select.concurrent(.stderr, readAll, .{ io, host.gpa, stderr, &err_out, host.read_limit }) catch break :start false;
-            select.concurrent(.exited, std.process.Child.wait, .{ &child, io }) catch break :start false;
-            select.concurrent(.stop, waitForStop, .{ io, host.vm.abort, timeout }) catch break :start false;
+            const limit = self.read_limit;
+            select.concurrent(.stdout, readAll, .{ self.gpa, io, outputs[0], into[0], limit }) catch break :start false;
+            select.concurrent(.stderr, readAll, .{ self.gpa, io, outputs[1], into[1], limit }) catch break :start false;
+            select.concurrent(.exited, std.process.Child.wait, .{ child, io }) catch break :start false;
+            select.concurrent(.stop, waitForStop, .{ io, self.abort, timeout }) catch break :start false;
+            select.concurrent(.stop, waitForStop, .{ io, self.cancel, .none }) catch break :start false;
             break :start true;
         };
         if (!started) {
             if (!stdin_taken) stdin.close(io);
-            killGroup(pid);
-            select.cancelDiscard();
-            if (child.id != null) _ = child.wait(io) catch {};
-            break :run .{ .stopped = .aborted };
+            return stopNow(io, child, &select, collected);
         }
+        var reads: u2 = 0;
         // A command that is stopped still ends, and its output closes with its group.
-        while (exited == null or reads < 2) {
-            const next = select.await() catch {
-                if (exited == null) killGroup(pid);
-                select.cancelDiscard();
-                if (child.id != null) _ = child.wait(io) catch {};
-                break :run .{ .stopped = .aborted };
-            };
+        while (collected.exited == null or reads < 2) {
+            const next = select.await() catch return stopNow(io, child, &select, collected);
             switch (next) {
                 .input => {},
                 .stdout, .stderr => |result| {
                     reads += 1;
                     result catch |err| {
                         if (err == error.StreamTooLong) {
-                            too_long = true;
-                        } else if (read_err == null) {
-                            read_err = err;
+                            collected.too_long = true;
+                        } else if (collected.read_err == null) {
+                            collected.read_err = err;
                         }
-                        if (exited == null) killGroup(pid);
+                        if (collected.exited == null) killGroup(pid);
                     };
                 },
-                .exited => |result| exited = result,
-                .stop => |why| {
-                    stopped = why;
-                    if (exited == null) killGroup(pid);
+                .exited => |result| collected.exited = result,
+                .stop => |why| if (collected.stopped == null) {
+                    collected.stopped = why;
+                    if (collected.exited == null) killGroup(pid);
                 },
             }
         }
-        if (stopped) |why| break :run .{ .stopped = why };
-        if (too_long) break :run .too_long;
-        if (read_err) |err| break :run if (err == error.OutOfMemory) .oom else .{ .err = err };
-        const term = exited.? catch |err| break :run .{ .err = err };
-        const stdout_text = arena.dupe(u8, out.items) catch break :run .oom;
-        const stderr_text = arena.dupe(u8, err_out.items) catch break :run .oom;
-        break :run .{ .ok = .{ .term = term, .stdout = stdout_text, .stderr = stderr_text } };
-    };
-
-    switch (outcome) {
-        .stopped => |why| return switch (why) {
-            .aborted => failWith(state, subject, "aborted"),
-            .timed_out => failWith(
-                state,
-                subject,
-                arena.print("timed out after {d} s", .{seconds}) catch outOfMemory(state),
-            ),
-        },
-        .too_long => {
-            const limit = tools.sizeText(arena, host.read_limit) catch outOfMemory(state);
-            return failWith(
-                state,
-                subject,
-                arena.print("the output is larger than {s}", .{limit}) catch outOfMemory(state),
-            );
-        },
-        .oom => outOfMemory(state),
-        .err => |err| return fail(state, subject, err),
-        .ok => |ok| {
-            c.lua_createtable(state, 0, 4);
-            switch (ok.term) {
-                .exited => |code| c.lua_pushinteger(state, code),
-                .signal => |signal| {
-                    const number: c.lua_Integer = @intCast(@backingInt(signal));
-                    c.lua_pushinteger(state, number);
-                    c.lua_setfield(state, -2, "signal");
-                    c.lua_pushinteger(state, 128 + number);
-                },
-                else => c.lua_pushinteger(state, 1),
-            }
-            c.lua_setfield(state, -2, "code");
-            lua.pushString(state, ok.stdout);
-            c.lua_setfield(state, -2, "stdout");
-            lua.pushString(state, ok.stderr);
-            c.lua_setfield(state, -2, "stderr");
-            return 1;
-        },
     }
-}
+
+    fn stopNow(
+        io: std.Io,
+        child: *std.process.Child,
+        select: *std.Io.Select(Done),
+        collected: *Collected,
+    ) void {
+        if (collected.exited == null) killGroup(child.id.?);
+        select.cancelDiscard();
+        if (child.id != null) _ = child.wait(io) catch |err| switch (err) {
+            else => {},
+        };
+        collected.stopped = .aborted;
+    }
+
+    /// Pushes what `jig.process.run` returns.
+    fn push(self: *const CommandRun, state: State) c_int {
+        const subject = self.subject;
+        switch (self.outcome) {
+            .stopped => |why| return switch (why) {
+                .aborted => failWith(state, subject, "aborted"),
+                .timed_out => failWith(
+                    state,
+                    subject,
+                    self.arena.print("timed out after {d} s", .{self.seconds}) catch outOfMemory(state),
+                ),
+            },
+            .too_long => {
+                const limit = tools.sizeText(self.arena, self.read_limit) catch outOfMemory(state);
+                return failWith(
+                    state,
+                    subject,
+                    self.arena.print("the output is larger than {s}", .{limit}) catch outOfMemory(state),
+                );
+            },
+            .oom => outOfMemory(state),
+            .err => |err| return fail(state, subject, err),
+            .ok => |ok| {
+                c.lua_createtable(state, 0, 4);
+                switch (ok.term) {
+                    .exited => |code| c.lua_pushinteger(state, code),
+                    .signal => |signal| {
+                        const number: c.lua_Integer = @intCast(@backingInt(signal));
+                        c.lua_pushinteger(state, number);
+                        c.lua_setfield(state, -2, "signal");
+                        c.lua_pushinteger(state, 128 + number);
+                    },
+                    else => c.lua_pushinteger(state, 1),
+                }
+                c.lua_setfield(state, -2, "code");
+                lua.pushString(state, ok.stdout);
+                c.lua_setfield(state, -2, "stdout");
+                lua.pushString(state, ok.stderr);
+                c.lua_setfield(state, -2, "stderr");
+                return 1;
+            },
+        }
+    }
+};
 
 fn randomFill(state: State, buffer: []u8) void {
     Host.of(state).io.randomSecure(buffer) catch |err| lua.raise(state, "no random bytes: {t}", .{err});
@@ -1177,6 +1265,33 @@ test "run passes stdin, cwd and env and kills its process group on timeout" {
         \\local ok, err = jig.process.run("sleep 30", { timeout = 10 })
         \\assert(ok == nil and err:match(": aborted$"), err)
     , &abort);
+}
+
+test "run waits without holding up other Lua code" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    var environ: std.process.Environ.Map = .init(testing.allocator);
+    defer environ.deinit();
+    try environ.put("PATH", "/usr/bin:/bin");
+    t.host.cwd = t.dir.root;
+    t.host.environ = &environ;
+    try t.loadClean(
+        \\jig.tool { name = "wait", execute = function()
+        \\  local gate = "touch started; for i in $(seq 500); do [ -e gate ] && exit 0; sleep 0.01; done; exit 1"
+        \\  return "code " .. jig.process.run(gate).code
+        \\end }
+    );
+    var waiting = try testing.io.concurrent(TestHost.call, .{ &t, "wait", "{}" });
+    const started = try Dir.path.join(testing.allocator, &.{ t.dir.root, "started" });
+    defer testing.allocator.free(started);
+    const deadline = std.Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(5));
+    while (Dir.cwd().access(testing.io, started, .{})) |_| break else |_| {
+        if (std.Io.Clock.awake.now(testing.io).compare(.gt, deadline)) return error.TestUnexpectedResult;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try t.loadClean("assert(jig.fs.write('gate', ''))");
+    try testing.expectEqualStrings("code 0", waiting.await(testing.io).text);
 }
 
 test "crypto hashes text and makes random ids and bytes" {

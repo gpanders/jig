@@ -136,6 +136,15 @@ pub fn call(self: *LuaActor, request: *Request) void {
     };
 }
 
+/// Whether the Lua code that runs on `state` now can `wait`. Code that
+/// cannot wait, such as a renderer or a coroutine of Lua code, has to do the
+/// work itself.
+pub fn canWait(self: *const LuaActor, state: State) bool {
+    const request = self.running orelse return false;
+    if (state != request.thread.state) return false;
+    return c.lua_isyieldable(state) != 0;
+}
+
 /// Runs `work` on a task of its own while the thread of the request that
 /// runs now waits. When the work ended, the thread goes on in `k`, which
 /// gets `context`. A C function returns what this returns. Raises a Lua
