@@ -6,6 +6,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const auth = @import("auth.zig");
 const config = @import("config.zig");
+const http_client = @import("http.zig");
 const oauth = @import("oauth.zig");
 const sandbox = @import("sandbox.zig");
 const tools = @import("tools.zig");
@@ -703,7 +704,7 @@ const Connection = struct {
     keep: ?[]const []const u8 = null,
     /// Why the config cannot be used, before it connects.
     problem: ?[]const u8 = null,
-    client: std.http.Client,
+    client: http_client.Client,
     /// Guarded by `Servers.lock`.
     state: enum { connecting, authorizing, ready, failed } = .connecting,
     /// Guarded by `session_lock`; allocated on `owner.gpa`.
@@ -726,6 +727,9 @@ const Connection = struct {
         };
         errdefer self.arena_state.deinit();
         const arena = self.arena_state.allocator();
+        if (env.get("SSL_CERT_FILE")) |path| if (path.len > 0) {
+            self.client.ssl_cert_file = try arena.dupe(u8, path);
+        };
         self.name = try arena.dupe(u8, server.name);
         if (server.tools) |names| {
             const kept = try arena.alloc([]const u8, names.len);
@@ -1512,16 +1516,12 @@ const Connection = struct {
         try headers.appendSlice(arena, self.headers);
 
         var req = self.client.request(.POST, self.uri.?, .{
-            .redirect_behavior = .unhandled,
-            .headers = .{
-                .content_type = .{ .override = "application/json" },
-                .accept_encoding = .{ .override = "identity" },
-            },
+            .content_type = "application/json",
             .extra_headers = headers.items,
         }) catch |err| return httpFail(null, diagnostics, err);
         defer req.deinit();
-        req.sendBodyComplete(@constCast(body)) catch |err| return httpFail(req.connection, diagnostics, err);
-        var response = req.receiveHead(&.{}) catch |err| return httpFail(req.connection, diagnostics, err);
+        req.sendBodyComplete(body) catch |err| return httpFail(req.connection, diagnostics, err);
+        var response = req.receiveHead() catch |err| return httpFail(req.connection, diagnostics, err);
 
         var www_auth: ?oauth.Challenge = null;
         var it = response.head.iterateHeaders();
@@ -1591,17 +1591,13 @@ const Connection = struct {
     }
 
     fn httpFail(
-        connection: ?*std.http.Client.Connection,
+        connection: ?*http_client.Connection,
         diagnostics: *Diagnostics,
         err: anyerror,
     ) error{ Http, Canceled } {
         const cause: anyerror = if (connection) |conn| cause: {
             conn.closing = true;
-            break :cause switch (err) {
-                error.ReadFailed => conn.stream_reader.err orelse err,
-                error.WriteFailed => conn.stream_writer.err orelse err,
-                else => err,
-            };
+            break :cause conn.cause(err);
         } else err;
         if (cause == error.Canceled) return error.Canceled;
         diagnostics.print("{s}", .{@errorName(cause)});
@@ -2303,13 +2299,13 @@ fn extractQueryParam(arena: Allocator, url: []const u8, key: []const u8) ![]cons
 }
 
 fn hitCallbackUrl(url: []const u8) !void {
-    var client: std.http.Client = .{ .allocator = testing.allocator, .io = testing.io };
+    var client: http_client.Client = .{ .allocator = testing.allocator, .io = testing.io };
     defer client.deinit();
     const uri = try std.Uri.parse(url);
-    var req = try client.request(.GET, uri, .{ .redirect_behavior = .unhandled });
+    var req = try client.request(.GET, uri, .{});
     defer req.deinit();
     try req.sendBodiless();
-    var resp = try req.receiveHead(&.{});
+    var resp = try req.receiveHead();
     var buf: [1024]u8 = undefined;
     _ = try resp.reader(&buf).discardRemaining();
 }

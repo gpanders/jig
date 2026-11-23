@@ -187,6 +187,14 @@ jig.auth["my-gateway"] = { env = "GATEWAY_KEY" }
 
 A provider with no `jig.auth` entry and no stored credential sends no credential. A provider whose required credential is missing is unavailable. Jig reports the reason if one of its models is selected.
 
+## TLS certificates
+
+Jig verifies HTTPS servers against the operating system's root certificates. To trust more roots, set `SSL_CERT_FILE` to a PEM file. Jig adds its certificates to the system roots. Use this for a proxy that intercepts TLS, such as a corporate gateway.
+
+```sh
+SSL_CERT_FILE="$HOME/certs/gateway.pem" jig
+```
+
 ## MCP servers
 
 Configure Model Context Protocol (MCP) servers in `jig.mcp`. Jig supports HTTP/HTTPS servers with OAuth 2.1 and local stdio servers. A tool named `search` on server `work` is registered as `work__search`. Characters outside `A-Z`, `a-z`, `0-9`, `_`, and `-` become `_`. Names are truncated to 64 characters.

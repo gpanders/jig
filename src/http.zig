@@ -1,0 +1,770 @@
+//! Minimal HTTP/1.1 client over plain TCP and `tls.Stream`. It reuses
+//! `std.http.Reader`, `std.http.Client.Response.Head`, `Method`, `Status`, and
+//! `Header`.
+//!
+//! Workaround for Zig 0.17 stdlib gaps. `std.http.Client` embeds
+//! `std.crypto.tls.Client` and cannot use another TLS backend. Return callers
+//! to `std.http.Client` once Zig's stdlib adds:
+//! 1. P-521 support in `std.crypto.tls.Client` (see `tls.zig`), or a pluggable
+//!    TLS transport or certificate verifier on `std.http.Client`.
+//! 2. `SSL_CERT_FILE` support in `std.crypto.Certificate.Bundle.rescan`.
+//! 3. The underlying TLS error from `std.http.Client.connect` in place of
+//!    `error.TlsInitializationFailed`.
+
+const std = @import("std");
+const tls = @import("tls.zig");
+
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const Reader = Io.Reader;
+const Writer = Io.Writer;
+const HostName = Io.net.HostName;
+const Uri = std.Uri;
+const assert = std.debug.assert;
+
+pub const Method = std.http.Method;
+pub const Status = std.http.Status;
+pub const Header = std.http.Header;
+pub const ResponseHead = std.http.Client.Response.Head;
+
+const read_buffer_len: usize = 16 * 1024;
+const write_buffer_len: usize = 4 * 1024;
+const informational_responses_max: u8 = 8;
+
+const StreamError = Io.net.Stream.Reader.Error || Io.net.Stream.Writer.Error;
+
+pub const Protocol = enum {
+    plain,
+    tls,
+
+    pub fn fromUri(uri: Uri) ?Protocol {
+        if (std.ascii.eqlIgnoreCase(uri.scheme, "http")) return .plain;
+        if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) return .tls;
+        return null;
+    }
+
+    pub fn defaultPort(self: Protocol) u16 {
+        return switch (self) {
+            .plain => 80,
+            .tls => 443,
+        };
+    }
+};
+
+pub const Client = struct {
+    allocator: Allocator,
+    io: Io,
+    /// Optional PEM bundle path (typically from `SSL_CERT_FILE`) appended to OS roots.
+    ssl_cert_file: ?[]const u8 = null,
+    /// Optional caller-owned trust store (used by tests or shared stores).
+    custom_trust: ?*const tls.TrustStore = null,
+
+    trust_mutex: Io.Mutex = .init,
+    owned_trust: ?*tls.TrustStore = null,
+
+    pool_mutex: Io.Mutex = .init,
+    used: std.DoublyLinkedList = .{},
+    free: std.DoublyLinkedList = .{},
+    free_len: u32 = 0,
+    free_size: u32 = 32,
+
+    pub const RequestError = Allocator.Error || Io.Cancelable || tls.Error || HostName.ConnectError ||
+        Reader.Error || Writer.Error || StreamError || error{
+        UnsupportedUriScheme,
+        UriMissingHost,
+        InvalidHostName,
+        InvalidHeader,
+    };
+
+    pub const RequestOptions = struct {
+        content_type: ?[]const u8 = null,
+        extra_headers: []const Header = &.{},
+    };
+
+    pub fn deinit(self: *Client) void {
+        assert(self.used.first == null);
+        while (self.free.popFirst()) |node| {
+            const conn: *Connection = @alignCast(@fieldParentPtr("pool_node", node));
+            conn.destroy(self.io);
+        }
+        if (self.owned_trust) |trust| {
+            trust.deinit(self.allocator);
+            self.allocator.destroy(trust);
+        }
+        self.* = undefined;
+    }
+
+    pub fn request(
+        self: *Client,
+        method: Method,
+        uri: Uri,
+        options: RequestOptions,
+    ) RequestError!Request {
+        for (options.extra_headers) |header| {
+            if (header.name.len == 0) return error.InvalidHeader;
+            if (std.mem.findAny(u8, header.name, ":\r\n") != null) return error.InvalidHeader;
+            if (std.mem.findAny(u8, header.value, "\r\n") != null) return error.InvalidHeader;
+        }
+        if (options.content_type) |value| {
+            if (std.mem.findAny(u8, value, "\r\n") != null) return error.InvalidHeader;
+        }
+
+        const protocol = Protocol.fromUri(uri) orelse return error.UnsupportedUriScheme;
+        var host_buf: [HostName.max_len]u8 = undefined;
+        const host_name = HostName.fromUri(uri, &host_buf) catch |err| switch (err) {
+            error.UriMissingHost => return error.UriMissingHost,
+            error.NameTooLong, error.InvalidHostName => return error.InvalidHostName,
+        };
+        const port = uri.port orelse protocol.defaultPort();
+        const conn = try self.acquireConnection(host_name, port, protocol);
+
+        return .{
+            .client = self,
+            .connection = conn,
+            .method = method,
+            .uri = uri,
+            .content_type = options.content_type,
+            .extra_headers = options.extra_headers,
+            .reader = .{
+                .in = conn.reader(),
+                .interface = undefined,
+                .state = .ready,
+                .max_head_len = read_buffer_len,
+                .side = .response,
+            },
+        };
+    }
+
+    fn ensureTrustStore(self: *Client) (Allocator.Error || Io.Cancelable || tls.Error)!*const tls.TrustStore {
+        if (self.custom_trust) |trust| return trust;
+        try self.trust_mutex.lock(self.io);
+        defer self.trust_mutex.unlock(self.io);
+        if (self.owned_trust) |trust| return trust;
+
+        const trust = try self.allocator.create(tls.TrustStore);
+        errdefer self.allocator.destroy(trust);
+        try trust.initSystem(self.allocator, self.io, self.ssl_cert_file);
+        self.owned_trust = trust;
+        return trust;
+    }
+
+    fn acquireConnection(
+        self: *Client,
+        host_name: HostName,
+        port: u16,
+        protocol: Protocol,
+    ) RequestError!*Connection {
+        if (try self.findPooled(host_name, port, protocol)) |conn| return conn;
+
+        const trust: ?*const tls.TrustStore = if (protocol == .tls) try self.ensureTrustStore() else null;
+        var stream = try host_name.connect(self.io, port, .{ .mode = .stream });
+        errdefer stream.close(self.io);
+
+        const conn: *Connection = switch (protocol) {
+            .plain => try PlainConn.create(self, host_name, port, stream),
+            .tls => try TlsConn.create(self, trust.?, host_name, port, stream),
+        };
+        self.pool_mutex.lockUncancelable(self.io);
+        defer self.pool_mutex.unlock(self.io);
+        self.used.append(&conn.pool_node);
+        return conn;
+    }
+
+    fn findPooled(self: *Client, host_name: HostName, port: u16, protocol: Protocol) Io.Cancelable!?*Connection {
+        try self.pool_mutex.lock(self.io);
+        defer self.pool_mutex.unlock(self.io);
+
+        var next = self.free.last;
+        while (next) |node| : (next = node.prev) {
+            const conn: *Connection = @alignCast(@fieldParentPtr("pool_node", node));
+            if (conn.protocol != protocol) continue;
+            if (conn.port != port) continue;
+            if (!conn.host().eql(host_name)) continue;
+
+            self.free.remove(&conn.pool_node);
+            self.free_len -= 1;
+            self.used.append(&conn.pool_node);
+            return conn;
+        }
+        return null;
+    }
+
+    fn releaseConnection(self: *Client, conn: *Connection) void {
+        self.pool_mutex.lockUncancelable(self.io);
+        defer self.pool_mutex.unlock(self.io);
+
+        self.used.remove(&conn.pool_node);
+        if (conn.closing or self.free_size == 0) {
+            conn.destroy(self.io);
+            return;
+        }
+        if (self.free_len >= self.free_size) {
+            const oldest: *Connection = @alignCast(@fieldParentPtr("pool_node", self.free.popFirst().?));
+            self.free_len -= 1;
+            oldest.destroy(self.io);
+        }
+        self.free.append(&conn.pool_node);
+        self.free_len += 1;
+    }
+};
+
+pub const Connection = struct {
+    client: *Client,
+    stream_reader: Io.net.Stream.Reader,
+    stream_writer: Io.net.Stream.Writer,
+    pool_node: std.DoublyLinkedList.Node = .{},
+    port: u16,
+    host_buf: [HostName.max_len]u8,
+    host_len: u16,
+    protocol: Protocol,
+    closing: bool = false,
+
+    pub fn host(self: *const Connection) HostName {
+        return .{ .bytes = self.host_buf[0..self.host_len] };
+    }
+
+    pub fn reader(self: *Connection) *Reader {
+        return switch (self.protocol) {
+            .plain => &self.stream_reader.interface,
+            .tls => {
+                const tc: *TlsConn = @alignCast(@fieldParentPtr("connection", self));
+                return &tc.tls_stream.reader;
+            },
+        };
+    }
+
+    pub fn writer(self: *Connection) *Writer {
+        return switch (self.protocol) {
+            .plain => &self.stream_writer.interface,
+            .tls => {
+                const tc: *TlsConn = @alignCast(@fieldParentPtr("connection", self));
+                return &tc.tls_stream.writer;
+            },
+        };
+    }
+
+    pub fn flush(self: *Connection) Writer.Error!void {
+        if (self.protocol == .tls) {
+            const tc: *TlsConn = @alignCast(@fieldParentPtr("connection", self));
+            try tc.tls_stream.writer.flush();
+        }
+        try self.stream_writer.interface.flush();
+    }
+
+    /// Returns the transport error behind `error.ReadFailed` or
+    /// `error.WriteFailed`, or `err` itself.
+    pub fn cause(self: *const Connection, err: anyerror) anyerror {
+        return switch (err) {
+            error.ReadFailed => self.getReadError() orelse err,
+            error.WriteFailed => self.getWriteError() orelse err,
+            else => err,
+        };
+    }
+
+    pub fn getReadError(self: *const Connection) ?anyerror {
+        return switch (self.protocol) {
+            .plain => self.stream_reader.err,
+            .tls => {
+                const tc: *const TlsConn = @alignCast(@fieldParentPtr("connection", self));
+                if (tc.tls_stream.read_err) |err| return err;
+                return self.stream_reader.err orelse self.stream_writer.err;
+            },
+        };
+    }
+
+    pub fn getWriteError(self: *const Connection) ?anyerror {
+        return switch (self.protocol) {
+            .plain => self.stream_writer.err,
+            .tls => {
+                const tc: *const TlsConn = @alignCast(@fieldParentPtr("connection", self));
+                if (tc.tls_stream.write_err) |err| return err;
+                return self.stream_writer.err orelse self.stream_reader.err;
+            },
+        };
+    }
+
+    fn destroy(self: *Connection, io: Io) void {
+        const sock = self.stream_reader.stream;
+        const gpa = self.client.allocator;
+        switch (self.protocol) {
+            .plain => {
+                const pc: *PlainConn = @alignCast(@fieldParentPtr("connection", self));
+                sock.close(io);
+                gpa.destroy(pc);
+            },
+            .tls => {
+                const tc: *TlsConn = @alignCast(@fieldParentPtr("connection", self));
+                tc.tls_stream.deinit();
+                sock.close(io);
+                gpa.destroy(tc);
+            },
+        }
+    }
+};
+
+const PlainConn = struct {
+    connection: Connection,
+    read_buf: [read_buffer_len]u8,
+    write_buf: [write_buffer_len]u8,
+
+    fn create(client: *Client, host_name: HostName, port: u16, stream: Io.net.Stream) Allocator.Error!*Connection {
+        const pc = try client.allocator.create(PlainConn);
+        pc.connection = .{
+            .client = client,
+            .stream_reader = stream.reader(client.io, &pc.read_buf),
+            .stream_writer = stream.writer(client.io, &pc.write_buf),
+            .port = port,
+            .host_buf = undefined,
+            .host_len = @intCast(host_name.bytes.len),
+            .protocol = .plain,
+        };
+        @memcpy(pc.connection.host_buf[0..host_name.bytes.len], host_name.bytes);
+        return &pc.connection;
+    }
+};
+
+const TlsConn = struct {
+    connection: Connection,
+    socket_read_buf: [read_buffer_len]u8,
+    socket_write_buf: [write_buffer_len]u8,
+    tls_read_buf: [read_buffer_len]u8,
+    tls_write_buf: [write_buffer_len]u8,
+    tls_stream: tls.Stream,
+
+    fn create(
+        client: *Client,
+        trust: *const tls.TrustStore,
+        host_name: HostName,
+        port: u16,
+        stream: Io.net.Stream,
+    ) (Allocator.Error || tls.Stream.InitError || StreamError)!*Connection {
+        const tc = try client.allocator.create(TlsConn);
+        errdefer client.allocator.destroy(tc);
+
+        tc.connection = .{
+            .client = client,
+            .stream_reader = stream.reader(client.io, &tc.socket_read_buf),
+            .stream_writer = stream.writer(client.io, &tc.socket_write_buf),
+            .port = port,
+            .host_buf = undefined,
+            .host_len = @intCast(host_name.bytes.len),
+            .protocol = .tls,
+        };
+        @memcpy(tc.connection.host_buf[0..host_name.bytes.len], host_name.bytes);
+
+        tc.tls_stream.init(
+            trust,
+            host_name.bytes,
+            &tc.connection.stream_reader.interface,
+            &tc.connection.stream_writer.interface,
+            &tc.tls_read_buf,
+            &tc.tls_write_buf,
+            // HTTP framing delimits the body, so a missing close_notify is not an error.
+            .allow_truncation,
+        ) catch |err| {
+            if (err != error.ReadFailed and err != error.WriteFailed) return err;
+            if (err == error.ReadFailed) if (tc.tls_stream.read_err) |e| return e;
+            if (err == error.WriteFailed) if (tc.tls_stream.write_err) |e| return e;
+            if (tc.connection.stream_reader.err) |e| return e;
+            if (tc.connection.stream_writer.err) |e| return e;
+            return err;
+        };
+        return &tc.connection;
+    }
+};
+
+pub const Request = struct {
+    client: *Client,
+    connection: ?*Connection,
+    method: Method,
+    uri: Uri,
+    content_type: ?[]const u8,
+    extra_headers: []const Header,
+    reader: std.http.Reader,
+    response_transfer_encoding: std.http.TransferEncoding = .none,
+    response_content_length: ?u64 = null,
+    phase: Phase = .idle,
+
+    const Phase = enum { idle, sent, received };
+
+    pub const ReceiveHeadError = std.http.Reader.HeadError || ResponseHead.ParseError || error{
+        HttpContentEncodingUnsupported,
+        TooManyInformationalResponses,
+    };
+
+    pub fn deinit(self: *Request) void {
+        if (self.connection) |conn| {
+            conn.closing = conn.closing or switch (self.reader.state) {
+                .ready => self.phase == .sent,
+                .received_head => c: {
+                    if (self.method == .HEAD) break :c false;
+                    const body = self.reader.bodyReader(
+                        &.{},
+                        self.response_transfer_encoding,
+                        self.response_content_length,
+                    );
+                    _ = body.discardRemaining() catch break :c true;
+                    break :c self.reader.state != .ready;
+                },
+                else => true,
+            };
+            self.client.releaseConnection(conn);
+        }
+        self.* = undefined;
+    }
+
+    pub fn sendBodiless(self: *Request) Writer.Error!void {
+        try self.sendBody(if (self.method.requestHasBody()) "" else null);
+    }
+
+    /// Sends the request with `body`, or without a body when `body` is null.
+    fn sendBody(self: *Request, body: ?[]const u8) Writer.Error!void {
+        assert(self.phase == .idle);
+        const conn = self.connection.?;
+        errdefer conn.closing = true;
+        self.phase = .sent;
+        try self.writeHead(if (body) |b| b.len else null);
+        if (body) |b| if (b.len > 0) try conn.writer().writeAll(b);
+        try conn.flush();
+    }
+
+    pub fn sendBodyComplete(self: *Request, body: []const u8) Writer.Error!void {
+        try self.sendBody(body);
+    }
+
+    pub fn receiveHead(self: *Request) ReceiveHeadError!Response {
+        assert(self.phase == .sent);
+        const conn = self.connection.?;
+        errdefer conn.closing = true;
+        for (0..informational_responses_max) |_| {
+            const head_bytes = try self.reader.receiveHead();
+            const head = try ResponseHead.parse(head_bytes);
+            if (head.status.class() == .informational) {
+                self.reader.state = .ready;
+                continue;
+            }
+            if (!head.keep_alive) conn.closing = true;
+            if (head.content_encoding != .identity) return error.HttpContentEncodingUnsupported;
+
+            const has_no_body = self.method == .HEAD or head.status == .no_content or head.status == .not_modified;
+            self.response_transfer_encoding = if (has_no_body) .none else head.transfer_encoding;
+            self.response_content_length = if (has_no_body) 0 else head.content_length;
+            self.phase = .received;
+            return .{ .request = self, .head = head };
+        }
+        return error.TooManyInformationalResponses;
+    }
+
+    fn writeHead(self: *Request, content_length: ?u64) Writer.Error!void {
+        const w = self.connection.?.writer();
+        try w.writeAll(@tagName(self.method));
+        try w.writeByte(' ');
+        try self.uri.writeToStream(w, .{ .path = true, .query = true });
+        try w.writeAll(" HTTP/1.1\r\n");
+
+        try w.writeAll("host: ");
+        try self.uri.writeToStream(w, .{ .authority = true, .port = true });
+        try w.writeAll("\r\nuser-agent: jig\r\nconnection: keep-alive\r\naccept-encoding: identity\r\n");
+        if (self.content_type) |value| {
+            var vecs: [3][]const u8 = .{ "content-type: ", value, "\r\n" };
+            try w.writeVecAll(&vecs);
+        }
+        if (content_length) |len| {
+            try w.print("content-length: {d}\r\n", .{len});
+        }
+        for (self.extra_headers) |header| {
+            var vecs: [4][]const u8 = .{ header.name, ": ", header.value, "\r\n" };
+            try w.writeVecAll(&vecs);
+        }
+        try w.writeAll("\r\n");
+    }
+};
+
+pub const Response = struct {
+    request: *Request,
+    head: ResponseHead,
+
+    pub fn reader(self: *Response, transfer_buffer: []u8) *Reader {
+        return self.request.reader.bodyReader(
+            transfer_buffer,
+            self.request.response_transfer_encoding,
+            self.request.response_content_length,
+        );
+    }
+
+    pub fn bodyErr(self: *const Response) ?std.http.Reader.BodyError {
+        return self.request.reader.body_err;
+    }
+
+    /// Consumes any already-buffered body tail so a finished response can return
+    /// its connection to the pool without waiting on the network.
+    pub fn drainBuffered(self: *Response, body: *Reader) void {
+        switch (self.request.reader.state) {
+            .body_remaining_content_length, .body_remaining_chunk_len => {},
+            else => return,
+        }
+        const in = self.request.reader.in;
+        var window: Reader = .fixed(in.buffered());
+        self.request.reader.in = &window;
+        defer {
+            self.request.reader.in = in;
+            in.toss(window.seek);
+        }
+        _ = body.discardRemaining() catch {}; // ziglint-ignore: Z026
+    }
+};
+
+const testing = std.testing;
+
+test "http.Client performs GET and POST over plain HTTP with keep-alive reuse" {
+    const io = testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+
+    const Server = struct {
+        fn run(l: *Io.net.Server, io_arg: Io, accepted_count: *u32) !void {
+            var conn = try l.accept(io_arg);
+            defer conn.close(io_arg);
+            accepted_count.* += 1;
+
+            var r_buf: [4096]u8 = undefined;
+            var w_buf: [4096]u8 = undefined;
+            var s_reader = conn.reader(io_arg, &r_buf);
+            var s_writer = conn.writer(io_arg, &w_buf);
+            var srv = std.http.Server.init(&s_reader.interface, &s_writer.interface);
+
+            var req1 = try srv.receiveHead();
+            try testing.expectEqual(Method.GET, req1.head.method);
+            try testing.expectEqualStrings("/ping?x=1", req1.head.target);
+            try req1.respond("pong", .{ .status = .ok });
+
+            var req2 = try srv.receiveHead();
+            try testing.expectEqual(Method.POST, req2.head.method);
+            var body_buf: [64]u8 = undefined;
+            const body_r = req2.readerExpectNone(&body_buf);
+            const got = try body_r.allocRemaining(testing.allocator, .limited(64));
+            defer testing.allocator.free(got);
+            try testing.expectEqualStrings("hello", got);
+
+            var resp_buf: [128]u8 = undefined;
+            var resp = try req2.respondStreaming(&resp_buf, .{ .respond_options = .{ .status = .ok } });
+            try resp.writer.writeAll("chunk-1\n");
+            try resp.flush();
+            try resp.writer.writeAll("chunk-2\n");
+            try resp.end();
+        }
+    };
+
+    var accepted_count: u32 = 0;
+    var task = try io.concurrent(Server.run, .{ &listener, io, &accepted_count });
+    defer task.cancel(io) catch {}; // ziglint-ignore: Z026
+
+    var client: Client = .{ .allocator = testing.allocator, .io = io };
+    defer client.deinit();
+
+    var url_buf: [64]u8 = undefined;
+    const url1 = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/ping?x=1", .{port});
+    {
+        var req = try client.request(.GET, try Uri.parse(url1), .{});
+        defer req.deinit();
+        try req.sendBodiless();
+        var resp = try req.receiveHead();
+        try testing.expectEqual(Status.ok, resp.head.status);
+        var transfer: [1024]u8 = undefined;
+        const body = try resp.reader(&transfer).allocRemaining(testing.allocator, .limited(64));
+        defer testing.allocator.free(body);
+        try testing.expectEqualStrings("pong", body);
+    }
+
+    const url2 = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/echo", .{port});
+    {
+        var req = try client.request(.POST, try Uri.parse(url2), .{
+            .content_type = "text/plain",
+        });
+        defer req.deinit();
+        try req.sendBodyComplete("hello");
+        var resp = try req.receiveHead();
+        try testing.expectEqual(Status.ok, resp.head.status);
+        var transfer: [1024]u8 = undefined;
+        const body = try resp.reader(&transfer).allocRemaining(testing.allocator, .limited(64));
+        defer testing.allocator.free(body);
+        try testing.expectEqualStrings("chunk-1\nchunk-2\n", body);
+    }
+
+    try task.await(io);
+    try testing.expectEqual(@as(u32, 1), accepted_count);
+}
+
+test "http.Client rejects header values with CR or LF" {
+    var client: Client = .{ .allocator = testing.allocator, .io = testing.io };
+    defer client.deinit();
+    const uri = try Uri.parse("http://127.0.0.1:1/");
+    try testing.expectError(error.InvalidHeader, client.request(.GET, uri, .{
+        .extra_headers = &.{.{ .name = "x-test", .value = "a\r\nx-injected: 1" }},
+    }));
+    try testing.expectError(error.InvalidHeader, client.request(.GET, uri, .{
+        .extra_headers = &.{.{ .name = "x:test", .value = "a" }},
+    }));
+    try testing.expectError(error.InvalidHeader, client.request(.GET, uri, .{ .content_type = "a\nb" }));
+}
+
+test "http.Client pools a connection only after a complete response" {
+    const io = testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+
+    const responses = [_][]const u8{
+        "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok",
+        "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok",
+        "garbage\r\n\r\n",
+    };
+    const Server = struct {
+        fn run(l: *Io.net.Server, io_arg: Io, accepted: *u32) !void {
+            var next: usize = 0;
+            while (next < responses.len) {
+                var conn = try l.accept(io_arg);
+                defer conn.close(io_arg);
+                accepted.* += 1;
+                var r_buf: [1024]u8 = undefined;
+                var w_buf: [1024]u8 = undefined;
+                var r = conn.reader(io_arg, &r_buf);
+                var w = conn.writer(io_arg, &w_buf);
+                requests: while (next < responses.len) {
+                    while (true) {
+                        const line = r.interface.takeDelimiterInclusive('\n') catch |err| switch (err) {
+                            error.EndOfStream => break :requests,
+                            else => return err,
+                        };
+                        if (std.mem.eql(u8, line, "\r\n")) break;
+                    }
+                    try w.interface.writeAll(responses[next]);
+                    try w.interface.flush();
+                    next += 1;
+                }
+            }
+        }
+    };
+
+    var accepted: u32 = 0;
+    var task = try io.concurrent(Server.run, .{ &listener, io, &accepted });
+    defer task.cancel(io) catch {}; // ziglint-ignore: Z026
+
+    var client: Client = .{ .allocator = testing.allocator, .io = io };
+    defer client.deinit();
+    var url_buf: [64]u8 = undefined;
+    const uri = try Uri.parse(try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{port}));
+
+    {
+        var req = try client.request(.GET, uri, .{});
+        defer req.deinit();
+        try req.sendBodiless();
+        var resp = try req.receiveHead();
+        var transfer: [64]u8 = undefined;
+        var body: [2]u8 = undefined;
+        try resp.reader(&transfer).readSliceAll(&body);
+    }
+    try testing.expectEqual(@as(u32, 1), client.free_len);
+
+    {
+        var req = try client.request(.GET, uri, .{});
+        defer req.deinit();
+        try req.sendBodiless();
+    }
+    try testing.expectEqual(@as(u32, 0), client.free_len);
+
+    {
+        var req = try client.request(.GET, uri, .{});
+        defer req.deinit();
+        try req.sendBodiless();
+        try testing.expectError(error.HttpHeadersInvalid, req.receiveHead());
+    }
+    try testing.expectEqual(@as(u32, 0), client.free_len);
+
+    try task.await(io);
+    try testing.expectEqual(@as(u32, 2), accepted);
+}
+
+test "http.Client performs HTTPS POST and chunked streaming over P-521 root CA" {
+    const io = testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+
+    const Server = struct {
+        fn run(l: *Io.net.Server, io_arg: Io) !void {
+            var conn = try l.accept(io_arg);
+            defer conn.close(io_arg);
+
+            var r_buf: [4096]u8 = undefined;
+            var w_buf: [4096]u8 = undefined;
+            var s_reader = conn.reader(io_arg, &r_buf);
+            var s_writer = conn.writer(io_arg, &w_buf);
+
+            const in = &s_reader.interface;
+            const out = &s_writer.interface;
+
+            var rx: [tls.bio_buffer_len]u8 = undefined;
+            var tx: [tls.bio_buffer_len]u8 = undefined;
+            var srv: tls.TestServer = undefined;
+            try srv.init(tls.test_p384_leaf_pem, tls.test_p384_key_pem, &rx, &tx);
+            defer srv.deinit();
+            try srv.accept(in, out);
+
+            var req_bytes: [1024]u8 = undefined;
+            var got: usize = 0;
+            while (std.mem.find(u8, req_bytes[0..got], "{\"ok\":true}") == null) {
+                const count = try srv.readSome(in, out, req_bytes[got..]);
+                if (count == 0) break;
+                got += count;
+            }
+
+            try srv.writeAll(out, "HTTP/1.1 100 Continue\r\n\r\n" ++
+                "HTTP/1.1 200 OK\r\n" ++
+                "Content-Type: text/event-stream\r\n" ++
+                "Transfer-Encoding: chunked\r\n" ++
+                "Connection: close\r\n\r\n" ++
+                "d\r\ndata: hello\n\n\r\n" ++
+                "0\r\n\r\n");
+            try srv.closeNotify(out);
+        }
+    };
+
+    var task = try io.concurrent(Server.run, .{ &listener, io });
+    defer task.cancel(io) catch {}; // ziglint-ignore: Z026
+
+    var trust: tls.TrustStore = undefined;
+    try trust.initPem(tls.test_p521_root_pem);
+    defer trust.deinit(testing.allocator);
+
+    var client: Client = .{
+        .allocator = testing.allocator,
+        .io = io,
+        .custom_trust = &trust,
+    };
+    defer client.deinit();
+
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "https://localhost:{d}/v1/messages", .{port});
+    var req = try client.request(.POST, try Uri.parse(url), .{
+        .content_type = "application/json",
+        .extra_headers = &.{.{ .name = "x-test", .value = "1" }},
+    });
+    defer req.deinit();
+    try req.sendBodyComplete("{\"ok\":true}");
+
+    var resp = try req.receiveHead();
+    try testing.expectEqual(Status.ok, resp.head.status);
+    try testing.expectEqualStrings("text/event-stream", resp.head.content_type.?);
+
+    var transfer: [1024]u8 = undefined;
+    const body = try resp.reader(&transfer).allocRemaining(testing.allocator, .limited(256));
+    defer testing.allocator.free(body);
+    try testing.expectEqualStrings("data: hello\n\n", body);
+
+    try task.await(io);
+}

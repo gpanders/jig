@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const config = @import("config.zig");
+const http_client = @import("http.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -87,7 +88,7 @@ pub const FetchError = error{ Failed, OutOfMemory, Canceled };
 /// The body lives in `arena`. With `error.Failed`, `reason` tells why.
 pub fn fetch(
     io: Io,
-    client: *std.http.Client,
+    client: *http_client.Client,
     arena: Allocator,
     request: config.Provider.CatalogRequest,
     etag: ?[]const u8,
@@ -119,7 +120,7 @@ fn fail(arena: Allocator, reason: *[]const u8, comptime format: []const u8, args
 }
 
 fn receive(
-    client: *std.http.Client,
+    client: *http_client.Client,
     arena: Allocator,
     request: config.Provider.CatalogRequest,
     etag: ?[]const u8,
@@ -133,17 +134,15 @@ fn receive(
     if (etag) |tag| try headers.append(arena, .{ .name = "if-none-match", .value = tag });
 
     var req = client.request(.GET, uri, .{
-        // A redirect would take the credential and the headers to another place.
-        .redirect_behavior = .unhandled,
-        .headers = .{
-            .authorization = .omit,
-            .accept_encoding = .{ .override = "identity" },
-        },
         .extra_headers = headers.items,
     }) catch |err| return fail(arena, reason, "{t}", .{err});
     defer req.deinit();
-    req.sendBodiless() catch |err| return fail(arena, reason, "{t}", .{err});
-    var response = req.receiveHead(&.{}) catch |err| return fail(arena, reason, "{t}", .{err});
+    req.sendBodiless() catch |err| {
+        return fail(arena, reason, "{t}", .{req.connection.?.cause(err)});
+    };
+    var response = req.receiveHead() catch |err| {
+        return fail(arena, reason, "{t}", .{req.connection.?.cause(err)});
+    };
     const status = response.head.status;
     if (status == .not_modified) {
         if (etag == null) return fail(arena, reason, "HTTP 304 without a copy", .{});
@@ -165,7 +164,10 @@ fn receive(
     var shown: u8 = 0;
     var chunk: [16 * 1024]u8 = undefined;
     while (true) {
-        const got = reader.readSliceShort(&chunk) catch return fail(arena, reason, "{t}", .{response.bodyErr() orelse error.ReadFailed});
+        const got = reader.readSliceShort(&chunk) catch {
+            const cause: anyerror = response.bodyErr() orelse req.connection.?.cause(error.ReadFailed);
+            return fail(arena, reason, "{t}", .{cause});
+        };
         if (got == 0) break;
         if (body.items.len + got > max_bytes) return fail(arena, reason, "it is larger than {d} bytes", .{max_bytes});
         try body.appendSlice(arena, chunk[0..got]);
@@ -337,7 +339,7 @@ const Percents = struct {
 
 fn fetchFrom(arena: Allocator, server: *TestServer, etag: ?[]const u8, progress: ?Progress, reason: *[]const u8) FetchError!Fetched {
     const request: config.Provider.CatalogRequest = .{ .url = server.url(), .credential = .{ .name = "authorization", .value = "Bearer secret" }, .headers = &.{.{ .name = "x-list", .value = "all" }}, .parse = null };
-    var client: std.http.Client = .{ .allocator = testing.allocator, .io = testing.io };
+    var client: http_client.Client = .{ .allocator = testing.allocator, .io = testing.io };
     defer client.deinit();
     return fetch(testing.io, &client, arena, request, etag, progress, .fromSeconds(5), reason);
 }

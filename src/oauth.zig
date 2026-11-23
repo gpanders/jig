@@ -4,6 +4,7 @@
 const std = @import("std");
 const auth = @import("auth.zig");
 const config = @import("config.zig");
+const http_client = @import("http.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -76,7 +77,7 @@ pub const ServerMetadata = struct {
 pub const Flow = struct {
     gpa: Allocator,
     io: Io,
-    client: *std.http.Client,
+    client: *http_client.Client,
     arena_state: std.heap.ArenaAllocator,
     server: Io.net.Server,
     authorization_url: []const u8,
@@ -210,18 +211,16 @@ const CallbackParams = struct {
 /// Bearer challenge.
 pub fn probeChallenge(
     arena: Allocator,
-    client: *std.http.Client,
+    client: *http_client.Client,
     mcp_url: []const u8,
 ) Allocator.Error!?Challenge {
     const uri = std.Uri.parse(mcp_url) catch return null;
     if (!isAllowedEndpoint(uri)) return null;
     var req = client.request(.GET, uri, .{
-        .redirect_behavior = .unhandled,
-        .headers = .{ .accept_encoding = .{ .override = "identity" } },
     }) catch return null;
     defer req.deinit();
     req.sendBodiless() catch return null;
-    var response = req.receiveHead(&.{}) catch return null;
+    var response = req.receiveHead() catch return null;
     var it = response.head.iterateHeaders();
     while (it.next()) |header| {
         if (!std.ascii.eqlIgnoreCase(header.name, "www-authenticate")) continue;
@@ -235,7 +234,7 @@ pub fn probeChallenge(
 pub fn startLogin(
     gpa: Allocator,
     io: Io,
-    client: *std.http.Client,
+    client: *http_client.Client,
     mcp_url: []const u8,
     challenge: ?Challenge,
     client_cfg: ClientConfig,
@@ -299,7 +298,7 @@ pub fn startLogin(
 /// Refreshes an OAuth token using its stored refresh token and metadata.
 pub fn refresh(
     out_arena: Allocator,
-    client: *std.http.Client,
+    client: *http_client.Client,
     stored: auth.Stored,
     now_ms: i64,
     diagnostics: *Diagnostics,
@@ -461,7 +460,7 @@ pub fn isAllowedEndpoint(uri: std.Uri) bool {
 
 pub fn discoverResource(
     arena: Allocator,
-    client: *std.http.Client,
+    client: *http_client.Client,
     mcp_url: []const u8,
     challenge: ?Challenge,
     diagnostics: *Diagnostics,
@@ -551,7 +550,7 @@ fn parseResourceMetadata(
 
 pub fn discoverServer(
     arena: Allocator,
-    client: *std.http.Client,
+    client: *http_client.Client,
     issuer_url: []const u8,
     diagnostics: *Diagnostics,
 ) Error!ServerMetadata {
@@ -634,7 +633,7 @@ const RegisteredClient = struct {
 
 fn resolveClient(
     arena: Allocator,
-    client: *std.http.Client,
+    client: *http_client.Client,
     meta: ServerMetadata,
     redirect_uri: []const u8,
     cfg: ClientConfig,
@@ -741,7 +740,7 @@ const TokenResult = struct {
 
 fn postTokenRequest(
     arena: Allocator,
-    client: *std.http.Client,
+    client: *http_client.Client,
     uri: std.Uri,
     form_body: []const u8,
     basic_auth: ?[]const u8,
@@ -756,16 +755,12 @@ fn postTokenRequest(
         extra_len = 2;
     }
     var req = client.request(.POST, uri, .{
-        .redirect_behavior = .unhandled,
-        .headers = .{
-            .content_type = .{ .override = "application/x-www-form-urlencoded" },
-            .accept_encoding = .{ .override = "identity" },
-        },
+        .content_type = "application/x-www-form-urlencoded",
         .extra_headers = extra[0..extra_len],
     }) catch |err| return mapHttpError(null, err, diagnostics);
     defer req.deinit();
-    req.sendBodyComplete(@constCast(form_body)) catch |err| return mapHttpError(req.connection, err, diagnostics);
-    var response = req.receiveHead(&.{}) catch |err| return mapHttpError(req.connection, err, diagnostics);
+    req.sendBodyComplete(form_body) catch |err| return mapHttpError(req.connection, err, diagnostics);
+    var response = req.receiveHead() catch |err| return mapHttpError(req.connection, err, diagnostics);
     var transfer: [8192]u8 = undefined;
     const reader = response.reader(&transfer);
     const body = reader.allocRemaining(arena, .limited(max_token_bytes)) catch |err| switch (err) {
@@ -813,18 +808,16 @@ fn postTokenRequest(
 
 fn fetchJsonOptional(
     arena: Allocator,
-    client: *std.http.Client,
+    client: *http_client.Client,
     uri: std.Uri,
     diagnostics: *Diagnostics,
 ) Error!?std.json.Value {
     var req = client.request(.GET, uri, .{
-        .redirect_behavior = .unhandled,
-        .headers = .{ .accept_encoding = .{ .override = "identity" } },
         .extra_headers = &.{.{ .name = "accept", .value = "application/json" }},
     }) catch |err| return mapHttpError(null, err, diagnostics);
     defer req.deinit();
     req.sendBodiless() catch |err| return mapHttpError(req.connection, err, diagnostics);
-    var response = req.receiveHead(&.{}) catch |err| return mapHttpError(req.connection, err, diagnostics);
+    var response = req.receiveHead() catch |err| return mapHttpError(req.connection, err, diagnostics);
     var transfer: [8192]u8 = undefined;
     const reader = response.reader(&transfer);
     const body = reader.allocRemaining(arena, .limited(max_metadata_bytes)) catch |err| switch (err) {
@@ -840,22 +833,18 @@ fn fetchJsonOptional(
 
 fn postJson(
     arena: Allocator,
-    client: *std.http.Client,
+    client: *http_client.Client,
     uri: std.Uri,
     body: []const u8,
     diagnostics: *Diagnostics,
 ) Error!std.json.Value {
     var req = client.request(.POST, uri, .{
-        .redirect_behavior = .unhandled,
-        .headers = .{
-            .content_type = .{ .override = "application/json" },
-            .accept_encoding = .{ .override = "identity" },
-        },
+        .content_type = "application/json",
         .extra_headers = &.{.{ .name = "accept", .value = "application/json" }},
     }) catch |err| return mapHttpError(null, err, diagnostics);
     defer req.deinit();
-    req.sendBodyComplete(@constCast(body)) catch |err| return mapHttpError(req.connection, err, diagnostics);
-    var response = req.receiveHead(&.{}) catch |err| return mapHttpError(req.connection, err, diagnostics);
+    req.sendBodyComplete(body) catch |err| return mapHttpError(req.connection, err, diagnostics);
+    var response = req.receiveHead() catch |err| return mapHttpError(req.connection, err, diagnostics);
     var transfer: [8192]u8 = undefined;
     const reader = response.reader(&transfer);
     const resp_body = reader.allocRemaining(arena, .limited(max_metadata_bytes)) catch |err| switch (err) {
@@ -873,17 +862,13 @@ fn postJson(
 }
 
 fn mapHttpError(
-    connection: ?*std.http.Client.Connection,
+    connection: ?*http_client.Connection,
     err: anyerror,
     diagnostics: *Diagnostics,
 ) Error {
     const cause: anyerror = if (connection) |conn| cause: {
         conn.closing = true;
-        break :cause switch (err) {
-            error.ReadFailed => conn.stream_reader.err orelse err,
-            error.WriteFailed => conn.stream_writer.err orelse err,
-            else => err,
-        };
+        break :cause conn.cause(err);
     } else err;
     if (cause == error.Canceled) return error.Canceled;
     if (cause == error.OutOfMemory) return error.OutOfMemory;
@@ -1366,12 +1351,12 @@ const FakeOAuthServer = struct {
     }
 };
 
-fn sendLoopbackCallback(client: *std.http.Client, url: []const u8) !void {
+fn sendLoopbackCallback(client: *http_client.Client, url: []const u8) !void {
     const uri = try std.Uri.parse(url);
-    var req = try client.request(.GET, uri, .{ .redirect_behavior = .unhandled });
+    var req = try client.request(.GET, uri, .{});
     defer req.deinit();
     try req.sendBodiless();
-    var resp = try req.receiveHead(&.{});
+    var resp = try req.receiveHead();
     var buf: [1024]u8 = undefined;
     _ = try resp.reader(&buf).discardRemaining();
 }
@@ -1381,7 +1366,7 @@ test "OAuth 2.1 DCR, PKCE S256, loopback callback, iss check, and refresh round-
     try fake.start();
     defer fake.deinit();
 
-    var client: std.http.Client = .{ .allocator = testing.allocator, .io = testing.io };
+    var client: http_client.Client = .{ .allocator = testing.allocator, .io = testing.io };
     defer client.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1409,7 +1394,7 @@ test "OAuth 2.1 DCR, PKCE S256, loopback callback, iss check, and refresh round-
             var idle = addr.connect(testing.io, .{ .mode = .stream }) catch return;
             defer idle.close(testing.io);
 
-            var c: std.http.Client = .{ .allocator = testing.allocator, .io = testing.io };
+            var c: http_client.Client = .{ .allocator = testing.allocator, .io = testing.io };
             defer c.deinit();
             const prefix_end = std.mem.find(u8, redir, "/callback").?;
             var buf: [256]u8 = undefined;
@@ -1451,7 +1436,7 @@ test "OAuth 2.1 rejects foreign PRM resource, missing S256, and iss mismatch" {
     try fake.start();
     defer fake.deinit();
 
-    var client: std.http.Client = .{ .allocator = testing.allocator, .io = testing.io };
+    var client: http_client.Client = .{ .allocator = testing.allocator, .io = testing.io };
     defer client.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1502,7 +1487,7 @@ test "OAuth 2.1 rejects foreign PRM resource, missing S256, and iss mismatch" {
     );
     const SendOne = struct {
         fn run(u: []const u8) void {
-            var c: std.http.Client = .{ .allocator = testing.allocator, .io = testing.io };
+            var c: http_client.Client = .{ .allocator = testing.allocator, .io = testing.io };
             defer c.deinit();
             // ziglint-ignore: Z026
             sendLoopbackCallback(&c, u) catch {};

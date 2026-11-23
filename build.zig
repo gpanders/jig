@@ -41,6 +41,9 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     lua_headers.addIncludePath(lua.path("src"));
+
+    const mbedtls_build = addMbedtls(b, target, optimize);
+
     const build_options = b.addOptions();
     build_options.addOption(bool, "trace", trace);
     const build_options_mod = build_options.createModule();
@@ -49,6 +52,8 @@ pub fn build(b: *std.Build) void {
         module.addImport("build_options", build_options_mod);
         module.addImport("lua_c", lua_c_mod);
         module.linkLibrary(lua_library);
+        module.addImport("mbedtls_c", mbedtls_build.headers);
+        module.linkLibrary(mbedtls_build.library);
     }
 
     const exe = b.addExecutable(.{ .name = "jig", .root_module = root_module });
@@ -148,4 +153,116 @@ const lua_sources = [_][]const u8{
     "lobject.c", "lopcodes.c", "loslib.c",   "lparser.c",  "lstate.c",   "lstring.c",
     "lstrlib.c", "ltable.c",   "ltablib.c",  "ltm.c",      "lundump.c",  "lutf8lib.c",
     "lvm.c",     "lzio.c",
+};
+
+// Workaround for Zig stdlib gaps: std.crypto.Certificate lacks P-521 verification.
+// Remove mbedTLS once Zig adds P-521 (ziglang/zig#36185). A pluggable TLS
+// transport on std.http.Client would let jig remove src/http.zig, while still
+// keeping mbedTLS until Zig adds P-521.
+fn addMbedtls(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) struct { library: *std.Build.Step.Compile, headers: *std.Build.Module } {
+    const mbedtls = b.dependency("mbedtls", .{});
+    const module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+    module.addIncludePath(b.path("src"));
+    module.addIncludePath(mbedtls.path("include"));
+    module.addIncludePath(mbedtls.path("library"));
+    if (target.result.os.tag == .freebsd) {
+        module.addCMacro("__BSD_VISIBLE", "1");
+    }
+    const flags: []const []const u8 = &.{ "-std=c99", "-DMBEDTLS_USER_CONFIG_FILE=\"jig_mbedtls_config.h\"" };
+    module.addCSourceFiles(.{ .root = mbedtls.path("library"), .files = &mbedtls_sources, .flags = flags });
+    const library = b.addLibrary(.{ .name = "mbedtls", .root_module = module });
+    const headers = b.addTranslateC(.{
+        .root_source_file = b.path("src/mbedtls.h"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    headers.addIncludePath(b.path("src"));
+    headers.addIncludePath(mbedtls.path("include"));
+    headers.defineCMacroRaw("MBEDTLS_USER_CONFIG_FILE=\"jig_mbedtls_config.h\"");
+    return .{ .library = library, .headers = headers.createModule() };
+}
+
+// Trimmed mbedTLS 3.6.6 sources for TLS 1.2/1.3, X.509 verification, and P-521.
+const mbedtls_sources = [_][]const u8{
+    "aes.c",
+    "aesce.c",
+    "aesni.c",
+    "asn1parse.c",
+    "asn1write.c",
+    "base64.c",
+    "bignum.c",
+    "bignum_core.c",
+    "bignum_mod.c",
+    "bignum_mod_raw.c",
+    "chacha20.c",
+    "chachapoly.c",
+    "cipher.c",
+    "cipher_wrap.c",
+    "constant_time.c",
+    "ctr_drbg.c",
+    "ecdh.c",
+    "ecdsa.c",
+    "ecp.c",
+    "ecp_curves.c",
+    "ecp_curves_new.c",
+    "entropy.c",
+    "entropy_poll.c",
+    "error.c",
+    "gcm.c",
+    "hkdf.c",
+    "hmac_drbg.c",
+    "md.c",
+    "mps_reader.c",
+    "mps_trace.c",
+    "oid.c",
+    "padlock.c",
+    "pem.c",
+    "pk.c",
+    "pk_ecc.c",
+    "pk_wrap.c",
+    "pkparse.c",
+    "platform.c",
+    "platform_util.c",
+    "poly1305.c",
+    "psa_crypto.c",
+    "psa_crypto_aead.c",
+    "psa_crypto_cipher.c",
+    "psa_crypto_client.c",
+    "psa_crypto_driver_wrappers_no_static.c",
+    "psa_crypto_ecp.c",
+    "psa_crypto_ffdh.c",
+    "psa_crypto_hash.c",
+    "psa_crypto_mac.c",
+    "psa_crypto_pake.c",
+    "psa_crypto_random.c",
+    "psa_crypto_rsa.c",
+    "psa_crypto_slot_management.c",
+    "psa_util.c",
+    "rsa.c",
+    "rsa_alt_helpers.c",
+    "sha1.c",
+    "sha256.c",
+    "sha3.c",
+    "sha512.c",
+    "ssl_ciphersuites.c",
+    "ssl_client.c",
+    "ssl_debug_helpers_generated.c",
+    "ssl_msg.c",
+    "ssl_tls.c",
+    "ssl_tls12_client.c",
+    "ssl_tls12_server.c",
+    "ssl_tls13_client.c",
+    "ssl_tls13_generic.c",
+    "ssl_tls13_keys.c",
+    "ssl_tls13_server.c",
+    "threading.c",
+    "version.c",
+    "version_features.c",
+    "x509.c",
+    "x509_crt.c",
 };

@@ -1,6 +1,7 @@
 //! Streams replies over HTTP and server-sent events, in the API shape of each model.
 
 const std = @import("std");
+const http_client = @import("../http.zig");
 const models = @import("../models.zig");
 const provider = @import("../provider.zig");
 const Abort = @import("../abort.zig").Abort;
@@ -29,6 +30,8 @@ pub const Options = struct {
     headers: []const std.http.Header = &.{},
     /// How long the server may send nothing before the request fails.
     idle_timeout: std.Io.Duration = .fromSeconds(5 * 60),
+    /// Optional PEM certificate bundle path (typically from `SSL_CERT_FILE`).
+    ssl_cert_file: ?[]const u8 = null,
 };
 
 /// Streams replies over HTTP. The options must outlive the provider.
@@ -37,10 +40,16 @@ pub const Http = struct {
     io: std.Io,
     options: Options,
     uri: std.Uri,
-    client: std.http.Client,
+    client: http_client.Client,
 
     pub fn init(gpa: Allocator, io: std.Io, options: Options) std.Uri.ParseError!Http {
-        return .{ .gpa = gpa, .io = io, .options = options, .uri = try .parse(options.url), .client = .{ .allocator = gpa, .io = io } };
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .options = options,
+            .uri = try .parse(options.url),
+            .client = .{ .allocator = gpa, .io = io, .ssl_cert_file = options.ssl_cert_file },
+        };
     }
 
     pub fn deinit(self: *Http) void {
@@ -141,8 +150,8 @@ pub const Http = struct {
         }
         trace.count("http.body_bytes", body.written().len);
 
-        var req: std.http.Client.Request = undefined;
-        var response: std.http.Client.Response = undefined;
+        var req: http_client.Request = undefined;
+        var response: http_client.Response = undefined;
         var retry_after: ?u64 = null;
         {
             const span = trace.begin("http.wait");
@@ -203,7 +212,7 @@ pub const Http = struct {
             if (data.len == 0) continue;
             if (abort.isSet()) return error.Aborted;
             if (try parser.apply(data, out)) {
-                drainBuffered(&req, reader);
+                response.drainBuffered(reader);
                 break;
             }
         }
@@ -221,56 +230,27 @@ pub const Http = struct {
 
     /// Sends the request and reads the response head. On failure, `req` is
     /// freed and its connection is not reused.
-    fn send(self: *Http, req: *std.http.Client.Request, response: *std.http.Client.Response, uri: std.Uri, body: []u8, headers: []const std.http.Header) anyerror!void {
+    fn send(self: *Http, req: *http_client.Request, response: *http_client.Response, uri: std.Uri, body: []u8, headers: []const std.http.Header) anyerror!void {
         req.* = try self.client.request(.POST, uri, .{
-            .redirect_behavior = .unhandled,
-            .headers = .{
-                .authorization = .omit,
-                .content_type = .{ .override = "application/json" },
-                .accept_encoding = .{ .override = "identity" },
-            },
+            .content_type = "application/json",
             .extra_headers = headers,
         });
         req.sendBodyComplete(body) catch |err| return drop(req, err);
-        response.* = req.receiveHead(&.{}) catch |err| return drop(req, err);
+        response.* = req.receiveHead() catch |err| return drop(req, err);
     }
 
     /// Frees a failed request and returns the cause of the failure. A failed
     /// read or write, a cancel included, keeps its cause on the connection.
-    fn drop(req: *std.http.Client.Request, err: anyerror) anyerror {
+    fn drop(req: *http_client.Request, err: anyerror) anyerror {
         const connection = req.connection.?;
-        const cause: anyerror = switch (err) {
-            error.ReadFailed => connection.stream_reader.err orelse err,
-            error.WriteFailed => connection.stream_writer.err orelse err,
-            else => err,
-        };
+        const cause = connection.cause(err);
         connection.closing = true;
         req.deinit();
         return cause;
     }
 };
 
-/// Reads the rest of a body that has fully arrived, so that its connection
-/// goes back to the pool. A body that has not is left to close with its
-/// connection, so a complete reply does not wait for the network.
-fn drainBuffered(req: *std.http.Client.Request, body: *std.Io.Reader) void {
-    switch (req.reader.state) {
-        .body_remaining_content_length, .body_remaining_chunk_len => {},
-        // Any other body reads the connection itself.
-        else => return,
-    }
-    // The body reads only what has arrived, and runs out instead of waiting.
-    const in = req.reader.in;
-    var window: std.Io.Reader = .fixed(in.buffered());
-    req.reader.in = &window;
-    defer {
-        req.reader.in = in;
-        in.toss(window.seek);
-    }
-    _ = body.discardRemaining() catch {};
-}
-
-fn eventError(err: sse.Error, req: *std.http.Client.Request, response: *std.http.Client.Response, diagnostics: *Diagnostics) provider.StreamError {
+fn eventError(err: sse.Error, req: *http_client.Request, response: *http_client.Response, diagnostics: *Diagnostics) provider.StreamError {
     return switch (err) {
         error.ReadFailed => diagnostics.httpError(bodyError(req, response)),
         error.OutOfMemory => error.OutOfMemory,
@@ -296,7 +276,7 @@ fn contextOverflow(status: std.http.Status, body: []const u8) bool {
     return false;
 }
 
-fn retryAfter(head: std.http.Client.Response.Head) ?u64 {
+fn retryAfter(head: http_client.ResponseHead) ?u64 {
     if (head.status != .too_many_requests) return null;
     var seconds: ?u64 = null;
     var headers = head.iterateHeaders();
@@ -357,8 +337,8 @@ const Progress = struct {
 };
 
 /// A failed body read keeps its cause on the response or the connection.
-fn bodyError(req: *std.http.Client.Request, response: *std.http.Client.Response) anyerror {
-    return response.bodyErr() orelse req.connection.?.getReadError().?;
+fn bodyError(req: *http_client.Request, response: *http_client.Response) anyerror {
+    return response.bodyErr() orelse req.connection.?.cause(error.ReadFailed);
 }
 
 /// The items of the state array of `assistant`, without its brackets, when

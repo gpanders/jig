@@ -17,6 +17,7 @@ const protocol = @import("protocol.zig");
 const Registry = @import("registry.zig").Registry;
 const mcp = @import("mcp.zig");
 const oauth = @import("oauth.zig");
+const http_client = @import("http.zig");
 const providers = @import("providers.zig");
 const remote = @import("remote.zig");
 const sessions = @import("sessions.zig");
@@ -152,11 +153,15 @@ fn mcpAuthCommand(
             },
         };
     }
-    var http_client: std.http.Client = .{ .allocator = gpa, .io = io };
-    defer http_client.deinit();
-    const challenge = try oauth.probeChallenge(arena, &http_client, valid_url);
+    var http: http_client.Client = .{
+        .allocator = gpa,
+        .io = io,
+        .ssl_cert_file = env.get("SSL_CERT_FILE"),
+    };
+    defer http.deinit();
+    const challenge = try oauth.probeChallenge(arena, &http, valid_url);
     var diagnostics: oauth.Diagnostics = .{};
-    var flow = oauth.startLogin(gpa, io, &http_client, valid_url, challenge, client_cfg, &diagnostics) catch |err| {
+    var flow = oauth.startLogin(gpa, io, &http, valid_url, challenge, client_cfg, &diagnostics) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         try out.print(
             "MCP login failed for {s}: {s}\n",
@@ -923,7 +928,13 @@ pub fn main(init: std.process.Init) !void {
         if (provider.session_header) |header| {
             try headers.append(arena, .{ .name = header, .value = affinity });
         }
-        client.* = try .init(gpa, io, .{ .url = provider.url, .token = provider.token, .credential_header = provider.credential_header, .headers = headers.items });
+        client.* = try .init(gpa, io, .{
+            .url = provider.url,
+            .token = provider.token,
+            .credential_header = provider.credential_header,
+            .headers = headers.items,
+            .ssl_cert_file = init.environ_map.get("SSL_CERT_FILE"),
+        });
         opened += 1;
         try table.append(arena, .{ .name = provider.name, .provider = client.asProvider() });
     }
@@ -1298,7 +1309,11 @@ const Catalogs = struct {
     /// Fetches each provider catalog (uncached providers first) and pushes
     /// updated model lists to the agent.
     fn run(self: *Catalogs, core: *agent.Agent) void {
-        var client: std.http.Client = .{ .allocator = self.gpa, .io = self.io };
+        var client: http_client.Client = .{
+            .allocator = self.gpa,
+            .io = self.io,
+            .ssl_cert_file = self.env.get("SSL_CERT_FILE"),
+        };
         defer client.deinit();
         for ([_]bool{ false, true }) |copied| for (self.states) |*state| {
             if (state.copied != copied) continue;
@@ -1319,7 +1334,7 @@ const Catalogs = struct {
         self.give(core, null) catch {};
     }
 
-    fn refresh(self: *Catalogs, core: *agent.Agent, client: *std.http.Client, state: *State) error{ OutOfMemory, Canceled }!void {
+    fn refresh(self: *Catalogs, core: *agent.Agent, client: *http_client.Client, state: *State) error{ OutOfMemory, Canceled }!void {
         const name = self.given[state.index].name;
         const request = (self.loaded.provider(name) orelse return).catalog.?;
         var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
@@ -1697,6 +1712,8 @@ test {
     _ = @import("registry.zig");
     _ = @import("mcp.zig");
     _ = @import("oauth.zig");
+    _ = @import("http.zig");
+    _ = @import("tls.zig");
     _ = @import("remote.zig");
     _ = @import("sandbox.zig");
     _ = @import("sessions.zig");
