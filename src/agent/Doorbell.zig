@@ -76,6 +76,13 @@ pub fn Queue(comptime T: type) type {
             self.doorbell.ring(io);
         }
 
+        /// Adds `item`, waiting for space while the queue is full. A cancel
+        /// does not end the wait.
+        pub fn putUncancelable(self: *Self, io: Io, item: T) Io.QueueClosedError!void {
+            try self.items.putOneUncancelable(io, item);
+            self.doorbell.ring(io);
+        }
+
         /// Adds `item`, or fails with `error.Full` when the queue is full.
         pub fn tryPut(self: *Self, io: Io, item: T) (Io.QueueClosedError || error{Full})!void {
             if (try self.items.putUncancelable(io, &.{item}, 0) == 0) return error.Full;

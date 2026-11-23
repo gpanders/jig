@@ -643,10 +643,10 @@ fn summarize(self: *Run, exchange: *Exchange, why: Turn.Compaction) !bool {
 
     const shows = self.parent == null;
     if (shows) {
-        agent.events.putOneUncancelable(agent.io, .{ .compacting = true }) catch unreachable;
+        agent.events.putUncancelable(agent.io, .{ .compacting = true }) catch unreachable;
     }
     defer if (shows) {
-        agent.events.putOneUncancelable(agent.io, .{ .compacting = false }) catch unreachable;
+        agent.events.putUncancelable(agent.io, .{ .compacting = false }) catch unreachable;
     };
     var summary: Summary = .{ .gpa = gpa };
     defer summary.deinit();

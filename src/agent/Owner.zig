@@ -65,8 +65,8 @@ working: u32 = 0,
 painting: bool = false,
 /// The widgets changed while a worker painted.
 paint_again: bool = false,
-/// Asks for a paint once the widgets expired.
-refresh: ?std.Io.Future(void) = null,
+/// When the widgets expire, so the owner paints again.
+refresh_at: ?std.Io.Clock.Timestamp = null,
 /// The functions of keys that run.
 keys: u32 = 0,
 /// The events that handlers of overlays, other than those of the agent, have
@@ -90,8 +90,8 @@ display: widgets.ActivityDisplay = .{},
 /// The text of the activity of the run, as a tool set it. Null for "Working".
 activity_text: ?[]const u8 = null,
 catalog: Agent.CatalogState = .idle,
-/// Sends `tick` when the activity that shows may change.
-timer: ?std.Io.Future(void) = null,
+/// When the shown activity may change.
+tick_at: ?std.Io.Clock.Timestamp = null,
 /// The UI whose ui_attach hooks run.
 pending: ?PendingAttach = null,
 /// Tells an attach from the attaches before it.
@@ -182,8 +182,22 @@ pub fn main(agent: *Agent) void {
     // The first footer, which a UI that attaches gets.
     self.repaint();
     while (self.goesOn()) {
-        switch (agent.events.getOneUncancelable(agent.io) catch unreachable) {
-            .request => |request| self.handle(request),
+        const queues = .{ .requests = &agent.inbox, .events = &agent.events };
+        const taken = agent.doorbell.select(agent.io, queues, self.nextDeadline()) catch |err| switch (err) {
+            error.Canceled => unreachable,
+        };
+        const next = switch (taken) {
+            .requests => |request| {
+                self.handle(request);
+                continue;
+            },
+            .timeout => {
+                self.timersExpired();
+                continue;
+            },
+            .events => |event| event,
+        };
+        switch (next) {
             .message => |message| {
                 self.observe(message);
                 self.send(message);
@@ -222,7 +236,6 @@ pub fn main(agent: *Agent) void {
             .delivered => self.deliveries -= 1,
             .outbox => |report| self.outboxNews(report.seq, report.news),
             .painted => |expires| self.painted(expires),
-            .repaint => self.repaint(),
             .wake => |event| self.wake(event),
             .chosen => {
                 const selected = self.selection();
@@ -234,7 +247,6 @@ pub fn main(agent: *Agent) void {
                 self.sendBindings();
                 self.repaint();
             },
-            .tick => self.showActivity(),
             .activity => |text| {
                 self.setActivityText(if (self.running) text else null);
                 if (!self.running) agent.gpa.free(text);
@@ -273,8 +285,6 @@ pub fn main(agent: *Agent) void {
         error.Canceled => unreachable,
     };
     self.forgetCall();
-    if (self.timer) |*timer| timer.cancel(agent.io);
-    if (self.refresh) |*refresh| refresh.cancel(agent.io);
     for (self.held.items) |event| event.deinit(agent.gpa);
     self.held.deinit(agent.gpa);
     for (self.unseen.items) |notice| agent.gpa.free(notice.text);
@@ -376,21 +386,28 @@ fn showActivity(self: *Owner) void {
         self.sendActivity();
         self.repaint();
     }
-    if (self.timer) |*timer| timer.cancel(agent.io);
-    self.timer = null;
-    const at = next orelse return;
-    self.timer = agent.io.concurrent(tickAfter, .{ agent, at - now }) catch {
-        // Without a timer, nothing would show or hide it later.
-        self.display.shown = wanted;
-        self.display.since = now;
-        {
-            agent.status_lock.lockUncancelable(agent.io);
-            defer agent.status_lock.unlock(agent.io);
-            agent.activity = wanted;
-        }
-        self.sendActivity();
+    self.tick_at = if (next) |at| fromNow(agent.io, at - now) else null;
+}
+
+fn fromNow(io: std.Io, delay_ms: i64) std.Io.Clock.Timestamp {
+    return .fromNow(io, .{ .raw = .fromMilliseconds(delay_ms), .clock = .awake });
+}
+
+fn nextDeadline(self: *const Owner) ?std.Io.Clock.Timestamp {
+    const tick = self.tick_at orelse return self.refresh_at;
+    const refresh = self.refresh_at orelse return tick;
+    return if (tick.raw.nanoseconds < refresh.raw.nanoseconds) tick else refresh;
+}
+
+fn timersExpired(self: *Owner) void {
+    const now = std.Io.Clock.awake.now(self.agent.io).nanoseconds;
+    if (self.tick_at) |at| if (at.raw.nanoseconds <= now) {
+        self.tick_at = null;
+        self.showActivity();
+    };
+    if (self.refresh_at) |at| if (at.raw.nanoseconds <= now) {
+        self.refresh_at = null;
         self.repaint();
-        return;
     };
 }
 
@@ -399,16 +416,6 @@ fn sendActivity(self: *Owner) void {
     const shown = self.display.shown orelse return self.send(.{ .activity = null });
     const text = self.agent.gpa.dupe(u8, shown.text) catch return;
     self.send(.{ .activity = .{ .text = text, .progress = shown.progress } });
-}
-
-// A task that only sleeps, because of a gap in std.Io: the owner cannot wait
-// on its events queue and a deadline in one call. Io.Queue.get has no
-// timeout, and Io.Batch cannot wait on a queue.
-fn tickAfter(agent: *Agent, delay_ms: i64) void {
-    agent.io.sleep(.fromMilliseconds(delay_ms), .awake) catch return;
-    agent.events.putOne(agent.io, .tick) catch |err| switch (err) {
-        error.Canceled, error.Closed => {},
-    };
 }
 
 /// Has the widgets made again on a worker. A paint that comes while one
@@ -431,8 +438,7 @@ fn painted(self: *Owner, expires: ?i64) void {
     const agent = self.agent;
     self.working -= 1;
     self.painting = false;
-    if (self.refresh) |*refresh| refresh.cancel(agent.io);
-    self.refresh = null;
+    self.refresh_at = null;
     if (self.paint_again) {
         self.paint_again = false;
         return self.repaint();
@@ -440,15 +446,7 @@ fn painted(self: *Owner, expires: ?i64) void {
     const at = expires orelse return;
     const now: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(agent.io).nanoseconds, std.time.ns_per_ms));
     const delay_ms = @max(at - now, Agent.min_refresh_ms);
-    self.refresh = agent.io.concurrent(refreshAfter, .{ agent, delay_ms }) catch null;
-}
-
-// A task that only sleeps, for the same gap in std.Io as `tickAfter`.
-fn refreshAfter(agent: *Agent, delay_ms: i64) void {
-    agent.io.sleep(.fromMilliseconds(delay_ms), .awake) catch return;
-    agent.events.putOne(agent.io, .repaint) catch |err| switch (err) {
-        error.Canceled, error.Closed => {},
-    };
+    self.refresh_at = fromNow(agent.io, delay_ms);
 }
 
 /// Tracks the active tool call from its messages so actions route
@@ -1298,13 +1296,13 @@ fn workJob(driven: *Driven, command: Turn.Command) void {
     else |err| switch (err) {
         error.OutOfMemory => .out_of_memory,
     };
-    agent.events.putOneUncancelable(agent.io, .{ .turn = .{ .driven = driven, .event = event } }) catch unreachable;
+    agent.events.putUncancelable(agent.io, .{ .turn = .{ .driven = driven, .event = event } }) catch unreachable;
 }
 
 fn workBatch(driven: *Driven) void {
     const agent = driven.run.agent;
     driven.run.runBatch(&driven.batch.?);
-    agent.events.putOneUncancelable(agent.io, .{ .calls_ended = driven }) catch unreachable;
+    agent.events.putUncancelable(agent.io, .{ .calls_ended = driven }) catch unreachable;
 }
 
 /// Gives each turn an interrupt. While a job runs, the turn gets the
