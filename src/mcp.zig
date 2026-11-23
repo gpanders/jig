@@ -3,7 +3,9 @@
 //! `work` named `search` is the tool `work__search`.
 
 const std = @import("std");
+const auth = @import("auth.zig");
 const config = @import("config.zig");
+const oauth = @import("oauth.zig");
 const tools = @import("tools.zig");
 const registry = @import("registry.zig");
 const sse = @import("providers/sse.zig");
@@ -15,12 +17,15 @@ const Tool = tools.Tool;
 
 const cancel_wait: Io.Duration = .fromSeconds(2);
 const max_tool_pages: u32 = 100;
+const refresh_skew_ms: i64 = 60_000;
 
 /// Encodes as `{}`, which an empty tuple does not.
 const Empty = struct {};
 
 /// The protocol version that jig asks for.
 pub const protocol_version = "2025-11-25";
+
+pub const OAuthConfig = oauth.ClientConfig;
 
 /// One server, as `jig.mcp` gives it.
 pub const Server = struct {
@@ -31,6 +36,7 @@ pub const Server = struct {
     headers: []const config.Header = &.{},
     /// The names of the tools to keep, as the server names them. Null keeps all.
     tools: ?[]const []const u8 = null,
+    oauth: OAuthConfig = .{},
 };
 
 /// The servers of a core and their tools. It must outlive every user of its
@@ -39,18 +45,40 @@ pub const Servers = struct {
     gpa: Allocator,
     io: Io,
     connections: []Connection,
+    auth_path: ?[]const u8 = null,
+    login_timeout: Io.Duration = .fromSeconds(300),
     /// Guards the state of each connection.
     lock: Io.Mutex = .init,
+    /// Serializes interactive OAuth login flows so only one prompts at a time.
+    auth_lock: Io.Mutex = .init,
     connecting: Io.Group = .init,
     notify: ?tools.Notify = null,
 
+    pub const Options = struct {
+        auth_path: ?[]const u8 = null,
+        login_timeout: Io.Duration = .fromSeconds(300),
+    };
+
     /// Expands the urls and headers with `env`. A server whose url or
     /// headers name a variable that is not set gives a notice when it starts.
-    pub fn init(gpa: Allocator, io: Io, servers: []const Server, env: *const std.process.Environ.Map) !*Servers {
+    pub fn init(
+        gpa: Allocator,
+        io: Io,
+        servers: []const Server,
+        env: *const std.process.Environ.Map,
+        options: Options,
+    ) !*Servers {
         const self = try gpa.create(Servers);
         errdefer gpa.destroy(self);
         const connections = try gpa.alloc(Connection, servers.len);
-        self.* = .{ .gpa = gpa, .io = io, .connections = connections };
+        self.* = .{
+            .gpa = gpa,
+            .io = io,
+            .connections = connections,
+            .auth_path = if (options.auth_path) |p| try gpa.dupe(u8, p) else null,
+            .login_timeout = options.login_timeout,
+        };
+        errdefer if (self.auth_path) |p| gpa.free(p);
         var made: usize = 0;
         errdefer {
             for (connections[0..made]) |*connection| connection.deinit();
@@ -74,7 +102,7 @@ pub const Servers = struct {
         }
     }
 
-    /// Stops the servers that still connect. They tell no one after this.
+    /// Stops background connect and auth tasks. They emit no notices after this.
     pub fn stop(self: *Servers) void {
         self.connecting.cancel(self.io);
         self.notify = null;
@@ -84,6 +112,7 @@ pub const Servers = struct {
         self.stop();
         for (self.connections) |*connection| connection.deinit();
         self.gpa.free(self.connections);
+        if (self.auth_path) |p| self.gpa.free(p);
         self.gpa.destroy(self);
     }
 
@@ -125,22 +154,87 @@ pub const Servers = struct {
     }
 };
 
+const OwnedToken = struct {
+    access: []const u8,
+    refresh: ?[]const u8 = null,
+    expires: ?i64 = null,
+    issuer: ?[]const u8 = null,
+    resource: ?[]const u8 = null,
+    token_endpoint: ?[]const u8 = null,
+    client_id: ?[]const u8 = null,
+    client_secret: ?[]const u8 = null,
+    token_auth_method: ?[]const u8 = null,
+    scope: ?[]const u8 = null,
+
+    fn fromStored(gpa: Allocator, stored: auth.Stored) Allocator.Error!?OwnedToken {
+        if (stored.type != .oauth) return null;
+        const raw_access = stored.access orelse return null;
+        var out: OwnedToken = .{ .access = try gpa.dupe(u8, raw_access), .expires = stored.expires };
+        errdefer out.deinit(gpa);
+        if (stored.refresh) |v| out.refresh = try gpa.dupe(u8, v);
+        if (stored.issuer) |v| out.issuer = try gpa.dupe(u8, v);
+        if (stored.resource) |v| out.resource = try gpa.dupe(u8, v);
+        if (stored.token_endpoint) |v| out.token_endpoint = try gpa.dupe(u8, v);
+        if (stored.client_id) |v| out.client_id = try gpa.dupe(u8, v);
+        if (stored.client_secret) |v| out.client_secret = try gpa.dupe(u8, v);
+        if (stored.token_auth_method) |v| out.token_auth_method = try gpa.dupe(u8, v);
+        if (stored.scope) |v| out.scope = try gpa.dupe(u8, v);
+        return out;
+    }
+
+    fn toStored(self: OwnedToken) auth.Stored {
+        return .{
+            .type = .oauth,
+            .access = self.access,
+            .refresh = self.refresh,
+            .expires = self.expires,
+            .issuer = self.issuer,
+            .resource = self.resource,
+            .token_endpoint = self.token_endpoint,
+            .client_id = self.client_id,
+            .client_secret = self.client_secret,
+            .token_auth_method = self.token_auth_method,
+            .scope = self.scope,
+        };
+    }
+
+    fn deinit(self: *OwnedToken, gpa: Allocator) void {
+        gpa.free(self.access);
+        if (self.refresh) |v| gpa.free(v);
+        if (self.issuer) |v| gpa.free(v);
+        if (self.resource) |v| gpa.free(v);
+        if (self.token_endpoint) |v| gpa.free(v);
+        if (self.client_id) |v| gpa.free(v);
+        if (self.client_secret) |v| gpa.free(v);
+        if (self.token_auth_method) |v| gpa.free(v);
+        if (self.scope) |v| gpa.free(v);
+        self.* = undefined;
+    }
+};
+
 const Connection = struct {
     owner: *Servers,
     /// Owns the expanded config, the session and the tools.
     arena_state: std.heap.ArenaAllocator,
     name: []const u8,
+    url: ?[]const u8 = null,
+    resource_key: ?[]const u8 = null,
     uri: ?std.Uri,
     headers: []const std.http.Header,
+    has_static_auth: bool = false,
+    oauth_cfg: OAuthConfig = .{},
     keep: ?[]const []const u8,
     /// Why the config cannot be used, before it connects.
     problem: ?[]const u8 = null,
     client: std.http.Client,
     /// Guarded by `Servers.lock`.
-    state: enum { connecting, ready, failed } = .connecting,
+    state: enum { connecting, authorizing, ready, failed } = .connecting,
     /// Guarded by `session_lock`; allocated on `owner.gpa`.
     session_lock: Io.Mutex = .init,
     session: ?[]const u8 = null,
+    /// Guarded by `token_lock`; allocated on `owner.gpa`.
+    token_lock: Io.Mutex = .init,
+    token: ?OwnedToken = null,
     version: []const u8 = protocol_version,
     tools: []Tool = &.{},
     remotes: []Remote = &.{},
@@ -176,7 +270,10 @@ const Connection = struct {
             self.problem = "its url is not valid";
             return;
         };
-        self.uri = std.Uri.parse(try arena.dupe(u8, valid_url)) catch {
+        const duped_url = try arena.dupe(u8, valid_url);
+        self.url = duped_url;
+        self.resource_key = oauth.canonicalResource(arena, duped_url) catch null;
+        self.uri = std.Uri.parse(duped_url) catch {
             self.problem = "its url is not valid";
             return;
         };
@@ -200,28 +297,58 @@ const Connection = struct {
                 self.problem = try arena.print("the value of its header {s} is not valid", .{given.name});
                 return;
             }
+            if (std.ascii.eqlIgnoreCase(given.name, "authorization")) self.has_static_auth = true;
             header.* = .{ .name = try arena.dupe(u8, given.name), .value = try arena.dupe(u8, value) };
         }
         self.headers = headers;
+
+        var oauth_cfg: OAuthConfig = .{};
+        if (server.oauth.client_id) |id| oauth_cfg.client_id = try arena.dupe(u8, id);
+        if (server.oauth.client_secret) |raw_secret| {
+            const expanded = config.expand(arena, raw_secret, env, &missing) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.NotSet => {
+                    self.problem = try arena.print(
+                        "its oauth.client_secret needs ${{{s}}}, which is not set",
+                        .{missing},
+                    );
+                    return;
+                },
+            };
+            oauth_cfg.client_secret = try arena.dupe(u8, expanded);
+        }
+        if (server.oauth.scopes.len > 0) {
+            const scopes = try arena.alloc([]const u8, server.oauth.scopes.len);
+            for (scopes, server.oauth.scopes) |*slot, sc| slot.* = try arena.dupe(u8, sc);
+            oauth_cfg.scopes = scopes;
+        }
+        self.oauth_cfg = oauth_cfg;
     }
 
     fn deinit(self: *Connection) void {
         if (self.session) |session| self.owner.gpa.free(session);
+        if (self.token) |*tok| tok.deinit(self.owner.gpa);
         self.client.deinit();
         self.arena_state.deinit();
         self.* = undefined;
     }
 
+    fn notifyInfo(self: *Connection, comptime fmt: []const u8, args: anytype) void {
+        const notify = self.owner.notify orelse return;
+        var buffer: [2048]u8 = undefined;
+        const text = std.mem.print(&buffer, fmt, args) catch return;
+        notify.send(notify.ctx, .info, text);
+    }
+
+    fn notifyErr(self: *Connection, comptime fmt: []const u8, args: anytype) void {
+        const notify = self.owner.notify orelse return;
+        var buffer: [1024]u8 = undefined;
+        const text = std.mem.print(&buffer, fmt, args) catch "an MCP server error occurred";
+        notify.send(notify.ctx, .err, text);
+    }
+
     fn fail(self: *Connection, why: []const u8) void {
-        if (self.owner.notify) |notify| {
-            var buffer: [512]u8 = undefined;
-            const text = std.mem.print(
-                &buffer,
-                "the MCP server {s} cannot be used: {s}",
-                .{ self.name, why },
-            ) catch "an MCP server cannot be used";
-            notify.send(notify.ctx, .err, text);
-        }
+        self.notifyErr("the MCP server {s} cannot be used: {s}", .{ self.name, why });
         self.owner.lock.lockUncancelable(self.owner.io);
         defer self.owner.lock.unlock(self.owner.io);
         self.state = .failed;
@@ -229,9 +356,17 @@ const Connection = struct {
 
     fn connect(self: *Connection) void {
         if (self.problem) |why| return self.fail(why);
+        if (!self.has_static_auth) self.loadStoredToken();
         var diagnostics: Diagnostics = .{};
-        self.handshake(&diagnostics) catch |err| switch (err) {
+        var challenge_arena: std.heap.ArenaAllocator = .init(self.owner.gpa);
+        defer challenge_arena.deinit();
+        var challenge: ?oauth.Challenge = null;
+        self.handshake(&diagnostics, challenge_arena.allocator(), &challenge) catch |err| switch (err) {
             error.Canceled => return,
+            error.Unauthorized => {
+                if (!self.has_static_auth) return self.authorizeAndConnect(challenge);
+                return self.fail(if (diagnostics.len > 0) diagnostics.message() else "unauthorized");
+            },
             else => return self.fail(if (diagnostics.len > 0) diagnostics.message() else @errorName(err)),
         };
         self.owner.lock.lockUncancelable(self.owner.io);
@@ -239,21 +374,134 @@ const Connection = struct {
         self.state = .ready;
     }
 
-    fn handshake(self: *Connection, diagnostics: *Diagnostics) !void {
+    fn loadStoredToken(self: *Connection) void {
+        const auth_path = self.owner.auth_path orelse return;
+        const key = self.resource_key orelse return;
+        var arena_state: std.heap.ArenaAllocator = .init(self.owner.gpa);
+        defer arena_state.deinit();
+        const store = auth.load(self.owner.io, arena_state.allocator(), auth_path) catch return;
+        const stored = store.map.get(key) orelse return;
+        const owned = OwnedToken.fromStored(self.owner.gpa, stored) catch return orelse return;
+        self.token_lock.lockUncancelable(self.owner.io);
+        defer self.token_lock.unlock(self.owner.io);
+        if (self.token) |*old| old.deinit(self.owner.gpa);
+        self.token = owned;
+    }
+
+    fn authorizeAndConnect(self: *Connection, challenge: ?oauth.Challenge) void {
+        // Move out of `.connecting` immediately so `settle()` does not block chat
+        // while waiting for the user to click the login URL.
+        {
+            self.owner.lock.lockUncancelable(self.owner.io);
+            defer self.owner.lock.unlock(self.owner.io);
+            self.state = .authorizing;
+        }
+        var oauth_diag: oauth.Diagnostics = .{};
+        self.runInteractiveLogin(challenge, &oauth_diag) catch |err| switch (err) {
+            error.Canceled => return,
+            error.Timeout => return self.fail("login timed out; run `jig auth login mcp:<server>`"),
+            else => return self.fail(if (oauth_diag.len > 0) oauth_diag.message() else @errorName(err)),
+        };
+        var diagnostics: Diagnostics = .{};
+        var scratch: std.heap.ArenaAllocator = .init(self.owner.gpa);
+        defer scratch.deinit();
+        var ignored: ?oauth.Challenge = null;
+        self.handshake(&diagnostics, scratch.allocator(), &ignored) catch |err| switch (err) {
+            error.Canceled => return,
+            else => return self.fail(if (diagnostics.len > 0) diagnostics.message() else @errorName(err)),
+        };
+        {
+            self.owner.lock.lockUncancelable(self.owner.io);
+            defer self.owner.lock.unlock(self.owner.io);
+            self.state = .ready;
+        }
+        self.notifyInfo("MCP server {s} connected", .{self.name});
+    }
+
+    fn reauthorize(self: *Connection) void {
+        var oauth_diag: oauth.Diagnostics = .{};
+        var probe_arena: std.heap.ArenaAllocator = .init(self.owner.gpa);
+        defer probe_arena.deinit();
+        const challenge = if (self.url) |u|
+            oauth.probeChallenge(probe_arena.allocator(), &self.client, u) catch null
+        else
+            null;
+        self.runInteractiveLogin(challenge, &oauth_diag) catch |err| switch (err) {
+            error.Canceled => return,
+            else => return self.fail(if (oauth_diag.len > 0) oauth_diag.message() else @errorName(err)),
+        };
+        {
+            self.owner.lock.lockUncancelable(self.owner.io);
+            defer self.owner.lock.unlock(self.owner.io);
+            self.state = .ready;
+        }
+        self.notifyInfo("MCP server {s} reconnected", .{self.name});
+    }
+
+    fn runInteractiveLogin(
+        self: *Connection,
+        challenge: ?oauth.Challenge,
+        diagnostics: *oauth.Diagnostics,
+    ) oauth.Error!void {
+        const url = self.url orelse return diagnostics.fail("missing server URL", .{});
+        self.owner.auth_lock.lockUncancelable(self.owner.io);
+        defer self.owner.auth_lock.unlock(self.owner.io);
+        var flow = try oauth.startLogin(
+            self.owner.gpa,
+            self.owner.io,
+            &self.client,
+            url,
+            challenge,
+            self.oauth_cfg,
+            diagnostics,
+        );
+        defer flow.deinit();
+        self.notifyInfo("MCP server {s} requires login: {s}", .{ self.name, flow.authorization_url });
+        var scratch: std.heap.ArenaAllocator = .init(self.owner.gpa);
+        defer scratch.deinit();
+        const now_ms: i64 = @intCast(Io.Clock.real.now(self.owner.io).toMilliseconds());
+        const stored = try flow.waitAndExchange(
+            scratch.allocator(),
+            now_ms,
+            self.owner.login_timeout,
+            diagnostics,
+        );
+        const owned = try OwnedToken.fromStored(self.owner.gpa, stored) orelse
+            return diagnostics.fail("token response missing access token", .{});
+        {
+            self.token_lock.lockUncancelable(self.owner.io);
+            defer self.token_lock.unlock(self.owner.io);
+            if (self.token) |*old| old.deinit(self.owner.gpa);
+            self.token = owned;
+        }
+        if (self.owner.auth_path) |path| if (self.resource_key) |key| {
+            auth.saveEntry(self.owner.gpa, self.owner.io, path, key, stored) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => self.notifyErr("MCP server {s}: could not save credentials to {s}", .{ self.name, path }),
+            };
+        };
+    }
+
+    fn handshake(
+        self: *Connection,
+        diagnostics: *Diagnostics,
+        challenge_arena: Allocator,
+        challenge_out: *?oauth.Challenge,
+    ) !void {
         const arena = self.arena_state.allocator();
         var scratch_state: std.heap.ArenaAllocator = .init(self.owner.gpa);
         defer scratch_state.deinit();
         const scratch = scratch_state.allocator();
 
-        const started = try self.rpc(scratch, "initialize", .{
+        const started = try self.rpcInner(scratch, "initialize", .{
             .protocolVersion = protocol_version,
             .capabilities = Empty{},
             .clientInfo = .{ .name = "jig", .version = "0" },
-        }, null, diagnostics);
+        }, null, diagnostics, false, challenge_arena, challenge_out);
         if (started.object.get("protocolVersion")) |version| if (version == .string) {
             self.version = try arena.dupe(u8, version.string);
         };
-        try self.notifyServer(scratch, "notifications/initialized", diagnostics);
+        try self.notifyServer(scratch, "notifications/initialized", diagnostics, challenge_arena, challenge_out);
 
         var found: std.ArrayList(Tool) = .empty;
         var remotes: std.ArrayList(Remote) = .empty;
@@ -261,9 +509,27 @@ const Connection = struct {
         var pages: u32 = 0;
         while (pages < max_tool_pages) : (pages += 1) {
             const page = if (cursor) |next|
-                try self.rpc(scratch, "tools/list", .{ .cursor = next }, null, diagnostics)
+                try self.rpcInner(
+                    scratch,
+                    "tools/list",
+                    .{ .cursor = next },
+                    null,
+                    diagnostics,
+                    false,
+                    challenge_arena,
+                    challenge_out,
+                )
             else
-                try self.rpc(scratch, "tools/list", Empty{}, null, diagnostics);
+                try self.rpcInner(
+                    scratch,
+                    "tools/list",
+                    Empty{},
+                    null,
+                    diagnostics,
+                    false,
+                    challenge_arena,
+                    challenge_out,
+                );
             const listed = page.object.get("tools") orelse return diagnostics.fail("tools/list gave no tools", .{});
             if (listed != .array) return diagnostics.fail("tools/list gave no list of tools", .{});
             for (listed.array.items) |item| {
@@ -316,19 +582,40 @@ const Connection = struct {
         abort: ?*Abort,
         diagnostics: *Diagnostics,
     ) !std.json.Value {
+        var challenge: ?oauth.Challenge = null;
+        return self.rpcInner(arena, method, params, abort, diagnostics, true, arena, &challenge);
+    }
+
+    fn rpcInner(
+        self: *Connection,
+        arena: Allocator,
+        method: []const u8,
+        params: anytype,
+        abort: ?*Abort,
+        diagnostics: *Diagnostics,
+        mid_session: bool,
+        challenge_arena: Allocator,
+        challenge_out: *?oauth.Challenge,
+    ) !std.json.Value {
         const id = self.next_id.fetchAdd(1, .monotonic);
         const body = try std.json.Stringify.valueAlloc(
             arena,
             .{ .jsonrpc = "2.0", .id = id, .method = method, .params = params },
             .{},
         );
-        const message = if (abort) |set|
-            self.postAbortable(arena, body, id, set, null, diagnostics) catch |err| {
-                if (err == error.Aborted) self.cancelRequest(arena, id);
-                return err;
-            }
-        else
-            try self.post(arena, body, id, diagnostics);
+        const message = self.sendWithAuthRetry(
+            arena,
+            body,
+            id,
+            abort,
+            diagnostics,
+            mid_session,
+            challenge_arena,
+            challenge_out,
+        ) catch |err| {
+            if (err == error.Aborted) self.cancelRequest(arena, id);
+            return err;
+        };
         const reply = message orelse return diagnostics.fail("{s}: the server sent no response", .{method});
         if (reply.object.get("error")) |failure| {
             const text = if (failure == .object)
@@ -349,9 +636,65 @@ const Connection = struct {
         return result;
     }
 
-    fn notifyServer(self: *Connection, arena: Allocator, method: []const u8, diagnostics: *Diagnostics) !void {
+    fn sendWithAuthRetry(
+        self: *Connection,
+        arena: Allocator,
+        body: []const u8,
+        id: ?u64,
+        abort: ?*Abort,
+        diagnostics: *Diagnostics,
+        mid_session: bool,
+        challenge_arena: Allocator,
+        challenge_out: *?oauth.Challenge,
+    ) !?std.json.Value {
+        var attempt: u2 = 0;
+        while (attempt < 2) : (attempt += 1) {
+            const sent_token = try self.currentBearer(arena);
+            const result = if (abort) |set|
+                self.postAbortable(arena, body, id, set, null, sent_token, diagnostics, challenge_arena, challenge_out)
+            else
+                self.post(arena, body, id, sent_token, diagnostics, challenge_arena, challenge_out);
+            return result catch |err| switch (err) {
+                error.Unauthorized => {
+                    if (attempt == 0 and !self.has_static_auth) {
+                        if (try self.refreshAfter401(sent_token)) continue;
+                    }
+                    if (mid_session and !self.has_static_auth) {
+                        self.triggerReauthorize();
+                        return error.AuthRequired;
+                    }
+                    return error.Unauthorized;
+                },
+                else => return err,
+            };
+        }
+        return error.Unauthorized;
+    }
+
+    fn triggerReauthorize(self: *Connection) void {
+        const should_start = blk: {
+            self.owner.lock.lockUncancelable(self.owner.io);
+            defer self.owner.lock.unlock(self.owner.io);
+            if (self.state == .authorizing) break :blk false;
+            self.state = .authorizing;
+            break :blk true;
+        };
+        if (!should_start) return;
+        self.owner.connecting.concurrent(self.owner.io, Connection.reauthorize, .{self}) catch {
+            self.fail("cannot start re-authentication task");
+        };
+    }
+
+    fn notifyServer(
+        self: *Connection,
+        arena: Allocator,
+        method: []const u8,
+        diagnostics: *Diagnostics,
+        challenge_arena: Allocator,
+        challenge_out: *?oauth.Challenge,
+    ) !void {
         const body = try std.json.Stringify.valueAlloc(arena, .{ .jsonrpc = "2.0", .method = method }, .{});
-        _ = try self.post(arena, body, null, diagnostics);
+        _ = try self.sendWithAuthRetry(arena, body, null, null, diagnostics, false, challenge_arena, challenge_out);
     }
 
     fn cancelRequest(self: *Connection, arena: Allocator, id: u64) void {
@@ -362,7 +705,19 @@ const Connection = struct {
         }, .{}) catch return;
         var diagnostics: Diagnostics = .{};
         var never: Abort = .{};
-        _ = self.postAbortable(arena, body, null, &never, cancel_wait, &diagnostics) catch |err| switch (err) {
+        var ignored: ?oauth.Challenge = null;
+        const tok = self.currentBearer(arena) catch null;
+        _ = self.postAbortable(
+            arena,
+            body,
+            null,
+            &never,
+            cancel_wait,
+            tok,
+            &diagnostics,
+            arena,
+            &ignored,
+        ) catch |err| switch (err) {
             else => {},
         };
     }
@@ -374,7 +729,10 @@ const Connection = struct {
         id: ?u64,
         abort: *Abort,
         timeout: ?Io.Duration,
+        bearer: ?[]const u8,
         diagnostics: *Diagnostics,
+        challenge_arena: Allocator,
+        challenge_out: *?oauth.Challenge,
     ) !?std.json.Value {
         // A blocked socket read does not see the abort, so the request runs
         // in its own task and the abort cancels it.
@@ -388,7 +746,11 @@ const Connection = struct {
         defer select.cancelDiscard();
         try select.concurrent(.stop, Abort.wait, .{ abort, self.owner.io, .none });
         if (timeout) |limit| try select.concurrent(.late, Io.sleep, .{ self.owner.io, limit, .awake });
-        try select.concurrent(.reply, post, .{ self, arena, body, id, diagnostics });
+        try select.concurrent(
+            .reply,
+            post,
+            .{ self, arena, body, id, bearer, diagnostics, challenge_arena, challenge_out },
+        );
         while (true) switch (try select.await()) {
             .reply => |result| return result,
             .stop => |set| if (set) return error.Aborted,
@@ -401,7 +763,59 @@ const Connection = struct {
         };
     }
 
-    const PostError = error{ OutOfMemory, Http, Canceled };
+    const PostError = error{ OutOfMemory, Http, Unauthorized, Canceled };
+
+    fn currentBearer(self: *Connection, arena: Allocator) Allocator.Error!?[]const u8 {
+        if (self.has_static_auth) return null;
+        self.token_lock.lockUncancelable(self.owner.io);
+        defer self.token_lock.unlock(self.owner.io);
+        const tok = self.token orelse return null;
+        const now_ms: i64 = @intCast(Io.Clock.real.now(self.owner.io).toMilliseconds());
+        if (tok.expires) |exp| if (exp -| refresh_skew_ms <= now_ms and tok.refresh != null) {
+            _ = self.refreshLocked() catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {},
+            };
+        };
+        const active = self.token orelse return null;
+        return try arena.print("Bearer {s}", .{active.access});
+    }
+
+    fn refreshAfter401(self: *Connection, sent_bearer: ?[]const u8) Allocator.Error!bool {
+        self.token_lock.lockUncancelable(self.owner.io);
+        defer self.token_lock.unlock(self.owner.io);
+        const tok = self.token orelse return false;
+        if (sent_bearer) |sent| {
+            if (std.mem.startsWith(u8, sent, "Bearer ") and !std.mem.eql(u8, sent["Bearer ".len..], tok.access)) {
+                // Another concurrent request already refreshed the token.
+                return true;
+            }
+        }
+        if (tok.refresh == null) return false;
+        return self.refreshLocked() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => false,
+        };
+    }
+
+    fn refreshLocked(self: *Connection) oauth.Error!bool {
+        const tok = self.token orelse return false;
+        var scratch: std.heap.ArenaAllocator = .init(self.owner.gpa);
+        defer scratch.deinit();
+        var diag: oauth.Diagnostics = .{};
+        const now_ms: i64 = @intCast(Io.Clock.real.now(self.owner.io).toMilliseconds());
+        const updated = try oauth.refresh(scratch.allocator(), &self.client, tok.toStored(), now_ms, &diag);
+        const owned = try OwnedToken.fromStored(self.owner.gpa, updated) orelse return false;
+        if (self.token) |*old| old.deinit(self.owner.gpa);
+        self.token = owned;
+        if (self.owner.auth_path) |path| if (self.resource_key) |key| {
+            auth.saveEntry(self.owner.gpa, self.owner.io, path, key, updated) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {},
+            };
+        };
+        return true;
+    }
 
     fn currentSession(self: *Connection, arena: Allocator) Allocator.Error!?[]const u8 {
         self.session_lock.lockUncancelable(self.owner.io);
@@ -424,13 +838,19 @@ const Connection = struct {
         arena: Allocator,
         body: []const u8,
         id: ?u64,
+        bearer: ?[]const u8,
         diagnostics: *Diagnostics,
+        challenge_arena: Allocator,
+        challenge_out: *?oauth.Challenge,
     ) PostError!?std.json.Value {
         var headers: std.ArrayList(std.http.Header) = .empty;
         try headers.append(arena, .{ .name = "accept", .value = "application/json, text/event-stream" });
         try headers.append(arena, .{ .name = "mcp-protocol-version", .value = self.version });
         if (try self.currentSession(arena)) |session| {
             try headers.append(arena, .{ .name = "mcp-session-id", .value = session });
+        }
+        if (bearer) |auth_val| {
+            try headers.append(arena, .{ .name = "authorization", .value = auth_val });
         }
         try headers.appendSlice(arena, self.headers);
 
@@ -446,10 +866,13 @@ const Connection = struct {
         req.sendBodyComplete(@constCast(body)) catch |err| return httpFail(req.connection, diagnostics, err);
         var response = req.receiveHead(&.{}) catch |err| return httpFail(req.connection, diagnostics, err);
 
+        var www_auth: ?oauth.Challenge = null;
         var it = response.head.iterateHeaders();
         while (it.next()) |header| {
             if (std.ascii.eqlIgnoreCase(header.name, "mcp-session-id")) {
                 try self.updateSession(header.value);
+            } else if (std.ascii.eqlIgnoreCase(header.name, "www-authenticate")) {
+                if (www_auth == null) www_auth = try oauth.parseChallenge(challenge_arena, header.value);
             }
         }
         const status = response.head.status;
@@ -459,6 +882,33 @@ const Connection = struct {
             false;
         var transfer: [16 * 1024]u8 = undefined;
         const reader = response.reader(&transfer);
+        if (status == .unauthorized) {
+            _ = reader.discardRemaining() catch |err| switch (err) {
+                else => {},
+            };
+            challenge_out.* = www_auth;
+            diagnostics.print("HTTP 401: authentication required", .{});
+            return error.Unauthorized;
+        }
+        if (status == .forbidden) if (www_auth) |ch| if (ch.err) |code| {
+            if (std.mem.eql(u8, code, "insufficient_scope")) {
+                _ = reader.discardRemaining() catch |err| switch (err) {
+                    else => {},
+                };
+                if (ch.scope) |sc| {
+                    self.notifyErr(
+                        "MCP server {s} requires additional scopes ({s}); run `jig auth login mcp:{s}`",
+                        .{ self.name, sc, self.name },
+                    );
+                } else {
+                    self.notifyErr(
+                        "MCP server {s} requires additional scopes; run `jig auth login mcp:{s}`",
+                        .{ self.name, self.name },
+                    );
+                }
+                return diagnostics.fail("HTTP 403: insufficient_scope", .{});
+            }
+        };
         if (status.class() != .success) {
             const text = reader.allocRemaining(arena, .limited(16 * 1024)) catch "";
             diagnostics.print("HTTP {d}: {s}", .{
@@ -551,6 +1001,12 @@ fn call(tool: *const Tool, ctx: tools.Context, arena: Allocator, args_json: []co
     ) catch |err| switch (err) {
         error.Aborted => return tools.plainResult(arena, "aborted by user", true),
         error.OutOfMemory => return tools.fail(arena, "out of memory", .{}),
+        error.AuthRequired => return tools.fail(
+            arena,
+            "MCP server {s} disconnected (authentication required). " ++
+                "A login URL has been shown to the user; retry after they log in.",
+            .{remote.connection.name},
+        ),
         else => return tools.fail(
             arena,
             "{s}",
@@ -638,6 +1094,17 @@ const FakeServer = struct {
     repeat_cursor: bool = false,
     rotate_session: bool = false,
     session_seq: std.atomic.Value(u32) = .init(1),
+    required_token: ?[]const u8 = null,
+    reject_refresh: bool = false,
+    base_buf: [64]u8 = undefined,
+
+    fn baseUrl(self: *FakeServer) []const u8 {
+        return std.mem.print(
+            &self.base_buf,
+            "http://127.0.0.1:{d}",
+            .{self.server.socket.address.getPort()},
+        ) catch unreachable;
+    }
 
     fn start(self: *FakeServer) !void {
         const address: Io.net.IpAddress = try .parse("127.0.0.1", 0);
@@ -694,8 +1161,10 @@ const FakeServer = struct {
             var request = http.receiveHead() catch return;
             var session: []const u8 = "-";
             var team: []const u8 = "-";
+            var auth_hdr: []const u8 = "";
             var session_buffer: [64]u8 = undefined;
             var team_buffer: [64]u8 = undefined;
+            var auth_buffer: [128]u8 = undefined;
             var it = request.iterateHeaders();
             while (it.next()) |header| {
                 if (std.ascii.eqlIgnoreCase(header.name, "mcp-session-id")) {
@@ -704,12 +1173,43 @@ const FakeServer = struct {
                 if (std.ascii.eqlIgnoreCase(header.name, "x-team")) {
                     team = try copyInto(&team_buffer, header.value);
                 }
+                if (std.ascii.eqlIgnoreCase(header.name, "authorization")) {
+                    auth_hdr = try copyInto(&auth_buffer, header.value);
+                }
             }
-            var body_buffer: [4096]u8 = undefined;
-            const body_reader = request.readerExpectNone(&body_buffer);
             var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
             defer arena_state.deinit();
             const arena = arena_state.allocator();
+            const target = request.head.target;
+            if (!std.mem.eql(u8, target, "/mcp")) {
+                try self.answerOAuth(arena, &request, target);
+                continue;
+            }
+            const wanted_tok = blk: {
+                self.lock.lockUncancelable(testing.io);
+                defer self.lock.unlock(testing.io);
+                break :blk self.required_token;
+            };
+            if (wanted_tok) |tok| {
+                const expected = try arena.print("Bearer {s}", .{tok});
+                if (!std.mem.eql(u8, auth_hdr, expected)) {
+                    var body_buf: [1024]u8 = undefined;
+                    _ = request.readerExpectNone(&body_buf).discardRemaining() catch |err| switch (err) {
+                        else => {},
+                    };
+                    const www = try arena.print(
+                        "Bearer realm=\"OAuth\", resource_metadata=\"{s}/.well-known/custom-prm/mcp\"",
+                        .{self.baseUrl()},
+                    );
+                    try request.respond("unauthorized", .{
+                        .status = .unauthorized,
+                        .extra_headers = &.{.{ .name = "www-authenticate", .value = www }},
+                    });
+                    continue;
+                }
+            }
+            var body_buffer: [4096]u8 = undefined;
+            const body_reader = request.readerExpectNone(&body_buffer);
             const body = try body_reader.allocRemaining(arena, .limited(1 << 20));
             const message = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
             const method = message.object.get("method").?.string;
@@ -788,6 +1288,72 @@ const FakeServer = struct {
         }
     }
 
+    fn answerOAuth(
+        self: *FakeServer,
+        arena: Allocator,
+        req: *std.http.Server.Request,
+        target: []const u8,
+    ) !void {
+        const base = self.baseUrl();
+        if (std.mem.eql(u8, target, "/.well-known/custom-prm/mcp")) {
+            const body = try arena.print(
+                "{{\"resource\":\"{s}/mcp\",\"authorization_servers\":[\"{s}\"]}}",
+                .{ base, base },
+            );
+            try req.respond(body, .{
+                .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+            });
+        } else if (std.mem.eql(u8, target, "/.well-known/oauth-authorization-server")) {
+            const body = try arena.print(
+                "{{\"issuer\":\"{s}\",\"authorization_endpoint\":\"{s}/authorize\"," ++
+                    "\"token_endpoint\":\"{s}/token\",\"registration_endpoint\":\"{s}/register\"," ++
+                    "\"code_challenge_methods_supported\":[\"S256\"]," ++
+                    "\"token_endpoint_auth_methods_supported\":[\"none\"]," ++
+                    "\"authorization_response_iss_parameter_supported\":true}}",
+                .{ base, base, base, base },
+            );
+            try req.respond(body, .{
+                .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+            });
+        } else if (std.mem.eql(u8, target, "/register")) {
+            var b: [2048]u8 = undefined;
+            _ = try req.readerExpectNone(&b).discardRemaining();
+            try req.respond("{\"client_id\":\"mcp-dcr-1\",\"token_endpoint_auth_method\":\"none\"}", .{
+                .status = .created,
+                .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+            });
+        } else if (std.mem.eql(u8, target, "/token")) {
+            var b: [4096]u8 = undefined;
+            const raw = try req.readerExpectNone(&b).allocRemaining(arena, .limited(64 * 1024));
+            if (std.mem.find(u8, raw, "grant_type=refresh_token") != null) {
+                const reject = blk: {
+                    self.lock.lockUncancelable(testing.io);
+                    defer self.lock.unlock(testing.io);
+                    break :blk self.reject_refresh;
+                };
+                if (reject) {
+                    try req.respond("{\"error\":\"invalid_grant\"}", .{ .status = .bad_request });
+                } else {
+                    const tok_body =
+                        "{\"access_token\":\"acc-2\",\"refresh_token\":\"ref-2\"," ++
+                        "\"token_type\":\"Bearer\",\"expires_in\":3600}";
+                    try req.respond(tok_body, .{
+                        .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                    });
+                }
+            } else {
+                const tok_body =
+                    "{\"access_token\":\"acc-1\",\"refresh_token\":\"ref-1\"," ++
+                    "\"token_type\":\"Bearer\",\"expires_in\":3600}";
+                try req.respond(tok_body, .{
+                    .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                });
+            }
+        } else {
+            try req.respond("not found", .{ .status = .not_found });
+        }
+    }
+
     fn copyInto(buffer: []u8, text: []const u8) ![]const u8 {
         if (text.len > buffer.len) return error.NoSpaceLeft;
         @memcpy(buffer[0..text.len], text);
@@ -804,6 +1370,7 @@ const FakeServer = struct {
 const Heard = struct {
     lock: Io.Mutex = .init,
     texts: std.ArrayList([]const u8) = .empty,
+    changed: Io.Condition = .init,
 
     fn notify(self: *Heard) tools.Notify {
         return .{ .ctx = self, .send = send };
@@ -818,6 +1385,29 @@ const Heard = struct {
             testing.allocator.free(duped);
             return;
         };
+        self.changed.broadcast(testing.io);
+    }
+
+    fn waitForSubstring(self: *Heard, needle: []const u8, start_index: usize) ![]const u8 {
+        const deadline = Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(5));
+        self.lock.lockUncancelable(testing.io);
+        defer self.lock.unlock(testing.io);
+        while (true) {
+            for (self.texts.items[start_index..]) |item| {
+                if (std.mem.find(u8, item, needle) != null) return item;
+            }
+            const now = Io.Clock.awake.now(testing.io);
+            if (now.nanoseconds >= deadline.nanoseconds) return error.Timeout;
+            const rem = Io.Duration.fromNanoseconds(deadline.nanoseconds - now.nanoseconds);
+            self.changed.waitTimeout(
+                testing.io,
+                &self.lock,
+                .{ .duration = .{ .raw = rem, .clock = .awake } },
+            ) catch |err| switch (err) {
+                error.Timeout => return error.Timeout,
+                error.Canceled => return error.Canceled,
+            };
+        }
     }
 
     fn deinit(self: *Heard) void {
@@ -844,7 +1434,7 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
         .url = fake.url(),
         .headers = &.{.{ .name = "x-team", .value = "${TEAM}" }},
         .tools = &.{ "search", "drop.all" },
-    }}, &env);
+    }}, &env, .{});
     defer servers.deinit();
     var heard: Heard = .{};
     defer heard.deinit();
@@ -890,7 +1480,13 @@ test "an interrupt ends a call that waits for its server" {
     defer fake.deinit();
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
-    const servers = try Servers.init(testing.allocator, testing.io, &.{.{ .name = "work", .url = fake.url() }}, &env);
+    const servers = try Servers.init(
+        testing.allocator,
+        testing.io,
+        &.{.{ .name = "work", .url = fake.url() }},
+        &env,
+        .{},
+    );
     defer servers.deinit();
     servers.start(null);
     settled(servers);
@@ -928,7 +1524,7 @@ test "unreachable MCP server or unset header env var reports notice with no tool
             .url = "http://127.0.0.1:1/mcp",
             .headers = &.{.{ .name = "authorization", .value = "Bearer ${NOPE_TOKEN}" }},
         },
-    }, &env);
+    }, &env, .{});
     defer servers.deinit();
     var heard: Heard = .{};
     defer heard.deinit();
@@ -958,7 +1554,7 @@ test "MCP rejects invalid URLs and headers without leaking secret values" {
             .url = "http://127.0.0.1:1/mcp",
             .headers = &.{.{ .name = "authorization", .value = "Bearer ${BAD_SECRET}" }},
         },
-    }, &env);
+    }, &env, .{});
     defer servers.deinit();
     var heard: Heard = .{};
     defer heard.deinit();
@@ -986,7 +1582,13 @@ test "MCP tools/list stops on repeated nextCursor" {
     fake.repeat_cursor = true;
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
-    const servers = try Servers.init(testing.allocator, testing.io, &.{.{ .name = "work", .url = fake.url() }}, &env);
+    const servers = try Servers.init(
+        testing.allocator,
+        testing.io,
+        &.{.{ .name = "work", .url = fake.url() }},
+        &env,
+        .{},
+    );
     defer servers.deinit();
     servers.start(null);
     settled(servers);
@@ -1003,7 +1605,13 @@ test "MCP concurrent tool calls update mcp-session-id safely without leaking" {
     fake.rotate_session = true;
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
-    const servers = try Servers.init(testing.allocator, testing.io, &.{.{ .name = "work", .url = fake.url() }}, &env);
+    const servers = try Servers.init(
+        testing.allocator,
+        testing.io,
+        &.{.{ .name = "work", .url = fake.url() }},
+        &env,
+        .{},
+    );
     defer servers.deinit();
     servers.start(null);
     settled(servers);
@@ -1025,6 +1633,133 @@ test "MCP concurrent tool calls update mcp-session-id safely without leaking" {
     defer group.cancel(testing.io);
     for (0..6) |_| group.concurrent(testing.io, Runner.run, .{tool}) catch Runner.run(tool);
     try group.await(testing.io);
+}
+
+fn extractQueryParam(arena: Allocator, url: []const u8, key: []const u8) ![]const u8 {
+    const q = std.mem.findScalar(u8, url, '?') orelse return error.MissingParam;
+    var pairs = std.mem.splitScalar(u8, url[q + 1 ..], '&');
+    while (pairs.next()) |pair| {
+        const eq = std.mem.findScalar(u8, pair, '=') orelse continue;
+        if (std.mem.eql(u8, pair[0..eq], key)) {
+            var out: std.ArrayList(u8) = .empty;
+            var i: usize = 0;
+            const val = pair[eq + 1 ..];
+            while (i < val.len) : (i += 1) {
+                if (val[i] == '%' and i + 2 < val.len) {
+                    const hi = try std.fmt.charToDigit(val[i + 1], 16);
+                    const lo = try std.fmt.charToDigit(val[i + 2], 16);
+                    try out.append(arena, (hi << 4) | lo);
+                    i += 2;
+                } else {
+                    try out.append(arena, val[i]);
+                }
+            }
+            return out.items;
+        }
+    }
+    return error.MissingParam;
+}
+
+fn hitCallbackUrl(url: []const u8) !void {
+    var client: std.http.Client = .{ .allocator = testing.allocator, .io = testing.io };
+    defer client.deinit();
+    const uri = try std.Uri.parse(url);
+    var req = try client.request(.GET, uri, .{ .redirect_behavior = .unhandled });
+    defer req.deinit();
+    try req.sendBodiless();
+    var resp = try req.receiveHead(&.{});
+    var buf: [1024]u8 = undefined;
+    _ = try resp.reader(&buf).discardRemaining();
+}
+
+test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth notice" {
+    var fake: FakeServer = undefined;
+    try fake.start();
+    defer fake.deinit();
+    fake.required_token = "acc-1";
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const auth_path = try Io.Dir.path.join(arena, &.{ root, "auth.json" });
+
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    const servers = try Servers.init(
+        testing.allocator,
+        testing.io,
+        &.{.{ .name = "work", .url = fake.url() }},
+        &env,
+        .{ .auth_path = auth_path, .login_timeout = .fromSeconds(5) },
+    );
+    defer servers.deinit();
+    var heard: Heard = .{};
+    defer heard.deinit();
+    servers.start(heard.notify());
+
+    // Settle must not block while interactive OAuth login is waiting on the user.
+    settled(servers);
+    const login_notice = try heard.waitForSubstring("MCP server work requires login: ", 0);
+    const url_start = std.mem.find(u8, login_notice, "http://").?;
+    const auth_url = login_notice[url_start..];
+    const redir = try extractQueryParam(arena, auth_url, "redirect_uri");
+    const state = try extractQueryParam(arena, auth_url, "state");
+    const cb_url = try arena.print("{s}?code=ok&state={s}&iss={s}", .{ redir, state, fake.baseUrl() });
+    try hitCallbackUrl(cb_url);
+
+    _ = try heard.waitForSubstring("MCP server work connected", 0);
+    const listed = try servers.dynamic().list(servers, arena);
+    try testing.expectEqual(3, listed.len);
+
+    // Verify token persisted to auth.json under canonical resource URL.
+    const saved = try auth.load(testing.io, arena, auth_path);
+    try testing.expectEqualStrings("acc-1", saved.map.get(fake.url()).?.access.?);
+
+    // Rotate required token on server to trigger silent 401 refresh + single retry.
+    {
+        fake.lock.lockUncancelable(testing.io);
+        fake.required_token = "acc-2";
+        fake.lock.unlock(testing.io);
+    }
+    var abort: Abort = .{};
+    const ctx: tools.Context = .{ .io = testing.io, .environ = .empty, .abort = &abort };
+    const refreshed_call = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"cats\"}");
+    try testing.expect(!refreshed_call.is_error);
+    try testing.expectEqualStrings("found cats\n[image left out]", refreshed_call.text);
+
+    const saved2 = try auth.load(testing.io, arena, auth_path);
+    try testing.expectEqualStrings("acc-2", saved2.map.get(fake.url()).?.access.?);
+
+    // Now break refresh to verify model gets disconnect error and user gets a new login URL.
+    const notice_count = blk: {
+        heard.lock.lockUncancelable(testing.io);
+        defer heard.lock.unlock(testing.io);
+        break :blk heard.texts.items.len;
+    };
+    {
+        fake.lock.lockUncancelable(testing.io);
+        fake.required_token = "acc-1";
+        fake.reject_refresh = true;
+        fake.lock.unlock(testing.io);
+    }
+    const failed_call = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"dogs\"}");
+    try testing.expect(failed_call.is_error);
+    try testing.expect(std.mem.find(u8, failed_call.text, "MCP server work disconnected") != null);
+
+    const relogin = try heard.waitForSubstring("MCP server work requires login: ", notice_count);
+    const url2 = relogin[std.mem.find(u8, relogin, "http://").?..];
+    const redir2 = try extractQueryParam(arena, url2, "redirect_uri");
+    const state2 = try extractQueryParam(arena, url2, "state");
+    try hitCallbackUrl(try arena.print("{s}?code=ok&state={s}&iss={s}", .{ redir2, state2, fake.baseUrl() }));
+    _ = try heard.waitForSubstring("MCP server work reconnected", notice_count);
+
+    const after_relogin = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"birds\"}");
+    try testing.expect(!after_relogin.is_error);
+    try testing.expectEqualStrings("found birds\n[image left out]", after_relogin.text);
 }
 
 test "MCP toolName sanitizes unsupported characters and caps length at 64" {

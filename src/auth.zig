@@ -223,8 +223,8 @@ fn run(io: Io, arena: Allocator, options: Options, provider: []const u8, line: [
 }
 
 pub const usage =
-    \\usage: jig auth login <provider>   store the key of a provider
-    \\       jig auth logout <provider>  remove it
+    \\usage: jig auth login <provider|mcp:server>   authenticate a provider or MCP server
+    \\       jig auth logout <provider|mcp:server>  remove stored credentials
     \\
 ;
 
@@ -475,7 +475,7 @@ test "jig auth logout removes entry and prints usage on bad args" {
     try testing.expectEqual(0, (try cli.stored()).map.count());
     for ([_][]const []const u8{ &.{}, &.{"login"}, &.{ "login", "a", "b" }, &.{ "dance", "a" } }) |args| {
         try testing.expectEqual(2, try cli.run(args, ""));
-        try testing.expect(std.mem.find(u8, cli.out.written(), "jig auth login <provider>") != null);
+        try testing.expect(std.mem.find(u8, cli.out.written(), "jig auth login <provider|mcp:server>") != null);
     }
 }
 

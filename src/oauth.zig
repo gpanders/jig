@@ -206,6 +206,30 @@ const CallbackParams = struct {
     error_description: ?[]const u8 = null,
 };
 
+/// Sends an unauthenticated GET to `mcp_url` to extract any `WWW-Authenticate`
+/// Bearer challenge.
+pub fn probeChallenge(
+    arena: Allocator,
+    client: *std.http.Client,
+    mcp_url: []const u8,
+) Allocator.Error!?Challenge {
+    const uri = std.Uri.parse(mcp_url) catch return null;
+    if (!isAllowedEndpoint(uri)) return null;
+    var req = client.request(.GET, uri, .{
+        .redirect_behavior = .unhandled,
+        .headers = .{ .accept_encoding = .{ .override = "identity" } },
+    }) catch return null;
+    defer req.deinit();
+    req.sendBodiless() catch return null;
+    var response = req.receiveHead(&.{}) catch return null;
+    var it = response.head.iterateHeaders();
+    while (it.next()) |header| {
+        if (!std.ascii.eqlIgnoreCase(header.name, "www-authenticate")) continue;
+        if (try parseChallenge(arena, header.value)) |ch| return ch;
+    }
+    return null;
+}
+
 /// Prepares an interactive OAuth 2.1 login for `mcp_url`. Call
 /// `Flow.waitAndExchange` after showing `Flow.authorization_url` to the user.
 pub fn startLogin(

@@ -16,6 +16,7 @@ const models = @import("models.zig");
 const protocol = @import("protocol.zig");
 const Registry = @import("registry.zig").Registry;
 const mcp = @import("mcp.zig");
+const oauth = @import("oauth.zig");
 const providers = @import("providers.zig");
 const remote = @import("remote.zig");
 const sessions = @import("sessions.zig");
@@ -47,9 +48,17 @@ const StartError = error{ UnknownModel, AmbiguousModel, ProviderUnavailable };
 const fake_model: models.Entry = .{ .name = "fake", .id = "fake", .provider = config.fake_provider, .max_output = 0 };
 
 /// `jig auth`. The key is not shown while the user types it.
-fn authCommand(io: std.Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, args: []const []const u8) !u8 {
+fn authCommand(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    cwd: []const u8,
+    args: []const []const u8,
+) !u8 {
     var out_buffer: [256]u8 = undefined;
     var out = std.Io.File.stdout().writerStreaming(io, &out_buffer);
+    // ziglint-ignore: Z026
     defer out.interface.flush() catch {};
     const path = auth.filePath(arena, env) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -58,11 +67,156 @@ fn authCommand(io: std.Io, arena: std.mem.Allocator, env: *const std.process.Env
             return 1;
         },
     };
+    if (args.len == 2 and std.mem.startsWith(u8, args[1], "mcp:")) {
+        if (std.mem.eql(u8, args[0], "login") or std.mem.eql(u8, args[0], "logout")) {
+            return mcpAuthCommand(gpa, arena, io, env, cwd, path, args[0], args[1]["mcp:".len..], &out.interface);
+        }
+    }
     var in_buffer: [4096]u8 = undefined;
     var in = std.Io.File.stdin().readerStreaming(io, &in_buffer);
     const hidden = hideInput(io);
     defer if (hidden) |saved| showInput(saved);
     return auth.command(io, arena, path, args, &in.interface, &out.interface);
+}
+
+fn mcpAuthCommand(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    cwd: []const u8,
+    auth_path: []const u8,
+    action: []const u8,
+    server_name: []const u8,
+    out: *std.Io.Writer,
+) !u8 {
+    if (server_name.len == 0) {
+        try out.writeAll(auth.usage);
+        return 2;
+    }
+    const servers = try loadMcpSettings(gpa, arena, io, env, cwd);
+    const target = for (servers) |srv| {
+        if (std.mem.eql(u8, srv.name, server_name)) break srv;
+    } else {
+        try out.print("MCP server `{s}` is not configured in init.lua\n", .{server_name});
+        return 1;
+    };
+    var missing: []const u8 = undefined;
+    const expanded_url = config.expand(arena, target.url, env, &missing) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NotSet => {
+            try out.print("MCP server `{s}` URL needs ${{{s}}}, which is not set\n", .{ server_name, missing });
+            return 1;
+        },
+    };
+    const valid_url = config.httpUrl(expanded_url) catch {
+        try out.print("MCP server `{s}` URL is not valid\n", .{server_name});
+        return 1;
+    };
+    const resource_key = oauth.canonicalResource(arena, valid_url) catch {
+        try out.print("MCP server `{s}` URL is not valid\n", .{server_name});
+        return 1;
+    };
+    if (std.mem.eql(u8, action, "logout")) {
+        const removed = try auth.removeEntry(gpa, io, auth_path, resource_key);
+        if (!removed) {
+            try out.print("no credential stored for MCP server {s}\n", .{server_name});
+            return 1;
+        }
+        try out.print("removed credential for MCP server {s}\n", .{server_name});
+        return 0;
+    }
+    for (target.headers) |hdr| {
+        if (std.ascii.eqlIgnoreCase(hdr.name, "authorization")) {
+            try out.print(
+                "MCP server `{s}` uses a static Authorization header; remove it to use OAuth\n",
+                .{server_name},
+            );
+            return 1;
+        }
+    }
+    var client_cfg = target.oauth;
+    if (client_cfg.client_secret) |raw_secret| {
+        client_cfg.client_secret = config.expand(arena, raw_secret, env, &missing) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NotSet => {
+                try out.print("MCP server `{s}` client_secret needs ${{{s}}}\n", .{ server_name, missing });
+                return 1;
+            },
+        };
+    }
+    var http_client: std.http.Client = .{ .allocator = gpa, .io = io };
+    defer http_client.deinit();
+    const challenge = try oauth.probeChallenge(arena, &http_client, valid_url);
+    var diagnostics: oauth.Diagnostics = .{};
+    var flow = oauth.startLogin(gpa, io, &http_client, valid_url, challenge, client_cfg, &diagnostics) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try out.print(
+            "MCP login failed for {s}: {s}\n",
+            .{ server_name, if (diagnostics.len > 0) diagnostics.message() else @errorName(err) },
+        );
+        return 1;
+    };
+    defer flow.deinit();
+    try out.print(
+        "Open this URL to log in to MCP server {s}:\n{s}\nWaiting for authentication...\n",
+        .{ server_name, flow.authorization_url },
+    );
+    try out.flush();
+    const now_ms: i64 = @intCast(std.Io.Clock.real.now(io).toMilliseconds());
+    const stored = flow.waitAndExchange(arena, now_ms, .fromSeconds(300), &diagnostics) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try out.print(
+            "MCP login failed for {s}: {s}\n",
+            .{ server_name, if (diagnostics.len > 0) diagnostics.message() else @errorName(err) },
+        );
+        return 1;
+    };
+    try auth.saveEntry(gpa, io, auth_path, resource_key, stored);
+    try out.print("stored credentials for MCP server {s} in {s}\n", .{ server_name, auth_path });
+    return 0;
+}
+
+fn loadMcpSettings(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    cwd: []const u8,
+) ![]const mcp.Server {
+    const config_dir: ?[]const u8 = config.dir(arena, env) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NoHome => null,
+    };
+    const source: ?[]const u8 = if (config_dir) |dir| blk: {
+        const init_path = try std.Io.Dir.path.join(arena, &.{ dir, "init.lua" });
+        const limit: std.Io.Limit = .limited(16 * 1024 * 1024);
+        break :blk std.Io.Dir.cwd().readFileAlloc(io, init_path, arena, limit) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
+    } else null;
+    const init_source = source orelse return &.{};
+    var builder: Registry.Builder = try .init(arena);
+    const lua_host = try extension.Host.create(gpa, io, &builder, .{});
+    defer lua_host.destroy();
+    lua_host.cwd = cwd;
+    lua_host.environ = env;
+    const modules_dir: ?[]const u8 = config.modulesDir(arena, env) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NoHome => null,
+    };
+    try lua_host.setModuleDirs(if (modules_dir) |dir| &.{ dir, config_dir.? } else &.{config_dir.?});
+    const defaults: extension.Host.Settings = .{
+        .providers = config.builtin_providers,
+        .auth = &auth.default_sources,
+        .thinking = models.default_level,
+    };
+    try lua_host.setSettings(defaults);
+    try lua_host.loadSource(init_source, "@init.lua");
+    lua_host.freezeRegistration();
+    const settings = try lua_host.readSettings(arena, defaults);
+    return settings.mcp;
 }
 
 fn docsCommand(io: std.Io, arena: std.mem.Allocator, args: []const []const u8) !u8 {
@@ -460,7 +614,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try arena.alloc([]const u8, argv.len);
     for (args, argv) |*arg, given| arg.* = given;
     if (args.len > 1 and std.mem.eql(u8, args[1], "auth")) {
-        std.process.exit(try authCommand(io, arena, init.environ_map, args[2..]));
+        std.process.exit(try authCommand(init.gpa, arena, io, init.environ_map, cwd, args[2..]));
     }
     if (args.len > 1 and std.mem.eql(u8, args[1], "docs")) {
         std.process.exit(try docsCommand(io, arena, args[2..]));
@@ -578,7 +732,14 @@ pub fn main(init: std.process.Init) !void {
         settings = try lua_host.readSettings(arena, defaults);
     }
     var registry = builder.registry();
-    const servers: ?*mcp.Servers = if (settings.mcp.len > 0) try mcp.Servers.init(gpa, io, settings.mcp, init.environ_map) else null;
+    const auth_path: ?[]const u8 = auth.filePath(arena, init.environ_map) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NoHome => null,
+    };
+    const servers: ?*mcp.Servers = if (settings.mcp.len > 0)
+        try mcp.Servers.init(gpa, io, settings.mcp, init.environ_map, .{ .auth_path = auth_path })
+    else
+        null;
     defer if (servers) |found| found.deinit();
     if (servers) |found| registry.dynamic = found.dynamic();
     if (host) |lua_host| lua_host.tool_registry = &registry;

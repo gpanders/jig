@@ -869,11 +869,17 @@ pub const Host = struct {
             lua.raise(state, "jig.mcp must be a table of servers by name", .{});
         }
 
+        const OAuthFields = struct {
+            client_id: ?[]const u8 = null,
+            client_secret: ?[]const u8 = null,
+            scopes: ?[]const []const u8 = null,
+        };
         const Fields = struct {
             url: ?[]const u8 = null,
             command: ?std.json.Value = null,
             headers: ?std.json.ArrayHashMap([]const u8) = null,
             tools: ?[]const []const u8 = null,
+            oauth: ?OAuthFields = null,
         };
 
         var servers: std.ArrayList(mcp.Server) = .empty;
@@ -893,11 +899,17 @@ pub const Host = struct {
                 );
             }
 
+            const oauth_cfg: mcp.OAuthConfig = if (fields.oauth) |cfg| .{
+                .client_id = cfg.client_id,
+                .client_secret = cfg.client_secret,
+                .scopes = cfg.scopes orelse &.{},
+            } else .{};
             servers.append(arena, .{
                 .name = name,
                 .url = fields.url orelse lua.raise(state, "{s} needs a url", .{who}),
                 .headers = headersOf(state, arena, fields.headers),
                 .tools = fields.tools,
+                .oauth = oauth_cfg,
             }) catch outOfMemory(state);
         }
         std.sort.heap(mcp.Server, servers.items, {}, struct {
@@ -5650,12 +5662,16 @@ test "jig.mcp sorts servers by name and reports missing url or command field" {
     try t.loadClean(
         \\assert(next(jig.mcp) == nil)
         \\jig.mcp.work = { url = "http://localhost:8800/mcp", headers = { authorization = "Bearer ${WORK_TOKEN}" }, tools = { "search" } }
-        \\jig.mcp.docs = { url = "https://example.com/mcp" }
+        \\jig.mcp.docs = { url = "https://example.com/mcp", oauth = { client_id = "cid", client_secret = "${SEC}", scopes = { "read", "write" } } }
     );
     const read = try t.host.readSettings(arena, .{});
     try testing.expectEqual(2, read.mcp.len);
     try testing.expectEqualStrings("docs", read.mcp[0].name);
     try testing.expectEqual(null, read.mcp[0].tools);
+    try testing.expectEqualStrings("cid", read.mcp[0].oauth.client_id.?);
+    try testing.expectEqualStrings("${SEC}", read.mcp[0].oauth.client_secret.?);
+    try testing.expectEqual(2, read.mcp[0].oauth.scopes.len);
+    try testing.expectEqualStrings("read", read.mcp[0].oauth.scopes[0]);
     try testing.expectEqualStrings("work", read.mcp[1].name);
     try testing.expectEqualStrings("http://localhost:8800/mcp", read.mcp[1].url);
     try testing.expectEqualStrings("authorization", read.mcp[1].headers[0].name);
