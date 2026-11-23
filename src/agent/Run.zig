@@ -22,6 +22,7 @@ const ToolCall = provider.ToolCall;
 const Agent = @import("agent.zig").Agent;
 const Stream = @import("Stream.zig");
 const Summary = @import("Summary.zig");
+const Turn = @import("Turn.zig");
 
 const Run = @This();
 
@@ -127,23 +128,32 @@ fn takePrompts(self: *Run) !void {
     try self.addPrompts(take.prompts.items());
 }
 
-/// Takes in the events that came during the run. Returns how many. Only
-/// the conversation with the user hears them.
-fn takeWakes(self: *Run) !usize {
-    if (self.parent != null) return 0;
+/// Adds the run's waiting events to the history. Only the conversation
+/// with the user hears them.
+fn takeWakes(self: *Run, exchange: *Exchange) !void {
+    _ = try self.holdWakes(exchange);
+    defer exchange.woken.clearRetainingCapacity();
+    for (exchange.woken.items, 0..) |event, index| {
+        self.hear(event) catch |err| {
+            for (exchange.woken.items[index + 1 ..]) |rest| rest.deinit(self.agent.gpa);
+            return err;
+        };
+    }
+}
+
+/// Moves waiting events from the queue to `exchange.woken`. Returns
+/// whether `exchange.woken` has any.
+fn holdWakes(self: *Run, exchange: *Exchange) !bool {
+    if (self.parent != null) return false;
     const agent = self.agent;
-    var count: usize = 0;
     var buffer: [8]provider.Event = undefined;
     while (true) {
         const got = agent.wakes.getUncancelable(agent.io, &buffer, 0) catch 0;
-        if (got == 0) return count;
-        for (buffer[0..got], 0..) |event, index| {
-            self.hear(event) catch |err| {
-                for (buffer[index + 1 .. got]) |rest| rest.deinit(agent.gpa);
-                return err;
-            };
-        }
-        count += got;
+        if (got == 0) return exchange.woken.items.len > 0;
+        exchange.woken.appendSlice(agent.gpa, buffer[0..got]) catch |err| {
+            for (buffer[0..got]) |event| event.deinit(agent.gpa);
+            return err;
+        };
     }
 }
 
@@ -186,173 +196,258 @@ fn request(self: *const Run, arena: std.mem.Allocator, run: tools.Context.Metada
 /// Asks the model until it answers without a call, the user interrupts,
 /// or something fails.
 pub fn loop(self: *Run, pending_model: ?[]const u8) !void {
-    const agent = self.agent;
-    const gpa = agent.gpa;
-    // A compaction that failed is not tried again by itself in this run.
-    var compacted_failed = false;
-    var overflowed = false;
-    var pending = pending_model;
+    var exchange: Exchange = .{ .waited = pending_model, .prompt_arena = .init(self.agent.gpa) };
+    defer self.endExchange(&exchange);
+    var turn: Turn = .{};
+    var buffer: [Turn.max_commands]Turn.Command = undefined;
+    var out: Turn.Commands = .initBuffer(&buffer);
+    // The last worker's answer. It waits while the turn handles an interrupt.
+    var answer: ?Turn.Event = null;
+    turn.begin(&out);
     while (true) {
-        _ = try self.takeWakes();
-        // A change of the selection applies from the next request.
-        var now = self.chosen();
-        const waited = pending orelse if (now.entry.pending) now.name else null;
-        pending = null;
-        if (waited) |wanted| {
-            while (now.entry.pending) {
-                if (agent.abort.isSet()) {
-                    self.say(.interrupted, "interrupted");
-                    return;
-                }
-                std.Io.sleep(agent.io, .fromMilliseconds(20), .awake) catch return;
-                now = self.chosen();
-            }
-            if (!std.mem.eql(u8, now.name, wanted)) {
-                var buffer: [256]u8 = undefined;
-                self.say(.err, std.mem.print(&buffer, "the prompt did not run: the model {s} is not available", .{wanted}) catch "the prompt did not run: its model is not available");
-                return;
+        for (out.items) |command| {
+            const carried = self.carry(&exchange, command) catch |err| switch (err) {
+                error.OutOfMemory => {
+                    answer = .out_of_memory;
+                    break;
+                },
+            };
+            switch (carried) {
+                .none => {},
+                .answer => |event| answer = event,
+                .ended => |outcome| return switch (outcome) {
+                    .done => {},
+                    .out_of_memory => error.OutOfMemory,
+                },
             }
         }
-        const selection = now.selection;
-        const model = now.entry;
-        if (self.journal) |journal| if (self.journaled == null or !std.mem.eql(u8, now.name, self.journaled.?.model) or selection.wanted != self.journaled.?.wanted) {
-            self.journaled = .{ .model = now.name, .wanted = selection.wanted };
-            self.keep(journal.selection(now.name, selection.wanted));
-        };
-        if (agent.compaction.auto and !compacted_failed and compaction.overLimit(agent.compaction, model, self.context_tokens)) {
-            compacted_failed = !try self.compact(now, "", .auto);
-            if (agent.abort.isSet()) {
-                self.say(.interrupted, "interrupted");
-                return;
-            }
-        }
-        // The first prompt waits for the tools of servers that still connect.
-        agent.registry.settle(&agent.abort, tools_wait);
-        try self.takePrompts();
-        var stream: Stream = .{ .run = self, .model = now.name, .arena = .init(gpa) };
-        defer stream.deinit();
-        var diagnostics: provider.Diagnostics = .{};
-        // What a hook puts in the prompt lives until the request ends.
-        var prompt_arena = std.heap.ArenaAllocator.init(gpa);
-        defer prompt_arena.deinit();
-        const hooks = trace.begin("agent.before_request");
-        const shown = try self.request(prompt_arena.allocator(), agent.metadata(model, now.name, selection.level));
-        hooks.end();
-        self.offered = shown.tools;
-        defer self.offered = &.{};
-        const reply_span = trace.begin("agent.reply");
-        const reply = agent.providerOf(model).?.stream(
-            .{
-                .system = shown.system,
-                .messages = self.history.items,
-                .tools = shown.tools,
-                .model = model,
-                .level = selection.level,
-            },
-            stream.sink(),
-            &agent.abort,
-            &diagnostics,
-        );
-        reply_span.end();
-        // A request that failed or was interrupted was billed too.
-        if (stream.usage) |usage| {
-            self.recordUsage(model, now.name, usage);
-        }
-        const finish = reply catch |err| {
-            self.dropShown(&stream);
-            if (agent.abort.isSet()) {
-                self.say(.interrupted, "interrupted");
-                return;
-            }
-            if (err == error.OutOfMemory) {
-                return error.OutOfMemory;
-            }
-            const detail = diagnostics.message();
-            self.say(.err, if (detail.len == 0) "provider error" else detail);
-            if (err == error.ContextOverflow and !overflowed) {
-                overflowed = true;
-                if (try self.compact(now, "", .overflow)) continue;
-                if (agent.abort.isSet()) self.say(.interrupted, "interrupted");
-            }
-            return;
-        };
-
-        // A partial answer is not part of the history: it may hold incomplete tool calls.
-        if (agent.abort.isSet()) {
-            self.dropShown(&stream);
-            self.say(.interrupted, "interrupted");
-            return;
-        }
-        if (stream.out_of_memory) {
-            return error.OutOfMemory;
-        }
-
-        const calls = calls: {
-            try self.history.ensureUnusedCapacity(gpa, 1);
-            const text = try stream.text.toOwnedSlice(gpa);
-            errdefer gpa.free(text);
-            const thinking = try stream.thinking.toOwnedSlice(gpa);
-            errdefer gpa.free(thinking);
-            const calls = try stream.calls.toOwnedSlice(gpa);
-            const answer: provider.Assistant = .{ .text = text, .thinking = thinking, .tool_calls = calls, .state = stream.state };
-            stream.state = null;
-            self.history.appendAssumeCapacity(.{ .assistant = answer });
-            if (self.journal) |journal| self.keep(journal.assistant(now.name, answer, stream.shown.items));
-            break :calls calls;
-        };
-        self.hidden = try hiddenCalls(stream.arena.allocator(), calls, stream.shown.items);
-        defer self.hidden = &.{};
-
-        if (finish == .filtered or finish == .other) {
-            for (calls) |call| try self.recordPlain(call.id, "not run: the reply ended early");
-            if (finish == .filtered) {
-                self.say(.err, "the provider's content filter stopped the reply");
-            } else if (diagnostics.message().len == 0) {
-                self.say(.err, "the reply ended early");
-            } else {
-                const prefix = "the reply ended early: ";
-                var buffer: [prefix.len + diagnostics.buffer.len]u8 = undefined;
-                self.say(.err, std.mem.print(&buffer, prefix ++ "{s}", .{diagnostics.message()}) catch unreachable);
-            }
-            return;
-        }
-
-        if (calls.len == 0) {
-            if (finish == .length) {
-                self.say(.err, "the reply reached the token limit");
-            }
-            // An event that came during the last reply gets an answer of its own.
-            if (try self.takeWakes() > 0) continue;
-            return;
-        }
-
-        if (finish == .length) {
-            for (calls) |call| try self.recordPlain(call.id, "the output was truncated; re-issue the call");
+        out.clearRetainingCapacity();
+        // A worker ends early on an interrupt. The turn must get the interrupt
+        // before the worker's answer.
+        if (self.agent.abort.isSet() and !turn.interrupted and answer.? != .out_of_memory) {
+            turn.handle(.interrupt, &out);
             continue;
         }
+        turn.handle(answer.?, &out);
+        answer = null;
+    }
+}
 
-        var index: usize = 0;
-        while (index < calls.len) {
-            // The flag can be set between two calls, so it is checked before each one.
-            if (agent.abort.isSet()) {
-                try self.skipRemaining(calls[index..]);
-                self.say(.interrupted, "interrupted");
-                return;
-            }
-            const count = together(calls[index..]);
-            if (count > 1) {
-                try self.callAll(calls[index..][0..count]);
-            } else {
-                try self.callOne(calls[index]);
-            }
-            index += count;
-            // A tool reports an interrupt in its own result, and work it finished still happened.
-            if (agent.abort.isSet()) {
-                try self.skipRemaining(calls[index..]);
-                self.say(.interrupted, "interrupted");
-                return;
-            }
+/// The current request and its reply. The turn's commands share it.
+const Exchange = struct {
+    /// The prompt's model while its catalog is pending. Only the first
+    /// request checks it.
+    waited: ?[]const u8,
+    /// The unavailable model's name, for the notice.
+    unavailable: []const u8 = "",
+    now: Agent.Chosen = undefined,
+    /// Holds the hooks' changes to the prompt until the next request.
+    prompt_arena: std.heap.ArenaAllocator,
+    system: []const u8 = "",
+    stream: ?Stream = null,
+    diagnostics: provider.Diagnostics = .{},
+    /// The kept reply's calls. The history owns them.
+    calls: []const ToolCall = &.{},
+    /// Events held until `take_wakes`.
+    woken: std.ArrayList(provider.Event) = .empty,
+};
+
+fn endExchange(self: *Run, exchange: *Exchange) void {
+    const gpa = self.agent.gpa;
+    self.endStream(exchange);
+    self.offered = &.{};
+    exchange.prompt_arena.deinit();
+    for (exchange.woken.items) |event| event.deinit(gpa);
+    exchange.woken.deinit(gpa);
+}
+
+fn endStream(self: *Run, exchange: *Exchange) void {
+    self.hidden = &.{};
+    exchange.calls = &.{};
+    if (exchange.stream) |*stream| stream.deinit();
+    exchange.stream = null;
+}
+
+const Carried = union(enum) {
+    none,
+    answer: Turn.Event,
+    ended: Turn.Outcome,
+};
+
+fn carry(self: *Run, exchange: *Exchange, command: Turn.Command) !Carried {
+    const agent = self.agent;
+    switch (command) {
+        .take_wakes => try self.takeWakes(exchange),
+        .check_model => {
+            const model = self.checkModel(exchange) orelse return .{ .ended = .done };
+            return .{ .answer = .{ .model = model } };
+        },
+        .record_selection => self.recordSelection(exchange.now),
+        .compact => |why| {
+            const ok = try self.compact(exchange.now, "", switch (why) {
+                .auto => .auto,
+                .overflow => .overflow,
+            });
+            return .{ .answer = .{ .compacted = if (ok) .ok else .failed } };
+        },
+        .cancel => {},
+        .wait_tools => {
+            // The first prompt waits for the tools of servers that still connect.
+            agent.registry.settle(&agent.abort, tools_wait);
+            return .{ .answer = .tools_ready };
+        },
+        .take_prompts => try self.takePrompts(),
+        .prepare => {
+            try self.prepare(exchange);
+            return .{ .answer = .prepared };
+        },
+        .stream => return .{ .answer = .{ .streamed = try self.streamReply(exchange) } },
+        .record_usage => if (exchange.stream.?.usage) |usage| {
+            self.recordUsage(exchange.now.entry, exchange.now.name, usage);
+        },
+        .drop_shown => self.dropShown(&exchange.stream.?),
+        .keep_reply => try self.keepReply(exchange),
+        .answer_calls => |why| for (exchange.calls) |call| try self.recordPlain(call.id, switch (why) {
+            .ended_early => "not run: the reply ended early",
+            .truncated => "the output was truncated; re-issue the call",
+        }),
+        .call => |index| return .{ .answer = .{ .called = try self.callAt(exchange.calls, index) } },
+        .skip_calls => |index| try self.skipRemaining(exchange.calls[index..]),
+        .notice => |problem| self.tell(exchange, problem),
+        .end => |outcome| return .{ .ended = outcome },
+    }
+    return .none;
+}
+
+/// The selected model once its catalog came, or null when the wait was canceled.
+fn checkModel(self: *Run, exchange: *Exchange) ?Turn.Model {
+    const agent = self.agent;
+    // A change of the selection applies from the next request.
+    var now = self.chosen();
+    const waited = exchange.waited orelse if (now.entry.pending) now.name else null;
+    exchange.waited = null;
+    if (waited) |wanted| {
+        while (now.entry.pending) {
+            if (agent.abort.isSet()) return .pending;
+            std.Io.sleep(agent.io, .fromMilliseconds(20), .awake) catch return null;
+            now = self.chosen();
         }
+        if (!std.mem.eql(u8, now.name, wanted)) {
+            exchange.unavailable = wanted;
+            return .unavailable;
+        }
+    }
+    exchange.now = now;
+    const over_limit = agent.compaction.auto and compaction.overLimit(agent.compaction, now.entry, self.context_tokens);
+    return .{ .ready = .{ .over_limit = over_limit } };
+}
+
+fn recordSelection(self: *Run, now: Agent.Chosen) void {
+    const journal = self.journal orelse return;
+    if (self.journaled) |last| {
+        if (std.mem.eql(u8, now.name, last.model) and now.selection.wanted == last.wanted) return;
+    }
+    self.journaled = .{ .model = now.name, .wanted = now.selection.wanted };
+    self.keep(journal.selection(now.name, now.selection.wanted));
+}
+
+fn prepare(self: *Run, exchange: *Exchange) !void {
+    const now = exchange.now;
+    self.offered = &.{};
+    _ = exchange.prompt_arena.reset(.retain_capacity);
+    const hooks = trace.begin("agent.before_request");
+    defer hooks.end();
+    const metadata = self.agent.metadata(now.entry, now.name, now.selection.level);
+    const shown = try self.request(exchange.prompt_arena.allocator(), metadata);
+    exchange.system = shown.system;
+    self.offered = shown.tools;
+}
+
+fn streamReply(self: *Run, exchange: *Exchange) !Turn.Streamed {
+    const agent = self.agent;
+    const now = exchange.now;
+    self.endStream(exchange);
+    exchange.stream = .{ .run = self, .model = now.name, .arena = .init(agent.gpa) };
+    const stream = &exchange.stream.?;
+    exchange.diagnostics = .{};
+    const span = trace.begin("agent.reply");
+    const reply = agent.providerOf(now.entry).?.stream(
+        .{
+            .system = exchange.system,
+            .messages = self.history.items,
+            .tools = self.offered,
+            .model = now.entry,
+            .level = now.selection.level,
+        },
+        stream.sink(),
+        &agent.abort,
+        &exchange.diagnostics,
+    );
+    span.end();
+    const interrupted = agent.abort.isSet();
+    const finish = reply catch |err| {
+        if (err == error.OutOfMemory and !interrupted) return .out_of_memory;
+        return .{ .failed = .{ .overflow = err == error.ContextOverflow } };
+    };
+    if (stream.out_of_memory and !interrupted) return .out_of_memory;
+    const wakes = try self.holdWakes(exchange);
+    return .{ .finished = .{ .reason = finish, .calls = @intCast(stream.calls.items.len), .wakes = wakes } };
+}
+
+fn keepReply(self: *Run, exchange: *Exchange) !void {
+    const gpa = self.agent.gpa;
+    const stream = &exchange.stream.?;
+    try self.history.ensureUnusedCapacity(gpa, 1);
+    const text = try stream.text.toOwnedSlice(gpa);
+    errdefer gpa.free(text);
+    const thinking = try stream.thinking.toOwnedSlice(gpa);
+    errdefer gpa.free(thinking);
+    const calls = try stream.calls.toOwnedSlice(gpa);
+    const answer: provider.Assistant = .{
+        .text = text,
+        .thinking = thinking,
+        .tool_calls = calls,
+        .state = stream.state,
+    };
+    stream.state = null;
+    self.history.appendAssumeCapacity(.{ .assistant = answer });
+    if (self.journal) |journal| self.keep(journal.assistant(exchange.now.name, answer, stream.shown.items));
+    exchange.calls = calls;
+    self.hidden = try hiddenCalls(stream.arena.allocator(), calls, stream.shown.items);
+}
+
+/// Runs the call at `index`, with the subagent calls after it. Returns how many ran.
+fn callAt(self: *Run, calls: []const ToolCall, index: u32) !u32 {
+    // The flag can be set between two calls, so it is checked before each one.
+    if (self.agent.abort.isSet()) return 0;
+    const count = together(calls[index..]);
+    if (count > 1) {
+        try self.callAll(calls[index..][0..count]);
+    } else {
+        try self.callOne(calls[index]);
+    }
+    return @intCast(count);
+}
+
+fn tell(self: *Run, exchange: *const Exchange, problem: Turn.Problem) void {
+    const detail = exchange.diagnostics.message();
+    switch (problem) {
+        .interrupted => self.say(.interrupted, "interrupted"),
+        .model_unavailable => {
+            var buffer: [256]u8 = undefined;
+            const text = "the prompt did not run: the model {s} is not available";
+            const fallback = "the prompt did not run: its model is not available";
+            self.say(.err, std.mem.print(&buffer, text, .{exchange.unavailable}) catch fallback);
+        },
+        .provider_error => self.say(.err, if (detail.len == 0) "provider error" else detail),
+        .filtered => self.say(.err, "the provider's content filter stopped the reply"),
+        .ended_early => {
+            if (detail.len == 0) return self.say(.err, "the reply ended early");
+            const prefix = "the reply ended early: ";
+            var buffer: [prefix.len + exchange.diagnostics.buffer.len]u8 = undefined;
+            self.say(.err, std.mem.print(&buffer, prefix ++ "{s}", .{detail}) catch unreachable);
+        },
+        .token_limit => self.say(.err, "the reply reached the token limit"),
     }
 }
 
