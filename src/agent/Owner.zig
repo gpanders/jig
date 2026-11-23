@@ -43,16 +43,13 @@ restarting: ?Restarting = null,
 queued: std.ArrayList([]const u8),
 /// Active prompt run or compaction.
 running: bool = false,
-turn: ?Turn = null,
-exchange: ?Run.Exchange = null,
+/// The conversation's turn.
+conversation: Driven,
+/// The subagents' turns.
+children: std.ArrayList(*Driven) = .empty,
 /// Pending model's full name as selected when the run started. Replacing it
 /// before its catalog loads counts as the model disappearing.
 waited: ?[]const u8 = null,
-/// True while a worker owns a job. Owner must not touch
-/// `conversation` until the job answers.
-job_out: bool = false,
-/// Active call batch running on a worker.
-batch: ?Run.Batch = null,
 /// A worker writes a summary.
 compacting: bool = false,
 stopping: bool = false,
@@ -114,6 +111,22 @@ const Restarting = struct {
 
 const Reply = struct { id: protocol.RequestId, to: UiSink };
 
+/// The owner's state for one turn: the conversation's or a subagent's.
+pub const Driven = struct {
+    run: *Run,
+    turn: ?Turn = null,
+    exchange: ?Run.Exchange = null,
+    /// A worker owns a job. The owner must not touch `run` until it answers.
+    job_out: bool = false,
+    /// Calls running on a worker.
+    batch: ?Run.Batch = null,
+    /// Waits until a subagent's turn ends. Null for the conversation.
+    spawn: ?*Agent.Spawn = null,
+};
+
+/// A worker's answer to one of `driven`'s jobs.
+pub const Answer = struct { driven: *Driven, event: Turn.Event };
+
 const OpenOverlay = struct { id: u32, handler: Agent.OverlayHandler };
 
 const max_unseen = 16;
@@ -135,7 +148,9 @@ pub fn main(agent: *Agent) void {
         .agent = agent,
         .queued = .initBuffer(&buffer),
         .display = agent.activity_display,
+        .conversation = .{ .run = &agent.conversation },
     };
+    defer self.children.deinit(agent.gpa);
     defer for (self.kept) |kept| if (kept) |widget| widget.deinit(agent.gpa);
     defer self.open_overlays.deinit(agent.gpa);
     self.publish();
@@ -164,14 +179,15 @@ pub fn main(agent: *Agent) void {
                 self.forgetCall();
                 self.finish();
             },
-            .turn => |event| {
+            .turn => |answered| {
                 self.working -= 1;
-                self.jobAnswered(event);
+                self.jobAnswered(answered.driven, answered.event);
             },
-            .calls_ended => {
+            .calls_ended => |driven| {
                 self.working -= 1;
-                self.jobAnswered(self.recordCalls());
+                self.jobAnswered(driven, self.recordCalls(driven));
             },
+            .spawn => |spawn| self.startChild(spawn),
             .stop => self.stop(),
             .end => self.ending = true,
             .key_ended => {
@@ -1122,7 +1138,7 @@ fn wake(self: *Owner, event: provider.Event) void {
 
 fn startRun(self: *Owner, prompts: Agent.Prompts) void {
     std.debug.assert(!self.running);
-    std.debug.assert(self.turn == null);
+    std.debug.assert(self.conversation.turn == null);
     const agent = self.agent;
     const gpa = agent.gpa;
     self.setActivityText(null);
@@ -1135,17 +1151,17 @@ fn startRun(self: *Owner, prompts: Agent.Prompts) void {
 
         break :blk gpa.dupe(u8, agent.full_names[now.model]) catch null;
     };
-    self.exchange = .{ .waited = self.waited, .prompt_arena = .init(gpa) };
-    self.turn = .{};
+    self.conversation.exchange = .{ .waited = self.waited, .prompt_arena = .init(gpa) };
+    self.conversation.turn = .{};
     self.running = true;
     self.publish();
     self.showActivity();
     agent.conversation.out = self.ownSink();
     self.addInput(prompts) catch {
-        self.endTurn(.out_of_memory);
+        self.endTurn(&self.conversation, .out_of_memory);
         return;
     };
-    self.advance(null);
+    self.advance(&self.conversation, null);
 }
 
 /// Takes ownership of `self.held` and `prompts`.
@@ -1163,21 +1179,43 @@ fn addInput(self: *Owner, prompts: Agent.Prompts) !void {
     try run.addPrompts(prompts.items());
 }
 
-fn advance(self: *Owner, initial: ?Turn.Event) void {
+/// Drives a subagent's turn until it ends, then wakes `spawn`.
+fn startChild(self: *Owner, spawn: *Agent.Spawn) void {
+    const gpa = self.agent.gpa;
+    self.children.ensureUnusedCapacity(gpa, 1) catch return endSpawn(spawn, .out_of_memory);
+    const child = gpa.create(Driven) catch return endSpawn(spawn, .out_of_memory);
+    child.* = .{
+        .run = spawn.run,
+        .turn = .{},
+        .exchange = .{ .waited = null, .prompt_arena = .init(gpa) },
+        .spawn = spawn,
+    };
+    self.children.appendAssumeCapacity(child);
+    child.run.out = self.ownSink();
+    self.advance(child, null);
+}
+
+fn endSpawn(spawn: *Agent.Spawn, outcome: Turn.Outcome) void {
+    const io = spawn.run.agent.io;
+    spawn.outcome = outcome;
+    spawn.ended.set(io);
+}
+
+fn advance(self: *Owner, driven: *Driven, initial: ?Turn.Event) void {
     var buffer: [Turn.max_commands]Turn.Command = undefined;
     var out: Turn.Commands = .initBuffer(&buffer);
-    if (initial) |event| self.turn.?.handle(event, &out) else self.turn.?.begin(&out);
-    while (self.carryOut(out.items)) |event| {
+    if (initial) |event| driven.turn.?.handle(event, &out) else driven.turn.?.begin(&out);
+    while (self.carryOut(driven, out.items)) |event| {
         out.clearRetainingCapacity();
-        self.turn.?.handle(event, &out);
+        driven.turn.?.handle(event, &out);
     }
 }
 
-fn carryOut(self: *Owner, commands: []const Turn.Command) ?Turn.Event {
-    const run = &self.agent.conversation;
+fn carryOut(self: *Owner, driven: *Driven, commands: []const Turn.Command) ?Turn.Event {
+    const run = driven.run;
     for (commands) |command| switch (command) {
-        .compact, .wait_tools, .prepare, .stream => return self.startJob(command),
-        .call => |index| return self.startCalls(index),
+        .compact, .wait_tools, .prepare, .stream => return self.startJob(driven, command),
+        .call => |index| return self.startCalls(driven, index),
         .take_prompts => {
             // After an interrupt, queued prompts return to the user instead of steering.
             if (run.steered and !self.agent.abort.isSet()) {
@@ -1186,111 +1224,149 @@ fn carryOut(self: *Owner, commands: []const Turn.Command) ?Turn.Event {
         },
         .cancel => {},
         .end => |outcome| {
-            self.endTurn(outcome);
+            self.endTurn(driven, outcome);
             return null;
         },
-        else => switch (run.carry(&self.exchange.?, command) catch return .out_of_memory) {
-            .none => {},
-            .answer => |event| return event,
-            .ended => unreachable,
-        },
+        else => if (run.carry(&driven.exchange.?, command) catch return .out_of_memory) |event| return event,
     };
     return null;
 }
 
 /// Gives `command` to a worker, which answers with `turn`.
-fn startJob(self: *Owner, command: Turn.Command) ?Turn.Event {
-    const agent = self.agent;
-    std.debug.assert(!self.job_out);
-    agent.conversation.out = null;
-    self.workers.concurrent(agent.io, Run.workJob, .{ &agent.conversation, &self.exchange.?, command }) catch {
-        agent.conversation.out = self.ownSink();
+fn startJob(self: *Owner, driven: *Driven, command: Turn.Command) ?Turn.Event {
+    const io = self.agent.io;
+    std.debug.assert(!driven.job_out);
+    driven.run.out = null;
+    self.workers.concurrent(io, workJob, .{ driven, command }) catch {
+        driven.run.out = self.ownSink();
         self.sendNotice(.err, "no task is free to run the request");
         return .out_of_memory;
     };
-    self.job_out = true;
+    driven.job_out = true;
     self.working += 1;
     return null;
 }
 
-/// Gives the turn an interrupt. While a job runs, the turn gets the
-/// interrupt with the job's answer. The abort makes the job end early.
-fn interruptTurn(self: *Owner) void {
-    if (self.turn == null or self.job_out) return;
-    self.advance(.interrupt);
+fn workJob(driven: *Driven, command: Turn.Command) void {
+    const agent = driven.run.agent;
+    const event: Turn.Event = if (driven.run.carry(&driven.exchange.?, command)) |answered|
+        answered.?
+    else |err| switch (err) {
+        error.OutOfMemory => .out_of_memory,
+    };
+    agent.events.putOneUncancelable(agent.io, .{ .turn = .{ .driven = driven, .event = event } }) catch unreachable;
 }
 
-fn startCalls(self: *Owner, index: u32) ?Turn.Event {
+fn workBatch(driven: *Driven) void {
+    const agent = driven.run.agent;
+    driven.run.runBatch(&driven.batch.?);
+    agent.events.putOneUncancelable(agent.io, .{ .calls_ended = driven }) catch unreachable;
+}
+
+/// Gives each turn an interrupt. While a job runs, the turn gets the
+/// interrupt with the job's answer. The abort makes the job end early.
+fn interruptTurn(self: *Owner) void {
+    self.interruptOne(&self.conversation);
+    var index = self.children.items.len;
+    while (index > 0) {
+        index -= 1;
+        self.interruptOne(self.children.items[index]);
+    }
+}
+
+fn interruptOne(self: *Owner, driven: *Driven) void {
+    if (driven.turn == null or driven.job_out) return;
+    self.advance(driven, .interrupt);
+}
+
+fn startCalls(self: *Owner, driven: *Driven, index: u32) ?Turn.Event {
     const agent = self.agent;
-    const run = &agent.conversation;
-    const calls = self.exchange.?.calls;
-    std.debug.assert(!self.job_out);
-    std.debug.assert(self.batch == null);
+    const run = driven.run;
+    const calls = driven.exchange.?.calls;
+    std.debug.assert(!driven.job_out);
+    std.debug.assert(driven.batch == null);
     std.debug.assert(index < calls.len);
     // The flag can be set between two calls, so it is checked before each one.
     if (agent.abort.isSet()) return .{ .called = 0 };
-    self.batch = Run.Batch.init(run, calls[index..][0..Run.together(calls[index..])]) catch return .out_of_memory;
-    const batch = &self.batch.?;
+    driven.batch = Run.Batch.init(run, calls[index..][0..Run.together(calls[index..])]) catch return .out_of_memory;
+    const batch = &driven.batch.?;
     for (batch.calls) |call| {
         // ziglint-ignore: Z026
         run.sendStart(call) catch {};
     }
-    self.job_out = true;
+    driven.job_out = true;
     run.out = null;
-    self.workers.concurrent(agent.io, Run.workBatch, .{batch}) catch {
+    self.workers.concurrent(agent.io, workBatch, .{driven}) catch {
         const text = "not run: no task is free to run the call";
         for (batch.results) |*outcome| outcome.result = tools.plainResult(outcome.arena.allocator(), text, true);
-        self.job_out = false;
-        return self.recordCalls();
+        driven.job_out = false;
+        return self.recordCalls(driven);
     };
     self.working += 1;
     return null;
 }
 
-fn recordCalls(self: *Owner) Turn.Event {
-    const run = &self.agent.conversation;
-    var batch = self.batch.?;
-    self.batch = null;
+fn recordCalls(self: *Owner, driven: *Driven) Turn.Event {
+    const run = driven.run;
+    var batch = driven.batch.?;
+    driven.batch = null;
     defer batch.deinit();
     run.out = self.ownSink();
     run.recordBatch(&batch) catch return .out_of_memory;
     return .{ .called = @intCast(batch.calls.len) };
 }
 
-fn jobAnswered(self: *Owner, event: Turn.Event) void {
-    std.debug.assert(self.job_out);
-    self.job_out = false;
-    self.agent.conversation.out = self.ownSink();
-    if (self.turn == null) return self.compacted(event);
-    if (self.agent.abort.isSet() and !self.turn.?.interrupted and event != .out_of_memory) {
-        self.advance(.interrupt);
-        if (self.turn == null) return;
+fn jobAnswered(self: *Owner, driven: *Driven, event: Turn.Event) void {
+    std.debug.assert(driven.job_out);
+    driven.job_out = false;
+    driven.run.out = self.ownSink();
+    if (driven.turn == null) return self.compacted(event);
+    if (self.agent.abort.isSet() and !driven.turn.?.interrupted and event != .out_of_memory) {
+        self.advance(driven, .interrupt);
+        if (driven.turn == null) return;
     }
-    self.advance(event);
+    self.advance(driven, event);
 }
 
 /// Ends a manual compaction.
 fn compacted(self: *Owner, event: Turn.Event) void {
-    if (event == .out_of_memory) return self.endTurn(.out_of_memory);
-    _ = self.agent.conversation.carry(&self.exchange.?, .record_summary) catch return self.endTurn(.out_of_memory);
+    const conversation = &self.conversation;
+    if (event == .out_of_memory) return self.endTurn(conversation, .out_of_memory);
+    const exchange = &conversation.exchange.?;
+    _ = conversation.run.carry(exchange, .record_summary) catch return self.endTurn(conversation, .out_of_memory);
     if (self.agent.abort.isSet()) self.sendNotice(.interrupted, "interrupted");
-    self.endTurn(.done);
+    self.endTurn(conversation, .done);
 }
 
 fn checkModelAgain(self: *Owner) void {
-    const turn = self.turn orelse return;
-    if (turn.state != .waiting_model) return;
-    self.advance(.{ .model = self.agent.conversation.checkModel(&self.exchange.?) });
+    self.checkModel(&self.conversation);
+    for (self.children.items) |child| self.checkModel(child);
 }
 
-fn endTurn(self: *Owner, outcome: Turn.Outcome) void {
+fn checkModel(self: *Owner, driven: *Driven) void {
+    const turn = driven.turn orelse return;
+    if (turn.state != .waiting_model) return;
+    self.advance(driven, .{ .model = driven.run.checkModel(&driven.exchange.?) });
+}
+
+fn endTurn(self: *Owner, driven: *Driven, outcome: Turn.Outcome) void {
     const agent = self.agent;
-    std.debug.assert(!self.job_out);
+    std.debug.assert(!driven.job_out);
+    driven.turn = null;
+    driven.run.endExchange(&driven.exchange.?);
+    driven.run.out = null;
+    driven.exchange = null;
+    if (driven.spawn) |spawn| {
+        for (self.children.items, 0..) |child, index| {
+            if (child == driven) {
+                _ = self.children.swapRemove(index);
+                break;
+            }
+        } else unreachable;
+        agent.gpa.destroy(driven);
+        return endSpawn(spawn, outcome);
+    }
     if (outcome == .out_of_memory) self.sendNotice(.err, "out of memory");
-    self.turn = null;
-    agent.conversation.endExchange(&self.exchange.?);
-    agent.conversation.out = null;
-    self.exchange = null;
     if (self.waited) |name| agent.gpa.free(name);
     self.waited = null;
     self.workers.concurrent(agent.io, Agent.workEnd, .{agent}) catch return self.finish();
@@ -1311,7 +1387,7 @@ fn sendOwn(ctx: *anyopaque, message: protocol.core.Message) bool {
 /// Starts a compaction with the instructions in `args_json`.
 fn startCompact(self: *Owner, args_json: []const u8) bool {
     std.debug.assert(!self.running);
-    std.debug.assert(self.exchange == null);
+    std.debug.assert(self.conversation.exchange == null);
     const agent = self.agent;
     const Args = struct { instructions: []const u8 = "" };
     var arena_state: std.heap.ArenaAllocator = .init(agent.gpa);
@@ -1319,7 +1395,7 @@ fn startCompact(self: *Owner, args_json: []const u8) bool {
     const args: Args = if (args_json.len == 0) .{} else std.json.parseFromSliceLeaky(Args, arena_state.allocator(), args_json, .{ .ignore_unknown_fields = true }) catch .{};
     const instructions = agent.gpa.dupe(u8, args.instructions) catch return false;
     agent.abort.reset();
-    self.exchange = .{
+    self.conversation.exchange = .{
         .waited = null,
         .now = agent.conversation.chosen(),
         .prompt_arena = .init(agent.gpa),
@@ -1329,7 +1405,7 @@ fn startCompact(self: *Owner, args_json: []const u8) bool {
     self.running = true;
     self.publish();
     self.showActivity();
-    if (self.startJob(.{ .compact = .manual })) |event| self.compacted(event);
+    if (self.startJob(&self.conversation, .{ .compact = .manual })) |event| self.compacted(event);
     return true;
 }
 

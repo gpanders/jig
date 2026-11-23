@@ -1,4 +1,5 @@
-//! Conversation state and execution loop for the main session or a subagent.
+//! Conversation state and the commands of its turn, for the main session or
+//! a subagent.
 //! Subagent runs nest tool calls under their parent call and return errors as
 //! tool results instead of UI notices.
 
@@ -200,49 +201,6 @@ fn request(self: *const Run, arena: std.mem.Allocator, run: tools.Context.Metada
     return .{ .system = try system_prompt.render(arena, try system_prompt.withTools(arena, shown.sections, guides)), .tools = shown.tools };
 }
 
-/// Asks the model until it answers without a call, the user interrupts,
-/// or something fails.
-pub fn loop(self: *Run, pending_model: ?[]const u8) !void {
-    var exchange: Exchange = .{ .waited = pending_model, .prompt_arena = .init(self.agent.gpa) };
-    defer self.endExchange(&exchange);
-    var turn: Turn = .{};
-    var buffer: [Turn.max_commands]Turn.Command = undefined;
-    var out: Turn.Commands = .initBuffer(&buffer);
-    // The last worker's answer. It waits while the turn handles an interrupt.
-    var answer: ?Turn.Event = null;
-    turn.begin(&out);
-    while (true) {
-        for (out.items) |command| {
-            const carried = self.carry(&exchange, command) catch |err| switch (err) {
-                error.OutOfMemory => {
-                    answer = .out_of_memory;
-                    break;
-                },
-            };
-            switch (carried) {
-                .none => {},
-                .answer => |event| answer = event,
-                .ended => |outcome| return switch (outcome) {
-                    .done => {},
-                    .out_of_memory => error.OutOfMemory,
-                },
-            }
-        }
-        out.clearRetainingCapacity();
-        if (answer) |event| if (event == .model) {
-            answer = .{ .model = self.awaitModel(&exchange, event.model) orelse return };
-        };
-        // A worker ends early on an interrupt. The turn must get the interrupt
-        // before the worker's answer.
-        if (self.agent.abort.isSet() and !turn.interrupted and answer.? != .out_of_memory) {
-            turn.handle(.interrupt, &out);
-            continue;
-        }
-        turn.handle(answer.?, &out);
-        answer = null;
-    }
-}
-
 /// The current request and its reply. The turn's commands share it.
 pub const Exchange = struct {
     /// The prompt's model while its catalog is pending. Only the first
@@ -293,36 +251,30 @@ fn endStream(self: *Run, exchange: *Exchange) void {
     exchange.stream = null;
 }
 
-pub const Carried = union(enum) {
-    none,
-    answer: Turn.Event,
-    ended: Turn.Outcome,
-};
-
-pub fn carry(self: *Run, exchange: *Exchange, command: Turn.Command) !Carried {
+/// Runs one of the turn's commands. Returns the turn's next event when the
+/// command has an answer. The owner runs `call`, `take_prompts`, `cancel`
+/// and `end` itself.
+pub fn carry(self: *Run, exchange: *Exchange, command: Turn.Command) !?Turn.Event {
     const agent = self.agent;
     switch (command) {
         .take_wakes => try self.takeWakes(exchange),
-        .check_model => return .{ .answer = .{ .model = self.checkModel(exchange) } },
+        .check_model => return .{ .model = self.checkModel(exchange) },
         .record_selection => self.recordSelection(exchange.now),
         .compact => |why| {
             const ok = try self.summarize(exchange, why);
-            return .{ .answer = .{ .compacted = if (ok) .ok else .failed } };
+            return .{ .compacted = if (ok) .ok else .failed };
         },
         .record_summary => try self.keepSummary(exchange),
-        .cancel => {},
         .wait_tools => {
             // Wait for still-connecting MCP servers to list their tools.
             agent.registry.settle(&agent.abort, tools_wait);
-            return .{ .answer = .tools_ready };
+            return .tools_ready;
         },
-        // The owner takes the steered prompts itself.
-        .take_prompts => assert(!self.steered),
         .prepare => {
             try self.prepare(exchange);
-            return .{ .answer = .prepared };
+            return .prepared;
         },
-        .stream => return .{ .answer = .{ .streamed = try self.streamReply(exchange) } },
+        .stream => return .{ .streamed = try self.streamReply(exchange) },
         .record_usage => if (exchange.stream.?.usage) |usage| {
             self.recordUsage(exchange.now.entry, exchange.now.name, usage);
         },
@@ -332,12 +284,11 @@ pub fn carry(self: *Run, exchange: *Exchange, command: Turn.Command) !Carried {
             .ended_early => "not run: the reply ended early",
             .truncated => "the output was truncated; re-issue the call",
         }),
-        .call => |index| return .{ .answer = .{ .called = try self.callAt(exchange.calls, index) } },
         .skip_calls => |index| try self.skipRemaining(exchange.calls[index..]),
         .notice => |problem| self.tell(exchange, problem),
-        .end => |outcome| return .{ .ended = outcome },
+        .call, .take_prompts, .cancel, .end => unreachable,
     }
-    return .none;
+    return null;
 }
 
 /// The selected model, or `pending` while its catalog has not come.
@@ -357,17 +308,6 @@ pub fn checkModel(self: *Run, exchange: *Exchange) Turn.Model {
     exchange.now = now;
     const over_limit = agent.compaction.auto and compaction.overLimit(agent.compaction, now.entry, self.context_tokens);
     return .{ .ready = .{ .over_limit = over_limit } };
-}
-
-/// Waits while the model is pending. Returns null when the wait was canceled.
-fn awaitModel(self: *Run, exchange: *Exchange, model: Turn.Model) ?Turn.Model {
-    const agent = self.agent;
-    var known = model;
-    while (known == .pending and !agent.abort.isSet()) {
-        std.Io.sleep(agent.io, .fromMilliseconds(20), .awake) catch return null;
-        known = self.checkModel(exchange);
-    }
-    return known;
 }
 
 fn recordSelection(self: *Run, now: Agent.Chosen) void {
@@ -444,20 +384,6 @@ fn keepReply(self: *Run, exchange: *Exchange) !void {
     self.hidden = try hiddenCalls(stream.arena.allocator(), calls, stream.shown.items);
 }
 
-fn callAt(self: *Run, calls: []const ToolCall, index: u32) !u32 {
-    // The flag can be set between two calls, so it is checked before each one.
-    if (self.agent.abort.isSet()) return 0;
-    var batch: Batch = try .init(self, calls[index..][0..together(calls[index..])]);
-    defer batch.deinit();
-    for (batch.calls) |call| {
-        // ziglint-ignore: Z026
-        self.sendStart(call) catch {};
-    }
-    self.runBatch(&batch);
-    try self.recordBatch(&batch);
-    return @intCast(batch.calls.len);
-}
-
 fn tell(self: *Run, exchange: *const Exchange, problem: Turn.Problem) void {
     const detail = exchange.diagnostics.message();
     switch (problem) {
@@ -520,7 +446,7 @@ pub fn allows(ctx: ?*const anyopaque, name: []const u8) bool {
 }
 
 /// Concurrent tool calls from one reply and their results. A worker executes
-/// them. The driver records results in order.
+/// them. The owner records the results in order.
 pub const Batch = struct {
     run: *Run,
     calls: []const ToolCall,
@@ -545,23 +471,6 @@ pub const Batch = struct {
         self.* = undefined;
     }
 };
-
-/// Runs one of the turn's worker commands and posts its answer.
-pub fn workJob(self: *Run, exchange: *Exchange, command: Turn.Command) void {
-    const agent = self.agent;
-    const answer: Turn.Event = if (self.carry(exchange, command)) |carried|
-        carried.answer
-    else |err| switch (err) {
-        error.OutOfMemory => .out_of_memory,
-    };
-    agent.events.putOneUncancelable(agent.io, .{ .turn = answer }) catch unreachable;
-}
-
-pub fn workBatch(batch: *Batch) void {
-    const agent = batch.run.agent;
-    batch.run.runBatch(batch);
-    agent.events.putOneUncancelable(agent.io, .calls_ended) catch unreachable;
-}
 
 /// Executes `batch`'s calls and populates each result. Mutates only `self.known`.
 pub fn runBatch(self: *Run, batch: *Batch) void {

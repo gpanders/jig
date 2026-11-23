@@ -130,9 +130,11 @@ pub const Agent = struct {
         /// The `run_end` hooks ran.
         done,
         /// A worker's answer to a job.
-        turn: Turn.Event,
-        /// The owner's call worker ended.
-        calls_ended,
+        turn: Owner.Answer,
+        /// A turn's calls ended.
+        calls_ended: *Owner.Driven,
+        /// A subagent waits for the owner to drive its turn.
+        spawn: *Spawn,
         stop,
         /// Something happened that the model should hear. The owner owns it.
         wake: provider.Event,
@@ -588,6 +590,7 @@ pub const Agent = struct {
             .overlay_update => |overlay| overlay.deinit(self.gpa),
             .attached => |attached| attached.deinit(self.gpa),
             .done, .turn, .calls_ended, .stop, .end, .chosen, .rebound, .tick => {},
+            .spawn => |spawned| spawned.ended.set(self.io),
             .overlay_close, .catalog, .models, .compacting => {},
             .key_ended, .delivered, .painted, .repaint, .outbox => {},
         };
@@ -1086,7 +1089,10 @@ pub const Agent = struct {
         const out_of_memory = "the subagent ran out of memory";
         const prompt = self.gpa.dupe(u8, task) catch return tools.plainResult(arena, out_of_memory, true);
         run.addPrompt(prompt) catch return tools.plainResult(arena, out_of_memory, true);
-        run.loop(null) catch return tools.plainResult(arena, out_of_memory, true);
+        var spawned: Spawn = .{ .run = &run };
+        self.events.putOneUncancelable(self.io, .{ .spawn = &spawned }) catch unreachable;
+        spawned.ended.waitUncancelable(self.io);
+        if (spawned.outcome == .out_of_memory) return tools.plainResult(arena, out_of_memory, true);
         return subagentResult(arena, &run, self.abort.isSet());
     }
 
@@ -1107,6 +1113,13 @@ pub const Agent = struct {
         }
         return now;
     }
+
+    /// A subagent's run. The owner drives it until its turn ends.
+    pub const Spawn = struct {
+        run: *Run,
+        outcome: Turn.Outcome = .out_of_memory,
+        ended: std.Io.Event = .unset,
+    };
 
     pub const Writer = struct { entry: *const models.Entry, name: []const u8, level: models.Level };
 
@@ -3853,6 +3866,41 @@ const OneFailure = struct {
     }
 };
 
+/// Drives `run`'s turn on the test's task until it ends.
+fn driveTurn(run: *Run) !void {
+    var exchange: Run.Exchange = .{ .waited = null, .prompt_arena = .init(run.agent.gpa) };
+    defer run.endExchange(&exchange);
+    var turn: Turn = .{};
+    var buffer: [Turn.max_commands]Turn.Command = undefined;
+    var out: Turn.Commands = .initBuffer(&buffer);
+    turn.begin(&out);
+    while (true) {
+        const event: Turn.Event = for (out.items) |command| {
+            const answer: ?Turn.Event = switch (command) {
+                .end => |outcome| return switch (outcome) {
+                    .done => {},
+                    .out_of_memory => error.OutOfMemory,
+                },
+                .call => |index| callBatch(run, exchange.calls, index),
+                .take_prompts, .cancel => null,
+                else => run.carry(&exchange, command) catch .out_of_memory,
+            };
+            if (answer) |found| break found;
+        } else unreachable;
+        out.clearRetainingCapacity();
+        turn.handle(event, &out);
+    }
+}
+
+fn callBatch(run: *Run, calls: []const ToolCall, index: u32) Turn.Event {
+    var batch: Run.Batch = Run.Batch.init(run, calls[index..][0..Run.together(calls[index..])]) catch
+        return .out_of_memory;
+    defer batch.deinit();
+    run.runBatch(&batch);
+    run.recordBatch(&batch) catch return .out_of_memory;
+    return .{ .called = @intCast(batch.calls.len) };
+}
+
 test "allocation failure during a run leaks nothing" {
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
@@ -3871,7 +3919,7 @@ test "allocation failure during a run leaks nothing" {
         agent.out = log.sink();
         const prompt = gpa.dupe(u8, "go") catch continue;
         agent.conversation.addPrompt(prompt) catch continue;
-        agent.conversation.loop(null) catch |err| {
+        driveTurn(&agent.conversation) catch |err| {
             try testing.expectEqual(error.OutOfMemory, err);
             continue;
         };
