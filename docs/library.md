@@ -74,7 +74,7 @@ jig.process.run("make", { env = { CC = "clang", CFLAGS = false }, timeout = 120 
 - `input` goes to the input of the command. Without it, the input is empty.
 - The command runs in its own process group. On timeout (30 seconds by default), Jig kills the process group and `run` returns `nil` and an error.
 - `run` also fails if the command cannot start, is interrupted, or writes more than 64 MiB to `stdout` or `stderr`.
-- While a command runs, other Lua code runs when `run` is called from a tool or from `init.lua`. When `run` is called from other Lua code, such as a hook, a widget or a coroutine, all Lua code waits until the command ends, so keep those commands short.
+- While a command runs, other Lua code runs when `run` is called from a tool, a hook, a function bound to a key, the `on` function of an overlay, or `init.lua`. When `run` is called from other Lua code, such as a widget or a coroutine, all Lua code waits until the command ends, so keep those commands short.
 
 ## Hashes and random values
 

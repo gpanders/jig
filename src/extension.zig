@@ -231,6 +231,17 @@ pub const Host = struct {
         if (work.request.failure != null) return error.Lua;
     }
 
+    /// Runs `ctx` on the actor in `work` and waits until it ended. `T` has
+    /// the `start` and the `finish` of a `LuaActor.Request`, so its Lua code
+    /// can wait.
+    fn runWith(self: *Host, work: *Job, comptime T: type, ctx: *anyopaque) error{Lua}!void {
+        work.request.ctx = ctx;
+        work.request.start = T.start;
+        work.request.finish = T.finish;
+        self.lua_actor.call(&work.request);
+        if (work.request.failure != null) return error.Lua;
+    }
+
     /// Runs `body` on the actor, where it fails only when memory runs out.
     fn runSetUp(
         self: *Host,
@@ -1320,7 +1331,7 @@ pub const Host = struct {
             .args_json = args_json,
             .arena = work.scratch.allocator(),
         };
-        self.runBody(&work, BoundRun, BoundRun.body, &run) catch self.tell(.err, work.message());
+        self.runWith(&work, BoundRun, &run) catch self.tell(.err, work.message());
     }
 
     /// Dispatches user events for Lua-created overlays.
@@ -1335,7 +1346,7 @@ pub const Host = struct {
         work.init(self, .task, self.abort);
         defer work.deinit();
         work.delivering = event.id;
-        self.runBody(&work, DeliverRun, DeliverRun.body, &run) catch {
+        self.runWith(&work, DeliverRun, &run) catch {
             const message = work.message();
             const hook = self.awaitedBy(event.id);
             // The message of a dialog that a hook waits for can hold the arguments of the call.
@@ -2601,18 +2612,25 @@ const BoundRun = struct {
     args_json: []const u8,
     arena: Allocator,
 
-    fn body(vm: *lua.Vm, self: *BoundRun) void {
-        const state = vm.state;
+    fn start(ctx: *anyopaque, state: State) ?u16 {
+        const self: *BoundRun = @ptrCast(@alignCast(ctx));
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
         pushBase(state, self.host, .{}, 0);
         if (self.args_json.len == 0) {
             c.lua_pushnil(state);
         } else {
-            const args = std.json.parseFromSliceLeaky(std.json.Value, self.arena, self.args_json, .{}) catch outOfMemory(state);
+            const args = std.json.parseFromSliceLeaky(
+                std.json.Value,
+                self.arena,
+                self.args_json,
+                .{},
+            ) catch outOfMemory(state);
             lua.pushJson(state, args);
         }
-        c.lua_callk(state, 2, 0, 0, null);
+        return 2;
     }
+
+    fn finish(_: *anyopaque, _: State, _: u16) void {}
 };
 
 fn bind(state_or_null: ?State) callconv(.c) c_int {
@@ -3050,21 +3068,31 @@ fn pushEvent(state: State, event: overlays.Event, handle: c_int, entry: ?c_int) 
 const DeliverRun = struct {
     host: *Host,
     event: overlays.Event,
+    /// Where the entry of the open overlay is on the stack, once it was found.
+    entry: ?c_int = null,
 
-    fn body(vm: *lua.Vm, self: *DeliverRun) void {
-        const state = vm.state;
+    fn start(ctx: *anyopaque, state: State) ?u16 {
+        const self: *DeliverRun = @ptrCast(@alignCast(ctx));
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.host.open_overlays);
-        if (c.lua_rawgeti(state, -1, self.event.id) != c.LUA_TTABLE) return;
+        if (c.lua_rawgeti(state, -1, self.event.id) != c.LUA_TTABLE) return null;
         const entry = c.lua_gettop(state);
+        self.entry = entry;
         _ = c.lua_getfield(state, entry, "handle");
         const handle = c.lua_gettop(state);
-        var reason: ?[]const u8 = null;
-        if (c.lua_getfield(state, entry, "on") == c.LUA_TFUNCTION) {
-            pushBase(state, self.host, .{}, 0);
-            pushEvent(state, self.event, handle, entry);
-            c.lua_callk(state, 2, 1, 0, null);
-            if (c.lua_type(state, -1) == c.LUA_TSTRING) reason = lua.string(state, -1).?;
+        if (c.lua_getfield(state, entry, "on") != c.LUA_TFUNCTION) {
+            c.lua_settop(state, handle);
+            return null;
         }
+        pushBase(state, self.host, .{}, 0);
+        pushEvent(state, self.event, handle, entry);
+        return 2;
+    }
+
+    fn finish(ctx: *anyopaque, state: State, results: u16) void {
+        const self: *DeliverRun = @ptrCast(@alignCast(ctx));
+        const entry = self.entry orelse return;
+        keepFirst(state, results);
+        const reason: ?[]const u8 = if (c.lua_type(state, -1) == c.LUA_TSTRING) lua.string(state, -1).? else null;
         _ = c.lua_getfield(state, entry, "closed");
         const closed = c.lua_toboolean(state, -1) != 0;
         c.lua_settop(state, -2);
@@ -3429,6 +3457,8 @@ const HookRun = struct {
     reason: ?[]const u8 = null,
     /// The overlay whose answer the hook waits for.
     wait: ?u32 = null,
+    /// The JSON of the parameters of each tool, as `before_request` got it.
+    given: []const []const u8 = &.{},
 
     fn dupe(self: *HookRun, state: State, text: []const u8) []const u8 {
         return self.arena.dupe(u8, text) catch outOfMemory(state);
@@ -3440,14 +3470,13 @@ const HookRun = struct {
         pushBase(state, self.hook.host, self.about, 0);
     }
 
-    fn before(vm: *lua.Vm, self: *HookRun) void {
-        const state = vm.state;
+    fn beforeStart(self: *HookRun, state: State) u16 {
         const prompt = self.prompt.?;
         c.lua_createtable(state, 0, 2);
         pushSections(state, prompt.sections);
         c.lua_setfield(state, -2, "prompt");
-        // The JSON of the parameters of each tool, as the hook gets it.
         const given = self.arena.alloc([]const u8, prompt.tools.len) catch outOfMemory(state);
+        self.given = given;
         c.lua_createtable(state, 0, @intCast(@min(prompt.tools.len, std.math.maxInt(c_int))));
         for (prompt.tools, given) |definition, *json| {
             c.lua_createtable(state, 0, 3);
@@ -3466,7 +3495,11 @@ const HookRun = struct {
         c.lua_setfield(state, -2, "tools");
         self.function(state);
         c.lua_pushvalue(state, 1);
-        c.lua_callk(state, 2, 0, 0, null);
+        return 2;
+    }
+
+    fn beforeFinish(self: *HookRun, state: State, _: u16) void {
+        const prompt = self.prompt.?;
         if (c.lua_getfield(state, 1, "prompt") != c.LUA_TTABLE) {
             lua.raise(state, "event.prompt must be a table", .{});
         }
@@ -3475,7 +3508,7 @@ const HookRun = struct {
         if (c.lua_getfield(state, 1, "tools") != c.LUA_TTABLE) {
             lua.raise(state, "event.tools must be a table", .{});
         }
-        prompt.tools = self.readTools(state, given);
+        prompt.tools = self.readTools(state, self.given);
     }
 
     fn dupeZ(self: *HookRun, state: State, text: []const u8) [:0]const u8 {
@@ -3531,8 +3564,7 @@ const HookRun = struct {
         return kept.items;
     }
 
-    fn attach(vm: *lua.Vm, self: *HookRun) void {
-        const state = vm.state;
+    fn attachStart(self: *HookRun, state: State) u16 {
         const ui = self.ui.?;
         c.lua_createtable(state, 0, 2);
         setString(state, "name", ui.name);
@@ -3544,16 +3576,22 @@ const HookRun = struct {
         c.lua_setfield(state, 1, "options");
         self.function(state);
         c.lua_pushvalue(state, 1);
-        c.lua_callk(state, 2, 0, 0, null);
-        _ = c.lua_getfield(state, 1, "options");
-        ui.options_json = encode(state, self.arena, -1, "ui.options");
+        return 2;
     }
 
-    fn check(vm: *lua.Vm, self: *HookRun) void {
-        const state = vm.state;
+    fn attachFinish(self: *HookRun, state: State, _: u16) void {
+        _ = c.lua_getfield(state, 1, "options");
+        self.ui.?.options_json = encode(state, self.arena, -1, "ui.options");
+    }
+
+    fn checkStart(self: *HookRun, state: State) u16 {
         self.function(state);
         pushCall(state, self.arena, self.call.?);
-        c.lua_callk(state, 2, 1, 0, null);
+        return 2;
+    }
+
+    fn checkFinish(self: *HookRun, state: State, results: u16) void {
+        keepFirst(state, results);
         if (c.lua_type(state, -1) == c.LUA_TSTRING) {
             self.reason = self.dupe(state, lua.string(state, -1).?);
         } else if (c.lua_type(state, -1) == c.LUA_TTABLE and c.lua_getmetatable(state, -1) != 0) {
@@ -3591,8 +3629,7 @@ const HookRun = struct {
         self.wait = id;
     }
 
-    fn change(vm: *lua.Vm, self: *HookRun) void {
-        const state = vm.state;
+    fn changeStart(self: *HookRun, state: State) u16 {
         const result = self.result.?;
         c.lua_createtable(state, 0, 3);
         pushCall(state, self.arena, self.call.?);
@@ -3602,8 +3639,11 @@ const HookRun = struct {
         c.lua_setfield(state, -2, "is_error");
         self.function(state);
         c.lua_pushvalue(state, 1);
-        c.lua_callk(state, 2, 0, 0, null);
+        return 2;
+    }
 
+    fn changeFinish(self: *HookRun, state: State, _: u16) void {
+        const result = self.result.?;
         if (c.lua_getfield(state, 1, "text") != c.LUA_TSTRING) {
             lua.raise(state, "event.text must be a string", .{});
         }
@@ -3617,18 +3657,35 @@ const HookRun = struct {
         }
     }
 
-    fn end(vm: *lua.Vm, self: *HookRun) void {
-        self.function(vm.state);
-        c.lua_createtable(vm.state, 0, 0);
-        c.lua_callk(vm.state, 2, 0, 0, null);
+    fn endStart(self: *HookRun, state: State) u16 {
+        self.function(state);
+        c.lua_createtable(state, 0, 0);
+        return 2;
     }
 
-    fn run(self: *HookRun, comptime body: fn (vm: *lua.Vm, self: *HookRun) void) error{Lua}!void {
+    fn endFinish(_: *HookRun, _: State, _: u16) void {}
+
+    /// Runs the hook on the actor. `pushes` pushes the hook and its
+    /// arguments above the event table at index 1, and `reads` reads what the
+    /// hook did.
+    fn run(
+        self: *HookRun,
+        comptime pushes: fn (self: *HookRun, state: State) u16,
+        comptime reads: fn (self: *HookRun, state: State, results: u16) void,
+    ) error{Lua}!void {
+        const Steps = struct {
+            fn start(ctx: *anyopaque, state: State) ?u16 {
+                return pushes(@ptrCast(@alignCast(ctx)), state);
+            }
+            fn finish(ctx: *anyopaque, state: State, results: u16) void {
+                reads(@ptrCast(@alignCast(ctx)), state, results);
+            }
+        };
         const host = self.hook.host;
         var work: Host.Job = undefined;
         work.init(host, .hook, host.abort);
         defer work.deinit();
-        host.runBody(&work, HookRun, body, self) catch return host.fail(work.message());
+        host.runWith(&work, Steps, self) catch return host.fail(work.message());
         // A hook that controls a call and caught the stop did not finish its work.
         if (self.call != null) if (work.request.stopped) |stop| {
             host.failure = switch (stop) {
@@ -3639,6 +3696,16 @@ const HookRun = struct {
         };
     }
 };
+
+/// Leaves only the first of the `results` values on top of the stack, or nil
+/// when there are none.
+fn keepFirst(state: State, results: u16) void {
+    if (results == 0) {
+        c.lua_pushnil(state);
+        return;
+    }
+    c.lua_settop(state, c.lua_gettop(state) - results + 1);
+}
 
 /// Adds the sections of `jig.prompt` to each request.
 fn addPrompt(ctx: ?*anyopaque, arena: Allocator, prompt: *registry.Prompt) anyerror!void {
@@ -3740,24 +3807,24 @@ fn utf8Text(state: State, arena: Allocator, text: []const u8) []const u8 {
 
 fn beforeRequest(ctx: ?*anyopaque, arena: Allocator, prompt: *registry.Prompt) anyerror!void {
     var run: HookRun = .{ .hook = @ptrCast(@alignCast(ctx.?)), .arena = arena, .prompt = prompt, .about = prompt.run };
-    try run.run(HookRun.before);
+    try run.run(HookRun.beforeStart, HookRun.beforeFinish);
 }
 
 fn checkCall(ctx: ?*anyopaque, arena: Allocator, call: registry.Call) anyerror!?[]const u8 {
     var run: HookRun = .{ .hook = @ptrCast(@alignCast(ctx.?)), .arena = arena, .call = call, .about = call.run };
-    try run.run(HookRun.check);
+    try run.run(HookRun.checkStart, HookRun.checkFinish);
     if (run.wait) |id| return run.hook.host.awaitOverlay(arena, id);
     return run.reason;
 }
 
 fn changeResult(ctx: ?*anyopaque, arena: Allocator, call: registry.Call, result: *tools.Result) anyerror!void {
     var run: HookRun = .{ .hook = @ptrCast(@alignCast(ctx.?)), .arena = arena, .call = call, .result = result, .about = call.run };
-    try run.run(HookRun.change);
+    try run.run(HookRun.changeStart, HookRun.changeFinish);
 }
 
 fn attachUi(ctx: ?*anyopaque, arena: Allocator, ui: *registry.Ui) anyerror!void {
     var run: HookRun = .{ .hook = @ptrCast(@alignCast(ctx.?)), .arena = arena, .ui = ui };
-    try run.run(HookRun.attach);
+    try run.run(HookRun.attachStart, HookRun.attachFinish);
 }
 
 fn runEnd(ctx: ?*anyopaque) anyerror!void {
@@ -3765,7 +3832,7 @@ fn runEnd(ctx: ?*anyopaque) anyerror!void {
     var arena_state: std.heap.ArenaAllocator = .init(hook.host.gpa);
     defer arena_state.deinit();
     var run: HookRun = .{ .hook = hook, .arena = arena_state.allocator() };
-    try run.run(HookRun.end);
+    try run.run(HookRun.endStart, HookRun.endFinish);
 }
 
 fn notify(state_or_null: ?State) callconv(.c) c_int {
@@ -3980,6 +4047,40 @@ pub const TestHost = struct {
     fn lastNotice(self: *TestHost) []const u8 {
         const items = self.host.notices.items;
         return if (items.len == 0) "" else items[items.len - 1].text;
+    }
+};
+
+/// A shell command in the Lua global `gate`, which runs until other Lua code
+/// opens the gate, or fails after 5 s. Do not move it after `init`.
+pub const CommandGate = struct {
+    environ: std.process.Environ.Map,
+
+    pub fn init(self: *CommandGate, t: *TestHost) !void {
+        self.environ = .init(testing.allocator);
+        errdefer self.environ.deinit();
+        try self.environ.put("PATH", "/usr/bin:/bin");
+        t.host.cwd = t.dir.root;
+        t.host.environ = &self.environ;
+        try t.loadClean(
+            \\gate = "touch started; for i in $(seq 500); do [ -e gate ] && exit 0; sleep 0.01; done; exit 1"
+        );
+    }
+
+    pub fn deinit(self: *CommandGate) void {
+        self.environ.deinit();
+        self.* = undefined;
+    }
+
+    /// Waits until the command started, then opens the gate from Lua code.
+    pub fn open(_: *CommandGate, t: *TestHost) !void {
+        const started = try Io.Dir.path.join(testing.allocator, &.{ t.dir.root, "started" });
+        defer testing.allocator.free(started);
+        const deadline = Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(5));
+        while (Io.Dir.cwd().access(testing.io, started, .{})) |_| break else |_| {
+            if (Io.Clock.awake.now(testing.io).compare(.gt, deadline)) return error.TestUnexpectedResult;
+            try testing.io.sleep(.fromMilliseconds(1), .awake);
+        }
+        try t.loadClean("assert(jig.fs.write('gate', ''))");
     }
 };
 
@@ -4817,6 +4918,22 @@ test "ui_attach hooks update default UI options in order and ignore failing hook
     try testing.expectEqual(0.25, running[1].object.get("spinner").?.float);
     try testing.expectEqual(1, notices.lines.items.len);
     try testing.expectEqualStrings("the hook init.lua:9 failed in ui_attach: broken", notices.lines.items[0].text);
+}
+
+test "a hook waits for a command while other Lua code runs" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    var gate: CommandGate = undefined;
+    try gate.init(&t);
+    defer gate.deinit();
+    try t.loadClean(
+        \\jig.on("tool_call", function() code = jig.process.run(gate).code end)
+        \\jig.tool { name = "say", execute = function() return "code " .. code end }
+    );
+    var calling = try testing.io.concurrent(TestHost.call, .{ &t, "say", "{}" });
+    try gate.open(&t);
+    try testing.expectEqualStrings("code 0", calling.await(testing.io).text);
 }
 
 test "failing Lua hook reports its location and failed tool_result withholds result" {
@@ -6266,6 +6383,29 @@ test "a function bound to a key that fails gives a notice" {
     try testing.expect(std.mem.find(u8, t.lastNotice(), "no luck") != null);
 }
 
+fn callKey(t: *TestHost, function: i32) void {
+    const caller = t.host.caller();
+    caller.call(caller.ctx, function, "");
+}
+
+test "a function bound to a key waits for a command while other Lua code runs" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
+    defer bindings.deinit();
+    t.host.bindings = &bindings;
+    var gate: CommandGate = undefined;
+    try gate.init(&t);
+    defer gate.deinit();
+    try t.loadClean("jig.bind('f7', function() code = jig.process.run(gate).code end)");
+    const all = try bindings.snapshot(t.dir.arena());
+    var calling = try testing.io.concurrent(callKey, .{ &t, all[all.len - 1].action.function });
+    try gate.open(&t);
+    calling.await(testing.io);
+    try t.loadClean("assert(code == 0)");
+}
+
 test "jig.actions lists active actions and runs them via trigger" {
     var t: TestHost = undefined;
     try t.init(.{});
@@ -6403,6 +6543,29 @@ test "jig.ui.open handles overlay widget events, updates and close" {
 
     try t.loadClean("local second = jig.ui.open('note'); second:close(); second:close()");
     try testing.expectEqualDeep(@as([]const u32, &.{2}), fake.closed.items);
+}
+
+test "the on function of an overlay waits for a command while other Lua code runs" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    var fake: FakeOverlayer = .{};
+    defer fake.deinit();
+    t.host.overlayer = fake.overlayer();
+    var gate: CommandGate = undefined;
+    try gate.init(&t);
+    defer gate.deinit();
+    try t.loadClean(
+        \\overlay = jig.ui.open("note", { on = function(_, event)
+        \\  code = jig.process.run(gate).code
+        \\  event.overlay:close()
+        \\end })
+    );
+    var delivering = try testing.io.concurrent(deliver, .{ &t, overlays.Event{ .id = 1, .kind = .submit } });
+    try gate.open(&t);
+    delivering.await(testing.io);
+    try t.loadClean("assert(code == 0)");
+    try testing.expectEqualDeep(@as([]const u32, &.{1}), fake.closed.items);
 }
 
 test "jig.ui.open preserves non-UTF-8 text and item values" {

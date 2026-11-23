@@ -1271,26 +1271,16 @@ test "run waits without holding up other Lua code" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
-    var environ: std.process.Environ.Map = .init(testing.allocator);
-    defer environ.deinit();
-    try environ.put("PATH", "/usr/bin:/bin");
-    t.host.cwd = t.dir.root;
-    t.host.environ = &environ;
+    var gate: extension.CommandGate = undefined;
+    try gate.init(&t);
+    defer gate.deinit();
     try t.loadClean(
         \\jig.tool { name = "wait", execute = function()
-        \\  local gate = "touch started; for i in $(seq 500); do [ -e gate ] && exit 0; sleep 0.01; done; exit 1"
         \\  return "code " .. jig.process.run(gate).code
         \\end }
     );
     var waiting = try testing.io.concurrent(TestHost.call, .{ &t, "wait", "{}" });
-    const started = try Dir.path.join(testing.allocator, &.{ t.dir.root, "started" });
-    defer testing.allocator.free(started);
-    const deadline = std.Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(5));
-    while (Dir.cwd().access(testing.io, started, .{})) |_| break else |_| {
-        if (std.Io.Clock.awake.now(testing.io).compare(.gt, deadline)) return error.TestUnexpectedResult;
-        try testing.io.sleep(.fromMilliseconds(1), .awake);
-    }
-    try t.loadClean("assert(jig.fs.write('gate', ''))");
+    try gate.open(&t);
     try testing.expectEqualStrings("code 0", waiting.await(testing.io).text);
 }
 
