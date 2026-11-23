@@ -1932,6 +1932,7 @@ test "detaching during attach fails attach, answers pending requests, allows nex
     const registry = builder.registry();
     var options = testOptions(&.{});
     options.registry = &registry;
+    options.notices = &.{.{ .kind = .info, .text = "started" }};
     var gone: EventLog = .{ .skip = helpers.isState };
     defer gone.deinit();
     var next: EventLog = .{ .skip = helpers.isState };
@@ -1956,6 +1957,13 @@ test "detaching during attach fails attach, answers pending requests, allows nex
     try harness.sendFrom(next.sink(), .{ .attach = .{ .options = try testing.allocator.dupe(u8, "{}") } });
     try next.waitFor(.response, 1);
     try testing.expect(next.events.items[0].response.outcome == .result);
+    try harness.sendFrom(next.sink(), .interrupt);
+    try next.waitFor(.response, 2);
+    var started: u32 = 0;
+    for (next.events.items) |event| {
+        if (event == .notice and std.mem.eql(u8, event.notice.text, "started")) started += 1;
+    }
+    try testing.expectEqual(1, started);
     try testing.expectEqual(3, gone.events.items.len);
 }
 

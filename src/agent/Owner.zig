@@ -999,10 +999,19 @@ fn dropAttach(self: *Owner) *Outbox {
     outbox.release();
     for (held) |message| switch (message) {
         .response => outbox.put(message, .exempt),
+        // The next UI gets the startup notices when it attaches.
+        .notice => |notice| if (self.startedWith(notice)) message.deinit(gpa) else self.send(message),
         else => self.send(message),
     };
     self.cancelOverlays();
     return outbox;
+}
+
+fn startedWith(self: *const Owner, notice: Notice) bool {
+    for (self.agent.notices) |startup| {
+        if (startup.kind == notice.kind and std.mem.eql(u8, startup.text, notice.text)) return true;
+    }
+    return false;
 }
 
 /// A copy of the session for a UI. Empty when memory runs out, because
