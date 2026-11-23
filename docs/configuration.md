@@ -189,9 +189,15 @@ A provider with no `jig.auth` entry and no stored credential sends no credential
 
 ## MCP servers
 
-Configure Model Context Protocol (MCP) servers reachable over HTTP or HTTPS in `jig.mcp`. A tool named `search` on server `work` is registered as `work__search`. Characters outside `A-Z`, `a-z`, `0-9`, `_`, and `-` become `_`. Names are truncated to 64 characters.
+Configure Model Context Protocol (MCP) servers in `jig.mcp`. Jig supports HTTP/HTTPS servers with OAuth 2.1 and local stdio servers. A tool named `search` on server `work` is registered as `work__search`. Characters outside `A-Z`, `a-z`, `0-9`, `_`, and `-` become `_`. Names are truncated to 64 characters.
+
+### HTTP servers and OAuth 2.1
 
 ```lua
+jig.mcp["docs"] = {
+  url = "https://mcp.example.com/mcp",
+}
+
 jig.mcp["work"] = {
   url = "http://localhost:8800/mcp",
   headers = { authorization = "Bearer ${WORK_TOKEN}" },
@@ -199,13 +205,34 @@ jig.mcp["work"] = {
 }
 ```
 
-- `url` is required and supports `${NAME}` environment expansion.
-- `headers` is optional and supports environment expansion.
-- `tools` is an optional list of raw server tool names to expose. Omit it to expose all tools from the server, or set `tools = jig.json.array()` to expose none.
+- `url` is required for HTTP servers and supports `${NAME}` environment expansion.
+- `headers` is optional and supports environment expansion. An explicit `Authorization` header disables OAuth for that server.
+- `oauth` is optional: `{ client_id?, client_secret?, scopes? }`. Without it, Jig uses Dynamic Client Registration and server-advertised scopes. `client_secret` supports `${NAME}` expansion.
+- `tools` is an optional list of raw server tool names to expose. Omit it to expose all tools, or set `tools = jig.json.array()` to expose none.
 
-Jig connects to MCP servers in the background at startup. The first prompt waits up to 30 seconds for pending connections. If a server fails to connect, Jig reports a notice and continues with available tools. MCP tool calls run through the same [hooks](tools-and-hooks.md#hooks) as built-in and Lua tools.
+Run `jig auth login mcp:<server>` to authenticate from the command line, or start Jig directly. If an HTTP server returns HTTP 401 without a static `Authorization` header, Jig starts a localhost callback listener and emits a notice with the login URL. Jig does not open a browser automatically. Prompts do not wait while login is pending. After you complete login, Jig stores credentials in `auth.json` under the server's canonical resource URL, connects the server, and refreshes tokens automatically. Remove stored credentials with `jig auth logout mcp:<server>`.
 
-Stdio MCP servers and MCP OAuth flows are not supported.
+### Stdio servers
+
+```lua
+jig.mcp["github"] = {
+  command = { "github-mcp-server", "stdio" },
+  env = { GITHUB_TOKEN = "${GITHUB_TOKEN}" },
+  sandbox = false,
+}
+```
+
+- `command` is required for stdio servers and must be a non-empty list of strings. Do not set both `url` and `command`.
+- `env` is optional and supports `${NAME}` expansion. When `jig.sandbox` is set, inherited variables are filtered by the sandbox policy, while entries in `env` are always passed. Without a sandbox, the full parent environment is inherited.
+- `cwd` sets the server's working directory. Omit it to use the session working directory.
+- `sandbox` configures sandboxing when `jig.sandbox` is enabled. Omit it or set `true` to inherit the agent's sandbox policy. Pass a sandbox rules table to add server-specific rules. Set `sandbox = false` to disable sandboxing for the server. When `jig.sandbox` is `nil`, or on platforms without kernel sandbox support, stdio servers run without a kernel sandbox.
+- `tools` filters exposed tools the same way as for HTTP servers.
+
+If a stdio server exits during a session, Jig restarts it on the next tool call. On shutdown, Jig closes standard input, sends `SIGTERM`, and then sends `SIGKILL` if the process stays alive.
+
+### Startup and hooks
+
+Jig connects to MCP servers in the background at startup. The first prompt waits up to 30 seconds for pending connections. Servers waiting on interactive OAuth login do not block prompts. If a server fails to connect, Jig reports a notice and continues with available tools. MCP tool calls run through the same [hooks](tools-and-hooks.md#hooks) as built-in and Lua tools.
 
 ## Compaction
 

@@ -225,13 +225,24 @@ jig.agents = {}
 ---@type jig.Compaction
 jig.compaction = { auto = true, reserve = 16384, keep_recent = 20000 }
 
----@class jig.McpServer A Model Context Protocol server reached over HTTP or HTTPS. Its tools are named `<server>__<tool>`.
----@field url string Expanded as a provider URL.
----@field headers? table<string, string> Sent with every request. Values expand as `url` does.
+---@class jig.McpOAuth OAuth 2.1 client overrides for an HTTP MCP server.
+---@field client_id? string Pre-registered OAuth client ID. Skips Dynamic Client Registration.
+---@field client_secret? string OAuth client secret. Expands `${NAME}`.
+---@field scopes? string[] OAuth scopes to request instead of server-advertised defaults.
+
+---@class jig.McpServer Model Context Protocol server over HTTP or stdio. Tools are named `<server>__<tool>`.
+---@field url? string HTTP/HTTPS endpoint URL. Mutually exclusive with `command`. Expands `${NAME}`.
+---@field headers? table<string, string> Extra HTTP headers for HTTP servers. Values expand `${NAME}`. An explicit `Authorization` header disables OAuth.
+---@field oauth? jig.McpOAuth OAuth 2.1 overrides for HTTP servers.
+---@field command? string[] Command and arguments for a stdio server. Mutually exclusive with `url`.
+---@field env? table<string, string> Extra environment variables for stdio servers. Values expand `${NAME}`. Always passed even when sandboxed.
+---@field cwd? string Working directory for a stdio server. Defaults to the session working directory.
+---@field sandbox? boolean|jig.SandboxRules Sandbox override for a stdio server when `jig.sandbox` is active. Defaults to the agent sandbox. `false` disables sandboxing.
 ---@field tools? string[] Raw server tool names to expose. Default exposes all tools.
 
 ---MCP servers by name. Jig connects in the background on startup. The first
----prompt waits up to 30 seconds for pending connections.
+---prompt waits up to 30 seconds for pending connections. Servers waiting on
+---interactive OAuth login do not block prompts.
 ---@type table<string, jig.McpServer>
 jig.mcp = {}
 

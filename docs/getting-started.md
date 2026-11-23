@@ -42,8 +42,8 @@ jig --model workers-ai/deepseek-v4.1-flash
 | `jig --stdio` | Run only the core, for one UI on standard input and output. |
 | `jig --log-file <path>` | Write the core's standard error (including panics) to `<path>`. |
 | `jig attach fd://<n> [options]` | Attach the TUI to a core on socket file descriptor `<n>` (`>= 3`). Additional options apply if the TUI starts a replacement core. |
-| `jig auth login <provider>` | Store a credential for `<provider>`. |
-| `jig auth logout <provider>` | Remove the stored credential for `<provider>`. |
+| `jig auth login <provider\|mcp:server>` | Store a provider API key or run OAuth 2.1 login for an MCP server. |
+| `jig auth logout <provider\|mcp:server>` | Remove stored credentials for a provider or MCP server. |
 | `jig docs [text...]` | Print the documentation directory, or search installed docs for `text`. |
 
 ## Sessions and restarts
