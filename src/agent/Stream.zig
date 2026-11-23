@@ -60,7 +60,7 @@ fn onText(ctx: *anyopaque, delta: []const u8) void {
     self.text.appendSlice(gpa, delta) catch return self.lose();
     if (self.run.parent != null) return;
     const copy = gpa.dupe(u8, delta) catch return;
-    self.run.agent.send(.{ .text_delta = copy });
+    self.run.send(.{ .text_delta = copy });
 }
 
 fn onThinking(ctx: *anyopaque, delta: []const u8) void {
@@ -72,7 +72,7 @@ fn onThinking(ctx: *anyopaque, delta: []const u8) void {
     self.thinking.appendSlice(gpa, delta) catch return self.lose();
     if (self.run.parent != null) return;
     const copy = gpa.dupe(u8, delta) catch return;
-    self.run.agent.send(.{ .thinking_delta = copy });
+    self.run.send(.{ .thinking_delta = copy });
 }
 
 fn onCall(ctx: *anyopaque, call: ToolCall) void {
@@ -106,7 +106,14 @@ fn show(self: *Stream, call: ToolCall, shown: sessions.Assistant.View) !void {
     errdefer gpa.free(name);
     const summary = try shown.summary.dupe(gpa);
     errdefer summary.deinit(gpa);
-    self.run.agent.send(.{ .tool_call = .{ .id = id, .parent = parent, .name = name, .summary = summary, .expanded = try shown.expanded.dupe(gpa) } });
+    const expanded = try shown.expanded.dupe(gpa);
+    self.run.send(.{ .tool_call = .{
+        .id = id,
+        .parent = parent,
+        .name = name,
+        .summary = summary,
+        .expanded = expanded,
+    } });
 }
 
 /// How a UI shows a call of the tool `name`.

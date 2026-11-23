@@ -1077,17 +1077,22 @@ pub const Agent = struct {
         try run.loop(input.pending);
     }
 
-    /// Records request usage on the session and notifies the UI with updated
-    /// context usage. Callable from any task.
-    pub fn reportUsage(self: *Agent, journal: ?*sessions.Journal, name: []const u8, usage: provider.Usage, context_tokens: u64, context_window: u32) void {
-        if (journal) |file| self.conversation.keep(file.usage(name, usage));
+    /// Adds request usage to the session's totals. Returns the report for
+    /// the UI. Callable from any task.
+    pub fn addUsage(
+        self: *Agent,
+        name: []const u8,
+        usage: provider.Usage,
+        context_tokens: u64,
+        context_window: u32,
+    ) ?protocol.core.UsageReport {
         {
             self.usage_lock.lockUncancelable(self.io);
             defer self.usage_lock.unlock(self.io);
             models.addUsed(self.gpa, &self.used, name, usage) catch {};
             self.keepLast(name, usage, context_tokens, context_window);
         }
-        if (self.usageReport()) |report| self.send(.{ .usage = report });
+        return self.usageReport();
     }
 
     /// Starts the subagents that the `agent` tool asks for.

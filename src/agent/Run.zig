@@ -25,6 +25,7 @@ const Summary = @import("Summary.zig");
 const Turn = @import("Turn.zig");
 
 const Run = @This();
+const UiSink = protocol.Sink(protocol.core.Message, .blocking);
 
 /// How long a request waits for the tools of servers that still connect.
 const tools_wait: std.Io.Duration = .fromSeconds(30);
@@ -59,6 +60,8 @@ quiet: bool = false,
 known: tools.Known,
 /// Whether the prompts that the user submits during the run join it.
 steered: bool = false,
+/// Takes the run's messages for the UI. Null uses the agent's sink.
+out: ?UiSink = null,
 
 pub fn deinit(self: *Run) void {
     const gpa = self.agent.gpa;
@@ -73,9 +76,21 @@ pub fn chosen(self: *Run) Agent.Chosen {
     return self.model orelse self.agent.chosen().?;
 }
 
+/// Sends `message` toward the UI and takes ownership of it.
+pub fn send(self: *const Run, message: protocol.core.Message) void {
+    const out = self.out orelse self.agent.out;
+    if (!out.send(message)) message.deinit(self.agent.gpa);
+}
+
+fn sendNotice(self: *const Run, kind: Notice.Kind, text: []const u8) void {
+    // A provider detail can hold server text that is not UTF-8, or end inside a code point.
+    const copy = self.agent.gpa.print("{f}", .{std.unicode.fmtUtf8(text)}) catch return;
+    self.send(.{ .notice = .{ .kind = kind, .text = copy } });
+}
+
 /// Tells the user, or keeps the problem of a subagent for its result.
 fn say(self: *Run, kind: Notice.Kind, text: []const u8) void {
-    if (self.parent == null) return self.agent.sendNotice(kind, text);
+    if (self.parent == null) return self.sendNotice(kind, text);
     if (kind != .err) return;
     self.problem.clearRetainingCapacity();
     self.problem.appendSlice(self.agent.gpa, text) catch {};
@@ -86,7 +101,7 @@ fn say(self: *Run, kind: Notice.Kind, text: []const u8) void {
 pub fn keep(self: *Run, written: sessions.Journal.Error!void) void {
     written catch {
         self.journal = null;
-        self.agent.sendNotice(.err, "cannot write the session file; the session is not recorded from here on");
+        self.sendNotice(.err, "cannot write the session file; the session is not recorded from here on");
     };
 }
 
@@ -596,7 +611,8 @@ fn sendStart(self: *Run, call: ToolCall) !void {
     }
     const id = try self.uiId(call.id);
     const now = std.Io.Clock.real.now(agent.io);
-    agent.send(.{ .tool_start = .{ .call_id = id, .started_ms = @intCast(@divTrunc(now.nanoseconds, std.time.ns_per_ms)), .actions = offered } });
+    const started_ms: i64 = @intCast(@divTrunc(now.nanoseconds, std.time.ns_per_ms));
+    self.send(.{ .tool_start = .{ .call_id = id, .started_ms = started_ms, .actions = offered } });
 }
 
 /// Adds the usage of one request to the session and tells the UI.
@@ -610,10 +626,13 @@ fn recordUsage(self: *Run, model: *const models.Entry, name: []const u8, usage: 
 /// it is.
 fn reportUsage(self: *Run, model: *const models.Entry, name: []const u8, usage: provider.Usage, context_tokens: u64) void {
     const agent = self.agent;
-    if (self.parent == null) return agent.reportUsage(self.journal, name, usage, context_tokens, model.context_window);
-    const main = &agent.conversation;
-    agent.reportUsage(null, name, usage, main.context_tokens, main.chosen().entry.context_window);
     if (self.journal) |journal| self.keep(journal.usage(name, usage));
+    const main = &agent.conversation;
+    const report = if (self.parent == null)
+        agent.addUsage(name, usage, context_tokens, model.context_window)
+    else
+        agent.addUsage(name, usage, main.context_tokens, main.chosen().entry.context_window);
+    if (report) |found| self.send(.{ .usage = found });
 }
 
 /// Replaces older history with a summary. Returns whether compaction
@@ -772,7 +791,12 @@ fn dropShown(self: *Run, stream: *const Stream) void {
             gpa.free(id);
             continue;
         };
-        self.agent.send(.{ .tool_result = .{ .call_id = id, .is_error = true, .summary = .{ .text = text }, .expanded = .{} } });
+        self.send(.{ .tool_result = .{
+            .call_id = id,
+            .is_error = true,
+            .summary = .{ .text = text },
+            .expanded = .{},
+        } });
     }
 }
 
@@ -794,5 +818,5 @@ fn showResult(self: *Run, call_id: []const u8, text: []const u8, result: tools.R
         },
     };
     if (self.hides(call_id)) return message.deinit(gpa);
-    self.agent.send(message);
+    self.send(message);
 }
