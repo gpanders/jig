@@ -171,7 +171,7 @@ pub const Host = struct {
             return self.request.message() orelse "";
         }
 
-        fn finishNothing(_: *anyopaque, _: State, _: u16) void {}
+        fn finishNothing(_: *anyopaque, _: State, _: c_int) void {}
     };
 
     fn job(self: *const Host) ?*Job {
@@ -1765,7 +1765,7 @@ const ToolRun = struct {
         return 2;
     }
 
-    fn finish(ctx: *anyopaque, state: State, results: u16) void {
+    fn finish(ctx: *anyopaque, state: State, results: c_int) void {
         const self: *ToolRun = @ptrCast(@alignCast(ctx));
         if (self.problem != null) return;
         c.lua_settop(state, c.lua_gettop(state) - results + 3);
@@ -2682,7 +2682,7 @@ const BoundRun = struct {
         return 2;
     }
 
-    fn finish(_: *anyopaque, _: State, _: u16) void {}
+    fn finish(_: *anyopaque, _: State, _: c_int) void {}
 };
 
 fn bind(state_or_null: ?State) callconv(.c) c_int {
@@ -3139,7 +3139,7 @@ const DeliverRun = struct {
         return 2;
     }
 
-    fn finish(ctx: *anyopaque, state: State, results: u16) void {
+    fn finish(ctx: *anyopaque, state: State, results: c_int) void {
         const self: *DeliverRun = @ptrCast(@alignCast(ctx));
         const entry = self.entry orelse return;
         keepFirst(state, results);
@@ -3544,7 +3544,7 @@ const HookRun = struct {
         return 2;
     }
 
-    fn beforeFinish(self: *HookRun, state: State, _: u16) void {
+    fn beforeFinish(self: *HookRun, state: State, _: c_int) void {
         const prompt = self.prompt.?;
         if (c.lua_getfield(state, 1, "prompt") != c.LUA_TTABLE) {
             lua.raise(state, "event.prompt must be a table", .{});
@@ -3625,7 +3625,7 @@ const HookRun = struct {
         return 2;
     }
 
-    fn attachFinish(self: *HookRun, state: State, _: u16) void {
+    fn attachFinish(self: *HookRun, state: State, _: c_int) void {
         _ = c.lua_getfield(state, 1, "options");
         self.ui.?.options_json = encode(state, self.arena, -1, "ui.options");
     }
@@ -3636,7 +3636,7 @@ const HookRun = struct {
         return 2;
     }
 
-    fn checkFinish(self: *HookRun, state: State, results: u16) void {
+    fn checkFinish(self: *HookRun, state: State, results: c_int) void {
         keepFirst(state, results);
         if (c.lua_type(state, -1) == c.LUA_TSTRING) {
             self.reason = self.dupe(state, lua.string(state, -1).?);
@@ -3686,7 +3686,7 @@ const HookRun = struct {
         return 2;
     }
 
-    fn changeFinish(self: *HookRun, state: State, _: u16) void {
+    fn changeFinish(self: *HookRun, state: State, _: c_int) void {
         const result = self.result.?;
         if (c.lua_getfield(state, 1, "text") != c.LUA_TSTRING) {
             lua.raise(state, "event.text must be a string", .{});
@@ -3707,18 +3707,18 @@ const HookRun = struct {
         return 2;
     }
 
-    fn endFinish(_: *HookRun, _: State, _: u16) void {}
+    fn endFinish(_: *HookRun, _: State, _: c_int) void {}
 
     fn run(
         self: *HookRun,
         comptime pushes: fn (self: *HookRun, state: State) u16,
-        comptime reads: fn (self: *HookRun, state: State, results: u16) void,
+        comptime reads: fn (self: *HookRun, state: State, results: c_int) void,
     ) error{Lua}!void {
         const Steps = struct {
             fn start(ctx: *anyopaque, state: State) ?u16 {
                 return pushes(@ptrCast(@alignCast(ctx)), state);
             }
-            fn finish(ctx: *anyopaque, state: State, results: u16) void {
+            fn finish(ctx: *anyopaque, state: State, results: c_int) void {
                 reads(@ptrCast(@alignCast(ctx)), state, results);
             }
         };
@@ -3741,7 +3741,7 @@ const HookRun = struct {
     }
 };
 
-fn keepFirst(state: State, results: u16) void {
+fn keepFirst(state: State, results: c_int) void {
     if (results == 0) {
         c.lua_pushnil(state);
         return;

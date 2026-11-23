@@ -51,7 +51,7 @@ pub const Request = struct {
     /// count, or null if `start` completed the work itself. May raise Lua errors.
     start: *const fn (ctx: *anyopaque, state: State) ?u16,
     /// Reads `results` return values from the stack. May raise Lua errors; must not yield.
-    finish: *const fn (ctx: *anyopaque, state: State, results: u16) void,
+    finish: *const fn (ctx: *anyopaque, state: State, results: c_int) void,
     abort: ?*const Abort = null,
     /// Arena used to allocate `failure`.
     arena: Allocator,
@@ -312,7 +312,7 @@ fn finishRequest(state_or_null: ?State, _: c_int, context: c.lua_KContext) callc
     const request: *Request = @ptrFromInt(@as(usize, @intCast(context)));
     const results = c.lua_gettop(state) - request.base;
     assert(results >= 0);
-    request.finish(request.ctx, state, @intCast(results));
+    request.finish(request.ctx, state, results);
     return 0;
 }
 
@@ -567,7 +567,7 @@ const Script = struct {
         return 0;
     }
 
-    fn finish(ctx: *anyopaque, state: State, results: u16) void {
+    fn finish(ctx: *anyopaque, state: State, results: c_int) void {
         const self: *Script = @ptrCast(@alignCast(ctx));
         if (results > 0 and c.lua_isinteger(state, -1) != 0) {
             self.result = c.lua_tointegerx(state, -1, null);
