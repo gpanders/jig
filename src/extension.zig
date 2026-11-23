@@ -1494,6 +1494,7 @@ pub const Host = struct {
     }
 
     /// Waits until `answered` or `abort` is set; returns true if `answered` won.
+    /// A cancel ends the wait and stays requested for the caller.
     fn answeredFirst(self: *Host, answered: *Io.Event, abort: *const Abort) bool {
         const Woke = union(enum) { answered: Io.Cancelable!void, aborted: bool };
         // Workaround for a gap in std.Io: no call waits on two events without
@@ -1515,13 +1516,22 @@ pub const Host = struct {
                     .raw = .fromMilliseconds(10),
                     .clock = .awake,
                 } }) catch |err| switch (err) {
-                    error.Timeout, error.Canceled => continue,
+                    error.Timeout => continue,
+                    error.Canceled => {
+                        self.io.recancel();
+                        return answered.isSet();
+                    },
                 };
                 return true;
             }
             return answered.isSet();
         }
-        const woke = select.await() catch return answered.isSet();
+        const woke = select.await() catch |err| switch (err) {
+            error.Canceled => {
+                self.io.recancel();
+                return answered.isSet();
+            },
+        };
         return switch (woke) {
             .answered, .aborted => answered.isSet(),
         };
@@ -7172,6 +7182,24 @@ test "an answer that cannot be kept blocks the call" {
     try t.host.runBody(&work, Finish, Finish.body, &finish);
     t.host.gpa = gpa;
     try testing.expectEqualStrings("out of memory", t.host.awaitOverlay(t.dir.arena(), 7, &answered).?);
+}
+
+test "a canceled wait for a dialog's answer stays canceled" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    t.host.abort = &t.dir.abort;
+    var answered: Io.Event = .unset;
+    try t.host.waits.put(t.host.gpa, 7, .{ .hook = "test", .answered = &answered });
+    const Waiter = struct {
+        fn run(host: *Host, answer: *Io.Event) error{Canceled}!void {
+            _ = host.awaitOverlay(testing.allocator, 7, answer);
+            try testing.io.sleep(.fromSeconds(10), .awake);
+        }
+    };
+    var waiting = try testing.io.concurrent(Waiter.run, .{ t.host, &answered });
+    try testing.expectError(error.Canceled, waiting.cancel(testing.io));
+    try testing.expectEqual(0, t.host.waits.count());
 }
 
 test "without memory for an overlay event, the delivery fails and the waiting hook gets a refusal" {
