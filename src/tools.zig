@@ -202,6 +202,16 @@ pub const Definition = struct {
 /// Interactive action offered by a running tool. The core prefixes the tool name.
 pub const Action = @import("ui/actions.zig").Available;
 
+/// Semantic hints describing a tool's effects, following MCP tool annotations.
+/// Null fields are unspecified.
+pub const Annotations = struct {
+    title: ?[]const u8 = null,
+    read_only: ?bool = null,
+    destructive: ?bool = null,
+    idempotent: ?bool = null,
+    open_world: ?bool = null,
+};
+
 pub const Tool = struct {
     name: []const u8,
     description: []const u8,
@@ -235,8 +245,21 @@ pub const Tool = struct {
     ) Allocator.Error!RenderedResult = null,
     /// Interactive actions offered while a call of this tool runs.
     actions: []const Action = &.{},
+    /// Semantic hints about the tool's effects.
+    annotations: Annotations = .{},
+    /// Whether consecutive calls may run concurrently even when not read-only.
+    concurrent: bool = false,
     /// The tool that this one took the place of. A registry sets it.
     previous: ?*const Tool = null,
+
+    pub fn isReadOnly(self: *const Tool) bool {
+        return self.annotations.read_only == true;
+    }
+
+    pub fn isConcurrent(self: *const Tool) bool {
+        if (self.actions.len > 0) return false;
+        return self.concurrent or self.isReadOnly();
+    }
 };
 
 /// The tool modules. Order sets the schema order.
@@ -250,6 +273,10 @@ fn Builtin(comptime module: type) type {
             .parameters_json = schema.schemaJson(module.definition.Args),
             .prompt = module.definition.prompt,
             .actions = if (@hasField(@TypeOf(module.definition), "actions")) module.definition.actions else &.{},
+            .annotations = if (@hasField(@TypeOf(module.definition), "annotations"))
+                module.definition.annotations
+            else
+                .{},
             .execute = run,
             .render_call = show,
             .render_result = showResult,

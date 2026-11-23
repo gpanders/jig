@@ -1204,10 +1204,32 @@ const Connection = struct {
                 .name = try toolName(arena, self.name, name.string),
                 .description = try arena.dupe(u8, description),
                 .parameters_json = try std.json.Stringify.valueAlloc(arena, schema, .{}),
+                .annotations = try parseAnnotations(arena, item),
                 .execute = call,
             },
             .remote = .{ .connection = self, .name = try arena.dupe(u8, name.string) },
         };
+    }
+
+    fn parseAnnotations(arena: Allocator, item: std.json.Value) Allocator.Error!tools.Annotations {
+        const value = item.object.get("annotations") orelse return .{};
+        if (value != .object) return .{};
+        const title = if (value.object.get("title")) |v|
+            if (v == .string) try arena.dupe(u8, v.string) else null
+        else
+            null;
+        return .{
+            .title = title,
+            .read_only = boolValue(value, "readOnlyHint"),
+            .destructive = boolValue(value, "destructiveHint"),
+            .idempotent = boolValue(value, "idempotentHint"),
+            .open_world = boolValue(value, "openWorldHint"),
+        };
+    }
+
+    fn boolValue(object: std.json.Value, key: []const u8) ?bool {
+        const value = object.object.get(key) orelse return null;
+        return if (value == .bool) value.bool else null;
     }
 
     fn rpc(
@@ -1940,10 +1962,14 @@ const FakeServer = struct {
                     "{\"tools\":[{\"name\":\"search\",\"inputSchema\":{\"type\":\"object\"}}],\"nextCursor\":\"loop\"}"
                 else if (message.object.get("params").?.object.get("cursor") == null)
                     "{\"tools\":[{\"name\":\"search\",\"description\":\"Finds things.\"," ++
-                        "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}}]," ++
+                        "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}," ++
+                        "\"annotations\":{\"title\":\"Search\",\"readOnlyHint\":true,\"destructiveHint\":false," ++
+                        "\"idempotentHint\":true,\"openWorldHint\":false}}]," ++
                         "\"nextCursor\":\"2\"}"
                 else
-                    "{\"tools\":[{\"name\":\"drop.all\",\"inputSchema\":{\"type\":\"object\"}}," ++
+                    "{\"tools\":[{\"name\":\"drop.all\",\"inputSchema\":{\"type\":\"object\"}," ++
+                        "\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true," ++
+                        "\"idempotentHint\":\"bad\"}}," ++
                         "{\"name\":\"hidden\",\"inputSchema\":{\"type\":\"object\"}}]}";
                 const sse_body = try arena.print(
                     "event: message\n" ++
@@ -2156,7 +2182,21 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
         "{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}",
         listed[0].parameters_json,
     );
+    try testing.expectEqualStrings("Search", listed[0].annotations.title.?);
+    try testing.expectEqual(@as(?bool, true), listed[0].annotations.read_only);
+    try testing.expectEqual(@as(?bool, false), listed[0].annotations.destructive);
+    try testing.expectEqual(@as(?bool, true), listed[0].annotations.idempotent);
+    try testing.expectEqual(@as(?bool, false), listed[0].annotations.open_world);
+    try testing.expect(listed[0].isReadOnly());
+    try testing.expect(listed[0].isConcurrent());
     try testing.expectEqualStrings("work__drop_all", listed[1].name);
+    try testing.expectEqual(@as(?[]const u8, null), listed[1].annotations.title);
+    try testing.expectEqual(@as(?bool, false), listed[1].annotations.read_only);
+    try testing.expectEqual(@as(?bool, true), listed[1].annotations.destructive);
+    try testing.expectEqual(@as(?bool, null), listed[1].annotations.idempotent);
+    try testing.expectEqual(@as(?bool, null), listed[1].annotations.open_world);
+    try testing.expect(!listed[1].isReadOnly());
+    try testing.expect(!listed[1].isConcurrent());
 
     var abort: Abort = .{};
     const context: tools.Context = .{ .io = testing.io, .environ = .empty, .abort = &abort };
@@ -2729,4 +2769,20 @@ test "MCP stdio server filters inherited env under sandbox, passes explicit env,
         try arena.print("secret= explicit=passed-ok cwd={s}", .{expected_cwd}),
         result.text,
     );
+}
+
+test "parseAnnotations ignores absent and non-object annotations" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{
+        "{\"name\":\"a\"}",
+        "{\"name\":\"a\",\"annotations\":null}",
+        "{\"name\":\"a\",\"annotations\":\"bad\"}",
+        "{\"name\":\"a\",\"annotations\":{\"title\":123,\"readOnlyHint\":\"yes\"}}",
+    }) |raw| {
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{});
+        const got = try Connection.parseAnnotations(arena, parsed);
+        try testing.expectEqualDeep(tools.Annotations{}, got);
+    }
 }

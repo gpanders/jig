@@ -1754,6 +1754,18 @@ fn utf8Field(
     return bytes;
 }
 
+/// Reads optional boolean field `key` from the table at `index`. Raises a Lua
+/// error when present and not a boolean.
+fn boolField(state: State, index: c_int, comptime who: []const u8, comptime key: [:0]const u8) ?bool {
+    const kind = c.lua_getfield(state, index, key);
+    defer c.lua_settop(state, -2);
+    if (kind == c.LUA_TNIL) return null;
+    if (kind != c.LUA_TBOOLEAN) {
+        lua.raise(state, who ++ ": " ++ key ++ " must be a boolean", .{});
+    }
+    return c.lua_toboolean(state, -1) != 0;
+}
+
 /// A reference to the function in the field `key` of the table at `index`,
 /// or null for nil when the field is not required.
 fn functionField(state: State, index: c_int, comptime who: []const u8, comptime key: [:0]const u8, required: bool) ?c_int {
@@ -1836,6 +1848,7 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         }
         break :offered list;
     };
+    const read_only = boolField(state, 1, who, "read_only");
     const kept = arena.create(LuaTool) catch outOfMemory(state);
     kept.* = .{
         .host = host,
@@ -1849,6 +1862,7 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         .parameters_json = parameters,
         .prompt = guidelines,
         .actions = offered,
+        .annotations = .{ .read_only = read_only },
         .ctx = kept,
         .execute = runTool,
         .render_call = showCall,
@@ -2330,8 +2344,8 @@ fn renderToolResult(state_or_null: ?State) callconv(.c) c_int {
     }
 }
 
-/// `jig.tools.<name>`: `{ name, description, prompt, parameters, actions }`
-/// of the tool registered as `name`, made afresh, or nil.
+/// `jig.tools.<name>`: `{ name, description, prompt, parameters, actions, read_only, annotations }`
+/// for the tool registered as `name`, made afresh, or nil.
 fn describeTool(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
@@ -2341,7 +2355,7 @@ fn describeTool(state_or_null: ?State) callconv(.c) c_int {
         return 1;
     };
     const parameters = jsonOrNull(state, host.jobArena(), described.parameters_json);
-    c.lua_createtable(state, 0, 5);
+    c.lua_createtable(state, 0, 7);
     setString(state, "name", described.name);
     setString(state, "description", described.description);
     pushList(state, described.prompt);
@@ -2356,7 +2370,25 @@ fn describeTool(state_or_null: ?State) callconv(.c) c_int {
     c.lua_setfield(state, -2, "actions");
     lua.pushJson(state, parameters);
     c.lua_setfield(state, -2, "parameters");
+    c.lua_pushboolean(state, @intFromBool(described.isReadOnly()));
+    c.lua_setfield(state, -2, "read_only");
+    pushAnnotations(state, described.annotations);
+    c.lua_setfield(state, -2, "annotations");
     return 1;
+}
+
+fn pushAnnotations(state: State, annotations: tools.Annotations) void {
+    c.lua_createtable(state, 0, 5);
+    if (annotations.title) |title| setString(state, "title", title);
+    if (annotations.read_only) |v| setBool(state, "read_only", v);
+    if (annotations.destructive) |v| setBool(state, "destructive", v);
+    if (annotations.idempotent) |v| setBool(state, "idempotent", v);
+    if (annotations.open_world) |v| setBool(state, "open_world", v);
+}
+
+fn setBool(state: State, key: [:0]const u8, value: bool) void {
+    c.lua_pushboolean(state, @intFromBool(value));
+    c.lua_setfield(state, -2, key);
 }
 
 /// Pushes text as a list of spans, or nil when it is empty.
@@ -4825,6 +4857,13 @@ test "jig.tools returns a fresh schema copy on each access" {
         \\parameters.properties.reason = { type = "string" }
         \\assert(jig.tools.bash.parameters.properties.reason == nil)
         \\assert(bash.actions[1].name == "stop" and bash.actions[2].label == "run in background")
+        \\assert(bash.read_only == false and next(bash.annotations) == nil)
+        \\assert(jig.tools.read.read_only == true and jig.tools.read.annotations.read_only == true)
+        \\assert(jig.tools.read.annotations ~= jig.tools.read.annotations)
+        \\jig.tool { name = "lookup", read_only = true, execute = function() return "ok" end }
+        \\assert(jig.tools.lookup.read_only == true and jig.tools.lookup.annotations.read_only == true)
+        \\jig.tool { name = "plain", execute = function() return "ok" end }
+        \\assert(jig.tools.plain.read_only == false and next(jig.tools.plain.annotations) == nil)
         \\jig.tool { name = "bash", description = bash.description, prompt = bash.prompt, parameters = parameters, actions = bash.actions,
         \\  execute = function(ctx, args)
         \\    args.reason = nil
@@ -4844,6 +4883,36 @@ test "jig.tools returns a fresh schema copy on each access" {
 
     try t.load("jig.tool { name = \"bad\", actions = { \"stop\" }, execute = function() return \"\" end }");
     try testing.expectEqualStrings("init.lua:1: jig.tool: actions must be a list of { name, label }", t.lastNotice());
+
+    try t.load("jig.tool { name = \"bad\", read_only = \"yes\", execute = function() return \"\" end }");
+    try testing.expectEqualStrings("init.lua:1: jig.tool: read_only must be a boolean", t.lastNotice());
+
+    try t.builder.register(.{
+        .name = "mcp__search",
+        .description = "Searches.",
+        .parameters_json = "{}",
+        .annotations = .{
+            .title = "Search",
+            .read_only = true,
+            .destructive = false,
+            .idempotent = true,
+            .open_world = false,
+        },
+        .execute = noopTool,
+    });
+    try t.loadClean(
+        \\local info = jig.tools.mcp__search
+        \\assert(info.read_only == true)
+        \\assert(info.annotations.title == "Search")
+        \\assert(info.annotations.read_only == true)
+        \\assert(info.annotations.destructive == false)
+        \\assert(info.annotations.idempotent == true)
+        \\assert(info.annotations.open_world == false)
+    );
+}
+
+fn noopTool(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+    return tools.plainResult(arena, "", false);
 }
 
 test "rendercall and renderresult customize collapsed, open, nil and default tool display" {

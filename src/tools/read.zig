@@ -25,6 +25,7 @@ pub const definition = .{
         "For a large file, read the lines you need with offset and limit.",
         "Read a screenshot or another image to see it.",
     },
+    .annotations = tools.Annotations{ .read_only = true },
     .Args = Args,
     .execute = execute,
 };

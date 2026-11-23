@@ -23,6 +23,7 @@ jig.tool {
 | `prompt` | No | List of Markdown lines added as bullets to the system prompt whenever the request offers the tool. |
 | `parameters` | No | JSON Schema object for tool arguments. Default: empty object schema. |
 | `actions` | No | List of `{ name, label }` tables exposed while the tool runs. |
+| `read_only` | No | Whether the tool does not modify state. Default: `false`. |
 | `execute` | Yes | Function `execute(ctx, args)` that runs the tool. |
 | `rendercall` | No | Function `rendercall(ctx, args)` that formats the call in the UI. |
 | `renderresult` | No | Function `renderresult(ctx, result)` that formats the result in the UI. |
@@ -138,7 +139,7 @@ Jig tracks text files read with `read` or modified with `write` or `edit` (inclu
 
 Registering a tool with an existing name replaces it. Inside the replacement, `ctx.tools[name]` refers to the previous implementation and runs as part of the same call without running hooks again.
 
-`jig.tools[name]` returns fresh copies of `{ name, description, prompt, parameters, actions }` for any registered tool (including `agent` and connected MCP tools), or `nil` if unregistered. `jig.tools` is read-only and cannot be iterated with `pairs`.
+`jig.tools[name]` returns fresh copies of `{ name, description, prompt, parameters, actions, read_only, annotations }` for any registered tool (including `agent` and connected MCP tools), or `nil` if unregistered. `annotations` holds semantic hints when known (`title`, `read_only`, `destructive`, `idempotent`, `open_world`, populated from MCP `annotations` or `read_only`). `jig.tools` is read-only and cannot be iterated with `pairs`.
 
 Pass `actions` through so existing key bindings (such as `bash.stop` and `bash.background`) continue to work:
 
