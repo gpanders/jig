@@ -1812,7 +1812,7 @@ const ToolRun = struct {
                     .text = self.text,
                     .details_json = self.details_json,
                 };
-                if (host.vm.protect(ResultShow, ResultShow.body, &show)) {
+                if (renderWithin(host.vm, ResultShow, ResultShow.body, &show)) {
                     result.summary = show.shown.summary;
                     result.expanded = show.shown.expanded;
                 } else |_| host.tell(.err, renderFailure(arena, self.tool.name, "renderresult", host.vm.takeMessage()));
@@ -1828,6 +1828,20 @@ const ToolRun = struct {
         return result;
     }
 };
+
+/// Runs `body` within the render time limit, even when the request has no
+/// limit. When the render runs out of time, the request goes on.
+fn renderWithin(vm: *lua.Vm, comptime T: type, comptime body: fn (vm: *lua.Vm, arg: *T) void, arg: *T) lua.Error!void {
+    const deadline = vm.deadline;
+    const stopped = vm.stopped;
+    defer {
+        vm.deadline = deadline;
+        if (vm.stopped == .timed_out) vm.stopped = stopped;
+    }
+    const limit = Io.Timestamp.now(vm.io, .awake).addDuration(LuaActor.Kind.render.budget().?);
+    vm.deadline = if (deadline) |given| (if (given.compare(.lt, limit)) given else limit) else limit;
+    return vm.protect(T, body, arg);
+}
 
 const ResultShow = struct {
     host: *const Host,
@@ -4777,6 +4791,27 @@ test "a render function that fails shows as a tool without one, with a notice" {
     try testing.expectEqualStrings("ok", t.call("odd", "{}").expanded[0].text);
     try testing.expectStringStartsWith(t.lastNotice(), "the tool odd failed in renderresult: ");
     try testing.expectEqual(4, t.host.notices.items.len);
+
+    try t.loadClean(
+        \\jig.tool {
+        \\  name = "endless",
+        \\  execute = function() return "ok" end,
+        \\  renderresult = function() while true do end end,
+        \\}
+    );
+    t.host.abort = &t.dir.abort;
+    const Late = struct {
+        fn abort(target: *Abort) void {
+            testing.io.sleep(.fromSeconds(5), .awake) catch return;
+            target.set(testing.io);
+        }
+    };
+    var late = try testing.io.concurrent(Late.abort, .{&t.dir.abort});
+    defer late.cancel(testing.io);
+    const endless = t.call("endless", "{}");
+    try testing.expect(!endless.is_error);
+    try testing.expectEqualStrings("ok", endless.expanded[0].text);
+    try testing.expectStringEndsWith(t.lastNotice(), "timed out");
 }
 
 test "rendercall runs while a Lua tool waits in a call of ctx.tools" {

@@ -32,7 +32,7 @@ pub const Kind = enum {
     /// Unbounded user-cancellable work (e.g. a tool call).
     task,
 
-    fn budget(kind: Kind) ?Io.Duration {
+    pub fn budget(kind: Kind) ?Io.Duration {
         return switch (kind) {
             .render => .fromMilliseconds(50),
             .rule => .fromMilliseconds(500),
