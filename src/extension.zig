@@ -1456,17 +1456,25 @@ pub const Host = struct {
     /// reason in `arena` (or null if allowed). Closes the overlay on abort.
     fn awaitOverlay(self: *Host, arena: Allocator, id: u32, answered: *Io.Event) ?[]const u8 {
         if (self.abort) |abort| {
-            if (!self.answeredFirst(answered, abort)) {
-                self.dropWait(id);
-                return "interrupted by the user";
-            }
+            var listener: Abort.Listener = .{ .event = answered };
+            abort.listen(self.io, &listener);
+            defer abort.unlisten(self.io, &listener);
+            answered.wait(self.io) catch |err| switch (err) {
+                error.Canceled => self.io.recancel(),
+            };
         } else {
             answered.waitUncancelable(self.io);
         }
-        self.waits_lock.lockUncancelable(self.io);
-        defer self.waits_lock.unlock(self.io);
-        const ended = self.waits.fetchRemove(id).?.value;
-        assert(ended.done);
+        const ended = blk: {
+            self.waits_lock.lockUncancelable(self.io);
+            defer self.waits_lock.unlock(self.io);
+            const wait = self.waits.get(id).?;
+            if (!wait.done) break :blk null;
+            break :blk self.waits.fetchRemove(id).?.value;
+        } orelse {
+            self.dropWait(id);
+            return "interrupted by the user";
+        };
         const text = ended.reason orelse return ended.refused;
         defer self.gpa.free(text);
         return arena.dupe(u8, text) catch "out of memory";
@@ -1491,50 +1499,6 @@ pub const Host = struct {
         defer self.waits_lock.unlock(self.io);
         const ended = self.waits.fetchRemove(id).?.value;
         if (ended.reason) |text| self.gpa.free(text);
-    }
-
-    /// Waits until `answered` or `abort` is set; returns true if `answered` won.
-    /// A cancel ends the wait and stays requested for the caller.
-    fn answeredFirst(self: *Host, answered: *Io.Event, abort: *const Abort) bool {
-        const Woke = union(enum) { answered: Io.Cancelable!void, aborted: bool };
-        // Workaround for a gap in std.Io: no call waits on two events without
-        // spawning tasks. Io.Select spawns a task per arm; Io.Batch only accepts
-        // file and network operations. A futex wait Io.Operation would let one
-        // Batch wait on both directly.
-        var buffer: [2]Woke = undefined;
-        var select: Io.Select(Woke) = .init(self.io, &buffer);
-        defer select.cancelDiscard();
-        const started = start: {
-            select.concurrent(.answered, Io.Event.wait, .{ answered, self.io }) catch break :start false;
-            select.concurrent(.aborted, Abort.wait, .{ @constCast(abort), self.io, .none }) catch break :start false;
-            break :start true;
-        };
-        if (!started) {
-            // Fallback polling when no worker task is available.
-            while (!abort.isSet()) {
-                answered.waitTimeout(self.io, .{ .duration = .{
-                    .raw = .fromMilliseconds(10),
-                    .clock = .awake,
-                } }) catch |err| switch (err) {
-                    error.Timeout => continue,
-                    error.Canceled => {
-                        self.io.recancel();
-                        return answered.isSet();
-                    },
-                };
-                return true;
-            }
-            return answered.isSet();
-        }
-        const woke = select.await() catch |err| switch (err) {
-            error.Canceled => {
-                self.io.recancel();
-                return answered.isSet();
-            },
-        };
-        return switch (woke) {
-            .answered, .aborted => answered.isSet(),
-        };
     }
 
     pub fn widgetSource(self: *Host) widgets.Source {
