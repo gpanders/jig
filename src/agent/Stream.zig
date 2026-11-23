@@ -48,7 +48,11 @@ fn onUsage(ctx: *anyopaque, usage: provider.Usage) void {
 
 fn onState(ctx: *anyopaque, state: provider.State) void {
     const self: *Stream = @ptrCast(@alignCast(ctx));
-    self.state = (provider.State{ .shape = state.shape, .model = self.model, .json = state.json }).dupe(self.run.agent.gpa) catch return self.lose();
+    const gpa = self.run.agent.gpa;
+    const kept = (provider.State{ .shape = state.shape, .model = self.model, .json = state.json }).dupe(gpa) catch
+        return self.lose();
+    if (self.state) |old| old.deinit(gpa);
+    self.state = kept;
 }
 
 fn onText(ctx: *anyopaque, delta: []const u8) void {
