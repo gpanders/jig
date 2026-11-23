@@ -80,7 +80,7 @@ kept: [kept_names.len]?protocol.core.Widget = @splat(null),
 open_overlays: std.ArrayList(OpenOverlay) = .empty,
 /// The user interrupted the last run, so events wait for their next prompt.
 waiting_for_user: bool = false,
-/// The events that wait for the next prompt of the user.
+/// Events for the model. The conversation hears them before its next request.
 held: std.ArrayList(provider.Event) = .empty,
 /// The notices that came while no UI was attached, for the next one.
 unseen: std.ArrayList(Notice) = .empty,
@@ -1167,10 +1167,6 @@ fn wake(self: *Owner, event: provider.Event) void {
         self.send(.{ .event = .{ .source = shown.source, .text = shown.text } });
     } else |_| {}
     if (self.stopping) return event.deinit(gpa);
-    if (self.running) {
-        const put = self.agent.wakes.putUncancelable(self.agent.io, &.{event}, 0) catch 0;
-        if (put == 1) return;
-    }
     self.held.append(gpa, event) catch return event.deinit(gpa);
     if (!self.running and !self.waiting_for_user and !self.selection().isNone()) {
         self.send(.agent_start);
@@ -1208,17 +1204,23 @@ fn startRun(self: *Owner, prompts: Agent.Prompts) void {
 
 /// Takes ownership of `self.held` and `prompts`.
 fn addInput(self: *Owner, prompts: Agent.Prompts) !void {
+    self.hearHeld() catch |err| {
+        for (prompts.items()) |prompt| self.agent.gpa.free(prompt);
+        return err;
+    };
+    try self.agent.conversation.addPrompts(prompts.items());
+}
+
+/// Adds the held events to the conversation's history.
+fn hearHeld(self: *Owner) !void {
     const gpa = self.agent.gpa;
-    const run = &self.agent.conversation;
     defer self.held.clearRetainingCapacity();
     for (self.held.items, 0..) |event, index| {
-        run.hear(event) catch |err| {
+        self.agent.conversation.hear(event) catch |err| {
             for (self.held.items[index + 1 ..]) |rest| rest.deinit(gpa);
-            for (prompts.items()) |prompt| gpa.free(prompt);
             return err;
         };
     }
-    try run.addPrompts(prompts.items());
 }
 
 /// Drives a subagent's turn until it ends, then wakes `spawn`.
@@ -1263,6 +1265,9 @@ fn carryOut(self: *Owner, driven: *Driven, commands: []const Turn.Command) ?Turn
             if (run.steered and !self.agent.abort.isSet()) {
                 run.addPrompts(self.takeQueued().items()) catch return .out_of_memory;
             }
+        },
+        .take_wakes => if (driven == &self.conversation) {
+            self.hearHeld() catch return .out_of_memory;
         },
         .cancel => {},
         .end => |outcome| {
@@ -1369,7 +1374,11 @@ fn jobAnswered(self: *Owner, driven: *Driven, event: Turn.Event) void {
         self.advance(driven, .interrupt);
         if (driven.turn == null) return;
     }
-    self.advance(driven, event);
+    var next = event;
+    if (driven == &self.conversation and next == .streamed and next.streamed == .finished) {
+        next.streamed.finished.wakes = self.held.items.len > 0;
+    }
+    self.advance(driven, next);
 }
 
 /// Ends a manual compaction.
@@ -1494,13 +1503,6 @@ fn finish(self: *Owner) void {
     if (self.agent.abort.isSet()) {
         self.returnQueued();
         self.waiting_for_user = true;
-    }
-    // Events that came after the run last looked.
-    var buffer: [8]provider.Event = undefined;
-    while (true) {
-        const got = self.agent.wakes.getUncancelable(self.agent.io, &buffer, 0) catch 0;
-        if (got == 0) break;
-        for (buffer[0..got]) |event| self.held.append(self.agent.gpa, event) catch event.deinit(self.agent.gpa);
     }
     if (self.queued.items.len > 0) {
         return self.startRun(self.takeQueued());

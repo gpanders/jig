@@ -136,35 +136,6 @@ pub fn addPrompts(self: *Run, prompts: []const []const u8) !void {
     }
 }
 
-/// Adds the run's waiting events to the history. Only the conversation
-/// with the user hears them.
-fn takeWakes(self: *Run, exchange: *Exchange) !void {
-    _ = try self.holdWakes(exchange);
-    defer exchange.woken.clearRetainingCapacity();
-    for (exchange.woken.items, 0..) |event, index| {
-        self.hear(event) catch |err| {
-            for (exchange.woken.items[index + 1 ..]) |rest| rest.deinit(self.agent.gpa);
-            return err;
-        };
-    }
-}
-
-/// Moves waiting events from the queue to `exchange.woken`. Returns
-/// whether `exchange.woken` has any.
-fn holdWakes(self: *Run, exchange: *Exchange) !bool {
-    if (self.parent != null) return false;
-    const agent = self.agent;
-    var buffer: [8]provider.Event = undefined;
-    while (true) {
-        const got = agent.wakes.getUncancelable(agent.io, &buffer, 0) catch 0;
-        if (got == 0) return exchange.woken.items.len > 0;
-        exchange.woken.appendSlice(agent.gpa, buffer[0..got]) catch |err| {
-            for (buffer[0..got]) |event| event.deinit(agent.gpa);
-            return err;
-        };
-    }
-}
-
 fn offers(self: *const Run, name: []const u8) bool {
     for (self.offered) |definition| {
         if (std.mem.eql(u8, definition.name, name)) return true;
@@ -216,8 +187,6 @@ pub const Exchange = struct {
     diagnostics: provider.Diagnostics = .{},
     /// The kept reply's calls. The history owns them.
     calls: []const ToolCall = &.{},
-    /// Events held until `take_wakes`.
-    woken: std.ArrayList(provider.Event) = .empty,
     /// The user's instructions for a summary. Owned.
     instructions: []const u8 = "",
     /// From `compact` until `record_summary`.
@@ -238,8 +207,6 @@ pub fn endExchange(self: *Run, exchange: *Exchange) void {
     self.endStream(exchange);
     self.offered = &.{};
     exchange.prompt_arena.deinit();
-    for (exchange.woken.items) |event| event.deinit(gpa);
-    exchange.woken.deinit(gpa);
     gpa.free(exchange.instructions);
     if (exchange.summary) |summary| if (summary.text) |text| gpa.free(text);
 }
@@ -252,12 +219,11 @@ fn endStream(self: *Run, exchange: *Exchange) void {
 }
 
 /// Runs one of the turn's commands. Returns the turn's next event when the
-/// command has an answer. The owner runs `call`, `take_prompts`, `cancel`
-/// and `end` itself.
+/// command has an answer. The owner runs `call`, `take_prompts`,
+/// `take_wakes`, `cancel` and `end` itself.
 pub fn carry(self: *Run, exchange: *Exchange, command: Turn.Command) !?Turn.Event {
     const agent = self.agent;
     switch (command) {
-        .take_wakes => try self.takeWakes(exchange),
         .check_model => return .{ .model = self.checkModel(exchange) },
         .record_selection => self.recordSelection(exchange.now),
         .compact => |why| {
@@ -286,7 +252,7 @@ pub fn carry(self: *Run, exchange: *Exchange, command: Turn.Command) !?Turn.Even
         }),
         .skip_calls => |index| try self.skipRemaining(exchange.calls[index..]),
         .notice => |problem| self.tell(exchange, problem),
-        .call, .take_prompts, .cancel, .end => unreachable,
+        .call, .take_prompts, .take_wakes, .cancel, .end => unreachable,
     }
     return null;
 }
@@ -358,8 +324,8 @@ fn streamReply(self: *Run, exchange: *Exchange) !Turn.Streamed {
         return .{ .failed = .{ .overflow = err == error.ContextOverflow } };
     };
     if (stream.out_of_memory and !interrupted) return .out_of_memory;
-    const wakes = try self.holdWakes(exchange);
-    return .{ .finished = .{ .reason = finish, .calls = @intCast(stream.calls.items.len), .wakes = wakes } };
+    // The owner holds the events, so it sets `wakes`.
+    return .{ .finished = .{ .reason = finish, .calls = @intCast(stream.calls.items.len), .wakes = false } };
 }
 
 fn keepReply(self: *Run, exchange: *Exchange) !void {

@@ -96,10 +96,6 @@ pub const Agent = struct {
     /// Everything the owner handles. Never closed.
     events: Doorbell.Queue(Event),
     events_buffer: [64]Event = undefined,
-    /// Events that came while a run goes on, for the run to take in
-    /// before its next request.
-    wakes: std.Io.Queue(provider.Event),
-    wakes_buffer: [8]provider.Event = undefined,
     /// The actions that the owner passes to the running call.
     actions: tools.Actions,
     actions_buffer: [4]u8 = undefined,
@@ -416,7 +412,6 @@ pub const Agent = struct {
             .out = .{ .ctx = self, .sendFn = post },
             .inbox = .init(&self.doorbell, &self.inbox_buffer),
             .events = .init(&self.doorbell, &self.events_buffer),
-            .wakes = .init(&self.wakes_buffer),
             .actions = .init(&self.actions_buffer),
             .widgets = options.widgets,
             .activity_display = options.activity_display,
@@ -602,12 +597,6 @@ pub const Agent = struct {
             self.gpa.free(action.label);
         }
         self.gpa.free(self.available);
-        var buffer: [8]provider.Event = undefined;
-        while (true) {
-            const got = self.wakes.getUncancelable(self.io, &buffer, 0) catch 0;
-            if (got == 0) break;
-            for (buffer[0..got]) |event| event.deinit(self.gpa);
-        }
         self.conversation.deinit();
         models.freeUsed(self.gpa, &self.used);
         if (self.last) |last| self.gpa.free(last.model);
@@ -3990,7 +3979,7 @@ fn driveTurn(run: *Run) !void {
                     .out_of_memory => error.OutOfMemory,
                 },
                 .call => |index| callBatch(run, exchange.calls, index),
-                .take_prompts, .cancel => null,
+                .take_prompts, .take_wakes, .cancel => null,
                 else => run.carry(&exchange, command) catch .out_of_memory,
             };
             if (answer) |found| break found;
