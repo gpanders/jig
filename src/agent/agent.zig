@@ -35,13 +35,12 @@ const Run = @import("Run.zig");
 const Turn = @import("Turn.zig");
 
 pub const Agent = struct {
-    // Three tasks run the agent, and none of them holds a lock. The owner holds
-    // the attached UI and the queued prompts, and only it sends to the UI. The
-    // runner runs one prompt at a time, sends through the owner and waits for
-    // it to hand over the queued prompts. The forwarder moves requests from the
-    // inbox to the owner, so the runner's messages cannot take the room that
-    // requests need. Neither the owner nor the UI waits on the agent's other
-    // tasks, so the waits cannot form a cycle.
+    // The owner holds the conversation, the attached UI and the queued prompts,
+    // and only it sends to the UI. Workers run what waits: the provider
+    // streams, the calls and the hooks. Each posts its result to the owner. The
+    // forwarder moves requests from the inbox to the owner, so the workers'
+    // events cannot take the room that requests need. The owner never waits on
+    // a worker, so the waits cannot form a cycle.
     gpa: std.mem.Allocator,
     io: std.Io,
     environ: std.process.Environ,
@@ -62,7 +61,7 @@ pub const Agent = struct {
     /// The level the user asked for. Only the owner uses it after the start.
     wanted_level: models.Level,
     /// The model and the level of the next request. The owner writes it and
-    /// the runner reads it.
+    /// the workers read it.
     selection: std.atomic.Value(u32),
     cwd: []const u8,
     /// The home directory of the user, for a UI. Null when it is unknown.
@@ -75,7 +74,8 @@ pub const Agent = struct {
     session_dir: ?std.Io.Dir,
     spill: ?tools.Context.Spill,
     restart: ?Restart,
-    /// The conversation with the user. Only the runner uses it after the start.
+    /// The conversation with the user. Only the owner uses it, or a worker
+    /// during one of the owner's jobs.
     conversation: Run,
     compaction: compaction.Settings,
     /// Per-model usage for this session. Guarded by `usage_lock` along with `last`.
@@ -83,20 +83,17 @@ pub const Agent = struct {
     /// The last request that reported usage. Null until one did.
     last: ?Last = null,
     usage_lock: std.Io.Mutex = .init,
-    /// Ends the running prompt. The owner clears it only before it gives the
-    /// runner a prompt, when nothing waits on it.
+    /// Ends the running prompt. The owner clears it only before it starts a
+    /// run, when nothing waits on it.
     abort: Abort = .{},
-    /// Where the runner sends its messages for the UI.
+    /// Where the workers send their messages for the UI.
     out: UiSink,
     inbox: std.Io.Queue(Request),
     inbox_buffer: [protocol.inbox_capacity]Request = undefined,
     /// Everything the owner handles. Never closed.
     events: std.Io.Queue(Event),
     events_buffer: [64]Event = undefined,
-    /// Gives the runner its next run.
-    prompts: std.Io.Queue(Input),
-    prompt_buffer: [1]Input = undefined,
-    /// Events that came while a run goes on, for the runner to take in
+    /// Events that came while a run goes on, for the run to take in
     /// before its next request.
     wakes: std.Io.Queue(provider.Event),
     wakes_buffer: [8]provider.Event = undefined,
@@ -124,16 +121,15 @@ pub const Agent = struct {
     /// Pending `confirm` dialogs keyed by id.
     confirms: std.AutoHashMapUnmanaged(u32, *Reply) = .empty,
     confirms_lock: std.Io.Mutex = .init,
-    runner_task: ?std.Io.Future(void) = null,
     owner_task: ?std.Io.Future(void) = null,
     forwarder_task: ?std.Io.Future(void) = null,
 
     const Event = union(enum) {
         request: Request,
         message: protocol.core.Message,
-        /// The runner ended the run.
+        /// The `run_end` hooks ran.
         done,
-        /// The runner's answer to a job.
+        /// A worker's answer to a job.
         turn: Turn.Event,
         /// The owner's call worker ended.
         calls_ended,
@@ -148,7 +144,7 @@ pub const Agent = struct {
         tick,
         /// A tool set the text of the activity of the run. The owner owns it.
         activity: []const u8,
-        /// The runner started or ended a compaction.
+        /// A worker started or ended a compaction.
         compacting: bool,
         /// A new list of models.
         models: struct { entries: []const models.Entry, full_names: []const []const u8, fallback: []const u8 },
@@ -161,8 +157,7 @@ pub const Agent = struct {
         overlay_close: u32,
         /// The ui_attach hooks ran. The owner owns it.
         attached: Attached,
-        /// The runner is done, so the owner ends once the work that it
-        /// started ended.
+        /// The owner ends once its work ended.
         end,
         /// A paint ended. It holds when the widgets expire, in ms since the
         /// epoch, or null when they do not.
@@ -422,7 +417,6 @@ pub const Agent = struct {
             .out = .{ .ctx = self, .sendFn = post },
             .inbox = .init(&self.inbox_buffer),
             .events = .init(&self.events_buffer),
-            .prompts = .init(&self.prompt_buffer),
             .wakes = .init(&self.wakes_buffer),
             .actions = .init(&self.actions_buffer),
             .widgets = options.widgets,
@@ -447,7 +441,6 @@ pub const Agent = struct {
     pub fn start(self: *Agent) !void {
         errdefer self.stop();
         self.conversation.steered = true;
-        self.runner_task = try self.io.concurrent(runnerMain, .{self});
         self.owner_task = try self.io.concurrent(Owner.main, .{self});
         self.forwarder_task = try self.io.concurrent(forwarderMain, .{self});
         if (self.jobs) |jobs| jobs.listen(.{ .ctx = self, .send = jobEnded });
@@ -457,20 +450,6 @@ pub const Agent = struct {
         const journal = self.session_file orelse return null;
         return try sessions.read(arena, try journal.snapshot(arena));
     }
-
-    /// Work item for the runner.
-    pub const Input = union(enum) {
-        /// One of the conversation turn's worker commands, or a compaction
-        /// that the user asked for. The runner answers with `turn`.
-        job: Job,
-        /// Ends the run. The runner answers with `done`.
-        end,
-    };
-
-    pub const Job = struct {
-        exchange: *Run.Exchange,
-        command: Turn.Command,
-    };
 
     pub const Current = struct {
         /// `provider/name`, empty when no model can be used. Lives as long
@@ -589,15 +568,8 @@ pub const Agent = struct {
             task.await(self.io);
             self.forwarder_task = null;
         }
-        // The owner takes what the runner sends until it is done.
-        if (self.owner_task != null) {
-            self.events.putOneUncancelable(self.io, .stop) catch unreachable;
-        } else self.prompts.close(self.io);
-        if (self.runner_task) |*task| {
-            task.await(self.io);
-            self.runner_task = null;
-        }
         if (self.owner_task) |*task| {
+            self.events.putOneUncancelable(self.io, .stop) catch unreachable;
             self.events.putOneUncancelable(self.io, .end) catch unreachable;
             task.await(self.io);
             self.owner_task = null;
@@ -989,21 +961,8 @@ pub const Agent = struct {
         } else |_| {}
     }
 
-    fn runnerMain(self: *Agent) void {
-        while (self.prompts.getOneUncancelable(self.io)) |input| switch (input) {
-            .job => |job| {
-                const answer: Turn.Event = if (self.conversation.carry(job.exchange, job.command)) |carried|
-                    carried.answer
-                else |err| switch (err) {
-                    error.OutOfMemory => .out_of_memory,
-                };
-                self.events.putOneUncancelable(self.io, .{ .turn = answer }) catch unreachable;
-            },
-            .end => self.endRun(),
-        } else |_| {}
-    }
-
-    fn endRun(self: *Agent) void {
+    /// Runs the `run_end` hooks and tells the owner.
+    pub fn workEnd(self: *Agent) void {
         self.registry.runEnd(self.notifier());
         self.events.putOneUncancelable(self.io, .done) catch unreachable;
     }
@@ -5317,7 +5276,7 @@ test "an event during a run reaches the model in the same run, after the result 
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    // The event reaches the owner while the runner goes on, so it joins the
+    // The event reaches the owner while the call runs, so it joins the
     // next request, or, when it comes after that, one more.
     try harness.initOptions(&.{
         .{ .calls = &.{toolCall("call-1", "raise", "{}")}, .finish = .tool_calls },

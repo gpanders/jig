@@ -546,6 +546,17 @@ pub const Batch = struct {
     }
 };
 
+/// Runs one of the turn's worker commands and posts its answer.
+pub fn workJob(self: *Run, exchange: *Exchange, command: Turn.Command) void {
+    const agent = self.agent;
+    const answer: Turn.Event = if (self.carry(exchange, command)) |carried|
+        carried.answer
+    else |err| switch (err) {
+        error.OutOfMemory => .out_of_memory,
+    };
+    agent.events.putOneUncancelable(agent.io, .{ .turn = answer }) catch unreachable;
+}
+
 pub fn workBatch(batch: *Batch) void {
     const agent = batch.run.agent;
     batch.run.runBatch(batch);

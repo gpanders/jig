@@ -39,7 +39,7 @@ writers: u32 = 0,
 /// The outbox whose writer sends the response to a restart, after which
 /// the restart runs.
 restarting: ?Restarting = null,
-/// The prompts that wait for the runner.
+/// Prompts queued for the next request.
 queued: std.ArrayList([]const u8),
 /// Active prompt run or compaction.
 running: bool = false,
@@ -48,15 +48,15 @@ exchange: ?Run.Exchange = null,
 /// Pending model's full name as selected when the run started. Replacing it
 /// before its catalog loads counts as the model disappearing.
 waited: ?[]const u8 = null,
-/// True while the runner or a worker owns a job. Owner must not touch
+/// True while a worker owns a job. Owner must not touch
 /// `conversation` until the job answers.
 job_out: bool = false,
 /// Active call batch running on a worker.
 batch: ?Run.Batch = null,
-/// The runner writes a summary.
+/// A worker writes a summary.
 compacting: bool = false,
 stopping: bool = false,
-/// The runner is done.
+/// The agent stops. The owner ends once its work ended.
 ending: bool = false,
 /// The tasks that the owner started to paint or to attach a UI.
 workers: std.Io.Group = .init,
@@ -160,10 +160,14 @@ pub fn main(agent: *Agent) void {
                 );
             },
             .done => {
+                self.working -= 1;
                 self.forgetCall();
                 self.finish();
             },
-            .turn => |event| self.jobAnswered(event),
+            .turn => |event| {
+                self.working -= 1;
+                self.jobAnswered(event);
+            },
             .calls_ended => {
                 self.working -= 1;
                 self.jobAnswered(self.recordCalls());
@@ -242,7 +246,7 @@ pub fn main(agent: *Agent) void {
 /// ended, it closes the outboxes and takes events until their writers ended.
 fn goesOn(self: *Owner) bool {
     if (!self.ending) return true;
-    if (self.keys > 0 or self.deliveries > 0 or self.working > 0) return true;
+    if (self.running or self.keys > 0 or self.deliveries > 0 or self.working > 0) return true;
     if (self.pending != null) self.dropAttach().close();
     if (self.ui) |outbox| {
         outbox.close();
@@ -406,7 +410,7 @@ fn refreshAfter(agent: *Agent, delay_ms: i64) void {
     };
 }
 
-/// Tracks the active tool call from runner notifications so actions route
+/// Tracks the active tool call from its messages so actions route
 /// without locking.
 fn observe(self: *Owner, message: protocol.core.Message) void {
     switch (message) {
@@ -1116,13 +1120,6 @@ fn wake(self: *Owner, event: provider.Event) void {
     }
 }
 
-fn sendToRunner(self: *Owner, input: Agent.Input) void {
-    // The runner takes each input before answering, so the slot is always free.
-    // Blocking on put would deadlock the owner.
-    const put = self.agent.prompts.putUncancelable(self.agent.io, &.{input}, 0) catch unreachable;
-    std.debug.assert(put == 1);
-}
-
 fn startRun(self: *Owner, prompts: Agent.Prompts) void {
     std.debug.assert(!self.running);
     std.debug.assert(self.turn == null);
@@ -1179,10 +1176,7 @@ fn advance(self: *Owner, initial: ?Turn.Event) void {
 fn carryOut(self: *Owner, commands: []const Turn.Command) ?Turn.Event {
     const run = &self.agent.conversation;
     for (commands) |command| switch (command) {
-        .compact, .wait_tools, .prepare, .stream => {
-            self.startJob(command);
-            return null;
-        },
+        .compact, .wait_tools, .prepare, .stream => return self.startJob(command),
         .call => |index| return self.startCalls(index),
         .take_prompts => {
             // After an interrupt, queued prompts return to the user instead of steering.
@@ -1204,11 +1198,19 @@ fn carryOut(self: *Owner, commands: []const Turn.Command) ?Turn.Event {
     return null;
 }
 
-fn startJob(self: *Owner, command: Turn.Command) void {
+/// Gives `command` to a worker, which answers with `turn`.
+fn startJob(self: *Owner, command: Turn.Command) ?Turn.Event {
+    const agent = self.agent;
     std.debug.assert(!self.job_out);
+    agent.conversation.out = null;
+    self.workers.concurrent(agent.io, Run.workJob, .{ &agent.conversation, &self.exchange.?, command }) catch {
+        agent.conversation.out = self.ownSink();
+        self.sendNotice(.err, "no task is free to run the request");
+        return .out_of_memory;
+    };
     self.job_out = true;
-    self.agent.conversation.out = null;
-    self.sendToRunner(.{ .job = .{ .exchange = &self.exchange.?, .command = command } });
+    self.working += 1;
+    return null;
 }
 
 /// Gives the turn an interrupt. While a job runs, the turn gets the
@@ -1291,7 +1293,8 @@ fn endTurn(self: *Owner, outcome: Turn.Outcome) void {
     self.exchange = null;
     if (self.waited) |name| agent.gpa.free(name);
     self.waited = null;
-    self.sendToRunner(.end);
+    self.workers.concurrent(agent.io, Agent.workEnd, .{agent}) catch return self.finish();
+    self.working += 1;
 }
 
 fn ownSink(self: *Owner) UiSink {
@@ -1326,7 +1329,7 @@ fn startCompact(self: *Owner, args_json: []const u8) bool {
     self.running = true;
     self.publish();
     self.showActivity();
-    self.startJob(.{ .compact = .manual });
+    if (self.startJob(.{ .compact = .manual })) |event| self.compacted(event);
     return true;
 }
 
@@ -1364,7 +1367,6 @@ fn takeQueued(self: *Owner) Agent.Prompts {
 
 fn finish(self: *Owner) void {
     self.running = false;
-    if (self.stopping) self.agent.prompts.close(self.agent.io);
     self.setActivityText(null);
     defer self.showActivity();
     defer self.publish();
@@ -1372,7 +1374,7 @@ fn finish(self: *Owner) void {
         self.returnQueued();
         self.waiting_for_user = true;
     }
-    // Events that came after the runner last looked.
+    // Events that came after the run last looked.
     var buffer: [8]provider.Event = undefined;
     while (true) {
         const got = self.agent.wakes.getUncancelable(self.agent.io, &buffer, 0) catch 0;
@@ -1388,8 +1390,8 @@ fn finish(self: *Owner) void {
     self.send(.agent_end);
 }
 
-/// Ends the run and stops the functions of keys. The owner goes on until
-/// the runner and its workers are done, because they can still send to it.
+/// Ends the run and stops the functions of keys. The owner keeps running
+/// until its workers are done, because they can still send to it.
 fn stop(self: *Owner) void {
     const agent = self.agent;
     self.stopping = true;
@@ -1399,8 +1401,6 @@ fn stop(self: *Owner) void {
     agent.abort.set(agent.io);
     if (agent.caller) |caller| caller.stop(caller.ctx);
     self.interruptTurn();
-    // The runner's `done` ends a run. The queue closes after it.
-    if (!self.running) agent.prompts.close(agent.io);
 }
 
 /// Sends the text of every queued prompt back and takes them off the queue.
