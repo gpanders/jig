@@ -1601,6 +1601,18 @@ fn expectMessages(expected: []const Message, actual: []const Message) !void {
 
 const Tag = EventLog.Tag;
 
+/// `log`'s tags, with each run of deltas as one, since an outbox may join them.
+fn joinedTags(arena: std.mem.Allocator, log: *const EventLog) ![]const Tag {
+    var out: std.ArrayList(Tag) = .empty;
+    for (log.events.items) |event| {
+        const tag: Tag = event;
+        const delta = tag == .text_delta or tag == .thinking_delta;
+        if (delta and out.items.len > 0 and out.items[out.items.len - 1] == tag) continue;
+        try out.append(arena, tag);
+    }
+    return out.items;
+}
+
 test "a text reply streams between agent_start and agent_end" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -1611,7 +1623,7 @@ test "a text reply streams between agent_start and agent_end" {
 
     try harness.run("ping");
 
-    try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .text_delta, .text_delta, .agent_end }, try harness.log.tags(arena));
+    try testing.expectEqualSlices(Tag, &.{ .response, .agent_start, .prompt_start, .text_delta, .agent_end }, try joinedTags(arena, &harness.log));
     try testing.expectEqual(protocol.core.Response{ .id = 1, .outcome = .{ .result = .submit } }, harness.log.events.items[0].response);
     try testing.expectEqualStrings("pong", try harness.log.text(arena));
 }
@@ -4172,8 +4184,8 @@ test "thinking and the state of the provider go back to the model with their rep
     try harness.run("first");
     try testing.expectEqualSlices(
         Tag,
-        &.{ .response, .agent_start, .prompt_start, .thinking_delta, .thinking_delta, .tool_call, .tool_start, .tool_result, .text_delta, .agent_end },
-        try harness.log.tags(arena),
+        &.{ .response, .agent_start, .prompt_start, .thinking_delta, .tool_call, .tool_start, .tool_result, .text_delta, .agent_end },
+        try joinedTags(arena, &harness.log),
     );
     const sent = harness.request(1).messages;
     try testing.expectEqualStrings("hm", sent[1].assistant.thinking);
