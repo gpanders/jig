@@ -125,7 +125,9 @@ pub const Handler = struct {
     ctx: *anyopaque,
     /// Handles `event` asynchronously without blocking the caller. Copies
     /// `event` if retained and invokes `ended` once from any task when done.
-    deliver: *const fn (ctx: *anyopaque, event: Event, ended: Ended) void,
+    /// Without the memory to handle the event, it fails and does not call
+    /// `ended`.
+    deliver: *const fn (ctx: *anyopaque, event: Event, ended: Ended) error{OutOfMemory}!void,
 };
 
 /// User submit or cancel event from an overlay.

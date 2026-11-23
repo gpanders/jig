@@ -445,15 +445,16 @@ fn deliver(self: *Owner, handler: Agent.OverlayHandler, event: overlays.Event) v
     const agent = self.agent;
     defer event.deinit(agent.gpa);
     if (Agent.native(handler)) {
-        handler.deliver(handler.ctx, event, .nobody);
+        handler.deliver(handler.ctx, event, .nobody) catch return self.sendNotice(.err, "out of memory");
         if (event.kind == .submit and handler.deliver == Agent.confirmEvent) if (self.overlayIndex(event.id)) |index| {
             _ = self.open_overlays.orderedRemove(index);
             self.send(.{ .overlay_close = event.id });
         };
         return;
     }
+    handler.deliver(handler.ctx, event, agent.endedDelivery()) catch
+        return self.sendNotice(.err, "out of memory");
     self.deliveries += 1;
-    handler.deliver(handler.ctx, event, agent.endedDelivery());
 }
 
 /// Cancels every open overlay, because no UI shows them.

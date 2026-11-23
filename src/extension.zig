@@ -1309,17 +1309,12 @@ pub const Host = struct {
         return .{ .ctx = self, .deliver = deliverEvent };
     }
 
-    fn deliverEvent(ctx: *anyopaque, event: overlays.Event, ended: Ended) void {
+    fn deliverEvent(ctx: *anyopaque, event: overlays.Event, ended: Ended) error{OutOfMemory}!void {
         const self: *Host = @ptrCast(@alignCast(ctx));
-        const posted = Posted.create(self, self.abort, ended) catch {
-            self.tell(.err, "out of memory");
-            return ended.call();
-        };
-        const copy = event.dupe(posted.work.scratch.allocator()) catch {
-            posted.destroy();
-            self.tell(.err, "out of memory");
-            return ended.call();
-        };
+        errdefer self.refuseWait(event.id, "out of memory");
+        const posted = try Posted.create(self, self.abort, ended);
+        errdefer posted.destroy();
+        const copy = try event.dupe(posted.work.scratch.allocator());
         posted.run = .{ .delivery = .{ .host = self, .event = copy } };
         posted.work.delivering = event.id;
         self.post(posted, DeliverRun, &posted.run.delivery);
@@ -1475,6 +1470,17 @@ pub const Host = struct {
         const text = ended.reason orelse return ended.refused;
         defer self.gpa.free(text);
         return arena.dupe(u8, text) catch "out of memory";
+    }
+
+    /// Refuses the wait for the overlay `id` with `reason`, from any task.
+    fn refuseWait(self: *Host, id: u32, reason: []const u8) void {
+        self.waits_lock.lockUncancelable(self.io);
+        defer self.waits_lock.unlock(self.io);
+        const wait = self.waits.getPtr(id) orelse return;
+        if (wait.done) return;
+        wait.done = true;
+        wait.refused = reason;
+        wait.answered.set(self.io);
     }
 
     /// Closes the overlay `id` and ends its hook's wait. Runs outside the VM.
@@ -6641,7 +6647,7 @@ const FakeOverlayer = struct {
 fn deliver(t: *TestHost, event: overlays.Event) void {
     var ended: Io.Event = .unset;
     const handler = t.host.overlayHandler();
-    handler.deliver(handler.ctx, event, endedBy(&ended));
+    handler.deliver(handler.ctx, event, endedBy(&ended)) catch return;
     ended.waitUncancelable(testing.io);
 }
 
@@ -7130,6 +7136,25 @@ test "an answer that cannot be kept blocks the call" {
     t.host.gpa = failing.allocator();
     try t.host.runBody(&work, Finish, Finish.body, &finish);
     t.host.gpa = gpa;
+    try testing.expectEqualStrings("out of memory", t.host.awaitOverlay(t.dir.arena(), 7, &answered).?);
+}
+
+test "without memory for an overlay event, the delivery fails and the waiting hook gets a refusal" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    var answered: Io.Event = .unset;
+    try t.host.waits.put(t.host.gpa, 7, .{ .hook = "test", .answered = &answered });
+    const gpa = t.host.gpa;
+    var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
+    var ended: Io.Event = .unset;
+    const handler = t.host.overlayHandler();
+    t.host.gpa = failing.allocator();
+    const delivered = handler.deliver(handler.ctx, .{ .id = 7, .kind = .submit }, endedBy(&ended));
+    t.host.gpa = gpa;
+    try testing.expectError(error.OutOfMemory, delivered);
+    try testing.expect(!ended.isSet());
+    try testing.expect(answered.isSet());
     try testing.expectEqualStrings("out of memory", t.host.awaitOverlay(t.dir.arena(), 7, &answered).?);
 }
 

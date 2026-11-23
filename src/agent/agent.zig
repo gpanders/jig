@@ -800,7 +800,7 @@ pub const Agent = struct {
     }
 
     /// Runs on the owner, which closes the dialog on a submit.
-    pub fn confirmEvent(ctx: *anyopaque, event: overlays.Event, ended: overlays.Ended) void {
+    pub fn confirmEvent(ctx: *anyopaque, event: overlays.Event, ended: overlays.Ended) error{OutOfMemory}!void {
         const self: *Agent = @ptrCast(@alignCast(ctx));
         defer ended.call();
         const yes = event.kind == .submit and event.index == 0;
@@ -865,7 +865,7 @@ pub const Agent = struct {
     }
 
     /// Marks the picker, whose events the owner handles itself.
-    pub fn pickerEvent(_: *anyopaque, _: overlays.Event, ended: overlays.Ended) void {
+    pub fn pickerEvent(_: *anyopaque, _: overlays.Event, ended: overlays.Ended) error{OutOfMemory}!void {
         ended.call();
     }
 
@@ -3090,7 +3090,7 @@ const Heard = struct {
         return .{ .ctx = self, .deliver = deliver };
     }
 
-    fn deliver(ctx: *anyopaque, event: overlays.Event, ended: overlays.Ended) void {
+    fn deliver(ctx: *anyopaque, event: overlays.Event, ended: overlays.Ended) error{OutOfMemory}!void {
         const self: *Heard = @ptrCast(@alignCast(ctx));
         defer ended.call();
         self.mutex.lockUncancelable(testing.io);
