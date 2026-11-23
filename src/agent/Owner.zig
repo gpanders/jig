@@ -339,6 +339,9 @@ fn sendActivity(self: *Owner) void {
     self.send(.{ .activity = .{ .text = text, .progress = shown.progress } });
 }
 
+// A task that only sleeps, because of a gap in std.Io: the owner cannot wait
+// on its events queue and a deadline in one call. Io.Queue.get has no
+// timeout, and Io.Batch cannot wait on a queue.
 fn tickAfter(agent: *Agent, delay_ms: i64) void {
     agent.io.sleep(.fromMilliseconds(delay_ms), .awake) catch return;
     agent.events.putOne(agent.io, .tick) catch |err| switch (err) {
@@ -378,6 +381,7 @@ fn painted(self: *Owner, expires: ?i64) void {
     self.refresh = agent.io.concurrent(refreshAfter, .{ agent, delay_ms }) catch null;
 }
 
+// A task that only sleeps, for the same gap in std.Io as `tickAfter`.
 fn refreshAfter(agent: *Agent, delay_ms: i64) void {
     agent.io.sleep(.fromMilliseconds(delay_ms), .awake) catch return;
     agent.events.putOne(agent.io, .repaint) catch |err| switch (err) {

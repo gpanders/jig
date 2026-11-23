@@ -1539,6 +1539,10 @@ pub const Host = struct {
     /// first.
     fn answeredFirst(self: *Host, answered: *Io.Event, abort: *const Abort) bool {
         const Woke = union(enum) { answered: Io.Cancelable!void, aborted: bool };
+        // A gap in std.Io: no call waits on two events at once. Io.Select
+        // starts a task for each wait, and Io.Batch takes only file and
+        // network operations. A futex wait as an Io.Operation would let one
+        // Batch wait on both, with no tasks.
         var buffer: [2]Woke = undefined;
         var select: Io.Select(Woke) = .init(self.io, &buffer);
         defer select.cancelDiscard();
