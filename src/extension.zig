@@ -3196,7 +3196,11 @@ fn dialogOn(comptime dialog: Dialog) lua.Function {
                     c.lua_pushboolean(state, @intFromBool(yes));
                 },
             }
-            c.lua_callk(state, 2, 1, 0, null);
+            c.lua_callk(state, 2, 1, 0, returnOne);
+            return 1;
+        }
+
+        fn returnOne(_: ?State, _: c_int, _: c.lua_KContext) callconv(.c) c_int {
             return 1;
         }
     }.on;
@@ -6723,6 +6727,16 @@ test "the on function of an overlay waits for a command while other Lua code run
     delivering.await(testing.io);
     try t.loadClean("assert(code == 0)");
     try testing.expectEqualDeep(@as([]const u32, &.{1}), fake.closed.items);
+
+    try t.loadClean(
+        \\jig.process.run("rm started gate")
+        \\jig.ui.confirm("Sure?", function(_, yes) answer = yes and jig.process.run(gate).code end)
+    );
+    const yes: overlays.Event = .{ .id = 2, .kind = .submit, .widget = 3, .index = 0 };
+    var answering = try testing.io.concurrent(deliver, .{ &t, yes });
+    try gate.open(&t);
+    answering.await(testing.io);
+    try t.loadClean("assert(answer == 0, answer)");
 }
 
 test "jig.ui.open preserves non-UTF-8 text and item values" {
