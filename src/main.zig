@@ -1434,6 +1434,7 @@ test {
     _ = @import("ui/overlay.zig");
     _ = @import("ui/options.zig");
     _ = @import("agent/agent.zig");
+    _ = @import("agent/Outbox.zig");
     _ = @import("child.zig");
     _ = @import("denials.zig");
     _ = @import("compaction.zig");
