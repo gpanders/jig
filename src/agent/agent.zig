@@ -2052,7 +2052,7 @@ test "a UI whose outbox overflows gets resync and then a replay of the session" 
     options.registry = &registry;
     options.journal = &journal;
     options.outbox_bytes = 64;
-    var shut: EventLog = .{ .skip = helpers.isState };
+    var shut: EventLog = .{ .skip = isLayout };
     defer shut.deinit();
     var valve: Valve = .{ .log = &shut };
     var harness: Harness = undefined;
@@ -2071,11 +2071,16 @@ test "a UI whose outbox overflows gets resync and then a replay of the session" 
         if (event == .resync) break index;
     } else return error.TestUnexpectedResult;
     try testing.expectEqual(1, shut.count(.resync));
-    try testing.expect(events[at + 1] == .replay_start);
-    try testing.expectEqualStrings("go", events[at + 2].user_message);
+    try testing.expect(events[at + 1] == .activity);
+    try testing.expect(events[at + 2] == .replay_start);
+    try testing.expectEqualStrings("go", events[at + 3].user_message);
     const expected: [many_deltas.len]u8 = @splat('a');
-    try testing.expectEqualStrings(&expected, events[at + 3].text_delta);
-    try testing.expect(events[at + 4] == .replay_end);
+    try testing.expectEqualStrings(&expected, events[at + 4].text_delta);
+    try testing.expect(events[at + 5] == .replay_end);
+}
+
+fn isLayout(message: protocol.core.Message) bool {
+    return message != .activity and helpers.isState(message);
 }
 
 test "the messages for a UI whose ui_attach hooks run wait in its outbox, with its limit" {

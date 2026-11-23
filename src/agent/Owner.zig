@@ -944,7 +944,7 @@ fn greet(self: *Owner, with_replay: bool) void {
     for (self.kept) |kept| if (kept) |widget| {
         if (widget.dupe(self.agent.gpa)) |copy| self.send(.{ .widget = copy }) else |_| {}
     };
-    if (self.display.shown != null) self.sendActivity();
+    self.sendActivity();
     if (with_replay) self.replay();
     if (self.returned) |text| {
         self.returned = null;
