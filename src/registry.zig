@@ -9,45 +9,38 @@ const Allocator = std.mem.Allocator;
 const Tool = tools.Tool;
 const Abort = @import("abort.zig").Abort;
 
-/// Tools that come while the core runs, such as those of MCP servers. Each
-/// tool lives as long as the registry.
+/// Dynamic tool provider (e.g. MCP servers). Returned tools must live as long
+/// as the registry.
 pub const Dynamic = struct {
     ctx: *anyopaque,
-    /// The tools there are now, in `arena`.
     list: *const fn (ctx: *anyopaque, arena: Allocator) Allocator.Error![]const *const Tool,
-    /// Waits until the tools that are still coming have come, `timeout` is
-    /// over, or `abort` is set.
+    /// Waits for pending dynamic tools until ready, `timeout` expires, or `abort` is set.
     settle: *const fn (ctx: *anyopaque, abort: *Abort, timeout: std.Io.Duration) void,
 };
 
-/// A call that a model or other code makes.
 pub const Call = struct {
     name: []const u8,
     args_json: []const u8,
-    /// The run that makes the call.
     run: tools.Context.Metadata = .{},
 };
 
 /// System prompt sections and tool definitions sent on one provider request.
 pub const Prompt = struct {
-    /// The sections of the system prompt, apart from the guidelines of the tools.
+    /// System prompt sections excluding tool guidelines.
     sections: []const system_prompt.Section,
     /// Tools offered in order. Hooks can remove or edit tool definitions but
     /// cannot add new ones.
     tools: []const tools.Definition = &.{},
-    /// The run that makes the request.
     run: tools.Context.Metadata = .{},
 };
 
-/// A UI that attaches: its name and its options as JSON.
 pub const Ui = struct { name: []const u8, options_json: []const u8 };
 
-/// Lifecycle hook with optional callbacks. Errors emit a notice, with the
-/// text of the `Diagnostics` of the call except for `tool_call` and
-/// `tool_result`. A failing `tool_call` blocks the call; a failing
-/// `tool_result` withholds the result; other hook errors are ignored.
+/// Lifecycle hook with optional callbacks. Errors emit a notice using
+/// `Diagnostics` (omitted for `tool_call` and `tool_result` to avoid leaking
+/// tool data). A failing `tool_call` blocks the call; a failing `tool_result`
+/// withholds the result; other hook errors are ignored.
 pub const Hook = struct {
-    /// Names the hook in a notice.
     name: []const u8,
     ctx: ?*anyopaque = null,
     /// Mutates `prompt` for a single request without altering conversation
@@ -58,15 +51,13 @@ pub const Hook = struct {
         prompt: *Prompt,
         diagnostics: *Diagnostics,
     ) anyerror!void = null,
-    /// Returns why the call must not run, or null to let it run. The caller
-    /// gets the reason as a failed result.
+    /// Returns a block reason (sent as a failed result) or null to allow the call.
     tool_call: ?*const fn (
         ctx: ?*anyopaque,
         arena: Allocator,
         call: Call,
         diagnostics: *Diagnostics,
     ) anyerror!?[]const u8 = null,
-    /// Can change the result of a call that ran.
     tool_result: ?*const fn (
         ctx: ?*anyopaque,
         arena: Allocator,
@@ -74,7 +65,6 @@ pub const Hook = struct {
         result: *tools.Result,
         diagnostics: *Diagnostics,
     ) anyerror!void = null,
-    /// A prompt ended, for any reason.
     run_end: ?*const fn (ctx: ?*anyopaque, diagnostics: *Diagnostics) anyerror!void = null,
     /// Mutates attaching UI options. Added slices must live at least as long
     /// as `arena`.
@@ -86,36 +76,30 @@ pub const Hook = struct {
     ) anyerror!void = null,
 };
 
-/// Why a function of a hook failed, for the notice. Each call of a function
-/// gets its own.
+/// Per-call error buffer populated by failing hooks for user notices.
 pub const Diagnostics = struct {
     buffer: [256]u8 = undefined,
     len: u16 = 0,
 
-    /// Keeps as much of `text` as fits.
+    /// Copies up to `buffer.len` bytes of `text`.
     pub fn set(self: *Diagnostics, text: []const u8) void {
         const len: u16 = @intCast(@min(text.len, self.buffer.len));
         @memcpy(self.buffer[0..len], text[0..len]);
         self.len = len;
     }
 
-    /// Empty when the function gave no text.
     pub fn message(self: *const Diagnostics) []const u8 {
         return self.buffer[0..self.len];
     }
 };
 
 pub const Registry = struct {
-    /// In the order that a request lists them.
     tools: []const *const Tool,
-    /// One for each tool, in the same order.
     definitions: []const tools.Definition,
-    /// In the order they run.
     hooks: []const Hook = &.{},
-    /// Listed after `tools`. A tool in `tools` with the same name wins.
+    /// Listed after `tools`. Static entries in `tools` take precedence on name collision.
     dynamic: ?Dynamic = null,
 
-    /// The built-in tools and no hook.
     pub const builtin: Registry = .{ .tools = &tools.builtin, .definitions = &tools.definitions };
 
     pub fn find(self: *const Registry, name: []const u8) ?*const Tool {
@@ -134,7 +118,7 @@ pub const Registry = struct {
         return null;
     }
 
-    /// The definitions of the tools there are now, in `arena`.
+    /// Returns definitions for all static and currently available dynamic tools.
     pub fn definitionsNow(self: *const Registry, arena: Allocator) Allocator.Error![]const tools.Definition {
         const more = self.dynamic orelse return self.definitions;
         const listed = try more.list(more.ctx, arena);
@@ -157,7 +141,6 @@ pub const Registry = struct {
         return false;
     }
 
-    /// Waits for tools that are still coming, as `Dynamic.settle` does.
     pub fn settle(self: *const Registry, abort: *Abort, timeout: std.Io.Duration) void {
         const more = self.dynamic orelse return;
         more.settle(more.ctx, abort, timeout);
@@ -169,7 +152,7 @@ pub const Registry = struct {
         return self.run(ctx, arena, name, self.find(name), args_json);
     }
 
-    /// Runs `tool` through the hooks, as `call` runs the tool of its name.
+    /// Executes `tool` through hooks directly without looking it up by name.
     pub fn callTool(self: *const Registry, ctx: tools.Context, arena: Allocator, tool: *const Tool, args_json: []const u8) tools.Result {
         return self.run(ctx, arena, tool.name, tool, args_json);
     }
@@ -207,9 +190,8 @@ pub const Registry = struct {
         return result;
     }
 
-    /// How a UI shows a call: the tool's own form, which is null when it
-    /// shows nothing of the call, or the raw arguments when the tool is
-    /// unknown or has none.
+    /// Renders a tool call for the UI. Returns null if the tool hides the call,
+    /// or raw `args_json` if the tool is unknown or has no custom renderer.
     pub fn renderCall(
         self: *const Registry,
         arena: Allocator,
@@ -244,7 +226,7 @@ pub const Registry = struct {
         return current;
     }
 
-    /// The options of a UI that attaches, after each hook changed them.
+    /// Applies all `ui_attach` hooks to `ui` and returns the result.
     pub fn uiAttach(self: *const Registry, arena: Allocator, ui: Ui, notify: ?tools.Notify) Ui {
         var current = ui;
         for (self.hooks) |hook| {
@@ -278,7 +260,7 @@ pub const Registry = struct {
         const sink = notify orelse return;
         var buffer: [256]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&buffer);
-        // The detail of a hook that controls a call can hold its arguments or its result.
+        // Omit error detail for tool hooks because it may contain sensitive tool args or output.
         const controls = comptime std.mem.eql(u8, function, "tool_call") or std.mem.eql(u8, function, "tool_result");
         const detail = if (controls) "" else diagnostics.message();
         writer.print("the hook {s} failed in " ++ function ++ ": {s}", .{ hook.name, if (detail.len > 0) detail else @errorName(err) }) catch {};
@@ -332,7 +314,6 @@ pub const Registry = struct {
 
 const testing = std.testing;
 
-/// Collects the notices of failed hooks.
 const Notices = struct {
     texts: std.ArrayList([]const u8) = .empty,
 

@@ -1,11 +1,10 @@
-//! The messages for one UI that its writer has not sent yet. The owner puts
-//! messages without waiting, and the writer task sends them to the UI.
+//! Per-UI non-blocking message outbox with delta coalescing and overflow resync.
 //!
-//! Text deltas that wait join the delta before them, so a UI that reads
-//! slowly gets fewer and larger deltas. When the messages that wait pass the
-//! limit, the outbox drops every message except responses and overlay
-//! messages, and drops the later ones of those kinds too. Once the UI reads
-//! again, the writer reports that the UI needs the whole state.
+//! The owner queues messages without waiting while a dedicated writer task drains
+//! them to the UI sink. Adjacent text, thinking, and same-call tool output deltas
+//! coalesce in place. When queued bytes exceed `limit_bytes`, droppable messages
+//! are discarded (preserving responses and overlay messages) until the writer
+//! catches up and requests a full state resync.
 
 const std = @import("std");
 
@@ -23,7 +22,6 @@ const Outbox = @This();
 gpa: Allocator,
 io: Io,
 sink: UiSink,
-/// Tells this outbox from the outboxes before it.
 seq: u32,
 limit_bytes: u32,
 report: Report,
@@ -31,31 +29,27 @@ report: Report,
 lock: Io.Mutex = .init,
 changed: Io.Condition = .init,
 entries: std.ArrayList(Entry) = .empty,
-/// The size of the entries that count toward the limit.
 bytes: u32 = 0,
 phase: Phase = .held,
 sync: Sync = .current,
 
-/// Whether a message counts toward the limit.
+/// Whether a message counts toward `limit_bytes`.
 pub const Budget = enum {
     limited,
-    /// The state that a UI gets when it attaches or resyncs. The session
-    /// bounds its size.
+    /// Attach/resync state snapshots, already bounded by the session.
     exempt,
 };
 
-/// What the writer reports to the owner.
+/// Lifecycle notifications sent from the writer task to the owner.
 pub const News = enum {
-    /// The outbox dropped messages and the UI reads again, so it needs
-    /// the whole state.
+    /// Messages were dropped and the UI has drained again; owner must resync.
     stale,
-    /// The UI refused a message. The writer drops the messages after it.
+    /// UI sink rejected a message; subsequent messages are dropped.
     gone,
-    /// The writer ended and freed the outbox. It is the last report.
+    /// Final report emitted after the writer exits and frees the outbox.
     ended,
 };
 
-/// Gets the reports of the writer, on the writer's task.
 pub const Report = struct {
     ctx: *anyopaque,
     run: *const fn (ctx: *anyopaque, seq: u32, news: News) void,
@@ -67,13 +61,10 @@ pub const Report = struct {
 
 const Entry = struct {
     message: Message,
-    /// The size that counts toward the limit.
     bytes: u32,
-    /// The text of a delta that later deltas joined, which takes the place
-    /// of the text of `message`.
+    /// Coalesced delta text replacing `message`'s text slice when non-empty.
     joined: std.ArrayList(u8) = .empty,
 
-    /// The message with the joined text, which the caller owns.
     fn settle(self: *Entry, gpa: Allocator) Message {
         if (self.joined.capacity == 0) return self.message;
         const text = textOf(&self.message).?;
@@ -86,22 +77,19 @@ const Entry = struct {
 };
 
 const Phase = enum {
-    /// The writer waits for `release`, so that a message can go first.
+    /// Writer waits for `release` so the attach response can be prepended first.
     held,
     open,
-    /// The writer sends what is left and ends.
     closed,
 };
 
 const Sync = enum {
     current,
-    /// Messages were dropped.
     lost,
-    /// The writer reported `stale`.
     asked,
 };
 
-/// A held outbox for `sink`. Start `write` on a task of its own.
+/// Creates a held outbox for `sink`. Caller must start `write` on a separate task.
 pub fn create(
     gpa: Allocator,
     io: Io,
@@ -115,15 +103,14 @@ pub fn create(
     return self;
 }
 
-/// Frees an outbox whose writer never started.
+/// Frees an outbox whose writer task was never started.
 pub fn destroy(self: *Outbox) void {
     for (self.entries.items) |*entry| entry.settle(self.gpa).deinit(self.gpa);
     self.entries.deinit(self.gpa);
     self.gpa.destroy(self);
 }
 
-/// Takes ownership of `message` and queues it for the UI. Never waits for
-/// the writer.
+/// Takes ownership of `message` and queues it for the UI without waiting on the writer.
 pub fn put(self: *Outbox, message: Message, budget: Budget) void {
     const size: u32 = if (budget == .limited) sizeOf(message) else 0;
     self.lock.lockUncancelable(self.io);
@@ -144,8 +131,7 @@ pub fn put(self: *Outbox, message: Message, budget: Budget) void {
     self.bytes +|= size;
 }
 
-/// Queues `message` before the others, outside the limit. Only while the
-/// outbox is held.
+/// Prepends `message` outside `limit_bytes`. Valid only while held.
 pub fn putFirst(self: *Outbox, message: Message) void {
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
@@ -153,8 +139,7 @@ pub fn putFirst(self: *Outbox, message: Message) void {
     self.entries.insert(self.gpa, 0, .{ .message = message, .bytes = 0 }) catch message.deinit(self.gpa);
 }
 
-/// The messages of a held outbox, in order, which the caller owns. The
-/// outbox is empty after it.
+/// Drains and returns all queued messages from a held outbox. Caller owns the slice and messages.
 pub fn takeHeld(self: *Outbox, gpa: Allocator) Allocator.Error![]Message {
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
@@ -166,7 +151,7 @@ pub fn takeHeld(self: *Outbox, gpa: Allocator) Allocator.Error![]Message {
     return messages;
 }
 
-/// Lets the writer send.
+/// Unblocks the writer task to start draining queued messages.
 pub fn release(self: *Outbox) void {
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
@@ -175,7 +160,7 @@ pub fn release(self: *Outbox) void {
     self.changed.signal(self.io);
 }
 
-/// The writer sends what waits and ends. Nothing can be put after it.
+/// Closes the outbox so the writer drains remaining messages and exits.
 pub fn close(self: *Outbox) void {
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
@@ -184,15 +169,15 @@ pub fn close(self: *Outbox) void {
     self.changed.signal(self.io);
 }
 
-/// The UI gets the whole state from the messages put after it.
+/// Marks the outbox synchronized before queueing a full state resync.
 pub fn synced(self: *Outbox) void {
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
     self.sync = .current;
 }
 
-/// Sends the messages to the UI until the outbox is closed and empty, then
-/// frees the outbox and reports `ended`.
+/// Drains queued messages to `sink` until closed and empty, then frees the outbox
+/// and reports `.ended`.
 pub fn write(self: *Outbox) void {
     const gpa = self.gpa;
     var batch: std.ArrayList(Entry) = .empty;
@@ -224,7 +209,6 @@ pub fn write(self: *Outbox) void {
 
 const Next = enum { batch, stale, end };
 
-/// Waits for messages to send, which it moves to `batch`.
 fn next(self: *Outbox, batch: *std.ArrayList(Entry)) Next {
     assert(batch.items.len == 0);
     self.lock.lockUncancelable(self.io);
@@ -244,7 +228,6 @@ fn next(self: *Outbox, batch: *std.ArrayList(Entry)) Next {
     }
 }
 
-/// Drops the messages that can be dropped.
 fn dropAll(self: *Outbox) void {
     var kept: u32 = 0;
     self.bytes = 0;
@@ -261,7 +244,6 @@ fn dropAll(self: *Outbox) void {
     self.sync = .lost;
 }
 
-/// Joins a delta to the delta before it. False when it does not join.
 fn join(self: *Outbox, message: Message, size: u32) bool {
     if (self.entries.items.len == 0) return false;
     const last = &self.entries.items[self.entries.items.len - 1];
@@ -294,7 +276,6 @@ fn joins(before: Message, after: Message) bool {
     };
 }
 
-/// The text of a message that can join.
 fn textOf(message: *Message) ?*[]const u8 {
     return switch (message.*) {
         .text_delta => |*text| text,
@@ -304,8 +285,7 @@ fn textOf(message: *Message) ?*[]const u8 {
     };
 }
 
-/// Whether the UI can do without the message once it gets the state again.
-/// A UI waits for each response, and the core cannot show an overlay again.
+/// Responses and overlay messages cannot be reconstructed during resync.
 fn canDrop(message: Message) bool {
     return switch (message) {
         .response, .overlay_open, .overlay_update, .overlay_close => false,
@@ -313,12 +293,10 @@ fn canDrop(message: Message) bool {
     };
 }
 
-/// The size of the message on the wire.
 fn sizeOf(message: Message) u32 {
     var buffer: [64]u8 = undefined;
     var counter: Io.Writer.Discarding = .init(&buffer);
     wire.writeMessage(&counter.writer, message) catch |err| switch (err) {
-        // It writes nowhere, so it cannot fail.
         error.WriteFailed => unreachable,
     };
     return std.math.lossyCast(u32, counter.fullCount());
@@ -328,7 +306,6 @@ const testing = std.testing;
 const helpers = @import("../testing.zig");
 const EventLog = helpers.EventLog(Message);
 
-/// Keeps the reports of a writer.
 const Reports = struct {
     lock: Io.Mutex = .init,
     news: std.ArrayList(News) = .empty,
@@ -421,7 +398,6 @@ test "an outbox over its limit keeps responses and overlay messages, and reports
     try testing.expectEqualSlices(News, &.{ .stale, .ended }, reports.news.items);
 }
 
-/// Refuses every message.
 fn refuse(_: *anyopaque, _: Message) bool {
     return false;
 }

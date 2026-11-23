@@ -90,51 +90,35 @@ pub const Host = struct {
     builder: ?*registry.Registry.Builder,
     /// Arena backing registered tools, hooks and callbacks for the host lifetime.
     kept: std.heap.ArenaAllocator,
-    /// The `parse` functions of catalogs that the last `readSettings` read.
     parse_refs: std.ArrayList(c_int) = .empty,
-    /// Memory for Lua code that runs outside a job, such as a finalizer
-    /// while the VM ends.
+    /// Fallback arena for Lua callbacks running outside a job (e.g. finalizers during VM teardown).
     scratch: std.heap.ArenaAllocator,
-    /// Runs the Lua code of every job.
     lua_actor: LuaActor,
     stage: Stage = .serving,
-    /// The Lua code that runs without its caller waiting, which has not ended.
+    /// Active fire-and-forget jobs posted to `lua_actor`.
     posted: std.DoublyLinkedList = .{},
     posted_lock: Io.Mutex = .init,
-    /// What Lua code and failed loads told the user before `sink` was set.
+    /// Notices buffered before `sink` is attached.
     notices: std.ArrayList(Notice) = .empty,
-    /// Where `jig.notify` sends a line once the core runs.
     sink: ?tools.Notify = null,
-    /// What `jig.model` and `jig.thinking` read and write once the core runs.
     selector: ?Selector = null,
-    /// What `jig.usage` reads once the core runs. Callable from any task.
     reporter: ?Reporter = null,
-    /// The key bindings that `jig.bind` changes. Must outlive the host.
+    /// Key bindings modified by `jig.bind`. Must outlive the host.
     bindings: ?*actions.Bindings = null,
-    /// What `jig.actions` lists and runs once the core runs. Callable from any task.
     actor: ?Actor = null,
-    /// Where `jig.ui.open` opens overlays once the core runs. Callable from any task.
     overlayer: ?Overlayer = null,
-    /// The open overlays of Lua code, by id: their tree, their `on` and their handle.
+    /// Lua registry table of open overlays keyed by overlay ID.
     open_overlays: c_int = c.LUA_NOREF,
-    /// The answers that waiting hooks get, by the id of the overlay.
+    /// Pending hook waits keyed by overlay ID.
     waits: std.AutoHashMapUnmanaged(u32, Wait) = .empty,
     waits_lock: Io.Mutex = .init,
-    /// `jig.model` and `jig.thinking` until the core runs.
-    /// The working directory, for the context of callbacks.
     cwd: []const u8 = "",
-    /// The environment of the core. Null until the core sets it.
     environ: ?*const std.process.Environ.Map = null,
-    /// The most bytes that the library reads from a file or a command.
     read_limit: usize = library.max_read,
-    /// The id of the session, for the context of callbacks. Empty until the
-    /// session starts, as while init.lua runs.
     session: []const u8 = "",
     start_model: []const u8 = "",
     start_thinking: models.Level = models.default_level,
-    /// Stops the Lua code of a hook.
     abort: ?*const Abort = null,
-    /// What `jig.tools` describes once the core runs. Before that, the builder.
     tool_registry: ?*const registry.Registry = null,
     /// Hash of the last failure for each widget. Zero after a successful render.
     failures: std.EnumArray(WidgetRun.Kind, u64) = .initFill(0),
@@ -150,24 +134,16 @@ pub const Host = struct {
         ctx: tools.RenderContext,
     };
 
-    /// Whether the actor runs. After it ended, only the finalizers of the
-    /// VM run.
     const Stage = enum { serving, ending };
 
-    /// Lua code that the host runs on its actor, with what the code may use
-    /// while it runs.
+    /// Per-request Lua execution context owned by the caller for the duration of a job.
     pub const Job = struct {
         request: LuaActor.Request,
         host: *Host,
-        /// Memory for the Lua code of the job, freed when the job ends.
         scratch: std.heap.ArenaAllocator,
-        /// The Lua tool call that runs.
         running: ?*Running = null,
-        /// The call that a `rendercall` shows.
         rendering: ?Rendering = null,
-        /// The overlay whose `on` runs.
         delivering: ?u32 = null,
-        /// What the body of `runBody` gets.
         arg: *anyopaque = undefined,
 
         pub fn init(self: *Job, host: *Host, kind: LuaActor.Kind, abort: ?*const Abort) void {
@@ -191,7 +167,6 @@ pub const Host = struct {
             self.* = undefined;
         }
 
-        /// The first line of the error, once the job failed.
         pub fn message(self: *const Job) []const u8 {
             return self.request.message() orelse "";
         }
@@ -199,21 +174,19 @@ pub const Host = struct {
         fn finishNothing(_: *anyopaque, _: State, _: u16) void {}
     };
 
-    /// The job whose Lua code runs now. Null only while the VM ends.
     fn job(self: *const Host) ?*Job {
         if (self.stage == .ending) return null;
         const request = self.lua_actor.running orelse return null;
         return @fieldParentPtr("request", request);
     }
 
-    /// Memory for the Lua code that runs now, which lives until its job ends.
+    /// Returns the active job's scratch arena, or `self.scratch` during VM teardown.
     pub fn jobArena(self: *Host) Allocator {
         const work = self.job() orelse return self.scratch.allocator();
         return work.scratch.allocator();
     }
 
-    /// Runs `body` on the actor in `work` and waits until it ended. The Lua
-    /// code that `body` calls cannot wait.
+    /// Runs non-yielding `body` synchronously on `lua_actor`.
     pub fn runBody(
         self: *Host,
         work: *Job,
@@ -234,9 +207,7 @@ pub const Host = struct {
         if (work.request.failure != null) return error.Lua;
     }
 
-    /// Runs `ctx` on the actor in `work` and waits until it ended. `T` has
-    /// the `start` and the `finish` of a `LuaActor.Request`, so its Lua code
-    /// can wait.
+    /// Runs a yieldable `T.start`/`T.finish` request synchronously on `lua_actor`.
     fn runWith(self: *Host, work: *Job, comptime T: type, ctx: *anyopaque) error{Lua}!void {
         work.request.ctx = ctx;
         work.request.start = T.start;
@@ -245,7 +216,6 @@ pub const Host = struct {
         if (work.request.failure != null) return error.Lua;
     }
 
-    /// Runs `body` on the actor, where it fails only when memory runs out.
     fn runSetUp(
         self: *Host,
         comptime T: type,
@@ -258,13 +228,11 @@ pub const Host = struct {
         self.runBody(&work, T, body, arg) catch return error.OutOfMemory;
     }
 
-    /// The context of a renderer that the call that runs or shows now uses.
     fn renderContext(self: *const Host) tools.RenderContext {
         if (self.job()) |work| if (work.rendering) |rendering| return rendering.ctx;
         return .{ .cwd = self.cwd };
     }
 
-    /// The tool registered as `name`.
     fn registered(self: *const Host, name: []const u8) ?*const tools.Tool {
         if (self.tool_registry) |made| return made.find(name);
         const builder = self.builder orelse return null;
@@ -272,7 +240,6 @@ pub const Host = struct {
         return made.find(name);
     }
 
-    /// The tool `name` that the call that runs or shows now may use.
     fn usable(self: *const Host, name: []const u8) ?*const tools.Tool {
         const work = self.job() orelse return null;
         if (work.running) |running| return (running.ctx.tools orelse return null).find(name);
@@ -281,35 +248,29 @@ pub const Host = struct {
         return self.registered(name);
     }
 
-    /// The selection of the core: the model and the level of the next
-    /// request. Both functions can be called from any task.
+    /// Reads or updates the active model and thinking level. Safe from any task.
     pub const Selector = struct {
         ctx: *anyopaque,
         get: *const fn (ctx: *anyopaque) Current,
-        /// Selects `model`, `level` or both, as a UI does.
         set: *const fn (ctx: *anyopaque, model: ?[]const u8, level: ?models.Level) Error!void,
 
         pub const Current = struct {
-            /// `provider/name`, empty when no model can be used. Lives as
-            /// long as the core.
+            /// `provider/name`, empty when no model is usable. Lives as long as the core.
             model: []const u8,
             level: models.Level,
-            /// Whether the model reasons, so that `level` applies.
             reasons: bool = true,
         };
 
         pub const Error = error{ UnknownModel, AmbiguousModel, ProviderUnavailable, NoModel };
     };
 
-    /// The actions of the core that can run now.
+    /// Lists and triggers currently available core actions. Safe from any task.
     pub const Actor = struct {
         ctx: *anyopaque,
         list: *const fn (ctx: *anyopaque, arena: Allocator) Allocator.Error![]const widgets.Hint,
-        /// Returns false when the action cannot run now.
         trigger: *const fn (ctx: *anyopaque, name: []const u8) bool,
     };
 
-    /// Opens, changes and closes overlays.
     pub const Overlayer = struct {
         ctx: *anyopaque,
         open: *const fn (ctx: *anyopaque, overlay: overlays.Overlay, handler: overlays.Handler) Allocator.Error!u32,
@@ -318,21 +279,19 @@ pub const Host = struct {
     };
 
     const Wait = struct {
-        /// Names the hook in a notice.
         hook: []const u8,
-        /// Set once the answer came. The hook that waits owns it.
+        /// Owned by the waiting hook; signaled once the dialog finishes.
         answered: *Io.Event,
         done: bool = false,
         /// Hook result value (owned by `gpa`).
         reason: ?[]const u8 = null,
-        /// Why the call is blocked when the dialog gave no reason.
+        /// Fallback block reason if the dialog closed without returning one.
         refused: ?[]const u8 = null,
     };
 
     /// Cumulative session usage exposed to `jig.usage`.
     pub const Reporter = struct {
         ctx: *anyopaque,
-        /// Sets the usage, the cost and the context of `status`.
         fill: *const fn (ctx: *anyopaque, arena: Allocator, status: *widgets.Status) Allocator.Error!void,
     };
 
@@ -1321,7 +1280,7 @@ pub const Host = struct {
         return true;
     }
 
-    /// Runs the functions that `jig.bind` bound to keys.
+    /// Dispatches key-bound Lua functions asynchronously.
     pub fn caller(self: *Host) actions.Caller {
         return .{ .ctx = self, .call = callBound, .stop = stopKeys };
     }
@@ -1366,7 +1325,6 @@ pub const Host = struct {
         self.post(posted, DeliverRun, &posted.run.delivery);
     }
 
-    /// Lua code that runs on the actor without its caller waiting.
     const Posted = struct {
         work: Job,
         node: std.DoublyLinkedList.Node = .{},
@@ -1386,7 +1344,6 @@ pub const Host = struct {
             gpa.destroy(self);
         }
 
-        /// Runs on the actor once the Lua code ended, while no Lua code runs.
         fn end(request: *LuaActor.Request) void {
             const work: *Job = @fieldParentPtr("request", request);
             const self: *Posted = @fieldParentPtr("work", work);
@@ -1406,8 +1363,6 @@ pub const Host = struct {
         }
     };
 
-    /// Runs `ctx` on the actor in `posted` without waiting. `T` has the
-    /// `start` and the `finish` of a `LuaActor.Request`.
     fn post(self: *Host, posted: *Posted, comptime T: type, ctx: *anyopaque) void {
         const request = &posted.work.request;
         request.ctx = ctx;
@@ -1422,7 +1377,6 @@ pub const Host = struct {
         self.lua_actor.post(request);
     }
 
-    /// Stops the posted Lua code of the kind `only`, or all of it.
     fn stopPosted(self: *Host, only: ?std.meta.Tag(@FieldType(Posted, "run"))) void {
         self.posted_lock.lockUncancelable(self.io);
         defer self.posted_lock.unlock(self.io);
@@ -1433,38 +1387,33 @@ pub const Host = struct {
         }
     }
 
-    /// Reports the `on` function of an overlay that failed on `event`, on
-    /// the actor while no Lua code runs.
     fn failedDelivery(self: *Host, event: overlays.Event, message: []const u8) void {
         const hook = self.awaitedBy(event.id);
-        // The message of a dialog that a hook waits for can hold the arguments of the call.
+        // Omit error text for hook dialogs because it may contain tool arguments.
         if (hook) |name| {
             var buffer: [256]u8 = undefined;
             const text = std.mem.print(&buffer, "the dialog of the hook {s} failed", .{name}) catch
                 "the dialog of a hook failed";
             self.tell(.err, text);
         } else self.tell(.err, message);
-        // A hook must not wait for an answer that cannot come.
+        // Unblock any hook waiting on this overlay.
         if (event.kind == .cancel or hook != null) {
             if (event.kind != .cancel) if (self.overlayer) |overlayer| overlayer.close(overlayer.ctx, event.id);
             var forget: OverlayForget = .{ .host = self, .id = event.id };
             self.vm.protect(OverlayForget, OverlayForget.body, &forget) catch |err| switch (err) {
-                // Only a finalizer can fail, and the overlay is forgotten all the same.
+                // Table deletion does not allocate; only a finalizer can fail.
                 error.Lua => _ = self.vm.takeError(),
             };
         }
     }
 
-    /// Forgets the open overlay `id`, and a hook that waits for it gets no
-    /// answer. Waits for the actor.
     fn forgetOverlay(self: *Host, id: u32) void {
         var forget: OverlayForget = .{ .host = self, .id = id };
         var work: Job = undefined;
         work.init(self, .task, null);
         defer work.deinit();
         self.runBody(&work, OverlayForget, OverlayForget.body, &forget) catch |err| switch (err) {
-            // Clearing an entry of a table needs no memory, so only a
-            // finalizer can fail, and the overlay is forgotten all the same.
+            // Table deletion does not allocate; only a finalizer can fail.
             error.Lua => {},
         };
     }
@@ -1478,7 +1427,6 @@ pub const Host = struct {
         }
     };
 
-    /// The name of the hook that waits for the overlay `id`.
     fn awaitedBy(self: *Host, id: u32) ?[]const u8 {
         self.waits_lock.lockUncancelable(self.io);
         defer self.waits_lock.unlock(self.io);
@@ -1486,8 +1434,8 @@ pub const Host = struct {
         return wait.hook;
     }
 
-    /// Forgets the open overlay `id` and gives a hook that waits for it its
-    /// answer, once. Without `answered`, the hook blocks its call. In the VM.
+    /// Removes overlay `id` from `open_overlays` and wakes any waiting hook once.
+    /// Must run on the VM actor.
     fn finishOverlay(self: *Host, state: State, id: u32, reason: ?[]const u8, answered: bool) void {
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.open_overlays);
         c.lua_pushnil(state);
@@ -1509,9 +1457,8 @@ pub const Host = struct {
 
     const no_answer = "the dialog ended without an answer";
 
-    /// Waits outside the VM until the overlay `id` gives a hook its answer,
-    /// which `answered` tells, and returns the answer in `arena`. An abort
-    /// ends the wait and closes the overlay.
+    /// Waits outside the VM for overlay `id` to resolve and returns its block
+    /// reason in `arena` (or null if allowed). Closes the overlay on abort.
     fn awaitOverlay(self: *Host, arena: Allocator, id: u32, answered: *Io.Event) ?[]const u8 {
         if (self.abort) |abort| {
             if (!self.answeredFirst(answered, abort)) {
@@ -1535,14 +1482,13 @@ pub const Host = struct {
         return arena.dupe(u8, text) catch "out of memory";
     }
 
-    /// Waits until `answered` or `abort` is set. True when the answer came
-    /// first.
+    /// Waits until `answered` or `abort` is set; returns true if `answered` won.
     fn answeredFirst(self: *Host, answered: *Io.Event, abort: *const Abort) bool {
         const Woke = union(enum) { answered: Io.Cancelable!void, aborted: bool };
-        // A gap in std.Io: no call waits on two events at once. Io.Select
-        // starts a task for each wait, and Io.Batch takes only file and
-        // network operations. A futex wait as an Io.Operation would let one
-        // Batch wait on both, with no tasks.
+        // Workaround for a gap in std.Io: no call waits on two events without
+        // spawning tasks. Io.Select spawns a task per arm; Io.Batch only accepts
+        // file and network operations. A futex wait Io.Operation would let one
+        // Batch wait on both directly.
         var buffer: [2]Woke = undefined;
         var select: Io.Select(Woke) = .init(self.io, &buffer);
         defer select.cancelDiscard();
@@ -1552,7 +1498,7 @@ pub const Host = struct {
             break :start true;
         };
         if (!started) {
-            // Without tasks, wait for the answer in steps, between which the abort shows.
+            // Fallback polling when no worker task is available.
             while (!abort.isSet()) {
                 answered.waitTimeout(self.io, .{ .duration = .{
                     .raw = .fromMilliseconds(10),
@@ -1570,7 +1516,6 @@ pub const Host = struct {
         };
     }
 
-    /// A source of widgets that this host makes.
     pub fn widgetSource(self: *Host) widgets.Source {
         return .{ .ctx = self, .footerFn = footerOf, .editorFn = editorOf };
     }
@@ -1791,7 +1736,6 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
     return 0;
 }
 
-/// A call of the `execute` of a Lua tool. Its Lua code can wait.
 const ToolRun = struct {
     host: *Host,
     tool: *const tools.Tool,
@@ -1802,7 +1746,6 @@ const ToolRun = struct {
     text: []const u8 = "",
     is_error: bool = false,
     details_json: []const u8 = "",
-    /// A failure that is not a Lua error.
     problem: ?[]const u8 = null,
     result: tools.Result = undefined,
 
@@ -1825,7 +1768,6 @@ const ToolRun = struct {
     fn finish(ctx: *anyopaque, state: State, results: u16) void {
         const self: *ToolRun = @ptrCast(@alignCast(ctx));
         if (self.problem != null) return;
-        // Values after the first three mean nothing.
         c.lua_settop(state, c.lua_gettop(state) - results + 3);
         if (c.lua_type(state, -1) != c.LUA_TNIL) {
             self.details_json = encode(state, self.arena, -1, "execute");
@@ -1840,13 +1782,12 @@ const ToolRun = struct {
         self.result = self.made();
     }
 
-    /// The result of the call, shown by the renderer of its result.
     fn made(self: *ToolRun) tools.Result {
         const host = self.host;
         const arena = self.arena;
         var result = tools.plainResult(arena, self.text, self.is_error);
         result.details_json = self.details_json;
-        // Lua cannot hold images, so a tool that passes on what it ran gives its images.
+        // Forward images from the last `ctx.tools` call when Lua returns its text unchanged.
         if (self.running.last) |inner| if (inner.is_error == self.is_error and std.mem.eql(u8, inner.text, self.text)) {
             result.images = inner.images;
         };
@@ -2146,15 +2087,11 @@ fn executeTool(state_or_null: ?State) callconv(.c) c_int {
     return host.lua_actor.wait(state, &nested.wait, executedTool, @intCast(@intFromPtr(nested)));
 }
 
-/// A call of `ctx.tools`, which runs on a task of its own while the Lua
-/// tool waits.
 const NestedCall = struct {
     target: *const tools.Tool,
-    /// How the tool runs: the tool that a Lua tool replaced runs itself,
-    /// without the hooks of its call.
+    /// Replaced tools execute directly to avoid re-running hooks.
     replaced: enum { itself, through_hooks },
     ctx: tools.Context,
-    /// The call of the Lua tool that waits.
     running: *Host.Running,
     args: []const u8,
     result: tools.Result = undefined,
@@ -2170,8 +2107,6 @@ const NestedCall = struct {
     }
 };
 
-/// Gives the Lua tool what its call of `ctx.tools` returned:
-/// `text, nil, details` or `nil, text, details`.
 fn executedTool(state_or_null: ?State, _: c_int, context: c.lua_KContext) callconv(.c) c_int {
     const state = state_or_null.?;
     const nested: *NestedCall = @ptrFromInt(@as(usize, @intCast(context)));
@@ -3185,7 +3120,6 @@ fn pushEvent(state: State, event: overlays.Event, handle: c_int, entry: ?c_int) 
 const DeliverRun = struct {
     host: *Host,
     event: overlays.Event,
-    /// Where the entry of the open overlay is on the stack, once it was found.
     entry: ?c_int = null,
 
     fn start(ctx: *anyopaque, state: State) ?u16 {
@@ -3560,20 +3494,16 @@ fn pushCall(state: State, arena: Allocator, call: registry.Call) void {
 const HookRun = struct {
     hook: *const LuaHook,
     arena: Allocator,
-    /// Why the hook failed.
     diagnostics: *registry.Diagnostics,
-    /// The run that the hook is for. Empty outside a run.
     about: tools.Context.Metadata = .{},
     prompt: ?*registry.Prompt = null,
     call: ?registry.Call = null,
     result: ?*tools.Result = null,
     ui: ?*registry.Ui = null,
     reason: ?[]const u8 = null,
-    /// The overlay whose answer the hook waits for.
     wait: ?u32 = null,
-    /// Set once that overlay gave its answer.
     answered: Io.Event = .unset,
-    /// The JSON of the parameters of each tool, as `before_request` got it.
+    /// Original encoded JSON parameters per tool, used to skip re-encoding unchanged schemas.
     given: []const []const u8 = &.{},
 
     fn dupe(self: *HookRun, state: State, text: []const u8) []const u8 {
@@ -3718,19 +3648,17 @@ const HookRun = struct {
         }
     }
 
-    /// Lets the hook wait for the answer of the overlay `id`, once it leaves the VM.
     fn awaitAnswer(self: *HookRun, state: State, id: u32) void {
         const host = self.hook.host;
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, host.open_overlays);
         const open = c.lua_rawgeti(state, -1, id) == c.LUA_TTABLE;
         c.lua_settop(state, -3);
-        // An overlay that already ended gave no answer.
         if (!open) {
             self.reason = Host.no_answer;
             return;
         }
         const kept = kept: {
-            // The hook fails once it returns, so nothing would wait.
+            // Skip registering a wait if the hook is already stopping.
             if (host.vm.stopped != null) break :kept error.Interrupted;
             host.waits_lock.lockUncancelable(host.io);
             defer host.waits_lock.unlock(host.io);
@@ -3766,7 +3694,7 @@ const HookRun = struct {
         const text = lua.string(state, -1).?;
         const is_error = c.lua_getfield(state, 1, "is_error") == c.LUA_TBOOLEAN and c.lua_toboolean(state, -1) != 0;
         if (!std.mem.eql(u8, text, result.text)) {
-            // The UI shows what the model gets.
+            // Reset summary, details, and images so the UI matches the modified text.
             result.* = tools.plainResult(self.arena, self.dupe(state, text), is_error);
         } else {
             result.is_error = is_error;
@@ -3781,9 +3709,6 @@ const HookRun = struct {
 
     fn endFinish(_: *HookRun, _: State, _: u16) void {}
 
-    /// Runs the hook on the actor. `pushes` pushes the hook and its
-    /// arguments above the event table at index 1, and `reads` reads what the
-    /// hook did.
     fn run(
         self: *HookRun,
         comptime pushes: fn (self: *HookRun, state: State) u16,
@@ -3805,7 +3730,7 @@ const HookRun = struct {
             self.diagnostics.set(work.message());
             return err;
         };
-        // A hook that controls a call and caught the stop did not finish its work.
+        // Treat caught interrupts/timeouts as failures for call-controlling hooks.
         if (self.call != null) if (work.request.stopped) |stop| {
             self.diagnostics.set(switch (stop) {
                 .interrupted => "interrupted",
@@ -3816,8 +3741,6 @@ const HookRun = struct {
     }
 };
 
-/// Leaves only the first of the `results` values on top of the stack, or nil
-/// when there are none.
 fn keepFirst(state: State, results: u16) void {
     if (results == 0) {
         c.lua_pushnil(state);
@@ -3826,7 +3749,6 @@ fn keepFirst(state: State, results: u16) void {
     c.lua_settop(state, c.lua_gettop(state) - results + 1);
 }
 
-/// Adds the sections of `jig.prompt` to each request.
 fn addPrompt(
     ctx: ?*anyopaque,
     arena: Allocator,
@@ -3860,8 +3782,6 @@ const PromptRead = struct {
     }
 };
 
-/// Pushes `sections` as a table of sections by name. A section is a table
-/// whose list holds its lines.
 fn pushSections(state: State, sections: []const system_prompt.Section) void {
     c.luaL_checkstack(state, 4, "the prompt is nested too deep");
     c.lua_createtable(state, 0, @intCast(@min(sections.len, std.math.maxInt(c_int))));
@@ -3876,11 +3796,8 @@ fn pushSections(state: State, sections: []const system_prompt.Section) void {
     }
 }
 
-/// The most sections inside each other.
 const max_depth = 16;
 
-/// The sections by name of the table at `index`, whose list holds `lines`
-/// lines. `who` names the table in an error.
 fn readSections(state: State, arena: Allocator, index: c_int, who: []const u8, depth: usize, lines: usize) []const system_prompt.Section {
     if (depth == max_depth) lua.raise(state, "{s} is nested too deep", .{who});
     var out: std.ArrayList(system_prompt.Section) = .empty;
@@ -3900,7 +3817,6 @@ fn readSections(state: State, arena: Allocator, index: c_int, who: []const u8, d
     return out.items;
 }
 
-/// The section `name` that the string or the table at `index` gives.
 fn readSection(state: State, arena: Allocator, index: c_int, name: []const u8, who: []const u8, depth: usize) system_prompt.Section {
     switch (c.lua_type(state, index)) {
         c.LUA_TSTRING => {
@@ -3921,7 +3837,6 @@ fn readSection(state: State, arena: Allocator, index: c_int, name: []const u8, w
     return .{ .name = name, .lines = lines, .sections = readSections(state, arena, index, who, depth, lines.len) };
 }
 
-/// `text` in `arena`, with each byte that is not UTF-8 as U+FFFD.
 fn utf8Text(state: State, arena: Allocator, text: []const u8) []const u8 {
     if (std.unicode.utf8ValidateSlice(text)) return arena.dupe(u8, text) catch outOfMemory(state);
     return arena.print("{f}", .{std.unicode.fmtUtf8(text)}) catch outOfMemory(state);

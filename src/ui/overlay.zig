@@ -11,23 +11,16 @@ const Allocator = std.mem.Allocator;
 const Block = content.Block;
 
 pub const Kind = enum {
-    /// A segment to read, which wraps.
     text,
-    /// Items to move through and pick one of.
     list,
-    /// One line to type in.
     field,
-    /// Its children from top to bottom.
     column,
-    /// Its children side by side, with equal room.
     row,
-    /// A border with a title around its child.
     box,
 };
 
 pub const Item = struct {
     label: []const u8,
-    /// Shown after the label, muted.
     detail: []const u8 = "",
 };
 
@@ -35,21 +28,14 @@ pub const Item = struct {
 /// children).
 pub const Node = struct {
     kind: Kind,
-    /// How many children follow: the direct ones, each with its own.
+    /// Direct child count.
     children: u32 = 0,
-    /// Of a text.
     text: Block = .{},
-    /// Of a box.
     title: []const u8 = "",
-    /// Of a list.
     items: []const Item = &.{},
-    /// Typing filters the items of a list.
     filter: bool = false,
-    /// The item of a list that starts selected.
     selected: u32 = 0,
-    /// Initial text value for a field.
     value: []const u8 = "",
-    /// Placeholder shown when a field is empty.
     placeholder: []const u8 = "",
 
     fn deinit(self: Node, gpa: Allocator) void {
@@ -98,22 +84,20 @@ pub const Node = struct {
 
 pub const Place = enum { center, top, bottom };
 
-/// A size in cells, or a part of the screen. Zero cells and zero percent
-/// is as large as the content, up to the screen.
+/// Dimension in cells or screen percentage. Both zero sizes to content.
 pub const Size = struct {
     cells: u16 = 0,
     percent: u8 = 0,
 };
 
 pub const Overlay = struct {
-    /// Never used again for another overlay of the core.
+    /// Monotonic overlay ID, never reused.
     id: u32,
     place: Place = .center,
     width: Size = .{ .percent = 60 },
     height: Size = .{},
     nodes: []const Node,
 
-    /// A copy that `gpa` owns.
     pub fn dupe(self: Overlay, gpa: Allocator) Allocator.Error!Overlay {
         const nodes = try gpa.alloc(Node, self.nodes.len);
         var made: usize = 0;
@@ -139,8 +123,8 @@ pub const Overlay = struct {
 /// Receives overlay submit/cancel events. A cancel closes the overlay.
 pub const Handler = struct {
     ctx: *anyopaque,
-    /// Handles `event`, which it copies to keep, without waiting for long.
-    /// Calls `ended` once, on any task, when it handled the event.
+    /// Handles `event` asynchronously without blocking the caller. Copies
+    /// `event` if retained and invokes `ended` once from any task when done.
     deliver: *const fn (ctx: *anyopaque, event: Event, ended: Ended) void,
 };
 
@@ -148,11 +132,11 @@ pub const Handler = struct {
 pub const Event = struct {
     id: u32,
     kind: enum { submit, cancel },
-    /// The index in preorder of the widget that submitted.
+    /// Preorder index of the submitting widget.
     widget: u32 = 0,
-    /// The item that a list submitted, as an index into its items.
+    /// Selected item index for list submissions.
     index: ?u32 = null,
-    /// The text that a field submitted.
+    /// Submitted text for field submissions.
     text: []const u8 = "",
 
     pub fn dupe(self: Event, gpa: Allocator) Allocator.Error!Event {
@@ -173,8 +157,7 @@ pub fn valid(nodes: []const Node) bool {
     return end == nodes.len;
 }
 
-/// The index after the subtree that starts at `start`, or null when the
-/// nodes end before it does.
+/// Returns the index immediately after the subtree at `start`, or null if malformed.
 pub fn subtree(nodes: []const Node, start: usize) ?usize {
     if (start >= nodes.len) return null;
     const node = nodes[start];
@@ -188,8 +171,7 @@ pub fn subtree(nodes: []const Node, start: usize) ?usize {
     return next;
 }
 
-/// The widgets of a dialog that picks one of `items`: a box titled `title`
-/// around a list that typing filters. In `arena`.
+/// Builds preorder nodes for a filterable selection dialog in `arena`.
 pub fn selectNodes(
     arena: Allocator,
     title: []const u8,
@@ -202,8 +184,7 @@ pub fn selectNodes(
     });
 }
 
-/// The widgets of a dialog that asks yes or no: a box around `question` and
-/// a list of "Yes" and "No", with "No" selected. In `arena`.
+/// Builds preorder nodes for a Yes/No confirmation dialog (defaulting to No) in `arena`.
 pub fn confirmNodes(arena: Allocator, question: content.Content) Allocator.Error![]const Node {
     return arena.dupe(Node, &.{
         .{ .kind = .box, .children = 1 },
@@ -213,8 +194,7 @@ pub fn confirmNodes(arena: Allocator, question: content.Content) Allocator.Error
     });
 }
 
-/// The widgets of a dialog that asks for a line of text: a box titled
-/// `prompt` around a field that holds `value`. In `arena`.
+/// Builds preorder nodes for a single-line text input dialog in `arena`.
 pub fn askNodes(arena: Allocator, prompt: []const u8, value: []const u8) Allocator.Error![]const Node {
     return arena.dupe(Node, &.{
         .{ .kind = .box, .children = 1, .title = prompt },

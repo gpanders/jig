@@ -13,41 +13,35 @@ pub const State = *c.lua_State;
 pub const Function = fn (state: ?State) callconv(.c) c_int;
 
 pub const Error = error{
-    /// The message is the string on the top of the stack.
+    /// Error string is left on top of the stack.
     Lua,
 };
 
-/// The alignment that C code may ask of an allocation.
 const alignment: std.mem.Alignment = .@"16";
 
-/// How many VM instructions run between two checks for an interrupt.
+/// VM instruction interval between abort and deadline checks.
 const instructions_per_check = 10_000;
 
-/// The registry key of the metatable that marks a table as a JSON array.
 const array_key = "jig.json.array";
 
 pub const Vm = struct {
     gpa: Allocator,
     io: Io,
-    /// The thread that runs Lua code now.
     state: State,
     main: State,
-    /// The most bytes the VM may hold.
     limit: usize,
     used: usize = 0,
-    /// Lua code stops with an error soon after this or `cancel` is set.
     abort: ?*const Abort = null,
     cancel: ?*const Abort = null,
-    /// Lua code stops with an error soon after this time of the awake clock.
     deadline: ?Io.Timestamp = null,
-    /// Why Lua code got an error that stopped it. It can catch that error,
-    /// so this stays set until the caller resets it.
+    /// Stop reason if execution was interrupted or timed out. Stays set even
+    /// if Lua catches the error until the caller resets it.
     stopped: ?Stop = null,
 
     pub const Stop = enum { interrupted, timed_out };
 
-    /// A VM with the standard libraries, without the loading of C modules.
-    /// Code that needs more than `limit` bytes gets a Lua error.
+    /// Creates a Lua VM with the standard libraries (excluding `io` and C
+    /// module loading), capped at `limit` bytes.
     pub fn create(gpa: Allocator, io: Io, limit: usize) error{OutOfMemory}!*Vm {
         const self = try gpa.create(Vm);
         errdefer gpa.destroy(self);
@@ -65,8 +59,7 @@ pub const Vm = struct {
         self.gpa.destroy(self);
     }
 
-    /// A thread of the VM: a stack of its own, which lives until `release`.
-    /// Its code stops on `abort` too.
+    /// Coroutine thread pinned in the Lua registry until `release`.
     pub const Thread = struct { state: State, ref: c_int };
 
     pub fn newThread(self: *Vm) Error!Thread {
@@ -80,27 +73,25 @@ pub const Vm = struct {
         thread.ref = c.luaL_ref(self.state, c.LUA_REGISTRYINDEX);
     }
 
-    /// Ends `thread`, which must not run, and closes its pending
-    /// to-be-closed variables.
+    /// Closes `thread` (must not be running) and its to-be-closed variables,
+    /// then unrefs it.
     pub fn release(self: *Vm, thread: Thread) void {
         std.debug.assert(thread.state != self.state);
         _ = c.lua_closethread(thread.state, self.main);
         c.luaL_unref(self.main, c.LUA_REGISTRYINDEX, thread.ref);
     }
 
-    /// How a thread that `resumeThread` ran left off.
     pub const Resumed = union(enum) {
-        /// The thread returned this many values, on top of its stack.
+        /// Number of return values left on top of the thread stack.
         finished: c_int,
-        /// The thread waits. Values pushed onto its stack before the next
-        /// `resumeThread` are the results of the C function that yielded.
+        /// Thread yielded. Values pushed before the next `resumeThread` are
+        /// delivered as yield results.
         yielded,
     };
 
-    /// Starts or continues `thread` with the `args` values on top of its
-    /// stack. To start it, the function is below them. On a Lua error, the
-    /// message with its traceback is on top of the stack of `main`, and the
-    /// thread cannot run again.
+    /// Starts or resumes `thread` with `args` values on top of its stack.
+    /// On error, pushes the error message and traceback onto `main`; the
+    /// thread cannot be resumed again.
     pub fn resumeThread(self: *Vm, thread: Thread, args: c_int) Error!Resumed {
         const span = trace.begin("lua.resume");
         defer span.end();
@@ -111,7 +102,7 @@ pub const Vm = struct {
         const status = c.lua_resume(thread.state, self.main, args, &results);
         if (status == c.LUA_OK) return .{ .finished = results };
         if (status == c.LUA_YIELD) {
-            // Values that a yield passes on mean nothing here.
+            // Discard yielded values; callers pass results via continuation context.
             c.lua_settop(thread.state, -results - 1);
             return .yielded;
         }
@@ -119,7 +110,7 @@ pub const Vm = struct {
         c.lua_pushcclosure(self.main, threadTraceback, 0);
         c.lua_rotate(self.main, -2, 1);
         c.lua_pushlightuserdata(self.main, thread.state);
-        // Without the memory for a traceback, the message stays as it is.
+        // Keep the raw error if building a traceback runs out of memory.
         if (c.lua_pcallk(self.main, 2, 1, 0, 0, null) != c.LUA_OK) {
             c.lua_settop(self.main, -2);
         }
@@ -225,7 +216,6 @@ pub const Vm = struct {
         return .timed_out;
     }
 
-    /// The VM that owns `state`.
     pub fn of(state: State) *Vm {
         var ud: ?*anyopaque = null;
         _ = c.lua_getallocf(state, &ud);
@@ -244,7 +234,7 @@ pub const Vm = struct {
                 return 0;
             }
         };
-        // Room for the two pushes is certain: Lua keeps 20 free slots.
+        // Lua guarantees LUA_MINSTACK (20) free slots on entry.
         c.lua_pushcclosure(self.state, Trampoline.run, 0);
         c.lua_pushlightuserdata(self.state, arg);
         try self.call(1, 0);
@@ -273,7 +263,7 @@ pub const Vm = struct {
         return 1;
     }
 
-    /// Compiles `source` and runs it. `name` is how messages name it.
+    /// Compiles and executes `source`, using `name` in error messages.
     pub fn run(self: *Vm, source: []const u8, name: [:0]const u8) Error!void {
         if (c.luaL_loadbufferx(self.state, source.ptr, source.len, name.ptr, "t") != c.LUA_OK) {
             return error.Lua;
@@ -292,14 +282,13 @@ pub const Vm = struct {
     /// the next VM call.
     pub fn takeError(self: *Vm) []const u8 {
         const text = string(self.state, -1) orelse "error";
-        // A string that left the stack lives until the next collection, and no
-        // Lua code runs before the caller copies it.
+        // Popped Lua strings remain alive until the next GC cycle, and no Lua code runs before callers copy.
         c.lua_settop(self.state, -2);
         return text;
     }
 };
 
-/// The string or the number at `index` as text, or null for another type.
+/// Returns the string or number at `index` as bytes, or null for other types.
 pub fn string(state: State, index: c_int) ?[]const u8 {
     var len: usize = 0;
     const ptr = c.lua_tolstring(state, index, &len) orelse return null;
@@ -310,12 +299,10 @@ pub fn pushString(state: State, text: []const u8) void {
     _ = c.lua_pushlstring(state, text.ptr, text.len);
 }
 
-/// Raises a Lua error with this message. Does not return.
 pub fn raise(state: State, comptime format: []const u8, args: anytype) noreturn {
     var buffer: [512]u8 = undefined;
     var writer: Io.Writer = .fixed(&buffer);
     writer.print(format, args) catch |err| switch (err) {
-        // A message that does not fit is cut short.
         error.WriteFailed => {},
     };
     c.luaL_where(state, 1);
@@ -325,7 +312,6 @@ pub fn raise(state: State, comptime format: []const u8, args: anytype) noreturn 
     unreachable;
 }
 
-/// Marks the table at `index` as a JSON array.
 pub fn markArray(state: State, index: c_int) void {
     const table = c.lua_absindex(state, index);
     _ = c.lua_getfield(state, c.LUA_REGISTRYINDEX, array_key);
@@ -342,7 +328,7 @@ fn isArray(state: State, index: c_int) bool {
     return same;
 }
 
-/// What `jig.json.null` is: JSON null in a place where Lua cannot hold nil.
+/// Pushes the `jig.json.null` sentinel (lightuserdata `null`).
 pub fn pushNull(state: State) void {
     c.lua_pushlightuserdata(state, null);
 }

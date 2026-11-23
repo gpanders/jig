@@ -1,6 +1,5 @@
-//! Context files: notes for the model, such as `AGENTS.md`, from the config
-//! directory and from each directory from the root down to the working
-//! directory.
+//! Context file discovery (`AGENTS.md`, etc.) from the config directory and
+//! ancestor directories down to `cwd`.
 
 const std = @import("std");
 const content = @import("ui/content.zig");
@@ -9,11 +8,9 @@ const FileCache = @import("FileCache.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-/// The names that jig looks for without an `init.lua`.
 pub const default_names = [_][]const u8{"AGENTS.md"};
 
-/// The most bytes of one file that the prompt holds, counted before
-/// invalid UTF-8 becomes U+FFFD.
+/// Per-file byte limit counted before invalid UTF-8 replacement.
 pub const max_bytes = 256 * 1024;
 
 pub const File = struct {
@@ -23,11 +20,9 @@ pub const File = struct {
     cut: bool = false,
 };
 
-/// The context files of a session in `cwd`: those in `config_dir` first,
-/// then those of each directory from the root down to `cwd`. In each
-/// directory the files keep the order of `names`. A file is in the list once.
-/// Bytes that are not UTF-8 become U+FFFD. `cache` keeps the files, so that
-/// a file is read again only when it changed.
+/// Loads deduplicated context files from `config_dir` and each directory from
+/// `/` down to `cwd`, in `names` order per directory. Replaces invalid UTF-8
+/// with U+FFFD and reuses `cache` across requests.
 pub fn find(
     io: Io,
     arena: Allocator,
@@ -81,7 +76,7 @@ fn utf8(arena: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
     return arena.print("{f}", .{std.unicode.fmtUtf8(bytes)});
 }
 
-/// The section of the system prompt that holds `files`, or "" without any.
+/// Renders `files` into the `context` system prompt subsection, or `""` if empty.
 pub fn section(arena: Allocator, files: []const File) Allocator.Error![]const u8 {
     if (files.len == 0) return "";
     var out: std.ArrayList(u8) = .empty;
@@ -147,7 +142,7 @@ test "context files load from config dir then root to cwd in name order" {
     const files = try tree.find("config", "a/b/c", &.{ "AGENTS.md", "AGENTS.user.md" });
     try testing.expectEqualStrings("global", files[0].text);
     try testing.expectEqualStrings(try tree.path("config/AGENTS.md"), files[0].path);
-    // Directories above the test's own, such as this repository, may have files too.
+    // Ancestor directories above the temp dir (such as this repo) may contain AGENTS.md.
     const last = files[files.len - 3 ..];
     try testing.expectEqualStrings("a", last[0].text);
     try testing.expectEqualStrings("b", last[1].text);

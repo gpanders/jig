@@ -20,7 +20,7 @@ jig.tool {
 | --- | --- | --- |
 | `name` | Yes | Tool name. Reusing an existing name replaces that tool. |
 | `description` | No | Description shown to the model. Default: `""`. |
-| `prompt` | No | List of Markdown lines added as bullets in the system prompt of each request that offers the tool. |
+| `prompt` | No | List of Markdown lines added as bullets to the system prompt whenever the request offers the tool. |
 | `parameters` | No | JSON Schema object for tool arguments. Default: empty object schema. |
 | `actions` | No | List of `{ name, label }` tables exposed while the tool runs. |
 | `execute` | Yes | Function `execute(ctx, args)` that runs the tool. |
@@ -77,8 +77,8 @@ Callbacks invoked by Jig receive a context table `ctx` as their first argument (
 | `ctx.now` | All callbacks | Current Unix time in seconds (with fraction). |
 | `ctx.cwd` | All callbacks | Working directory of the session. |
 | `ctx.session` | All callbacks | Session ID, or `nil` during `init.lua` or with `--no-session`. |
-| `ctx.model` | All callbacks | The model of the run, as `provider/name`. A subagent has its own. Outside a run, the selected model. |
-| `ctx.thinking` | All callbacks | The thinking level of `ctx.model`, or `nil` for a model that does not reason. |
+| `ctx.model` | All callbacks | Active model as `provider/name`. Subagents report their own model. Outside a run, reports the selected model. |
+| `ctx.thinking` | All callbacks | Active thinking level for `ctx.model`, or `nil` if the model does not support thinking. |
 | `ctx.tools` | Tool `execute`, `rendercall`, `renderresult` | Table of tools callable in the current scope. |
 | `ctx.activity(text)` | Tool `execute` | Displays `text` in place of `"Working"` until the run ends (also in terminal status). Does nothing in subagents. Raises an error if called after `execute` returns. |
 
@@ -116,7 +116,7 @@ Jig registers six built-in tools before `init.lua` runs:
 | `read` | Read text files (default 2000 lines, 50 KiB cap) or images (PNG, JPEG, GIF, WebP up to 5 MiB). | — | Text: `content`, `offset`, `last`, `truncated`. Image: `media_type`, `bytes`. |
 | `write` | Create or atomically replace a file. Creates missing parent directories. | — | `path`, `bytes`. |
 | `edit` | Apply exact, non-overlapping text replacements atomically (up to 64 MiB). | — | `path`, `added`, `removed`, `hunks` (`{ old_start, old_lines, new_start, new_lines, lines }`, where each line starts with ` `, `-` or `+`, as in `git diff`). |
-| `bash` | Run a command with `bash -c` (merged stdout/stderr, last 2000 lines / 50 KiB, default 120 s timeout). The output shows while the command runs. Commands get `JIG_SESSION_ID` (unset without a session), `JIG_MODEL` (`provider/name`), and `JIG_THINKING` (unset for a model that does not reason). | `bash.stop`, `bash.background` | Foreground: `output`, `code`, `killed` (`"aborted"`, `"stopped"`, `"timed_out"`), `elapsed`. Backgrounded: `job` (and `output` if moved to background mid-run). Either: `omitted` (bytes left out before `output`) and `denied` (one line for each thing the sandbox denied), when there are any. `file` and `file_bytes` (plus `file_total` when truncated at the 64 MiB cap): the file that keeps long output when the session has a directory for it. |
+| `bash` | Run a command with `bash -c` (merged stdout/stderr, last 2000 lines / 50 KiB, default 120 s timeout). Output streams while the command runs. Commands receive `JIG_SESSION_ID` (unset without a session), `JIG_MODEL` (`provider/name`), and `JIG_THINKING` (unset if the model does not support thinking). | `bash.stop`, `bash.background` | Foreground: `output`, `code`, `killed` (`"aborted"`, `"stopped"`, `"timed_out"`), `elapsed`. Backgrounded: `job` (plus `output` if backgrounded mid-run). Either: `omitted` (bytes omitted before `output`) and `denied` (one line per sandbox denial), if present. `file` and `file_bytes` (plus `file_total` when capped at 64 MiB): spill file path and byte counts for long output when the session has a directory. |
 | `job` | Read incremental output from or stop a background `bash` job. | — | `job`, `running`, `output` (when `action` is `"output"`), `code`, `signal`, `killed`, `omitted`, `denied`, `file`, `file_bytes`, `file_total`. |
 | `agent` | Run a subagent with a fresh conversation. | — | None. |
 
@@ -187,9 +187,9 @@ Every hook is `function(ctx, event)`. `ctx` describes the execution context (see
 
 ### `before_request`
 
-Runs before every provider request, including main turns, subagents, and compaction. `event.prompt` holds the sections of the system prompt by name. A change applies to that request only.
+Runs before every provider request, including main turns, subagents, and compaction. `event.prompt` maps section names to section values. Edits apply to that request only.
 
-A section is a string, or a table whose list holds its lines and whose other keys are its sections by name. In the system prompt, each section of `event.prompt` is a tag with its name. `jig` comes first, then the other sections, sorted by name. The tag holds the lines of the section, then its sections, sorted by name. Each of these is a Markdown heading with its name, one level below the section that holds it. A section without text is left out.
+A section is a string or a table. In a table, array elements are the section lines and string keys are nested subsections. Top-level sections render as `<section name="...">` tags, with `jig` first and the rest sorted by name. Nested subsections render as Markdown headings sorted by name, one heading level deeper per level. Empty sections are omitted.
 
 ```lua
 jig.on("before_request", function(_, event)
@@ -197,7 +197,7 @@ jig.on("before_request", function(_, event)
 end)
 ```
 
-gives:
+Output:
 
 ```
 <section name="notes">
@@ -209,7 +209,7 @@ Today is Monday.
 </section>
 ```
 
-`event.prompt.jig` holds the sections of jig. Its lines are the base prompt. Its sections are `agents` (not for subagents), `context`, `directory`, `docs`, `sandbox`, and `skills`, each when it has text. Jig checks the context files and the skills again for each request. After the hooks, Jig adds `event.prompt.jig.tools`, with the guidelines of the tools of the request. `event.prompt` also holds the sections of [`jig.prompt`](configuration.md#context-files-and-system-prompt).
+`event.prompt.jig` contains Jig's built-in sections. Its array lines hold the base prompt. Its subsections are `agents` (omitted for subagents), `context`, `directory`, `docs`, `sandbox`, and `skills` (each omitted when empty). Jig re-checks context files and skills on every request. After `before_request` hooks finish, Jig adds `event.prompt.jig.tools` with the guidelines for the offered tools. `event.prompt` also includes sections from [`jig.prompt`](configuration.md#context-files-and-system-prompt).
 
 `event.tools` maps each tool name in the request to a copy of the tool definition sent to the model: `{ description, parameters, prompt }`. Set a tool to `nil` to omit it and its guidelines from the request. Calls to an omitted tool are rejected. A hook can edit tool fields, but cannot add new tools. The tool still receives the model's raw arguments, so narrowing a schema is safe. Unknown parameters fail if the model uses them. Changing the tool list across requests invalidates the provider's prompt cache.
 

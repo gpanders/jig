@@ -1,6 +1,4 @@
-//! Skills: directories with a `SKILL.md` that tells the model how to do one
-//! kind of task. The system prompt lists them; the model reads a file when a
-//! task needs it.
+//! Skill discovery (`SKILL.md` directories) and YAML front matter parsing.
 
 const std = @import("std");
 const config = @import("config.zig");
@@ -12,25 +10,22 @@ const Io = std.Io;
 pub const Skill = struct {
     name: []const u8,
     description: []const u8,
-    /// The path of its `SKILL.md`.
     path: []const u8,
 };
 
 pub const Found = struct {
-    /// Sorted by name, one for each name.
     skills: []const Skill,
     /// Discovery warnings (such as duplicate skill names), one line each.
     notices: []const []const u8,
 };
 
-/// The places of skills when `init.lua` does not change them, highest
-/// priority first: the project's `.agents/skills`, then the data directory,
-/// the config directory and `~/.agents/skills`.
+/// Default skill search directories in priority order: project `.agents/skills`,
+/// XDG data dir, config dir, and `~/.agents/skills`.
 pub fn defaults(arena: Allocator, env: *const std.process.Environ.Map, config_dir: ?[]const u8) Allocator.Error![]const []const u8 {
     return places(arena, env, config_dir, "skills");
 }
 
-/// The directories named `leaf` in the places that `defaults` lists.
+/// Default search directories for `leaf` in the same priority order as `defaults`.
 pub fn places(arena: Allocator, env: *const std.process.Environ.Map, config_dir: ?[]const u8, leaf: []const u8) Allocator.Error![]const []const u8 {
     var dirs: std.ArrayList([]const u8) = .empty;
     try dirs.append(arena, try Io.Dir.path.join(arena, &.{ ".agents", leaf }));
@@ -46,8 +41,8 @@ pub fn places(arena: Allocator, env: *const std.process.Environ.Map, config_dir:
     return dirs.items;
 }
 
-/// `paths` as absolute paths: `~` starts at the home directory and a
-/// relative path at `cwd`. A path from `~` without a home is left out.
+/// Resolves `paths` to absolute paths (`~` from HOME, relative from `cwd`).
+/// Drops `~` paths when HOME is unset.
 pub fn expand(arena: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, paths: []const []const u8) Allocator.Error![]const []const u8 {
     var dirs: std.ArrayList([]const u8) = .empty;
     const home = env.get("HOME");
@@ -111,7 +106,6 @@ pub fn find(
     return .{ .skills = skills.items, .notices = notices.items };
 }
 
-/// The start of `file` up to the end of its front matter.
 fn readFront(io: Io, arena: Allocator, file: Io.File, _: Io.File.Stat) Allocator.Error!?[]const u8 {
     var text: std.ArrayList(u8) = .empty;
     while (text.items.len < 256 * 1024) {
@@ -124,7 +118,7 @@ fn readFront(io: Io, arena: Allocator, file: Io.File, _: Io.File.Stat) Allocator
     return text.items[0 .. frontEnd(text.items) orelse text.items.len];
 }
 
-/// Whether the paths `a` and `b` name the same file.
+/// Returns whether `a` and `b` resolve to the same file.
 pub fn samePlace(io: Io, arena: Allocator, a: []const u8, b: []const u8) Allocator.Error!bool {
     if (std.mem.eql(u8, a, b)) return true;
     const real_a = try realPath(io, arena, a) orelse return false;
@@ -192,13 +186,12 @@ fn fieldOf(comptime Fields: type, front: *Fields, key: []const u8) ?*?[]const u8
     return null;
 }
 
-/// The text after the front matter, or all of it without one.
+/// Returns the Markdown body after YAML front matter, or all of `text` if none.
 pub fn body(text: []const u8) []const u8 {
     return text[frontEnd(text) orelse text.len ..];
 }
 
-/// Where the text after the front matter starts: 0 without front matter,
-/// and null when the front matter does not end.
+/// Returns the byte offset after front matter, 0 if absent, or null if unterminated.
 fn frontEnd(text: []const u8) ?usize {
     var lines = std.mem.splitScalar(u8, text, '\n');
     const first = lines.next() orelse return 0;
@@ -218,7 +211,7 @@ fn unquote(value: []const u8) []const u8 {
     return value;
 }
 
-/// The section of the system prompt that lists `skills`, or "" without any.
+/// Renders `skills` into the `skills` system prompt subsection, or `""` if empty.
 pub fn section(arena: Allocator, skills: []const Skill) Allocator.Error![]const u8 {
     if (skills.len == 0) return "";
     var out: std.ArrayList(u8) = .empty;

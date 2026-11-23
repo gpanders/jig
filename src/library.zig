@@ -581,7 +581,6 @@ fn environOf(state: State, index: c_int) ?*std.process.Environ.Map {
 
 fn killGroup(pid: std.process.Child.Id) void {
     if (builtin.os.tag == .windows) {
-        // A process that already ended cannot be killed, and needs no kill.
         std.os.windows.TerminateProcess(pid, 1) catch |err| switch (err) {
             else => {},
         };
@@ -605,7 +604,7 @@ fn readAll(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, out: *std.Arra
 }
 
 fn writeInput(io: std.Io, file: std.Io.File, input: []const u8) void {
-    // A command can end without reading all of its input.
+    // Ignore broken pipe if the child exits without reading all of stdin.
     file.writeStreamingAll(io, input) catch |err| switch (err) {
         else => {},
     };
@@ -678,20 +677,16 @@ fn ranCommand(state: ?State, _: c_int, context: c.lua_KContext) callconv(.c) c_i
     return command.push(state.?);
 }
 
-/// A command of `jig.process.run`, which runs while its Lua code waits.
 const CommandRun = struct {
     gpa: std.mem.Allocator,
-    /// Holds the output.
     arena: std.mem.Allocator,
     argv: []const []const u8,
-    /// Names the command in a failure.
     subject: []const u8,
     cwd: []const u8,
     environ: ?*const std.process.Environ.Map,
     input: []const u8,
     seconds: f64,
     read_limit: usize,
-    /// Either one stops the command.
     abort: ?*const Abort,
     cancel: ?*const Abort,
     outcome: Outcome = undefined,
@@ -758,8 +753,6 @@ const CommandRun = struct {
         stop: Stop,
     };
 
-    /// Writes the input, reads the output and waits until the command
-    /// ended, or kills its process group when it is stopped.
     fn collect(
         self: *const CommandRun,
         io: std.Io,
@@ -794,7 +787,6 @@ const CommandRun = struct {
             return stopNow(io, child, &select, collected);
         }
         var reads: u2 = 0;
-        // A command that is stopped still ends, and its output closes with its group.
         while (collected.exited == null or reads < 2) {
             const next = select.await() catch return stopNow(io, child, &select, collected);
             switch (next) {
@@ -833,7 +825,6 @@ const CommandRun = struct {
         collected.stopped = .aborted;
     }
 
-    /// Pushes what `jig.process.run` returns.
     fn push(self: *const CommandRun, state: State) c_int {
         const subject = self.subject;
         switch (self.outcome) {

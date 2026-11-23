@@ -9,11 +9,9 @@ const tools = @import("tools.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-/// The part that holds for every session. It names no tool, because a
-/// session may not have every tool.
+/// Base prompt shared by all sessions. Omits tool names because available tools vary per session.
 pub const base = @embedFile("prompt.md");
 
-/// A part of the system prompt: its own lines, then its sections.
 pub const Section = struct {
     name: []const u8,
     lines: []const []const u8 = &.{},
@@ -23,23 +21,21 @@ pub const Section = struct {
 /// Inputs for the `jig` system prompt section besides the base prompt and tools.
 pub const Source = struct {
     io: Io,
-    /// Empty leaves out the section `directory`.
+    /// Empty omits the `directory` section.
     cwd: []const u8 = "",
     config_dir: ?[]const u8 = null,
-    /// The names of the context files, which each request looks for again.
+    /// Context filenames re-checked on every request.
     context: []const []const u8 = &.{},
     context_cache: *FileCache,
-    /// The places of skills, highest priority first, which each request
-    /// looks in again.
+    /// Skill directories in priority order, re-checked on every request.
     skills: []const []const u8 = &.{},
     skill_cache: *FileCache,
-    /// The text of each section that does not change.
     agents: []const u8 = "",
     docs: []const u8 = "",
     sandbox: []const u8 = "",
 
-    /// The sections of a request: `jig`, with `base_text` as its lines. Only
-    /// a request `with_agents` has the section `agents`.
+    /// Builds the `jig` section with `base_text` and dynamic subsections.
+    /// Includes `agents` only when `with_agents` is true.
     pub fn sections(self: *const Source, arena: Allocator, base_text: []const u8, with_agents: bool) Allocator.Error![]const Section {
         var parts: std.ArrayList(Section) = .empty;
         if (with_agents) try add(arena, &parts, "agents", self.agents);
@@ -68,12 +64,10 @@ pub const Source = struct {
     }
 };
 
-/// The guidelines of a tool, as a request has them.
 pub const Guide = struct { name: []const u8, prompt: []const []const u8 };
 
-/// `sections` with the section `tools` in `jig`: one section for each tool
-/// in `list` that has guidelines, each guideline a bullet. It replaces a
-/// section `tools` that `jig` had.
+/// Returns `sections` with `jig`'s `tools` subsection replaced by bulleted
+/// guidelines from `list`.
 pub fn withTools(arena: Allocator, sections: []const Section, list: []const Guide) Allocator.Error![]const Section {
     var guides: std.ArrayList(Section) = .empty;
     for (list) |tool| {
@@ -104,10 +98,9 @@ pub fn withTools(arena: Allocator, sections: []const Section, list: []const Guid
     return out.items;
 }
 
-/// The system prompt of `sections`: `jig` first, then the others by name.
-/// Each section is a tag with its name, which holds its lines, then its
-/// sections by name, each a Markdown heading one level below the last. A
-/// section without text is left out.
+/// Renders `sections` into a system prompt: `jig` first, then the rest sorted
+/// by name. Top-level sections render as `<section>` tags and nested sections
+/// as Markdown headings. Empty sections are omitted.
 pub fn render(arena: Allocator, sections: []const Section) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (try sorted(arena, sections, true)) |section| try write(arena, &out, section, 0);
@@ -197,7 +190,7 @@ test "render orders jig first, sorts sections and subsections as headings, drops
         \\</section>
     , text);
     try testing.expectEqualStrings("<section name=\"a&quot;&lt;b&amp;\">\nx\n</section>", try render(arena, &.{.{ .name = "a\"<b&", .lines = &.{"x"} }}));
-    // Markdown has six levels of headings, so deeper sections stay at the sixth.
+    // Markdown caps headings at level 6.
     var deep: Section = .{ .name = "8", .lines = &.{"deep"} };
     var level: u8 = 7;
     while (level > 0) : (level -= 1) {
@@ -234,7 +227,7 @@ test "tools section renders bulleted tool guidelines replacing any previous tool
         \\- two
         \\</section>
     , try render(arena, try withTools(arena, &.{jig}, &guides)));
-    // Without jig, a hook removed it, and jig holds only the tools.
+    // If a hook removed `jig`, recreate it with only the tools subsection.
     try testing.expectEqualStrings(
         \\<section name="jig">
         \\# tools

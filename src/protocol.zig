@@ -310,12 +310,12 @@ pub const core = struct {
         /// transcript and queue state on receipt.
         replay_start,
         replay_end,
-        /// Messages for the UI were lost, because it read too slowly. The
-        /// state of the core follows, with a replay.
+        /// Sent when the UI fell behind and messages were dropped. Followed by full
+        /// core state and a replay.
         resync,
-        /// A prompt of the user, in a replay.
+        /// User prompt replayed from the session.
         user_message: []const u8,
-        /// A prompt that waits to run, in a replay, in queue order.
+        /// Pending prompt in queue order, sent during replay.
         queued_prompt: []const u8,
         text_delta: []const u8,
         thinking_delta: []const u8,
@@ -562,12 +562,11 @@ pub const ui = struct {
     };
 };
 
-/// Whether `send` of a sink can wait for its receiver.
+/// Blocking contract for `Sink.send`.
 pub const SinkMode = enum {
-    /// `send` may wait until the receiver takes the message.
+    /// `send` may block until the receiver consumes the message.
     blocking,
-    /// `send` never waits. It refuses a message that the receiver can't
-    /// take now.
+    /// `send` never blocks; returns false immediately if the receiver cannot accept.
     nonblocking,
 };
 
@@ -589,7 +588,7 @@ pub fn Sink(comptime T: type, comptime mode: SinkMode) type {
             return self.ctx == other.ctx and self.sendFn == other.sendFn;
         }
 
-        /// This sink, where a sink that may wait is taken.
+        /// Widens a nonblocking sink to a blocking sink type.
         pub fn mayBlock(self: Self) Sink(T, .blocking) {
             if (mode != .nonblocking) @compileError("this sink may wait already");
             return .{ .ctx = self.ctx, .sendFn = self.sendFn };
@@ -599,7 +598,6 @@ pub fn Sink(comptime T: type, comptime mode: SinkMode) type {
 
 const testing = std.testing;
 
-/// Counts what it takes.
 const Counter = struct {
     taken: usize = 0,
 

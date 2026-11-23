@@ -195,23 +195,18 @@ pub const Definition = struct {
     name: []const u8,
     description: []const u8,
     parameters_json: []const u8,
-    /// Guidelines for the model, which go in the system prompt.
+    /// Guidelines added to the system prompt when this tool is offered.
     prompt: []const []const u8 = &.{},
 };
 
-/// Something the user can ask a call to do while it runs, such as stop.
-/// An action that a tool offers while a call runs. Its name is the tool's
-/// own; the core puts the name of the tool before it.
+/// Interactive action offered by a running tool. The core prefixes the tool name.
 pub const Action = @import("ui/actions.zig").Available;
 
-/// Something a model can call.
 pub const Tool = struct {
     name: []const u8,
     description: []const u8,
-    /// The JSON schema of the arguments.
     parameters_json: []const u8,
-    /// Guidelines for the model, in Markdown, one line each, that the system
-    /// prompt holds for as long as the tool is registered.
+    /// Markdown guideline lines added to the system prompt while registered.
     prompt: []const []const u8 = &.{},
     ctx: ?*anyopaque = null,
     /// Executes the tool call. Allocates into `arena` and returns slices backed

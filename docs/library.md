@@ -6,7 +6,7 @@ Extensions get files, paths, commands and hashes from tables under `jig`. Each f
 
 - A relative path starts at the working directory of the session.
 - I/O and command failures return `nil` and an error such as `"notes.txt: file not found"` instead of raising. Invalid argument types or values raise. `jig.fs.lines` also raises during iteration if a line exceeds 64 MiB or reading fails. `jig.crypto.randomuuid` and `jig.crypto.randombytes` raise if the system random source fails.
-- The library runs outside the sandbox. The sandbox limits the agent, not the extensions that you chose to run.
+- The library runs outside the sandbox. The sandbox limits the agent, not user extensions.
 - `loadfile` and `dofile` resolve relative paths against the working directory, enforce the 64 MiB read limit, require a non-empty path (never reading standard input), and accept text chunks only (mode `"t"`).
 
 ## Files
@@ -28,13 +28,13 @@ fs.rename("old.txt", "new.txt")
 local dir = fs.tempdir("my-")  -- such as "/tmp/my-3f2a9c0d1e4b5a6f"
 ```
 
-- `lines` gives each line without its `\n`. The file closes when the loop ends, also at a `break`. When the file cannot open, `lines` returns `nil` and an error, so check it before the loop when the file may be missing.
-- `stat` and `lstat` return `nil` with no error when the path does not exist. `type` is `"file"`, `"directory"`, `"symlink"` or `"other"`.
-- `list` sorts the entries by name.
-- `write` makes the file when it does not exist. `mode` applies only to a new file.
-- `mkdir` creates a directory. With `parents`, it also creates parent directories and succeeds if the directory already exists.
-- `remove` removes a file or an empty directory. With `recursive`, it removes a directory and all that it holds.
-- `tempdir(prefix?)` creates a directory accessible only to the current user (default prefix `"jig-"`). Remove it when you are done.
+- `lines` yields each line without its trailing `\n`. The file closes when the loop finishes or exits via `break`. If opening the file fails, `lines` returns `nil, err`. Check the return value before iterating if the file may be missing.
+- `stat` and `lstat` return `nil` with no error when the path does not exist. `type` is `"file"`, `"directory"`, `"symlink"`, or `"other"`.
+- `list` sorts entries by name.
+- `write` creates the file if it does not exist. `mode` applies only to new files.
+- `mkdir` creates a directory. With `parents`, it creates missing parent directories and succeeds if the directory already exists.
+- `remove` deletes a file or an empty directory. With `recursive`, it deletes a directory and its contents.
+- `tempdir(prefix?)` creates a directory accessible only to the current user (default prefix `"jig-"`). Remove it when done.
 
 ## Paths
 
@@ -70,11 +70,11 @@ jig.process.run("make", { env = { CC = "clang", CFLAGS = false }, timeout = 120 
 
 - A string runs with `/bin/sh -c`. An array is the program and its arguments.
 - The result is `{ code, signal, stdout, stderr }`. A command killed by a signal sets `signal` and sets `code` to 128 plus the signal number, as in bash.
-- `env` changes the environment of jig for the command. `false` removes a variable.
-- `input` goes to the input of the command. Without it, the input is empty.
-- The command runs in its own process group. On timeout (30 seconds by default), Jig kills the process group and `run` returns `nil` and an error.
+- `env` overrides Jig's environment for the command. Set a key to `false` to unset it.
+- `input` is written to standard input. Standard input is empty when omitted.
+- The command runs in its own process group. On timeout (default 30 seconds), Jig kills the process group and `run` returns `nil, err`.
 - `run` also fails if the command cannot start, is interrupted, or writes more than 64 MiB to `stdout` or `stderr`.
-- While a command runs, other Lua code runs when `run` is called from a tool, a hook, a function bound to a key, the `on` function of an overlay, or `init.lua`. When `run` is called from other Lua code, such as a widget or a coroutine, all Lua code waits until the command ends, so keep those commands short.
+- When called from a tool, hook, key binding, overlay `on` callback, or `init.lua`, `run` yields so other Lua code keeps running. When called from a widget renderer or a Lua coroutine, all Lua execution blocks until the command exits. Keep those commands short.
 
 ## Hashes and random values
 

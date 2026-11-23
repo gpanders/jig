@@ -1,6 +1,7 @@
-//! The task that runs all Lua code of a VM. Other tasks send it requests. The
-//! Lua code of a request can wait for work on another task, and the requests
-//! that come meanwhile run.
+//! Single-owner actor task for a Lua VM.
+//!
+//! Callers submit requests to the actor's inbox. A request can yield while
+//! waiting on background work so other requests continue running on the VM.
 
 const std = @import("std");
 const lua = @import("lua.zig");
@@ -20,19 +21,15 @@ io: Io,
 vm: *lua.Vm,
 inbox: Inbox,
 task: Io.Future(void),
-/// The request whose Lua code runs now.
 running: ?*Request,
-/// The requests that started and did not end. Only the actor uses it.
 active: u32,
 
-/// What a request does, which sets how long its Lua code may run.
+/// Request category, used to pick the execution time budget.
 pub const Kind = enum {
-    /// Makes something for a UI to show.
     render,
-    /// Decides for jig, such as a rule of the sandbox.
     rule,
     hook,
-    /// Code that the user stops, such as a tool.
+    /// Unbounded user-cancellable work (e.g. a tool call).
     task,
 
     fn budget(kind: Kind) ?Io.Duration {
@@ -45,65 +42,54 @@ pub const Kind = enum {
     }
 };
 
-/// Lua code that the actor runs for a caller, on a thread of its own. The
-/// caller owns it until `done` is set.
+/// Unit of Lua work executed on its own coroutine thread. Owned by the caller
+/// until `done` is set (or until `ended` runs for `post`).
 pub const Request = struct {
     kind: Kind,
     ctx: *anyopaque,
-    /// Pushes the function to call and its arguments and returns how many
-    /// arguments it pushed. Returns null when it did the work itself. Runs on
-    /// the thread of the request and can raise Lua errors.
+    /// Pushes the target function and its arguments and returns the argument
+    /// count, or null if `start` completed the work itself. May raise Lua errors.
     start: *const fn (ctx: *anyopaque, state: State) ?u16,
-    /// Reads the `results` values on top of the stack after the function
-    /// returned. Can raise Lua errors and must not wait.
+    /// Reads `results` return values from the stack. May raise Lua errors; must not yield.
     finish: *const fn (ctx: *anyopaque, state: State, results: u16) void,
-    /// Stops the Lua code of the request too.
     abort: ?*const Abort = null,
-    /// Where `failure` is kept.
+    /// Arena used to allocate `failure`.
     arena: Allocator,
-    /// The error with its traceback, once the request failed.
+    /// Error message and traceback if the request failed.
     failure: ?[]const u8 = null,
-    /// Why the Lua code was stopped, also when it caught the error.
+    /// Stop reason if execution was interrupted or timed out, even if Lua caught the error.
     stopped: ?lua.Vm.Stop = null,
-    /// Stops the Lua code of the request. A caller sets it when it stops
-    /// waiting.
+    /// Set by `call` when the caller stops waiting.
     cancel: Abort = .{},
-    /// Set once the request ended. Then the actor no longer uses it.
     done: Io.Event = .unset,
 
     phase: Phase = .queued,
     thread: lua.Vm.Thread = undefined,
-    /// The height of the stack below the function that `start` pushed.
     base: c_int = 0,
-    /// How long its Lua code ran.
     used: Io.Duration = .zero,
-    /// The work that the thread waits for.
     wait: ?*Wait = null,
-    /// Runs on the actor once a request of `post` ended, in place of
-    /// setting `done`. No Lua code runs meanwhile. It can free the request,
-    /// and must not `call`.
+    /// Completion callback for `post` (replaces setting `done`). Runs on the
+    /// actor outside Lua execution; may free `request` and must not `call`.
     ended: ?*const fn (request: *Request) void = null,
-    /// The next request in the inbox.
     next: ?*Request = null,
 
     const Phase = enum { queued, running, waiting, done };
 
-    /// The first line of `failure`.
+    /// Returns the first line of `failure`.
     pub fn message(self: *const Request) ?[]const u8 {
         const failure = self.failure orelse return null;
         return mem.sliceTo(failure, '\n');
     }
 };
 
-/// Work that the thread of a request waits for, on a task of its own.
+/// Background work awaited by a yielded Lua request.
 pub const Wait = struct {
     ctx: *anyopaque,
     run: *const fn (ctx: *anyopaque, io: Io) void,
     future: Io.Future(void) = undefined,
 };
 
-/// Starts the task of the actor. Only it uses `vm` from now on, until
-/// `deinit`.
+/// Starts the actor task. The actor exclusively owns `vm` until `deinit`.
 pub fn init(self: *LuaActor, io: Io, vm: *lua.Vm) Io.ConcurrentError!void {
     self.* = .{
         .io = io,
@@ -116,16 +102,16 @@ pub fn init(self: *LuaActor, io: Io, vm: *lua.Vm) Io.ConcurrentError!void {
     self.task = try io.concurrent(main, .{self});
 }
 
-/// Ends the task of the actor once the requests that it has ended. No
-/// request may come from now on.
+/// Drains in-flight requests and stops the actor task. No new requests may be
+/// submitted once `deinit` starts.
 pub fn deinit(self: *LuaActor) void {
     self.inbox.close(self.io);
     self.task.await(self.io);
     self.* = undefined;
 }
 
-/// Runs `request` and waits until it ended. When the task that waits is
-/// canceled, the request is canceled, and the wait goes on until it ended.
+/// Runs `request` and blocks until completion. On caller cancellation, sets
+/// `request.cancel` and keeps waiting until the actor finishes with `request`.
 pub fn call(self: *LuaActor, request: *Request) void {
     assert(request.phase == .queued);
     assert(request.ended == null);
@@ -138,26 +124,23 @@ pub fn call(self: *LuaActor, request: *Request) void {
     };
 }
 
-/// Runs `request` without waiting. Its `ended` runs once it ended.
+/// Queues `request` without waiting. Calls `request.ended` on completion.
 pub fn post(self: *LuaActor, request: *Request) void {
     assert(request.phase == .queued);
     assert(request.ended != null);
     self.inbox.put(self.io, request);
 }
 
-/// Whether the Lua code that runs on `state` now can `wait`. Code that
-/// cannot wait, such as a renderer or a coroutine of Lua code, has to do the
-/// work itself.
+/// Returns whether the currently running Lua state can yield via `wait`.
 pub fn canWait(self: *const LuaActor, state: State) bool {
     const request = self.running orelse return false;
     if (state != request.thread.state) return false;
     return c.lua_isyieldable(state) != 0;
 }
 
-/// Runs `work` on a task of its own while the thread of the request that
-/// runs now waits. When the work ended, the thread goes on in `k`, which
-/// gets `context`. A C function returns what this returns. Raises a Lua
-/// error when the thread cannot wait.
+/// Spawns `work` on a background task and yields the current request thread,
+/// resuming in `k` with `context` once `work` finishes. Raises a Lua error if
+/// `state` cannot yield.
 pub fn wait(self: *LuaActor, state: State, work: *Wait, k: c.lua_KFunction, context: c.lua_KContext) c_int {
     const request = self.running orelse lua.raise(state, "cannot wait outside a request", .{});
     if (state != request.thread.state) {
@@ -190,8 +173,7 @@ fn main(self: *LuaActor) void {
     assert(self.active == 0);
 }
 
-/// The requests for the actor, in order. A put never waits, so a task that
-/// the actor waits for can put.
+/// Unbounded FIFO queue so background wait tasks can re-enqueue without deadlocking.
 const Inbox = struct {
     mutex: Io.Mutex = .init,
     ready: Io.Condition = .init,
@@ -199,7 +181,7 @@ const Inbox = struct {
     last: ?*Request = null,
     closed: bool = false,
 
-    /// After `close`, only a request that waits comes back.
+    /// After `close`, only resuming `.waiting` requests may be re-enqueued.
     fn put(self: *Inbox, io: Io, request: *Request) void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -214,8 +196,7 @@ const Inbox = struct {
         self.ready.signal(io);
     }
 
-    /// The next request. Null once the inbox closed and is empty, and no
-    /// request of the `active` ones can come back.
+    /// Returns the next request, or null once closed with no `active` requests remaining.
     fn take(self: *Inbox, io: Io, active: u32) ?*Request {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -240,8 +221,7 @@ const Inbox = struct {
 };
 
 fn begin(self: *LuaActor, request: *Request) void {
-    // A request whose abort is set still runs, so that a short hook can
-    // finish after an interrupt.
+    // Only check `cancel`, not `abort`, so short hooks can still finish after an interrupt.
     if (request.cancel.isSet()) {
         request.stopped = .interrupted;
         return self.end(request, "interrupted");
@@ -249,7 +229,7 @@ fn begin(self: *LuaActor, request: *Request) void {
     request.thread = self.vm.newThread() catch return self.fail(request);
     self.active += 1;
     request.phase = .running;
-    // A C function without upvalues and a light userdata need no memory.
+    // Zero-upvalue C closures and light userdata do not allocate in Lua.
     c.lua_pushcclosure(request.thread.state, requestMain, 0);
     c.lua_pushlightuserdata(request.thread.state, request);
     self.proceedWith(request, 1);
@@ -494,8 +474,6 @@ test "the actor ends once a posted request that waits ended" {
     try testing.expectEqual(7, waiting.result.?);
 }
 
-/// An actor of a VM with `pause`, a function that waits until the test opens
-/// its gate and then returns 7.
 const TestActor = struct {
     arena_state: std.heap.ArenaAllocator,
     vm: *lua.Vm,
@@ -534,7 +512,6 @@ const TestActor = struct {
         self.* = undefined;
     }
 
-    /// Opens `gate` once the actor began to end, and ends it.
     fn deinitAfter(self: *TestActor, gate: *Io.Event) void {
         self.actor.inbox.close(testing.io);
         gate.set(testing.io);
@@ -570,13 +547,11 @@ const TestActor = struct {
     }
 };
 
-/// A request that runs a chunk of Lua and keeps the integer that it returns.
 const Script = struct {
     source: []const u8,
     kind: Kind = .task,
     result: ?i64 = null,
     request: Request = .{ .kind = .task, .ctx = undefined, .start = start, .finish = finish, .arena = undefined },
-    /// Set once a posted script ended.
     finished: Io.Event = .unset,
 
     fn ended(request: *Request) void {

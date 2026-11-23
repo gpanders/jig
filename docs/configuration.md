@@ -35,7 +35,7 @@ Jig embeds Lua 5.5. It omits:
 - `package.loadlib` and C module searchers
 - `os.execute`, `os.remove`, `os.rename`, `os.tmpname`, and `os.exit`
 
-To read or write files or run commands from an extension, use the [library](library.md), which runs outside the sandbox. A tool that acts for the model can call the built-in tools through [`ctx.tools`](tools-and-hooks.md#call-other-tools), so that the sandbox applies.
+To read or write files or run commands from an extension, use the [library](library.md). Library functions run outside the sandbox. Tools acting for the model can call built-in tools through [`ctx.tools`](tools-and-hooks.md#call-other-tools) so the sandbox applies.
 
 ## Model and thinking
 
@@ -121,7 +121,7 @@ All model fields are optional.
 | `max_output` | Output limit in tokens. Default: `16384`. |
 | `compaction` | Overrides `reserve`, `keep_recent`, or both for this model. |
 | `cost` | Prices in USD per million tokens: `{ input, output, cache_read, cache_write }`. Omitted fields count as `0`. |
-| `images` | Default: `false`. Set to `true` for a model that takes images. Otherwise a placeholder is used. |
+| `images` | Default: `false`. Set to `true` if the model accepts images. Otherwise Jig sends a placeholder. |
 
 Use per-model URLs and shapes for a gateway that serves multiple APIs:
 
@@ -237,9 +237,9 @@ jig.providers["local-llm"].models.qwen.compaction = {
 
 ## Context files and system prompt
 
-For each filename in `jig.context` (default: `{ "AGENTS.md" }`), Jig checks the configuration directory and every directory from `/` down to the working directory. Matching files are added to the system prompt. Jig checks them again for each request, so a change applies from the next request. Files larger than 256 KiB are truncated.
+For each filename in `jig.context` (default: `{ "AGENTS.md" }`), Jig checks the configuration directory and every directory from `/` down to the working directory. Matching files are added to the system prompt. Jig checks them on each request, so edits apply on the next request. Files larger than 256 KiB are truncated.
 
-`jig.prompt` holds sections of the system prompt by name, in the form of `event.prompt` of a [`before_request` hook](tools-and-hooks.md#before_request). Jig adds them to each request, so a change applies from the next request. A section named `jig` is an error, because `jig` holds the sections of Jig, such as one that points the model to the installed documentation.
+`jig.prompt` stores system prompt sections by name, using the same format as `event.prompt` in [`before_request`](tools-and-hooks.md#before_request). Jig includes these sections on every request, so changes apply on the next request. Naming a section `jig` is an error because `jig` is reserved for Jig's built-in sections (including installed documentation paths).
 
 ```lua
 table.insert(jig.context, "CLAUDE.md")

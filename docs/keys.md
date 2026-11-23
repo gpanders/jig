@@ -26,9 +26,9 @@ jig.unbind("ctrl+l")
 jig.bind("ctrl+l", "compact")
 ```
 
-Function bindings always handle their key and receive `(ctx, args)`. The optional `args` table must be JSON-encodable. Jig clones it on each call. Jig does not wait for the function: the editor and other keys keep working while it runs, and `interrupt` stops it.
+Function bindings always handle their key and receive `(ctx, args)`. The optional `args` table must be JSON-encodable. Jig clones it on each call. Key-bound functions run asynchronously: the editor and other keys stay responsive while they run. `interrupt` stops them.
 
-`jig.unbind(key)` removes all bindings for `key`. `jig.unbind(key, action)` removes only bindings to the named string `action`. To remove a function binding, omit `action`. A UI that attaches later does not bind the removed key, or the key to the removed action, either.
+`jig.unbind(key)` removes all bindings for `key`. `jig.unbind(key, action)` removes only bindings to the named string `action`. To remove a function binding, omit `action`. Later UI attaches also skip removed default bindings.
 
 `jig.bindings()` returns a list of `{ key, action, args? }` tables, oldest first (defaults first, newest last). The default keys of a UI are in the list once the UI attaches:
 
@@ -42,9 +42,9 @@ end
 
 ### UI actions
 
-Each UI has its own actions, which it runs itself. Bind one as `<ui>:<action>`, such as `tui:submit`. When a UI attaches, it names its actions and their default keys. Jig binds those keys before the bindings of `init.lua`, so a binding of `init.lua` is tried first. A binding to an action that the UI does not have emits a notice when the UI attaches.
+Each UI defines and executes its own actions. Bind them as `<ui>:<action>` (for example, `tui:submit`). On attach, the UI registers its actions and default keys below `init.lua` bindings so `init.lua` bindings take precedence. Binding an unknown UI action emits a notice on attach.
 
-`jig.unbind` removes a default key of a UI too, although the UI attaches after `init.lua` runs:
+`jig.unbind` also removes UI default bindings even when called in `init.lua` before the UI attaches:
 
 ```lua
 jig.unbind("ctrl+z")
@@ -66,7 +66,7 @@ The TUI has these actions, with their default keys:
 
 Core actions are available only in specific states:
 
-- `interrupt`: available while a run is active or a function bound to a key runs. Stops both.
+- `interrupt`: available during an active run or while a key-bound function runs. Stops both.
 - `recall`: available while prompts are queued. Returns queued prompts to the editor while the run continues.
 - `compact`: available while idle with a usable model. Unbound by default. Accepts `{ instructions = "..." }` to guide the summary:
 

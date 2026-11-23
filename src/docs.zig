@@ -6,12 +6,10 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-/// Where the docs are below the prefix, as `zig build` installs them.
 const below_prefix = "share/jig/doc";
 
-/// The absolute path of the docs of the jig program `program`, or null when
-/// they are not there. Follows a link to the program, so a program that is
-/// linked from another directory finds the docs it was installed with.
+/// Resolves the installed docs directory next to `program`, following symlinks.
+/// Returns null if the docs directory or `index.md` does not exist.
 pub fn dir(io: Io, arena: Allocator, program: []const u8) Allocator.Error!?[]const u8 {
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const real = if (Io.Dir.cwd().realPathFile(io, program, &buffer)) |len|
@@ -26,7 +24,7 @@ pub fn dir(io: Io, arena: Allocator, program: []const u8) Allocator.Error!?[]con
     return path;
 }
 
-/// The section of the system prompt that tells the model where the docs are.
+/// Builds the `docs` system prompt subsection pointing the model to `path`.
 pub fn section(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
     return arena.print(
         \\You run inside jig, a coding agent that the user can change with Lua. Its docs are in {s}: start with index.md. Read them when the user asks about jig, its settings or its extensions, or wants to change how jig works. `jig docs <text>` prints the lines of the docs that hold the text.
@@ -34,15 +32,13 @@ pub fn section(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
 }
 
 pub const Match = struct {
-    /// The absolute path of the page.
     path: []const u8,
-    /// From 1.
+    /// 1-based line number.
     line: usize,
     text: []const u8,
 };
 
-/// Each line of the Markdown pages below `root` that holds `query`, whatever
-/// the case, page by page in the order of their paths, in `arena`.
+/// Case-insensitively searches Markdown files under `root` for `query`, sorted by path.
 pub fn search(io: Io, arena: Allocator, root: []const u8, query: []const u8) ![]const Match {
     var docs = try Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
     defer docs.close(io);
@@ -73,9 +69,8 @@ fn lessThan(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
 }
 
-/// `jig docs [text...]`: prints where the docs are, or each line of them that
-/// holds the text, as `path:line: text`. Returns the exit code: 1 when there
-/// are no docs or no line holds the text.
+/// Implements `jig docs [text...]`: prints the docs path or matching `path:line: text`
+/// lines. Returns exit code 1 if docs are missing or no lines match.
 pub fn command(io: Io, arena: Allocator, root: ?[]const u8, args: []const []const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
     const path = root orelse {
         try err.writeAll("jig: the docs are not installed next to this program\n");
@@ -97,7 +92,6 @@ pub fn command(io: Io, arena: Allocator, root: ?[]const u8, args: []const []cons
 
 const testing = std.testing;
 
-/// A prefix with a program in `bin` and the docs where `zig build` puts them.
 const Prefix = struct {
     tmp: testing.TmpDir,
     root: []const u8,
@@ -153,7 +147,6 @@ test "jig docs prints the path, or the lines that hold the text in every page, w
     try testing.expectEqual(@as(u8, 0), try command(testing.io, arena, root, &.{"JIG.SANDBOX"}, &out.writer, &err.writer));
     try testing.expectEqualStrings(try arena.print("{s}/sandbox.md:3: jig.sandbox = {{}}\n", .{root}), out.written());
 
-    // The words are one text.
     out.clearRetainingCapacity();
     try testing.expectEqual(@as(u8, 0), try command(testing.io, arena, root, &.{ "the", "sandbox" }, &out.writer, &err.writer));
     try testing.expectEqualStrings(try arena.print("{s}/index.md:3: See the Sandbox page.\n", .{root}), out.written());
@@ -185,8 +178,6 @@ test "the section of the prompt names the docs and how to search them" {
     try testing.expect(std.mem.find(u8, text, "`jig docs <text>`") != null);
 }
 
-/// The names of the Lua API that `types` declares: `jig.name = ` and
-/// `function jig.name(`.
 fn declared(arena: Allocator, types: []const u8) ![]const []const u8 {
     var names: std.ArrayList([]const u8) = .empty;
     var lines = std.mem.splitScalar(u8, types, '\n');
@@ -213,7 +204,7 @@ test "every name of the Lua API in the docs is in its types" {
         try names.appendSlice(arena, try declared(arena, try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20))));
     }
     try testing.expect(names.items.len > 20);
-    // Their fields are known only when jig runs, or are the user's own.
+    // Dynamic or user-defined namespaces whose keys cannot be listed statically.
     const open = [_][]const u8{ "jig.actions.", "jig.paths.", "jig.prompt.", "jig.tools." };
 
     var docs = try Io.Dir.cwd().openDir(io, "docs", .{ .iterate = true });

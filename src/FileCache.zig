@@ -1,5 +1,4 @@
-//! What a reader takes from each file, kept until the file changes, so that
-//! a file is read again only when it changed.
+//! In-memory file cache invalidated on inode, size, or mtime change.
 
 const std = @import("std");
 
@@ -14,12 +13,11 @@ entries: std.StringHashMapUnmanaged(Entry) = .empty,
 
 pub const Entry = struct {
     stat: Io.File.Stat,
-    /// The path with symlinks resolved.
     real: [:0]const u8,
     bytes: []const u8,
 };
 
-/// Takes what the cache keeps from `file`, in `arena`. Null leaves the file out.
+/// Reads and returns the cached bytes from `file` into `arena`, or null to skip the file.
 pub const Read = *const fn (
     io: Io,
     arena: Allocator,
@@ -38,9 +36,9 @@ pub fn deinit(self: *FileCache) void {
     self.* = undefined;
 }
 
-/// The entry of the file at `path`, in `arena`. `read` gives its bytes the
-/// first time, and again when the inode, the size or the modification time
-/// of the file changes. Null when `path` is not a file or cannot be read.
+/// Returns the cached entry for `path` in `arena`, calling `read` on miss or
+/// when inode, size, or mtime changed. Returns null if `path` is not a regular
+/// file or cannot be read.
 pub fn get(
     self: *FileCache,
     io: Io,

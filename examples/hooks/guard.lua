@@ -1,8 +1,7 @@
--- A tool_call hook that refuses some commands before they run.
+-- Example tool_call hook that blocks specific bash commands.
 --
--- A reason that the hook returns becomes a failed result, so the model reads
--- why and can ask the user instead. The sandbox limits what a command can
--- touch. A hook like this one limits what the model may run.
+-- Returning a string blocks the call and sends that message to the model as a
+-- failed result. Use hooks like this to restrict commands beyond sandbox rules.
 
 local refused = {
   { pattern = "git%s+push", why = "pushing is for the user to do; say what to push" },

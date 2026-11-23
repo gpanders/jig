@@ -1,5 +1,5 @@
--- A tool_result hook that hides things that look like secrets before the
--- model reads a result. It sees the result of every tool, built-in or not.
+-- Example tool_result hook that redacts secret patterns from every tool result
+-- before it reaches the model.
 
 local patterns = {
   "sk%-[%w%-_]+",            -- API keys of several providers

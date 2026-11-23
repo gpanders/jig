@@ -16,16 +16,15 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const net = Io.net;
 
-/// The name of the socket in the directory of a core's shims.
 const socket_name = "core.sock";
 
-/// The longest line, its newline included, that the core reads from a shim.
+/// Maximum request line length (including newline) read from a shim.
 pub const max_line = 1024 * 1024;
 
 pub const Check = protocol.ui.SandboxRun;
 pub const Checked = protocol.core.Checked;
 
-/// A signal that is set when no one waits for an answer any more.
+/// Set when the waiting shim disconnects or is no longer listening.
 pub const Abandoned = Abort;
 
 /// Policy decision callback for a command run. Callable from any task once per
@@ -35,7 +34,7 @@ pub const Decider = struct {
     decide: *const fn (ctx: *anyopaque, arena: Allocator, check: Check, abandoned: *const Abandoned) Allocator.Error!Checked,
 };
 
-/// Runs the entries of `jig.sandbox.commands` that are functions.
+/// Evaluates function-valued entries in `jig.sandbox.commands`.
 pub const Judge = struct {
     ctx: *anyopaque,
     /// Runs the Lua decision callback `function` for `check` (allocating in
@@ -51,7 +50,7 @@ pub const Asker = struct {
     ask: *const fn (ctx: *anyopaque, question: []const u8, abandoned: *const Abandoned) bool,
 };
 
-/// A private directory and its copy of the program that launches commands.
+/// Private runtime directory and pinned copy of the launcher binary.
 pub const Runtime = struct {
     root: []const u8,
     launcher: [:0]const u8,
@@ -147,9 +146,8 @@ pub const Shims = struct {
         return self;
     }
 
-    /// Stops listening and ends the checks that wait, which a cancel ends.
-    /// The decider must stay usable until then. Leaves the socket file. Can
-    /// be called more than once.
+    /// Stops listening and cancels in-flight checks. `decider` must remain valid
+    /// until `stop` returns. Leaves the socket file on disk. Idempotent.
     pub fn stop(self: *Shims) void {
         if (self.stopped) return;
         self.stopped = true;
@@ -187,7 +185,7 @@ pub const Shims = struct {
         var abandoned: Abandoned = .{};
         const outcome: protocol.core.Response.Outcome = switch (request.method) {
             .sandbox_run => |check| outcome: {
-                // Without a watch, a dialog could wait for a shim that is gone.
+                // Watch the socket so a confirmation dialog unblocks if the shim dies.
                 var watching = self.io.concurrent(watch, .{ self.io, &reader, &abandoned }) catch break :outcome .{ .err = .{ .code = .busy } };
                 defer watching.cancel(self.io);
                 break :outcome if (self.decider.decide(self.decider.ctx, arena, check, &abandoned)) |checked|
@@ -204,8 +202,7 @@ pub const Shims = struct {
         writer.interface.flush() catch return;
     }
 
-    /// Sets `abandoned` when the shim closes its end or sends more: it was
-    /// killed, it timed out, or it is no shim.
+    /// Sets `abandoned` if the shim closes its socket or sends unexpected bytes.
     fn watch(io: Io, reader: *net.Stream.Reader, abandoned: *Abandoned) void {
         _ = reader.interface.peekByte() catch |err| switch (err) {
             error.EndOfStream => {},
@@ -215,7 +212,6 @@ pub const Shims = struct {
     }
 };
 
-/// One line from `reader` without its newline, in `arena`.
 fn readLine(arena: Allocator, reader: *Io.Reader) error{ TooLarge, Disconnected, OutOfMemory }![]const u8 {
     var line: Io.Writer.Allocating = .init(arena);
     _ = reader.streamDelimiterLimit(&line.writer, '\n', .limited(max_line)) catch |err| return switch (err) {
@@ -227,7 +223,6 @@ fn readLine(arena: Allocator, reader: *Io.Reader) error{ TooLarge, Disconnected,
     return line.written();
 }
 
-/// The sink of a connection that is no UI.
 const nowhere: protocol.Sink(protocol.core.Message, .blocking) = .{ .ctx = undefined, .sendFn = drop };
 
 fn drop(_: *anyopaque, _: protocol.core.Message) bool {
@@ -262,22 +257,17 @@ pub fn rootPath(io: Io, arena: Allocator, env: *const std.process.Environ.Map) !
 /// Evaluates per-command sandbox policies against base rules.
 pub const Policies = struct {
     io: Io,
-    /// The base specs of the sandbox.
     base: []const sandbox.Spec,
     commands: []const sandbox.Command,
-    /// The places of the base, for the rules of a command.
     places: sandbox.Places,
-    /// Where the shims are, which no command reaches.
+    /// Shim runtime root directory, hidden from all sandboxed commands.
     root: []const u8,
     bin: []const u8,
-    /// The environment of the core, whose variables a command's rules can
-    /// let through.
     env: *const std.process.Environ.Map,
-    /// The variables of the base, which every command gets already.
     base_policy: *const sandbox.Policy,
-    /// Runs the entries that are functions. Without one, such an entry denies.
+    /// Evaluates function-valued command entries. Null denies them.
     judge: ?Judge = null,
-    /// Answers the entries that ask. Without one, such an entry denies.
+    /// Prompts for `ask` command entries. Null denies them.
     asker: ?Asker = null,
 
     pub fn decider(self: *Policies) Decider {
@@ -327,7 +317,6 @@ pub const Policies = struct {
         }
     }
 
-    /// The command `name` with `rules` joined into the base.
     fn allowed(self: *const Policies, arena: Allocator, name: []const u8, rules: sandbox.Spec, call: u64) Allocator.Error!Checked {
         const path = try find(self.io, arena, self.env.get("PATH") orelse "", name, self.bin) orelse
             return denied(arena, "{s}: command not found", .{name});
@@ -392,7 +381,7 @@ fn commandLine(arena: Allocator, request: Check) Allocator.Error![]const u8 {
     return line.items;
 }
 
-/// Removes the directories of cores that are no longer running.
+/// Removes runtime directories left behind by dead core processes.
 pub fn removeStale(io: Io, gpa: Allocator, parent: []const u8) void {
     var dir = Io.Dir.cwd().openDir(io, parent, .{ .iterate = true }) catch return;
     defer dir.close(io);
@@ -417,7 +406,7 @@ fn alive(pid: std.posix.pid_t) bool {
 
 extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
 
-/// A copy of `from` at `to` that shares its blocks where the file system can.
+/// Copies `from` to `to`, using copy-on-write (`clonefile`) on macOS when available.
 fn clone(io: Io, gpa: Allocator, from: []const u8, to: []const u8) !void {
     if (builtin.os.tag.isDarwin()) {
         const source = try gpa.dupeSentinel(u8, from, 0);
@@ -429,8 +418,7 @@ fn clone(io: Io, gpa: Allocator, from: []const u8, to: []const u8) !void {
     try Io.Dir.cwd().copyFile(from, Io.Dir.cwd(), to, io, .{});
 }
 
-/// The first program named `name` in `path`, the value of PATH, outside
-/// the directory `skip`. In `arena`.
+/// Finds the first executable `name` in `PATH` (`path`), skipping `skip`.
 pub fn find(io: Io, arena: Allocator, path: []const u8, name: []const u8, skip: ?[]const u8) Allocator.Error!?[]const u8 {
     var dirs = std.mem.tokenizeScalar(u8, path, ':');
     while (dirs.next()) |dir| {
@@ -445,9 +433,8 @@ pub fn find(io: Io, arena: Allocator, path: []const u8, name: []const u8, skip: 
 extern "c" fn proc_pidpath(pid: c_int, buffer: [*]u8, size: u32) c_int;
 extern "c" fn sandbox_check(pid: c_int, operation: ?[*:0]const u8, filter: c_int, ...) c_int;
 
-/// The path of the running program as the kernel knows it, which the caller
-/// of a program cannot choose as it can `argv[0]`. Null where jig cannot
-/// learn it.
+/// Kernel-reported path of the current executable (cannot be spoofed via `argv[0]`).
+/// Returns null on unsupported platforms.
 pub fn imagePath(buffer: []u8) ?[]const u8 {
     if (!builtin.os.tag.isDarwin()) return null;
     const len = proc_pidpath(std.c.getpid(), buffer.ptr, @intCast(buffer.len));
@@ -455,8 +442,7 @@ pub fn imagePath(buffer: []u8) ?[]const u8 {
     return buffer[0..@intCast(len)];
 }
 
-/// Whether the program at `image` is a shim: it is in the `bin` directory
-/// of a core's shims, next to its socket.
+/// Returns whether `image` sits in a core shim `bin` directory beside its socket.
 pub fn isShim(io: Io, image: []const u8) bool {
     const bin = Io.Dir.path.dirname(image) orelse return false;
     if (!std.mem.eql(u8, Io.Dir.path.basename(bin), "bin")) return false;
@@ -481,7 +467,7 @@ pub fn run(io: Io, arena: Allocator, image: []const u8, args: []const []const u8
 fn runOrFail(io: Io, arena: Allocator, image: []const u8, args: []const []const u8, env: *std.process.Environ.Map, err: *Io.Writer) !u8 {
     const name = Io.Dir.path.basename(image);
     const bin = Io.Dir.path.dirname(image).?;
-    // A command inside a command that has its own sandbox runs in that sandbox.
+    // Already inside a per-command sandbox; exec the real binary directly.
     if (comptime builtin.os.tag.isDarwin()) {
         if (sandbox_check(std.c.getpid(), null, 0) == 1) {
             const path = try find(io, arena, env.get("PATH") orelse "", name, bin) orelse return error.CommandNotFound;

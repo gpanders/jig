@@ -11,15 +11,13 @@ pub const Ended = @import("Ended.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// An action of the core that can run now.
 pub const Available = struct {
-    /// Such as `interrupt` or `bash.background`.
+    /// Action name (e.g. `interrupt` or `bash.background`).
     name: []const u8,
-    /// Human-readable lowercase label, such as `run in background`.
+    /// Human-readable lowercase label (e.g. `run in background`).
     label: []const u8,
 };
 
-/// Whether two lists name the same actions with the same labels, in order.
 pub fn sameList(a: []const Available, b: []const Available) bool {
     if (a.len != b.len) return false;
     for (a, b) |x, y| {
@@ -28,7 +26,6 @@ pub fn sameList(a: []const Available, b: []const Available) bool {
     return true;
 }
 
-/// Copies a list of actions with their names and labels.
 pub fn copyList(gpa: Allocator, list: []const Available) Allocator.Error![]Available {
     const copied = try gpa.alloc(Available, list.len);
     var made: usize = 0;
@@ -42,7 +39,6 @@ pub fn copyList(gpa: Allocator, list: []const Available) Allocator.Error![]Avail
     return copied;
 }
 
-/// Frees a list that `copyList` made.
 pub fn freeList(gpa: Allocator, list: []const Available) void {
     for (list) |action| {
         gpa.free(action.name);
@@ -51,13 +47,12 @@ pub fn freeList(gpa: Allocator, list: []const Available) void {
     gpa.free(list);
 }
 
-/// An action that a UI runs itself, with the keys that it binds by default.
+/// Action handled locally by a UI along with its default key bindings.
 pub const UiAction = struct {
     name: []const u8,
     keys: []const []const u8 = &.{},
 };
 
-/// A copy of `list` that `freeUiActions` frees.
 pub fn dupeUiActions(gpa: Allocator, list: []const UiAction) Allocator.Error![]const UiAction {
     const copy = try gpa.alloc(UiAction, list.len);
     var made: usize = 0;
@@ -96,13 +91,12 @@ fn freeUiAction(gpa: Allocator, action: UiAction) void {
 }
 
 pub const interrupt: Available = .{ .name = "interrupt", .label = "interrupt" };
-/// Gives the prompts that wait back to the editor, while the run goes on.
+/// Returns queued prompts to the editor while the current run continues.
 pub const recall: Available = .{ .name = "recall", .label = "recall queued" };
-/// Takes `{ instructions = "..." }` as its arguments.
+/// Accepts `{ instructions = "..." }` as JSON arguments.
 pub const compact: Available = .{ .name = "compact", .label = "compact" };
 
-/// The key bindings of the core, oldest first, so that a newer one is tried
-/// first. A UI binds the keys of its own actions when it attaches.
+/// Default core key bindings, oldest first (newer bindings take precedence).
 pub const defaults = [_]struct { []const u8, []const u8 }{
     .{ "ctrl+c", "interrupt" },
     .{ "esc", "interrupt" },
@@ -113,36 +107,31 @@ pub const defaults = [_]struct { []const u8, []const u8 }{
 
 /// Target invoked by a key binding.
 pub const Action = union(enum) {
-    /// The name of an action.
     name: []const u8,
-    /// A function of an extension, which the extension knows by this number.
+    /// Lua registry reference for a bound extension function.
     function: i32,
 };
 
 pub const Binding = struct {
-    /// Never used again for another binding.
+    /// Monotonic binding ID, never reused.
     id: u32,
     key: keys.Key,
     action: Action,
-    /// The arguments of the action as JSON. Empty for none.
     args_json: []const u8 = "",
-    /// A default key of an action of the UI.
     of_ui: bool = false,
 };
 
-/// Runs a function of an extension that a key is bound to, with the
-/// arguments of the binding.
+/// Dispatches key-bound extension functions asynchronously.
 pub const Caller = struct {
     ctx: *anyopaque,
-    /// Starts the function `function` with the arguments `args_json`, which
-    /// can be empty, and returns without waiting. Once the function ended,
-    /// `ended` runs on any task.
+    /// Starts `function` with optional `args_json` without blocking. Invokes
+    /// `ended` from any task when finished.
     call: *const fn (ctx: *anyopaque, function: i32, args_json: []const u8, ended: Ended) error{OutOfMemory}!void,
-    /// Stops each function that runs.
+    /// Stops all running key-bound functions.
     stop: *const fn (ctx: *anyopaque) void,
 };
 
-/// The key bindings. Safe to use from any task.
+/// Thread-safe key binding table.
 pub const Bindings = struct {
     gpa: Allocator,
     io: std.Io,
@@ -151,7 +140,6 @@ pub const Bindings = struct {
     /// Keys or `(key, action)` pairs removed by `unbind`, skipped when a UI attaches later.
     removed: std.ArrayList(Removed) = .empty,
     next_id: u32 = 1,
-    /// Hears that the bindings changed, after the change.
     changed: ?Changed = null,
 
     const Removed = struct {
@@ -165,7 +153,6 @@ pub const Bindings = struct {
         notify: *const fn (ctx: *anyopaque) void,
     };
 
-    /// Bindings with the defaults of jig.
     pub fn init(gpa: Allocator, io: std.Io) Allocator.Error!Bindings {
         var self: Bindings = .{ .gpa = gpa, .io = io };
         errdefer self.deinit();
@@ -259,9 +246,8 @@ pub const Bindings = struct {
         }
     }
 
-    /// Removes the bindings of `key`, or only those to the action `name`.
-    /// A UI that attaches later does not bind them either. Returns how many
-    /// it removed.
+    /// Removes bindings for `key` (or only those targeting `name`) and records
+    /// them so later UI attaches skip matching defaults. Returns the removed count.
     pub fn unbind(self: *Bindings, key: keys.Key, name: ?[]const u8) Allocator.Error!usize {
         var removed: usize = 0;
         {
@@ -299,7 +285,6 @@ pub const Bindings = struct {
         return removed;
     }
 
-    /// Whether `unbind` removed `key`, or `key` to the action `name`.
     fn isRemoved(self: *const Bindings, key: keys.Key, name: []const u8) bool {
         for (self.removed.items) |entry| {
             if (!entry.key.eql(key)) continue;
@@ -313,7 +298,7 @@ pub const Bindings = struct {
         if (self.changed) |changed| changed.notify(changed.ctx);
     }
 
-    /// A copy of every binding that a key runs, oldest first, in `arena`.
+    /// Returns a cloned snapshot of all bindings in `arena`, oldest first.
     pub fn snapshot(self: *Bindings, arena: Allocator) Allocator.Error![]const Binding {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
@@ -322,7 +307,7 @@ pub const Bindings = struct {
         return copy;
     }
 
-    /// A copy of the binding with this id, in `arena`. Null when there is none.
+    /// Returns a copy of the binding with `id` in `arena`, or null if missing.
     pub fn get(self: *Bindings, arena: Allocator, id: u32) Allocator.Error!?Binding {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
@@ -335,8 +320,7 @@ pub const Bindings = struct {
         return null;
     }
 
-    /// The key of the newest binding to the action `name`, in `arena`. Null
-    /// when no key is bound to it.
+    /// Returns the canonical key spelling of the newest binding to `name`, or null.
     pub fn keyOf(
         self: *Bindings,
         arena: Allocator,
@@ -368,7 +352,7 @@ pub const Bindings = struct {
     }
 };
 
-/// The one spelling of `key`, in `arena`.
+/// Formats `key` in canonical spelling into `arena`.
 pub fn spell(arena: Allocator, key: keys.Key) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     key.format(&out.writer) catch return error.OutOfMemory;
