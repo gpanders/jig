@@ -135,6 +135,8 @@ pub const Agent = struct {
         done,
         /// The runner's answer to a job.
         turn: Turn.Event,
+        /// The owner's call worker ended.
+        calls_ended,
         stop,
         /// Something happened that the model should hear. The owner owns it.
         wake: provider.Event,
@@ -616,7 +618,8 @@ pub const Agent = struct {
             .overlay_open => |open| open.overlay.deinit(self.gpa),
             .overlay_update => |overlay| overlay.deinit(self.gpa),
             .attached => |attached| attached.deinit(self.gpa),
-            .done, .turn, .stop, .end, .chosen, .rebound, .tick, .overlay_close, .catalog, .models, .compacting => {},
+            .done, .turn, .calls_ended, .stop, .end, .chosen, .rebound, .tick => {},
+            .overlay_close, .catalog, .models, .compacting => {},
             .key_ended, .delivered, .painted, .repaint, .outbox => {},
         };
         self.bindings.changed = null;

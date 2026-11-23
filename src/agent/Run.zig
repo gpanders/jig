@@ -533,6 +533,12 @@ pub const Batch = struct {
     }
 };
 
+pub fn workBatch(batch: *Batch) void {
+    const agent = batch.run.agent;
+    batch.run.runBatch(batch);
+    agent.events.putOneUncancelable(agent.io, .calls_ended) catch unreachable;
+}
+
 /// Executes `batch`'s calls and populates each result. Mutates only `self.known`.
 pub fn runBatch(self: *Run, batch: *Batch) void {
     const agent = self.agent;
