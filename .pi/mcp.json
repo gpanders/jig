@@ -2,6 +2,9 @@
   "mcpServers": {
     "treadle": {
       "url": "https://spindle.gpanders.com/mcp"
+    },
+    "squawkbox": {
+      "url": "https://squawkbox.gpanders.com/mcp"
     }
   }
 }
