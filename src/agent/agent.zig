@@ -458,14 +458,11 @@ pub const Agent = struct {
         return try sessions.read(arena, try journal.snapshot(arena));
     }
 
-    /// Work item for the runner: user prompts, events or a compaction.
+    /// Work item for the runner.
     pub const Input = union(enum) {
-        /// One of the conversation turn's worker commands. The runner answers
-        /// with `turn`.
+        /// One of the conversation turn's worker commands, or a compaction
+        /// that the user asked for. The runner answers with `turn`.
         job: Job,
-        /// Compacts the conversation with these instructions. The runner
-        /// owns them and answers with `done`.
-        compact: []const u8,
         /// Ends the run. The runner answers with `done`.
         end,
     };
@@ -1002,12 +999,6 @@ pub const Agent = struct {
                 };
                 self.events.putOneUncancelable(self.io, .{ .turn = answer }) catch unreachable;
             },
-            .compact => |extra| {
-                self.compactNow(extra) catch |err| switch (err) {
-                    error.OutOfMemory => self.sendNotice(.err, "out of memory"),
-                };
-                self.endRun();
-            },
             .end => self.endRun(),
         } else |_| {}
     }
@@ -1015,14 +1006,6 @@ pub const Agent = struct {
     fn endRun(self: *Agent) void {
         self.registry.runEnd(self.notifier());
         self.events.putOneUncancelable(self.io, .done) catch unreachable;
-    }
-
-    /// Takes ownership of `extra`.
-    fn compactNow(self: *Agent, extra: []const u8) !void {
-        defer self.gpa.free(extra);
-        const run = &self.conversation;
-        _ = try run.compact(run.chosen(), extra, .manual);
-        if (self.abort.isSet()) self.sendNotice(.interrupted, "interrupted");
     }
 
     fn post(ctx: *anyopaque, message: protocol.core.Message) bool {
@@ -1166,7 +1149,7 @@ pub const Agent = struct {
         return now;
     }
 
-    const Writer = struct { entry: *const models.Entry, name: []const u8, level: models.Level };
+    pub const Writer = struct { entry: *const models.Entry, name: []const u8, level: models.Level };
 
     /// Model and level used for compaction summaries, or null if unavailable.
     /// Request metadata for tool calls and hooks with model `name`.
@@ -3057,6 +3040,35 @@ test "compact action summarizes with binding instructions for subsequent prompts
 
     try harness.run("next");
     try expectMessages(&.{ .{ .summary = "short" }, .{ .assistant = .{ .text = "answer", .tool_calls = &.{} } }, .{ .user = "next" } }, harness.request(2).messages);
+}
+
+test "an interrupted compact action keeps the history" {
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .text = &.{"answer"} },
+        .{ .text = &.{"half"}, .wait_for_abort = true },
+        .{ .text = &.{"done"} },
+    }, compactingOptions());
+    defer harness.deinit();
+
+    try harness.run("first");
+    try expectActions(&harness, &.{"compact"});
+    try testing.expect(harness.agent.trigger("compact"));
+    for (0..5000) |_| {
+        if (harness.script.count() == 2) break;
+        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+    } else return error.Timeout;
+    try harness.interrupt();
+    try harness.log.waitFor(.agent_end, 2);
+    try testing.expect(hasNotice(&harness, "interrupted"));
+    try testing.expect(!hasNotice(&harness, "compact"));
+
+    try harness.run("next");
+    try expectMessages(&.{
+        .{ .user = "first" },
+        .{ .assistant = .{ .text = "answer", .tool_calls = &.{} } },
+        .{ .user = "next" },
+    }, harness.request(2).messages);
 }
 
 test "a request that the provider refused for its size compacts once and goes again" {

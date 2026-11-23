@@ -1180,10 +1180,7 @@ fn carryOut(self: *Owner, commands: []const Turn.Command) ?Turn.Event {
     const run = &self.agent.conversation;
     for (commands) |command| switch (command) {
         .compact, .wait_tools, .prepare, .stream => {
-            std.debug.assert(!self.job_out);
-            self.job_out = true;
-            run.out = null;
-            self.sendToRunner(.{ .job = .{ .exchange = &self.exchange.?, .command = command } });
+            self.startJob(command);
             return null;
         },
         .call => |index| return self.startCalls(index),
@@ -1205,6 +1202,13 @@ fn carryOut(self: *Owner, commands: []const Turn.Command) ?Turn.Event {
         },
     };
     return null;
+}
+
+fn startJob(self: *Owner, command: Turn.Command) void {
+    std.debug.assert(!self.job_out);
+    self.job_out = true;
+    self.agent.conversation.out = null;
+    self.sendToRunner(.{ .job = .{ .exchange = &self.exchange.?, .command = command } });
 }
 
 /// Gives the turn an interrupt. While a job runs, the turn gets the
@@ -1255,11 +1259,20 @@ fn jobAnswered(self: *Owner, event: Turn.Event) void {
     std.debug.assert(self.job_out);
     self.job_out = false;
     self.agent.conversation.out = self.ownSink();
+    if (self.turn == null) return self.compacted(event);
     if (self.agent.abort.isSet() and !self.turn.?.interrupted and event != .out_of_memory) {
         self.advance(.interrupt);
         if (self.turn == null) return;
     }
     self.advance(event);
+}
+
+/// Ends a manual compaction.
+fn compacted(self: *Owner, event: Turn.Event) void {
+    if (event == .out_of_memory) return self.endTurn(.out_of_memory);
+    _ = self.agent.conversation.carry(&self.exchange.?, .record_summary) catch return self.endTurn(.out_of_memory);
+    if (self.agent.abort.isSet()) self.sendNotice(.interrupted, "interrupted");
+    self.endTurn(.done);
 }
 
 fn checkModelAgain(self: *Owner) void {
@@ -1292,20 +1305,28 @@ fn sendOwn(ctx: *anyopaque, message: protocol.core.Message) bool {
     return true;
 }
 
-/// Gives the runner a compaction, with what `args_json` asks of it.
+/// Starts a compaction with the instructions in `args_json`.
 fn startCompact(self: *Owner, args_json: []const u8) bool {
+    std.debug.assert(!self.running);
+    std.debug.assert(self.exchange == null);
     const agent = self.agent;
     const Args = struct { instructions: []const u8 = "" };
     var arena_state: std.heap.ArenaAllocator = .init(agent.gpa);
     defer arena_state.deinit();
     const args: Args = if (args_json.len == 0) .{} else std.json.parseFromSliceLeaky(Args, arena_state.allocator(), args_json, .{ .ignore_unknown_fields = true }) catch .{};
-    const extra = agent.gpa.dupe(u8, args.instructions) catch return false;
+    const instructions = agent.gpa.dupe(u8, args.instructions) catch return false;
     agent.abort.reset();
+    self.exchange = .{
+        .waited = null,
+        .now = agent.conversation.chosen(),
+        .prompt_arena = .init(agent.gpa),
+        .instructions = instructions,
+    };
     self.send(.agent_start);
-    self.sendToRunner(.{ .compact = extra });
     self.running = true;
     self.publish();
     self.showActivity();
+    self.startJob(.{ .compact = .manual });
     return true;
 }
 

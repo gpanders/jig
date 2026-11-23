@@ -260,6 +260,19 @@ pub const Exchange = struct {
     calls: []const ToolCall = &.{},
     /// Events held until `take_wakes`.
     woken: std.ArrayList(provider.Event) = .empty,
+    /// The user's instructions for a summary. Owned.
+    instructions: []const u8 = "",
+    /// From `compact` until `record_summary`.
+    summary: ?Summarized = null,
+};
+
+pub const Summarized = struct {
+    writer: Agent.Writer,
+    usage: ?provider.Usage,
+    /// Null when no summary came. Owned.
+    text: ?[]const u8 = null,
+    /// The number of oldest messages to replace.
+    at: u32,
 };
 
 pub fn endExchange(self: *Run, exchange: *Exchange) void {
@@ -269,6 +282,8 @@ pub fn endExchange(self: *Run, exchange: *Exchange) void {
     exchange.prompt_arena.deinit();
     for (exchange.woken.items) |event| event.deinit(gpa);
     exchange.woken.deinit(gpa);
+    gpa.free(exchange.instructions);
+    if (exchange.summary) |summary| if (summary.text) |text| gpa.free(text);
 }
 
 fn endStream(self: *Run, exchange: *Exchange) void {
@@ -291,12 +306,10 @@ pub fn carry(self: *Run, exchange: *Exchange, command: Turn.Command) !Carried {
         .check_model => return .{ .answer = .{ .model = self.checkModel(exchange) } },
         .record_selection => self.recordSelection(exchange.now),
         .compact => |why| {
-            const ok = try self.compact(exchange.now, "", switch (why) {
-                .auto => .auto,
-                .overflow => .overflow,
-            });
+            const ok = try self.summarize(exchange, why);
             return .{ .answer = .{ .compacted = if (ok) .ok else .failed } };
         },
+        .record_summary => try self.keepSummary(exchange),
         .cancel => {},
         .wait_tools => {
             // Wait for still-connecting MCP servers to list their tools.
@@ -674,27 +687,26 @@ fn reportUsage(self: *Run, model: *const models.Entry, name: []const u8, usage: 
     if (report) |found| self.send(.{ .usage = found });
 }
 
-/// Replaces older history with a summary. Returns whether compaction
-/// succeeded. `extra` holds optional user instructions for the summary.
-pub fn compact(
-    self: *Run,
-    now: Agent.Chosen,
-    extra: []const u8,
-    reason: enum { manual, auto, overflow },
-) !bool {
+/// Summarizes the older history and keeps the summary in `exchange` for
+/// `keepSummary`. Returns whether a summary came.
+fn summarize(self: *Run, exchange: *Exchange, why: Turn.Compaction) !bool {
     const agent = self.agent;
     const gpa = agent.gpa;
+    assert(exchange.summary == null);
+    const now = exchange.now;
     const limits = compaction.limits(agent.compaction, now.entry);
     const at = compaction.cut(self.history.items, limits.keep_recent) orelse {
         self.say(
-            if (reason == .manual) .info else .err,
+            if (why == .manual) .info else .err,
             "nothing to compact: the conversation is not longer than what compaction keeps",
         );
         return false;
     };
     const writer = agent.summaryWriter(now) orelse {
         var buffer: [256]u8 = undefined;
-        self.say(.err, std.mem.print(&buffer, "cannot compact: the model {s} is not available", .{agent.compaction.model.?}) catch "cannot compact: its model is not available");
+        const model = agent.compaction.model.?;
+        self.say(.err, std.mem.print(&buffer, "cannot compact: the model {s} is not available", .{model}) catch
+            "cannot compact: its model is not available");
         return false;
     };
 
@@ -703,7 +715,7 @@ pub fn compact(
     const arena = arena_state.allocator();
     const messages = try arena.alloc(Message, at + 1);
     @memcpy(messages[0..at], self.history.items[0..at]);
-    messages[at] = .{ .user = try compaction.request(arena, agent.compaction, extra) };
+    messages[at] = .{ .user = try compaction.request(arena, agent.compaction, exchange.instructions) };
     const shown = try self.request(
         arena,
         agent.metadata(writer.entry, writer.name, writer.level),
@@ -732,41 +744,57 @@ pub fn compact(
         &diagnostics,
     );
 
-    const before = if (self.context_tokens > 0) self.context_tokens else compaction.estimateAll(self.history.items);
     const text = std.mem.trim(u8, summary.text.items, &std.ascii.whitespace);
     const ok = if (reply) |_| !summary.out_of_memory and text.len > 0 and !agent.abort.isSet() else |_| false;
-    const after = if (ok)
-        before -| compaction.estimateAll(self.history.items[0..at]) + compaction.estimate(.{ .summary = text }) + compaction.summary_intro.len / 4
+    exchange.summary = .{ .writer = writer, .usage = summary.usage, .at = @intCast(at) };
+    if (ok) {
+        exchange.summary.?.text = try gpa.dupe(u8, text);
+        return true;
+    }
+    if (agent.abort.isSet()) return false;
+    if (reply) |_| {} else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+    if (summary.out_of_memory) return error.OutOfMemory;
+    const detail = diagnostics.message();
+    const failure = if (reply) |_|
+        (if (summary.calls > 0)
+            "the model called a tool instead of writing a summary"
+        else
+            "the model wrote no summary")
+    else |_| if (detail.len == 0) "provider error" else detail;
+    var buffer: [64 + diagnostics.buffer.len]u8 = undefined;
+    self.say(.err, std.mem.print(&buffer, "compaction failed: {s}", .{failure}) catch "compaction failed");
+    return false;
+}
+
+/// Records the kept summary's usage. Replaces the older history with the
+/// summary when one came.
+fn keepSummary(self: *Run, exchange: *Exchange) !void {
+    const gpa = self.agent.gpa;
+    const summarized = exchange.summary orelse return;
+    exchange.summary = null;
+    const before = if (self.context_tokens > 0) self.context_tokens else compaction.estimateAll(self.history.items);
+    const after = if (summarized.text) |text|
+        before -| compaction.estimateAll(self.history.items[0..summarized.at]) +
+            compaction.estimate(.{ .summary = text }) + compaction.summary_intro.len / 4
     else
         before;
-    if (summary.usage) |usage| {
-        if (ok) self.context_tokens = after;
-        self.reportUsage(writer.entry, writer.name, usage, self.context_tokens);
+    if (summarized.usage) |usage| {
+        if (summarized.text != null) self.context_tokens = after;
+        self.reportUsage(summarized.writer.entry, summarized.writer.name, usage, self.context_tokens);
     }
-    if (!ok) {
-        if (agent.abort.isSet()) return false;
-        if (reply) |_| {} else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
-        if (summary.out_of_memory) return error.OutOfMemory;
-        const detail = diagnostics.message();
-        const why = if (reply) |_|
-            (if (summary.calls > 0) "the model called a tool instead of writing a summary" else "the model wrote no summary")
-        else |_| if (detail.len == 0) "provider error" else detail;
-        var buffer: [64 + diagnostics.buffer.len]u8 = undefined;
-        self.say(.err, std.mem.print(&buffer, "compaction failed: {s}", .{why}) catch "compaction failed");
-        return false;
-    }
-
-    try self.history.ensureUnusedCapacity(gpa, 1);
-    const owned = try gpa.dupe(u8, text);
-    for (self.history.items[0..at]) |message| message.deinit(gpa);
-    self.history.replaceRangeAssumeCapacity(0, at, &.{.{ .summary = owned }});
+    const text = summarized.text orelse return;
+    self.history.ensureUnusedCapacity(gpa, 1) catch |err| {
+        gpa.free(text);
+        return err;
+    };
+    for (self.history.items[0..summarized.at]) |message| message.deinit(gpa);
+    self.history.replaceRangeAssumeCapacity(0, summarized.at, &.{.{ .summary = text }});
     if (self.journal) |journal| {
-        self.keep(journal.compaction(owned, self.history.items.len - 1, before, after, writer.name));
+        self.keep(journal.compaction(text, self.history.items.len - 1, before, after, summarized.writer.name));
     }
     self.context_tokens = after;
     var buffer: [64]u8 = undefined;
     self.say(.info, compaction.describe(&buffer, before, after));
-    return true;
 }
 
 fn skipRemaining(self: *Run, calls: []const ToolCall) !void {

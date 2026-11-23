@@ -53,6 +53,8 @@ pub const Compaction = enum {
     auto,
     /// The provider refused the request as too long.
     overflow,
+    /// The user asked for it. Only the loop gives it, outside a turn.
+    manual,
 };
 
 pub const Event = union(enum) {
@@ -96,6 +98,8 @@ pub const Command = union(enum) {
     record_selection,
     /// Answers with `compacted`.
     compact: Compaction,
+    /// Records the summary's usage, and the summary when it came.
+    record_summary,
     /// Cancels the state's worker. Its answer still comes.
     cancel,
     /// Answers with `tools_ready`.
@@ -227,6 +231,8 @@ fn compact(self: *Turn, why: Compaction, out: *Commands) void {
 
 fn compacted(self: *Turn, result: @FieldType(Event, "compacted"), out: *Commands) void {
     assert(self.state == .compacting);
+    // A failed or interrupted summary request was billed too.
+    give(out, .record_summary);
     if (self.interrupted) return self.stop(out);
     switch (self.compacting) {
         .auto => {
@@ -241,6 +247,7 @@ fn compacted(self: *Turn, result: @FieldType(Event, "compacted"), out: *Commands
             },
             .failed => self.finish(.done, out),
         },
+        .manual => unreachable,
     }
 }
 
@@ -424,7 +431,7 @@ test "a turn over the limit compacts first and does not retry after a failure" {
     const over: Event = .{ .model = .{ .ready = .{ .over_limit = true } } };
     try expectSteps(&turn, &.{
         .{ over, &.{ .record_selection, .{ .compact = .auto } } },
-        .{ .{ .compacted = .failed }, &.{.wait_tools} },
+        .{ .{ .compacted = .failed }, &.{ .record_summary, .wait_tools } },
         .{ .tools_ready, &.{ .take_prompts, .prepare } },
         .{ .prepared, &.{.stream} },
         .{ finished(.tool_calls, 1), &.{ .record_usage, .keep_reply, .{ .call = 0 } } },
@@ -438,7 +445,7 @@ test "a too-long request compacts once and asks again" {
     const overflow: Event = .{ .streamed = .{ .failed = .{ .overflow = true } } };
     try expectSteps(&turn, &to_stream ++ [_]Step{
         .{ overflow, &.{ .record_usage, .drop_shown, .{ .notice = .provider_error }, .{ .compact = .overflow } } },
-        .{ .{ .compacted = .ok }, &.{ .take_wakes, .check_model } },
+        .{ .{ .compacted = .ok }, &.{ .record_summary, .take_wakes, .check_model } },
     } ++ to_stream ++ [_]Step{
         .{ overflow, &.{ .record_usage, .drop_shown, .{ .notice = .provider_error }, .{ .end = .done } } },
     });
@@ -473,7 +480,7 @@ test "an interrupt cancels the worker and ends the turn once the worker ended" {
     try expectSteps(&compacting, &.{
         .{ .{ .model = .{ .ready = .{ .over_limit = true } } }, &.{ .record_selection, .{ .compact = .auto } } },
         .{ .interrupt, &.{.cancel} },
-        .{ .{ .compacted = .ok }, &interrupted },
+        .{ .{ .compacted = .ok }, &([_]Command{.record_summary} ++ interrupted) },
     });
     var preparing: Turn = .{};
     try expectSteps(&preparing, &to_stream[0..2].* ++ [_]Step{
