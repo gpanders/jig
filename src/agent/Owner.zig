@@ -19,6 +19,8 @@ const UiSink = protocol.Sink(protocol.core.Message, .blocking);
 const Agent = @import("agent.zig").Agent;
 const Notes = @import("agent.zig").Notes;
 const Outbox = @import("Outbox.zig");
+const Run = @import("Run.zig");
+const Turn = @import("Turn.zig");
 
 const Owner = @This();
 
@@ -38,8 +40,19 @@ writers: u32 = 0,
 restarting: ?Restarting = null,
 /// The prompts that wait for the runner.
 queued: std.ArrayList([]const u8),
-/// The runner has a prompt.
+/// A run of prompts or a compaction is active.
 running: bool = false,
+/// The conversation's turn while it runs.
+turn: ?Turn = null,
+/// The turn's request and reply.
+exchange: ?Run.Exchange = null,
+/// The pending model's full name, as selected when the run started.
+/// Replacing the model before its catalog comes counts as the model
+/// disappearing.
+waited: ?[]const u8 = null,
+/// The runner has a job and has not answered. The owner does not touch
+/// the conversation until it answers.
+job_out: bool = false,
 /// The runner writes a summary.
 compacting: bool = false,
 stopping: bool = false,
@@ -150,6 +163,7 @@ pub fn main(agent: *Agent) void {
                 self.forgetCall();
                 self.finish();
             },
+            .turn => |event| self.jobAnswered(event),
             .stop => self.stop(),
             .end => self.ending = true,
             .key_ended => {
@@ -161,15 +175,11 @@ pub fn main(agent: *Agent) void {
             .painted => |expires| self.painted(expires),
             .repaint => self.repaint(),
             .wake => |event| self.wake(event),
-            .take => |take| {
-                // After an interrupt, the prompts go back to the user.
-                if (!agent.abort.isSet()) take.prompts = self.takeQueued();
-                take.done.set(agent.io);
-            },
             .chosen => {
                 const selected = self.selection();
                 self.agent.wanted_level = selected.wanted;
                 self.announce(selected);
+                self.checkModelAgain();
             },
             .rebound => {
                 self.sendBindings();
@@ -184,7 +194,10 @@ pub fn main(agent: *Agent) void {
                 self.compacting = now;
                 self.showActivity();
             },
-            .models => |list| self.replaceModels(list.entries, list.full_names, list.fallback),
+            .models => |list| {
+                self.replaceModels(list.entries, list.full_names, list.fallback);
+                self.checkModelAgain();
+            },
             .catalog => |state| {
                 self.catalog = state;
                 self.showActivity();
@@ -577,7 +590,10 @@ fn interrupt(self: *Owner) bool {
     const agent = self.agent;
     if (!self.running and self.keys == 0) return false;
     if (self.keys > 0) if (agent.caller) |caller| caller.stop(caller.ctx);
-    if (self.running) agent.abort.set(agent.io);
+    if (self.running) {
+        agent.abort.set(agent.io);
+        self.interruptTurn();
+    }
     return true;
 }
 
@@ -1098,36 +1114,166 @@ fn wake(self: *Owner, event: provider.Event) void {
 
 /// Gives the runner its next input.
 fn sendToRunner(self: *Owner, input: Agent.Input) void {
-    // The runner takes each input before it reports `done`, so the slot
-    // is free while no prompt runs. A put that waited would hang the owner.
-    std.debug.assert(!self.running);
+    // The runner takes each input before it answers. It gets the next
+    // input only after it answered, so the slot is free. A put that
+    // waited would hang the owner.
     // Only the owner closes the queue, when it stops.
     const put = self.agent.prompts.putUncancelable(self.agent.io, &.{input}, 0) catch unreachable;
     std.debug.assert(put == 1);
 }
 
-/// Gives the runner `prompts` with the events that wait.
+/// Starts a turn for `prompts` and the waiting events.
 fn startRun(self: *Owner, prompts: Agent.Prompts) void {
-    const gpa = self.agent.gpa;
+    const agent = self.agent;
+    const gpa = agent.gpa;
     self.setActivityText(null);
-    const events = self.held.toOwnedSlice(gpa) catch blk: {
-        for (self.held.items) |event| event.deinit(gpa);
-        self.held.clearRetainingCapacity();
-        break :blk &.{};
-    };
-    self.agent.abort.reset();
-    const pending = blk: {
+    agent.abort.reset();
+    self.waited = blk: {
         const now = self.selection();
-        if (now.isNone() or !self.agent.models[now.model].pending) {
+        if (now.isNone() or !agent.models[now.model].pending) {
             break :blk null;
         }
 
-        break :blk gpa.dupe(u8, self.agent.full_names[now.model]) catch null;
+        break :blk gpa.dupe(u8, agent.full_names[now.model]) catch null;
     };
-    self.sendToRunner(.{ .prompts = prompts, .events = events, .pending = pending });
+    self.exchange = .{ .waited = self.waited, .prompt_arena = .init(gpa) };
+    self.turn = .{};
     self.running = true;
     self.publish();
     self.showActivity();
+    agent.conversation.out = self.ownSink();
+    var buffer: [Turn.max_commands]Turn.Command = undefined;
+    var out: Turn.Commands = .initBuffer(&buffer);
+    self.addInput(prompts) catch {
+        self.endTurn(.out_of_memory);
+        return;
+    };
+    self.turn.?.begin(&out);
+    self.steer(&out);
+}
+
+/// Adds the waiting events and `prompts` to the history. Takes
+/// ownership of both.
+fn addInput(self: *Owner, prompts: Agent.Prompts) !void {
+    const gpa = self.agent.gpa;
+    const run = &self.agent.conversation;
+    defer self.held.clearRetainingCapacity();
+    for (self.held.items, 0..) |event, index| {
+        run.hear(event) catch |err| {
+            for (self.held.items[index + 1 ..]) |rest| rest.deinit(gpa);
+            for (prompts.items()) |prompt| gpa.free(prompt);
+            return err;
+        };
+    }
+    try run.addPrompts(prompts.items());
+}
+
+/// Gives the turn `event` and runs its commands.
+fn advance(self: *Owner, event: Turn.Event) void {
+    var buffer: [Turn.max_commands]Turn.Command = undefined;
+    var out: Turn.Commands = .initBuffer(&buffer);
+    self.turn.?.handle(event, &out);
+    self.steer(&out);
+}
+
+/// Runs the commands in `out`, then each later batch, until the turn
+/// waits for the runner or for news about its model.
+fn steer(self: *Owner, out: *Turn.Commands) void {
+    var next = self.carryOut(out.items);
+    while (next) |event| {
+        out.clearRetainingCapacity();
+        self.turn.?.handle(event, out);
+        next = self.carryOut(out.items);
+    }
+}
+
+/// Runs `commands` on the owner and gives a worker's command to the
+/// runner. Returns the turn's answer when the owner has it at once.
+fn carryOut(self: *Owner, commands: []const Turn.Command) ?Turn.Event {
+    const run = &self.agent.conversation;
+    for (commands) |command| switch (command) {
+        .compact, .wait_tools, .prepare, .stream, .call => {
+            self.giveRunner(command);
+            return null;
+        },
+        .take_prompts => self.takeSteered() catch return .out_of_memory,
+        .cancel => {},
+        .end => |outcome| {
+            self.endTurn(outcome);
+            return null;
+        },
+        else => switch (run.carry(&self.exchange.?, command) catch return .out_of_memory) {
+            .none => {},
+            .answer => |event| return event,
+            .ended => unreachable,
+        },
+    };
+    return null;
+}
+
+fn giveRunner(self: *Owner, command: Turn.Command) void {
+    std.debug.assert(!self.job_out);
+    self.job_out = true;
+    self.agent.conversation.out = null;
+    self.sendToRunner(.{ .job = .{ .exchange = &self.exchange.?, .command = command } });
+}
+
+/// Gives the turn an interrupt. While a job runs, the turn gets the
+/// interrupt with the job's answer. The abort makes the job end early.
+fn interruptTurn(self: *Owner) void {
+    if (self.turn == null or self.job_out) return;
+    self.advance(.interrupt);
+}
+
+fn jobAnswered(self: *Owner, event: Turn.Event) void {
+    std.debug.assert(self.job_out);
+    self.job_out = false;
+    self.agent.conversation.out = self.ownSink();
+    if (self.agent.abort.isSet() and !self.turn.?.interrupted and event != .out_of_memory) {
+        self.advance(.interrupt);
+        if (self.turn == null) return;
+    }
+    self.advance(event);
+}
+
+/// Adds the user's steered prompts to the history.
+fn takeSteered(self: *Owner) !void {
+    const run = &self.agent.conversation;
+    // After an interrupt, the prompts go back to the user.
+    if (!run.steered or self.agent.abort.isSet()) return;
+    try run.addPrompts(self.takeQueued().items());
+}
+
+/// Checks the model again while the turn waits for its catalog.
+fn checkModelAgain(self: *Owner) void {
+    const turn = self.turn orelse return;
+    if (turn.state != .waiting_model) return;
+    self.advance(.{ .model = self.agent.conversation.checkModel(&self.exchange.?) });
+}
+
+fn endTurn(self: *Owner, outcome: Turn.Outcome) void {
+    const agent = self.agent;
+    std.debug.assert(!self.job_out);
+    if (outcome == .out_of_memory) self.sendNotice(.err, "out of memory");
+    self.turn = null;
+    agent.conversation.endExchange(&self.exchange.?);
+    agent.conversation.out = null;
+    self.exchange = null;
+    if (self.waited) |name| agent.gpa.free(name);
+    self.waited = null;
+    self.sendToRunner(.end);
+}
+
+/// Takes a run's messages on the owner.
+fn ownSink(self: *Owner) UiSink {
+    return .{ .ctx = self, .sendFn = sendOwn };
+}
+
+fn sendOwn(ctx: *anyopaque, message: protocol.core.Message) bool {
+    const self: *Owner = @ptrCast(@alignCast(ctx));
+    self.observe(message);
+    self.send(message);
+    return true;
 }
 
 /// Gives the runner a compaction, with what `args_json` asks of it.
@@ -1181,6 +1327,7 @@ fn takeQueued(self: *Owner) Agent.Prompts {
 
 fn finish(self: *Owner) void {
     self.running = false;
+    if (self.stopping) self.agent.prompts.close(self.agent.io);
     self.setActivityText(null);
     defer self.showActivity();
     defer self.publish();
@@ -1214,7 +1361,9 @@ fn stop(self: *Owner) void {
     self.cancelOverlays();
     agent.abort.set(agent.io);
     if (agent.caller) |caller| caller.stop(caller.ctx);
-    agent.prompts.close(agent.io);
+    self.interruptTurn();
+    // The runner's `done` ends a run. The queue closes after it.
+    if (!self.running) agent.prompts.close(agent.io);
 }
 
 /// Sends the text of every queued prompt back and takes them off the queue.

@@ -32,6 +32,7 @@ const ToolCall = provider.ToolCall;
 const Owner = @import("Owner.zig");
 const Outbox = @import("Outbox.zig");
 const Run = @import("Run.zig");
+const Turn = @import("Turn.zig");
 
 pub const Agent = struct {
     // Three tasks run the agent, and none of them holds a lock. The owner holds
@@ -130,13 +131,13 @@ pub const Agent = struct {
     const Event = union(enum) {
         request: Request,
         message: protocol.core.Message,
-        /// The runner finished its prompt.
+        /// The runner ended the run.
         done,
+        /// The runner's answer to a job.
+        turn: Turn.Event,
         stop,
         /// Something happened that the model should hear. The owner owns it.
         wake: provider.Event,
-        /// Runner request to drain queued prompts and wait for the result.
-        take: *Take,
         /// `choose` changed the selection.
         chosen,
         /// The key bindings changed.
@@ -204,11 +205,6 @@ pub const Agent = struct {
     };
 
     /// The owner gives the taker the prompts and then sets `done`.
-    pub const Take = struct {
-        prompts: Prompts = .{},
-        done: std.Io.Event = .unset,
-    };
-
     /// Whether a catalog of models downloads that no copy stands in for.
     pub const CatalogState = union(enum) {
         idle,
@@ -461,17 +457,20 @@ pub const Agent = struct {
     }
 
     /// Work item for the runner: user prompts, events or a compaction.
-    pub const Input = struct {
-        /// The runner owns them.
-        prompts: Prompts = .{},
-        /// Before the prompts. The runner owns them and the slice.
-        events: []const provider.Event = &.{},
-        /// Compaction instructions to run instead of prompts. Owned by the runner.
-        compact: ?[]const u8 = null,
-        /// The full name of the pending model that was selected when this run
-        /// started, so a replacement before the runner wakes still counts as
-        /// that model disappearing. The runner owns it.
-        pending: ?[]const u8 = null,
+    pub const Input = union(enum) {
+        /// One of the conversation turn's worker commands. The runner answers
+        /// with `turn`.
+        job: Job,
+        /// Compacts the conversation with these instructions. The runner
+        /// owns them and answers with `done`.
+        compact: []const u8,
+        /// Ends the run. The runner answers with `done`.
+        end,
+    };
+
+    pub const Job = struct {
+        exchange: *Run.Exchange,
+        command: Turn.Command,
     };
 
     pub const Current = struct {
@@ -617,7 +616,7 @@ pub const Agent = struct {
             .overlay_open => |open| open.overlay.deinit(self.gpa),
             .overlay_update => |overlay| overlay.deinit(self.gpa),
             .attached => |attached| attached.deinit(self.gpa),
-            .done, .stop, .end, .chosen, .rebound, .tick, .overlay_close, .catalog, .models, .compacting, .take => {},
+            .done, .turn, .stop, .end, .chosen, .rebound, .tick, .overlay_close, .catalog, .models, .compacting => {},
             .key_ended, .delivered, .painted, .repaint, .outbox => {},
         };
         self.bindings.changed = null;
@@ -984,13 +983,36 @@ pub const Agent = struct {
     }
 
     fn runnerMain(self: *Agent) void {
-        while (self.prompts.getOneUncancelable(self.io)) |input| {
-            self.runInner(input) catch |err| switch (err) {
-                error.OutOfMemory => self.sendNotice(.err, "out of memory"),
-            };
-            self.registry.runEnd(self.notifier());
-            self.events.putOneUncancelable(self.io, .done) catch unreachable;
+        while (self.prompts.getOneUncancelable(self.io)) |input| switch (input) {
+            .job => |job| {
+                const answer: Turn.Event = if (self.conversation.carry(job.exchange, job.command)) |carried|
+                    carried.answer
+                else |err| switch (err) {
+                    error.OutOfMemory => .out_of_memory,
+                };
+                self.events.putOneUncancelable(self.io, .{ .turn = answer }) catch unreachable;
+            },
+            .compact => |extra| {
+                self.compactNow(extra) catch |err| switch (err) {
+                    error.OutOfMemory => self.sendNotice(.err, "out of memory"),
+                };
+                self.endRun();
+            },
+            .end => self.endRun(),
         } else |_| {}
+    }
+
+    fn endRun(self: *Agent) void {
+        self.registry.runEnd(self.notifier());
+        self.events.putOneUncancelable(self.io, .done) catch unreachable;
+    }
+
+    /// Takes ownership of `extra`.
+    fn compactNow(self: *Agent, extra: []const u8) !void {
+        defer self.gpa.free(extra);
+        const run = &self.conversation;
+        _ = try run.compact(run.chosen(), extra, .manual);
+        if (self.abort.isSet()) self.sendNotice(.interrupted, "interrupted");
     }
 
     fn post(ctx: *anyopaque, message: protocol.core.Message) bool {
@@ -1051,30 +1073,6 @@ pub const Agent = struct {
             .info => .info,
             .err => .err,
         }, text);
-    }
-
-    /// Takes ownership of the prompt and events.
-    fn runInner(self: *Agent, input: Input) !void {
-        const span = trace.begin("agent.run");
-        defer span.end();
-        const run = &self.conversation;
-        defer self.gpa.free(input.events);
-        defer if (input.pending) |name| self.gpa.free(name);
-        if (input.compact) |extra| {
-            defer self.gpa.free(extra);
-            _ = try run.compact(run.chosen(), extra, .manual);
-            if (self.abort.isSet()) self.sendNotice(.interrupted, "interrupted");
-            return;
-        }
-        for (input.events, 0..) |event, index| {
-            run.hear(event) catch |err| {
-                for (input.events[index + 1 ..]) |rest| rest.deinit(self.gpa);
-                for (input.prompts.items()) |prompt| self.gpa.free(prompt);
-                return err;
-            };
-        }
-        try run.addPrompts(input.prompts.items());
-        try run.loop(input.pending);
     }
 
     /// Adds request usage to the session's totals. Returns the report for
@@ -3859,10 +3857,9 @@ test "allocation failure during a run leaks nothing" {
         defer agent.deinit();
 
         agent.out = log.sink();
-        var input: Agent.Input = .{};
-        input.prompts.buffer[0] = gpa.dupe(u8, "go") catch continue;
-        input.prompts.len = 1;
-        agent.runInner(input) catch |err| {
+        const prompt = gpa.dupe(u8, "go") catch continue;
+        agent.conversation.addPrompt(prompt) catch continue;
+        agent.conversation.loop(null) catch |err| {
             try testing.expectEqual(error.OutOfMemory, err);
             continue;
         };
@@ -4329,6 +4326,27 @@ test "prompt for a missing pending model emits notice and falls back to default"
     try testing.expectEqualStrings("the prompt did not run: the model fake/late is not available", texts[1]);
     try testing.expectEqual(0, harness.script.requests.items.len);
     try testing.expectEqualStrings("fake/a", harness.agent.current().model);
+}
+
+test "an interrupt ends a prompt that waits for a pending model" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const waiting = [_]models.Entry{ catalog_models[0], late_pending };
+    var options = testOptions(&.{});
+    options.models = &waiting;
+    options.model = 1;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{.{ .text = &.{"hi"} }}, options);
+    defer harness.deinit();
+
+    try harness.submit("go");
+    try harness.interrupt();
+    try harness.log.waitFor(.agent_end, 1);
+    const texts = try noticeTexts(&harness, arena);
+    try testing.expectEqual(1, texts.len);
+    try testing.expectEqualStrings("interrupted", texts[0]);
+    try testing.expectEqual(0, harness.script.requests.items.len);
 }
 
 test "a new list of models closes the open picker, whose positions are of the old list" {

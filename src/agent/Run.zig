@@ -24,6 +24,8 @@ const Stream = @import("Stream.zig");
 const Summary = @import("Summary.zig");
 const Turn = @import("Turn.zig");
 
+const assert = std.debug.assert;
+
 const Run = @This();
 const UiSink = protocol.Sink(protocol.core.Message, .blocking);
 
@@ -133,16 +135,6 @@ pub fn addPrompts(self: *Run, prompts: []const []const u8) !void {
     }
 }
 
-/// Takes in the prompts that the user submitted during the run.
-fn takePrompts(self: *Run) !void {
-    if (!self.steered) return;
-    const agent = self.agent;
-    var take: Agent.Take = .{};
-    agent.events.putOneUncancelable(agent.io, .{ .take = &take }) catch unreachable;
-    take.done.waitUncancelable(agent.io);
-    try self.addPrompts(take.prompts.items());
-}
-
 /// Adds the run's waiting events to the history. Only the conversation
 /// with the user hears them.
 fn takeWakes(self: *Run, exchange: *Exchange) !void {
@@ -237,6 +229,9 @@ pub fn loop(self: *Run, pending_model: ?[]const u8) !void {
             }
         }
         out.clearRetainingCapacity();
+        if (answer) |event| if (event == .model) {
+            answer = .{ .model = self.awaitModel(&exchange, event.model) orelse return };
+        };
         // A worker ends early on an interrupt. The turn must get the interrupt
         // before the worker's answer.
         if (self.agent.abort.isSet() and !turn.interrupted and answer.? != .out_of_memory) {
@@ -249,7 +244,7 @@ pub fn loop(self: *Run, pending_model: ?[]const u8) !void {
 }
 
 /// The current request and its reply. The turn's commands share it.
-const Exchange = struct {
+pub const Exchange = struct {
     /// The prompt's model while its catalog is pending. Only the first
     /// request checks it.
     waited: ?[]const u8,
@@ -267,7 +262,7 @@ const Exchange = struct {
     woken: std.ArrayList(provider.Event) = .empty,
 };
 
-fn endExchange(self: *Run, exchange: *Exchange) void {
+pub fn endExchange(self: *Run, exchange: *Exchange) void {
     const gpa = self.agent.gpa;
     self.endStream(exchange);
     self.offered = &.{};
@@ -283,20 +278,18 @@ fn endStream(self: *Run, exchange: *Exchange) void {
     exchange.stream = null;
 }
 
-const Carried = union(enum) {
+pub const Carried = union(enum) {
     none,
     answer: Turn.Event,
     ended: Turn.Outcome,
 };
 
-fn carry(self: *Run, exchange: *Exchange, command: Turn.Command) !Carried {
+/// Runs one of the turn's commands.
+pub fn carry(self: *Run, exchange: *Exchange, command: Turn.Command) !Carried {
     const agent = self.agent;
     switch (command) {
         .take_wakes => try self.takeWakes(exchange),
-        .check_model => {
-            const model = self.checkModel(exchange) orelse return .{ .ended = .done };
-            return .{ .answer = .{ .model = model } };
-        },
+        .check_model => return .{ .answer = .{ .model = self.checkModel(exchange) } },
         .record_selection => self.recordSelection(exchange.now),
         .compact => |why| {
             const ok = try self.compact(exchange.now, "", switch (why) {
@@ -311,7 +304,8 @@ fn carry(self: *Run, exchange: *Exchange, command: Turn.Command) !Carried {
             agent.registry.settle(&agent.abort, tools_wait);
             return .{ .answer = .tools_ready };
         },
-        .take_prompts => try self.takePrompts(),
+        // The owner takes the steered prompts itself.
+        .take_prompts => assert(!self.steered),
         .prepare => {
             try self.prepare(exchange);
             return .{ .answer = .prepared };
@@ -334,19 +328,15 @@ fn carry(self: *Run, exchange: *Exchange, command: Turn.Command) !Carried {
     return .none;
 }
 
-/// The selected model once its catalog came, or null when the wait was canceled.
-fn checkModel(self: *Run, exchange: *Exchange) ?Turn.Model {
+/// The selected model, or `pending` while its catalog has not come.
+pub fn checkModel(self: *Run, exchange: *Exchange) Turn.Model {
     const agent = self.agent;
     // A change of the selection applies from the next request.
-    var now = self.chosen();
-    const waited = exchange.waited orelse if (now.entry.pending) now.name else null;
-    exchange.waited = null;
-    if (waited) |wanted| {
-        while (now.entry.pending) {
-            if (agent.abort.isSet()) return .pending;
-            std.Io.sleep(agent.io, .fromMilliseconds(20), .awake) catch return null;
-            now = self.chosen();
-        }
+    const now = self.chosen();
+    if (exchange.waited == null and now.entry.pending) exchange.waited = now.name;
+    if (exchange.waited) |wanted| {
+        if (now.entry.pending) return .pending;
+        exchange.waited = null;
         if (!std.mem.eql(u8, now.name, wanted)) {
             exchange.unavailable = wanted;
             return .unavailable;
@@ -355,6 +345,17 @@ fn checkModel(self: *Run, exchange: *Exchange) ?Turn.Model {
     exchange.now = now;
     const over_limit = agent.compaction.auto and compaction.overLimit(agent.compaction, now.entry, self.context_tokens);
     return .{ .ready = .{ .over_limit = over_limit } };
+}
+
+/// Waits while the model is pending. Returns null when the wait was canceled.
+fn awaitModel(self: *Run, exchange: *Exchange, model: Turn.Model) ?Turn.Model {
+    const agent = self.agent;
+    var known = model;
+    while (known == .pending and !agent.abort.isSet()) {
+        std.Io.sleep(agent.io, .fromMilliseconds(20), .awake) catch return null;
+        known = self.checkModel(exchange);
+    }
+    return known;
 }
 
 fn recordSelection(self: *Run, now: Agent.Chosen) void {
