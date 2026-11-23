@@ -1444,6 +1444,7 @@ test {
     _ = @import("tui/editor.zig");
     _ = @import("extension.zig");
     _ = @import("lua.zig");
+    _ = @import("LuaActor.zig");
     _ = @import("models.zig");
     _ = @import("protocol.zig");
     _ = @import("provider.zig");

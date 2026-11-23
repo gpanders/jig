@@ -822,7 +822,7 @@ pub const Agent = struct {
     /// Shows a confirmation dialog for `question` and waits for the answer.
     /// Callable from any task outside the agent's own tasks. Returns false on
     /// rejection, missing UI, interrupt or if `abandoned` is set first.
-    pub fn confirm(self: *Agent, question: []const u8, abandoned: ?*const std.atomic.Value(bool)) bool {
+    pub fn confirm(self: *Agent, question: []const u8, abandoned: ?*const Abort) bool {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const nodes = overlays.confirmNodes(arena_state.allocator(), &.{.{ .text = question }}) catch return false;
@@ -846,7 +846,7 @@ pub const Agent = struct {
                 break :answer self.confirms.get(id).?;
             };
             // An interrupt or an abandoned question wins over an answer that came with it.
-            if (self.abort.isSet() or if (abandoned) |flag| flag.load(.acquire) else false) {
+            if (self.abort.isSet() or if (abandoned) |flag| flag.isSet() else false) {
                 self.closeOverlay(id);
                 return false;
             }
@@ -3087,7 +3087,7 @@ test "an overlay is cancelled if it cannot be displayed or the UI detaches" {
 }
 
 const ConfirmAsk = struct {
-    fn run(agent: *Agent, answer: *?bool, abandoned: ?*const std.atomic.Value(bool)) void {
+    fn run(agent: *Agent, answer: *?bool, abandoned: ?*const Abort) void {
         answer.* = agent.confirm("Run jj?", abandoned);
     }
 };
@@ -3129,11 +3129,11 @@ test "confirm returns false on interrupt, abandon or missing UI" {
     try harness.log.waitFor(.overlay_close, 1);
     harness.agent.abort.reset();
 
-    var gone: std.atomic.Value(bool) = .init(false);
+    var gone: Abort = .{};
     var abandoned = try testing.io.concurrent(ConfirmAsk.run, .{ harness.agent, &answer, &gone });
     try harness.log.waitFor(.overlay_open, 2);
     const late = harness.log.events.items[harness.log.events.items.len - 1].overlay_open.id;
-    gone.store(true, .release);
+    gone.set(testing.io);
     abandoned.await(testing.io);
     try testing.expectEqual(false, answer.?);
     try harness.log.waitFor(.overlay_close, 2);

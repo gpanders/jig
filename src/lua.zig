@@ -7,6 +7,7 @@ const trace = @import("trace.zig");
 pub const c = @import("lua_c");
 
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
 
 pub const State = *c.lua_State;
 pub const Function = fn (state: ?State) callconv(.c) c_int;
@@ -27,24 +28,30 @@ const array_key = "jig.json.array";
 
 pub const Vm = struct {
     gpa: Allocator,
+    io: Io,
     /// The thread that runs Lua code now.
     state: State,
     main: State,
     /// The most bytes the VM may hold.
     limit: usize,
     used: usize = 0,
-    /// Lua code stops with an error soon after this is set.
+    /// Lua code stops with an error soon after this or `cancel` is set.
     abort: ?*const Abort = null,
-    /// Lua code got the error of `abort`. It can catch that error, so this
-    /// stays set until the caller resets it.
-    interrupted: bool = false,
+    cancel: ?*const Abort = null,
+    /// Lua code stops with an error soon after this time of the awake clock.
+    deadline: ?Io.Timestamp = null,
+    /// Why Lua code got an error that stopped it. It can catch that error,
+    /// so this stays set until the caller resets it.
+    stopped: ?Stop = null,
+
+    pub const Stop = enum { interrupted, timed_out };
 
     /// A VM with the standard libraries, without the loading of C modules.
     /// Code that needs more than `limit` bytes gets a Lua error.
-    pub fn create(gpa: Allocator, limit: usize) error{OutOfMemory}!*Vm {
+    pub fn create(gpa: Allocator, io: Io, limit: usize) error{OutOfMemory}!*Vm {
         const self = try gpa.create(Vm);
         errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa, .state = undefined, .main = undefined, .limit = limit };
+        self.* = .{ .gpa = gpa, .io = io, .state = undefined, .main = undefined, .limit = limit };
         self.state = c.lua_newstate(alloc, self, 0) orelse return error.OutOfMemory;
         self.main = self.state;
         errdefer c.lua_close(self.state);
@@ -73,8 +80,57 @@ pub const Vm = struct {
         thread.ref = c.luaL_ref(self.state, c.LUA_REGISTRYINDEX);
     }
 
+    /// Ends `thread`, which must not run, and closes its pending
+    /// to-be-closed variables.
     pub fn release(self: *Vm, thread: Thread) void {
-        c.luaL_unref(self.state, c.LUA_REGISTRYINDEX, thread.ref);
+        std.debug.assert(thread.state != self.state);
+        _ = c.lua_closethread(thread.state, self.main);
+        c.luaL_unref(self.main, c.LUA_REGISTRYINDEX, thread.ref);
+    }
+
+    /// How a thread that `resumeThread` ran left off.
+    pub const Resumed = union(enum) {
+        /// The thread returned this many values, on top of its stack.
+        finished: c_int,
+        /// The thread waits. Values pushed onto its stack before the next
+        /// `resumeThread` are the results of the C function that yielded.
+        yielded,
+    };
+
+    /// Starts or continues `thread` with the `args` values on top of its
+    /// stack. To start it, the function is below them. On a Lua error, the
+    /// message with its traceback is on top of the stack of `main`, and the
+    /// thread cannot run again.
+    pub fn resumeThread(self: *Vm, thread: Thread, args: c_int) Error!Resumed {
+        const span = trace.begin("lua.resume");
+        defer span.end();
+        std.debug.assert(self.state == self.main);
+        self.state = thread.state;
+        defer self.state = self.main;
+        var results: c_int = 0;
+        const status = c.lua_resume(thread.state, self.main, args, &results);
+        if (status == c.LUA_OK) return .{ .finished = results };
+        if (status == c.LUA_YIELD) {
+            // Values that a yield passes on mean nothing here.
+            c.lua_settop(thread.state, -results - 1);
+            return .yielded;
+        }
+        c.lua_xmove(thread.state, self.main, 1);
+        c.lua_pushcclosure(self.main, threadTraceback, 0);
+        c.lua_rotate(self.main, -2, 1);
+        c.lua_pushlightuserdata(self.main, thread.state);
+        // Without the memory for a traceback, the message stays as it is.
+        if (c.lua_pcallk(self.main, 2, 1, 0, 0, null) != c.LUA_OK) {
+            c.lua_settop(self.main, -2);
+        }
+        return error.Lua;
+    }
+
+    fn threadTraceback(state: ?State) callconv(.c) c_int {
+        const thread: State = @ptrCast(c.lua_touserdata(state, 2).?);
+        const message = c.luaL_tolstring(state, 1, null);
+        c.luaL_traceback(state, thread, message, 0);
+        return 1;
     }
 
     fn setUp(self: *Vm, _: *Vm) void {
@@ -148,10 +204,25 @@ pub const Vm = struct {
 
     fn checkAbort(state: ?State, _: [*c]c.lua_Debug) callconv(.c) void {
         const self = of(state.?);
-        if (self.abort) |abort| if (abort.isSet()) {
-            self.interrupted = true;
-            _ = c.luaL_error(state, "interrupted");
-        };
+        const stop = self.stopNow() orelse return;
+        self.stopped = stop;
+        _ = c.luaL_error(state, switch (stop) {
+            .interrupted => "interrupted",
+            .timed_out => "timed out",
+        });
+    }
+
+    fn stopNow(self: *const Vm) ?Stop {
+        if (self.abort) |abort| {
+            if (abort.isSet()) return .interrupted;
+        }
+        if (self.cancel) |cancel| {
+            if (cancel.isSet()) return .interrupted;
+        }
+        const deadline = self.deadline orelse return null;
+        const left = Io.Timestamp.now(self.io, .awake).durationTo(deadline);
+        if (left.nanoseconds > 0) return null;
+        return .timed_out;
     }
 
     /// The VM that owns `state`.
@@ -221,7 +292,8 @@ pub const Vm = struct {
     /// the next VM call.
     pub fn takeError(self: *Vm) []const u8 {
         const text = string(self.state, -1) orelse "error";
-        // A string that left the stack lives until the next collection, and no Lua code runs before the caller copies it.
+        // A string that left the stack lives until the next collection, and no
+        // Lua code runs before the caller copies it.
         c.lua_settop(self.state, -2);
         return text;
     }
@@ -241,8 +313,11 @@ pub fn pushString(state: State, text: []const u8) void {
 /// Raises a Lua error with this message. Does not return.
 pub fn raise(state: State, comptime format: []const u8, args: anytype) noreturn {
     var buffer: [512]u8 = undefined;
-    var writer: std.Io.Writer = .fixed(&buffer);
-    writer.print(format, args) catch {};
+    var writer: Io.Writer = .fixed(&buffer);
+    writer.print(format, args) catch |err| switch (err) {
+        // A message that does not fit is cut short.
+        error.WriteFailed => {},
+    };
     c.luaL_where(state, 1);
     pushString(state, writer.buffered());
     c.lua_concat(state, 2);
@@ -318,7 +393,7 @@ pub const Encoder = struct {
 
     const max_depth = 64;
 
-    pub fn init(writer: *std.Io.Writer) Encoder {
+    pub fn init(writer: *Io.Writer) Encoder {
         return .{ .json = .{ .writer = writer } };
     }
 
@@ -344,7 +419,9 @@ pub const Encoder = struct {
             },
             c.LUA_TSTRING => {
                 const text = string(state, index).?;
-                if (!std.unicode.utf8ValidateSlice(text)) return self.fail("a string that is not UTF-8 has no JSON form");
+                if (!std.unicode.utf8ValidateSlice(text)) {
+                    return self.fail("a string that is not UTF-8 has no JSON form");
+                }
                 try self.json.write(text);
             },
             c.LUA_TLIGHTUSERDATA => if (c.lua_touserdata(state, index) == null) {
@@ -409,8 +486,13 @@ pub const Encoder = struct {
 
 /// Encodes the Lua value at `index` to JSON in `arena`. On `error.Unsupported`,
 /// writes the offending type or reason to `problem`.
-pub fn toJson(arena: Allocator, state: State, index: c_int, problem: *[]const u8) error{ OutOfMemory, Unsupported }![]const u8 {
-    var out: std.Io.Writer.Allocating = .init(arena);
+pub fn toJson(
+    arena: Allocator,
+    state: State,
+    index: c_int,
+    problem: *[]const u8,
+) error{ OutOfMemory, Unsupported }![]const u8 {
+    var out: Io.Writer.Allocating = .init(arena);
     var encoder: Encoder = .init(&out.writer);
     encoder.write(state, index) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
@@ -427,7 +509,7 @@ const testing = std.testing;
 const megabyte = 1024 * 1024;
 
 test "a VM runs Lua code and reports an error with its message" {
-    const vm = try Vm.create(testing.allocator, 16 * megabyte);
+    const vm = try Vm.create(testing.allocator, testing.io, 16 * megabyte);
     defer vm.destroy();
 
     try vm.run("answer = 1 + 1", "=test");
@@ -446,7 +528,7 @@ test "a VM runs Lua code and reports an error with its message" {
 }
 
 test "an error carries a traceback after its first line" {
-    const vm = try Vm.create(testing.allocator, 16 * megabyte);
+    const vm = try Vm.create(testing.allocator, testing.io, 16 * megabyte);
     defer vm.destroy();
     try testing.expectError(error.Lua, vm.run("local function inner() error('deep') end\ninner()", "=test"));
     const full = vm.takeError();
@@ -455,14 +537,17 @@ test "an error carries a traceback after its first line" {
 }
 
 test "Lua stdlibs exclude io/os and block loading C modules" {
-    const vm = try Vm.create(testing.allocator, 16 * megabyte);
+    const vm = try Vm.create(testing.allocator, testing.io, 16 * megabyte);
     defer vm.destroy();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "chunk.lua", .data = "return 42" });
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const path = path_buffer[0..try tmp.dir.realPathFile(testing.io, "chunk.lua", &path_buffer)];
-    const load = try testing.allocator.print("assert(dofile('{s}') == 42 and loadfile('{s}')() == 42)", .{ path, path });
+    const load = try testing.allocator.print(
+        "assert(dofile('{s}') == 42 and loadfile('{s}')() == 42)",
+        .{ path, path },
+    );
     defer testing.allocator.free(load);
     try vm.run(load, "=test");
     try vm.run(
@@ -483,30 +568,33 @@ test "Lua stdlibs exclude io/os and block loading C modules" {
 }
 
 test "memory-limit error leaves Lua VM usable" {
-    const vm = try Vm.create(testing.allocator, 512 * 1024);
+    const vm = try Vm.create(testing.allocator, testing.io, 512 * 1024);
     defer vm.destroy();
-    try testing.expectError(error.Lua, vm.run("local t = {} for i = 1, 1e9 do t[i] = string.rep('x', 1000) .. i end", "=test"));
+    const grow = "local t = {} for i = 1, 1e9 do t[i] = string.rep('x', 1000) .. i end";
+    try testing.expectError(error.Lua, vm.run(grow, "=test"));
     try testing.expect(std.mem.find(u8, vm.takeMessage(), "not enough memory") != null);
     try testing.expect(vm.used <= vm.limit);
     try vm.run("collectgarbage() assert(1 + 1 == 2)", "=test");
 }
 
 test "a loop without an end stops soon after the interrupt" {
-    const vm = try Vm.create(testing.allocator, 16 * megabyte);
+    const vm = try Vm.create(testing.allocator, testing.io, 16 * megabyte);
     defer vm.destroy();
     var abort: Abort = .{};
     vm.abort = &abort;
 
     const Setter = struct {
         fn run(flag: *Abort) void {
-            std.Io.sleep(testing.io, .fromMilliseconds(50), .awake) catch {};
+            Io.sleep(testing.io, .fromMilliseconds(50), .awake) catch |err| switch (err) {
+                error.Canceled => return,
+            };
             flag.set(testing.io);
         }
     };
     var setter = try testing.io.concurrent(Setter.run, .{&abort});
     defer setter.await(testing.io);
 
-    const started = std.Io.Timestamp.now(testing.io, .awake);
+    const started = Io.Timestamp.now(testing.io, .awake);
     try testing.expectError(error.Lua, vm.run("while true do end", "=test"));
     try testing.expectEqualStrings("interrupted", vm.takeMessage());
     try testing.expect(started.untilNow(testing.io, .awake).nanoseconds < 5 * std.time.ns_per_s);
@@ -516,8 +604,81 @@ test "a loop without an end stops soon after the interrupt" {
     try vm.run("local n = 0 for i = 1, 100000 do n = n + i end", "=test");
 }
 
+fn waitForValue(state: ?State) callconv(.c) c_int {
+    return c.lua_yieldk(state, 0, 0, null);
+}
+
+/// A thread of `vm` that will run `source`.
+fn threadOf(vm: *Vm, source: []const u8) !Vm.Thread {
+    const thread = try vm.newThread();
+    try testing.expectEqual(c.LUA_OK, c.luaL_loadbufferx(thread.state, source.ptr, source.len, "=test", "t"));
+    return thread;
+}
+
+test "a thread waits in a C function and goes on with the values that resume it" {
+    const vm = try Vm.create(testing.allocator, testing.io, 16 * megabyte);
+    defer vm.destroy();
+    c.lua_pushcclosure(vm.state, waitForValue, 0);
+    c.lua_setglobal(vm.state, "wait");
+    const thread = try threadOf(vm, "return wait() + 1");
+    defer vm.release(thread);
+
+    try testing.expectEqual(Vm.Resumed.yielded, try vm.resumeThread(thread, 0));
+    try testing.expectEqual(vm.main, vm.state);
+    c.lua_pushinteger(thread.state, 41);
+    try testing.expectEqual(Vm.Resumed{ .finished = 1 }, try vm.resumeThread(thread, 1));
+    try testing.expectEqual(42, c.lua_tointegerx(thread.state, -1, null));
+}
+
+test "a thread that fails gives its message with a traceback, and the VM goes on" {
+    const vm = try Vm.create(testing.allocator, testing.io, 16 * megabyte);
+    defer vm.destroy();
+    const thread = try threadOf(vm, "local function inner() error('deep') end\ninner()");
+    defer vm.release(thread);
+
+    try testing.expectError(error.Lua, vm.resumeThread(thread, 0));
+    const full = vm.takeError();
+    try testing.expectStringStartsWith(full, "test:1: deep\nstack traceback:");
+    try testing.expect(std.mem.find(u8, full, "inner") != null);
+    try testing.expectEqual(vm.main, vm.state);
+    try vm.run("answer = 1", "=test");
+}
+
+test "Lua code that runs past its deadline stops with an error" {
+    const vm = try Vm.create(testing.allocator, testing.io, 16 * megabyte);
+    defer vm.destroy();
+    const started = Io.Timestamp.now(testing.io, .awake);
+    vm.deadline = started.addDuration(.fromMilliseconds(20));
+
+    try testing.expectError(error.Lua, vm.run("while true do end", "=test"));
+    try testing.expectEqualStrings("timed out", vm.takeMessage());
+    try testing.expectEqual(Vm.Stop.timed_out, vm.stopped.?);
+    try testing.expect(started.untilNow(testing.io, .awake).nanoseconds < 5 * std.time.ns_per_s);
+
+    const thread = try threadOf(vm, "while true do end");
+    defer vm.release(thread);
+    try testing.expectError(error.Lua, vm.resumeThread(thread, 0));
+    try testing.expectStringStartsWith(vm.takeError(), "timed out");
+
+    vm.deadline = null;
+    vm.stopped = null;
+    try vm.run("local n = 0 for i = 1, 100000 do n = n + i end", "=test");
+}
+
+test "Lua code stops once its request is canceled" {
+    const vm = try Vm.create(testing.allocator, testing.io, 16 * megabyte);
+    defer vm.destroy();
+    var cancel: Abort = .{};
+    cancel.set(testing.io);
+    vm.cancel = &cancel;
+
+    try testing.expectError(error.Lua, vm.run("while true do end", "=test"));
+    try testing.expectEqualStrings("interrupted", vm.takeMessage());
+    try testing.expectEqual(Vm.Stop.interrupted, vm.stopped.?);
+}
+
 /// The JSON text of the Lua expression `expression`.
-fn encoded(vm: *Vm, arena: Allocator, comptime expression: []const u8) ![]const u8 {
+fn encoded(comptime expression: []const u8, arena: Allocator, vm: *Vm) ![]const u8 {
     try vm.run("value = " ++ expression, "=test");
     _ = c.lua_getglobal(vm.state, "value");
     defer c.lua_settop(vm.state, 0);
@@ -532,22 +693,27 @@ test "JSON encoding maps empty tables to objects and 1-indexed tables to arrays"
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const vm = try Vm.create(testing.allocator, 16 * megabyte);
+    const vm = try Vm.create(testing.allocator, testing.io, 16 * megabyte);
     defer vm.destroy();
 
-    try testing.expectEqualStrings("{}", try encoded(vm, arena, "{}"));
-    try testing.expectEqualStrings("[1,\"two\",true,2.5]", try encoded(vm, arena, "{1, 'two', true, 2.5}"));
-    try testing.expectEqualStrings("{\"a\":{\"b\":[1]}}", try encoded(vm, arena, "{a = {b = {1}}}"));
-    try testing.expectEqualStrings("\"line\\n\\\"quoted\\\"\"", try encoded(vm, arena, "'line\\n\"quoted\"'"));
-    try testing.expectEqualStrings("null", try encoded(vm, arena, "nil"));
-    try testing.expectEqualStrings("-3", try encoded(vm, arena, "-3"));
-    try testing.expectEqualStrings("error: a key of an object must be a string", try encoded(vm, arena, "{[2] = 'x'}"));
-    try testing.expectEqualStrings("error: a string that is not UTF-8 has no JSON form", try encoded(vm, arena, "'\\255'"));
-    try testing.expectEqualStrings("error: a key that is not UTF-8 has no JSON form", try encoded(vm, arena, "{['\\255'] = 1}"));
-    try testing.expectEqualStrings("error: a number that is not finite has no JSON form", try encoded(vm, arena, "{1/0}"));
-    try testing.expectEqualStrings("error: a function, a thread or a userdata has no JSON form", try encoded(vm, arena, "{f = print}"));
     try vm.run("loop = {} loop.self = loop", "=test");
-    try testing.expectEqualStrings("error: the table is nested too deep, or holds itself", try encoded(vm, arena, "loop"));
+    const cases = .{
+        .{ "{}", "{}" },
+        .{ "{1, 'two', true, 2.5}", "[1,\"two\",true,2.5]" },
+        .{ "{a = {b = {1}}}", "{\"a\":{\"b\":[1]}}" },
+        .{ "'line\\n\"quoted\"'", "\"line\\n\\\"quoted\\\"\"" },
+        .{ "nil", "null" },
+        .{ "-3", "-3" },
+        .{ "{[2] = 'x'}", "error: a key of an object must be a string" },
+        .{ "'\\255'", "error: a string that is not UTF-8 has no JSON form" },
+        .{ "{['\\255'] = 1}", "error: a key that is not UTF-8 has no JSON form" },
+        .{ "{1/0}", "error: a number that is not finite has no JSON form" },
+        .{ "{f = print}", "error: a function, a thread or a userdata has no JSON form" },
+        .{ "loop", "error: the table is nested too deep, or holds itself" },
+    };
+    inline for (cases) |case| {
+        try testing.expectEqualStrings(case[1], try encoded(case[0], arena, vm));
+    }
     try testing.expectEqual(0, c.lua_gettop(vm.state));
 }
 
@@ -555,10 +721,12 @@ test "JSON round-trip preserves empty arrays and null array elements" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const vm = try Vm.create(testing.allocator, 16 * megabyte);
+    const vm = try Vm.create(testing.allocator, testing.io, 16 * megabyte);
     defer vm.destroy();
 
-    const text = "{\"list\":[],\"nested\":{\"items\":[1,null,\"x\",{\"deep\":[true,false]}],\"empty\":{}},\"n\":1.5,\"s\":\"é\"}";
+    const text =
+        \\{"list":[],"nested":{"items":[1,null,"x",{"deep":[true,false]}],"empty":{}},"n":1.5,"s":"é"}
+    ;
     const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{});
     pushJson(vm.state, value);
     c.lua_setglobal(vm.state, "value");

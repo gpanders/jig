@@ -10,6 +10,7 @@ const protocol = @import("protocol.zig");
 const sandbox = @import("sandbox.zig");
 const denials = @import("denials.zig");
 const wire = @import("wire.zig");
+const Abort = @import("abort.zig").Abort;
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -24,8 +25,8 @@ pub const max_line = 1024 * 1024;
 pub const Check = protocol.ui.SandboxRun;
 pub const Checked = protocol.core.Checked;
 
-/// A flag that is set when no one waits for an answer any more.
-pub const Abandoned = std.atomic.Value(bool);
+/// A signal that is set when no one waits for an answer any more.
+pub const Abandoned = Abort;
 
 /// Policy decision callback for a command run. Callable from any task once per
 /// run; allocates the result in `arena`.
@@ -183,11 +184,11 @@ pub const Shims = struct {
         var reader = stream.reader(self.io, &in_buffer);
         const line = readLine(arena, &reader.interface) catch return;
         const request = wire.readRequest(arena, line, nowhere) catch return;
-        var abandoned: Abandoned = .init(false);
+        var abandoned: Abandoned = .{};
         const outcome: protocol.core.Response.Outcome = switch (request.method) {
             .sandbox_run => |check| outcome: {
                 // Without a watch, a dialog could wait for a shim that is gone.
-                var watching = self.io.concurrent(watch, .{ &reader, &abandoned }) catch break :outcome .{ .err = .{ .code = .busy } };
+                var watching = self.io.concurrent(watch, .{ self.io, &reader, &abandoned }) catch break :outcome .{ .err = .{ .code = .busy } };
                 defer watching.cancel(self.io);
                 break :outcome if (self.decider.decide(self.decider.ctx, arena, check, &abandoned)) |checked|
                     .{ .result = .{ .sandbox_run = checked } }
@@ -196,7 +197,7 @@ pub const Shims = struct {
             },
             else => .{ .err = .{ .code = .unsupported, .message = "the socket of the core offers sandbox_run only" } },
         };
-        if (abandoned.load(.acquire)) return;
+        if (abandoned.isSet()) return;
         var out_buffer: [4096]u8 = undefined;
         var writer = stream.writer(self.io, &out_buffer);
         wire.writeMessage(&writer.interface, .{ .response = .{ .id = request.id, .outcome = outcome } }) catch return;
@@ -205,12 +206,12 @@ pub const Shims = struct {
 
     /// Sets `abandoned` when the shim closes its end or sends more: it was
     /// killed, it timed out, or it is no shim.
-    fn watch(reader: *net.Stream.Reader, abandoned: *Abandoned) void {
+    fn watch(io: Io, reader: *net.Stream.Reader, abandoned: *Abandoned) void {
         _ = reader.interface.peekByte() catch |err| switch (err) {
             error.EndOfStream => {},
             error.ReadFailed => if (reader.err) |failure| if (failure == error.Canceled) return,
         };
-        abandoned.store(true, .release);
+        abandoned.set(io);
     }
 };
 
@@ -317,9 +318,9 @@ pub const Policies = struct {
                     try arena.print("Run {s}?", .{line})
                 else
                     try arena.print("Run {s} in {s}?", .{ line, request.cwd });
-                const yes = !abandoned.load(.acquire) and asker.ask(asker.ctx, question, abandoned);
+                const yes = !abandoned.isSet() and asker.ask(asker.ctx, question, abandoned);
                 // A yes after the command ended allows nothing.
-                if (abandoned.load(.acquire)) return denied(arena, "{s} ended before the user allowed it", .{command.name});
+                if (abandoned.isSet()) return denied(arena, "{s} ended before the user allowed it", .{command.name});
                 if (!yes) return denied(arena, "the user did not allow {s}", .{line});
                 return checked;
             },
@@ -611,7 +612,7 @@ test "shim ask entries run only on approval and respect abandonment" {
 
         fn ask(ctx: *anyopaque, question: []const u8, _: *const Abandoned) bool {
             const self: *Self = @ptrCast(@alignCast(ctx));
-            if (self.abandon) |flag| flag.store(true, .release);
+            if (self.abandon) |flag| flag.set(testing.io);
             self.questions.append(
                 testing.allocator,
                 testing.allocator.dupe(u8, question) catch unreachable,
@@ -640,7 +641,7 @@ test "shim ask entries run only on approval and respect abandonment" {
         .base_policy = &base_policy,
     };
 
-    var live: Abandoned = .init(false);
+    var live: Abandoned = .{};
     const running = &live;
     const push: Check = .{ .command = "tool", .args = &.{ "push", "a b", "it's" }, .cwd = "/work" };
     try testing.expectEqualStrings("no one can allow tool push 'a b' 'it'\\''s'", (try policies.answer(arena, push, running)).reason);
@@ -659,10 +660,11 @@ test "shim ask entries run only on approval and respect abandonment" {
 
     // A run that no one waits for asks no one.
     fakes.yes = true;
-    var gone: Abandoned = .init(true);
+    var gone: Abandoned = .{};
+    gone.set(testing.io);
     try testing.expectEqualStrings("tool ended before the user allowed it", (try policies.answer(arena, .{ .command = "tool" }, &gone)).reason);
     try testing.expectEqual(@as(usize, 2), fakes.questions.items.len);
-    var ending: Abandoned = .init(false);
+    var ending: Abandoned = .{};
     fakes.abandon = &ending;
     try testing.expectEqualStrings("tool ended before the user allowed it", (try policies.answer(arena, .{ .command = "tool" }, &ending)).reason);
     try testing.expectEqual(@as(usize, 3), fakes.questions.items.len);
@@ -709,7 +711,7 @@ test "shim function entries decide each run dynamically" {
         .asker = .{ .ctx = &fakes, .ask = Fakes.ask },
     };
 
-    var live: Abandoned = .init(false);
+    var live: Abandoned = .{};
     try testing.expectEqualStrings("nothing can decide for gate", (try policies.answer(arena, .{ .command = "gate" }, &live)).reason);
     policies.judge = .{ .ctx = &fakes, .decide = Fakes.decide };
     try testing.expectEqualStrings("only push", (try policies.answer(arena, .{ .command = "gate", .args = &.{"pull"} }, &live)).reason);
@@ -752,7 +754,7 @@ const TestCore = struct {
         self.args.store(total, .release);
         _ = self.calls.fetchAdd(1, .acq_rel);
         if (self.wait) {
-            while (!abandoned.load(.acquire)) Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch return .{ .verdict = .deny };
+            while (!abandoned.isSet()) Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch return .{ .verdict = .deny };
             self.abandoned.set(testing.io);
         }
         return .{ .verdict = .allow, .path = "/bin/true", .env = self.env };
