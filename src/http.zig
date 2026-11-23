@@ -7,8 +7,7 @@
 //! to `std.http.Client` once Zig's stdlib adds:
 //! 1. P-521 support in `std.crypto.tls.Client` (see `tls.zig`), or a pluggable
 //!    TLS transport or certificate verifier on `std.http.Client`.
-//! 2. `SSL_CERT_FILE` support in `std.crypto.Certificate.Bundle.rescan`.
-//! 3. The underlying TLS error from `std.http.Client.connect` in place of
+//! 2. The underlying TLS error from `std.http.Client.connect` in place of
 //!    `error.TlsInitializationFailed`.
 
 const std = @import("std");
@@ -30,6 +29,7 @@ pub const ResponseHead = std.http.Client.Response.Head;
 const read_buffer_len: usize = 16 * 1024;
 const write_buffer_len: usize = 4 * 1024;
 const informational_responses_max: u8 = 8;
+const max_idle_connections: u32 = 32;
 
 const StreamError = Io.net.Stream.Reader.Error || Io.net.Stream.Writer.Error;
 
@@ -56,23 +56,23 @@ pub const Client = struct {
     io: Io,
     /// Optional PEM bundle path (typically from `SSL_CERT_FILE`) appended to OS roots.
     ssl_cert_file: ?[]const u8 = null,
-    /// Optional caller-owned trust store (used by tests or shared stores).
+    /// Optional caller-owned trust store. Overrides `ssl_cert_file` and OS roots when set.
     custom_trust: ?*const tls.TrustStore = null,
 
     trust_mutex: Io.Mutex = .init,
     owned_trust: ?*tls.TrustStore = null,
 
     pool_mutex: Io.Mutex = .init,
-    used: std.DoublyLinkedList = .{},
+    used_count: u32 = 0,
     free: std.DoublyLinkedList = .{},
     free_len: u32 = 0,
-    free_size: u32 = 32,
 
     pub const RequestError = Allocator.Error || Io.Cancelable || tls.Error || HostName.ConnectError ||
         Reader.Error || Writer.Error || StreamError || error{
         UnsupportedUriScheme,
         UriMissingHost,
         InvalidHostName,
+        InvalidUri,
         InvalidHeader,
     };
 
@@ -82,7 +82,7 @@ pub const Client = struct {
     };
 
     pub fn deinit(self: *Client) void {
-        assert(self.used.first == null);
+        assert(self.used_count == 0);
         while (self.free.popFirst()) |node| {
             const conn: *Connection = @alignCast(@fieldParentPtr("pool_node", node));
             conn.destroy(self.io);
@@ -100,13 +100,16 @@ pub const Client = struct {
         uri: Uri,
         options: RequestOptions,
     ) RequestError!Request {
+        if (!isValidUriComponent(uri.path) or (uri.query != null and !isValidUriComponent(uri.query.?))) {
+            return error.InvalidUri;
+        }
         for (options.extra_headers) |header| {
-            if (header.name.len == 0) return error.InvalidHeader;
-            if (std.mem.findAny(u8, header.name, ":\r\n") != null) return error.InvalidHeader;
-            if (std.mem.findAny(u8, header.value, "\r\n") != null) return error.InvalidHeader;
+            if (!isValidHeaderName(header.name)) return error.InvalidHeader;
+            if (isManagedHeader(header.name)) return error.InvalidHeader;
+            if (!isValidHeaderValue(header.value)) return error.InvalidHeader;
         }
         if (options.content_type) |value| {
-            if (std.mem.findAny(u8, value, "\r\n") != null) return error.InvalidHeader;
+            if (!isValidHeaderValue(value)) return error.InvalidHeader;
         }
 
         const protocol = Protocol.fromUri(uri) orelse return error.UnsupportedUriScheme;
@@ -166,7 +169,7 @@ pub const Client = struct {
         };
         self.pool_mutex.lockUncancelable(self.io);
         defer self.pool_mutex.unlock(self.io);
-        self.used.append(&conn.pool_node);
+        self.used_count += 1;
         return conn;
     }
 
@@ -183,7 +186,7 @@ pub const Client = struct {
 
             self.free.remove(&conn.pool_node);
             self.free_len -= 1;
-            self.used.append(&conn.pool_node);
+            self.used_count += 1;
             return conn;
         }
         return null;
@@ -193,12 +196,12 @@ pub const Client = struct {
         self.pool_mutex.lockUncancelable(self.io);
         defer self.pool_mutex.unlock(self.io);
 
-        self.used.remove(&conn.pool_node);
-        if (conn.closing or self.free_size == 0) {
+        self.used_count -= 1;
+        if (conn.closing) {
             conn.destroy(self.io);
             return;
         }
-        if (self.free_len >= self.free_size) {
+        if (self.free_len >= max_idle_connections) {
             const oldest: *Connection = @alignCast(@fieldParentPtr("pool_node", self.free.popFirst().?));
             self.free_len -= 1;
             oldest.destroy(self.io);
@@ -359,8 +362,7 @@ const TlsConn = struct {
             &tc.connection.stream_writer.interface,
             &tc.tls_read_buf,
             &tc.tls_write_buf,
-            // HTTP framing delimits the body, so a missing close_notify is not an error.
-            .allow_truncation,
+            .require_close_notify,
         ) catch |err| {
             if (err != error.ReadFailed and err != error.WriteFailed) return err;
             if (err == error.ReadFailed) if (tc.tls_stream.read_err) |e| return e;
@@ -383,6 +385,7 @@ pub const Request = struct {
     reader: std.http.Reader,
     response_transfer_encoding: std.http.TransferEncoding = .none,
     response_content_length: ?u64 = null,
+    response_truncated: bool = false,
     phase: Phase = .idle,
 
     const Phase = enum { idle, sent, received };
@@ -394,18 +397,11 @@ pub const Request = struct {
 
     pub fn deinit(self: *Request) void {
         if (self.connection) |conn| {
+            const bodyless = self.method == .HEAD or
+                (self.response_transfer_encoding == .none and self.response_content_length == 0);
             conn.closing = conn.closing or switch (self.reader.state) {
                 .ready => self.phase == .sent,
-                .received_head => c: {
-                    if (self.method == .HEAD) break :c false;
-                    const body = self.reader.bodyReader(
-                        &.{},
-                        self.response_transfer_encoding,
-                        self.response_content_length,
-                    );
-                    _ = body.discardRemaining() catch break :c true;
-                    break :c self.reader.state != .ready;
-                },
+                .received_head => !bodyless,
                 else => true,
             };
             self.client.releaseConnection(conn);
@@ -417,7 +413,6 @@ pub const Request = struct {
         try self.sendBody(if (self.method.requestHasBody()) "" else null);
     }
 
-    /// Sends the request with `body`, or without a body when `body` is null.
     fn sendBody(self: *Request, body: ?[]const u8) Writer.Error!void {
         assert(self.phase == .idle);
         const conn = self.connection.?;
@@ -443,12 +438,18 @@ pub const Request = struct {
                 self.reader.state = .ready;
                 continue;
             }
-            if (!head.keep_alive) conn.closing = true;
+            if (!head.keep_alive or (head.transfer_encoding != .none and head.content_length != null)) {
+                conn.closing = true;
+            }
             if (head.content_encoding != .identity) return error.HttpContentEncodingUnsupported;
 
             const has_no_body = self.method == .HEAD or head.status == .no_content or head.status == .not_modified;
             self.response_transfer_encoding = if (has_no_body) .none else head.transfer_encoding;
             self.response_content_length = if (has_no_body) 0 else head.content_length;
+            if (self.response_transfer_encoding == .none and self.response_content_length == null) {
+                conn.closing = true;
+            }
+            self.response_truncated = false;
             self.phase = .received;
             return .{ .request = self, .head = head };
         }
@@ -456,14 +457,20 @@ pub const Request = struct {
     }
 
     fn writeHead(self: *Request, content_length: ?u64) Writer.Error!void {
-        const w = self.connection.?.writer();
+        const conn = self.connection.?;
+        const w = conn.writer();
         try w.writeAll(@tagName(self.method));
         try w.writeByte(' ');
         try self.uri.writeToStream(w, .{ .path = true, .query = true });
         try w.writeAll(" HTTP/1.1\r\n");
 
         try w.writeAll("host: ");
-        try self.uri.writeToStream(w, .{ .authority = true, .port = true });
+        const host_bytes = conn.host().bytes;
+        const ipv6 = std.mem.findScalar(u8, host_bytes, ':') != null;
+        if (ipv6) try w.writeByte('[');
+        try w.writeAll(host_bytes);
+        if (ipv6) try w.writeByte(']');
+        if (self.uri.port) |port| try w.print(":{d}", .{port});
         try w.writeAll("\r\nuser-agent: jig\r\nconnection: keep-alive\r\naccept-encoding: identity\r\n");
         if (self.content_type) |value| {
             var vecs: [3][]const u8 = .{ "content-type: ", value, "\r\n" };
@@ -484,15 +491,25 @@ pub const Response = struct {
     request: *Request,
     head: ResponseHead,
 
+    pub const BodyError = std.http.Reader.BodyError || error{HttpBodyTruncated};
+
     pub fn reader(self: *Response, transfer_buffer: []u8) *Reader {
-        return self.request.reader.bodyReader(
+        const body = self.request.reader.bodyReader(
             transfer_buffer,
             self.request.response_transfer_encoding,
             self.request.response_content_length,
         );
+        if (self.request.response_transfer_encoding == .none and self.request.response_content_length != null) {
+            body.vtable = &.{
+                .stream = checkedContentLengthStream,
+                .discard = checkedContentLengthDiscard,
+            };
+        }
+        return body;
     }
 
-    pub fn bodyErr(self: *const Response) ?std.http.Reader.BodyError {
+    pub fn bodyErr(self: *const Response) ?BodyError {
+        if (self.request.response_truncated) return error.HttpBodyTruncated;
         return self.request.reader.body_err;
     }
 
@@ -513,6 +530,85 @@ pub const Response = struct {
         _ = body.discardRemaining() catch {}; // ziglint-ignore: Z026
     }
 };
+
+fn isValidUriComponent(component: Uri.Component) bool {
+    const bytes = switch (component) {
+        .raw => |s| s,
+        .percent_encoded => |s| s,
+    };
+    for (bytes) |byte| {
+        if (byte < 0x21 or byte == 0x7f) return false;
+    }
+    return true;
+}
+
+fn isValidHeaderName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name) |byte| {
+        const ok = std.ascii.isAlphanumeric(byte) or
+            std.mem.findScalar(u8, "!#$%&'*+-.^_`|~", byte) != null;
+        if (!ok) return false;
+    }
+    return true;
+}
+
+fn isManagedHeader(name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(name, "host") or
+        std.ascii.eqlIgnoreCase(name, "content-length") or
+        std.ascii.eqlIgnoreCase(name, "transfer-encoding") or
+        std.ascii.eqlIgnoreCase(name, "connection") or
+        std.ascii.eqlIgnoreCase(name, "accept-encoding");
+}
+
+fn isValidHeaderValue(value: []const u8) bool {
+    for (value) |byte| {
+        if (byte == '\t') continue;
+        if (byte < 0x20 or byte == 0x7f) return false;
+    }
+    return true;
+}
+
+fn checkedContentLengthStream(io_r: *Reader, w: *Writer, limit: Io.Limit) Reader.StreamError!usize {
+    const reader: *std.http.Reader = @alignCast(@fieldParentPtr("interface", io_r));
+    if (reader.state == .ready) return error.EndOfStream;
+    const remaining_ptr = &reader.state.body_remaining_content_length;
+    const remaining = remaining_ptr.*;
+    const n = reader.in.stream(w, limit.min(.limited64(remaining))) catch |err| switch (err) {
+        error.EndOfStream => {
+            const req: *Request = @alignCast(@fieldParentPtr("reader", reader));
+            req.response_truncated = true;
+            return error.ReadFailed;
+        },
+        else => |e| return e,
+    };
+    if (n == remaining) {
+        reader.state = .ready;
+    } else {
+        remaining_ptr.* = remaining - n;
+    }
+    return n;
+}
+
+fn checkedContentLengthDiscard(io_r: *Reader, limit: Io.Limit) Reader.Error!usize {
+    const reader: *std.http.Reader = @alignCast(@fieldParentPtr("interface", io_r));
+    if (reader.state == .ready) return error.EndOfStream;
+    const remaining_ptr = &reader.state.body_remaining_content_length;
+    const remaining = remaining_ptr.*;
+    const n = reader.in.discard(limit.min(.limited64(remaining))) catch |err| switch (err) {
+        error.EndOfStream => {
+            const req: *Request = @alignCast(@fieldParentPtr("reader", reader));
+            req.response_truncated = true;
+            return error.ReadFailed;
+        },
+        else => |e| return e,
+    };
+    if (n == remaining) {
+        reader.state = .ready;
+    } else {
+        remaining_ptr.* = remaining - n;
+    }
+    return n;
+}
 
 const testing = std.testing;
 
@@ -723,6 +819,8 @@ test "http.Client performs HTTPS POST and chunked streaming over P-521 root CA" 
                 got += count;
             }
 
+            try testing.expect(std.mem.startsWith(u8, req_bytes[0..got], "POST /v1/messages HTTP/1.1\r\n"));
+            try testing.expect(std.mem.find(u8, req_bytes[0..got], "x-test: 1\r\n") != null);
             try srv.writeAll(out, "HTTP/1.1 100 Continue\r\n\r\n" ++
                 "HTTP/1.1 200 OK\r\n" ++
                 "Content-Type: text/event-stream\r\n" ++
@@ -766,5 +864,327 @@ test "http.Client performs HTTPS POST and chunked streaming over P-521 root CA" 
     defer testing.allocator.free(body);
     try testing.expectEqualStrings("data: hello\n\n", body);
 
+    try task.await(io);
+}
+
+test "http.Client rejects CRLF in URI path/query and invalid or managed headers" {
+    var client: Client = .{ .allocator = testing.allocator, .io = testing.io };
+    defer client.deinit();
+
+    const base_uri = try Uri.parse("http://127.0.0.1:80/ok");
+    var bad_path = base_uri;
+    bad_path.path = .{ .percent_encoded = "/a\r\nX-Injected: 1" };
+    try testing.expectError(error.InvalidUri, client.request(.GET, bad_path, .{}));
+
+    var bad_query = base_uri;
+    bad_query.query = .{ .percent_encoded = "a=1 HTTP/1.1\r\n" };
+    try testing.expectError(error.InvalidUri, client.request(.GET, bad_query, .{}));
+
+    try testing.expectError(error.InvalidHeader, client.request(.GET, base_uri, .{
+        .extra_headers = &.{.{ .name = "", .value = "1" }},
+    }));
+    try testing.expectError(error.InvalidHeader, client.request(.GET, base_uri, .{
+        .extra_headers = &.{.{ .name = "bad name", .value = "1" }},
+    }));
+    try testing.expectError(error.InvalidHeader, client.request(.GET, base_uri, .{
+        .extra_headers = &.{.{ .name = "Host", .value = "evil.example" }},
+    }));
+    try testing.expectError(error.InvalidHeader, client.request(.GET, base_uri, .{
+        .extra_headers = &.{.{ .name = "Content-Length", .value = "0" }},
+    }));
+    try testing.expectError(error.InvalidHeader, client.request(.GET, base_uri, .{
+        .extra_headers = &.{.{ .name = "x-ok", .value = "a\x00b" }},
+    }));
+    try testing.expectError(
+        error.UnsupportedUriScheme,
+        client.request(.GET, try Uri.parse("ftp://127.0.0.1/file"), .{}),
+    );
+}
+
+test "http.Client detects truncated Content-Length and does not block in Request.deinit" {
+    const io = testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+
+    const Server = struct {
+        fn run(l: *Io.net.Server, io_arg: Io) !void {
+            // Connection 1: sends truncated Content-Length body then closes.
+            {
+                var conn = try l.accept(io_arg);
+                defer conn.close(io_arg);
+                var r_buf: [1024]u8 = undefined;
+                var w_buf: [1024]u8 = undefined;
+                var sr = conn.reader(io_arg, &r_buf);
+                var sw = conn.writer(io_arg, &w_buf);
+                var srv = std.http.Server.init(&sr.interface, &sw.interface);
+                _ = try srv.receiveHead();
+                try sw.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nshort");
+                try sw.interface.flush();
+            }
+            // Connection 2: sends headers for an open SSE stream and waits for client close.
+            {
+                var conn = try l.accept(io_arg);
+                defer conn.close(io_arg);
+                var r_buf: [1024]u8 = undefined;
+                var w_buf: [1024]u8 = undefined;
+                var sr = conn.reader(io_arg, &r_buf);
+                var sw = conn.writer(io_arg, &w_buf);
+                var srv = std.http.Server.init(&sr.interface, &sw.interface);
+                _ = try srv.receiveHead();
+                try sw.interface.writeAll(
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\n\r\n",
+                );
+                try sw.interface.flush();
+                // Wait until client closes the socket.
+                _ = sr.interface.takeByte() catch {}; // ziglint-ignore: Z026
+            }
+        }
+    };
+
+    var task = try io.concurrent(Server.run, .{ &listener, io });
+    defer task.cancel(io) catch {}; // ziglint-ignore: Z026
+
+    var client: Client = .{ .allocator = testing.allocator, .io = io };
+    defer client.deinit();
+
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/test", .{port});
+    {
+        var req = try client.request(.GET, try Uri.parse(url), .{});
+        defer req.deinit();
+        try req.sendBodiless();
+        var resp = try req.receiveHead();
+        var transfer: [64]u8 = undefined;
+        try testing.expectError(
+            error.ReadFailed,
+            resp.reader(&transfer).allocRemaining(testing.allocator, .limited(64)),
+        );
+        try testing.expectEqual(error.HttpBodyTruncated, resp.bodyErr().?);
+    }
+    // Request.deinit on unread streaming response must close promptly without draining.
+    {
+        var req = try client.request(.GET, try Uri.parse(url), .{});
+        defer req.deinit();
+        try req.sendBodiless();
+        const resp = try req.receiveHead();
+        try testing.expectEqual(Status.ok, resp.head.status);
+    }
+    try task.await(io);
+}
+
+test "http.Client handles HEAD, 204, unsupported encoding, and too many 1xx responses" {
+    const io = testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+
+    const Server = struct {
+        fn run(l: *Io.net.Server, io_arg: Io) !void {
+            // Connection 1: HEAD + 204 keep-alive reuse.
+            {
+                var conn = try l.accept(io_arg);
+                defer conn.close(io_arg);
+                var r_buf: [1024]u8 = undefined;
+                var w_buf: [1024]u8 = undefined;
+                var sr = conn.reader(io_arg, &r_buf);
+                var sw = conn.writer(io_arg, &w_buf);
+                var srv = std.http.Server.init(&sr.interface, &sw.interface);
+                _ = try srv.receiveHead();
+                try sw.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n");
+                try sw.interface.flush();
+                _ = try srv.receiveHead();
+                try sw.interface.writeAll("HTTP/1.1 204 No Content\r\n\r\n");
+                try sw.interface.flush();
+            }
+            // Connection 2: unsupported gzip encoding.
+            {
+                var conn = try l.accept(io_arg);
+                defer conn.close(io_arg);
+                var r_buf: [1024]u8 = undefined;
+                var w_buf: [1024]u8 = undefined;
+                var sr = conn.reader(io_arg, &r_buf);
+                var sw = conn.writer(io_arg, &w_buf);
+                var srv = std.http.Server.init(&sr.interface, &sw.interface);
+                _ = try srv.receiveHead();
+                try sw.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n");
+                try sw.interface.flush();
+            }
+            // Connection 3: too many 100 Continue responses.
+            {
+                var conn = try l.accept(io_arg);
+                defer conn.close(io_arg);
+                var r_buf: [1024]u8 = undefined;
+                var w_buf: [1024]u8 = undefined;
+                var sr = conn.reader(io_arg, &r_buf);
+                var sw = conn.writer(io_arg, &w_buf);
+                var srv = std.http.Server.init(&sr.interface, &sw.interface);
+                _ = try srv.receiveHead();
+                for (0..informational_responses_max) |_| {
+                    try sw.interface.writeAll("HTTP/1.1 100 Continue\r\n\r\n");
+                }
+                try sw.interface.flush();
+            }
+        }
+    };
+
+    var task = try io.concurrent(Server.run, .{ &listener, io });
+    defer task.cancel(io) catch {}; // ziglint-ignore: Z026
+
+    var client: Client = .{ .allocator = testing.allocator, .io = io };
+    defer client.deinit();
+
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/check", .{port});
+    {
+        var req = try client.request(.HEAD, try Uri.parse(url), .{});
+        defer req.deinit();
+        try req.sendBodiless();
+        const resp = try req.receiveHead();
+        try testing.expectEqual(Status.ok, resp.head.status);
+    }
+    try testing.expectEqual(@as(u32, 1), client.free_len);
+    {
+        var req = try client.request(.GET, try Uri.parse(url), .{});
+        defer req.deinit();
+        try req.sendBodiless();
+        const resp = try req.receiveHead();
+        try testing.expectEqual(Status.no_content, resp.head.status);
+    }
+    try testing.expectEqual(@as(u32, 1), client.free_len);
+    // Close pooled connection so next request opens connection 2.
+    while (client.free.popFirst()) |node| {
+        const c_conn: *Connection = @alignCast(@fieldParentPtr("pool_node", node));
+        client.free_len -= 1;
+        c_conn.destroy(io);
+    }
+    {
+        var req = try client.request(.GET, try Uri.parse(url), .{});
+        defer req.deinit();
+        try req.sendBodiless();
+        try testing.expectError(error.HttpContentEncodingUnsupported, req.receiveHead());
+    }
+    {
+        var req = try client.request(.GET, try Uri.parse(url), .{});
+        defer req.deinit();
+        try req.sendBodiless();
+        try testing.expectError(error.TooManyInformationalResponses, req.receiveHead());
+    }
+    try task.await(io);
+}
+
+test "http.Client reuses HTTPS keep-alive connections and rejects truncated close-delimited TLS" {
+    const io = testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+
+    const Server = struct {
+        fn run(l: *Io.net.Server, io_arg: Io, accepted: *u32) !void {
+            // Connection 1: two keep-alive requests over one TLS session.
+            {
+                var conn = try l.accept(io_arg);
+                defer conn.close(io_arg);
+                accepted.* += 1;
+                var r_buf: [4096]u8 = undefined;
+                var w_buf: [4096]u8 = undefined;
+                var sr = conn.reader(io_arg, &r_buf);
+                var sw = conn.writer(io_arg, &w_buf);
+                var rx: [tls.bio_buffer_len]u8 = undefined;
+                var tx: [tls.bio_buffer_len]u8 = undefined;
+                var srv: tls.TestServer = undefined;
+                try srv.init(tls.test_p384_leaf_pem, tls.test_p384_key_pem, &rx, &tx);
+                defer srv.deinit();
+                try srv.accept(&sr.interface, &sw.interface);
+                for (0..2) |_| {
+                    var req_buf: [512]u8 = undefined;
+                    var got: usize = 0;
+                    while (std.mem.find(u8, req_buf[0..got], "\r\n\r\n") == null) {
+                        const n = try srv.readSome(&sr.interface, &sw.interface, req_buf[got..]);
+                        if (n == 0) break;
+                        got += n;
+                    }
+                    try srv.writeAll(&sw.interface, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                }
+                try srv.closeNotify(&sw.interface);
+            }
+            // Connection 2: close-delimited response truncated without close_notify.
+            {
+                var conn = try l.accept(io_arg);
+                defer conn.close(io_arg);
+                accepted.* += 1;
+                var r_buf: [4096]u8 = undefined;
+                var w_buf: [4096]u8 = undefined;
+                var sr = conn.reader(io_arg, &r_buf);
+                var sw = conn.writer(io_arg, &w_buf);
+                var rx: [tls.bio_buffer_len]u8 = undefined;
+                var tx: [tls.bio_buffer_len]u8 = undefined;
+                var srv: tls.TestServer = undefined;
+                try srv.init(tls.test_p384_leaf_pem, tls.test_p384_key_pem, &rx, &tx);
+                defer srv.deinit();
+                try srv.accept(&sr.interface, &sw.interface);
+                var req_buf: [512]u8 = undefined;
+                var got: usize = 0;
+                while (std.mem.find(u8, req_buf[0..got], "\r\n\r\n") == null) {
+                    const n = try srv.readSome(&sr.interface, &sw.interface, req_buf[got..]);
+                    if (n == 0) break;
+                    got += n;
+                }
+                try srv.writeAll(&sw.interface, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npartial");
+                // Deliberately close TCP without TLS close_notify.
+            }
+        }
+    };
+
+    var accepted: u32 = 0;
+    var task = try io.concurrent(Server.run, .{ &listener, io, &accepted });
+    defer task.cancel(io) catch {}; // ziglint-ignore: Z026
+
+    var trust: tls.TrustStore = undefined;
+    try trust.initPem(tls.test_p521_root_pem);
+    defer trust.deinit(testing.allocator);
+
+    var client: Client = .{
+        .allocator = testing.allocator,
+        .io = io,
+        .custom_trust = &trust,
+    };
+    defer client.deinit();
+
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "https://localhost:{d}/ka", .{port});
+    for (0..2) |_| {
+        var req = try client.request(.GET, try Uri.parse(url), .{});
+        defer req.deinit();
+        try req.sendBodiless();
+        var resp = try req.receiveHead();
+        var transfer: [64]u8 = undefined;
+        const body = try resp.reader(&transfer).allocRemaining(testing.allocator, .limited(64));
+        defer testing.allocator.free(body);
+        try testing.expectEqualStrings("ok", body);
+    }
+    try testing.expectEqual(@as(u32, 1), accepted);
+
+    // Drop pooled TLS connection so request 3 hits connection 2.
+    while (client.free.popFirst()) |node| {
+        const c_conn: *Connection = @alignCast(@fieldParentPtr("pool_node", node));
+        client.free_len -= 1;
+        c_conn.destroy(io);
+    }
+    {
+        var req = try client.request(.GET, try Uri.parse(url), .{});
+        defer req.deinit();
+        try req.sendBodiless();
+        var resp = try req.receiveHead();
+        var transfer: [64]u8 = undefined;
+        try testing.expectError(
+            error.ReadFailed,
+            resp.reader(&transfer).allocRemaining(testing.allocator, .limited(64)),
+        );
+        try testing.expectEqual(error.TlsConnectionTruncated, req.connection.?.cause(error.ReadFailed));
+    }
     try task.await(io);
 }

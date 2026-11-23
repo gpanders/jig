@@ -7,7 +7,6 @@
 //!    `std.crypto.Certificate` (ziglang/zig#36185), including SHA-256 digests
 //!    with a P-521 key.
 //! 2. `ecdsa_secp521r1_sha512` (`0x0603`) in `std.crypto.tls.Client`.
-//! 3. `SSL_CERT_FILE` support in `std.crypto.Certificate.Bundle.rescan`.
 
 const std = @import("std");
 const c = @import("mbedtls_c");
@@ -22,7 +21,6 @@ const assert = std.debug.assert;
 /// Holds a full TLS 1.3 record (16,645 bytes) plus headroom.
 pub const bio_buffer_len: usize = 18 * 1024;
 
-/// Maximum length of a DNS hostname passed to SNI and certificate verification.
 const host_name_len_max: usize = 255;
 
 /// Upper bound on handshake / record steps without forward progress.
@@ -44,7 +42,6 @@ pub const Error = error{
     CertificateNotYetValid,
     CertificateHostnameMismatch,
     CertificateUntrusted,
-    CertificateRevoked,
     CertificateVerifyFailed,
 };
 
@@ -79,8 +76,8 @@ fn psaRng(_: ?*anyopaque, out: [*c]u8, len: usize) callconv(.c) c_int {
 }
 
 /// Root certificate trust store for TLS server verification.
-/// Must stay pinned in memory after initialization because mbedTLS keeps
-/// internal pointers into `chain` and `der_bytes`.
+/// Must stay pinned in memory after initialization because mbedTLS retains
+/// pointers into it.
 pub const TrustStore = struct {
     chain: c.mbedtls_x509_crt,
     der_bytes: []u8,
@@ -115,8 +112,11 @@ pub const TrustStore = struct {
             const offset = offset_ptr.*;
             const elem = std.crypto.Certificate.der.Element.parse(self.der_bytes, offset) catch continue;
             const cert_der = self.der_bytes[offset..elem.slice.end];
-            if (c.mbedtls_x509_crt_parse_der_nocopy(&self.chain, cert_der.ptr, cert_der.len) == 0) {
+            const rc = c.mbedtls_x509_crt_parse_der_nocopy(&self.chain, cert_der.ptr, cert_der.len);
+            if (rc == 0) {
                 self.loaded_count += 1;
+            } else if (rc == c.MBEDTLS_ERR_X509_ALLOC_FAILED) {
+                return error.OutOfMemory;
             }
         }
 
@@ -126,7 +126,6 @@ pub const TrustStore = struct {
         if (self.loaded_count == 0) return error.TrustStoreEmpty;
     }
 
-    /// Initializes a trust store from NUL-terminated PEM certificate data.
     pub fn initPem(self: *TrustStore, pem: [:0]const u8) Error!void {
         try ensurePsaInit();
         c.mbedtls_x509_crt_init(&self.chain);
@@ -135,6 +134,7 @@ pub const TrustStore = struct {
         errdefer c.mbedtls_x509_crt_free(&self.chain);
 
         const rc = c.mbedtls_x509_crt_parse(&self.chain, pem.ptr, pem.len + 1);
+        if (rc == c.MBEDTLS_ERR_X509_ALLOC_FAILED) return error.OutOfMemory;
         if (rc != 0) return error.CertParseFailed;
         self.loaded_count = 1;
     }
@@ -162,12 +162,12 @@ pub const TrustStore = struct {
         defer gpa.free(pem);
 
         const rc = c.mbedtls_x509_crt_parse(&self.chain, pem.ptr, pem.len + 1);
+        if (rc == c.MBEDTLS_ERR_X509_ALLOC_FAILED) return error.OutOfMemory;
         if (rc < 0) return error.CertParseFailed;
         self.loaded_count += 1;
     }
 };
 
-/// Linear byte buffer used by sans-I/O BIO callbacks.
 const Fifo = struct {
     buf: []u8,
     head: usize = 0,
@@ -253,7 +253,9 @@ pub const Engine = struct {
         var host_z: [host_name_len_max + 1]u8 = undefined;
         @memcpy(host_z[0..host.len], host);
         host_z[host.len] = 0;
-        if (c.mbedtls_ssl_set_hostname(&self.ssl, &host_z) != 0) return error.TlsConfigFailed;
+        const host_rc = c.mbedtls_ssl_set_hostname(&self.ssl, &host_z);
+        if (host_rc == c.MBEDTLS_ERR_SSL_ALLOC_FAILED) return error.OutOfMemory;
+        if (host_rc != 0) return error.TlsConfigFailed;
     }
 
     fn initConfig(self: *Engine, endpoint: c_int, rx_buf: []u8, tx_buf: []u8) Error!void {
@@ -265,17 +267,21 @@ pub const Engine = struct {
         self.bio = .{ .rx = .{ .buf = rx_buf }, .tx = .{ .buf = tx_buf } };
         errdefer self.deinit();
 
-        if (c.mbedtls_ssl_config_defaults(
+        const def_rc = c.mbedtls_ssl_config_defaults(
             &self.conf,
             endpoint,
             c.MBEDTLS_SSL_TRANSPORT_STREAM,
             c.MBEDTLS_SSL_PRESET_DEFAULT,
-        ) != 0) return error.TlsConfigFailed;
+        );
+        if (def_rc == c.MBEDTLS_ERR_SSL_ALLOC_FAILED) return error.OutOfMemory;
+        if (def_rc != 0) return error.TlsConfigFailed;
         c.mbedtls_ssl_conf_rng(&self.conf, psaRng, null);
     }
 
     fn setup(self: *Engine) Error!void {
-        if (c.mbedtls_ssl_setup(&self.ssl, &self.conf) != 0) return error.TlsConfigFailed;
+        const rc = c.mbedtls_ssl_setup(&self.ssl, &self.conf);
+        if (rc == c.MBEDTLS_ERR_SSL_ALLOC_FAILED) return error.OutOfMemory;
+        if (rc != 0) return error.TlsConfigFailed;
         c.mbedtls_ssl_set_bio(&self.ssl, &self.bio, Bio.send, Bio.recv, null);
     }
 
@@ -338,7 +344,6 @@ fn mapSslError(ssl: *const c.mbedtls_ssl_context, rc: c_int, fallback: Error) Er
         if (flags & c.MBEDTLS_X509_BADCERT_CN_MISMATCH != 0) return error.CertificateHostnameMismatch;
         if (flags & c.MBEDTLS_X509_BADCERT_EXPIRED != 0) return error.CertificateExpired;
         if (flags & c.MBEDTLS_X509_BADCERT_FUTURE != 0) return error.CertificateNotYetValid;
-        if (flags & c.MBEDTLS_X509_BADCERT_REVOKED != 0) return error.CertificateRevoked;
         if (flags & c.MBEDTLS_X509_BADCERT_NOT_TRUSTED != 0) return error.CertificateUntrusted;
         return error.CertificateVerifyFailed;
     }
@@ -364,8 +369,7 @@ pub const Stream = struct {
     pub const Close = enum {
         /// TCP EOF without close_notify is `error.TlsConnectionTruncated`.
         require_close_notify,
-        /// TCP EOF without close_notify ends the stream, for protocols that
-        /// delimit their own messages.
+        /// Treats TCP EOF without close_notify as end of stream for self-delimited protocols.
         allow_truncation,
     };
 
@@ -436,16 +440,19 @@ pub const Stream = struct {
         try self.output.flush();
     }
 
-    /// Moves ciphertext from `self.input` into `self.engine`.
     fn pumpInput(self: *Stream) Reader.Error!Fill {
-        if (self.input.buffered().len == 0) {
+        for (0..io_steps_max) |_| {
+            if (self.input.buffered().len > 0) break;
             self.input.fillMore() catch |err| switch (err) {
                 error.EndOfStream => return .eof,
                 error.ReadFailed => return error.ReadFailed,
             };
         }
         const avail = self.input.buffered();
-        if (avail.len == 0) return .eof;
+        if (avail.len == 0) {
+            self.read_err = error.TlsProtocolError;
+            return error.ReadFailed;
+        }
         const fed = self.engine.feed(avail);
         if (fed == 0) {
             self.read_err = error.TlsProtocolError;
@@ -1025,4 +1032,118 @@ test "Stream transfers multi-record payload over loopback TCP with P-521 CA" {
     var tail: [1]u8 = undefined;
     try testing.expectError(error.EndOfStream, stream.reader.readSliceAll(&tail));
     try task.await(io);
+}
+
+test "tls.Stream distinguishes require_close_notify vs allow_truncation on abrupt TCP EOF" {
+    const io = testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+
+    const ServerTask = struct {
+        fn run(l: *Io.net.Server, io_arg: Io) !void {
+            for (0..2) |_| {
+                var conn = try l.accept(io_arg);
+                defer conn.close(io_arg);
+                var r_buf: [4096]u8 = undefined;
+                var w_buf: [4096]u8 = undefined;
+                var sr = conn.reader(io_arg, &r_buf);
+                var sw = conn.writer(io_arg, &w_buf);
+                var rx: [bio_buffer_len]u8 = undefined;
+                var tx: [bio_buffer_len]u8 = undefined;
+                var server: TestServer = undefined;
+                try server.init(test_p521_leaf_pem, test_p521_key_pem, &rx, &tx);
+                defer server.deinit();
+                try server.accept(&sr.interface, &sw.interface);
+                try server.writeAll(&sw.interface, "hi");
+                // Close without close_notify.
+            }
+            // Third connection: close mid-handshake.
+            {
+                var conn = try l.accept(io_arg);
+                conn.close(io_arg);
+            }
+        }
+    };
+
+    var task = try io.concurrent(ServerTask.run, .{ &listener, io });
+    defer task.cancel(io) catch {}; // ziglint-ignore: Z026
+
+    var trust: TrustStore = undefined;
+    try trust.initPem(test_p521_root_pem);
+    defer trust.deinit(testing.allocator);
+
+    const connect_addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(port) };
+    for ([_]Stream.Close{ .require_close_notify, .allow_truncation }) |mode| {
+        var sock = try connect_addr.connect(io, .{ .mode = .stream });
+        defer sock.close(io);
+        var sr_buf: [4096]u8 = undefined;
+        var sw_buf: [4096]u8 = undefined;
+        var sr = sock.reader(io, &sr_buf);
+        var sw = sock.writer(io, &sw_buf);
+        var tr_buf: [4096]u8 = undefined;
+        var tw_buf: [4096]u8 = undefined;
+        var stream: Stream = undefined;
+        try stream.init(&trust, "localhost", &sr.interface, &sw.interface, &tr_buf, &tw_buf, mode);
+        defer stream.deinit();
+        var got: [2]u8 = undefined;
+        try stream.reader.readSliceAll(&got);
+        try testing.expectEqualStrings("hi", &got);
+        var extra: [1]u8 = undefined;
+        if (mode == .require_close_notify) {
+            try testing.expectError(error.ReadFailed, stream.reader.readSliceAll(&extra));
+            try testing.expectEqual(error.TlsConnectionTruncated, stream.read_err.?);
+        } else {
+            try testing.expectError(error.EndOfStream, stream.reader.readSliceAll(&extra));
+        }
+    }
+
+    {
+        var sock = try connect_addr.connect(io, .{ .mode = .stream });
+        defer sock.close(io);
+        var sr_buf: [4096]u8 = undefined;
+        var sw_buf: [4096]u8 = undefined;
+        var sr = sock.reader(io, &sr_buf);
+        var sw = sock.writer(io, &sw_buf);
+        var tr_buf: [4096]u8 = undefined;
+        var tw_buf: [4096]u8 = undefined;
+        var stream: Stream = undefined;
+        try testing.expectError(
+            error.TlsConnectionTruncated,
+            stream.init(&trust, "localhost", &sr.interface, &sw.interface, &tr_buf, &tw_buf, .require_close_notify),
+        );
+    }
+
+    try task.await(io);
+}
+
+test "TrustStore.initSystem handles invalid SSL_CERT_FILE and Engine.initClient rejects invalid hostnames" {
+    var trust: TrustStore = undefined;
+    try testing.expectError(
+        error.TrustStoreFailed,
+        trust.initSystem(testing.allocator, testing.io, "/nonexistent/jig-missing-ca.pem"),
+    );
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bad.pem", .data = "not a pem" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    const bad_path = try Io.Dir.path.join(testing.allocator, &.{ root, "bad.pem" });
+    defer testing.allocator.free(bad_path);
+    try testing.expectError(
+        error.CertParseFailed,
+        trust.initSystem(testing.allocator, testing.io, bad_path),
+    );
+
+    try trust.initPem(test_p521_root_pem);
+    defer trust.deinit(testing.allocator);
+    var rx: [bio_buffer_len]u8 = undefined;
+    var tx: [bio_buffer_len]u8 = undefined;
+    var engine: Engine = undefined;
+    try testing.expectError(error.InvalidHostName, engine.initClient(&trust, "", &rx, &tx));
+    try testing.expectError(error.InvalidHostName, engine.initClient(&trust, "a\x00b", &rx, &tx));
+    const too_long: [host_name_len_max + 1]u8 = @splat('a');
+    try testing.expectError(error.InvalidHostName, engine.initClient(&trust, &too_long, &rx, &tx));
 }

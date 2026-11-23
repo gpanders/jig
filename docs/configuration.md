@@ -189,7 +189,7 @@ A provider with no `jig.auth` entry and no stored credential sends no credential
 
 ## TLS certificates
 
-Jig verifies HTTPS servers against the operating system's root certificates. To trust more roots, set `SSL_CERT_FILE` to a PEM file. Jig adds its certificates to the system roots. Use this for a proxy that intercepts TLS, such as a corporate gateway.
+Jig verifies HTTPS servers against the operating system's root certificates. To trust more roots, set `SSL_CERT_FILE` to a PEM file. Jig adds the certificates from that file to the system roots. Set `SSL_CERT_FILE` for a TLS-intercepting proxy, such as a corporate gateway.
 
 ```sh
 SSL_CERT_FILE="$HOME/certs/gateway.pem" jig
