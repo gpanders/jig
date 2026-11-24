@@ -8,6 +8,7 @@ const Latch = @import("../Latch.zig");
 const chat_completions = @import("chat_completions.zig");
 const anthropic_messages = @import("anthropic_messages.zig");
 const openai_responses = @import("openai_responses.zig");
+const gemini = @import("gemini.zig");
 const sse = @import("sse.zig");
 const chaining = @import("chain.zig");
 const trace = @import("../trace.zig");
@@ -265,6 +266,7 @@ fn contextOverflow(status: std.http.Status, body: []const u8) bool {
         "context window",
         "input is too long",
         "exceeds the context",
+        "exceeds the maximum number of tokens",
     };
     for (phrases) |phrase| {
         if (std.ascii.findIgnoreCase(body, phrase) != null) return true;
@@ -300,6 +302,7 @@ fn Api(comptime shape: models.Shape) type {
         .chat_completions => chat_completions,
         .anthropic_messages => anthropic_messages,
         .openai_responses => openai_responses,
+        .gemini => gemini,
     };
 }
 
@@ -772,6 +775,18 @@ test "credential header uses provider override, shape default or winning extra h
         .{ .shape = .chat_completions, .options = .{ .url = "", .token = "secret", .headers = &.{.{ .name = "Authorization", .value = "Basic abc" }} }, .sent = "\r\nAuthorization: Basic abc\r\n", .unsent = &.{"secret"} },
         .{ .shape = .chat_completions, .options = .{ .url = "", .token = "secret", .credential_header = custom, .headers = &.{.{ .name = "X-Gateway-Key", .value = "mine" }} }, .sent = "\r\nX-Gateway-Key: mine\r\n", .unsent = &.{"secret"} },
         .{ .shape = .anthropic_messages, .options = .{ .url = "", .token = "" }, .sent = "\r\naccept: text/event-stream\r\n", .unsent = &.{"x-api-key"} },
+        .{
+            .shape = .gemini,
+            .options = .{ .url = "", .token = "secret" },
+            .sent = "\r\nx-goog-api-key: secret\r\n",
+            .unsent = &.{"uthorization"},
+        },
+        .{
+            .shape = .gemini,
+            .options = .{ .url = "", .token = "secret", .credential_header = custom },
+            .sent = "\r\nx-gateway-key: secret\r\n",
+            .unsent = &.{"x-goog-api-key"},
+        },
     };
     inline for (cases) |case| {
         var server: TestServer = undefined;
@@ -779,6 +794,7 @@ test "credential header uses provider override, shape default or winning extra h
             .chat_completions => "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
             .anthropic_messages => "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
             .openai_responses => "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+            .gemini => "data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n",
         }, false);
         defer server.deinit();
         var recorder: Recorder = .{ .gpa = testing.allocator };
@@ -809,6 +825,18 @@ test "every shape parses SSE framing, skips empty events and rejects truncated s
         .{ .shape = .chat_completions, .events = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n", .finish = null },
         .{ .shape = .anthropic_messages, .events = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"hi\"}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: {\"type\":\"message_stop\"}", .finish = null },
         .{ .shape = .openai_responses, .events = "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"hi\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n", .finish = null },
+        .{
+            .shape = .gemini,
+            .events = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"h\"}]}}]}\r\n\r\n" ++
+                ": ping\n\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"i\"}]}," ++
+                "\"finishReason\":\"STOP\"}]}\n\n",
+            .finish = .stop,
+        },
+        .{
+            .shape = .gemini,
+            .events = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}]}\n\n",
+            .finish = null,
+        },
     };
     inline for (cases) |case| {
         var server: TestServer = undefined;
@@ -880,6 +908,9 @@ test "a refusal of a context that is too long is a context overflow, with the me
     const bodies = [_][]const u8{
         "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 210000 tokens > 200000 maximum\"}}",
         "{\"error\":{\"message\":\"Your input exceeds the context window of this model.\",\"code\":\"context_length_exceeded\"}}",
+        "{\"error\":{\"code\":400,\"message\":" ++
+            "\"The input token count exceeds the maximum number of tokens allowed (1048576).\"," ++
+            "\"status\":\"INVALID_ARGUMENT\"}}",
     };
     inline for (bodies) |body| {
         var server: TestServer = undefined;

@@ -140,6 +140,7 @@ function jig.notify(text, level) end
 ---| "chat_completions" # The OpenAI chat completions API.
 ---| "anthropic_messages" # The Anthropic Messages API. The credential goes in an `x-api-key` header by default.
 ---| "openai_responses" # The OpenAI Responses API.
+---| "gemini" # The Gemini API of Google AI Studio. The URL is the `streamGenerateContent?alt=sse` endpoint of the model. The credential goes in an `x-goog-api-key` header by default.
 
 ---@class jig.Provider
 ---@field shape? jig.Shape The shape of a model without one of its own. The default is "chat_completions".

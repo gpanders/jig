@@ -10,7 +10,7 @@ pub const Level = enum { off, low, medium, high, max };
 pub const default_level: Level = .medium;
 
 /// The API that a model is asked through.
-pub const Shape = enum { chat_completions, anthropic_messages, openai_responses };
+pub const Shape = enum { chat_completions, anthropic_messages, openai_responses, gemini };
 
 /// The header that carries a credential.
 pub const CredentialHeader = struct {
@@ -24,6 +24,7 @@ pub const CredentialHeader = struct {
 pub fn defaultCredentialHeader(shape: Shape) CredentialHeader {
     return switch (shape) {
         .anthropic_messages => .{ .name = "x-api-key" },
+        .gemini => .{ .name = "x-goog-api-key" },
         .chat_completions, .openai_responses => .{ .name = "authorization", .scheme = "Bearer" },
     };
 }

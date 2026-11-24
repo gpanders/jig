@@ -87,7 +87,7 @@ Only `url` is required. Define `models`, `catalog`, or both to expose models.
 | Field | Description |
 | --- | --- |
 | `url` | HTTP or HTTPS endpoint URL. |
-| `shape` | Request API: `chat_completions` (default), `anthropic_messages`, or `openai_responses`. |
+| `shape` | Request API: `chat_completions` (default), `anthropic_messages`, `openai_responses`, or `gemini` (the `streamGenerateContent?alt=sse` endpoint). |
 | `headers` | Table of HTTP header names and string values. |
 | `credential_header` | `{ name = "...", scheme = "..." }`. Omit `scheme` to send the credential without a prefix. |
 | `session_header` | Header name that carries the session ID. |
@@ -102,7 +102,7 @@ URLs and header values expand environment variables:
 - `${NAME}` expands to the value of `NAME` (which may be empty). If `NAME` is unset, the entry is unavailable.
 - `${NAME:-fallback}` expands to `fallback` when `NAME` is unset or empty.
 
-By default, Jig sends the provider credential in `Authorization: Bearer <credential>`, or in `x-api-key: <credential>` for `anthropic_messages`. An explicit entry in `headers` with the same name (case-insensitive) takes precedence.
+By default, Jig sends the provider credential in `Authorization: Bearer <credential>`, in `x-api-key: <credential>` for `anthropic_messages`, or in `x-goog-api-key: <credential>` for `gemini`. An explicit entry in `headers` with the same name (case-insensitive) takes precedence.
 
 After HTTP 429, Jig retries once if `Retry-After` is an integer number of seconds of at most 30.
 
@@ -116,7 +116,7 @@ All model fields are optional.
 | `url` | Absolute URL or path relative to the provider `url`. Default: the provider `url`. |
 | `shape` | Overrides the provider `shape` for this model. |
 | `chat_completions`, `responses`, `anthropic` | Override the matching provider options field by field. |
-| `levels` | Maps thinking levels (`off`, `low`, `medium`, `high`, `max`) to API values. Omit unsupported levels. For `anthropic_messages`, non-`off` values set adaptive thinking effort. `off` is not sent. |
+| `levels` | Maps thinking levels (`off`, `low`, `medium`, `high`, `max`) to API values. Omit unsupported levels. For `anthropic_messages`, non-`off` values set adaptive thinking effort. `off` is not sent. For `gemini`, values set `thinkingLevel`. |
 | `context_window` | Context window in tokens. Default: `0` (unknown). |
 | `max_output` | Output limit in tokens. Default: `16384`. |
 | `compaction` | Overrides `reserve`, `keep_recent`, or both for this model. |
@@ -132,6 +132,7 @@ jig.providers["my-gateway"] = {
   models = {
     llama = { id = "llama-4", url = "llama/v1/chat/completions" },
     claude = { id = "claude-opus-5.5", url = "anthropic/v1/messages", shape = "anthropic_messages" },
+    gemini = { url = "google/v1beta/models/gemini-4:streamGenerateContent?alt=sse", shape = "gemini" },
   },
 }
 jig.auth["my-gateway"] = { env = "GATEWAY_KEY" }
