@@ -2334,9 +2334,13 @@ test "fetched catalog updates running agent and caches copy for next start" {
 
     var script: @import("testing.zig").Scripted = .init(&.{});
     defer script.deinit();
+    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
+    defer bindings.deinit();
     const core = try agent.Agent.init(testing.allocator, testing.io, .{
         .environ = .empty,
         .providers = &.{.{ .name = "mock", .provider = script.asProvider() }},
+        .bindings = &bindings,
+        .registry = &.empty,
         .base_prompt = "",
         .models = loaded.models,
         .model = 0,
@@ -2374,6 +2378,7 @@ const CatalogTest = struct {
     loaded: config.Config,
     script: @import("testing.zig").Scripted,
     log: @import("testing.zig").EventLog(protocol.core.Message),
+    bindings: actions.Bindings,
     core: *agent.Agent,
 
     const given = [_]config.Model{.{ .name = "s1", .id = "s1" }};
@@ -2399,9 +2404,12 @@ const CatalogTest = struct {
         try self.catalogs.addPending(arena, &self.loaded, name);
         self.script = .init(&.{});
         self.log = .{ .skip = @import("testing.zig").isState };
+        self.bindings = try .init(testing.allocator, testing.io);
         self.core = try agent.Agent.init(testing.allocator, testing.io, .{
             .environ = .empty,
             .providers = &.{.{ .name = "mock", .provider = self.script.asProvider() }},
+            .bindings = &self.bindings,
+            .registry = &.empty,
             .base_prompt = "",
             .models = self.loaded.models,
             .model = models.indexOf(self.loaded.models, name).?,
@@ -2414,6 +2422,7 @@ const CatalogTest = struct {
 
     fn deinit(self: *CatalogTest) void {
         self.core.deinit();
+        self.bindings.deinit();
         self.log.deinit();
         self.script.deinit();
         self.catalogs.deinit();
@@ -2535,9 +2544,13 @@ test "the tools prompt shows every tool call as done and then the answer" {
     defer dir.deinit();
 
     var fake: providers.fake.Fake = .{ .io = testing.io, .cwd = dir.root };
+    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
+    defer bindings.deinit();
     const core = try agent.Agent.init(testing.allocator, testing.io, .{
         .environ = .empty,
         .providers = &.{.{ .name = config.fake_provider, .provider = fake.asProvider() }},
+        .bindings = &bindings,
+        .registry = &dir.registry,
         .base_prompt = "system",
         .models = (&fake_model)[0..1],
         .model = 0,
@@ -2647,9 +2660,13 @@ test "a TUI that attaches to a core with an earlier session shows the same rows 
     const id = "20260102T030405-0123abcd";
 
     var fake: providers.fake.Fake = .{ .io = testing.io, .cwd = dir.root };
+    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
+    defer bindings.deinit();
     var options: agent.Agent.Options = .{
         .environ = .empty,
         .providers = &.{.{ .name = config.fake_provider, .provider = fake.asProvider() }},
+        .bindings = &bindings,
+        .registry = &.empty,
         .base_prompt = "system",
         .models = (&fake_model)[0..1],
         .model = 0,

@@ -130,10 +130,10 @@ fn writeRequest(writer: *std.Io.Writer, request: provider.Request, thread: Threa
     if (!continues) {
         try json.objectField("tools");
         try json.beginArray();
-        for (request.tools) |tool| {
+        for (request.tools.keys(), request.tools.values()) |name, tool| {
             try json.beginObject();
             try json.objectField("name");
-            try json.write(tool.name);
+            try json.write(name);
             try json.objectField("description");
             try json.write(tool.description);
             try json.objectField("input_schema");
@@ -155,8 +155,8 @@ fn fixedDigest(request: provider.Request) [2 * Sha256.digest_length]u8 {
     var hash: Sha256 = .init(.{});
     chaining.hashPart(&hash, request.system);
     chaining.hashPart(&hash, effortOf(request) orelse "");
-    for (request.tools) |tool| {
-        chaining.hashPart(&hash, tool.name);
+    for (request.tools.keys(), request.tools.values()) |name, tool| {
+        chaining.hashPart(&hash, name);
         chaining.hashPart(&hash, tool.description);
         chaining.hashPart(&hash, tool.parameters_json);
     }
@@ -561,13 +561,13 @@ test "tool result images follow text for vision models or become notes otherwise
     seeing.images = true;
     const blind = test_model;
 
-    const seen = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &seeing });
+    const seen = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = .empty, .model = &seeing });
     try expectJson(
         "{\"type\":\"tool_result\",\"tool_use_id\":\"call_1\",\"content\":[{\"type\":\"text\",\"text\":\"a.png: image/png, 3 bytes\"}," ++
             "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBO\"}}],\"cache_control\":{\"type\":\"ephemeral\"}}",
         seen.get("messages").?.array.items[2].object.get("content").?.array.items[0],
     );
-    const unseen = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &blind });
+    const unseen = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = .empty, .model = &blind });
     const result = unseen.get("messages").?.array.items[2].object.get("content").?.array.items[0];
     try testing.expectEqualStrings("a.png: image/png, 3 bytes\n" ++ provider.image_left_out, result.object.get("content").?.string);
 }
@@ -589,7 +589,7 @@ test "request body includes model, cached system prompt, turns and tools" {
         .{ .tool_result = .{ .call_id = "toolu_2", .text = "B" } },
         .{ .event = .{ .source = "bash", .text = "job 1 \"x\" ended" } },
     };
-    const body = try http.bodyOf(@This(), arena, .{ .system = "be brief", .messages = &messages, .tools = &tools.definitions, .model = &test_model });
+    const body = try http.bodyOf(@This(), arena, .{ .system = "be brief", .messages = &messages, .tools = try tools.definitionsOf(arena, &tools.builtin), .model = &test_model });
 
     try testing.expectEqualStrings("claude-test", body.get("model").?.string);
     try testing.expect(body.get("stream").?.bool);
@@ -617,8 +617,8 @@ test "request body includes model, cached system prompt, turns and tools" {
     );
 
     const sent_tools = body.get("tools").?.array.items;
-    try testing.expectEqual(tools.definitions.len, sent_tools.len);
-    for (tools.definitions, sent_tools) |definition, tool| {
+    try testing.expectEqual(tools.builtin.len, sent_tools.len);
+    for (tools.builtin, sent_tools) |definition, tool| {
         try testing.expectEqualStrings(definition.name, tool.object.get("name").?.string);
         try testing.expectEqualStrings(definition.description, tool.object.get("description").?.string);
         try testing.expectEqualStrings("object", tool.object.get("input_schema").?.object.get("type").?.string);
@@ -636,7 +636,7 @@ test "the body leaves out an empty system prompt, empty text and a reply without
         .{ .user = "b" },
         .{ .assistant = .{ .text = "c", .tool_calls = &.{} } },
     };
-    const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
+    const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = .empty, .model = &test_model });
     try testing.expect(body.get("system") == null);
     try expectJson(
         "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"text\",\"text\":\"b\"}]}," ++
@@ -657,7 +657,7 @@ test "the state of another shape or another model does not go back" {
         .{ .user = "c" },
         .{ .assistant = .{ .text = "d", .tool_calls = &.{}, .state = .{ .shape = .anthropic_messages, .model = "other/claude", .json = thinking } } },
     };
-    const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
+    const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = .empty, .model = &test_model });
     const sent = body.get("messages").?.array.items;
     try expectJson("{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"b\"}]}", sent[1]);
     try expectJson(
@@ -672,12 +672,12 @@ test "a reasoning level asks for adaptive thinking with the effort that the mode
     const arena = arena_state.allocator();
 
     for ([_]models.Level{ .low, .medium, .high, .max }) |level| {
-        const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &.{}, .tools = &.{}, .model = &test_model, .level = level });
+        const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &.{}, .tools = .empty, .model = &test_model, .level = level });
         try expectJson("{\"type\":\"adaptive\"}", body.get("thinking").?);
         try testing.expectEqualStrings(test_model.levels.get(level).?, body.get("output_config").?.object.get("effort").?.string);
     }
     const plain: models.Entry = .{ .name = "p", .id = "p", .provider = "fake", .shape = .anthropic_messages, .max_output = 0 };
-    const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &.{}, .tools = &.{}, .model = &plain, .level = .high });
+    const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &.{}, .tools = .empty, .model = &plain, .level = .high });
     try testing.expect(body.get("thinking") == null);
     // The API needs a limit.
     try testing.expect(body.get("max_tokens").?.integer > 0);
@@ -730,7 +730,7 @@ test "thinking streams to sink while signed and redacted blocks persist in state
     var kept = state;
     kept.model = "fake/claude";
     const messages = [_]provider.Message{ .{ .user = "a" }, .{ .assistant = .{ .text = "391", .tool_calls = &.{}, .state = kept } } };
-    const body = try http.bodyOf(@This(), arena_state.allocator(), .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
+    const body = try http.bodyOf(@This(), arena_state.allocator(), .{ .system = "", .messages = &messages, .tools = .empty, .model = &test_model });
     const content = body.get("messages").?.array.items[1].object.get("content").?.array.items;
     try testing.expectEqual(@as(usize, 3), content.len);
     try testing.expectEqualStrings("EqQBCgIYAhIM1gbcDa9GJwZA2b3h", content[0].object.get("signature").?.string);
@@ -822,7 +822,7 @@ test "tool input that is not a JSON object goes as an empty object" {
         .{ .id = "d", .name = "read", .args_json = "{\"path\":\"x\"} " },
     };
     const messages = [_]provider.Message{ .{ .user = "a" }, .{ .assistant = .{ .text = "", .tool_calls = &calls } } };
-    const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
+    const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = .empty, .model = &test_model });
     const content = body.get("messages").?.array.items[1].object.get("content").?.array.items;
     for (content[0..3]) |block| try expectJson("{}", block.object.get("input").?);
     try expectJson("{\"path\":\"x\"}", content[3].object.get("input").?);
@@ -843,7 +843,7 @@ test "tool ids that the API does not take are made valid the same way in calls a
         .{ .tool_result = .{ .call_id = "functions.read:0", .text = "A" } },
         .{ .tool_result = .{ .call_id = "", .text = "B" } },
     };
-    const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
+    const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = .empty, .model = &test_model });
     const sent = body.get("messages").?.array.items;
     const uses = sent[1].object.get("content").?.array.items;
     const results = sent[2].object.get("content").?.array.items;
@@ -906,11 +906,11 @@ test "thread continuation sends only new messages while fixed fields and history
     var chain: Chain = .{};
     chain.identify(test_url, &test_headers);
     const first = [_]provider.Message{.{ .user = "read a" }};
-    const created = try chainedBody(arena, .{ .system = "be brief", .messages = &first, .tools = &tools.definitions, .model = &threaded, .level = .high }, &chain);
+    const created = try chainedBody(arena, .{ .system = "be brief", .messages = &first, .tools = try tools.definitionsOf(arena, &tools.builtin), .model = &threaded, .level = .high }, &chain);
     try expectJson("{\"type\":\"create\"}", created.get("thread").?);
     try expectJson("{\"type\":\"ephemeral\"}", created.get("cache_control").?);
     try expectJson("[{\"type\":\"text\",\"text\":\"be brief\",\"cache_control\":{\"type\":\"ephemeral\"}}]", created.get("system").?);
-    try testing.expectEqual(tools.definitions.len, created.get("tools").?.array.items.len);
+    try testing.expectEqual(tools.builtin.len, created.get("tools").?.array.items.len);
     try expectJson("[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"read a\"}]}]", created.get("messages").?);
 
     var recorder: Recorder = .{ .gpa = testing.allocator };
@@ -937,7 +937,7 @@ test "thread continuation sends only new messages while fixed fields and history
     const history = [_]provider.Message{ first[0], .{ .assistant = .{ .text = "", .tool_calls = recorder.calls.items, .state = state } }, result };
     var next: Chain = .{};
     next.identify(test_url, &test_headers);
-    const continued = try chainedBody(arena, .{ .system = "be brief", .messages = &history, .tools = &tools.definitions, .model = &threaded, .level = .high }, &next);
+    const continued = try chainedBody(arena, .{ .system = "be brief", .messages = &history, .tools = try tools.definitionsOf(arena, &tools.builtin), .model = &threaded, .level = .high }, &next);
     try expectJson("{\"type\":\"continue\",\"previous_message_id\":\"msg_1\"}", continued.get("thread").?);
     try expectJson("{\"type\":\"ephemeral\"}", continued.get("cache_control").?);
     try expectJson("{\"type\":\"adaptive\"}", continued.get("thinking").?);
@@ -963,7 +963,7 @@ test "thread continuation sends only new messages while fixed fields and history
     const longer = history ++ [_]provider.Message{ .{ .assistant = .{ .text = "done", .tool_calls = &.{}, .state = later } }, .{ .user = "thanks" } };
     var third: Chain = .{};
     third.identify(test_url, &test_headers);
-    const again = try chainedBody(arena, .{ .system = "be brief", .messages = &longer, .tools = &tools.definitions, .model = &threaded, .level = .high }, &third);
+    const again = try chainedBody(arena, .{ .system = "be brief", .messages = &longer, .tools = try tools.definitionsOf(arena, &tools.builtin), .model = &threaded, .level = .high }, &third);
     try expectJson("{\"type\":\"continue\",\"previous_message_id\":\"msg_2\"}", again.get("thread").?);
     try expectJson("[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"thanks\"}]}]", again.get("messages").?);
 
@@ -975,14 +975,14 @@ test "thread continuation sends only new messages while fixed fields and history
     const Case = struct {
         messages: ?[]const provider.Message = null,
         system: []const u8 = "be brief",
-        tools: []const tools.Definition = &tools.definitions,
+        tools: ?tools.Set = null,
         level: models.Level = .high,
         token: []const u8 = "secret",
         allowed: bool = true,
     };
     const cases = [_]Case{
         .{ .system = "be briefer" },
-        .{ .tools = tools.definitions[0..1] },
+        .{ .tools = try tools.definitionsOf(arena, tools.builtin[0..1]) },
         .{ .level = .low },
         .{ .token = "other" },
         .{ .allowed = false },
@@ -995,7 +995,7 @@ test "thread continuation sends only new messages while fixed fields and history
     for (cases) |case| {
         var diverged: Chain = .{ .allowed = case.allowed };
         diverged.identify(test_url, &.{.{ .name = "x-api-key", .value = case.token }});
-        const full = try chainedBody(arena, .{ .system = case.system, .messages = case.messages orelse &history, .tools = case.tools, .model = &threaded, .level = case.level }, &diverged);
+        const full = try chainedBody(arena, .{ .system = case.system, .messages = case.messages orelse &history, .tools = case.tools orelse try tools.definitionsOf(arena, &tools.builtin), .model = &threaded, .level = case.level }, &diverged);
         try expectJson("{\"type\":\"create\"}", full.get("thread").?);
         try testing.expect(full.get("system") != null);
         try testing.expectEqual(3, full.get("messages").?.array.items.len);
@@ -1003,7 +1003,7 @@ test "thread continuation sends only new messages while fixed fields and history
 
     var replayed: Chain = .{ .allowed = false };
     replayed.identify(test_url, &test_headers);
-    const full = try chainedBody(arena, .{ .system = "be brief", .messages = &history, .tools = &tools.definitions, .model = &threaded, .level = .high }, &replayed);
+    const full = try chainedBody(arena, .{ .system = "be brief", .messages = &history, .tools = try tools.definitionsOf(arena, &tools.builtin), .model = &threaded, .level = .high }, &replayed);
     try expectJson(
         "{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"hm\",\"signature\":\"sig\"},{\"type\":\"tool_use\",\"id\":\"call_A\",\"name\":\"read\",\"input\":{\"path\":\"a\"}}]}",
         full.get("messages").?.array.items[1],
@@ -1026,7 +1026,7 @@ test "a reply is kept in a thread only after it stops cleanly" {
     for (cases) |case| {
         var chain: Chain = .{};
         chain.identify(test_url, &test_headers);
-        _ = try chainedBody(arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = case.model }, &chain);
+        _ = try chainedBody(arena, .{ .system = "", .messages = &messages, .tools = .empty, .model = case.model }, &chain);
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
         const events = try arena.print(

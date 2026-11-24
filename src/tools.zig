@@ -192,12 +192,13 @@ pub const RenderContext = struct {
 };
 
 pub const Definition = struct {
-    name: []const u8,
     description: []const u8,
     parameters_json: []const u8,
     /// Guidelines added to the system prompt when this tool is offered.
     prompt: []const []const u8 = &.{},
 };
+
+pub const Set = std.array_hash_map.String(Definition);
 
 /// Interactive action offered by a running tool. The core prefixes the tool name.
 pub const Action = @import("ui/actions.zig").Available;
@@ -271,6 +272,10 @@ pub const Tool = struct {
         if (self.concurrent) return .same_tool;
         return .serial;
     }
+
+    pub fn definition(self: *const Tool) Definition {
+        return .{ .description = self.description, .parameters_json = self.parameters_json, .prompt = self.prompt };
+    }
 };
 
 /// The tool modules. Order sets the schema order.
@@ -342,18 +347,14 @@ pub const builtin = blk: {
     break :blk list;
 };
 
-pub const definitions = blk: {
-    var list: [builtin.len]Definition = undefined;
-    for (builtin, 0..) |tool, index| {
-        list[index] = .{
-            .name = tool.name,
-            .description = tool.description,
-            .parameters_json = tool.parameters_json,
-            .prompt = tool.prompt,
-        };
-    }
-    break :blk list;
-};
+/// The definitions of `list` in order, in `arena`. A later tool replaces an
+/// earlier one with its name.
+pub fn definitionsOf(arena: Allocator, list: []const *const Tool) Allocator.Error!Set {
+    var set: Set = .empty;
+    try set.ensureTotalCapacity(arena, list.len);
+    for (list) |tool| set.putAssumeCapacity(tool.name, tool.definition());
+    return set;
+}
 
 fn executeTool(
     comptime module: type,
@@ -665,6 +666,8 @@ pub const TestDir = struct {
     call_id: []const u8 = "",
     metadata: Context.Metadata = .{},
     environ: std.process.Environ = .empty,
+    /// The built-in tools.
+    registry: Registry,
 
     pub fn init() !TestDir {
         var tmp = testing.tmpDir(.{});
@@ -675,8 +678,9 @@ pub const TestDir = struct {
         const length = try tmp.dir.realPath(io_for_tests, &buffer);
 
         // The arena is filled after it is in place in this struct.
-        var dir: TestDir = .{ .tmp = tmp, .arena_state = arena_state, .root = &.{} };
+        var dir: TestDir = .{ .tmp = tmp, .arena_state = arena_state, .root = &.{}, .registry = undefined };
         dir.root = try dir.arena_state.allocator().dupe(u8, buffer[0..length]);
+        dir.registry = try .builtin(dir.arena_state.allocator());
         return dir;
     }
 
@@ -717,7 +721,7 @@ pub const TestDir = struct {
     }
 
     pub fn callJson(self: *TestDir, name: []const u8, args_json: []const u8) Result {
-        return Registry.builtin.call(self.context(), self.arena(), name, args_json);
+        return self.registry.call(self.context(), self.arena(), name, args_json);
     }
 
     pub fn context(self: *TestDir) Context {
@@ -757,7 +761,7 @@ test "numbered lines are aligned behind a muted gutter" {
 test "the read schema matches its expected JSON" {
     try testing.expectEqualStrings(
         "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path, relative to the working directory or absolute.\"},\"offset\":{\"type\":\"integer\",\"description\":\"The first line to read, 1-based.\",\"minimum\":1},\"limit\":{\"type\":\"integer\",\"description\":\"How many lines to read. Default: 2000.\",\"minimum\":1}},\"required\":[\"path\"]}",
-        definitions[0].parameters_json,
+        builtin[0].parameters_json,
     );
 }
 
@@ -766,11 +770,11 @@ test "each schema lists the tool's arguments and requires those without a defaul
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    inline for (modules, definitions) |module, definition| {
+    inline for (modules, builtin) |module, tool| {
         const root = try std.json.parseFromSliceLeaky(
             std.json.Value,
             arena,
-            definition.parameters_json,
+            tool.parameters_json,
             .{},
         );
         try testing.expectEqualStrings("object", root.object.get("type").?.string);
@@ -800,11 +804,14 @@ test "each schema lists the tool's arguments and requires those without a defaul
     }
 }
 
-test "the definitions name the tools" {
-    try testing.expectEqual(@as(usize, 5), definitions.len);
+test "the definitions name the tools in order" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const set = try definitionsOf(arena_state.allocator(), &builtin);
     const names = [_][]const u8{ "read", "write", "edit", "bash", "job" };
-    for (definitions, names) |definition, name| {
-        try testing.expectEqualStrings(name, definition.name);
+    try testing.expectEqual(names.len, set.count());
+    for (set.keys(), set.values(), names) |key, definition, name| {
+        try testing.expectEqualStrings(name, key);
         try testing.expect(definition.description.len > 0);
     }
 }
@@ -1101,9 +1108,10 @@ test "a call with no renderer of its own or bad arguments shows the raw argument
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try Registry.builtin(arena);
 
     for ([_][2][]const u8{ .{ "grep", "{}" }, .{ "bash", "{bad" } }) |call| {
-        const shown = (try Registry.builtin.renderCall(arena, .{}, call[0], call[1])).?.summary;
+        const shown = (try registry.renderCall(arena, .{}, call[0], call[1])).?.summary;
         try testing.expectEqualStrings(call[1], try content.plain(arena, shown));
     }
 }
@@ -1112,8 +1120,9 @@ test "a read of a SKILL.md shows as skill and the name of its directory" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try Registry.builtin(arena);
 
-    const skill = (try Registry.builtin.renderCall(
+    const skill = (try registry.renderCall(
         arena,
         .{ .cwd = "/work" },
         "read",
@@ -1122,7 +1131,7 @@ test "a read of a SKILL.md shows as skill and the name of its directory" {
     try testing.expectEqualStrings("skill", skill.name.?);
     try testing.expectEqualStrings("pdf", try content.plain(arena, skill.summary));
 
-    const file = (try Registry.builtin.renderCall(arena, .{ .cwd = "/work" }, "read", "{\"path\":\"/work/README.md\"}")).?;
+    const file = (try registry.renderCall(arena, .{ .cwd = "/work" }, "read", "{\"path\":\"/work/README.md\"}")).?;
     try testing.expectEqual(null, file.name);
     try testing.expectEqualStrings("README.md", try content.plain(arena, file.summary));
 }
@@ -1131,12 +1140,13 @@ test "bash call renders command collapsed and bold after $ when open" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try Registry.builtin(arena);
 
     for ([_][]const u8{
         "{\"command\":\"ls\",\"cwd\":\"sub\"}",
         "{\"command\":\"ls\",\"cwd\":\"sub\",\"description\":\"List files\"}",
     }) |args| {
-        const call = (try Registry.builtin.renderCall(arena, .{ .cwd = "/work" }, "bash", args)).?;
+        const call = (try registry.renderCall(arena, .{ .cwd = "/work" }, "bash", args)).?;
         try testing.expectEqualStrings("ls  in sub", try content.plain(arena, call.summary));
         try testing.expectEqualStrings("$ ls  in sub", try content.plain(arena, call.expanded));
         try testing.expect(!call.expanded[0].style.bold);
@@ -1161,6 +1171,7 @@ test "each tool's call line sums up its arguments" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const registry = try Registry.builtin(arena);
 
     const calls = [_][3][]const u8{
         .{ "read", "{\"path\":\"a.txt\",\"offset\":2,\"limit\":3}", "a.txt  lines 2-4" },
@@ -1178,7 +1189,7 @@ test "each tool's call line sums up its arguments" {
         .{ "bash", "{\"command\":\"echo hi\",\"timeout\":10,\"cwd\":\"/tmp\"}", "echo hi  in /tmp" },
     };
     for (calls) |call| {
-        const shown = (try Registry.builtin.renderCall(arena, .{ .cwd = "/work" }, call[0], call[1])).?.summary;
+        const shown = (try registry.renderCall(arena, .{ .cwd = "/work" }, call[0], call[1])).?.summary;
         try testing.expectEqualStrings(call[2], try content.plain(arena, shown));
         // Only the directory stands back from the command.
         if (shown.len > 1) {

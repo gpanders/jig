@@ -72,21 +72,21 @@ pub fn writeBody(writer: *std.Io.Writer, request: provider.Request) std.Io.Write
     }
     try json.endArray();
 
-    if (request.tools.len > 0) try writeTools(&json, request.tools);
+    if (request.tools.count() > 0) try writeTools(&json, request.tools);
     try writeGenerationConfig(&json, request);
     try json.endObject();
 }
 
-fn writeTools(json: *std.json.Stringify, defs: []const tools.Definition) std.Io.Writer.Error!void {
+fn writeTools(json: *std.json.Stringify, set: tools.Set) std.Io.Writer.Error!void {
     try json.objectField("tools");
     try json.beginArray();
     try json.beginObject();
     try json.objectField("functionDeclarations");
     try json.beginArray();
-    for (defs) |tool| {
+    for (set.keys(), set.values()) |name, tool| {
         try json.beginObject();
         try json.objectField("name");
-        try json.write(tool.name);
+        try json.write(name);
         try json.objectField("description");
         try json.write(tool.description);
         try json.objectField("parametersJsonSchema");
@@ -508,7 +508,7 @@ test "the body holds the system prompt, the contents by role, the tools and the 
     const body = try http.bodyOf(@This(), arena, .{
         .system = "be brief",
         .messages = &messages,
-        .tools = &tools.definitions,
+        .tools = try tools.definitionsOf(arena, &tools.builtin),
         .model = &test_model,
         .level = .max,
     });
@@ -538,8 +538,8 @@ test "the body holds the system prompt, the contents by role, the tools and the 
     try testing.expectEqualStrings("user", contents[4].object.get("role").?.string);
 
     const declarations = body.get("tools").?.array.items[0].object.get("functionDeclarations").?.array.items;
-    try testing.expectEqual(tools.definitions.len, declarations.len);
-    for (tools.definitions, declarations) |definition, declaration| {
+    try testing.expectEqual(tools.builtin.len, declarations.len);
+    for (tools.builtin, declarations) |definition, declaration| {
         try testing.expectEqualStrings(definition.name, declaration.object.get("name").?.string);
         const schema = declaration.object.get("parametersJsonSchema").?.object;
         try testing.expectEqualStrings("object", schema.get("type").?.string);
@@ -555,7 +555,7 @@ test "the body holds the system prompt, the contents by role, the tools and the 
     const off_body = try http.bodyOf(@This(), arena, .{
         .system = "",
         .messages = messages[0..1],
-        .tools = &.{},
+        .tools = .empty,
         .model = &off_model,
         .level = .off,
     });
@@ -573,7 +573,7 @@ test "a body without a system prompt, tools, limit or level leaves those fields 
     const body = try http.bodyOf(@This(), arena_state.allocator(), .{
         .system = "",
         .messages = &messages,
-        .tools = &.{},
+        .tools = .empty,
         .model = &plain,
     });
     try testing.expectEqual(1, body.count());
@@ -596,7 +596,7 @@ test "calls without a signature get a stand-in on the first, and escaped signatu
     const body = try http.bodyOf(@This(), arena, .{
         .system = "",
         .messages = &messages,
-        .tools = &.{},
+        .tools = .empty,
         .model = &test_model,
     });
     const parts = body.get("contents").?.array.items[1].object.get("parts").?.array.items;
@@ -617,7 +617,7 @@ test "calls without a signature get a stand-in on the first, and escaped signatu
     const escaped_body = try http.bodyOf(@This(), arena, .{
         .system = "",
         .messages = &escaped_messages,
-        .tools = &.{},
+        .tools = .empty,
         .model = &test_model,
     });
     const escaped_parts = escaped_body.get("contents").?.array.items[1].object.get("parts").?.array.items;
@@ -641,7 +641,7 @@ test "tool result images go in the function response, or become a note without v
     const seen = try http.bodyOf(@This(), arena, .{
         .system = "",
         .messages = &messages,
-        .tools = &.{},
+        .tools = .empty,
         .model = &seeing,
     });
     try http.expectJson(
@@ -653,7 +653,7 @@ test "tool result images go in the function response, or become a note without v
     const blind = try http.bodyOf(@This(), arena, .{
         .system = "",
         .messages = &messages,
-        .tools = &.{},
+        .tools = .empty,
         .model = &test_model,
     });
     const part = blind.get("contents").?.array.items[2].object.get("parts").?.array.items[0].object;
@@ -710,7 +710,7 @@ test "recorded parallel calls reach the sink and the signature of the first goes
     const body = try http.bodyOf(@This(), arena_state.allocator(), .{
         .system = "",
         .messages = &messages,
-        .tools = &.{},
+        .tools = .empty,
         .model = &test_model,
     });
     const parts = body.get("contents").?.array.items[1].object.get("parts").?.array.items;

@@ -145,14 +145,14 @@ pub fn writeBody(writer: *std.Io.Writer, request: provider.Request) std.Io.Write
 
     try json.objectField("tools");
     try json.beginArray();
-    for (request.tools) |tool| {
+    for (request.tools.keys(), request.tools.values()) |name, tool| {
         try json.beginObject();
         try json.objectField("type");
         try json.write("function");
         try json.objectField("function");
         try json.beginObject();
         try json.objectField("name");
-        try json.write(tool.name);
+        try json.write(name);
         try json.objectField("description");
         try json.write(tool.description);
         try json.objectField("parameters");
@@ -340,7 +340,7 @@ test "tool result images follow in a user message or become notes without vision
     const blind = test_model;
 
     var body: std.Io.Writer.Allocating = .init(arena);
-    try writeBody(&body.writer, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &seeing });
+    try writeBody(&body.writer, .{ .system = "", .messages = &messages, .tools = .empty, .model = &seeing });
     const sent = (try std.json.parseFromSliceLeaky(std.json.Value, arena, body.written(), .{})).object.get("messages").?.array.items;
     try testing.expectEqual(@as(usize, 6), sent.len);
     try http.expectJson("{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"a.png: image/png, 3 bytes\"}", sent[3]);
@@ -352,7 +352,7 @@ test "tool result images follow in a user message or become notes without vision
     );
 
     var plain: std.Io.Writer.Allocating = .init(arena);
-    try writeBody(&plain.writer, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &blind });
+    try writeBody(&plain.writer, .{ .system = "", .messages = &messages, .tools = .empty, .model = &blind });
     const unseen = (try std.json.parseFromSliceLeaky(std.json.Value, arena, plain.written(), .{})).object.get("messages").?.array.items;
     try testing.expectEqual(@as(usize, 5), unseen.len);
     try testing.expectEqualStrings("a.png: image/png, 3 bytes\n" ++ provider.image_left_out, unseen[3].object.get("content").?.string);
@@ -372,7 +372,7 @@ test "the body holds the model, the system prompt, each message and the tools" {
         .{ .event = .{ .source = "bash", .text = "job 1 \"x\" ended" } },
     };
     var body: std.Io.Writer.Allocating = .init(arena);
-    try writeBody(&body.writer, .{ .system = "be brief", .messages = &messages, .tools = &tools.definitions, .model = &test_model });
+    try writeBody(&body.writer, .{ .system = "be brief", .messages = &messages, .tools = try tools.definitionsOf(arena, &tools.builtin), .model = &test_model });
 
     const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, body.written(), .{});
     const object = root.object;
@@ -408,8 +408,8 @@ test "the body holds the model, the system prompt, each message and the tools" {
     try testing.expect(sent[4].object.get("reasoning_content") == null);
 
     const sent_tools = object.get("tools").?.array.items;
-    try testing.expectEqual(tools.definitions.len, sent_tools.len);
-    for (tools.definitions, sent_tools) |definition, tool| {
+    try testing.expectEqual(tools.builtin.len, sent_tools.len);
+    for (tools.builtin, sent_tools) |definition, tool| {
         try testing.expectEqualStrings("function", tool.object.get("type").?.string);
         const function = tool.object.get("function").?.object;
         try testing.expectEqualStrings(definition.name, function.get("name").?.string);
@@ -555,7 +555,7 @@ test "comments, other fields and blank lines are skipped" {
 
 fn bodyOf(arena: Allocator, model: *const models.Entry, level: models.Level) !std.json.ObjectMap {
     var body: std.Io.Writer.Allocating = .init(arena);
-    try writeBody(&body.writer, .{ .system = "", .messages = &.{}, .tools = &.{}, .model = model, .level = level });
+    try writeBody(&body.writer, .{ .system = "", .messages = &.{}, .tools = .empty, .model = model, .level = level });
     return (try std.json.parseFromSliceLeaky(std.json.Value, arena, body.written(), .{})).object;
 }
 
@@ -595,13 +595,13 @@ test "the body asks for usage only when the provider needs to be asked" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var quiet: std.Io.Writer.Allocating = .init(arena);
-    try writeBody(&quiet.writer, .{ .system = "", .messages = &.{}, .tools = &.{}, .model = &test_model });
+    try writeBody(&quiet.writer, .{ .system = "", .messages = &.{}, .tools = .empty, .model = &test_model });
     try testing.expect(std.mem.find(u8, quiet.written(), "stream_options") == null);
 
     var asking = test_model;
     asking.chat_completions.include_usage = true;
     var asked: std.Io.Writer.Allocating = .init(arena);
-    try writeBody(&asked.writer, .{ .system = "", .messages = &.{}, .tools = &.{}, .model = &asking });
+    try writeBody(&asked.writer, .{ .system = "", .messages = &.{}, .tools = .empty, .model = &asking });
     const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, asked.written(), .{});
     try testing.expect(root.object.get("stream_options").?.object.get("include_usage").?.bool);
 }

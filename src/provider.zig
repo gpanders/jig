@@ -152,7 +152,7 @@ pub fn summaryParts(text: []const u8) [4][]const u8 {
 pub const Request = struct {
     system: []const u8,
     messages: []const Message,
-    tools: []const tools.Definition,
+    tools: tools.Set,
     model: *const models.Entry,
     /// A level that the model supports, or `off` for a model without reasoning.
     level: models.Level = .off,

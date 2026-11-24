@@ -1692,7 +1692,8 @@ test "background bash returns job immediately and streams incremental output" {
     );
     const again = dir.call("job", .{ .action = "output", .id = 1 });
     try testing.expectStringStartsWith(again.text, "[job 1 ended with exit code 0");
-    try testing.expectEqualStrings("output of job 1", try tools.content.plain(dir.arena(), (try Registry.builtin.renderCall(dir.arena(), .{}, "job", "{\"action\":\"output\",\"id\":1}")).?.summary));
+    const shown = (try dir.registry.renderCall(dir.arena(), .{}, "job", "{\"action\":\"output\",\"id\":1}")).?;
+    try testing.expectEqualStrings("output of job 1", try tools.content.plain(dir.arena(), shown.summary));
 }
 
 test "failed job startup reaps the command without publishing a job" {

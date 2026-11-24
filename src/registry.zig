@@ -30,7 +30,7 @@ pub const Prompt = struct {
     sections: []const system_prompt.Section,
     /// Tools offered in order. Hooks can remove or edit tool definitions but
     /// cannot add new ones.
-    tools: []const tools.Definition = &.{},
+    tools: tools.Set = .empty,
     run: tools.Context.Metadata = .{},
 };
 
@@ -94,20 +94,32 @@ pub const Diagnostics = struct {
 };
 
 pub const Registry = struct {
-    tools: []const *const Tool,
-    definitions: []const tools.Definition,
+    tools: Tools,
     hooks: []const Hook = &.{},
     /// Listed after `tools`. Static entries in `tools` take precedence on name collision.
     dynamic: ?Dynamic = null,
 
-    pub const builtin: Registry = .{ .tools = &tools.builtin, .definitions = &tools.definitions };
+    /// Static tools by name, in the order they were first registered.
+    pub const Tools = std.array_hash_map.String(*const Tool);
+
+    /// No tools and no hooks.
+    pub const empty: Registry = .{ .tools = .empty };
+
+    /// The built-in tools and no hooks. `deinit` frees it.
+    pub fn builtin(gpa: Allocator) Allocator.Error!Registry {
+        var list: Tools = .empty;
+        try list.ensureTotalCapacity(gpa, tools.builtin.len);
+        for (tools.builtin) |tool| list.putAssumeCapacityNoClobber(tool.name, tool);
+        return .{ .tools = list };
+    }
+
+    pub fn deinit(self: *Registry, gpa: Allocator) void {
+        self.tools.deinit(gpa);
+        self.* = undefined;
+    }
 
     pub fn find(self: *const Registry, name: []const u8) ?*const Tool {
-        for (self.tools) |tool| {
-            if (std.mem.eql(u8, tool.name, name)) {
-                return tool;
-            }
-        }
+        if (self.tools.get(name)) |tool| return tool;
         const more = self.dynamic orelse return null;
         var buffer: [16 * 1024]u8 = undefined;
         var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
@@ -118,27 +130,22 @@ pub const Registry = struct {
         return null;
     }
 
-    /// Returns definitions for all static and currently available dynamic tools.
-    pub fn definitionsNow(self: *const Registry, arena: Allocator) Allocator.Error![]const tools.Definition {
-        const more = self.dynamic orelse return self.definitions;
+    /// The definitions of the current tool set, generated from the static tool
+    /// set and the current dynamic tool set.
+    pub fn definitions(self: *const Registry, arena: Allocator) Allocator.Error!tools.Set {
+        var set = try tools.definitionsOf(arena, self.tools.values());
+        const more = self.dynamic orelse return set;
         const listed = try more.list(more.ctx, arena);
-        if (listed.len == 0) return self.definitions;
-        const all = try arena.alloc(tools.Definition, self.definitions.len + listed.len);
-        @memcpy(all[0..self.definitions.len], self.definitions);
-        var count = self.definitions.len;
+        try set.ensureUnusedCapacity(arena, listed.len);
         for (listed) |tool| {
-            if (self.findStatic(tool.name)) continue;
-            all[count] = .{ .name = tool.name, .description = tool.description, .parameters_json = tool.parameters_json };
-            count += 1;
+            if (set.contains(tool.name)) continue;
+            const definition: tools.Definition = .{
+                .description = tool.description,
+                .parameters_json = tool.parameters_json,
+            };
+            set.putAssumeCapacity(tool.name, definition);
         }
-        return all[0..count];
-    }
-
-    fn findStatic(self: *const Registry, name: []const u8) bool {
-        for (self.tools) |tool| {
-            if (std.mem.eql(u8, tool.name, name)) return true;
-        }
-        return false;
+        return set;
     }
 
     pub fn settle(self: *const Registry, abort: *Latch, timeout: std.Io.Duration) void {
@@ -271,15 +278,11 @@ pub const Registry = struct {
     /// storage; registered values must outlive the built `Registry`.
     pub const Builder = struct {
         arena: Allocator,
-        tools: std.ArrayList(*const Tool) = .empty,
-        definitions: std.ArrayList(tools.Definition) = .empty,
+        tools: Tools = .empty,
         hooks: std.ArrayList(Hook) = .empty,
 
         pub fn init(arena: Allocator) Allocator.Error!Builder {
-            var self: Builder = .{ .arena = arena };
-            try self.tools.appendSlice(arena, builtin.tools);
-            try self.definitions.appendSlice(arena, builtin.definitions);
-            return self;
+            return .{ .arena = arena, .tools = (try builtin(arena)).tools };
         }
 
         /// Registers a tool. Replacing an existing name chains the prior tool
@@ -287,18 +290,9 @@ pub const Registry = struct {
         pub fn register(self: *Builder, tool: Tool) Allocator.Error!void {
             const kept = try self.arena.create(Tool);
             kept.* = tool;
-            kept.previous = null;
-            const definition: tools.Definition = .{ .name = tool.name, .description = tool.description, .parameters_json = tool.parameters_json, .prompt = tool.prompt };
-            for (self.tools.items, self.definitions.items) |*slot, *described| {
-                if (std.mem.eql(u8, slot.*.name, tool.name)) {
-                    kept.previous = slot.*;
-                    slot.* = kept;
-                    described.* = definition;
-                    return;
-                }
-            }
-            try self.tools.append(self.arena, kept);
-            try self.definitions.append(self.arena, definition);
+            const slot = try self.tools.getOrPut(self.arena, kept.name);
+            kept.previous = if (slot.found_existing) slot.value_ptr.* else null;
+            slot.value_ptr.* = kept;
         }
 
         pub fn hook(self: *Builder, added: Hook) Allocator.Error!void {
@@ -307,7 +301,7 @@ pub const Registry = struct {
 
         /// Valid until the next registration.
         pub fn registry(self: *const Builder) Registry {
-            return .{ .tools = self.tools.items, .definitions = self.definitions.items, .hooks = self.hooks.items };
+            return .{ .tools = self.tools, .hooks = self.hooks.items };
         }
     };
 };
@@ -343,13 +337,16 @@ test "the built-in registry has the five tools and runs them" {
     defer dir.deinit();
     const path = try dir.write("a.txt", "hello\n");
 
-    try testing.expectEqual(5, Registry.builtin.tools.len);
-    try testing.expectEqualStrings("read", Registry.builtin.definitions[0].name);
-    try testing.expectEqual(null, Registry.builtin.find("nope"));
-    const result = Registry.builtin.call(dir.context(), dir.arena(), "read", try dir.arena().print("{{\"path\":\"{s}\"}}", .{path}));
+    var registry = try Registry.builtin(testing.allocator);
+    defer registry.deinit(testing.allocator);
+    try testing.expectEqual(5, registry.tools.count());
+    try testing.expectEqualStrings("read", (try registry.definitions(dir.arena())).keys()[0]);
+    try testing.expectEqual(null, registry.find("nope"));
+    const args = try dir.arena().print("{{\"path\":\"{s}\"}}", .{path});
+    const result = registry.call(dir.context(), dir.arena(), "read", args);
     try testing.expect(!result.is_error);
     try testing.expect(std.mem.find(u8, result.text, "hello") != null);
-    try testing.expect(Registry.builtin.call(dir.context(), dir.arena(), "nope", "{}").is_error);
+    try testing.expect(registry.call(dir.context(), dir.arena(), "nope", "{}").is_error);
 }
 
 test "a registered tool is listed after the built-in ones and runs" {
@@ -359,17 +356,16 @@ test "a registered tool is listed after the built-in ones and runs" {
     try builder.register(.{ .name = "shout", .description = "Shouts.", .parameters_json = "{\"type\":\"object\"}", .execute = shout });
     const registry = builder.registry();
 
-    try testing.expectEqual(6, registry.definitions.len);
-    try testing.expectEqualStrings("shout", registry.definitions[5].name);
-    try testing.expectEqualStrings("Shouts.", registry.definitions[5].description);
+    const definitions = try registry.definitions(dir.arena());
+    try testing.expectEqual(6, definitions.count());
+    try testing.expectEqualStrings("shout", definitions.keys()[5]);
+    try testing.expectEqualStrings("Shouts.", definitions.values()[5].description);
     try testing.expectEqualStrings("shout!{}", registry.call(dir.context(), dir.arena(), "shout", "{}").text);
     // A tool without a form of its own, and an unknown tool, show the raw arguments.
     const shown = (try registry.renderCall(dir.arena(), .{}, "shout", "{\"a\":1}")).?;
     const plain = (try registry.renderCall(dir.arena(), .{}, "nope", "{\"a\":1}")).?;
     try testing.expectEqualStrings("{\"a\":1}", shown.summary[0].text);
     try testing.expectEqualStrings("{\"a\":1}", plain.summary[0].text);
-    // The constant registry does not change.
-    try testing.expectEqual(5, Registry.builtin.tools.len);
 }
 
 fn countingRead(tool: *const Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
@@ -392,9 +388,10 @@ test "a tool that replaces read keeps its place, runs in its stead and can run t
     try builder.register(.{ .name = "read", .description = "Reads and counts twice.", .parameters_json = "{}", .ctx = &count, .execute = countingRead });
     const registry = builder.registry();
 
-    try testing.expectEqual(5, registry.tools.len);
-    try testing.expectEqualStrings("read", registry.definitions[0].name);
-    try testing.expectEqualStrings("Reads and counts twice.", registry.definitions[0].description);
+    try testing.expectEqual(5, registry.tools.count());
+    const definitions = try registry.definitions(dir.arena());
+    try testing.expectEqualStrings("read", definitions.keys()[0]);
+    try testing.expectEqualStrings("Reads and counts twice.", definitions.values()[0].description);
     const result = registry.call(dir.context(), dir.arena(), "read", args);
     try testing.expect(!result.is_error);
     try testing.expectEqual(2, count);
@@ -626,12 +623,13 @@ test "dynamic tools append after static tools without shadowing existing names" 
     const remote: Tool = .{ .name = "work__search", .description = "Finds.", .parameters_json = "{}", .execute = shout };
     const clash: Tool = .{ .name = "read", .description = "Not the read tool.", .parameters_json = "{}", .execute = shout };
     var coming: Coming = .{ .tools = &.{ &remote, &clash } };
-    var registry = Registry.builtin;
+    var registry = try Registry.builtin(dir.arena());
     registry.dynamic = coming.dynamic();
 
-    const definitions = try registry.definitionsNow(dir.arena());
-    try testing.expectEqual(6, definitions.len);
-    try testing.expectEqualStrings("work__search", definitions[5].name);
+    const definitions = try registry.definitions(dir.arena());
+    try testing.expectEqual(6, definitions.count());
+    try testing.expectEqualStrings("work__search", definitions.keys()[5]);
+    try testing.expect(!std.mem.eql(u8, clash.description, definitions.get("read").?.description));
     try testing.expectEqualStrings("work__search!{}", registry.call(dir.context(), dir.arena(), "work__search", "{}").text);
     try testing.expect(registry.find("read") != &clash);
     var abort: Latch = .{};

@@ -131,7 +131,7 @@ test "write displays written content when open or error on failure" {
     const arena = dir.arena();
     const path = try dir.path("a.txt");
     const args = try arena.print("{f}", .{std.json.fmt(.{ .path = path, .content = "hi\nthere\n" }, .{})});
-    const call = (try Registry.builtin.renderCall(arena, .{ .cwd = dir.root }, "write", args)).?;
+    const call = (try dir.registry.renderCall(arena, .{ .cwd = dir.root }, "write", args)).?;
     try testing.expectEqualStrings("a.txt", try tools.content.plain(arena, call.summary));
     try testing.expectEqualStrings("1  hi\n2  there\n", try tools.content.plain(arena, call.expanded));
     try testing.expectEqual(tools.content.Role.muted, call.expanded[0].style.role);
@@ -144,7 +144,7 @@ test "write displays written content when open or error on failure" {
     var long: std.ArrayList(u8) = .empty;
     for (0..tools.max_output_lines + 5) |_| try long.appendSlice(arena, "x\n");
     const long_args = try arena.print("{f}", .{std.json.fmt(.{ .path = path, .content = long.items }, .{})});
-    const capped = (try Registry.builtin.renderCall(arena, .{}, "write", long_args)).?.expanded;
+    const capped = (try dir.registry.renderCall(arena, .{}, "write", long_args)).?.expanded;
     try testing.expectEqualStrings("5 more lines\n", capped[capped.len - 1].text);
     try testing.expectEqual(tools.content.Role.muted, capped[capped.len - 1].style.role);
     try testing.expectEqual(2 * tools.max_output_lines + 1, capped.len);
@@ -153,7 +153,7 @@ test "write displays written content when open or error on failure" {
     const wide = try arena.alloc(u8, tools.max_output_bytes + 100);
     @memset(wide, 'x');
     const wide_args = try std.json.Stringify.valueAlloc(arena, .{ .path = "wide.txt", .content = wide }, .{});
-    const wide_view = (try Registry.builtin.renderCall(arena, .{}, "write", wide_args)).?.expanded;
+    const wide_view = (try dir.registry.renderCall(arena, .{}, "write", wide_args)).?.expanded;
     try testing.expectEqual(@as(usize, 3), wide_view.len);
     try testing.expectEqual(tools.max_output_bytes, wide_view[1].text.len);
     try testing.expectEqualStrings("1 more line\n", wide_view[2].text);

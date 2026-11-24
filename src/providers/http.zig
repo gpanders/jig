@@ -619,7 +619,7 @@ fn askWithin(recorder: *Recorder, options: Options, abort: *Latch, diagnostics: 
     defer chat.deinit();
     const client = chat.asProvider();
     const messages = [_]provider.Message{.{ .user = "hi" }};
-    return client.stream(.{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model }, recorder.sink(), abort, diagnostics);
+    return client.stream(.{ .system = "", .messages = &messages, .tools = .empty, .model = &test_model }, recorder.sink(), abort, diagnostics);
 }
 
 test "a streamed reply reaches the sink and the request carries the token and the body" {
@@ -681,7 +681,7 @@ test "a model with a url of its own is asked there" {
     var model = test_model;
     model.url = server.url();
     const messages = [_]provider.Message{.{ .user = "hi" }};
-    _ = try chat.asProvider().stream(.{ .system = "", .messages = &messages, .tools = &.{}, .model = &model }, recorder.sink(), &abort, &diagnostics);
+    _ = try chat.asProvider().stream(.{ .system = "", .messages = &messages, .tools = .empty, .model = &model }, recorder.sink(), &abort, &diagnostics);
     try testing.expectEqualStrings("hi", recorder.text.items);
     try testing.expect(std.mem.startsWith(u8, try server.received(), "POST /chat HTTP/1.1\r\n"));
 }
@@ -726,7 +726,7 @@ test "a model of the Anthropic shape is asked with its API version and the token
     var model = test_model;
     model.shape = .anthropic_messages;
     const messages = [_]provider.Message{.{ .user = "hi" }};
-    try testing.expectEqual(provider.Finish.stop, try client.asProvider().stream(.{ .system = "", .messages = &messages, .tools = &.{}, .model = &model }, recorder.sink(), &abort, &diagnostics));
+    try testing.expectEqual(provider.Finish.stop, try client.asProvider().stream(.{ .system = "", .messages = &messages, .tools = .empty, .model = &model }, recorder.sink(), &abort, &diagnostics));
     const request = try server.received();
     try testing.expect(std.mem.find(u8, request, "\r\nx-api-key: secret\r\n") != null);
     try testing.expect(std.mem.find(u8, request, "\r\nanthropic-version: ") != null);
@@ -759,7 +759,7 @@ test "a provider header replaces the header of the shape with the same name" {
     var model = test_model;
     model.shape = .anthropic_messages;
     const messages = [_]provider.Message{.{ .user = "hi" }};
-    _ = try client.asProvider().stream(.{ .system = "", .messages = &messages, .tools = &.{}, .model = &model }, recorder.sink(), &abort, &diagnostics);
+    _ = try client.asProvider().stream(.{ .system = "", .messages = &messages, .tools = .empty, .model = &model }, recorder.sink(), &abort, &diagnostics);
     const request = try server.received();
     try testing.expect(std.mem.find(u8, request, "\r\nAnthropic-Version: 2099-01-01\r\n") != null);
     try testing.expect(std.mem.find(u8, request, "\r\nX-API-Key: other\r\n") != null);
@@ -813,7 +813,7 @@ test "credential header uses provider override, shape default or winning extra h
         var model = test_model;
         model.shape = case.shape;
         const messages = [_]provider.Message{.{ .user = "hi" }};
-        try testing.expectEqual(provider.Finish.stop, try client.asProvider().stream(.{ .system = "", .messages = &messages, .tools = &.{}, .model = &model }, recorder.sink(), &abort, &diagnostics));
+        try testing.expectEqual(provider.Finish.stop, try client.asProvider().stream(.{ .system = "", .messages = &messages, .tools = .empty, .model = &model }, recorder.sink(), &abort, &diagnostics));
         const request = try server.received();
         try testing.expect(std.mem.find(u8, request, case.sent) != null);
         for (case.unsent) |text| try testing.expectEqual(null, std.ascii.findIgnoreCase(request, text));
@@ -856,7 +856,7 @@ test "every shape parses SSE framing, skips empty events and rejects truncated s
         var model = test_model;
         model.shape = case.shape;
         const messages = [_]provider.Message{.{ .user = "hi" }};
-        const result = client.asProvider().stream(.{ .system = "", .messages = &messages, .tools = &.{}, .model = &model }, recorder.sink(), &abort, &diagnostics);
+        const result = client.asProvider().stream(.{ .system = "", .messages = &messages, .tools = .empty, .model = &model }, recorder.sink(), &abort, &diagnostics);
         try testing.expectEqualStrings("hi", recorder.text.items);
         if (case.finish) |finish| {
             try testing.expectEqual(finish, try result);
@@ -1117,7 +1117,7 @@ test "a generation request reuses the connection without resending after a lost 
     var diagnostics: Diagnostics = .{};
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
-    const request: provider.Request = .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model };
+    const request: provider.Request = .{ .system = "", .messages = &messages, .tools = .empty, .model = &test_model };
     try testing.expectEqual(provider.Finish.stop, try client.stream(request, recorder.sink(), &abort, &diagnostics));
     try testing.expectError(error.Http, client.stream(request, recorder.sink(), &abort, &diagnostics));
     task.cancel(testing.io) catch |err| if (err != error.Canceled) return err;
@@ -1245,7 +1245,7 @@ test "an abort cancels the Retry-After wait even if the rejected response body s
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
     var diagnostics: Diagnostics = .{};
-    const request: provider.Request = .{ .system = "", .messages = &.{.{ .user = "hi" }}, .tools = &.{}, .model = &test_model };
+    const request: provider.Request = .{ .system = "", .messages = &.{.{ .user = "hi" }}, .tools = .empty, .model = &test_model };
     try testing.expectError(error.Aborted, chat.asProvider().stream(request, recorder.sink(), &Wait.abort, &diagnostics));
     try testing.expect(Wait.canceled);
     try testing.expectEqual(1, Wait.connections);
@@ -1306,21 +1306,21 @@ test "a thread that the server cannot continue is created again, with the beta h
     var first: Recorder = .{ .gpa = testing.allocator };
     defer first.deinit();
     const prompt = [_]provider.Message{.{ .user = "hello" }};
-    try testing.expectEqual(provider.Finish.stop, try client.asProvider().stream(.{ .system = "", .messages = &prompt, .tools = &.{}, .model = &model }, first.sink(), &abort, &diagnostics));
+    try testing.expectEqual(provider.Finish.stop, try client.asProvider().stream(.{ .system = "", .messages = &prompt, .tools = .empty, .model = &model }, first.sink(), &abort, &diagnostics));
     var state = first.state.?;
     state.model = "fake/model";
 
     var second: Recorder = .{ .gpa = testing.allocator };
     defer second.deinit();
     const history = [_]provider.Message{ prompt[0], .{ .assistant = .{ .text = "hi", .tool_calls = &.{}, .state = state } }, .{ .user = "next" } };
-    try testing.expectEqual(provider.Finish.stop, try client.asProvider().stream(.{ .system = "", .messages = &history, .tools = &.{}, .model = &model }, second.sink(), &abort, &diagnostics));
+    try testing.expectEqual(provider.Finish.stop, try client.asProvider().stream(.{ .system = "", .messages = &history, .tools = .empty, .model = &model }, second.sink(), &abort, &diagnostics));
     try testing.expectEqualStrings("ok", second.text.items);
 
     var plain = model;
     plain.anthropic = .{};
     var third: Recorder = .{ .gpa = testing.allocator };
     defer third.deinit();
-    _ = try client.asProvider().stream(.{ .system = "", .messages = &prompt, .tools = &.{}, .model = &plain }, third.sink(), &abort, &diagnostics);
+    _ = try client.asProvider().stream(.{ .system = "", .messages = &prompt, .tools = .empty, .model = &plain }, third.sink(), &abort, &diagnostics);
 
     task.cancel(testing.io) catch |err| if (err != error.Canceled) return err;
     try testing.expectEqual(4, requests.items.len);
@@ -1379,7 +1379,7 @@ test "rejected continuation retries full history once with a single rate-limit w
         var first: Recorder = .{ .gpa = testing.allocator };
         defer first.deinit();
         const prompt = [_]provider.Message{.{ .user = "hello" }};
-        try testing.expectEqual(provider.Finish.stop, try client.asProvider().stream(.{ .system = "", .messages = &prompt, .tools = &.{}, .model = &model }, first.sink(), &abort, &diagnostics));
+        try testing.expectEqual(provider.Finish.stop, try client.asProvider().stream(.{ .system = "", .messages = &prompt, .tools = .empty, .model = &model }, first.sink(), &abort, &diagnostics));
         var state = first.state.?;
         try testing.expectEqual(null, std.mem.find(u8, state.json, "secret"));
         state.model = "fake/model";
@@ -1387,7 +1387,7 @@ test "rejected continuation retries full history once with a single rate-limit w
         var second: Recorder = .{ .gpa = testing.allocator };
         defer second.deinit();
         const history = [_]provider.Message{ prompt[0], .{ .assistant = .{ .text = "hi", .tool_calls = &.{}, .state = state } }, .{ .user = "next" } };
-        const result = client.asProvider().stream(.{ .system = "", .messages = &history, .tools = &.{}, .model = &model }, second.sink(), &abort, &diagnostics);
+        const result = client.asProvider().stream(.{ .system = "", .messages = &history, .tools = .empty, .model = &model }, second.sink(), &abort, &diagnostics);
         if (case.err) |detail| {
             try testing.expectError(error.Provider, result);
             try testing.expectEqualStrings(detail, diagnostics.message());

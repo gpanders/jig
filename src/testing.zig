@@ -118,8 +118,8 @@ pub const Scripted = struct {
         const arena = self.arena_state.allocator();
         const messages = try arena.alloc(provider.Message, request.messages.len);
         for (request.messages, messages) |message, *copy| copy.* = try copyMessage(arena, message);
-        const names = try arena.alloc([]const u8, request.tools.len);
-        for (request.tools, names) |definition, *name| name.* = try arena.dupe(u8, definition.name);
+        const names = try arena.alloc([]const u8, request.tools.count());
+        for (request.tools.keys(), names) |key, *name| name.* = try arena.dupe(u8, key);
         try self.requests.append(arena, .{
             .system = try arena.dupe(u8, request.system),
             .messages = messages,

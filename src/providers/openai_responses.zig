@@ -102,12 +102,12 @@ pub fn writeChainedBody(scratch: Allocator, writer: *std.Io.Writer, request: pro
 
     try json.objectField("tools");
     try json.beginArray();
-    for (request.tools) |tool| {
+    for (request.tools.keys(), request.tools.values()) |name, tool| {
         try json.beginObject();
         try json.objectField("type");
         try json.write("function");
         try json.objectField("name");
-        try json.write(tool.name);
+        try json.write(name);
         try json.objectField("description");
         try json.write(tool.description);
         try json.objectField("parameters");
@@ -773,14 +773,14 @@ test "tool result images follow text in output for vision models or become notes
     seeing.images = true;
     const blind = test_model;
 
-    const seen = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &seeing });
+    const seen = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = .empty, .model = &seeing });
     const input = seen.get("input").?.array.items;
     try expectJson(
         "{\"type\":\"function_call_output\",\"call_id\":\"call_1\",\"output\":[{\"type\":\"input_text\",\"text\":\"a.png: image/png, 3 bytes\"}," ++
             "{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,iVBO\"}]}",
         input[input.len - 1],
     );
-    const unseen = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &blind });
+    const unseen = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = .empty, .model = &blind });
     const items = unseen.get("input").?.array.items;
     try testing.expectEqualStrings(
         "a.png: image/png, 3 bytes\n" ++ provider.image_left_out,
@@ -814,7 +814,7 @@ test "request body includes model, instructions, input items and tools with stor
         .{ .tool_result = .{ .call_id = "call_B", .text = "B" } },
         .{ .event = .{ .source = "bash", .text = "job 1 \"x\" ended" } },
     };
-    const body = try http.bodyOf(@This(), arena, .{ .system = "be brief", .messages = &messages, .tools = &tools.definitions, .model = &test_model });
+    const body = try http.bodyOf(@This(), arena, .{ .system = "be brief", .messages = &messages, .tools = try tools.definitionsOf(arena, &tools.builtin), .model = &test_model });
 
     try testing.expectEqualStrings("gpt-test", body.get("model").?.string);
     try testing.expect(body.get("stream").?.bool);
@@ -837,8 +837,8 @@ test "request body includes model, instructions, input items and tools with stor
     try expectJson("{\"role\":\"user\",\"content\":\"<event source=\\\"bash\\\">job 1 \\\"x\\\" ended</event>\"}", input[7]);
 
     const sent_tools = body.get("tools").?.array.items;
-    try testing.expectEqual(tools.definitions.len, sent_tools.len);
-    for (tools.definitions, sent_tools) |definition, tool| {
+    try testing.expectEqual(tools.builtin.len, sent_tools.len);
+    for (tools.builtin, sent_tools) |definition, tool| {
         try testing.expectEqualStrings("function", tool.object.get("type").?.string);
         try testing.expect(!tool.object.get("strict").?.bool);
         try testing.expectEqualStrings(definition.name, tool.object.get("name").?.string);
@@ -860,7 +860,7 @@ test "stored reply still requests encrypted reasoning while omitting empty syste
         .{ .assistant = .{ .text = "", .tool_calls = &.{} } },
         .{ .user = "b" },
     };
-    const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &stored });
+    const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = .empty, .model = &stored });
     try testing.expect(body.get("store").?.bool);
     try expectJson("[\"reasoning.encrypted_content\"]", body.get("include").?);
     try testing.expect(body.get("instructions") == null);
@@ -881,7 +881,7 @@ test "reasoning of another shape or another model, or of a reply with nothing af
         .{ .assistant = .{ .text = "c", .tool_calls = &.{}, .state = .{ .shape = .openai_responses, .model = "fake/other", .json = reasoning } } },
         .{ .assistant = .{ .text = "", .tool_calls = &.{}, .state = .{ .shape = .openai_responses, .model = "fake/gpt", .json = reasoning } } },
     };
-    const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
+    const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = .empty, .model = &test_model });
     try expectJson("[{\"role\":\"user\",\"content\":\"a\"},{\"role\":\"assistant\",\"content\":\"b\"},{\"role\":\"assistant\",\"content\":\"c\"}]", body.get("input").?);
 }
 
@@ -896,7 +896,7 @@ test "reasoning goes back between the text and the calls in the order that the r
     };
     const state: provider.State = .{ .shape = .openai_responses, .model = "fake/gpt", .json = "[{\"type\":\"reasoning\",\"id\":\"rs_1\"},{\"type\":\"message\",\"length\":1},{\"type\":\"reasoning\",\"id\":\"rs_2\"},{\"type\":\"function_call\",\"call_id\":\"call_A\"}]" };
     const messages = [_]provider.Message{ .{ .user = "a" }, .{ .assistant = .{ .text = "t", .tool_calls = &calls, .state = state } } };
-    const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
+    const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = .empty, .model = &test_model });
     const input = body.get("input").?.array.items;
     try testing.expectEqual(@as(usize, 6), input.len);
     try testing.expectEqualStrings("rs_1", input[1].object.get("id").?.string);
@@ -932,7 +932,7 @@ test "reasoning goes back only before an item that is written" {
     for (cases) |case| {
         const state: provider.State = .{ .shape = .openai_responses, .model = "fake/gpt", .json = case.json };
         const messages = [_]provider.Message{ .{ .user = "a" }, .{ .assistant = .{ .text = "t", .tool_calls = case.calls, .state = state } } };
-        const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
+        const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = .empty, .model = &test_model });
         try expectJson(case.expected, body.get("input").?);
     }
 }
@@ -943,13 +943,13 @@ test "a reasoning level asks for the effort that the model calls it and for a su
     const arena = arena_state.allocator();
 
     for ([_]models.Level{ .low, .medium, .high }) |level| {
-        const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &.{}, .tools = &.{}, .model = &test_model, .level = level });
+        const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &.{}, .tools = .empty, .model = &test_model, .level = level });
         try testing.expectEqualStrings(test_model.levels.get(level).?, body.get("reasoning").?.object.get("effort").?.string);
         try testing.expectEqualStrings("auto", body.get("reasoning").?.object.get("summary").?.string);
     }
-    const off = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &.{}, .tools = &.{}, .model = &test_model, .level = .off });
+    const off = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &.{}, .tools = .empty, .model = &test_model, .level = .off });
     try expectJson("{\"effort\":\"none\"}", off.get("reasoning").?);
-    const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &.{}, .tools = &.{}, .model = &test_model, .level = .max });
+    const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &.{}, .tools = .empty, .model = &test_model, .level = .max });
     try testing.expect(body.get("reasoning") == null);
 }
 
@@ -992,7 +992,7 @@ test "reasoning summaries and calls reach sink while encrypted reasoning saves t
     var kept = state;
     kept.model = "fake/gpt";
     const messages = [_]provider.Message{ .{ .user = "a" }, .{ .assistant = .{ .text = "", .tool_calls = recorder.calls.items, .state = kept } } };
-    const body = try http.bodyOf(@This(), arena_state.allocator(), .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
+    const body = try http.bodyOf(@This(), arena_state.allocator(), .{ .system = "", .messages = &messages, .tools = .empty, .model = &test_model });
     const input = body.get("input").?.array.items;
     try testing.expectEqual(@as(usize, 4), input.len);
     try testing.expectEqualStrings("gAAAAABoX2", input[1].object.get("encrypted_content").?.string);
@@ -1120,7 +1120,7 @@ test "reasoning summaries separate cleanly and multiple reasoning items preserve
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const messages = [_]provider.Message{ .{ .user = "a" }, .{ .assistant = .{ .text = "t", .tool_calls = recorder.calls.items, .state = state } } };
-    const body = try http.bodyOf(@This(), arena_state.allocator(), .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
+    const body = try http.bodyOf(@This(), arena_state.allocator(), .{ .system = "", .messages = &messages, .tools = .empty, .model = &test_model });
     const input = body.get("input").?.array.items;
     try testing.expectEqual(@as(usize, 5), input.len);
     try testing.expectEqualStrings("e1", input[1].object.get("encrypted_content").?.string);
@@ -1217,7 +1217,7 @@ test "message items keep order, phase and reasoning while edited text flattens" 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const replayed = [_]provider.Message{ .{ .user = "a" }, .{ .assistant = .{ .text = recorder.text.items, .tool_calls = &.{}, .state = state } } };
-    const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &replayed, .tools = &.{}, .model = &test_model });
+    const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &replayed, .tools = .empty, .model = &test_model });
     try expectJson(
         "[{\"role\":\"user\",\"content\":\"a\"},{\"role\":\"assistant\",\"content\":\"Plan.\",\"phase\":\"commentary\"}," ++
             "{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"encrypted_content\":\"e1\"},{\"role\":\"assistant\",\"content\":\"Done.\",\"phase\":\"final_answer\"}]",
@@ -1227,7 +1227,7 @@ test "message items keep order, phase and reasoning while edited text flattens" 
     // Text that a hook changed, also to the same size, goes back whole without the phases.
     for ([_][]const u8{ "Plan. Done!", "Plan.\n\nDone!" }) |text| {
         const edited = [_]provider.Message{ .{ .user = "a" }, .{ .assistant = .{ .text = text, .tool_calls = &.{}, .state = state } } };
-        const changed = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &edited, .tools = &.{}, .model = &test_model });
+        const changed = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &edited, .tools = .empty, .model = &test_model });
         try testing.expectEqual(@as(usize, 2), changed.get("input").?.array.items.len);
         try testing.expectEqualStrings(text, changed.get("input").?.array.items[1].object.get("content").?.string);
         try testing.expect(changed.get("input").?.array.items[1].object.get("phase") == null);
@@ -1297,13 +1297,13 @@ test "a message keeps its own text when messages end late or their text interlea
         var state = recorder.state.?;
         state.model = "fake/gpt";
         const messages = [_]provider.Message{.{ .assistant = .{ .text = recorder.text.items, .tool_calls = &.{}, .state = state } }};
-        const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
+        const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = .empty, .model = &test_model });
         try expectJson(case.input, body.get("input").?);
 
         // Text that a hook changed goes back as the hook left it.
         const edited = try std.mem.replaceOwned(u8, arena, recorder.text.items, "\n\n", " ");
         const changed = [_]provider.Message{.{ .assistant = .{ .text = edited, .tool_calls = &.{}, .state = state } }};
-        const plain = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &changed, .tools = &.{}, .model = &test_model });
+        const plain = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &changed, .tools = .empty, .model = &test_model });
         const input = plain.get("input").?.array.items;
         try testing.expectEqual(@as(usize, 1), input.len);
         try testing.expectEqualStrings(edited, input[0].object.get("content").?.string);
@@ -1331,7 +1331,7 @@ test "message ranges go back apart only when they are flat pairs inside the text
     }) |case| {
         const json = try arena.print("[{{\"type\":\"message\",\"phase\":\"commentary\",\"ranges\":{s},\"sha256\":\"{s}\"}}{s}]", .{ case[0], &hash, case[2] });
         const messages = [_]provider.Message{.{ .assistant = .{ .text = "a", .tool_calls = &.{}, .state = .{ .shape = .openai_responses, .model = "fake/gpt", .json = json } } }};
-        const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
+        const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = .empty, .model = &test_model });
         const input = body.get("input").?.array.items;
         try testing.expectEqual(@as(usize, 1), input.len);
         try testing.expectEqualStrings("a", input[0].object.get("content").?.string);
@@ -1364,7 +1364,7 @@ test "many short stretches of interleaved text keep their messages" {
     var state = recorder.state.?;
     state.model = "fake/gpt";
     const messages = [_]provider.Message{.{ .assistant = .{ .text = recorder.text.items, .tool_calls = &.{}, .state = state } }};
-    const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
+    const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &messages, .tools = .empty, .model = &test_model });
     const input = body.get("input").?.array.items;
     try testing.expectEqual(@as(usize, 3), input.len);
     try testing.expectEqualStrings(&@as([50]u8, @splat('x')), input[0].object.get("content").?.string);
@@ -1399,7 +1399,7 @@ test "the state and the calls keep the order of the reply when its items end in 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const messages = [_]provider.Message{.{ .assistant = .{ .text = "", .tool_calls = recorder.calls.items, .state = state } }};
-    const body = try http.bodyOf(@This(), arena_state.allocator(), .{ .system = "", .messages = &messages, .tools = &.{}, .model = &test_model });
+    const body = try http.bodyOf(@This(), arena_state.allocator(), .{ .system = "", .messages = &messages, .tools = .empty, .model = &test_model });
     try expectJson(
         "[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"encrypted_content\":\"e1\"}," ++
             "{\"type\":\"function_call\",\"call_id\":\"call_A\",\"name\":\"read\",\"arguments\":\"{}\"},{\"type\":\"function_call\",\"call_id\":\"call_B\",\"name\":\"read\",\"arguments\":\"{}\"}]",
@@ -1427,7 +1427,7 @@ test "message keeps order among tool calls and removed call drops its reasoning"
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const ordered = [_]provider.Message{.{ .assistant = .{ .text = "after", .tool_calls = recorder.calls.items, .state = state } }};
-    const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &ordered, .tools = &.{}, .model = &test_model });
+    const body = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &ordered, .tools = .empty, .model = &test_model });
     try expectJson("[{\"type\":\"function_call\",\"call_id\":\"call_A\",\"name\":\"read\",\"arguments\":\"{}\"},{\"role\":\"assistant\",\"content\":\"after\"}]", body.get("input").?);
 
     var calls: Recorder = .{ .gpa = testing.allocator };
@@ -1448,7 +1448,7 @@ test "message keeps order among tool calls and removed call drops its reasoning"
     var kept = calls.state.?;
     kept.model = "fake/gpt";
     const removed = [_]provider.Message{.{ .assistant = .{ .text = "", .tool_calls = calls.calls.items[1..], .state = kept } }};
-    const left = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &removed, .tools = &.{}, .model = &test_model });
+    const left = try http.bodyOf(@This(), arena, .{ .system = "", .messages = &removed, .tools = .empty, .model = &test_model });
     try expectJson(
         "[{\"type\":\"reasoning\",\"id\":\"rs_2\",\"summary\":[],\"encrypted_content\":\"e2\"},{\"type\":\"function_call\",\"call_id\":\"call_B\",\"name\":\"read\",\"arguments\":\"{}\"}]",
         left.get("input").?,
@@ -1488,7 +1488,7 @@ test "stored reply continues by ID while account, model and history match" {
     var chain: Chain = .{};
     chain.identify(test_url, &test_headers);
     const first = [_]provider.Message{.{ .user = "read a" }};
-    const body = try chainedBody(arena, .{ .system = "be brief", .messages = &first, .tools = &.{}, .model = &stored }, &chain);
+    const body = try chainedBody(arena, .{ .system = "be brief", .messages = &first, .tools = .empty, .model = &stored }, &chain);
     try testing.expect(body.get("previous_response_id") == null);
 
     var recorder: Recorder = .{ .gpa = testing.allocator };
@@ -1509,11 +1509,11 @@ test "stored reply continues by ID while account, model and history match" {
     const history = [_]provider.Message{ first[0], .{ .assistant = .{ .text = "", .tool_calls = recorder.calls.items, .state = state } }, result };
     var next: Chain = .{};
     next.identify(test_url, &test_headers);
-    const continued = try chainedBody(arena, .{ .system = "be briefer", .messages = &history, .tools = &tools.definitions, .model = &stored }, &next);
+    const continued = try chainedBody(arena, .{ .system = "be briefer", .messages = &history, .tools = try tools.definitionsOf(arena, &tools.builtin), .model = &stored }, &next);
     try testing.expectEqualStrings("resp_1", continued.get("previous_response_id").?.string);
     // The server does not keep the instructions or the tools of an earlier reply.
     try testing.expectEqualStrings("be briefer", continued.get("instructions").?.string);
-    try testing.expectEqual(tools.definitions.len, continued.get("tools").?.array.items.len);
+    try testing.expectEqual(tools.builtin.len, continued.get("tools").?.array.items.len);
     try expectJson("[{\"type\":\"function_call_output\",\"call_id\":\"call_A\",\"output\":\"A\"}]", continued.get("input").?);
 
     // A second stored reply on top of the first is continued too.
@@ -1529,7 +1529,7 @@ test "stored reply continues by ID while account, model and history match" {
     const longer = history ++ [_]provider.Message{ .{ .assistant = .{ .text = "done", .tool_calls = &.{}, .state = later } }, .{ .user = "thanks" } };
     var third: Chain = .{};
     third.identify(test_url, &test_headers);
-    const again = try chainedBody(arena, .{ .system = "", .messages = &longer, .tools = &.{}, .model = &stored }, &third);
+    const again = try chainedBody(arena, .{ .system = "", .messages = &longer, .tools = .empty, .model = &stored }, &third);
     try testing.expectEqualStrings("resp_2", again.get("previous_response_id").?.string);
     try expectJson("[{\"role\":\"user\",\"content\":\"thanks\"}]", again.get("input").?);
 
@@ -1562,7 +1562,7 @@ test "stored reply continues by ID while account, model and history match" {
     for (cases) |case| {
         var diverged: Chain = .{ .allowed = case.allowed };
         diverged.identify(case.url, &.{.{ .name = "authorization", .value = case.token }});
-        const full = try chainedBody(arena, .{ .system = "", .messages = case.messages, .tools = &.{}, .model = &stored }, &diverged);
+        const full = try chainedBody(arena, .{ .system = "", .messages = case.messages, .tools = .empty, .model = &stored }, &diverged);
         try testing.expect(full.get("previous_response_id") == null);
         try testing.expect(full.get("input").?.array.items.len >= 3);
     }
@@ -1585,7 +1585,7 @@ test "a reply is kept for continuation only when the server confirms that it sto
     for (cases) |case| {
         var chain: Chain = .{};
         chain.identify(test_url, &test_headers);
-        _ = try chainedBody(arena, .{ .system = "", .messages = &messages, .tools = &.{}, .model = case.model }, &chain);
+        _ = try chainedBody(arena, .{ .system = "", .messages = &messages, .tools = .empty, .model = case.model }, &chain);
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
         const events = try arena.print("data: {{\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"ok\"}}\n\ndata: {{\"type\":\"response.completed\",\"response\":{s}}}\n\n", .{case.response});

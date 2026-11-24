@@ -1,4 +1,6 @@
-//! Collects the streamed answer and forwards every delta toward the UI.
+//! One request's reply. Collects the streamed answer and forwards every
+//! delta toward the UI. After the reply is kept, holds its calls until the
+//! next request.
 
 const std = @import("std");
 
@@ -25,6 +27,11 @@ model: []const u8,
 state: ?provider.State = null,
 /// Part of the reply was dropped.
 out_of_memory: bool = false,
+diagnostics: provider.Diagnostics = .{},
+/// The kept reply's calls. The history owns them.
+kept_calls: []const ToolCall = &.{},
+/// The ids of the kept calls hidden from the UI. In `arena`.
+hidden: []const []const u8 = &.{},
 
 pub fn deinit(self: *Stream) void {
     const gpa = self.session.agent.gpa;

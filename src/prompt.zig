@@ -36,7 +36,12 @@ pub const Source = struct {
 
     /// Builds the `jig` section with `base_text` and dynamic subsections.
     /// Includes `agents` only when `with_agents` is true.
-    pub fn sections(self: *const Source, arena: Allocator, base_text: []const u8, with_agents: bool) Allocator.Error![]const Section {
+    pub fn sections(
+        self: *const Source,
+        arena: Allocator,
+        base_text: []const u8,
+        with_agents: bool,
+    ) Allocator.Error![]const Section {
         var parts: std.ArrayList(Section) = .empty;
         if (with_agents) try add(arena, &parts, "agents", self.agents);
         const files = try context.find(

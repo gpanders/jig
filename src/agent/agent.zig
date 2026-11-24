@@ -126,8 +126,6 @@ pub const Agent = struct {
     core_actions: usize = 0,
     /// The key bindings. Must outlive the agent.
     bindings: *actions.Bindings,
-    /// The bindings that the agent made itself, when none were given.
-    own_bindings: ?*actions.Bindings = null,
     /// Runs the functions that keys are bound to.
     caller: ?actions.Caller,
     next_dialog: std.atomic.Value(u32) = .init(1),
@@ -255,7 +253,7 @@ pub const Agent = struct {
         /// leaves them out. Must outlive the agent.
         prompt: ?*const system_prompt.Source = null,
         /// The tools and the hooks. Must outlive the agent.
-        registry: *const Registry = &Registry.builtin,
+        registry: *const Registry,
         /// The models a UI can select. Must outlive the agent.
         models: []const models.Entry,
         /// The index in `models` of the model to start with. Its provider
@@ -300,9 +298,8 @@ pub const Agent = struct {
         /// Widget content callbacks. Pointed-to state must outlive the agent.
         widgets: widgets.Source = .builtin,
         activity_display: widgets.ActivityDisplay = .{},
-        /// The key bindings, which must outlive the agent. Null gives the
-        /// bindings of jig.
-        bindings: ?*actions.Bindings = null,
+        /// The key bindings. Must outlive the agent.
+        bindings: *actions.Bindings,
         /// Runs the functions that keys are bound to.
         caller: ?actions.Caller = null,
         compaction: compaction.Settings = .{},
@@ -395,16 +392,6 @@ pub const Agent = struct {
         }
         const self = try gpa.create(Agent);
         errdefer gpa.destroy(self);
-        const own_bindings: ?*actions.Bindings = if (options.bindings == null) own: {
-            const created = try gpa.create(actions.Bindings);
-            errdefer gpa.destroy(created);
-            created.* = try .init(gpa, io);
-            break :own created;
-        } else null;
-        errdefer if (own_bindings) |own| {
-            own.deinit();
-            gpa.destroy(own);
-        };
         var used = try models.cloneUsed(gpa, options.used);
         errdefer models.freeUsed(gpa, &used);
         const sid = try gpa.dupe(u8, options.session_id);
@@ -460,8 +447,7 @@ pub const Agent = struct {
             .widgets = options.widgets,
             .activity_display = options.activity_display,
             .outbox_bytes = options.outbox_bytes,
-            .bindings = options.bindings orelse own_bindings.?,
-            .own_bindings = own_bindings,
+            .bindings = options.bindings,
             .caller = options.caller,
         };
         self.bindings.changed = .{ .ctx = self, .notify = rebound };
@@ -633,10 +619,6 @@ pub const Agent = struct {
             .key_ended, .delivered, .painted, .outbox => {},
         };
         self.bindings.changed = null;
-        if (self.own_bindings) |own| {
-            own.deinit();
-            self.gpa.destroy(own);
-        }
         actions.freeList(self.gpa, self.available);
         self.conversation.deinit();
         self.releaseOwnSession();
@@ -1278,10 +1260,13 @@ fn named(streamer: provider.Provider) Agent.NamedProvider {
     return .{ .name = "fake", .provider = streamer };
 }
 
+/// The options for a test agent. Callers set `bindings`.
 fn testOptions(providers: []const Agent.NamedProvider) Agent.Options {
     return .{
+        .bindings = undefined,
         .environ = .empty,
         .providers = providers,
+        .registry = &.empty,
         .base_prompt = "system",
         .models = (&test_model)[0..1],
         .model = 0,
@@ -1487,6 +1472,7 @@ const Answered = enum {
 const Harness = struct {
     log: EventLog,
     script: Scripted,
+    bindings: actions.Bindings,
     agent: *Agent,
     next_id: protocol.RequestId,
 
@@ -1511,8 +1497,11 @@ const Harness = struct {
         self.log = .{ .skip = helpers.isState };
         self.script = .init(steps);
         self.next_id = 0;
+        self.bindings = try .init(testing.allocator, testing.io);
+        errdefer self.bindings.deinit();
         var options = base;
         options.providers = &.{named(self.script.asProvider())};
+        options.bindings = &self.bindings;
         self.agent = try Agent.init(testing.allocator, testing.io, options);
         try self.agent.start();
         try self.send(.{ .attach = .{} });
@@ -1526,6 +1515,7 @@ const Harness = struct {
         // A failed test must not leave the agent task in a held step.
         self.script.release();
         self.agent.deinit();
+        self.bindings.deinit();
         self.script.deinit();
         self.log.deinit();
         self.* = undefined;
@@ -1733,7 +1723,11 @@ test "attach answers with the model and the working directory" {
     defer log.deinit();
     var script: Scripted = .init(&.{});
     defer script.deinit();
-    const agent = try Agent.init(testing.allocator, testing.io, testOptions(&.{named(script.asProvider())}));
+    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
+    defer bindings.deinit();
+    var options = testOptions(&.{named(script.asProvider())});
+    options.bindings = &bindings;
+    const agent = try Agent.init(testing.allocator, testing.io, options);
     defer agent.deinit();
     try agent.start();
 
@@ -1752,7 +1746,11 @@ test "an attach with another protocol version is answered incompatible and does 
     defer log.deinit();
     var script: Scripted = .init(&.{});
     defer script.deinit();
-    const agent = try Agent.init(testing.allocator, testing.io, testOptions(&.{named(script.asProvider())}));
+    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
+    defer bindings.deinit();
+    var options = testOptions(&.{named(script.asProvider())});
+    options.bindings = &bindings;
+    const agent = try Agent.init(testing.allocator, testing.io, options);
     defer agent.deinit();
     try agent.start();
 
@@ -2279,6 +2277,9 @@ test "each UI that attaches gets the notices of the core after the response" {
     defer script.deinit();
     var options = testOptions(&.{named(script.asProvider())});
     options.notices = &.{ .{ .kind = .err, .text = "first" }, .{ .kind = .info, .text = "second" } };
+    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
+    defer bindings.deinit();
+    options.bindings = &bindings;
     const agent = try Agent.init(testing.allocator, testing.io, options);
     defer agent.deinit();
     try agent.start();
@@ -2306,6 +2307,9 @@ test "the attach response carries the id of the session" {
     defer script.deinit();
     var options = testOptions(&.{named(script.asProvider())});
     options.session_id = session_id;
+    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
+    defer bindings.deinit();
+    options.bindings = &bindings;
     const agent = try Agent.init(testing.allocator, testing.io, options);
     defer agent.deinit();
     try agent.start();
@@ -3122,8 +3126,12 @@ test "a detach from a UI that is not attached is answered and leaves the attache
 }
 
 test "the first request holds the system prompt, the prompt and every tool" {
+    var registry = try Registry.builtin(testing.allocator);
+    defer registry.deinit(testing.allocator);
+    var options = testOptions(&.{});
+    options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.init(&.{.{ .text = &.{"pong"} }});
+    try harness.initOptions(&.{.{ .text = &.{"pong"} }}, options);
     defer harness.deinit();
 
     try harness.run("ping");
@@ -3132,8 +3140,8 @@ test "the first request holds the system prompt, the prompt and every tool" {
     // The base, then the guidelines of the tools of the request.
     try testing.expect(std.mem.startsWith(u8, request.system, "<section name=\"jig\">\nsystem\n\n# tools\n\n## bash\n\n- Use bash"));
     try expectMessages(&.{.{ .user = "ping" }}, request.messages);
-    try testing.expectEqual(tools.definitions.len, request.tools.len);
-    for (tools.definitions, request.tools) |definition, name| try testing.expectEqualStrings(definition.name, name);
+    try testing.expectEqual(tools.builtin.len, request.tools.len);
+    for (tools.builtin, request.tools) |tool, name| try testing.expectEqualStrings(tool.name, name);
 }
 
 test "a tool call runs and its result goes back to the model" {
@@ -3146,10 +3154,12 @@ test "a tool call runs and its result goes back to the model" {
     const args = try std.json.Stringify.valueAlloc(arena, .{ .path = path, .content = "hi" }, .{});
 
     var harness: Harness = undefined;
-    try harness.init(&.{
+    var options = testOptions(&.{});
+    options.registry = &dir.registry;
+    try harness.initOptions(&.{
         .{ .calls = &.{toolCall("call-1", "write", args)}, .finish = .tool_calls },
         .{ .text = &.{"done"} },
-    });
+    }, options);
     defer harness.deinit();
 
     try harness.run("go");
@@ -4109,11 +4119,9 @@ test "run hooks mutate requests without changing session prompt, block calls and
 }
 
 fn hideBash(_: ?*anyopaque, arena: std.mem.Allocator, prompt: *Prompt, _: *Diagnostics) anyerror!void {
-    var kept: std.ArrayList(tools.Definition) = .empty;
-    for (prompt.tools) |definition| {
-        if (!std.mem.eql(u8, definition.name, "bash")) try kept.append(arena, definition);
-    }
-    prompt.tools = kept.items;
+    var kept = try prompt.tools.clone(arena);
+    _ = kept.orderedRemove("bash");
+    prompt.tools = kept;
 }
 
 test "tool removed by before_request hook is hidden from prompt and blocked if called" {
@@ -4135,7 +4143,7 @@ test "tool removed by before_request hook is hidden from prompt and blocked if c
 
     const first = harness.request(0);
     for (first.tools) |name| try testing.expect(!std.mem.eql(u8, name, "bash"));
-    try testing.expectEqual(tools.definitions.len - 1, first.tools.len);
+    try testing.expectEqual(tools.builtin.len - 1, first.tools.len);
     try testing.expect(std.mem.find(u8, first.system, "\n## bash\n") == null);
     try testing.expect(std.mem.find(u8, first.system, "\n## read\n") != null);
     try expectMessages(&.{
@@ -4156,10 +4164,12 @@ test "calls in one reply run in order and each gets its own result" {
     const second = try std.json.Stringify.valueAlloc(arena, .{ .path = path, .content = "second!" }, .{});
 
     var harness: Harness = undefined;
-    try harness.init(&.{
+    var options = testOptions(&.{});
+    options.registry = &dir.registry;
+    try harness.initOptions(&.{
         .{ .text = &.{"writing"}, .calls = &.{ toolCall("call-a", "write", first), toolCall("call-b", "write", second) }, .finish = .tool_calls },
         .{ .text = &.{"done"} },
-    });
+    }, options);
     defer harness.deinit();
 
     try harness.run("go");
@@ -4199,12 +4209,14 @@ test "a result tells the model which files that it read changed or are gone sinc
     const nothing = try std.json.Stringify.valueAlloc(arena, .{ .command = "echo more >> a.txt", .timeout = 10, .cwd = dir.root }, .{});
 
     var harness: Harness = undefined;
-    try harness.init(&.{
+    var options = testOptions(&.{});
+    options.registry = &dir.registry;
+    try harness.initOptions(&.{
         .{ .calls = &reads, .finish = .tool_calls },
         .{ .calls = &.{ toolCall("e", "edit", edit), toolCall("b1", "bash", change) }, .finish = .tool_calls },
         .{ .calls = &.{toolCall("b2", "bash", nothing)}, .finish = .tool_calls },
         .{ .text = &.{"done"} },
-    });
+    }, options);
     defer harness.deinit();
 
     try harness.run("go");
@@ -4650,10 +4662,12 @@ test "invalid UTF-8 in a tool result reaches the model and the UI as U+FFFD" {
     const args = try std.json.Stringify.valueAlloc(arena, .{ .path = path }, .{});
 
     var harness: Harness = undefined;
-    try harness.init(&.{
+    var options = testOptions(&.{});
+    options.registry = &dir.registry;
+    try harness.initOptions(&.{
         .{ .calls = &.{toolCall("call-1", "read", args)}, .finish = .tool_calls },
         .{ .text = &.{"done"} },
-    });
+    }, options);
     defer harness.deinit();
 
     try harness.run("go");
@@ -4718,8 +4732,8 @@ const OneFailure = struct {
 
 /// Drives `session`'s run on the test's task until it ends.
 fn driveRun(session: *Session) !void {
-    var exchange: Session.Exchange = .{ .waited = null, .prompt_arena = .init(session.agent.gpa) };
-    defer session.endExchange(&exchange);
+    var ctx: Session.RunContext = .{ .waited = null, .prompt_arena = .init(session.agent.gpa) };
+    defer session.release(&ctx);
     var run: Run = .{};
     var buffer: [Run.max_commands]Run.Command = undefined;
     var out: Run.Commands = .initBuffer(&buffer);
@@ -4731,9 +4745,9 @@ fn driveRun(session: *Session) !void {
                     .done => {},
                     .out_of_memory => error.OutOfMemory,
                 },
-                .call => |index| callBatch(session, exchange.calls, index),
+                .call => |index| callBatch(session, &ctx, index),
                 .take_prompts, .take_wakes, .cancel => null,
-                else => session.execute(&exchange, command) catch .out_of_memory,
+                else => session.execute(&ctx, command) catch .out_of_memory,
             };
             if (answer) |found| break found;
         } else unreachable;
@@ -4742,13 +4756,12 @@ fn driveRun(session: *Session) !void {
     }
 }
 
-fn callBatch(session: *Session, calls: []const ToolCall, index: u32) Run.Event {
-    var batch: Session.Batch = Session.Batch.init(session, calls[index..][0..session.together(calls[index..])]) catch
-        return .out_of_memory;
+fn callBatch(session: *Session, ctx: *const Session.RunContext, index: u32) Run.Event {
+    var batch: Session.Batch = Session.Batch.init(session, ctx, index) catch return .out_of_memory;
     defer batch.deinit();
     for (batch.calls) |call| {
         // ziglint-ignore: Z026
-        session.sendStart(call) catch {};
+        session.sendStart(batch.stream, call) catch {};
     }
     session.runBatch(&batch);
     session.recordBatch(&batch) catch return .out_of_memory;
@@ -4767,7 +4780,11 @@ test "allocation failure during a run leaks nothing" {
             .{ .text = &.{"done"} },
         });
         defer script.deinit();
-        const agent = Agent.init(gpa, testing.io, testOptions(&.{named(script.asProvider())})) catch continue;
+        var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
+        defer bindings.deinit();
+        var options = testOptions(&.{named(script.asProvider())});
+        options.bindings = &bindings;
+        const agent = Agent.init(gpa, testing.io, options) catch continue;
         defer agent.deinit();
 
         agent.out = log.sink();
@@ -4976,10 +4993,12 @@ test "an interrupt during a tool call keeps its own result and skips the calls a
     const calls = [_]ToolCall{ toolCall("call-1", "bash", slow), toolCall("call-2", "bash", fast) };
 
     var harness: Harness = undefined;
-    try harness.init(&.{
+    var options = testOptions(&.{});
+    options.registry = &dir.registry;
+    try harness.initOptions(&.{
         .{ .calls = &calls, .finish = .tool_calls },
         .{ .text = &.{"after"} },
-    });
+    }, options);
     defer harness.deinit();
 
     const started = std.Io.Timestamp.now(testing.io, .awake);
@@ -6185,7 +6204,7 @@ test "an event with bytes that are not UTF-8 reaches the user, the provider and 
     const body = try @import("../providers/http.zig").bodyOf(@import("../providers/chat_completions.zig"), arena, .{
         .system = "system",
         .messages = harness.request(0).messages,
-        .tools = &.{},
+        .tools = .empty,
         .model = &test_model,
     });
     const sent = body.get("messages").?.array.items;

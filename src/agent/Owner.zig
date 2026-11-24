@@ -119,7 +119,7 @@ pub const Reply = struct { id: protocol.RequestId, to: UiSink };
 pub const Driven = struct {
     session: *Session,
     run: ?Run = null,
-    exchange: ?Session.Exchange = null,
+    ctx: ?Session.RunContext = null,
     /// A worker holds `run`. The owner must not touch it until the worker answers.
     handed_off: bool = false,
     /// Calls running on a worker.
@@ -1258,7 +1258,7 @@ fn startRun(self: *Owner, prompts: Agent.Prompts) void {
 
         break :blk gpa.dupe(u8, agent.full_names[now.model]) catch null;
     };
-    self.conversation.exchange = .{ .waited = self.waited, .prompt_arena = .init(gpa) };
+    self.conversation.ctx = .{ .waited = self.waited, .prompt_arena = .init(gpa) };
     self.conversation.run = .{};
     self.running = true;
     self.publish();
@@ -1301,7 +1301,7 @@ fn startChild(self: *Owner, spawn: *Agent.Spawn) void {
     child.* = .{
         .session = spawn.session,
         .run = .{},
-        .exchange = .{ .waited = null, .prompt_arena = .init(gpa) },
+        .ctx = .{ .waited = null, .prompt_arena = .init(gpa) },
         .spawn = spawn,
     };
     self.children.appendAssumeCapacity(child);
@@ -1363,7 +1363,7 @@ fn execute(self: *Owner, driven: *Driven, commands: []const Run.Command) ?Step {
             self.endRun(driven, outcome);
             return .ended;
         },
-        else => if (session.execute(&driven.exchange.?, command) catch return .{ .next = .out_of_memory }) |event| {
+        else => if (session.execute(&driven.ctx.?, command) catch return .{ .next = .out_of_memory }) |event| {
             return .{ .next = event };
         },
     };
@@ -1386,7 +1386,7 @@ fn runCommand(self: *Owner, driven: *Driven, command: Run.Command) ?Run.Event {
 
 fn worker(driven: *Driven, command: Run.Command) void {
     const agent = driven.session.agent;
-    const event: Run.Event = if (driven.session.execute(&driven.exchange.?, command)) |answered|
+    const event: Run.Event = if (driven.session.execute(&driven.ctx.?, command)) |answered|
         answered.?
     else |err| switch (err) {
         error.OutOfMemory => .out_of_memory,
@@ -1424,16 +1424,15 @@ fn interruptOne(self: *Owner, driven: *Driven) void {
 fn startCalls(self: *Owner, driven: *Driven, index: u32) ?Run.Event {
     const agent = self.agent;
     const session = driven.session;
-    const calls = driven.exchange.?.calls;
     std.debug.assert(!driven.handed_off);
     std.debug.assert(driven.batch == null);
-    std.debug.assert(index < calls.len);
+    std.debug.assert(index < driven.ctx.?.stream.?.kept_calls.len);
     std.debug.assert(!agent.abort.isSet());
-    driven.batch = Session.Batch.init(session, calls[index..][0..session.together(calls[index..])]) catch return .out_of_memory;
+    driven.batch = Session.Batch.init(session, &driven.ctx.?, index) catch return .out_of_memory;
     const batch = &driven.batch.?;
     for (batch.calls) |call| {
         // ziglint-ignore: Z026
-        session.sendStart(call) catch {};
+        session.sendStart(batch.stream, call) catch {};
     }
     driven.handed_off = true;
     session.out = null;
@@ -1478,8 +1477,8 @@ fn workerAnswered(self: *Owner, driven: *Driven, event: Run.Event) void {
 fn compacted(self: *Owner, event: Run.Event) void {
     const conversation = &self.conversation;
     if (event == .out_of_memory) return self.endRun(conversation, .out_of_memory);
-    const exchange = &conversation.exchange.?;
-    _ = conversation.session.execute(exchange, .record_summary) catch return self.endRun(conversation, .out_of_memory);
+    const context = &conversation.ctx.?;
+    _ = conversation.session.execute(context, .record_summary) catch return self.endRun(conversation, .out_of_memory);
     if (self.agent.abort.isSet()) self.sendNotice(.interrupted, "interrupted");
     self.endRun(conversation, .done);
 }
@@ -1496,16 +1495,16 @@ fn checkModelAgain(self: *Owner) void {
 fn checkModel(self: *Owner, driven: *Driven) void {
     const run = driven.run orelse return;
     if (run.state != .waiting_model) return;
-    _ = self.advance(driven, .{ .model = driven.session.checkModel(&driven.exchange.?) });
+    _ = self.advance(driven, .{ .model = driven.session.checkModel(&driven.ctx.?) });
 }
 
 fn endRun(self: *Owner, driven: *Driven, outcome: Run.Outcome) void {
     const agent = self.agent;
     std.debug.assert(!driven.handed_off);
     driven.run = null;
-    driven.session.endExchange(&driven.exchange.?);
+    driven.session.release(&driven.ctx.?);
     driven.session.out = null;
-    driven.exchange = null;
+    driven.ctx = null;
     if (driven.spawn) |spawn| {
         for (self.children.items, 0..) |child, index| {
             if (child == driven) {
@@ -1537,7 +1536,7 @@ fn sendOwn(ctx: *anyopaque, message: protocol.core.Message) bool {
 
 fn startCompact(self: *Owner, args_json: []const u8) bool {
     std.debug.assert(!self.running);
-    std.debug.assert(self.conversation.exchange == null);
+    std.debug.assert(self.conversation.ctx == null);
     const agent = self.agent;
     const Args = struct { instructions: []const u8 = "" };
     var arena_state: std.heap.ArenaAllocator = .init(agent.gpa);
@@ -1545,7 +1544,7 @@ fn startCompact(self: *Owner, args_json: []const u8) bool {
     const args: Args = if (args_json.len == 0) .{} else std.json.parseFromSliceLeaky(Args, arena_state.allocator(), args_json, .{ .ignore_unknown_fields = true }) catch .{};
     const instructions = agent.gpa.dupe(u8, args.instructions) catch return false;
     agent.abort.reset();
-    self.conversation.exchange = .{
+    self.conversation.ctx = .{
         .waited = null,
         .now = agent.conversation.chosen(),
         .prompt_arena = .init(agent.gpa),

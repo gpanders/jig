@@ -245,6 +245,7 @@ const testing = std.testing;
 const helpers = @import("testing.zig");
 const models = @import("models.zig");
 const Agent = @import("agent/agent.zig").Agent;
+const actions = @import("ui/actions.zig");
 
 const Requests = helpers.EventLog(Request);
 const Messages = helpers.EventLog(Message);
@@ -494,6 +495,7 @@ pub const TestPipe = struct {
 /// pipes. Do not move after `init`.
 pub const TestLink = struct {
     script: helpers.Scripted,
+    bindings: actions.Bindings,
     agent: *Agent,
     to_core: TestPipe,
     to_ui: TestPipe,
@@ -514,9 +516,12 @@ pub const TestLink = struct {
     pub fn init(self: *TestLink, steps: []const helpers.Scripted.Step) !void {
         const io = testing.io;
         self.script = .init(steps);
+        self.bindings = try .init(testing.allocator, io);
         self.agent = try Agent.init(testing.allocator, io, .{
             .environ = .empty,
             .providers = &.{.{ .name = "fake", .provider = self.script.asProvider() }},
+            .bindings = &self.bindings,
+            .registry = &.empty,
             .base_prompt = "system",
             .models = (&test_model)[0..1],
             .model = 0,
@@ -570,6 +575,7 @@ pub const TestLink = struct {
         self.script.release();
         self.hangUp() catch {};
         self.agent.deinit();
+        self.bindings.deinit();
         self.to_ui.write.close(testing.io);
         if (self.pumping) |*pumping| pumping.await(testing.io) catch {};
         self.ui_end.deinit();

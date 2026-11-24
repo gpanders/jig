@@ -3671,10 +3671,10 @@ const HookRun = struct {
         c.lua_createtable(state, 0, 2);
         pushSections(state, prompt.sections);
         c.lua_setfield(state, -2, "prompt");
-        const given = self.arena.alloc([]const u8, prompt.tools.len) catch outOfMemory(state);
+        const given = self.arena.alloc([]const u8, prompt.tools.count()) catch outOfMemory(state);
         self.given = given;
-        c.lua_createtable(state, 0, @intCast(@min(prompt.tools.len, std.math.maxInt(c_int))));
-        for (prompt.tools, given) |definition, *json| {
+        c.lua_createtable(state, 0, @intCast(@min(prompt.tools.count(), std.math.maxInt(c_int))));
+        for (prompt.tools.keys(), prompt.tools.values(), given) |name, definition, *json| {
             c.lua_createtable(state, 0, 3);
             setString(state, "description", definition.description);
             const parameters = std.json.parseFromSliceLeaky(std.json.Value, self.arena, definition.parameters_json, .{}) catch |err| switch (err) {
@@ -3686,7 +3686,7 @@ const HookRun = struct {
             c.lua_setfield(state, -2, "parameters");
             pushList(state, definition.prompt);
             c.lua_setfield(state, -2, "prompt");
-            c.lua_setfield(state, -2, self.dupeZ(state, definition.name));
+            c.lua_setfield(state, -2, self.dupeZ(state, name));
         }
         c.lua_setfield(state, -2, "tools");
         self.function(state);
@@ -3714,19 +3714,17 @@ const HookRun = struct {
     /// The tools of the request that the table on top of the stack keeps,
     /// in their order. `given` holds the JSON of the parameters of each, as
     /// the hook got them.
-    fn readTools(self: *HookRun, state: State, given: []const []const u8) []const tools.Definition {
+    fn readTools(self: *HookRun, state: State, given: []const []const u8) tools.Set {
         const list = c.lua_gettop(state);
         const offered = self.prompt.?.tools;
         c.lua_pushnil(state);
         while (c.lua_next(state, list) != 0) : (c.lua_settop(state, -2)) {
             const name = if (c.lua_type(state, -2) == c.LUA_TSTRING) lua.string(state, -2).? else "";
-            for (offered) |definition| {
-                if (std.mem.eql(u8, definition.name, name)) break;
-            } else lua.raise(state, "event.tools.{s} is not a tool of the request", .{name});
+            if (!offered.contains(name)) lua.raise(state, "event.tools.{s} is not a tool of the request", .{name});
         }
-        var kept: std.ArrayList(tools.Definition) = .empty;
-        for (offered, given) |definition, json| {
-            const name = self.dupeZ(state, definition.name);
+        var kept: tools.Set = .empty;
+        for (offered.keys(), offered.values(), given) |offered_name, definition, json| {
+            const name = self.dupeZ(state, offered_name);
             const kind = c.lua_getfield(state, list, name);
             defer c.lua_settop(state, list);
             if (kind == c.LUA_TNIL) continue;
@@ -3755,9 +3753,9 @@ const HookRun = struct {
                 c.lua_settop(state, -2);
             }
             changed.prompt = lines;
-            kept.append(self.arena, changed) catch outOfMemory(state);
+            kept.put(self.arena, offered_name, changed) catch outOfMemory(state);
         }
-        return kept.items;
+        return kept;
     }
 
     fn attachStart(self: *HookRun, state: State) u16 {
@@ -4314,14 +4312,15 @@ test "Lua tool exposes schema, receives table args and returns text" {
         \\jig.tool { name = "quiet", execute = function() end }
     );
     const made = t.builder.registry();
-    try testing.expectEqual(7, made.definitions.len);
-    const greet = made.definitions[5];
-    try testing.expectEqualStrings("greet", greet.name);
+    const definitions = try made.definitions(t.dir.arena());
+    try testing.expectEqual(7, definitions.count());
+    try testing.expectEqualStrings("greet", definitions.keys()[5]);
+    const greet = definitions.values()[5];
     try testing.expectEqualStrings("Greets.", greet.description);
     const schema = try std.json.parseFromSliceLeaky(std.json.Value, t.dir.arena(), greet.parameters_json, .{});
     try testing.expectEqualStrings("string", schema.object.get("properties").?.object.get("who").?.object.get("type").?.string);
     try testing.expectEqualStrings("who", schema.object.get("required").?.array.items[0].string);
-    try testing.expectEqualStrings("{\"type\":\"object\",\"properties\":{}}", made.definitions[6].parameters_json);
+    try testing.expectEqualStrings("{\"type\":\"object\",\"properties\":{}}", definitions.values()[6].parameters_json);
 
     const result = t.call("greet", "{\"who\":\"you\",\"list\":[1,2,3]}");
     try testing.expect(!result.is_error);
@@ -4411,7 +4410,7 @@ test "a wrong argument to a jig function is an error that names the function and
     }
     try t.load("jig.on('nope', function() end)");
     try testing.expect(std.mem.find(u8, t.lastNotice(), "invalid option 'nope'") != null);
-    try testing.expectEqual(5, t.builder.registry().tools.len);
+    try testing.expectEqual(5, t.builder.registry().tools.count());
 }
 
 test "interrupted Lua tool stops promptly and leaves VM usable" {
@@ -4683,8 +4682,8 @@ test "replacement Lua tool runs in place of read and calls original via ctx.tool
         \\end }
     );
     const made = t.builder.registry();
-    try testing.expectEqual(5, made.tools.len);
-    try testing.expectEqualStrings("read", made.definitions[0].name);
+    try testing.expectEqual(5, made.tools.count());
+    try testing.expectEqualStrings("read", made.tools.keys()[0]);
 
     const result = t.call("read", try t.dir.arena().print("{{\"path\":\"{s}\"}}", .{path}));
     try testing.expect(!result.is_error);
@@ -5301,22 +5300,22 @@ test "before_request hooks remove or edit tools in event.tools" {
         \\  event.tools.read.parameters.properties = { extra = { type = "string" } }
         \\end)
     );
-    const offered = [_]tools.Definition{
-        .{ .name = "read", .description = "Reads.", .parameters_json = "{\"type\":\"object\"}", .prompt = &.{"Read first."} },
-        .{ .name = "bash", .description = "Runs.", .parameters_json = "{}" },
-        .{ .name = "write", .description = "Writes.", .parameters_json = "{\"z\":1,\"a\":{\"y\":2,\"b\":3}}" },
-    };
-    const shown = t.builder.registry().beforeRequest(t.dir.arena(), .{ .sections = &.{}, .tools = &offered }, null);
-    try testing.expectEqual(2, shown.tools.len);
-    const read = shown.tools[0];
-    try testing.expectEqualStrings("read", read.name);
+    const offered: tools.Set = try .init(t.dir.arena(), &.{ "read", "bash", "write" }, &.{
+        .{ .description = "Reads.", .parameters_json = "{\"type\":\"object\"}", .prompt = &.{"Read first."} },
+        .{ .description = "Runs.", .parameters_json = "{}" },
+        .{ .description = "Writes.", .parameters_json = "{\"z\":1,\"a\":{\"y\":2,\"b\":3}}" },
+    });
+    const shown = t.builder.registry().beforeRequest(t.dir.arena(), .{ .sections = &.{}, .tools = offered }, null);
+    try testing.expectEqualStrings("read", shown.tools.keys()[0]);
+    try testing.expectEqualStrings("write", shown.tools.keys()[1]);
+    try testing.expectEqual(2, shown.tools.count());
+    const read = shown.tools.values()[0];
     try testing.expectEqualStrings("Reads files.", read.description);
     try testing.expectEqualDeep(&[_][]const u8{ "Read first.", "Read twice." }, read.prompt);
     const schema = try std.json.parseFromSliceLeaky(std.json.Value, t.dir.arena(), read.parameters_json, .{});
     try testing.expectEqualStrings("string", schema.object.get("properties").?.object.get("extra").?.object.get("type").?.string);
     // A tool that no hook changed keeps its own JSON, so the request stays the same.
-    try testing.expectEqualStrings("write", shown.tools[1].name);
-    try testing.expectEqualStrings(offered[2].parameters_json, shown.tools[1].parameters_json);
+    try testing.expectEqualStrings(offered.values()[2].parameters_json, shown.tools.values()[1].parameters_json);
 }
 
 test "invalid prompt section fails before_request hook without mutating prompt" {
@@ -7473,9 +7472,12 @@ test "Lua tool and hook participate in an agent run" {
     var log: helpers.EventLog(protocol.core.Message) = .{ .skip = helpers.isState };
     defer log.deinit();
     const model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = "fake", .max_output = 0 };
+    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
+    defer bindings.deinit();
     const core = try Agent.init(testing.allocator, testing.io, .{
         .environ = .empty,
         .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
+        .bindings = &bindings,
         .base_prompt = "system",
         .registry = &made,
         .models = (&model)[0..1],
