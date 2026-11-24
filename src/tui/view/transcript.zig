@@ -13,7 +13,6 @@ const view_tool = @import("tool.zig");
 const view_text = @import("text.zig");
 const gutters = @import("gutter.zig");
 const view_markdown = @import("markdown.zig");
-const markdown = @import("../markdown.zig");
 const ui_content = @import("../../ui/content.zig");
 const Theme = @import("theme.zig").Theme;
 const theme: *const Theme = &@import("theme.zig").default;
@@ -35,6 +34,8 @@ pub const Builder = struct {
     depths: []const u8 = &.{},
     /// Whether each open call shows all of its body.
     whole: bool = false,
+    /// Whether rendered text keeps its source, for a selection to copy.
+    sources: bool = false,
 
     pub fn source(self: *const Builder) vxfw.ScrollView.Source {
         return .{ .builder = .{ .userdata = self, .buildFn = build } };
@@ -58,6 +59,7 @@ pub const Builder = struct {
             .now_ms = self.now_ms,
             .look = self.look,
             .whole = self.whole,
+            .sources = self.sources,
         };
         return item.widget();
     }
@@ -217,6 +219,7 @@ const Item = struct {
     look: *const Look = &Look.default,
     /// Whether an open call shows all of its body.
     whole: bool = false,
+    sources: bool = false,
 
     fn item(self: *const Item) transcripts.Transcript.Item {
         return self.transcript.items.items[self.index];
@@ -309,15 +312,7 @@ const Item = struct {
     ) std.mem.Allocator.Error!vxfw.Surface {
         const span = trace.begin("tui.layout");
         defer span.end();
-        const content = try contentWidget(
-            .{ .transcript = self.transcript, .index = self.index },
-            ctx.arena,
-            scope,
-            self.now_ms,
-            self.look,
-            self.depth,
-            self.whole,
-        ) orelse return vxfw.Surface.empty(self.widget());
+        const content = try self.contentWidget(ctx.arena, scope) orelse return vxfw.Surface.empty(self.widget());
         const surface = try content.draw(ctx.withConstraints(
             .{ .width = width, .height = 0 },
             .{ .width = width, .height = null },
@@ -333,62 +328,59 @@ const Item = struct {
             .children = children,
         };
     }
-};
 
-/// The widget of an item. It points into the item, so it is drawn while
-/// the transcript does not change.
-fn contentWidget(
-    place: view_tool.Place,
-    arena: std.mem.Allocator,
-    scope: ?Memo.Scope,
-    now_ms: i64,
-    look: *const Look,
-    depth: u8,
-    whole: bool,
-) std.mem.Allocator.Error!?vxfw.Widget {
-    switch (place.transcript.items.items[place.index]) {
-        .user => |text| return try gutters.gutter(
-            arena,
-            look.user,
-            try markdownWidget(arena, text, null, theme.user, .keep),
-        ),
-        .assistant => |text| return try gutters.gutter(
-            arena,
-            look.assistant,
-            try markdownWidget(arena, text.items, scope, .{}, .join),
-        ),
-        .thinking => |thinking| {
-            const body = if (thinking.open)
-                try markdownWidget(arena, thinking.text.items, scope, theme.thinking, .join)
-            else
-                try textWidget(arena, "Thinking...", theme.thinking, true);
-            return try gutters.gutter(arena, null, body);
-        },
-        .notice => |notice| {
-            const style: vaxis.Style = switch (notice.kind) {
-                .err => theme.notice_error,
-                .interrupted => theme.notice_interrupted,
-                .info => theme.notice_info,
-            };
-            return try gutters.gutter(
+    /// Builds this item's widget. Returned slices point into the transcript, so
+    /// draw before the transcript changes.
+    fn contentWidget(
+        self: *const Item,
+        arena: std.mem.Allocator,
+        scope: ?Memo.Scope,
+    ) std.mem.Allocator.Error!?vxfw.Widget {
+        const place: view_tool.Place = .{ .transcript = self.transcript, .index = self.index };
+        switch (self.transcript.items.items[self.index]) {
+            .user => |text| return try gutters.gutter(
                 arena,
-                null,
-                try textWidget(arena, std.mem.sliceTo(notice.text, '\n'), style, false),
-            );
-        },
-        .tool => |*tool| {
-            return try nest(arena, try gutters.gutter(arena, view_tool.mark(tool, look), try view_tool.widget(arena, tool, theme, now_ms, .{ .rows = look.open_call_rows, .scope = scope, .place = place, .whole = whole })), depth);
-        },
-        .event => |event| {
-            const segments = try arena.dupe(vaxis.Segment, &.{
-                .{ .text = event.source, .style = theme.tool_name },
-                .{ .text = "  " },
-                .{ .text = event.text, .style = theme.role(.muted) },
-            });
-            return try gutters.gutter(arena, look.event, try view_text.text(arena, segments, .{}, true));
-        },
+                self.look.user,
+                try markdownWidget(arena, text, null, theme.user, .keep, self.sources),
+            ),
+            .assistant => |text| return try gutters.gutter(
+                arena,
+                self.look.assistant,
+                try markdownWidget(arena, text.items, scope, .{}, .join, self.sources),
+            ),
+            .thinking => |thinking| {
+                const body = if (thinking.open)
+                    try markdownWidget(arena, thinking.text.items, scope, theme.thinking, .join, self.sources)
+                else
+                    try textWidget(arena, "Thinking...", theme.thinking, true);
+                return try gutters.gutter(arena, null, body);
+            },
+            .notice => |notice| {
+                const style: vaxis.Style = switch (notice.kind) {
+                    .err => theme.notice_error,
+                    .interrupted => theme.notice_interrupted,
+                    .info => theme.notice_info,
+                };
+                return try gutters.gutter(
+                    arena,
+                    null,
+                    try textWidget(arena, std.mem.sliceTo(notice.text, '\n'), style, false),
+                );
+            },
+            .tool => |*tool| {
+                return try nest(arena, try gutters.gutter(arena, view_tool.mark(tool, self.look), try view_tool.widget(arena, tool, theme, self.now_ms, .{ .rows = self.look.open_call_rows, .scope = scope, .place = place, .whole = self.whole })), self.depth);
+            },
+            .event => |event| {
+                const segments = try arena.dupe(vaxis.Segment, &.{
+                    .{ .text = event.source, .style = theme.tool_name },
+                    .{ .text = "  " },
+                    .{ .text = event.text, .style = theme.role(.muted) },
+                });
+                return try gutters.gutter(arena, self.look.event, try view_text.text(arena, segments, .{}, true));
+            },
+        }
     }
-}
+};
 
 /// `child` right of `depth` empty gutters.
 fn nest(arena: std.mem.Allocator, child: vxfw.Widget, depth: u8) std.mem.Allocator.Error!vxfw.Widget {
@@ -403,9 +395,13 @@ fn markdownWidget(
     scope: ?Memo.Scope,
     base: vaxis.Style,
     breaks: view_markdown.Breaks,
+    sources: bool,
 ) std.mem.Allocator.Error!vxfw.Widget {
-    if (scope) |kept| return view_markdown.memoized(arena, kept, text, theme, base, breaks);
-    return view_markdown.widget(arena, (try markdown.parse(arena, text, .{})).blocks, theme, base, breaks);
+    if (scope) |kept| {
+        std.debug.assert(!sources);
+        return view_markdown.memoized(arena, kept, text, theme, base, breaks);
+    }
+    return view_markdown.widget(arena, text, theme, base, breaks, sources);
 }
 
 fn textWidget(

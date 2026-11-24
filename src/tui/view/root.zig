@@ -378,7 +378,7 @@ pub const View = struct {
                     return ctx.consumeEvent();
                 }
                 const selection = self.selection orelse return;
-                const copied = try self.copy(arena, shown, selection.anchor, selection.head);
+                const copied = try self.copy(arena, shown, selection.anchor, selection.head, .source);
                 if (copied.len > 0) try ctx.addCmd(.{ .copy_to_clipboard = copied });
                 ctx.consumeEvent();
             },
@@ -424,7 +424,7 @@ pub const View = struct {
     }
 
     /// The text from `anchor` to `head`, also where it is not on screen.
-    fn copy(self: *View, arena: std.mem.Allocator, shown: []const Shown, anchor: Spot, head: Spot) ![]const u8 {
+    fn copy(self: *View, arena: std.mem.Allocator, shown: []const Shown, anchor: Spot, head: Spot, how: selections.Copy) ![]const u8 {
         if (shown.len == 0) return "";
         const low = @min(anchor.item, head.item);
         const high = @max(anchor.item, head.item);
@@ -434,6 +434,7 @@ pub const View = struct {
         builder.memo = null;
         builder.whole = true;
         builder.depths = try self.builder.transcript.depths(arena);
+        builder.sources = how == .source;
         const source = builder.source().builder;
         const placed = try arena.alloc(selections.Placed, high - low + 1);
         var row: i32 = 0;
@@ -452,7 +453,7 @@ pub const View = struct {
         return frame.text(arena, .{
             .anchor = .{ .row = placed[anchor.item - low].row + anchor.row, .col = anchor.col },
             .head = .{ .row = placed[head.item - low].row + head.row, .col = head.col },
-        });
+        }, how);
     }
 
     fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
@@ -1493,7 +1494,7 @@ test "selection tracks text across scrolling and copies off-screen rows" {
     try root.captureEvent(&ctx, .{ .mouse = .{ .row = last, .col = 4, .button = .left, .mods = .{}, .type = .release } });
     try testing.expectEqual(@as(usize, 1), ctx.cmds.items.len);
     try testing.expectEqualStrings(
-        "0\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nlin",
+        "0\n\nline 1\n\nline 2\n\nline 3\n\nline 4\n\nline 5\n\nline 6\n\nline 7\n\nline 8\n\nline 9\n\nline 10\n\nlin",
         ctx.cmds.items[0].copy_to_clipboard,
     );
 }

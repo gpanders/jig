@@ -207,6 +207,18 @@ pub fn text(
     base: vaxis.Style,
     softwrap: bool,
 ) std.mem.Allocator.Error!vxfw.Widget {
+    return renderedText(arena, segments, base, softwrap, null);
+}
+
+/// Renders `segments` like `text`, attaching `rendered` source metadata when
+/// non-null.
+pub fn renderedText(
+    arena: std.mem.Allocator,
+    segments: []const vaxis.Segment,
+    base: vaxis.Style,
+    softwrap: bool,
+    rendered: ?selections.Rendered,
+) std.mem.Allocator.Error!vxfw.Widget {
     var chunks: std.ArrayList(vxfw.Widget) = .empty;
     var current: std.ArrayList(vaxis.Segment) = .empty;
     var lines: usize = 0;
@@ -253,11 +265,11 @@ pub fn text(
     var source: std.ArrayList(u8) = .empty;
     for (segments) |segment| try source.appendSlice(arena, segment.text);
     if (chunks.items.len == 1) {
-        return selections.region(arena, source.items, chunks.items[0]);
+        return selections.region(arena, source.items, chunks.items[0], rendered);
     }
     const column = try arena.create(Column);
     column.* = .{ .children = chunks.items };
-    return selections.region(arena, source.items, column.widget());
+    return selections.region(arena, source.items, column.widget(), rendered);
 }
 
 fn richText(arena: std.mem.Allocator, segments: []const vaxis.Segment, base: vaxis.Style, softwrap: bool) std.mem.Allocator.Error!vxfw.Widget {

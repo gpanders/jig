@@ -35,6 +35,13 @@ pub const Node = struct {
     inner: Span,
 };
 
+/// Source text and its constructs, shared across rendered pieces from the same
+/// input.
+pub const Origin = struct {
+    text: []const u8,
+    nodes: []const Node,
+};
+
 /// Shown text paired with its byte-level source spans.
 pub const Text = struct {
     text: []const u8,
