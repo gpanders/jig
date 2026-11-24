@@ -18,7 +18,7 @@ const sandbox = @import("sandbox.zig");
 const shims = @import("shims.zig");
 const tools = @import("tools.zig");
 const widgets = @import("ui/widgets.zig");
-const overlays = @import("ui/overlay.zig");
+const dialogs = @import("ui/dialog.zig");
 const actions = @import("ui/actions.zig");
 const keys = @import("ui/keys.zig");
 const Latch = @import("Latch.zig");
@@ -50,19 +50,13 @@ pub const ui_functions = .{
     .{ "footer", uiFooter },
     .{ "editor", uiEditor },
     .{ "spinner", uiSpinner },
-    .{ "open", uiOpen },
-    .{ "list", widgetOf("list") },
-    .{ "field", widgetOf("field") },
-    .{ "column", widgetOf("column") },
-    .{ "row", widgetOf("row") },
-    .{ "box", widgetOf("box") },
     .{ "select", uiSelect },
     .{ "confirm", uiConfirm },
     .{ "ask", uiAsk },
 };
 
-/// The name of the metatable of the handle of an overlay.
-const overlay_meta = "jig.overlay";
+/// The name of the metatable of the handle of a dialog.
+const dialog_meta = "jig.dialog";
 
 /// The names of the metatables of a span and of a segment that `..` made.
 const span_meta = "jig.span";
@@ -106,10 +100,10 @@ pub const Host = struct {
     /// Key bindings modified by `jig.bind`. Must outlive the host.
     bindings: ?*actions.Bindings = null,
     actor: ?Actor = null,
-    overlayer: ?Overlayer = null,
-    /// Lua registry table of open overlays keyed by overlay ID.
-    open_overlays: c_int = c.LUA_NOREF,
-    /// Pending hook waits keyed by overlay ID.
+    dialoger: ?Dialoger = null,
+    /// Lua registry table of open dialogs keyed by dialog ID.
+    open_dialogs: c_int = c.LUA_NOREF,
+    /// Pending hook waits keyed by dialog ID.
     waits: std.AutoHashMapUnmanaged(u32, Wait) = .empty,
     waits_lock: Io.Mutex = .init,
     cwd: []const u8 = "",
@@ -271,10 +265,9 @@ pub const Host = struct {
         trigger: *const fn (ctx: *anyopaque, name: []const u8) bool,
     };
 
-    pub const Overlayer = struct {
+    pub const Dialoger = struct {
         ctx: *anyopaque,
-        open: *const fn (ctx: *anyopaque, overlay: overlays.Overlay, handler: overlays.Handler) Allocator.Error!u32,
-        update: *const fn (ctx: *anyopaque, id: u32, overlay: overlays.Overlay) Allocator.Error!void,
+        open: *const fn (ctx: *anyopaque, dialog: dialogs.Dialog, handler: dialogs.Handler) Allocator.Error!u32,
         close: *const fn (ctx: *anyopaque, id: u32) void,
     };
 
@@ -404,17 +397,15 @@ pub const Host = struct {
             c.lua_pushcclosure(state, entry[1], 1);
             c.lua_setglobal(state, entry[0]);
         }
-        _ = c.luaL_newmetatable(state, overlay_meta);
-        c.lua_createtable(state, 0, 2);
-        inline for (.{ .{ "update", overlayUpdate }, .{ "close", overlayClose } }) |entry| {
-            c.lua_pushlightuserdata(state, self);
-            c.lua_pushcclosure(state, entry[1], 1);
-            c.lua_setfield(state, -2, entry[0]);
-        }
+        _ = c.luaL_newmetatable(state, dialog_meta);
+        c.lua_createtable(state, 0, 1);
+        c.lua_pushlightuserdata(state, self);
+        c.lua_pushcclosure(state, dialogClose, 1);
+        c.lua_setfield(state, -2, "close");
         c.lua_setfield(state, -2, "__index");
         c.lua_settop(state, -2);
         c.lua_createtable(state, 0, 0);
-        self.open_overlays = c.luaL_ref(state, c.LUA_REGISTRYINDEX);
+        self.open_dialogs = c.luaL_ref(state, c.LUA_REGISTRYINDEX);
         inline for (.{ span_meta, segment_meta }) |name| {
             _ = c.luaL_newmetatable(state, name);
             c.lua_pushcclosure(state, concat, 0);
@@ -855,7 +846,7 @@ pub const Host = struct {
         lua.raise(
             state,
             "{s} must be nil, a table of rules, \"deny\", {{ \"deny\", {{ reason = ... }} }}, " ++
-                "\"ask\", {{ \"ask\", rules }}, an overlay, or {{ overlay, rules }}",
+                "\"ask\", {{ \"ask\", rules }}, a dialog, or {{ dialog, rules }}",
             .{who},
         );
     }
@@ -1364,19 +1355,19 @@ pub const Host = struct {
         self.stopPosted(.key);
     }
 
-    /// Dispatches user events for Lua-created overlays.
-    pub fn overlayHandler(self: *Host) overlays.Handler {
-        return .{ .ctx = self, .deliver = deliverEvent };
+    /// Dispatches user replies for Lua-created dialogs.
+    pub fn dialogHandler(self: *Host) dialogs.Handler {
+        return .{ .ctx = self, .deliver = deliverReply };
     }
 
-    fn deliverEvent(ctx: *anyopaque, event: overlays.Event, ended: Ended) error{OutOfMemory}!void {
+    fn deliverReply(ctx: *anyopaque, reply: dialogs.Reply, ended: Ended) error{OutOfMemory}!void {
         const self: *Host = @ptrCast(@alignCast(ctx));
-        errdefer self.refuseWait(event.id, "out of memory");
+        errdefer self.refuseWait(reply.id, "out of memory");
         const posted = try Posted.create(self, self.abort, ended);
         errdefer posted.destroy();
-        const copy = try event.dupe(posted.work.scratch.allocator());
-        posted.run = .{ .delivery = .{ .host = self, .event = copy } };
-        posted.work.delivering = event.id;
+        const copy = try reply.dupe(posted.work.scratch.allocator());
+        posted.run = .{ .delivery = .{ .host = self, .reply = copy } };
+        posted.work.delivering = reply.id;
         self.post(posted, DeliverRun, &posted.run.delivery);
     }
 
@@ -1410,7 +1401,7 @@ pub const Host = struct {
             }
             if (request.failure != null) switch (self.run) {
                 .key => host.tell(.err, work.message()),
-                .delivery => |delivery| host.failedDelivery(delivery.event, work.message()),
+                .delivery => |delivery| host.failedDelivery(delivery.reply, work.message()),
             };
             const ended = self.ended;
             self.destroy();
@@ -1442,8 +1433,8 @@ pub const Host = struct {
         }
     }
 
-    fn failedDelivery(self: *Host, event: overlays.Event, message: []const u8) void {
-        const hook = self.awaitedBy(event.id);
+    fn failedDelivery(self: *Host, reply: dialogs.Reply, message: []const u8) void {
+        const hook = self.awaitedBy(reply.id);
         // Omit error text for hook dialogs because it may contain tool arguments.
         if (hook) |name| {
             var buffer: [256]u8 = undefined;
@@ -1451,34 +1442,30 @@ pub const Host = struct {
                 "the dialog of a hook failed";
             self.tell(.err, text);
         } else self.tell(.err, message);
-        // Unblock any hook waiting on this overlay.
-        if (event.kind == .cancel or hook != null) {
-            if (event.kind != .cancel) if (self.overlayer) |overlayer| overlayer.close(overlayer.ctx, event.id);
-            var forget: OverlayForget = .{ .host = self, .id = event.id };
-            self.vm.protect(OverlayForget, OverlayForget.body, &forget) catch |err| switch (err) {
-                // Table deletion does not allocate; only a finalizer can fail.
-                error.Lua => _ = self.vm.takeError(),
-            };
-        }
+        var forget: DialogForget = .{ .host = self, .id = reply.id };
+        self.vm.protect(DialogForget, DialogForget.body, &forget) catch |err| switch (err) {
+            // Table deletion does not allocate; only a finalizer can fail.
+            error.Lua => _ = self.vm.takeError(),
+        };
     }
 
-    fn forgetOverlay(self: *Host, id: u32) void {
-        var forget: OverlayForget = .{ .host = self, .id = id };
+    fn forgetDialog(self: *Host, id: u32) void {
+        var forget: DialogForget = .{ .host = self, .id = id };
         var work: Job = undefined;
         work.init(self, .task, null);
         defer work.deinit();
-        self.runBody(&work, OverlayForget, OverlayForget.body, &forget) catch |err| switch (err) {
+        self.runBody(&work, DialogForget, DialogForget.body, &forget) catch |err| switch (err) {
             // Table deletion does not allocate; only a finalizer can fail.
             error.Lua => {},
         };
     }
 
-    const OverlayForget = struct {
+    const DialogForget = struct {
         host: *Host,
         id: u32,
 
-        fn body(vm: *lua.Vm, self: *OverlayForget) void {
-            self.host.finishOverlay(vm.state, self.id, null, false);
+        fn body(vm: *lua.Vm, self: *DialogForget) void {
+            self.host.finishDialog(vm.state, self.id, null, false);
         }
     };
 
@@ -1489,10 +1476,10 @@ pub const Host = struct {
         return wait.hook;
     }
 
-    /// Removes overlay `id` from `open_overlays` and wakes any waiting hook once.
+    /// Removes dialog `id` from `open_dialogs` and wakes any waiting hook once.
     /// Must run on the VM actor.
-    fn finishOverlay(self: *Host, state: State, id: u32, reason: ?[]const u8, answered: bool) void {
-        _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.open_overlays);
+    fn finishDialog(self: *Host, state: State, id: u32, reason: ?[]const u8, answered: bool) void {
+        _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.open_dialogs);
         c.lua_pushnil(state);
         c.lua_rawseti(state, -2, id);
         c.lua_settop(state, -2);
@@ -1512,7 +1499,7 @@ pub const Host = struct {
 
     const no_answer = "the dialog ended without an answer";
 
-    /// Registers a wait on open overlay `id` for `hook_name`. Returns null on
+    /// Registers a wait on open dialog `id` for `hook_name`. Returns null on
     /// success, or a refusal reason on failure. Must run on the VM actor.
     fn registerWait(
         self: *Host,
@@ -1521,7 +1508,7 @@ pub const Host = struct {
         hook_name: []const u8,
         answered: *Io.Event,
     ) ?[]const u8 {
-        _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.open_overlays);
+        _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.open_dialogs);
         const open = c.lua_rawgeti(state, -1, id) == c.LUA_TTABLE;
         c.lua_settop(state, -3);
         if (!open) return no_answer;
@@ -1538,22 +1525,22 @@ pub const Host = struct {
         kept catch |err| switch (err) {
             error.Taken => return "another hook waits for this dialog",
             error.Interrupted, error.OutOfMemory => {
-                self.closeOverlayOnActor(state, id);
+                self.closeDialogOnActor(state, id);
                 return if (err == error.Interrupted) "interrupted by the user" else "out of memory";
             },
         };
         return null;
     }
 
-    fn closeOverlayOnActor(self: *Host, state: State, id: u32) void {
+    fn closeDialogOnActor(self: *Host, state: State, id: u32) void {
         if (self.awaitedBy(id) != null) return;
-        if (self.overlayer) |overlayer| overlayer.close(overlayer.ctx, id);
-        self.finishOverlay(state, id, null, false);
+        if (self.dialoger) |dialoger| dialoger.close(dialoger.ctx, id);
+        self.finishDialog(state, id, null, false);
     }
 
-    /// Waits outside the VM for overlay `id` to resolve and returns its block
-    /// reason in `arena` (or null if allowed). Closes the overlay on `stop` or cancel.
-    fn awaitOverlay(
+    /// Waits outside the VM for dialog `id` to resolve and returns its block
+    /// reason in `arena` (or null if allowed). Closes the dialog on `stop` or cancel.
+    fn awaitDialog(
         self: *Host,
         arena: Allocator,
         id: u32,
@@ -1578,7 +1565,7 @@ pub const Host = struct {
             if (!wait.done) break :blk null;
             break :blk self.waits.fetchRemove(id).?.value;
         } orelse {
-            // Drop before recanceling so `forgetOverlay` runs on the actor.
+            // Drop before recanceling so `forgetDialog` runs on the actor.
             self.dropWait(id);
             if (canceled) self.io.recancel();
             return "interrupted by the user";
@@ -1589,7 +1576,7 @@ pub const Host = struct {
         return arena.dupe(u8, text) catch "out of memory";
     }
 
-    /// Refuses the wait for the overlay `id` with `reason`, from any task.
+    /// Refuses the wait for dialog `id` with `reason`, from any task.
     fn refuseWait(self: *Host, id: u32, reason: []const u8) void {
         self.waits_lock.lockUncancelable(self.io);
         defer self.waits_lock.unlock(self.io);
@@ -1600,10 +1587,10 @@ pub const Host = struct {
         wait.answered.set(self.io);
     }
 
-    /// Closes the overlay `id` and ends its hook's wait. Runs outside the VM.
+    /// Closes dialog `id` and ends its hook's wait. Runs outside the VM.
     fn dropWait(self: *Host, id: u32) void {
-        if (self.overlayer) |overlayer| overlayer.close(overlayer.ctx, id);
-        self.forgetOverlay(id);
+        if (self.dialoger) |dialoger| dialoger.close(dialoger.ctx, id);
+        self.forgetDialog(id);
         self.waits_lock.lockUncancelable(self.io);
         defer self.waits_lock.unlock(self.io);
         const ended = self.waits.fetchRemove(id).?.value;
@@ -1656,9 +1643,9 @@ pub const Host = struct {
         var run: SandboxRun = .{ .host = self, .arena = arena, .function = function, .check = check };
         defer {
             if (run.wait) |id| self.dropWait(id);
-            if (run.pending_overlay) |id| if (self.awaitedBy(id) == null) {
-                if (self.overlayer) |overlayer| overlayer.close(overlayer.ctx, id);
-                self.forgetOverlay(id);
+            if (run.pending_dialog) |id| if (self.awaitedBy(id) == null) {
+                if (self.dialoger) |dialoger| dialoger.close(dialoger.ctx, id);
+                self.forgetDialog(id);
             };
         }
         var work: Job = undefined;
@@ -1679,10 +1666,10 @@ pub const Host = struct {
         }
         if (run.wait) |id| {
             run.wait = null;
-            const reason = self.awaitOverlay(arena, id, &run.answered, abandoned);
+            const reason = self.awaitDialog(arena, id, &run.answered, abandoned);
             if (abandoned.isSet()) return null;
             if (reason) |text| return .{ .deny = text };
-            return .{ .rules = run.overlay_rules };
+            return .{ .rules = run.dialog_rules };
         }
         return run.decision;
     }
@@ -2013,10 +2000,7 @@ fn returnedContent(
             const text = arena.dupe(u8, lua.string(state, index).?) catch outOfMemory(state);
             return tools.content.role(arena, text, role) catch outOfMemory(state);
         },
-        c.LUA_TTABLE => {
-            var reader: TreeReader = .{ .arena = arena, .who = who };
-            return reader.segment(state, c.lua_absindex(state, index));
-        },
+        c.LUA_TTABLE => return readTextSegment(state, arena, c.lua_absindex(state, index), who),
         else => lua.raise(state, who ++ " must return text or nil", .{}),
     }
 }
@@ -2414,10 +2398,10 @@ const SandboxRun = struct {
     check: shims.Check,
     decision: sandbox.Decision = undefined,
     wait: ?u32 = null,
-    /// Overlay ID being validated alongside rules; closed if `readRules` raises.
-    pending_overlay: ?u32 = null,
+    /// Dialog ID being validated alongside rules; closed if `readRules` raises.
+    pending_dialog: ?u32 = null,
     answered: Io.Event = .unset,
-    overlay_rules: sandbox.Spec = .{},
+    dialog_rules: sandbox.Spec = .{},
 
     fn start(ctx: *anyopaque, state: State) ?u16 {
         const self: *SandboxRun = @ptrCast(@alignCast(ctx));
@@ -2444,45 +2428,45 @@ const SandboxRun = struct {
         keepFirst(state, results);
         const top = c.lua_gettop(state);
         const who = self.arena.print("jig.sandbox.commands.{s}()", .{self.check.command}) catch outOfMemory(state);
-        if (overlayId(state, top)) |id| {
-            self.awaitOverlayHandle(state, id, .{});
+        if (dialogId(state, top)) |id| {
+            self.awaitDialogHandle(state, id, .{});
             return;
         }
         if (c.lua_type(state, top) == c.LUA_TTABLE) {
             _ = c.lua_rawgeti(state, top, 1);
-            const first_overlay = overlayId(state, -1);
+            const first_dialog = dialogId(state, -1);
             c.lua_settop(state, -2);
-            if (first_overlay) |id| {
-                self.pending_overlay = id;
+            if (first_dialog) |id| {
+                self.pending_dialog = id;
                 const second = c.lua_rawgeti(state, top, 2);
                 defer c.lua_settop(state, -2);
                 const rules: sandbox.Spec = switch (second) {
                     c.LUA_TNIL => .{},
                     c.LUA_TTABLE => Host.readRules(state, self.arena, c.lua_gettop(state), who),
-                    else => lua.raise(state, "{s}: an overlay takes a table of rules after it", .{who}),
+                    else => lua.raise(state, "{s}: a dialog takes a table of rules after it", .{who}),
                 };
-                self.pending_overlay = null;
-                self.awaitOverlayHandle(state, id, rules);
+                self.pending_dialog = null;
+                self.awaitDialogHandle(state, id, rules);
                 return;
             }
         }
         self.decision = Host.readDecision(state, self.arena, top, self.check.command, who, false);
     }
 
-    fn awaitOverlayHandle(self: *SandboxRun, state: State, id: u32, rules: sandbox.Spec) void {
+    fn awaitDialogHandle(self: *SandboxRun, state: State, id: u32, rules: sandbox.Spec) void {
         if (self.host.registerWait(state, id, "sandbox.commands", &self.answered)) |reason| {
             self.decision = .{ .deny = reason };
         } else {
             self.wait = id;
-            self.overlay_rules = rules;
+            self.dialog_rules = rules;
         }
     }
 };
 
-fn overlayId(state: State, index: c_int) ?u32 {
+fn dialogId(state: State, index: c_int) ?u32 {
     if (c.lua_type(state, index) != c.LUA_TTABLE) return null;
     if (c.lua_getmetatable(state, index) == 0) return null;
-    _ = c.luaL_getmetatable(state, overlay_meta);
+    _ = c.luaL_getmetatable(state, dialog_meta);
     const matches = c.lua_rawequal(state, -1, -2) != 0;
     c.lua_settop(state, -3);
     if (!matches) return null;
@@ -3023,489 +3007,269 @@ fn triggerAction(state_or_null: ?State) callconv(.c) c_int {
     return 1;
 }
 
-fn widgetOf(comptime kind: [:0]const u8) lua.Function {
-    return struct {
-        fn make(state_or_null: ?State) callconv(.c) c_int {
-            const state = state_or_null.?;
-            c.luaL_checktype(state, 1, c.LUA_TTABLE);
-            c.lua_createtable(state, 0, 4);
-            c.lua_pushnil(state);
-            while (c.lua_next(state, 1) != 0) {
-                c.lua_pushvalue(state, -2);
-                c.lua_rotate(state, -2, 1);
-                c.lua_rawset(state, -4);
-            }
-            lua.pushString(state, kind);
-            c.lua_setfield(state, -2, "kind");
-            return 1;
-        }
-    }.make;
+fn readUtf8Text(state: State, arena: Allocator, index: c_int) []const u8 {
+    return arena.print("{f}", .{std.unicode.fmtUtf8(lua.string(state, index).?)}) catch outOfMemory(state);
 }
 
-const kinds = @typeInfo(overlays.Kind).@"enum".field_names;
-
-/// Reads the widget tree at `index` into nodes in preorder.
-const TreeReader = struct {
-    arena: Allocator,
-    who: []const u8,
-    nodes: std.ArrayList(overlays.Node) = .empty,
-
-    fn read(self: *TreeReader, state: State, index: c_int) void {
-        const at = c.lua_absindex(state, index);
-        const position = self.nodes.items.len;
-        self.nodes.append(self.arena, .{ .kind = .text }) catch outOfMemory(state);
-        const kind_name: []const u8 = if (c.lua_type(state, at) == c.LUA_TTABLE) kind: {
-            const kind_type = c.lua_getfield(state, at, "kind");
-            defer c.lua_settop(state, -2);
-            if (kind_type == c.LUA_TNIL) break :kind "text";
-            if (kind_type != c.LUA_TSTRING) lua.raise(state, "{s}: kind must be a string", .{self.who});
-            break :kind self.arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state);
-        } else "text";
-        const kind = std.meta.stringToEnum(overlays.Kind, kind_name) orelse
-            lua.raise(state, "{s}: unknown kind of widget {s}", .{ self.who, kind_name });
-        var node: overlays.Node = .{ .kind = kind };
-        switch (kind) {
-            .text => node.text = tools.content.Block.init(self.arena, self.segment(state, at)) catch outOfMemory(state),
-            .list => {
-                if (c.lua_getfield(state, at, "items") != c.LUA_TTABLE) lua.raise(state, "{s}: a list needs items", .{self.who});
-                const items = self.arena.alloc(overlays.Item, c.lua_rawlen(state, -1)) catch outOfMemory(state);
-                for (items, 1..) |*item, number| {
-                    switch (c.lua_rawgeti(state, -1, @intCast(number))) {
-                        c.LUA_TSTRING, c.LUA_TNUMBER => item.* = .{ .label = self.text(state, -1) },
-                        c.LUA_TTABLE => item.* = .{
-                            .label = textField(state, self.arena, -1, "jig.ui: an item", "label", true).?,
-                            .detail = textField(state, self.arena, -1, "jig.ui: an item", "detail", false) orelse "",
-                        },
-                        else => lua.raise(state, "{s}: item {d} must be a string or a table with label", .{ self.who, number }),
-                    }
-                    c.lua_settop(state, -2);
-                }
-                c.lua_settop(state, -2);
-                node.items = items;
-                _ = c.lua_getfield(state, at, "filter");
-                node.filter = c.lua_toboolean(state, -1) != 0;
-                c.lua_settop(state, -2);
-                if (c.lua_getfield(state, at, "selected") != c.LUA_TNIL) {
-                    const selected = c.lua_tointegerx(state, -1, null);
-                    node.selected = @intCast(std.math.clamp(selected - 1, 0, @max(@as(i64, @intCast(items.len)) - 1, 0)));
-                }
-                c.lua_settop(state, -2);
-            },
-            .field => {
-                node.value = textField(state, self.arena, at, "jig.ui: a field", "value", false) orelse "";
-                node.placeholder = textField(state, self.arena, at, "jig.ui: a field", "placeholder", false) orelse "";
-            },
-            .box, .column, .row => {
-                if (kind == .box) node.title = textField(state, self.arena, at, "jig.ui: a box", "title", false) orelse "";
-                const count = c.lua_rawlen(state, at);
-                if (kind == .box and count != 1) lua.raise(state, "{s}: a box holds one widget", .{self.who});
-                node.children = @intCast(count);
-                for (1..count + 1) |number| {
-                    _ = c.lua_rawgeti(state, at, @intCast(number));
-                    self.read(state, -1);
-                    c.lua_settop(state, -2);
-                }
-            },
-        }
-        self.nodes.items[position] = node;
+fn readTextSegment(state: State, arena: Allocator, at: c_int, who: []const u8) tools.content.Content {
+    if (isSpan(state, at)) {
+        return arena.dupe(tools.content.Span, &.{readTextSpan(state, arena, at, who)}) catch outOfMemory(state);
     }
-
-    fn text(self: *TreeReader, state: State, index: c_int) []const u8 {
-        return self.arena.print("{f}", .{std.unicode.fmtUtf8(lua.string(state, index).?)}) catch outOfMemory(state);
+    if (c.lua_type(state, at) != c.LUA_TTABLE) {
+        lua.raise(state, "{s}: a text must be a string, a span or a list of spans", .{who});
     }
-
-    /// A string, a span or a list of spans.
-    fn segment(self: *TreeReader, state: State, at: c_int) tools.content.Content {
-        if (isSpan(state, at)) return self.arena.dupe(tools.content.Span, &.{self.span(state, at)}) catch outOfMemory(state);
-        if (c.lua_type(state, at) != c.LUA_TTABLE) lua.raise(state, "{s}: a text must be a string, a span or a list of spans", .{self.who});
-        const spans = self.arena.alloc(tools.content.Span, c.lua_rawlen(state, at)) catch outOfMemory(state);
-        for (spans, 1..) |*piece, number| {
-            _ = c.lua_rawgeti(state, at, @intCast(number));
-            piece.* = self.span(state, -1);
-            c.lua_settop(state, -2);
-        }
-        return spans;
-    }
-
-    fn span(self: *TreeReader, state: State, index: c_int) tools.content.Span {
-        const at = c.lua_absindex(state, index);
-        switch (c.lua_type(state, at)) {
-            c.LUA_TSTRING, c.LUA_TNUMBER => return .{ .text = self.text(state, at) },
-            c.LUA_TTABLE => {},
-            else => lua.raise(state, "{s}: a text must be a string, a span or a list of spans", .{self.who}),
-        }
-        if (c.lua_rawgeti(state, at, 1) != c.LUA_TSTRING) lua.raise(state, "{s}: a span has no text", .{self.who});
-        var result: tools.content.Span = .{ .text = self.text(state, -1) };
-        c.lua_settop(state, -2);
-        if (c.lua_rawgeti(state, at, 2) == c.LUA_TTABLE) {
-            var run: WidgetRun = .{ .arena = self.arena, .status = .{ .model = "", .cwd = "" }, .kind = .footer };
-            result.style = run.readAttrs(state, "a text", 1);
-        }
-        c.lua_settop(state, -2);
-        return result;
-    }
-};
-
-/// Pushes the widget at preorder `target` of the tree at `index`, or nothing
-/// when there is none. Returns the next preorder index.
-fn pushWidgetAt(state: State, index: c_int, start: u32, target: u32, found: *bool) u32 {
-    const at = c.lua_absindex(state, index);
-    if (start == target) {
-        c.lua_pushvalue(state, at);
-        found.* = true;
-        return start + 1;
-    }
-    var next = start + 1;
-    if (c.lua_type(state, at) != c.LUA_TTABLE) return next;
-    if (c.lua_getfield(state, at, "kind") != c.LUA_TSTRING) {
-        c.lua_settop(state, -2);
-        return next;
-    }
-    const kind = std.meta.stringToEnum(overlays.Kind, lua.string(state, -1).?) orelse .text;
-    c.lua_settop(state, -2);
-    if (kind != .box and kind != .column and kind != .row) return next;
-    const count = c.lua_rawlen(state, at);
-    for (1..count + 1) |number| {
+    const spans = arena.alloc(tools.content.Span, c.lua_rawlen(state, at)) catch outOfMemory(state);
+    for (spans, 1..) |*piece, number| {
         _ = c.lua_rawgeti(state, at, @intCast(number));
-        next = pushWidgetAt(state, -1, next, target, found);
-        if (found.*) {
-            c.lua_rotate(state, -2, 1);
-            c.lua_settop(state, -2);
-            return next;
-        }
+        piece.* = readTextSpan(state, arena, -1, who);
         c.lua_settop(state, -2);
     }
-    return next;
+    return spans;
 }
 
-fn readOverlay(state: State, arena: Allocator, tree: c_int, options: c_int, who: []const u8) overlays.Overlay {
-    var reader: TreeReader = .{ .arena = arena, .who = who };
-    reader.read(state, tree);
-    var overlay: overlays.Overlay = .{ .id = 0, .nodes = reader.nodes.items };
-    if (c.lua_type(state, options) != c.LUA_TTABLE) return overlay;
-    if (stringField(state, arena, options, "jig.ui.open: opts", "place", false)) |name| {
-        overlay.place = std.meta.stringToEnum(overlays.Place, name) orelse lua.raise(state, "{s}: unknown place {s}", .{ who, name });
+fn readTextSpan(state: State, arena: Allocator, index: c_int, who: []const u8) tools.content.Span {
+    const at = c.lua_absindex(state, index);
+    switch (c.lua_type(state, at)) {
+        c.LUA_TSTRING, c.LUA_TNUMBER => return .{ .text = readUtf8Text(state, arena, at) },
+        c.LUA_TTABLE => {},
+        else => lua.raise(state, "{s}: a text must be a string, a span or a list of spans", .{who}),
     }
-    inline for (.{ "width", "height" }) |name| {
-        switch (c.lua_getfield(state, options, name)) {
-            c.LUA_TNIL => {},
-            c.LUA_TNUMBER => @field(overlay, name) = .{ .cells = @intCast(std.math.clamp(c.lua_tointegerx(state, -1, null), 1, std.math.maxInt(u16))) },
-            c.LUA_TSTRING => {
-                const text = lua.string(state, -1).?;
-                const number = if (std.mem.endsWith(u8, text, "%")) std.fmt.parseInt(u8, text[0 .. text.len - 1], 10) catch null else null;
-                @field(overlay, name) = .{ .percent = number orelse lua.raise(state, "{s}: " ++ name ++ " must be a number of cells or a percent such as \"60%\"", .{who}) };
-            },
-            else => lua.raise(state, "{s}: " ++ name ++ " must be a number of cells or a percent such as \"60%\"", .{who}),
-        }
-        c.lua_settop(state, -2);
+    if (c.lua_rawgeti(state, at, 1) != c.LUA_TSTRING) lua.raise(state, "{s}: a span has no text", .{who});
+    var result: tools.content.Span = .{ .text = readUtf8Text(state, arena, -1) };
+    c.lua_settop(state, -2);
+    if (c.lua_rawgeti(state, at, 2) == c.LUA_TTABLE) {
+        var run: WidgetRun = .{ .arena = arena, .status = .{ .model = "", .cwd = "" }, .kind = .footer };
+        result.style = run.readAttrs(state, "a text", 1);
     }
-    return overlay;
-}
-
-fn uiOpen(state_or_null: ?State) callconv(.c) c_int {
-    const state = state_or_null.?;
-    const host = Host.of(state);
-    const arena = host.jobArena();
-    c.luaL_checkany(state, 1);
-    const has_options = c.lua_type(state, 2) == c.LUA_TTABLE;
-    if (!has_options and c.lua_type(state, 2) > c.LUA_TNIL) lua.raise(state, "jig.ui.open: opts must be a table", .{});
-    const overlay = readOverlay(state, arena, 1, 2, "jig.ui.open");
-    if (has_options) {
-        const kind = c.lua_getfield(state, 2, "on");
-        if (kind != c.LUA_TNIL and kind != c.LUA_TFUNCTION) lua.raise(state, "jig.ui.open: on must be a function", .{});
-        c.lua_settop(state, -2);
-    }
-    const id: u32 = if (host.overlayer) |overlayer|
-        overlayer.open(overlayer.ctx, overlay, host.overlayHandler()) catch outOfMemory(state)
-    else
-        0;
-
-    // The handle.
-    c.lua_createtable(state, 0, 1);
-    c.lua_pushinteger(state, id);
-    c.lua_setfield(state, -2, "id");
-    _ = c.luaL_getmetatable(state, overlay_meta);
-    _ = c.lua_setmetatable(state, -2);
-    const handle = c.lua_gettop(state);
-
-    if (id == 0) {
-        // No UI before the core runs, so it is cancelled at once.
-        if (has_options and c.lua_getfield(state, 2, "on") == c.LUA_TFUNCTION) {
-            pushBase(state, Host.of(state), .{}, 0);
-            pushEvent(state, .{ .id = 0, .kind = .cancel }, handle, null);
-            c.lua_callk(state, 2, 0, 0, null);
-        } else if (has_options) c.lua_settop(state, -2);
-        c.lua_settop(state, handle);
-        return 1;
-    }
-    _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, host.open_overlays);
-    c.lua_createtable(state, 0, 3);
-    c.lua_pushvalue(state, 1);
-    c.lua_setfield(state, -2, "tree");
-    if (has_options) {
-        _ = c.lua_getfield(state, 2, "on");
-        c.lua_setfield(state, -2, "on");
-    }
-    c.lua_pushvalue(state, handle);
-    c.lua_setfield(state, -2, "handle");
-    c.lua_rawseti(state, -2, id);
-    c.lua_settop(state, handle);
-    return 1;
+    c.lua_settop(state, -2);
+    return result;
 }
 
 /// The id of the handle at `index`.
 fn handleId(state: State, index: c_int) u32 {
     if (c.lua_type(state, index) != c.LUA_TTABLE or c.lua_getfield(state, index, "id") != c.LUA_TNUMBER) {
-        lua.raise(state, "the handle of an overlay is needed, as in overlay:close()", .{});
+        lua.raise(state, "the handle of a dialog is needed, as in dialog:close()", .{});
     }
-    defer c.lua_settop(state, -2);
-    return @intCast(c.lua_tointegerx(state, -1, null));
+    var is_int: c_int = 0;
+    const raw = c.lua_tointegerx(state, -1, &is_int);
+    c.lua_settop(state, -2);
+    if (is_int == 0 or raw < 0 or raw > std.math.maxInt(u32)) {
+        lua.raise(state, "the handle of a dialog is needed, as in dialog:close()", .{});
+    }
+    return @intCast(raw);
 }
 
-fn overlayUpdate(state_or_null: ?State) callconv(.c) c_int {
+fn dialogClose(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
     const id = handleId(state, 1);
-    const overlay = readOverlay(state, host.jobArena(), 2, 3, "overlay:update");
-    _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, host.open_overlays);
+    _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, host.open_dialogs);
     if (c.lua_rawgeti(state, -1, id) != c.LUA_TTABLE) return 0;
-    c.lua_pushvalue(state, 2);
-    c.lua_setfield(state, -2, "tree");
-    if (host.overlayer) |overlayer| overlayer.update(overlayer.ctx, id, overlay) catch outOfMemory(state);
-    return 0;
-}
-
-fn overlayClose(state_or_null: ?State) callconv(.c) c_int {
-    const state = state_or_null.?;
-    const host = Host.of(state);
-    const id = handleId(state, 1);
-    _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, host.open_overlays);
-    if (c.lua_rawgeti(state, -1, id) != c.LUA_TTABLE) return 0;
-    if (host.overlayer) |overlayer| overlayer.close(overlayer.ctx, id);
+    if (host.dialoger) |dialoger| dialoger.close(dialoger.ctx, id);
     const delivering = if (host.job()) |work| work.delivering else null;
-    if (delivering == id) {
-        // Its `on` runs, and the answer is what it returns.
-        c.lua_pushboolean(state, 1);
-        c.lua_setfield(state, -2, "closed");
-    } else {
-        host.finishOverlay(state, id, null, false);
+    if (delivering != id) {
+        host.finishDialog(state, id, null, false);
     }
     return 0;
 }
 
-/// Pushes the table that `on` gets. `entry` is the index of the entry of
-/// the overlay, for its tree, or null.
-fn pushEvent(state: State, event: overlays.Event, handle: c_int, entry: ?c_int) void {
-    c.lua_createtable(state, 0, 4);
-    setString(state, "kind", @tagName(event.kind));
-    c.lua_pushvalue(state, handle);
-    c.lua_setfield(state, -2, "overlay");
-    if (event.kind != .submit) return;
-    const tree = entry orelse return;
-    _ = c.lua_getfield(state, tree, "tree");
-    var found = false;
-    _ = pushWidgetAt(state, -1, 0, event.widget, &found);
-    if (!found) {
+fn pushSelectedValue(state: State, entry: c_int, index: u32) void {
+    if (c.lua_getfield(state, entry, "items") != c.LUA_TTABLE) {
         c.lua_settop(state, -2);
+        c.lua_pushnil(state);
         return;
     }
-    // The widget, and what it submitted: the text of a field, or the value of an item.
-    c.lua_pushvalue(state, -1);
-    c.lua_setfield(state, -4, "widget");
-    if (event.index) |index| {
-        if (c.lua_getfield(state, -1, "items") == c.LUA_TTABLE) {
-            switch (c.lua_rawgeti(state, -1, @intCast(index + 1))) {
-                c.LUA_TTABLE => {
-                    if (c.lua_getfield(state, -1, "value") == c.LUA_TNIL) {
-                        c.lua_settop(state, -2);
-                        _ = c.lua_getfield(state, -1, "label");
-                    }
-                    c.lua_rotate(state, -2, 1);
-                    c.lua_settop(state, -2);
-                },
-                else => {},
+    switch (c.lua_rawgeti(state, -1, @as(c.lua_Integer, index) + 1)) {
+        c.LUA_TTABLE => {
+            if (c.lua_getfield(state, -1, "value") == c.LUA_TNIL) {
+                c.lua_settop(state, -2);
+                _ = c.lua_getfield(state, -1, "label");
             }
-            c.lua_setfield(state, -5, "value");
-        }
-        c.lua_settop(state, -2);
-    } else {
-        lua.pushString(state, event.text);
-        c.lua_setfield(state, -4, "value");
+            c.lua_rotate(state, -2, 1);
+            c.lua_settop(state, -2);
+        },
+        else => {},
     }
-    c.lua_settop(state, -3);
+    c.lua_rotate(state, -2, 1);
+    c.lua_settop(state, -2);
 }
 
 const DeliverRun = struct {
     host: *Host,
-    event: overlays.Event,
-    entry: ?c_int = null,
+    reply: dialogs.Reply,
+    kind: std.meta.Tag(dialogs.Body) = .confirm,
+    found: bool = false,
+    has_fn: bool = false,
 
     fn start(ctx: *anyopaque, state: State) ?u16 {
         const self: *DeliverRun = @ptrCast(@alignCast(ctx));
-        _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.host.open_overlays);
-        if (c.lua_rawgeti(state, -1, self.event.id) != c.LUA_TTABLE) return null;
+        _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.host.open_dialogs);
+        if (c.lua_rawgeti(state, -1, self.reply.id) != c.LUA_TTABLE) return null;
         const entry = c.lua_gettop(state);
-        self.entry = entry;
-        _ = c.lua_getfield(state, entry, "handle");
-        const handle = c.lua_gettop(state);
-        if (c.lua_getfield(state, entry, "on") != c.LUA_TFUNCTION) {
-            c.lua_settop(state, handle);
+        self.found = true;
+        _ = c.lua_getfield(state, entry, "kind");
+        self.kind = std.meta.stringToEnum(std.meta.Tag(dialogs.Body), lua.string(state, -1) orelse "") orelse .confirm;
+        c.lua_settop(state, entry);
+        if (c.lua_getfield(state, entry, "fn") != c.LUA_TFUNCTION) {
+            c.lua_settop(state, entry);
             return null;
         }
+        self.has_fn = true;
         pushBase(state, self.host, .{}, 0);
-        pushEvent(state, self.event, handle, entry);
+        switch (self.kind) {
+            .confirm => {
+                const yes = self.reply.answer == .confirm and self.reply.answer.confirm;
+                c.lua_pushboolean(state, @intFromBool(yes));
+            },
+            .select => switch (self.reply.answer) {
+                .select => |index| pushSelectedValue(state, entry, index),
+                else => c.lua_pushnil(state),
+            },
+            .input => switch (self.reply.answer) {
+                .input => |text| lua.pushString(state, text),
+                else => c.lua_pushnil(state),
+            },
+        }
         return 2;
     }
 
     fn finish(ctx: *anyopaque, state: State, results: c_int) void {
         const self: *DeliverRun = @ptrCast(@alignCast(ctx));
-        const entry = self.entry orelse return;
-        keepFirst(state, results);
-        const reason: ?[]const u8 = if (c.lua_type(state, -1) == c.LUA_TSTRING) lua.string(state, -1).? else null;
-        _ = c.lua_getfield(state, entry, "closed");
-        const closed = c.lua_toboolean(state, -1) != 0;
-        c.lua_settop(state, -2);
-        if (self.event.kind == .cancel) {
-            self.host.finishOverlay(state, self.event.id, reason, false);
-        } else if (closed) {
-            self.host.finishOverlay(state, self.event.id, reason, true);
-        }
+        if (!self.found) return;
+        const submitted = self.reply.answer != .cancel;
+        const rejected_confirm = self.kind == .confirm and submitted and
+            !(self.reply.answer == .confirm and self.reply.answer.confirm);
+        const reason: ?[]const u8 = if (self.has_fn) blk: {
+            keepFirst(state, results);
+            break :blk if (c.lua_type(state, -1) == c.LUA_TSTRING) lua.string(state, -1).? else null;
+        } else if (rejected_confirm)
+            "the user said no"
+        else
+            null;
+        self.host.finishDialog(state, self.reply.id, reason, submitted);
     }
 };
 
-/// The functions of the dialogs, which call `fn` of the user with the answer.
-const Dialog = enum { select, confirm, ask };
-
-fn dialogOn(comptime dialog: Dialog) lua.Function {
-    return struct {
-        fn on(state_or_null: ?State) callconv(.c) c_int {
-            const state = state_or_null.?;
-            _ = c.lua_getfield(state, 2, "kind");
-            const submitted = std.mem.eql(u8, lua.string(state, -1) orelse "", "submit");
-            c.lua_settop(state, -2);
-            if (submitted) {
-                _ = c.lua_getfield(state, 2, "overlay");
-                _ = c.lua_getfield(state, -1, "close");
-                c.lua_rotate(state, -2, 1);
-                c.lua_callk(state, 1, 0, 0, null);
-            }
-            c.lua_pushvalue(state, c.lua_upvalueindex(2));
-            if (c.lua_type(state, -1) != c.LUA_TFUNCTION) {
-                if (dialog != .confirm or !submitted) return 0;
-                _ = c.lua_getfield(state, 2, "value");
-                if (std.mem.eql(u8, lua.string(state, -1) orelse "", "Yes")) return 0;
-                lua.pushString(state, "the user said no");
-                return 1;
-            }
-            c.lua_pushvalue(state, 1);
-            switch (dialog) {
-                .select, .ask => if (submitted) {
-                    _ = c.lua_getfield(state, 2, "value");
-                } else c.lua_pushnil(state),
-                .confirm => {
-                    _ = c.lua_getfield(state, 2, "value");
-                    const yes = submitted and std.mem.eql(u8, lua.string(state, -1) orelse "", "Yes");
-                    c.lua_settop(state, -2);
-                    c.lua_pushboolean(state, @intFromBool(yes));
-                },
-            }
-            c.lua_callk(state, 2, 1, 0, returnOne);
-            return 1;
-        }
-
-        fn returnOne(_: ?State, _: c_int, _: c.lua_KContext) callconv(.c) c_int {
-            return 1;
-        }
-    }.on;
-}
-
-/// Opens the tree on top of the stack as dialog `dialog` with the function at `function`.
-fn openDialog(state: State, comptime dialog: Dialog, function: c_int) c_int {
-    const tree = c.lua_gettop(state);
-    if (c.lua_type(state, function) != c.LUA_TFUNCTION and c.lua_type(state, function) > c.LUA_TNIL) {
-        lua.raise(state, "jig.ui." ++ @tagName(dialog) ++ ": the last argument must be a function", .{});
+fn openDialog(state: State, body: dialogs.Body, fn_index: c_int, items_index: ?c_int) c_int {
+    const host = Host.of(state);
+    const kind = std.meta.activeTag(body);
+    const has_fn = c.lua_type(state, fn_index) == c.LUA_TFUNCTION;
+    if (!has_fn and c.lua_type(state, fn_index) > c.LUA_TNIL) {
+        const name = if (kind == .input) "ask" else @tagName(kind);
+        lua.raise(state, "jig.ui.{s}: the last argument must be a function", .{name});
     }
-    _ = c.lua_getglobal(state, "jig");
-    _ = c.lua_getfield(state, -1, "ui");
-    _ = c.lua_getfield(state, -1, "open");
-    c.lua_pushvalue(state, tree);
-    c.lua_createtable(state, 0, 1);
-    c.lua_pushlightuserdata(state, Host.of(state));
-    c.lua_pushvalue(state, function);
-    c.lua_pushcclosure(state, dialogOn(dialog), 2);
-    c.lua_setfield(state, -2, "on");
-    c.lua_callk(state, 2, 1, 0, null);
-    return 1;
-}
+    const id: u32 = if (host.dialoger) |dialoger|
+        dialoger.open(dialoger.ctx, .{ .id = 0, .body = body }, host.dialogHandler()) catch outOfMemory(state)
+    else
+        0;
 
-fn pushWidget(state: State, comptime kind: []const u8) void {
-    lua.pushString(state, kind);
-    c.lua_setfield(state, -2, "kind");
+    c.lua_createtable(state, 0, 1);
+    c.lua_pushinteger(state, id);
+    c.lua_setfield(state, -2, "id");
+    _ = c.luaL_getmetatable(state, dialog_meta);
+    _ = c.lua_setmetatable(state, -2);
+    const handle = c.lua_gettop(state);
+
+    if (id == 0) {
+        // No UI before the core runs, so it is cancelled at once.
+        if (has_fn) {
+            c.lua_pushvalue(state, fn_index);
+            pushBase(state, host, .{}, 0);
+            if (kind == .confirm) c.lua_pushboolean(state, 0) else c.lua_pushnil(state);
+            c.lua_callk(state, 2, 0, 0, null);
+        }
+        c.lua_settop(state, handle);
+        return 1;
+    }
+
+    _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, host.open_dialogs);
+    c.lua_createtable(state, 0, 3);
+    setString(state, "kind", @tagName(kind));
+    if (has_fn) {
+        c.lua_pushvalue(state, fn_index);
+        c.lua_setfield(state, -2, "fn");
+    }
+    if (items_index) |at| {
+        c.lua_pushvalue(state, at);
+        c.lua_setfield(state, -2, "items");
+    }
+    c.lua_rawseti(state, -2, id);
+    c.lua_settop(state, handle);
+    return 1;
 }
 
 fn uiSelect(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
+    const host = Host.of(state);
+    const arena = host.jobArena();
     c.luaL_checktype(state, 1, c.LUA_TTABLE);
     const opts: c_int = if (c.lua_type(state, 2) == c.LUA_TTABLE) 2 else 0;
     const function: c_int = if (opts != 0 or c.lua_isnoneornil(state, 2)) 3 else 2;
     c.lua_settop(state, 3);
-    c.lua_createtable(state, 1, 2);
-    pushWidget(state, "box");
-    if (opts != 0 and c.lua_getfield(state, opts, "title") == c.LUA_TSTRING) c.lua_setfield(state, -2, "title") else if (opts != 0) c.lua_settop(state, -2);
-    c.lua_createtable(state, 0, 4);
-    pushWidget(state, "list");
-    c.lua_pushvalue(state, 1);
-    c.lua_setfield(state, -2, "items");
-    c.lua_pushboolean(state, 1);
-    c.lua_setfield(state, -2, "filter");
-    if (opts != 0 and c.lua_getfield(state, opts, "selected") != c.LUA_TNIL) c.lua_setfield(state, -2, "selected") else if (opts != 0) c.lua_settop(state, -2);
-    c.lua_rawseti(state, -2, 1);
-    return openDialog(state, .select, function);
+
+    const items = arena.alloc(dialogs.Item, c.lua_rawlen(state, 1)) catch outOfMemory(state);
+    for (items, 1..) |*item, number| {
+        switch (c.lua_rawgeti(state, 1, @intCast(number))) {
+            c.LUA_TSTRING, c.LUA_TNUMBER => item.* = .{ .label = readUtf8Text(state, arena, -1) },
+            c.LUA_TTABLE => item.* = .{
+                .label = textField(state, arena, -1, "jig.ui.select: an item", "label", true).?,
+                .detail = textField(state, arena, -1, "jig.ui.select: an item", "detail", false) orelse "",
+            },
+            else => lua.raise(state, "jig.ui.select: item {d} must be a string or a table with label", .{number}),
+        }
+        c.lua_settop(state, -2);
+    }
+
+    var title: []const u8 = "";
+    var selected: u32 = 0;
+    if (opts != 0) {
+        title = textField(state, arena, opts, "jig.ui.select: opts", "title", false) orelse "";
+        if (c.lua_getfield(state, opts, "selected") != c.LUA_TNIL) {
+            const raw = c.lua_tointegerx(state, -1, null);
+            selected = @intCast(std.math.clamp(raw -| 1, 0, @max(@as(i64, @intCast(items.len)) - 1, 0)));
+        }
+        c.lua_settop(state, -2);
+    }
+    return openDialog(state, .{ .select = .{
+        .title = title,
+        .items = items,
+        .selected = selected,
+    } }, function, 1);
 }
 
 fn uiConfirm(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
+    const host = Host.of(state);
+    const arena = host.jobArena();
     c.luaL_checkany(state, 1);
     c.lua_settop(state, 2);
-    c.lua_createtable(state, 1, 1);
-    pushWidget(state, "box");
-    c.lua_createtable(state, 2, 1);
-    pushWidget(state, "column");
-    c.lua_pushvalue(state, 1);
-    c.lua_rawseti(state, -2, 1);
-    c.lua_createtable(state, 0, 3);
-    pushWidget(state, "list");
-    c.lua_createtable(state, 2, 0);
-    lua.pushString(state, "Yes");
-    c.lua_rawseti(state, -2, 1);
-    lua.pushString(state, "No");
-    c.lua_rawseti(state, -2, 2);
-    c.lua_setfield(state, -2, "items");
-    c.lua_pushinteger(state, 2);
-    c.lua_setfield(state, -2, "selected");
-    c.lua_rawseti(state, -2, 2);
-    c.lua_rawseti(state, -2, 1);
-    return openDialog(state, .confirm, 2);
+    const spans = readTextSegment(state, arena, 1, "jig.ui.confirm");
+    const block = tools.content.Block.init(arena, spans) catch outOfMemory(state);
+    return openDialog(state, .{ .confirm = .{ .text = block } }, 2, null);
 }
 
 fn uiAsk(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
+    const host = Host.of(state);
+    const arena = host.jobArena();
     var len: usize = 0;
     _ = c.luaL_checklstring(state, 1, &len);
     const opts: c_int = if (c.lua_type(state, 2) == c.LUA_TTABLE) 2 else 0;
     const function: c_int = if (opts != 0 or c.lua_isnoneornil(state, 2)) 3 else 2;
     c.lua_settop(state, 3);
-    c.lua_createtable(state, 1, 2);
-    pushWidget(state, "box");
-    c.lua_pushvalue(state, 1);
-    c.lua_setfield(state, -2, "title");
-    c.lua_createtable(state, 0, 3);
-    pushWidget(state, "field");
-    if (opts != 0) inline for (.{ "value", "placeholder" }) |name| {
-        if (c.lua_getfield(state, opts, name) != c.LUA_TNIL) c.lua_setfield(state, -2, name) else c.lua_settop(state, -2);
-    };
-    c.lua_rawseti(state, -2, 1);
-    return openDialog(state, .ask, function);
+
+    const prompt = readUtf8Text(state, arena, 1);
+    var value: []const u8 = "";
+    var placeholder: []const u8 = "";
+    if (opts != 0) {
+        value = textField(state, arena, opts, "jig.ui.ask: opts", "value", false) orelse "";
+        placeholder = textField(state, arena, opts, "jig.ui.ask: opts", "placeholder", false) orelse "";
+    }
+    return openDialog(state, .{ .input = .{
+        .prompt = prompt,
+        .value = value,
+        .placeholder = placeholder,
+    } }, function, null);
 }
 
 const WidgetRun = struct {
@@ -3862,7 +3626,7 @@ const HookRun = struct {
         keepFirst(state, results);
         if (c.lua_type(state, -1) == c.LUA_TSTRING) {
             self.reason = self.dupe(state, lua.string(state, -1).?);
-        } else if (overlayId(state, -1)) |id| {
+        } else if (dialogId(state, -1)) |id| {
             if (self.hook.host.registerWait(state, id, self.hook.name, &self.answered)) |reason| {
                 self.reason = reason;
             } else {
@@ -4075,7 +3839,7 @@ fn checkCall(
         .about = call.run,
     };
     try run.run(HookRun.checkStart, HookRun.checkFinish);
-    if (run.wait) |id| return run.hook.host.awaitOverlay(arena, id, &run.answered, run.hook.host.abort);
+    if (run.wait) |id| return run.hook.host.awaitDialog(arena, id, &run.answered, run.hook.host.abort);
     return run.reason;
 }
 
@@ -6840,215 +6604,137 @@ test "jig.actions lists active actions and runs them via trigger" {
     try t.loadClean("assert(jig.ended.trigger() == false)");
 }
 
-/// Records the overlays that a host opens, changes and closes.
-const FakeOverlayer = struct {
+/// Records the dialogs that a host opens and closes.
+const FakeDialoger = struct {
     lock: Io.Mutex = .init,
     arena: std.heap.ArenaAllocator = .init(testing.allocator),
     next: u32 = 1,
-    opened: std.ArrayList(overlays.Overlay) = .empty,
-    updated: std.ArrayList(overlays.Overlay) = .empty,
+    opened: std.ArrayList(dialogs.Dialog) = .empty,
     closed: std.ArrayList(u32) = .empty,
 
-    fn overlayer(self: *FakeOverlayer) Host.Overlayer {
-        return .{ .ctx = self, .open = open, .update = update, .close = close };
+    fn dialoger(self: *FakeDialoger) Host.Dialoger {
+        return .{ .ctx = self, .open = open, .close = close };
     }
 
-    fn open(ctx: *anyopaque, overlay: overlays.Overlay, _: overlays.Handler) Allocator.Error!u32 {
-        const self: *FakeOverlayer = @ptrCast(@alignCast(ctx));
+    fn open(ctx: *anyopaque, dialog: dialogs.Dialog, _: dialogs.Handler) Allocator.Error!u32 {
+        const self: *FakeDialoger = @ptrCast(@alignCast(ctx));
         self.lock.lockUncancelable(testing.io);
         defer self.lock.unlock(testing.io);
-        var copy = try overlay.dupe(self.arena.allocator());
+        var copy = try dialog.dupe(self.arena.allocator());
         copy.id = self.next;
         self.next += 1;
         try self.opened.append(self.arena.allocator(), copy);
         return copy.id;
     }
 
-    fn update(ctx: *anyopaque, id: u32, overlay: overlays.Overlay) Allocator.Error!void {
-        const self: *FakeOverlayer = @ptrCast(@alignCast(ctx));
-        self.lock.lockUncancelable(testing.io);
-        defer self.lock.unlock(testing.io);
-        var copy = try overlay.dupe(self.arena.allocator());
-        copy.id = id;
-        try self.updated.append(self.arena.allocator(), copy);
-    }
-
     fn close(ctx: *anyopaque, id: u32) void {
-        const self: *FakeOverlayer = @ptrCast(@alignCast(ctx));
+        const self: *FakeDialoger = @ptrCast(@alignCast(ctx));
         self.lock.lockUncancelable(testing.io);
         defer self.lock.unlock(testing.io);
-        self.closed.append(self.arena.allocator(), id) catch {};
+        self.closed.append(self.arena.allocator(), id) catch {}; // ziglint-ignore: Z026
     }
 
-    fn deinit(self: *FakeOverlayer) void {
+    fn deinit(self: *FakeDialoger) void {
         self.arena.deinit();
         self.* = undefined;
     }
 
-    fn last(self: *FakeOverlayer) overlays.Overlay {
+    fn last(self: *FakeDialoger) dialogs.Dialog {
         self.lock.lockUncancelable(testing.io);
         defer self.lock.unlock(testing.io);
         return self.opened.items[self.opened.items.len - 1];
     }
 
-    fn openedCount(self: *FakeOverlayer) usize {
+    fn openedCount(self: *FakeDialoger) usize {
         self.lock.lockUncancelable(testing.io);
         defer self.lock.unlock(testing.io);
         return self.opened.items.len;
     }
 
-    fn closedContains(self: *FakeOverlayer, id: u32) bool {
+    fn closedContains(self: *FakeDialoger, id: u32) bool {
         self.lock.lockUncancelable(testing.io);
         defer self.lock.unlock(testing.io);
         return std.mem.findScalar(u32, self.closed.items, id) != null;
     }
 };
 
-/// Gives `event` to the handler of the overlays of Lua and waits until it
-/// handled it.
-fn deliver(t: *TestHost, event: overlays.Event) void {
+/// Gives `reply` to the handler of Lua dialogs and waits until it handled it.
+fn deliver(t: *TestHost, reply: dialogs.Reply) void {
     var ended: Io.Event = .unset;
-    const handler = t.host.overlayHandler();
-    handler.deliver(handler.ctx, event, endedBy(&ended)) catch return;
+    const handler = t.host.dialogHandler();
+    handler.deliver(handler.ctx, reply, endedBy(&ended)) catch return;
     ended.waitUncancelable(testing.io);
 }
 
-test "jig.ui.open handles overlay widget events, updates and close" {
+test "a dialog function waits for a command while other Lua code runs" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
-    var fake: FakeOverlayer = .{};
+    var fake: FakeDialoger = .{};
     defer fake.deinit();
-    t.host.overlayer = fake.overlayer();
-
-    try t.loadClean(
-        \\local list = jig.ui.list{ items = { "plain", { label = "rich", detail = "more", value = 42 } }, filter = true, selected = 2 }
-        \\local field = jig.ui.field{ value = "start", placeholder = "type" }
-        \\assert(list.kind == "list" and field.kind == "field")
-        \\heard = {}
-        \\overlay = jig.ui.open(jig.ui.box{ title = "Pick", jig.ui.column{ "Some text", { "styled", { role = "accent" } }, jig.ui.row{ list, field } } }, {
-        \\  place = "top", width = 30, height = "50%",
-        \\  on = function(_, event) heard[#heard + 1] = event end,
-        \\})
-        \\assert(overlay.id == 1)
-    );
-    const shown = fake.last();
-    try testing.expectEqual(overlays.Place.top, shown.place);
-    try testing.expectEqual(@as(u16, 30), shown.width.cells);
-    try testing.expectEqual(@as(u8, 50), shown.height.percent);
-    const kinds_shown = [_]overlays.Kind{ .box, .column, .text, .text, .row, .list, .field };
-    try testing.expectEqual(kinds_shown.len, shown.nodes.len);
-    for (kinds_shown, shown.nodes) |kind, node| try testing.expectEqual(kind, node.kind);
-    try testing.expectEqualStrings("Pick", shown.nodes[0].title);
-    try testing.expectEqual(@as(u32, 3), shown.nodes[1].children);
-    try testing.expectEqualStrings("Some text", shown.nodes[2].text.text);
-    try testing.expectEqual(tools.content.Role.accent, shown.nodes[3].text.runs[0].style.role);
-    try testing.expectEqualStrings("more", shown.nodes[5].items[1].detail);
-    try testing.expectEqual(@as(u32, 1), shown.nodes[5].selected);
-    try testing.expect(shown.nodes[5].filter);
-    try testing.expectEqualStrings("type", shown.nodes[6].placeholder);
-
-    // An item gives its value, or its label; a field gives its text.
-    deliver(&t, .{ .id = 1, .kind = .submit, .widget = 5, .index = 1 });
-    deliver(&t, .{ .id = 1, .kind = .submit, .widget = 5, .index = 0 });
-    deliver(&t, .{ .id = 1, .kind = .submit, .widget = 6, .text = "typed" });
-    try t.loadClean(
-        \\assert(#heard == 3)
-        \\assert(heard[1].kind == "submit" and heard[1].value == 42 and heard[1].widget.kind == "list")
-        \\assert(heard[2].value == "plain")
-        \\assert(heard[3].value == "typed" and heard[3].overlay == overlay)
-        \\overlay:update(jig.ui.list{ items = { "only" } })
-    );
-    try testing.expectEqual(@as(usize, 1), fake.updated.items[0].nodes.len);
-    deliver(&t, .{ .id = 1, .kind = .submit, .widget = 0, .index = 0 });
-    try t.loadClean("assert(heard[4].value == 'only')");
-
-    deliver(&t, .{ .id = 1, .kind = .cancel });
-    try t.loadClean("assert(heard[5].kind == 'cancel')");
-    // A cancel ended it.
-    deliver(&t, .{ .id = 1, .kind = .submit, .widget = 0, .index = 0 });
-    try t.loadClean("assert(#heard == 5); overlay:close()");
-    try testing.expectEqual(@as(usize, 0), fake.closed.items.len);
-
-    try t.loadClean("local second = jig.ui.open('note'); second:close(); second:close()");
-    try testing.expectEqualDeep(@as([]const u32, &.{2}), fake.closed.items);
-}
-
-test "the on function of an overlay waits for a command while other Lua code runs" {
-    var t: TestHost = undefined;
-    try t.init(.{});
-    defer t.deinit();
-    var fake: FakeOverlayer = .{};
-    defer fake.deinit();
-    t.host.overlayer = fake.overlayer();
+    t.host.dialoger = fake.dialoger();
     var gate: CommandGate = undefined;
     try gate.init(&t);
     defer gate.deinit();
     try t.loadClean(
-        \\overlay = jig.ui.open("note", { on = function(_, event)
-        \\  code = jig.process.run(gate).code
-        \\  event.overlay:close()
-        \\end })
-    );
-    var delivering = try testing.io.concurrent(deliver, .{ &t, overlays.Event{ .id = 1, .kind = .submit } });
-    try gate.open(&t);
-    delivering.await(testing.io);
-    try t.loadClean("assert(code == 0)");
-    try testing.expectEqualDeep(@as([]const u32, &.{1}), fake.closed.items);
-
-    try t.loadClean(
-        \\jig.process.run("rm started gate")
         \\jig.ui.confirm("Sure?", function(_, yes) answer = yes and jig.process.run(gate).code end)
     );
-    const yes: overlays.Event = .{ .id = 2, .kind = .submit, .widget = 3, .index = 0 };
+    const yes: dialogs.Reply = .{ .id = 1, .answer = .{ .confirm = true } };
     var answering = try testing.io.concurrent(deliver, .{ &t, yes });
     try gate.open(&t);
     answering.await(testing.io);
     try t.loadClean("assert(answer == 0, answer)");
+    try testing.expectEqual(@as(usize, 0), fake.closed.items.len);
 }
 
-test "jig.ui.open preserves non-UTF-8 text and item values" {
+test "dialogs preserve non-UTF-8 text and item values" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
-    var fake: FakeOverlayer = .{};
+    var fake: FakeDialoger = .{};
     defer fake.deinit();
-    t.host.overlayer = fake.overlayer();
+    t.host.dialoger = fake.dialoger();
 
     try t.loadClean(
-        \\heard = {}
-        \\jig.ui.open(jig.ui.box{ title = "t\xff", jig.ui.row{
-        \\  jig.ui.list{ items = { "a\xff", { label = "b\xff", detail = "d\xff" } } },
-        \\  jig.ui.field{ value = "v\xff", placeholder = "p\xff" },
-        \\} }, { on = function(_, event) heard[#heard + 1] = event end })
+        \\jig.ui.select(
+        \\  { "a\xff", { label = "b\xff", detail = "d\xff" } },
+        \\  { title = "t\xff" },
+        \\  function(_, value) picked = value end
+        \\)
+        \\jig.ui.ask("q\xff", { value = "v\xff", placeholder = "p\xff" })
     );
-    const nodes = fake.last().nodes;
-    try testing.expectEqualStrings("t\u{FFFD}", nodes[0].title);
-    try testing.expectEqualStrings("a\u{FFFD}", nodes[2].items[0].label);
-    try testing.expectEqualStrings("b\u{FFFD}", nodes[2].items[1].label);
-    try testing.expectEqualStrings("d\u{FFFD}", nodes[2].items[1].detail);
-    try testing.expectEqualStrings("v\u{FFFD}", nodes[3].value);
-    try testing.expectEqualStrings("p\u{FFFD}", nodes[3].placeholder);
-    deliver(&t, .{ .id = 1, .kind = .submit, .widget = 2, .index = 1 });
-    try t.loadClean("assert(heard[1].value == 'b\\xff')");
+    const select = fake.opened.items[0].body.select;
+    try testing.expectEqualStrings("t\u{FFFD}", select.title);
+    try testing.expectEqualStrings("a\u{FFFD}", select.items[0].label);
+    try testing.expectEqualStrings("b\u{FFFD}", select.items[1].label);
+    try testing.expectEqualStrings("d\u{FFFD}", select.items[1].detail);
+    const input = fake.opened.items[1].body.input;
+    try testing.expectEqualStrings("q\u{FFFD}", input.prompt);
+    try testing.expectEqualStrings("v\u{FFFD}", input.value);
+    try testing.expectEqualStrings("p\u{FFFD}", input.placeholder);
+    deliver(&t, .{ .id = 1, .answer = .{ .select = 1 } });
+    try t.loadClean("assert(picked == 'b\\xff')");
 }
 
-test "a widget tree that jig cannot read is an error that says why" {
+test "a dialog that jig cannot read is an error that says why" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
-    var fake: FakeOverlayer = .{};
+    var fake: FakeDialoger = .{};
     defer fake.deinit();
-    t.host.overlayer = fake.overlayer();
+    t.host.dialoger = fake.dialoger();
     const wrong = [_]struct { []const u8, []const u8 }{
-        .{ "jig.ui.open({ kind = 'slider' })", "jig.ui.open: unknown kind of widget slider" },
-        .{ "jig.ui.open(jig.ui.box{ 'a', 'b' })", "jig.ui.open: a box holds one widget" },
-        .{ "jig.ui.open(jig.ui.list{})", "jig.ui.open: a list needs items" },
-        .{ "jig.ui.open(jig.ui.list{ items = { true } })", "jig.ui.open: item 1 must be a string or a table with label" },
-        .{ "jig.ui.open('a', { width = 'wide' })", "jig.ui.open: width must be a number of cells or a percent such as \"60%\"" },
-        .{ "jig.ui.open('a', { place = 'left' })", "jig.ui.open: unknown place left" },
-        .{ "jig.ui.open('a', { on = 1 })", "jig.ui.open: on must be a function" },
-        .{ "jig.ui.open(true)", "jig.ui.open: a text must be a string, a span or a list of spans" },
+        .{ "jig.ui.select({ true })", "jig.ui.select: item 1 must be a string or a table with label" },
+        .{ "jig.ui.confirm(true)", "jig.ui.confirm: a text must be a string, a span or a list of spans" },
+        .{ "jig.ui.confirm('a', 1)", "jig.ui.confirm: the last argument must be a function" },
+        .{
+            "local d = jig.ui.confirm('a'); d.id = -1; d:close()",
+            "the handle of a dialog is needed, as in dialog:close()",
+        },
+        .{
+            "local d = jig.ui.confirm('a'); d.id = 1.5; d:close()",
+            "the handle of a dialog is needed, as in dialog:close()",
+        },
     };
     for (wrong) |case| {
         try t.load(case[0]);
@@ -7057,119 +6743,101 @@ test "a widget tree that jig cannot read is an error that says why" {
             return error.TestUnexpectedResult;
         }
     }
-    try testing.expectEqual(@as(usize, 0), fake.opened.items.len);
+    try testing.expectEqual(@as(usize, 2), fake.opened.items.len);
 }
 
-test "the dialogs answer through their function and close once the user submitted" {
+test "the dialogs answer through their function once" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
-    var fake: FakeOverlayer = .{};
+    var fake: FakeDialoger = .{};
     defer fake.deinit();
-    t.host.overlayer = fake.overlayer();
+    t.host.dialoger = fake.dialoger();
 
     try t.loadClean(
-        \\answers = {}
-        \\jig.ui.select({ "a", { label = "b", value = "bee" } }, { title = "Letter" }, function(_, value) answers.select = value end)
+        \\answers = { count = 0 }
+        \\jig.ui.select({ "a", { label = "b", value = "bee" } }, { title = "Letter" }, function(_, value)
+        \\  answers.select = value
+        \\  answers.count = answers.count + 1
+        \\end)
         \\jig.ui.confirm("Sure?", function(_, yes) answers.confirm = yes end)
         \\jig.ui.ask("Name", { value = "x" }, function(_, text) answers.ask = text end)
         \\jig.ui.select({ "c" }, function(_, value) answers.cancelled = value == nil end)
         \\jig.ui.select({ "d" }, nil, function(_, value) answers.no_opts_select = value end)
         \\jig.ui.ask("Name", nil, function(_, text) answers.no_opts_ask = text end)
+        \\jig.ui.select({ "e" }, { selected = math.mininteger }, function(_, value) answers.oob = value == nil end)
     );
-    deliver(&t, .{ .id = 1, .kind = .submit, .widget = 1, .index = 1 });
-    deliver(&t, .{ .id = 2, .kind = .submit, .widget = 3, .index = 0 });
-    deliver(&t, .{ .id = 3, .kind = .submit, .widget = 1, .text = "Ann" });
-    deliver(&t, .{ .id = 4, .kind = .cancel });
-    try t.loadClean("assert(answers.select == 'bee' and answers.confirm == true and answers.ask == 'Ann' and answers.cancelled)");
-    deliver(&t, .{ .id = 5, .kind = .submit, .widget = 1, .index = 0 });
-    deliver(&t, .{ .id = 6, .kind = .submit, .widget = 1, .text = "Lee" });
-    try t.loadClean("assert(answers.no_opts_select == 'd' and answers.no_opts_ask == 'Lee')");
-    try testing.expectEqualDeep(@as([]const u32, &.{ 1, 2, 3, 5, 6 }), fake.closed.items);
+    deliver(&t, .{ .id = 1, .answer = .{ .select = 1 } });
+    deliver(&t, .{ .id = 2, .answer = .{ .confirm = true } });
+    deliver(&t, .{ .id = 3, .answer = .{ .input = "Ann" } });
+    deliver(&t, .{ .id = 4, .answer = .cancel });
+    try t.loadClean(
+        \\assert(answers.select == 'bee' and answers.confirm == true)
+        \\assert(answers.ask == 'Ann' and answers.cancelled)
+    );
+    deliver(&t, .{ .id = 5, .answer = .{ .select = 0 } });
+    deliver(&t, .{ .id = 6, .answer = .{ .input = "Lee" } });
+    deliver(&t, .{ .id = 7, .answer = .{ .select = std.math.maxInt(u32) } });
+    try t.loadClean("assert(answers.no_opts_select == 'd' and answers.no_opts_ask == 'Lee' and answers.oob)");
+    deliver(&t, .{ .id = 1, .answer = .{ .select = 0 } });
+    try t.loadClean("assert(answers.count == 1 and answers.select == 'bee')");
+    try testing.expectEqual(@as(usize, 0), fake.closed.items.len);
+
+    try t.loadClean("local d = jig.ui.confirm('note'); d:close(); d:close()");
+    try testing.expectEqualDeep(@as([]const u32, &.{8}), fake.closed.items);
 }
 
-test "without a core, an overlay and a dialog are cancelled at once" {
+test "without a core, a dialog is cancelled at once" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
     try t.loadClean(
-        \\local heard
-        \\jig.ui.open("a", { on = function(_, event) heard = event.kind end })
-        \\assert(heard == "cancel")
         \\local answer = "none"
         \\jig.ui.confirm("Sure?", function(_, yes) answer = yes end)
         \\assert(answer == false)
+        \\local picked = "none"
+        \\jig.ui.select({ "a" }, function(_, value) picked = value end)
+        \\assert(picked == nil)
     );
 }
 
-test "the dialogs of jig are made of jig.ui.open and the widgets" {
+test "the dialogs of jig send their semantic shape to the UI" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
-    var fake: FakeOverlayer = .{};
+    var fake: FakeDialoger = .{};
     defer fake.deinit();
-    t.host.overlayer = fake.overlayer();
+    t.host.dialoger = fake.dialoger();
 
     try t.loadClean(
-        \\local ui = jig.ui
-        \\local function select(items, opts, fn)
-        \\  return ui.open(ui.box{ title = opts.title, ui.list{ items = items, filter = true, selected = opts.selected } }, {
-        \\    on = function(_, event)
-        \\      if event.kind == "submit" then event.overlay:close(); return fn(event.value) end
-        \\      return fn(nil)
-        \\    end,
-        \\  })
-        \\end
-        \\local function confirm(text, fn)
-        \\  return ui.open(ui.box{ ui.column{ text, ui.list{ items = { "Yes", "No" }, selected = 2 } } }, {
-        \\    on = function(_, event)
-        \\      if event.kind == "submit" then event.overlay:close() end
-        \\      return fn(event.kind == "submit" and event.value == "Yes")
-        \\    end,
-        \\  })
-        \\end
-        \\local function ask(prompt, opts, fn)
-        \\  return ui.open(ui.box{ title = prompt, ui.field{ value = opts.value, placeholder = opts.placeholder } }, {
-        \\    on = function(_, event)
-        \\      if event.kind == "submit" then event.overlay:close(); return fn(event.value) end
-        \\      return fn(nil)
-        \\    end,
-        \\  })
-        \\end
         \\local yes = function() end
-        \\ui.select({ "a", "b" }, { title = "T", selected = 2 }, yes)
-        \\select({ "a", "b" }, { title = "T", selected = 2 }, yes)
-        \\ui.confirm({ "Really ", { "now", { bold = true } } }, yes)
-        \\confirm({ "Really ", { "now", { bold = true } } }, yes)
-        \\ui.ask("Name", { value = "v", placeholder = "p" }, yes)
-        \\ask("Name", { value = "v", placeholder = "p" }, yes)
+        \\jig.ui.select({ "a", "b" }, { title = "T", selected = 2 }, yes)
+        \\jig.ui.confirm({ "Really ", { "now", { bold = true } } }, yes)
+        \\jig.ui.ask("Name", { value = "v", placeholder = "p" }, yes)
     );
     const opened = fake.opened.items;
-    try testing.expectEqual(@as(usize, 6), opened.len);
-    var index: usize = 0;
-    while (index < opened.len) : (index += 2) {
-        var mine = opened[index + 1];
-        mine.id = opened[index].id;
-        try testing.expectEqualDeep(opened[index], mine);
-    }
-    // And the trees are those that the core makes for its own dialogs.
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    try testing.expectEqualDeep(try overlays.selectNodes(arena, "T", &.{ .{ .label = "a" }, .{ .label = "b" } }, 1), opened[0].nodes);
-    try testing.expectEqualDeep(try overlays.confirmNodes(arena, &.{ .{ .text = "Really " }, .{ .text = "now", .style = .{ .bold = true } } }), opened[2].nodes);
-    var ask = try overlays.askNodes(arena, "Name", "v");
-    @constCast(&ask[1]).placeholder = "p";
-    try testing.expectEqualDeep(ask, opened[4].nodes);
+    try testing.expectEqual(@as(usize, 3), opened.len);
+    const select = opened[0].body.select;
+    try testing.expectEqualStrings("T", select.title);
+    try testing.expectEqual(@as(usize, 2), select.items.len);
+    try testing.expectEqualStrings("b", select.items[1].label);
+    try testing.expectEqual(@as(u32, 1), select.selected);
+    const confirm = opened[1].body.confirm;
+    try testing.expectEqualStrings("Really now", confirm.text.text);
+    try testing.expect(confirm.text.runs[confirm.text.runs.len - 1].style.bold);
+    try testing.expectEqualDeep(
+        dialogs.Input{ .prompt = "Name", .value = "v", .placeholder = "p" },
+        opened[2].body.input,
+    );
 }
 
 test "tool_call hook returning a dialog awaits and applies its answer" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
-    var fake: FakeOverlayer = .{};
+    var fake: FakeDialoger = .{};
     defer fake.deinit();
-    t.host.overlayer = fake.overlayer();
+    t.host.dialoger = fake.dialoger();
     try t.loadClean(
         \\jig.on("tool_call", function(_, call)
         \\  return jig.ui.confirm("Run " .. call.name .. "?", function(_, yes)
@@ -7189,7 +6857,7 @@ test "tool_call hook returning a dialog awaits and applies its answer" {
         if (fake.opened.items.len > 0) break;
         try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
     }
-    deliver(&t, .{ .id = 1, .kind = .cancel });
+    deliver(&t, .{ .id = 1, .answer = .cancel });
     waiting.await(testing.io);
     try testing.expectEqualStrings("the user said no", answer.text);
     try testing.expect(answer.is_error);
@@ -7199,7 +6867,7 @@ test "tool_call hook returning a dialog awaits and applies its answer" {
         if (fake.opened.items.len > 1) break;
         try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
     }
-    deliver(&t, .{ .id = 2, .kind = .submit, .widget = 3, .index = 0 });
+    deliver(&t, .{ .id = 2, .answer = .{ .confirm = true } });
     second.await(testing.io);
     // The hook let the call run, and the tool is unknown.
     try testing.expectEqualStrings("unknown tool: nope", answer.text);
@@ -7209,9 +6877,9 @@ test "a dialog that a tool_call hook waits for blocks the call once unless it ga
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
-    var fake: FakeOverlayer = .{};
+    var fake: FakeDialoger = .{};
     defer fake.deinit();
-    t.host.overlayer = fake.overlayer();
+    t.host.dialoger = fake.dialoger();
     try t.loadClean(
         \\ran, answered = 0, 0
         \\jig.tool { name = "act", execute = function() ran = ran + 1 return "acted" end }
@@ -7231,15 +6899,33 @@ test "a dialog that a tool_call hook waits for blocks the call once unless it ga
         }
     };
     const no_answer = "the dialog ended without an answer";
-    const Case = struct { args: []const u8, event: ?overlays.Event, want: []const u8, ran: u32, answered: u32 };
+    const Case = struct { args: []const u8, event: ?dialogs.Reply, want: []const u8, ran: u32, answered: u32 };
     const cases = [_]Case{
         // The function fails after the user said yes.
-        .{ .args = "{\"kind\":\"fails\",\"key\":\"sk-1\"}", .event = .{ .id = 1, .kind = .submit, .widget = 3, .index = 0 }, .want = no_answer, .ran = 0, .answered = 1 },
+        .{
+            .args = "{\"kind\":\"fails\",\"key\":\"sk-1\"}",
+            .event = .{ .id = 1, .answer = .{ .confirm = true } },
+            .want = no_answer,
+            .ran = 0,
+            .answered = 1,
+        },
         // The user or a detach cancels it, and the function gives no reason.
-        .{ .args = "{}", .event = .{ .id = 2, .kind = .cancel }, .want = no_answer, .ran = 0, .answered = 2 },
+        .{ .args = "{}", .event = .{ .id = 2, .answer = .cancel }, .want = no_answer, .ran = 0, .answered = 2 },
         // Without a function, no is no and yes is yes.
-        .{ .args = "{\"kind\":\"bare\"}", .event = .{ .id = 3, .kind = .submit, .widget = 3, .index = 1 }, .want = "the user said no", .ran = 0, .answered = 2 },
-        .{ .args = "{\"kind\":\"bare\"}", .event = .{ .id = 4, .kind = .submit, .widget = 3, .index = 0 }, .want = "acted", .ran = 1, .answered = 2 },
+        .{
+            .args = "{\"kind\":\"bare\"}",
+            .event = .{ .id = 3, .answer = .{ .confirm = false } },
+            .want = "the user said no",
+            .ran = 0,
+            .answered = 2,
+        },
+        .{
+            .args = "{\"kind\":\"bare\"}",
+            .event = .{ .id = 4, .answer = .{ .confirm = true } },
+            .want = "acted",
+            .ran = 1,
+            .answered = 2,
+        },
         // Lua code closes it.
         .{ .args = "{}", .event = null, .want = no_answer, .ran = 1, .answered = 2 },
     };
@@ -7253,7 +6939,7 @@ test "a dialog that a tool_call hook waits for blocks the call once unless it ga
         try testing.expectEqual(opened, fake.opened.items.len);
         if (case.event) |event| deliver(&t, event) else try t.loadClean("pending:close()");
         // A late cancel, as when the UI detaches, finds nothing to answer.
-        deliver(&t, .{ .id = @intCast(opened), .kind = .cancel });
+        deliver(&t, .{ .id = @intCast(opened), .answer = .cancel });
         waiting.await(testing.io);
         try testing.expectEqualStrings(case.want, answer.text);
         try testing.expectEqual(!std.mem.eql(u8, case.want, "acted"), answer.is_error);
@@ -7269,9 +6955,9 @@ test "an interrupt ends the wait of a tool_call hook for its dialog and closes i
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
-    var fake: FakeOverlayer = .{};
+    var fake: FakeDialoger = .{};
     defer fake.deinit();
-    t.host.overlayer = fake.overlayer();
+    t.host.dialoger = fake.dialoger();
     var abort: Latch = .{};
     t.host.abort = &abort;
     try t.loadClean(
@@ -7311,9 +6997,9 @@ test "a tool_call hook that returns a dialog that already ended blocks the call"
     );
     // Without a UI, the dialog is cancelled at once.
     try testing.expectEqualStrings("the dialog ended without an answer", t.call("act", "{}").text);
-    var fake: FakeOverlayer = .{};
+    var fake: FakeDialoger = .{};
     defer fake.deinit();
-    t.host.overlayer = fake.overlayer();
+    t.host.dialoger = fake.dialoger();
     try testing.expectEqualStrings("the dialog ended without an answer", t.call("act", "{\"close\":true}").text);
     try t.loadClean("assert(not ran)");
 }
@@ -7322,9 +7008,9 @@ test "a dialog that a hook cannot wait for is closed and blocks the call" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
-    var fake: FakeOverlayer = .{};
+    var fake: FakeDialoger = .{};
     defer fake.deinit();
-    t.host.overlayer = fake.overlayer();
+    t.host.dialoger = fake.dialoger();
     try t.loadClean(
         \\ran = false
         \\jig.tool { name = "act", execute = function() ran = true return "acted" end }
@@ -7339,7 +7025,7 @@ test "a dialog that a hook cannot wait for is closed and blocks the call" {
     try testing.expectEqualStrings("out of memory", blocked.text);
     try testing.expectEqualSlices(u32, &.{1}, fake.closed.items);
     // The dialog is gone, and nothing holds the lock of the waits.
-    deliver(&t, .{ .id = 1, .kind = .submit, .widget = 3, .index = 0 });
+    deliver(&t, .{ .id = 1, .answer = .{ .confirm = true } });
     try t.loadClean("assert(not ran)");
     try testing.expectEqual(null, t.host.awaitedBy(1));
 }
@@ -7349,9 +7035,9 @@ test "tool_call hook catching interrupt to open a dialog closes it and blocks ca
         var t: TestHost = undefined;
         try t.init(.{});
         defer t.deinit();
-        var fake: FakeOverlayer = .{};
+        var fake: FakeDialoger = .{};
         defer fake.deinit();
-        t.host.overlayer = fake.overlayer();
+        t.host.dialoger = fake.dialoger();
         t.host.abort = &t.dir.abort;
         const source = try t.dir.arena().print(
             \\ran = false
@@ -7388,7 +7074,7 @@ test "an answer that cannot be kept blocks the call" {
         const Self = @This();
 
         fn body(vm: *lua.Vm, self: *Self) void {
-            self.host.finishOverlay(vm.state, 7, "the reason", true);
+            self.host.finishDialog(vm.state, 7, "the reason", true);
         }
     };
     var finish: Finish = .{ .host = t.host };
@@ -7398,7 +7084,7 @@ test "an answer that cannot be kept blocks the call" {
     t.host.gpa = failing.allocator();
     try t.host.runBody(&work, Finish, Finish.body, &finish);
     t.host.gpa = gpa;
-    try testing.expectEqualStrings("out of memory", t.host.awaitOverlay(t.dir.arena(), 7, &answered, null).?);
+    try testing.expectEqualStrings("out of memory", t.host.awaitDialog(t.dir.arena(), 7, &answered, null).?);
 }
 
 test "a canceled wait for a dialog's answer stays canceled" {
@@ -7410,7 +7096,7 @@ test "a canceled wait for a dialog's answer stays canceled" {
     try t.host.waits.put(t.host.gpa, 7, .{ .hook = "test", .answered = &answered });
     const Waiter = struct {
         fn run(host: *Host, answer: *Io.Event) error{Canceled}!void {
-            _ = host.awaitOverlay(testing.allocator, 7, answer, host.abort);
+            _ = host.awaitDialog(testing.allocator, 7, answer, host.abort);
             try testing.io.sleep(.fromSeconds(10), .awake);
         }
     };
@@ -7419,7 +7105,7 @@ test "a canceled wait for a dialog's answer stays canceled" {
     try testing.expectEqual(0, t.host.waits.count());
 }
 
-test "without memory for an overlay event, the delivery fails and the waiting hook gets a refusal" {
+test "without memory for a dialog reply, the delivery fails and the waiting hook gets a refusal" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -7428,14 +7114,14 @@ test "without memory for an overlay event, the delivery fails and the waiting ho
     const gpa = t.host.gpa;
     var failing: testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
     var ended: Io.Event = .unset;
-    const handler = t.host.overlayHandler();
+    const handler = t.host.dialogHandler();
     t.host.gpa = failing.allocator();
-    const delivered = handler.deliver(handler.ctx, .{ .id = 7, .kind = .submit }, endedBy(&ended));
+    const delivered = handler.deliver(handler.ctx, .{ .id = 7, .answer = .{ .confirm = true } }, endedBy(&ended));
     t.host.gpa = gpa;
     try testing.expectError(error.OutOfMemory, delivered);
     try testing.expect(!ended.isSet());
     try testing.expect(answered.isSet());
-    try testing.expectEqualStrings("out of memory", t.host.awaitOverlay(t.dir.arena(), 7, &answered, null).?);
+    try testing.expectEqualStrings("out of memory", t.host.awaitDialog(t.dir.arena(), 7, &answered, null).?);
 }
 
 test "wrapper failing after calling wrapped tool stops without re-running" {
@@ -7709,13 +7395,13 @@ test "sandbox command function receives command and call, yields on wait, and st
     try testing.expectEqual(@as(?sandbox.Decision, null), try sleeping.await(testing.io));
 }
 
-test "sandbox command function can return an overlay with or without rules and closes it on abandon" {
+test "sandbox command function can return a dialog with or without rules and closes it on abandon" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
-    var fake: FakeOverlayer = .{};
+    var fake: FakeDialoger = .{};
     defer fake.deinit();
-    t.host.overlayer = fake.overlayer();
+    t.host.dialoger = fake.dialoger();
     const arena = t.dir.arena();
 
     try t.loadClean(
@@ -7729,16 +7415,16 @@ test "sandbox command function can return an overlay with or without rules and c
         \\      if mode == "bad_field" then
         \\        return { jig.ui.confirm("Bad?"), { unknown_key = true } }
         \\      end
-        \\      local overlay = jig.ui.select({
+        \\      local dialog = jig.ui.select({
         \\        { label = "Allow", value = "allow" },
         \\        { label = "Deny", value = "deny" },
         \\      }, { title = "Check " .. run.command }, function(_, choice)
         \\        if choice ~= "allow" then return "denied by user" end
         \\      end)
         \\      if mode == "with_rules" then
-        \\        return { overlay, { write = { allow = { "/w/.jj" } } } }
+        \\        return { dialog, { write = { allow = { "/w/.jj" } } } }
         \\      end
-        \\      return overlay
+        \\      return dialog
         \\    end,
         \\  },
         \\}
@@ -7747,7 +7433,7 @@ test "sandbox command function can return an overlay with or without rules and c
     const function = (try t.host.readSettings(arena, .{})).sandbox.?.commands[0].decision.function;
     const judge = t.host.judge();
 
-    const RunOverlay = struct {
+    const RunDialog = struct {
         fn waitForWait(host: *Host, id: u32) !void {
             for (0..500) |_| {
                 host.waits_lock.lockUncancelable(testing.io);
@@ -7759,7 +7445,7 @@ test "sandbox command function can return an overlay with or without rules and c
             return error.TestUnexpectedResult;
         }
 
-        fn waitOpen(f: *FakeOverlayer, before: usize) !u32 {
+        fn waitOpen(f: *FakeDialoger, before: usize) !u32 {
             for (0..500) |_| {
                 if (f.openedCount() > before) return f.last().id;
                 try testing.io.sleep(.fromMilliseconds(2), .awake);
@@ -7769,12 +7455,11 @@ test "sandbox command function can return an overlay with or without rules and c
 
         fn ask(
             host_test: *TestHost,
-            f: *FakeOverlayer,
+            f: *FakeDialoger,
             j: shims.Judge,
             fn_id: u32,
             mode: []const u8,
-            event_kind: @FieldType(overlays.Event, "kind"),
-            index: u32,
+            answer: dialogs.Answer,
         ) !sandbox.Decision {
             var live: shims.Abandoned = .{};
             var call_arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -7791,7 +7476,7 @@ test "sandbox command function can return an overlay with or without rules and c
                 _ = try task.await(testing.io);
                 return err;
             };
-            deliver(host_test, .{ .id = id, .kind = event_kind, .widget = 1, .index = index });
+            deliver(host_test, .{ .id = id, .answer = answer });
             const decision = (try task.await(testing.io)).?;
             return switch (decision) {
                 .rules => |rules| .{ .rules = .{ .write = .{ .allow = blk: {
@@ -7805,13 +7490,13 @@ test "sandbox command function can return an overlay with or without rules and c
         }
     };
 
-    const plain_ok = try RunOverlay.ask(&t, &fake, judge, function, "plain", .submit, 0);
+    const plain_ok = try RunDialog.ask(&t, &fake, judge, function, "plain", .{ .select = 0 });
     try testing.expectEqual(@as(usize, 0), plain_ok.rules.write.allow.len);
-    const rules_ok = try RunOverlay.ask(&t, &fake, judge, function, "with_rules", .submit, 0);
+    const rules_ok = try RunDialog.ask(&t, &fake, judge, function, "with_rules", .{ .select = 0 });
     try testing.expectEqualStrings("/w/.jj", rules_ok.rules.write.allow[0]);
-    const rules_deny = try RunOverlay.ask(&t, &fake, judge, function, "with_rules", .submit, 1);
+    const rules_deny = try RunDialog.ask(&t, &fake, judge, function, "with_rules", .{ .select = 1 });
     try testing.expectEqualStrings("denied by user", rules_deny.deny);
-    const canceled = try RunOverlay.ask(&t, &fake, judge, function, "plain", .cancel, 0);
+    const canceled = try RunDialog.ask(&t, &fake, judge, function, "plain", .cancel);
     try testing.expectEqualStrings("denied by user", canceled.deny);
 
     {
@@ -7826,12 +7511,12 @@ test "sandbox command function can return an overlay with or without rules and c
             shims.Check{ .command = "jj", .args = &.{"plain"}, .cwd = "/w" },
             &abandoned,
         });
-        const id = RunOverlay.waitOpen(&fake, before) catch |err| {
+        const id = RunDialog.waitOpen(&fake, before) catch |err| {
             abandoned.set(testing.io);
             _ = try task.await(testing.io);
             return err;
         };
-        try RunOverlay.waitForWait(t.host, id);
+        try RunDialog.waitForWait(t.host, id);
         abandoned.set(testing.io);
         try testing.expectEqual(@as(?sandbox.Decision, null), try task.await(testing.io));
         try testing.expect(fake.closedContains(id));

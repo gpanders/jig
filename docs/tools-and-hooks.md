@@ -228,7 +228,7 @@ end)
 Runs before a tool executes. `event` contains `name` and `args` (check `type(event.args) == "table"` before indexing).
 
 - Return a string to block the call and send that string to the model as a failed result.
-- Return a dialog or overlay handle (from `jig.ui.confirm`, `jig.ui.select`, `jig.ui.ask`, or `jig.ui.open`) to pause the call until the user responds. The dialog callback's return value becomes the hook's result. Cancelling the dialog blocks the call.
+- Return a dialog handle (from `jig.ui.confirm`, `jig.ui.select`, or `jig.ui.ask`) to pause the call until the user responds. The dialog callback's return value becomes the hook's result. Cancelling the dialog blocks the call.
 - Return `nil` to allow the call.
 
 ```lua

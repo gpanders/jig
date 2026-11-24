@@ -10,6 +10,7 @@ const std = @import("std");
 const trace = @import("trace.zig");
 
 const protocol = @import("protocol.zig");
+const dialogs = @import("ui/dialog.zig");
 const Request = protocol.ui.Request;
 const Message = protocol.core.Message;
 const Result = protocol.core.Response.Result;
@@ -52,9 +53,9 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
             try json.objectField("params");
             try json.write(id);
         },
-        .overlay_event => |event| {
+        .dialog_reply => |reply| {
             try json.objectField("params");
-            try json.write(event);
+            try json.write(reply);
         },
         .sandbox_run => |check| {
             try json.objectField("params");
@@ -64,7 +65,7 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
             try json.objectField("params");
             try json.write(level);
         },
-        .detach, .interrupt, .restart, .stop, .pick_model => {},
+        .detach, .interrupt, .restart, .stop => {},
     }
     try json.endObject();
     try writer.writeByte('\n');
@@ -121,10 +122,9 @@ pub fn readRequest(
             .set_thinking = try fromValue(protocol.core.Level, arena, envelope.params),
         },
         .press => .{ .press = try fromValue(u32, arena, envelope.params) },
-        .overlay_event => .{
-            .overlay_event = try (try fromValue(@import("ui/overlay.zig").Event, arena, envelope.params)).dupe(gpa),
+        .dialog_reply => .{
+            .dialog_reply = try (try fromValue(dialogs.Reply, arena, envelope.params)).dupe(gpa),
         },
-        .pick_model => .pick_model,
         .sandbox_run => .{
             .sandbox_run = try own(gpa, protocol.ui.SandboxRun, try fromValue(protocol.ui.SandboxRun, arena, envelope.params)),
         },
@@ -330,6 +330,12 @@ pub fn own(gpa: Allocator, comptime T: type, value: T) Allocator.Error!T {
             }
             return copy;
         },
+        .@"union" => |info| {
+            comptime std.debug.assert(info.tag_type != null);
+            return switch (value) {
+                inline else => |payload, tag| @unionInit(T, @tagName(tag), try own(gpa, @TypeOf(payload), payload)),
+            };
+        },
         else => @compileError("the wire cannot carry " ++ @typeName(T)),
     }
 }
@@ -353,6 +359,9 @@ fn release(gpa: Allocator, comptime T: type, value: T) void {
         },
         .@"struct" => |info| inline for (info.field_names, info.field_types) |name, Field| {
             release(gpa, Field, @field(value, name));
+        },
+        .@"union" => switch (value) {
+            inline else => |payload| release(gpa, @TypeOf(payload), payload),
         },
         else => comptime unreachable,
     }
@@ -454,17 +463,21 @@ test "every message is one line and reads back as the same message" {
         .{ .actions = &.{ .{ .name = "bash.stop", .label = "stop" }, .{ .name = "interrupt", .label = "interrupt" } } },
         .{ .actions = &.{} },
         .{ .widget = .{ .name = "footer", .rows = &.{ &.{ block, .{} }, &.{} } } },
-        .{ .activity = .{ .text = tricky, .progress = 45 } },
-        .{ .activity = null },
-        .{ .overlay_open = .{ .id = 4, .place = .top, .width = .{ .cells = 40 }, .height = .{ .percent = 50 }, .nodes = &.{
-            .{ .kind = .box, .children = 1, .title = "Model" },
-            .{ .kind = .column, .children = 3 },
-            .{ .kind = .text, .text = block },
-            .{ .kind = .list, .items = &.{ .{ .label = "a", .detail = "1" }, .{ .label = tricky } }, .filter = true, .selected = 1 },
-            .{ .kind = .field, .value = "x", .placeholder = "name" },
-        } } },
-        .{ .overlay_update = .{ .id = 4, .nodes = &.{.{ .kind = .text }} } },
-        .{ .overlay_close = 4 },
+        .{ .status = .idle },
+        .{ .status = .{ .working = .{ .text = tricky, .progress = 45 } } },
+        .{ .status = .{ .blocked = .permission } },
+        .{ .status = .{ .blocked = .question } },
+        .{ .dialog_open = .{ .id = 4, .body = .{ .confirm = .{ .text = block } } } },
+        .{ .dialog_open = .{ .id = 5, .body = .{ .select = .{
+            .title = "Model",
+            .items = &.{ .{ .label = "a", .detail = "1" }, .{ .label = tricky } },
+            .selected = 1,
+        } } } },
+        .{ .dialog_open = .{
+            .id = 6,
+            .body = .{ .input = .{ .prompt = "Name", .value = "x", .placeholder = tricky } },
+        } },
+        .{ .dialog_close = 4 },
         .prompt_start,
         .{ .prompts_returned = .{ .count = 2, .text = "one\n\ntwo" } },
         .agent_start,
@@ -521,10 +534,12 @@ test "every request is one line and reads back as the same request, with the cha
         .{ .id = 5, .from = other, .method = .{ .set_model = "kimi-k2.6" } },
         .{ .id = 15, .from = other, .method = .{ .set_thinking = .high } },
         .{ .id = 7, .from = other, .method = .{ .press = 4_000_000_000 } },
-        .{ .id = 8, .from = other, .method = .{ .overlay_event = .{ .id = 4, .kind = .submit, .widget = 2, .index = 1, .text = tricky } } },
-        .{ .id = 10, .from = other, .method = .pick_model },
+        .{ .id = 8, .from = other, .method = .{ .dialog_reply = .{ .id = 4, .answer = .{ .confirm = true } } } },
+        .{ .id = 10, .from = other, .method = .{ .dialog_reply = .{ .id = 5, .answer = .{ .select = 1 } } } },
+        .{ .id = 12, .from = other, .method = .{ .dialog_reply = .{ .id = 6, .answer = .{ .input = tricky } } } },
+        .{ .id = 13, .from = other, .method = .{ .dialog_reply = .{ .id = 7, .answer = .cancel } } },
         .{ .id = 11, .from = other, .method = .{ .sandbox_run = .{ .command = "jj", .args = &.{ "log", tricky }, .cwd = "/work dir" } } },
-        .{ .id = std.math.maxInt(protocol.RequestId), .from = other, .method = .pick_model },
+        .{ .id = std.math.maxInt(protocol.RequestId), .from = other, .method = .interrupt },
     };
     for (requests) |request| {
         const line = try oneLine(try encodeRequest(arena, request));
@@ -545,9 +560,9 @@ test "every request is one line and reads back as the same request, with the cha
             .set_model => |name| try testing.expectEqualStrings(request.method.set_model, name),
             .press => |id| try testing.expectEqual(@as(u32, 4_000_000_000), id),
             .sandbox_run => |check| try testing.expectEqualDeep(request.method.sandbox_run, check),
-            .overlay_event => |event| try testing.expectEqualDeep(request.method.overlay_event, event),
+            .dialog_reply => |reply| try testing.expectEqualDeep(request.method.dialog_reply, reply),
             .set_thinking => |level| try testing.expectEqual(request.method.set_thinking, level),
-            .detach, .interrupt, .pick_model, .restart, .stop => {},
+            .detach, .interrupt, .restart, .stop => {},
         }
     }
 }

@@ -16,7 +16,9 @@ const View = @import("view/root.zig").View;
 const view_tool = @import("view/tool.zig");
 const tui_options = @import("options.zig");
 const ProgramStatus = vaxis.Vaxis.ProgramStatus;
-const Overlays = @import("view/overlay.zig").Overlays;
+const dialog_view = @import("view/dialog.zig");
+const Dialogs = dialog_view.Dialogs;
+const dialogs_ui = @import("../ui/dialog.zig");
 
 pub const Event = union(enum) {
     key_press: vaxis.Key,
@@ -126,9 +128,9 @@ const PasteBuffer = struct {
     /// Matched prefix length of `end_marker`. vaxis parses a trailing ESC at
     /// read boundary as the escape key and the remaining marker bytes as text.
     end: usize = 0,
-    /// The overlay widget that had the focus when the paste started, or null
-    /// for the prompt. A paste whose target lost the focus is dropped.
-    target: ?Overlays.Focus = null,
+    /// The dialog that had the focus when the paste started, or null for the
+    /// prompt. A paste whose target lost the focus is dropped.
+    target: ?Dialogs.Focus = null,
     /// Text after the end marker in the same key, which is input again.
     rest: ?[]const u8 = null,
 
@@ -145,20 +147,20 @@ const PasteBuffer = struct {
 
     /// Handles paste events. Returns true when the event belongs to a paste and
     /// the caller must not run the key action table. A finished paste goes to
-    /// the overlay on top, or to `editor` when no overlay is open.
-    fn handle(self: *PasteBuffer, event: Event, editor: *editors.Editor, overlays: *Overlays) !bool {
+    /// the dialog on top, or to `editor` when no dialog is open.
+    fn handle(self: *PasteBuffer, event: Event, editor: *editors.Editor, dialogs: *Dialogs) !bool {
         switch (event) {
             .paste_start => {
                 self.reset();
                 self.active = true;
-                self.target = overlays.focused();
+                self.target = dialogs.focused();
                 return true;
             },
             .paste_end => {
                 if (!self.active) {
                     return false;
                 }
-                try self.finish(editor, overlays);
+                try self.finish(editor, dialogs);
                 return true;
             },
             .key_press => |key| {
@@ -175,7 +177,7 @@ const PasteBuffer = struct {
                     if (next > 0 and text.len > 0 and text[0] == end_marker[next]) {
                         if (next + 1 == end_marker.len) {
                             self.text.shrinkRetainingCapacity(self.text.items.len - (next - 1));
-                            try self.finish(editor, overlays);
+                            try self.finish(editor, dialogs);
                             if (text.len > 1) self.rest = text[1..];
                             return true;
                         }
@@ -195,10 +197,10 @@ const PasteBuffer = struct {
         }
     }
 
-    fn finish(self: *PasteBuffer, editor: *editors.Editor, overlays: *Overlays) !void {
+    fn finish(self: *PasteBuffer, editor: *editors.Editor, dialogs: *Dialogs) !void {
         defer self.reset();
-        if (self.target) |to| return overlays.paste(to, self.text.items);
-        if (overlays.isEmpty()) try editor.insertPaste(self.text.items);
+        if (self.target) |to| return dialogs.paste(to, self.text.items);
+        if (dialogs.isEmpty()) try editor.insertPaste(self.text.items);
     }
 
     fn reset(self: *PasteBuffer) void {
@@ -253,8 +255,8 @@ pub const Tui = struct {
     unseen: bool = false,
     /// The first line of the error that ended the last run.
     failure: ?[]u8 = null,
-    /// Current core activity.
-    activity: ?protocol.core.Activity = null,
+    /// Current core status.
+    core_status: protocol.core.Status = .idle,
     /// Last reported terminal status and its message buffer.
     reported: ?ProgramStatus = null,
     reported_msg: [256]u8 = undefined,
@@ -277,8 +279,8 @@ pub const Tui = struct {
     footer: ?protocol.core.Widget = null,
     /// The borders of the editor as the core set them last.
     editor_borders: ?protocol.core.Widget = null,
-    /// The overlays that the core opened.
-    overlays: Overlays,
+    /// The dialogs that the core and the TUI opened.
+    dialogs: Dialogs,
     /// Where the TUI sends its requests. `attach` sets it.
     core: protocol.Sink(protocol.ui.Request, .blocking) = undefined,
     attached: bool = false,
@@ -321,7 +323,7 @@ pub const Tui = struct {
             .editor = .init(gpa),
             .view = .init(gpa, io),
             .look_arena = .init(gpa),
-            .overlays = .init(gpa),
+            .dialogs = .init(gpa),
             .paste = .init(gpa),
             .preview = .init(gpa),
             .timers = .init(gpa, io),
@@ -368,7 +370,7 @@ pub const Tui = struct {
         };
         self.ctx.cmds.deinit(self.gpa);
         if (self.failure) |text| self.gpa.free(text);
-        if (self.activity) |activity| self.gpa.free(activity.text);
+        self.core_status.deinit(self.gpa);
         self.paste.deinit();
         self.preview.deinit();
         self.view.deinit();
@@ -385,7 +387,7 @@ pub const Tui = struct {
         }
         if (self.footer) |footer| footer.deinit(self.gpa);
         if (self.editor_borders) |borders| borders.deinit(self.gpa);
-        self.overlays.deinit();
+        self.dialogs.deinit();
         if (self.bindings_message) |message| message.deinit(self.gpa);
         if (self.available) |message| message.deinit(self.gpa);
         self.bindings.deinit(self.gpa);
@@ -555,26 +557,41 @@ pub const Tui = struct {
 
     /// What jig does now, for the terminal.
     pub fn programStatus(self: *const Tui) ProgramStatus {
-        if (self.view.working) {
-            // A dialog during a run is a question from the agent or a hook.
-            if (!self.overlays.isEmpty()) return .{ .state = .blocked, .kind = .question, .app = app_name };
-            return self.working();
+        switch (self.core_status) {
+            .blocked => |reason| return .{
+                .state = .blocked,
+                .kind = switch (reason) {
+                    .permission => .permission,
+                    .question => .question,
+                    .auth => .auth,
+                },
+                .app = app_name,
+            },
+            else => {},
         }
+        if (self.view.working) return self.working();
         if (self.failure) |text| return .{ .state = .@"error", .msg = text, .app = app_name };
         if (self.unseen) return .{ .state = .done, .app = app_name };
-        if (self.activity != null) return self.working();
+        if (self.core_status == .working) return self.working();
         return .{ .state = .idle, .app = app_name };
     }
 
     fn working(self: *const Tui) ProgramStatus {
-        const activity = self.activity orelse return .{ .state = .working, .app = app_name };
-        return .{ .state = .working, .msg = activity.text, .progress = activity.progress, .app = app_name };
+        return switch (self.core_status) {
+            .working => |activity| .{
+                .state = .working,
+                .msg = activity.text,
+                .progress = activity.progress,
+                .app = app_name,
+            },
+            .idle, .blocked => .{ .state = .working, .app = app_name },
+        };
     }
 
-    /// Takes ownership of `activity`.
-    fn setActivity(self: *Tui, activity: ?protocol.core.Activity) void {
-        if (self.activity) |old| self.gpa.free(old.text);
-        self.activity = activity;
+    /// Takes ownership of `status`.
+    fn setStatus(self: *Tui, status: protocol.core.Status) void {
+        self.core_status.deinit(self.gpa);
+        self.core_status = status;
     }
 
     const app_name = "jig";
@@ -619,7 +636,7 @@ pub const Tui = struct {
         // vaxis sends a bracketed paste as paste_start, one key per character and
         // paste_end. Collect it so the paste is one insert and never reaches the
         // key action table, where an Enter inside it would submit the prompt.
-        if (try self.paste.handle(event, &self.editor, &self.overlays)) {
+        if (try self.paste.handle(event, &self.editor, &self.dialogs)) {
             if (!self.paste.active or self.showsPaste()) self.dirty = true;
             const rest = self.paste.rest orelse return true;
             self.paste.rest = null;
@@ -648,8 +665,8 @@ pub const Tui = struct {
             },
             .mouse => |mouse| switch (mouse.button) {
                 // TODO: make scroll size/rate configurable
-                // An overlay has no use for the wheel, and the transcript is hidden under it.
-                .wheel_up, .wheel_down => |button| if (self.overlays.isEmpty()) {
+                // A dialog has no use for the wheel, and the transcript is hidden under it.
+                .wheel_up, .wheel_down => |button| if (self.dialogs.isEmpty()) {
                     const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
                     const going = if (self.wheel) |wheel| now - wheel.at_ms <= Wheel.gap_ms else false;
                     const call = if (going) self.wheel.?.call else try self.wheelCall(mouse, null);
@@ -742,10 +759,9 @@ pub const Tui = struct {
                     // The footer tells what the session used.
                     .usage => update.deinit(self.gpa),
                     .widget => |widget| try self.setWidget(widget),
-                    .activity => |activity| self.setActivity(activity),
-                    .overlay_open => try self.overlays.show(update),
-                    .overlay_update => try self.overlays.update(update),
-                    .overlay_close => |id| self.overlays.close(id),
+                    .status => |status| self.setStatus(status),
+                    .dialog_open => |dialog| try self.dialogs.show(dialog, .core),
+                    .dialog_close => |id| self.dialogs.close(.core, id),
                     .bindings => |list| try self.setBindings(update, list),
                     .actions => {
                         if (self.available) |old| old.deinit(self.gpa);
@@ -755,6 +771,7 @@ pub const Tui = struct {
                     .models => |list| if (self.session) |*session| {
                         (protocol.core.Message{ .models = session.models }).deinit(self.gpa);
                         session.models = list;
+                        self.dialogs.close(.model_picker, 0);
                     } else update.deinit(self.gpa),
                     .notice => |notice| {
                         if (notice.kind == .err and self.view.working and self.failure == null) {
@@ -826,7 +843,7 @@ pub const Tui = struct {
                     .restart_failed => {},
                     .unreadable => try self.notify("the core sent an answer that this UI cannot read"),
                     .not_primary => try self.notify("only the primary UI of the session can do that"),
-                    // The action or the overlay ended before the key reached the core.
+                    // The action or the dialog ended before the key reached the core.
                     .unknown_action, .unknown_model, .unsupported, .detached, .not_attached => {},
                 }
             },
@@ -850,8 +867,7 @@ pub const Tui = struct {
                 .set_model,
                 .set_thinking,
                 .press,
-                .overlay_event,
-                .pick_model,
+                .dialog_reply,
                 .stop,
                 => {},
             },
@@ -898,9 +914,9 @@ pub const Tui = struct {
     /// and displays the core's final output as a notice.
     fn coreEnded(self: *Tui, output: []const u8) !void {
         self.attached = false;
-        self.overlays.clear();
+        self.dialogs.clear();
         self.view.working = false;
-        self.setActivity(null);
+        self.setStatus(.idle);
         _ = self.view.animate(null);
 
         var waiting: std.ArrayList(u8) = .empty;
@@ -949,7 +965,7 @@ pub const Tui = struct {
         self.attached = false;
         // What the core shows may change before the next attach.
         self.rebuild = true;
-        self.overlays.clear();
+        self.dialogs.clear();
         defer self.clearPending();
         const id = self.next_id;
         if (!self.request(method, null)) {
@@ -1145,10 +1161,10 @@ pub const Tui = struct {
 
     /// Hands a mouse event to the widgets under the pointer as vxfw does:
     /// each one from the outside in may capture it, then the innermost gets it,
-    /// then it bubbles back out until one consumes it. An open overlay takes
+    /// then it bubbles back out until one consumes it. An open dialog takes
     /// every mouse event.
     fn route(self: *Tui, mouse: vaxis.Mouse) !void {
-        if (!self.overlays.isEmpty() or mouse.row < 0 or mouse.col < 0) {
+        if (!self.dialogs.isEmpty() or mouse.row < 0 or mouse.col < 0) {
             return;
         }
         var hits: std.ArrayList(vxfw.HitResult) = .empty;
@@ -1261,20 +1277,13 @@ pub const Tui = struct {
     fn pressKey(self: *Tui, key: vaxis.Key) !KeyResult {
         // Before the core sent its bindings, a way out.
         if (self.bindings_message == null and key.matches('c', .{ .ctrl = true })) return .quit;
-        // An overlay gets the key first, and a key it has no use for never reaches the editor.
-        const overlay = try self.overlays.handleKey(key, self.width);
-        switch (overlay) {
-            .none => {},
+        // A dialog gets the key first, and a key it has no use for never reaches the editor.
+        const outcome = try self.dialogs.handleKey(key, self.width);
+        switch (outcome) {
+            .none, .ignored => {},
             .handled => return .handled,
-            .ignored => {},
-            .event => |event| {
-                const copy = try event.dupe(self.gpa);
-                if (!self.canRequest() or !self.request(.{ .overlay_event = copy }, null)) {
-                    copy.deinit(self.gpa);
-                    try self.notify(busy);
-                    return .handled;
-                }
-                if (event.kind == .cancel) self.overlays.close(event.id);
+            .answered => |answered| {
+                try self.answer(answered);
                 return .handled;
             },
         }
@@ -1292,8 +1301,65 @@ pub const Tui = struct {
             try self.ask(.{ .press = bound.id });
             return .handled;
         }
-        if (overlay == .none) try self.editor.handleKey(key, self.width);
+        if (outcome == .none) try self.editor.handleKey(key, self.width);
         return .handled;
+    }
+
+    /// Acts on the answer to the dialog on top, then closes the dialog.
+    fn answer(self: *Tui, answered: dialog_view.Answered) !void {
+        switch (answered.source) {
+            .core => {
+                if (!self.canRequest()) return self.notify(busy);
+                const copy = try answered.reply.dupe(self.gpa);
+                if (!self.request(.{ .dialog_reply = copy }, null)) {
+                    copy.deinit(self.gpa);
+                    return self.notify(busy);
+                }
+                self.dialogs.pop();
+            },
+            .model_picker => {
+                defer self.dialogs.pop();
+                switch (answered.reply.answer) {
+                    .select => |index| {
+                        const items = self.dialogs.top().?.dialog.body.select.items;
+                        const name = try self.gpa.dupe(u8, items[index].label);
+                        if (!self.canRequest() or !self.request(.{ .set_model = name }, null)) {
+                            self.gpa.free(name);
+                            try self.notify(busy);
+                        }
+                    },
+                    else => {},
+                }
+            },
+        }
+    }
+
+    /// Opens a picker of the models of the session.
+    fn pickModel(self: *Tui) !void {
+        const session = self.session orelse return;
+        if (session.models.len == 0) return;
+        const dialog: dialogs_ui.Dialog = blk: {
+            const title = try self.gpa.dupe(u8, "Model");
+            errdefer self.gpa.free(title);
+            const items = try self.gpa.alloc(dialogs_ui.Item, session.models.len);
+            var made: usize = 0;
+            errdefer {
+                for (items[0..made]) |item| self.gpa.free(item.label);
+                self.gpa.free(items);
+            }
+            var selected: u32 = 0;
+            for (session.models, items, 0..) |choice, *item, index| {
+                item.* = .{ .label = try self.gpa.dupe(u8, choice.name) };
+                made += 1;
+                if (std.mem.eql(u8, choice.name, session.model)) selected = @intCast(index);
+            }
+            break :blk .{ .id = 0, .body = .{ .select = .{
+                .title = title,
+                .items = items,
+                .selected = selected,
+            } } };
+        };
+        try self.dialogs.show(dialog, .model_picker);
     }
 
     /// Sends a request that needs no more than its response, or tells the
@@ -1332,11 +1398,25 @@ pub const Tui = struct {
     }
 
     fn runUiAction(self: *Tui, name: []const u8) !KeyResult {
-        const Name = enum { submit, newline, clear_prompt, quit, page_up, page_down, toggle_expanded, toggle_thinking, cycle_model, cycle_level, pick_model, restart, @"suspend" };
+        const Name = enum {
+            submit,
+            newline,
+            clear_prompt,
+            quit,
+            page_up,
+            page_down,
+            toggle_expanded,
+            toggle_thinking,
+            cycle_model,
+            cycle_level,
+            pick_model,
+            restart,
+            @"suspend",
+        };
         const action = std.meta.stringToEnum(Name, name) orelse return .passed;
-        // The prompt is hidden under an open overlay.
+        // The prompt is hidden under an open dialog.
         switch (action) {
-            .submit, .newline, .clear_prompt => if (!self.overlays.isEmpty()) return .passed,
+            .submit, .newline, .clear_prompt, .pick_model => if (!self.dialogs.isEmpty()) return .passed,
             else => {},
         }
         switch (action) {
@@ -1351,7 +1431,7 @@ pub const Tui = struct {
             .toggle_thinking => self.transcript.toggleThinking(),
             .cycle_level => try self.cycleLevel(),
             .cycle_model => try self.cycleModel(),
-            .pick_model => try self.ask(.pick_model),
+            .pick_model => try self.pickModel(),
             .restart => {
                 const id = self.next_id;
                 try self.ask(.restart);
@@ -1364,15 +1444,15 @@ pub const Tui = struct {
         return .handled;
     }
 
-    /// Whether the prompt shows the open paste. An overlay shows none.
+    /// Whether the prompt shows the open paste. A dialog shows none.
     fn showsPaste(self: *const Tui) bool {
-        return self.paste.active and self.paste.target == null and self.overlays.isEmpty();
+        return self.paste.active and self.paste.target == null and self.dialogs.isEmpty();
     }
 
     pub fn draw(self: *Tui, win: vaxis.Window) !void {
         self.dirty = false;
         self.view.queued = self.queued.items;
-        self.view.overlays = &self.overlays;
+        self.view.dialogs = &self.dialogs;
         const editor = if (self.showsPaste()) preview: {
             try self.paste.show(&self.editor, &self.preview);
             break :preview &self.preview;
@@ -1463,14 +1543,14 @@ const Timers = struct {
 test "a bracketed paste inserts once and never submits" {
     var paste = PasteBuffer.init(testing.allocator);
     defer paste.deinit();
-    var overlays: Overlays = .init(testing.allocator);
-    defer overlays.deinit();
+    var dialogs: Dialogs = .init(testing.allocator);
+    defer dialogs.deinit();
 
     var editor = editors.Editor.init(testing.allocator);
     defer editor.deinit();
 
     // Keys outside a paste belong to the key action table.
-    try testing.expect(!try paste.handle(.{ .key_press = .{ .codepoint = 'x', .text = "x" } }, &editor, &overlays));
+    try testing.expect(!try paste.handle(.{ .key_press = .{ .codepoint = 'x', .text = "x" } }, &editor, &dialogs));
     try testing.expectEqualStrings("", editor.slice());
 
     // vaxis sends paste_start, one key per character (a newline is Enter) and paste_end.
@@ -1481,7 +1561,7 @@ test "a bracketed paste inserts once and never submits" {
         .{ .key_press = .{ .codepoint = 'b', .text = "b" } },
         .paste_end,
     };
-    for (events) |event| try testing.expect(try paste.handle(event, &editor, &overlays));
+    for (events) |event| try testing.expect(try paste.handle(event, &editor, &dialogs));
 
     try testing.expect(!paste.active);
     try testing.expectEqualStrings("a\nb", editor.slice());
@@ -1490,8 +1570,8 @@ test "a bracketed paste inserts once and never submits" {
 test "a paste maps control keys to text and ignores the rest" {
     var paste = PasteBuffer.init(testing.allocator);
     defer paste.deinit();
-    var overlays: Overlays = .init(testing.allocator);
-    defer overlays.deinit();
+    var dialogs: Dialogs = .init(testing.allocator);
+    defer dialogs.deinit();
 
     var editor = editors.Editor.init(testing.allocator);
     defer editor.deinit();
@@ -1505,7 +1585,7 @@ test "a paste maps control keys to text and ignores the rest" {
         .{ .key_press = .{ .codepoint = 'b', .text = "b" } },
         .paste_end,
     };
-    for (events) |event| try testing.expect(try paste.handle(event, &editor, &overlays));
+    for (events) |event| try testing.expect(try paste.handle(event, &editor, &dialogs));
 
     // insertPaste expands tabs, so the tab arrives as four spaces.
     try testing.expectEqualStrings("a\n    b", editor.slice());
@@ -1514,22 +1594,23 @@ test "a paste maps control keys to text and ignores the rest" {
 test "a paste of more than ten lines becomes one marker that expands for the agent" {
     var paste = PasteBuffer.init(testing.allocator);
     defer paste.deinit();
-    var overlays: Overlays = .init(testing.allocator);
-    defer overlays.deinit();
+    var dialogs: Dialogs = .init(testing.allocator);
+    defer dialogs.deinit();
 
     var editor = editors.Editor.init(testing.allocator);
     defer editor.deinit();
 
-    try testing.expect(try paste.handle(.paste_start, &editor, &overlays));
+    try testing.expect(try paste.handle(.paste_start, &editor, &dialogs));
     var buf: [1]u8 = undefined;
     for ("abcdefghijkl", 0..) |char, index| {
         if (index > 0) {
-            try testing.expect(try paste.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }, &editor, &overlays));
+            const enter: Event = .{ .key_press = .{ .codepoint = vaxis.Key.enter } };
+            try testing.expect(try paste.handle(enter, &editor, &dialogs));
         }
         buf[0] = char;
-        try testing.expect(try paste.handle(.{ .key_press = .{ .codepoint = char, .text = &buf } }, &editor, &overlays));
+        try testing.expect(try paste.handle(.{ .key_press = .{ .codepoint = char, .text = &buf } }, &editor, &dialogs));
     }
-    try testing.expect(try paste.handle(.paste_end, &editor, &overlays));
+    try testing.expect(try paste.handle(.paste_end, &editor, &dialogs));
 
     try testing.expectEqualStrings("[paste #1 +12 lines]", editor.slice());
 }
@@ -1961,8 +2042,6 @@ test "core bindings replace prior ones, latest key wins and function bindings fi
     try testing.expectEqualStrings("x", tui.editor.slice());
 
     try testing.expect(try tui.handle(ctrl('g')));
-    try testing.expectEqual(@as(usize, 1), harness.sent.count(.pick_model));
-    try harness.respond(.ok);
     try harness.allow(&.{"mine.go"});
     try testing.expect(try tui.handle(ctrl('g')));
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.f5 } }));
@@ -1970,11 +2049,15 @@ test "core bindings replace prior ones, latest key wins and function bindings fi
     try testing.expectEqual(@as(u32, 52), harness.sent.requests.items[harness.sent.requests.items.len - 1].method.press);
 }
 
-fn overlayOpen(id: u32, nodes: []const @import("../ui/overlay.zig").Node) !protocol.core.Message {
-    return .{ .overlay_open = try (protocol.core.Overlay{ .id = id, .nodes = nodes }).dupe(testing.allocator) };
+fn dialogOpen(dialog: dialogs_ui.Dialog) !protocol.core.Message {
+    return .{ .dialog_open = try dialog.dupe(testing.allocator) };
 }
 
-test "open overlay intercepts keys, submits to core and closes on esc" {
+fn lastMethod(harness: *Harness) protocol.ui.Request.Method {
+    return harness.sent.requests.items[harness.sent.requests.items.len - 1].method;
+}
+
+test "an open dialog takes keys, replies to the core and closes itself" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var harness: Harness = undefined;
@@ -1983,19 +2066,13 @@ test "open overlay intercepts keys, submits to core and closes on esc" {
     const tui = harness.tui;
     try tui.editor.insert("draft");
 
-    try harness.apply(try overlayOpen(5, &.{
-        .{ .kind = .box, .children = 1, .title = "Model" },
-        .{ .kind = .list, .items = &.{ .{ .label = "one" }, .{ .label = "two" } }, .filter = true },
-    }));
+    try harness.apply(try dialogOpen(.{ .id = 5, .body = .{ .select = .{
+        .title = "Pick",
+        .items = &.{ .{ .label = "one" }, .{ .label = "two" } },
+    } } }));
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 't', .text = "t" } }));
-    try harness.key(vaxis.Key.enter);
-    const submitted = harness.sent.requests.items[harness.sent.requests.items.len - 1].method.overlay_event;
-    try testing.expectEqual(@as(u32, 5), submitted.id);
-    try testing.expectEqual(@as(?u32, 1), submitted.index);
-    try harness.respond(.ok);
-    try testing.expectEqualStrings("draft", tui.editor.slice());
 
-    // A key that the overlay has no use for still reaches the bindings.
+    // A key that the dialog has no use for still reaches the bindings.
     const expanded = tui.transcript.expanded_all;
     try testing.expect(try tui.handle(ctrl('o')));
     try testing.expectEqual(!expanded, tui.transcript.expanded_all);
@@ -2007,19 +2084,28 @@ test "open overlay intercepts keys, submits to core and closes on esc" {
     var found = false;
     for (0..16) |row| {
         const text = try screen.row(@intCast(row), arena_state.allocator());
-        found = found or std.mem.find(u8, text, "╭─ Model ") != null;
+        found = found or std.mem.find(u8, text, "╭─ Pick ") != null;
     }
     try testing.expect(found);
 
-    try harness.key(vaxis.Key.escape);
-    try testing.expectEqual(.cancel, harness.sent.requests.items[harness.sent.requests.items.len - 1].method.overlay_event.kind);
+    try harness.key(vaxis.Key.enter);
+    const replied = lastMethod(&harness).dialog_reply;
+    try testing.expectEqual(@as(u32, 5), replied.id);
+    try testing.expectEqual(@as(u32, 1), replied.answer.select);
     try harness.respond(.ok);
-    try testing.expect(tui.overlays.isEmpty());
+    try testing.expect(tui.dialogs.isEmpty());
+    try testing.expectEqualStrings("draft", tui.editor.slice());
+
+    try harness.apply(try dialogOpen(.{ .id = 6, .body = .{ .input = .{ .prompt = "Name" } } }));
+    try harness.key(vaxis.Key.escape);
+    try testing.expectEqual(dialogs_ui.Answer.cancel, lastMethod(&harness).dialog_reply.answer);
+    try harness.respond(.ok);
+    try testing.expect(tui.dialogs.isEmpty());
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = '!', .text = "!" } }));
     try testing.expectEqualStrings("draft!", tui.editor.slice());
 }
 
-test "an open overlay takes a paste, clicks and prompt keys without changing the hidden prompt" {
+test "an open dialog takes a paste, clicks and prompt keys without changing the hidden prompt" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
@@ -2027,17 +2113,11 @@ test "an open overlay takes a paste, clicks and prompt keys without changing the
     try tui.editor.insert("draft");
     try appendTool(tui);
 
-    try harness.apply(try overlayOpen(5, &.{
-        .{ .kind = .box, .children = 1 },
-        .{ .kind = .field, .value = "x" },
-    }));
+    try harness.apply(try dialogOpen(.{ .id = 5, .body = .{ .input = .{ .value = "x" } } }));
     try feed(tui, &.{"\x1b[200~one\rtwo\x1b[201~"});
-    try testing.expectEqualStrings("xone", tui.overlays.open.items[0].states[1].field.slice());
+    try testing.expectEqualStrings("xone", tui.dialogs.open.items[0].state.field.slice());
     try testing.expectEqualStrings("draft", tui.editor.slice());
 
-    try harness.apply(try overlayOpen(6, &.{ .{ .kind = .box, .children = 1 }, .{ .kind = .text } }));
-    try feed(tui, &.{"\x1b[200~more\x1b[201~"});
-    try harness.key(vaxis.Key.enter);
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter, .mods = .{ .shift = true } } }));
     try testing.expectEqualStrings("draft", tui.editor.slice());
     try harness.expectSubmitted(&.{});
@@ -2056,7 +2136,7 @@ test "an open overlay takes a paste, clicks and prompt keys without changing the
     try testing.expect(tui.view.follow);
 }
 
-test "a paste goes only to the widget that had the focus when it started" {
+test "a paste goes only to the dialog that had the focus when it started" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
@@ -2064,48 +2144,90 @@ test "a paste goes only to the widget that had the focus when it started" {
     try tui.editor.insert("draft");
 
     try feed(tui, &.{"\x1b[200~one"});
-    try harness.apply(try overlayOpen(5, &.{.{ .kind = .field }}));
+    try harness.apply(try dialogOpen(.{ .id = 5, .body = .{ .input = .{} } }));
     try feed(tui, &.{"\x1b[201~"});
-    try testing.expectEqualStrings("", tui.overlays.open.items[0].states[0].field.slice());
+    try testing.expectEqualStrings("", tui.dialogs.open.items[0].state.field.slice());
     try testing.expectEqualStrings("draft", tui.editor.slice());
 
     tui.dirty = false;
     try feed(tui, &.{"\x1b[200~two"});
     try testing.expect(!tui.dirty);
-    try harness.apply(.{ .overlay_close = 5 });
+    try harness.apply(.{ .dialog_close = 5 });
     try feed(tui, &.{"\x1b[201~"});
     try testing.expect(tui.dirty);
     try testing.expectEqualStrings("draft", tui.editor.slice());
 
-    try harness.apply(try overlayOpen(6, &.{.{ .kind = .list, .items = &.{ .{ .label = "a" }, .{ .label = "b" } }, .filter = true, .selected = 1 }}));
+    try harness.apply(try dialogOpen(.{
+        .id = 6,
+        .body = .{ .select = .{ .items = &.{ .{ .label = "a" }, .{ .label = "b" } }, .selected = 1 } },
+    }));
     try feed(tui, &.{"\x1b[200~\rb\x1b[201~"});
-    const list = tui.overlays.open.items[0].states[0].list;
+    const list = tui.dialogs.open.items[0].state.list;
     try testing.expectEqual(@as(u32, 1), list.selected);
     try testing.expectEqualStrings("", list.filter.items);
-    try harness.apply(.{ .overlay_close = 6 });
-
-    // An update that keeps the field keeps the paste; one that puts a list in its place drops it.
-    try harness.apply(try overlayOpen(7, &.{.{ .kind = .field }}));
-    try feed(tui, &.{"\x1b[200~kept"});
-    try harness.apply(.{ .overlay_update = try (protocol.core.Overlay{ .id = 7, .nodes = &.{.{ .kind = .field }} }).dupe(testing.allocator) });
-    try feed(tui, &.{"\x1b[201~"});
-    try testing.expectEqualStrings("kept", tui.overlays.open.items[0].states[0].field.slice());
-    try feed(tui, &.{"\x1b[200~lost"});
-    try harness.apply(.{ .overlay_update = try (protocol.core.Overlay{ .id = 7, .nodes = &.{.{ .kind = .list, .items = &.{.{ .label = "lost" }}, .filter = true }} }).dupe(testing.allocator) });
-    try feed(tui, &.{"\x1b[201~"});
-    try testing.expectEqualStrings("", tui.overlays.open.items[0].states[0].list.filter.items);
+    try harness.apply(.{ .dialog_close = 6 });
+    try testing.expect(tui.dialogs.isEmpty());
 }
 
-test "ctrl+l opens model picker and core closes overlays by id" {
+test "ctrl+l opens the model picker, which sets the model it picks" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
-    try testing.expect(try harness.tui.handle(ctrl('l')));
-    try testing.expectEqual(@as(usize, 1), harness.sent.count(.pick_model));
+    const tui = harness.tui;
+    const gpa = testing.allocator;
+    const choices = try gpa.alloc(protocol.core.Session.Choice, 2);
+    choices[0] = .{ .name = try dupe("fake/a") };
+    choices[1] = .{ .name = try dupe("fake/b") };
+    tui.session.?.models = choices;
+    try harness.apply(.{ .selection = .{ .model = try dupe("fake/a"), .level = null } });
+
+    const sent = harness.sent.requests.items.len;
+    try testing.expect(try tui.handle(ctrl('l')));
+    try testing.expectEqual(sent, harness.sent.requests.items.len);
+    try testing.expectEqual(@as(u32, 0), tui.dialogs.open.items[0].state.list.selected);
+    try harness.key(vaxis.Key.down);
+    try harness.key(vaxis.Key.enter);
+    try testing.expectEqualStrings("fake/b", lastMethod(&harness).set_model);
     try harness.respond(.ok);
-    try harness.apply(try overlayOpen(9, &.{.{ .kind = .list }}));
-    try harness.apply(.{ .overlay_close = 9 });
-    try testing.expect(harness.tui.overlays.isEmpty());
+    try testing.expect(tui.dialogs.isEmpty());
+
+    // A second ctrl+l does not stack a duplicate picker, and a models update closes it.
+    try testing.expect(try tui.handle(ctrl('l')));
+    try testing.expect(try tui.handle(ctrl('l')));
+    try testing.expectEqual(@as(usize, 1), tui.dialogs.open.items.len);
+    const updated = try gpa.alloc(protocol.core.Session.Choice, 1);
+    updated[0] = .{ .name = try dupe("fake/c") };
+    try harness.apply(.{ .models = updated });
+    try testing.expect(tui.dialogs.isEmpty());
+
+    // A core dialog on top of the picker closes by its id.
+    try testing.expect(try tui.handle(ctrl('l')));
+    try harness.apply(try dialogOpen(.{ .id = 9, .body = .{ .input = .{} } }));
+    try harness.apply(.{ .dialog_close = 9 });
+    try testing.expectEqual(dialog_view.Source.model_picker, tui.dialogs.focused().?.source);
+    try harness.key(vaxis.Key.escape);
+    try testing.expect(tui.dialogs.isEmpty());
+    try testing.expectEqual(sent + 1, harness.sent.requests.items.len);
+}
+
+test "a core dialog stays open when the core is busy so the user can retry" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.apply(try dialogOpen(.{ .id = 5, .body = .{ .input = .{ .value = "ok" } } }));
+
+    tui.core = refusing;
+    try harness.key(vaxis.Key.enter);
+    try testing.expect(!tui.dialogs.isEmpty());
+    const notices = tui.transcript.items.items;
+    try testing.expectEqualStrings(Tui.busy, notices[notices.len - 1].notice.text);
+
+    tui.core = harness.sent.sink();
+    try harness.key(vaxis.Key.enter);
+    try testing.expect(tui.dialogs.isEmpty());
+    try testing.expectEqualStrings("ok", lastMethod(&harness).dialog_reply.answer.input);
+    try harness.respond(.ok);
 }
 
 test "before the core sent its bindings, ctrl c quits" {
@@ -2710,19 +2832,16 @@ test "a result the UI could not read fails its request" {
     try testing.expectEqual(0, tui.pending.items.len);
 }
 
-test "detach closes overlays and subsequent attach requests replay" {
+test "detach closes dialogs and subsequent attach requests replay" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(try overlayOpen(5, &.{
-        .{ .kind = .box, .children = 1, .title = "Model" },
-        .{ .kind = .list, .items = &.{.{ .label = "one" }}, .filter = true },
-    }));
+    try harness.apply(try dialogOpen(.{ .id = 5, .body = .{ .select = .{ .items = &.{.{ .label = "one" }} } } }));
 
     try tui.loop.queue.push(.{ .core = .{ .response = .{ .id = tui.next_id, .outcome = .{ .result = .detach } } } });
     tui.detach();
-    try testing.expect(tui.overlays.isEmpty());
+    try testing.expect(tui.dialogs.isEmpty());
     try tui.attach(harness.sent.sink());
 
     const requests = harness.sent.requests.items;
@@ -2794,12 +2913,30 @@ test "the TUI tells the terminal whether it works, waits for an answer, failed o
 
     try harness.apply(.agent_start);
     try testing.expectEqual(ProgramStatus.State.working, tui.programStatus().state);
-    try harness.apply(.{ .activity = .{ .text = try testing.allocator.dupe(u8, "Reading tests"), .progress = 40 } });
-    try testing.expect(Tui.sameStatus(tui.programStatus(), .{ .state = .working, .msg = "Reading tests", .progress = 40 }));
-    try harness.apply(.{ .activity = null });
-    try harness.apply(try overlayOpen(5, &.{ .{ .kind = .box, .children = 1 }, .{ .kind = .text } }));
+    try harness.apply(.{ .status = .{ .working = .{
+        .text = try testing.allocator.dupe(u8, "Reading tests"),
+        .progress = 40,
+    } } });
+    try testing.expect(Tui.sameStatus(
+        tui.programStatus(),
+        .{ .state = .working, .msg = "Reading tests", .progress = 40 },
+    ));
+    // A local model picker during a run does not mark the core blocked.
+    const choices = try testing.allocator.alloc(protocol.core.Session.Choice, 1);
+    choices[0] = .{ .name = try dupe("fake/a") };
+    tui.session.?.models = choices;
+    try testing.expect(try tui.handle(ctrl('l')));
+    try testing.expect(Tui.sameStatus(
+        tui.programStatus(),
+        .{ .state = .working, .msg = "Reading tests", .progress = 40 },
+    ));
+    try harness.key(vaxis.Key.escape);
+
+    try harness.apply(.{ .status = .{ .blocked = .question } });
     try testing.expect(Tui.sameStatus(tui.programStatus(), .{ .state = .blocked, .kind = .question }));
-    try harness.apply(.{ .overlay_close = 5 });
+    try harness.apply(.{ .status = .{ .blocked = .permission } });
+    try testing.expect(Tui.sameStatus(tui.programStatus(), .{ .state = .blocked, .kind = .permission }));
+    try harness.apply(.{ .status = .idle });
     try testing.expectEqual(ProgramStatus.State.working, tui.programStatus().state);
 
     try harness.apply(.{ .notice = .{ .kind = .err, .text = try testing.allocator.dupe(u8, "rate limited\nretry later") } });

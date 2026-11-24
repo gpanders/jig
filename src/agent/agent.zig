@@ -17,7 +17,8 @@ const Jobs = tools.Jobs;
 const protocol = @import("../protocol.zig");
 const widgets = @import("../ui/widgets.zig");
 const actions = @import("../ui/actions.zig");
-const overlays = @import("../ui/overlay.zig");
+const dialogs = @import("../ui/dialog.zig");
+const ui_content = @import("../ui/content.zig");
 const ui_options = @import("../ui/options.zig");
 const keys = @import("../ui/keys.zig");
 const sessions = @import("../sessions.zig");
@@ -114,7 +115,7 @@ pub const Agent = struct {
     own_bindings: ?*actions.Bindings = null,
     /// Runs the functions that keys are bound to.
     caller: ?actions.Caller,
-    next_overlay: std.atomic.Value(u32) = .init(1),
+    next_dialog: std.atomic.Value(u32) = .init(1),
     /// Pending `confirm` dialogs keyed by id.
     confirms: std.AutoHashMapUnmanaged(u32, *Reply) = .empty,
     confirms_lock: std.Io.Mutex = .init,
@@ -145,10 +146,9 @@ pub const Agent = struct {
         catalog: CatalogState,
         /// `trigger` asks for an action by name. The owner owns the name.
         trigger: []const u8,
-        /// The owner owns the overlay.
-        overlay_open: struct { overlay: overlays.Overlay, handler: OverlayHandler },
-        overlay_update: overlays.Overlay,
-        overlay_close: u32,
+        /// The owner owns the dialog.
+        dialog_open: struct { dialog: dialogs.Dialog, handler: DialogHandler },
+        dialog_close: u32,
         /// The ui_attach hooks ran. The owner owns it.
         attached: Attached,
         /// The owner ends once its work ended.
@@ -158,7 +158,7 @@ pub const Agent = struct {
         painted: ?i64,
         /// A function of a key ended.
         key_ended,
-        /// A handler of an overlay handled its event.
+        /// A handler of a dialog handled its reply.
         delivered,
         /// The writer of the outbox `seq` reports.
         outbox: struct { seq: u32, news: Outbox.News },
@@ -181,7 +181,7 @@ pub const Agent = struct {
         }
     };
 
-    pub const OverlayHandler = overlays.Handler;
+    pub const DialogHandler = dialogs.Handler;
 
     /// Prompts of the user, in order.
     pub const Prompts = struct {
@@ -574,12 +574,11 @@ pub const Agent = struct {
             .message => |message| message.deinit(self.gpa),
             .wake => |event| event.deinit(self.gpa),
             .trigger, .activity => |text| self.gpa.free(text),
-            .overlay_open => |open| open.overlay.deinit(self.gpa),
-            .overlay_update => |overlay| overlay.deinit(self.gpa),
+            .dialog_open => |open| open.dialog.deinit(self.gpa),
             .attached => |attached| attached.deinit(self.gpa),
             .done, .run, .calls_ended, .end, .chosen, .rebound => {},
             .spawn => |spawned| spawned.ended.set(self.io),
-            .overlay_close, .catalog, .models, .compacting => {},
+            .dialog_close, .catalog, .models, .compacting => {},
             .key_ended, .delivered, .painted, .outbox => {},
         };
         self.bindings.changed = null;
@@ -689,41 +688,39 @@ pub const Agent = struct {
         return true;
     }
 
-    /// Opens an overlay above existing overlays and returns its id. Callable
-    /// from any task. Copies `overlay` (ignoring its id). `handler` receives
-    /// user events in order, or an immediate cancel if no UI is attached or
-    /// the agent is stopping.
-    pub fn openOverlay(self: *Agent, overlay: overlays.Overlay, handler: OverlayHandler) std.mem.Allocator.Error!u32 {
-        const id = self.next_overlay.fetchAdd(1, .monotonic);
-        try self.openOverlayAs(id, overlay, handler);
+    /// Opens a dialog and returns its id. Callable from any task. Copies
+    /// `dialog` (ignoring its id). `handler` receives one reply or cancel, or
+    /// an immediate cancel if no UI is attached or the agent is stopping.
+    pub fn openDialog(self: *Agent, dialog: dialogs.Dialog, handler: DialogHandler) std.mem.Allocator.Error!u32 {
+        const id = self.next_dialog.fetchAdd(1, .monotonic);
+        try self.openDialogAs(id, dialog, handler);
         return id;
     }
 
-    fn openOverlayAs(
+    fn openDialogAs(
         self: *Agent,
         id: u32,
-        overlay: overlays.Overlay,
-        handler: OverlayHandler,
+        dialog: dialogs.Dialog,
+        handler: DialogHandler,
     ) std.mem.Allocator.Error!void {
-        var copy = try overlay.dupe(self.gpa);
+        var copy = try dialog.dupe(self.gpa);
         copy.id = id;
-        const open: Event = .{ .overlay_open = .{ .overlay = copy, .handler = handler } };
+        const open: Event = .{ .dialog_open = .{ .dialog = copy, .handler = handler } };
         self.events.putUncancelable(self.io, open) catch unreachable;
     }
 
-    /// Whether the owner handles the events of an overlay itself, at once.
-    pub fn native(handler: OverlayHandler) bool {
-        return handler.deliver == confirmEvent or handler.deliver == pickerEvent;
+    /// Whether the owner handles the reply of a dialog itself, at once.
+    pub fn native(handler: DialogHandler) bool {
+        return handler.deliver == confirmReply;
     }
 
     /// Shows a confirmation dialog for `question` and waits for the answer.
     /// Callable from any task outside the agent's own tasks. Returns false on
     /// rejection, missing UI, interrupt or if `abandoned` is set first.
     pub fn confirm(self: *Agent, question: []const u8, abandoned: ?*const Latch) bool {
-        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
-        defer arena_state.deinit();
-        const nodes = overlays.confirmNodes(arena_state.allocator(), &.{.{ .text = question }}) catch return false;
-        const id = self.next_overlay.fetchAdd(1, .monotonic);
+        const block = ui_content.Block.init(self.gpa, &.{.{ .text = question }}) catch return false;
+        defer block.deinit(self.gpa);
+        const id = self.next_dialog.fetchAdd(1, .monotonic);
         var reply: Reply = .{};
         {
             self.confirms_lock.lockUncancelable(self.io);
@@ -742,14 +739,15 @@ pub const Agent = struct {
         var gone: Latch.Listener = .{ .event = &reply.done };
         if (abandoned) |flag| flag.listen(self.io, &gone);
         defer if (abandoned) |flag| flag.unlisten(self.io, &gone);
-        self.openOverlayAs(id, .{ .id = id, .nodes = nodes }, .{ .ctx = self, .deliver = confirmEvent }) catch return false;
+        const dialog: dialogs.Dialog = .{ .id = id, .body = .{ .confirm = .{ .text = block } } };
+        self.openDialogAs(id, dialog, .{ .ctx = self, .deliver = confirmReply }) catch return false;
         const canceled = if (reply.done.wait(self.io)) false else |err| switch (err) {
             error.Canceled => true,
         };
         // Interrupt or abandonment overrides a concurrent answer.
         if (canceled or self.abort.isSet() or if (abandoned) |flag| flag.isSet() else false) {
             if (canceled) self.io.recancel();
-            self.closeOverlay(id);
+            self.closeDialog(id);
             return false;
         }
         return reply.yes;
@@ -760,20 +758,22 @@ pub const Agent = struct {
         done: std.Io.Event = .unset,
     };
 
-    /// Runs on the owner, which closes the dialog on a submit.
-    pub fn confirmEvent(ctx: *anyopaque, event: overlays.Event, ended: overlays.Ended) error{OutOfMemory}!void {
+    pub fn confirmReply(ctx: *anyopaque, reply: dialogs.Reply, ended: dialogs.Ended) error{OutOfMemory}!void {
         const self: *Agent = @ptrCast(@alignCast(ctx));
         defer ended.call();
-        const yes = event.kind == .submit and event.index == 0;
+        const yes = switch (reply.answer) {
+            .confirm => |accepted| accepted,
+            else => false,
+        };
         self.confirms_lock.lockUncancelable(self.io);
         defer self.confirms_lock.unlock(self.io);
-        const reply = self.confirms.get(event.id) orelse return;
-        reply.yes = yes;
-        reply.done.set(self.io);
+        const waiter = self.confirms.get(reply.id) orelse return;
+        waiter.yes = yes;
+        waiter.done.set(self.io);
     }
 
     /// Tells the owner that a function of a key ended.
-    pub fn endedKey(self: *Agent) overlays.Ended {
+    pub fn endedKey(self: *Agent) dialogs.Ended {
         return .{ .ctx = self, .run = postKeyEnded };
     }
 
@@ -792,8 +792,8 @@ pub const Agent = struct {
         self.events.putUncancelable(self.io, .{ .outbox = .{ .seq = seq, .news = news } }) catch unreachable;
     }
 
-    /// Tells the owner that a handler of an overlay handled its event.
-    pub fn endedDelivery(self: *Agent) overlays.Ended {
+    /// Tells the owner that a handler of a dialog handled its reply.
+    pub fn endedDelivery(self: *Agent) dialogs.Ended {
         return .{ .ctx = self, .run = postDelivered };
     }
 
@@ -802,34 +802,9 @@ pub const Agent = struct {
         self.events.putUncancelable(self.io, .delivered) catch unreachable;
     }
 
-    /// Gives the open overlay `id` the widgets of `overlay`, from any task.
-    pub fn updateOverlay(self: *Agent, id: u32, overlay: overlays.Overlay) std.mem.Allocator.Error!void {
-        var copy = try overlay.dupe(self.gpa);
-        copy.id = id;
-        self.events.putUncancelable(self.io, .{ .overlay_update = copy }) catch unreachable;
-    }
-
-    /// Closes the overlay `id`, from any task. Its handler hears nothing more.
-    pub fn closeOverlay(self: *Agent, id: u32) void {
-        self.events.putUncancelable(self.io, .{ .overlay_close = id }) catch unreachable;
-    }
-
-    /// The models that can be selected, in order, for the picker.
-    pub fn selectableModels(self: *Agent, arena: std.mem.Allocator) std.mem.Allocator.Error![]const usize {
-        var list: std.ArrayList(usize) = .empty;
-        for (self.models, 0..) |*entry, index| {
-            if (self.usable(entry)) try list.append(arena, index);
-        }
-        return list.items;
-    }
-
-    pub fn pickerHandler(self: *Agent) OverlayHandler {
-        return .{ .ctx = self, .deliver = pickerEvent };
-    }
-
-    /// Marks the picker, whose events the owner handles itself.
-    pub fn pickerEvent(_: *anyopaque, _: overlays.Event, ended: overlays.Ended) error{OutOfMemory}!void {
-        ended.call();
+    /// Closes the dialog `id`, from any task. Its handler hears nothing more.
+    pub fn closeDialog(self: *Agent, id: u32) void {
+        self.events.putUncancelable(self.io, .{ .dialog_close = id }) catch unreachable;
     }
 
     /// Self-contained snapshot handed from `Owner` to `paintWorker`.
@@ -1278,22 +1253,48 @@ fn expectWidget(log: *EventLog, name: []const u8, text: []const u8) !void {
     }
 }
 
-/// Waits until the last activity that `log` got has `text`, or is null
-/// when `text` is.
+/// Waits until the last status that `log` got is working with `text`, or idle
+/// when `text` is null.
 fn expectActivity(log: *EventLog, text: ?[]const u8) !void {
     while (true) {
         log.collect();
-        var last: ??protocol.core.Activity = null;
+        var last: ?protocol.core.Status = null;
         for (log.events.items) |event| switch (event) {
-            .activity => |activity| last = activity,
+            .status => |status| last = status,
             else => {},
         };
-        if (last) |activity| {
-            const got: ?[]const u8 = if (activity) |shown| shown.text else null;
+        if (last) |status| {
+            const got: ?[]const u8 = switch (status) {
+                .working => |shown| shown.text,
+                .idle => null,
+                .blocked => continue,
+            };
             if (got == null and text == null) return;
             if (got != null and text != null and std.mem.eql(u8, got.?, text.?)) return;
         }
-        log.waitFor(.activity, log.count(.activity) + 1) catch return error.Timeout;
+        log.waitFor(.status, log.count(.status) + 1) catch return error.Timeout;
+    }
+}
+
+fn expectStatus(log: *EventLog, expected: protocol.core.Status) !void {
+    while (true) {
+        log.collect();
+        var last: ?protocol.core.Status = null;
+        for (log.events.items) |event| switch (event) {
+            .status => |status| last = status,
+            else => {},
+        };
+        if (last) |status| {
+            const matched = switch (status) {
+                .idle => expected == .idle,
+                .blocked => |reason| expected == .blocked and expected.blocked == reason,
+                .working => |shown| expected == .working and
+                    std.mem.eql(u8, shown.text, expected.working.text) and
+                    shown.progress == expected.working.progress,
+            };
+            if (matched) return;
+        }
+        log.waitFor(.status, log.count(.status) + 1) catch return error.Timeout;
     }
 }
 
@@ -2030,7 +2031,7 @@ test "a UI whose outbox overflows gets resync and then a replay of the session" 
         if (event == .resync) break index;
     } else return error.TestUnexpectedResult;
     try testing.expectEqual(1, shut.count(.resync));
-    try testing.expect(events[at + 1] == .activity);
+    try testing.expect(events[at + 1] == .status);
     try testing.expect(events[at + 2] == .replay_start);
     try testing.expectEqualStrings("go", events[at + 3].user_message);
     const expected: [many_deltas.len]u8 = @splat('a');
@@ -2039,7 +2040,7 @@ test "a UI whose outbox overflows gets resync and then a replay of the session" 
 }
 
 fn isLayout(message: protocol.core.Message) bool {
-    return message != .activity and helpers.isState(message);
+    return message != .status and helpers.isState(message);
 }
 
 test "the messages for a UI whose ui_attach hooks run wait in its outbox, with its limit" {
@@ -2966,8 +2967,7 @@ test "a UI that is not attached cannot act on the state of a UI" {
 
     const methods = [_]Request.Method{
         .{ .press = 0 },
-        .{ .overlay_event = .{ .id = 0, .kind = .cancel } },
-        .pick_model,
+        .{ .dialog_reply = .{ .id = 0, .answer = .cancel } },
     };
     for (methods, 1..) |method, answered| {
         try harness.sendFrom(other.sink(), method);
@@ -3319,78 +3319,108 @@ test "interrupt runs only during a run while compact runs only while idle" {
 
 const Heard = struct {
     mutex: std.Io.Mutex = .init,
-    events: std.ArrayList(overlays.Event) = .empty,
+    replies: std.ArrayList(dialogs.Reply) = .empty,
 
-    fn handler(self: *Heard) Agent.OverlayHandler {
+    fn handler(self: *Heard) Agent.DialogHandler {
         return .{ .ctx = self, .deliver = deliver };
     }
 
-    fn deliver(ctx: *anyopaque, event: overlays.Event, ended: overlays.Ended) error{OutOfMemory}!void {
+    fn deliver(ctx: *anyopaque, reply: dialogs.Reply, ended: dialogs.Ended) error{OutOfMemory}!void {
         const self: *Heard = @ptrCast(@alignCast(ctx));
         defer ended.call();
         self.mutex.lockUncancelable(testing.io);
         defer self.mutex.unlock(testing.io);
-        self.events.append(testing.allocator, event.dupe(testing.allocator) catch return) catch {};
+        // ziglint-ignore: Z026
+        self.replies.append(testing.allocator, reply.dupe(testing.allocator) catch return) catch {};
     }
 
     fn deinit(self: *Heard) void {
-        for (self.events.items) |event| event.deinit(testing.allocator);
-        self.events.deinit(testing.allocator);
+        for (self.replies.items) |reply| reply.deinit(testing.allocator);
+        self.replies.deinit(testing.allocator);
         self.* = undefined;
     }
 
-    /// Waits until `count` events arrive and returns the last one.
-    fn waitFor(self: *Heard, count: usize) !overlays.Event {
+    /// Waits until `count` replies arrive and returns the last one.
+    fn waitFor(self: *Heard, count: usize) !dialogs.Reply {
         for (0..2000) |_| {
             self.mutex.lockUncancelable(testing.io);
-            const got = self.events.items.len;
+            const got = self.replies.items.len;
             self.mutex.unlock(testing.io);
-            if (got >= count) return self.events.items[count - 1];
+            if (got >= count) return self.replies.items[count - 1];
             try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
         }
         return error.Timeout;
     }
 };
 
-const picked_nodes = [_]overlays.Node{.{ .kind = .list, .items = &.{ .{ .label = "a" }, .{ .label = "b" } } }};
+const picked_dialog: dialogs.Dialog = .{ .id = 0, .body = .{ .select = .{
+    .items = &.{ .{ .label = "a" }, .{ .label = "b" } },
+} } };
 
-test "overlay events route to handler until cancel or close" {
+test "dialog replies route once to handler and close rejects further replies" {
     var heard: Heard = .{};
     defer heard.deinit();
     var harness: Harness = undefined;
     try harness.init(&.{});
     defer harness.deinit();
 
-    const id = try harness.agent.openOverlay(.{ .id = 0, .nodes = &picked_nodes }, heard.handler());
-    try harness.log.waitFor(.overlay_open, 1);
-    const shown = harness.log.events.items[harness.log.events.items.len - 1].overlay_open;
+    const id = try harness.agent.openDialog(picked_dialog, heard.handler());
+    try harness.log.waitFor(.dialog_open, 1);
+    const shown = harness.log.events.items[harness.log.events.items.len - 1].dialog_open;
     try testing.expectEqual(id, shown.id);
-    try testing.expectEqualStrings("b", shown.nodes[0].items[1].label);
+    try testing.expectEqualStrings("b", shown.body.select.items[1].label);
 
-    try testing.expectEqual(.ok, try harness.ask(.{ .overlay_event = .{ .id = id, .kind = .submit, .index = 1 } }));
+    try testing.expectEqual(.ok, try harness.ask(.{ .dialog_reply = .{ .id = id, .answer = .{ .select = 1 } } }));
     const submitted = try heard.waitFor(1);
-    try testing.expectEqual(@as(?u32, 1), submitted.index);
-    try testing.expectEqual(.ok, try harness.ask(.{ .overlay_event = .{ .id = id, .kind = .cancel } }));
-    try testing.expectEqual(.cancel, (try heard.waitFor(2)).kind);
-    // A cancel closed it.
-    try testing.expectEqual(.unknown_action, try harness.ask(.{ .overlay_event = .{ .id = id, .kind = .submit } }));
+    try testing.expectEqual(dialogs.Answer{ .select = 1 }, submitted.answer);
+    // A reply closes the dialog.
+    try testing.expectEqual(.unknown_action, try harness.ask(.{ .dialog_reply = .{ .id = id, .answer = .cancel } }));
 
-    const second = try harness.agent.openOverlay(.{ .id = 0, .nodes = &picked_nodes }, heard.handler());
+    const second = try harness.agent.openDialog(picked_dialog, heard.handler());
     try testing.expect(second != id);
-    try harness.log.waitFor(.overlay_open, 2);
-    try harness.agent.updateOverlay(second, .{ .id = 0, .nodes = &.{.{ .kind = .text }} });
-    try harness.log.waitFor(.overlay_update, 1);
-    harness.agent.closeOverlay(second);
-    try harness.log.waitFor(.overlay_close, 1);
-    try testing.expectEqual(second, harness.log.events.items[harness.log.events.items.len - 1].overlay_close);
-    try testing.expectEqual(.unknown_action, try harness.ask(.{ .overlay_event = .{ .id = second, .kind = .cancel } }));
-    try testing.expectEqual(@as(usize, 2), heard.events.items.len);
+    try harness.log.waitFor(.dialog_open, 2);
+    harness.agent.closeDialog(second);
+    try harness.log.waitFor(.dialog_close, 1);
+    try testing.expectEqual(second, harness.log.events.items[harness.log.events.items.len - 1].dialog_close);
+    try testing.expectEqual(
+        .unknown_action,
+        try harness.ask(.{ .dialog_reply = .{ .id = second, .answer = .cancel } }),
+    );
+    try testing.expectEqual(@as(usize, 1), heard.replies.items.len);
 }
 
-test "an overlay is cancelled if it cannot be displayed or the UI detaches" {
+test "core reports blocked status for open dialogs and restores status on close" {
+    var heard: Heard = .{};
+    defer heard.deinit();
+    var harness: Harness = undefined;
+    try harness.init(&.{});
+    defer harness.deinit();
+    harness.log.skip = null;
+
+    const id = try harness.agent.openDialog(picked_dialog, heard.handler());
+    try expectStatus(&harness.log, .{ .blocked = .question });
+    try testing.expectEqual(.ok, try harness.ask(.{ .dialog_reply = .{ .id = id, .answer = .{ .select = 0 } } }));
+    try expectStatus(&harness.log, .idle);
+
+    var answer: ?bool = null;
+    var task = try testing.io.concurrent(ConfirmAsk.run, .{ harness.agent, &answer, null });
+    try expectStatus(&harness.log, .{ .blocked = .permission });
+    const shown = for (harness.log.events.items) |event| {
+        if (event == .dialog_open and event.dialog_open.id != id) break event.dialog_open.id;
+    } else unreachable;
+    try testing.expectEqual(
+        .ok,
+        try harness.ask(.{ .dialog_reply = .{ .id = shown, .answer = .{ .confirm = true } } }),
+    );
+    task.await(testing.io);
+    try testing.expectEqual(true, answer.?);
+    try expectStatus(&harness.log, .idle);
+}
+
+test "a dialog is cancelled if it cannot be displayed or the UI detaches" {
     const Reject = struct {
         fn send(ctx: *anyopaque, message: protocol.core.Message) bool {
-            if (message == .overlay_open) return false;
+            if (message == .dialog_open) return false;
             const log: *EventLog = @ptrCast(@alignCast(ctx));
             return log.sink().send(message);
         }
@@ -3401,32 +3431,28 @@ test "an overlay is cancelled if it cannot be displayed or the UI detaches" {
     try harness.init(&.{});
     defer harness.deinit();
 
-    const wrong = try harness.agent.openOverlay(.{ .id = 0, .nodes = &.{ .{ .kind = .column, .children = 2 }, .{ .kind = .text } } }, heard.handler());
-    try testing.expectEqual(wrong, (try heard.waitFor(1)).id);
-    try testing.expectEqual(.cancel, heard.events.items[0].kind);
-
-    const open = try harness.agent.openOverlay(.{ .id = 0, .nodes = &picked_nodes }, heard.handler());
-    try harness.log.waitFor(.overlay_open, 1);
+    const open = try harness.agent.openDialog(picked_dialog, heard.handler());
+    try harness.log.waitFor(.dialog_open, 1);
     try testing.expectEqual(.ok, try harness.ask(.detach));
-    const detached = try heard.waitFor(2);
+    const detached = try heard.waitFor(1);
     try testing.expectEqual(open, detached.id);
-    try testing.expectEqual(.cancel, detached.kind);
+    try testing.expectEqual(dialogs.Answer.cancel, detached.answer);
 
-    const alone = try harness.agent.openOverlay(.{ .id = 0, .nodes = &picked_nodes }, heard.handler());
-    const unseen = try heard.waitFor(3);
+    const alone = try harness.agent.openDialog(picked_dialog, heard.handler());
+    const unseen = try heard.waitFor(2);
     try testing.expectEqual(alone, unseen.id);
-    try testing.expectEqual(.cancel, unseen.kind);
-    try testing.expectEqual(@as(usize, 1), harness.log.count(.overlay_open));
+    try testing.expectEqual(dialogs.Answer.cancel, unseen.answer);
+    try testing.expectEqual(@as(usize, 1), harness.log.count(.dialog_open));
 
     const reject: UiSink = .{ .ctx = &harness.log, .sendFn = Reject.send };
     try testing.expectEqual(.ok, try harness.askFrom(reject, .{ .attach = .{} }));
-    const rejected = try harness.agent.openOverlay(.{ .id = 0, .nodes = &picked_nodes }, heard.handler());
-    const cancelled = try heard.waitFor(4);
+    const rejected = try harness.agent.openDialog(picked_dialog, heard.handler());
+    const cancelled = try heard.waitFor(3);
     try testing.expectEqual(rejected, cancelled.id);
-    try testing.expectEqual(.cancel, cancelled.kind);
+    try testing.expectEqual(dialogs.Answer.cancel, cancelled.answer);
     // A UI that refuses a message is detached.
-    const late: overlays.Event = .{ .id = rejected, .kind = .submit };
-    try testing.expectEqual(.not_attached, try harness.askFrom(reject, .{ .overlay_event = late }));
+    const late: dialogs.Reply = .{ .id = rejected, .answer = .{ .select = 0 } };
+    try testing.expectEqual(.not_attached, try harness.askFrom(reject, .{ .dialog_reply = late }));
 }
 
 const ConfirmAsk = struct {
@@ -3440,22 +3466,24 @@ test "confirm maps yes, no and cancel dialog answers" {
     try harness.init(&.{});
     defer harness.deinit();
 
-    const cases = [_]struct { ?u32, bool }{ .{ 0, true }, .{ 1, false }, .{ null, false } };
+    const cases = [_]struct { dialogs.Answer, bool }{
+        .{ .{ .confirm = true }, true },
+        .{ .{ .confirm = false }, false },
+        .{ .cancel, false },
+    };
     for (cases, 1..) |case, round| {
         var answer: ?bool = null;
         var task = try testing.io.concurrent(
             ConfirmAsk.run,
             .{ harness.agent, &answer, null },
         );
-        try harness.log.waitFor(.overlay_open, round);
-        const shown = harness.log.events.items[harness.log.events.items.len - 1].overlay_open;
-        try testing.expectEqualStrings("Run jj?", shown.nodes[2].text.text);
-        const event: overlays.Event = if (case[0]) |index| .{ .id = shown.id, .kind = .submit, .widget = 3, .index = index } else .{ .id = shown.id, .kind = .cancel };
-        try testing.expectEqual(.ok, try harness.ask(.{ .overlay_event = event }));
+        try harness.log.waitFor(.dialog_open, round);
+        const shown = harness.log.events.items[harness.log.events.items.len - 1].dialog_open;
+        try testing.expectEqualStrings("Run jj?", shown.body.confirm.text.text);
+        try testing.expectEqual(.ok, try harness.ask(.{ .dialog_reply = .{ .id = shown.id, .answer = case[0] } }));
         task.await(testing.io);
         try testing.expectEqual(case[1], answer.?);
     }
-    try testing.expectEqual(@as(usize, 2), harness.log.count(.overlay_close));
 }
 
 test "confirm returns false on interrupt, abandon or missing UI" {
@@ -3465,22 +3493,25 @@ test "confirm returns false on interrupt, abandon or missing UI" {
 
     var answer: ?bool = null;
     var task = try testing.io.concurrent(ConfirmAsk.run, .{ harness.agent, &answer, null });
-    try harness.log.waitFor(.overlay_open, 1);
+    try harness.log.waitFor(.dialog_open, 1);
     harness.agent.abort.set(testing.io);
     task.await(testing.io);
     try testing.expectEqual(false, answer.?);
-    try harness.log.waitFor(.overlay_close, 1);
+    try harness.log.waitFor(.dialog_close, 1);
     harness.agent.abort.reset();
 
     var gone: Latch = .{};
     var abandoned = try testing.io.concurrent(ConfirmAsk.run, .{ harness.agent, &answer, &gone });
-    try harness.log.waitFor(.overlay_open, 2);
-    const late = harness.log.events.items[harness.log.events.items.len - 1].overlay_open.id;
+    try harness.log.waitFor(.dialog_open, 2);
+    const late = harness.log.events.items[harness.log.events.items.len - 1].dialog_open.id;
     gone.set(testing.io);
     abandoned.await(testing.io);
     try testing.expectEqual(false, answer.?);
-    try harness.log.waitFor(.overlay_close, 2);
-    try testing.expectEqual(.unknown_action, try harness.ask(.{ .overlay_event = .{ .id = late, .kind = .submit, .widget = 3, .index = 0 } }));
+    try harness.log.waitFor(.dialog_close, 2);
+    try testing.expectEqual(
+        .unknown_action,
+        try harness.ask(.{ .dialog_reply = .{ .id = late, .answer = .{ .confirm = true } } }),
+    );
 
     try harness.send(.detach);
     try testing.expect(!harness.agent.confirm("Run jj?", null));
@@ -3510,16 +3541,12 @@ test "confirm answers while a function bound to a key runs" {
     var answering: Answering = .{};
     var asking = try testing.io.concurrent(Answering.run, .{ &answering, harness.agent });
     defer asking.await(testing.io);
-    try harness.log.waitFor(.overlay_open, 1);
-    const shown = harness.log.events.items[harness.log.events.items.len - 1].overlay_open;
-    const submit: Request.Method = .{ .overlay_event = .{
-        .id = shown.id,
-        .kind = .submit,
-        .widget = 3,
-        .index = 0,
-    } };
-    try testing.expectEqual(.ok, try harness.ask(submit));
-    try harness.log.waitFor(.overlay_close, 1);
+    try harness.log.waitFor(.dialog_open, 1);
+    const shown = harness.log.events.items[harness.log.events.items.len - 1].dialog_open;
+    try testing.expectEqual(
+        .ok,
+        try harness.ask(.{ .dialog_reply = .{ .id = shown.id, .answer = .{ .confirm = true } } }),
+    );
     try answering.done.waitTimeout(testing.io, within);
     try testing.expect(answering.answer);
 }
@@ -3539,30 +3566,6 @@ test "esc stops a function bound to a key while no prompt runs" {
     try testing.expectEqual(.ok, try harness.ask(.{ .press = try bindingOf(&harness, "interrupt") }));
     try holding.stopped.waitTimeout(testing.io, within);
     try expectActions(&harness, &.{"compact"});
-}
-
-test "pick_model lists selectable models and applies the picked choice" {
-    var harness: Harness = undefined;
-    try harness.initModels(&.{}, &choices, .high);
-    defer harness.deinit();
-
-    try testing.expectEqual(.ok, try harness.ask(.pick_model));
-    try harness.log.waitFor(.overlay_open, 1);
-    const picker = harness.log.events.items[harness.log.events.items.len - 1].overlay_open;
-    try testing.expectEqualStrings("Model", picker.nodes[0].title);
-    const list = picker.nodes[1];
-    try testing.expect(list.filter);
-    try testing.expectEqual(@as(usize, 3), list.items.len);
-    try testing.expectEqualStrings("fake/wide", list.items[list.selected].label);
-    var wanted: ?u32 = null;
-    for (list.items, 0..) |item, index| {
-        if (std.mem.eql(u8, item.label, "fake/narrow")) wanted = @intCast(index);
-    }
-
-    try testing.expectEqual(.ok, try harness.ask(.{ .overlay_event = .{ .id = picker.id, .kind = .submit, .widget = 1, .index = wanted } }));
-    try harness.log.waitFor(.overlay_close, 1);
-    try harness.log.waitFor(.selection, 1);
-    try expectSelection(&harness, "fake/narrow", .medium);
 }
 
 test "UI receives bindings and actions on attach and on change" {
@@ -4870,26 +4873,6 @@ test "interrupt ends a prompt waiting on a pending model" {
     try testing.expectEqual(0, harness.script.requests.items.len);
 }
 
-test "a new list of models closes the open picker, whose positions are of the old list" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var harness: Harness = undefined;
-    try harness.initModels(&.{}, &catalog_models, .high);
-    defer harness.deinit();
-    try testing.expectEqual(.ok, try harness.ask(.pick_model));
-    try harness.log.waitFor(.overlay_open, 1);
-    const id = for (harness.log.events.items) |event| {
-        if (event == .overlay_open) break event.overlay_open.id;
-    } else unreachable;
-
-    const next = [_]models.Entry{ .{ .name = "c", .id = "c", .provider = "fake", .max_output = 0 }, catalog_models[0], catalog_models[1] };
-    try replaceWith(arena, harness.agent, &next, "fake/a");
-    try harness.log.waitFor(.overlay_close, 1);
-    for (harness.log.events.items) |event| if (event == .overlay_close) try testing.expectEqual(id, event.overlay_close);
-    try testing.expectEqual(.unknown_action, try harness.ask(.{ .overlay_event = .{ .id = id, .kind = .submit, .index = 0 } }));
-}
-
 test "attaching after a detached interrupt delivers the notice once and returns queued prompts" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -4975,40 +4958,6 @@ const Holding = struct {
     }
 };
 
-test "model picker selects the shown model even if models change before apply" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var holding: Holding = .{};
-    var options = testOptions(&.{});
-    options.models = &catalog_models;
-    options.caller = holding.caller();
-    var harness: Harness = undefined;
-    try harness.initOptions(&.{}, options);
-    defer harness.deinit();
-    defer holding.finish();
-    try testing.expectEqual(.ok, try harness.ask(.pick_model));
-    try harness.log.waitFor(.overlay_open, 1);
-    const picker = harness.log.events.items[harness.log.events.items.len - 1].overlay_open;
-    try testing.expectEqualStrings("fake/b", picker.nodes[1].items[1].label);
-
-    // A function of a key runs.
-    try harness.agent.bindings.bind(keys.parse("f5") catch unreachable, .{ .function = 1 }, "");
-    const all = try harness.agent.bindings.snapshot(arena);
-    try testing.expectEqual(.ok, try harness.ask(.{ .press = all[all.len - 1].id }));
-    try holding.entered.wait(testing.io);
-
-    try testing.expectEqual(.ok, try harness.ask(.{ .overlay_event = .{ .id = picker.id, .kind = .submit, .widget = 1, .index = 1 } }));
-    const next = [_]models.Entry{ .{ .name = "c", .id = "c", .provider = "fake", .max_output = 0 }, catalog_models[0], catalog_models[1] };
-    try replaceWith(arena, harness.agent, &next, "fake/c");
-    _ = try lastModels(&harness, arena);
-    holding.finish();
-    try harness.log.waitFor(.selection, 2);
-    try testing.io.sleep(.fromMilliseconds(50), .awake);
-
-    try testing.expectEqualStrings("fake/b", harness.agent.current().model);
-}
-
 const within: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
 
 /// Binds a key to a function and presses it, so that the function runs.
@@ -5049,7 +4998,7 @@ const Late = struct {
     }
 };
 
-test "stop cancels open overlays and waits for the functions of keys" {
+test "stop cancels open dialogs and waits for the functions of keys" {
     var heard: Heard = .{};
     defer heard.deinit();
     var late: Late = .{};
@@ -5060,8 +5009,8 @@ test "stop cancels open overlays and waits for the functions of keys" {
     defer harness.deinit();
     late.agent = harness.agent;
 
-    const open = try harness.agent.openOverlay(.{ .id = 0, .nodes = &picked_nodes }, heard.handler());
-    try harness.log.waitFor(.overlay_open, 1);
+    const open = try harness.agent.openDialog(picked_dialog, heard.handler());
+    try harness.log.waitFor(.dialog_open, 1);
     _ = try holdKey(&harness, &late.holding);
     var stopping = try testing.io.concurrent(Agent.stop, .{harness.agent});
     var stopped = false;
@@ -5076,31 +5025,10 @@ test "stop cancels open overlays and waits for the functions of keys" {
 
     harness.log.collect();
     try testing.expectEqual(1, harness.log.count(.event));
-    try testing.expectEqual(1, heard.events.items.len);
-    try testing.expectEqual(open, heard.events.items[0].id);
-    try testing.expectEqual(.cancel, heard.events.items[0].kind);
+    try testing.expectEqual(1, heard.replies.items.len);
+    try testing.expectEqual(open, heard.replies.items[0].id);
+    try testing.expectEqual(dialogs.Answer.cancel, heard.replies.items[0].answer);
 }
-
-/// Renders a call as Lua code can: it posts to the owner and waits for the answer.
-const Rendering = struct {
-    var agent: ?*Agent = null;
-    var heard: Heard = .{};
-    var answered = false;
-    var usage: provider.Usage = .{};
-
-    fn show(_: *const tools.Tool, _: tools.RenderContext, arena: std.mem.Allocator, _: []const u8) std.mem.Allocator.Error!tools.RenderedCall {
-        if (agent) |owner| {
-            var status: widgets.Status = .{ .model = "", .cwd = "" };
-            try owner.fillUsage(arena, &status);
-            usage = status.usage;
-            const notify = owner.notifier();
-            notify.send(notify.ctx, .info, "rendered");
-            _ = try owner.openOverlay(.{ .id = 0, .nodes = &.{ .{ .kind = .column, .children = 2 }, .{ .kind = .text } } }, heard.handler());
-            answered = if (heard.waitFor(1)) |_| true else |_| false;
-        }
-        return .{ .summary = try tools.content.text(arena, "shown") };
-    }
-};
 
 test "notices that come while no UI is attached reach the next UI that attaches" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

@@ -5,7 +5,7 @@ const vaxis = @import("vaxis");
 const agent = @import("agent/agent.zig");
 const actions = @import("ui/actions.zig");
 const widgets = @import("ui/widgets.zig");
-const overlays = @import("ui/overlay.zig");
+const dialogs = @import("ui/dialog.zig");
 const Child = @import("child.zig").Child;
 const auth = @import("auth.zig");
 const compaction = @import("compaction.zig");
@@ -318,19 +318,14 @@ fn currentOf(ctx: *anyopaque) extension.Host.Selector.Current {
     return .{ .model = selected.model, .level = selected.level, .reasons = selected.reasons };
 }
 
-fn openOverlayOf(ctx: *anyopaque, overlay: overlays.Overlay, handler: overlays.Handler) std.mem.Allocator.Error!u32 {
+fn openDialogOf(ctx: *anyopaque, dialog: dialogs.Dialog, handler: dialogs.Handler) std.mem.Allocator.Error!u32 {
     const core: *agent.Agent = @ptrCast(@alignCast(ctx));
-    return core.openOverlay(overlay, handler);
+    return core.openDialog(dialog, handler);
 }
 
-fn updateOverlayOf(ctx: *anyopaque, id: u32, overlay: overlays.Overlay) std.mem.Allocator.Error!void {
+fn closeDialogOf(ctx: *anyopaque, id: u32) void {
     const core: *agent.Agent = @ptrCast(@alignCast(ctx));
-    return core.updateOverlay(id, overlay);
-}
-
-fn closeOverlayOf(ctx: *anyopaque, id: u32) void {
-    const core: *agent.Agent = @ptrCast(@alignCast(ctx));
-    core.closeOverlay(id);
+    core.closeDialog(id);
 }
 
 fn confirmFor(ctx: *anyopaque, question: []const u8, abandoned: *const shims.Abandoned) bool {
@@ -1517,7 +1512,7 @@ fn runCore(init: std.process.Init, options: Core) !void {
         host.selector = null;
         host.reporter = null;
         host.actor = null;
-        host.overlayer = null;
+        host.dialoger = null;
     };
     if (policies) |found| found.asker = .{ .ctx = core, .ask = confirmFor };
     defer if (policies) |found| {
@@ -1529,7 +1524,7 @@ fn runCore(init: std.process.Init, options: Core) !void {
         host.selector = .{ .ctx = core, .get = currentOf, .set = chooseFor };
         host.reporter = .{ .ctx = core, .fill = fillUsage };
         host.actor = .{ .ctx = core, .list = actionsOf, .trigger = triggerFor };
-        host.overlayer = .{ .ctx = core, .open = openOverlayOf, .update = updateOverlayOf, .close = closeOverlayOf };
+        host.dialoger = .{ .ctx = core, .open = openDialogOf, .close = closeDialogOf };
     }
 
     var in_buffer: [4096]u8 = undefined;
@@ -1794,7 +1789,7 @@ test {
     _ = @import("ui/widgets.zig");
     _ = @import("ui/keys.zig");
     _ = @import("ui/actions.zig");
-    _ = @import("ui/overlay.zig");
+    _ = @import("ui/dialog.zig");
     _ = @import("ui/options.zig");
     _ = @import("agent/agent.zig");
     _ = @import("agent/Outbox.zig");
@@ -1839,7 +1834,7 @@ test {
     _ = @import("tui/view/markdown.zig");
     _ = @import("tui/tui.zig");
     _ = @import("tui/view/row.zig");
-    _ = @import("tui/view/overlay.zig");
+    _ = @import("tui/view/dialog.zig");
     _ = @import("tui/view/Prompt.zig");
     _ = @import("tui/view/root.zig");
     _ = @import("tui/view/testing.zig");

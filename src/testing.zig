@@ -164,11 +164,11 @@ pub fn isWidgetless(message: protocol.core.Message) bool {
     return message == .bindings or message == .actions;
 }
 
-/// Returns true for UI state notifications (widgets, activity, bindings and
+/// Returns true for UI state notifications (widgets, status, bindings and
 /// active actions).
 pub fn isState(message: protocol.core.Message) bool {
     return switch (message) {
-        .widget, .bindings, .actions, .activity => true,
+        .widget, .bindings, .actions, .status => true,
         else => false,
     };
 }

@@ -87,7 +87,7 @@ function jig.tool(tool) end
 ---does not run for subagents.
 ---`ui_attach` runs when a UI attaches and can change `event.options`.
 ---@overload fun(event: "before_request", hook: fun(ctx: jig.Context, event: jig.event.BeforeRequest))
----@overload fun(event: "tool_call", hook: fun(ctx: jig.Context, event: jig.event.ToolCall): (string|jig.Overlay)?)
+---@overload fun(event: "tool_call", hook: fun(ctx: jig.Context, event: jig.event.ToolCall): (string|jig.Dialog)?)
 ---@overload fun(event: "tool_result", hook: fun(ctx: jig.Context, event: jig.event.ToolResult))
 ---@overload fun(event: "run_end", hook: fun(ctx: jig.Context, event: jig.event.RunEnd))
 ---@overload fun(event: "ui_attach", hook: fun(ctx: jig.Context, event: jig.event.UiAttach))
@@ -189,11 +189,11 @@ function jig.notify(text, level) end
 
 ---@alias jig.SandboxCallbackDecision
 ---| jig.SandboxDecision
----| jig.Overlay # Pauses until the overlay closes. Runs with base rules if allowed. Canceling or running without a UI denies the command.
----| { [1]: jig.Overlay, [2]?: jig.SandboxRules } # Pauses until the overlay closes. Runs with these rules merged with the base policy if allowed. Canceling or running without a UI denies the command.
+---| jig.Dialog # Pauses until the dialog closes. Runs with base rules if allowed. Canceling or running without a UI denies the command.
+---| { [1]: jig.Dialog, [2]?: jig.SandboxRules } # Pauses until the dialog closes. Runs with these rules merged with the base policy if allowed. Canceling or running without a UI denies the command.
 
 ---@class jig.Sandbox: jig.SandboxRules
----@field commands? table<string, jig.SandboxDecision|fun(ctx: jig.Context, run: jig.SandboxRun): jig.SandboxCallbackDecision?> Per-command rules by command name. A function decides each time the command starts, may yield on waiting calls, and returns a decision, an overlay handle, `{ overlay, rules }`, or nil for base rules.
+---@field commands? table<string, jig.SandboxDecision|fun(ctx: jig.Context, run: jig.SandboxRun): jig.SandboxCallbackDecision?> Per-command rules by command name. A function decides each time the command starts, may yield on waiting calls, and returns a decision, a dialog handle, `{ dialog, rules }`, or nil for base rules.
 
 ---@alias jig.SandboxDecision
 ---| jig.SandboxRules # Rules merged with the base policy. On equal prefix length, command rules override base rules.
@@ -383,80 +383,30 @@ function jig.ui.editor(ctx) end
 ---@field detail? string Shown after the label, muted.
 ---@field value? any Submitted value for this item. Defaults to the label.
 
----@class jig.Widget A widget. Any other child of a widget, a string, a span or a segment, is text that wraps.
----@field kind "list"|"field"|"column"|"row"|"box"
-
----@class jig.Event User interaction event from an overlay.
----@field kind "submit"|"cancel" A cancel (esc) closes the overlay.
----@field overlay jig.Overlay
----@field widget? jig.Widget The widget that submitted.
----@field value? any The value of the item that a list submitted, or the text of a field.
-
----@class jig.Overlay Handle for an open overlay.
+---@class jig.Dialog Handle for an open dialog.
 ---@field id integer
----@field update fun(self: jig.Overlay, tree: jig.Widget|jig.Segment, opts?: { place?: "center"|"top"|"bottom", width?: integer|string, height?: integer|string }) Replaces the widget tree, keeping state of matching widgets in the same positions. Omitting `opts` resets `place`, `width`, and `height` to their defaults.
----@field close fun(self: jig.Overlay) Closes the overlay.
-
----@class jig.OverlayOptions
----@field place? "center"|"top"|"bottom" The default is "center".
----@field width? integer|string Cells, or a part of the screen such as "60%", the default.
----@field height? integer|string Cells or a part of the screen. The default fits the widgets.
----@field on? fun(ctx: jig.Context, event: jig.Event): string? Handles overlay events. Its return value on close becomes the answer to a `tool_call` hook or `jig.sandbox.commands` callback awaiting the overlay.
-
----Opens an overlay above others with focus. Typing and navigation happen in
----the UI. `on` receives submit and cancel events. Without an attached UI, the
----overlay cancels immediately. A `tool_call` hook or `jig.sandbox.commands`
----callback may return the handle to wait for user input.
----@param tree jig.Widget|jig.Segment
----@param opts? jig.OverlayOptions
----@return jig.Overlay
-function jig.ui.open(tree, opts) end
-
----Items to move through with the arrow keys and pick with enter.
----@param list { items: (string|jig.Item)[], filter?: boolean, selected?: integer } `filter`: typing narrows the items. `selected`: the item that starts selected, from 1.
----@return jig.Widget
-function jig.ui.list(list) end
-
----One line to type in.
----@param field { value?: string, placeholder?: string }
----@return jig.Widget
-function jig.ui.field(field) end
-
----Its children from top to bottom.
----@param column (jig.Widget|jig.Segment)[]
----@return jig.Widget
-function jig.ui.column(column) end
-
----Its children side by side, with equal room.
----@param row (jig.Widget|jig.Segment)[]
----@return jig.Widget
-function jig.ui.row(row) end
-
----A border with a title around one child.
----@param box { title?: string, [1]: jig.Widget|jig.Segment }
----@return jig.Widget
-function jig.ui.box(box) end
+---@field close fun(self: jig.Dialog) Closes the dialog without an answer.
 
 ---Opens a filterable list dialog. `opts` and `fn` are optional (`select(items, fn)` is accepted). `fn` receives the selected item's value, or nil on cancel.
----@overload fun(items: (string|jig.Item)[], fn?: fun(ctx: jig.Context, value: any): string?): jig.Overlay
+---@overload fun(items: (string|jig.Item)[], fn?: fun(ctx: jig.Context, value: any): string?): jig.Dialog
 ---@param items (string|jig.Item)[]
 ---@param opts? { title?: string, selected?: integer }
 ---@param fn? fun(ctx: jig.Context, value: any): string?
----@return jig.Overlay
+---@return jig.Dialog
 function jig.ui.select(items, opts, fn) end
 
 ---Opens a yes/no confirmation dialog with No selected. `fn` receives true for yes, or false for no or cancel. If `fn` is omitted, selecting No returns `"the user said no"`.
 ---@param text jig.Segment
 ---@param fn? fun(ctx: jig.Context, yes: boolean): string?
----@return jig.Overlay
+---@return jig.Dialog
 function jig.ui.confirm(text, fn) end
 
 ---Opens a single-line text input dialog. `opts` and `fn` are optional (`ask(prompt, fn)` is accepted). `fn` receives the entered text, or nil on cancel.
----@overload fun(prompt: string, fn?: fun(ctx: jig.Context, text: string?): string?): jig.Overlay
+---@overload fun(prompt: string, fn?: fun(ctx: jig.Context, text: string?): string?): jig.Dialog
 ---@param prompt string
 ---@param opts? { value?: string, placeholder?: string }
 ---@param fn? fun(ctx: jig.Context, text: string?): string?
----@return jig.Overlay
+---@return jig.Dialog
 function jig.ui.ask(prompt, opts, fn) end
 
 ---Returns an animated spinner span cycling through `frames` every `interval`

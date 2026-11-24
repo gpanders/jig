@@ -1336,7 +1336,7 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
         \\ {1s} {0s}/direct_touch; echo direct_touch=$?;
         \\ {2s} {0s}/direct_mkdir; echo direct_mkdir=$?;
         \\ printf x | tee {0s}/guarded/b > /dev/null; echo tee=$?;
-        \\ echo '{{"id":1,"method":"pick_model"}}' | nc -U "$(dirname "$(dirname "$(command -v touch)")")/core.sock";
+        \\ echo '{{"id":1,"method":"interrupt"}}' | nc -U "$(dirname "$(dirname "$(command -v touch)")")/core.sock";
         \\ echo nc=$?
     , .{ work, touch_path, mkdir_path });
     try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, script) } }));

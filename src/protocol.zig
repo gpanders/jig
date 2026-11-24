@@ -6,12 +6,13 @@ const std = @import("std");
 const models = @import("models.zig");
 const tools = @import("tools.zig");
 const provider = @import("provider.zig");
+const dialogs = @import("ui/dialog.zig");
 
 /// Picked by the UI. The response to a request carries the same id.
 pub const RequestId = u32;
 
 /// The version of this protocol. A core and a UI must have the same one.
-pub const version: u32 = 2;
+pub const version: u32 = 1;
 
 /// How many requests the core holds before it reads them. A UI keeps at most
 /// `inbox_capacity - 1` requests without a response, so a request is never
@@ -51,6 +52,26 @@ pub const core = struct {
         text: []const u8,
         /// In percent, when it is known.
         progress: ?u8 = null,
+    };
+
+    /// Current core status, sent on change and after the `attach` response.
+    pub const Status = union(enum) {
+        idle,
+        working: Activity,
+        blocked: Reason,
+
+        pub const Reason = enum {
+            permission,
+            question,
+            auth,
+        };
+
+        pub fn deinit(self: Status, gpa: std.mem.Allocator) void {
+            switch (self) {
+                .working => |activity| gpa.free(activity.text),
+                .idle, .blocked => {},
+            }
+        }
     };
 
     /// Rendered content for one named UI widget: rows of segments laid out
@@ -123,7 +144,7 @@ pub const core = struct {
 
     pub const Level = models.Level;
     pub const Action = tools.Action;
-    pub const Overlay = @import("ui/overlay.zig").Overlay;
+    pub const Dialog = dialogs.Dialog;
     /// An action of the core that can run now.
     pub const Available = @import("ui/actions.zig").Available;
     pub const UiAction = @import("ui/actions.zig").UiAction;
@@ -231,8 +252,7 @@ pub const core = struct {
             set_model,
             set_thinking,
             press,
-            overlay_event,
-            pick_model,
+            dialog_reply,
             /// Verdict and optional profile for a shimmed command.
             sandbox_run: Checked,
             /// The new core takes the place of this one next.
@@ -263,8 +283,7 @@ pub const core = struct {
                 incompatible,
                 /// To `attach`: the UI detached before the attach was done.
                 detached,
-                /// To `press`, `overlay_event` and `pick_model`: the sender is
-                /// not attached.
+                /// To `press` and `dialog_reply`: the sender is not attached.
                 not_attached,
                 /// To `restart` and `stop`: the sender is not the primary UI of the
                 /// session, the UI that is attached.
@@ -282,7 +301,7 @@ pub const core = struct {
                 /// To `restart`: this core cannot restart.
                 restart_failed,
                 /// To `press`: the binding is gone, or its action cannot run
-                /// now. To `overlay_event`: the overlay is not open.
+                /// now. To `dialog_reply`: the dialog is not open.
                 unknown_action,
                 /// The method is not offered here.
                 unsupported,
@@ -365,18 +384,14 @@ pub const core = struct {
         /// the ones before. Sent after the response to `attach` and when they
         /// change.
         actions: []const Available,
-        /// An overlay opens above the others and gets the focus.
-        overlay_open: Overlay,
-        /// Updates an open overlay's widget tree, preserving user state in
-        /// matching widgets.
-        overlay_update: Overlay,
-        /// An overlay closes. A UI ignores an id that is not open.
-        overlay_close: u32,
+        /// A semantic dialog opens and requests one reply from the user.
+        dialog_open: Dialog,
+        /// A dialog closes. A UI ignores an id that is not open.
+        dialog_close: u32,
         /// Replaces a named widget's content. UIs ignore unknown widget names.
         widget: Widget,
-        /// Current core activity, or null when idle. Sent on change and after
-        /// the `attach` response.
-        activity: ?Activity,
+        /// Current core status. Sent on change and after the `attach` response.
+        status: Status,
         /// The first queued prompt started running.
         prompt_start,
         /// An interrupt took the first `count` queued prompts off the queue. `text`
@@ -433,9 +448,9 @@ pub const core = struct {
                     gpa.free(list);
                 },
                 .widget => |widget| widget.deinit(gpa),
-                .activity => |activity| if (activity) |shown| gpa.free(shown.text),
-                .overlay_open, .overlay_update => |overlay| overlay.deinit(gpa),
-                .overlay_close => {},
+                .status => |status| status.deinit(gpa),
+                .dialog_open => |dialog| dialog.deinit(gpa),
+                .dialog_close => {},
                 .bindings => |bindings| {
                     for (bindings) |binding| {
                         gpa.free(binding.key);
@@ -513,10 +528,8 @@ pub const ui = struct {
             /// The user pressed the key of the binding with this id, whose
             /// action the core runs.
             press: u32,
-            /// The user submitted or cancelled in an overlay. A cancel closes it.
-            overlay_event: @import("ui/overlay.zig").Event,
-            /// Opens the dialog that picks the model.
-            pick_model,
+            /// The user answered or cancelled an open dialog.
+            dialog_reply: dialogs.Reply,
             /// Shim authorization request for a sandboxed command. May block
             /// waiting for user confirmation.
             sandbox_run: SandboxRun,
@@ -537,7 +550,7 @@ pub const ui = struct {
                 .submit,
                 .set_model,
                 => |text| gpa.free(text),
-                .overlay_event => |event| event.deinit(gpa),
+                .dialog_reply => |reply| reply.deinit(gpa),
                 .sandbox_run => |check| {
                     gpa.free(check.command);
                     for (check.args) |arg| gpa.free(arg);
@@ -555,7 +568,6 @@ pub const ui = struct {
                 .restart,
                 .stop,
                 .press,
-                .pick_model,
                 => {},
             }
         }

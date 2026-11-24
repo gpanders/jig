@@ -8,7 +8,7 @@ const models = @import("../models.zig");
 const protocol = @import("../protocol.zig");
 const widgets = @import("../ui/widgets.zig");
 const actions = @import("../ui/actions.zig");
-const overlays = @import("../ui/overlay.zig");
+const dialogs = @import("../ui/dialog.zig");
 const sessions = @import("../sessions.zig");
 const tools = @import("../tools.zig");
 const compaction = @import("../compaction.zig");
@@ -69,15 +69,15 @@ paint_again: bool = false,
 refresh_at: ?std.Io.Clock.Timestamp = null,
 /// The functions of keys that run.
 keys: u32 = 0,
-/// The events that handlers of overlays, other than those of the agent, have
+/// The replies that handlers of dialogs, other than those of the agent, have
 /// not handled yet.
 deliveries: u32 = 0,
 /// Currently running tool call as shown to the UI, with its action names.
 call: ?RunningCall = null,
 /// The last widgets made, for each new UI.
 kept: [kept_names.len]?protocol.core.Widget = @splat(null),
-/// The overlays that are open, oldest first.
-open_overlays: std.ArrayList(OpenOverlay) = .empty,
+/// The dialogs that are open, oldest first.
+open_dialogs: std.ArrayList(OpenDialog) = .empty,
 /// The user interrupted the last run, so events wait for their next prompt.
 waiting_for_user: bool = false,
 /// Events for the model. The conversation hears them before its next request.
@@ -151,7 +151,7 @@ const Streaming = struct {
 /// A worker's answer to one of `driven`'s jobs.
 pub const Answer = struct { driven: *Driven, event: Run.Event };
 
-const OpenOverlay = struct { id: u32, handler: Agent.OverlayHandler };
+const OpenDialog = struct { id: u32, handler: Agent.DialogHandler };
 
 const max_unseen = 16;
 
@@ -178,7 +178,7 @@ pub fn main(agent: *Agent) void {
     defer self.children.deinit(agent.gpa);
     defer self.streaming.deinit(agent.gpa);
     defer for (self.kept) |kept| if (kept) |widget| widget.deinit(agent.gpa);
-    defer self.open_overlays.deinit(agent.gpa);
+    defer self.open_dialogs.deinit(agent.gpa);
     self.publish();
     // The first footer, kept for a new UI.
     self.repaint();
@@ -270,17 +270,12 @@ pub fn main(agent: *Agent) void {
                 defer agent.gpa.free(name);
                 _ = self.runAction(name, "");
             },
-            .overlay_open => |open| self.openOverlay(open.overlay, open.handler),
-            .overlay_update => |overlay| {
-                if (self.overlayIndex(overlay.id) == null) {
-                    overlay.deinit(agent.gpa);
-                } else {
-                    self.send(.{ .overlay_update = overlay });
-                }
-            },
-            .overlay_close => |id| if (self.overlayIndex(id)) |index| {
-                _ = self.open_overlays.orderedRemove(index);
-                self.send(.{ .overlay_close = id });
+            .dialog_open => |open| self.openDialog(open.dialog, open.handler),
+            .dialog_close => |id| if (self.dialogIndex(id)) |index| {
+                const before = self.blockedReason();
+                _ = self.open_dialogs.orderedRemove(index);
+                self.send(.{ .dialog_close = id });
+                if (self.blockedReason() != before) self.sendStatus();
             },
         }
     }
@@ -360,7 +355,7 @@ fn openOutbox(self: *Owner, sink: UiSink, seq: u32) ?*Outbox {
 fn detachUi(self: *Owner) *Outbox {
     const outbox = self.ui.?;
     self.ui = null;
-    self.cancelOverlays();
+    self.cancelDialogs();
     return outbox;
 }
 
@@ -381,7 +376,7 @@ fn showActivity(self: *Owner) void {
     const now = std.Io.Clock.awake.now(agent.io).toMilliseconds();
     const outcome = self.display.update(now, wanted);
     if (outcome.changed) {
-        self.sendActivity();
+        if (self.blockedReason() == null) self.sendStatus();
         self.repaint();
     }
     self.tick_at = if (outcome.next_ms) |at| fromNow(agent.io, at - now) else null;
@@ -409,11 +404,18 @@ fn timersExpired(self: *Owner) void {
     };
 }
 
-/// Tells the UI the activity that shows.
-fn sendActivity(self: *Owner) void {
-    const shown = self.display.current() orelse return self.send(.{ .activity = null });
+fn blockedReason(self: *const Owner) ?protocol.core.Status.Reason {
+    if (self.open_dialogs.items.len == 0) return null;
+    const top = self.open_dialogs.items[self.open_dialogs.items.len - 1];
+    return if (top.handler.deliver == Agent.confirmReply) .permission else .question;
+}
+
+/// Tells the UI the current core status.
+fn sendStatus(self: *Owner) void {
+    if (self.blockedReason()) |reason| return self.send(.{ .status = .{ .blocked = reason } });
+    const shown = self.display.current() orelse return self.send(.{ .status = .idle });
     const text = self.agent.gpa.dupe(u8, shown.text) catch return;
-    self.send(.{ .activity = .{ .text = text, .progress = shown.progress } });
+    self.send(.{ .status = .{ .working = .{ .text = text, .progress = shown.progress } } });
 }
 
 /// Has the widgets made again on a worker. A paint that comes while one
@@ -518,49 +520,50 @@ fn observe(self: *Owner, message: protocol.core.Message) void {
     }
 }
 
-fn overlayIndex(self: *Owner, id: u32) ?usize {
-    for (self.open_overlays.items, 0..) |open, index| {
+fn dialogIndex(self: *Owner, id: u32) ?usize {
+    for (self.open_dialogs.items, 0..) |open, index| {
         if (open.id == id) return index;
     }
     return null;
 }
 
-/// Shows the overlay, which the owner owns, or tells its handler that it
+/// Shows the dialog, which the owner owns, or tells its handler that it
 /// was cancelled when no UI can show it.
-fn openOverlay(self: *Owner, overlay: overlays.Overlay, handler: Agent.OverlayHandler) void {
+fn openDialog(self: *Owner, dialog: dialogs.Dialog, handler: Agent.DialogHandler) void {
     const gpa = self.agent.gpa;
     show: {
         if (self.ui == null and self.pending == null) break :show;
-        if (self.stopping or !overlays.valid(overlay.nodes)) break :show;
-        self.open_overlays.append(gpa, .{ .id = overlay.id, .handler = handler }) catch break :show;
-        return self.send(.{ .overlay_open = overlay });
-    }
-    overlay.deinit(gpa);
-    self.deliver(handler, .{ .id = overlay.id, .kind = .cancel });
-}
-
-/// Gives owned `event` to `handler`. The owner ends only after each handler
-/// that is not its own handled its event.
-fn deliver(self: *Owner, handler: Agent.OverlayHandler, event: overlays.Event) void {
-    const agent = self.agent;
-    defer event.deinit(agent.gpa);
-    if (Agent.native(handler)) {
-        handler.deliver(handler.ctx, event, .nobody) catch return self.sendNotice(.err, "out of memory");
-        if (event.kind == .submit and handler.deliver == Agent.confirmEvent) if (self.overlayIndex(event.id)) |index| {
-            _ = self.open_overlays.orderedRemove(index);
-            self.send(.{ .overlay_close = event.id });
-        };
+        if (self.stopping) break :show;
+        const before = self.blockedReason();
+        self.open_dialogs.append(gpa, .{ .id = dialog.id, .handler = handler }) catch break :show;
+        self.send(.{ .dialog_open = dialog });
+        if (self.blockedReason() != before) self.sendStatus();
         return;
     }
-    handler.deliver(handler.ctx, event, agent.endedDelivery()) catch
+    dialog.deinit(gpa);
+    self.deliver(handler, .{ .id = dialog.id, .answer = .cancel });
+}
+
+/// Gives owned `dialog_reply` to `handler`. The owner ends only after each
+/// handler that is not its own handled its reply.
+fn deliver(self: *Owner, handler: Agent.DialogHandler, dialog_reply: dialogs.Reply) void {
+    const agent = self.agent;
+    defer dialog_reply.deinit(agent.gpa);
+    if (Agent.native(handler)) {
+        handler.deliver(handler.ctx, dialog_reply, .nobody) catch return self.sendNotice(.err, "out of memory");
+        return;
+    }
+    handler.deliver(handler.ctx, dialog_reply, agent.endedDelivery()) catch
         return self.sendNotice(.err, "out of memory");
     self.deliveries += 1;
 }
 
-/// Cancels every open overlay, because no UI shows them.
-fn cancelOverlays(self: *Owner) void {
-    for (self.open_overlays.items) |open| self.deliver(open.handler, .{ .id = open.id, .kind = .cancel });
-    self.open_overlays.clearRetainingCapacity();
+/// Cancels every open dialog, because no UI shows them.
+fn cancelDialogs(self: *Owner) void {
+    const before = self.blockedReason();
+    for (self.open_dialogs.items) |open| self.deliver(open.handler, .{ .id = open.id, .answer = .cancel });
+    self.open_dialogs.clearRetainingCapacity();
+    if (before != null) self.sendStatus();
 }
 
 fn forgetCall(self: *Owner) void {
@@ -708,7 +711,7 @@ fn press(self: *Owner, reply: Reply, binding_id: u32) void {
 fn handle(self: *Owner, request: Request) void {
     const reply: Reply = .{ .id = request.id, .to = request.from };
     switch (request.method) {
-        .press, .overlay_event, .pick_model => if (!self.isAttached(request.from)) {
+        .press, .dialog_reply => if (!self.isAttached(request.from)) {
             request.deinit(self.agent.gpa);
             return self.fail(reply, .not_attached);
         },
@@ -738,20 +741,16 @@ fn handle(self: *Owner, request: Request) void {
             self.stop();
         },
         .press => |binding| self.press(reply, binding),
-        .overlay_event => |event| {
-            const index = self.overlayIndex(event.id) orelse {
-                event.deinit(self.agent.gpa);
+        .dialog_reply => |dialog_reply| {
+            const index = self.dialogIndex(dialog_reply.id) orelse {
+                dialog_reply.deinit(self.agent.gpa);
                 return self.fail(reply, .unknown_action);
             };
-            const handler = self.open_overlays.items[index].handler;
-            if (handler.deliver == Agent.pickerEvent) return self.pick(reply, index, event);
-            if (event.kind == .cancel) _ = self.open_overlays.orderedRemove(index);
-            self.answer(reply, .overlay_event);
-            self.deliver(handler, event);
-        },
-        .pick_model => {
-            self.answer(reply, .pick_model);
-            self.openPicker() catch {};
+            const before = self.blockedReason();
+            const handler = self.open_dialogs.orderedRemove(index).handler;
+            self.answer(reply, .dialog_reply);
+            if (self.blockedReason() != before) self.sendStatus();
+            self.deliver(handler, dialog_reply);
         },
         // Only the shims ask, on the socket of the core.
         .sandbox_run => {
@@ -850,58 +849,9 @@ fn replaceModels(self: *Owner, entries: []const models.Entry, full_names: []cons
         var buffer: [512]u8 = undefined;
         self.sendNotice(.err, std.mem.print(&buffer, "the model {s} is not known any more; using {s}", .{ old_name, full_names[now.model] }) catch "the model is not known any more");
     }
-    self.closePicker();
     if (self.choices()) |list| self.send(.{ .models = list }) else |_| {}
     self.announce(now);
     self.publish();
-}
-
-/// Opens the model picker highlighting the current selection. Items index
-/// into currently selectable models; replacing the model list closes it.
-fn openPicker(self: *Owner) std.mem.Allocator.Error!void {
-    const agent = self.agent;
-    var arena_state: std.heap.ArenaAllocator = .init(agent.gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const shown = try agent.selectableModels(arena);
-    const now = self.selection();
-    const items = try arena.alloc(overlays.Item, shown.len);
-    var selected: u32 = 0;
-    for (shown, items, 0..) |index, *item, position| {
-        item.* = .{ .label = agent.full_names[index] };
-        if (index == now.model) selected = @intCast(position);
-    }
-    const overlay: overlays.Overlay = .{ .id = agent.next_overlay.fetchAdd(1, .monotonic), .nodes = try overlays.selectNodes(arena, "Model", items, selected) };
-    self.openOverlay(try overlay.dupe(agent.gpa), agent.pickerHandler());
-}
-
-/// Applies the model chosen at `index` in the open picker.
-fn pick(self: *Owner, reply: Reply, index: usize, event: overlays.Event) void {
-    const agent = self.agent;
-    defer event.deinit(agent.gpa);
-    _ = self.open_overlays.orderedRemove(index);
-    if (event.kind != .submit) return self.answer(reply, .overlay_event);
-    self.send(.{ .overlay_close = event.id });
-    var arena_state: std.heap.ArenaAllocator = .init(agent.gpa);
-    defer arena_state.deinit();
-    const shown = agent.selectableModels(arena_state.allocator()) catch return self.fail(reply, .busy);
-    const position = event.index orelse return self.answer(reply, .overlay_event);
-    if (position >= shown.len) return self.answer(reply, .overlay_event);
-    self.selectModel(reply, .overlay_event, shown[position]);
-}
-
-/// Closes the picker, whose items are positions in the list of models.
-fn closePicker(self: *Owner) void {
-    var index: usize = 0;
-    while (index < self.open_overlays.items.len) {
-        const open = self.open_overlays.items[index];
-        if (open.handler.deliver != Agent.pickerEvent) {
-            index += 1;
-            continue;
-        }
-        _ = self.open_overlays.orderedRemove(index);
-        self.send(.{ .overlay_close = open.id });
-    }
 }
 
 /// Selects a model, at the level nearest to the one the user asked for.
@@ -1066,7 +1016,7 @@ fn greet(self: *Owner, with_replay: bool) void {
     for (self.kept) |kept| if (kept) |widget| {
         if (widget.dupe(self.agent.gpa)) |copy| self.send(.{ .widget = copy }) else |_| {}
     };
-    self.sendActivity();
+    self.sendStatus();
     if (with_replay) self.replay();
     if (self.returned) |text| {
         self.returned = null;
@@ -1125,7 +1075,7 @@ fn dropAttach(self: *Owner) *Outbox {
         .notice => |notice| if (self.startedWith(notice)) message.deinit(gpa) else self.send(message),
         else => self.send(message),
     };
-    self.cancelOverlays();
+    self.cancelDialogs();
     return outbox;
 }
 
@@ -1587,7 +1537,7 @@ fn stop(self: *Owner) void {
     self.stopping = true;
     for (self.queued.items) |prompt| agent.gpa.free(prompt);
     self.queued.clearRetainingCapacity();
-    self.cancelOverlays();
+    self.cancelDialogs();
     agent.abort.set(agent.io);
     if (agent.caller) |caller| caller.stop(caller.ctx);
     self.interruptRun();

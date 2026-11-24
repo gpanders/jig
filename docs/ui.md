@@ -125,73 +125,12 @@ jig.ui.ask("Branch name", { value = "fix-" }, function(_, text)
 end)
 ```
 
-- `jig.ui.select(items, opts?, fn?)`: `opts` accepts `{ title?, selected? }`. `opts` may be omitted (`jig.ui.select(items, fn)`). Typing filters items. `fn(ctx, value)` receives the selected item's value, or `nil` on cancel.
+- `jig.ui.select(items, opts?, fn?)`: each item is a string or `{ label, detail?, value? }`. `value` defaults to `label`. `opts` accepts `{ title?, selected? }`, and `selected` starts at 1. `opts` may be omitted (`jig.ui.select(items, fn)`). Typing filters items. `fn(ctx, value)` receives the selected item's value, or `nil` on cancel.
 - `jig.ui.confirm(text, fn?)`: starts with `No` selected. `fn(ctx, yes)` receives `true` for yes, or `false` for no or cancel. If `fn` is omitted, selecting `No` returns `"the user said no"`.
 - `jig.ui.ask(prompt, opts?, fn?)`: `opts` accepts `{ value?, placeholder? }`. `opts` may be omitted (`jig.ui.ask(prompt, fn)`). `fn(ctx, text)` receives the entered text, or `nil` on cancel.
 
-Pressing `esc` or `ctrl+c` cancels a dialog. With no attached UI, dialogs cancel immediately.
+Each UI shows a dialog in its own way. In the TUI, the arrow keys, `tab`, `shift+tab`, `ctrl+p`, and `ctrl+n` move in a list, and `enter` answers. In a confirm dialog, `y` and `n` answer too. Pressing `esc` or `ctrl+c` cancels a dialog. With no attached UI, dialogs cancel immediately.
+
+Each function returns a handle. `handle:close()` closes the dialog without an answer.
 
 A `tool_call` hook may return a dialog handle. The tool call waits for the response. The callback's return value becomes the hook's result. A cancelled dialog blocks the call. See [Hooks](tools-and-hooks.md#hooks).
-
-## Custom overlays
-
-Build custom dialogs with `jig.ui.open(tree, opts?)`:
-
-```lua
-local overlay = jig.ui.open(
-  jig.ui.box{
-    title = "Deploy",
-    jig.ui.column{
-      "Pick a target and enter a note.",
-      jig.ui.list{
-        items = {
-          "staging",
-          { label = "production", detail = "careful", value = "prod" },
-        },
-        filter = true,
-      },
-      jig.ui.field{ placeholder = "note" },
-    },
-  },
-  {
-    place = "center",
-    width = "60%",
-    on = function(_, event)
-      if event.kind == "submit" then
-        jig.notify(tostring(event.value))
-        event.overlay:close()
-      end
-    end,
-  }
-)
-```
-
-### Widgets
-
-- `jig.ui.list{ items, filter?, selected? }`: selectable list. Each item is a string or `{ label, detail?, value? }` (`value` defaults to `label`). `filter = true` filters by substring as the user types. `selected` is 1-based.
-- `jig.ui.field{ value?, placeholder? }`: single-line text input.
-- `jig.ui.column{ ... }`: stacks children vertically.
-- `jig.ui.row{ ... }`: places children side by side with equal width.
-- `jig.ui.box{ title?, child }`: draws a border and optional title around exactly one child.
-- Any other child (string, span, or segment) renders as wrapped text.
-
-### Overlay options, events, and methods
-
-Options in `opts`:
-
-- `place`: `"center"` (default), `"top"`, or `"bottom"`.
-- `width`: integer cell count or percentage string (default: `"60%"`).
-- `height`: integer cell count or percentage string (default: fits content).
-- `on(ctx, event)`: receives `{ kind = "submit" | "cancel", overlay, widget?, value? }`.
-
-Keyboard navigation inside overlays:
-
-- `tab` and `shift+tab`: switch focus between lists and fields.
-- Arrow keys, `ctrl+p`, and `ctrl+n`: move within a list.
-- `enter`: submit the active widget.
-- `esc` and `ctrl+c`: send `cancel` and close the overlay.
-
-Overlay handle methods:
-
-- `overlay:update(tree, opts?)`: replaces the widget tree while preserving state of matching widgets in the same positions. Omitting `opts` resets `place`, `width`, and `height` to their defaults.
-- `overlay:close()`: closes the overlay.

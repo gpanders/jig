@@ -3,7 +3,7 @@
 //! The owner queues messages without waiting while a dedicated writer task drains
 //! them to the UI sink. Adjacent text, thinking, and same-call tool output deltas
 //! coalesce in place. When queued bytes exceed `limit_bytes`, droppable messages
-//! are discarded (preserving responses, returned prompts, overlay messages and
+//! are discarded (preserving responses, returned prompts, dialog messages and
 //! exempt state) until the writer catches up and requests a full state resync.
 
 const std = @import("std");
@@ -297,11 +297,11 @@ fn textOf(message: *Message) ?*[]const u8 {
     };
 }
 
-/// Responses, returned prompts and overlay messages cannot be reconstructed
+/// Responses, returned prompts and dialog messages cannot be reconstructed
 /// during resync.
 fn canDrop(message: Message) bool {
     return switch (message) {
-        .response, .prompts_returned, .overlay_open, .overlay_update, .overlay_close => false,
+        .response, .prompts_returned, .dialog_open, .dialog_close => false,
         else => true,
     };
 }
@@ -409,7 +409,7 @@ test "an outbox over its limit keeps undroppable messages and reports stale once
     outbox.put(.{ .prompts_returned = .{ .count = 1, .text = dupe("hi") } }, .limited);
     outbox.put(.{ .text_delta = dupe("a") }, .limited);
     outbox.put(.{ .text_delta = dupe(&@as([64]u8, @splat('b'))) }, .limited);
-    outbox.put(.{ .overlay_close = 3 }, .limited);
+    outbox.put(.{ .dialog_close = 3 }, .limited);
     outbox.put(.{ .text_delta = dupe("after") }, .limited);
     outbox.release();
     var writer = try testing.io.concurrent(write, .{outbox});
@@ -426,7 +426,7 @@ test "an outbox over its limit keeps undroppable messages and reports stale once
     try testing.expectEqual(5, events.len);
     try testing.expect(events[0] == .response);
     try testing.expectEqualStrings("hi", events[1].prompts_returned.text);
-    try testing.expectEqual(3, events[2].overlay_close);
+    try testing.expectEqual(3, events[2].dialog_close);
     try testing.expect(events[3] == .resync);
     try testing.expectEqual(128, events[4].text_delta.len);
     try testing.expectEqualSlices(News, &.{ .stale, .ended }, reports.news.items);

@@ -9,7 +9,7 @@ const Memo = @import("Memo.zig");
 
 const editors = @import("../editor.zig");
 const row_view = @import("row.zig");
-const overlay_view = @import("overlay.zig");
+const dialog_view = @import("dialog.zig");
 const Prompt = @import("Prompt.zig");
 const protocol = @import("../../protocol.zig");
 const transcript_view = @import("transcript.zig");
@@ -261,8 +261,8 @@ pub const View = struct {
     queued: []const []const u8 = &.{},
     /// Footer rows of segments set by the core (defaults to one empty row).
     footer_rows: []const []const protocol.core.Block = &.{},
-    /// The overlays that the core opened, drawn above the rest.
-    overlays: ?*overlay_view.Overlays = null,
+    /// The open dialogs, drawn above the rest.
+    dialogs: ?*dialog_view.Dialogs = null,
     /// The segments of the top and the bottom border of the prompt, as the
     /// core set them.
     borders: [2][]const protocol.core.Block = .{ &.{}, &.{} },
@@ -528,7 +528,7 @@ pub const View = struct {
             });
         }
 
-        if (self.overlays) |set| try children.appendSlice(ctx.arena, try set.draw(ctx, self.widget(), theme, size));
+        if (self.dialogs) |set| try children.appendSlice(ctx.arena, try set.draw(ctx, self.widget(), theme, size));
         surface.children = children.items;
         return surface;
     }
@@ -600,8 +600,8 @@ pub const View = struct {
         self.memo.sweep();
         win.clear();
         win.hideCursor();
-        // An overlay has the focus, and draws its own cursor.
-        const typing = if (self.overlays) |set| set.isEmpty() else true;
+        // A dialog has the focus, and draws its own cursor.
+        const typing = if (self.dialogs) |set| set.isEmpty() else true;
         drawSurface(surface, win, if (typing) self.prompt.widget() else self.widget());
         self.last = surface;
         if (self.selection) |selection| {
@@ -664,6 +664,7 @@ fn rowContext(ctx: vxfw.DrawContext, width: u16, height: u16) vxfw.DrawContext {
 
 const Fixture = @import("testing.zig").Fixture;
 const content = @import("../../ui/content.zig");
+const dialogs_ui = @import("../../ui/dialog.zig");
 
 const fake_footer: protocol.core.Block = .{
     .text = "fake · /tmp",
@@ -1643,21 +1644,24 @@ test "the prompt wraps by the width method of the screen" {
     try testing.expectEqualStrings("a", draw_state.fixture.screen.readCell(6, 7).?.char.grapheme);
 }
 
-test "a nested overlay draws on a narrow screen" {
+test "dialogs draw on a narrow screen" {
     var draw_state: Draw = undefined;
-    try draw_state.init(12, 10);
+    try draw_state.init(12, 3);
     defer draw_state.deinit();
-    var set: overlay_view.Overlays = .init(testing.allocator);
+    var set: dialog_view.Dialogs = .init(testing.allocator);
     defer set.deinit();
-    draw_state.view.overlays = &set;
-    const overlay: @import("../../ui/overlay.zig").Overlay = .{ .id = 1, .nodes = &.{
-        .{ .kind = .box, .children = 1 },
-        .{ .kind = .box, .children = 1 },
-        .{ .kind = .box, .children = 1 },
-        .{ .kind = .box, .children = 1 },
-        .{ .kind = .field },
-    } };
-    try set.show(.{ .overlay_open = try overlay.dupe(testing.allocator) });
+    draw_state.view.dialogs = &set;
+    const block: content.Block = try .init(testing.allocator, &.{.{ .text = "Really go on?" }});
+    defer block.deinit(testing.allocator);
+    const shown = [_]dialogs_ui.Dialog{
+        .{ .id = 1, .body = .{ .confirm = .{ .text = block } } },
+        .{ .id = 2, .body = .{ .select = .{
+            .title = "A long title",
+            .items = &.{.{ .label = "x", .detail = "y" }},
+        } } },
+        .{ .id = 3, .body = .{ .input = .{ .placeholder = "type" } } },
+    };
+    for (shown) |dialog| try set.show(try dialog.dupe(testing.allocator), .core);
     try draw_state.redraw();
 }
 
