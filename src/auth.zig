@@ -89,6 +89,42 @@ fn lockFile(arena: Allocator, io: Io, path: []const u8) !Io.File {
     });
 }
 
+/// Exclusive lock covering `path` across threads and concurrent jig processes.
+pub const FileLock = struct {
+    file: Io.File,
+
+    pub fn acquire(gpa: Allocator, io: Io, path: []const u8) !FileLock {
+        file_lock.lockUncancelable(io);
+        errdefer file_lock.unlock(io);
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        return .{ .file = try lockFile(arena_state.allocator(), io, path) };
+    }
+
+    pub fn release(self: *FileLock, io: Io) void {
+        self.file.close(io);
+        file_lock.unlock(io);
+        self.* = undefined;
+    }
+};
+
+/// Replaces the entry for `key` in the file at `path` while the caller already
+/// holds `FileLock`.
+pub fn saveEntryLocked(
+    gpa: Allocator,
+    io: Io,
+    path: []const u8,
+    key: []const u8,
+    entry: Stored,
+) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var store = try load(io, arena, path);
+    try store.map.put(arena, try arena.dupe(u8, key), entry);
+    try save(io, arena, path, store);
+}
+
 /// Replaces the entry for `key` in the file at `path`. Serializes updates
 /// across threads and concurrent jig processes.
 pub fn saveEntry(
@@ -98,28 +134,19 @@ pub fn saveEntry(
     key: []const u8,
     entry: Stored,
 ) !void {
-    file_lock.lockUncancelable(io);
-    defer file_lock.unlock(io);
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const guard = try lockFile(arena, io, path);
-    defer guard.close(io);
-    var store = try load(io, arena, path);
-    try store.map.put(arena, try arena.dupe(u8, key), entry);
-    try save(io, arena, path, store);
+    var guard = try FileLock.acquire(gpa, io, path);
+    defer guard.release(io);
+    try saveEntryLocked(gpa, io, path, key, entry);
 }
 
 /// Removes the entry for `key` from the file at `path`. Returns whether an
 /// entry existed.
 pub fn removeEntry(gpa: Allocator, io: Io, path: []const u8, key: []const u8) !bool {
-    file_lock.lockUncancelable(io);
-    defer file_lock.unlock(io);
+    var guard = try FileLock.acquire(gpa, io, path);
+    defer guard.release(io);
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const guard = try lockFile(arena, io, path);
-    defer guard.close(io);
     var store = try load(io, arena, path);
     if (!store.map.orderedRemove(key)) return false;
     try save(io, arena, path, store);

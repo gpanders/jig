@@ -26,6 +26,7 @@ fn fail(diagnostics: *Diagnostics, comptime fmt: []const u8, args: anytype) erro
 pub const Error = error{
     OutOfMemory,
     OAuth,
+    Transient,
     Timeout,
     Canceled,
 };
@@ -799,7 +800,12 @@ fn postTokenRequest(
     );
     if (resp.status.class() != .success) {
         const msg = extractOAuthError(arena, resp.body) orelse std.mem.trim(u8, resp.body, &std.ascii.whitespace);
-        return fail(diagnostics, "token endpoint HTTP {d}: {s}", .{ @backingInt(resp.status), msg });
+        const code = @backingInt(resp.status);
+        diagnostics.print("token endpoint HTTP {d}: {s}", .{ code, msg });
+        if (code == 408 or code == 429 or (code >= 500 and code <= 504) or (code >= 520 and code <= 524) or code == 529) {
+            return error.Transient;
+        }
+        return error.OAuth;
     }
     const doc = std.json.parseFromSliceLeaky(std.json.Value, arena, resp.body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -896,7 +902,7 @@ fn mapHttpError(
     const cause = http_client.Connection.unwrapError(connection, err);
     if (cause == error.Canceled) return error.Canceled;
     if (cause == error.OutOfMemory) return error.OutOfMemory;
-    return fail(diagnostics, "HTTP request failed: {s}", .{@errorName(cause)});
+    return diagnostics.failWith(error.Transient, "HTTP request failed: {s}", .{@errorName(cause)});
 }
 
 fn handleCallbackTask(gpa: Allocator, io: Io, stream: Io.net.Stream, slot: *Flow.CallbackSlot) void {

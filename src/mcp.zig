@@ -973,7 +973,9 @@ const Connection = struct {
     fn notifyErr(self: *Connection, comptime fmt: []const u8, args: anytype) void {
         const notify = self.owner.notify orelse return;
         var buffer: [1024]u8 = undefined;
-        const text = std.mem.print(&buffer, fmt, args) catch "an MCP server error occurred";
+        var writer: Io.Writer = .fixed(&buffer);
+        writer.print(fmt, args) catch {}; // ziglint-ignore: Z026
+        const text = if (writer.end > 0) writer.buffered() else "an MCP server error occurred";
         notify.send(notify.ctx, .err, text);
     }
 
@@ -1121,6 +1123,7 @@ const Connection = struct {
             defer self.token_lock.unlock(self.owner.io);
             if (self.token) |*old| old.deinit();
             self.token = owned;
+            self.refresh_failed = false;
         }
         if (self.owner.auth_path) |path| if (self.resource_key) |key| {
             auth.saveEntry(self.owner.gpa, self.owner.io, path, key, stored) catch |err| switch (err) {
@@ -1377,7 +1380,12 @@ const Connection = struct {
             return result catch |err| switch (err) {
                 error.Unauthorized => {
                     if (attempt == 0 and !self.has_static_auth) {
-                        if (try self.refreshAfter401(sent_token)) continue;
+                        switch (try self.refreshAfter401(sent_token)) {
+                            .refreshed => continue,
+                            .transient => return failHttp(diagnostics, "MCP token refresh failed transiently", .{}),
+                            .canceled => return error.Canceled,
+                            .reauth => {},
+                        }
                     }
                     if (mid_session and !self.has_static_auth) {
                         self.triggerReauthorize();
@@ -1430,7 +1438,7 @@ const Connection = struct {
         var diagnostics: Diagnostics = .{};
         var never: Latch = .{};
         var ignored: ?oauth.Challenge = null;
-        const tok = self.currentBearer(arena) catch null;
+        const tok = self.cachedBearer(arena) catch null;
         _ = self.postAbortable(
             arena,
             body,
@@ -1487,82 +1495,145 @@ const Connection = struct {
 
     const PostError = error{ OutOfMemory, Http, Unauthorized, Canceled };
 
+    const RefreshOutcome = enum { refreshed, reauth, transient, canceled };
+
+    fn cachedBearer(self: *Connection, arena: Allocator) Allocator.Error!?[]const u8 {
+        if (self.has_static_auth) return null;
+        self.token_lock.lockUncancelable(self.owner.io);
+        defer self.token_lock.unlock(self.owner.io);
+        const active = self.token orelse return null;
+        return try arena.print("Bearer {s}", .{active.stored.access.?});
+    }
+
     fn currentBearer(self: *Connection, arena: Allocator) Allocator.Error!?[]const u8 {
         if (self.has_static_auth) return null;
         self.token_lock.lockUncancelable(self.owner.io);
         defer self.token_lock.unlock(self.owner.io);
         const tok = self.token orelse return null;
         const now_ms: i64 = @intCast(Io.Clock.real.now(self.owner.io).toMilliseconds());
-        if (!self.refresh_failed) if (tok.stored.expires) |exp| {
-            if (exp -| refresh_skew_ms <= now_ms and tok.stored.refresh != null) {
-                if (self.refreshLocked()) |_| {} else |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.OAuth, error.Timeout, error.Canceled => self.refresh_failed = true,
+        if (tok.stored.expires) |exp| {
+            if (exp -| refresh_skew_ms <= now_ms) {
+                if (try self.adoptDiskTokenLocked(now_ms, true)) {
+                    // Another session already refreshed or re-authenticated.
+                } else if (!self.refresh_failed and tok.stored.refresh != null) {
+                    if (self.refreshLocked()) |_| {} else |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.OAuth => self.refresh_failed = true,
+                        error.Transient, error.Timeout, error.Canceled => {},
+                    }
                 }
             }
-        };
+        }
         const active = self.token orelse return null;
         return try arena.print("Bearer {s}", .{active.stored.access.?});
     }
 
-    fn refreshAfter401(self: *Connection, sent_bearer: ?[]const u8) Allocator.Error!bool {
+    fn refreshAfter401(self: *Connection, sent_bearer: ?[]const u8) Allocator.Error!RefreshOutcome {
         self.token_lock.lockUncancelable(self.owner.io);
         defer self.token_lock.unlock(self.owner.io);
-        const tok = self.token orelse return false;
+        const tok = self.token orelse return .reauth;
         if (sent_bearer) |sent| {
             const current_access = tok.stored.access.?;
             if (std.mem.startsWith(u8, sent, "Bearer ") and !std.mem.eql(u8, sent["Bearer ".len..], current_access)) {
-                return true;
+                return .refreshed;
             }
         }
-        if (self.refresh_failed or tok.stored.refresh == null) return false;
-        return self.refreshLocked() catch |err| switch (err) {
+        const now_ms: i64 = @intCast(Io.Clock.real.now(self.owner.io).toMilliseconds());
+        if (try self.adoptDiskTokenLocked(now_ms, true)) return .refreshed;
+        if (self.refresh_failed or tok.stored.refresh == null) return .reauth;
+        return if (self.refreshLocked()) |ok|
+            if (ok) .refreshed else .reauth
+        else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.OAuth, error.Timeout, error.Canceled => {
+            error.OAuth => {
                 self.refresh_failed = true;
-                return false;
+                return .reauth;
             },
+            error.Transient, error.Timeout => .transient,
+            error.Canceled => .canceled,
         };
     }
 
-    fn refreshLocked(self: *Connection) oauth.Error!bool {
+    fn adoptDiskTokenLocked(self: *Connection, now_ms: i64, require_fresh: bool) Allocator.Error!bool {
         const tok = self.token orelse return false;
-        const now_ms: i64 = @intCast(Io.Clock.real.now(self.owner.io).toMilliseconds());
-        // Check if another jig process already rotated the token in auth.json.
-        if (self.owner.auth_path) |path| if (self.resource_key) |key| {
-            var disk_arena: std.heap.ArenaAllocator = .init(self.owner.gpa);
-            defer disk_arena.deinit();
-            if (auth.load(self.owner.io, disk_arena.allocator(), path)) |store| {
-                if (store.map.get(key)) |disk_entry| {
-                    if (disk_entry.type == .oauth) if (disk_entry.access) |disk_access| {
-                        const fresh = if (disk_entry.expires) |exp| exp -| refresh_skew_ms > now_ms else true;
-                        if (fresh and !std.mem.eql(u8, disk_access, tok.stored.access.?)) {
-                            if (try StoredToken.init(self.owner.gpa, disk_entry)) |adopted| {
-                                if (self.token) |*old| old.deinit();
-                                self.token = adopted;
-                                self.refresh_failed = false;
-                                return true;
-                            }
-                        }
-                    };
-                }
-            } else |_| {}
+        const path = self.owner.auth_path orelse return false;
+        const key = self.resource_key orelse return false;
+        var disk_arena: std.heap.ArenaAllocator = .init(self.owner.gpa);
+        defer disk_arena.deinit();
+        const store = auth.load(self.owner.io, disk_arena.allocator(), path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.BadFile, error.Unreadable => return false,
         };
-        var scratch: std.heap.ArenaAllocator = .init(self.owner.gpa);
-        defer scratch.deinit();
-        var diag: Diagnostics = .{};
-        const updated = try self.refreshWithTimeout(scratch.allocator(), tok.stored, now_ms, &diag);
-        const owned = try StoredToken.init(self.owner.gpa, updated) orelse return false;
+        const disk_entry = store.map.get(key) orelse return false;
+        if (disk_entry.type != .oauth) return false;
+        if (require_fresh) {
+            const disk_access = disk_entry.access orelse return false;
+            const fresh = if (disk_entry.expires) |exp| exp -| refresh_skew_ms > now_ms else true;
+            if (!fresh or std.mem.eql(u8, disk_access, tok.stored.access.?)) return false;
+        } else {
+            const disk_refresh = disk_entry.refresh orelse return false;
+            if (tok.stored.refresh) |cur| if (std.mem.eql(u8, disk_refresh, cur)) return false;
+        }
+        const adopted = try StoredToken.init(self.owner.gpa, disk_entry) orelse return false;
         if (self.token) |*old| old.deinit();
-        self.token = owned;
+        self.token = adopted;
         self.refresh_failed = false;
-        if (self.owner.auth_path) |path| if (self.resource_key) |key| {
-            if (auth.saveEntry(self.owner.gpa, self.owner.io, path, key, updated)) |_| {} else |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => self.notifyErr("MCP server {s}: could not save refreshed credentials", .{self.name}),
-            }
-        };
         return true;
+    }
+
+    fn refreshLocked(self: *Connection) oauth.Error!bool {
+        var diag: Diagnostics = .{};
+        var save_failed = false;
+        const outcome: oauth.Error!bool = locked: {
+            var guard: ?auth.FileLock = null;
+            if (self.owner.auth_path) |path| if (self.resource_key != null) {
+                guard = auth.FileLock.acquire(self.owner.gpa, self.owner.io, path) catch |err| blk: {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    if (err == error.Canceled) return error.Canceled;
+                    break :blk null;
+                };
+            };
+            defer if (guard) |*g| g.release(self.owner.io);
+
+            const now_ms: i64 = @intCast(Io.Clock.real.now(self.owner.io).toMilliseconds());
+            // Re-check auth.json under the cross-process lock so concurrent jig
+            // sessions do not send the same rotating refresh token twice, and an
+            // idle session adopts a rotated refresh token before refreshing.
+            if (try self.adoptDiskTokenLocked(now_ms, true)) break :locked true;
+            _ = try self.adoptDiskTokenLocked(now_ms, false);
+
+            const tok = self.token orelse break :locked false;
+            var scratch: std.heap.ArenaAllocator = .init(self.owner.gpa);
+            defer scratch.deinit();
+            const updated = self.refreshWithTimeout(scratch.allocator(), tok.stored, now_ms, &diag) catch |err| {
+                break :locked err;
+            };
+            const owned = try StoredToken.init(self.owner.gpa, updated) orelse break :locked false;
+            if (self.token) |*old| old.deinit();
+            self.token = owned;
+            self.refresh_failed = false;
+            if (self.owner.auth_path) |path| if (self.resource_key) |key| {
+                const saved = if (guard != null)
+                    auth.saveEntryLocked(self.owner.gpa, self.owner.io, path, key, updated)
+                else
+                    auth.saveEntry(self.owner.gpa, self.owner.io, path, key, updated);
+                if (saved) |_| {} else |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    save_failed = true;
+                }
+            };
+            break :locked true;
+        };
+        if (save_failed) {
+            self.notifyErr("MCP server {s}: could not save refreshed credentials", .{self.name});
+        }
+        return outcome catch |err| {
+            if (err != error.OutOfMemory and err != error.Canceled) {
+                const reason = if (diag.len > 0) diag.message() else @errorName(err);
+                self.notifyErr("MCP server {s}: token refresh failed ({s})", .{ self.name, reason });
+            }
+            return err;
+        };
     }
 
     fn refreshWithTimeout(
@@ -1581,8 +1652,9 @@ const Connection = struct {
         defer select.cancelDiscard();
         select.concurrent(.refreshed, oauth.refresh, .{ arena, &self.client, stored, now_ms, diag }) catch
             return oauth.refresh(arena, &self.client, stored, now_ms, diag);
-        select.concurrent(.late, Io.sleep, .{ self.owner.io, refresh_timeout, .awake }) catch
-            return oauth.refresh(arena, &self.client, stored, now_ms, diag);
+        // If scheduling the timeout fails, still wait on the in-flight refresh
+        // rather than starting a second concurrent call on the same arena.
+        select.concurrent(.late, Io.sleep, .{ self.owner.io, refresh_timeout, .awake }) catch {}; // ziglint-ignore: Z026
         return switch (try select.await()) {
             .refreshed => |res| res,
             .late => |res| {
@@ -1835,6 +1907,8 @@ const FakeServer = struct {
     session_seq: std.atomic.Value(u32) = .init(1),
     required_token: ?[]const u8 = null,
     reject_refresh: bool = false,
+    refresh_count: std.atomic.Value(u32) = .init(0),
+    refresh_delay_ms: u32 = 0,
     base_buf: [64]u8 = undefined,
 
     fn baseUrl(self: *FakeServer) []const u8 {
@@ -2067,12 +2141,14 @@ const FakeServer = struct {
             var b: [4096]u8 = undefined;
             const raw = try req.readerExpectNone(&b).allocRemaining(arena, .limited(64 * 1024));
             if (std.mem.find(u8, raw, "grant_type=refresh_token") != null) {
-                const reject = blk: {
+                _ = self.refresh_count.fetchAdd(1, .monotonic);
+                const cfg = blk: {
                     self.lock.lockUncancelable(testing.io);
                     defer self.lock.unlock(testing.io);
-                    break :blk self.reject_refresh;
+                    break :blk .{ .reject = self.reject_refresh, .delay_ms = self.refresh_delay_ms };
                 };
-                if (reject) {
+                if (cfg.delay_ms > 0) testing.io.sleep(.fromMilliseconds(cfg.delay_ms), .awake) catch {}; // ziglint-ignore: Z026
+                if (cfg.reject) {
                     try req.respond("{\"error\":\"invalid_grant\"}", .{ .status = .bad_request });
                 } else {
                     const tok_body =
@@ -2552,6 +2628,7 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
     const failed_call = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"dogs\"}");
     try testing.expect(failed_call.is_error);
     try testing.expect(std.mem.find(u8, failed_call.text, "MCP server work disconnected") != null);
+    _ = try heard.waitForSubstring("MCP server work: token refresh failed", notice_count);
 
     const relogin = try heard.waitForSubstring("MCP server work requires login: ", notice_count);
     const url2 = relogin[std.mem.find(u8, relogin, "http://").?..];
@@ -2563,6 +2640,111 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
     const after_relogin = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"birds\"}");
     try testing.expect(!after_relogin.is_error);
     try testing.expectEqualStrings("found birds\n[image left out]", after_relogin.text);
+
+    // After interactive re-login, silent refresh must work again (refresh_failed was cleared).
+    {
+        fake.lock.lockUncancelable(testing.io);
+        fake.reject_refresh = false;
+        fake.required_token = "acc-2";
+        fake.lock.unlock(testing.io);
+    }
+    const refreshed_again = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"fish\"}");
+    try testing.expect(!refreshed_again.is_error);
+    try testing.expectEqualStrings("found fish\n[image left out]", refreshed_again.text);
+}
+
+test "MCP OAuth serializes concurrent refreshes across sessions and adopts disk tokens after refresh_failed" {
+    var fake: FakeServer = undefined;
+    try fake.start();
+    defer fake.deinit();
+    fake.required_token = "acc-1";
+    fake.refresh_delay_ms = 50;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const auth_path = try Io.Dir.path.join(arena, &.{ root, "auth.json" });
+
+    const now_ms: i64 = @intCast(Io.Clock.real.now(testing.io).toMilliseconds());
+    const initial: auth.Stored = .{
+        .type = .oauth,
+        .access = "acc-1",
+        .refresh = "ref-1",
+        .expires = now_ms + 3_600_000,
+        .issuer = fake.baseUrl(),
+        .resource = fake.url(),
+        .token_endpoint = try arena.print("{s}/token", .{fake.baseUrl()}),
+        .client_id = "mcp-dcr-1",
+        .token_auth_method = "none",
+    };
+    try auth.saveEntry(testing.allocator, testing.io, auth_path, fake.url(), initial);
+
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    const specs = [_]Server{.{ .name = "work", .transport = .{ .http = .{ .url = fake.url() } } }};
+    const servers_a = try Servers.init(testing.allocator, testing.io, &specs, &env, .{ .auth_path = auth_path });
+    defer servers_a.deinit();
+    const servers_b = try Servers.init(testing.allocator, testing.io, &specs, &env, .{ .auth_path = auth_path });
+    defer servers_b.deinit();
+    var heard_a: Heard = .{};
+    defer heard_a.deinit();
+    var heard_b: Heard = .{};
+    defer heard_b.deinit();
+    servers_a.start(heard_a.notify());
+    servers_b.start(heard_b.notify());
+    settled(servers_a);
+    settled(servers_b);
+
+    const tools_a = try servers_a.dynamic().list(servers_a, arena);
+    const tools_b = try servers_b.dynamic().list(servers_b, arena);
+
+    // Expire acc-1 simultaneously for both sessions: only one HTTP refresh should occur.
+    {
+        fake.lock.lockUncancelable(testing.io);
+        fake.required_token = "acc-2";
+        fake.lock.unlock(testing.io);
+    }
+    const CallRunner = struct {
+        fn run(tool: *const Tool) bool {
+            var local_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer local_arena.deinit();
+            var abort: Latch = .{};
+            const ctx: tools.Context = .{ .io = testing.io, .environ = .empty, .abort = &abort };
+            const res = tool.execute(tool, ctx, local_arena.allocator(), "{\"q\":\"sync\"}");
+            return !res.is_error and std.mem.eql(u8, res.text, "found sync\n[image left out]");
+        }
+    };
+    var fut_a = try testing.io.concurrent(CallRunner.run, .{tools_a[0]});
+    var fut_b = try testing.io.concurrent(CallRunner.run, .{tools_b[0]});
+    try testing.expect(fut_a.await(testing.io));
+    try testing.expect(fut_b.await(testing.io));
+    try testing.expectEqual(@as(u32, 1), fake.refresh_count.load(.monotonic));
+
+    // Even after refresh_failed is latched on servers_a, adopting a fresh token from auth.json recovers without re-login.
+    {
+        servers_a.connections[0].token_lock.lockUncancelable(testing.io);
+        servers_a.connections[0].refresh_failed = true;
+        servers_a.connections[0].token_lock.unlock(testing.io);
+        fake.lock.lockUncancelable(testing.io);
+        fake.required_token = "acc-3";
+        fake.reject_refresh = true;
+        fake.lock.unlock(testing.io);
+    }
+    var external = initial;
+    external.access = "acc-3";
+    external.refresh = "ref-3";
+    external.expires = now_ms + 7_200_000;
+    try auth.saveEntry(testing.allocator, testing.io, auth_path, fake.url(), external);
+
+    var abort: Latch = .{};
+    const ctx: tools.Context = .{ .io = testing.io, .environ = .empty, .abort = &abort };
+    const adopted = tools_a[0].execute(tools_a[0], ctx, arena, "{\"q\":\"disk\"}");
+    try testing.expect(!adopted.is_error);
+    try testing.expectEqualStrings("found disk\n[image left out]", adopted.text);
 }
 
 test "MCP stdio server handles handshake, ping, calls, abort, crash auto-restart, and shutdown" {
