@@ -55,8 +55,7 @@ pub const Known = struct {
     pub fn check(self: *Known, io: std.Io, arena: Allocator) Allocator.Error!?[]const u8 {
         self.lock.lockUncancelable(io);
         defer self.lock.unlock(io);
-        var names: std.ArrayList(u8) = .empty;
-        var count: usize = 0;
+        var names: std.ArrayList([]const u8) = .empty;
         var index: usize = 0;
         while (index < self.files.count()) {
             const path = self.files.keys()[index];
@@ -66,27 +65,48 @@ pub const Known = struct {
                     continue;
                 }
             } else |_| {}
-            if (count > 0) try names.appendSlice(arena, ", ");
-            try names.appendSlice(arena, (tools.RenderContext{ .cwd = self.cwd }).path(path));
-            count += 1;
+            try names.append(arena, try arena.dupe(u8, (tools.RenderContext{ .cwd = self.cwd }).path(path)));
             self.gpa.free(path);
             self.files.swapRemoveAt(index);
         }
 
-        if (count == 0) {
+        if (names.items.len == 0) {
             return null;
         }
 
-        if (count == 1) {
+        // Reads can run at the same time, so the order they were recorded in varies.
+        std.mem.sort([]const u8, names.items, {}, lessThan);
+        const list = try std.mem.join(arena, ", ", names.items);
+        if (names.items.len == 1) {
             return try arena.print(
                 "[1 file you read changed since you read it: {s}. Read it again before you edit it.]",
-                .{names.items},
+                .{list},
             );
         }
 
         return try arena.print(
             "[{d} files you read changed since you read them: {s}. Read them again before you edit them.]",
-            .{ count, names.items },
+            .{ names.items.len, list },
         );
     }
+
+    fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+        return std.mem.lessThan(u8, a, b);
+    }
 };
+
+test "the note names the changed files in path order, whatever order they were read in" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    var known: Known = .init(std.testing.allocator, dir.root);
+    defer known.deinit();
+    for ([_][]const u8{ "c.txt", "b.txt", "a.txt" }) |name| {
+        try known.recordNow(std.testing.io, try dir.write(name, "old\n"));
+    }
+    _ = try dir.write("a.txt", "new text\n");
+    _ = try dir.write("c.txt", "new text\n");
+    try std.testing.expectEqualStrings(
+        "[2 files you read changed since you read them: a.txt, c.txt. Read them again before you edit them.]",
+        (try known.check(std.testing.io, dir.arena())) orelse "",
+    );
+}
