@@ -3,19 +3,26 @@
 //! as plain text so no content is dropped.
 
 const std = @import("std");
+const source = @import("source.zig");
 const trace = @import("../trace.zig");
 
 const Allocator = std.mem.Allocator;
+const Builder = source.Builder;
+const Node = source.Node;
+const Piece = source.Piece;
+const Span = source.Span;
+const Text = source.Text;
 
 pub const Inline = union(enum) {
-    text: []const u8,
-    code: []const u8,
+    text: Text,
+    code: Text,
     emphasis: []const Inline,
     strong: []const Inline,
     strike: []const Inline,
     link: Link,
-    soft_break,
-    hard_break,
+    /// The span holds the line end and the markup around it.
+    soft_break: Span,
+    hard_break: Span,
 
     pub const Link = struct { url: []const u8, title: []const u8 = "", content: []const Inline };
 };
@@ -33,7 +40,7 @@ pub const Block = union(enum) {
 
     pub const Heading = struct { level: u8, content: []const Inline };
     /// `info` is the first word after the opening fence: the language.
-    pub const Code = struct { info: []const u8 = "", text: []const u8 };
+    pub const Code = struct { info: Text = .empty, text: Text };
     pub const List = struct {
         ordered: bool,
         start: u32 = 1,
@@ -48,18 +55,40 @@ pub const Block = union(enum) {
     };
 };
 
-/// The blocks of `text`. Everything points into `text` or into `arena`.
-pub fn parse(arena: Allocator, text: []const u8) Allocator.Error![]const Block {
-    const span = trace.begin("markdown.parse");
-    defer span.end();
+/// Parsed blocks and their source constructs.
+pub const Document = struct {
+    blocks: []const Block,
+    /// Inner constructs appear before their enclosing constructs.
+    nodes: []const Node,
+};
+
+pub const Options = struct {
+    /// Record source spans for shown text and constructs. When false, text has
+    /// no pieces, break spans are empty, and `Document.nodes` is empty.
+    sources: bool = true,
+};
+
+/// Parses `text` into blocks. Returned slices point into `text` or `arena`,
+/// and spans are byte offsets into `text`.
+pub fn parse(arena: Allocator, text: []const u8, options: Options) Allocator.Error!Document {
+    const trace_span = trace.begin("markdown.parse");
+    defer trace_span.end();
+    std.debug.assert(text.len <= std.math.maxInt(u32) / 4);
+    var parser: Parser = .{ .arena = arena, .buffer = text, .sources = options.sources };
+    if (indentHasTab(text)) {
+        const expanded = try expandTabs(arena, text, options.sources);
+        parser.buffer = expanded.text;
+        if (options.sources) parser.map = expanded.pieces;
+    }
     var lines: std.ArrayList([]const u8) = .empty;
-    var rest = text;
+    var rest = parser.buffer;
     while (rest.len > 0) {
         const end = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
-        try lines.append(arena, try expandTabs(arena, std.mem.trimEnd(u8, rest[0..end], "\r")));
+        try lines.append(arena, std.mem.trimEnd(u8, rest[0..end], "\r"));
         rest = rest[@min(end + 1, rest.len)..];
     }
-    return (try parseBlocks(arena, lines.items)).blocks;
+    const parsed = try parseBlocks(&parser, lines.items);
+    return .{ .blocks = parsed.blocks, .nodes = parser.nodes.items };
 }
 
 /// Byte offset of the final block in `text` that may still grow. Earlier blocks
@@ -93,21 +122,133 @@ const Parsed = struct {
     blocks: []const Block,
     /// A blank line separated two blocks.
     gap: bool,
+    /// From the start of the first block to the end of the last.
+    extent: ?Span,
 };
 
-fn expandTabs(arena: Allocator, line: []const u8) Allocator.Error![]const u8 {
-    const lead = std.mem.findNone(u8, line, " \t") orelse line.len;
-    if (std.mem.findScalar(u8, line[0..lead], '\t') == null) return line;
-    var out: std.ArrayList(u8) = .empty;
-    for (line[0..lead]) |char| {
-        if (char == '\t') {
-            try out.appendNTimes(arena, ' ', 4 - out.items.len % 4);
+fn indentHasTab(text: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        const lead = std.mem.findNone(u8, line, " \t") orelse line.len;
+        if (std.mem.findScalar(u8, line[0..lead], '\t') != null) return true;
+    }
+    return false;
+}
+
+/// Expands leading tabs in each line's indentation to spaces.
+fn expandTabs(arena: Allocator, text: []const u8, sources: bool) Allocator.Error!Text {
+    var builder: Builder = .{ .keep = sources };
+    try builder.text.ensureTotalCapacity(arena, text.len);
+    var start: usize = 0;
+    while (start < text.len) {
+        const end = if (std.mem.findScalarPos(u8, text, start, '\n')) |found| found + 1 else text.len;
+        const line = text[start..end];
+        const lead = std.mem.findNone(u8, line, " \t") orelse line.len;
+        const lead_src: Span = .{ .start = @intCast(start), .end = @intCast(start + lead) };
+        if (std.mem.findScalar(u8, line[0..lead], '\t') == null) {
+            try builder.append(arena, line[0..lead], lead_src);
         } else {
-            try out.append(arena, ' ');
+            var columns: usize = 0;
+            for (line[0..lead]) |char| columns += if (char == '\t') 4 - columns % 4 else 1;
+            const at = builder.len();
+            try builder.text.appendNTimes(arena, ' ', columns);
+            try builder.add(arena, .{ .at = at, .len = @intCast(columns), .src = lead_src });
+        }
+        try builder.append(arena, line[lead..], .{ .start = lead_src.end, .end = @intCast(end) });
+        start = end;
+    }
+    return builder.finish();
+}
+
+/// Parses blocks from lines slicing into `buffer`.
+const Parser = struct {
+    arena: Allocator,
+    buffer: []const u8,
+    /// Maps `buffer` bytes back to the input when `buffer` was tab-expanded.
+    map: ?[]const Piece = null,
+    sources: bool,
+    nodes: std.ArrayList(Node) = .empty,
+
+    fn builder(self: *const Parser) Builder {
+        return .{ .keep = self.sources };
+    }
+
+    fn offset(self: *const Parser, ptr: [*]const u8) usize {
+        const at = @intFromPtr(ptr) -% @intFromPtr(self.buffer.ptr);
+        std.debug.assert(at <= self.buffer.len);
+        return at;
+    }
+
+    /// Source offset for the byte at `ptr`.
+    fn startOf(self: *const Parser, ptr: [*]const u8) u32 {
+        const at = self.offset(ptr);
+        if (self.map) |map| return source.startIn(map, at);
+        return @intCast(at);
+    }
+
+    /// Source offset where the bytes before `ptr` end.
+    fn endOf(self: *const Parser, ptr: [*]const u8) u32 {
+        const at = self.offset(ptr);
+        if (self.map) |map| return source.endIn(map, at);
+        return @intCast(at);
+    }
+
+    fn lineEnd(self: *const Parser, line: []const u8) u32 {
+        return self.endOf(line.ptr + line.len);
+    }
+
+    fn span(self: *const Parser, bytes: []const u8) Span {
+        const start = self.startOf(bytes.ptr);
+        if (bytes.len == 0) return .{ .start = start, .end = start };
+        return .{ .start = start, .end = self.lineEnd(bytes) };
+    }
+
+    /// Wraps a `buffer` slice with its source pieces.
+    fn text(self: *Parser, bytes: []const u8) Allocator.Error!Text {
+        if (!self.sources or bytes.len == 0) return .{ .text = bytes, .pieces = &.{} };
+        if (self.map == null) {
+            const start = self.startOf(bytes.ptr);
+            const len: u32 = @intCast(bytes.len);
+            const pieces = try self.arena.dupe(Piece, &.{.{ .at = 0, .len = len, .src = .{ .start = start, .end = start + len } }});
+            return .{ .text = bytes, .pieces = pieces };
+        }
+        var out = self.builder();
+        try self.addPieces(&out, bytes, 0);
+        return .{ .text = bytes, .pieces = out.pieces.items };
+    }
+
+    fn append(self: *Parser, out: *Builder, bytes: []const u8) Allocator.Error!void {
+        const at = out.len();
+        try out.text.appendSlice(self.arena, bytes);
+        try self.addPieces(out, bytes, at);
+    }
+
+    fn addPieces(self: *Parser, out: *Builder, bytes: []const u8, at: u32) Allocator.Error!void {
+        if (!self.sources) return;
+        if (self.map) |map| {
+            const start = self.offset(bytes.ptr);
+            try out.addPieces(self.arena, map, start, start + bytes.len, at);
+        } else {
+            try out.add(self.arena, .{ .at = at, .len = @intCast(bytes.len), .src = self.span(bytes) });
         }
     }
-    try out.appendSlice(arena, line[lead..]);
-    return out.items;
+
+    fn node(self: *Parser, outer: Span, inner: Span) Allocator.Error!void {
+        if (!self.sources or inner.len() == 0) return;
+        std.debug.assert(outer.start <= inner.start);
+        std.debug.assert(inner.end <= outer.end);
+        try self.nodes.append(self.arena, .{ .outer = outer, .inner = inner });
+    }
+
+    fn inlines(self: *Parser, input: Text) Allocator.Error![]const Inline {
+        var parser: Inlines = .{ .parser = self, .input = input };
+        return parser.run();
+    }
+};
+
+fn join(extent: ?Span, span: Span) Span {
+    const found = extent orelse return span;
+    return .{ .start = found.start, .end = span.end };
 }
 
 fn isBlank(line: []const u8) bool {
@@ -250,8 +391,10 @@ fn interruptsParagraph(line: []const u8) bool {
     return false;
 }
 
-fn parseBlocks(arena: Allocator, lines: []const []const u8) Allocator.Error!Parsed {
+fn parseBlocks(p: *Parser, lines: []const []const u8) Allocator.Error!Parsed {
+    const arena = p.arena;
     var blocks: std.ArrayList(Block) = .empty;
+    var extent: ?Span = null;
     var gap = false;
     var blank_before = false;
     var index: usize = 0;
@@ -265,6 +408,7 @@ fn parseBlocks(arena: Allocator, lines: []const []const u8) Allocator.Error!Pars
         if (blank_before) gap = true;
         blank_before = false;
         const indent = indentOf(line);
+        const line_start = p.startOf(line.ptr + @min(indent, 3));
 
         if (indent >= 4) {
             var end = index;
@@ -272,39 +416,59 @@ fn parseBlocks(arena: Allocator, lines: []const []const u8) Allocator.Error!Pars
             while (end < lines.len and (isBlank(lines[end]) or indentOf(lines[end]) >= 4)) : (end += 1) {
                 if (!isBlank(lines[end])) last = end;
             }
-            var text: std.ArrayList(u8) = .empty;
-            for (lines[index .. last + 1]) |code_line| {
-                try text.appendSlice(arena, if (code_line.len >= 4) code_line[4..] else "");
-                try text.append(arena, '\n');
+            const code_lines = lines[index .. last + 1];
+            var text = p.builder();
+            for (code_lines, 0..) |code_line, at| {
+                if (code_line.len >= 4) try p.append(&text, code_line[4..]);
+                try text.append(arena, "\n", .{ .start = p.lineEnd(code_line), .end = nextStart(p, code_lines, at) });
             }
-            try blocks.append(arena, .{ .code = .{ .text = text.items } });
+            const code = text.finish();
+            const outer: Span = .{ .start = p.startOf(line.ptr), .end = p.lineEnd(lines[last]) };
+            if (visible(code)) |inner| try p.node(outer, inner);
+            try blocks.append(arena, .{ .code = .{ .text = code } });
+            extent = join(extent, outer);
             index = last + 1;
             continue;
         }
         if (openFence(line)) |fence| {
-            var text: std.ArrayList(u8) = .empty;
+            var text = p.builder();
             var end = index + 1;
             while (end < lines.len and !closesFence(lines[end], fence)) : (end += 1) {
-                try text.appendSlice(arena, dedent(lines[end], fence.indent));
-                try text.append(arena, '\n');
+                try p.append(&text, dedent(lines[end], fence.indent));
+                try text.append(arena, "\n", .{ .start = p.lineEnd(lines[end]), .end = nextStart(p, lines, end) });
             }
             const info = std.mem.sliceTo(fence.info, ' ');
-            try blocks.append(arena, .{ .code = .{ .info = try unescape(arena, info), .text = text.items } });
+            const unescaped = try unescape(arena, info);
+            const info_text: Text = if (unescaped.ptr == info.ptr) try p.text(info) else .{
+                .text = unescaped,
+                .pieces = if (p.sources) try arena.dupe(Piece, &.{.{ .at = 0, .len = @intCast(unescaped.len), .src = p.span(info) }}) else &.{},
+            };
+            const last = if (end < lines.len) std.mem.trimEnd(u8, lines[end], " ") else lines[end - 1];
+            const outer: Span = .{ .start = line_start, .end = p.lineEnd(last) };
+            const code = text.finish();
+            // The language label shows as part of the block.
+            const shown = visible(code);
+            if (info.len > 0 or shown != null) try p.node(outer, .{
+                .start = if (info.len > 0) p.startOf(info.ptr) else shown.?.start,
+                .end = if (shown) |found| found.end else p.lineEnd(info),
+            });
+            try blocks.append(arena, .{ .code = .{ .info = info_text, .text = code } });
+            extent = join(extent, outer);
             index = @min(end + 1, lines.len);
             continue;
         }
         if (atxHeading(line)) |heading| {
-            try blocks.append(arena, .{
-                .heading = .{
-                    .level = heading.level,
-                    .content = try parseInlines(arena, heading.text),
-                },
-            });
+            const content = try p.inlines(try p.text(heading.text));
+            const outer: Span = .{ .start = line_start, .end = p.lineEnd(std.mem.trimEnd(u8, line, " \t")) };
+            try p.node(outer, p.span(heading.text));
+            try blocks.append(arena, .{ .heading = .{ .level = heading.level, .content = content } });
+            extent = join(extent, outer);
             index += 1;
             continue;
         }
         if (isRule(line)) {
             try blocks.append(arena, .rule);
+            extent = join(extent, .{ .start = line_start, .end = p.lineEnd(std.mem.trimEnd(u8, line, " \t")) });
             index += 1;
             continue;
         }
@@ -323,19 +487,25 @@ fn parseBlocks(arena: Allocator, lines: []const []const u8) Allocator.Error!Pars
                     try inner.append(arena, quoted);
                 } else break;
             }
-            try blocks.append(arena, .{ .quote = (try parseBlocks(arena, inner.items)).blocks });
+            const parsed = try parseBlocks(p, inner.items);
+            const outer: Span = .{ .start = line_start, .end = p.lineEnd(lines[end - 1]) };
+            if (parsed.extent) |found| try p.node(outer, found);
+            try blocks.append(arena, .{ .quote = parsed.blocks });
+            extent = join(extent, outer);
             index = end;
             continue;
         }
         if (listMarker(line)) |first| {
-            const list = try parseList(arena, lines, index, first);
+            const list = try parseList(p, lines, index, first);
             try blocks.append(arena, .{ .list = list.list });
+            extent = join(extent, list.extent);
             index = list.end;
             continue;
         }
         if (index + 1 < lines.len and std.mem.findScalar(u8, line, '|') != null) {
-            if (try parseTable(arena, lines, index)) |table| {
+            if (try parseTable(p, lines, index)) |table| {
                 try blocks.append(arena, .{ .table = table.table });
+                extent = join(extent, table.extent);
                 index = table.end;
                 continue;
             }
@@ -352,34 +522,67 @@ fn parseBlocks(arena: Allocator, lines: []const []const u8) Allocator.Error!Pars
             if (interruptsParagraph(lines[end])) break;
             if (std.mem.findScalar(u8, lines[end], '|') != null and end + 1 < lines.len and isDelimiterRow(lines[end + 1])) break;
         }
-        var text: std.ArrayList(u8) = .empty;
-        for (lines[index..end], 0..) |paragraph_line, at| {
-            if (at > 0) try text.append(arena, '\n');
-            try text.appendSlice(arena, std.mem.trimStart(u8, paragraph_line, " "));
-        }
-        const content = try parseInlines(arena, std.mem.trimEnd(u8, text.items, " \t"));
+        const input = if (end == index + 1)
+            try p.text(std.mem.trimEnd(u8, std.mem.trimStart(u8, line, " "), " \t"))
+        else
+            try paragraphText(p, lines[index..end]);
+        const content = try p.inlines(input);
+        const inner: Span = .{ .start = input.startOf(0), .end = input.endOf(input.text.len) };
         if (level) |found| {
+            const outer: Span = .{ .start = inner.start, .end = p.lineEnd(std.mem.trimEnd(u8, lines[end], " ")) };
+            try p.node(outer, inner);
             try blocks.append(arena, .{ .heading = .{ .level = found, .content = content } });
+            extent = join(extent, outer);
             index = end + 1;
         } else {
             try blocks.append(arena, .{ .paragraph = content });
+            extent = join(extent, inner);
             index = end;
         }
     }
-    return .{ .blocks = blocks.items, .gap = gap };
+    return .{ .blocks = blocks.items, .gap = gap, .extent = extent };
 }
 
-const ParsedList = struct { list: Block.List, end: usize };
+/// The source of `text` without the whitespace at its ends, or null when
+/// it is all whitespace.
+fn visible(text: Text) ?Span {
+    const start = std.mem.findNone(u8, text.text, " \t\r\n") orelse return null;
+    const end = std.mem.findLastNone(u8, text.text, " \t\r\n").? + 1;
+    return .{ .start = text.startOf(start), .end = text.endOf(end) };
+}
 
-fn parseList(arena: Allocator, lines: []const []const u8, begin: usize, first: Marker) Allocator.Error!ParsedList {
+/// Where the line after `lines[at]` starts, or where `lines[at]` ends when it is the last.
+fn nextStart(p: *const Parser, lines: []const []const u8, at: usize) u32 {
+    if (at + 1 < lines.len) return p.startOf(lines[at + 1].ptr);
+    return p.lineEnd(lines[at]);
+}
+
+/// Joins paragraph lines after trimming leading spaces on each line.
+fn paragraphText(p: *Parser, lines: []const []const u8) Allocator.Error!Text {
+    var text = p.builder();
+    for (lines, 0..) |line, at| {
+        const trimmed = std.mem.trimStart(u8, line, " ");
+        if (at > 0) try text.append(p.arena, "\n", .{ .start = p.lineEnd(lines[at - 1]), .end = p.startOf(trimmed.ptr) });
+        try p.append(&text, trimmed);
+    }
+    text.truncate(std.mem.trimEnd(u8, text.text.items, " \t").len);
+    return text.finish();
+}
+
+const ParsedList = struct { list: Block.List, end: usize, extent: Span };
+
+fn parseList(p: *Parser, lines: []const []const u8, begin: usize, first: Marker) Allocator.Error!ParsedList {
+    const arena = p.arena;
     var items: std.ArrayList([]const Block) = .empty;
     var tight = true;
     var index = begin;
     var marker = first;
+    var extent: ?Span = null;
     while (true) {
         var item: std.ArrayList([]const u8) = .empty;
         const line = lines[index];
-        try item.append(arena, if (marker.empty) "" else line[@min(marker.content, line.len)..]);
+        const content_at = @min(marker.content, line.len);
+        try item.append(arena, if (marker.empty) line[line.len..] else line[content_at..]);
         var end = index + 1;
         var previous_blank = marker.empty;
         while (end < lines.len) : (end += 1) {
@@ -387,7 +590,7 @@ fn parseList(arena: Allocator, lines: []const []const u8, begin: usize, first: M
             if (isBlank(next)) {
                 // An item that starts with a blank line has no content after a second one.
                 if (item.items.len == 1 and marker.empty) break;
-                try item.append(arena, "");
+                try item.append(arena, next[next.len..]);
                 previous_blank = true;
                 continue;
             }
@@ -403,9 +606,16 @@ fn parseList(arena: Allocator, lines: []const []const u8, begin: usize, first: M
             _ = item.pop();
             trailing += 1;
         }
-        const parsed = try parseBlocks(arena, item.items);
+        const parsed = try parseBlocks(p, item.items);
         if (parsed.gap) tight = false;
         try items.append(arena, parsed.blocks);
+        const marker_start = p.startOf(line.ptr + indentOf(line));
+        const outer: Span = .{
+            .start = marker_start,
+            .end = if (parsed.extent) |found| found.end else p.lineEnd(std.mem.trimEnd(u8, line, " \t")),
+        };
+        if (parsed.extent) |found| try p.node(outer, found);
+        extent = join(extent, outer);
 
         // The blank lines after the list belong to the block that holds it,
         // where they make a list item loose.
@@ -428,7 +638,11 @@ fn parseList(arena: Allocator, lines: []const []const u8, begin: usize, first: M
         marker = next_marker;
         index = after;
     }
-    return .{ .list = .{ .ordered = first.ordered, .start = first.start, .tight = tight, .items = items.items }, .end = index };
+    return .{
+        .list = .{ .ordered = first.ordered, .start = first.start, .tight = tight, .items = items.items },
+        .end = index,
+        .extent = extent.?,
+    };
 }
 
 /// Whether the last line that is not blank continues a paragraph, so a lazy line can follow it.
@@ -499,9 +713,10 @@ fn splitRow(line: []const u8) Row {
     return .{ .rest = text, .count = count };
 }
 
-const ParsedTable = struct { table: Block.Table, end: usize };
+const ParsedTable = struct { table: Block.Table, end: usize, extent: Span };
 
-fn parseTable(arena: Allocator, lines: []const []const u8, begin: usize) Allocator.Error!?ParsedTable {
+fn parseTable(p: *Parser, lines: []const []const u8, begin: usize) Allocator.Error!?ParsedTable {
+    const arena = p.arena;
     if (indentOf(lines[begin]) > 3 or !isDelimiterRow(lines[begin + 1])) return null;
     const head_row = splitRow(lines[begin]);
     const delimiter_row = splitRow(lines[begin + 1]);
@@ -516,47 +731,80 @@ fn parseTable(arena: Allocator, lines: []const []const u8, begin: usize) Allocat
         const right = cell[cell.len - 1] == ':';
         alignment.* = if (left and right) .center else if (left) .left else if (right) .right else .none;
     }
-    const head = try parseCells(arena, lines[begin], columns);
+    const head = try parseCells(p, lines[begin], columns);
+    var extent: Span = .{ .start = head.outer.start, .end = p.lineEnd(std.mem.trimEnd(u8, lines[begin + 1], " ")) };
     var rows: std.ArrayList([]const []const Inline) = .empty;
     var index = begin + 2;
     while (index < lines.len) : (index += 1) {
         const line = lines[index];
         if (isBlank(line) or openFence(line) != null or atxHeading(line) != null or isRule(line) or startsQuote(line)) break;
-        try rows.append(arena, try parseCells(arena, line, columns));
+        const row = try parseCells(p, line, columns);
+        try rows.append(arena, row.cells);
+        extent.end = row.outer.end;
     }
-    return .{ .table = .{ .aligns = aligns, .head = head, .rows = rows.items }, .end = index };
+    return .{ .table = .{ .aligns = aligns, .head = head.cells, .rows = rows.items }, .end = index, .extent = extent };
 }
 
-fn parseCells(arena: Allocator, line: []const u8, columns: usize) Allocator.Error![]const []const Inline {
-    const cells = try arena.alloc([]const Inline, columns);
+const Cells = struct { cells: []const []const Inline, outer: Span };
+
+fn parseCells(p: *Parser, line: []const u8, columns: usize) Allocator.Error!Cells {
+    const cells = try p.arena.alloc([]const Inline, columns);
     var row = splitRow(line);
+    var inner: ?Span = null;
     for (cells) |*cell| {
         const text = if (row.next()) |found| std.mem.trim(u8, found, " ") else "";
-        // A pipe in a cell is written as \|.
-        const plain = try std.mem.replaceOwned(u8, arena, text, "\\|", "|");
-        cell.* = try parseInlines(arena, plain);
+        if (text.len == 0) {
+            cell.* = &.{};
+            continue;
+        }
+        inner = join(inner, p.span(text));
+        cell.* = try p.inlines(try cellText(p, text));
     }
-    return cells;
+    const outer: Span = .{ .start = p.startOf(line.ptr + indentOf(line)), .end = p.lineEnd(std.mem.trimEnd(u8, line, " ")) };
+    if (inner) |found| try p.node(outer, found);
+    return .{ .cells = cells, .outer = outer };
+}
+
+/// Unescapes `\|` in a table cell.
+fn cellText(p: *Parser, text: []const u8) Allocator.Error!Text {
+    if (std.mem.find(u8, text, "\\|") == null) return p.text(text);
+    var out = p.builder();
+    var rest = text;
+    while (std.mem.find(u8, rest, "\\|")) |at| {
+        try p.append(&out, rest[0..at]);
+        try out.append(p.arena, "|", p.span(rest[at .. at + 2]));
+        rest = rest[at + 2 ..];
+    }
+    try p.append(&out, rest);
+    return out.finish();
 }
 
 // Inlines
 
 const Delimiter = struct {
     char: u8,
-    /// How many characters of the run are left.
-    len: usize,
-    /// The length of the run as written.
-    original: usize,
+    /// Input offset of the remaining delimiter characters.
+    at: u32,
+    /// Remaining delimiter count.
+    len: u32,
+    /// Original delimiter run length.
+    original: u32,
     can_open: bool,
     can_close: bool,
 };
 
+/// Input offsets.
+const Range = struct { start: u32, end: u32 };
+
 const Token = union(enum) {
-    text: []const u8,
+    /// Input bytes, shown as they are.
+    text: Range,
+    /// Text shown for the input bytes `range`: an escape or an entity.
+    replaced: struct { text: []const u8, range: Range },
     node: Inline,
     delimiter: Delimiter,
     /// A `[` that may start a link.
-    bracket: bool,
+    bracket: struct { at: u32, active: bool },
 };
 
 fn isPunctuation(char: u8) bool {
@@ -606,118 +854,305 @@ fn isSpace(char: u8) bool {
     return char == ' ' or char == '\t' or char == '\n' or char == '\r' or char == 0x0b or char == 0x0c;
 }
 
-/// The inlines of the text of one block.
-pub fn parseInlines(arena: Allocator, text: []const u8) Allocator.Error![]const Inline {
-    var tokens: std.ArrayList(Token) = .empty;
-    var plain_start: usize = 0;
-    var index: usize = 0;
-    while (index < text.len) {
-        const char = text[index];
-        switch (char) {
-            '\\' => {
-                if (index + 1 < text.len and isPunctuation(text[index + 1])) {
-                    try flush(arena, &tokens, text[plain_start..index]);
-                    try tokens.append(arena, .{ .text = text[index + 1 .. index + 2] });
-                    index += 2;
-                    plain_start = index;
-                    continue;
-                }
-                if (index + 1 < text.len and text[index + 1] == '\n') {
-                    try flush(arena, &tokens, text[plain_start..index]);
-                    try tokens.append(arena, .{ .node = .hard_break });
-                    index += 2;
-                    while (index < text.len and text[index] == ' ') index += 1;
-                    plain_start = index;
-                    continue;
-                }
-            },
-            '`' => {
-                const run = (std.mem.findNone(u8, text[index..], "`") orelse text.len - index);
-                if (findCodeClose(text, index + run, run)) |close| {
-                    try flush(arena, &tokens, text[plain_start..index]);
-                    try tokens.append(arena, .{ .node = .{ .code = try codeContent(arena, text[index + run .. close]) } });
-                    index = close + run;
-                    plain_start = index;
-                    continue;
-                }
-                index += run;
-                continue;
-            },
-            '*', '_', '~' => {
-                const run = std.mem.findNone(u8, text[index..], &.{char}) orelse text.len - index;
-                try flush(arena, &tokens, text[plain_start..index]);
-                const before = classBefore(text, index);
-                const after = classAt(text, index + run);
-                const left = after != .space and (after != .punctuation or before != .other);
-                const right = before != .space and (before != .punctuation or after != .other);
-                const before_punctuation = before == .punctuation;
-                const after_punctuation = after == .punctuation;
-                const delimiter: Delimiter = switch (char) {
-                    '_' => .{ .char = char, .len = run, .original = run, .can_open = left and (!right or before_punctuation), .can_close = right and (!left or after_punctuation) },
-                    '~' => .{ .char = char, .len = run, .original = run, .can_open = left and run <= 2, .can_close = right and run <= 2 },
-                    else => .{ .char = char, .len = run, .original = run, .can_open = left, .can_close = right },
-                };
-                try tokens.append(arena, .{ .delimiter = delimiter });
-                index += run;
-                plain_start = index;
-                continue;
-            },
-            '[' => {
-                try flush(arena, &tokens, text[plain_start..index]);
-                try tokens.append(arena, .{ .bracket = true });
-                index += 1;
-                plain_start = index;
-                continue;
-            },
-            ']' => {
-                try flush(arena, &tokens, text[plain_start..index]);
-                index = try closeBracket(arena, &tokens, text, index);
-                plain_start = index;
-                continue;
-            },
-            '<' => {
-                if (autolink(text[index..])) |link| {
-                    try flush(arena, &tokens, text[plain_start..index]);
-                    const label = text[index + 1 .. index + link.len - 1];
-                    const url = try encodeUrl(arena, if (link.email) try std.mem.concat(arena, u8, &.{ "mailto:", label }) else label);
-                    const content = try arena.dupe(Inline, &.{.{ .text = label }});
-                    try tokens.append(arena, .{ .node = .{ .link = .{ .url = url, .content = content } } });
-                    index += link.len;
-                    plain_start = index;
-                    continue;
-                }
-            },
-            '&' => {
-                if (try entity(arena, text[index..])) |found| {
-                    try flush(arena, &tokens, text[plain_start..index]);
-                    try tokens.append(arena, .{ .text = found.text });
-                    index += found.len;
-                    plain_start = index;
-                    continue;
-                }
-            },
-            '\n' => {
-                const before = text[plain_start..index];
-                const hard = std.mem.endsWith(u8, before, "  ");
-                try flush(arena, &tokens, std.mem.trimEnd(u8, before, " "));
-                try tokens.append(arena, .{ .node = if (hard) .hard_break else .soft_break });
-                index += 1;
-                while (index < text.len and text[index] == ' ') index += 1;
-                plain_start = index;
-                continue;
-            },
-            else => {},
-        }
-        index += 1;
-    }
-    try flush(arena, &tokens, text[plain_start..]);
-    try processEmphasis(arena, &tokens, 0);
-    return toInlines(arena, tokens.items);
-}
+/// Parses inline elements within one block.
+const Inlines = struct {
+    parser: *Parser,
+    input: Text,
+    tokens: std.ArrayList(Token) = .empty,
 
-fn flush(arena: Allocator, tokens: *std.ArrayList(Token), text: []const u8) Allocator.Error!void {
-    if (text.len > 0) try tokens.append(arena, .{ .text = text });
-}
+    fn run(self: *Inlines) Allocator.Error![]const Inline {
+        const arena = self.parser.arena;
+        const text = self.input.text;
+        var plain_start: usize = 0;
+        var index: usize = 0;
+        while (index < text.len) {
+            const char = text[index];
+            switch (char) {
+                '\\' => {
+                    if (index + 1 < text.len and isPunctuation(text[index + 1])) {
+                        try self.flush(plain_start, index);
+                        try self.tokens.append(arena, .{ .replaced = .{ .text = text[index + 1 .. index + 2], .range = range(index, index + 2) } });
+                        index += 2;
+                        plain_start = index;
+                        continue;
+                    }
+                    if (index + 1 < text.len and text[index + 1] == '\n') {
+                        try self.flush(plain_start, index);
+                        const start = index;
+                        index += 2;
+                        while (index < text.len and text[index] == ' ') index += 1;
+                        try self.tokens.append(arena, .{ .node = .{ .hard_break = self.between(start, index) } });
+                        plain_start = index;
+                        continue;
+                    }
+                },
+                '`' => {
+                    const run_len = (std.mem.findNone(u8, text[index..], "`") orelse text.len - index);
+                    if (findCodeClose(text, index + run_len, run_len)) |close| {
+                        try self.flush(plain_start, index);
+                        const content = try codeContent(arena, try self.input.slice(arena, index + run_len, close));
+                        if (visible(content)) |inner| try self.parser.node(self.span(index, close + run_len), inner);
+                        try self.tokens.append(arena, .{ .node = .{ .code = content } });
+                        index = close + run_len;
+                        plain_start = index;
+                        continue;
+                    }
+                    index += run_len;
+                    continue;
+                },
+                '*', '_', '~' => {
+                    const run_len: u32 = @intCast(std.mem.findNone(u8, text[index..], &.{char}) orelse text.len - index);
+                    try self.flush(plain_start, index);
+                    const before = classBefore(text, index);
+                    const after = classAt(text, index + run_len);
+                    const left = after != .space and (after != .punctuation or before != .other);
+                    const right = before != .space and (before != .punctuation or after != .other);
+                    const before_punctuation = before == .punctuation;
+                    const after_punctuation = after == .punctuation;
+                    var delimiter: Delimiter = .{ .char = char, .at = @intCast(index), .len = run_len, .original = run_len, .can_open = left, .can_close = right };
+                    switch (char) {
+                        '_' => {
+                            delimiter.can_open = left and (!right or before_punctuation);
+                            delimiter.can_close = right and (!left or after_punctuation);
+                        },
+                        '~' => {
+                            delimiter.can_open = left and run_len <= 2;
+                            delimiter.can_close = right and run_len <= 2;
+                        },
+                        else => {},
+                    }
+                    try self.tokens.append(arena, .{ .delimiter = delimiter });
+                    index += run_len;
+                    plain_start = index;
+                    continue;
+                },
+                '[' => {
+                    try self.flush(plain_start, index);
+                    try self.tokens.append(arena, .{ .bracket = .{ .at = @intCast(index), .active = true } });
+                    index += 1;
+                    plain_start = index;
+                    continue;
+                },
+                ']' => {
+                    try self.flush(plain_start, index);
+                    index = try self.closeBracket(index);
+                    plain_start = index;
+                    continue;
+                },
+                '<' => {
+                    if (autolink(text[index..])) |link| {
+                        try self.flush(plain_start, index);
+                        const label = text[index + 1 .. index + link.len - 1];
+                        const url = try encodeUrl(arena, if (link.email) try std.mem.concat(arena, u8, &.{ "mailto:", label }) else label);
+                        const content = try arena.dupe(Inline, &.{.{ .text = try self.input.slice(arena, index + 1, index + link.len - 1) }});
+                        try self.node(index, index + link.len, index + 1, index + link.len - 1);
+                        try self.tokens.append(arena, .{ .node = .{ .link = .{ .url = url, .content = content } } });
+                        index += link.len;
+                        plain_start = index;
+                        continue;
+                    }
+                },
+                '&' => {
+                    if (try entity(arena, text[index..])) |found| {
+                        try self.flush(plain_start, index);
+                        try self.tokens.append(arena, .{ .replaced = .{ .text = found.text, .range = range(index, index + found.len) } });
+                        index += found.len;
+                        plain_start = index;
+                        continue;
+                    }
+                },
+                '\n' => {
+                    const before = text[plain_start..index];
+                    const hard = std.mem.endsWith(u8, before, "  ");
+                    const kept = plain_start + std.mem.trimEnd(u8, before, " ").len;
+                    try self.flush(plain_start, kept);
+                    index += 1;
+                    while (index < text.len and text[index] == ' ') index += 1;
+                    const line_end = self.between(kept, index);
+                    try self.tokens.append(arena, .{ .node = if (hard) .{ .hard_break = line_end } else .{ .soft_break = line_end } });
+                    plain_start = index;
+                    continue;
+                },
+                else => {},
+            }
+            index += 1;
+        }
+        try self.flush(plain_start, text.len);
+        try self.processEmphasis(0);
+        return self.toInlines(self.tokens.items);
+    }
+
+    fn range(start: usize, end: usize) Range {
+        return .{ .start = @intCast(start), .end = @intCast(end) };
+    }
+
+    fn flush(self: *Inlines, start: usize, end: usize) Allocator.Error!void {
+        if (end > start) try self.tokens.append(self.parser.arena, .{ .text = range(start, end) });
+    }
+
+    /// Source span for input bytes `[start, end)`.
+    fn span(self: *const Inlines, start: usize, end: usize) Span {
+        return .{ .start = self.input.startOf(start), .end = self.input.endOf(end) };
+    }
+
+    /// Source span from input byte `start` up to input byte `end`.
+    fn between(self: *const Inlines, start: usize, end: usize) Span {
+        return .{ .start = self.input.startOf(start), .end = self.input.startOf(end) };
+    }
+
+    /// Records a construct with content trimmed to non-whitespace bytes inside
+    /// `[inner_start, inner_end)`.
+    fn node(self: *Inlines, outer_start: usize, outer_end: usize, inner_start: usize, inner_end: usize) Allocator.Error!void {
+        if (!self.parser.sources) return;
+        const inner = self.input.text[inner_start..inner_end];
+        const first = std.mem.findNone(u8, inner, " \t\n") orelse return;
+        const last = std.mem.findLastNone(u8, inner, " \t\n").? + 1;
+        try self.parser.node(self.span(outer_start, outer_end), self.span(inner_start + first, inner_start + last));
+    }
+
+    /// Handles a `]` at `index`: a link when a bracket opens it and a
+    /// destination follows, else text. Returns where to go on.
+    fn closeBracket(self: *Inlines, index: usize) Allocator.Error!usize {
+        const arena = self.parser.arena;
+        const tokens = &self.tokens;
+        var opener: ?usize = null;
+        var at = tokens.items.len;
+        while (at > 0) {
+            at -= 1;
+            if (tokens.items[at] == .bracket) {
+                opener = at;
+                break;
+            }
+        }
+        const open = opener orelse {
+            try tokens.append(arena, .{ .text = range(index, index + 1) });
+            return index + 1;
+        };
+        const bracket = tokens.items[open].bracket;
+        const destination = if (bracket.active) try linkDestination(arena, self.input.text, index + 1) else null;
+        const found = destination orelse {
+            tokens.items[open] = .{ .text = range(bracket.at, bracket.at + 1) };
+            try tokens.append(arena, .{ .text = range(index, index + 1) });
+            return index + 1;
+        };
+        try self.processEmphasis(open + 1);
+        const content = try self.toInlines(tokens.items[open + 1 ..]);
+        try self.node(bracket.at, found.end, bracket.at + 1, index);
+        tokens.shrinkRetainingCapacity(open);
+        try tokens.append(arena, .{ .node = .{ .link = .{ .url = found.url, .title = found.title, .content = content } } });
+        // A link holds no other link.
+        for (tokens.items[0..open]) |*token| {
+            if (token.* == .bracket) token.bracket.active = false;
+        }
+        return found.end;
+    }
+
+    /// Pairs the delimiter runs from `bottom` on into emphasis, strong and
+    /// strikethrough, as CommonMark's "process emphasis" does.
+    fn processEmphasis(self: *Inlines, bottom: usize) Allocator.Error!void {
+        const arena = self.parser.arena;
+        const tokens = &self.tokens;
+        var closer = bottom;
+        while (closer < tokens.items.len) {
+            const closing = switch (tokens.items[closer]) {
+                .delimiter => |delimiter| delimiter,
+                else => {
+                    closer += 1;
+                    continue;
+                },
+            };
+            if (!closing.can_close) {
+                closer += 1;
+                continue;
+            }
+            var opener: ?usize = null;
+            var at = closer;
+            while (at > bottom) {
+                at -= 1;
+                const opening = switch (tokens.items[at]) {
+                    .delimiter => |delimiter| delimiter,
+                    else => continue,
+                };
+                if (opening.char != closing.char or !opening.can_open) continue;
+                if (closing.char == '~') {
+                    if (opening.len != closing.len) continue;
+                } else if ((opening.can_close or closing.can_open) and (opening.original + closing.original) % 3 == 0 and !(opening.original % 3 == 0 and closing.original % 3 == 0)) {
+                    continue;
+                }
+                opener = at;
+                break;
+            }
+            const open = opener orelse {
+                closer += 1;
+                continue;
+            };
+            const opening = tokens.items[open].delimiter;
+            const used: u32 = if (closing.char == '~') closing.len else if (opening.len >= 2 and closing.len >= 2) 2 else 1;
+            const inner = try self.toInlines(tokens.items[open + 1 .. closer]);
+            const node_value: Inline = if (closing.char == '~') .{ .strike = inner } else if (used == 2) .{ .strong = inner } else .{ .emphasis = inner };
+            try self.node(opening.at + opening.len - used, closing.at + used, opening.at + opening.len, closing.at);
+
+            var replacement: std.ArrayList(Token) = .empty;
+            if (opening.len > used) {
+                var left = opening;
+                left.len -= used;
+                try replacement.append(arena, .{ .delimiter = left });
+            }
+            try replacement.append(arena, .{ .node = node_value });
+            const node_at = open + replacement.items.len - 1;
+            if (closing.len > used) {
+                var right = closing;
+                right.at += used;
+                right.len -= used;
+                try replacement.append(arena, .{ .delimiter = right });
+            }
+            try tokens.replaceRange(arena, open, closer + 1 - open, replacement.items);
+            closer = node_at + 1;
+        }
+    }
+
+    fn toInlines(self: *Inlines, tokens: []const Token) Allocator.Error![]const Inline {
+        const arena = self.parser.arena;
+        var out: std.ArrayList(Inline) = .empty;
+        var i: usize = 0;
+        while (i < tokens.len) {
+            if (tokens[i] == .node) {
+                try out.append(arena, tokens[i].node);
+                i += 1;
+                continue;
+            }
+
+            const start = i;
+            var len: usize = 0;
+            while (i < tokens.len and tokens[i] != .node) : (i += 1) {
+                len += switch (tokens[i]) {
+                    .text => |text| text.end - text.start,
+                    .replaced => |replaced| replaced.text.len,
+                    .delimiter => |delimiter| delimiter.len,
+                    .bracket => 1,
+                    .node => unreachable,
+                };
+            }
+            try out.append(arena, .{ .text = try self.joinText(tokens[start..i], len) });
+        }
+        return out.items;
+    }
+
+    fn joinText(self: *Inlines, tokens: []const Token, len: usize) Allocator.Error!Text {
+        const arena = self.parser.arena;
+        if (tokens.len == 1 and tokens[0] == .text) return self.input.slice(arena, tokens[0].text.start, tokens[0].text.end);
+        var out = self.parser.builder();
+        try out.text.ensureTotalCapacityPrecise(arena, len);
+        for (tokens) |token| switch (token) {
+            .text => |text| try out.appendFrom(arena, self.input, text.start, text.end),
+            .replaced => |replaced| try out.append(arena, replaced.text, self.span(replaced.range.start, replaced.range.end)),
+            .delimiter => |delimiter| try out.appendFrom(arena, self.input, delimiter.at, delimiter.at + delimiter.len),
+            .bracket => |bracket| try out.appendFrom(arena, self.input, bracket.at, bracket.at + 1),
+            .node => unreachable,
+        };
+        return out.finish();
+    }
+};
 
 fn findCodeClose(text: []const u8, from: usize, run: usize) ?usize {
     var index = from;
@@ -729,12 +1164,18 @@ fn findCodeClose(text: []const u8, from: usize, run: usize) ?usize {
     return null;
 }
 
-fn codeContent(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
-    const joined = try std.mem.replaceOwned(u8, arena, raw, "\n", " ");
-    if (joined.len >= 2 and joined[0] == ' ' and joined[joined.len - 1] == ' ' and std.mem.findNone(u8, joined, " ") != null) {
-        return joined[1 .. joined.len - 1];
+fn codeContent(arena: Allocator, raw: Text) Allocator.Error!Text {
+    var content = raw;
+    if (std.mem.findScalar(u8, raw.text, '\n') != null) {
+        const bytes = try arena.dupe(u8, raw.text);
+        std.mem.replaceScalar(u8, bytes, '\n', ' ');
+        content.text = bytes;
     }
-    return joined;
+    const text = content.text;
+    if (text.len >= 2 and text[0] == ' ' and text[text.len - 1] == ' ' and std.mem.findNone(u8, text, " ") != null) {
+        return content.slice(arena, 1, text.len - 1);
+    }
+    return content;
 }
 
 const Autolink = struct { len: usize, email: bool };
@@ -781,43 +1222,6 @@ fn entity(arena: Allocator, text: []const u8) Allocator.Error!?Entity {
     }
     const value = named_entities.get(name) orelse return null;
     return .{ .text = value, .len = semicolon + 1 };
-}
-
-/// Handles a `]` at `index`: a link when a bracket opens it and a
-/// destination follows, else text. Returns where to go on.
-fn closeBracket(arena: Allocator, tokens: *std.ArrayList(Token), text: []const u8, index: usize) Allocator.Error!usize {
-    var opener: ?usize = null;
-    var at = tokens.items.len;
-    while (at > 0) {
-        at -= 1;
-        if (tokens.items[at] == .bracket) {
-            opener = at;
-            break;
-        }
-    }
-    const open = opener orelse {
-        try tokens.append(arena, .{ .text = "]" });
-        return index + 1;
-    };
-    if (!tokens.items[open].bracket) {
-        tokens.items[open] = .{ .text = "[" };
-        try tokens.append(arena, .{ .text = "]" });
-        return index + 1;
-    }
-    const destination = try linkDestination(arena, text, index + 1) orelse {
-        tokens.items[open] = .{ .text = "[" };
-        try tokens.append(arena, .{ .text = "]" });
-        return index + 1;
-    };
-    try processEmphasis(arena, tokens, open + 1);
-    const content = try toInlines(arena, tokens.items[open + 1 ..]);
-    tokens.shrinkRetainingCapacity(open);
-    try tokens.append(arena, .{ .node = .{ .link = .{ .url = destination.url, .title = destination.title, .content = content } } });
-    // A link holds no other link.
-    for (tokens.items[0..open]) |*token| {
-        if (token.* == .bracket) token.* = .{ .bracket = false };
-    }
-    return destination.end;
 }
 
 const Destination = struct { url: []const u8, title: []const u8, end: usize };
@@ -917,107 +1321,6 @@ fn unescape(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     return out.items;
 }
 
-/// Pairs the delimiter runs from `bottom` on into emphasis, strong and
-/// strikethrough, as CommonMark's "process emphasis" does.
-fn processEmphasis(arena: Allocator, tokens: *std.ArrayList(Token), bottom: usize) Allocator.Error!void {
-    var closer = bottom;
-    while (closer < tokens.items.len) {
-        const closing = switch (tokens.items[closer]) {
-            .delimiter => |delimiter| delimiter,
-            else => {
-                closer += 1;
-                continue;
-            },
-        };
-        if (!closing.can_close) {
-            closer += 1;
-            continue;
-        }
-        var opener: ?usize = null;
-        var at = closer;
-        while (at > bottom) {
-            at -= 1;
-            const opening = switch (tokens.items[at]) {
-                .delimiter => |delimiter| delimiter,
-                else => continue,
-            };
-            if (opening.char != closing.char or !opening.can_open) continue;
-            if (closing.char == '~') {
-                if (opening.len != closing.len) continue;
-            } else if ((opening.can_close or closing.can_open) and (opening.original + closing.original) % 3 == 0 and !(opening.original % 3 == 0 and closing.original % 3 == 0)) {
-                continue;
-            }
-            opener = at;
-            break;
-        }
-        const open = opener orelse {
-            closer += 1;
-            continue;
-        };
-        const opening = tokens.items[open].delimiter;
-        const used: usize = if (closing.char == '~') closing.len else if (opening.len >= 2 and closing.len >= 2) 2 else 1;
-        const inner = try toInlines(arena, tokens.items[open + 1 .. closer]);
-        const node: Inline = if (closing.char == '~') .{ .strike = inner } else if (used == 2) .{ .strong = inner } else .{ .emphasis = inner };
-
-        var replacement: std.ArrayList(Token) = .empty;
-        if (opening.len > used) {
-            var left = opening;
-            left.len -= used;
-            try replacement.append(arena, .{ .delimiter = left });
-        }
-        try replacement.append(arena, .{ .node = node });
-        const node_at = open + replacement.items.len - 1;
-        if (closing.len > used) {
-            var right = closing;
-            right.len -= used;
-            try replacement.append(arena, .{ .delimiter = right });
-        }
-        try tokens.replaceRange(arena, open, closer + 1 - open, replacement.items);
-        closer = node_at + 1;
-    }
-}
-
-fn toInlines(arena: Allocator, tokens: []const Token) Allocator.Error![]const Inline {
-    var out: std.ArrayList(Inline) = .empty;
-    var i: usize = 0;
-    while (i < tokens.len) {
-        if (tokens[i] == .node) {
-            try out.append(arena, tokens[i].node);
-            i += 1;
-            continue;
-        }
-
-        const start = i;
-        var len: usize = 0;
-        while (i < tokens.len and tokens[i] != .node) : (i += 1) {
-            len += switch (tokens[i]) {
-                .text => |text| text.len,
-                .delimiter => |delimiter| delimiter.len,
-                .bracket => 1,
-                .node => unreachable,
-            };
-        }
-        try out.append(arena, .{ .text = try joinText(arena, tokens[start..i], len) });
-    }
-    return out.items;
-}
-
-fn joinText(arena: Allocator, tokens: []const Token, len: usize) Allocator.Error![]const u8 {
-    if (tokens.len == 1) switch (tokens[0]) {
-        .text => |text| return text,
-        .bracket => return "[",
-        else => {},
-    };
-    var writer: std.Io.Writer = .fixed(try arena.alloc(u8, len));
-    for (tokens) |token| switch (token) {
-        .text => |text| writer.writeAll(text) catch unreachable,
-        .delimiter => |delimiter| writer.splatByteAll(delimiter.char, delimiter.len) catch unreachable,
-        .bracket => writer.writeByte('[') catch unreachable,
-        .node => unreachable,
-    };
-    return writer.buffered();
-}
-
 /// The blocks as HTML, in the form of the CommonMark reference renderer.
 /// Tests compare it with the examples of the spec.
 pub fn toHtml(arena: Allocator, blocks: []const Block) Allocator.Error![]const u8 {
@@ -1050,14 +1353,14 @@ fn htmlBlocks(arena: Allocator, out: *std.ArrayList(u8), blocks: []const Block, 
         },
         .code => |code| {
             try newline(arena, out);
-            if (code.info.len > 0) {
+            if (code.info.text.len > 0) {
                 try out.appendSlice(arena, "<pre><code class=\"language-");
-                try escape(arena, out, code.info);
+                try escape(arena, out, code.info.text);
                 try out.appendSlice(arena, "\">");
             } else {
                 try out.appendSlice(arena, "<pre><code>");
             }
-            try escape(arena, out, code.text);
+            try escape(arena, out, code.text.text);
             try out.appendSlice(arena, "</code></pre>\n");
         },
         .quote => |inner| {
@@ -1118,10 +1421,10 @@ fn htmlCell(arena: Allocator, out: *std.ArrayList(u8), tag: []const u8, cell: []
 
 fn htmlInlines(arena: Allocator, out: *std.ArrayList(u8), inlines: []const Inline) Allocator.Error!void {
     for (inlines) |piece| switch (piece) {
-        .text => |text| try escape(arena, out, text),
+        .text => |text| try escape(arena, out, text.text),
         .code => |code| {
             try out.appendSlice(arena, "<code>");
-            try escape(arena, out, code);
+            try escape(arena, out, code.text);
             try out.appendSlice(arena, "</code>");
         },
         .emphasis => |inner| try wrap(arena, out, "em", inner),
@@ -1317,7 +1620,10 @@ test "the parse matches CommonMark and GFM for each supported construct" {
 
     var failed: usize = 0;
     for (conformance) |case| {
-        const html = try toHtml(arena, try parse(arena, case[0]));
+        const html = try toHtml(arena, (try parse(arena, case[0], .{})).blocks);
+        const plain = try parse(arena, case[0], .{ .sources = false });
+        try testing.expectEqualStrings(html, try toHtml(arena, plain.blocks));
+        try testing.expectEqual(0, plain.nodes.len);
         if (!std.mem.eql(u8, case[1], html)) {
             failed += 1;
             std.debug.print("\n--- markdown:\n{s}\n--- expected:\n{s}--- got:\n{s}", .{ case[0], case[1], html });
@@ -1331,9 +1637,9 @@ test "text without markup is one paragraph of its own words" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const blocks = try parse(arena, "just words");
+    const blocks = (try parse(arena, "just words", .{})).blocks;
     try testing.expectEqual(1, blocks.len);
-    try testing.expectEqualStrings("just words", blocks[0].paragraph[0].text);
+    try testing.expectEqualStrings("just words", blocks[0].paragraph[0].text.text);
 }
 
 test "many adjacent inline pieces fit in bounded memory" {
@@ -1343,12 +1649,12 @@ test "many adjacent inline pieces fit in bounded memory" {
     var input: [2048 + suffix.len]u8 = undefined;
     for (0..1024) |i| input[2 * i ..][0..2].* = "\\*".*;
     input[2048..].* = suffix.*;
-    const inlines = try parseInlines(fixed.allocator(), &input);
+    const inlines = (try parse(fixed.allocator(), &input, .{})).blocks[0].paragraph;
     try testing.expectEqual(3, inlines.len);
     const stars: [1024]u8 = @splat('*');
-    try testing.expectEqualStrings(&(stars ++ " ".*), inlines[0].text);
-    try testing.expectEqualStrings("code", inlines[1].code);
-    try testing.expectEqualStrings(" tail", inlines[2].text);
+    try testing.expectEqualStrings(&(stars ++ " ".*), inlines[0].text.text);
+    try testing.expectEqualStrings("code", inlines[1].code.text);
+    try testing.expectEqualStrings(" tail", inlines[2].text.text);
 }
 
 test "a part that the stable end leaves out parses to the same blocks as all of it" {
@@ -1385,10 +1691,10 @@ test "a part that the stable end leaves out parses to the same blocks as all of 
     for (0..reply.len + 1) |end| {
         const text = reply[0..end];
         const stable = stableEnd(text);
-        const whole = try toHtml(arena, try parse(arena, text));
+        const whole = try toHtml(arena, (try parse(arena, text, .{})).blocks);
         const parts = try std.mem.concat(arena, u8, &.{
-            try toHtml(arena, try parse(arena, text[0..stable])),
-            try toHtml(arena, try parse(arena, text[stable..])),
+            try toHtml(arena, (try parse(arena, text[0..stable], .{})).blocks),
+            try toHtml(arena, (try parse(arena, text[stable..], .{})).blocks),
         });
         errdefer std.debug.print("at {d}, stable {d}:\n{s}\n", .{ end, stable, text });
         try testing.expectEqualStrings(whole, parts);
@@ -1468,7 +1774,7 @@ test "the parse matches every example of the CommonMark spec that needs only wha
         for (missing_sections) |section| {
             if (std.mem.eql(u8, section[0], example.section)) continue :next;
         }
-        const html = try toHtml(arena, try parse(arena, example.markdown));
+        const html = try toHtml(arena, (try parse(arena, example.markdown, .{})).blocks);
         const matches = std.mem.eql(u8, html, example.html);
         const why = missing(example.example);
         if (matches and why != null) {
@@ -1483,4 +1789,142 @@ test "the parse matches every example of the CommonMark spec that needs only wha
     try testing.expectEqual(0, wrong);
     // Of 652 examples, 113 are in the missing sections and 65 are listed.
     try testing.expectEqual(474, passed);
+}
+
+const Mapper = struct {
+    text: []const u8,
+    end: u32 = 0,
+
+    fn checkText(self: *Mapper, item: Text) !void {
+        var at: u32 = 0;
+        for (item.pieces) |piece| {
+            try testing.expectEqual(at, piece.at);
+            at += piece.len;
+            try testing.expect(piece.src.start >= self.end);
+            try testing.expect(piece.src.start <= piece.src.end and piece.src.end <= self.text.len);
+            self.end = piece.src.end;
+            if (piece.len != piece.src.len()) continue;
+            const from = self.text[piece.src.start..piece.src.end];
+            for (item.text[piece.at..][0..piece.len], from) |got, want| {
+                if (got != want and !(std.ascii.isWhitespace(got) and std.ascii.isWhitespace(want))) {
+                    std.debug.print("shows {s} for {s}\n", .{ item.text[piece.at..][0..piece.len], from });
+                    return error.TestUnexpectedResult;
+                }
+            }
+        }
+        try testing.expectEqual(item.text.len, at);
+    }
+
+    fn checkBlocks(self: *Mapper, blocks: []const Block) !void {
+        for (blocks) |block| switch (block) {
+            .paragraph => |content| try self.checkInlines(content),
+            .heading => |heading| try self.checkInlines(heading.content),
+            .code => |code| {
+                try self.checkText(code.info);
+                try self.checkText(code.text);
+            },
+            .quote => |inner| try self.checkBlocks(inner),
+            .list => |list| for (list.items) |item| try self.checkBlocks(item),
+            .rule => {},
+            .table => |table| {
+                for (table.head) |cell| try self.checkInlines(cell);
+                for (table.rows) |row| for (row) |cell| try self.checkInlines(cell);
+            },
+        };
+    }
+
+    fn checkInlines(self: *Mapper, inlines: []const Inline) !void {
+        for (inlines) |piece| switch (piece) {
+            .text, .code => |text| try self.checkText(text),
+            .emphasis, .strong, .strike => |inner| try self.checkInlines(inner),
+            .link => |link| try self.checkInlines(link.content),
+            .soft_break, .hard_break => |span| {
+                try testing.expect(span.start >= self.end);
+                try testing.expect(span.start <= span.end and span.end <= self.text.len);
+                self.end = span.end;
+            },
+        };
+    }
+};
+
+/// Verifies piece ordering, source coverage, and construct nesting.
+fn expectMapped(text: []const u8, document: Document) !void {
+    for (document.nodes) |node| {
+        try testing.expect(node.outer.start <= node.inner.start);
+        try testing.expect(node.inner.start < node.inner.end);
+        try testing.expect(node.inner.end <= node.outer.end);
+        try testing.expect(node.outer.end <= text.len);
+    }
+    var mapper: Mapper = .{ .text = text };
+    try mapper.checkBlocks(document.blocks);
+}
+
+test "shown text maps to the source it shows in every example" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Example = struct { markdown: []const u8, example: u32 };
+    const examples = try std.json.parseFromSliceLeaky([]const Example, arena, @embedFile("testdata/commonmark/spec.json"), .{ .ignore_unknown_fields = true });
+    for (examples) |example| {
+        errdefer std.debug.print("example {d}:\n{s}\n", .{ example.example, example.markdown });
+        try expectMapped(example.markdown, try parse(arena, example.markdown, .{}));
+    }
+    for (conformance) |case| {
+        errdefer std.debug.print("case:\n{s}\n", .{case[0]});
+        try expectMapped(case[0], try parse(arena, case[0], .{}));
+    }
+}
+
+test "a parse gives each construct the source of its markup and its content" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text =
+        \\# Title
+        \\
+        \\Some **bold** and [a `b`](u)
+        \\
+        \\- item
+        \\
+        \\> quote
+        \\
+        \\```zig
+        \\x
+        \\```
+        \\
+        \\| a | b |
+        \\| - | - |
+        \\| 1 | 2 |
+    ;
+    try testing.expectEqualStrings(
+        \\# Title <- Title
+        \\`b` <- b
+        \\[a `b`](u) <- a `b`
+        \\**bold** <- bold
+        \\- item <- item
+        \\> quote <- quote
+        \\```zig
+        \\x
+        \\``` <- zig
+        \\x
+        \\| a | b | <- a | b
+        \\| 1 | 2 | <- 1 | 2
+        \\
+    , try nodeSources(arena, text));
+    try testing.expectEqualStrings("**a\n> b** <- a\n> b\n" ++
+        "- **a\n> b** <- **a\n> b**\n" ++
+        "~~s~~ <- s\n" ++
+        "> - **a\n> b**\n>\n> lazy ~~s~~\nline <- - **a\n> b**\n>\n> lazy ~~s~~\nline\n" ++
+        "<http://x> <- http://x\n" ++
+        "Setext <http://x>\r\n=== <- Setext <http://x>\n" ++
+        "\tcode\r\n\tmore <- code\r\n\tmore\n", try nodeSources(arena, "> - **a\n> b**\n>\n> lazy ~~s~~\nline\n\nSetext <http://x>\r\n===\r\n\n\tcode\r\n\tmore\n"));
+}
+
+/// Each construct of `text` as its source and its content's source, a line each.
+fn nodeSources(arena: Allocator, text: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for ((try parse(arena, text, .{})).nodes) |node| {
+        try out.print(arena, "{s} <- {s}\n", .{ text[node.outer.start..node.outer.end], text[node.inner.start..node.inner.end] });
+    }
+    return out.items;
 }

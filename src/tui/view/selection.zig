@@ -504,7 +504,7 @@ test "a line number marked as a gutter indents the rows that wrap and a selectio
 
 fn tableWidget(arena: Allocator, text: []const u8) !vxfw.Widget {
     const view_markdown = @import("markdown.zig");
-    const blocks = try @import("../markdown.zig").parse(arena, text);
+    const blocks = (try @import("../markdown.zig").parse(arena, text, .{})).blocks;
     return view_markdown.widget(arena, blocks, &@import("theme.zig").default, .{}, .join);
 }
 

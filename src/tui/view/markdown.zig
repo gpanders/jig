@@ -132,12 +132,12 @@ fn blockWidget(arena: Allocator, block: Block, ctx: Context) Allocator.Error!vxf
             return inlineText(arena, heading.content, style, ctx);
         },
         .code => |code| {
-            const text = std.mem.trimEnd(u8, code.text, "\n");
+            const text = std.mem.trimEnd(u8, code.text.text, "\n");
             const body = try view_text.text(arena, try arena.dupe(vaxis.Segment, &.{.{ .text = if (text.len == 0) " " else text, .style = merge(ctx.base, theme.code_block) }}), .{}, true);
             const indented = try arena.create(vxfw.Padding);
             indented.* = .{ .child = body, .padding = .{ .left = 2 } };
-            if (code.info.len == 0) return indented.widget();
-            const label = try view_text.text(arena, try arena.dupe(vaxis.Segment, &.{.{ .text = code.info, .style = theme.decoration }}), .{}, false);
+            if (code.info.text.len == 0) return indented.widget();
+            const label = try view_text.text(arena, try arena.dupe(vaxis.Segment, &.{.{ .text = code.info.text, .style = theme.decoration }}), .{}, false);
             const both = try arena.create(view_text.Column);
             both.* = .{ .children = try arena.dupe(vxfw.Widget, &.{ label, indented.widget() }) };
             return both.widget();
@@ -193,8 +193,8 @@ fn inlineText(arena: Allocator, content: []const Inline, style: vaxis.Style, ctx
 fn appendInlines(arena: Allocator, segments: *std.ArrayList(vaxis.Segment), content: []const Inline, style: vaxis.Style, link: vaxis.Cell.Hyperlink, ctx: Context) Allocator.Error!void {
     const theme = ctx.theme;
     for (content) |piece| switch (piece) {
-        .text => |text| try segments.append(arena, .{ .text = text, .style = style, .link = link }),
-        .code => |code| try segments.append(arena, .{ .text = code, .style = merge(style, theme.code), .link = link }),
+        .text => |text| try segments.append(arena, .{ .text = text.text, .style = style, .link = link }),
+        .code => |code| try segments.append(arena, .{ .text = code.text, .style = merge(style, theme.code), .link = link }),
         .emphasis => |inner| try appendInlines(arena, segments, inner, merge(style, theme.emphasis), link, ctx),
         .strong => |inner| try appendInlines(arena, segments, inner, merge(style, theme.strong), link, ctx),
         .strike => |inner| try appendInlines(arena, segments, inner, merge(style, theme.strike), link, ctx),
@@ -440,10 +440,10 @@ pub const Parse = struct {
             try self.stable_text.appendSlice(arena, text[done..stable]);
             // The copy grows, so the new part gets a copy of its own that never moves.
             const part = try arena.dupe(u8, self.stable_text.items[start..]);
-            try self.stable.appendSlice(arena, try markdown.parse(arena, part));
+            try self.stable.appendSlice(arena, (try markdown.parse(arena, part, .{ .sources = false })).blocks);
         }
-        const tail = try markdown.parse(frame, text[self.stable_text.items.len..]);
-        return std.mem.concat(frame, Block, &.{ self.stable.items, tail });
+        const tail = try markdown.parse(frame, text[self.stable_text.items.len..], .{ .sources = false });
+        return std.mem.concat(frame, Block, &.{ self.stable.items, tail.blocks });
     }
 };
 
@@ -469,7 +469,7 @@ fn rowText(arena: Allocator, surface: vxfw.Surface, row: u16) ![]const u8 {
 const default_theme = &@import("theme.zig").default;
 
 fn drawText(arena: Allocator, text: []const u8, width: u16) !vxfw.Surface {
-    return (try widget(arena, try markdown.parse(arena, text), default_theme, .{}, .join)).draw(testContext(arena, width));
+    return (try widget(arena, (try markdown.parse(arena, text, .{})).blocks, default_theme, .{}, .join)).draw(testContext(arena, width));
 }
 
 test "markup shows as styles, not as its characters" {
@@ -579,16 +579,16 @@ test "a growing reply parses its finished blocks once and its last block each ti
     @memset(text.items, 'x');
     const second = try parse.blocks(arena, moved.items);
     try testing.expectEqual(3, second.len);
-    try testing.expectEqualStrings("One", second[0].heading.content[0].text);
-    try testing.expectEqualStrings("paragraph", second[1].paragraph[0].text);
+    try testing.expectEqualStrings("One", second[0].heading.content[0].text.text);
+    try testing.expectEqualStrings("paragraph", second[1].paragraph[0].text.text);
     try testing.expectEqualStrings(try toHtmlOf(arena, moved.items), try markdown.toHtml(arena, second));
 
     // Another text starts again.
     const other = try parse.blocks(arena, "plain");
     try testing.expectEqual(1, other.len);
-    try testing.expectEqualStrings("plain", other[0].paragraph[0].text);
+    try testing.expectEqualStrings("plain", other[0].paragraph[0].text.text);
 }
 
 fn toHtmlOf(arena: Allocator, text: []const u8) ![]const u8 {
-    return markdown.toHtml(arena, try markdown.parse(arena, text));
+    return markdown.toHtml(arena, (try markdown.parse(arena, text, .{})).blocks);
 }

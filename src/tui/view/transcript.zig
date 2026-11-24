@@ -405,7 +405,7 @@ fn markdownWidget(
     breaks: view_markdown.Breaks,
 ) std.mem.Allocator.Error!vxfw.Widget {
     if (scope) |kept| return view_markdown.memoized(arena, kept, text, theme, base, breaks);
-    return view_markdown.widget(arena, try markdown.parse(arena, text), theme, base, breaks);
+    return view_markdown.widget(arena, (try markdown.parse(arena, text, .{})).blocks, theme, base, breaks);
 }
 
 fn textWidget(
