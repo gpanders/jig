@@ -456,6 +456,7 @@ const Event = struct {
         } = null,
         @"error": ?std.json.Value = null,
     } = null,
+    code: ?std.json.Value = null,
     message: ?[]const u8 = null,
     @"error": ?std.json.Value = null,
 };
@@ -632,11 +633,19 @@ pub const Parser = struct {
                 return true;
             },
             .@"response.failed" => {
-                const response = event.response orelse return self.diagnostics.fail("the reply failed", .{});
+                const response = event.response orelse return self.diagnostics.failRetryable("the reply failed", .{});
                 self.addUsage(response.usage);
-                return self.diagnostics.fail("{s}", .{try http.errorMessage(arena, response.@"error" orelse .{ .string = "the reply failed" })});
+                const err_val: std.json.Value = response.@"error" orelse .{ .string = "the reply failed" };
+                self.diagnostics.retryable = http.isRetryableErrorValue(err_val);
+                return self.diagnostics.fail("{s}", .{try http.errorMessage(arena, err_val)});
             },
-            .@"error" => return self.diagnostics.fail("{s}", .{event.message orelse try http.errorMessage(arena, event.@"error" orelse .null)}),
+            .@"error" => {
+                const err_val: std.json.Value = event.@"error" orelse .null;
+                const msg = event.message orelse try http.errorMessage(arena, err_val);
+                const code_retry = if (event.code) |c| http.isRetryableErrorCode(c) else false;
+                self.diagnostics.retryable = code_retry or http.isRetryableErrorValue(err_val) or http.isRetryableErrorValue(.{ .string = msg });
+                return self.diagnostics.fail("{s}", .{msg});
+            },
         }
         return false;
     }
@@ -739,7 +748,7 @@ pub const Parser = struct {
     pub fn end(self: *Parser, out: provider.StreamSink) provider.StreamError!provider.Finish {
         // A reply that ended badly was billed too.
         self.usage.report(out);
-        const finish = self.finish orelse return self.diagnostics.fail("the stream ended before the reply finished", .{});
+        const finish = self.finish orelse return self.diagnostics.failRetryable("the stream ended before the reply finished", .{});
 
         // A single message keeps its place among the calls.
         if (self.keeps_state or self.messages > 1 or (self.messages > 0 and self.calls.items.len > 0)) {

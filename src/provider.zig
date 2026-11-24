@@ -238,6 +238,10 @@ pub const StreamError = error{ Aborted, Http, Provider, ContextOverflow, OutOfMe
 pub const Diagnostics = struct {
     buffer: [1024]u8 = undefined,
     len: usize = 0,
+    /// Whether the failure looks transient and safe to retry.
+    retryable: bool = false,
+    /// Server-requested delay before retrying, when given by `Retry-After`.
+    retry_after_ms: ?u64 = null,
 
     pub fn message(self: *const Diagnostics) []const u8 {
         return self.buffer[0..self.len];
@@ -266,6 +270,12 @@ pub const Diagnostics = struct {
         return self.failWith(error.Provider, fmt, args);
     }
 
+    /// Marks the failure as retryable, replaces the message, and returns `error.Provider`.
+    pub fn failRetryable(self: *Diagnostics, comptime fmt: []const u8, args: anytype) StreamError {
+        self.retryable = true;
+        return self.fail(fmt, args);
+    }
+
     /// Maps a transport error to a `StreamError`. Errors other than cancel or
     /// OOM become `error.Http` with the error name as the message.
     pub fn httpError(self: *Diagnostics, err: anyerror) StreamError {
@@ -273,9 +283,36 @@ pub const Diagnostics = struct {
             error.Canceled => error.Aborted,
             error.OutOfMemory => error.OutOfMemory,
             else => {
+                self.retryable = isRetryableTransport(err);
                 self.print("{s}", .{@errorName(err)});
                 return error.Http;
             },
+        };
+    }
+
+    fn isRetryableTransport(err: anyerror) bool {
+        return switch (err) {
+            error.HttpConnectionClosing,
+            error.HttpRequestTruncated,
+            error.HttpChunkTruncated,
+            error.HttpBodyTruncated,
+            error.TlsConnectionTruncated,
+            error.EndOfStream,
+            error.ConnectionResetByPeer,
+            error.BrokenPipe,
+            error.ConnectionRefused,
+            error.ConnectionTimedOut,
+            error.Timeout,
+            error.NameServerFailure,
+            error.TemporaryNameServerFailure,
+            error.NetworkDown,
+            error.NetworkUnreachable,
+            error.HostUnreachable,
+            error.ReadFailed,
+            error.WriteFailed,
+            error.Unexpected,
+            => true,
+            else => false,
         };
     }
 };
@@ -302,4 +339,48 @@ test "a diagnostic replaces the last one and is cut off at the buffer size" {
     const long: [2000]u8 = @splat('x');
     diagnostics.print("{s}", .{&long});
     try std.testing.expectEqualStrings(long[0..diagnostics.buffer.len], diagnostics.message());
+}
+
+test "httpError marks transient transport errors retryable and permanent errors non-retryable" {
+    const retryable = [_]anyerror{
+        error.HttpConnectionClosing,
+        error.HttpRequestTruncated,
+        error.HttpChunkTruncated,
+        error.HttpBodyTruncated,
+        error.TlsConnectionTruncated,
+        error.EndOfStream,
+        error.ConnectionResetByPeer,
+        error.BrokenPipe,
+        error.ConnectionRefused,
+        error.ConnectionTimedOut,
+        error.Timeout,
+        error.NameServerFailure,
+        error.TemporaryNameServerFailure,
+        error.NetworkDown,
+        error.NetworkUnreachable,
+        error.HostUnreachable,
+        error.ReadFailed,
+        error.WriteFailed,
+        error.Unexpected,
+    };
+    for (retryable) |err| {
+        var diagnostics: Diagnostics = .{};
+        try std.testing.expectEqual(error.Http, diagnostics.httpError(err));
+        try std.testing.expect(diagnostics.retryable);
+    }
+
+    const permanent = [_]anyerror{
+        error.CertificateVerifyFailed,
+        error.CertificateExpired,
+        error.TlsAlert,
+        error.TlsHandshakeFailed,
+        error.InvalidUri,
+        error.InvalidHostName,
+        error.HttpHeadersInvalid,
+    };
+    for (permanent) |err| {
+        var diagnostics: Diagnostics = .{};
+        try std.testing.expectEqual(error.Http, diagnostics.httpError(err));
+        try std.testing.expect(!diagnostics.retryable);
+    }
 }

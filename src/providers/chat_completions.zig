@@ -241,6 +241,7 @@ pub const Parser = struct {
             return self.diagnostics.fail("bad event from the server: {s}", .{payload[0..@min(payload.len, 200)]});
         };
         if (chunk.@"error" orelse chunk.errors) |value| {
+            self.diagnostics.retryable = http.isRetryableErrorValue(value);
             return self.diagnostics.fail("{s}", .{try http.errorMessage(arena, value)});
         }
         if (chunk.usage) |usage| {
@@ -303,7 +304,7 @@ pub const Parser = struct {
     pub fn end(self: *Parser, out: provider.StreamSink) provider.StreamError!provider.Finish {
         // A reply that ended badly was billed too.
         self.usage.report(out);
-        const finish = self.finish orelse return self.diagnostics.fail("the stream ended before the reply finished", .{});
+        const finish = self.finish orelse return self.diagnostics.failRetryable("the stream ended before the reply finished", .{});
         for (self.calls.items) |call| {
             const args = if (call.args.items.len > 0) call.args.items else "{}";
             out.toolCall(.{ .id = call.id.items, .name = call.name.items, .args_json = args });

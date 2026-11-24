@@ -89,6 +89,7 @@ pub const Http = struct {
             .idle => {
                 // The reply task may also write the diagnostics until it ends.
                 select.cancelDiscard();
+                diagnostics.retryable = true;
                 diagnostics.print("the server sent nothing for {f}", .{self.options.idle_timeout});
                 return error.Http;
             },
@@ -107,7 +108,7 @@ pub const Http = struct {
                         if (err != error.Provider or !chain.rejected) return err;
                         // The server refused the stored reply before it generated anything, so the full history goes once.
                         chain.allowed = false;
-                        diagnostics.len = 0;
+                        diagnostics.* = .{};
                         return self.receiveAs(api, request, out, abort, diagnostics, progress, &rate_retried, &chain);
                     };
                 }
@@ -168,7 +169,7 @@ pub const Http = struct {
                 self.send(&req, &response, uri, body.written(), headers.items) catch |err| return diagnostics.httpError(err);
                 progress.mark(self.io);
                 retry_after = retryAfter(response.head);
-                const seconds = retry_after orelse break;
+                const seconds = if (response.head.status == .too_many_requests) (retry_after orelse break) else break;
                 if (rate_retried.* or seconds > max_retry_seconds) break;
                 const delay: std.Io.Duration = .fromSeconds(@intCast(seconds));
                 if (delay.nanoseconds >= self.options.idle_timeout.nanoseconds) break;
@@ -195,10 +196,15 @@ pub const Http = struct {
             if (comptime chains(api)) if (value) |parsed| {
                 chain.rejected = chain.previous.len > 0 and api.rejectsPrevious(status, parsed);
             };
-            const message = if (value) |parsed| try errorMessage(arena, parsed) else raw;
-            if (retry_after) |seconds| return diagnostics.fail("HTTP 429 (retry after {d}s): {s}", .{ seconds, message });
+            const message = if (value) |parsed| try errorMessage(arena, parsed) else try cleanErrorBody(arena, status, raw);
+            const overflow = contextOverflow(status, raw);
+            diagnostics.retryable = !overflow and isRetryableStatus(status);
+            if (retry_after) |seconds| {
+                diagnostics.retry_after_ms = seconds *| std.time.ms_per_s;
+                return diagnostics.fail("HTTP {d} (retry after {d}s): {s}", .{ @backingInt(status), seconds, message });
+            }
             const failure = diagnostics.fail("HTTP {d}: {s}", .{ @backingInt(status), message });
-            return if (contextOverflow(status, raw)) error.ContextOverflow else failure;
+            return if (overflow) error.ContextOverflow else failure;
         }
 
         const stream_span = trace.begin("http.stream");
@@ -279,8 +285,19 @@ fn contextOverflow(status: std.http.Status, body: []const u8) bool {
     return false;
 }
 
+fn isRetryableStatus(status: std.http.Status) bool {
+    return isRetryableCode(@backingInt(status));
+}
+
+fn isRetryableCode(code: i64) bool {
+    return switch (code) {
+        408, 429, 500, 502, 503, 504, 520...524, 529 => true,
+        else => false,
+    };
+}
+
 fn retryAfter(head: http_client.ResponseHead) ?u64 {
-    if (head.status != .too_many_requests) return null;
+    if (!isRetryableStatus(head.status)) return null;
     var seconds: ?u64 = null;
     var headers = head.iterateHeaders();
     while (headers.next()) |header| {
@@ -290,6 +307,108 @@ fn retryAfter(head: http_client.ResponseHead) ?u64 {
         seconds = std.fmt.parseUnsigned(u64, header.value, 10) catch return null;
     }
     return seconds;
+}
+
+/// Shortens HTML error pages (such as Cloudflare 524/502 pages) to their
+/// `<title>` text or status phrase. Non-HTML bodies pass through unchanged.
+fn cleanErrorBody(arena: Allocator, status: std.http.Status, raw: []const u8) Allocator.Error![]const u8 {
+    const trimmed = std.mem.trimStart(u8, raw, " \t\r\n");
+    const is_html = std.ascii.startsWithIgnoreCase(trimmed, "<!doctype html") or
+        std.ascii.startsWithIgnoreCase(trimmed, "<html");
+    if (!is_html) return raw;
+    if (std.ascii.findIgnoreCase(trimmed, "<title")) |start_tag| {
+        if (std.mem.findScalarPos(u8, trimmed, start_tag, '>')) |gt| {
+            const inner_start = gt + 1;
+            if (std.ascii.findIgnoreCase(trimmed[inner_start..], "</title>")) |rel_end| {
+                const title = std.mem.trim(u8, trimmed[inner_start .. inner_start + rel_end], " \t\r\n");
+                if (title.len > 0) {
+                    var out: std.ArrayList(u8) = .empty;
+                    var prev_space = false;
+                    for (title) |ch| {
+                        if (std.ascii.isWhitespace(ch)) {
+                            if (!prev_space) try out.append(arena, ' ');
+                            prev_space = true;
+                        } else {
+                            try out.append(arena, ch);
+                            prev_space = false;
+                        }
+                    }
+                    return out.items;
+                }
+            }
+        }
+    }
+    return status.phrase() orelse "HTML error page";
+}
+
+/// Whether a parsed JSON SSE error payload describes a transient server,
+/// overload, or rate-limit condition safe to retry.
+pub fn isRetryableErrorValue(value: std.json.Value) bool {
+    return isRetryableErrorValueBounded(value, 16);
+}
+
+fn isRetryableErrorValueBounded(value: std.json.Value, depth: u8) bool {
+    if (depth == 0) return false;
+    switch (value) {
+        .array => |array| {
+            for (array.items) |item| if (isRetryableErrorValueBounded(item, depth - 1)) return true;
+            return false;
+        },
+        .object => |object| {
+            if (object.get("error")) |inner| if (isRetryableErrorValueBounded(inner, depth - 1)) return true;
+            if (object.get("errors")) |inner| if (isRetryableErrorValueBounded(inner, depth - 1)) return true;
+            if (object.get("code")) |code| if (isRetryableErrorCode(code)) return true;
+            if (object.get("type")) |kind| if (kind == .string and isRetryableErrorName(kind.string)) return true;
+            if (object.get("status")) |st| if (st == .string and isRetryableErrorName(st.string)) return true;
+            if (object.get("message")) |msg| if (msg == .string and isRetryableErrorMessage(msg.string)) return true;
+            return false;
+        },
+        .string => |text| return isRetryableErrorMessage(text),
+        else => return false,
+    }
+}
+
+pub fn isRetryableErrorCode(code: std.json.Value) bool {
+    return switch (code) {
+        .integer => |n| isRetryableCode(n),
+        .string => |s| isRetryableErrorName(s),
+        else => false,
+    };
+}
+
+fn isRetryableErrorName(name: []const u8) bool {
+    const names = [_][]const u8{
+        "overloaded_error",
+        "api_error",
+        "rate_limit_error",
+        "server_error",
+        "internal_error",
+        "rate_limit_exceeded",
+        "too_many_requests",
+        "overloaded",
+        "UNAVAILABLE",
+        "RESOURCE_EXHAUSTED",
+        "INTERNAL",
+        "DEADLINE_EXCEEDED",
+    };
+    for (names) |known| if (std.ascii.eqlIgnoreCase(name, known)) return true;
+    return false;
+}
+
+fn isRetryableErrorMessage(message: []const u8) bool {
+    const phrases = [_][]const u8{
+        "overloaded",
+        "rate limit",
+        "too many requests",
+        "try again",
+        "service unavailable",
+        "temporarily unavailable",
+        "bad gateway",
+        "gateway timeout",
+        "internal server error",
+    };
+    for (phrases) |phrase| if (std.ascii.findIgnoreCase(message, phrase) != null) return true;
+    return false;
 }
 
 /// Whether the shape `api` can continue a stored reply.
@@ -1160,9 +1279,9 @@ test "an invalid response head fails without a retry" {
     try testing.expectEqual(@as(usize, 1), requests);
 }
 
-test "a generation request retries only a numeric Retry-After on HTTP 429" {
+test "retryAfter parses numeric Retry-After only on retryable statuses" {
     inline for (.{
-        "503 Busy\r\nRetry-After: 0",
+        "400 Bad Request\r\nRetry-After: 0",
         "429 Limited",
         "429 Limited\r\nRetry-After: 1_0",
         "429 Limited\r\nRetry-After: -1",
@@ -1172,6 +1291,7 @@ test "a generation request retries only a numeric Retry-After on HTTP 429" {
     }) |head| {
         try testing.expectEqual(null, retryAfter(try .parse("HTTP/1.1 " ++ head ++ "\r\n\r\n")));
     }
+    try testing.expectEqual(@as(?u64, 5), retryAfter(try .parse("HTTP/1.1 503 Busy\r\nRetry-After: 5\r\n\r\n")));
 }
 
 test "a generation request retries once after a rate limit with a short Retry-After" {
@@ -1422,4 +1542,67 @@ test "a refused connection is an HTTP error with a detail" {
 
     try testing.expectError(error.Http, ask(&recorder, url, &abort, &diagnostics));
     try testing.expect(diagnostics.message().len > 0);
+    try testing.expect(diagnostics.retryable);
+}
+
+test "retryable HTTP statuses, HTML error body cleanup, and transient SSE errors set diagnostics" {
+    const html_524 = "<!DOCTYPE html><html><head><title>gateway.example | 524: A timeout occurred</title></head><body><h1>Timeout</h1></body>";
+    const timeout_524 = std.fmt.comptimePrint(
+        "HTTP/1.1 524 Origin Time-out\r\ncontent-type: text/html\r\nconnection: close\r\ncontent-length: {d}\r\n\r\n{s}",
+        .{ html_524.len, html_524 },
+    );
+    const busy_503 =
+        "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 7\r\nconnection: close\r\ncontent-length: 4\r\n\r\nbusy";
+    const huge_retry_after =
+        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 99999999999999999\r\nconnection: close\r\ncontent-length: 4\r\n\r\nslow";
+    const bad_400 =
+        "HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 9\r\n\r\nbad input";
+    const truncated =
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n" ++
+        "20\r\ndata: {\"choices\":";
+    const premature_body = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
+    const premature = std.fmt.comptimePrint(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\ncontent-length: {d}\r\n\r\n{s}",
+        .{ premature_body.len, premature_body },
+    );
+    const overloaded_body = "data: {\"error\":{\"code\":503,\"message\":\"model overloaded\"}}\n\n";
+    const overloaded = std.fmt.comptimePrint(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\ncontent-length: {d}\r\n\r\n{s}",
+        .{ overloaded_body.len, overloaded_body },
+    );
+
+    const Case = struct {
+        response: []const u8,
+        err: provider.StreamError,
+        retryable: bool,
+        retry_after_ms: ?u64 = null,
+        contains: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .response = timeout_524, .err = error.Provider, .retryable = true, .contains = "HTTP 524: gateway.example | 524: A timeout occurred" },
+        .{ .response = busy_503, .err = error.Provider, .retryable = true, .retry_after_ms = 7000, .contains = "HTTP 503 (retry after 7s): busy" },
+        .{ .response = huge_retry_after, .err = error.Provider, .retryable = true, .retry_after_ms = std.math.maxInt(u64), .contains = "HTTP 429 (retry after 99999999999999999s): slow" },
+        .{ .response = bad_400, .err = error.Provider, .retryable = false, .contains = "HTTP 400: bad input" },
+        .{ .response = truncated, .err = error.Http, .retryable = true, .contains = "HttpChunkTruncated" },
+        .{ .response = premature, .err = error.Provider, .retryable = true, .contains = "the stream ended before the reply finished" },
+        .{ .response = overloaded, .err = error.Provider, .retryable = true, .contains = "model overloaded" },
+    };
+    for (cases) |case| {
+        var server = try listen();
+        defer server.deinit(testing.io);
+        var requests: usize = 0;
+        var task = try testing.io.concurrent(serveResponses, .{ &server, &.{case.response}, &requests });
+        defer task.cancel(testing.io) catch {};
+        var url_buffer: [64]u8 = undefined;
+        const url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
+        var recorder: Recorder = .{ .gpa = testing.allocator };
+        defer recorder.deinit();
+        var abort: Latch = .{};
+        var diagnostics: Diagnostics = .{};
+        try testing.expectError(case.err, ask(&recorder, url, &abort, &diagnostics));
+        try testing.expectEqual(case.retryable, diagnostics.retryable);
+        try testing.expectEqual(case.retry_after_ms, diagnostics.retry_after_ms);
+        try testing.expect(std.mem.find(u8, diagnostics.message(), case.contains) != null);
+        task.cancel(testing.io) catch |err| if (err != error.Canceled) return err;
+    }
 }

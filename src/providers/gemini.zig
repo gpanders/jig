@@ -364,6 +364,7 @@ pub const Parser = struct {
             return self.diagnostics.fail("bad event from the server: {s}", .{payload[0..@min(payload.len, 200)]});
         };
         if (chunk.@"error") |value| {
+            self.diagnostics.retryable = http.isRetryableErrorValue(value);
             return self.diagnostics.fail("{s}", .{try http.errorMessage(arena, value)});
         }
         if (self.response_id.items.len == 0) if (chunk.responseId) |rid| if (rid.len > 0) {
@@ -455,7 +456,7 @@ pub const Parser = struct {
         // A reply that ended badly was billed too.
         self.usage.report(out);
         const finish = self.finish orelse {
-            return self.diagnostics.fail("the stream ended before the reply finished", .{});
+            return self.diagnostics.failRetryable("the stream ended before the reply finished", .{});
         };
 
         var kept = self.text_signature.items.len > 0;

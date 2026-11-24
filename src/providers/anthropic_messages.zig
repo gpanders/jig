@@ -450,7 +450,11 @@ pub const Parser = struct {
                 self.stopped = true;
                 return true;
             },
-            .@"error" => return self.diagnostics.fail("{s}", .{try http.errorMessage(arena, event.@"error" orelse .null)}),
+            .@"error" => {
+                const err_val = event.@"error" orelse .null;
+                self.diagnostics.retryable = http.isRetryableErrorValue(err_val);
+                return self.diagnostics.fail("{s}", .{try http.errorMessage(arena, err_val)});
+            },
         }
         return false;
     }
@@ -493,7 +497,7 @@ pub const Parser = struct {
     pub fn end(self: *Parser, out: provider.StreamSink) provider.StreamError!provider.Finish {
         // A reply that ended badly was billed too.
         self.usage.report(out);
-        if (!self.stopped) return self.diagnostics.fail("the stream ended before the reply finished", .{});
+        if (!self.stopped) return self.diagnostics.failRetryable("the stream ended before the reply finished", .{});
         const finish = self.finish orelse return self.diagnostics.fail("the reply ended without a stop reason", .{});
 
         var state: std.Io.Writer.Allocating = .init(self.gpa);
