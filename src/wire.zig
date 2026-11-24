@@ -57,6 +57,14 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
             try json.objectField("params");
             try json.write(reply);
         },
+        .list_sessions => |params| {
+            try json.objectField("params");
+            try json.write(params);
+        },
+        .switch_session => |params| {
+            try json.objectField("params");
+            try json.write(params);
+        },
         .sandbox_run => |check| {
             try json.objectField("params");
             try json.write(check);
@@ -65,7 +73,7 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
             try json.objectField("params");
             try json.write(level);
         },
-        .detach, .interrupt, .restart, .stop => {},
+        .detach, .interrupt, .new_session, .restart, .stop => {},
     }
     try json.endObject();
     try writer.writeByte('\n');
@@ -124,6 +132,13 @@ pub fn readRequest(
         .press => .{ .press = try fromValue(u32, arena, envelope.params) },
         .dialog_reply => .{
             .dialog_reply = try (try fromValue(dialogs.Reply, arena, envelope.params)).dupe(gpa),
+        },
+        .list_sessions => .{
+            .list_sessions = try fromValue(@FieldType(Request.Method, "list_sessions"), arena, envelope.params),
+        },
+        .new_session => .new_session,
+        .switch_session => .{
+            .switch_session = try own(gpa, @FieldType(Request.Method, "switch_session"), try fromValue(@FieldType(Request.Method, "switch_session"), arena, envelope.params)),
         },
         .sandbox_run => .{
             .sandbox_run = try own(gpa, protocol.ui.SandboxRun, try fromValue(protocol.ui.SandboxRun, arena, envelope.params)),
@@ -382,6 +397,9 @@ fn testMethodOf(_: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(Request.Me
         1, 3, 7, 8 => .attach,
         2 => .submit,
         12, 13 => .sandbox_run,
+        14 => .list_sessions,
+        15 => .new_session,
+        16 => .switch_session,
         std.math.maxInt(protocol.RequestId) => .interrupt,
         else => null,
     };
@@ -437,6 +455,12 @@ test "every message is one line and reads back as the same message" {
         .{ .response = .{ .id = 2, .outcome = .{ .result = .submit } } },
         .{ .response = .{ .id = 12, .outcome = .{ .result = .{ .sandbox_run = .{ .verdict = .allow, .path = "/usr/bin/jj", .profile = "(version 1)", .env = &.{"JJ_EDITOR=vi"} } } } } },
         .{ .response = .{ .id = 13, .outcome = .{ .result = .{ .sandbox_run = .{ .verdict = .deny, .reason = tricky } } } } },
+        .{ .response = .{ .id = 14, .outcome = .{ .result = .{ .list_sessions = &.{
+            .{ .id = "20260102T030405-0123abcd", .cwd = "/work dir", .mtime_ms = 1_794_000_000_000, .preview = tricky, .locked = false },
+            .{ .id = "20260102T030406-00000000", .cwd = "/", .mtime_ms = 0, .preview = "", .locked = true },
+        } } } } },
+        .{ .response = .{ .id = 15, .outcome = .{ .result = .new_session } } },
+        .{ .response = .{ .id = 16, .outcome = .{ .result = .switch_session } } },
         .{ .response = .{ .id = 3, .outcome = .{ .err = .{ .code = .already_attached } } } },
         .{ .response = .{ .id = 1, .outcome = .{ .err = .{ .code = .busy, .message = tricky } } } },
         .replay_start,
@@ -456,6 +480,8 @@ test "every message is one line and reads back as the same message" {
         .{ .notice = .{ .kind = .err, .text = tricky } },
         .{ .notice = .{ .kind = .interrupted, .text = "interrupted" } },
         .{ .notice = .{ .kind = .info, .text = "kimi" } },
+        .{ .session = .{ .id = "20260102T030405-0123abcd", .cwd = "/work dir" } },
+        .{ .session = .{ .id = "", .cwd = "/" } },
         .{ .selection = .{ .model = "kimi", .level = .off } },
         .{ .selection = .{ .model = "plain", .level = null } },
         .{ .bindings = &.{ .{ .id = 1, .key = "ctrl+y", .action = "tui:copy_to_prompt", .args = "{\"as\":\"rendered\"}" }, .{ .id = 4_000_000_000, .key = "f5", .action = "" } } },
@@ -538,6 +564,9 @@ test "every request is one line and reads back as the same request, with the cha
         .{ .id = 10, .from = other, .method = .{ .dialog_reply = .{ .id = 5, .answer = .{ .select = 1 } } } },
         .{ .id = 12, .from = other, .method = .{ .dialog_reply = .{ .id = 6, .answer = .{ .input = tricky } } } },
         .{ .id = 13, .from = other, .method = .{ .dialog_reply = .{ .id = 7, .answer = .cancel } } },
+        .{ .id = 17, .from = other, .method = .{ .list_sessions = .{ .all = true } } },
+        .{ .id = 18, .from = other, .method = .new_session },
+        .{ .id = 19, .from = other, .method = .{ .switch_session = .{ .id = "20260102T030405-0123abcd", .cwd = "/work dir" } } },
         .{ .id = 11, .from = other, .method = .{ .sandbox_run = .{ .command = "jj", .args = &.{ "log", tricky }, .cwd = "/work dir" } } },
         .{ .id = std.math.maxInt(protocol.RequestId), .from = other, .method = .interrupt },
     };
@@ -561,8 +590,10 @@ test "every request is one line and reads back as the same request, with the cha
             .press => |id| try testing.expectEqual(@as(u32, 4_000_000_000), id),
             .sandbox_run => |check| try testing.expectEqualDeep(request.method.sandbox_run, check),
             .dialog_reply => |reply| try testing.expectEqualDeep(request.method.dialog_reply, reply),
+            .list_sessions => |params| try testing.expectEqual(request.method.list_sessions.all, params.all),
+            .switch_session => |target| try testing.expectEqualDeep(request.method.switch_session, target),
             .set_thinking => |level| try testing.expectEqual(request.method.set_thinking, level),
-            .detach, .interrupt, .restart, .stop => {},
+            .detach, .interrupt, .new_session, .restart, .stop => {},
         }
     }
 }

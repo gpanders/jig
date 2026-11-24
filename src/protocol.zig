@@ -7,6 +7,7 @@ const models = @import("models.zig");
 const tools = @import("tools.zig");
 const provider = @import("provider.zig");
 const dialogs = @import("ui/dialog.zig");
+const sessions = @import("sessions.zig");
 
 /// Picked by the UI. The response to a request carries the same id.
 pub const RequestId = u32;
@@ -145,6 +146,7 @@ pub const core = struct {
     pub const Level = models.Level;
     pub const Action = tools.Action;
     pub const Dialog = dialogs.Dialog;
+    pub const SessionSummary = sessions.Summary;
     /// An action of the core that can run now.
     pub const Available = @import("ui/actions.zig").Available;
     pub const UiAction = @import("ui/actions.zig").UiAction;
@@ -255,6 +257,9 @@ pub const core = struct {
             set_thinking,
             press,
             dialog_reply,
+            list_sessions: []const SessionSummary,
+            new_session,
+            switch_session,
             /// Verdict and optional profile for a shimmed command.
             sandbox_run: Checked,
             /// The new core takes the place of this one next.
@@ -302,6 +307,8 @@ pub const core = struct {
                 busy,
                 /// To `restart`: this core cannot restart.
                 restart_failed,
+                /// To `list_sessions`, `new_session`, or `switch_session`: the session operation failed.
+                session_failed,
                 /// To `press`: the binding is gone, or its action cannot run
                 /// now. To `dialog_reply`: the dialog is not open.
                 unknown_action,
@@ -316,6 +323,7 @@ pub const core = struct {
             switch (self.outcome) {
                 .result => |result| switch (result) {
                     .attach => |session| session.deinit(gpa),
+                    .list_sessions => |list| sessions.freeSummaries(gpa, list),
                     .sandbox_run => |checked| checked.deinit(gpa),
                     else => {},
                 },
@@ -367,6 +375,9 @@ pub const core = struct {
         notice: Notice,
         /// Something happened that the model hears as an event, not as a prompt.
         event: struct { source: []const u8, text: []const u8 },
+        /// The active session ID and working directory changed (after `new_session` or `switch_session`).
+        /// `id` is empty when the session is unrecorded.
+        session: struct { id: []const u8, cwd: []const u8 },
         /// The model or the reasoning level changed. Requests that already
         /// run keep the selection they started with. Arrives before the
         /// response to the request that changed it.
@@ -410,6 +421,10 @@ pub const core = struct {
             switch (self) {
                 .response => |response| response.deinit(gpa),
                 .user_message, .queued_prompt => |text| gpa.free(text),
+                .session => |info| {
+                    gpa.free(info.id);
+                    gpa.free(info.cwd);
+                },
                 .text_delta => |text| gpa.free(text),
                 .thinking_delta => |text| gpa.free(text),
                 .tool_call => |call| {
@@ -533,6 +548,12 @@ pub const ui = struct {
             press: u32,
             /// The user answered or cancelled an open dialog.
             dialog_reply: dialogs.Reply,
+            /// Lists saved sessions for the current directory or all directories.
+            list_sessions: struct { all: bool = false },
+            /// Starts a fresh session in-process.
+            new_session,
+            /// Switches to an existing saved session in-process.
+            switch_session: struct { id: []const u8, cwd: []const u8 = "" },
             /// Shim authorization request for a sandboxed command. May block
             /// waiting for user confirmation.
             sandbox_run: SandboxRun,
@@ -554,6 +575,10 @@ pub const ui = struct {
                 .set_model,
                 => |text| gpa.free(text),
                 .dialog_reply => |reply| reply.deinit(gpa),
+                .switch_session => |target| {
+                    gpa.free(target.id);
+                    gpa.free(target.cwd);
+                },
                 .sandbox_run => |check| {
                     gpa.free(check.command);
                     for (check.args) |arg| gpa.free(arg);
@@ -571,6 +596,8 @@ pub const ui = struct {
                 .restart,
                 .stop,
                 .press,
+                .list_sessions,
+                .new_session,
                 => {},
             }
         }

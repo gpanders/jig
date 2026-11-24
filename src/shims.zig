@@ -264,11 +264,20 @@ pub const Policies = struct {
     root: []const u8,
     bin: []const u8,
     env: *const std.process.Environ.Map,
-    base_policy: *const sandbox.Policy,
+    base_policy: *sandbox.Policy,
     /// Evaluates function-valued command entries. Null denies them.
     judge: ?Judge = null,
     /// Prompts for `ask` command entries. Null denies them.
     asker: ?Asker = null,
+    lock: Io.Mutex = .init,
+
+    /// Replaces `places` and `base_policy` atomically with respect to concurrent checks.
+    pub fn update(self: *Policies, places: sandbox.Places, base_policy: sandbox.Policy) void {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        self.places = places;
+        self.base_policy.* = base_policy;
+    }
 
     pub fn decider(self: *Policies) Decider {
         return .{ .ctx = self, .decide = decide };
@@ -281,7 +290,7 @@ pub const Policies = struct {
 
     /// Resolves the verdict and profile for `request` in `arena`. May wait on
     /// config callbacks or user confirmation until `abandoned` is set.
-    pub fn answer(self: *const Policies, arena: Allocator, request: Check, abandoned: *const Abandoned) Allocator.Error!Checked {
+    pub fn answer(self: *Policies, arena: Allocator, request: Check, abandoned: *const Abandoned) Allocator.Error!Checked {
         const command = for (self.commands) |entry| {
             if (std.mem.eql(u8, entry.name, request.command)) break entry;
         } else return denied(arena, "the sandbox has no entry for {s}", .{request.command});
@@ -303,7 +312,11 @@ pub const Policies = struct {
                 const line = try commandLine(arena, request);
                 const asker = self.asker orelse return denied(arena, "no one can allow {s}", .{line});
 
-                const here = std.mem.eql(u8, std.mem.trimEnd(u8, request.cwd, "/"), std.mem.trimEnd(u8, self.places.cwd, "/"));
+                const here = blk: {
+                    self.lock.lockUncancelable(self.io);
+                    defer self.lock.unlock(self.io);
+                    break :blk std.mem.eql(u8, std.mem.trimEnd(u8, request.cwd, "/"), std.mem.trimEnd(u8, self.places.cwd, "/"));
+                };
                 const question = if (here)
                     try arena.print("Run {s}?", .{line})
                 else
@@ -317,9 +330,11 @@ pub const Policies = struct {
         }
     }
 
-    fn allowed(self: *const Policies, arena: Allocator, name: []const u8, rules: sandbox.Spec, call: u64) Allocator.Error!Checked {
+    fn allowed(self: *Policies, arena: Allocator, name: []const u8, rules: sandbox.Spec, call: u64) Allocator.Error!Checked {
         const path = try find(self.io, arena, self.env.get("PATH") orelse "", name, self.bin) orelse
             return denied(arena, "{s}: command not found", .{name});
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         var problems: std.ArrayList([]const u8) = .empty;
         var policy = try sandbox.buildFor(self.io, arena, self.base, rules, self.places, &problems);
         policy.hidden_sockets = &.{self.root};
@@ -340,6 +355,8 @@ pub const Policies = struct {
 
     fn may(ctx: *anyopaque, arena: Allocator, access: sandbox.Access, path: []const u8) Allocator.Error![]const []const u8 {
         const self: *Policies = @ptrCast(@alignCast(ctx));
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
         var names: std.ArrayList([]const u8) = .empty;
         for (self.commands) |command| {
             // A function decides only at a run, so it has no rules to look at.
@@ -644,7 +661,7 @@ test "shim ask entries run only on approval and respect abandonment" {
     const base: []const sandbox.Spec = &.{.{}};
     const places: sandbox.Places = .{ .cwd = "/work" };
     var problems: std.ArrayList([]const u8) = .empty;
-    const base_policy = try sandbox.build(testing.io, arena, base, places, &problems);
+    var base_policy = try sandbox.build(testing.io, arena, base, places, &problems);
     var policies: Policies = .{
         .io = testing.io,
         .base = base,
@@ -713,7 +730,7 @@ test "shim function entries decide each run dynamically" {
     const base: []const sandbox.Spec = &.{.{}};
     const places: sandbox.Places = .{ .cwd = "/work" };
     var problems: std.ArrayList([]const u8) = .empty;
-    const base_policy = try sandbox.build(testing.io, arena, base, places, &problems);
+    var base_policy = try sandbox.build(testing.io, arena, base, places, &problems);
     var policies: Policies = .{
         .io = testing.io,
         .base = base,

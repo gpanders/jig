@@ -318,6 +318,121 @@ fn currentOf(ctx: *anyopaque) extension.Host.Selector.Current {
     return .{ .model = selected.model, .level = selected.level, .reasons = selected.reasons };
 }
 
+const SessionEnv = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    environ: *const std.process.Environ.Map,
+    host: ?*extension.Host,
+    limits: ?*sandbox.Sandbox,
+    policies: ?*shims.Policies,
+    prompt_source: *system_prompt.Source,
+    agent_kinds: *subagents.Agents,
+    skill_specs: []const []const u8,
+    agent_specs: []const []const u8,
+    fake: *providers.fake.Fake,
+    arena: std.heap.ArenaAllocator,
+    agents_arena: std.heap.ArenaAllocator,
+
+    fn deinit(self: *SessionEnv) void {
+        self.agents_arena.deinit();
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    fn hook(self: *SessionEnv) agent.Agent.SessionChange {
+        return .{ .ctx = self, .changed = changed };
+    }
+
+    fn dupeStrings(arena: std.mem.Allocator, list: []const []const u8) ![]const []const u8 {
+        const out = try arena.alloc([]const u8, list.len);
+        for (list, out) |item, *dst| dst.* = try arena.dupe(u8, item);
+        return out;
+    }
+
+    fn changed(ctx: *anyopaque, session_id: []const u8, new_cwd: []const u8, spill_path: ?[]const u8) anyerror!void {
+        const self: *SessionEnv = @ptrCast(@alignCast(ctx));
+        const cwd_changed = new_cwd.len > 0 and !std.mem.eql(u8, new_cwd, self.prompt_source.cwd);
+        var next_arena: std.heap.ArenaAllocator = .init(self.gpa);
+        errdefer next_arena.deinit();
+        const arena = next_arena.allocator();
+
+        const owned_cwd = try arena.dupe(u8, if (new_cwd.len > 0) new_cwd else self.prompt_source.cwd);
+        const owned_skills = if (cwd_changed)
+            try skills.expand(arena, self.environ, owned_cwd, self.skill_specs)
+        else
+            try dupeStrings(arena, self.prompt_source.skills);
+
+        var next_agents_arena: ?std.heap.ArenaAllocator = null;
+        errdefer if (next_agents_arena) |*a| a.deinit();
+        var next_agents_text: []const u8 = "";
+        var next_agent_defs: ?[]const subagents.Definition = null;
+        if (cwd_changed) {
+            next_agents_arena = .init(self.gpa);
+            const agents_alloc = next_agents_arena.?.allocator();
+            const found = try subagents.find(self.io, agents_alloc, try skills.expand(agents_alloc, self.environ, owned_cwd, self.agent_specs));
+            next_agents_text = try subagents.section(arena, found.definitions);
+            next_agent_defs = try subagentPrompts(agents_alloc, found.definitions);
+        } else {
+            next_agents_text = try arena.dupe(u8, self.prompt_source.agents);
+        }
+
+        var next_policy: ?sandbox.Policy = null;
+        var next_places: sandbox.Places = undefined;
+        var next_profile: [:0]const u8 = "";
+        var next_sandbox_desc: []const u8 = "";
+        if (self.limits) |limits| if (limits.places) |base_places| {
+            next_places = base_places;
+            next_places.cwd = owned_cwd;
+            next_places.closed = try dupeStrings(arena, base_places.closed);
+            next_places.sealed = try dupeStrings(arena, base_places.sealed);
+            next_places.readable = if (spill_path) |path|
+                try arena.dupe([]const u8, &.{try arena.dupe(u8, path)})
+            else
+                &.{};
+            var problems: std.ArrayList([]const u8) = .empty;
+            var policy = try sandbox.build(self.io, arena, limits.specs, next_places, &problems);
+            if (self.policies != null) {
+                policy.shims = limits.policy.shims;
+                policy.blocked_exec = try dupeStrings(arena, limits.policy.blocked_exec);
+                policy.hidden_sockets = try dupeStrings(arena, limits.policy.hidden_sockets);
+            }
+            next_profile = if (limits.profile.len > 0) try policy.profile(arena) else "";
+            next_sandbox_desc = try policy.describe(arena);
+            next_policy = policy;
+        };
+
+        if (cwd_changed) {
+            const dir = try std.Io.Dir.cwd().openDir(self.io, owned_cwd, .{});
+            defer dir.close(self.io);
+            try std.process.setCurrentDir(self.io, dir);
+        }
+
+        if (self.limits) |limits| if (next_policy) |policy| {
+            limits.policy = policy;
+            limits.cwd = owned_cwd;
+            limits.places = next_places;
+            limits.profile = next_profile;
+            if (self.policies) |policies| {
+                policies.update(next_places, policy);
+            }
+            self.prompt_source.sandbox = next_sandbox_desc;
+        };
+        self.prompt_source.cwd = owned_cwd;
+        self.prompt_source.skills = owned_skills;
+        self.prompt_source.agents = next_agents_text;
+        if (next_agent_defs) |defs| self.agent_kinds.definitions = defs;
+        self.fake.cwd = owned_cwd;
+        if (self.host) |host| host.setSession(session_id, owned_cwd);
+
+        if (next_agents_arena) |next| {
+            self.agents_arena.deinit();
+            self.agents_arena = next;
+        }
+        self.arena.deinit();
+        self.arena = next_arena;
+    }
+};
+
 fn openDialogOf(ctx: *anyopaque, dialog: dialogs.Dialog, handler: dialogs.Handler) std.mem.Allocator.Error!u32 {
     const core: *agent.Agent = @ptrCast(@alignCast(ctx));
     return core.openDialog(dialog, handler);
@@ -694,7 +809,7 @@ pub fn main(init: std.process.Init) !void {
                 .mode = terminalMode(io, stdout, init.environ_map),
             };
             // ziglint-ignore: Z026
-            writeResumeHint(term, ended.session_id) catch {};
+            writeResumeHint(term, ended.session_id, ended.session_cwd, cwd) catch {};
             // ziglint-ignore: Z026
             out.interface.flush() catch {};
         }
@@ -809,8 +924,12 @@ pub fn main(init: std.process.Init) !void {
     var session_id: []const u8 = "";
     var session_dir: ?std.Io.Dir = null;
     defer if (session_dir) |dir| dir.close(io);
+    const sessions_root: ?[]const u8 = sessions.root(arena, init.environ_map) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NoHome => if (flags.session != .none) fail("cannot find the directory for sessions: {t}", .{err}) else null,
+    };
     if (flags.session != .none) {
-        const root = sessions.root(arena, init.environ_map) catch |err| fail("cannot find the directory for sessions: {t}", .{err});
+        const root = sessions_root.?;
         const dir = sessions.openDir(io, root, cwd) catch |err| fail("cannot open the directory for sessions below {s}: {t}", .{ root, err });
         session_dir = dir;
         const wanted: ?[]const u8 = switch (flags.session) {
@@ -848,7 +967,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     defer if (flags.session != .none) journal.close();
-    if (host) |lua_host| lua_host.session = session_id;
+    if (host) |lua_host| lua_host.setSession(session_id, cwd);
     const spill = if (session_dir) |dir| spillFor(arena, io, dir, session_id) catch |err|
         fail("cannot find the directory for sessions: {t}", .{err}) else null;
 
@@ -889,12 +1008,13 @@ pub fn main(init: std.process.Init) !void {
     defer if (runtime) |staged| shims.removeRoot(io, staged.root);
     var shim_set: ?*shims.Shims = null;
     defer if (shim_set) |set| set.destroy();
-    const limits = try sandboxFor(io, gpa, arena, .{
+    var limits = try sandboxFor(io, gpa, arena, .{
         .cwd = cwd,
         .runtime = runtime,
         .environ = init.environ_map,
         .specs = if (settings.sandbox) |spec| try arena.dupe(sandbox.Spec, &.{spec}) else &.{},
         .judge = if (host) |found| found.judge() else null,
+        .sessions_root = sessions_root,
         .output = if (spill) |found| found.path else null,
     }, &notices, &shim_set);
     defer if (limits) |found| if (found.watch) |watch| watch.stop();
@@ -923,7 +1043,7 @@ pub fn main(init: std.process.Init) !void {
 
     var context_cache: FileCache = .{ .gpa = gpa };
     defer context_cache.deinit();
-    const prompt_source: system_prompt.Source = .{
+    var prompt_source: system_prompt.Source = .{
         .io = io,
         .cwd = cwd,
         .config_dir = config_dir,
@@ -936,16 +1056,25 @@ pub fn main(init: std.process.Init) !void {
         .sandbox = if (limits) |found| try found.policy.describe(arena) else "",
     };
     agent_kinds.definitions = try subagentPrompts(arena, found_agents.definitions);
-    var replacer: Replacer = .{ .io = io, .arena = arena, .exe = exe, .args = args, .session_id = session_id };
-
-    // Requests with the same id reach the instance that holds the prompt
-    // cache, also after a core went on with the session.
-    var random_bytes: [16]u8 = undefined;
-    io.random(&random_bytes);
-    const random_id = std.fmt.bytesToHex(random_bytes, .lower);
-    const affinity: []const u8 = if (session_id.len > 0) session_id else &random_id;
+    var replacer: Replacer = .{ .io = io, .arena = arena, .exe = exe, .args = args };
 
     var fake: providers.fake.Fake = .{ .io = io, .cwd = cwd };
+    var session_env: SessionEnv = .{
+        .gpa = gpa,
+        .io = io,
+        .environ = init.environ_map,
+        .host = host,
+        .limits = if (limits) |*found| found else null,
+        .policies = if (shim_set) |set| @ptrCast(@alignCast(set.decider.ctx)) else null,
+        .prompt_source = &prompt_source,
+        .agent_kinds = &agent_kinds,
+        .skill_specs = settings.skills,
+        .agent_specs = settings.agents,
+        .fake = &fake,
+        .arena = .init(gpa),
+        .agents_arena = .init(gpa),
+    };
+    defer session_env.deinit();
     var table: std.ArrayList(agent.Agent.NamedProvider) = .empty;
     if (entries.len > loaded.models.len) {
         try table.append(arena, .{ .name = config.fake_provider, .provider = fake.asProvider() });
@@ -958,14 +1087,12 @@ pub fn main(init: std.process.Init) !void {
         for (provider.headers) |header| {
             try headers.append(arena, .{ .name = header.name, .value = header.value });
         }
-        if (provider.session_header) |header| {
-            try headers.append(arena, .{ .name = header, .value = affinity });
-        }
         client.* = try .init(gpa, io, .{
             .url = provider.url,
             .token = provider.token,
             .credential_header = provider.credential_header,
             .headers = headers.items,
+            .session_header = provider.session_header,
             .ssl_cert_file = init.environ_map.get("SSL_CERT_FILE"),
         });
         opened += 1;
@@ -989,7 +1116,9 @@ pub fn main(init: std.process.Init) !void {
         .sandbox = if (limits) |*found| found else null,
         .environ = if (limits) |*found| try commandEnviron(arena, init.environ_map, &found.policy, if (shim_set) |set| set.bin else null) else init.minimal.environ,
         .prompt = &prompt_source,
+        .sessions_root = sessions_root,
         .session_id = session_id,
+        .on_session = session_env.hook(),
         // std has no portable process ID; use std once it does.
         .pid = @intCast(std.c.getpid()),
         .journal = if (flags.session != .none) &journal else null,
@@ -1033,6 +1162,8 @@ const SandboxInputs = struct {
     specs: []const sandbox.Spec,
     /// Runs the entries of the commands that are functions.
     judge: ?shims.Judge = null,
+    /// Root sessions directory, readable by default at `.base` rank so users can override it.
+    sessions_root: ?[]const u8 = null,
     /// The directory of the long output of the session.
     output: ?[]const u8 = null,
 };
@@ -1051,15 +1182,19 @@ fn sandboxFor(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, inpu
     };
     var places: sandbox.Places = .{ .cwd = inputs.cwd, .home = inputs.environ.get("HOME"), .closed = closed };
     if (inputs.output) |path| places.readable = try arena.dupe([]const u8, &.{path});
+    const base_specs: []const sandbox.Spec = if (inputs.sessions_root) |root| blk: {
+        const default_sessions: sandbox.Spec = .{ .read = .{ .allow = try arena.dupe([]const u8, &.{root}) } };
+        break :blk try std.mem.concat(arena, sandbox.Spec, &.{ &.{default_sessions}, inputs.specs });
+    } else inputs.specs;
     var commands: []const sandbox.Command = &.{};
     for (inputs.specs) |spec| commands = try std.mem.concat(arena, sandbox.Command, &.{ commands, spec.commands });
     // Protect other cores that share the same runtime parent.
     if (inputs.runtime) |staged| places.sealed = try arena.dupe([]const u8, &.{std.Io.Dir.path.dirname(staged.root).?});
-    var policy = try sandbox.build(io, arena, inputs.specs, places, &problems);
+    var policy = try sandbox.build(io, arena, base_specs, places, &problems);
     for (problems.items) |text| try notices.append(arena, .{ .kind = .err, .text = text });
     if (!sandbox.supported) {
         try notices.append(arena, .{ .kind = .info, .text = "this system has no sandbox for commands yet; the limits hold only for read, write and edit" });
-        return .{ .policy = policy, .cwd = inputs.cwd, .specs = inputs.specs, .places = places };
+        return .{ .policy = policy, .cwd = inputs.cwd, .specs = base_specs, .places = places };
     }
     const staged = inputs.runtime.?;
     if (commands.len > 0) {
@@ -1078,7 +1213,7 @@ fn sandboxFor(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, inpu
         const policies = try arena.create(shims.Policies);
         policies.* = .{
             .io = io,
-            .base = inputs.specs,
+            .base = base_specs,
             .commands = commands,
             .places = places,
             .root = dir,
@@ -1104,7 +1239,7 @@ fn sandboxFor(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, inpu
     return .{
         .policy = policy,
         .cwd = inputs.cwd,
-        .specs = inputs.specs,
+        .specs = base_specs,
         .places = places,
         .launcher = staged.launcher,
         .profile = profile,
@@ -1203,7 +1338,6 @@ const Replacer = struct {
     exe: []const u8,
     /// The arguments of this core.
     args: []const []const u8,
-    session_id: []const u8,
     /// Reads on when the restart fails.
     end: ?*remote.CoreEnd = null,
 
@@ -1211,11 +1345,11 @@ const Replacer = struct {
         return .{ .ctx = self, .run = run };
     }
 
-    fn run(ctx: *anyopaque, model: ?[]const u8, level: models.Level) anyerror {
+    fn run(ctx: *anyopaque, session_id: []const u8, model: ?[]const u8, level: models.Level) anyerror {
         const self: *Replacer = @ptrCast(@alignCast(ctx));
         defer if (self.end) |end| end.readOn();
         const selected: ?Selected = if (model) |name| .{ .model = name, .level = level } else null;
-        const argv = try coreArgs(self.arena, self.exe, self.args, self.session_id, selected);
+        const argv = try coreArgs(self.arena, self.exe, self.args, session_id, selected);
         return std.process.replace(self.io, .{ .argv = argv });
     }
 };
@@ -1452,7 +1586,9 @@ const Core = struct {
     environ: std.process.Environ,
     /// Inputs used to assemble the `jig` system prompt section.
     prompt: *const system_prompt.Source,
+    sessions_root: ?[]const u8 = null,
     session_id: []const u8,
+    on_session: ?agent.Agent.SessionChange = null,
     pid: u32,
     journal: ?*sessions.Journal,
     history: []@import("provider.zig").Message,
@@ -1489,7 +1625,9 @@ fn runCore(init: std.process.Init, options: Core) !void {
         .level = options.level,
         .cwd = options.cwd,
         .home = options.home,
+        .sessions_root = options.sessions_root,
         .session_id = options.session_id,
+        .on_session = options.on_session,
         .pid = options.pid,
         .journal = options.journal,
         .session_dir = options.session_dir,
@@ -1574,6 +1712,7 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
     var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const exe = exe_buffer[0..try std.process.executablePath(io, &exe_buffer)];
     var core_args = try coreArgs(arena, exe, args, "", null);
+    var core_cwd: std.process.Child.Cwd = .inherit;
 
     const ui = try tui.Tui.init(gpa, io);
     defer ui.deinit();
@@ -1590,12 +1729,13 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
         const child = if (connection) |file|
             try Child.adopt(gpa, io, file, own_log, ui.sink(), ui.endSink())
         else
-            try Child.start(gpa, io, core_args, .inherit, null, own_log, ui.sink(), ui.endSink());
+            try Child.start(gpa, io, core_args, core_cwd, null, own_log, ui.sink(), ui.endSink());
         defer child.stop();
         connection = null;
         const outcome = ui.run(child.sink()) catch |err| switch (err) {
             error.IncompatibleCore => return .{
                 .session_id = try sessionId(arena, ui.session),
+                .session_cwd = try sessionCwd(arena, ui.session),
                 .failure = try stopReason(
                     arena,
                     "the core uses a different protocol version than this UI; restart jig",
@@ -1611,14 +1751,26 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
         // Complete once the core ended, unlike the output that the child still reads.
         const output = ui.end_reason orelse "";
         switch (outcome) {
-            .quit => return .{ .session_id = try sessionId(arena, ui.session) },
+            .quit => return .{
+                .session_id = try sessionId(arena, ui.session),
+                .session_cwd = try sessionCwd(arena, ui.session),
+            },
             .restart => {
                 const argv = try uiArgs(arena, exe, child.connection.handle, ui_args);
+                const next_cwd = try sessionCwd(arena, ui.session);
                 ui.close();
+                if (next_cwd.len > 0) {
+                    if (std.Io.Dir.cwd().openDir(io, next_cwd, .{})) |dir| {
+                        defer dir.close(io);
+                        // ziglint-ignore: Z026
+                        std.process.setCurrentDir(io, dir) catch {};
+                    } else |_| {}
+                }
                 const err = replaceUi(io, argv, child.connection);
                 const what = try arena.print("cannot restart the TUI: {t}", .{err});
                 return .{
                     .session_id = try sessionId(arena, ui.session),
+                    .session_cwd = next_cwd,
                     .failure = try stopReason(arena, what, "", ui.editor.slice()),
                 };
             },
@@ -1637,6 +1789,7 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
                 if (soon and rapid) {
                     return .{
                         .session_id = try arena.dupe(u8, session.id),
+                        .session_cwd = try arena.dupe(u8, session.cwd),
                         .failure = try stopReason(
                             arena,
                             "the core stopped again soon after it started",
@@ -1646,8 +1799,9 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
                     };
                 }
                 rapid = soon;
-                // The new core goes on with the session and the selection
+                // The new core goes on with the session, directory and selection
                 // of the one that ended.
+                core_cwd = if (session.cwd.len > 0) .{ .path = try arena.dupe(u8, session.cwd) } else .inherit;
                 core_args = try coreArgs(arena, exe, args, session.id, .{
                     .model = try arena.dupe(u8, session.model),
                     .level = session.level,
@@ -1655,6 +1809,7 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
             },
             .core_failed => return .{
                 .session_id = try sessionId(arena, ui.session),
+                .session_cwd = try sessionCwd(arena, ui.session),
                 .failure = try stopReason(arena, "the core did not start", output, ui.editor.slice()),
             },
         }
@@ -1706,6 +1861,7 @@ fn attachArgs(gpa: std.mem.Allocator, args: []const []const u8) !Attach {
 
 const Ending = struct {
     session_id: []const u8 = "",
+    session_cwd: []const u8 = "",
     failure: ?[]const u8 = null,
 };
 
@@ -1714,18 +1870,46 @@ fn sessionId(arena: std.mem.Allocator, session: ?protocol.core.Session) std.mem.
     return arena.dupe(u8, active.id);
 }
 
+fn sessionCwd(arena: std.mem.Allocator, session: ?protocol.core.Session) std.mem.Allocator.Error![]const u8 {
+    const active = session orelse return "";
+    return arena.dupe(u8, active.cwd);
+}
+
 fn terminalMode(io: std.Io, file: std.Io.File, env: *const std.process.Environ.Map) std.Io.Terminal.Mode {
     const no_color = if (env.get("NO_COLOR")) |v| v.len > 0 else false;
     const force = if (env.get("CLICOLOR_FORCE")) |v| v.len > 0 and !std.mem.eql(u8, v, "0") else false;
     return std.Io.Terminal.Mode.detect(io, file, no_color, force) catch .no_color;
 }
 
-fn writeResumeHint(term: std.Io.Terminal, session_id: []const u8) std.Io.Terminal.SetColorError!void {
+fn writeShellPath(writer: *std.Io.Writer, path: []const u8) std.Io.Writer.Error!void {
+    const safe = for (path) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and std.mem.findScalar(u8, "/._-+", ch) == null) break false;
+    } else path.len > 0;
+    if (safe) return writer.writeAll(path);
+    try writer.writeByte('\'');
+    for (path) |ch| {
+        if (ch == '\'') try writer.writeAll("'\\''") else try writer.writeByte(ch);
+    }
+    try writer.writeByte('\'');
+}
+
+fn writeResumeHint(
+    term: std.Io.Terminal,
+    session_id: []const u8,
+    session_cwd: []const u8,
+    initial_cwd: []const u8,
+) std.Io.Terminal.SetColorError!void {
     if (session_id.len == 0) return;
     try term.setColor(.dim);
     try term.writer.writeAll("Resume this session with:");
     try term.setColor(.reset);
-    try term.writer.print("\njig --session {s}\n", .{session_id});
+    try term.writer.writeByte('\n');
+    if (session_cwd.len > 0 and initial_cwd.len > 0 and !std.mem.eql(u8, session_cwd, initial_cwd)) {
+        try term.writer.writeAll("cd ");
+        try writeShellPath(term.writer, session_cwd);
+        try term.writer.writeAll(" && ");
+    }
+    try term.writer.print("jig --session {s}\n", .{session_id});
 }
 
 /// Runs `argv` in place of this process, with `connection` open. Returns
@@ -1763,12 +1947,12 @@ test "why jig stops names what the core wrote and keeps the prompt that was not 
 test "writeResumeHint prints the resume command only when a session id is present" {
     var empty: std.Io.Writer.Allocating = .init(testing.allocator);
     defer empty.deinit();
-    try writeResumeHint(.{ .writer = &empty.writer, .mode = .escape_codes }, "");
+    try writeResumeHint(.{ .writer = &empty.writer, .mode = .escape_codes }, "", "/work", "/work");
     try testing.expectEqualStrings("", empty.written());
 
     var plain: std.Io.Writer.Allocating = .init(testing.allocator);
     defer plain.deinit();
-    try writeResumeHint(.{ .writer = &plain.writer, .mode = .no_color }, "20261124T140607-e3b1d764");
+    try writeResumeHint(.{ .writer = &plain.writer, .mode = .no_color }, "20261124T140607-e3b1d764", "/work", "/work");
     try testing.expectEqualStrings(
         "Resume this session with:\njig --session 20261124T140607-e3b1d764\n",
         plain.written(),
@@ -1776,10 +1960,18 @@ test "writeResumeHint prints the resume command only when a session id is presen
 
     var styled: std.Io.Writer.Allocating = .init(testing.allocator);
     defer styled.deinit();
-    try writeResumeHint(.{ .writer = &styled.writer, .mode = .escape_codes }, "20261124T140607-e3b1d764");
+    try writeResumeHint(.{ .writer = &styled.writer, .mode = .escape_codes }, "20261124T140607-e3b1d764", "/work", "/work");
     try testing.expectEqualStrings(
         "\x1b[2mResume this session with:\x1b[0m\njig --session 20261124T140607-e3b1d764\n",
         styled.written(),
+    );
+
+    var moved: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer moved.deinit();
+    try writeResumeHint(.{ .writer = &moved.writer, .mode = .no_color }, "20261124T140607-e3b1d764", "/other/my app", "/work");
+    try testing.expectEqualStrings(
+        "Resume this session with:\ncd '/other/my app' && jig --session 20261124T140607-e3b1d764\n",
+        moved.written(),
     );
 }
 
@@ -1930,9 +2122,9 @@ test "a restart that cannot start the program lets the core's end read on" {
     var log: std.Io.Writer.Allocating = .init(testing.allocator);
     defer log.deinit();
     var end: remote.CoreEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out.writer, .log = &log.writer };
-    var replacer: Replacer = .{ .io = testing.io, .arena = arena_state.allocator(), .exe = "/nonexistent/jig", .args = &.{"jig"}, .session_id = "", .end = &end };
+    var replacer: Replacer = .{ .io = testing.io, .arena = arena_state.allocator(), .exe = "/nonexistent/jig", .args = &.{"jig"}, .end = &end };
 
-    try testing.expectEqual(error.FileNotFound, Replacer.run(&replacer, null, .low));
+    try testing.expectEqual(error.FileNotFound, Replacer.run(&replacer, "", null, .low));
     try testing.expect(end.settled.isSet());
 }
 
@@ -2528,6 +2720,44 @@ test "sandbox seals launcher and checks command rules even without shims" {
     }
 }
 
+test "sandbox allows reading sessions_root at base rank so user rules can override it" {
+    var temp = try tools.TestDir.init();
+    defer temp.deinit();
+    const arena = temp.arena();
+    const io = testing.io;
+    try temp.tmp.dir.createDirPath(io, "sessions/proj/active/output");
+    try temp.tmp.dir.createDirPath(io, "sessions/other");
+    const root = try std.Io.Dir.path.join(arena, &.{ temp.root, "sessions" });
+    const other_file = try std.Io.Dir.path.join(arena, &.{ root, "other", "s.jsonl" });
+    const spill_file = try std.Io.Dir.path.join(arena, &.{ root, "proj", "active", "output", "out.txt" });
+    const spill_dir = try std.Io.Dir.path.join(arena, &.{ root, "proj", "active", "output" });
+
+    var problems: std.ArrayList([]const u8) = .empty;
+    const default_sessions: sandbox.Spec = .{ .read = .{ .allow = &.{root} } };
+    // Default: reading another session is allowed, writing is denied unless user allows it.
+    const default_policy = try sandbox.build(io, arena, &.{ default_sessions, .{} }, .{
+        .cwd = temp.root,
+        .readable = &.{spill_dir},
+    }, &problems);
+    try testing.expect(default_policy.allows(.read, other_file));
+    try testing.expect(default_policy.allows(.read, spill_file));
+    try testing.expect(!default_policy.allows(.write, other_file));
+
+    // User can deny reading sessions_root while active spill folder stays readable at fixed rank.
+    const user_deny: sandbox.Spec = .{
+        .read = .{ .deny = &.{root} },
+        .write = .{ .allow = &.{root} },
+    };
+    const custom_policy = try sandbox.build(io, arena, &.{ default_sessions, user_deny }, .{
+        .cwd = temp.root,
+        .readable = &.{spill_dir},
+    }, &problems);
+    try testing.expect(!custom_policy.allows(.read, other_file));
+    try testing.expect(custom_policy.allows(.read, spill_file));
+    try testing.expect(custom_policy.allows(.write, other_file));
+    try testing.expect(!custom_policy.allows(.write, spill_file));
+}
+
 test "resolveShims collects resolved executable paths for shimmed commands and skips writable ones" {
     var temp = try tools.TestDir.init();
     defer temp.deinit();
@@ -2586,4 +2816,73 @@ test "loadMcpSettings runs init.lua with jig.paths and jig.bind available" {
     try testing.expectEqual(@as(usize, 1), list.len);
     try testing.expectEqualStrings("work", list[0].name);
     try testing.expectEqualStrings("https://mcp.example.com/mcp", list[0].transport.http.url);
+}
+
+test "SessionEnv keeps subagent definitions alive across a second same-cwd session switch" {
+    var temp = try tools.TestDir.init();
+    defer temp.deinit();
+    const io = testing.io;
+    var orig_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const orig_cwd = orig_buf[0..try std.Io.Dir.cwd().realPath(io, &orig_buf)];
+    defer {
+        if (std.Io.Dir.cwd().openDir(io, orig_cwd, .{})) |dir| {
+            defer dir.close(io);
+            // ziglint-ignore: Z026
+            std.process.setCurrentDir(io, dir) catch {};
+        } else |_| {}
+    }
+
+    const dir_a = try std.Io.Dir.path.join(temp.arena(), &.{ temp.root, "proj_a" });
+    const dir_b = try std.Io.Dir.path.join(temp.arena(), &.{ temp.root, "proj_b" });
+    try temp.tmp.dir.createDirPath(io, "proj_a");
+    try temp.tmp.dir.createDirPath(io, "proj_b/.jig/agents");
+    _ = try temp.write("proj_b/.jig/agents/helper.md",
+        \\---
+        \\name: helper
+        \\description: Helper subagent
+        \\---
+        \\Help out.
+    );
+
+    var env_map: std.process.Environ.Map = .init(temp.arena());
+    var context_cache: FileCache = .{ .gpa = testing.allocator };
+    defer context_cache.deinit();
+    var skill_cache: FileCache = .{ .gpa = testing.allocator };
+    defer skill_cache.deinit();
+    var prompt_source: system_prompt.Source = .{
+        .io = io,
+        .cwd = dir_a,
+        .context_cache = &context_cache,
+        .skill_cache = &skill_cache,
+    };
+    var agent_kinds: subagents.Agents = .{ .definitions = &.{} };
+    var fake: providers.fake.Fake = .{ .io = io, .cwd = dir_a };
+    var session_env: SessionEnv = .{
+        .gpa = testing.allocator,
+        .io = io,
+        .environ = &env_map,
+        .host = null,
+        .limits = null,
+        .policies = null,
+        .prompt_source = &prompt_source,
+        .agent_kinds = &agent_kinds,
+        .skill_specs = &.{},
+        .agent_specs = &.{".jig/agents"},
+        .fake = &fake,
+        .arena = .init(testing.allocator),
+        .agents_arena = .init(testing.allocator),
+    };
+    defer session_env.deinit();
+
+    try SessionEnv.changed(&session_env, "s1", dir_b, null);
+    const first_helper = for (agent_kinds.definitions) |def| {
+        if (std.mem.eql(u8, def.name, "helper")) break def;
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("Helper subagent", first_helper.description);
+
+    try SessionEnv.changed(&session_env, "s2", dir_b, null);
+    const second_helper = for (agent_kinds.definitions) |def| {
+        if (std.mem.eql(u8, def.name, "helper")) break def;
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("Helper subagent", second_helper.description);
 }

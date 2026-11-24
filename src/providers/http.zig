@@ -29,6 +29,8 @@ pub const Options = struct {
     credential_header: ?models.CredentialHeader = null,
     /// Sent with every request, after the headers the client sets itself.
     headers: []const std.http.Header = &.{},
+    /// Optional header name populated per request with `request.session_id`.
+    session_header: ?[]const u8 = null,
     /// How long the server may send nothing before the request fails.
     idle_timeout: std.Io.Duration = .fromSeconds(5 * 60),
     /// Optional PEM certificate bundle path (typically from `SSL_CERT_FILE`).
@@ -134,6 +136,9 @@ pub const Http = struct {
             }
         };
         try headers.appendSlice(self.gpa, self.options.headers);
+        if (self.options.session_header) |header| if (request.session_id.len > 0 and !self.given(header)) {
+            try headers.append(self.gpa, .{ .name = header, .value = request.session_id });
+        };
         var body: std.Io.Writer.Allocating = .init(self.gpa);
         defer body.deinit();
         {

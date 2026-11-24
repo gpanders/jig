@@ -156,6 +156,8 @@ pub const Request = struct {
     model: *const models.Entry,
     /// A level that the model supports, or `off` for a model without reasoning.
     level: models.Level = .off,
+    /// Session affinity identifier for providers that declare `session_header`.
+    session_id: []const u8 = "",
 };
 
 /// The tokens one reply was billed for, or the sum over several replies.

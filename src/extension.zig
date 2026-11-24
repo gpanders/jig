@@ -107,9 +107,12 @@ pub const Host = struct {
     waits: std.AutoHashMapUnmanaged(u32, Wait) = .empty,
     waits_lock: Io.Mutex = .init,
     cwd: []const u8 = "",
+    cwd_buf: [std.fs.max_path_bytes]u8 = undefined,
     environ: ?*const std.process.Environ.Map = null,
     read_limit: usize = library.max_read,
     session: []const u8 = "",
+    session_buf: [64]u8 = undefined,
+    session_lock: Io.Mutex = .init,
     start_model: []const u8 = "",
     start_thinking: models.Level = models.default_level,
     abort: ?*const Latch = null,
@@ -224,7 +227,10 @@ pub const Host = struct {
 
     fn renderContext(self: *const Host) tools.RenderContext {
         if (self.job()) |work| if (work.rendering) |rendering| return rendering.ctx;
-        return .{ .cwd = self.cwd };
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const cwd = self.readCwd(&buf);
+        const owned = (@constCast(self)).jobArena().dupe(u8, cwd) catch return .{ .cwd = "" };
+        return .{ .cwd = owned };
     }
 
     fn registered(self: *const Host, name: []const u8) ?*const tools.Tool {
@@ -445,6 +451,38 @@ pub const Host = struct {
         /// The directory of the data of jig and its extensions.
         data: ?[]const u8 = null,
     };
+
+    /// Updates the active session ID and working directory seen by Lua callbacks.
+    pub fn setSession(self: *Host, id: []const u8, cwd: []const u8) void {
+        self.session_lock.lockUncancelable(self.io);
+        defer self.session_lock.unlock(self.io);
+        const id_len = @min(id.len, self.session_buf.len);
+        @memcpy(self.session_buf[0..id_len], id[0..id_len]);
+        self.session = self.session_buf[0..id_len];
+        if (cwd.len > 0) {
+            const cwd_len = @min(cwd.len, self.cwd_buf.len);
+            @memcpy(self.cwd_buf[0..cwd_len], cwd[0..cwd_len]);
+            self.cwd = self.cwd_buf[0..cwd_len];
+        }
+    }
+
+    fn readLocked(self: *const Host, comptime field: []const u8, buf: []u8) []const u8 {
+        const lock: *Io.Mutex = @constCast(&self.session_lock);
+        lock.lockUncancelable(self.io);
+        defer lock.unlock(self.io);
+        const value = @field(self, field);
+        const len = @min(value.len, buf.len);
+        @memcpy(buf[0..len], value[0..len]);
+        return buf[0..len];
+    }
+
+    fn readCwd(self: *const Host, buf: *[std.fs.max_path_bytes]u8) []const u8 {
+        return self.readLocked("cwd", buf);
+    }
+
+    fn readSession(self: *const Host, buf: *[64]u8) []const u8 {
+        return self.readLocked("session", buf);
+    }
 
     /// Sets `jig.paths`, so that Lua code can name the places of jig.
     pub fn setPaths(self: *Host, paths: Paths) error{OutOfMemory}!void {
@@ -1327,7 +1365,8 @@ pub const Host = struct {
     }
 
     fn makeWidget(self: *Host, run: *WidgetRun) bool {
-        run.session = self.session;
+        var session_buf: [64]u8 = undefined;
+        run.session = self.readSession(&session_buf);
         var work: Job = undefined;
         work.init(self, .render, null);
         defer work.deinit();
@@ -2091,9 +2130,12 @@ fn runTool(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_j
 fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: c_int) void {
     c.lua_createtable(state, 0, 5 + more);
     pushNow(state, @intCast(@divTrunc(Io.Clock.real.now(host.io).nanoseconds, std.time.ns_per_ms)));
-    setString(state, "cwd", host.cwd);
-    if (host.session.len > 0) {
-        setString(state, "session", host.session);
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    setString(state, "cwd", host.readCwd(&cwd_buf));
+    var session_buf: [64]u8 = undefined;
+    const session = host.readSession(&session_buf);
+    if (session.len > 0) {
+        setString(state, "session", session);
     }
 
     if (run.model) |model| {

@@ -20,6 +20,7 @@ const ProgramStatus = vaxis.Vaxis.ProgramStatus;
 const dialog_view = @import("view/dialog.zig");
 const Dialogs = dialog_view.Dialogs;
 const dialogs_ui = @import("../ui/dialog.zig");
+const sessions = @import("../sessions.zig");
 
 pub const Event = union(enum) {
     key_press: vaxis.Key,
@@ -774,6 +775,12 @@ pub const Tui = struct {
                         if (self.available) |old| old.deinit(self.gpa);
                         self.available = update;
                     },
+                    .session => |info| if (self.session) |*session| {
+                        self.gpa.free(session.id);
+                        session.id = info.id;
+                        self.gpa.free(session.cwd);
+                        session.cwd = info.cwd;
+                    } else update.deinit(self.gpa),
                     .selection => |selection| try self.select(selection),
                     .models => |list| if (self.session) |*session| {
                         (protocol.core.Message{ .models = session.models }).deinit(self.gpa);
@@ -857,6 +864,7 @@ pub const Tui = struct {
                     .busy => try self.notify(busy),
                     // The core sent a notice with the reason.
                     .restart_failed => {},
+                    .session_failed => try self.notify(if (err.message.len > 0) err.message else "session operation failed"),
                     .unreadable => try self.notify("the core sent an answer that this UI cannot read"),
                     .not_primary => try self.notify("only the primary UI of the session can do that"),
                     // The action or the dialog ended before the key reached the core.
@@ -877,6 +885,7 @@ pub const Tui = struct {
                     return err;
                 },
                 .sandbox_run => |checked| checked.deinit(self.gpa),
+                .list_sessions => |list| sessions.freeSummaries(self.gpa, list),
                 .restart => return true,
                 .detach,
                 .interrupt,
@@ -884,6 +893,8 @@ pub const Tui = struct {
                 .set_thinking,
                 .press,
                 .dialog_reply,
+                .new_session,
+                .switch_session,
                 .stop,
                 => {},
             },

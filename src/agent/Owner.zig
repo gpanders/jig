@@ -111,7 +111,7 @@ const Restarting = struct {
     refused: bool = false,
 };
 
-const Reply = struct { id: protocol.RequestId, to: UiSink };
+pub const Reply = struct { id: protocol.RequestId, to: UiSink };
 
 /// The owner's state for one run: the conversation's or a subagent's.
 pub const Driven = struct {
@@ -270,6 +270,23 @@ pub fn main(agent: *Agent) void {
                 defer agent.gpa.free(name);
                 _ = self.runAction(name, "");
             },
+            .sessions_listed => |listed| {
+                self.working -= 1;
+                switch (listed.result) {
+                    .ok => |list| {
+                        if (agent.session_id.len > 0) {
+                            for (list) |*entry| {
+                                if (std.mem.eql(u8, entry.id, agent.session_id)) entry.locked = false;
+                            }
+                        }
+                        self.answer(listed.reply, .{ .list_sessions = list });
+                    },
+                    .err => |msg| {
+                        defer agent.gpa.free(msg);
+                        self.failMessage(listed.reply, .session_failed, msg);
+                    },
+                }
+            },
             .dialog_open => |open| self.openDialog(open.dialog, open.handler),
             .dialog_close => |id| if (self.dialogIndex(id)) |index| {
                 const before = self.blockedReason();
@@ -332,6 +349,7 @@ fn resync(self: *Owner) void {
     self.send(.resync);
     self.greet(true);
     self.sendBindings();
+    self.sendSession();
     if (self.choices()) |list| self.send(.{ .models = list }) else |_| {}
     self.announce(self.selection());
 }
@@ -758,6 +776,9 @@ fn handle(self: *Owner, request: Request) void {
             if (self.blockedReason() != before) self.sendStatus();
             self.deliver(handler, dialog_reply);
         },
+        .list_sessions => |params| self.listSessions(reply, params.all),
+        .new_session => self.newSession(reply),
+        .switch_session => |target| self.switchSession(reply, target.id, target.cwd),
         // Only the shims ask, on the socket of the core.
         .sandbox_run => {
             request.deinit(self.agent.gpa);
@@ -815,7 +836,7 @@ fn restart(self: *Owner) void {
     const replace = self.agent.restart.?;
     const current = self.selection();
     const model = if (current.isNone()) null else self.agent.full_names[current.model];
-    const err = replace.run(replace.ctx, model, current.wanted);
+    const err = replace.run(replace.ctx, self.agent.session_id, model, current.wanted);
     self.sendNotice(.err, std.mem.print(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
 }
 
@@ -1583,6 +1604,345 @@ fn answer(self: *Owner, reply: Reply, result: protocol.core.Response.Result) voi
 
 fn fail(self: *Owner, reply: Reply, code: protocol.core.Response.Error.Code) void {
     self.respond(reply, .{ .err = .{ .code = code } });
+}
+
+fn failMessage(self: *Owner, reply: Reply, code: protocol.core.Response.Error.Code, message: []const u8) void {
+    const text = self.agent.gpa.dupe(u8, message) catch "";
+    self.respond(reply, .{ .err = .{ .code = code, .message = text } });
+}
+
+fn sendSession(self: *Owner) void {
+    const gpa = self.agent.gpa;
+    const id = gpa.dupe(u8, self.agent.session_id) catch return;
+    const cwd = gpa.dupe(u8, self.agent.cwd) catch {
+        gpa.free(id);
+        return;
+    };
+    self.send(.{ .session = .{ .id = id, .cwd = cwd } });
+}
+
+fn listSessions(self: *Owner, reply: Reply, all: bool) void {
+    if (self.ending) return self.fail(reply, .busy);
+    const agent = self.agent;
+    const root = agent.sessions_root orelse return self.answer(reply, .{ .list_sessions = &.{} });
+    const root_copy = agent.gpa.dupe(u8, root) catch return self.fail(reply, .busy);
+    const cwd_copy: ?[]u8 = if (all) null else agent.gpa.dupe(u8, agent.cwd) catch {
+        agent.gpa.free(root_copy);
+        return self.fail(reply, .busy);
+    };
+    self.workers.concurrent(agent.io, listSessionsWorker, .{ agent, reply, root_copy, cwd_copy }) catch {
+        agent.gpa.free(root_copy);
+        if (cwd_copy) |path| agent.gpa.free(path);
+        return self.fail(reply, .busy);
+    };
+    self.working += 1;
+}
+
+fn listSessionsWorker(agent: *Agent, reply: Reply, root: []u8, cwd: ?[]u8) void {
+    defer agent.gpa.free(root);
+    defer if (cwd) |path| agent.gpa.free(path);
+    const list = sessions.list(agent.gpa, agent.io, root, cwd) catch |err| {
+        const msg = agent.gpa.print("cannot list sessions: {t}", .{err}) catch agent.gpa.dupe(u8, "") catch "";
+        agent.events.putUncancelable(agent.io, .{ .sessions_listed = .{
+            .reply = reply,
+            .result = .{ .err = msg },
+        } }) catch unreachable;
+        return;
+    };
+    agent.events.putUncancelable(agent.io, .{ .sessions_listed = .{
+        .reply = reply,
+        .result = .{ .ok = list },
+    } }) catch unreachable;
+}
+
+fn canSwitchSession(self: *Owner) bool {
+    return !self.busy() and self.keys == 0 and self.deliveries == 0 and self.pending == null and self.restarting == null;
+}
+
+const PreparedSession = struct {
+    id: []const u8,
+    cwd: []const u8,
+    journal: *sessions.Journal,
+    dir: std.Io.Dir,
+    own_dir: ?std.Io.Dir,
+    spill: tools.Context.Spill,
+    loaded: ?sessions.Loaded = null,
+
+    fn deinit(self: *PreparedSession, gpa: std.mem.Allocator, io: std.Io) void {
+        if (self.loaded) |loaded| loaded.deinit(gpa);
+        gpa.free(self.spill.sub_path);
+        gpa.free(self.spill.path);
+        self.journal.close();
+        gpa.destroy(self.journal);
+        if (self.own_dir) |dir| dir.close(io);
+        gpa.free(self.cwd);
+        gpa.free(self.id);
+        self.* = undefined;
+    }
+};
+
+fn prepareNewSession(self: *Owner, err_buf: *[192]u8, err_msg: *[]const u8) !PreparedSession {
+    const agent = self.agent;
+    const gpa = agent.gpa;
+    var own_dir: ?std.Io.Dir = null;
+    errdefer if (own_dir) |dir| dir.close(agent.io);
+    const dir: std.Io.Dir = if (agent.sessions_root) |root| blk: {
+        const opened = sessions.openDir(agent.io, root, agent.cwd) catch |err| {
+            err_msg.* = std.mem.print(err_buf, "cannot open sessions directory: {t}", .{err}) catch "cannot open sessions directory";
+            return err;
+        };
+        own_dir = opened;
+        break :blk opened;
+    } else agent.session_dir.?;
+
+    const id_buf = sessions.newId(agent.io);
+    const new_id = try gpa.dupe(u8, &id_buf);
+    errdefer gpa.free(new_id);
+    const new_cwd = try gpa.dupe(u8, agent.cwd);
+    errdefer gpa.free(new_cwd);
+
+    const new_journal = try gpa.create(sessions.Journal);
+    errdefer gpa.destroy(new_journal);
+    new_journal.create(agent.io, dir, new_id, new_cwd) catch |err| {
+        err_msg.* = std.mem.print(err_buf, "cannot start a session file: {t}", .{err}) catch "cannot start a session file";
+        return err;
+    };
+    errdefer new_journal.close();
+
+    const new_spill = try spillFor(gpa, agent.io, dir, new_id);
+    return .{ .id = new_id, .cwd = new_cwd, .journal = new_journal, .dir = dir, .own_dir = own_dir, .spill = new_spill };
+}
+
+fn prepareSwitchSession(self: *Owner, id: []const u8, target_cwd: []const u8, err_buf: *[192]u8, err_msg: *[]const u8) !PreparedSession {
+    const agent = self.agent;
+    const gpa = agent.gpa;
+
+    const new_cwd: []const u8 = if (target_cwd.len > 0 and !std.mem.eql(u8, target_cwd, agent.cwd)) blk: {
+        const opened = std.Io.Dir.cwd().openDir(agent.io, target_cwd, .{}) catch |err| {
+            err_msg.* = std.mem.print(err_buf, "cannot open directory {s}: {t}", .{ target_cwd, err }) catch "cannot open session directory";
+            return err;
+        };
+        defer opened.close(agent.io);
+        var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const real = real_buf[0..opened.realPath(agent.io, &real_buf) catch |err| {
+            err_msg.* = std.mem.print(err_buf, "cannot resolve directory {s}: {t}", .{ target_cwd, err }) catch "cannot resolve session directory";
+            return err;
+        }];
+        break :blk try gpa.dupe(u8, real);
+    } else try gpa.dupe(u8, agent.cwd);
+    errdefer gpa.free(new_cwd);
+
+    var own_dir: ?std.Io.Dir = null;
+    errdefer if (own_dir) |dir| dir.close(agent.io);
+    const dir: std.Io.Dir = if (agent.sessions_root) |root| blk: {
+        const opened = sessions.openDirExisting(agent.io, root, new_cwd) catch |err| {
+            err_msg.* = switch (err) {
+                error.FileNotFound, error.NotDir => "session not found",
+                else => std.mem.print(err_buf, "cannot open sessions directory: {t}", .{err}) catch "cannot open sessions directory",
+            };
+            return err;
+        };
+        own_dir = opened;
+        break :blk opened;
+    } else if (target_cwd.len == 0 and agent.session_dir != null)
+        agent.session_dir.?
+    else {
+        err_msg.* = "sessions are not available";
+        return error.FileNotFound;
+    };
+
+    const new_id = try gpa.dupe(u8, id);
+    errdefer gpa.free(new_id);
+
+    const new_journal = try gpa.create(sessions.Journal);
+    errdefer gpa.destroy(new_journal);
+    var damage: sessions.Damage = .{};
+    const loaded = new_journal.open(gpa, agent.io, dir, id, &damage) catch |err| {
+        err_msg.* = switch (err) {
+            error.WouldBlock => "session is already in use",
+            error.FileNotFound, error.InvalidSessionId => "session not found",
+            error.Invalid => std.mem.print(err_buf, "session file is not valid (line {d})", .{damage.line}) catch "session file is not valid",
+            error.UnsupportedVersion => "session file is from a newer jig",
+            else => std.mem.print(err_buf, "cannot open session: {t}", .{err}) catch "cannot open session",
+        };
+        return err;
+    };
+    errdefer new_journal.close();
+    errdefer loaded.deinit(gpa);
+
+    const new_spill = try spillFor(gpa, agent.io, dir, new_id);
+    return .{ .id = new_id, .cwd = new_cwd, .journal = new_journal, .dir = dir, .own_dir = own_dir, .spill = new_spill, .loaded = loaded };
+}
+
+fn newSession(self: *Owner, reply: Reply) void {
+    const agent = self.agent;
+    if (!self.canSwitchSession()) return self.fail(reply, .busy);
+
+    if (agent.session_file == null and agent.session_dir == null) {
+        var random_bytes: [16]u8 = undefined;
+        agent.io.random(&random_bytes);
+        agent.affinity = std.fmt.bytesToHex(random_bytes, .lower);
+        // ziglint-ignore: Z026
+        if (agent.on_session) |hook| hook.changed(hook.ctx, "", agent.cwd, null) catch {};
+        self.resetConversation(&.{}, null, 0, .{}, null);
+        self.finishSessionSwitch(null, null);
+        return self.answer(reply, .new_session);
+    }
+
+    var err_buf: [192]u8 = undefined;
+    var err_msg: []const u8 = "out of memory";
+    var prepared = self.prepareNewSession(&err_buf, &err_msg) catch {
+        return self.failMessage(reply, .session_failed, err_msg);
+    };
+    if (agent.on_session) |hook| {
+        hook.changed(hook.ctx, prepared.id, prepared.cwd, prepared.spill.path) catch |err| {
+            prepared.deinit(agent.gpa, agent.io);
+            const msg = std.mem.print(&err_buf, "cannot update session environment: {t}", .{err}) catch "cannot update session environment";
+            return self.failMessage(reply, .session_failed, msg);
+        };
+    }
+    self.commitSession(prepared, &.{}, 0, .{}, null);
+    self.finishSessionSwitch(null, null);
+    self.answer(reply, .new_session);
+}
+
+fn switchSession(self: *Owner, reply: Reply, id: []const u8, target_cwd: []const u8) void {
+    const agent = self.agent;
+    const gpa = agent.gpa;
+    defer gpa.free(id);
+    defer gpa.free(target_cwd);
+    if (!self.canSwitchSession()) return self.fail(reply, .busy);
+    if (id.len > 0 and std.mem.eql(u8, id, agent.session_id)) {
+        return self.answer(reply, .switch_session);
+    }
+
+    var err_buf: [192]u8 = undefined;
+    var err_msg: []const u8 = "out of memory";
+    var prepared = self.prepareSwitchSession(id, target_cwd, &err_buf, &err_msg) catch {
+        return self.failMessage(reply, .session_failed, err_msg);
+    };
+    if (agent.on_session) |hook| {
+        hook.changed(hook.ctx, prepared.id, prepared.cwd, prepared.spill.path) catch |err| {
+            prepared.deinit(gpa, agent.io);
+            const msg = std.mem.print(&err_buf, "cannot switch to directory {s}: {t}", .{ prepared.cwd, err }) catch "cannot switch directory";
+            return self.failMessage(reply, .session_failed, msg);
+        };
+    }
+    const loaded = prepared.loaded.?;
+
+    // Ownership of `loaded.history` and `loaded.used` transfers to the agent.
+    gpa.free(loaded.id);
+    const context_tokens: u64 = if (loaded.last_request) |last| last.usage.total() else 0;
+    self.commitSession(prepared, loaded.history, context_tokens, loaded.used, loaded.last_request);
+    if (loaded.last_request) |last| gpa.free(last.model);
+
+    var unknown_model: ?[]const u8 = null;
+    defer if (unknown_model) |name| gpa.free(name);
+    var new_selection: ?Agent.Selection = null;
+    if (loaded.selection) |saved| {
+        defer gpa.free(saved.model);
+        agent.status_lock.lockUncancelable(agent.io);
+        defer agent.status_lock.unlock(agent.io);
+        const usable_index: ?usize = if (models.indexOf(agent.models, saved.model)) |index|
+            if (agent.usable(&agent.models[index])) index else null
+        else
+            null;
+        if (usable_index) |index| {
+            agent.wanted_level = saved.level;
+            const picked: Agent.Selection = .{
+                .model = @intCast(index),
+                .level = models.clamp(&agent.models[index], saved.level),
+                .wanted = saved.level,
+            };
+            agent.selection.store(picked.pack(), .release);
+            new_selection = picked;
+        } else {
+            unknown_model = gpa.dupe(u8, saved.model) catch null;
+        }
+    }
+
+    self.finishSessionSwitch(new_selection, unknown_model);
+    self.answer(reply, .switch_session);
+}
+
+fn commitSession(
+    self: *Owner,
+    prepared: PreparedSession,
+    history: []provider.Message,
+    context_tokens: u64,
+    used: models.Used,
+    last_request: ?sessions.Request,
+) void {
+    const agent = self.agent;
+    const gpa = agent.gpa;
+    if (agent.session_file) |old| old.close();
+    agent.releaseOwnSession();
+    agent.own_journal = prepared.journal;
+    agent.session_file = prepared.journal;
+    agent.own_session_dir = prepared.own_dir;
+    agent.session_dir = prepared.dir;
+    agent.own_spill = prepared.spill;
+    agent.spill = prepared.spill;
+    gpa.free(agent.session_id);
+    agent.session_id = prepared.id;
+    gpa.free(agent.cwd);
+    agent.cwd = prepared.cwd;
+    self.resetConversation(history, prepared.journal, context_tokens, used, last_request);
+}
+
+fn resetConversation(
+    self: *Owner,
+    history: []provider.Message,
+    journal: ?*sessions.Journal,
+    context_tokens: u64,
+    used: models.Used,
+    last_request: ?sessions.Request,
+) void {
+    const agent = self.agent;
+    const gpa = agent.gpa;
+    const conv = &agent.conversation;
+    for (conv.history.items) |message| message.deinit(gpa);
+    conv.history.deinit(gpa);
+    conv.history = .fromOwnedSlice(history);
+    conv.journal = journal;
+    conv.journaled = null;
+    conv.context_tokens = context_tokens;
+    conv.known.deinit();
+    conv.known = .init(gpa, agent.cwd);
+    conv.problem.clearRetainingCapacity();
+    agent.resetUsage(used, last_request);
+
+    for (self.events.items) |event| event.deinit(gpa);
+    self.events.clearRetainingCapacity();
+    self.waiting_for_user = false;
+    for (self.unseen.items) |notice| gpa.free(notice.text);
+    self.unseen.clearRetainingCapacity();
+    if (self.returned) |text| {
+        gpa.free(text);
+        self.returned = null;
+    }
+    self.cancelDialogs();
+}
+
+fn finishSessionSwitch(self: *Owner, selection_changed: ?Agent.Selection, unknown_model: ?[]const u8) void {
+    self.sendSession();
+    if (selection_changed) |picked| self.announce(picked);
+    self.replay();
+    if (unknown_model) |name| {
+        var buf: [256]u8 = undefined;
+        const msg = std.mem.print(&buf, "the model {s} of the session is not known", .{name}) catch "the model of the session is not known";
+        self.sendNotice(.err, msg);
+    }
+    self.repaint();
+    self.publish();
+}
+
+fn spillFor(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, id: []const u8) !tools.Context.Spill {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const sub_path = try std.Io.Dir.path.join(gpa, &.{ id, "output" });
+    errdefer gpa.free(sub_path);
+    const path = try std.Io.Dir.path.join(gpa, &.{ buffer[0..try dir.realPath(io, &buffer)], sub_path });
+    return .{ .dir = dir, .sub_path = sub_path, .path = path };
 }
 
 /// Sends a response to the UI that asked. A UI whose attach is not done

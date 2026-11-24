@@ -68,13 +68,25 @@ pub const Agent = struct {
     cwd: []const u8,
     /// The home directory of the user, for a UI. Null when it is unknown.
     home: ?[]const u8,
+    /// Root directory holding per-project session subdirectories. Null when unavailable.
+    sessions_root: ?[]const u8,
+    /// Active session ID, owned by `gpa`. Empty when unrecorded.
     session_id: []const u8,
+    /// Random affinity ID used for `session_header` when `session_id` is empty.
+    affinity: [32]u8,
     pid: u32,
-    /// The session file, for the owner to read. Never changes.
-    session_file: ?*const sessions.Journal,
+    /// The active session file. May be closed and replaced on session switch.
+    session_file: ?*sessions.Journal,
+    /// Heap-allocated journal owned by the agent after an in-process session switch.
+    own_journal: ?*sessions.Journal = null,
     /// Where the files of subagents go. Null when the session is not recorded.
     session_dir: ?std.Io.Dir,
+    /// Directory opened by the agent on session switch, closed on next switch or deinit.
+    own_session_dir: ?std.Io.Dir = null,
     spill: ?tools.Context.Spill,
+    /// Spill paths owned by `gpa` after an in-process session switch.
+    own_spill: ?tools.Context.Spill = null,
+    on_session: ?SessionChange = null,
     restart: ?Restart,
     /// The conversation with the user. Only the owner uses it, or a worker
     /// during one of the owner's jobs.
@@ -146,6 +158,14 @@ pub const Agent = struct {
         catalog: CatalogState,
         /// `trigger` asks for an action by name. The owner owns the name.
         trigger: []const u8,
+        /// Worker finished listing saved sessions off the owner thread.
+        sessions_listed: struct {
+            reply: Owner.Reply,
+            result: union(enum) {
+                ok: []sessions.Summary,
+                err: []const u8,
+            },
+        },
         /// The owner owns the dialog.
         dialog_open: struct { dialog: dialogs.Dialog, handler: DialogHandler },
         dialog_close: u32,
@@ -245,8 +265,12 @@ pub const Agent = struct {
         cwd: []const u8,
         /// The home directory of the user. Must outlive the agent.
         home: ?[]const u8 = null,
-        /// The id of the session, for a UI. Must outlive the agent.
+        /// Root directory holding per-project session subdirectories. Must outlive the agent.
+        sessions_root: ?[]const u8 = null,
+        /// The id of the session, for a UI. Copied by `init`.
         session_id: []const u8 = "",
+        /// Called when the active session ID changes in-process.
+        on_session: ?SessionChange = null,
         /// The process ID of the core, for a UI. Zero when it is unknown.
         pid: u32 = 0,
         /// Gets a record of each message, of the usage of each request and
@@ -284,12 +308,19 @@ pub const Agent = struct {
         outbox_bytes: u32 = 1 << 20,
     };
 
-    /// Callback that replaces the core process. `run` receives the selected
-    /// model (null if none is usable) and thinking level for the new core.
-    /// Runs after the `restart` response is sent and returns only on failure.
+    /// Callback notified when the active session ID changes in-process.
+    pub const SessionChange = struct {
+        ctx: *anyopaque,
+        changed: *const fn (ctx: *anyopaque, session_id: []const u8, cwd: []const u8, spill_path: ?[]const u8) anyerror!void,
+    };
+
+    /// Callback that replaces the core process. `run` receives the active
+    /// session ID, selected model (null if none is usable) and thinking level
+    /// for the new core. Runs after the `restart` response is sent and returns
+    /// only on failure.
     pub const Restart = struct {
         ctx: *anyopaque,
-        run: *const fn (ctx: *anyopaque, model: ?[]const u8, level: models.Level) anyerror,
+        run: *const fn (ctx: *anyopaque, session_id: []const u8, model: ?[]const u8, level: models.Level) anyerror,
     };
 
     pub const NamedProvider = struct { name: []const u8, provider: provider.Provider };
@@ -367,8 +398,18 @@ pub const Agent = struct {
             created.* = try .init(gpa, io);
             break :own created;
         } else null;
+        errdefer if (own_bindings) |own| {
+            own.deinit();
+            gpa.destroy(own);
+        };
         var used = try models.cloneUsed(gpa, options.used);
         errdefer models.freeUsed(gpa, &used);
+        const sid = try gpa.dupe(u8, options.session_id);
+        errdefer gpa.free(sid);
+        const owned_cwd = try gpa.dupe(u8, options.cwd);
+        errdefer gpa.free(owned_cwd);
+        var random_bytes: [16]u8 = undefined;
+        io.random(&random_bytes);
         self.* = .{
             .gpa = gpa,
             .io = io,
@@ -389,20 +430,23 @@ pub const Agent = struct {
                 .level = models.clamp(&options.models[index], options.level),
                 .wanted = options.level,
             } else .{ .model = Selection.none, .level = options.level, .wanted = options.level })),
-            .cwd = options.cwd,
+            .cwd = owned_cwd,
             .home = options.home,
-            .session_id = options.session_id,
+            .sessions_root = options.sessions_root,
+            .session_id = sid,
+            .affinity = std.fmt.bytesToHex(random_bytes, .lower),
             .pid = options.pid,
             .session_file = options.journal,
             .session_dir = options.session_dir,
             .spill = options.spill,
+            .on_session = options.on_session,
             .restart = options.restart,
             .conversation = .{
                 .agent = self,
                 .history = .fromOwnedSlice(options.history),
                 .journal = options.journal,
                 .base_prompt = options.base_prompt,
-                .known = .init(gpa, options.cwd),
+                .known = .init(gpa, owned_cwd),
             },
             .compaction = options.compaction,
             .used = used,
@@ -578,6 +622,10 @@ pub const Agent = struct {
             .attached => |attached| attached.deinit(self.gpa),
             .done, .run, .calls_ended, .end, .chosen, .rebound => {},
             .spawn => |spawned| spawned.ended.set(self.io),
+            .sessions_listed => |listed| switch (listed.result) {
+                .ok => |list| sessions.freeSummaries(self.gpa, list),
+                .err => |msg| self.gpa.free(msg),
+            },
             .dialog_close, .catalog, .models, .compacting => {},
             .key_ended, .delivered, .painted, .outbox => {},
         };
@@ -592,6 +640,9 @@ pub const Agent = struct {
         }
         self.gpa.free(self.available);
         self.conversation.deinit();
+        self.releaseOwnSession();
+        self.gpa.free(self.session_id);
+        self.gpa.free(self.cwd);
         models.freeUsed(self.gpa, &self.used);
         if (self.last) |last| self.gpa.free(last.model);
         self.gpa.free(self.providers);
@@ -608,6 +659,50 @@ pub const Agent = struct {
         context_tokens: u64,
         context_window: u32,
     };
+
+    /// Releases journal, directory, and spill paths owned by the agent from a switch.
+    pub fn releaseOwnSession(self: *Agent) void {
+        if (self.own_journal) |journal| {
+            journal.close();
+            self.gpa.destroy(journal);
+            self.own_journal = null;
+        }
+        if (self.own_session_dir) |dir| {
+            dir.close(self.io);
+            self.own_session_dir = null;
+        }
+        if (self.own_spill) |spill| {
+            self.gpa.free(spill.sub_path);
+            self.gpa.free(spill.path);
+            self.own_spill = null;
+        }
+    }
+
+    /// Session affinity identifier for provider `session_header`.
+    pub fn affinityId(self: *const Agent) []const u8 {
+        return if (self.session_id.len > 0) self.session_id else &self.affinity;
+    }
+
+    /// Replaces cumulative usage and last-request state under `usage_lock`.
+    pub fn resetUsage(self: *Agent, used: models.Used, last_request: ?sessions.Request) void {
+        const window: u32 = if (last_request) |last| blk: {
+            self.status_lock.lockUncancelable(self.io);
+            defer self.status_lock.unlock(self.io);
+            const index = models.indexOf(self.models, last.model);
+            break :blk if (index) |at| self.models[at].context_window else 0;
+        } else 0;
+        self.usage_lock.lockUncancelable(self.io);
+        defer self.usage_lock.unlock(self.io);
+        models.freeUsed(self.gpa, &self.used);
+        self.used = used;
+        if (self.last) |old| {
+            self.gpa.free(old.model);
+            self.last = null;
+        }
+        if (last_request) |last| {
+            self.keepLast(last.model, last.usage, last.usage.total(), window);
+        }
+    }
 
     /// Keeps the last request. The caller holds `usage_lock`.
     fn keepLast(self: *Agent, model: []const u8, request: provider.Usage, context_tokens: u64, context_window: u32) void {
@@ -1367,6 +1462,7 @@ const Answered = enum {
     no_model,
     busy,
     restart_failed,
+    session_failed,
     unknown_action,
     unsupported,
     unreadable,
@@ -1435,6 +1531,24 @@ const Harness = struct {
         const answered = self.log.count(.response);
         try self.send(.{ .submit = try testing.allocator.dupe(u8, prompt) });
         try self.log.waitFor(.response, answered + 1);
+    }
+
+    /// Sends a request and returns its response (owned by `self.log`).
+    fn call(self: *Harness, method: Request.Method) !protocol.core.Response {
+        self.log.collect();
+        const answered = self.log.count(.response);
+        const id = self.next_id;
+        try self.sendFrom(self.log.sink(), method);
+        try self.log.waitFor(.response, answered + 1);
+        var index = self.log.events.items.len;
+        while (index > 0) {
+            index -= 1;
+            switch (self.log.events.items[index]) {
+                .response => |response| if (response.id == id) return response,
+                else => {},
+            }
+        }
+        return error.NoResponse;
     }
 
     /// Sends a request and returns whether it was done, or why it failed.
@@ -2787,7 +2901,7 @@ const FailingRestart = struct {
         return .{ .ctx = self, .run = run };
     }
 
-    fn run(ctx: *anyopaque, model: ?[]const u8, level: models.Level) anyerror {
+    fn run(ctx: *anyopaque, _: []const u8, model: ?[]const u8, level: models.Level) anyerror {
         const self: *FailingRestart = @ptrCast(@alignCast(ctx));
         self.asked = true;
         self.model = model;
@@ -3415,6 +3529,202 @@ test "core reports blocked status for open dialogs and restores status on close"
     task.await(testing.io);
     try testing.expectEqual(true, answer.?);
     try expectStatus(&harness.log, .idle);
+}
+
+test "list_sessions, new_session and switch_session manage sessions in-process" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    try tmp.dir.createDirPath(io, "work");
+    try tmp.dir.createDirPath(io, "other");
+    const root_path = try std.Io.Dir.path.join(arena, &.{ base, "sessions" });
+    const work = try std.Io.Dir.path.join(arena, &.{ base, "work" });
+    const other = try std.Io.Dir.path.join(arena, &.{ base, "other" });
+
+    const work_dir = try sessions.openDir(io, root_path, work);
+    defer work_dir.close(io);
+    const other_dir = try sessions.openDir(io, root_path, other);
+    defer other_dir.close(io);
+
+    // Pre-create one saved session in `work` and one in `other`.
+    const saved_work_id = "20260102T010000-aaaaaaaa";
+    {
+        var j: sessions.Journal = undefined;
+        try j.create(io, work_dir, saved_work_id, work);
+        try j.user("saved work question");
+        try j.assistant("fake", .{ .text = "saved work answer", .tool_calls = &.{} }, &.{});
+        j.close();
+    }
+    const saved_other_id = "20260102T020000-bbbbbbbb";
+    {
+        var j: sessions.Journal = undefined;
+        try j.create(io, other_dir, saved_other_id, other);
+        try j.user("other dir question");
+        try j.assistant("fake", .{ .text = "other dir answer", .tool_calls = &.{} }, &.{});
+        j.close();
+    }
+    // Locked session held by another writer.
+    const locked_id = "20260102T030000-cccccccc";
+    var locked_journal: sessions.Journal = undefined;
+    try locked_journal.create(io, work_dir, locked_id, work);
+    defer locked_journal.close();
+    try locked_journal.user("locked prompt");
+
+    // Start agent on initial session in `work`.
+    const initial_id = "20260102T040000-dddddddd";
+    var initial_journal: sessions.Journal = undefined;
+    try initial_journal.create(io, work_dir, initial_id, work);
+    defer initial_journal.close();
+
+    const Tracker = struct {
+        const Self = @This();
+        last: [sessions.id_len]u8 = @splat(0),
+        len: usize = 0,
+        cwd: [std.fs.max_path_bytes]u8 = undefined,
+        cwd_len: usize = 0,
+        fn changed(ctx: *anyopaque, id: []const u8, cwd: []const u8, _: ?[]const u8) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.len = @min(id.len, self.last.len);
+            @memcpy(self.last[0..self.len], id[0..self.len]);
+            self.cwd_len = @min(cwd.len, self.cwd.len);
+            @memcpy(self.cwd[0..self.cwd_len], cwd[0..self.cwd_len]);
+        }
+    };
+    var tracker: Tracker = .{};
+
+    var options = testOptions(&.{});
+    options.cwd = work;
+    options.sessions_root = root_path;
+    options.session_id = initial_id;
+    options.journal = &initial_journal;
+    options.session_dir = work_dir;
+    options.on_session = .{ .ctx = &tracker, .changed = Tracker.changed };
+
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .text = &.{"first reply"} },
+        .{ .text = &.{"fresh reply"} },
+    }, options);
+    defer harness.deinit();
+
+    // Run one turn on initial session.
+    try testing.expectEqual(.ok, try harness.ask(.{ .submit = try testing.allocator.dupe(u8, "initial prompt") }));
+    try harness.log.waitFor(.agent_end, 1);
+
+    // list_sessions(all=false) returns work sessions, marking active session unlocked and other lock locked.
+    {
+        const resp = try harness.call(.{ .list_sessions = .{ .all = false } });
+        const list = resp.outcome.result.list_sessions;
+        try testing.expectEqual(@as(usize, 3), list.len);
+        var saw_initial = false;
+        var saw_locked = false;
+        for (list) |item| {
+            if (std.mem.eql(u8, item.id, initial_id)) {
+                saw_initial = true;
+                try testing.expect(!item.locked);
+            }
+            if (std.mem.eql(u8, item.id, locked_id)) {
+                saw_locked = true;
+                try testing.expect(item.locked);
+            }
+        }
+        try testing.expect(saw_initial and saw_locked);
+    }
+
+    // list_sessions(all=true) includes `other` dir too.
+    {
+        const resp = try harness.call(.{ .list_sessions = .{ .all = true } });
+        try testing.expectEqual(@as(usize, 4), resp.outcome.result.list_sessions.len);
+    }
+
+    // Switching to a locked session fails cleanly without disturbing current session.
+    {
+        const resp = try harness.call(.{ .switch_session = .{ .id = try testing.allocator.dupe(u8, locked_id) } });
+        try testing.expectEqual(protocol.core.Response.Error.Code.session_failed, resp.outcome.err.code);
+        try testing.expectEqualStrings("session is already in use", resp.outcome.err.message);
+        try testing.expectEqualStrings(initial_id, harness.agent.session_id);
+    }
+
+    // Switching to saved_work_id loads its history, replays to UI, updates tracker, and releases old lock.
+    {
+        const resp = try harness.call(.{ .switch_session = .{ .id = try testing.allocator.dupe(u8, saved_work_id) } });
+        try testing.expectEqual(std.meta.Tag(protocol.core.Response.Result).switch_session, std.meta.activeTag(resp.outcome.result));
+        try testing.expectEqualStrings(saved_work_id, harness.agent.session_id);
+        try testing.expectEqualStrings(saved_work_id, tracker.last[0..tracker.len]);
+        // Old initial_journal was closed so another writer can open it now.
+        var check: sessions.Journal = undefined;
+        const reopened = try check.open(testing.allocator, io, work_dir, initial_id, null);
+        reopened.deinit(testing.allocator);
+        check.close();
+        // Verify replay sent saved_work_id's user message.
+        var saw_replayed = false;
+        for (harness.log.events.items) |ev| {
+            if (ev == .user_message and std.mem.eql(u8, ev.user_message, "saved work question")) saw_replayed = true;
+        }
+        try testing.expect(saw_replayed);
+    }
+
+    // Switching to a session in another directory updates cwd and notifies tracker and UI.
+    {
+        const resp = try harness.call(.{ .switch_session = .{
+            .id = try testing.allocator.dupe(u8, saved_other_id),
+            .cwd = try testing.allocator.dupe(u8, other),
+        } });
+        try testing.expectEqual(std.meta.Tag(protocol.core.Response.Result).switch_session, std.meta.activeTag(resp.outcome.result));
+        try testing.expectEqualStrings(saved_other_id, harness.agent.session_id);
+        try testing.expectEqualStrings(other, harness.agent.cwd);
+        try testing.expectEqualStrings(other, tracker.cwd[0..tracker.cwd_len]);
+        var saw_session_cwd = false;
+        for (harness.log.events.items) |ev| {
+            if (ev == .session and std.mem.eql(u8, ev.session.id, saved_other_id) and std.mem.eql(u8, ev.session.cwd, other)) {
+                saw_session_cwd = true;
+            }
+        }
+        try testing.expect(saw_session_cwd);
+    }
+
+    // new_session starts a brand-new empty session under `work` and clears history.
+    {
+        const resp = try harness.call(.new_session);
+        try testing.expectEqual(std.meta.Tag(protocol.core.Response.Result).new_session, std.meta.activeTag(resp.outcome.result));
+        try testing.expect(!std.mem.eql(u8, saved_other_id, harness.agent.session_id));
+        try testing.expectEqual(@as(usize, sessions.id_len), harness.agent.session_id.len);
+        try testing.expectEqualStrings(harness.agent.session_id, tracker.last[0..tracker.len]);
+        try testing.expectEqual(@as(usize, 0), harness.agent.conversation.history.items.len);
+    }
+
+    // A prompt on the new session sees empty prior history (only the new prompt).
+    try testing.expectEqual(.ok, try harness.ask(.{ .submit = try testing.allocator.dupe(u8, "fresh prompt") }));
+    try harness.log.waitFor(.agent_end, 2);
+    const last_req = harness.request(harness.script.requests.items.len - 1);
+    try testing.expectEqual(@as(usize, 1), last_req.messages.len);
+    try testing.expectEqualStrings("fresh prompt", last_req.messages[0].user);
+}
+
+test "new_session in unrecorded mode clears history and rotates affinity" {
+    var harness: Harness = undefined;
+    try harness.init(&.{
+        .{ .text = &.{"one"} },
+        .{ .text = &.{"two"} },
+    });
+    defer harness.deinit();
+
+    const first_affinity = try testing.allocator.dupe(u8, harness.agent.affinityId());
+    defer testing.allocator.free(first_affinity);
+
+    try testing.expectEqual(.ok, try harness.ask(.{ .submit = try testing.allocator.dupe(u8, "hello") }));
+    try harness.log.waitFor(.agent_end, 1);
+    try testing.expectEqual(@as(usize, 2), harness.agent.conversation.history.items.len);
+
+    try testing.expectEqual(.ok, try harness.ask(.new_session));
+    try testing.expectEqual(@as(usize, 0), harness.agent.conversation.history.items.len);
+    try testing.expect(!std.mem.eql(u8, first_affinity, harness.agent.affinityId()));
 }
 
 test "a dialog is cancelled if it cannot be displayed or the UI detaches" {

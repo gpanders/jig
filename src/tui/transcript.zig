@@ -163,6 +163,7 @@ pub const Transcript = struct {
                 self.release();
             },
             .response,
+            .session,
             .selection,
             .models,
             .usage,
