@@ -850,6 +850,7 @@ pub const Tui = struct {
                     },
                     .text_delta,
                     .thinking_delta,
+                    .stream_discard,
                     .tool_start,
                     .tool_output,
                     .tool_result,

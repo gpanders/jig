@@ -257,8 +257,12 @@ pub fn main(agent: *Agent) void {
                 self.repaint();
             },
             .activity => |text| {
-                self.setActivityText(if (self.running) text else null);
-                if (!self.running) agent.gpa.free(text);
+                if (!self.running or text.len == 0) {
+                    self.setActivityText(null);
+                    agent.gpa.free(text);
+                } else {
+                    self.setActivityText(text);
+                }
             },
             .compacting => |now| {
                 self.compacting = now;
@@ -1259,7 +1263,7 @@ fn startRun(self: *Owner, prompts: Agent.Prompts) void {
         break :blk gpa.dupe(u8, agent.full_names[now.model]) catch null;
     };
     self.conversation.ctx = .{ .waited = self.waited, .prompt_arena = .init(gpa) };
-    self.conversation.run = .{};
+    self.conversation.run = .{ .max_retries = self.agent.retry.max_retries };
     self.running = true;
     self.publish();
     self.showActivity();
@@ -1300,7 +1304,7 @@ fn startChild(self: *Owner, spawn: *Agent.Spawn) void {
     const child = gpa.create(Driven) catch return endSpawn(spawn, .out_of_memory);
     child.* = .{
         .session = spawn.session,
-        .run = .{},
+        .run = .{ .max_retries = self.agent.retry.max_retries },
         .ctx = .{ .waited = null, .prompt_arena = .init(gpa) },
         .spawn = spawn,
     };
@@ -1341,7 +1345,7 @@ fn advance(self: *Owner, driven: *Driven, initial: ?Run.Event) bool {
 fn execute(self: *Owner, driven: *Driven, commands: []const Run.Command) ?Step {
     const session = driven.session;
     for (commands) |command| switch (command) {
-        .compact, .wait_tools, .prepare, .stream => {
+        .compact, .wait_tools, .prepare, .stream, .wait_retry => {
             if (self.runCommand(driven, command)) |event| return .{ .next = event };
             return null;
         },

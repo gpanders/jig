@@ -18,7 +18,6 @@ const Diagnostics = provider.Diagnostics;
 
 /// How much of an error body is kept.
 const max_error_bytes = 16 * 1024;
-const max_retry_seconds = 30;
 
 pub const Options = struct {
     /// The endpoint of a model without a url of its own.
@@ -97,26 +96,24 @@ pub const Http = struct {
     }
 
     fn receive(self: *Http, request: provider.Request, out: provider.StreamSink, abort: *Latch, diagnostics: *Diagnostics, progress: *Progress) provider.StreamError!provider.Finish {
-        // One wait for a rate limit per reply, whichever body was refused.
-        var rate_retried = false;
         return switch (request.model.shape) {
             inline else => |shape| {
                 const api = Api(shape);
-                if (comptime !chains(api)) return self.receiveAs(api, request, out, abort, diagnostics, progress, &rate_retried, {}) else {
+                if (comptime !chains(api)) return self.receiveAs(api, request, out, abort, diagnostics, progress, {}) else {
                     var chain: chaining.Chain = .{};
-                    return self.receiveAs(api, request, out, abort, diagnostics, progress, &rate_retried, &chain) catch |err| {
+                    return self.receiveAs(api, request, out, abort, diagnostics, progress, &chain) catch |err| {
                         if (err != error.Provider or !chain.rejected) return err;
                         // The server refused the stored reply before it generated anything, so the full history goes once.
                         chain.allowed = false;
                         diagnostics.* = .{};
-                        return self.receiveAs(api, request, out, abort, diagnostics, progress, &rate_retried, &chain);
+                        return self.receiveAs(api, request, out, abort, diagnostics, progress, &chain);
                     };
                 }
             },
         };
     }
 
-    fn receiveAs(self: *Http, comptime api: type, request: provider.Request, out: provider.StreamSink, abort: *Latch, diagnostics: *Diagnostics, progress: *Progress, rate_retried: *bool, chain: ChainOf(api)) provider.StreamError!provider.Finish {
+    fn receiveAs(self: *Http, comptime api: type, request: provider.Request, out: provider.StreamSink, abort: *Latch, diagnostics: *Diagnostics, progress: *Progress, chain: ChainOf(api)) provider.StreamError!provider.Finish {
         const uri: std.Uri = if (request.model.url.len > 0)
             std.Uri.parse(request.model.url) catch return diagnostics.fail("the url of {s} is not valid", .{request.model.name})
         else
@@ -159,29 +156,16 @@ pub const Http = struct {
 
         var req: http_client.Request = undefined;
         var response: http_client.Response = undefined;
-        var retry_after: ?u64 = null;
         {
             const span = trace.begin("http.wait");
             defer span.end();
-            for (0..2) |_| {
-                if (abort.isSet()) return error.Aborted;
-                progress.mark(self.io);
-                self.send(&req, &response, uri, body.written(), headers.items) catch |err| return diagnostics.httpError(err);
-                progress.mark(self.io);
-                retry_after = retryAfter(response.head);
-                const seconds = if (response.head.status == .too_many_requests) (retry_after orelse break) else break;
-                if (rate_retried.* or seconds > max_retry_seconds) break;
-                const delay: std.Io.Duration = .fromSeconds(@intCast(seconds));
-                if (delay.nanoseconds >= self.options.idle_timeout.nanoseconds) break;
-                rate_retried.* = true;
-
-                // Do not wait for the rejected request's body before retrying.
-                req.connection.?.closing = true;
-                req.deinit();
-                self.io.sleep(delay, .awake) catch return error.Aborted;
-            }
+            if (abort.isSet()) return error.Aborted;
+            progress.mark(self.io);
+            self.send(&req, &response, uri, body.written(), headers.items) catch |err| return diagnostics.httpError(err);
+            progress.mark(self.io);
         }
         defer req.deinit();
+        const retry_after = retryAfter(response.head);
         const status = response.head.status;
         var transfer_buffer: [16 * 1024]u8 = undefined;
         const reader = response.reader(&transfer_buffer);
@@ -1294,81 +1278,25 @@ test "retryAfter parses numeric Retry-After only on retryable statuses" {
     try testing.expectEqual(@as(?u64, 5), retryAfter(try .parse("HTTP/1.1 503 Busy\r\nRetry-After: 5\r\n\r\n")));
 }
 
-test "a generation request retries once after a rate limit with a short Retry-After" {
-    const limited = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nconnection: close\r\ncontent-length: 0\r\n\r\n";
-    const success = stream_head ++ "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n";
-    const later = "HTTP/1.1 429 Limited\r\nretry-after: 31\r\ncontent-length: 4\r\n\r\nwait";
-    for ([_]struct { first: []const u8, second: []const u8, requests: usize, err: ?[]const u8, idle_ms: i64 = 2000 }{
-        .{ .first = limited, .second = success, .requests = 2, .err = null },
-        .{ .first = limited, .second = limited, .requests = 2, .err = "HTTP 429 (retry after 0s): " },
-        .{ .first = later, .second = success, .requests = 1, .err = "HTTP 429 (retry after 31s): wait" },
-        .{ .first = "HTTP/1.1 429 Limited\r\nRetry-After: 1\r\ncontent-length: 0\r\n\r\n", .second = success, .requests = 1, .err = "HTTP 429 (retry after 1s): ", .idle_ms = 1000 },
-    }) |case| {
-        var server = try listen();
-        defer server.deinit(testing.io);
-        var requests: usize = 0;
-        var task = try testing.io.concurrent(serveResponses, .{ &server, &.{ case.first, case.second }, &requests });
-        defer task.cancel(testing.io) catch {};
-        var url_buffer: [64]u8 = undefined;
-        const url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
-        var recorder: Recorder = .{ .gpa = testing.allocator };
-        defer recorder.deinit();
-        var abort: Latch = .{};
-        var diagnostics: Diagnostics = .{};
-        const result = askWithin(&recorder, .{ .url = url, .token = null, .idle_timeout = .fromMilliseconds(case.idle_ms) }, &abort, &diagnostics);
-        if (case.err) |detail| {
-            try testing.expectError(error.Provider, result);
-            try testing.expectEqualStrings(detail, diagnostics.message());
-        } else {
-            try testing.expectEqual(provider.Finish.stop, try result);
-            try testing.expectEqualStrings("hi", recorder.text.items);
-        }
-        task.cancel(testing.io) catch |err| if (err != error.Canceled) return err;
-        try testing.expectEqual(case.requests, requests);
-    }
-}
-
-test "an abort cancels the Retry-After wait even if the rejected response body stalls" {
-    const Wait = struct {
-        var abort: Latch = .{};
-        var canceled: bool = false;
-        var connections: usize = 0;
-
-        fn connect(userdata: ?*anyopaque, address: *const std.Io.net.IpAddress, options: std.Io.net.IpAddress.ConnectOptions) std.Io.net.IpAddress.ConnectError!std.Io.net.Socket {
-            connections += 1;
-            return testing.io.vtable.netConnectIp(userdata, address, options);
-        }
-
-        fn sleep(userdata: ?*anyopaque, timeout: std.Io.Timeout) std.Io.Cancelable!void {
-            if (timeout != .duration or timeout.duration.raw.nanoseconds != std.time.ns_per_s) return testing.io.vtable.sleep(userdata, timeout);
-            abort.set(testing.io);
-            testing.io.vtable.sleep(userdata, timeout) catch |err| {
-                canceled = true;
-                return err;
-            };
-        }
-    };
-    Wait.abort.reset();
-    Wait.canceled = false;
-    Wait.connections = 0;
-    var vtable = testing.io.vtable.*;
-    vtable.sleep = Wait.sleep;
-    vtable.netConnectIp = Wait.connect;
-    var io = testing.io;
-    io.vtable = &vtable;
-
-    var server: TestServer = undefined;
-    try server.start("HTTP/1.1 429 Limited\r\nRetry-After: 1\r\ncontent-length: 4\r\n\r\n", true);
-    defer server.deinit();
-    var chat = try Http.init(testing.allocator, io, .{ .url = server.url(), .token = null, .idle_timeout = .fromSeconds(3) });
-    defer chat.deinit();
+test "HTTP 429 reports retryable diagnostics and numeric Retry-After without sleeping" {
+    const limited = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nconnection: close\r\ncontent-length: 4\r\n\r\nwait";
+    var server = try listen();
+    defer server.deinit(testing.io);
+    var requests: usize = 0;
+    var task = try testing.io.concurrent(serveResponses, .{ &server, &.{limited}, &requests });
+    defer task.cancel(testing.io) catch {};
+    var url_buffer: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
+    var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
-    const request: provider.Request = .{ .system = "", .messages = &.{.{ .user = "hi" }}, .tools = .empty, .model = &test_model };
-    try testing.expectError(error.Aborted, chat.asProvider().stream(request, recorder.sink(), &Wait.abort, &diagnostics));
-    try testing.expect(Wait.canceled);
-    try testing.expectEqual(1, Wait.connections);
+    try testing.expectError(error.Provider, ask(&recorder, url, &abort, &diagnostics));
+    try testing.expect(diagnostics.retryable);
+    try testing.expectEqual(@as(?u64, 5000), diagnostics.retry_after_ms);
+    try testing.expectEqualStrings("HTTP 429 (retry after 5s): wait", diagnostics.message());
+    task.cancel(testing.io) catch |err| if (err != error.Canceled) return err;
+    try testing.expectEqual(@as(usize, 1), requests);
 }
 
 /// Serves `responses` sequentially (one per connection) while recording each
@@ -1453,7 +1381,7 @@ test "a thread that the server cannot continue is created again, with the beta h
     try testing.expectEqual(null, std.mem.find(u8, requests.items[3], "\"thread\""));
 }
 
-test "rejected continuation retries full history once with a single rate-limit wait" {
+test "rejected continuation retries full history once" {
     const stored = stream_head ++
         "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"hi\"}\n\n" ++
         "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"store\":true,\"previous_response_id\":null}}\n\n";
@@ -1462,15 +1390,11 @@ test "rejected continuation retries full history once with a single rate-limit w
         "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
     const gone = "{\"error\":{\"message\":\"gone\",\"type\":\"invalid_request_error\",\"param\":\"previous_response_id\",\"code\":\"previous_response_not_found\"}}";
     const unknown = rejection("400 Bad Request", gone);
-    const limited = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nconnection: close\r\ncontent-length: 0\r\n\r\n";
     // `full` is the request that carries the full history, if any.
-    const cases = [_]struct { second: []const u8, third: []const u8 = "", fourth: []const u8 = "", requests: usize, full: ?usize = null, err: ?[]const u8 = null }{
+    const cases = [_]struct { second: []const u8, third: []const u8 = "", requests: usize, full: ?usize = null, err: ?[]const u8 = null }{
         .{ .second = unknown, .third = success, .requests = 3, .full = 2 },
         .{ .second = rejection("404 Not Found", gone), .third = success, .requests = 3, .full = 2 },
         .{ .second = unknown, .third = unknown, .requests = 3, .full = 2, .err = "HTTP 400: gone" },
-        .{ .second = limited, .third = unknown, .fourth = success, .requests = 4, .full = 3 },
-        .{ .second = unknown, .third = limited, .fourth = success, .requests = 4, .full = 2 },
-        .{ .second = limited, .third = unknown, .fourth = limited, .requests = 4, .full = 3, .err = "HTTP 429 (retry after 0s): " },
         .{ .second = rejection("429 Too Many Requests", gone), .requests = 2, .err = "HTTP 429: gone" },
         .{ .second = rejection("500 Internal Server Error", gone), .requests = 2, .err = "HTTP 500: gone" },
         .{ .second = rejection("400 Bad Request", "{\"error\":{\"message\":\"Bad input\",\"param\":\"input\"}}"), .requests = 2, .err = "HTTP 400: Bad input" },
@@ -1484,7 +1408,7 @@ test "rejected continuation retries full history once with a single rate-limit w
             for (requests.items) |request| testing.allocator.free(request);
             requests.deinit(testing.allocator);
         }
-        var task = try testing.io.concurrent(serveKept, .{ &server, &.{ stored, case.second, case.third, case.fourth }, &requests });
+        var task = try testing.io.concurrent(serveKept, .{ &server, &.{ stored, case.second, case.third }, &requests });
         defer task.cancel(testing.io) catch {};
         var url_buffer: [64]u8 = undefined;
         const url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}/responses", .{server.socket.address.getPort()});

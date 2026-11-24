@@ -350,6 +350,9 @@ pub const core = struct {
         queued_prompt: []const u8,
         text_delta: []const u8,
         thinking_delta: []const u8,
+        /// Discards trailing streamed bytes from a failed attempt that is about
+        /// to be retried.
+        stream_discard: struct { text: u64, thinking: u64 },
         /// Tool call initiated by the model, with rendered display arguments.
         tool_call: struct {
             id: []const u8,
@@ -485,7 +488,7 @@ pub const core = struct {
                     var session = report.session;
                     models.freeUsed(gpa, &session);
                 },
-                .replay_start, .replay_end, .resync, .prompt_start, .agent_start, .agent_end => {},
+                .replay_start, .replay_end, .resync, .stream_discard, .prompt_start, .agent_start, .agent_end => {},
             }
         }
     };

@@ -102,6 +102,7 @@ pub const Transcript = struct {
         switch (event) {
             .text_delta => |text| self.appendText(.assistant, text),
             .thinking_delta => |text| self.appendThinking(text),
+            .stream_discard => |discard| self.discardStream(discard.text, discard.thinking),
             .tool_call => |call| {
                 self.release();
                 self.items.insert(self.gpa, self.placeOf(call.parent), .{ .tool = .{
@@ -225,6 +226,40 @@ pub const Transcript = struct {
         }
         const last = &self.items.items[self.items.items.len - 1];
         last.thinking.text.appendSlice(self.gpa, text) catch {};
+    }
+
+    fn discardStream(self: *Transcript, text_bytes: u64, thinking_bytes: u64) void {
+        var rem_text: usize = @intCast(@min(text_bytes, std.math.maxInt(usize)));
+        var rem_thinking: usize = @intCast(@min(thinking_bytes, std.math.maxInt(usize)));
+        var i = self.items.items.len;
+        while ((rem_text > 0 or rem_thinking > 0) and i > 0) {
+            i -= 1;
+            switch (self.items.items[i]) {
+                .assistant => |*buf| {
+                    if (rem_text == 0) continue;
+                    const take = @min(rem_text, buf.items.len);
+                    buf.shrinkRetainingCapacity(buf.items.len - take);
+                    rem_text -= take;
+                    if (buf.items.len == 0) {
+                        buf.deinit(self.gpa);
+                        _ = self.items.orderedRemove(i);
+                    }
+                },
+                .thinking => |*thinking| {
+                    if (rem_thinking == 0) continue;
+                    const take = @min(rem_thinking, thinking.text.items.len);
+                    thinking.text.shrinkRetainingCapacity(thinking.text.items.len - take);
+                    rem_thinking -= take;
+                    if (thinking.text.items.len == 0) {
+                        thinking.text.deinit(self.gpa);
+                        _ = self.items.orderedRemove(i);
+                    }
+                },
+                .notice, .event => continue,
+                else => break,
+            }
+        }
+        self.release();
     }
 
     /// Expands or folds all thinking blocks and sets the default for new ones.
@@ -589,6 +624,29 @@ test "an event or a notice during a reply shows after it, so the reply stays who
     try testing.expectEqual(3, transcript.items.items.len);
     try testing.expectEqualStrings("job 1 ended", transcript.items.items[1].event.text);
     try testing.expectEqualStrings("retrying", transcript.items.items[2].notice.text);
+}
+
+test "stream_discard removes failed partial thinking and text without touching earlier items" {
+    const gpa = testing.allocator;
+    var transcript = Transcript.init(gpa);
+    defer transcript.deinit();
+
+    transcript.apply(.agent_start);
+    try transcript.items.append(gpa, .{ .user = try gpa.dupe(u8, "hello") });
+    transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "partial thought") });
+    transcript.apply(.{ .notice = .{ .kind = .info, .text = try gpa.dupe(u8, "mid-thought") } });
+    transcript.apply(.{ .text_delta = try gpa.dupe(u8, "half reply") });
+    transcript.apply(.{ .notice = .{ .kind = .info, .text = try gpa.dupe(u8, "held") } });
+    transcript.apply(.{ .stream_discard = .{ .text = "half reply".len, .thinking = "partial thought".len } });
+    try testing.expectEqual(@as(usize, 3), transcript.items.items.len);
+    try testing.expectEqualStrings("hello", transcript.items.items[0].user);
+    try testing.expectEqualStrings("mid-thought", transcript.items.items[1].notice.text);
+    try testing.expectEqualStrings("held", transcript.items.items[2].notice.text);
+
+    transcript.apply(.{ .text_delta = try gpa.dupe(u8, "full reply") });
+    transcript.apply(.agent_end);
+    try testing.expectEqual(@as(usize, 4), transcript.items.items.len);
+    try testing.expectEqualStrings("full reply", transcript.items.items[3].assistant.items);
 }
 
 test "a failed result marks the tool failed and notices are kept" {

@@ -27,6 +27,10 @@ compacting: Compaction = .auto,
 calls: u32 = 0,
 /// Index of the first unfinished call.
 next: u32 = 0,
+/// Retries already used for the current request. Resets on a finished reply.
+retries: u8 = 0,
+/// Maximum automatic retries per request.
+max_retries: u8 = 3,
 
 /// The largest number of commands for one event.
 pub const max_commands = 8;
@@ -44,6 +48,8 @@ pub const State = enum {
     preparing,
     /// Waits until the provider stream ends.
     streaming,
+    /// Waits before retrying a transient stream failure.
+    retrying,
     /// Waits for the reply's calls, in order.
     calling,
     done,
@@ -66,6 +72,8 @@ pub const Event = union(enum) {
     tools_ready,
     prepared,
     streamed: Streamed,
+    /// Retry backoff wait finished or was interrupted.
+    retried,
     /// Number of calls finished. Zero if interrupted before starting.
     called: u32,
     interrupt,
@@ -80,7 +88,7 @@ pub const Model = union(enum) {
 };
 
 pub const Streamed = union(enum) {
-    failed: struct { overflow: bool },
+    failed: struct { overflow: bool, retryable: bool = false },
     out_of_memory,
     finished: struct {
         reason: provider.Finish,
@@ -114,6 +122,10 @@ pub const Command = union(enum) {
     record_usage,
     /// Marks each call shown during the stream as not run.
     drop_shown,
+    /// Tells UIs to discard partial output from a failed stream before retry.
+    discard_stream,
+    /// Waits before retrying attempt `1..max_retries`. Answers with `retried`.
+    wait_retry: u8,
     /// Adds the reply to the history and the journal.
     keep_reply,
     /// Gives each of the reply's calls this result.
@@ -174,12 +186,19 @@ pub fn handle(self: *Run, event: Event, out: *Commands) void {
             out.appendAssumeCapacity(.stream);
         },
         .streamed => |streamed| self.streamEnded(streamed, out),
+        .retried => {
+            assert(self.state == .retrying);
+            if (self.interrupted) return self.stop(out);
+            self.state = .streaming;
+            out.appendAssumeCapacity(.stream);
+        },
         .called => |count| self.callsEnded(count, out),
     }
 }
 
 fn ask(self: *Run, out: *Commands) void {
     self.state = .waiting_model;
+    self.retries = 0;
     out.appendAssumeCapacity(.take_wakes);
     out.appendAssumeCapacity(.check_model);
 }
@@ -190,7 +209,7 @@ fn interrupt(self: *Run, out: *Commands) void {
     self.interrupted = true;
     switch (self.state) {
         .waiting_model, .waiting_tools => self.stop(out),
-        .compacting, .preparing, .streaming, .calling => out.appendAssumeCapacity(.cancel),
+        .compacting, .preparing, .streaming, .retrying, .calling => out.appendAssumeCapacity(.cancel),
         .done => unreachable,
     }
 }
@@ -198,7 +217,7 @@ fn interrupt(self: *Run, out: *Commands) void {
 fn fail(self: *Run, out: *Commands) void {
     switch (self.state) {
         .waiting_model, .waiting_tools, .done => {},
-        .compacting, .preparing, .streaming, .calling => if (!self.interrupted) out.appendAssumeCapacity(.cancel),
+        .compacting, .preparing, .streaming, .retrying, .calling => if (!self.interrupted) out.appendAssumeCapacity(.cancel),
     }
     if (self.state == .streaming or self.unkept_reply) out.appendAssumeCapacity(.drop_shown);
     self.unkept_reply = false;
@@ -269,6 +288,13 @@ fn streamEnded(self: *Run, streamed: Streamed, out: *Commands) void {
         .failed => |failed| {
             out.appendAssumeCapacity(.drop_shown);
             if (self.interrupted) return self.stop(out);
+            if (failed.retryable and self.retries < self.max_retries) {
+                self.retries += 1;
+                self.state = .retrying;
+                out.appendAssumeCapacity(.discard_stream);
+                out.appendAssumeCapacity(.{ .wait_retry = self.retries });
+                return;
+            }
             out.appendAssumeCapacity(.{ .notice = .provider_error });
             if (failed.overflow and !self.spent.contains(.overflow)) {
                 self.spent.insert(.overflow);
@@ -277,6 +303,7 @@ fn streamEnded(self: *Run, streamed: Streamed, out: *Commands) void {
             self.finish(.done, out);
         },
         .finished => |reply| {
+            self.retries = 0;
             // A partial reply can hold incomplete calls.
             if (self.interrupted) {
                 out.appendAssumeCapacity(.drop_shown);
@@ -453,6 +480,41 @@ test "a failed request ends the turn with a notice" {
     const failed: Event = .{ .streamed = .{ .failed = .{ .overflow = false } } };
     try expectSteps(&run, &to_stream ++ [_]Step{
         .{ failed, &.{ .record_usage, .drop_shown, .{ .notice = .provider_error }, .{ .end = .done } } },
+    });
+}
+
+test "a retryable failure retries up to max_retries, resets after success, and stops on interrupt" {
+    const retryable: Event = .{ .streamed = .{ .failed = .{ .overflow = false, .retryable = true } } };
+
+    // Two transient failures then success on turn 1, then another transient failure on turn 2 gets a fresh budget.
+    var recovers: Run = .{ .max_retries = 2 };
+    try expectSteps(&recovers, &to_stream ++ [_]Step{
+        .{ retryable, &.{ .record_usage, .drop_shown, .discard_stream, .{ .wait_retry = 1 } } },
+        .{ .retried, &.{.stream} },
+        .{ retryable, &.{ .record_usage, .drop_shown, .discard_stream, .{ .wait_retry = 2 } } },
+        .{ .retried, &.{.stream} },
+        .{ finished(.tool_calls, 1), &.{ .record_usage, .keep_reply, .{ .call = 0 } } },
+        .{ .{ .called = 1 }, &.{ .take_wakes, .check_model } },
+    } ++ to_stream ++ [_]Step{
+        .{ retryable, &.{ .record_usage, .drop_shown, .discard_stream, .{ .wait_retry = 1 } } },
+        .{ .retried, &.{.stream} },
+        .{ finished(.stop, 0), &.{ .record_usage, .keep_reply, .{ .end = .done } } },
+    });
+
+    // Exhausting max_retries ends with provider_error.
+    var exhausted: Run = .{ .max_retries = 1 };
+    try expectSteps(&exhausted, &to_stream ++ [_]Step{
+        .{ retryable, &.{ .record_usage, .drop_shown, .discard_stream, .{ .wait_retry = 1 } } },
+        .{ .retried, &.{.stream} },
+        .{ retryable, &.{ .record_usage, .drop_shown, .{ .notice = .provider_error }, .{ .end = .done } } },
+    });
+
+    // Interrupting while waiting to retry cancels the wait and finishes interrupted.
+    var interrupted_wait: Run = .{ .max_retries = 2 };
+    try expectSteps(&interrupted_wait, &to_stream ++ [_]Step{
+        .{ retryable, &.{ .record_usage, .drop_shown, .discard_stream, .{ .wait_retry = 1 } } },
+        .{ .interrupt, &.{.cancel} },
+        .{ .retried, &.{ .{ .notice = .interrupted }, .{ .end = .done } } },
     });
 }
 

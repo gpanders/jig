@@ -513,6 +513,7 @@ test "every message is one line and reads back as the same message" {
             .body = .{ .input = .{ .prompt = "Name", .value = "x", .placeholder = tricky } },
         } },
         .{ .dialog_close = 4 },
+        .{ .stream_discard = .{ .text = 12, .thinking = 7 } },
         .prompt_start,
         .{ .prompts_returned = .{ .count = 2, .text = "one\n\ntwo" } },
         .agent_start,

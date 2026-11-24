@@ -241,6 +241,18 @@ pub fn execute(self: *Session, ctx: *RunContext, command: Run.Command) !?Run.Eve
             self.recordUsage(ctx.now.entry, ctx.now.name, usage);
         },
         .drop_shown => if (ctx.stream) |*stream| self.dropShown(stream),
+        .discard_stream => if (self.parent == null) if (ctx.stream) |*stream| {
+            if (stream.text.items.len > 0 or stream.thinking.items.len > 0) {
+                self.send(.{ .stream_discard = .{
+                    .text = stream.text.items.len,
+                    .thinking = stream.thinking.items.len,
+                } });
+            }
+        },
+        .wait_retry => |attempt| {
+            self.waitRetry(ctx, attempt);
+            return .retried;
+        },
         .keep_reply => try self.keepReply(ctx),
         .answer_calls => |why| {
             const stream = &ctx.stream.?;
@@ -319,7 +331,11 @@ fn streamReply(self: *Session, ctx: *RunContext) !Run.Streamed {
     const interrupted = agent.abort.isSet();
     const finish = reply catch |err| {
         if (err == error.OutOfMemory and !interrupted) return .out_of_memory;
-        return .{ .failed = .{ .overflow = err == error.ContextOverflow } };
+        const too_long = if (stream.diagnostics.retry_after_ms) |ms| ms > agent.retry.max_retry_after_ms else false;
+        return .{ .failed = .{
+            .overflow = err == error.ContextOverflow,
+            .retryable = stream.diagnostics.retryable and !too_long,
+        } };
     };
     if (stream.out_of_memory and !interrupted) return .out_of_memory;
     // The owner holds the events, so it sets `wakes`.
@@ -346,6 +362,35 @@ fn keepReply(self: *Session, ctx: *RunContext) !void {
     if (self.journal) |journal| self.keep(journal.assistant(ctx.now.name, answer, stream.shown.items));
     stream.kept_calls = calls;
     stream.hidden = try hiddenCalls(stream.arena.allocator(), calls, stream.shown.items);
+}
+
+fn waitRetry(self: *Session, ctx: *const RunContext, attempt: u8) void {
+    const agent = self.agent;
+    const diag = if (ctx.stream) |*stream| &stream.diagnostics else null;
+    const retry_after_ms = if (diag) |d| d.retry_after_ms else null;
+    const delay_ms = @min(agent.retry.delayMs(attempt, retry_after_ms, agent.io) orelse 0, std.math.maxInt(i64) - 500);
+    const shows = self.parent == null;
+    if (shows) {
+        var buffer: [160]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buffer);
+        const raw = if (diag) |d| d.message() else "";
+        const line = std.mem.trimEnd(u8, std.mem.sliceTo(raw, '\n'), "\r");
+        const reason = line[0..tools.content.cut(line, 80)];
+        const secs = (delay_ms + 500) / std.time.ms_per_s;
+        writer.print("Retrying ({d}/{d})", .{ attempt, agent.retry.max_retries }) catch {}; // ziglint-ignore: Z026
+        if (secs > 0) writer.print(" in {d}s", .{secs}) catch {}; // ziglint-ignore: Z026
+        if (reason.len > 0) writer.print(": {f}", .{std.unicode.fmtUtf8(reason)}) catch {}; // ziglint-ignore: Z026
+        const text = if (writer.end > 0) writer.buffered() else "Retrying";
+        const activity = agent.activitySetter();
+        activity.set(activity.ctx, text);
+    }
+    defer if (shows) {
+        const activity = agent.activitySetter();
+        activity.set(activity.ctx, "");
+    };
+    if (delay_ms > 0) {
+        _ = agent.abort.wait(agent.io, .{ .duration = .{ .raw = .fromMilliseconds(@intCast(delay_ms)), .clock = .awake } });
+    }
 }
 
 fn tell(self: *Session, ctx: *const RunContext, problem: Run.Problem) void {
@@ -665,24 +710,45 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
     };
     var summary: Summary = .{ .gpa = gpa };
     defer summary.deinit();
+    var total_usage: ?provider.Usage = null;
     var diagnostics: provider.Diagnostics = .{};
-    const reply = agent.providerOf(writer.entry).?.stream(
-        .{
-            .system = prompt.system,
-            .messages = messages,
-            .tools = prompt.tools,
-            .model = writer.entry,
-            .level = writer.level,
-            .session_id = agent.affinityId(),
-        },
-        summary.sink(),
-        &agent.abort,
-        &diagnostics,
-    );
+    var reply: provider.StreamError!provider.Finish = undefined;
+    for (0..@as(usize, agent.retry.max_retries) + 1) |attempt| {
+        summary.text.clearRetainingCapacity();
+        summary.usage = null;
+        summary.calls = 0;
+        summary.out_of_memory = false;
+        diagnostics = .{};
+        reply = agent.providerOf(writer.entry).?.stream(
+            .{
+                .system = prompt.system,
+                .messages = messages,
+                .tools = prompt.tools,
+                .model = writer.entry,
+                .level = writer.level,
+                .session_id = agent.affinityId(),
+            },
+            summary.sink(),
+            &agent.abort,
+            &diagnostics,
+        );
+        if (summary.usage) |used| {
+            if (total_usage) |*acc| acc.add(used) else total_usage = used;
+        }
+        if (reply) |_| break else |err| {
+            if (agent.abort.isSet() or err == error.OutOfMemory or !diagnostics.retryable) break;
+            if (attempt >= agent.retry.max_retries) break;
+            const delay_ms = agent.retry.delayMs(@intCast(attempt + 1), diagnostics.retry_after_ms, agent.io) orelse break;
+            const bounded_ms = @min(delay_ms, std.math.maxInt(i64));
+            if (bounded_ms > 0) {
+                if (agent.abort.wait(agent.io, .{ .duration = .{ .raw = .fromMilliseconds(@intCast(bounded_ms)), .clock = .awake } })) break;
+            }
+        }
+    }
 
     const text = std.mem.trim(u8, summary.text.items, &std.ascii.whitespace);
     const ok = if (reply) |_| !summary.out_of_memory and text.len > 0 and !agent.abort.isSet() else |_| false;
-    ctx.summary = .{ .writer = writer, .usage = summary.usage, .at = @intCast(at) };
+    ctx.summary = .{ .writer = writer, .usage = total_usage, .at = @intCast(at) };
     if (ok) {
         ctx.summary.?.text = try gpa.dupe(u8, text);
         return true;

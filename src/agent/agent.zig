@@ -115,6 +115,7 @@ pub const Agent = struct {
     /// Makes the content of the widgets.
     widgets: widgets.Source,
     activity_display: widgets.ActivityDisplay = .{},
+    retry: RetryPolicy = .{},
     outbox_bytes: u32,
     /// Guards the models and the fields that name it.
     status_lock: std.Io.Mutex = .init,
@@ -303,9 +304,42 @@ pub const Agent = struct {
         /// Runs the functions that keys are bound to.
         caller: ?actions.Caller = null,
         compaction: compaction.Settings = .{},
+        retry: RetryPolicy = .{},
         /// How many bytes of messages wait for a UI before it misses
         /// messages and gets the whole state again.
         outbox_bytes: u32 = 1 << 20,
+    };
+
+    /// Automatic retry policy for transient provider and transport failures.
+    pub const RetryPolicy = struct {
+        max_retries: u8 = 3,
+        /// Initial retry delay in milliseconds. Doubles on each subsequent attempt.
+        base_delay_ms: u64 = 1_000,
+        /// Cap on exponential backoff delay.
+        max_delay_ms: u64 = 30_000,
+        /// Maximum server `Retry-After` delay in milliseconds. Longer waits fail immediately.
+        max_retry_after_ms: u64 = 60_000,
+        /// Whether to apply +/-25% jitter to exponential backoff delays.
+        jitter: bool = true,
+
+        /// Delay in milliseconds for retry `attempt` (1-based), or null if
+        /// retries are exhausted or `retry_after_ms` exceeds `max_retry_after_ms`.
+        pub fn delayMs(self: RetryPolicy, attempt: u8, retry_after_ms: ?u64, io: std.Io) ?u64 {
+            if (attempt == 0 or attempt > self.max_retries) return null;
+            if (retry_after_ms) |server_ms| {
+                if (server_ms > self.max_retry_after_ms) return null;
+                return server_ms;
+            }
+            const shift: u6 = @intCast(@min(attempt - 1, 16));
+            const exp = self.base_delay_ms <<| shift;
+            const capped = @min(exp, self.max_delay_ms);
+            if (!self.jitter or capped < 4) return capped;
+            var rand_bytes: [8]u8 = undefined;
+            io.random(&rand_bytes);
+            const span = capped / 2;
+            const offset = std.mem.readInt(u64, &rand_bytes, .little) % (span + 1);
+            return @min(capped - capped / 4 +| offset, self.max_delay_ms);
+        }
     };
 
     /// Callback notified when the active session ID changes in-process.
@@ -446,6 +480,7 @@ pub const Agent = struct {
             .actions = .init(&self.actions_buffer),
             .widgets = options.widgets,
             .activity_display = options.activity_display,
+            .retry = options.retry,
             .outbox_bytes = options.outbox_bytes,
             .bindings = options.bindings,
             .caller = options.caller,
@@ -1274,6 +1309,7 @@ fn testOptions(providers: []const Agent.NamedProvider) Agent.Options {
         // No widgets, so that a test knows which messages come.
         .widgets = .{ .footerFn = noFooter, .editorFn = noEditor },
         .activity_display = .{ .delay_ms = 0, .hold_ms = 0 },
+        .retry = .{ .base_delay_ms = 0, .jitter = false },
     };
 }
 
@@ -6314,6 +6350,145 @@ test "an event that comes as a run ends starts another request" {
     try harness.log.waitFor(.agent_end, 1);
     const sent = harness.request(1).messages;
     try testing.expectEqualStrings("after the end", eventTag(sent[sent.len - 1]).?);
+}
+
+test "RetryPolicy computes exponential backoff, honors Retry-After and enforces caps" {
+    const fixed: Agent.RetryPolicy = .{ .max_retries = 3, .base_delay_ms = 1_000, .max_delay_ms = 3_000, .max_retry_after_ms = 60_000, .jitter = false };
+    try testing.expectEqual(@as(?u64, null), fixed.delayMs(0, null, testing.io));
+    try testing.expectEqual(@as(?u64, 1_000), fixed.delayMs(1, null, testing.io));
+    try testing.expectEqual(@as(?u64, 2_000), fixed.delayMs(2, null, testing.io));
+    try testing.expectEqual(@as(?u64, 3_000), fixed.delayMs(3, null, testing.io));
+    try testing.expectEqual(@as(?u64, null), fixed.delayMs(4, null, testing.io));
+    try testing.expectEqual(@as(?u64, 5_000), fixed.delayMs(1, 5_000, testing.io));
+    try testing.expectEqual(@as(?u64, null), fixed.delayMs(1, 61_000, testing.io));
+
+    const jittered: Agent.RetryPolicy = .{ .max_retries = 3, .base_delay_ms = 1_000, .max_delay_ms = 30_000, .jitter = true };
+    for (0..32) |_| {
+        const d = jittered.delayMs(2, null, testing.io).?;
+        try testing.expect(d >= 1_500 and d <= 2_500);
+    }
+}
+
+test "retryable mid-stream failure discards partial output, retries and succeeds without error notice" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try harness.init(&.{
+        .{
+            .thinking = &.{"half thought"},
+            .text = &.{"half"},
+            .usage = .{ .input = 10, .output = 2 },
+            .fail = error.Http,
+            .retryable = true,
+            .detail = "HttpChunkTruncated",
+        },
+        .{
+            .text = &.{"complete"},
+            .usage = .{ .input = 10, .output = 4 },
+        },
+    });
+    defer harness.deinit();
+
+    try harness.run("go");
+    try testing.expectEqualSlices(
+        Tag,
+        &.{ .response, .agent_start, .prompt_start, .thinking_delta, .text_delta, .usage, .stream_discard, .text_delta, .usage, .agent_end },
+        try harness.log.tags(arena),
+    );
+    try testing.expectEqual(@as(usize, 0), harness.log.count(.notice));
+    try testing.expectEqual(@as(usize, 2), harness.script.count());
+    const discard = harness.log.events.items[6].stream_discard;
+    try testing.expectEqual(@as(usize, "half".len), discard.text);
+    try testing.expectEqual(@as(usize, "half thought".len), discard.thinking);
+    try testing.expectEqualStrings("complete", harness.agent.conversation.history.items[1].assistant.text);
+}
+
+test "retryable failure stops immediately when Retry-After exceeds cap or retries are exhausted" {
+    var harness_cap: Harness = undefined;
+    try harness_cap.init(&.{
+        .{ .fail = error.Provider, .retryable = true, .retry_after_ms = 120_000, .detail = "HTTP 429 (retry after 120s): slow down" },
+        .{ .text = &.{"unreachable"} },
+    });
+    defer harness_cap.deinit();
+    try harness_cap.run("go");
+    try testing.expectEqual(@as(usize, 1), harness_cap.script.count());
+    try testing.expectEqual(@as(usize, 1), harness_cap.log.count(.notice));
+
+    var options = testOptions(&.{});
+    options.retry = .{ .max_retries = 2, .base_delay_ms = 0, .jitter = false };
+    var harness_max: Harness = undefined;
+    try harness_max.initOptions(&.{
+        .{ .fail = error.Provider, .retryable = true, .detail = "HTTP 524: timeout 1" },
+        .{ .fail = error.Provider, .retryable = true, .detail = "HTTP 524: timeout 2" },
+        .{ .fail = error.Provider, .retryable = true, .detail = "HTTP 524: timeout 3" },
+    }, options);
+    defer harness_max.deinit();
+    try harness_max.run("go");
+    try testing.expectEqual(@as(usize, 3), harness_max.script.count());
+    try testing.expectEqual(@as(usize, 1), harness_max.log.count(.notice));
+    var found_last = false;
+    for (harness_max.log.events.items) |ev| {
+        if (ev == .notice and std.mem.eql(u8, ev.notice.text, "HTTP 524: timeout 3")) found_last = true;
+    }
+    try testing.expect(found_last);
+}
+
+test "interrupt during retry wait cancels immediately" {
+    var options = testOptions(&.{});
+    options.retry = .{ .max_retries = 2, .base_delay_ms = 10_000, .jitter = false };
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .fail = error.Http, .retryable = true, .detail = "HttpChunkTruncated" },
+        .{ .text = &.{"unreachable"} },
+    }, options);
+    defer harness.deinit();
+
+    try harness.submit("go");
+    try harness.log.waitFor(.prompt_start, 1);
+    // Wait until the first request has been made and the agent is sleeping in wait_retry.
+    var waited: usize = 0;
+    while (harness.script.count() < 1 and waited < 500) : (waited += 1) {
+        try testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try testing.expectEqual(@as(usize, 1), harness.script.count());
+    try harness.interrupt();
+    try harness.log.waitFor(.agent_end, 1);
+    try testing.expectEqual(@as(usize, 1), harness.script.count());
+    var saw_interrupted = false;
+    for (harness.log.events.items) |ev| {
+        if (ev == .notice and ev.notice.kind == .interrupted) saw_interrupted = true;
+    }
+    try testing.expect(saw_interrupted);
+}
+
+test "compaction retries transient provider failures" {
+    var options = testOptions(&.{});
+    var small = test_model;
+    small.context_window = 1000;
+    options.models = (&small)[0..1];
+    options.compaction = .{ .auto = false, .reserve = 100, .keep_recent = 1 };
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .text = &.{"a long enough first reply to exceed keep_recent tokens easily"} },
+        .{ .text = &.{"second reply"} },
+        .{ .fail = error.Provider, .retryable = true, .detail = "HTTP 503: busy" },
+        .{ .text = &.{"summary text"} },
+    }, options);
+    defer harness.deinit();
+
+    try harness.run("first prompt with enough content to exceed keep_recent");
+    try harness.run("second prompt");
+    try testing.expectEqual(.ok, try harness.ask(.{ .run_action = .{
+        .name = try testing.allocator.dupe(u8, actions.compact.name),
+        .args_json = try testing.allocator.dupe(u8, ""),
+    } }));
+    try harness.log.waitFor(.agent_end, 3);
+    try testing.expectEqual(@as(usize, 4), harness.script.count());
+    try testing.expectEqual(@as(usize, 1), harness.log.count(.notice));
+    for (harness.log.events.items) |ev| {
+        if (ev == .notice) try testing.expectEqual(Notice.Kind.info, ev.notice.kind);
+    }
 }
 
 test "after an interrupt, an event waits for the next prompt and comes before it" {

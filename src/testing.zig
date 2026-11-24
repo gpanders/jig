@@ -35,6 +35,10 @@ pub const Scripted = struct {
         /// After the deltas, wait for the abort signal and fail with `error.Aborted`.
         wait_for_abort: bool = false,
         fail: ?provider.StreamError = null,
+        /// Whether `fail` is marked retryable on diagnostics.
+        retryable: bool = false,
+        /// Optional server `Retry-After` wait in milliseconds.
+        retry_after_ms: ?u64 = null,
         /// The detail the provider reports.
         detail: []const u8 = "",
         finish: provider.Finish = .stop,
@@ -108,6 +112,8 @@ pub const Scripted = struct {
             return error.Aborted;
         }
         diagnostics.print("{s}", .{step.detail});
+        diagnostics.retryable = step.retryable;
+        diagnostics.retry_after_ms = step.retry_after_ms;
         if (step.fail) |failure| {
             return failure;
         }
