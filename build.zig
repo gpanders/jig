@@ -128,7 +128,8 @@ pub fn build(b: *std.Build) void {
     unit_step.dependOn(&run_unit.step);
 }
 
-/// Makes every file below `dir` an input of `run`.
+/// Registers every file under `dir` as a `run` input and marks each directory
+/// so configure re-runs when entries are added or removed.
 fn addFileInputs(b: *std.Build, run: *std.Build.Step.Run, dir: []const u8) void {
     const io = b.graph.io;
     var root = b.root.root_dir.handle.openDir(
@@ -137,11 +138,16 @@ fn addFileInputs(b: *std.Build, run: *std.Build.Step.Run, dir: []const u8) void 
         .{ .iterate = true },
     ) catch return;
     defer root.close(io);
+    b.dependOnDirectoryContents(b.path(dir));
     var walker = root.walk(b.allocator) catch @panic("out of memory");
     defer walker.deinit();
     while (walker.next(io) catch null) |entry| {
-        if (entry.kind != .file) continue;
-        run.addFileInput(b.path(b.pathJoin(&.{ dir, entry.path })));
+        const path = b.path(b.pathJoin(&.{ dir, entry.path }));
+        switch (entry.kind) {
+            .directory => b.dependOnDirectoryContents(path),
+            .file => run.addFileInput(path),
+            else => {},
+        }
     }
 }
 
