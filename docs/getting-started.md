@@ -50,6 +50,8 @@ jig --model workers-ai/deepseek-v4.1-flash
 
 Jig stores sessions under `$XDG_STATE_HOME/jig/sessions` (default: `~/.local/state/jig/sessions`). Only one Jig process can write to a session at a time. When the TUI closes a saved session, Jig prints the `jig --session <id>` command to resume it.
 
+Inside the TUI, open the command palette (`ctrl+shift+p`) to start a new session or resume a saved one without leaving Jig. The session picker defaults to the current working directory. Press `alt+a` inside the picker to toggle between the current directory and all directories.
+
 Press `ctrl+shift+r` while Jig is idle to restart it. Both the TUI and the core restart from the binary on disk, reloading `init.lua`. Restarting preserves a saved session. A session started with `--no-session` is lost on restart, along with any unsent text in the editor.
 
 If the core stops unexpectedly during a saved session, the terminal UI starts a new core and resumes from the session file. Any unfinished tool call receives the result `result unknown: the core stopped` and does not run again. If the core stops twice in quick succession, or stops under `--no-session`, Jig exits.
@@ -63,6 +65,7 @@ If the core stops unexpectedly during a saved session, the terminal UI starts a 
 | `esc` | Stop the active run or any running key-bound function. |
 | `alt+up` | Return queued prompts to the editor without stopping the run. |
 | `ctrl+c` | Stop the run, or clear the editor if idle, or quit if the editor is empty. |
+| `ctrl+shift+p` | Open the command palette. |
 | `ctrl+l` | Open the model picker. |
 | `ctrl+p` | Switch to the next model. |
 | `ctrl+t` | Switch to the next thinking level. |

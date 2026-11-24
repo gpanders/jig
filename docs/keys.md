@@ -58,7 +58,9 @@ The TUI has these actions, with their default keys:
 - `tui:clear_prompt`, `tui:quit` (`ctrl+c`)
 - `tui:page_up`, `tui:page_down` (`pageup`, `pagedown`)
 - `tui:toggle_expanded` (`ctrl+o`), `tui:toggle_thinking` (`shift+tab`)
-- `tui:cycle_model` (`ctrl+p`), `tui:cycle_level` (`ctrl+t`), `tui:pick_model` (`ctrl+l`)
+- `tui:cycle_model` (`ctrl+p`), `tui:cycle_level` (`ctrl+t`), `tui:pick_model` (`ctrl+l`), `tui:pick_thinking` (unbound)
+- `tui:command_palette` (`ctrl+shift+p`)
+- `tui:new_session`, `tui:resume_session` (unbound, also in the command palette)
 - `tui:restart` (`ctrl+shift+r`)
 - `tui:suspend` (`ctrl+z`)
 - `tui:copy_to_prompt` (`ctrl+y`): available while transcript text is selected. Quotes the selected text at the cursor on its own lines, followed by a blank line. Selected Markdown copies as source by default (`{ as = "source" }`). Use `{ as = "rendered" }` to copy text as displayed:
@@ -85,9 +87,31 @@ See [Compaction](configuration.md#compaction).
 
 A running tool can expose actions named `<tool>.<action>`, such as `bash.stop` and `bash.background`.
 
+### Extension actions
+
+Use `jig.action` to register named actions from Lua. Registered actions appear in the command palette and `jig.actions`. You can also bind them with `jig.bind`:
+
+```lua
+jig.action {
+  name = "git.status",
+  label = "Git status",
+  description = "Show working tree changes",
+  execute = function(_, args)
+    local result, err = jig.process.run({ "git", "status", "-s" })
+    jig.notify(result and result.stdout or err)
+  end,
+}
+jig.bind("f5", "git.status")
+```
+
+- `name` must be non-empty, cannot contain `:`, cannot have empty `.` segments, and cannot reuse built-in core action names (`interrupt`, `recall`, `compact`).
+- `label` is shown in the command palette. `description` is optional.
+- `execute(ctx, args)` runs asynchronously. `interrupt` stops it.
+- Registering an existing name replaces its label, description, and function.
+
 ## Trigger actions from Lua
 
-`jig.actions` is a read-only nested table of core and tool actions that can run now. Each leaf entry contains `name`, `label`, `key` (the newest bound key, or `nil`), and `trigger()`.
+`jig.actions` is a read-only nested table of currently available core, tool, and extension actions. Each leaf entry contains `name`, `label`, `description` (when set), `key` (the newest bound key, or `nil`), and `trigger()`.
 
 ```lua
 local background = jig.actions.bash and jig.actions.bash.background

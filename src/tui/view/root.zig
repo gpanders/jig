@@ -542,7 +542,7 @@ pub const View = struct {
             });
         }
 
-        if (self.dialogs) |set| try children.appendSlice(ctx.arena, try set.draw(ctx, self.widget(), theme, size));
+        if (self.dialogs) |set| try children.appendSlice(ctx.arena, try set.draw(ctx, self.widget(), theme, self.look.cursor, size));
         surface.children = children.items;
         return surface;
     }
@@ -614,7 +614,7 @@ pub const View = struct {
         self.memo.sweep();
         win.clear();
         win.hideCursor();
-        // A dialog has the focus, and draws its own cursor.
+        // When a dialog is open, its topmost input owns the terminal cursor.
         const typing = if (self.dialogs) |set| set.isEmpty() else true;
         drawSurface(surface, win, if (typing) self.prompt.widget() else self.widget());
         self.last = surface;

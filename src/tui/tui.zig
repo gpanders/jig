@@ -89,23 +89,56 @@ const Bound = struct {
     }
 };
 
-/// The actions that the TUI runs itself, with their default keys, oldest
-/// first so that a newer one is tried first.
-const own_actions = [_]actions.UiAction{
-    .{ .name = "quit", .keys = &.{"ctrl+c"} },
+const TuiActionSpec = struct {
+    name: []const u8,
+    keys: []const []const u8 = &.{},
+    label: []const u8 = "",
+    description: []const u8 = "",
+    when: enum { always, has_models, multi_models, has_levels, multi_levels } = .always,
+};
+
+/// The actions that the TUI runs itself, with their default keys (oldest
+/// first so a newer one is tried first) and optional command palette metadata.
+const tui_actions = [_]TuiActionSpec{
+    .{ .name = "quit", .keys = &.{"ctrl+c"}, .label = "Quit", .description = "Exit jig" },
     .{ .name = "clear_prompt", .keys = &.{"ctrl+c"} },
     .{ .name = "submit", .keys = &.{"enter"} },
     .{ .name = "newline", .keys = &.{ "shift+enter", "alt+enter" } },
     .{ .name = "page_up", .keys = &.{"pageup"} },
     .{ .name = "page_down", .keys = &.{"pagedown"} },
-    .{ .name = "toggle_expanded", .keys = &.{"ctrl+o"} },
-    .{ .name = "toggle_thinking", .keys = &.{"shift+tab"} },
-    .{ .name = "cycle_level", .keys = &.{"ctrl+t"} },
-    .{ .name = "cycle_model", .keys = &.{"ctrl+p"} },
-    .{ .name = "pick_model", .keys = &.{"ctrl+l"} },
-    .{ .name = "restart", .keys = &.{"ctrl+shift+r"} },
-    .{ .name = "suspend", .keys = &.{"ctrl+z"} },
+    .{ .name = "new_session", .label = "New session", .description = "Start a fresh conversation" },
+    .{ .name = "resume_session", .label = "Resume session", .description = "Switch to a saved session" },
+    .{ .name = "pick_model", .keys = &.{"ctrl+l"}, .label = "Change model", .description = "Select active model", .when = .has_models },
+    .{ .name = "pick_thinking", .label = "Change thinking level", .description = "Select reasoning effort", .when = .has_levels },
+    .{ .name = "toggle_expanded", .keys = &.{"ctrl+o"}, .label = "Toggle tool details", .description = "Expand or collapse tool calls" },
+    .{ .name = "toggle_thinking", .keys = &.{"shift+tab"}, .label = "Toggle thinking", .description = "Show or hide model thinking" },
+    .{ .name = "cycle_model", .keys = &.{"ctrl+p"}, .label = "Cycle model", .description = "Switch to next model", .when = .multi_models },
+    .{ .name = "cycle_level", .keys = &.{"ctrl+t"}, .label = "Cycle thinking level", .description = "Switch to next reasoning level", .when = .multi_levels },
+    .{ .name = "command_palette", .keys = &.{"ctrl+shift+p"} },
+    .{ .name = "restart", .keys = &.{"ctrl+shift+r"}, .label = "Restart", .description = "Restart the core process" },
+    .{ .name = "suspend", .keys = &.{"ctrl+z"}, .label = "Suspend", .description = "Background jig" },
     .{ .name = "copy_to_prompt", .keys = &.{"ctrl+y"} },
+};
+
+const own_actions = blk: {
+    var out: [tui_actions.len]actions.UiAction = undefined;
+    for (tui_actions, &out) |spec, *dst| {
+        dst.* = .{ .name = spec.name, .keys = spec.keys };
+    }
+    break :blk out;
+};
+
+const PaletteEntry = union(enum) {
+    tui: []const u8,
+    core: []const u8,
+    compact,
+
+    fn deinit(self: PaletteEntry, gpa: std.mem.Allocator) void {
+        switch (self) {
+            .core => |name| gpa.free(name),
+            .tui, .compact => {},
+        }
+    }
 };
 
 /// The name of an action of the TUI that `action` names, as `tui:name`.
@@ -306,6 +339,12 @@ pub const Tui = struct {
     bindings_message: ?protocol.core.Message = null,
     /// The actions of the core that can run now, as the core sent them last.
     available: ?protocol.core.Message = null,
+    /// Action targets matching each open command palette item.
+    palette_entries: std.ArrayList(PaletteEntry) = .empty,
+    /// Sessions shown by the open session picker.
+    session_choices: []const sessions.Summary = &.{},
+    sessions_all: bool = false,
+    sessions_request: ?struct { id: protocol.RequestId, all: bool } = null,
     /// Why `handle` last returned false.
     outcome: Outcome = .quit,
     next_id: protocol.RequestId = 0,
@@ -394,6 +433,9 @@ pub const Tui = struct {
         if (self.footer) |footer| footer.deinit(self.gpa);
         if (self.editor_borders) |borders| borders.deinit(self.gpa);
         self.dialogs.deinit();
+        self.clearPaletteEntries();
+        self.palette_entries.deinit(self.gpa);
+        self.clearSessionChoices();
         if (self.bindings_message) |message| message.deinit(self.gpa);
         if (self.available) |message| message.deinit(self.gpa);
         self.bindings.deinit(self.gpa);
@@ -786,6 +828,7 @@ pub const Tui = struct {
                         (protocol.core.Message{ .models = session.models }).deinit(self.gpa);
                         session.models = list;
                         self.dialogs.close(.model_picker, 0);
+                        self.dialogs.close(.thinking_picker, 0);
                     } else update.deinit(self.gpa),
                     .notice => |notice| {
                         if (notice.kind == .err and self.view.working and self.failure == null) {
@@ -851,6 +894,9 @@ pub const Tui = struct {
         switch (response.outcome) {
             .err => |err| {
                 defer self.gpa.free(err.message);
+                if (self.sessions_request) |req| if (req.id == sent.id) {
+                    self.sessions_request = null;
+                };
                 // A prompt that the core did not take goes back to the editor.
                 if (sent.prompt) |prompt| {
                     defer self.gpa.free(prompt);
@@ -885,7 +931,17 @@ pub const Tui = struct {
                     return err;
                 },
                 .sandbox_run => |checked| checked.deinit(self.gpa),
-                .list_sessions => |list| sessions.freeSummaries(self.gpa, list),
+                .list_sessions => |list| {
+                    if (self.sessions_request) |req| if (req.id == sent.id) {
+                        self.sessions_request = null;
+                        self.openSessionPicker(list, req.all) catch |err| {
+                            sessions.freeSummaries(self.gpa, list);
+                            return err;
+                        };
+                        return false;
+                    };
+                    sessions.freeSummaries(self.gpa, list);
+                },
                 .restart => return true,
                 .detach,
                 .interrupt,
@@ -943,6 +999,9 @@ pub const Tui = struct {
     fn coreEnded(self: *Tui, output: []const u8) !void {
         self.attached = false;
         self.dialogs.clear();
+        self.clearPaletteEntries();
+        self.clearSessionChoices();
+        self.sessions_request = null;
         self.view.working = false;
         self.setStatus(.idle);
         _ = self.view.animate(null);
@@ -994,6 +1053,9 @@ pub const Tui = struct {
         // What the core shows may change before the next attach.
         self.rebuild = true;
         self.dialogs.clear();
+        self.clearPaletteEntries();
+        self.clearSessionChoices();
+        self.sessions_request = null;
         defer self.clearPending();
         const id = self.next_id;
         if (!self.request(method, null)) {
@@ -1306,14 +1368,15 @@ pub const Tui = struct {
         // Before the core sent its bindings, a way out.
         if (self.bindings_message == null and key.matches('c', .{ .ctrl = true })) return .quit;
         // A dialog gets the key first, and a key it has no use for never reaches the editor.
-        const outcome = try self.dialogs.handleKey(key, self.width);
+        const outcome = try self.dialogs.handleKey(key);
         switch (outcome) {
             .none, .ignored => {},
             .handled => return .handled,
-            .answered => |answered| {
-                try self.answer(answered);
+            .toggle_sessions_scope => {
+                try self.requestSessions(!self.sessions_all);
                 return .handled;
             },
+            .answered => |answered| return try self.answer(answered),
         }
         var index = self.bindings.items.len;
         while (index > 0) {
@@ -1329,19 +1392,23 @@ pub const Tui = struct {
             try self.ask(.{ .press = bound.id });
             return .handled;
         }
-        if (outcome == .none) try self.editor.handleKey(key, self.width);
+        if (outcome == .none) _ = try self.editor.handleKey(key, self.width);
         return .handled;
     }
 
     /// Acts on the answer to the dialog on top, then closes the dialog.
-    fn answer(self: *Tui, answered: dialog_view.Answered) !void {
+    fn answer(self: *Tui, answered: dialog_view.Answered) !KeyResult {
         switch (answered.source) {
             .core => {
-                if (!self.canRequest()) return self.notify(busy);
+                if (!self.canRequest()) {
+                    try self.notify(busy);
+                    return .handled;
+                }
                 const copy = try answered.reply.dupe(self.gpa);
                 if (!self.request(.{ .dialog_reply = copy }, null)) {
                     copy.deinit(self.gpa);
-                    return self.notify(busy);
+                    try self.notify(busy);
+                    return .handled;
                 }
                 self.dialogs.pop();
             },
@@ -1359,7 +1426,313 @@ pub const Tui = struct {
                     else => {},
                 }
             },
+            .thinking_picker => {
+                defer self.dialogs.pop();
+                switch (answered.reply.answer) {
+                    .select => |index| {
+                        const items = self.dialogs.top().?.dialog.body.select.items;
+                        if (std.meta.stringToEnum(protocol.core.Level, items[index].label)) |level| {
+                            try self.ask(.{ .set_thinking = level });
+                        }
+                    },
+                    else => {},
+                }
+            },
+            .command_palette => {
+                self.dialogs.pop();
+                const picked: ?PaletteEntry = switch (answered.reply.answer) {
+                    .select => |index| if (index < self.palette_entries.items.len)
+                        self.palette_entries.orderedRemove(index)
+                    else
+                        null,
+                    else => null,
+                };
+                self.clearPaletteEntries();
+                const target = picked orelse return .handled;
+                defer target.deinit(self.gpa);
+                switch (target) {
+                    .tui => |name| {
+                        const result = try self.runUiAction(name, "");
+                        return if (result == .passed) .handled else result;
+                    },
+                    .core => |name| try self.runCoreAction(name, ""),
+                    .compact => try self.openCompactInput(),
+                }
+            },
+            .compact_input => {
+                const text_copy: ?[]u8 = switch (answered.reply.answer) {
+                    .input => |text| try self.gpa.dupe(u8, std.mem.trim(u8, text, " \t\r\n")),
+                    else => null,
+                };
+                self.dialogs.pop();
+                const instructions = text_copy orelse return .handled;
+                defer self.gpa.free(instructions);
+                if (instructions.len == 0) {
+                    try self.runCoreAction(actions.compact.name, "");
+                } else {
+                    const args = try std.json.Stringify.valueAlloc(self.gpa, .{ .instructions = instructions }, .{});
+                    defer self.gpa.free(args);
+                    try self.runCoreAction(actions.compact.name, args);
+                }
+            },
+            .session_picker => {
+                self.dialogs.pop();
+                self.sessions_request = null;
+                defer self.clearSessionChoices();
+                switch (answered.reply.answer) {
+                    .select => |index| if (index < self.session_choices.len) {
+                        const choice = self.session_choices[index];
+                        const id = try self.gpa.dupe(u8, choice.id);
+                        errdefer self.gpa.free(id);
+                        const cwd = try self.gpa.dupe(u8, choice.cwd);
+                        if (!self.canRequest() or !self.request(.{ .switch_session = .{ .id = id, .cwd = cwd } }, null)) {
+                            self.gpa.free(id);
+                            self.gpa.free(cwd);
+                            try self.notify(busy);
+                        }
+                    },
+                    else => {},
+                }
+            },
         }
+        return .handled;
+    }
+
+    fn clearPaletteEntries(self: *Tui) void {
+        for (self.palette_entries.items) |entry| entry.deinit(self.gpa);
+        self.palette_entries.clearRetainingCapacity();
+    }
+
+    fn clearSessionChoices(self: *Tui) void {
+        if (self.session_choices.len == 0) return;
+        sessions.freeSummaries(self.gpa, self.session_choices);
+        self.session_choices = &.{};
+    }
+
+    fn keyForAction(self: *const Tui, action_name: []const u8) ?[]const u8 {
+        const message = self.bindings_message orelse return null;
+        var index = message.bindings.len;
+        while (index > 0) {
+            index -= 1;
+            const binding = message.bindings[index];
+            if (std.mem.eql(u8, binding.action, action_name)) return binding.key;
+        }
+        return null;
+    }
+
+    fn activeModelLevels(self: *const Tui) []const protocol.core.Level {
+        const session = self.session orelse return &.{};
+        for (session.models) |choice| {
+            if (std.mem.eql(u8, choice.name, session.model)) return choice.levels;
+        }
+        return &.{};
+    }
+
+    fn runCoreAction(self: *Tui, name: []const u8, args_json: []const u8) !void {
+        const owned_name = try self.gpa.dupe(u8, name);
+        errdefer self.gpa.free(owned_name);
+        const owned_args = try self.gpa.dupe(u8, args_json);
+        if (!self.canRequest() or !self.request(.{ .run_action = .{ .name = owned_name, .args_json = owned_args } }, null)) {
+            self.gpa.free(owned_name);
+            self.gpa.free(owned_args);
+            try self.notify(busy);
+        }
+    }
+
+    fn formatPaletteDetail(arena: std.mem.Allocator, key: ?[]const u8, description: []const u8) ![]const u8 {
+        if (key) |k| {
+            if (description.len > 0) return arena.print("{s} · {s}", .{ k, description });
+            return arena.dupe(u8, k);
+        }
+        return arena.dupe(u8, description);
+    }
+
+    /// Opens the command palette listing user-facing TUI, core, tool and extension actions.
+    fn openCommandPalette(self: *Tui) !void {
+        self.clearPaletteEntries();
+        errdefer self.clearPaletteEntries();
+
+        const dialog: dialogs_ui.Dialog = blk: {
+            var items: std.ArrayList(dialogs_ui.Item) = .empty;
+            errdefer {
+                for (items.items) |item| {
+                    self.gpa.free(item.label);
+                    self.gpa.free(item.detail);
+                }
+                items.deinit(self.gpa);
+            }
+            const model_count = if (self.session) |session| session.models.len else 0;
+            const level_count = self.activeModelLevels().len;
+
+            for (tui_actions) |spec| {
+                if (spec.label.len == 0) continue;
+                const visible = switch (spec.when) {
+                    .always => true,
+                    .has_models => model_count > 0,
+                    .multi_models => model_count >= 2,
+                    .has_levels => level_count > 0,
+                    .multi_levels => level_count >= 2,
+                };
+                if (!visible) continue;
+                var name_buf: [64]u8 = undefined;
+                const full_name = std.mem.print(&name_buf, "{s}:{s}", .{ tui_options.name, spec.name }) catch spec.name;
+                const label = try self.gpa.dupe(u8, spec.label);
+                errdefer self.gpa.free(label);
+                const detail = try formatPaletteDetail(self.gpa, self.keyForAction(full_name), spec.description);
+                errdefer self.gpa.free(detail);
+                try items.append(self.gpa, .{ .label = label, .detail = detail });
+                try self.palette_entries.append(self.gpa, .{ .tui = spec.name });
+            }
+
+            if (self.available) |message| {
+                for (message.actions) |action| {
+                    const is_compact = std.mem.eql(u8, action.name, actions.compact.name);
+                    const label = try self.gpa.dupe(u8, action.label);
+                    errdefer self.gpa.free(label);
+                    const detail = try formatPaletteDetail(self.gpa, self.keyForAction(action.name), action.description);
+                    errdefer self.gpa.free(detail);
+                    try items.append(self.gpa, .{ .label = label, .detail = detail });
+                    if (is_compact) {
+                        try self.palette_entries.append(self.gpa, .compact);
+                    } else {
+                        const owned = try self.gpa.dupe(u8, action.name);
+                        errdefer self.gpa.free(owned);
+                        try self.palette_entries.append(self.gpa, .{ .core = owned });
+                    }
+                }
+            }
+
+            const title = try self.gpa.dupe(u8, "Commands");
+            errdefer self.gpa.free(title);
+            const owned_items = try items.toOwnedSlice(self.gpa);
+            break :blk .{ .id = 0, .body = .{ .select = .{
+                .title = title,
+                .items = owned_items,
+                .selected = 0,
+            } } };
+        };
+        try self.dialogs.show(dialog, .command_palette);
+    }
+
+    fn openCompactInput(self: *Tui) !void {
+        const dialog: dialogs_ui.Dialog = blk: {
+            const prompt = try self.gpa.dupe(u8, "Compact instructions (optional)");
+            errdefer self.gpa.free(prompt);
+            const placeholder = try self.gpa.dupe(u8, "Enter for default compaction");
+            break :blk .{ .id = 0, .body = .{ .input = .{
+                .prompt = prompt,
+                .placeholder = placeholder,
+            } } };
+        };
+        try self.dialogs.show(dialog, .compact_input);
+    }
+
+    /// Opens a picker for the active model's supported thinking levels.
+    fn pickThinking(self: *Tui) !void {
+        const session = self.session orelse return;
+        const levels = self.activeModelLevels();
+        if (levels.len == 0) return;
+        const dialog: dialogs_ui.Dialog = blk: {
+            const title = try self.gpa.dupe(u8, "Thinking level");
+            errdefer self.gpa.free(title);
+            const items = try self.gpa.alloc(dialogs_ui.Item, levels.len);
+            var made: usize = 0;
+            errdefer {
+                for (items[0..made]) |item| self.gpa.free(item.label);
+                self.gpa.free(items);
+            }
+            var selected: u32 = 0;
+            for (levels, items, 0..) |level, *item, index| {
+                item.* = .{ .label = try self.gpa.dupe(u8, @tagName(level)) };
+                made += 1;
+                if (session.level == level) selected = @intCast(index);
+            }
+            break :blk .{ .id = 0, .body = .{ .select = .{
+                .title = title,
+                .items = items,
+                .selected = selected,
+            } } };
+        };
+        try self.dialogs.show(dialog, .thinking_picker);
+    }
+
+    fn requestSessions(self: *Tui, all: bool) !void {
+        if (!self.canRequest()) return self.notify(busy);
+        const id = self.next_id;
+        if (!self.request(.{ .list_sessions = .{ .all = all } }, null)) {
+            return self.notify(busy);
+        }
+        self.sessions_request = .{ .id = id, .all = all };
+    }
+
+    fn openSessionPicker(self: *Tui, list: []const sessions.Summary, all: bool) !void {
+        const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
+        const current_id = if (self.session) |session| session.id else "";
+        const dialog: dialogs_ui.Dialog = blk: {
+            const title = try self.gpa.dupe(
+                u8,
+                if (all) "Sessions (all · alt+a: cwd)" else "Sessions (cwd · alt+a: all)",
+            );
+            errdefer self.gpa.free(title);
+
+            const items = try self.gpa.alloc(dialogs_ui.Item, list.len);
+            var made: usize = 0;
+            errdefer {
+                for (items[0..made]) |item| {
+                    self.gpa.free(item.label);
+                    self.gpa.free(item.detail);
+                }
+                self.gpa.free(items);
+            }
+            for (list, items) |entry, *item| {
+                const label = try self.gpa.dupe(u8, if (entry.preview.len > 0) entry.preview else entry.id);
+                errdefer self.gpa.free(label);
+                const detail = try formatSessionDetail(self.gpa, entry, now_ms, all, current_id);
+                item.* = .{ .label = label, .detail = detail };
+                made += 1;
+            }
+            break :blk .{ .id = 0, .body = .{ .select = .{
+                .title = title,
+                .items = items,
+                .selected = 0,
+            } } };
+        };
+        self.sessions_all = all;
+        self.dialogs.close(.session_picker, 0);
+        try self.dialogs.show(dialog, .session_picker);
+        self.clearSessionChoices();
+        self.session_choices = list;
+    }
+
+    fn formatSessionDetail(
+        gpa: std.mem.Allocator,
+        entry: sessions.Summary,
+        now_ms: i64,
+        show_dir: bool,
+        current_id: []const u8,
+    ) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(gpa);
+        var age_buf: [32]u8 = undefined;
+        try out.appendSlice(gpa, formatRelativeAge(&age_buf, now_ms, entry.mtime_ms));
+        if (show_dir and entry.cwd.len > 0) {
+            const base = std.Io.Dir.path.basename(entry.cwd);
+            try out.print(gpa, " · {s}", .{if (base.len > 0) base else entry.cwd});
+        }
+        if (std.mem.eql(u8, entry.id, current_id)) {
+            try out.appendSlice(gpa, " · current");
+        } else if (entry.locked) {
+            try out.appendSlice(gpa, " · in use");
+        }
+        return out.toOwnedSlice(gpa);
+    }
+
+    fn formatRelativeAge(buf: []u8, now_ms: i64, mtime_ms: i64) []const u8 {
+        const diff_ms = now_ms -| mtime_ms;
+        if (diff_ms < 60_000) return "just now";
+        if (diff_ms < 3_600_000) return std.mem.print(buf, "{d}m ago", .{@divTrunc(diff_ms, 60_000)}) catch "now";
+        if (diff_ms < 86_400_000) return std.mem.print(buf, "{d}h ago", .{@divTrunc(diff_ms, 3_600_000)}) catch "now";
+        return std.mem.print(buf, "{d}d ago", .{@divTrunc(diff_ms, 86_400_000)}) catch "now";
     }
 
     /// Opens a picker of the models of the session.
@@ -1438,6 +1811,10 @@ pub const Tui = struct {
             cycle_model,
             cycle_level,
             pick_model,
+            pick_thinking,
+            command_palette,
+            new_session,
+            resume_session,
             restart,
             @"suspend",
             copy_to_prompt,
@@ -1445,7 +1822,18 @@ pub const Tui = struct {
         const action = std.meta.stringToEnum(Name, name) orelse return .passed;
         // The prompt is hidden under an open dialog.
         switch (action) {
-            .submit, .newline, .clear_prompt, .pick_model, .copy_to_prompt => if (!self.dialogs.isEmpty()) return .passed,
+            .submit,
+            .newline,
+            .clear_prompt,
+            .cycle_model,
+            .cycle_level,
+            .pick_model,
+            .pick_thinking,
+            .command_palette,
+            .new_session,
+            .resume_session,
+            .copy_to_prompt,
+            => if (!self.dialogs.isEmpty()) return .passed,
             else => {},
         }
         switch (action) {
@@ -1467,6 +1855,10 @@ pub const Tui = struct {
             .cycle_level => try self.cycleLevel(),
             .cycle_model => try self.cycleModel(),
             .pick_model => try self.pickModel(),
+            .pick_thinking => try self.pickThinking(),
+            .command_palette => try self.openCommandPalette(),
+            .new_session => try self.ask(.new_session),
+            .resume_session => try self.requestSessions(false),
             .restart => {
                 const id = self.next_id;
                 try self.ask(.restart);
@@ -2237,7 +2629,7 @@ test "a paste goes only to the dialog that had the focus when it started" {
     try feed(tui, &.{"\x1b[200~\rb\x1b[201~"});
     const list = tui.dialogs.open.items[0].state.list;
     try testing.expectEqual(@as(u32, 1), list.selected);
-    try testing.expectEqualStrings("", list.filter.items);
+    try testing.expectEqualStrings("", list.filter.slice());
     try harness.apply(.{ .dialog_close = 6 });
     try testing.expect(tui.dialogs.isEmpty());
 }
@@ -2281,6 +2673,157 @@ test "ctrl+l opens the model picker, which sets the model it picks" {
     try harness.key(vaxis.Key.escape);
     try testing.expect(tui.dialogs.isEmpty());
     try testing.expectEqual(sent + 1, harness.sent.requests.items.len);
+}
+
+fn typeFilter(tui: *Tui, text: []const u8) !void {
+    for (text) |ch| {
+        const buf = [_]u8{ch};
+        try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = ch, .text = &buf } }));
+    }
+}
+
+const palette_key: Event = .{ .key_press = .{ .codepoint = 'p', .mods = .{ .ctrl = true, .shift = true } } };
+
+test "command palette filters and runs TUI, compact, thinking and extension actions" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    const gpa = testing.allocator;
+
+    const levels = try gpa.dupe(protocol.core.Level, &.{ .low, .medium, .high });
+    const choices = try gpa.alloc(protocol.core.Session.Choice, 1);
+    choices[0] = .{ .name = try dupe("fake/a"), .levels = levels };
+    tui.session.?.models = choices;
+    try harness.apply(.{ .selection = .{ .model = try dupe("fake/a"), .level = .medium } });
+    try harness.apply(.{ .actions = try actions.copyList(gpa, &.{
+        actions.compact,
+        .{ .name = "bash.background", .label = "Run in background" },
+        .{ .name = "git.status", .label = "Git status", .description = "Show changed files" },
+    }) });
+
+    // Open palette: built-in and extension actions display their own labels directly.
+    try testing.expect(try tui.handle(palette_key));
+    try testing.expectEqual(dialog_view.Source.command_palette, tui.dialogs.focused().?.source);
+    var saw_compact = false;
+    var saw_bg = false;
+    for (tui.dialogs.top().?.dialog.body.select.items) |item| {
+        if (std.mem.eql(u8, item.label, "Compact session")) saw_compact = true;
+        if (std.mem.eql(u8, item.label, "Run in background")) saw_bg = true;
+    }
+    try testing.expect(saw_compact);
+    try testing.expect(saw_bg);
+    try typeFilter(tui, "changed files");
+    try harness.key(vaxis.Key.enter);
+    const custom_req = lastMethod(&harness).run_action;
+    try testing.expectEqualStrings("git.status", custom_req.name);
+    try testing.expectEqualStrings("", custom_req.args_json);
+    try harness.respond(.ok);
+
+    // Compact session with empty instructions sends compact with empty args.
+    try testing.expect(try tui.handle(palette_key));
+    try typeFilter(tui, "compact");
+    try harness.key(vaxis.Key.enter);
+    try testing.expectEqual(dialog_view.Source.compact_input, tui.dialogs.focused().?.source);
+    try harness.key(vaxis.Key.enter);
+    const compact_empty = lastMethod(&harness).run_action;
+    try testing.expectEqualStrings("compact", compact_empty.name);
+    try testing.expectEqualStrings("", compact_empty.args_json);
+    try harness.respond(.ok);
+
+    // Compact session with custom instructions JSON-encodes them.
+    try testing.expect(try tui.handle(palette_key));
+    try typeFilter(tui, "compact");
+    try harness.key(vaxis.Key.enter);
+    try typeFilter(tui, "keep tests");
+    try harness.key(vaxis.Key.enter);
+    const compact_custom = lastMethod(&harness).run_action;
+    try testing.expectEqualStrings("compact", compact_custom.name);
+    try testing.expectEqualStrings("{\"instructions\":\"keep tests\"}", compact_custom.args_json);
+    try harness.respond(.ok);
+
+    // Change thinking level opens thinking picker pre-selected on current level.
+    try testing.expect(try tui.handle(palette_key));
+    try typeFilter(tui, "thinking level");
+    try harness.key(vaxis.Key.enter);
+    try testing.expectEqual(dialog_view.Source.thinking_picker, tui.dialogs.focused().?.source);
+    try testing.expectEqual(@as(u32, 1), tui.dialogs.top().?.state.list.selected);
+    try harness.key(vaxis.Key.down);
+    try harness.key(vaxis.Key.enter);
+    try testing.expectEqual(protocol.core.Level.high, lastMethod(&harness).set_thinking);
+    try harness.respond(.ok);
+
+    // New session sends new_session.
+    try testing.expect(try tui.handle(palette_key));
+    try typeFilter(tui, "new session");
+    try harness.key(vaxis.Key.enter);
+    try testing.expectEqual(std.meta.Tag(protocol.ui.Request.Method).new_session, std.meta.activeTag(lastMethod(&harness)));
+    try harness.respond(.ok);
+}
+
+test "resume session picker toggles cwd vs all directories and switches sessions" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    const gpa = testing.allocator;
+
+    // Trigger Resume session from the command palette.
+    try testing.expect(try tui.handle(palette_key));
+    try typeFilter(tui, "resume");
+    try harness.key(vaxis.Key.enter);
+    try testing.expectEqual(false, lastMethod(&harness).list_sessions.all);
+    const req1_id = harness.sent.requests.items[harness.sent.requests.items.len - 1].id;
+
+    const cwd_list = try gpa.alloc(sessions.Summary, 1);
+    cwd_list[0] = .{
+        .id = try dupe("sess-cwd"),
+        .cwd = try dupe("/work/repo"),
+        .mtime_ms = std.Io.Clock.real.now(testing.io).toMilliseconds(),
+        .preview = try dupe("fix parser bug"),
+        .locked = false,
+    };
+    try harness.apply(.{ .response = .{ .id = req1_id, .outcome = .{ .result = .{ .list_sessions = cwd_list } } } });
+    harness.answered += 1;
+    try testing.expectEqual(dialog_view.Source.session_picker, tui.dialogs.focused().?.source);
+    try testing.expect(std.mem.find(u8, tui.dialogs.top().?.dialog.body.select.title, "cwd") != null);
+
+    // Press alt+a to toggle to all directories.
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'a', .mods = .{ .alt = true } } }));
+    try testing.expectEqual(true, lastMethod(&harness).list_sessions.all);
+    const req2_id = harness.sent.requests.items[harness.sent.requests.items.len - 1].id;
+
+    const all_list = try gpa.alloc(sessions.Summary, 2);
+    all_list[0] = .{
+        .id = try dupe("sess-other"),
+        .cwd = try dupe("/work/other-app"),
+        .mtime_ms = std.Io.Clock.real.now(testing.io).toMilliseconds() - 120_000,
+        .preview = try dupe("deploy worker"),
+        .locked = false,
+    };
+    all_list[1] = .{
+        .id = try dupe("sess-locked"),
+        .cwd = try dupe("/work/repo"),
+        .mtime_ms = std.Io.Clock.real.now(testing.io).toMilliseconds() - 3_600_000,
+        .preview = try dupe("active elsewhere"),
+        .locked = true,
+    };
+    try harness.apply(.{ .response = .{ .id = req2_id, .outcome = .{ .result = .{ .list_sessions = all_list } } } });
+    harness.answered += 1;
+    try testing.expectEqual(dialog_view.Source.session_picker, tui.dialogs.focused().?.source);
+    const items = tui.dialogs.top().?.dialog.body.select.items;
+    try testing.expectEqual(@as(usize, 2), items.len);
+    try testing.expect(std.mem.find(u8, items[0].detail, "other-app") != null);
+    try testing.expect(std.mem.find(u8, items[1].detail, "in use") != null);
+
+    // Filter by directory name in detail and press Enter to switch.
+    try typeFilter(tui, "other-app");
+    try harness.key(vaxis.Key.enter);
+    const sw = lastMethod(&harness).switch_session;
+    try testing.expectEqualStrings("sess-other", sw.id);
+    try testing.expectEqualStrings("/work/other-app", sw.cwd);
+    try testing.expect(tui.dialogs.isEmpty());
+    try harness.respond(.ok);
 }
 
 test "a core dialog stays open when the core is busy so the user can retry" {

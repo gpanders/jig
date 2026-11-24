@@ -436,10 +436,10 @@ function jig.ui.spinner(opts) end
 ---@param action jig.ActionSpec
 function jig.action(action) end
 
----Currently available core and tool actions, read-only: `interrupt` while a
----run is active, `recall` while prompts are queued, `compact` while idle with
----a usable model, and running tool actions under the tool's name (such as
----`jig.actions.bash.background`).
+---Currently available core, tool, and extension actions, read-only: `interrupt`
+---while a run is active, `recall` while prompts are queued, `compact` while
+---idle with a usable model, running tool actions under the tool's name (such as
+---`jig.actions.bash.background`), and actions registered with `jig.action`.
 ---@type table<string, jig.Action|table<string, jig.Action>>
 jig.actions = {}
 
@@ -449,12 +449,13 @@ jig.actions = {}
 ---to the editor.
 ---
 ---The action is an action of a UI, named "ui:action" (such as
----"tui:submit"), a core action ("interrupt", "recall", or "compact", which
----takes `{ instructions = "..." }`), a tool action ("bash.stop",
----"bash.background"), or a function that receives `args` and always handles
----its key. "tui:copy_to_prompt" takes `{ as = "rendered" }` to copy text as
----displayed. A UI binds the default keys of its actions when it attaches,
----before these bindings.
+---"tui:submit" or "tui:command_palette"), a core action ("interrupt", "recall",
+---or "compact", which takes `{ instructions = "..." }`), a tool action
+---("bash.stop", "bash.background"), an action registered with `jig.action`, or
+---a function that receives `args` and always handles its key.
+---"tui:copy_to_prompt" takes `{ as = "rendered" }` to copy text as displayed.
+---A UI binds the default keys of its actions when it attaches, before these
+---bindings.
 ---@param key string
 ---@param action string|fun(ctx: jig.Context, args: table?)
 ---@param args? table

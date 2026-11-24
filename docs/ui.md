@@ -103,7 +103,7 @@ Both `jig.ui.footer` and `jig.ui.editor` receive `ctx` with:
 - `thinking`: current level, or `nil` for models without thinking
 - `activity`: `{ text, progress? }` while active, or `nil` when idle
 - `usage`: same structure as `jig.usage()`
-- `actions`: flat list of currently available `{ name, label, key? }` entries (without `trigger`)
+- `actions`: flat list of currently available `{ name, label, description?, key? }` entries (without `trigger`)
 
 Jig re-evaluates footer and editor functions whenever any field of `ctx` other than `now` changes. Do not depend on external mutable state. To refresh on a timer, return `{ expires = unix_seconds }` as a second value. Jig calls the function again at that time, with a minimum delay of 0.1 seconds. See `examples/timer.lua`.
 

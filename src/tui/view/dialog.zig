@@ -28,12 +28,16 @@ const confirm_items = [_]Item{ .{ .label = "Yes" }, .{ .label = "No" } };
 pub const Source = enum {
     core,
     model_picker,
+    thinking_picker,
+    command_palette,
+    session_picker,
+    compact_input,
 };
 
 const List = struct {
     /// An index into the items.
     selected: u32,
-    filter: std.ArrayList(u8) = .empty,
+    filter: editors.Editor,
     /// The first of the matching items that is shown.
     top: u32 = 0,
 };
@@ -42,9 +46,9 @@ const State = union(enum) {
     list: List,
     field: editors.Editor,
 
-    fn deinit(self: *State, gpa: Allocator) void {
+    fn deinit(self: *State) void {
         switch (self.*) {
-            .list => |*list| list.filter.deinit(gpa),
+            .list => |*list| list.filter.deinit(),
             .field => |*field| field.deinit(),
         }
         self.* = undefined;
@@ -70,7 +74,7 @@ pub const Open = struct {
     }
 
     fn deinit(self: *Open, gpa: Allocator) void {
-        self.state.deinit(gpa);
+        self.state.deinit();
         self.dialog.deinit(gpa);
         self.* = undefined;
     }
@@ -90,6 +94,8 @@ pub const Outcome = union(enum) {
     ignored,
     handled,
     answered: Answered,
+    /// The user toggled cwd vs all directories in the session picker.
+    toggle_sessions_scope,
 };
 
 pub const Dialogs = struct {
@@ -115,9 +121,10 @@ pub const Dialogs = struct {
     pub fn show(self: *Dialogs, dialog: Dialog, source: Source) !void {
         errdefer dialog.deinit(self.gpa);
         var state: State = switch (dialog.body) {
-            .confirm => .{ .list = .{ .selected = 1 } },
+            .confirm => .{ .list = .{ .selected = 1, .filter = .init(self.gpa) } },
             .select => |select| .{ .list = .{
                 .selected = @min(select.selected, @as(u32, @intCast(select.items.len)) -| 1),
+                .filter = .init(self.gpa),
             } },
             .input => |input| field: {
                 var editor: editors.Editor = .init(self.gpa);
@@ -128,7 +135,7 @@ pub const Dialogs = struct {
                 break :field .{ .field = editor };
             },
         };
-        errdefer state.deinit(self.gpa);
+        errdefer state.deinit();
         try self.open.append(self.gpa, .{ .dialog = dialog, .source = source, .state = state });
     }
 
@@ -160,16 +167,19 @@ pub const Dialogs = struct {
     }
 
     /// Gives `key` to the dialog on top.
-    pub fn handleKey(self: *Dialogs, key: vaxis.Key, width: u16) !Outcome {
+    pub fn handleKey(self: *Dialogs, key: vaxis.Key) !Outcome {
         const open = self.top() orelse return .none;
         if (key.matches(vaxis.Key.escape, .{}) or key.matches('c', .{ .ctrl = true })) {
             return open.answered(.cancel);
+        }
+        if (open.source == .session_picker and key.matches('a', .{ .alt = true })) {
+            return .toggle_sessions_scope;
         }
         switch (open.state) {
             .list => |*list| {
                 const items = open.items();
                 const filterable = open.dialog.body == .select;
-                const filter = if (filterable) list.filter.items else "";
+                const filter = if (filterable) list.filter.slice() else "";
                 if (key.matches(vaxis.Key.enter, .{})) {
                     if (!matches(items, filter, list.selected)) return .handled;
                     return switch (open.dialog.body) {
@@ -198,26 +208,18 @@ pub const Dialogs = struct {
                     }
                     return .ignored;
                 }
-                if (key.matches(vaxis.Key.backspace, .{})) {
-                    if (list.filter.items.len == 0) return .handled;
-                    var end = list.filter.items.len - 1;
-                    while (end > 0 and list.filter.items[end] & 0xc0 == 0x80) end -= 1;
-                    list.filter.shrinkRetainingCapacity(end);
-                } else if (key.text) |text| {
-                    if (key.mods.ctrl or key.mods.alt) return .ignored;
-                    try list.filter.appendSlice(self.gpa, text);
-                } else return .ignored;
-                list.selected = firstMatch(items, list.filter.items) orelse list.selected;
-                list.top = 0;
+                const before_len = list.filter.text.items.len;
+                if (!try list.filter.handleKey(key, std.math.maxInt(u16))) return .ignored;
+                if (list.filter.text.items.len != before_len) {
+                    list.selected = firstMatch(items, list.filter.slice()) orelse list.selected;
+                    list.top = 0;
+                }
                 return .handled;
             },
             .field => |*field| {
                 if (key.matches(vaxis.Key.enter, .{})) return open.answered(.{ .input = field.slice() });
                 if (key.matches(vaxis.Key.up, .{}) or key.matches(vaxis.Key.down, .{})) return .ignored;
-                const before = field.text.items.len;
-                const cursor = field.cursor;
-                try field.handleKey(key, width);
-                if (field.text.items.len == before and field.cursor == cursor and key.text == null) return .ignored;
+                if (!try field.handleKey(key, std.math.maxInt(u16))) return .ignored;
                 return .handled;
             },
         }
@@ -243,8 +245,8 @@ pub const Dialogs = struct {
         switch (open.state) {
             .list => |*list| {
                 if (open.dialog.body != .select) return;
-                try list.filter.appendSlice(self.gpa, line);
-                list.selected = firstMatch(open.items(), list.filter.items) orelse list.selected;
+                try list.filter.insert(line);
+                list.selected = firstMatch(open.items(), list.filter.slice()) orelse list.selected;
                 list.top = 0;
             },
             .field => |*field| try field.insert(line),
@@ -257,14 +259,21 @@ pub const Dialogs = struct {
         ctx: vxfw.DrawContext,
         owner: vxfw.Widget,
         theme: *const Theme,
+        cursor_shape: vaxis.Cell.CursorShape,
         size: vxfw.Size,
     ) Allocator.Error![]vxfw.SubSurface {
         if (size.width < 2 or size.height == 0) return &.{};
         const children = try ctx.arena.alloc(vxfw.SubSurface, self.open.items.len);
-        for (self.open.items, children) |*open, *child| {
+        for (self.open.items, children, 0..) |*open, *child, index| {
             const width: u16 = @max(@min(size.width -| 2, max_width), @min(size.width, 10));
             const most: u16 = @max(size.height -| 2, 1);
-            var drawer: Drawer = .{ .ctx = ctx, .owner = owner, .theme = theme, .open = open };
+            var drawer: Drawer = .{
+                .ctx = ctx,
+                .owner = owner,
+                .theme = theme,
+                .open = open,
+                .cursor = if (index + 1 == self.open.items.len) cursor_shape else null,
+            };
             const surface = try drawer.dialog(width, most);
             child.* = .{
                 .origin = .{ .row = (size.height -| surface.size.height) / 2, .col = (size.width -| width) / 2 },
@@ -279,7 +288,9 @@ pub const Dialogs = struct {
 fn matches(items: []const Item, filter: []const u8, index: u32) bool {
     if (index >= items.len) return false;
     if (filter.len == 0) return true;
-    return std.ascii.findIgnoreCase(items[index].label, filter) != null;
+    const item = items[index];
+    return std.ascii.findIgnoreCase(item.label, filter) != null or
+        std.ascii.findIgnoreCase(item.detail, filter) != null;
 }
 
 fn firstMatch(items: []const Item, filter: []const u8) ?u32 {
@@ -306,6 +317,7 @@ const Drawer = struct {
     owner: vxfw.Widget,
     theme: *const Theme,
     open: *Open,
+    cursor: ?vaxis.Cell.CursorShape = null,
 
     fn dialog(self: *Drawer, width: u16, height: u16) Allocator.Error!vxfw.Surface {
         const inner = width -| 4;
@@ -323,7 +335,7 @@ const Drawer = struct {
                 break :confirm surface;
             },
             .select => try self.list(inner, room),
-            .input => |input| try self.field(input.placeholder, inner),
+            .input => |input| try self.field(&self.open.state.field, input.placeholder, inner),
         };
         const title = switch (self.open.dialog.body) {
             .confirm => "",
@@ -437,26 +449,56 @@ const Drawer = struct {
         return surface;
     }
 
-    fn field(self: *Drawer, placeholder: []const u8, width: u16) Allocator.Error!vxfw.Surface {
-        const arena = self.ctx.arena;
-        const editor = &self.open.state.field;
-        const value = editor.slice();
-        const cursor_style: vaxis.Style = .{ .reverse = true };
-        var segments: std.ArrayList(vaxis.Segment) = .empty;
-        if (value.len == 0 and placeholder.len > 0) {
-            try segments.append(arena, .{ .text = " ", .style = cursor_style });
-            try segments.append(arena, .{ .text = placeholder, .style = self.theme.role(.muted) });
-        } else {
-            try segments.append(arena, .{ .text = value[0..editor.cursor] });
-            const rest = value[editor.cursor..];
-            const len = if (rest.len == 0)
-                0
-            else
-                @min(rest.len, std.unicode.utf8ByteSequenceLength(rest[0]) catch 1);
-            try segments.append(arena, .{ .text = if (len == 0) " " else rest[0..len], .style = cursor_style });
-            try segments.append(arena, .{ .text = rest[len..] });
+    fn cursorCol(self: *Drawer, text: []const u8, max_col: u16) u16 {
+        var col: usize = 0;
+        var iter = self.ctx.graphemeIterator(text);
+        while (iter.next()) |grapheme| {
+            const bytes = grapheme.bytes(text);
+            col += if (std.mem.eql(u8, bytes, "\t")) 8 else self.ctx.stringWidth(bytes);
+            if (col >= max_col) return max_col;
         }
-        return self.line(segments.items, width);
+        return @intCast(col);
+    }
+
+    fn field(self: *Drawer, editor: *const editors.Editor, placeholder: []const u8, width: u16) Allocator.Error!vxfw.Surface {
+        const arena = self.ctx.arena;
+        const value = editor.slice();
+        const segments = if (value.len == 0 and placeholder.len > 0)
+            try arena.dupe(vaxis.Segment, &.{.{ .text = placeholder, .style = self.theme.role(.muted) }})
+        else
+            try arena.dupe(vaxis.Segment, &.{.{ .text = value }});
+        var surface = try self.line(segments, width);
+        if (self.cursor) |shape| {
+            surface.cursor = .{
+                .row = 0,
+                .col = if (value.len == 0) 0 else self.cursorCol(value[0..editor.cursor], width -| 1),
+                .shape = shape,
+            };
+        }
+        return surface;
+    }
+
+    fn appendHighlighted(
+        arena: Allocator,
+        segments: *std.ArrayList(vaxis.Segment),
+        text: []const u8,
+        filter: []const u8,
+        base: vaxis.Style,
+        match_style: vaxis.Style,
+    ) Allocator.Error!void {
+        if (text.len == 0) return;
+        if (filter.len == 0) {
+            try segments.append(arena, .{ .text = text, .style = base });
+            return;
+        }
+        var pos: usize = 0;
+        while (std.ascii.findIgnoreCase(text[pos..], filter)) |rel| {
+            const hit = pos + rel;
+            if (hit > pos) try segments.append(arena, .{ .text = text[pos..hit], .style = base });
+            try segments.append(arena, .{ .text = text[hit .. hit + filter.len], .style = match_style });
+            pos = hit + filter.len;
+        }
+        if (pos < text.len) try segments.append(arena, .{ .text = text[pos..], .style = base });
     }
 
     fn list(self: *Drawer, width: u16, height: u16) Allocator.Error!vxfw.Surface {
@@ -464,25 +506,15 @@ const Drawer = struct {
         const items = self.open.items();
         const state = &self.open.state.list;
         const filterable = self.open.dialog.body == .select;
-        const filter = if (filterable) state.filter.items else "";
+        const filter = if (filterable) state.filter.slice() else "";
         var rows: std.ArrayList(vxfw.SubSurface) = .empty;
         var row: u16 = 0;
         if (filterable) {
-            const segments = if (filter.len == 0)
-                try arena.dupe(vaxis.Segment, &.{.{
-                    .text = "type to filter",
-                    .style = self.theme.role(.muted),
-                }})
-            else
-                try arena.dupe(vaxis.Segment, &.{
-                    .{ .text = "/ ", .style = self.theme.role(.muted) },
-                    .{ .text = filter },
-                });
             try rows.append(arena, .{
                 .origin = .{ .row = 0, .col = 0 },
-                .surface = try self.line(segments, width),
+                .surface = try self.field(&state.filter, "type to filter", width),
             });
-            row = 1;
+            row = 2;
         }
         var shown: std.ArrayList(u32) = .empty;
         for (0..items.len) |item| {
@@ -508,16 +540,18 @@ const Drawer = struct {
         for (shown.items[first..@min(shown.items.len, first + room)]) |item| {
             const selected = item == state.selected;
             const mark: vaxis.Style = if (selected) .{ .reverse = true } else .{};
+            const label_match: vaxis.Style = if (selected) .{ .reverse = true, .bold = true } else .{ .bold = true };
             const entry = items[item];
-            const segments = try arena.dupe(vaxis.Segment, &.{
-                .{ .text = if (selected) "› " else "  ", .style = self.theme.role(.accent) },
-                .{ .text = entry.label, .style = mark },
-                .{ .text = if (entry.detail.len > 0) "  " else "" },
-                .{ .text = entry.detail, .style = self.theme.role(.muted) },
-            });
+            var segments: std.ArrayList(vaxis.Segment) = .empty;
+            try segments.append(arena, .{ .text = if (selected) "› " else "  ", .style = self.theme.role(.accent) });
+            try appendHighlighted(arena, &segments, entry.label, filter, mark, label_match);
+            if (entry.detail.len > 0) {
+                try segments.append(arena, .{ .text = "  " });
+                try appendHighlighted(arena, &segments, entry.detail, filter, self.theme.role(.muted), .{ .bold = true });
+            }
             try rows.append(arena, .{
                 .origin = .{ .row = row, .col = 0 },
-                .surface = try self.line(segments, width),
+                .surface = try self.line(segments.items, width),
             });
             row += 1;
         }
@@ -534,7 +568,7 @@ fn owned(dialog: Dialog) !Dialog {
 }
 
 fn press(set: *Dialogs, key: vaxis.Key) !Outcome {
-    return set.handleKey(key, 40);
+    return set.handleKey(key);
 }
 
 fn typed(text: []const u8) vaxis.Key {
@@ -552,7 +586,7 @@ fn drawAll(set: *Dialogs, width: u16, height: u16) !void {
         .max = .{ .width = width, .height = height },
         .cell_size = .{},
     };
-    _ = try set.draw(ctx, owner, &themes.default, .{ .width = width, .height = height });
+    _ = try set.draw(ctx, owner, &themes.default, .beam_blink, .{ .width = width, .height = height });
 }
 
 const fruit: Dialog = .{ .id = 7, .body = .{ .select = .{
@@ -573,7 +607,7 @@ test "a pasted line wider than the screen draws clipped and keeps its whole text
         try set.show(try owned(fruit), .core);
         try set.paste(set.focused().?, wide);
         try drawAll(&set, 20, 8);
-        try testing.expectEqualStrings(wide, set.open.items[0].state.list.filter.items);
+        try testing.expectEqualStrings(wide, set.open.items[0].state.list.filter.slice());
 
         try set.show(try owned(.{ .id = 8, .body = .{ .input = .{} } }), .core);
         try set.paste(set.focused().?, wide);
@@ -665,4 +699,62 @@ test "close removes only the dialog of its source" {
     try testing.expectEqual(Source.model_picker, set.focused().?.source);
     set.pop();
     try testing.expect(set.isEmpty());
+}
+
+test "select filter supports readline editing, cursor placement, padding and bold match highlights" {
+    var set: Dialogs = .init(testing.allocator);
+    defer set.deinit();
+    try set.show(try owned(fruit), .session_picker);
+    try testing.expectEqual(Outcome.toggle_sessions_scope, try press(&set, .{ .codepoint = 'a', .mods = .{ .alt = true } }));
+
+    // Type "foo yellow", delete word with ctrl+w, clear with ctrl+u.
+    for ("foo yellow") |ch| {
+        const buf = [_]u8{ch};
+        try testing.expectEqual(Outcome.handled, try press(&set, typed(&buf)));
+    }
+    try testing.expectEqual(Outcome.handled, try press(&set, .{ .codepoint = 'w', .mods = .{ .ctrl = true } }));
+    try testing.expectEqualStrings("foo ", set.open.items[0].state.list.filter.slice());
+    try testing.expectEqual(Outcome.handled, try press(&set, .{ .codepoint = 'u', .mods = .{ .ctrl = true } }));
+    try testing.expectEqualStrings("", set.open.items[0].state.list.filter.slice());
+
+    for ("ELL") |ch| {
+        const buf = [_]u8{ch};
+        try testing.expectEqual(Outcome.handled, try press(&set, typed(&buf)));
+    }
+    try testing.expectEqual(Outcome.handled, try press(&set, .{ .codepoint = 'a', .mods = .{ .ctrl = true } }));
+    try testing.expectEqual(@as(usize, 0), set.open.items[0].state.list.filter.cursor);
+    try testing.expectEqual(Outcome.handled, try press(&set, .{ .codepoint = 'e', .mods = .{ .ctrl = true } }));
+    try testing.expectEqual(@as(usize, 3), set.open.items[0].state.list.filter.cursor);
+
+    // Draw and verify cursor, 1-row padding below filter, and bold match highlight on detail.
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    vxfw.DrawContext.init(.wcwidth);
+    const owner: vxfw.Widget = .{ .userdata = &set, .drawFn = undefined };
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena_state.allocator(),
+        .min = .{},
+        .max = .{ .width = 40, .height = 12 },
+        .cell_size = .{},
+    };
+    const drawn = try set.draw(ctx, owner, &themes.default, .beam_blink, .{ .width = 40, .height = 12 });
+    const body = drawn[0].surface.children[0].surface;
+    const filter_row = body.children[0];
+    const item_row = body.children[1];
+    try testing.expectEqual(@as(i17, 0), filter_row.origin.row);
+    try testing.expectEqual(@as(i17, 2), item_row.origin.row);
+    try testing.expectEqual(@as(u16, 3), filter_row.surface.cursor.?.col);
+    try testing.expectEqual(vaxis.Cell.CursorShape.beam_blink, filter_row.surface.cursor.?.shape);
+
+    // The matched "ell" inside "yellow" is bold.
+    const item_rich = item_row.surface.children[0].surface;
+    var found_bold_e = false;
+    for (0..item_rich.size.width) |col| {
+        const cell = item_rich.readCell(@intCast(col), 0);
+        if (std.mem.eql(u8, cell.char.grapheme, "e") and cell.style.bold) found_bold_e = true;
+    }
+    try testing.expect(found_bold_e);
+
+    const answer = try press(&set, .{ .codepoint = vaxis.Key.enter });
+    try testing.expectEqual(@as(u32, 1), answer.answered.reply.answer.select);
 }

@@ -56,78 +56,96 @@ pub const Editor = struct {
         return self.pastes.items.len;
     }
 
-    pub fn handleKey(self: *Editor, key: vaxis.Key, width: u16) !void {
+    /// Applies `key` to the editor and returns whether `key` was handled.
+    pub fn handleKey(self: *Editor, key: vaxis.Key, width: u16) !bool {
         _ = self.arena.reset(.retain_capacity);
         const arena = self.arena.allocator();
 
         if (key.matches(vaxis.Key.backspace, .{})) {
-            return self.backspace();
+            self.backspace();
+            return true;
         }
 
         if (key.matches(vaxis.Key.delete, .{}) or key.matches('d', .{ .ctrl = true })) {
-            return self.delete();
+            self.delete();
+            return true;
         }
 
         if (key.matches(vaxis.Key.left, .{}) or key.matches('b', .{ .ctrl = true })) {
-            return self.left();
+            self.left();
+            return true;
         }
 
         if (key.matches(vaxis.Key.right, .{}) or key.matches('f', .{ .ctrl = true })) {
-            return self.right();
+            self.right();
+            return true;
         }
 
         if (key.matches(vaxis.Key.home, .{}) or key.matches('a', .{ .ctrl = true })) {
-            return self.home(arena, width);
+            try self.home(arena, width);
+            return true;
         }
 
         if (key.matches(vaxis.Key.end, .{}) or key.matches('e', .{ .ctrl = true })) {
-            return self.endOfLine(arena, width);
+            try self.endOfLine(arena, width);
+            return true;
         }
 
         if (key.matches('b', .{ .alt = true }) or key.matches(vaxis.Key.left, .{ .alt = true })) {
             self.cursor = wordStart(self.text.items, self.cursor);
-            return self.leavePaste(false);
+            self.leavePaste(false);
+            return true;
         }
 
         if (key.matches('f', .{ .alt = true }) or key.matches(vaxis.Key.right, .{ .alt = true })) {
             self.cursor = wordEnd(self.text.items, self.cursor);
-            return self.leavePaste(true);
+            self.leavePaste(true);
+            return true;
         }
 
         if (key.matches(vaxis.Key.backspace, .{ .alt = true })) {
-            return self.deleteRange(wordStart(self.text.items, self.cursor), self.cursor);
+            self.deleteRange(wordStart(self.text.items, self.cursor), self.cursor);
+            return true;
         }
 
         if (key.matches('w', .{ .ctrl = true })) {
-            return self.deleteRange(spacedWordStart(self.text.items, self.cursor), self.cursor);
+            self.deleteRange(spacedWordStart(self.text.items, self.cursor), self.cursor);
+            return true;
         }
 
         if (key.matches('d', .{ .alt = true })) {
-            return self.deleteRange(self.cursor, wordEnd(self.text.items, self.cursor));
+            self.deleteRange(self.cursor, wordEnd(self.text.items, self.cursor));
+            return true;
         }
 
         if (key.matches('u', .{ .ctrl = true })) {
             const start = lineStart(self.text.items, self.cursor);
-            return self.deleteRange(if (start == self.cursor) self.cursor -| 1 else start, self.cursor);
+            self.deleteRange(if (start == self.cursor) self.cursor -| 1 else start, self.cursor);
+            return true;
         }
 
         if (key.matches('k', .{ .ctrl = true })) {
             const end = lineEnd(self.text.items, self.cursor);
             const joined = end == self.cursor and end < self.text.items.len;
-            return self.deleteRange(self.cursor, if (joined) end + 1 else end);
+            self.deleteRange(self.cursor, if (joined) end + 1 else end);
+            return true;
         }
 
         if (key.matches(vaxis.Key.up, .{})) {
-            return self.up(arena, width);
+            try self.up(arena, width);
+            return true;
         }
 
         if (key.matches(vaxis.Key.down, .{})) {
-            return self.down(arena, width);
+            try self.down(arena, width);
+            return true;
         }
 
-        if (key.text) |text| {
+        if (key.text) |text| if (!key.mods.ctrl) {
             try self.insert(text);
-        }
+            return true;
+        };
+        return false;
     }
 
     /// Inserts pasted text, normalizing newlines/tabs and replacing large
@@ -572,7 +590,7 @@ test "arrow keys move by grapheme" {
 }
 
 fn press(editor: *Editor, codepoint: u21, mods: vaxis.Key.Modifiers) !void {
-    try editor.handleKey(.{ .codepoint = codepoint, .mods = mods }, 80);
+    _ = try editor.handleKey(.{ .codepoint = codepoint, .mods = mods }, 80);
 }
 
 test "alt+b and alt+f move by word, as do alt+left and alt+right" {
