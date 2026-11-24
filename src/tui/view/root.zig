@@ -1259,7 +1259,7 @@ test "an open call shows its expanded call above its output, also while it runs"
     }
 }
 
-test "a notice stays on one line and ends in an ellipsis" {
+test "a notice wraps across lines" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1271,9 +1271,12 @@ test "a notice stays on one line and ends in an ellipsis" {
 
     try draw_state.redraw();
 
-    const row = try draw_state.fixture.row(0, arena);
-    try testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, row, " "), "…"));
-    try testing.expect(std.mem.find(u8, try draw_state.fixture.row(1, arena), "second") == null);
+    var rows: std.ArrayList([]const u8) = .empty;
+    for (0..6) |r| try rows.append(arena, try draw_state.fixture.row(@intCast(r), arena));
+    const all = try std.mem.join(arena, "\n", rows.items);
+    try testing.expect(std.mem.find(u8, all, "…") == null);
+    try testing.expect(std.mem.find(u8, all, "not fit") != null);
+    try testing.expect(std.mem.find(u8, all, "second line") != null);
 }
 
 test "the wheel and the page keys move the view and it follows the bottom again" {

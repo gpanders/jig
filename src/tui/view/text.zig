@@ -272,6 +272,94 @@ pub fn renderedText(
     return selections.region(arena, source.items, column.widget(), rendered);
 }
 
+/// Splits `source` into plain and OSC 8 hyperlinked segments for `http://` and
+/// `https://` URLs.
+pub fn linkSegments(
+    arena: std.mem.Allocator,
+    source: []const u8,
+    style: vaxis.Style,
+    link_style: vaxis.Style,
+) std.mem.Allocator.Error![]vaxis.Segment {
+    var segments: std.ArrayList(vaxis.Segment) = .empty;
+    var pos: usize = 0;
+    var plain_start: usize = 0;
+    while (findUrlStart(source, pos)) |start| {
+        const scheme_len: usize = if (std.mem.startsWith(u8, source[start..], "https://")) "https://".len else "http://".len;
+        const end = start + urlEnd(source[start..]);
+        if (end <= start + scheme_len) {
+            pos = start + scheme_len;
+            continue;
+        }
+        if (start > plain_start) {
+            try segments.append(arena, .{ .text = source[plain_start..start], .style = style });
+        }
+        const url = source[start..end];
+        try segments.append(arena, .{
+            .text = url,
+            .style = link_style,
+            .link = .{
+                .uri = url,
+                .params = try arena.print("id={x}", .{std.hash.Wyhash.hash(@intCast(start), url)}),
+            },
+        });
+        pos = end;
+        plain_start = end;
+    }
+    if (segments.items.len == 0) {
+        return arena.dupe(vaxis.Segment, &.{.{ .text = source, .style = style }});
+    }
+    if (plain_start < source.len) {
+        try segments.append(arena, .{ .text = source[plain_start..], .style = style });
+    }
+    return segments.items;
+}
+
+fn findUrlStart(source: []const u8, from: usize) ?usize {
+    var pos = from;
+    while (std.mem.findPos(u8, source, pos, "http")) |found| {
+        const rest = source[found + "http".len ..];
+        const has_scheme = std.mem.startsWith(u8, rest, "://") or std.mem.startsWith(u8, rest, "s://");
+        if (has_scheme and (found == 0 or !std.ascii.isAlphanumeric(source[found - 1]))) return found;
+        pos = found + 4;
+    }
+    return null;
+}
+
+fn urlEnd(slice: []const u8) usize {
+    var end: usize = 0;
+    while (end < slice.len) : (end += 1) {
+        const b = slice[end];
+        if (b <= 0x20 or b >= 0x7f) break;
+        switch (b) {
+            '"', '\'', '`', '<', '>' => break,
+            else => {},
+        }
+    }
+    while (end > 0) {
+        const last = slice[end - 1];
+        switch (last) {
+            '.', ',', ';', ':', '!', '?' => end -= 1,
+            ')' => {
+                if (std.mem.count(u8, slice[0..end], ")") > std.mem.count(u8, slice[0..end], "(")) {
+                    end -= 1;
+                } else break;
+            },
+            ']' => {
+                if (std.mem.count(u8, slice[0..end], "]") > std.mem.count(u8, slice[0..end], "[")) {
+                    end -= 1;
+                } else break;
+            },
+            '}' => {
+                if (std.mem.count(u8, slice[0..end], "}") > std.mem.count(u8, slice[0..end], "{")) {
+                    end -= 1;
+                } else break;
+            },
+            else => break,
+        }
+    }
+    return end;
+}
+
 fn richText(arena: std.mem.Allocator, segments: []const vaxis.Segment, base: vaxis.Style, softwrap: bool) std.mem.Allocator.Error!vxfw.Widget {
     const rich = try arena.create(vxfw.RichText);
     rich.* = .{ .text = segments, .base_style = base, .softwrap = softwrap, .width_basis = .parent };
@@ -390,4 +478,37 @@ test "a gutter taller than one surface is drawn in bands" {
     const surface = try gutter.widget().draw(ctx);
     try testing.expectEqual(@as(u16, 40_000), surface.size.height);
     try testing.expectEqualStrings("\u{2502}", cellAt(surface, 0, 39_999).?.char.grapheme);
+}
+
+test "linkSegments links http and https URLs while trimming trailing punctuation" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const base: vaxis.Style = .{ .dim = true };
+    const link: vaxis.Style = .{ .fg = .{ .index = 4 }, .ul_style = .single };
+
+    const segs = try linkSegments(arena, "see (https://example.com/a_(b)), or http://127.0.0.1:8080/cb. foohttps://skip", base, link);
+    try testing.expectEqual(@as(usize, 5), segs.len);
+    try testing.expectEqualStrings("see (", segs[0].text);
+    try testing.expectEqualStrings("", segs[0].link.uri);
+
+    try testing.expectEqualStrings("https://example.com/a_(b)", segs[1].text);
+    try testing.expectEqualStrings("https://example.com/a_(b)", segs[1].link.uri);
+    try testing.expect(std.mem.startsWith(u8, segs[1].link.params, "id="));
+
+    try testing.expectEqualStrings("), or ", segs[2].text);
+    try testing.expectEqualStrings("", segs[2].link.uri);
+
+    try testing.expectEqualStrings("http://127.0.0.1:8080/cb", segs[3].text);
+    try testing.expectEqualStrings("http://127.0.0.1:8080/cb", segs[3].link.uri);
+
+    try testing.expectEqualStrings(". foohttps://skip", segs[4].text);
+    try testing.expectEqualStrings("", segs[4].link.uri);
+
+    const repeated = try linkSegments(arena, "`https://example.com` and {https://example.com}", base, link);
+    try testing.expectEqual(@as(usize, 5), repeated.len);
+    try testing.expectEqualStrings("https://example.com", repeated[1].link.uri);
+    try testing.expectEqualStrings("https://example.com", repeated[3].link.uri);
+    try testing.expect(!std.mem.eql(u8, repeated[1].link.params, repeated[3].link.params));
 }

@@ -96,7 +96,7 @@ function jig.tool(tool) end
 ---@param hook function
 function jig.on(event, hook) end
 
----Shows one line to the user.
+---Shows a notice to the user.
 ---@param text string
 ---@param level? "info"|"error" The default is "info".
 function jig.notify(text, level) end

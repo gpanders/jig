@@ -14,8 +14,9 @@ const view_text = @import("text.zig");
 const gutters = @import("gutter.zig");
 const view_markdown = @import("markdown.zig");
 const ui_content = @import("../../ui/content.zig");
-const Theme = @import("theme.zig").Theme;
-const theme: *const Theme = &@import("theme.zig").default;
+const view_theme = @import("theme.zig");
+const Theme = view_theme.Theme;
+const theme: *const Theme = &view_theme.default;
 const Look = @import("../options.zig").Look;
 
 const testing = std.testing;
@@ -187,7 +188,6 @@ pub const Heights = struct {
         const lines: u32 = @intCast(std.mem.count(u8, text, "\n") + 1 + text.len / @max(width, 1));
         const rows: u32 = switch (item) {
             .thinking => if (open) lines else 1,
-            .notice => 1,
             // Open tool bodies render inside a box (2 border rows plus the call row).
             .tool => if (!open) 1 else if (limit > 0 and lines > limit) 3 + limit else 3 + lines,
             else => lines,
@@ -362,10 +362,11 @@ const Item = struct {
                     .interrupted => theme.notice_interrupted,
                     .info => theme.notice_info,
                 };
+                const segments = try view_text.linkSegments(arena, notice.text, style, view_theme.merge(style, theme.link));
                 return try gutters.gutter(
                     arena,
                     null,
-                    try textWidget(arena, std.mem.sliceTo(notice.text, '\n'), style, false),
+                    try view_text.text(arena, segments, style, true),
                 );
             },
             .tool => |*tool| {
@@ -815,7 +816,7 @@ test "a notice that only informs is dim" {
     try testing.expectEqual(vaxis.Color.default, cell.style.fg);
 }
 
-test "a notice stays on one line" {
+test "a notice wraps across lines and links URLs with OSC 8" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -823,16 +824,51 @@ test "a notice stays on one line" {
 
     var owned = transcripts.Transcript.init(testing.allocator);
     defer owned.deinit();
+    const url = "https://example.com/oauth/authorize?client_id=abc&redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcallback";
     try owned.items.append(testing.allocator, .{
         .notice = .{ .kind = .err, .text = try testing.allocator.dupe(u8, "a long message\nsecond line") },
     });
+    try owned.items.append(testing.allocator, .{
+        .notice = .{
+            .kind = .info,
+            .text = try testing.allocator.print("MCP server work requires login: {s}.", .{url}),
+        },
+    });
 
-    const widget = try arena.create(Item);
-    widget.* = .{ .transcript = &owned, .index = 0, .separator = false };
-    const surface = try widget.widget().draw(context(arena, 10));
+    const first = try arena.create(Item);
+    first.* = .{ .transcript = &owned, .index = 0, .separator = false };
+    const first_surface = try first.widget().draw(context(arena, 10));
+    try testing.expect(first_surface.size.height >= 3);
+    try testing.expectEqual(@as(u8, 1), cellAt(first_surface, 2, 0).?.style.fg.index);
 
-    try testing.expectEqual(@as(u16, 1), surface.size.height);
-    try testing.expectEqual(@as(u8, 1), cellAt(surface, 2, 0).?.style.fg.index);
+    const second = try arena.create(Item);
+    second.* = .{ .transcript = &owned, .index = 1, .separator = false };
+    const surface = try second.widget().draw(context(arena, 30));
+    try testing.expect(surface.size.height >= 4);
+
+    const prefix_cell = cellAt(surface, 2, 0).?;
+    try testing.expectEqualStrings("", prefix_cell.link.uri);
+    try testing.expect(prefix_cell.style.dim);
+
+    var linked: std.ArrayList(u8) = .empty;
+    var link_params: ?[]const u8 = null;
+    for (0..surface.size.height) |row| {
+        for (0..surface.size.width) |col| {
+            const cell = cellAt(surface, @intCast(col), @intCast(row)) orelse continue;
+            if (cell.link.uri.len == 0) continue;
+            try testing.expectEqualStrings(url, cell.link.uri);
+            try testing.expectEqual(theme.link.fg, cell.style.fg);
+            try testing.expectEqual(vaxis.Style.Underline.single, cell.style.ul_style);
+            try testing.expect(std.mem.startsWith(u8, cell.link.params, "id="));
+            if (link_params) |prev| {
+                try testing.expectEqualStrings(prev, cell.link.params);
+            } else {
+                link_params = cell.link.params;
+            }
+            try linked.appendSlice(arena, cell.char.grapheme);
+        }
+    }
+    try testing.expectEqualStrings(url, linked.items);
 }
 
 test "a long reply and an expanded long tool result draw every line" {
