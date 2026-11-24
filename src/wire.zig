@@ -458,7 +458,7 @@ test "every message is one line and reads back as the same message" {
         },
     };
     const messages = [_]Message{
-        .{ .response = .{ .id = 7, .outcome = .{ .result = .{ .attach = .{ .model = "kimi", .level = .high, .cwd = "/work dir", .options = "{\"cursor\":{\"blink\":false}}" } } } } },
+        .{ .response = .{ .id = 7, .outcome = .{ .result = .{ .attach = .{ .model = "kimi", .level = .high, .cwd = "/work dir", .home = "/home/u", .options = "{\"cursor\":{\"blink\":false}}" } } } } },
         .{ .response = .{ .id = 8, .outcome = .{ .result = .{ .attach = .{ .model = "plain", .level = null, .cwd = "/", .models = &.{ .{ .name = "fake/plain" }, .{ .name = "fake/wide", .levels = &.{ .off, .high }, .cost = .{ .input = 1.5, .output = 6 } } } } } } } },
         .{ .response = .{ .id = 2, .outcome = .{ .result = .submit } } },
         .{ .response = .{ .id = 12, .outcome = .{ .result = .{ .sandbox_run = .{ .verdict = .allow, .path = "/usr/bin/jj", .profile = "(version 1)", .env = &.{"JJ_EDITOR=vi"} } } } } },

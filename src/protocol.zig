@@ -204,6 +204,8 @@ pub const core = struct {
         /// How much the model reasons. Null for a model without reasoning.
         level: ?Level = null,
         cwd: []const u8,
+        /// The home directory of the user. Null when it is unknown.
+        home: ?[]const u8 = null,
         /// The models that can be selected, in the order to cycle through them.
         models: []const Choice = &.{},
         /// The options of the UI as JSON, after the `ui_attach` hooks. Empty
@@ -226,6 +228,7 @@ pub const core = struct {
             gpa.free(self.id);
             gpa.free(self.model);
             gpa.free(self.cwd);
+            if (self.home) |home| gpa.free(home);
             gpa.free(self.options);
             for (self.models) |choice| {
                 gpa.free(choice.name);

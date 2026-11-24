@@ -1182,12 +1182,14 @@ fn describeSession(self: *Owner) protocol.core.Session {
         return .{ .model = "", .cwd = "" };
     };
     const id = gpa.dupe(u8, self.agent.session_id) catch "";
+    const home: ?[]const u8 = if (self.agent.home) |home| gpa.dupe(u8, home) catch null else null;
     return .{
         .id = id,
         .pid = self.agent.pid,
         .model = model,
         .level = if (entry) |known| if (models.reasons(known)) selected.level else null else null,
         .cwd = cwd,
+        .home = home,
         .models = self.choices() catch &.{},
     };
 }

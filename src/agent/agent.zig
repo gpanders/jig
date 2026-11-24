@@ -1754,7 +1754,7 @@ test "a text reply streams between agent_start and agent_end" {
     try testing.expectEqualStrings("pong", try harness.log.text(arena));
 }
 
-test "attach answers with the model and the working directory" {
+test "attach answers with the model, the working directory and the home directory" {
     var log: EventLog = .{ .skip = helpers.isState };
     defer log.deinit();
     var script: Scripted = .init(&.{});
@@ -1763,6 +1763,7 @@ test "attach answers with the model and the working directory" {
     defer bindings.deinit();
     var options = testOptions(&.{named(script.asProvider())});
     options.bindings = &bindings;
+    options.home = "/home/u";
     const agent = try Agent.init(testing.allocator, testing.io, options);
     defer agent.deinit();
     try agent.start();
@@ -1775,6 +1776,7 @@ test "attach answers with the model and the working directory" {
     try testing.expectEqualStrings("fake/model", response.outcome.result.attach.model);
     try testing.expectEqual(null, response.outcome.result.attach.level);
     try testing.expectEqualStrings("/work", response.outcome.result.attach.cwd);
+    try testing.expectEqualStrings("/home/u", response.outcome.result.attach.home.?);
 }
 
 test "an attach with another protocol version is answered incompatible and does not attach" {
