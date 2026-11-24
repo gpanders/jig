@@ -451,6 +451,8 @@ pub const Tui = struct {
 
     fn resize(self: *Tui, size: vaxis.Winsize) !void {
         try self.vx.resize(self.gpa, self.tty.writer(), size);
+        // Selection rows wrap at the old width.
+        if (size.cols != self.width) self.view.unselect();
         self.width = size.cols;
     }
 
@@ -653,7 +655,6 @@ pub const Tui = struct {
             .focus_out => self.focused = false,
             .key_press => |key| {
                 self.unseen = false;
-                self.view.unselect();
                 switch (try self.pressKey(key)) {
                     .quit => {
                         self.outcome = .quit;
@@ -728,6 +729,7 @@ pub const Tui = struct {
                         // The memo and the last frame point into the items.
                         self.view.last = null;
                         self.view.memo.reset();
+                        self.view.unselect();
                         self.transcript.clear();
                         for (self.queued.items) |prompt| self.gpa.free(prompt);
                         self.queued.clearRetainingCapacity();
@@ -781,9 +783,18 @@ pub const Tui = struct {
                     },
                     // The replay that follows clears the transcript.
                     .resync => {},
+                    .tool_call => |call| {
+                        const id = call.id.ptr;
+                        self.transcript.apply(update);
+                        const items = self.transcript.items.items;
+                        var at = items.len;
+                        while (at > 0) {
+                            at -= 1;
+                            if (items[at] == .tool and items[at].tool.id.ptr == id) break self.view.inserted(at);
+                        }
+                    },
                     .text_delta,
                     .thinking_delta,
-                    .tool_call,
                     .tool_start,
                     .tool_output,
                     .tool_result,
@@ -1427,8 +1438,14 @@ pub const Tui = struct {
             },
             .submit => try self.submit(),
             .newline => try self.editor.newline(),
-            .toggle_expanded => self.transcript.toggleExpanded(),
-            .toggle_thinking => self.transcript.toggleThinking(),
+            .toggle_expanded => {
+                self.transcript.toggleExpanded();
+                self.view.unselect();
+            },
+            .toggle_thinking => {
+                self.transcript.toggleThinking();
+                self.view.unselect();
+            },
             .cycle_level => try self.cycleLevel(),
             .cycle_model => try self.cycleModel(),
             .pick_model => try self.pickModel(),
@@ -3073,7 +3090,7 @@ fn appendCall(tui: *Tui, id: []const u8, name: []const u8, call: []const u8) !vo
     } });
 }
 
-test "wheel scrolling preserves selection while key input clears it" {
+test "wheel scrolling and key input preserve selection" {
     const tui = try Tui.init(testing.allocator, testing.io);
     defer tui.deinit();
     try appendTool(tui);
@@ -3089,6 +3106,58 @@ test "wheel scrolling preserves selection while key input clears it" {
     try testing.expect(tui.view.selection != null);
 
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'x' } }));
+    try testing.expect(tui.view.selection != null);
+}
+
+test "the selection stays on its items when a nested call comes in before them" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try appendTool(tui);
+    try tui.transcript.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, "reply")) });
+    var screen: Fixture = undefined;
+    try screen.init(12, 40);
+    defer screen.deinit();
+    try tui.draw(screen.win);
+    _ = try tui.handle(.{ .mouse = .{ .col = 2, .row = 2, .button = .left, .mods = .{}, .type = .press } });
+    _ = try tui.handle(.{ .mouse = .{ .col = 6, .row = 2, .button = .left, .mods = .{}, .type = .drag } });
+    try testing.expectEqual(1, tui.view.selection.?.anchor.item);
+
+    try harness.apply(.{ .tool_call = .{ .id = try dupe("child"), .parent = try dupe("call"), .name = try dupe("read"), .summary = .{} } });
+    try testing.expectEqual(3, tui.transcript.items.items.len);
+    try testing.expect(tui.transcript.items.items[1] == .tool);
+    try testing.expectEqual(2, tui.view.selection.?.anchor.item);
+    try testing.expectEqual(2, tui.view.selection.?.head.item);
+}
+
+test "opening or closing items clears the selection" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try appendTool(tui);
+    var screen: Fixture = undefined;
+    try screen.init(12, 40);
+    defer screen.deinit();
+    try tui.draw(screen.win);
+
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 4, .row = 0, .button = .left, .mods = .{}, .type = .press } }));
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 6, .row = 0, .button = .left, .mods = .{}, .type = .drag } }));
+    try testing.expect(tui.view.selection != null);
+    try testing.expect(try tui.handle(ctrl('o')));
+    try testing.expect(tui.view.selection == null);
+
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 4, .row = 0, .button = .left, .mods = .{}, .type = .press } }));
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 6, .row = 0, .button = .left, .mods = .{}, .type = .drag } }));
+    try testing.expect(tui.view.selection != null);
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } } }));
+    try testing.expect(tui.view.selection == null);
+
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 4, .row = 0, .button = .left, .mods = .{}, .type = .press } }));
+    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 6, .row = 0, .button = .left, .mods = .{}, .type = .drag } }));
+    try testing.expect(tui.view.selection != null);
+    tui.view.setLook(tui.view.look);
     try testing.expect(tui.view.selection == null);
 }
 

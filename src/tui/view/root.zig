@@ -289,6 +289,7 @@ pub const View = struct {
     pub fn setLook(self: *View, look: Look) void {
         self.look = look;
         self.memo.clear();
+        self.unselect();
     }
 
     pub fn deinit(self: *View) void {
@@ -432,6 +433,7 @@ pub const View = struct {
         var builder = self.builder;
         builder.memo = null;
         builder.whole = true;
+        builder.depths = try self.builder.transcript.depths(arena);
         const source = builder.source().builder;
         const placed = try arena.alloc(selections.Placed, high - low + 1);
         var row: i32 = 0;
@@ -451,13 +453,6 @@ pub const View = struct {
             .anchor = .{ .row = placed[anchor.item - low].row + anchor.row, .col = anchor.col },
             .head = .{ .row = placed[head.item - low].row + head.row, .col = head.col },
         });
-    }
-
-    /// Clears the selection, as a key does.
-    pub fn unselect(self: *View) void {
-        self.selection = null;
-        self.pressed = null;
-        self.dismissed = false;
     }
 
     fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
@@ -639,6 +634,24 @@ pub const View = struct {
 
     pub fn scrollDown(self: *View, rows: u16) void {
         self.bars.scroll_view.scroll.pending_lines +|= @intCast(rows);
+    }
+
+    /// Clears the selection and any press in progress.
+    pub fn unselect(self: *View) void {
+        self.selection = null;
+        self.pressed = null;
+        self.dismissed = false;
+    }
+
+    /// Keeps the selection on its items when an item is inserted at `index`.
+    pub fn inserted(self: *View, index: usize) void {
+        if (self.selection) |*selection| {
+            if (selection.anchor.item >= index) selection.anchor.item += 1;
+            if (selection.head.item >= index) selection.head.item += 1;
+        }
+        if (self.pressed) |*spot| {
+            if (spot.item >= index) spot.item += 1;
+        }
     }
 
     pub fn pageUp(self: *View) void {
