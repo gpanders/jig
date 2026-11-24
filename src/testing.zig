@@ -159,22 +159,17 @@ pub const Scripted = struct {
     }
 };
 
-/// True for the new content of a widget, which the core sends when it is ready.
-pub fn isWidget(message: protocol.core.Message) bool {
-    return message == .widget;
-}
-
 /// True for the bindings and the actions, which the core sends to each UI
 /// that attaches.
-pub fn isWidgetless(message: protocol.core.Message) bool {
+pub fn isActionState(message: protocol.core.Message) bool {
     return message == .bindings or message == .actions;
 }
 
-/// Returns true for UI state notifications (widgets, status, bindings and
+/// Returns true for UI state notifications (options, status, bindings and
 /// active actions).
 pub fn isState(message: protocol.core.Message) bool {
     return switch (message) {
-        .widget, .bindings, .actions, .status => true,
+        .options, .bindings, .actions, .status => true,
         else => false,
     };
 }

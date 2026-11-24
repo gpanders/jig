@@ -168,7 +168,7 @@ pub const Transcript = struct {
             .selection,
             .models,
             .usage,
-            .widget,
+            .options,
             .status,
             .bindings,
             .actions,

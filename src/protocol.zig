@@ -76,74 +76,6 @@ pub const core = struct {
         }
     };
 
-    /// Rendered content for one named UI widget: rows of segments laid out
-    /// across the row.
-    pub const Widget = struct {
-        name: []const u8,
-        rows: []const []const Block = &.{},
-
-        /// Copies `name` and `rows`.
-        pub fn init(gpa: std.mem.Allocator, name: []const u8, rows: []const []const Content) std.mem.Allocator.Error!Widget {
-            const copy = try gpa.alloc([]const Block, rows.len);
-            var made: usize = 0;
-            errdefer {
-                for (copy[0..made]) |row| freeRow(gpa, row);
-                gpa.free(copy);
-            }
-            for (rows) |row| {
-                const segments = try gpa.alloc(Block, row.len);
-                var done: usize = 0;
-                errdefer {
-                    for (segments[0..done]) |segment| segment.deinit(gpa);
-                    gpa.free(segments);
-                }
-                for (row) |segment| {
-                    segments[done] = try .init(gpa, segment);
-                    done += 1;
-                }
-                copy[made] = segments;
-                made += 1;
-            }
-            return .{ .name = try gpa.dupe(u8, name), .rows = copy };
-        }
-
-        /// A copy that `gpa` owns.
-        pub fn dupe(self: Widget, gpa: std.mem.Allocator) std.mem.Allocator.Error!Widget {
-            const copy = try gpa.alloc([]const Block, self.rows.len);
-            var made: usize = 0;
-            errdefer {
-                for (copy[0..made]) |row| freeRow(gpa, row);
-                gpa.free(copy);
-            }
-            for (self.rows) |row| {
-                const segments = try gpa.alloc(Block, row.len);
-                var done: usize = 0;
-                errdefer {
-                    for (segments[0..done]) |segment| segment.deinit(gpa);
-                    gpa.free(segments);
-                }
-                for (row) |segment| {
-                    segments[done] = try segment.dupe(gpa);
-                    done += 1;
-                }
-                copy[made] = segments;
-                made += 1;
-            }
-            return .{ .name = try gpa.dupe(u8, self.name), .rows = copy };
-        }
-
-        pub fn deinit(self: Widget, gpa: std.mem.Allocator) void {
-            gpa.free(self.name);
-            for (self.rows) |row| freeRow(gpa, row);
-            gpa.free(self.rows);
-        }
-
-        fn freeRow(gpa: std.mem.Allocator, row: []const Block) void {
-            for (row) |segment| segment.deinit(gpa);
-            gpa.free(row);
-        }
-    };
-
     pub const Level = models.Level;
     pub const Action = tools.Action;
     pub const Dialog = dialogs.Dialog;
@@ -409,8 +341,9 @@ pub const core = struct {
         dialog_open: Dialog,
         /// A dialog closes. A UI ignores an id that is not open.
         dialog_close: u32,
-        /// Replaces a named widget's content. UIs ignore unknown widget names.
-        widget: Widget,
+        /// The options of the UI as JSON, which take the place of the ones
+        /// before. Sent when a function in them gives another value.
+        options: []const u8,
         /// Current core status. Sent on change and after the `attach` response.
         status: Status,
         /// The first queued prompt started running.
@@ -472,7 +405,7 @@ pub const core = struct {
                     }
                     gpa.free(list);
                 },
-                .widget => |widget| widget.deinit(gpa),
+                .options => |options| gpa.free(options),
                 .status => |status| status.deinit(gpa),
                 .dialog_open => |dialog| dialog.deinit(gpa),
                 .dialog_close => {},

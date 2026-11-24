@@ -15,7 +15,7 @@ const Latch = @import("../Latch.zig");
 const Sandbox = @import("../sandbox.zig").Sandbox;
 const Jobs = tools.Jobs;
 const protocol = @import("../protocol.zig");
-const widgets = @import("../ui/widgets.zig");
+const ui_status = @import("../ui/status.zig");
 const actions = @import("../ui/actions.zig");
 const dialogs = @import("../ui/dialog.zig");
 const ui_content = @import("../ui/content.zig");
@@ -112,9 +112,9 @@ pub const Agent = struct {
     /// The actions that the owner passes to the running call.
     actions: tools.Actions,
     actions_buffer: [4]u8 = undefined,
-    /// Makes the content of the widgets.
-    widgets: widgets.Source,
-    activity_display: widgets.ActivityDisplay = .{},
+    /// Computes the values of the functions in the options of a UI.
+    functions: ui_options.Functions,
+    activity_display: ui_status.ActivityDisplay = .{},
     retry: RetryPolicy = .{},
     outbox_bytes: u32,
     /// Guards the models and the fields that name it.
@@ -175,9 +175,8 @@ pub const Agent = struct {
         attached: Attached,
         /// The owner ends once its work ended.
         end,
-        /// A paint ended. It holds when the widgets expire, in ms since the
-        /// epoch, or null when they do not.
-        painted: ?i64,
+        /// A paint ended. The owner owns it.
+        painted: Painted,
         /// A function of a key ended.
         key_ended,
         /// A handler of a dialog handled its reply.
@@ -187,12 +186,16 @@ pub const Agent = struct {
     };
 
     /// Resolved UI options after `ui_attach` hooks, its actions and notices.
-    const Attached = struct {
+    pub const Attached = struct {
         seq: u32,
         /// Null when memory ran out. Then the rest is empty.
         arena: ?*std.heap.ArenaAllocator,
         name: []const u8 = "",
         options: []const u8 = "",
+        /// The options with their functions. Null when they hold none.
+        functions: ?[]const u8 = null,
+        /// When a value of a function may change, in ms since the epoch.
+        expires_ms: ?i64 = null,
         actions: []const actions.UiAction = &.{},
         notes: []const Notes.Note = &.{},
 
@@ -229,11 +232,28 @@ pub const Agent = struct {
         name: []const u8,
         options: []const u8,
         actions: []const actions.UiAction,
+        /// The state of the session, for the functions in the options.
+        paint: *PaintJob,
 
         pub fn deinit(self: Attach, gpa: std.mem.Allocator) void {
             gpa.free(self.name);
             gpa.free(self.options);
             actions.freeUiActions(gpa, self.actions);
+            self.paint.deinit(gpa);
+        }
+    };
+
+    pub const Painted = struct {
+        /// The outbox of the UI whose options were evaluated.
+        seq: u32,
+        /// The options with the values of their functions. Null when memory
+        /// ran out.
+        options: ?[]const u8,
+        /// When a value may change, in ms since the epoch.
+        expires_ms: ?i64,
+
+        pub fn deinit(self: Painted, gpa: std.mem.Allocator) void {
+            if (self.options) |options| gpa.free(options);
         }
     };
 
@@ -296,9 +316,10 @@ pub const Agent = struct {
         restart: ?Restart = null,
         /// Startup notices sent to every attaching UI. Must outlive the agent.
         notices: []const Notice = &.{},
-        /// Widget content callbacks. Pointed-to state must outlive the agent.
-        widgets: widgets.Source = .builtin,
-        activity_display: widgets.ActivityDisplay = .{},
+        /// Computes the values of the functions in the options of a UI.
+        /// Pointed-to state must outlive the agent.
+        functions: ui_options.Functions = .none,
+        activity_display: ui_status.ActivityDisplay = .{},
         /// The key bindings. Must outlive the agent.
         bindings: *actions.Bindings,
         /// Runs the functions that keys are bound to.
@@ -478,7 +499,7 @@ pub const Agent = struct {
             .inbox = .init(&self.doorbell, &self.inbox_buffer),
             .events = .init(&self.doorbell, &self.events_buffer),
             .actions = .init(&self.actions_buffer),
-            .widgets = options.widgets,
+            .functions = options.functions,
             .activity_display = options.activity_display,
             .retry = options.retry,
             .outbox_bytes = options.outbox_bytes,
@@ -651,7 +672,8 @@ pub const Agent = struct {
                 .err => |msg| self.gpa.free(msg),
             },
             .dialog_close, .catalog, .models, .compacting => {},
-            .key_ended, .delivered, .painted, .outbox => {},
+            .painted => |painted| painted.deinit(self.gpa),
+            .key_ended, .delivered, .outbox => {},
         };
         self.bindings.changed = null;
         actions.freeList(self.gpa, self.available);
@@ -729,7 +751,7 @@ pub const Agent = struct {
 
     /// Populates `status` with session usage priced at current model rates.
     /// Callable from any task.
-    pub fn fillUsage(self: *Agent, arena: std.mem.Allocator, status: *widgets.Status) std.mem.Allocator.Error!void {
+    pub fn fillUsage(self: *Agent, arena: std.mem.Allocator, status: *ui_status.Status) std.mem.Allocator.Error!void {
         const entries = entries: {
             self.status_lock.lockUncancelable(self.io);
             defer self.status_lock.unlock(self.io);
@@ -739,7 +761,7 @@ pub const Agent = struct {
         defer self.usage_lock.unlock(self.io);
         status.usage = models.totalOf(self.used);
         status.cost = .of(entries, self.used);
-        const list = try arena.alloc(widgets.ModelUse, self.used.map.count());
+        const list = try arena.alloc(ui_status.ModelUse, self.used.map.count());
         for (list, self.used.map.keys(), self.used.map.values()) |*item, name, usage| {
             const prices = if (models.indexOf(entries, name)) |index| entries[index].cost else null;
             item.* = .{ .name = try arena.dupe(u8, name), .usage = usage, .cost = if (prices) |known| models.cost(known, usage) else null };
@@ -770,22 +792,26 @@ pub const Agent = struct {
 
     /// Returns all available actions (including extension actions) with bound
     /// keys, allocated in `arena`. Thread-safe.
-    pub fn actionList(self: *Agent, arena: std.mem.Allocator) std.mem.Allocator.Error![]const widgets.Hint {
+    pub fn actionList(self: *Agent, arena: std.mem.Allocator) std.mem.Allocator.Error![]const ui_status.Hint {
         return self.actionHints(arena, true);
     }
 
     /// Returns available core and tool actions with bound keys, excluding
     /// extension actions. Allocated in `arena`. Thread-safe.
-    pub fn statusActions(self: *Agent, arena: std.mem.Allocator) std.mem.Allocator.Error![]const widgets.Hint {
+    pub fn statusActions(self: *Agent, arena: std.mem.Allocator) std.mem.Allocator.Error![]const ui_status.Hint {
         return self.actionHints(arena, false);
     }
 
-    fn actionHints(self: *Agent, arena: std.mem.Allocator, include_custom: bool) std.mem.Allocator.Error![]const widgets.Hint {
+    fn actionHints(
+        self: *Agent,
+        arena: std.mem.Allocator,
+        include_custom: bool,
+    ) std.mem.Allocator.Error![]const ui_status.Hint {
         const hints = hints: {
             self.status_lock.lockUncancelable(self.io);
             defer self.status_lock.unlock(self.io);
             const slice = if (include_custom) self.available else self.available[0..self.core_actions];
-            const hints = try arena.alloc(widgets.Hint, slice.len);
+            const hints = try arena.alloc(ui_status.Hint, slice.len);
             for (slice, hints) |action, *hint| {
                 hint.* = .{
                     .name = try arena.dupe(u8, action.name),
@@ -936,7 +962,11 @@ pub const Agent = struct {
     /// Self-contained snapshot handed from `Owner` to `paintWorker`.
     pub const PaintJob = struct {
         arena: std.heap.ArenaAllocator,
-        status: widgets.Status,
+        status: ui_status.Status,
+        /// The outbox of the UI.
+        seq: u32 = 0,
+        /// The options with their functions.
+        options: []const u8 = "",
 
         pub fn deinit(self: *PaintJob, gpa: std.mem.Allocator) void {
             self.arena.deinit();
@@ -944,42 +974,55 @@ pub const Agent = struct {
         }
     };
 
-    /// Renders widgets from `job`'s snapshot and tells the owner when they expire.
-    /// Owns `job` and frees it before returning.
+    /// Evaluates the functions in the options of `job` and gives the owner
+    /// the result. Owns `job` and frees it before returning.
     pub fn paintWorker(self: *Agent, job: *PaintJob) void {
         defer job.deinit(self.gpa);
-        const expires = self.paint(job.arena.allocator(), job.status) catch null;
-        self.events.putUncancelable(self.io, .{ .painted = expires }) catch unreachable;
+        const span = trace.begin("agent.paint");
+        defer span.end();
+        var painted: Painted = .{ .seq = job.seq, .options = null, .expires_ms = null };
+        if (self.functions.evaluate(job.arena.allocator(), job.options, job.status)) |evaluated| {
+            if (evaluated) |found| {
+                painted.options = self.gpa.dupe(u8, found.json) catch null;
+                painted.expires_ms = found.expires_ms;
+            }
+        } else |_| {}
+        self.events.putUncancelable(self.io, .{ .painted = painted }) catch unreachable;
     }
 
     /// Runs the ui_attach hooks of `attach` and gives the owner what they
     /// made. Runs on a task of its own, which the owner started.
     pub fn attachWorker(self: *Agent, attach: Attach) void {
         defer attach.deinit(self.gpa);
-        const attached = self.hookAttach(attach.seq, attach.name, attach.options, attach.actions);
+        const attached = self.hookAttach(attach);
         self.events.putUncancelable(self.io, .{ .attached = attached }) catch unreachable;
     }
 
-    fn hookAttach(
-        self: *Agent,
-        seq: u32,
-        name: []const u8,
-        options: []const u8,
-        declared: []const actions.UiAction,
-    ) Attached {
+    fn hookAttach(self: *Agent, attach: Attach) Attached {
+        const seq = attach.seq;
+        const name = attach.name;
         const arena = self.gpa.create(std.heap.ArenaAllocator) catch return .{ .seq = seq, .arena = null };
         arena.* = .init(self.gpa);
         var notes: Notes = .{ .arena = arena.allocator() };
-        const changed = self.registry.uiAttach(notes.arena, .{ .name = name, .options_json = options }, notes.notify());
-        const unknown = ui_options.unknown(notes.arena, options, changed.options_json) catch &.{};
+        self.functions.clear();
+        const changed = self.registry.uiAttach(
+            notes.arena,
+            .{ .name = name, .options_json = attach.options },
+            notes.notify(),
+        );
+        const evaluated = self.functions.evaluate(notes.arena, changed.options_json, attach.paint.status) catch null;
+        const options = if (evaluated) |found| found.json else changed.options_json;
+        const unknown = ui_options.unknown(notes.arena, attach.options, options) catch &.{};
         for (unknown) |path| notes.add(.err, notes.arena.print("the UI {s} has no option {s}", .{ name, path }) catch continue);
-        self.noteActions(&notes, name, declared);
+        self.noteActions(&notes, name, attach.actions);
         return .{
             .seq = seq,
             .arena = arena,
             .name = notes.arena.dupe(u8, name) catch "",
-            .options = notes.arena.dupe(u8, changed.options_json) catch "",
-            .actions = actions.dupeUiActions(notes.arena, declared) catch &.{},
+            .options = notes.arena.dupe(u8, options) catch "",
+            .functions = if (evaluated != null) notes.arena.dupe(u8, changed.options_json) catch null else null,
+            .expires_ms = if (evaluated) |found| found.expires_ms else null,
+            .actions = actions.dupeUiActions(notes.arena, attach.actions) catch &.{},
             .notes = notes.list.items,
         };
     }
@@ -1016,27 +1059,6 @@ pub const Agent = struct {
                 .{ ui, wanted },
             ) catch continue);
         }
-    }
-
-    /// Makes the widgets from `status`. Returns when they expire, in ms since the epoch.
-    fn paint(self: *Agent, arena: std.mem.Allocator, status: widgets.Status) std.mem.Allocator.Error!?i64 {
-        const span = trace.begin("agent.paint");
-        defer span.end();
-        var expires: ?i64 = null;
-        if (self.widgets.footer(arena, status)) |made| {
-            try self.postWidget(widgets.footer, made.content);
-            expires = made.expires_ms;
-        }
-        if (self.widgets.editor(arena, status)) |made| {
-            try self.postWidget(widgets.editor, &made.content);
-            if (made.expires_ms) |at| expires = @min(at, expires orelse at);
-        }
-        return expires;
-    }
-
-    fn postWidget(self: *Agent, name: []const u8, rows: []const widgets.Row) std.mem.Allocator.Error!void {
-        const widget = try protocol.core.Widget.init(self.gpa, name, rows);
-        self.events.putUncancelable(self.io, .{ .message = .{ .widget = widget } }) catch unreachable;
     }
 
     fn post(ctx: *anyopaque, message: protocol.core.Message) bool {
@@ -1222,7 +1244,7 @@ pub const Agent = struct {
     /// How many prompts can wait while the agent is busy.
     pub const max_queued = 8;
 
-    /// The least time between two paints that widgets ask for.
+    /// The least time between two evaluations of the functions in UI options.
     pub const min_refresh_ms = 100;
 };
 
@@ -1306,78 +1328,65 @@ fn testOptions(providers: []const Agent.NamedProvider) Agent.Options {
         .models = (&test_model)[0..1],
         .model = 0,
         .cwd = "/work",
-        // No widgets, so that a test knows which messages come.
-        .widgets = .{ .footerFn = noFooter, .editorFn = noEditor },
         .activity_display = .{ .delay_ms = 0, .hold_ms = 0 },
         .retry = .{ .base_delay_ms = 0, .jitter = false },
     };
 }
+/// Options of the form `{"footer":"N"}`, where N counts the evaluations.
+/// The first two expire at once. Options without "fn" hold no function.
+const CountingFunctions = struct {
+    count: u32 = 0,
 
-fn noFooter(_: ?*anyopaque, _: std.mem.Allocator, _: widgets.Status) ?widgets.Made([]const widgets.Row) {
-    return null;
-}
+    fn functions(self: *CountingFunctions) ui_options.Functions {
+        return .{ .ctx = self, .evaluateFn = evaluate };
+    }
 
-fn noEditor(_: ?*anyopaque, _: std.mem.Allocator, _: widgets.Status) ?widgets.Made([2]widgets.Row) {
-    return null;
-}
+    fn evaluate(
+        ctx: ?*anyopaque,
+        arena: std.mem.Allocator,
+        options: []const u8,
+        status: ui_status.Status,
+    ) error{OutOfMemory}!?ui_options.Evaluated {
+        const self: *CountingFunctions = @ptrCast(@alignCast(ctx.?));
+        if (std.mem.find(u8, options, "fn") == null) return null;
+        self.count += 1;
+        return .{
+            .json = try arena.print("{{\"footer\":\"{d}\"}}", .{self.count}),
+            .expires_ms = if (self.count < 3) status.now_ms else null,
+        };
+    }
+};
 
-/// A top border of one segment that tells the activity.
-fn statusEditor(_: ?*anyopaque, arena: std.mem.Allocator, status: widgets.Status) ?widgets.Made([2]widgets.Row) {
-    const segment = tools.content.text(arena, if (status.activity) |activity| activity.text else "idle") catch return null;
-    return .{ .content = .{ arena.dupe(tools.content.Content, &.{segment}) catch return null, &.{} } };
-}
-
-/// A footer of one segment that tells the status.
-fn statusFooter(_: ?*anyopaque, arena: std.mem.Allocator, status: widgets.Status) ?widgets.Made([]const widgets.Row) {
-    const text = arena.print("{s} {?t} {s} {d}", .{ status.model, status.level, status.cwd, status.usage.input }) catch return null;
-    const segment = tools.content.text(arena, text) catch return null;
-    return .{ .content = arena.dupe(widgets.Row, &.{arena.dupe(tools.content.Content, &.{segment}) catch return null}) catch return null };
-}
-
-/// Footer callback that counts paints and expires immediately on the first two.
-fn countingFooter(ctx: ?*anyopaque, arena: std.mem.Allocator, status: widgets.Status) ?widgets.Made([]const widgets.Row) {
-    const count: *usize = @ptrCast(@alignCast(ctx.?));
-    count.* += 1;
-    const segment = tools.content.text(arena, arena.print("{d}", .{count.*}) catch return null) catch return null;
-    const rows = arena.dupe(widgets.Row, &.{arena.dupe(tools.content.Content, &.{segment}) catch return null}) catch return null;
-    return .{ .content = rows, .expires_ms = if (count.* < 3) status.now_ms else null };
-}
-
-test "a widget that expires is made again, though nothing changed" {
-    var count: usize = 0;
+test "the functions in the options of a UI give new values when they expire, though nothing changed" {
+    var counting: CountingFunctions = .{};
     var options = testOptions(&.{});
-    options.widgets = .{ .ctx = &count, .footerFn = countingFooter, .editorFn = noEditor };
+    options.functions = counting.functions();
+    var next: EventLog = .{ .skip = helpers.isActionState };
+    defer next.deinit();
     var harness: Harness = undefined;
     try harness.initOptions(&.{}, options);
     defer harness.deinit();
-    harness.log.skip = null;
 
-    try expectFooter(&harness.log, "3");
+    const response = try harness.reattach(&next, "{\"footer\":\"fn\"}");
+    try testing.expectEqualStrings("{\"footer\":\"1\"}", response.result.attach.options);
+    try expectOptions(&next, "{\"footer\":\"3\"}");
+    try testing.expectEqual(2, next.count(.options));
+    try harness.sendFrom(next.sink(), .detach);
+    try next.waitFor(.response, 2);
 }
 
-/// Waits until the last footer that `log` got is one segment with `text`.
-fn expectFooter(log: *EventLog, text: []const u8) !void {
-    return expectWidget(log, widgets.footer, text);
-}
-
-/// Waits until the last widget `name` that `log` got starts with `text`.
-fn expectWidget(log: *EventLog, name: []const u8, text: []const u8) !void {
-    var seen: usize = 0;
+/// Waits until the last options that `log` got are `json`.
+fn expectOptions(log: *EventLog, json: []const u8) !void {
     while (true) {
         log.collect();
-        var last: ?protocol.core.Widget = null;
+        var last: ?[]const u8 = null;
         for (log.events.items) |event| switch (event) {
-            .widget => |widget| if (std.mem.eql(u8, widget.name, name)) {
-                last = widget;
-            },
+            .options => |options| last = options,
             else => {},
         };
-        if (last) |widget| {
-            if (std.mem.eql(u8, widget.rows[0][0].text, text)) return;
-        }
-        seen = log.count(.widget);
-        log.waitFor(.widget, seen + 1) catch {
-            std.debug.print("the last {s}: {s}\n", .{ name, if (last) |widget| widget.rows[0][0].text else "none" });
+        if (last) |options| if (std.mem.eql(u8, options, json)) return;
+        log.waitFor(.options, log.count(.options) + 1) catch {
+            std.debug.print("the last options: {s}\n", .{last orelse "none"});
             return error.Timeout;
         };
     }
@@ -1428,10 +1437,9 @@ fn expectStatus(log: *EventLog, expected: protocol.core.Status) !void {
     }
 }
 
-test "editor borders show run activity and replay to next UI" {
-    var options = testOptions(&.{});
-    options.widgets = .{ .footerFn = noFooter, .editorFn = statusEditor };
-    var next: EventLog = .{ .skip = helpers.isWidgetless };
+test "a UI hears the activity of a run, and a UI that attaches later hears that it ended" {
+    const options = testOptions(&.{});
+    var next: EventLog = .{ .skip = helpers.isActionState };
     defer next.deinit();
     var harness: Harness = undefined;
     try harness.initOptions(&.{.{ .text = &.{"partial"}, .wait_for_abort = true }}, options);
@@ -1439,26 +1447,25 @@ test "editor borders show run activity and replay to next UI" {
     harness.log.skip = null;
 
     try harness.submit("go");
-    try expectWidget(&harness.log, widgets.editor, "Working");
+    try expectActivity(&harness.log, "Working");
     try testing.expect(harness.agent.trigger("interrupt"));
-    try expectWidget(&harness.log, widgets.editor, "idle");
+    try expectActivity(&harness.log, null);
 
     try harness.send(.detach);
     try harness.log.waitFor(.response, harness.log.count(.response) + 1);
     try harness.sendFrom(next.sink(), .{ .attach = .{} });
     try next.waitFor(.response, 1);
-    try expectWidget(&next, widgets.editor, "idle");
+    try expectActivity(&next, null);
     // The response to a detach is the last message, so none arrives after the log is gone.
     try harness.sendFrom(next.sink(), .detach);
     try next.waitFor(.response, 2);
 }
 
-test "footer updates on usage or selection change and replays on attach" {
+test "a UI that attaches later gets the selection and the usage of the session" {
     var options = testOptions(&.{});
     options.models = &choices;
     options.level = .high;
-    options.widgets = .{ .footerFn = statusFooter, .editorFn = noEditor };
-    var next: EventLog = .{ .skip = helpers.isWidgetless };
+    var next: EventLog = .{ .skip = helpers.isActionState };
     defer next.deinit();
     var harness: Harness = undefined;
     try harness.initOptions(&.{.{ .text = &.{"hi"}, .usage = .{ .input = 7, .output = 2 } }}, options);
@@ -1466,23 +1473,28 @@ test "footer updates on usage or selection change and replays on attach" {
     harness.log.skip = null;
 
     try harness.run("go");
-    try expectFooter(&harness.log, "fake/wide high /work 7");
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    var status: widgets.Status = .{ .model = "", .cwd = "" };
+    var status: ui_status.Status = .{ .model = "", .cwd = "" };
     try harness.agent.fillUsage(arena_state.allocator(), &status);
     try testing.expectEqual(@as(u64, 7), status.usage.input);
 
     _ = try harness.ask(.{ .set_model = try testing.allocator.dupe(u8, "plain") });
-    try expectFooter(&harness.log, "fake/plain null /work 7");
     try harness.agent.choose("narrow", .low);
-    try expectFooter(&harness.log, "fake/narrow low /work 7");
+    try harness.log.waitFor(.selection, 2);
 
     try harness.send(.detach);
     try harness.log.waitFor(.response, harness.log.count(.response) + 1);
     try harness.sendFrom(next.sink(), .{ .attach = .{} });
     try next.waitFor(.response, 1);
-    try expectFooter(&next, "fake/narrow low /work 7");
+    const attached = next.events.items[0].response.outcome.result.attach;
+    try testing.expectEqualStrings("fake/narrow", attached.model);
+    try testing.expectEqual(.low, attached.level);
+    try next.waitFor(.usage, 1);
+    for (next.events.items) |event| switch (event) {
+        .usage => |report| try testing.expectEqual(7, models.totalOf(report.session).input),
+        else => {},
+    };
 }
 
 /// Outcome of a request: `ok` or the returned error code.
@@ -1545,6 +1557,17 @@ const Harness = struct {
         try self.log.waitFor(.response, 1);
         for (self.log.events.items) |event| event.deinit(testing.allocator);
         self.log.events.clearRetainingCapacity();
+    }
+
+    /// Detaches the UI of the harness and attaches `log` with `options`.
+    /// Returns the outcome of the attach, which `log` owns.
+    fn reattach(self: *Harness, log: *EventLog, options: []const u8) !protocol.core.Response.Outcome {
+        try self.send(.detach);
+        try self.log.waitFor(.response, self.log.count(.response) + 1);
+        try self.sendFrom(log.sink(), .{ .attach = .{ .options = try testing.allocator.dupe(u8, options) } });
+        try log.waitFor(.response, 1);
+        for (log.events.items) |event| if (event == .response) return event.response.outcome;
+        unreachable;
     }
 
     fn deinit(self: *Harness) void {
@@ -2301,7 +2324,8 @@ test "agent resumes earlier history and usage on next request" {
         .{ .assistant = .{ .text = "first", .tool_calls = &.{} } },
         .{ .user = "two" },
     }, harness.request(0).messages);
-    const report = (try harness.usage(arena_state.allocator()))[0];
+    const reports = try harness.usage(arena_state.allocator());
+    const report = reports[reports.len - 1];
     try testing.expectEqualStrings("fake/model", report.model);
     try testing.expectEqual(2, report.session.map.count());
     try testing.expectEqual(provider.Usage{ .input = 107, .output = 5 }, report.session.map.get("fake/model").?);
@@ -2413,18 +2437,20 @@ test "an attach that asks for a replay gets the conversation of the session agai
     try second.waitFor(.replay_end, 1);
 
     try testing.expectEqualSlices(Tag, &.{
-        .response, .replay_start, .user_message, .thinking_delta, .tool_call, .tool_result, .text_delta, .usage, .replay_end,
+        .response,  .usage,       .replay_start, .user_message, .thinking_delta,
+        .tool_call, .tool_result, .text_delta,   .replay_end,
     }, try second.tags(arena));
     const again = second.events.items;
-    try testing.expectEqualStrings("go", again[2].user_message);
-    try testing.expectEqualStrings("hm", again[3].thinking_delta);
+    try testing.expectEqualStrings("go", again[3].user_message);
+    try testing.expectEqualStrings("hm", again[4].thinking_delta);
     try testing.expectEqualStrings("render 1", live[called.?].tool_call.summary.text);
-    try testing.expectEqualDeep(live[called.?].tool_call, again[4].tool_call);
-    try testing.expectEqualDeep(live[shown.?].tool_result, again[5].tool_result);
-    try testing.expectEqualStrings("done", again[6].text_delta);
-    try testing.expectEqual(provider.Usage{ .input = 30, .output = 2, .cache_read = 10 }, again[7].usage.session.map.get("fake/model").?);
-    try testing.expectEqual(provider.Usage{ .input = 20, .cache_read = 10 }, again[7].usage.request);
-    try testing.expectEqual(30, again[7].usage.context_tokens);
+    try testing.expectEqualDeep(live[called.?].tool_call, again[5].tool_call);
+    try testing.expectEqualDeep(live[shown.?].tool_result, again[6].tool_result);
+    try testing.expectEqualStrings("done", again[7].text_delta);
+    const session_usage = again[1].usage.session.map.get("fake/model").?;
+    try testing.expectEqual(provider.Usage{ .input = 30, .output = 2, .cache_read = 10 }, session_usage);
+    try testing.expectEqual(provider.Usage{ .input = 20, .cache_read = 10 }, again[1].usage.request);
+    try testing.expectEqual(30, again[1].usage.context_tokens);
 }
 
 test "an attach during a streaming reply replays the reply so far" {
@@ -2942,7 +2968,7 @@ test "the calls of the session and of its subagents keep long output in the dire
 }
 
 /// A restart hook that records the call and fails.
-fn hasAction(hints: []const widgets.Hint, name: []const u8) bool {
+fn hasAction(hints: []const ui_status.Hint, name: []const u8) bool {
     for (hints) |hint| if (std.mem.eql(u8, hint.name, name)) return true;
     return false;
 }
@@ -5516,9 +5542,8 @@ test "notices that come while no UI is attached reach the next UI that attaches"
     try testing.expectEqualStrings("the model fake/late is not known any more; using fake/a", texts.items[1]);
 }
 
-test "the editor shows that a catalog downloads" {
+test "a UI hears that a catalog downloads" {
     var options = testOptions(&.{});
-    options.widgets = .{ .footerFn = noFooter, .editorFn = statusEditor };
     options.activity_display = .{ .delay_ms = 20, .hold_ms = 20 };
     var harness: Harness = undefined;
     try harness.initOptions(&.{}, options);
@@ -5526,9 +5551,9 @@ test "the editor shows that a catalog downloads" {
     harness.log.skip = null;
 
     harness.agent.catalogProgress(.{ .loading = 40 });
-    try expectWidget(&harness.log, widgets.editor, "Downloading model catalog");
+    try expectStatus(&harness.log, .{ .working = .{ .text = "Downloading model catalog", .progress = 40 } });
     harness.agent.catalogProgress(.idle);
-    try expectWidget(&harness.log, widgets.editor, "idle");
+    try expectActivity(&harness.log, null);
 }
 
 fn expectSelection(harness: *Harness, model: []const u8, level: ?models.Level) !void {
@@ -5711,7 +5736,7 @@ test "each request reports its usage and what each model used in the session, wh
     try testing.expectEqual(provider.Usage{ .input = 1210, .output = 155, .cache_read = 2250 }, reports[2].session.map.get("fake/priced").?);
     try testing.expectEqual(@as(u64, 1265), reports[2].context_tokens);
 
-    var status: widgets.Status = .{ .model = "", .cwd = "" };
+    var status: ui_status.Status = .{ .model = "", .cwd = "" };
     try harness.agent.fillUsage(arena, &status);
     try testing.expectEqual(provider.Usage{ .input = 1210, .output = 155, .cache_read = 2250 }, status.usage);
     // 1210 * 2 + 155 * 10 + 2250 * 1 per million tokens.
@@ -5719,7 +5744,7 @@ test "each request reports its usage and what each model used in the session, wh
     try testing.expectEqual(0, status.cost.unpriced);
     try testing.expectEqualStrings("fake/priced", status.models[0].name);
     try testing.expectApproxEqAbs(@as(f64, 0.00622), status.models[0].cost.?, 1e-12);
-    try testing.expectEqual(widgets.Status.Context{ .tokens = 1265, .window = 2000 }, status.context.?);
+    try testing.expectEqual(ui_status.Status.Context{ .tokens = 1265, .window = 2000 }, status.context.?);
 }
 
 test "usage arrives after the reply it belongs to and before the tool results" {
@@ -5752,7 +5777,7 @@ test "a model without a price leaves its use out of the cost until it has a pric
 
     try harness.run("go");
 
-    var status: widgets.Status = .{ .model = "", .cwd = "" };
+    var status: ui_status.Status = .{ .model = "", .cwd = "" };
     try harness.agent.fillUsage(arena, &status);
     try testing.expectEqual(models.Spent{ .unpriced = 1 }, status.cost);
     try testing.expectEqual(null, status.models[0].cost);
@@ -5861,8 +5886,7 @@ test "tool activity text reaches current and attaching UIs without persisting ac
     const registry = builder.registry();
     var options = testOptions(&.{});
     options.registry = &registry;
-    options.widgets = .{ .footerFn = noFooter, .editorFn = statusEditor };
-    var next: EventLog = .{ .skip = helpers.isWidgetless };
+    var next: EventLog = .{ .skip = helpers.isActionState };
     defer next.deinit();
     var harness: Harness = undefined;
     try harness.initOptions(&.{
@@ -5876,14 +5900,12 @@ test "tool activity text reaches current and attaching UIs without persisting ac
 
     try harness.submit("go");
     try stating.entered.waitTimeout(testing.io, within);
-    try expectWidget(&harness.log, widgets.editor, "Reading tests");
     try expectActivity(&harness.log, "Reading tests");
     stating.go.set(testing.io);
-    try expectWidget(&harness.log, widgets.editor, "idle");
     try expectActivity(&harness.log, null);
 
     try harness.submit("again");
-    try expectWidget(&harness.log, widgets.editor, "Working");
+    try expectActivity(&harness.log, "Working");
 
     try harness.send(.detach);
     try harness.log.waitFor(.response, harness.log.count(.response) + 1);
@@ -5895,32 +5917,29 @@ test "tool activity text reaches current and attaching UIs without persisting ac
     try next.waitFor(.response, 2);
 }
 
-test "activity text stays valid while widgets paint concurrently with an update" {
-    const PausingWidgets = struct {
+test "activity text stays valid while options are evaluated concurrently with an update" {
+    const PausingFunctions = struct {
         const Self = @This();
         paused: std.Io.Event = .unset,
         go: std.Io.Event = .unset,
         observed: ?[]const u8 = null,
         gpa: std.mem.Allocator,
 
-        fn footer(ctx: ?*anyopaque, _: std.mem.Allocator, status: widgets.Status) ?widgets.Made([]const widgets.Row) {
+        fn evaluate(
+            ctx: ?*anyopaque,
+            arena: std.mem.Allocator,
+            _: []const u8,
+            status: ui_status.Status,
+        ) error{OutOfMemory}!?ui_options.Evaluated {
             const self: *Self = @ptrCast(@alignCast(ctx.?));
-            const activity = status.activity orelse return null;
-            if (!self.paused.isSet() and std.mem.eql(u8, activity.text, "First step")) {
+            const text = if (status.activity) |activity| activity.text else "idle";
+            if (!self.paused.isSet() and std.mem.eql(u8, text, "First step")) {
                 self.paused.set(testing.io);
                 self.go.waitUncancelable(testing.io);
+                // The snapshot holds its text after the activity changed.
+                self.observed = try self.gpa.dupe(u8, status.activity.?.text);
             }
-            return null;
-        }
-
-        fn editor(ctx: ?*anyopaque, arena: std.mem.Allocator, status: widgets.Status) ?widgets.Made([2]widgets.Row) {
-            const self: *Self = @ptrCast(@alignCast(ctx.?));
-            if (self.paused.isSet() and self.observed == null) {
-                if (status.activity) |activity| {
-                    self.observed = self.gpa.dupe(u8, activity.text) catch null;
-                }
-            }
-            return statusEditor(null, arena, status);
+            return .{ .json = try arena.print("{{\"editor\":\"{s}\"}}", .{text}) };
         }
     };
     const Stepping = struct {
@@ -5941,7 +5960,7 @@ test "activity text stays valid while widgets paint concurrently with an update"
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var stepping: Stepping = .{};
-    var pausing: PausingWidgets = .{ .gpa = testing.allocator };
+    var pausing: PausingFunctions = .{ .gpa = testing.allocator };
     defer if (pausing.observed) |text| testing.allocator.free(text);
     var builder: Registry.Builder = try .init(arena_state.allocator());
     try builder.register(.{
@@ -5954,7 +5973,9 @@ test "activity text stays valid while widgets paint concurrently with an update"
     const registry = builder.registry();
     var options = testOptions(&.{});
     options.registry = &registry;
-    options.widgets = .{ .ctx = &pausing, .footerFn = PausingWidgets.footer, .editorFn = PausingWidgets.editor };
+    options.functions = .{ .ctx = &pausing, .evaluateFn = PausingFunctions.evaluate };
+    var next: EventLog = .{};
+    defer next.deinit();
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{ .calls = &.{toolCall("call-1", "status", "{}")}, .finish = .tool_calls },
@@ -5964,17 +5985,19 @@ test "activity text stays valid while widgets paint concurrently with an update"
     defer pausing.go.set(testing.io);
     defer stepping.second.set(testing.io);
     defer stepping.done.set(testing.io);
-    harness.log.skip = null;
+    _ = try harness.reattach(&next, "{}");
 
-    try harness.submit("go");
+    try harness.sendFrom(next.sink(), .{ .submit = try testing.allocator.dupe(u8, "go") });
     try pausing.paused.waitTimeout(testing.io, within);
     stepping.second.set(testing.io);
-    try expectActivity(&harness.log, "Second step");
+    try expectActivity(&next, "Second step");
     pausing.go.set(testing.io);
-    try expectWidget(&harness.log, widgets.editor, "Second step");
+    try expectOptions(&next, "{\"editor\":\"Second step\"}");
     try testing.expectEqualStrings("First step", pausing.observed.?);
     stepping.done.set(testing.io);
-    try harness.log.waitFor(.agent_end, 1);
+    try next.waitFor(.agent_end, 1);
+    try harness.sendFrom(next.sink(), .detach);
+    try next.waitFor(.response, next.count(.response) + 1);
 }
 
 test "activity text stays valid during hold window after run ends and across identical updates" {
@@ -6005,9 +6028,8 @@ test "activity text stays valid during hold window after run ends and across ide
     const registry = builder.registry();
     var options = testOptions(&.{});
     options.registry = &registry;
-    options.widgets = .{ .footerFn = noFooter, .editorFn = statusEditor };
     options.activity_display = .{ .delay_ms = 0, .hold_ms = 5000 };
-    var next: EventLog = .{ .skip = helpers.isWidgetless };
+    var next: EventLog = .{ .skip = helpers.isActionState };
     defer next.deinit();
     var harness: Harness = undefined;
     try harness.initOptions(&.{
@@ -6028,11 +6050,6 @@ test "activity text stays valid during hold window after run ends and across ide
     try harness.sendFrom(next.sink(), .{ .attach = .{} });
     try next.waitFor(.response, 1);
     try expectActivity(&next, "Reading tests");
-    // Repaint during hold_ms so paintWorker reads agent.activity.
-    const widgets_before = next.count(.widget);
-    try harness.agent.choose("fake/model", .low);
-    try next.waitFor(.widget, widgets_before + 1);
-    try expectWidget(&next, widgets.editor, "Reading tests");
     try harness.sendFrom(next.sink(), .detach);
     try next.waitFor(.response, 2);
 }

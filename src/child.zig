@@ -1126,25 +1126,7 @@ test "the built jig freezes Lua tool and hook registration after init" {
     return error.TestUnexpectedResult;
 }
 
-/// Waits for a footer with `rows` rows and returns it. The log owns it.
-fn waitForFooter(messages: *Messages, rows: usize) !protocol.core.Widget {
-    var seen: usize = 0;
-    while (true) {
-        try messages.waitFor(.widget, seen + 1);
-        seen = messages.count(.widget);
-        var index = messages.events.items.len;
-        while (index > 0) : (index -= 1) switch (messages.events.items[index - 1]) {
-            // The newest footer counts, and the other widgets come between.
-            .widget => |widget| if (std.mem.eql(u8, widget.name, "footer")) {
-                if (widget.rows.len == rows) return widget;
-                break;
-            },
-            else => {},
-        };
-    }
-}
-
-test "built jig sends footer and includes jig.ui.footer additions" {
+test "built jig gives the values of the functions in UI options" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1157,18 +1139,17 @@ test "built jig sends footer and includes jig.ui.footer additions" {
     try tmp.dir.createDirPath(io, "jig");
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
         \\jig.model = "fake"
-        \\local default = jig.ui.footer
-        \\function jig.ui.footer(ctx)
-        \\  local rows = default(ctx)
-        \\  rows[3] = { "mine", ctx.model .. " " .. (jig.usage().output == ctx.usage.output and "same" or "other") }
-        \\  return rows
-        \\end
+        \\jig.on("ui_attach", function(_, ui)
+        \\  ui.options.footer = function(ctx)
+        \\    return { { ctx.model .. " " .. (jig.usage().output == ctx.usage.output and "same" or "other") } }
+        \\  end
+        \\end)
     });
     const environ = try testEnviron(arena, tmp.dir);
 
-    for ([_]struct { []const []const u8, usize }{
-        .{ &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "fake" }, 2 },
-        .{ &.{ exe, "--stdio", "--no-session" }, 3 },
+    for ([_]struct { []const []const u8, []const u8 }{
+        .{ &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "fake" }, "{\"footer\":null}" },
+        .{ &.{ exe, "--stdio", "--no-session" }, "{\"footer\":[[\"fake/fake same\"]]}" },
     }) |case| {
         var messages: Messages = .{};
         defer messages.deinit();
@@ -1176,15 +1157,13 @@ test "built jig sends footer and includes jig.ui.footer additions" {
         defer ending.deinit();
         const child = try Child.start(testing.allocator, io, case[0], .{ .dir = tmp.dir }, &environ, null, messages.sink(), ending.sink());
         defer child.stop();
-        try testing.expect(child.sink().send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
-        const footer = try waitForFooter(&messages, case[1]);
-        // HOME is the directory that the child runs in.
-        try testing.expectEqualStrings("~", footer.rows[0][0].text);
-        try testing.expectEqualStrings("fake/fake", footer.rows[1][1].text);
-        if (case[1] == 3) {
-            try testing.expectEqualStrings("mine", footer.rows[2][0].text);
-            try testing.expectEqualStrings("fake/fake same", footer.rows[2][1].text);
-        }
+        const options = try testing.allocator.dupe(u8, "{\"footer\":null}");
+        const attach: Request = .{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{ .options = options } } };
+        try testing.expect(child.sink().send(attach));
+        try messages.waitFor(.response, 1);
+        for (messages.events.items) |event| if (event == .response) {
+            try testing.expectEqualStrings(case[1], event.response.outcome.result.attach.options);
+        };
     }
 }
 

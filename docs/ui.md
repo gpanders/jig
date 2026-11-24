@@ -2,23 +2,21 @@
 
 ## Styled text
 
-UI functions accept segments built from spans:
+UI functions and options accept segments built from spans:
 
 - A **span** is a plain string or `{ "text", attrs }`.
-- A **segment** is a plain string or a list of spans: `{ span1, span2, ... }`.
+- A **segment** is a span or a list of spans: `{ span1, span2, ... }`.
 
 ```lua
 -- Plain segment
 "plain"
 
--- Single styled span wrapped as a segment
-{ { "warning", { role = "warning", bold = true } } }
+-- Segment of one styled span
+{ "warning", { role = "warning", bold = true } }
 
 -- Segment with multiple spans
 { "↑12k ", { "95%", { role = "error" } } }
 ```
-
-Footer and editor rows expect segments, so wrap a single styled span in an outer table.
 
 Supported `attrs` fields:
 
@@ -57,45 +55,23 @@ Each hook sees changes made by earlier hooks. Unknown option keys emit a notice 
 | `cursor.style` | `"beam"` | Editor cursor shape: `"block"`, `"beam"`, or `"underline"`. |
 | `cursor.blink` | `true` | Whether the editor cursor blinks. |
 | `open_call_rows` | `20` | Maximum rows shown in an expanded tool call body (`0` shows all). |
+| `footer` | `nil` | Rows below the editor. `nil` shows the directory, the usage, and the model. |
+| `editor` | `nil` | Editor borders. `nil` shows active status and available action keys. |
 
 Each mark is a span one cell wide and uses the default color for its kind unless `role` is set. Only `marks.running` animates a spinner.
 
-## Footer
+### Values that change
 
-`jig.ui.footer(ctx)` returns a list of rows, where each row is a list of segments. The UI distributes segments evenly across the width (two segments align to the left and right edges).
-
-Assign a new function to `jig.ui.footer` to customize it. Call the previous function to extend the default footer:
+Any option value can be a function. Jig calls it with `ctx` and sends its result to the UI in place of the function. A function can return a second value, `{ expires = unix_seconds }`. Jig then calls the function again at that time, with a minimum delay of 0.1 seconds.
 
 ```lua
-local footer = jig.ui.footer
-function jig.ui.footer(ctx)
-  local rows = footer(ctx)
-  table.insert(rows, { "", string.format("%d tokens out", ctx.usage.output) })
-  return rows
-end
+jig.on("ui_attach", function(_, event)
+  if event.name ~= "tui" then return end
+  event.options.cursor.blink = function(ctx) return ctx.activity ~= nil end
+end)
 ```
 
-## Editor borders
-
-`jig.ui.editor(ctx)` returns `{ top = segments, bottom = segments }`. The terminal fills each border with `─` and keeps one cell of `─` at each end. Include leading and trailing spaces in segment text.
-
-```lua
-local editor = jig.ui.editor
-function jig.ui.editor(ctx)
-  local borders = editor(ctx)
-  if ctx.activity then
-    borders.top[1] = " " .. jig.ui.spinner() .. " Busy "
-  end
-  borders.bottom = { "", " " .. ctx.model .. " " }
-  return borders
-end
-```
-
-`jig.ui.spinner(opts?)` returns an animated span that supports `..` concatenation with strings, spans, and segments. Pass `{ frames = { "◐", "◓", "◑", "◒" }, interval = 0.1 }` to customize frames and speed (`interval` from `0.05` to `60` seconds).
-
-### Widget context and refresh
-
-Both `jig.ui.footer` and `jig.ui.editor` receive `ctx` with:
+`ctx` has these fields:
 
 - `now`: Unix time in seconds (with fraction)
 - `cwd`, `home` (`nil` if unknown), `session` (`nil` if unsaved)
@@ -103,9 +79,37 @@ Both `jig.ui.footer` and `jig.ui.editor` receive `ctx` with:
 - `thinking`: current level, or `nil` for models without thinking
 - `activity`: `{ text, progress? }` while active, or `nil` when idle
 - `usage`: same structure as `jig.usage()`
-- `actions`: flat list of currently available `{ name, label, description?, key? }` entries (without `trigger`)
+- `actions`: flat list of currently available core and tool actions as `{ name, label, description?, key? }` entries (excludes extension actions and `trigger`)
 
-Jig re-evaluates footer and editor functions whenever any field of `ctx` other than `now` changes. Do not depend on external mutable state. To refresh on a timer, return `{ expires = unix_seconds }` as a second value. Jig calls the function again at that time, with a minimum delay of 0.1 seconds. See `examples/timer.lua`.
+Jig calls each function again when a field of `ctx` other than `now` changes. Do not depend on other state that changes. Jig sends the options again only when a value changes. Failed functions resolve to `nil` and emit a notice.
+
+A later hook sees the function. Call it to extend its value.
+
+## Footer and editor borders
+
+The TUI's `footer` option is a list of rows, where each row is a list of segments. The TUI distributes segments evenly across the width (two segments align to the left and right edges).
+
+The `editor` option is `{ top = segments, bottom = segments }`. The TUI fills each border with `─` and keeps one cell of `─` at each end. Include leading and trailing spaces in segment text.
+
+Usually both are functions of `ctx`. [examples/chrome.lua](../examples/chrome.lua) makes the default footer and borders of the TUI in Lua. Start from it to change them:
+
+```lua
+local chrome = require("chrome")
+
+jig.on("ui_attach", function(_, event)
+  if event.name ~= "tui" then return end
+  event.options.footer = function(ctx)
+    local rows = chrome.footer(ctx)
+    table.insert(rows, { "", string.format("%d tokens out", ctx.usage.output) })
+    return rows
+  end
+end)
+```
+
+These functions help to make segments:
+
+- `jig.ui.spinner(opts?)` returns an animated span that supports `..` concatenation with strings, spans, and segments. Pass `{ frames = { "◐", "◓", "◑", "◒" }, interval = 0.1 }` to customize frames and speed (`interval` from `0.05` to `60` seconds).
+- `jig.ui.tokens(count)` formats a token count as the TUI does, such as `"1.2k"`.
 
 ## Dialogs
 

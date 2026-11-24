@@ -6,7 +6,7 @@ const provider = @import("../provider.zig");
 const trace = @import("../trace.zig");
 const models = @import("../models.zig");
 const protocol = @import("../protocol.zig");
-const widgets = @import("../ui/widgets.zig");
+const ui_status = @import("../ui/status.zig");
 const actions = @import("../ui/actions.zig");
 const dialogs = @import("../ui/dialog.zig");
 const sessions = @import("../sessions.zig");
@@ -18,15 +18,11 @@ const Request = protocol.ui.Request;
 const UiSink = protocol.Sink(protocol.core.Message, .blocking);
 
 const Agent = @import("agent.zig").Agent;
-const Notes = @import("agent.zig").Notes;
 const Outbox = @import("Outbox.zig");
 const Session = @import("Session.zig");
 const Run = @import("Run.zig");
 
 const Owner = @This();
-
-/// The owner keeps these widgets for each new UI.
-const kept_names = [_][]const u8{ widgets.footer, widgets.editor };
 
 agent: *Agent,
 /// The outbox of the attached UI.
@@ -61,12 +57,18 @@ ending: bool = false,
 workers: std.Io.Group = .init,
 /// The workers that have not told that they ended.
 working: u32 = 0,
-/// A worker paints.
+/// A worker evaluates the functions in the options of the UI.
 painting: bool = false,
-/// The widgets changed while a worker painted.
+/// The state changed while a worker painted.
 paint_again: bool = false,
-/// When the widgets expire, so the owner paints again.
+/// When a value of a function in the options may change, so the owner
+/// paints again.
 refresh_at: ?std.Io.Clock.Timestamp = null,
+/// The options of the attached UI with their functions. Null when they
+/// hold none.
+option_functions: ?[]const u8 = null,
+/// The options that the attached UI has.
+shown_options: []const u8 = "",
 /// The functions of keys that run.
 keys: u32 = 0,
 /// The replies that handlers of dialogs, other than those of the agent, have
@@ -76,8 +78,6 @@ deliveries: u32 = 0,
 call: ?RunningCall = null,
 /// Cached extension actions, refreshed at startup and on `.rebound`.
 custom_actions: []actions.Available = &.{},
-/// The last widgets made, for each new UI.
-kept: [kept_names.len]?protocol.core.Widget = @splat(null),
 /// The dialogs that are open, oldest first.
 open_dialogs: std.ArrayList(OpenDialog) = .empty,
 /// The user interrupted the last run, so events wait for their next prompt.
@@ -88,7 +88,7 @@ events: std.ArrayList(provider.Event) = .empty,
 unseen: std.ArrayList(Notice) = .empty,
 /// Prompts that an interrupt returned while no UI was attached, for the next one.
 returned: ?[]const u8 = null,
-display: widgets.ActivityDisplay = .{},
+display: ui_status.ActivityDisplay = .{},
 /// The text of the activity of the run, as a tool set it. Null for "Working".
 activity_text: ?[]const u8 = null,
 catalog: Agent.CatalogState = .idle,
@@ -179,13 +179,12 @@ pub fn main(agent: *Agent) void {
     std.debug.assert(self.display.current() == null);
     defer self.children.deinit(agent.gpa);
     defer self.streaming.deinit(agent.gpa);
-    defer for (self.kept) |kept| if (kept) |widget| widget.deinit(agent.gpa);
+    defer if (self.option_functions) |options| agent.gpa.free(options);
+    defer agent.gpa.free(self.shown_options);
     defer self.open_dialogs.deinit(agent.gpa);
     defer actions.freeList(agent.gpa, self.custom_actions);
     self.refreshCustomActions();
     self.publish();
-    // The first footer, kept for a new UI.
-    self.repaint();
     while (self.goesOn()) {
         const queues = .{ .requests = &agent.inbox, .events = &agent.events };
         const taken = agent.doorbell.select(agent.io, queues, self.nextDeadline()) catch |err| switch (err) {
@@ -210,13 +209,7 @@ pub fn main(agent: *Agent) void {
             .attached => |attached| {
                 defer attached.deinit(agent.gpa);
                 self.working -= 1;
-                self.finishAttach(
-                    attached.seq,
-                    attached.name,
-                    attached.options,
-                    attached.actions,
-                    attached.notes,
-                );
+                self.finishAttach(attached);
             },
             .done => {
                 self.working -= 1;
@@ -242,7 +235,7 @@ pub fn main(agent: *Agent) void {
             },
             .delivered => self.deliveries -= 1,
             .outbox => |report| self.outboxNews(report.seq, report.news),
-            .painted => |expires| self.painted(expires),
+            .painted => |done| self.finishPaint(done),
             .wake => |event| self.wake(event),
             .chosen => {
                 const selected = self.selection();
@@ -360,6 +353,11 @@ fn resync(self: *Owner) void {
     self.greet(true);
     self.sendBindings();
     self.sendSession();
+    if (self.shown_options.len > 0) {
+        if (self.agent.gpa.dupe(u8, self.shown_options)) |copy| {
+            self.send(.{ .options = copy });
+        } else |_| {}
+    }
     if (self.choices()) |list| self.send(.{ .models = list }) else |_| {}
     self.announce(self.selection());
 }
@@ -383,6 +381,7 @@ fn openOutbox(self: *Owner, sink: UiSink, seq: u32) ?*Outbox {
 fn detachUi(self: *Owner) *Outbox {
     const outbox = self.ui.?;
     self.ui = null;
+    self.refresh_at = null;
     self.cancelDialogs();
     return outbox;
 }
@@ -397,7 +396,7 @@ fn setActivityText(self: *Owner, text: ?[]const u8) void {
 /// Updates displayed activity according to `ActivityDisplay` timing rules.
 fn showActivity(self: *Owner) void {
     const agent = self.agent;
-    const wanted: ?widgets.Activity = switch (self.catalog) {
+    const wanted: ?ui_status.Activity = switch (self.catalog) {
         .loading => |progress| .{ .text = "Downloading model catalog", .progress = progress },
         .idle => if (self.compacting) .{ .text = "Compacting" } else if (self.running) .{ .text = self.activity_text orelse "Working" } else null,
     };
@@ -446,17 +445,24 @@ fn sendStatus(self: *Owner) void {
     self.send(.{ .status = .{ .working = .{ .text = text, .progress = shown.progress } } });
 }
 
-/// Has the widgets made again on a worker. A paint that comes while one
-/// runs makes one more after it.
+/// Has the functions in the options of the UI evaluated again on a worker.
+/// A paint that comes while one runs makes one more after it.
 fn repaint(self: *Owner) void {
     if (self.painting) {
         self.paint_again = true;
         return;
     }
     if (self.ending) return;
+    const outbox = self.ui orelse return;
+    const options = self.option_functions orelse return;
     const agent = self.agent;
     const job = self.makePaintJob() catch return;
-    // Without a task, the widgets stay as they are.
+    job.seq = outbox.seq;
+    job.options = job.arena.allocator().dupe(u8, options) catch {
+        job.deinit(agent.gpa);
+        return;
+    };
+    // Without a task, the options stay as they are.
     self.workers.concurrent(agent.io, Agent.paintWorker, .{ agent, job }) catch {
         job.deinit(agent.gpa);
         return;
@@ -476,11 +482,11 @@ fn makePaintJob(self: *Owner) std.mem.Allocator.Error!*Agent.PaintJob {
         known.selection.level
     else
         null else null;
-    var status: widgets.Status = .{
-        .model = if (now) |known| known.name else "",
+    var status: ui_status.Status = .{
+        .model = if (now) |known| try arena.dupe(u8, known.name) else "",
         .level = level,
-        .cwd = agent.cwd,
-        .home = agent.home,
+        .cwd = try arena.dupe(u8, agent.cwd),
+        .home = if (agent.home) |home| try arena.dupe(u8, home) else null,
         .now_ms = @intCast(@divTrunc(std.Io.Clock.real.now(agent.io).nanoseconds, std.time.ns_per_ms)),
     };
     try agent.fillUsage(arena, &status);
@@ -495,20 +501,45 @@ fn makePaintJob(self: *Owner) std.mem.Allocator.Error!*Agent.PaintJob {
     return job;
 }
 
-/// A worker made the widgets, which expire at `expires`, in ms since the epoch.
-fn painted(self: *Owner, expires: ?i64) void {
-    const agent = self.agent;
+/// A worker evaluated the functions in the options of the UI.
+fn finishPaint(self: *Owner, done: Agent.Painted) void {
+    const gpa = self.agent.gpa;
+    defer done.deinit(gpa);
     self.working -= 1;
     self.painting = false;
     self.refresh_at = null;
     if (self.paint_again) {
         self.paint_again = false;
-        return self.repaint();
+        self.repaint();
+        if (self.painting) return;
     }
+    const outbox = self.ui orelse return;
+    if (outbox.seq != done.seq) return;
+    if (done.options) |options| if (!std.mem.eql(u8, options, self.shown_options)) {
+        self.showOptions(options) catch return;
+    };
+    self.refreshAt(done.expires_ms);
+}
+
+/// Sends `options` to the UI, which has them from now on.
+fn showOptions(self: *Owner, options: []const u8) std.mem.Allocator.Error!void {
+    const gpa = self.agent.gpa;
+    const kept = try gpa.dupe(u8, options);
+    errdefer gpa.free(kept);
+    const sent = try gpa.dupe(u8, options);
+    gpa.free(self.shown_options);
+    self.shown_options = kept;
+    self.send(.{ .options = sent });
+}
+
+/// Paints again at `expires`, in ms since the epoch, or not before
+/// `Agent.min_refresh_ms` from now.
+fn refreshAt(self: *Owner, expires: ?i64) void {
+    const io = self.agent.io;
     const at = expires orelse return;
-    const now: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(agent.io).nanoseconds, std.time.ns_per_ms));
+    const now: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_ms));
     const delay_ms = @max(at - now, Agent.min_refresh_ms);
-    self.refresh_at = fromNow(agent.io, delay_ms);
+    self.refresh_at = fromNow(io, delay_ms);
 }
 
 /// Tracks the active tool call from its messages so actions route
@@ -537,12 +568,6 @@ fn observe(self: *Owner, message: protocol.core.Message) void {
             const gpa = self.agent.gpa;
             const copy: protocol.core.Message = .{ .tool_call = wire.own(gpa, @TypeOf(call), call) catch return };
             self.streaming.calls.append(gpa, copy) catch copy.deinit(gpa);
-        },
-        .widget => |widget| for (&self.kept, kept_names) |*kept, name| {
-            if (!std.mem.eql(u8, widget.name, name)) continue;
-            const copy = widget.dupe(self.agent.gpa) catch return;
-            if (kept.*) |old| old.deinit(self.agent.gpa);
-            kept.* = copy;
         },
         else => {},
     }
@@ -979,7 +1004,6 @@ fn replay(self: *Owner) void {
         ) catch continue;
         self.send(.{ .event = copy });
     }
-    if (self.agent.usageReport()) |report| self.send(.{ .usage = report });
     for (self.queued.items) |prompt| self.send(.{ .queued_prompt = gpa.dupe(u8, prompt) catch continue });
     if (self.running) self.send(.agent_start);
     const streaming = &self.streaming;
@@ -1075,31 +1099,37 @@ fn attach(self: *Owner, reply: Reply, request: @FieldType(Request.Method, "attac
         defer self.budget = .limited;
         self.greet(request.replay);
     }
-    if (request.options.len > 0 or request.actions.len > 0) {
+    if (request.options.len > 0 or request.actions.len > 0) hooks: {
+        const paint = self.makePaintJob() catch break :hooks;
         const hooks: Agent.Attach = .{
             .seq = seq,
             .name = request.name,
             .options = request.options,
             .actions = request.actions,
+            .paint = paint,
         };
         if (self.workers.concurrent(agent.io, Agent.attachWorker, .{ agent, hooks })) {
             self.working += 1;
             return;
         } else |err| switch (err) {
             // Without a task, the UI attaches without the hooks.
-            error.ConcurrencyUnavailable => {},
+            error.ConcurrencyUnavailable => paint.deinit(gpa),
         }
     }
     defer (Request{ .id = id, .from = ui, .method = .{ .attach = request } }).deinit(gpa);
-    self.finishAttach(seq, request.name, request.options, request.actions, &.{});
+    self.finishAttach(.{
+        .seq = seq,
+        .arena = null,
+        .name = request.name,
+        .options = request.options,
+        .actions = request.actions,
+    });
 }
 
 /// Sends the core's state to a UI on attach or resync.
 fn greet(self: *Owner, with_replay: bool) void {
-    for (self.kept) |kept| if (kept) |widget| {
-        if (widget.dupe(self.agent.gpa)) |copy| self.send(.{ .widget = copy }) else |_| {}
-    };
     self.sendStatus();
+    if (self.agent.usageReport()) |report| self.send(.{ .usage = report });
     if (with_replay) self.replay();
     if (self.returned) |text| {
         self.returned = null;
@@ -1111,23 +1141,21 @@ fn greet(self: *Owner, with_replay: bool) void {
     self.sendActions();
 }
 
-/// Registers default `ui_actions` keys, replies to attach `seq` with
-/// `options` and bindings, then attaches the UI. No-op if no longer pending.
-fn finishAttach(
-    self: *Owner,
-    seq: u32,
-    name: []const u8,
-    options: []const u8,
-    ui_actions: []const actions.UiAction,
-    notes: []const Notes.Note,
-) void {
+/// Registers the default keys of the actions of the UI, replies to its
+/// attach with its options and the bindings, then attaches it. No-op if it
+/// is no longer pending.
+fn finishAttach(self: *Owner, attached: Agent.Attached) void {
     const gpa = self.agent.gpa;
     const pending = self.pending orelse return;
-    if (pending.outbox.seq != seq) return;
+    if (pending.outbox.seq != attached.seq) return;
     self.pending = null;
-    self.agent.bindings.bindUi(name, ui_actions) catch {};
+    self.agent.bindings.bindUi(attached.name, attached.actions) catch |err| switch (err) {
+        // The UI attaches without the default keys of its actions.
+        error.OutOfMemory => {},
+    };
     var session_reply = pending.session;
-    session_reply.options = gpa.dupe(u8, options) catch "";
+    session_reply.options = gpa.dupe(u8, attached.options) catch "";
+    self.keepOptions(attached);
     if (self.bindingsMessage()) |bindings| pending.outbox.putFirst(bindings);
     const outcome: protocol.core.Response.Outcome = .{ .result = .{ .attach = session_reply } };
     pending.outbox.putFirst(.{ .response = .{ .id = pending.id, .outcome = outcome } });
@@ -1136,7 +1164,22 @@ fn finishAttach(
     self.budget = .exempt;
     defer self.budget = .limited;
     // After the replay, so that replay_start does not clear them.
-    for (notes) |note| self.sendNotice(note.kind, note.text);
+    for (attached.notes) |note| self.sendNotice(note.kind, note.text);
+}
+
+/// Keeps the options of a UI that attaches, to evaluate their functions
+/// again when the state changes.
+fn keepOptions(self: *Owner, attached: Agent.Attached) void {
+    const gpa = self.agent.gpa;
+    if (self.option_functions) |old| gpa.free(old);
+    self.option_functions = null;
+    gpa.free(self.shown_options);
+    self.shown_options = "";
+    self.refresh_at = null;
+    const functions = attached.functions orelse return;
+    self.shown_options = gpa.dupe(u8, attached.options) catch return;
+    self.option_functions = gpa.dupe(u8, functions) catch return;
+    self.refreshAt(attached.expires_ms);
 }
 
 /// Fails the pending attach and returns its outbox, which the caller
@@ -1781,7 +1824,7 @@ fn prepareSwitchSession(self: *Owner, id: []const u8, target_cwd: []const u8, er
         };
         defer opened.close(agent.io);
         var real_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const real = real_buf[0..opened.realPath(agent.io, &real_buf) catch |err| {
+        const real = real_buf[0 .. opened.realPath(agent.io, &real_buf) catch |err| {
             err_msg.* = std.mem.print(err_buf, "cannot resolve directory {s}: {t}", .{ target_cwd, err }) catch "cannot resolve session directory";
             return err;
         }];
@@ -1985,6 +2028,7 @@ fn finishSessionSwitch(self: *Owner, selection_changed: ?Agent.Selection, unknow
     self.sendSession();
     if (selection_changed) |picked| self.announce(picked);
     self.replay();
+    if (self.agent.usageReport()) |report| self.send(.{ .usage = report });
     if (unknown_model) |name| {
         var buf: [256]u8 = undefined;
         const msg = std.mem.print(&buf, "the model {s} of the session is not known", .{name}) catch "the model of the session is not known";

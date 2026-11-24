@@ -8,11 +8,13 @@ const protocol = @import("../protocol.zig");
 const trace = @import("../trace.zig");
 const actions = @import("../ui/actions.zig");
 const keys = @import("../ui/keys.zig");
-const widgets = @import("../ui/widgets.zig");
-const content = @import("../ui/content.zig");
+const ui_status = @import("../ui/status.zig");
+const models = @import("../models.zig");
+const chrome = @import("chrome.zig");
 const editors = @import("editor.zig");
 const transcripts = @import("transcript.zig");
 const View = @import("view/root.zig").View;
+const view_theme = @import("view/theme.zig");
 const view_tool = @import("view/tool.zig");
 const selections = @import("view/selection.zig");
 const tui_options = @import("options.zig");
@@ -141,7 +143,13 @@ const PaletteEntry = union(enum) {
     }
 };
 
-/// The name of an action of the TUI that `action` names, as `tui:name`.
+fn blockRow(arena: std.mem.Allocator, row: chrome.Row) ![]const protocol.core.Block {
+    const blocks = try arena.alloc(protocol.core.Block, row.len);
+    for (row, blocks) |segment, *block| block.* = try .init(arena, segment);
+    return blocks;
+}
+
+/// Strips the `"tui:"` prefix from `action`, or returns null.
 fn ownAction(action: []const u8) ?[]const u8 {
     const prefix = tui_options.name ++ ":";
     return if (std.mem.startsWith(u8, action, prefix)) action[prefix.len..] else null;
@@ -312,12 +320,16 @@ pub const Tui = struct {
     /// Terminal columns, from the last resize.
     width: u16 = 0,
     session: ?protocol.core.Session = null,
-    /// Holds the look that the options of the session give.
+    /// Arena owning `view.look` strings.
     look_arena: std.heap.ArenaAllocator,
-    /// The footer as the core set it last. The view draws its rows.
-    footer: ?protocol.core.Widget = null,
-    /// The borders of the editor as the core set them last.
-    editor_borders: ?protocol.core.Widget = null,
+    /// Arena owning `options` strings and slices.
+    options_arena: std.heap.ArenaAllocator,
+    /// Most recent options received from the core.
+    options: tui_options.Options = .{},
+    /// Most recent usage report from the core.
+    usage: ?protocol.core.Message = null,
+    /// Arena owning TUI-generated footer and editor borders.
+    chrome_arena: std.heap.ArenaAllocator,
     /// The dialogs that the core and the TUI opened.
     dialogs: Dialogs,
     /// Where the TUI sends its requests. `attach` sets it.
@@ -368,6 +380,8 @@ pub const Tui = struct {
             .editor = .init(gpa),
             .view = .init(gpa, io),
             .look_arena = .init(gpa),
+            .options_arena = .init(gpa),
+            .chrome_arena = .init(gpa),
             .dialogs = .init(gpa),
             .paste = .init(gpa),
             .preview = .init(gpa),
@@ -420,6 +434,8 @@ pub const Tui = struct {
         self.preview.deinit();
         self.view.deinit();
         self.look_arena.deinit();
+        self.options_arena.deinit();
+        self.chrome_arena.deinit();
         self.editor.deinit();
         for (self.queued.items) |prompt| self.gpa.free(prompt);
         self.queued.deinit(self.gpa);
@@ -430,8 +446,7 @@ pub const Tui = struct {
         if (self.session) |session| {
             session.deinit(self.gpa);
         }
-        if (self.footer) |footer| footer.deinit(self.gpa);
-        if (self.editor_borders) |borders| borders.deinit(self.gpa);
+        if (self.usage) |usage| usage.deinit(self.gpa);
         self.dialogs.deinit();
         self.clearPaletteEntries();
         self.palette_entries.deinit(self.gpa);
@@ -779,6 +794,10 @@ pub const Tui = struct {
                         self.view.memo.reset();
                         self.view.unselect();
                         self.transcript.clear();
+                        if (self.usage) |old| {
+                            old.deinit(self.gpa);
+                            self.usage = null;
+                        }
                         for (self.queued.items) |prompt| self.gpa.free(prompt);
                         self.queued.clearRetainingCapacity();
                         self.view.working = false;
@@ -806,9 +825,14 @@ pub const Tui = struct {
                             return err;
                         };
                     },
-                    // The footer tells what the session used.
-                    .usage => update.deinit(self.gpa),
-                    .widget => |widget| try self.setWidget(widget),
+                    .usage => {
+                        if (self.usage) |old| old.deinit(self.gpa);
+                        self.usage = update;
+                    },
+                    .options => |json| {
+                        defer self.gpa.free(json);
+                        try self.useOptions(json);
+                    },
                     .status => |status| self.setStatus(status),
                     .dialog_open => |dialog| try self.dialogs.show(dialog, .core),
                     .dialog_close => |id| self.dialogs.close(.core, id),
@@ -858,7 +882,14 @@ pub const Tui = struct {
                     => self.transcript.apply(update),
                 }
                 switch (tag) {
-                    .tool_call, .tool_result, .agent_start, .agent_end, .replay_end, .widget => try self.animate(),
+                    .tool_call, .tool_result, .agent_start, .agent_end, .replay_end => try self.animate(),
+                    else => {},
+                }
+                switch (tag) {
+                    .response, .session, .selection, .models, .usage, .bindings, .actions, .status, .options => {
+                        try self.showChrome();
+                        try self.animate();
+                    },
                     else => {},
                 }
             },
@@ -1144,21 +1175,65 @@ pub const Tui = struct {
         try self.notify(busy);
     }
 
-    /// Replaces a named widget's content, taking ownership of it.
-    fn setWidget(self: *Tui, widget: protocol.core.Widget) !void {
-        const kept = if (std.mem.eql(u8, widget.name, widgets.footer))
-            &self.footer
-        else if (std.mem.eql(u8, widget.name, widgets.editor))
-            &self.editor_borders
+    /// Shows the footer and the borders that the options give, or else the
+    /// ones that the TUI makes from what the core told it.
+    fn showChrome(self: *Tui) !void {
+        _ = self.chrome_arena.reset(.retain_capacity);
+        const arena = self.chrome_arena.allocator();
+        const status = try self.sessionStatus(arena);
+        if (self.options.footer) |rows| {
+            const made = try arena.alloc([]const protocol.core.Block, rows.len);
+            for (rows, made) |row, *blocks| blocks.* = try blockRow(arena, row.segments);
+            self.view.footer_rows = made;
+        } else {
+            const rows = try chrome.footer(arena, status);
+            const made = try arena.alloc([]const protocol.core.Block, rows.len);
+            for (rows, made) |row, *blocks| blocks.* = try blockRow(arena, row);
+            self.view.footer_rows = made;
+        }
+        const borders: [2]chrome.Row = if (self.options.editor) |editor|
+            .{ editor.top.segments, editor.bottom.segments }
         else
-            return widget.deinit(self.gpa);
-        if (kept.*) |old| old.deinit(self.gpa);
-        kept.* = widget;
-        self.view.footer_rows = if (self.footer) |footer| footer.rows else &.{};
-        self.view.borders = .{ &.{}, &.{} };
-        if (self.editor_borders) |borders| for (borders.rows[0..@min(2, borders.rows.len)], 0..) |row, index| {
-            self.view.borders[index] = row;
+            try chrome.borders(arena, status);
+        self.view.borders = .{ try blockRow(arena, borders[0]), try blockRow(arena, borders[1]) };
+    }
+
+    /// The session as the core told it, for the footer and the borders.
+    fn sessionStatus(self: *const Tui, arena: std.mem.Allocator) !ui_status.Status {
+        const session = self.session orelse return .{ .model = "", .cwd = "" };
+        var status: ui_status.Status = .{
+            .model = session.model,
+            .level = session.level,
+            .cwd = session.cwd,
+            .home = session.home,
         };
+        if (self.usage) |message| {
+            const report = message.usage;
+            status.usage = models.totalOf(report.session);
+            for (report.session.map.keys(), report.session.map.values()) |name, used| {
+                const prices = for (session.models) |choice| {
+                    if (std.mem.eql(u8, choice.name, name)) break choice.cost;
+                } else null;
+                if (prices) |known| status.cost.usd += models.cost(known, used) else status.cost.unpriced += 1;
+            }
+            if (report.context_window > 0) {
+                status.context = .{ .tokens = report.context_tokens, .window = report.context_window };
+            }
+        }
+        if (self.available) |message| {
+            var hints: std.ArrayList(ui_status.Hint) = .empty;
+            for (message.actions) |action| {
+                if (action.source != .core) continue;
+                const key = self.keyForAction(action.name);
+                try hints.append(arena, .{ .name = action.name, .label = action.label, .key = key });
+            }
+            status.actions = hints.items;
+        }
+        status.activity = switch (self.core_status) {
+            .working => |activity| .{ .text = activity.text, .progress = activity.progress },
+            .idle, .blocked => null,
+        };
+        return status;
     }
 
     /// Redraws as often as the fastest spinner that shows needs, or stops.
@@ -1170,9 +1245,8 @@ pub const Tui = struct {
     /// call that runs. Null when none shows.
     fn spinInterval(self: *const Tui) ?u16 {
         var fastest: ?u16 = null;
-        for ([_]?protocol.core.Widget{ self.footer, self.editor_borders }) |kept| {
-            const widget = kept orelse continue;
-            for (widget.rows) |row| for (row) |segment| for (segment.runs) |piece| {
+        for ([_][]const []const protocol.core.Block{ self.view.footer_rows, &self.view.borders }) |rows| {
+            for (rows) |row| for (row) |segment| for (segment.runs) |piece| {
                 const spin = piece.style.spinner orelse continue;
                 fastest = @min(spin.interval_ms, fastest orelse spin.interval_ms);
             };
@@ -1208,19 +1282,31 @@ pub const Tui = struct {
         try self.transcript.items.append(self.gpa, .{ .notice = .{ .kind = .info, .text = text } });
     }
 
-    /// Draws with the options that the core answered, or with the defaults
-    /// when they cannot be read.
+    /// Applies options JSON from the core, falling back to defaults if invalid.
+    /// Keeps transcript memo and selection intact when only chrome options change.
     fn useOptions(self: *Tui, json: []const u8) !void {
-        _ = self.look_arena.reset(.retain_capacity);
+        var next_arena: std.heap.ArenaAllocator = .init(self.gpa);
+        errdefer next_arena.deinit();
         var problem: []const u8 = "";
-        const options = if (json.len == 0) tui_options.Options{} else tui_options.read(self.look_arena.allocator(), json, &problem) catch |err| switch (err) {
+        const options = if (json.len == 0) tui_options.Options{} else tui_options.read(next_arena.allocator(), json, &problem) catch |err| switch (err) {
             error.OutOfMemory => return err,
             error.Invalid => blk: {
-                try self.notify(try self.look_arena.allocator().print("the options of the TUI: {s}", .{problem}));
+                try self.notify(try next_arena.allocator().print("the TUI's options: {s}", .{problem}));
                 break :blk tui_options.Options{};
             },
         };
-        self.view.setLook(.of(options, &@import("view/theme.zig").default));
+        const next_look = tui_options.Look.of(options, &view_theme.default);
+        if (!next_look.eql(self.view.look)) {
+            var next_look_arena: std.heap.ArenaAllocator = .init(self.gpa);
+            errdefer next_look_arena.deinit();
+            const cloned = try next_look.clone(next_look_arena.allocator());
+            self.view.setLook(cloned);
+            self.look_arena.deinit();
+            self.look_arena = next_look_arena;
+        }
+        self.options = options;
+        self.options_arena.deinit();
+        self.options_arena = next_arena;
     }
 
     fn notify(self: *Tui, text: []const u8) !void {
@@ -2909,10 +2995,10 @@ test "spinners redraw at the fastest active interval and stop when none show" {
 
     try harness.apply(.agent_start);
     try testing.expectEqual(@as(?u16, null), animation.interval_ms);
-    try harness.apply(.{ .widget = try .init(gpa, "editor", &.{ &.{&.{ .{ .text = " " }, content.spinner("a\nb", 50) }}, &.{} }) });
+    try harness.apply(.{ .options = try dupe("{\"editor\":{\"top\":[[\" \",[\"a\\nb\",{\"spinner\":0.05}]]]}}") });
     try testing.expectEqual(@as(?u16, 50), animation.interval_ms);
     try harness.applyUntilTick();
-    try harness.apply(.{ .widget = try .init(gpa, "editor", &.{ &.{}, &.{} }) });
+    try harness.apply(.{ .options = try dupe("{\"editor\":{}}") });
     try testing.expectEqual(@as(?u16, null), animation.interval_ms);
 
     try harness.apply(.{ .tool_call = .{ .id = try dupe("call"), .name = try dupe("bash"), .summary = try .init(gpa, &.{.{ .text = "ls" }}) } });
@@ -2989,13 +3075,80 @@ test "a new selection shows as a notice" {
     try testing.expectEqualStrings("plain", tui.transcript.items.items[1].notice.text);
 }
 
-test "a usage report is freed, since the footer shows the usage" {
+test "without rows from the core, the footer and the editor borders show the session" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     var harness: Harness = undefined;
-    try harness.init();
+    harness.sent = .{};
+    harness.answered = 0;
+    harness.tui = try Tui.init(testing.allocator, testing.io);
     defer harness.deinit();
-    var session: protocol.core.Used = .{};
-    try session.map.put(testing.allocator, try dupe("fake/model"), .{ .input = 3 });
-    try harness.apply(.{ .usage = .{ .model = try dupe("fake/model"), .request = .{ .input = 3 }, .session = session, .context_tokens = 3, .context_window = 0 } });
+    try harness.tui.attach(harness.sent.sink());
+    const choices = try testing.allocator.alloc(protocol.core.Session.Choice, 1);
+    choices[0] = .{ .name = try dupe("fake/model"), .cost = .{ .input = 1, .output = 2 } };
+    try harness.respond(.{ .attach = .{
+        .model = try dupe("fake/model"),
+        .cwd = try dupe("/home/u/src"),
+        .home = try dupe("/home/u"),
+        .models = choices,
+    } });
+    var bindings = try defaultBindings();
+    bindings.bindings = try testing.allocator.realloc(@constCast(bindings.bindings), bindings.bindings.len + 1);
+    const last = bindings.bindings.len - 1;
+    @constCast(bindings.bindings)[last] = .{ .id = 999, .key = try dupe("ctrl+g"), .action = try dupe("git.status") };
+    try harness.apply(bindings);
+
+    try expectChrome(arena, harness.tui, &.{ &.{"~/src"}, &.{ "", "fake/model" } }, &.{ "", "" });
+
+    var used: protocol.core.Used = .{};
+    try used.map.put(
+        testing.allocator,
+        try dupe("fake/model"),
+        .{ .input = 12_000, .output = 1_200, .cache_read = 8_300 },
+    );
+    try harness.apply(.{ .usage = .{
+        .model = try dupe("fake/model"),
+        .request = .{ .input = 3 },
+        .session = used,
+        .context_tokens = 45_000,
+        .context_window = 1_048_576,
+    } });
+    try harness.apply(.{ .status = .{ .working = .{ .text = try dupe("Working") } } });
+    const list = try testing.allocator.alloc(protocol.core.Available, 2);
+    list[0] = .{ .name = try dupe("interrupt"), .label = try dupe("interrupt") };
+    // A command of an extension stays out of the borders, though a key runs it.
+    list[1] = .{ .name = try dupe("git.status"), .label = try dupe("status"), .source = .extension };
+    try harness.apply(.{ .actions = list });
+
+    try expectChrome(
+        arena,
+        harness.tui,
+        &.{ &.{"~/src"}, &.{ "↑12k ↓1.2k R8.3k $0.014 4.3%/1M", "fake/model" } },
+        &.{ "  Working ", " esc interrupt " },
+    );
+}
+
+fn expectChrome(
+    arena: std.mem.Allocator,
+    tui: *const Tui,
+    footer: []const []const []const u8,
+    top: []const []const u8,
+) !void {
+    try testing.expectEqual(footer.len, tui.view.footer_rows.len);
+    for (footer, tui.view.footer_rows) |want, row| {
+        try testing.expectEqual(want.len, row.len);
+        for (want, row) |text, segment| try testing.expectEqualStrings(text, try shownText(arena, segment));
+    }
+    try testing.expectEqual(top.len, tui.view.borders[0].len);
+    for (top, tui.view.borders[0]) |text, segment| try testing.expectEqualStrings(text, try shownText(arena, segment));
+}
+
+/// The text of `block` apart from its spinners.
+fn shownText(arena: std.mem.Allocator, block: protocol.core.Block) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (block.runs) |run| if (run.style.spinner == null) try out.appendSlice(arena, block.slice(run));
+    return out.items;
 }
 
 test "shift tab shows and hides thinking" {
@@ -3113,7 +3266,7 @@ test "an interrupt puts the returned prompts before the draft in the editor" {
     try testing.expectEqualStrings("the agent is busy; try again", tui.transcript.items.items[0].notice.text);
 }
 
-test "footer shows latest core rows while ignoring unknown widget names" {
+test "the footer option takes the place of the footer of the TUI, and unknown options are ignored" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -3125,15 +3278,13 @@ test "footer shows latest core rows while ignoring unknown widget names" {
     try screen.init(6, 20);
     defer screen.deinit();
     try harness.tui.draw(screen.win);
-    try testing.expectEqualStrings("", std.mem.trimEnd(u8, try screen.row(5, arena), " "));
+    try testing.expectEqualStrings("fake", std.mem.trim(u8, try screen.row(5, arena), " "));
 
-    const gpa = testing.allocator;
-    try harness.apply(.{ .widget = try .init(gpa, "footer", &.{&.{ &.{.{ .text = "fake · /tmp" }}, &.{.{ .text = "1%" }} }}) });
+    try harness.apply(.{ .options = try dupe("{\"footer\":[[\"fake · /tmp\",\"1%\"]]}") });
     try harness.tui.draw(screen.win);
     try testing.expectEqualStrings("fake · /tmp       1%", try screen.row(5, arena));
 
-    try harness.apply(.{ .widget = try .init(gpa, "sidebar", &.{&.{&.{.{ .text = "other" }}}}) });
-    try harness.apply(.{ .widget = try .init(gpa, "footer", &.{ &.{&.{.{ .text = "one" }}}, &.{&.{.{ .text = "two" }}} }) });
+    try harness.apply(.{ .options = try dupe("{\"sidebar\":1,\"footer\":[[\"one\"],[\"two\"]]}") });
     try harness.tui.draw(screen.win);
     try testing.expectEqualStrings("one", std.mem.trimEnd(u8, try screen.row(4, arena), " "));
     try testing.expectEqualStrings("two", std.mem.trimEnd(u8, try screen.row(5, arena), " "));
@@ -3333,11 +3484,22 @@ test "TUI attaches with default options and renders with core-returned options" 
     try testing.expectEqualStrings(">", tui.view.look.user.glyph);
     try testing.expectEqual(vaxis.Cell.CursorShape.block_blink, tui.view.look.cursor);
 
+    // Chrome-only option updates keep the cached frame surface and look intact.
+    var screen: Fixture = undefined;
+    try screen.init(14, 50);
+    defer screen.deinit();
+    try tui.draw(screen.win);
+    try testing.expect(tui.view.last != null);
+    try harness.apply(.{ .options = try dupe("{\"marks\":{\"user\":\">\"},\"cursor\":{\"style\":\"block\"},\"footer\":[[\"ok\"]]}") });
+    try testing.expect(tui.view.last != null);
+    try testing.expectEqualStrings(">", tui.view.look.user.glyph);
+    try testing.expect(tui.options.footer != null);
+
     try tui.attach(harness.sent.sink());
     try harness.respond(.{ .attach = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp"), .options = try dupe("{\"cursor\":{\"style\":\"square\"}}") } });
     try testing.expectEqualStrings("\u{25b6}", tui.view.look.user.glyph);
     const items = tui.transcript.items.items;
-    try testing.expectEqualStrings("the options of the TUI: cursor.style must be \"block\", \"beam\" or \"underline\"", items[items.len - 1].notice.text);
+    try testing.expectEqualStrings("the TUI's options: cursor.style must be \"block\", \"beam\" or \"underline\"", items[items.len - 1].notice.text);
 }
 
 test "refused restart reports reason without exiting TUI" {

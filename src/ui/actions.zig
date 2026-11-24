@@ -18,6 +18,15 @@ pub const Available = struct {
     label: []const u8,
     /// Optional longer description shown in pickers and palettes.
     description: []const u8 = "",
+    source: Source = .core,
+
+    /// Where an action comes from.
+    pub const Source = enum {
+        /// The core or one of its tools, while their state allows it.
+        core,
+        /// A command that an extension registered.
+        extension,
+    };
 };
 
 pub fn sameList(a: []const Available, b: []const Available) bool {
@@ -25,7 +34,8 @@ pub fn sameList(a: []const Available, b: []const Available) bool {
     for (a, b) |x, y| {
         if (!std.mem.eql(u8, x.name, y.name) or
             !std.mem.eql(u8, x.label, y.label) or
-            !std.mem.eql(u8, x.description, y.description)) return false;
+            !std.mem.eql(u8, x.description, y.description) or
+            x.source != y.source) return false;
     }
     return true;
 }
@@ -51,7 +61,12 @@ pub fn copyConcat(gpa: Allocator, first: []const Available, second: []const Avai
             errdefer gpa.free(name);
             const label = try gpa.dupe(u8, action.label);
             errdefer gpa.free(label);
-            copied[made] = .{ .name = name, .label = label, .description = try gpa.dupe(u8, action.description) };
+            copied[made] = .{
+                .name = name,
+                .label = label,
+                .description = try gpa.dupe(u8, action.description),
+                .source = action.source,
+            };
             made += 1;
         }
     }

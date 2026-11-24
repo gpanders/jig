@@ -68,7 +68,7 @@ function jig.tool(tool) end
 
 ---@class jig.event.UiAttach Attaching UI metadata and options.
 ---@field name string UI name (e.g. `"tui"`).
----@field options table UI-specific options table (e.g. `jig.ui.TuiOptions` for the TUI).
+---@field options table UI-specific options table (e.g. `jig.ui.TuiOptions` for the TUI). Any value can be a function of a `jig.UiContext`, which returns the value and an optional `jig.Expiry`. Jig calls it again when a field of `ctx` other than `now` changes, and at its expiry after at least 0.1 seconds. It must not depend on other state that changes. A function that fails gives nil.
 
 ---Adds a hook during init. Hooks run in registration order. Mutate `event` to
 ---change the outcome; each hook sees changes from earlier hooks.
@@ -338,7 +338,7 @@ jig.prompt = {}
 ---@return jig.Usage
 function jig.usage() end
 
----@class jig.UiContext: jig.Context Session context passed to `jig.ui` widget callbacks.
+---@class jig.UiContext: jig.Context Session context passed to the functions in UI options.
 ---@field model string "provider/name". Empty when no model can be used.
 ---@field thinking? "off"|"low"|"medium"|"high"|"max" Active thinking level. Nil for a model without thinking.
 ---@field home? string The home directory of the user. Nil when it is unknown.
@@ -346,39 +346,16 @@ function jig.usage() end
 ---@field usage jig.Usage Same structure as `jig.usage()`.
 ---@field actions jig.Action[] Currently available actions (without `trigger`), ordered as: running tool actions, `recall`, then `interrupt` (while running) or `compact` (while idle with a model).
 
----@class jig.Borders
----@field top? jig.Segment[]
----@field bottom? jig.Segment[]
-
--- Widget functions on `jig.ui` return segments for the UI to lay out. A
--- terminal distributes segments evenly across each row, so two segments align
--- to the left and right edges. Jig calls these functions whenever a field of
--- `ctx` other than `now` changes, so they must not depend on external mutable
--- state. To refresh on a timer, return `{ expires = time }` as a second value.
--- Jig calls the function again then, after at least 0.1 seconds. Each function
--- starts as Jig's default and returns every segment as a list of spans. Assign
--- a new function to replace it, or wrap the previous one to extend it.
+-- Dialogs, and helpers for the values of UI options.
 jig.ui = {}
-
----Rows of the footer, each a list of segments. Jig's default footer puts the
----working directory on the first row and usage/model info on the second row.
----@param ctx jig.UiContext
----@return jig.Segment[][]
----@return jig.Expiry?
-function jig.ui.footer(ctx) end
-
----Editor borders, each a list of segments. A terminal fills each border with
----"─" and keeps one cell of "─" at each end. Include leading and trailing
----spaces in segment text. Jig's default top border shows the activity spinner
----and label on the left (with `(N%)` when progress is known) and bound action
----hints on the right.
----@param ctx jig.UiContext
----@return jig.Borders
----@return jig.Expiry?
-function jig.ui.editor(ctx) end
 
 ---@class jig.Expiry
 ---@field expires? number When to call the function again, in Unix time in seconds.
+
+---Writes a count of tokens as the TUI does, such as `"950"`, `"1.2k"`, `"12k"` or `"1M"`.
+---@param count integer
+---@return string
+function jig.ui.tokens(count) end
 
 ---@class jig.Item An item of a list: a string, or a table.
 ---@field label string
@@ -629,7 +606,7 @@ jig.process = {}
 ---Runs a command and waits for it to exit. A string runs via `/bin/sh -c`; an
 ---array specifies the executable and arguments. Runs in its own process group,
 ---which is killed on timeout. Yields so other Lua code keeps running except in
----widget renderers and Lua coroutines. Fails if the command cannot start, times
+---functions in UI options and Lua coroutines. Fails if the command cannot start, times
 ---out, is interrupted, or exceeds 64 MiB on stdout or stderr.
 ---@param command string|string[]
 ---@param options? { cwd?: string, env?: table<string, string|false>, input?: string, timeout?: number }

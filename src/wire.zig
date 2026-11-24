@@ -497,7 +497,7 @@ test "every message is one line and reads back as the same message" {
         .{ .bindings = &.{} },
         .{ .actions = &.{ .{ .name = "bash.stop", .label = "stop" }, .{ .name = "interrupt", .label = "interrupt", .description = tricky } } },
         .{ .actions = &.{} },
-        .{ .widget = .{ .name = "footer", .rows = &.{ &.{ block, .{} }, &.{} } } },
+        .{ .options = "{\"footer\":[[\"~\"]]}" },
         .{ .status = .idle },
         .{ .status = .{ .working = .{ .text = tricky, .progress = 45 } } },
         .{ .status = .{ .blocked = .permission } },

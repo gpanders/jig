@@ -337,18 +337,28 @@ pub fn pushNull(state: State) void {
 /// Pushes JSON `value` onto the Lua stack, marking arrays. Null fields in
 /// objects are omitted; null array elements push `jig.json.null`. Raises on OOM.
 pub fn pushJson(state: State, value: std.json.Value) void {
+    pushJsonWith(state, value, null);
+}
+
+/// Pushes the value for a JSON string and returns true, or returns false to
+/// push the string itself.
+pub const StringReader = *const fn (state: State, text: []const u8) bool;
+
+/// Like `pushJson`, with `strings` given each string first.
+pub fn pushJsonWith(state: State, value: std.json.Value, strings: ?StringReader) void {
     c.luaL_checkstack(state, 4, "the JSON value is nested too deep");
     switch (value) {
         .null => c.lua_pushnil(state),
         .bool => |flag| c.lua_pushboolean(state, @intFromBool(flag)),
         .integer => |number| c.lua_pushinteger(state, number),
         .float => |number| c.lua_pushnumber(state, number),
-        .number_string, .string => |text| pushString(state, text),
+        .number_string => |text| pushString(state, text),
+        .string => |text| if (strings == null or !strings.?(state, text)) pushString(state, text),
         .array => |array| {
             c.lua_createtable(state, @intCast(@min(array.items.len, std.math.maxInt(c_int))), 0);
             markArray(state, -1);
             for (array.items, 1..) |item, position| {
-                if (item == .null) pushNull(state) else pushJson(state, item);
+                if (item == .null) pushNull(state) else pushJsonWith(state, item, strings);
                 c.lua_rawseti(state, -2, @intCast(position));
             }
         },
@@ -360,7 +370,7 @@ pub fn pushJson(state: State, value: std.json.Value) void {
                     continue;
                 }
                 pushString(state, entry.key_ptr.*);
-                pushJson(state, entry.value_ptr.*);
+                pushJsonWith(state, entry.value_ptr.*, strings);
                 c.lua_rawset(state, -3);
             }
         },
@@ -377,6 +387,10 @@ pub const EncodeError = error{
 pub const Encoder = struct {
     json: std.json.Stringify,
     problem: []const u8 = "",
+    /// Writes the function at an index. Null fails on functions.
+    functions: ?FunctionWriter = null,
+
+    pub const FunctionWriter = *const fn (state: State, index: c_int, json: *std.json.Stringify) EncodeError!void;
 
     const max_depth = 64;
 
@@ -460,6 +474,11 @@ pub const Encoder = struct {
                     };
                 }
                 try self.json.endObject();
+            },
+            c.LUA_TFUNCTION => {
+                const writeFunction = self.functions orelse
+                    return self.fail("a function, a thread or a userdata has no JSON form");
+                try writeFunction(state, index, &self.json);
             },
             else => return self.fail("a function, a thread or a userdata has no JSON form"),
         }

@@ -17,7 +17,8 @@ const system_prompt = @import("prompt.zig");
 const sandbox = @import("sandbox.zig");
 const shims = @import("shims.zig");
 const tools = @import("tools.zig");
-const widgets = @import("ui/widgets.zig");
+const ui_options = @import("ui/options.zig");
+const ui_status = @import("ui/status.zig");
 const dialogs = @import("ui/dialog.zig");
 const actions = @import("ui/actions.zig");
 const keys = @import("ui/keys.zig");
@@ -48,9 +49,8 @@ pub const functions = .{
 
 /// The functions of the `jig.ui` table.
 pub const ui_functions = .{
-    .{ "footer", uiFooter },
-    .{ "editor", uiEditor },
     .{ "spinner", uiSpinner },
+    .{ "tokens", uiTokens },
     .{ "select", uiSelect },
     .{ "confirm", uiConfirm },
     .{ "ask", uiAsk },
@@ -120,8 +120,8 @@ pub const Host = struct {
     start_thinking: models.Level = models.default_level,
     abort: ?*const Latch = null,
     tool_registry: ?*const registry.Registry = null,
-    /// Hash of the last failure for each widget. Zero after a successful render.
-    failures: std.EnumArray(WidgetRun.Kind, u64) = .initFill(0),
+    /// Hash of the last UI option function error, or 0 after all functions succeed.
+    options_failure: std.atomic.Value(u64) = .init(0),
 
     const Running = struct {
         ctx: tools.Context,
@@ -283,7 +283,7 @@ pub const Host = struct {
     /// Lists and triggers currently available core actions. Safe from any task.
     pub const Actor = struct {
         ctx: *anyopaque,
-        list: *const fn (ctx: *anyopaque, arena: Allocator) Allocator.Error![]const widgets.Hint,
+        list: *const fn (ctx: *anyopaque, arena: Allocator) Allocator.Error![]const ui_status.Hint,
         trigger: *const fn (ctx: *anyopaque, name: []const u8) bool,
     };
 
@@ -307,7 +307,7 @@ pub const Host = struct {
     /// Cumulative session usage exposed to `jig.usage`.
     pub const Reporter = struct {
         ctx: *anyopaque,
-        fill: *const fn (ctx: *anyopaque, arena: Allocator, status: *widgets.Status) Allocator.Error!void,
+        fill: *const fn (ctx: *anyopaque, arena: Allocator, status: *ui_status.Status) Allocator.Error!void,
     };
 
     pub fn create(
@@ -1365,40 +1365,74 @@ pub const Host = struct {
         }
     };
 
-    /// The rows of the footer that `jig.ui.footer` makes of `status`, in
-    /// `arena`. Waits for the Lua VM. Returns null on failure and reports
-    /// the error if it differs from the last one.
-    pub fn footer(self: *Host, arena: Allocator, status: widgets.Status) ?widgets.Made([]const widgets.Row) {
-        var run: WidgetRun = .{ .arena = arena, .status = status, .kind = .footer };
-        if (!self.makeWidget(&run)) return null;
-        return .{ .content = run.rows, .expires_ms = run.expires_ms };
-    }
-
-    /// The top and the bottom border of the editor that `jig.ui.editor`
-    /// makes of `status`, like `footer`.
-    pub fn editor(self: *Host, arena: Allocator, status: widgets.Status) ?widgets.Made([2]widgets.Row) {
-        var run: WidgetRun = .{ .arena = arena, .status = status, .kind = .editor };
-        if (!self.makeWidget(&run)) return null;
-        return .{ .content = run.borders, .expires_ms = run.expires_ms };
-    }
-
-    fn makeWidget(self: *Host, run: *WidgetRun) bool {
+    /// Evaluates functions in `options` per `ui_options.Functions.evaluate`,
+    /// waiting for the Lua VM. Failed functions resolve to null and emit a
+    /// notice when the error changes.
+    pub fn evaluateOptions(
+        self: *Host,
+        arena: Allocator,
+        options: []const u8,
+        status: ui_status.Status,
+    ) error{OutOfMemory}!?ui_options.Evaluated {
+        if (std.mem.find(u8, options, function_mark_json) == null) return null;
+        var run: OptionsRun = .{ .arena = arena, .options = options, .status = status };
         var session_buf: [64]u8 = undefined;
         run.session = self.readSession(&session_buf);
         var work: Job = undefined;
         work.init(self, .render, null);
         defer work.deinit();
-        self.runBody(&work, WidgetRun, WidgetRun.body, run) catch {
-            const message = work.message();
-            const hash = std.hash.Wyhash.hash(0, message) | 1;
-            if (hash != self.failures.get(run.kind)) {
-                self.failures.set(run.kind, hash);
-                self.tell(.err, message);
+        self.runBody(&work, OptionsRun, OptionsRun.body, &run) catch {
+            const msg = work.message();
+            if (msg.len > 0 and !std.mem.eql(u8, msg, "not enough memory")) {
+                self.reportOptionsFailure(msg);
+                return null;
             }
-            return false;
+            return error.OutOfMemory;
         };
-        self.failures.set(run.kind, 0);
-        return true;
+        const failure = run.failure orelse {
+            self.options_failure.store(0, .release);
+            return .{ .json = run.json, .expires_ms = run.expires_ms };
+        };
+        self.reportOptionsFailure(failure);
+        return .{ .json = run.json, .expires_ms = run.expires_ms };
+    }
+
+    fn reportOptionsFailure(self: *Host, failure: []const u8) void {
+        const hash = std.hash.Wyhash.hash(0, failure) | 1;
+        if (self.options_failure.swap(hash, .acq_rel) != hash) {
+            self.tell(.err, failure);
+        }
+    }
+
+    pub fn uiFunctions(self: *Host) ui_options.Functions {
+        return .{ .ctx = self, .evaluateFn = evaluateOf, .clearFn = clearOf };
+    }
+
+    fn evaluateOf(
+        ctx: ?*anyopaque,
+        arena: Allocator,
+        options: []const u8,
+        status: ui_status.Status,
+    ) error{OutOfMemory}!?ui_options.Evaluated {
+        const self: *Host = @ptrCast(@alignCast(ctx.?));
+        return self.evaluateOptions(arena, options, status);
+    }
+
+    fn clearOf(ctx: ?*anyopaque) void {
+        const self: *Host = @ptrCast(@alignCast(ctx.?));
+        var nothing: u8 = 0;
+        self.runSetUp(u8, clearFunctions, &nothing) catch |err| switch (err) {
+            // The functions stay until the next clear.
+            error.OutOfMemory => {},
+        };
+    }
+
+    fn clearFunctions(vm: *lua.Vm, _: *u8) void {
+        const next = currentFunctionsGen(vm.state) + 1;
+        c.lua_pushinteger(vm.state, next);
+        c.lua_setfield(vm.state, c.LUA_REGISTRYINDEX, functions_gen_key);
+        c.lua_createtable(vm.state, 0, 0);
+        c.lua_setfield(vm.state, c.LUA_REGISTRYINDEX, functions_key);
     }
 
     /// Dispatches key-bound and named Lua action functions asynchronously.
@@ -1422,6 +1456,7 @@ pub const Host = struct {
                 .name = try arena.dupe(u8, entry.name),
                 .label = try arena.dupe(u8, entry.label),
                 .description = try arena.dupe(u8, entry.description),
+                .source = .extension,
             };
         }
         return out;
@@ -1696,20 +1731,6 @@ pub const Host = struct {
         defer self.waits_lock.unlock(self.io);
         const ended = self.waits.fetchRemove(id).?.value;
         if (ended.reason) |text| self.gpa.free(text);
-    }
-
-    pub fn widgetSource(self: *Host) widgets.Source {
-        return .{ .ctx = self, .footerFn = footerOf, .editorFn = editorOf };
-    }
-
-    fn footerOf(ctx: ?*anyopaque, arena: Allocator, status: widgets.Status) ?widgets.Made([]const widgets.Row) {
-        const self: *Host = @ptrCast(@alignCast(ctx.?));
-        return self.footer(arena, status);
-    }
-
-    fn editorOf(ctx: ?*anyopaque, arena: Allocator, status: widgets.Status) ?widgets.Made([2]widgets.Row) {
-        const self: *Host = @ptrCast(@alignCast(ctx.?));
-        return self.editor(arena, status);
     }
 
     /// Shows one line to the user: at once when the core runs.
@@ -2653,7 +2674,7 @@ fn countField(state: State, index: c_int, comptime who: []const u8, comptime key
 }
 
 /// Pushes what `jig.usage` returns.
-fn pushUsage(state: State, status: widgets.Status) void {
+fn pushUsage(state: State, status: ui_status.Status) void {
     c.lua_createtable(state, 0, 7);
     inline for (usage_fields) |name| {
         c.lua_pushinteger(state, @intCast(@field(status.usage, name)));
@@ -2680,7 +2701,7 @@ fn pushUsage(state: State, status: widgets.Status) void {
         c.lua_settable(state, -3);
     }
     c.lua_setfield(state, -2, "models");
-    if (widgets.cacheHit(status.usage)) |part| {
+    if (ui_status.cacheHit(status.usage)) |part| {
         c.lua_pushnumber(state, part);
         c.lua_setfield(state, -2, "cache_hit");
     }
@@ -2697,87 +2718,14 @@ fn pushUsage(state: State, status: widgets.Status) void {
 fn usage(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
-    var status: widgets.Status = .{ .model = "", .cwd = "" };
+    var status: ui_status.Status = .{ .model = "", .cwd = "" };
     if (host.reporter) |reporter| reporter.fill(reporter.ctx, host.jobArena(), &status) catch outOfMemory(state);
     pushUsage(state, status);
     return 1;
 }
 
-/// The status that the `ctx` of a widget function at `index` holds.
-fn statusOf(state: State, arena: Allocator, comptime who: []const u8) widgets.Status {
-    c.luaL_checktype(state, 1, c.LUA_TTABLE);
-    var status: widgets.Status = .{
-        .model = stringField(state, arena, 1, who, "model", true).?,
-        .cwd = stringField(state, arena, 1, who, "cwd", true).?,
-        .home = stringField(state, arena, 1, who, "home", false),
-    };
-    if (stringField(state, arena, 1, who, "thinking", false)) |name| {
-        status.level = std.meta.stringToEnum(models.Level, name) orelse lua.raise(state, who ++ ".thinking: unknown level {s}", .{name});
-    }
-    switch (c.lua_getfield(state, 1, "activity")) {
-        c.LUA_TNIL => {},
-        c.LUA_TTABLE => {
-            status.activity = .{ .text = stringField(state, arena, -1, who ++ ".activity", "text", true).? };
-            if (c.lua_getfield(state, -1, "progress") != c.LUA_TNIL) {
-                status.activity.?.progress = @intCast(@min(100, countAt(state, -1, who ++ ".activity.progress")));
-            }
-            c.lua_settop(state, -2);
-        },
-        else => lua.raise(state, who ++ ".activity must be a table", .{}),
-    }
-    c.lua_settop(state, -2);
-    switch (c.lua_getfield(state, 1, "usage")) {
-        c.LUA_TNIL => {},
-        c.LUA_TTABLE => {
-            inline for (usage_fields) |name| @field(status.usage, name) = countField(state, -1, who ++ ".usage", name);
-            status.cost = .{};
-            if (c.lua_getfield(state, -1, "cost") != c.LUA_TNIL) {
-                var is_number: c_int = 0;
-                status.cost.usd = c.lua_tonumberx(state, -1, &is_number);
-                if (is_number == 0) lua.raise(state, who ++ ".usage.cost must be a number", .{});
-            }
-            c.lua_settop(state, -2);
-            if (c.lua_getfield(state, -1, "unpriced") != c.LUA_TNIL) {
-                status.cost.unpriced = @intCast(@min(std.math.maxInt(u32), countAt(state, -1, who ++ ".usage.unpriced")));
-            }
-            c.lua_settop(state, -2);
-            switch (c.lua_getfield(state, -1, "context")) {
-                c.LUA_TNIL => {},
-                c.LUA_TTABLE => {
-                    const window = countField(state, -1, who ++ ".usage.context", "window");
-                    if (window == 0) lua.raise(state, who ++ ".usage.context.window must not be zero", .{});
-                    status.context = .{ .tokens = countField(state, -1, who ++ ".usage.context", "tokens"), .window = window };
-                },
-                else => lua.raise(state, who ++ ".usage.context must be a table", .{}),
-            }
-            c.lua_settop(state, -2);
-        },
-        else => lua.raise(state, who ++ ".usage must be a table", .{}),
-    }
-    c.lua_settop(state, -2);
-    switch (c.lua_getfield(state, 1, "actions")) {
-        c.LUA_TNIL => {},
-        c.LUA_TTABLE => {
-            const hints = arena.alloc(widgets.Hint, c.lua_rawlen(state, -1)) catch outOfMemory(state);
-            for (hints, 1..) |*hint, index| {
-                if (c.lua_rawgeti(state, -1, @intCast(index)) != c.LUA_TTABLE) lua.raise(state, who ++ ".actions must be a list of tables", .{});
-                hint.* = .{
-                    .name = stringField(state, arena, -1, who ++ ".actions", "name", true).?,
-                    .label = stringField(state, arena, -1, who ++ ".actions", "label", true).?,
-                    .key = stringField(state, arena, -1, who ++ ".actions", "key", false),
-                };
-                c.lua_settop(state, -2);
-            }
-            status.actions = hints;
-        },
-        else => lua.raise(state, who ++ ".actions must be a list", .{}),
-    }
-    c.lua_settop(state, -2);
-    return status;
-}
-
 /// Pushes the `ctx` that the functions of `jig.ui` get.
-fn pushContext(state: State, status: widgets.Status) void {
+fn pushContext(state: State, status: ui_status.Status) void {
     c.lua_createtable(state, 0, 8);
     pushNow(state, status.now_ms);
     setString(state, "model", status.model);
@@ -2799,45 +2747,12 @@ fn pushContext(state: State, status: widgets.Status) void {
     c.lua_setfield(state, -2, "actions");
 }
 
-/// Pushes a row as Lua code writes it, each segment a list of spans, so that
-/// Lua code can add to any segment.
-fn pushRow(state: State, row: widgets.Row) void {
-    c.lua_createtable(state, @intCast(row.len), 0);
-    for (row, 1..) |segment, number| {
-        c.lua_createtable(state, @intCast(segment.len), 0);
-        for (segment, 1..) |span, index| {
-            pushSpan(state, span);
-            c.lua_rawseti(state, -2, @intCast(index));
-        }
-        _ = c.luaL_getmetatable(state, segment_meta);
-        _ = c.lua_setmetatable(state, -2);
-        c.lua_rawseti(state, -2, @intCast(number));
-    }
-}
-
-/// `jig.ui.footer` until `init.lua` sets another: the footer of jig.
-fn uiFooter(state_or_null: ?State) callconv(.c) c_int {
+fn uiTokens(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
-    const arena = Host.of(state).jobArena();
-    const rows = widgets.defaultFooter(arena, statusOf(state, arena, "jig.ui.footer: ctx")) catch outOfMemory(state);
-    c.lua_createtable(state, @intCast(rows.len), 0);
-    for (rows, 1..) |row, number| {
-        pushRow(state, row);
-        c.lua_rawseti(state, -2, @intCast(number));
-    }
-    return 1;
-}
-
-/// `jig.ui.editor` until `init.lua` sets another: the borders of the editor of jig.
-fn uiEditor(state_or_null: ?State) callconv(.c) c_int {
-    const state = state_or_null.?;
-    const arena = Host.of(state).jobArena();
-    const borders = widgets.defaultEditor(arena, statusOf(state, arena, "jig.ui.editor: ctx")) catch outOfMemory(state);
-    c.lua_createtable(state, 0, 2);
-    pushRow(state, borders[0]);
-    c.lua_setfield(state, -2, "top");
-    pushRow(state, borders[1]);
-    c.lua_setfield(state, -2, "bottom");
+    var buffer: [32]u8 = undefined;
+    var writer: Io.Writer = .fixed(&buffer);
+    ui_status.writeTokens(&writer, countAt(state, 1, "jig.ui.tokens: the count")) catch unreachable;
+    lua.pushString(state, writer.buffered());
     return 1;
 }
 
@@ -3055,8 +2970,8 @@ fn bindingList(state_or_null: ?State) callconv(.c) c_int {
     return 1;
 }
 
-/// Pushes a list of the actions that can run now, as the footer gets them.
-fn pushHints(state: State, hints: []const widgets.Hint) void {
+/// Pushes a list of the actions that can run now, as `ctx` holds them.
+fn pushHints(state: State, hints: []const ui_status.Hint) void {
     c.lua_createtable(state, @intCast(hints.len), 0);
     for (hints, 1..) |hint, index| {
         pushHint(state, hint);
@@ -3123,7 +3038,7 @@ fn storeCustomAction(host: *Host, name: []const u8, label: []const u8, descripti
     });
 }
 
-fn pushHint(state: State, hint: widgets.Hint) void {
+fn pushHint(state: State, hint: ui_status.Hint) void {
     c.lua_createtable(state, 0, 5);
     setString(state, "name", hint.name);
     setString(state, "label", hint.label);
@@ -3202,8 +3117,7 @@ fn readTextSpan(state: State, arena: Allocator, index: c_int, who: []const u8) t
     var result: tools.content.Span = .{ .text = readUtf8Text(state, arena, -1) };
     c.lua_settop(state, -2);
     if (c.lua_rawgeti(state, at, 2) == c.LUA_TTABLE) {
-        var run: WidgetRun = .{ .arena = arena, .status = .{ .model = "", .cwd = "" }, .kind = .footer };
-        result.style = run.readAttrs(state, "a text", 1);
+        result.style = readStyle(state, who);
     }
     c.lua_settop(state, -2);
     return result;
@@ -3436,149 +3350,196 @@ fn uiAsk(state_or_null: ?State) callconv(.c) c_int {
     } }, function, null);
 }
 
-const WidgetRun = struct {
-    arena: Allocator,
-    status: widgets.Status,
-    session: []const u8 = "",
-    kind: Kind,
-    rows: []const widgets.Row = &.{},
-    borders: [2]widgets.Row = .{ &.{}, &.{} },
-    expires_ms: ?i64 = null,
-
-    const Kind = enum {
-        footer,
-        editor,
-
-        fn who(self: Kind) []const u8 {
-            return switch (self) {
-                .footer => "jig.ui.footer",
-                .editor => "jig.ui.editor",
-            };
+/// Reads the attributes of a span, on top of the stack.
+fn readStyle(state: State, who: []const u8) tools.content.Style {
+    var style: tools.content.Style = .{};
+    c.lua_pushnil(state);
+    while (c.lua_next(state, -2) != 0) : (c.lua_settop(state, -2)) {
+        const key = if (c.lua_type(state, -2) == c.LUA_TSTRING) lua.string(state, -2).? else "";
+        if (std.mem.eql(u8, key, "role")) {
+            if (c.lua_type(state, -1) != c.LUA_TSTRING) lua.raise(state, "{s}: a role must be a string", .{who});
+            const name = lua.string(state, -1).?;
+            style.role = tools.content.Role.parse(name) orelse
+                lua.raise(state, "{s}: unknown role {s}", .{ who, name });
+        } else if (std.mem.eql(u8, key, "bold")) {
+            style.bold = c.lua_toboolean(state, -1) != 0;
+        } else if (std.mem.eql(u8, key, "italic")) {
+            style.italic = c.lua_toboolean(state, -1) != 0;
+        } else if (std.mem.eql(u8, key, "spinner")) {
+            style.spinner = .{ .interval_ms = spinnerInterval(state, -1, who) };
+        } else if (std.mem.eql(u8, key, "gutter")) {
+            style.gutter = c.lua_toboolean(state, -1) != 0;
+        } else {
+            lua.raise(state, "{s}: a span has an unknown attribute {s}", .{ who, key });
         }
+    }
+    return style;
+}
+
+/// Lua registry key for the bidirectional table mapping UI option functions and IDs.
+const functions_key = "jig.ui.functions";
+const functions_gen_key = "jig.ui.functions_gen";
+
+/// Sentinel prefix encoding a UI option function ID as a JSON string.
+const function_mark = "\x00jig.function:";
+const function_mark_json = "\\u0000jig.function:";
+
+const FunctionRef = struct {
+    gen: c.lua_Integer,
+    number: c.lua_Integer,
+};
+
+fn currentFunctionsGen(state: State) c.lua_Integer {
+    const gen: c.lua_Integer = if (c.lua_getfield(state, c.LUA_REGISTRYINDEX, functions_gen_key) == c.LUA_TNUMBER)
+        c.lua_tointegerx(state, -1, null)
+    else
+        0;
+    c.lua_settop(state, -2);
+    return gen;
+}
+
+fn pushFunctions(state: State) void {
+    if (c.lua_getfield(state, c.LUA_REGISTRYINDEX, functions_key) == c.LUA_TTABLE) return;
+    c.lua_settop(state, -2);
+    c.lua_createtable(state, 0, 0);
+    c.lua_pushvalue(state, -1);
+    c.lua_setfield(state, c.LUA_REGISTRYINDEX, functions_key);
+}
+
+/// Encodes the Lua function at `index` as a function marker string.
+fn writeFunction(state: State, index: c_int, json: *std.json.Stringify) lua.EncodeError!void {
+    const at = c.lua_absindex(state, index);
+    const gen = currentFunctionsGen(state);
+    pushFunctions(state);
+    c.lua_pushvalue(state, at);
+    const kind = c.lua_rawget(state, -2);
+    const number: c.lua_Integer = if (kind == c.LUA_TNUMBER) c.lua_tointegerx(state, -1, null) else number: {
+        const next: c.lua_Integer = @intCast(c.lua_rawlen(state, -2) + 1);
+        c.lua_pushvalue(state, at);
+        c.lua_rawseti(state, -3, next);
+        c.lua_pushvalue(state, at);
+        c.lua_pushinteger(state, next);
+        c.lua_rawset(state, -4);
+        break :number next;
     };
+    c.lua_settop(state, -3);
+    var buffer: [function_mark.len + 44]u8 = undefined;
+    try json.write(std.mem.print(&buffer, function_mark ++ "{d}:{d}", .{ gen, number }) catch unreachable);
+}
 
-    fn body(vm: *lua.Vm, self: *WidgetRun) void {
+fn functionRef(text: []const u8) ?FunctionRef {
+    if (!std.mem.startsWith(u8, text, function_mark)) return null;
+    const rest = text[function_mark.len..];
+    const sep = std.mem.findScalar(u8, rest, ':') orelse return null;
+    return .{
+        .gen = std.fmt.parseInt(c.lua_Integer, rest[0..sep], 10) catch return null,
+        .number = std.fmt.parseInt(c.lua_Integer, rest[sep + 1 ..], 10) catch return null,
+    };
+}
+
+/// Pushes the Lua function referenced by marker `text`, or nil if cleared.
+fn readFunction(state: State, text: []const u8) bool {
+    const ref = functionRef(text) orelse return false;
+    if (ref.gen != currentFunctionsGen(state)) {
+        c.lua_pushnil(state);
+        return true;
+    }
+    pushFunctions(state);
+    _ = c.lua_rawgeti(state, -1, ref.number);
+    c.lua_remove(state, -2);
+    return true;
+}
+
+/// Replaces function markers in UI options JSON with their evaluated Lua results.
+const OptionsRun = struct {
+    arena: Allocator,
+    options: []const u8,
+    status: ui_status.Status,
+    session: []const u8 = "",
+    json: []const u8 = "",
+    expires_ms: ?i64 = null,
+    /// First option function error message, or null if all succeeded.
+    failure: ?[]const u8 = null,
+
+    const max_option_depth: u8 = 64;
+
+    fn body(vm: *lua.Vm, self: *OptionsRun) void {
         const state = vm.state;
-        const who = self.kind.who();
-        _ = c.lua_getglobal(state, "jig");
-        if (c.lua_getfield(state, -1, "ui") != c.LUA_TTABLE) lua.raise(state, "jig.ui must be a table", .{});
-        if (c.lua_getfield(state, -1, @tagName(self.kind)) != c.LUA_TFUNCTION) {
-            lua.raise(state, "{s} must be a function", .{who});
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, self.arena, self.options, .{});
+        var value = parsed catch |err| switch (err) {
+            error.OutOfMemory => outOfMemory(state),
+            else => lua.raise(state, "the UI options are not JSON", .{}),
+        };
+        self.evaluate(state, &value, "", max_option_depth);
+        self.json = std.json.Stringify.valueAlloc(self.arena, value, .{}) catch outOfMemory(state);
+    }
+
+    fn evaluate(self: *OptionsRun, state: State, value: *std.json.Value, path: []const u8, depth: u8) void {
+        if (depth == 0) return;
+        switch (value.*) {
+            .string => |text| if (functionRef(text)) |ref| {
+                value.* = self.call(state, ref, path);
+            },
+            .array => |array| for (array.items, 1..) |*item, position| {
+                self.evaluate(state, item, self.arena.print("{s}[{d}]", .{ path, position }) catch outOfMemory(state), depth - 1);
+            },
+            .object => |object| {
+                var fields = object.iterator();
+                while (fields.next()) |field| {
+                    const key = field.key_ptr.*;
+                    const at = if (path.len == 0)
+                        key
+                    else
+                        self.arena.print("{s}.{s}", .{ path, key }) catch outOfMemory(state);
+                    self.evaluate(state, field.value_ptr, at, depth - 1);
+                }
+            },
+            else => {},
         }
+    }
+
+    fn call(self: *OptionsRun, state: State, ref: FunctionRef, path: []const u8) std.json.Value {
+        const top = c.lua_gettop(state);
+        defer c.lua_settop(state, top);
+        if (ref.gen != currentFunctionsGen(state)) return .null;
+        pushFunctions(state);
+        if (c.lua_rawgeti(state, -1, ref.number) != c.LUA_TFUNCTION) return .null;
         pushContext(state, self.status);
         if (self.session.len > 0) setString(state, "session", self.session);
-        c.lua_callk(state, 1, 2, 0, null);
+        if (c.lua_pcallk(state, 1, 2, 0, 0, null) != c.LUA_OK) {
+            return self.fail(state, path, lua.string(state, -1) orelse "an error that is not a string");
+        }
         switch (c.lua_type(state, -1)) {
             c.LUA_TNIL => {},
-            c.LUA_TTABLE => {
-                switch (c.lua_getfield(state, -1, "expires")) {
-                    c.LUA_TNIL => {},
-                    c.LUA_TNUMBER => self.expires_ms = @intFromFloat(std.math.clamp(c.lua_tonumberx(state, -1, null) * std.time.ms_per_s, 0, 1e15)),
-                    else => lua.raise(state, "{s}: expires must be a number", .{who}),
-                }
-                c.lua_settop(state, -2);
-            },
-            else => lua.raise(state, "{s}: the second value must be a table", .{who}),
-        }
-        c.lua_settop(state, -2);
-        if (c.lua_type(state, -1) != c.LUA_TTABLE) {
-            lua.raise(state, "{s} must return {s}", .{ who, switch (self.kind) {
-                .footer => "a list of rows",
-                .editor => "a table with top and bottom",
-            } });
-        }
-        switch (self.kind) {
-            .footer => {
-                const rows = self.arena.alloc(widgets.Row, c.lua_rawlen(state, -1)) catch outOfMemory(state);
-                for (rows, 1..) |*row, number| {
-                    var buffer: [32]u8 = undefined;
-                    _ = c.lua_rawgeti(state, -1, @intCast(number));
-                    row.* = self.readRow(state, std.mem.print(&buffer, "row {d}", .{number}) catch unreachable);
-                    c.lua_settop(state, -2);
-                }
-                self.rows = rows;
-            },
-            .editor => inline for (.{ "top", "bottom" }, 0..) |name, index| {
-                if (c.lua_getfield(state, -1, name) != c.LUA_TNIL) self.borders[index] = self.readRow(state, name);
-                c.lua_settop(state, -2);
-            },
-        }
-    }
-
-    /// Reads the row on top of the stack, which `place` names in messages.
-    fn readRow(self: *WidgetRun, state: State, place: []const u8) widgets.Row {
-        const arena = self.arena;
-        const who = self.kind.who();
-        if (c.lua_type(state, -1) != c.LUA_TTABLE) {
-            lua.raise(state, "{s}: {s} must be a list of segments", .{ who, place });
-        }
-        const segments = arena.alloc(tools.content.Content, c.lua_rawlen(state, -1)) catch outOfMemory(state);
-        for (segments, 1..) |*segment, number| {
-            switch (c.lua_rawgeti(state, -1, @intCast(number))) {
-                c.LUA_TSTRING, c.LUA_TNUMBER => segment.* = arena.dupe(tools.content.Span, &.{self.readSpan(state, place, number)}) catch outOfMemory(state),
-                c.LUA_TTABLE => {
-                    const spans = arena.alloc(tools.content.Span, c.lua_rawlen(state, -1)) catch outOfMemory(state);
-                    for (spans, 1..) |*span, index| {
-                        _ = c.lua_rawgeti(state, -1, @intCast(index));
-                        span.* = self.readSpan(state, place, number);
-                        c.lua_settop(state, -2);
-                    }
-                    segment.* = spans;
+            c.LUA_TTABLE => switch (c.lua_getfield(state, -1, "expires")) {
+                c.LUA_TNIL => {},
+                c.LUA_TNUMBER => {
+                    const seconds = c.lua_tonumberx(state, -1, null);
+                    if (!std.math.isFinite(seconds)) return self.fail(state, path, "expires must be a finite number");
+                    const at: i64 = @intFromFloat(std.math.clamp(seconds * std.time.ms_per_s, 0, 1e15));
+                    self.expires_ms = @min(at, self.expires_ms orelse at);
                 },
-                else => lua.raise(state, "{s}: segment {d} of {s} must be a string or a list of spans", .{ who, number, place }),
-            }
-            c.lua_settop(state, -2);
+                else => return self.fail(state, path, "expires must be a number"),
+            },
+            else => return self.fail(state, path, "the second value must be a table"),
         }
-        return segments;
+        var problem: []const u8 = "";
+        const json = lua.toJson(self.arena, state, top + 2, &problem) catch |err| switch (err) {
+            error.OutOfMemory => outOfMemory(state),
+            error.Unsupported => return self.fail(state, path, problem),
+        };
+        return std.json.parseFromSliceLeaky(std.json.Value, self.arena, json, .{}) catch |err| switch (err) {
+            error.OutOfMemory => outOfMemory(state),
+            else => .null,
+        };
     }
 
-    /// Reads the span on top of the stack: a string, or `{ text, attrs }`.
-    fn readSpan(self: *WidgetRun, state: State, place: []const u8, segment: usize) tools.content.Span {
-        const arena = self.arena;
-        const who = self.kind.who();
-        switch (c.lua_type(state, -1)) {
-            c.LUA_TSTRING, c.LUA_TNUMBER => return .{ .text = arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state) },
-            c.LUA_TTABLE => {},
-            else => lua.raise(state, "{s}: a span in segment {d} of {s} must be a string or {{ text, attrs }}", .{ who, segment, place }),
+    fn fail(self: *OptionsRun, state: State, path: []const u8, problem: []const u8) std.json.Value {
+        if (self.failure == null) {
+            const text = self.arena.print("the UI option {s} failed: {s}", .{ path, problem });
+            self.failure = text catch outOfMemory(state);
         }
-        var span: tools.content.Span = .{ .text = "" };
-        switch (c.lua_rawgeti(state, -1, 1)) {
-            c.LUA_TSTRING, c.LUA_TNUMBER => span.text = arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state),
-            else => lua.raise(state, "{s}: a span in segment {d} of {s} has no text", .{ who, segment, place }),
-        }
-        c.lua_settop(state, -2);
-        switch (c.lua_rawgeti(state, -1, 2)) {
-            c.LUA_TNIL => {},
-            c.LUA_TTABLE => span.style = self.readAttrs(state, place, segment),
-            else => lua.raise(state, "{s}: the attributes of a span in segment {d} of {s} must be a table", .{ who, segment, place }),
-        }
-        c.lua_settop(state, -2);
-        return span;
-    }
-
-    /// Reads the attributes of a span, on top of the stack.
-    fn readAttrs(self: *WidgetRun, state: State, place: []const u8, segment: usize) tools.content.Style {
-        const who = self.kind.who();
-        var style: tools.content.Style = .{};
-        c.lua_pushnil(state);
-        while (c.lua_next(state, -2) != 0) : (c.lua_settop(state, -2)) {
-            const key = if (c.lua_type(state, -2) == c.LUA_TSTRING) lua.string(state, -2).? else "";
-            if (std.mem.eql(u8, key, "role")) {
-                const name = if (c.lua_type(state, -1) == c.LUA_TSTRING) lua.string(state, -1).? else lua.raise(state, "{s}: a role must be a string", .{who});
-                style.role = tools.content.Role.parse(name) orelse lua.raise(state, "{s}: unknown role {s}", .{ who, name });
-            } else if (std.mem.eql(u8, key, "bold")) {
-                style.bold = c.lua_toboolean(state, -1) != 0;
-            } else if (std.mem.eql(u8, key, "italic")) {
-                style.italic = c.lua_toboolean(state, -1) != 0;
-            } else if (std.mem.eql(u8, key, "spinner")) {
-                style.spinner = .{ .interval_ms = spinnerInterval(state, -1, who) };
-            } else if (std.mem.eql(u8, key, "gutter")) {
-                style.gutter = c.lua_toboolean(state, -1) != 0;
-            } else {
-                lua.raise(state, "{s}: a span in segment {d} of {s} has an unknown attribute {s}", .{ who, segment, place, key });
-            }
-        }
-        return style;
+        return .null;
     }
 };
 
@@ -3766,7 +3727,7 @@ const HookRun = struct {
             error.OutOfMemory => outOfMemory(state),
             else => std.json.Value{ .object = .empty },
         };
-        lua.pushJson(state, options);
+        lua.pushJsonWith(state, options, readFunction);
         c.lua_setfield(state, 1, "options");
         self.function(state);
         c.lua_pushvalue(state, 1);
@@ -3775,7 +3736,14 @@ const HookRun = struct {
 
     fn attachFinish(self: *HookRun, state: State, _: c_int) void {
         _ = c.lua_getfield(state, 1, "options");
-        self.ui.?.options_json = encode(state, self.arena, -1, "ui.options");
+        var out: Io.Writer.Allocating = .init(self.arena);
+        var encoder: lua.Encoder = .init(&out.writer);
+        encoder.functions = writeFunction;
+        encoder.write(state, -1) catch |err| switch (err) {
+            error.WriteFailed => outOfMemory(state),
+            error.Unsupported => lua.raise(state, "ui.options: {s}", .{encoder.problem}),
+        };
+        self.ui.?.options_json = out.written();
     }
 
     fn checkStart(self: *HookRun, state: State) u16 {
@@ -4248,6 +4216,21 @@ pub const TestHost = struct {
         var ctx = self.dir.context();
         ctx.tools = .{ .registry = &self.made };
         return self.made.call(ctx, self.dir.arena(), name, args_json);
+    }
+
+    const Attached = struct { options: std.json.ObjectMap, expires_ms: ?i64 = null };
+
+    /// The options that the ui_attach hooks make for the TUI, with the
+    /// values of their functions for `status`.
+    fn uiOptions(self: *TestHost, status: ui_status.Status) !Attached {
+        const arena = self.dir.arena();
+        const ui = self.builder.registry().uiAttach(arena, .{ .name = "tui", .options_json = "{}" }, null);
+        const evaluated = try self.host.evaluateOptions(arena, ui.options_json, status);
+        const json = if (evaluated) |found| found.json else ui.options_json;
+        return .{
+            .options = (try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{})).object,
+            .expires_ms = if (evaluated) |found| found.expires_ms else null,
+        };
     }
 
     fn lastNotice(self: *TestHost) []const u8 {
@@ -5008,15 +4991,16 @@ test "a Lua tool runs while another waits in a call of ctx.tools, from the task 
     try testing.expectEqualStrings("leaf done, leaf done", t.call("outer", "{}").text);
 }
 
-test "a footer in an endless loop fails at its deadline, and a Lua tool runs after it" {
+test "a function in UI options that loops fails at its deadline, and a Lua tool runs after it" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
     try t.loadClean(
-        \\function jig.ui.footer() while true do end end
+        \\jig.on("ui_attach", function(_, ui) ui.options.footer = function() while true do end end end)
         \\jig.tool { name = "after", execute = function() return "ran" end }
     );
-    try testing.expectEqual(null, t.host.footer(t.dir.arena(), .{ .model = "m", .cwd = "/work" }));
+    const shown = try t.uiOptions(.{ .model = "m", .cwd = "/work" });
+    try testing.expectEqual(.null, std.meta.activeTag(shown.options.get("footer").?));
     try testing.expect(std.mem.find(u8, t.lastNotice(), "timed out") != null);
     try testing.expectEqualStrings("ran", t.call("after", "{}").text);
 }
@@ -5040,15 +5024,13 @@ test "a Lua tool that waits in a call of ctx.tools and a Lua request that comes 
     try t.builder.register(.{ .name = "read", .description = "", .parameters_json = "{}", .execute = Gate.execute });
     try t.loadClean(
         \\jig.tool { name = "outer", execute = function(ctx) return "[" .. ctx.tools.read.execute({}) .. "]" end }
-        \\function jig.ui.footer() return { { "meanwhile" } } end
+        \\jig.on("ui_attach", function(_, ui) ui.options.footer = function() return { { "meanwhile" } } end end)
     );
     var outer = try testing.io.concurrent(TestHost.call, .{ &t, "outer", "{}" });
     Gate.started.waitUncancelable(testing.io);
 
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const rows = t.host.footer(arena_state.allocator(), .{ .model = "m", .cwd = "/work" }).?.content;
-    try testing.expectEqualStrings("meanwhile", rows[0][0][0].text);
+    const shown = try t.uiOptions(.{ .model = "m", .cwd = "/work" });
+    try testing.expectEqualStrings("meanwhile", shown.options.get("footer").?.array.items[0].array.items[0].string);
 
     Gate.open.set(testing.io);
     try testing.expectEqualStrings("[read]", outer.await(testing.io).text);
@@ -5188,6 +5170,55 @@ test "ui_attach hooks update default UI options in order and ignore failing hook
     try testing.expectEqual(0.25, running[1].object.get("spinner").?.float);
     try testing.expectEqual(1, notices.lines.items.len);
     try testing.expectEqualStrings("the hook init.lua:9 failed in ui_attach: broken", notices.lines.items[0].text);
+}
+
+test "functions in UI options reach later ui_attach hooks and give their values with ctx" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    var notices: Notices = .{};
+    defer notices.deinit();
+    try t.loadClean(
+        \\jig.on("ui_attach", function(_, ui)
+        \\  ui.options.footer = function(ctx) return { { ctx.model } } end
+        \\  ui.options.marks = { done = function() return "+" end }
+        \\end)
+        \\jig.on("ui_attach", function(_, ui)
+        \\  local base = ui.options.footer
+        \\  ui.options.footer = function(ctx)
+        \\    local rows = base(ctx)
+        \\    rows[2] = { ctx.cwd }
+        \\    return rows, { expires = ctx.now + 5 }
+        \\  end
+        \\  ui.options.cursor.style = function() error("broken", 0) end
+        \\end)
+    );
+    const made = t.builder.registry();
+    const arena = t.dir.arena();
+    const attaching: registry.Ui = .{ .name = "tui", .options_json = "{\"cursor\":{\"blink\":true}}" };
+    const ui = made.uiAttach(arena, attaching, notices.sink());
+    try testing.expectEqual(0, notices.lines.items.len);
+    const status: ui_status.Status = .{ .model = "fake/model", .cwd = "/work", .now_ms = 1000 };
+    for (0..2) |_| {
+        const evaluated = (try t.host.evaluateOptions(arena, ui.options_json, status)).?;
+        try testing.expectEqual(6000, evaluated.expires_ms);
+        const options = try std.json.parseFromSliceLeaky(std.json.Value, arena, evaluated.json, .{});
+        const footer = options.object.get("footer").?.array.items;
+        try testing.expectEqualStrings("fake/model", footer[0].array.items[0].string);
+        try testing.expectEqualStrings("/work", footer[1].array.items[0].string);
+        try testing.expectEqualStrings("+", options.object.get("marks").?.object.get("done").?.string);
+        const cursor = options.object.get("cursor").?.object;
+        try testing.expect(cursor.get("blink").?.bool);
+        try testing.expectEqual(.null, std.meta.activeTag(cursor.get("style").?));
+    }
+    // A function that fails gives null and reports its error once.
+    try testing.expectEqual(1, t.host.notices.items.len);
+    try testing.expectEqualStrings("the UI option cursor.style failed: broken", t.lastNotice());
+    try testing.expectEqual(null, try t.host.evaluateOptions(arena, "{\"cursor\":{\"blink\":true}}", status));
+
+    // The next UI's hooks make functions of their own.
+    t.host.uiFunctions().clear();
+    try testing.expectEqual(null, (try t.host.evaluateOptions(arena, ui.options_json, status)).?.expires_ms);
 }
 
 test "a hook waits for a command while other Lua code runs" {
@@ -6180,37 +6211,51 @@ test "example extensions load and run their tools and hooks" {
     made.runEnd(t.host.sink);
     try testing.expectStringStartsWith(t.lastNotice(), "the prompt took ");
     // A footer with the cache hit rate between the usage and the model.
-    try expectFooter(&t, &.{ &.{"/work"}, &.{ "↑12k ↓1.2k R8.3k $0.012 95.4%/1M", "cache 40%", "fake/model • high" } }, footer_status);
+    const cached = (try t.uiOptions(footer_status)).options.get("footer").?;
+    const usage_text = "↑12k ↓1.2k R8.3k $0.012 95.4%/1M";
+    try expectRows(&.{ &.{"/work"}, &.{ usage_text, "cache 40%", "fake/model • high" } }, cached);
+    const uncached = (try t.uiOptions(.{ .model = "m", .cwd = "/" })).options.get("footer").?;
+    try expectRows(&.{ &.{"/"}, &.{ "", "m" } }, uncached);
 
-    // A widget that counts the time of the run.
+    // A border that counts the time of the run.
     var running = footer_status;
     running.activity = .{ .text = "Working" };
     running.now_ms = 1_000_000;
-    try testing.expectEqual(@as(?i64, 1_001_000), t.host.editor(arena, running).?.expires_ms);
+    try testing.expectEqual(@as(?i64, 1_001_000), (try t.uiOptions(running)).expires_ms);
     running.now_ms = 1_083_500;
-    const timed = t.host.editor(arena, running).?;
-    try testing.expectEqualStrings("  Working 1:23 ", try tools.content.plain(arena, timed.content[0][0]));
+    const timed = try t.uiOptions(running);
+    try expectRow(&.{ "  Working 1:23 ", "" }, timed.options.get("editor").?.object.get("top").?);
     try testing.expectEqual(@as(?i64, 1_084_000), timed.expires_ms);
-    try testing.expectEqual(null, t.host.editor(arena, footer_status).?.expires_ms);
-    try expectFooter(&t, &.{ &.{"/"}, &.{ "", "m" } }, .{ .model = "m", .cwd = "/" });
+    try testing.expectEqual(null, (try t.uiOptions(footer_status)).expires_ms);
 }
 
-fn expectFooter(t: *TestHost, expected: []const []const []const u8, status: widgets.Status) !void {
-    const arena = t.dir.arena();
-    const rows = (t.host.footer(arena, status) orelse {
-        std.debug.print("no footer: {s}\n", .{t.lastNotice()});
-        return error.TestUnexpectedResult;
-    }).content;
-    try testing.expectEqual(expected.len, rows.len);
-    for (expected, rows) |expected_row, row| {
-        try testing.expectEqual(expected_row.len, row.len);
-        for (expected_row, row) |text, segment| {
-            try testing.expectEqualStrings(text, try tools.content.plain(arena, segment));
+fn expectRows(expected: []const []const []const u8, rows: std.json.Value) !void {
+    try testing.expectEqual(expected.len, rows.array.items.len);
+    for (expected, rows.array.items) |expected_row, row| try expectRow(expected_row, row);
+}
+
+/// Expects the segments of `row` to have the text of `expected`, without
+/// the frames of spinners.
+fn expectRow(expected: []const []const u8, row: std.json.Value) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectEqual(expected.len, row.array.items.len);
+    for (expected, row.array.items) |text, segment| {
+        var out: std.ArrayList(u8) = .empty;
+        const single = segment == .array and segment.array.items.len == 2 and segment.array.items[1] == .object;
+        const spans: []const std.json.Value = if (segment == .array and !single) segment.array.items else &.{segment};
+        for (spans) |span| {
+            if (span == .string) {
+                try out.appendSlice(arena_state.allocator(), span.string);
+            } else if (span.array.items.len < 2 or span.array.items[1].object.get("spinner") == null) {
+                try out.appendSlice(arena_state.allocator(), span.array.items[0].string);
+            }
         }
+        try testing.expectEqualStrings(text, out.items);
     }
 }
 
-const footer_status: widgets.Status = .{
+const footer_status: ui_status.Status = .{
     .model = "fake/model",
     .level = .high,
     .cwd = "/work",
@@ -6218,121 +6263,6 @@ const footer_status: widgets.Status = .{
     .cost = .{ .usd = 0.0123 },
     .context = .{ .tokens = 1_000_000, .window = 1_048_576 },
 };
-
-fn expectSameRows(expected: []const widgets.Row, rows: []const widgets.Row) !void {
-    try testing.expectEqual(expected.len, rows.len);
-    for (expected, rows) |expected_row, row| {
-        try testing.expectEqual(expected_row.len, row.len);
-        for (expected_row, row) |expected_segment, segment| {
-            try testing.expectEqual(expected_segment.len, segment.len);
-            for (expected_segment, segment) |expected_span, span| {
-                try testing.expectEqualStrings(expected_span.text, span.text);
-                try testing.expectEqual(expected_span.style, span.style);
-            }
-        }
-    }
-}
-
-/// Statuses that show every part of the widgets of jig.
-fn sampleStatuses() [5]widgets.Status {
-    var acting = footer_status;
-    acting.activity = .{ .text = "Working", .progress = 45 };
-    acting.actions = &.{
-        .{ .name = "bash.stop", .label = "stop", .key = "alt+x" },
-        .{ .name = "bash.background", .label = "run in background" },
-        .{ .name = "interrupt", .label = "interrupt", .key = "esc" },
-    };
-    return .{ footer_status, acting, .{ .model = "m", .cwd = "/" }, .{ .model = "m", .cwd = "/", .usage = .{ .output = 3 }, .cost = .{ .unpriced = 1 } }, .{ .model = "m", .cwd = "/home/u/src", .home = "/home/u/" } };
-}
-
-test "jig.ui.footer and jig.ui.editor start as the widgets of jig, with the same rows, segments and roles" {
-    var t: TestHost = undefined;
-    try t.init(.{});
-    defer t.deinit();
-    const arena = t.dir.arena();
-
-    for (sampleStatuses()) |status| {
-        try expectSameRows(try widgets.defaultFooter(arena, status), t.host.footer(arena, status).?.content);
-        try expectSameRows(&try widgets.defaultEditor(arena, status), &t.host.editor(arena, status).?.content);
-    }
-    try expectFooter(&t, &.{ &.{"/work"}, &.{ "↑12k ↓1.2k R8.3k $0.012 95.4%/1M", "fake/model • high" } }, sampleStatuses()[1]);
-}
-
-test "Lua code can make the widgets of jig from what jig gives it" {
-    var t: TestHost = undefined;
-    try t.init(.{});
-    defer t.deinit();
-    try t.loadClean(
-        \\local function same(a, b)
-        \\  if type(a) ~= "table" or type(b) ~= "table" then return a == b end
-        \\  for key, value in pairs(a) do if not same(value, b[key]) then return false end end
-        \\  for key in pairs(b) do if a[key] == nil then return false end end
-        \\  return true
-        \\end
-        \\local function tokens(count)
-        \\  if count < 1000 then return tostring(count) end
-        \\  local unit, suffix = 1000, "k"
-        \\  if count >= 1000000 then unit, suffix = 1000000, "M" end
-        \\  local whole, tenth = count // unit, count % unit * 10 // unit
-        \\  if whole < 10 and tenth ~= 0 then return string.format("%d.%d%s", whole, tenth, suffix) end
-        \\  return whole .. suffix
-        \\end
-        \\local footer, editor = jig.ui.footer, jig.ui.editor
-        \\function jig.ui.footer(ctx)
-        \\  local used, parts = {}, {}
-        \\  local usage = ctx.usage
-        \\  for _, count in ipairs({ { "↑", usage.input }, { "↓", usage.output }, { "R", usage.cache_read }, { "W", usage.cache_write } }) do
-        \\    if count[2] > 0 then parts[#parts + 1] = count[1] .. tokens(count[2]) end
-        \\  end
-        \\  if (usage.cost or 0) > 0 then parts[#parts + 1] = string.format("$%.3f", usage.cost) .. (usage.unpriced > 0 and "+" or "") end
-        \\  if #parts > 0 then used[1] = table.concat(parts, " ") end
-        \\  if usage.context then
-        \\    local percent = usage.context.tokens * 100 / usage.context.window
-        \\    if #used > 0 then used[2] = " " end
-        \\    local text = string.format("%.1f%%/%s", percent, tokens(usage.context.window))
-        \\    local role = percent > 90 and "error" or percent > 70 and "warning"
-        \\    used[#used + 1] = role and { text, { role = role } } or text
-        \\  end
-        \\  local model = ctx.thinking and ctx.model .. " • " .. ctx.thinking or ctx.model
-        \\  local cwd, home = ctx.cwd, ctx.home and (ctx.home:gsub("/+$", ""))
-        \\  if home and home ~= "" and (cwd == home or cwd:sub(1, #home + 1) == home .. "/") then cwd = "~" .. cwd:sub(#home + 1) end
-        \\  local mine = { { { cwd } }, { used, { model } } }
-        \\  assert(same(mine, footer(ctx)), jig.json.encode(mine))
-        \\  return mine
-        \\end
-        \\function jig.ui.editor(ctx)
-        \\  local hints = {}
-        \\  for _, action in ipairs(ctx.actions) do
-        \\    if action.key then hints[#hints + 1] = action.key .. " " .. action.label end
-        \\  end
-        \\  local activity = ctx.activity
-        \\  local working = { "" }
-        \\  if activity then
-        \\    local text = activity.progress and (activity.text .. " (" .. activity.progress .. "%)") or activity.text
-        \\    working = " " .. jig.ui.spinner() .. " " .. text .. " "
-        \\  end
-        \\  local mine = {
-        \\    top = { working, { { #hints > 0 and " " .. table.concat(hints, " · ") .. " " or "", { role = "hint" } } } },
-        \\    bottom = {},
-        \\  }
-        \\  assert(same(mine, editor(ctx)), jig.json.encode(mine))
-        \\  return mine
-        \\end
-    );
-    for (sampleStatuses()) |status| {
-        const arena = t.dir.arena();
-        const footer = t.host.footer(arena, status) orelse {
-            std.debug.print("no footer: {s}\n", .{t.lastNotice()});
-            return error.TestUnexpectedResult;
-        };
-        try expectSameRows(try widgets.defaultFooter(arena, status), footer.content);
-        const borders = t.host.editor(arena, status) orelse {
-            std.debug.print("no editor: {s}\n", .{t.lastNotice()});
-            return error.TestUnexpectedResult;
-        };
-        try expectSameRows(&try widgets.defaultEditor(arena, status), &borders.content);
-    }
-}
 
 test "spinner concatenates with text and chains into segments" {
     var t: TestHost = undefined;
@@ -6346,14 +6276,15 @@ test "spinner concatenates with text and chains into segments" {
         \\local longer = (segment .. { "!", { bold = true } }) .. "?"
         \\assert(#longer == 5 and longer[4][1] == "!" and longer[5] == "?")
         \\assert(not pcall(function() return spinner .. true end))
-        \\function jig.ui.editor() return { top = { longer } } end
+        \\jig.on("ui_attach", function(_, ui) ui.options.editor = { top = { longer } } end)
     );
-    const borders = t.host.editor(t.dir.arena(), .{ .model = "m", .cwd = "/" }).?.content;
-    try testing.expectEqual(@as(usize, 5), borders[0][0].len);
-    try testing.expectEqual(tools.content.default_spinner.style.spinner, borders[0][0][1].style.spinner);
-    try testing.expectEqualStrings(tools.content.default_spinner.text, borders[0][0][1].text);
-    try testing.expect(borders[0][0][3].style.bold);
-    try testing.expectEqual(@as(usize, 0), borders[1].len);
+    const shown = try t.uiOptions(.{ .model = "m", .cwd = "/" });
+    const segment = shown.options.get("editor").?.object.get("top").?.array.items[0].array.items;
+    try testing.expectEqual(5, segment.len);
+    const spinner = segment[1].array.items;
+    try testing.expectEqualStrings(tools.content.default_spinner.text, spinner[0].string);
+    try testing.expectEqual(0.083, spinner[1].object.get("spinner").?.float);
+    try testing.expect(segment[3].array.items[1].object.get("bold").?.bool);
 }
 
 test "a spinner takes its own frames and interval, which must be sound" {
@@ -6367,36 +6298,25 @@ test "a spinner takes its own frames and interval, which must be sound" {
         \\for _, bad in ipairs({ { frames = {} }, { frames = { "a\nb" } }, { frames = { 1 } }, { interval = 0.01 }, { interval = "1" } }) do
         \\  assert(not pcall(jig.ui.spinner, bad))
         \\end
-        \\function jig.ui.editor() return { top = { { spinner } } } end
     );
-    const span = t.host.editor(t.dir.arena(), .{ .model = "m", .cwd = "/" }).?.content[0][0][0];
-    try testing.expectEqualStrings("a\nb", span.text);
-    try testing.expectEqual(@as(u16, 100), span.style.spinner.?.interval_ms);
 }
 
-test "an editor that fails keeps the borders and gives a notice" {
+test "jig.ui.tokens writes a count of tokens as the TUI does" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
-    const status: widgets.Status = .{ .model = "m", .cwd = "/" };
-    const wrong = [_]struct { []const u8, []const u8 }{
-        .{ "jig.ui.editor = 1", "jig.ui.editor must be a function" },
-        .{ "function jig.ui.editor() return 'text' end", "jig.ui.editor must return a table with top and bottom" },
-        .{ "function jig.ui.editor() return { top = 'text' } end", "jig.ui.editor: top must be a list of segments" },
-        .{ "function jig.ui.editor() return { bottom = { { { 'a', { role = 'loud' } } } } } end", "jig.ui.editor: unknown role loud" },
-        .{ "jig.ui = nil", "jig.ui must be a table" },
-    };
-    for (wrong) |case| {
-        try t.loadClean(case[0]);
-        try testing.expectEqual(null, t.host.editor(t.dir.arena(), status));
-        try testing.expectStringEndsWith(t.lastNotice(), case[1]);
-    }
+    try t.loadClean(
+        \\for count, text in pairs({ [0] = "0", [999] = "999", [1200] = "1.2k", [12000] = "12k", [1048576] = "1M" }) do
+        \\  assert(jig.ui.tokens(count) == text, jig.ui.tokens(count))
+        \\end
+        \\assert(not pcall(jig.ui.tokens, -1) and not pcall(jig.ui.tokens, "many"))
+    );
 }
 
 const FixedUsage = struct {
-    status: widgets.Status = .{ .model = "", .cwd = "" },
+    status: ui_status.Status = .{ .model = "", .cwd = "" },
 
-    fn fill(ctx: *anyopaque, _: Allocator, status: *widgets.Status) Allocator.Error!void {
+    fn fill(ctx: *anyopaque, _: Allocator, status: *ui_status.Status) Allocator.Error!void {
         const self: *FixedUsage = @ptrCast(@alignCast(ctx));
         status.usage = self.status.usage;
         status.cost = self.status.cost;
@@ -6440,26 +6360,6 @@ test "jig.usage reports session and per-model metrics and zeros before core runs
     try t.loadClean("local usage = jig.usage() assert(usage.cache_hit == nil and usage.context == nil)");
 }
 
-test "jig.ui.footer builds custom footer rows and extends the default" {
-    var t: TestHost = undefined;
-    try t.init(.{});
-    defer t.deinit();
-    try t.loadClean(
-        \\local default = jig.ui.footer
-        \\function jig.ui.footer(ctx)
-        \\  local rows = default(ctx)
-        \\  table.insert(rows[1], 2, "middle")
-        \\  rows[2] = { { "a", { "b", { role = "accent", bold = true } }, 3 }, ctx.cwd }
-        \\  return rows
-        \\end
-    );
-    try expectFooter(&t, &.{ &.{ "/work", "middle" }, &.{ "ab3", "/work" } }, .{ .model = "m", .cwd = "/work" });
-    const rows = t.host.footer(t.dir.arena(), .{ .model = "m", .cwd = "/work" }).?.content;
-    const styled = rows[1][0][1];
-    try testing.expectEqual(tools.content.Role.accent, styled.style.role);
-    try testing.expect(styled.style.bold and !styled.style.italic);
-}
-
 test "callbacks receive context with time, cwd, session and model" {
     var t: TestHost = undefined;
     try t.init(.{});
@@ -6479,7 +6379,9 @@ test "callbacks receive context with time, cwd, session and model" {
         \\local function see(name, ctx)
         \\  seen[name] = string.format("%s %s %s %s %s", ctx.cwd, ctx.session, ctx.now > 1.7e9, ctx.model, ctx.thinking)
         \\end
-        \\function jig.ui.footer(ctx) return { { tostring(ctx.now) .. " " .. ctx.session } } end
+        \\jig.on("ui_attach", function(_, ui)
+        \\  ui.options.footer = function(ctx) return { { tostring(ctx.now) .. " " .. ctx.session } } end
+        \\end)
         \\jig.on("before_request", function(ctx) see("before_request", ctx) end)
         \\jig.on("tool_call", function(ctx) see("tool_call", ctx) end)
         \\jig.on("tool_result", function(ctx) see("tool_result", ctx) end)
@@ -6490,7 +6392,8 @@ test "callbacks receive context with time, cwd, session and model" {
         \\  renderresult = function(ctx, result) see("renderresult", ctx) return result.text end,
         \\}
     );
-    try expectFooter(&t, &.{&.{"1700000000.5 s1"}}, .{ .model = "m", .cwd = "/", .now_ms = 1_700_000_000_500 });
+    const shown = try t.uiOptions(.{ .model = "m", .cwd = "/", .now_ms = 1_700_000_000_500 });
+    try expectRows(&.{&.{"1700000000.5 s1"}}, shown.options.get("footer").?);
     // A run has its own model, such as the model of a subagent.
     t.dir.metadata = .{ .session = "s1", .model = "local/small" };
     try testing.expectEqualStrings("ok", t.call("clock", "{}").text);
@@ -6506,76 +6409,57 @@ test "callbacks receive context with time, cwd, session and model" {
     , "=test");
 }
 
-test "a widget says when it expires with a second value" {
-    var t: TestHost = undefined;
-    try t.init(.{});
-    defer t.deinit();
-    try t.loadClean(
-        \\local footer = jig.ui.footer
-        \\function jig.ui.footer(ctx) return footer(ctx), { expires = ctx.now + 1.5 } end
-        \\local editor = jig.ui.editor
-        \\function jig.ui.editor(ctx) return editor(ctx), ctx.model == "bad" and { expires = "soon" } or nil end
-    );
-    const status: widgets.Status = .{ .model = "m", .cwd = "/", .now_ms = 1_700_000_000_000 };
-    try testing.expectEqual(@as(?i64, 1_700_000_001_500), t.host.footer(t.dir.arena(), status).?.expires_ms);
-    try testing.expectEqual(null, t.host.editor(t.dir.arena(), status).?.expires_ms);
-    var bad = status;
-    bad.model = "bad";
-    try testing.expectEqual(null, t.host.editor(t.dir.arena(), bad));
-    try testing.expectEqualStrings("jig.ui.editor: expires must be a number", t.lastNotice());
-}
-
-test "a footer that fails keeps the footer and gives one notice for each message" {
+test "a function in UI options that fails gives one notice for each message" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
     var notices: Notices = .{};
     defer notices.deinit();
     t.host.sink = notices.sink();
-    const status: widgets.Status = .{ .model = "m", .cwd = "/" };
+    const status: ui_status.Status = .{ .model = "m", .cwd = "/" };
 
-    try t.loadClean("function jig.ui.footer() error('no footer') end");
-    try testing.expectEqual(null, t.host.footer(t.dir.arena(), status));
-    try testing.expectEqual(null, t.host.footer(t.dir.arena(), status));
-    try testing.expectEqual(@as(usize, 1), notices.lines.items.len);
-    try testing.expectStringEndsWith(notices.lines.items[0].text, "no footer");
+    try t.loadClean(
+        \\outcome = function() error("no footer", 0) end
+        \\jig.on("ui_attach", function(_, ui) ui.options.footer = function(ctx) return outcome(ctx) end end)
+    );
+    _ = try t.uiOptions(status);
+    _ = try t.uiOptions(status);
+    try testing.expectEqual(1, notices.lines.items.len);
+    try testing.expectEqualStrings("the UI option footer failed: no footer", notices.lines.items[0].text);
 
     const wrong = [_]struct { []const u8, []const u8 }{
-        .{ "jig.ui.footer = 1", "jig.ui.footer must be a function" },
-        .{ "function jig.ui.footer() return 'text' end", "jig.ui.footer must return a list of rows" },
-        .{ "function jig.ui.footer() return { 'text' } end", "jig.ui.footer: row 1 must be a list of segments" },
-        .{ "function jig.ui.footer() return { { true } } end", "jig.ui.footer: segment 1 of row 1 must be a string or a list of spans" },
-        .{ "function jig.ui.footer() return { { { { 'a', { role = 'loud' } } } } } end", "jig.ui.footer: unknown role loud" },
-        .{ "function jig.ui.footer() return { { { { 'a', { colour = 'red' } } } } } end", "jig.ui.footer: a span in segment 1 of row 1 has an unknown attribute colour" },
-        .{ "function jig.ui.footer() return { { { { 'a', 'bold' } } } } end", "jig.ui.footer: the attributes of a span in segment 1 of row 1 must be a table" },
-        .{ "function jig.ui.footer() return { { { { text = 'a' } } } } end", "jig.ui.footer: a span in segment 1 of row 1 has no text" },
+        .{ "outcome = function() return {}, { expires = 'soon' } end", "expires must be a number" },
+        .{ "outcome = function() return {}, { expires = 0/0 } end", "expires must be a finite number" },
+        .{ "outcome = function() return {}, 1 end", "the second value must be a table" },
+        .{ "outcome = function() return { print } end", "a function, a thread or a userdata has no JSON form" },
+        .{ "outcome = function() return {}, { expires = math.huge } end", "expires must be a finite number" },
     };
     for (wrong, 2..) |case, count| {
         try t.loadClean(case[0]);
-        try testing.expectEqual(null, t.host.footer(t.dir.arena(), status));
+        try testing.expectEqual(.null, std.meta.activeTag((try t.uiOptions(status)).options.get("footer").?));
         try testing.expectEqual(count, notices.lines.items.len);
         try testing.expectStringEndsWith(notices.lines.items[count - 1].text, case[1]);
     }
 
-    // A good footer ends it, and the same mistake is news again after it.
-    try t.loadClean("function jig.ui.footer() return {} end");
-    try expectFooter(&t, &.{}, status);
-    try t.loadClean("jig.ui.footer = 1");
-    try testing.expectEqual(null, t.host.footer(t.dir.arena(), status));
+    // A function that gives a value ends it, and the same mistake is news again after it.
+    try t.loadClean("outcome = function() return {} end");
+    _ = try t.uiOptions(status);
+    try t.loadClean("outcome = function() return {}, 1 end");
+    _ = try t.uiOptions(status);
     try testing.expectEqual(wrong.len + 2, notices.lines.items.len);
 }
 
 const FakeActor = struct {
-    hints: []const widgets.Hint = &.{},
+    hints: []const ui_status.Hint = &.{},
     triggered: std.ArrayList(u8) = .empty,
 
     fn actor(self: *FakeActor) Host.Actor {
         return .{ .ctx = self, .list = list, .trigger = trigger };
     }
 
-    fn list(ctx: *anyopaque, arena: Allocator) Allocator.Error![]const widgets.Hint {
+    fn list(ctx: *anyopaque, arena: Allocator) Allocator.Error![]const ui_status.Hint {
         const self: *FakeActor = @ptrCast(@alignCast(ctx));
-        return arena.dupe(widgets.Hint, self.hints);
+        return arena.dupe(ui_status.Hint, self.hints);
     }
 
     fn trigger(ctx: *anyopaque, name: []const u8) bool {
@@ -7532,7 +7416,7 @@ test "sandbox command function receives command and call, yields on wait, and st
     const sleep_ready = try Io.Dir.path.join(arena, &.{ t.dir.root, "sleep_ready" });
 
     try t.loadClean(try arena.print(
-        \\jig.ui.footer = function() return {{ {{ "alive" }} }} end
+        \\jig.on("ui_attach", function(_, ui) ui.options.footer = function() return {{ {{ "alive" }} }} end end)
         \\jig.sandbox = {{
         \\  commands = {{
         \\    jj = function(_, run)
@@ -7606,7 +7490,7 @@ test "sandbox command function receives command and call, yields on wait, and st
         &live,
     });
     try waitFile(ready);
-    try testing.expect(t.host.footer(arena, .{ .model = "m", .cwd = t.dir.root }) != null);
+    _ = try t.uiOptions(.{ .model = "m", .cwd = t.dir.root });
     try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = go, .data = "go" });
     try testing.expectEqualStrings("ok:7", (try waiting.await(testing.io)).?.deny);
 

@@ -4,7 +4,7 @@ const vaxis = @import("vaxis");
 
 const agent = @import("agent/agent.zig");
 const actions = @import("ui/actions.zig");
-const widgets = @import("ui/widgets.zig");
+const ui_status = @import("ui/status.zig");
 const dialogs = @import("ui/dialog.zig");
 const Child = @import("child.zig").Child;
 const auth = @import("auth.zig");
@@ -448,7 +448,7 @@ fn confirmFor(ctx: *anyopaque, question: []const u8, abandoned: *const shims.Aba
     return core.confirm(question, abandoned);
 }
 
-fn actionsOf(ctx: *anyopaque, arena: std.mem.Allocator) std.mem.Allocator.Error![]const widgets.Hint {
+fn actionsOf(ctx: *anyopaque, arena: std.mem.Allocator) std.mem.Allocator.Error![]const ui_status.Hint {
     const core: *agent.Agent = @ptrCast(@alignCast(ctx));
     return core.actionList(arena);
 }
@@ -458,7 +458,7 @@ fn triggerFor(ctx: *anyopaque, name: []const u8) bool {
     return core.trigger(name);
 }
 
-fn fillUsage(ctx: *anyopaque, arena: std.mem.Allocator, status: *widgets.Status) std.mem.Allocator.Error!void {
+fn fillUsage(ctx: *anyopaque, arena: std.mem.Allocator, status: *ui_status.Status) std.mem.Allocator.Error!void {
     const core: *agent.Agent = @ptrCast(@alignCast(ctx));
     return core.fillUsage(arena, status);
 }
@@ -1637,7 +1637,7 @@ fn runCore(init: std.process.Init, options: Core) !void {
         .last_request = options.last_request,
         .restart = options.replacer.hook(),
         .notices = options.notices,
-        .widgets = if (options.host) |host| host.widgetSource() else .builtin,
+        .functions = if (options.host) |host| host.uiFunctions() else .none,
         .bindings = options.bindings,
         .caller = if (options.host) |host| host.caller() else null,
         .compaction = options.compaction,
@@ -1934,6 +1934,81 @@ fn stopReason(arena: std.mem.Allocator, what: []const u8, output: []const u8, dr
     });
 }
 
+const content = @import("ui/content.zig");
+const tui_chrome = @import("tui/chrome.zig");
+const tui_options = @import("tui/options.zig");
+
+test "examples/chrome.lua makes the footer and the borders of the editor that the TUI makes" {
+    var t: extension.TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    // The tests run in the root of the repository.
+    try t.host.setModuleDirs(&.{"examples"});
+    try t.loadClean(
+        \\local chrome = require("chrome")
+        \\jig.on("ui_attach", function(_, ui)
+        \\  ui.options.footer = chrome.footer
+        \\  ui.options.editor = chrome.editor
+        \\end)
+    );
+    const arena = t.dir.arena();
+    const ui = t.builder.registry().uiAttach(arena, .{ .name = tui_options.name, .options_json = "{}" }, null);
+    const sample: ui_status.Status = .{
+        .model = "fake/model",
+        .level = .high,
+        .cwd = "/work",
+        .usage = .{ .input = 12_000, .output = 1_200, .cache_read = 8_300 },
+        .cost = .{ .usd = 0.0123 },
+        .context = .{ .tokens = 1_000_000, .window = 1_048_576 },
+    };
+    var acting = sample;
+    acting.activity = .{ .text = "Working", .progress = 45 };
+    acting.actions = &.{
+        .{ .name = "bash.stop", .label = "stop", .key = "alt+x" },
+        .{ .name = "bash.background", .label = "run in background" },
+        .{ .name = "interrupt", .label = "interrupt", .key = "esc" },
+    };
+    const statuses = [_]ui_status.Status{
+        sample,
+        acting,
+        .{ .model = "m", .cwd = "/" },
+        .{
+            .model = "m",
+            .cwd = "/",
+            .usage = .{ .output = 3 },
+            .cost = .{ .unpriced = 1 },
+            .context = .{ .tokens = 750, .window = 1000 },
+        },
+        .{ .model = "m", .cwd = "/home/u/src", .home = "/home/u/" },
+    };
+    for (statuses) |status| {
+        const evaluated = (try t.host.evaluateOptions(arena, ui.options_json, status)).?;
+        var problem: []const u8 = "";
+        const options = try tui_options.read(arena, evaluated.json, &problem);
+        const footer = try tui_chrome.footer(arena, status);
+        try testing.expectEqual(footer.len, options.footer.?.len);
+        for (footer, options.footer.?) |row, made| try expectSameRow(arena, row, made.segments);
+        const borders = try tui_chrome.borders(arena, status);
+        try expectSameRow(arena, borders[0], options.editor.?.top.segments);
+        try expectSameRow(arena, borders[1], options.editor.?.bottom.segments);
+    }
+}
+
+/// Expects the segments of `row` to have the spans of `expected`, without
+/// the spans that have no text.
+fn expectSameRow(arena: std.mem.Allocator, expected: tui_chrome.Row, row: tui_chrome.Row) !void {
+    try testing.expectEqual(expected.len, row.len);
+    for (expected, row) |want, got| {
+        try testing.expectEqualDeep(try spansWithText(arena, want), try spansWithText(arena, got));
+    }
+}
+
+fn spansWithText(arena: std.mem.Allocator, segment: content.Content) ![]const content.Span {
+    var spans: std.ArrayList(content.Span) = .empty;
+    for (segment) |span| if (span.text.len > 0) try spans.append(arena, span);
+    return spans.items;
+}
+
 test "why jig stops names what the core wrote and keeps the prompt that was not sent" {
     const arena = testing.allocator;
     const plain = try stopReason(arena, "the core did not start", " \n", "");
@@ -1978,7 +2053,7 @@ test "writeResumeHint prints the resume command only when a session id is presen
 test {
     _ = @import("Latch.zig");
     _ = @import("library.zig");
-    _ = @import("ui/widgets.zig");
+    _ = @import("ui/status.zig");
     _ = @import("ui/keys.zig");
     _ = @import("ui/actions.zig");
     _ = @import("ui/dialog.zig");
@@ -2630,8 +2705,7 @@ fn shownRows(arena: std.mem.Allocator, core: *agent.Agent, prompt: ?[]const u8) 
         var watchdog: Watchdog(tui.Queue) = try .start(&ui.loop.queue);
         defer watchdog.stop();
         var ended = false;
-        // The footer sets how many rows are left for the transcript.
-        while (!ended or ui.footer == null) {
+        while (!ended) {
             const event = try ui.loop.queue.pop();
             ended = ended or event == .core and if (prompt == null) event.core == .replay_end else event.core == .agent_end;
             _ = try ui.handle(event);

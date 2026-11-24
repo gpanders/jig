@@ -15,6 +15,32 @@ pub const Options = struct {
     cursor: Cursor = .{},
     /// The most rows that the open body of a tool call shows. 0 shows all.
     open_call_rows: u16 = 20,
+    /// Rows below the editor. Null shows the session's directory, usage, and
+    /// model.
+    footer: ?[]const Row = null,
+    /// Editor borders. Null shows active status and available action keys.
+    editor: ?Editor = null,
+};
+
+/// Segments laid out across a row. Accepts a string, span, or list of spans
+/// from Lua.
+pub const Row = struct {
+    segments: []const content.Content = &.{},
+
+    pub fn jsonStringify(self: Row, jws: anytype) !void {
+        try jws.beginArray();
+        for (self.segments) |segment| {
+            try jws.beginArray();
+            for (segment) |span| try writeSpan(jws, span);
+            try jws.endArray();
+        }
+        try jws.endArray();
+    }
+};
+
+pub const Editor = struct {
+    top: Row = .{},
+    bottom: Row = .{},
 };
 
 /// The marks in the gutter, each one cell wide.
@@ -48,27 +74,31 @@ pub const Mark = struct {
     span: content.Span,
 
     pub fn jsonStringify(self: Mark, jws: anytype) !void {
-        const style = self.span.style;
-        if (std.meta.eql(style, content.Style{})) return jws.write(self.span.text);
-        try jws.beginArray();
-        try jws.write(self.span.text);
-        try jws.beginObject();
-        if (style.role != .normal) {
-            try jws.objectField("role");
-            try jws.write(style.role.name());
-        }
-        inline for (.{ "bold", "italic" }) |field| if (@field(style, field)) {
-            try jws.objectField(field);
-            try jws.write(true);
-        };
-        if (style.spinner) |spin| {
-            try jws.objectField("spinner");
-            try jws.write(@as(f64, @floatFromInt(spin.interval_ms)) / std.time.ms_per_s);
-        }
-        try jws.endObject();
-        try jws.endArray();
+        return writeSpan(jws, self.span);
     }
 };
+
+fn writeSpan(jws: anytype, span: content.Span) !void {
+    const style = span.style;
+    if (std.meta.eql(style, content.Style{})) return jws.write(span.text);
+    try jws.beginArray();
+    try jws.write(span.text);
+    try jws.beginObject();
+    if (style.role != .normal) {
+        try jws.objectField("role");
+        try jws.write(style.role.name());
+    }
+    inline for (.{ "bold", "italic" }) |field| if (@field(style, field)) {
+        try jws.objectField(field);
+        try jws.write(true);
+    };
+    if (style.spinner) |spin| {
+        try jws.objectField("spinner");
+        try jws.write(@as(f64, @floatFromInt(spin.interval_ms)) / std.time.ms_per_s);
+    }
+    try jws.endObject();
+    try jws.endArray();
+}
 
 /// Decodes TUI options from JSON into `arena`. Omitted options keep defaults;
 /// unknown options are ignored. Writes an error description to `problem` on
@@ -100,6 +130,14 @@ fn readInto(comptime T: type, arena: std.mem.Allocator, out: *T, value: std.json
                 if (vaxis.gwidth.gwidth(frame, .unicode) != 1) return bad.at(arena, problem, path, "one cell wide");
             }
         },
+        Row => {
+            const items = if (value == .array) value.array.items else return bad.at(arena, problem, path, row_shape);
+            const segments = try arena.alloc(content.Content, items.len);
+            for (items, segments) |item, *segment| {
+                segment.* = try readSegment(arena, item) orelse return bad.at(arena, problem, path, row_shape);
+            }
+            out.* = .{ .segments = segments };
+        },
         bool => out.* = switch (value) {
             .bool => |flag| flag,
             else => return bad.at(arena, problem, path, "true or false"),
@@ -117,6 +155,21 @@ fn readInto(comptime T: type, arena: std.mem.Allocator, out: *T, value: std.json
                 out.* = std.meta.stringToEnum(T, text) orelse
                     return bad.at(arena, problem, path, comptime choices(info.field_names));
             },
+            .optional => |info| out.* = if (value == .null) null else inner: {
+                var inner: info.child = initial(info.child);
+                try readInto(info.child, arena, &inner, value, path, problem);
+                break :inner inner;
+            },
+            .pointer => |info| {
+                const items = if (value == .array) value.array.items else return bad.at(arena, problem, path, "a list");
+                const list = try arena.alloc(info.child, items.len);
+                for (items, list, 1..) |item, *slot, position| {
+                    slot.* = initial(info.child);
+                    const at = try arena.print("{s}[{d}]", .{ path, position });
+                    try readInto(info.child, arena, slot, item, at, problem);
+                }
+                out.* = list;
+            },
             .@"struct" => |info| {
                 if (value != .object) return bad.at(arena, problem, path, "a table");
                 inline for (info.field_names, info.field_types) |field, Field| if (value.object.get(field)) |inner| {
@@ -127,6 +180,20 @@ fn readInto(comptime T: type, arena: std.mem.Allocator, out: *T, value: std.json
             else => comptime unreachable,
         },
     }
+}
+
+const row_shape = "a list of segments, each a string, a span or a list of spans";
+
+fn initial(comptime T: type) T {
+    return if (@typeInfo(T) == .@"struct") .{} else undefined;
+}
+
+fn readSegment(arena: std.mem.Allocator, value: std.json.Value) error{OutOfMemory}!?content.Content {
+    if (try readSpan(value)) |span| return try arena.dupe(content.Span, &.{span});
+    const items = if (value == .array) value.array.items else return null;
+    const spans = try arena.alloc(content.Span, items.len);
+    for (items, spans) |item, *span| span.* = try readSpan(item) orelse return null;
+    return spans;
 }
 
 fn choices(comptime names: []const [:0]const u8) []const u8 {
@@ -219,6 +286,40 @@ pub const Look = struct {
         };
     }
 
+    pub fn eql(a: Look, b: Look) bool {
+        return markEql(a.user, b.user) and
+            markEql(a.assistant, b.assistant) and
+            markEql(a.event, b.event) and
+            markEql(a.done, b.done) and
+            markEql(a.failed, b.failed) and
+            std.mem.eql(u8, a.running.text, b.running.text) and
+            a.running.interval_ms == b.running.interval_ms and
+            a.running.style.eql(b.running.style) and
+            a.cursor == b.cursor and
+            a.open_call_rows == b.open_call_rows;
+    }
+
+    pub fn clone(self: Look, arena: std.mem.Allocator) std.mem.Allocator.Error!Look {
+        return .{
+            .user = .{ .glyph = try arena.dupe(u8, self.user.glyph), .style = self.user.style },
+            .assistant = .{ .glyph = try arena.dupe(u8, self.assistant.glyph), .style = self.assistant.style },
+            .event = .{ .glyph = try arena.dupe(u8, self.event.glyph), .style = self.event.style },
+            .done = .{ .glyph = try arena.dupe(u8, self.done.glyph), .style = self.done.style },
+            .failed = .{ .glyph = try arena.dupe(u8, self.failed.glyph), .style = self.failed.style },
+            .running = .{
+                .text = try arena.dupe(u8, self.running.text),
+                .interval_ms = self.running.interval_ms,
+                .style = self.running.style,
+            },
+            .cursor = self.cursor,
+            .open_call_rows = self.open_call_rows,
+        };
+    }
+
+    fn markEql(a: gutters.Mark, b: gutters.Mark) bool {
+        return std.mem.eql(u8, a.glyph, b.glyph) and a.style.eql(b.style);
+    }
+
     fn mark(given: Mark, base: vaxis.Style, theme: *const themes.Theme) gutters.Mark {
         return .{ .glyph = firstLine(given.span.text), .style = style(given.span.style, base, theme) };
     }
@@ -239,7 +340,12 @@ const testing = std.testing;
 
 test "the Lua annotations name each option" {
     const annotations = @embedFile("options.lua");
-    inline for (.{ .{ Options, "jig.ui.TuiOptions" }, .{ Marks, "jig.ui.TuiMarks" }, .{ Cursor, "jig.ui.TuiCursor" } }) |pair| {
+    inline for (.{
+        .{ Options, "jig.ui.TuiOptions" },
+        .{ Marks, "jig.ui.TuiMarks" },
+        .{ Cursor, "jig.ui.TuiCursor" },
+        .{ Editor, "jig.ui.TuiEditor" },
+    }) |pair| {
         const start = std.mem.find(u8, annotations, "---@class " ++ pair[1]) orelse return error.TestUnexpectedResult;
         const rest = annotations[start..];
         const block = rest[0 .. std.mem.find(u8, rest, "\n\n") orelse rest.len];
@@ -300,6 +406,35 @@ test "mark parses string or span while omitted options keep defaults" {
     try testing.expectEqual(@as(u16, 8), look.open_call_rows);
 }
 
+test "the footer and the borders of the editor read as rows of segments" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var problem: []const u8 = "";
+    const options = try read(arena,
+        \\{"footer":[["~/work"],["",["fake",{"role":"muted"}],[["a",{"bold":true}],"b"]]],
+        \\ "editor":{"top":[[" ",["|\n/",{"spinner":0.1}]]]}}
+    , &problem);
+    const footer = options.footer.?;
+    try testing.expectEqual(2, footer.len);
+    try testing.expectEqualStrings("~/work", footer[0].segments[0][0].text);
+    const second = footer[1].segments;
+    try testing.expectEqual(3, second.len);
+    try testing.expectEqual(0, second[0][0].text.len);
+    try testing.expectEqual(content.Role.muted, second[1][0].style.role);
+    try testing.expectEqual(2, second[2].len);
+    try testing.expect(second[2][0].style.bold);
+    try testing.expectEqualStrings("b", second[2][1].text);
+    const top = options.editor.?.top.segments;
+    try testing.expectEqual(1, top.len);
+    try testing.expectEqual(100, top[0][1].style.spinner.?.interval_ms);
+    try testing.expectEqual(0, options.editor.?.bottom.segments.len);
+
+    const written = try std.json.Stringify.valueAlloc(arena, options, .{});
+    try testing.expectEqualDeep(options, try read(arena, written, &problem));
+    try testing.expectEqual(null, (try read(arena, "{\"footer\":null}", &problem)).footer);
+}
+
 test "the interval of a spinner reads back as the milliseconds it was written from" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -324,6 +459,9 @@ test "an option of the wrong kind or a mark that is not one cell wide names the 
         .{ "{\"marks\":{\"failed\":[\"x\",{\"role\":\"loud\"}]}}", "marks.failed must be a string or a span such as { \"x\", { role = \"accent\" } }" },
         .{ "{\"marks\":{\"failed\":[\"x\",{\"role\":\"err\"}]}}", "marks.failed must be a string or a span such as { \"x\", { role = \"accent\" } }" },
         .{ "{\"marks\":3}", "marks must be a table" },
+        .{ "{\"footer\":[[1]]}", "footer[1] must be a list of segments, each a string, a span or a list of spans" },
+        .{ "{\"footer\":{}}", "footer must be a list" },
+        .{ "{\"editor\":{\"top\":\"x\"}}", "editor.top must be " ++ row_shape },
         .{ "{\"open_call_rows\":-1}", "open_call_rows must be a whole number from 0 to 65535" },
         .{ "{\"open_call_rows\":2.5}", "open_call_rows must be a whole number from 0 to 65535" },
         .{ "[", "the options are not JSON" },
