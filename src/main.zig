@@ -688,10 +688,26 @@ pub fn main(init: std.process.Init) !void {
 
     if (!flags.stdio) {
         const adopted: ?std.Io.File = if (attach) |found| found.connection else null;
-        switch (try runUi(init, if (attach) |found| found.args else args, flags, adopted)) {
-            .quit => {},
-            .failed => |failure| fail("{s}", .{failure}),
+        const ended = try runUi(init, if (attach) |found| found.args else args, flags, adopted);
+
+        if (ended.session_id.len > 0) {
+            const stdout = std.Io.File.stdout();
+            var out_buffer: [256]u8 = undefined;
+            var out = stdout.writerStreaming(io, &out_buffer);
+            const term: std.Io.Terminal = .{
+                .writer = &out.interface,
+                .mode = terminalMode(io, stdout, init.environ_map),
+            };
+            // ziglint-ignore: Z026
+            writeResumeHint(term, ended.session_id) catch {};
+            // ziglint-ignore: Z026
+            out.interface.flush() catch {};
         }
+
+        if (ended.failure) |failure| {
+            fail("{s}", .{failure});
+        }
+
         return;
     }
     @import("child.zig").noSigpipe(std.posix.STDOUT_FILENO);
@@ -1548,8 +1564,8 @@ fn runCore(init: std.process.Init, options: Core) !void {
 /// Runs the TUI with the core on `adopted`, or with this executable as its
 /// core in a child process. Starts a new core when one ends that kept a
 /// session file. The core writes its problems to the log file of `flags`, or
-/// to a private log file of the TUI's own. Returns `.quit` when the user quits,
-/// or `.failed` with the reason jig stops. The terminal is free again on return.
+/// to a private log file of the TUI's own. Returns the active session ID and
+/// any failure reason. The terminal is free again on return.
 fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adopted: ?std.Io.File) !Ending {
     const gpa = init.gpa;
     const io = init.io;
@@ -1583,7 +1599,15 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
         defer child.stop();
         connection = null;
         const outcome = ui.run(child.sink()) catch |err| switch (err) {
-            error.IncompatibleCore => return .{ .failed = try stopReason(arena, "the core uses a different protocol version than this UI; restart jig", "", ui.editor.slice()) },
+            error.IncompatibleCore => return .{
+                .session_id = try sessionId(arena, ui.session),
+                .failure = try stopReason(
+                    arena,
+                    "the core uses a different protocol version than this UI; restart jig",
+                    "",
+                    ui.editor.slice(),
+                ),
+            },
             else => |other| return other,
         };
         if (child.process.id == null) {
@@ -1592,23 +1616,39 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
         // Complete once the core ended, unlike the output that the child still reads.
         const output = ui.end_reason orelse "";
         switch (outcome) {
-            .quit => return .quit,
+            .quit => return .{ .session_id = try sessionId(arena, ui.session) },
             .restart => {
                 const argv = try uiArgs(arena, exe, child.connection.handle, ui_args);
                 ui.close();
                 const err = replaceUi(io, argv, child.connection);
                 const what = try arena.print("cannot restart the TUI: {t}", .{err});
-                return .{ .failed = try stopReason(arena, what, "", ui.editor.slice()) };
+                return .{
+                    .session_id = try sessionId(arena, ui.session),
+                    .failure = try stopReason(arena, what, "", ui.editor.slice()),
+                };
             },
             .core_ended => {
                 const session = ui.session.?;
                 // A new core would not know the conversation.
                 if (session.id.len == 0) {
-                    return .{ .failed = try stopReason(arena, "the core stopped, and the session was not saved", output, ui.editor.slice()) };
+                    return .{ .failure = try stopReason(
+                        arena,
+                        "the core stopped, and the session was not saved",
+                        output,
+                        ui.editor.slice(),
+                    ) };
                 }
                 const soon = started.untilNow(io, .awake).nanoseconds < 2 * std.time.ns_per_s;
                 if (soon and rapid) {
-                    return .{ .failed = try stopReason(arena, "the core stopped again soon after it started", output, ui.editor.slice()) };
+                    return .{
+                        .session_id = try arena.dupe(u8, session.id),
+                        .failure = try stopReason(
+                            arena,
+                            "the core stopped again soon after it started",
+                            output,
+                            ui.editor.slice(),
+                        ),
+                    };
                 }
                 rapid = soon;
                 // The new core goes on with the session and the selection
@@ -1618,7 +1658,10 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
                     .level = session.level,
                 });
             },
-            .core_failed => return .{ .failed = try stopReason(arena, "the core did not start", output, ui.editor.slice()) },
+            .core_failed => return .{
+                .session_id = try sessionId(arena, ui.session),
+                .failure = try stopReason(arena, "the core did not start", output, ui.editor.slice()),
+            },
         }
     }
 }
@@ -1666,12 +1709,29 @@ fn attachArgs(gpa: std.mem.Allocator, args: []const []const u8) !Attach {
     return .{ .connection = .{ .handle = fd, .flags = .{ .nonblocking = false } }, .args = rest };
 }
 
-/// How a UI ended.
-const Ending = union(enum) {
-    quit,
-    /// Why jig stops.
-    failed: []const u8,
+const Ending = struct {
+    session_id: []const u8 = "",
+    failure: ?[]const u8 = null,
 };
+
+fn sessionId(arena: std.mem.Allocator, session: ?protocol.core.Session) std.mem.Allocator.Error![]const u8 {
+    const active = session orelse return "";
+    return arena.dupe(u8, active.id);
+}
+
+fn terminalMode(io: std.Io, file: std.Io.File, env: *const std.process.Environ.Map) std.Io.Terminal.Mode {
+    const no_color = if (env.get("NO_COLOR")) |v| v.len > 0 else false;
+    const force = if (env.get("CLICOLOR_FORCE")) |v| v.len > 0 and !std.mem.eql(u8, v, "0") else false;
+    return std.Io.Terminal.Mode.detect(io, file, no_color, force) catch .no_color;
+}
+
+fn writeResumeHint(term: std.Io.Terminal, session_id: []const u8) std.Io.Terminal.SetColorError!void {
+    if (session_id.len == 0) return;
+    try term.setColor(.dim);
+    try term.writer.writeAll("Resume this session with:");
+    try term.setColor(.reset);
+    try term.writer.print("\njig --session {s}\n", .{session_id});
+}
 
 /// Runs `argv` in place of this process, with `connection` open. Returns
 /// why it cannot.
@@ -1703,6 +1763,29 @@ test "why jig stops names what the core wrote and keeps the prompt that was not 
     const full = try stopReason(arena, "the core stopped, and the session was not saved", "boom\n", "one\n\ntwo");
     defer arena.free(full);
     try testing.expectEqualStrings("the core stopped, and the session was not saved: boom\nthe prompt that was not sent:\none\n\ntwo", full);
+}
+
+test "writeResumeHint prints the resume command only when a session id is present" {
+    var empty: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer empty.deinit();
+    try writeResumeHint(.{ .writer = &empty.writer, .mode = .escape_codes }, "");
+    try testing.expectEqualStrings("", empty.written());
+
+    var plain: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer plain.deinit();
+    try writeResumeHint(.{ .writer = &plain.writer, .mode = .no_color }, "20261124T140607-e3b1d764");
+    try testing.expectEqualStrings(
+        "Resume this session with:\njig --session 20261124T140607-e3b1d764\n",
+        plain.written(),
+    );
+
+    var styled: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer styled.deinit();
+    try writeResumeHint(.{ .writer = &styled.writer, .mode = .escape_codes }, "20261124T140607-e3b1d764");
+    try testing.expectEqualStrings(
+        "\x1b[2mResume this session with:\x1b[0m\njig --session 20261124T140607-e3b1d764\n",
+        styled.written(),
+    );
 }
 
 test {

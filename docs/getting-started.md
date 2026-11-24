@@ -48,7 +48,7 @@ jig --model workers-ai/deepseek-v4.1-flash
 
 ## Sessions and restarts
 
-Jig stores sessions under `$XDG_STATE_HOME/jig/sessions` (default: `~/.local/state/jig/sessions`). Only one Jig process can write to a session at a time.
+Jig stores sessions under `$XDG_STATE_HOME/jig/sessions` (default: `~/.local/state/jig/sessions`). Only one Jig process can write to a session at a time. When the TUI closes a saved session, Jig prints the `jig --session <id>` command to resume it.
 
 Press `ctrl+shift+r` while Jig is idle to restart it. Both the TUI and the core restart from the binary on disk, reloading `init.lua`. Restarting preserves a saved session. A session started with `--no-session` is lost on restart, along with any unsent text in the editor.
 
