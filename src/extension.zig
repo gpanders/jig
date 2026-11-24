@@ -37,6 +37,7 @@ pub const types = @embedFile("jig.lua");
 /// The functions of the `jig` table.
 pub const functions = .{
     .{ "tool", tool },
+    .{ "action", registerAction },
     .{ "on", on },
     .{ "notify", notify },
     .{ "usage", usage },
@@ -106,6 +107,8 @@ pub const Host = struct {
     /// Pending hook waits keyed by dialog ID.
     waits: std.AutoHashMapUnmanaged(u32, Wait) = .empty,
     waits_lock: Io.Mutex = .init,
+    custom_actions: std.ArrayList(CustomAction) = .empty,
+    custom_actions_lock: Io.Mutex = .init,
     cwd: []const u8 = "",
     cwd_buf: [std.fs.max_path_bytes]u8 = undefined,
     environ: ?*const std.process.Environ.Map = null,
@@ -129,6 +132,19 @@ pub const Host = struct {
 
     const Rendering = struct {
         ctx: tools.RenderContext,
+    };
+
+    const CustomAction = struct {
+        name: []const u8,
+        label: []const u8,
+        description: []const u8,
+        function: i32,
+
+        fn deinit(self: CustomAction, gpa: Allocator) void {
+            gpa.free(self.name);
+            gpa.free(self.label);
+            gpa.free(self.description);
+        }
     };
 
     const Stage = enum { serving, ending };
@@ -339,6 +355,8 @@ pub const Host = struct {
         var waits = self.waits.valueIterator();
         while (waits.next()) |wait| if (wait.reason) |reason| self.gpa.free(reason);
         self.waits.deinit(self.gpa);
+        for (self.custom_actions.items) |entry| entry.deinit(self.gpa);
+        self.custom_actions.deinit(self.gpa);
         self.parse_refs.deinit(self.gpa);
         self.vm.destroy();
         self.kept.deinit();
@@ -1383,9 +1401,40 @@ pub const Host = struct {
         return true;
     }
 
-    /// Dispatches key-bound Lua functions asynchronously.
+    /// Dispatches key-bound and named Lua action functions asynchronously.
     pub fn caller(self: *Host) actions.Caller {
-        return .{ .ctx = self, .call = callBound, .stop = stopKeys };
+        return .{
+            .ctx = self,
+            .call = callBound,
+            .stop = stopKeys,
+            .list = listCustomActions,
+            .lookup = lookupCustomAction,
+        };
+    }
+
+    fn listCustomActions(ctx: *anyopaque, arena: Allocator) Allocator.Error![]const actions.Available {
+        const self: *Host = @ptrCast(@alignCast(ctx));
+        self.custom_actions_lock.lockUncancelable(self.io);
+        defer self.custom_actions_lock.unlock(self.io);
+        const out = try arena.alloc(actions.Available, self.custom_actions.items.len);
+        for (self.custom_actions.items, out) |entry, *dst| {
+            dst.* = .{
+                .name = try arena.dupe(u8, entry.name),
+                .label = try arena.dupe(u8, entry.label),
+                .description = try arena.dupe(u8, entry.description),
+            };
+        }
+        return out;
+    }
+
+    fn lookupCustomAction(ctx: *anyopaque, name: []const u8) ?i32 {
+        const self: *Host = @ptrCast(@alignCast(ctx));
+        self.custom_actions_lock.lockUncancelable(self.io);
+        defer self.custom_actions_lock.unlock(self.io);
+        for (self.custom_actions.items) |entry| {
+            if (std.mem.eql(u8, entry.name, name)) return entry.function;
+        }
+        return null;
     }
 
     fn callBound(ctx: *anyopaque, function: i32, args_json: []const u8, ended: Ended) error{OutOfMemory}!void {
@@ -3015,10 +3064,70 @@ fn pushHints(state: State, hints: []const widgets.Hint) void {
     }
 }
 
+fn registerAction(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    const arena = host.jobArena();
+    c.luaL_checktype(state, 1, c.LUA_TTABLE);
+    const name = textField(state, arena, 1, "jig.action", "name", true).?;
+    if (name.len == 0) lua.raise(state, "jig.action: name must not be empty", .{});
+    if (std.mem.findScalar(u8, name, ':') != null) {
+        lua.raise(state, "jig.action: name must not contain ':'", .{});
+    }
+    var parts = std.mem.splitScalar(u8, name, '.');
+    while (parts.next()) |part| {
+        if (part.len == 0) lua.raise(state, "jig.action: invalid action name {s}", .{name});
+    }
+    for ([_][]const u8{ actions.interrupt.name, actions.recall.name, actions.compact.name }) |reserved| {
+        if (std.mem.eql(u8, name, reserved)) {
+            lua.raise(state, "jig.action: {s} is reserved", .{name});
+        }
+    }
+    const label = textField(state, arena, 1, "jig.action", "label", true).?;
+    if (label.len == 0) lua.raise(state, "jig.action: label must not be empty", .{});
+    const description = textField(state, arena, 1, "jig.action", "description", false) orelse "";
+    if (c.lua_getfield(state, 1, "execute") != c.LUA_TFUNCTION) {
+        lua.raise(state, "jig.action: execute must be a function", .{});
+    }
+    const ref = c.luaL_ref(state, c.LUA_REGISTRYINDEX);
+    storeCustomAction(host, name, label, description, ref) catch {
+        c.luaL_unref(state, c.LUA_REGISTRYINDEX, ref);
+        outOfMemory(state);
+    };
+    if (host.bindings) |bindings| if (bindings.changed) |changed| changed.notify(changed.ctx);
+    return 0;
+}
+
+fn storeCustomAction(host: *Host, name: []const u8, label: []const u8, description: []const u8, ref: i32) Allocator.Error!void {
+    const owned_name = try host.gpa.dupe(u8, name);
+    errdefer host.gpa.free(owned_name);
+    const owned_label = try host.gpa.dupe(u8, label);
+    errdefer host.gpa.free(owned_label);
+    const owned_desc = try host.gpa.dupe(u8, description);
+    errdefer host.gpa.free(owned_desc);
+
+    host.custom_actions_lock.lockUncancelable(host.io);
+    defer host.custom_actions_lock.unlock(host.io);
+    for (host.custom_actions.items) |*existing| {
+        if (!std.mem.eql(u8, existing.name, owned_name)) continue;
+        // Keep the old Lua registry ref alive in case a queued run still holds it.
+        existing.deinit(host.gpa);
+        existing.* = .{ .name = owned_name, .label = owned_label, .description = owned_desc, .function = ref };
+        return;
+    }
+    try host.custom_actions.append(host.gpa, .{
+        .name = owned_name,
+        .label = owned_label,
+        .description = owned_desc,
+        .function = ref,
+    });
+}
+
 fn pushHint(state: State, hint: widgets.Hint) void {
-    c.lua_createtable(state, 0, 4);
+    c.lua_createtable(state, 0, 5);
     setString(state, "name", hint.name);
     setString(state, "label", hint.label);
+    if (hint.description.len > 0) setString(state, "description", hint.description);
     if (hint.key) |key| setString(state, "key", key);
 }
 
@@ -4675,7 +4784,7 @@ test "jig.tools returns a fresh schema copy on each access" {
         \\local parameters = bash.parameters
         \\parameters.properties.reason = { type = "string" }
         \\assert(jig.tools.bash.parameters.properties.reason == nil)
-        \\assert(bash.actions[1].name == "stop" and bash.actions[2].label == "run in background")
+        \\assert(bash.actions[1].name == "stop" and bash.actions[2].label == "Run in background")
         \\assert(bash.read_only == false and next(bash.annotations) == nil)
         \\assert(jig.tools.read.read_only == true and jig.tools.read.annotations.read_only == true)
         \\assert(jig.tools.read.annotations ~= jig.tools.read.annotations)
@@ -4698,7 +4807,7 @@ test "jig.tools returns a fresh schema copy on each access" {
     const offered = t.builder.registry().find("bash").?.actions;
     try testing.expectEqual(2, offered.len);
     try testing.expectEqualStrings("background", offered[1].name);
-    try testing.expectEqualStrings("run in background", offered[1].label);
+    try testing.expectEqualStrings("Run in background", offered[1].label);
 
     try t.load("jig.tool { name = \"bad\", actions = { \"stop\" }, execute = function() return \"\" end }");
     try testing.expectEqualStrings("init.lua:1: jig.tool: actions must be a list of { name, label }", t.lastNotice());
@@ -6662,6 +6771,65 @@ test "jig.actions lists active actions and runs them via trigger" {
     try t.loadClean("local stale = jig.actions.mine.go; jig.ended = stale");
     fake.hints = fake.hints[0..2];
     try t.loadClean("assert(jig.ended.trigger() == false)");
+}
+
+test "jig.action registers, replaces, validates and exposes custom actions" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+
+    try t.loadClean(
+        \\calls = {}
+        \\jig.action {
+        \\  name = "git.status",
+        \\  label = "Git status",
+        \\  description = "Show working tree changes",
+        \\  execute = function(_, args) calls[#calls + 1] = args and args.mode or "default" end,
+        \\}
+    );
+
+    const caller = t.host.caller();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const list = try caller.list.?(caller.ctx, arena_state.allocator());
+    try testing.expectEqual(@as(usize, 1), list.len);
+    try testing.expectEqualStrings("git.status", list[0].name);
+    try testing.expectEqualStrings("Git status", list[0].label);
+    try testing.expectEqualStrings("Show working tree changes", list[0].description);
+
+    const ref = caller.lookup.?(caller.ctx, "git.status").?;
+    try callKey(&t, ref, "{\"mode\":\"short\"}");
+    try t.loadClean("assert(#calls == 1 and calls[1] == 'short')");
+
+    // Replacing an action with the same name updates its metadata and function.
+    try t.loadClean(
+        \\jig.action {
+        \\  name = "git.status",
+        \\  label = "Status",
+        \\  execute = function() calls[#calls + 1] = "v2" end,
+        \\}
+    );
+    const updated = try caller.list.?(caller.ctx, arena_state.allocator());
+    try testing.expectEqual(@as(usize, 1), updated.len);
+    try testing.expectEqualStrings("Status", updated[0].label);
+    try testing.expectEqualStrings("", updated[0].description);
+    try callKey(&t, caller.lookup.?(caller.ctx, "git.status").?, "");
+    try t.loadClean("assert(#calls == 2 and calls[2] == 'v2')");
+
+    // Validation errors.
+    const invalid = [_][]const u8{
+        "jig.action { name = '', label = 'x', execute = function() end }",
+        "jig.action { name = 'tui:foo', label = 'x', execute = function() end }",
+        "jig.action { name = 'a..b', label = 'x', execute = function() end }",
+        "jig.action { name = 'compact', label = 'x', execute = function() end }",
+        "jig.action { name = 'ok', label = '', execute = function() end }",
+        "jig.action { name = 'ok', label = 'Ok', execute = 1 }",
+    };
+    for (invalid) |code| {
+        const before = t.host.notices.items.len;
+        try t.load(code);
+        try testing.expect(t.host.notices.items.len > before);
+    }
 }
 
 /// Records the dialogs that a host opens and closes.

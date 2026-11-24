@@ -74,6 +74,8 @@ keys: u32 = 0,
 deliveries: u32 = 0,
 /// Currently running tool call as shown to the UI, with its action names.
 call: ?RunningCall = null,
+/// Cached extension actions, refreshed at startup and on `.rebound`.
+custom_actions: []actions.Available = &.{},
 /// The last widgets made, for each new UI.
 kept: [kept_names.len]?protocol.core.Widget = @splat(null),
 /// The dialogs that are open, oldest first.
@@ -179,6 +181,8 @@ pub fn main(agent: *Agent) void {
     defer self.streaming.deinit(agent.gpa);
     defer for (self.kept) |kept| if (kept) |widget| widget.deinit(agent.gpa);
     defer self.open_dialogs.deinit(agent.gpa);
+    defer actions.freeList(agent.gpa, self.custom_actions);
+    self.refreshCustomActions();
     self.publish();
     // The first footer, kept for a new UI.
     self.repaint();
@@ -248,6 +252,8 @@ pub fn main(agent: *Agent) void {
             },
             .rebound => {
                 self.sendBindings();
+                self.refreshCustomActions();
+                self.publish();
                 self.repaint();
             },
             .activity => |text| {
@@ -268,7 +274,7 @@ pub fn main(agent: *Agent) void {
             },
             .trigger => |name| {
                 defer agent.gpa.free(name);
-                _ = self.runAction(name, "");
+                _ = self.runNamedAction(name, "");
             },
             .sessions_listed => |listed| {
                 self.working -= 1;
@@ -474,7 +480,7 @@ fn makePaintJob(self: *Owner) std.mem.Allocator.Error!*Agent.PaintJob {
         .now_ms = @intCast(@divTrunc(std.Io.Clock.real.now(agent.io).nanoseconds, std.time.ns_per_ms)),
     };
     try agent.fillUsage(arena, &status);
-    status.actions = try agent.actionList(arena);
+    status.actions = try agent.statusActions(arena);
     if (self.display.current()) |activity| {
         status.activity = .{
             .text = try arena.dupe(u8, activity.text),
@@ -589,9 +595,22 @@ fn forgetCall(self: *Owner) void {
     self.call = null;
 }
 
-/// The actions of the core that can run now: those of the running call,
-/// then `interrupt` while a run goes on.
-fn availableNow(self: *Owner, buffer: []actions.Available) []const actions.Available {
+fn refreshCustomActions(self: *Owner) void {
+    const agent = self.agent;
+    const caller = agent.caller orelse return;
+    const list_fn = caller.list orelse return;
+    var arena_state: std.heap.ArenaAllocator = .init(agent.gpa);
+    defer arena_state.deinit();
+    const listed = list_fn(caller.ctx, arena_state.allocator()) catch return;
+    if (actions.sameList(listed, self.custom_actions)) return;
+    const copy = actions.copyList(agent.gpa, listed) catch return;
+    actions.freeList(agent.gpa, self.custom_actions);
+    self.custom_actions = copy;
+}
+
+/// Contextual core and tool actions that can run now: those of the running
+/// call, then `recall` and `interrupt` or `compact`.
+fn coreAvailable(self: *Owner, buffer: []actions.Available) []const actions.Available {
     var count: usize = 0;
     if (self.call) |call| for (call.actions) |action| {
         if (count == buffer.len - 2) break;
@@ -619,17 +638,23 @@ fn availableNow(self: *Owner, buffer: []actions.Available) []const actions.Avail
 fn publish(self: *Owner) void {
     const agent = self.agent;
     var buffer: [16]actions.Available = undefined;
-    const now = self.availableNow(&buffer);
-    if (actions.sameList(now, agent.available)) return;
-    const copy = actions.copyList(agent.gpa, now) catch return;
+    const core = self.coreAvailable(&buffer);
+    const custom = self.custom_actions;
+    const core_same = agent.core_actions == core.len and
+        actions.sameList(core, agent.available[0..agent.core_actions]);
+    const custom_same = actions.sameList(custom, agent.available[agent.core_actions..]);
+    if (core_same and custom_same) return;
+
+    const copy = actions.copyConcat(agent.gpa, core, custom) catch return;
     {
         agent.status_lock.lockUncancelable(agent.io);
         defer agent.status_lock.unlock(agent.io);
         actions.freeList(agent.gpa, agent.available);
         agent.available = copy;
+        agent.core_actions = core.len;
     }
     self.sendActions();
-    self.repaint();
+    if (!core_same) self.repaint();
 }
 
 fn sendActions(self: *Owner) void {
@@ -711,6 +736,20 @@ fn interrupt(self: *Owner) bool {
     return true;
 }
 
+const ActionRun = enum { ran, unknown, busy };
+
+fn runNamedAction(self: *Owner, name: []const u8, args_json: []const u8) ActionRun {
+    if (self.runAction(name, args_json)) return .ran;
+    const agent = self.agent;
+    const caller = agent.caller orelse return .unknown;
+    const lookup = caller.lookup orelse return .unknown;
+    const function = lookup(caller.ctx, name) orelse return .unknown;
+    caller.call(caller.ctx, function, args_json, agent.endedKey()) catch return .busy;
+    self.keys += 1;
+    self.publish();
+    return .ran;
+}
+
 /// Executes the action bound to `binding_id`.
 fn press(self: *Owner, reply: Reply, binding_id: u32) void {
     const agent = self.agent;
@@ -728,14 +767,18 @@ fn press(self: *Owner, reply: Reply, binding_id: u32) void {
             self.publish();
             self.answer(reply, .press);
         },
-        .name => |name| if (self.runAction(name, binding.args_json)) self.answer(reply, .press) else self.fail(reply, .unknown_action),
+        .name => |name| switch (self.runNamedAction(name, binding.args_json)) {
+            .ran => self.answer(reply, .press),
+            .busy => self.fail(reply, .busy),
+            .unknown => self.fail(reply, .unknown_action),
+        },
     }
 }
 
 fn handle(self: *Owner, request: Request) void {
     const reply: Reply = .{ .id = request.id, .to = request.from };
     switch (request.method) {
-        .press, .dialog_reply => if (!self.isAttached(request.from)) {
+        .press, .run_action, .dialog_reply => if (!self.isAttached(request.from)) {
             request.deinit(self.agent.gpa);
             return self.fail(reply, .not_attached);
         },
@@ -765,6 +808,15 @@ fn handle(self: *Owner, request: Request) void {
             self.stop();
         },
         .press => |binding| self.press(reply, binding),
+        .run_action => |action| {
+            defer self.agent.gpa.free(action.name);
+            defer self.agent.gpa.free(action.args_json);
+            switch (self.runNamedAction(action.name, action.args_json)) {
+                .ran => self.answer(reply, .run_action),
+                .busy => self.fail(reply, .busy),
+                .unknown => self.fail(reply, .unknown_action),
+            }
+        },
         .dialog_reply => |dialog_reply| {
             const index = self.dialogIndex(dialog_reply.id) orelse {
                 dialog_reply.deinit(self.agent.gpa);

@@ -22,8 +22,8 @@ pub const definition = .{
     .Args = Args,
     .execute = execute,
     .actions = &[_]tools.Action{
-        .{ .name = "stop", .label = "stop" },
-        .{ .name = "background", .label = "run in background" },
+        .{ .name = "stop", .label = "Stop" },
+        .{ .name = "background", .label = "Run in background" },
     },
 };
 

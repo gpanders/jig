@@ -14,27 +14,46 @@ const Allocator = std.mem.Allocator;
 pub const Available = struct {
     /// Action name (e.g. `interrupt` or `bash.background`).
     name: []const u8,
-    /// Human-readable lowercase label (e.g. `run in background`).
+    /// Human-readable label (e.g. `Run in background`).
     label: []const u8,
+    /// Optional longer description shown in pickers and palettes.
+    description: []const u8 = "",
 };
 
 pub fn sameList(a: []const Available, b: []const Available) bool {
     if (a.len != b.len) return false;
     for (a, b) |x, y| {
-        if (!std.mem.eql(u8, x.name, y.name) or !std.mem.eql(u8, x.label, y.label)) return false;
+        if (!std.mem.eql(u8, x.name, y.name) or
+            !std.mem.eql(u8, x.label, y.label) or
+            !std.mem.eql(u8, x.description, y.description)) return false;
     }
     return true;
 }
 
 pub fn copyList(gpa: Allocator, list: []const Available) Allocator.Error![]Available {
-    const copied = try gpa.alloc(Available, list.len);
+    return copyConcat(gpa, list, &.{});
+}
+
+pub fn copyConcat(gpa: Allocator, first: []const Available, second: []const Available) Allocator.Error![]Available {
+    const copied = try gpa.alloc(Available, first.len + second.len);
     var made: usize = 0;
-    errdefer freeList(gpa, copied[0..made]);
-    for (list, copied) |action, *out| {
-        const name = try gpa.dupe(u8, action.name);
-        errdefer gpa.free(name);
-        out.* = .{ .name = name, .label = try gpa.dupe(u8, action.label) };
-        made += 1;
+    errdefer {
+        for (copied[0..made]) |action| {
+            gpa.free(action.name);
+            gpa.free(action.label);
+            gpa.free(action.description);
+        }
+        gpa.free(copied);
+    }
+    for ([_][]const Available{ first, second }) |slice| {
+        for (slice) |action| {
+            const name = try gpa.dupe(u8, action.name);
+            errdefer gpa.free(name);
+            const label = try gpa.dupe(u8, action.label);
+            errdefer gpa.free(label);
+            copied[made] = .{ .name = name, .label = label, .description = try gpa.dupe(u8, action.description) };
+            made += 1;
+        }
     }
     return copied;
 }
@@ -43,6 +62,7 @@ pub fn freeList(gpa: Allocator, list: []const Available) void {
     for (list) |action| {
         gpa.free(action.name);
         gpa.free(action.label);
+        gpa.free(action.description);
     }
     gpa.free(list);
 }
@@ -90,11 +110,11 @@ fn freeUiAction(gpa: Allocator, action: UiAction) void {
     gpa.free(action.name);
 }
 
-pub const interrupt: Available = .{ .name = "interrupt", .label = "interrupt" };
+pub const interrupt: Available = .{ .name = "interrupt", .label = "Interrupt", .description = "Stop the active run" };
 /// Returns queued prompts to the editor while the current run continues.
-pub const recall: Available = .{ .name = "recall", .label = "recall queued" };
+pub const recall: Available = .{ .name = "recall", .label = "Recall queued", .description = "Return queued prompts to the editor" };
 /// Accepts `{ instructions = "..." }` as JSON arguments.
-pub const compact: Available = .{ .name = "compact", .label = "compact" };
+pub const compact: Available = .{ .name = "compact", .label = "Compact session", .description = "Summarize earlier conversation" };
 
 /// Default core key bindings, oldest first (newer bindings take precedence).
 pub const defaults = [_]struct { []const u8, []const u8 }{
@@ -121,14 +141,18 @@ pub const Binding = struct {
     of_ui: bool = false,
 };
 
-/// Dispatches key-bound extension functions asynchronously.
+/// Dispatches key-bound and named extension action functions asynchronously.
 pub const Caller = struct {
     ctx: *anyopaque,
     /// Starts `function` with optional `args_json` without blocking. Invokes
     /// `ended` from any task when finished.
     call: *const fn (ctx: *anyopaque, function: i32, args_json: []const u8, ended: Ended) error{OutOfMemory}!void,
-    /// Stops all running key-bound functions.
+    /// Stops all running key-bound and action functions.
     stop: *const fn (ctx: *anyopaque) void,
+    /// Returns registered extension actions allocated in `arena`.
+    list: ?*const fn (ctx: *anyopaque, arena: Allocator) Allocator.Error![]const Available = null,
+    /// Looks up a registered extension action's function ref by `name`.
+    lookup: ?*const fn (ctx: *anyopaque, name: []const u8) ?i32 = null,
 };
 
 /// Thread-safe key binding table.

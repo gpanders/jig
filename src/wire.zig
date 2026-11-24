@@ -53,6 +53,10 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
             try json.objectField("params");
             try json.write(id);
         },
+        .run_action => |action| {
+            try json.objectField("params");
+            try json.write(action);
+        },
         .dialog_reply => |reply| {
             try json.objectField("params");
             try json.write(reply);
@@ -130,6 +134,9 @@ pub fn readRequest(
             .set_thinking = try fromValue(protocol.core.Level, arena, envelope.params),
         },
         .press => .{ .press = try fromValue(u32, arena, envelope.params) },
+        .run_action => .{
+            .run_action = try own(gpa, @FieldType(Request.Method, "run_action"), try fromValue(@FieldType(Request.Method, "run_action"), arena, envelope.params)),
+        },
         .dialog_reply => .{
             .dialog_reply = try (try fromValue(dialogs.Reply, arena, envelope.params)).dupe(gpa),
         },
@@ -400,6 +407,7 @@ fn testMethodOf(_: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(Request.Me
         14 => .list_sessions,
         15 => .new_session,
         16 => .switch_session,
+        20 => .run_action,
         std.math.maxInt(protocol.RequestId) => .interrupt,
         else => null,
     };
@@ -461,6 +469,7 @@ test "every message is one line and reads back as the same message" {
         } } } } },
         .{ .response = .{ .id = 15, .outcome = .{ .result = .new_session } } },
         .{ .response = .{ .id = 16, .outcome = .{ .result = .switch_session } } },
+        .{ .response = .{ .id = 20, .outcome = .{ .result = .run_action } } },
         .{ .response = .{ .id = 3, .outcome = .{ .err = .{ .code = .already_attached } } } },
         .{ .response = .{ .id = 1, .outcome = .{ .err = .{ .code = .busy, .message = tricky } } } },
         .replay_start,
@@ -486,7 +495,7 @@ test "every message is one line and reads back as the same message" {
         .{ .selection = .{ .model = "plain", .level = null } },
         .{ .bindings = &.{ .{ .id = 1, .key = "ctrl+y", .action = "tui:copy_to_prompt", .args = "{\"as\":\"rendered\"}" }, .{ .id = 4_000_000_000, .key = "f5", .action = "" } } },
         .{ .bindings = &.{} },
-        .{ .actions = &.{ .{ .name = "bash.stop", .label = "stop" }, .{ .name = "interrupt", .label = "interrupt" } } },
+        .{ .actions = &.{ .{ .name = "bash.stop", .label = "stop" }, .{ .name = "interrupt", .label = "interrupt", .description = tricky } } },
         .{ .actions = &.{} },
         .{ .widget = .{ .name = "footer", .rows = &.{ &.{ block, .{} }, &.{} } } },
         .{ .status = .idle },
@@ -560,6 +569,7 @@ test "every request is one line and reads back as the same request, with the cha
         .{ .id = 5, .from = other, .method = .{ .set_model = "kimi-k2.6" } },
         .{ .id = 15, .from = other, .method = .{ .set_thinking = .high } },
         .{ .id = 7, .from = other, .method = .{ .press = 4_000_000_000 } },
+        .{ .id = 20, .from = other, .method = .{ .run_action = .{ .name = "compact", .args_json = "{\"instructions\":\"short\"}" } } },
         .{ .id = 8, .from = other, .method = .{ .dialog_reply = .{ .id = 4, .answer = .{ .confirm = true } } } },
         .{ .id = 10, .from = other, .method = .{ .dialog_reply = .{ .id = 5, .answer = .{ .select = 1 } } } },
         .{ .id = 12, .from = other, .method = .{ .dialog_reply = .{ .id = 6, .answer = .{ .input = tricky } } } },
@@ -588,6 +598,7 @@ test "every request is one line and reads back as the same request, with the cha
             .submit => |text| try testing.expectEqualStrings(request.method.submit, text),
             .set_model => |name| try testing.expectEqualStrings(request.method.set_model, name),
             .press => |id| try testing.expectEqual(@as(u32, 4_000_000_000), id),
+            .run_action => |action| try testing.expectEqualDeep(request.method.run_action, action),
             .sandbox_run => |check| try testing.expectEqualDeep(request.method.sandbox_run, check),
             .dialog_reply => |reply| try testing.expectEqualDeep(request.method.dialog_reply, reply),
             .list_sessions => |params| try testing.expectEqual(request.method.list_sessions.all, params.all),

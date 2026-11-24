@@ -22,6 +22,7 @@ pub const Hint = struct {
     /// Such as `interrupt` or `bash.background`.
     name: []const u8,
     label: []const u8,
+    description: []const u8 = "",
     /// Null when no key is bound to the action.
     key: ?[]const u8 = null,
 };

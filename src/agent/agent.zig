@@ -118,9 +118,12 @@ pub const Agent = struct {
     outbox_bytes: u32,
     /// Guards the models and the fields that name it.
     status_lock: std.Io.Mutex = .init,
-    /// The actions of the core that can run now. The owner writes it.
+    /// The actions that can run now (contextual core/tool actions first, then extension actions).
     /// Guarded by `status_lock`.
     available: []actions.Available = &.{},
+    /// Number of contextual core/tool actions at the front of `available`.
+    /// Guarded by `status_lock`.
+    core_actions: usize = 0,
     /// The key bindings. Must outlive the agent.
     bindings: *actions.Bindings,
     /// The bindings that the agent made itself, when none were given.
@@ -634,11 +637,7 @@ pub const Agent = struct {
             own.deinit();
             self.gpa.destroy(own);
         }
-        for (self.available) |action| {
-            self.gpa.free(action.name);
-            self.gpa.free(action.label);
-        }
-        self.gpa.free(self.available);
+        actions.freeList(self.gpa, self.available);
         self.conversation.deinit();
         self.releaseOwnSession();
         self.gpa.free(self.session_id);
@@ -752,15 +751,30 @@ pub const Agent = struct {
         self.events.putUncancelable(self.io, .rebound) catch unreachable;
     }
 
-    /// The actions of the core that can run now, each with the key bound to
-    /// it, in `arena`. From any task.
+    /// Returns all available actions (including extension actions) with bound
+    /// keys, allocated in `arena`. Thread-safe.
     pub fn actionList(self: *Agent, arena: std.mem.Allocator) std.mem.Allocator.Error![]const widgets.Hint {
+        return self.actionHints(arena, true);
+    }
+
+    /// Returns available core and tool actions with bound keys, excluding
+    /// extension actions. Allocated in `arena`. Thread-safe.
+    pub fn statusActions(self: *Agent, arena: std.mem.Allocator) std.mem.Allocator.Error![]const widgets.Hint {
+        return self.actionHints(arena, false);
+    }
+
+    fn actionHints(self: *Agent, arena: std.mem.Allocator, include_custom: bool) std.mem.Allocator.Error![]const widgets.Hint {
         const hints = hints: {
             self.status_lock.lockUncancelable(self.io);
             defer self.status_lock.unlock(self.io);
-            const hints = try arena.alloc(widgets.Hint, self.available.len);
-            for (self.available, hints) |action, *hint| {
-                hint.* = .{ .name = try arena.dupe(u8, action.name), .label = try arena.dupe(u8, action.label) };
+            const slice = if (include_custom) self.available else self.available[0..self.core_actions];
+            const hints = try arena.alloc(widgets.Hint, slice.len);
+            for (slice, hints) |action, *hint| {
+                hint.* = .{
+                    .name = try arena.dupe(u8, action.name),
+                    .label = try arena.dupe(u8, action.label),
+                    .description = try arena.dupe(u8, action.description),
+                };
             }
             break :hints hints;
         };
@@ -3725,6 +3739,82 @@ test "new_session in unrecorded mode clears history and rotates affinity" {
     try testing.expectEqual(.ok, try harness.ask(.new_session));
     try testing.expectEqual(@as(usize, 0), harness.agent.conversation.history.items.len);
     try testing.expect(!std.mem.eql(u8, first_affinity, harness.agent.affinityId()));
+}
+
+test "run_action invokes core and custom extension actions by name and supports binding" {
+    const CustomCaller = struct {
+        const Self = @This();
+        called: std.ArrayList(u8) = .empty,
+
+        fn caller(self: *Self) actions.Caller {
+            return .{ .ctx = self, .call = call, .stop = stop, .list = list, .lookup = lookup };
+        }
+
+        fn call(ctx: *anyopaque, function: i32, args_json: []const u8, ended: actions.Ended) error{OutOfMemory}!void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            defer ended.call();
+            try self.called.print(testing.allocator, "{d}:{s};", .{ function, args_json });
+        }
+
+        fn stop(_: *anyopaque) void {}
+
+        fn list(_: *anyopaque, arena: std.mem.Allocator) std.mem.Allocator.Error![]const actions.Available {
+            return arena.dupe(actions.Available, &.{.{
+                .name = "custom.greet",
+                .label = "Greet",
+                .description = "Say hello",
+            }});
+        }
+
+        fn lookup(_: *anyopaque, name: []const u8) ?i32 {
+            return if (std.mem.eql(u8, name, "custom.greet")) 42 else null;
+        }
+    };
+    var custom: CustomCaller = .{};
+    defer custom.called.deinit(testing.allocator);
+
+    var options = testOptions(&.{});
+    options.caller = custom.caller();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{}, options);
+    defer harness.deinit();
+
+    // Custom action appears in available actions.
+    var saw_custom = false;
+    for (harness.agent.available) |act| {
+        if (std.mem.eql(u8, act.name, "custom.greet")) {
+            saw_custom = true;
+            try testing.expectEqualStrings("Greet", act.label);
+            try testing.expectEqualStrings("Say hello", act.description);
+        }
+    }
+    try testing.expect(saw_custom);
+
+    // run_action invokes it with args_json.
+    try testing.expectEqual(.ok, try harness.ask(.{ .run_action = .{
+        .name = try testing.allocator.dupe(u8, "custom.greet"),
+        .args_json = try testing.allocator.dupe(u8, "{\"who\":\"world\"}"),
+    } }));
+    try testing.expectEqualStrings("42:{\"who\":\"world\"};", custom.called.items);
+
+    // Unknown action fails with unknown_action.
+    try testing.expectEqual(.unknown_action, try harness.ask(.{ .run_action = .{
+        .name = try testing.allocator.dupe(u8, "nope"),
+    } }));
+
+    // Binding a key to the custom action name invokes it through press,
+    // appears in actionList (jig.actions), and is excluded from statusActions (editor hints).
+    try harness.agent.bindings.bind(keys.parse("f9") catch unreachable, .{ .name = "custom.greet" }, "{\"via\":\"key\"}");
+    const binding_id = try bindingOf(&harness, "custom.greet");
+    try testing.expectEqual(.ok, try harness.ask(.{ .press = binding_id }));
+    try testing.expectEqualStrings("42:{\"who\":\"world\"};42:{\"via\":\"key\"};", custom.called.items);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const all_hints = try harness.agent.actionList(arena_state.allocator());
+    const status_hints = try harness.agent.statusActions(arena_state.allocator());
+    try testing.expect(hasAction(all_hints, "custom.greet"));
+    try testing.expect(!hasAction(status_hints, "custom.greet"));
 }
 
 test "a dialog is cancelled if it cannot be displayed or the UI detaches" {

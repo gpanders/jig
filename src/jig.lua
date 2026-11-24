@@ -420,9 +420,21 @@ function jig.ui.spinner(opts) end
 
 ---@class jig.Action An action that can run now.
 ---@field name string Such as "interrupt", or "bash.background" for an action of a tool.
----@field label string Human-readable label in lowercase.
+---@field label string Human-readable label.
+---@field description? string Optional longer description shown in pickers and palettes.
 ---@field key? string The newest key bound to it, such as "esc". Nil when none is.
 ---@field trigger? fun(): boolean Runs it. Returns false when it cannot run any more. Only in `jig.actions`.
+
+---@class jig.ActionSpec Definition passed to `jig.action`.
+---@field name string Unique action name (must not contain `:` or reuse built-in core names).
+---@field label string Short human-readable label shown in the command palette.
+---@field description? string Optional description shown in the command palette.
+---@field execute fun(ctx: jig.Context, args: table?) Runs asynchronously when invoked from the palette, a key binding, or `jig.actions`.
+
+---Registers a named action that appears in the command palette and `jig.actions`,
+---and can be bound with `jig.bind`. Registering an existing name replaces it.
+---@param action jig.ActionSpec
+function jig.action(action) end
 
 ---Currently available core and tool actions, read-only: `interrupt` while a
 ---run is active, `recall` while prompts are queued, `compact` while idle with

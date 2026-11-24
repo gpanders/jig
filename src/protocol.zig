@@ -7,6 +7,7 @@ const models = @import("models.zig");
 const tools = @import("tools.zig");
 const provider = @import("provider.zig");
 const dialogs = @import("ui/dialog.zig");
+const actions = @import("ui/actions.zig");
 const sessions = @import("sessions.zig");
 
 /// Picked by the UI. The response to a request carries the same id.
@@ -256,6 +257,7 @@ pub const core = struct {
             set_model,
             set_thinking,
             press,
+            run_action,
             dialog_reply,
             list_sessions: []const SessionSummary,
             new_session,
@@ -476,13 +478,7 @@ pub const core = struct {
                     }
                     gpa.free(bindings);
                 },
-                .actions => |available| {
-                    for (available) |action| {
-                        gpa.free(action.name);
-                        gpa.free(action.label);
-                    }
-                    gpa.free(available);
-                },
+                .actions => |available| actions.freeList(gpa, available),
                 .prompts_returned => |returned| gpa.free(returned.text),
                 .usage => |report| {
                     gpa.free(report.model);
@@ -546,6 +542,8 @@ pub const ui = struct {
             /// The user pressed the key of the binding with this id, whose
             /// action the core runs.
             press: u32,
+            /// Runs a named core, tool, or extension action with optional JSON arguments.
+            run_action: struct { name: []const u8, args_json: []const u8 = "" },
             /// The user answered or cancelled an open dialog.
             dialog_reply: dialogs.Reply,
             /// Lists saved sessions for the current directory or all directories.
@@ -575,6 +573,10 @@ pub const ui = struct {
                 .set_model,
                 => |text| gpa.free(text),
                 .dialog_reply => |reply| reply.deinit(gpa),
+                .run_action => |action| {
+                    gpa.free(action.name);
+                    gpa.free(action.args_json);
+                },
                 .switch_session => |target| {
                     gpa.free(target.id);
                     gpa.free(target.cwd);

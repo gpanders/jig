@@ -892,6 +892,7 @@ pub const Tui = struct {
                 .set_model,
                 .set_thinking,
                 .press,
+                .run_action,
                 .dialog_reply,
                 .new_session,
                 .switch_session,
