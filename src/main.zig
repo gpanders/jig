@@ -1938,19 +1938,13 @@ const content = @import("ui/content.zig");
 const tui_chrome = @import("tui/chrome.zig");
 const tui_options = @import("tui/options.zig");
 
-test "examples/chrome.lua makes the footer and the borders of the editor that the TUI makes" {
+test "examples/tui make the footer and the editor borders of the TUI with one item added" {
     var t: extension.TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
     // The tests run in the root of the repository.
     try t.host.setModuleDirs(&.{"examples"});
-    try t.loadClean(
-        \\local chrome = require("chrome")
-        \\jig.on("ui_attach", function(_, ui)
-        \\  ui.options.footer = chrome.footer
-        \\  ui.options.editor = chrome.editor
-        \\end)
-    );
+    try t.loadClean("require(\"tui.footer\") require(\"tui.editor\")");
     const arena = t.dir.arena();
     const ui = t.builder.registry().uiAttach(arena, .{ .name = tui_options.name, .options_json = "{}" }, null);
     const sample: ui_status.Status = .{
@@ -1986,10 +1980,23 @@ test "examples/chrome.lua makes the footer and the borders of the editor that th
         var problem: []const u8 = "";
         const options = try tui_options.read(arena, evaluated.json, &problem);
         const footer = try tui_chrome.footer(arena, status);
-        try testing.expectEqual(footer.len, options.footer.?.len);
-        for (footer, options.footer.?) |row, made| try expectSameRow(arena, row, made.segments);
+        try testing.expectEqual(2, footer.len);
+        try testing.expectEqual(2, options.footer.?.len);
+        try expectSameRow(arena, footer[0], options.footer.?[0].segments);
+        var bottom = options.footer.?[1].segments;
+        if (ui_status.cacheHit(status.usage) != null) {
+            try testing.expectEqualStrings("cache 40%", bottom[1][0].text);
+            bottom = try std.mem.concat(arena, content.Content, &.{ bottom[0..1], bottom[2..] });
+        }
+        try expectSameRow(arena, footer[1], bottom);
+        var top = options.editor.?.top.segments;
+        if (status.activity != null) {
+            const working = top[0];
+            try testing.expectEqualStrings("0:00 ", working[working.len - 1].text);
+            top = try std.mem.concat(arena, content.Content, &.{ &.{working[0 .. working.len - 1]}, top[1..] });
+        }
         const borders = try tui_chrome.borders(arena, status);
-        try expectSameRow(arena, borders[0], options.editor.?.top.segments);
+        try expectSameRow(arena, borders[0], top);
         try expectSameRow(arena, borders[1], options.editor.?.bottom.segments);
     }
 }

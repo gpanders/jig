@@ -3,8 +3,8 @@
 
 require("sandbox")
 require("providers")
-require("footer")
-require("timer")
+require("tui.footer")
+require("tui.editor")
 
 require("tools.now")
 require("tools.todo")

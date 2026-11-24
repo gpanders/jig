@@ -91,20 +91,12 @@ The TUI's `footer` option is a list of rows, where each row is a list of segment
 
 The `editor` option is `{ top = segments, bottom = segments }`. The TUI fills each border with `─` and keeps one cell of `─` at each end. Include leading and trailing spaces in segment text.
 
-Usually both are functions of `ctx`. [examples/chrome.lua](../examples/chrome.lua) makes the default footer and borders of the TUI in Lua. Start from it to change them:
+Usually both are functions of `ctx`. To change them, start from the examples. Each example makes the TUI's default in Lua and adds one item:
 
-```lua
-local chrome = require("chrome")
+- [examples/tui/footer.lua](../examples/tui/footer.lua) adds the cache hit rate to the footer.
+- [examples/tui/editor.lua](../examples/tui/editor.lua) adds the run time to the top border of the editor.
 
-jig.on("ui_attach", function(_, event)
-  if event.name ~= "tui" then return end
-  event.options.footer = function(ctx)
-    local rows = chrome.footer(ctx)
-    table.insert(rows, { "", string.format("%d tokens out", ctx.usage.output) })
-    return rows
-  end
-end)
-```
+Copy an example into `init.lua` or require it as a module.
 
 These functions help to make segments:
 
