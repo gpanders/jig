@@ -42,6 +42,7 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
                 .replay = attach.replay,
                 .name = attach.name,
                 .options = attach.options,
+                .defaults = attach.defaults,
                 .actions = attach.actions,
             });
         },
@@ -109,17 +110,21 @@ pub fn readRequest(
                 replay: bool = false,
                 name: []const u8 = "",
                 options: []const u8 = "",
+                defaults: []const u8 = "",
                 actions: []const protocol.core.UiAction = &.{},
             }, arena, envelope.params);
             const name = try gpa.dupe(u8, params.name);
             errdefer gpa.free(name);
             const options = try gpa.dupe(u8, params.options);
             errdefer gpa.free(options);
+            const defaults = try gpa.dupe(u8, params.defaults);
+            errdefer gpa.free(defaults);
             break :attach .{ .attach = .{
                 .version = params.version,
                 .replay = params.replay,
                 .name = name,
                 .options = options,
+                .defaults = defaults,
                 .actions = try @import("ui/actions.zig").dupeUiActions(gpa, params.actions),
             } };
         },
@@ -556,11 +561,18 @@ test "every request is one line and reads back as the same request, with the cha
     // Another sink than the channel: the wire must not carry it.
     const other: protocol.Sink(Message, .blocking) = .{ .ctx = @ptrFromInt(8), .sendFn = discard };
     const requests = [_]Request{
-        .{ .id = 0, .from = other, .method = .{ .attach = .{ .version = 41, .replay = true, .name = "tui", .options = tricky, .actions = &.{
-            .{ .name = "suspend", .keys = &.{"ctrl+z"} },
-            .{ .name = tricky, .keys = &.{ "enter", "alt+enter" } },
-            .{ .name = "page_up" },
-        } } } },
+        .{ .id = 0, .from = other, .method = .{ .attach = .{
+            .version = 41,
+            .replay = true,
+            .name = "tui",
+            .options = tricky,
+            .defaults = tricky,
+            .actions = &.{
+                .{ .name = "suspend", .keys = &.{"ctrl+z"} },
+                .{ .name = tricky, .keys = &.{ "enter", "alt+enter" } },
+                .{ .name = "page_up" },
+            },
+        } } },
         .{ .id = 9, .from = other, .method = .restart },
         .{ .id = 16, .from = other, .method = .stop },
         .{ .id = 1, .from = other, .method = .detach },
@@ -594,6 +606,7 @@ test "every request is one line and reads back as the same request, with the cha
                 try testing.expect(attach.replay);
                 try testing.expectEqualStrings("tui", attach.name);
                 try testing.expectEqualStrings(tricky, attach.options);
+                try testing.expectEqualStrings(tricky, attach.defaults);
                 try testing.expectEqualDeep(request.method.attach.actions, attach.actions);
             },
             .submit => |text| try testing.expectEqualStrings(request.method.submit, text),

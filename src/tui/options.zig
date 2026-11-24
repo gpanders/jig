@@ -7,8 +7,11 @@ const content = @import("../ui/content.zig");
 const gutters = @import("view/gutter.zig");
 const themes = @import("view/theme.zig");
 
-/// The name of the TUI, which Lua code compares with `ui.name`.
+/// UI identifier exposed as `ui.name` in Lua.
 pub const name = "tui";
+
+/// Lua chunk returning default footer and editor border functions (`ui.defaults`).
+pub const defaults = @embedFile("defaults.lua");
 
 pub const Options = struct {
     marks: Marks = .{},

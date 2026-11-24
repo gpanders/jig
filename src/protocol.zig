@@ -453,15 +453,17 @@ pub const ui = struct {
             /// The core sends its messages to the sender from now on. `version`
             /// is the protocol version of the UI. With `replay`, the core
             /// sends a replay after the response. `name` names the UI.
-            /// `options` are its default options as JSON, which `ui_attach`
-            /// hooks change. `actions` are the actions that it runs itself,
-            /// with their default keys, which the core binds to `name:action`.
+            /// `options` holds the UI's default options as JSON, modified by
+            /// `ui_attach` hooks. `actions` lists UI-handled actions and their
+            /// default keys, bound as `name:action`. `defaults` is Lua source
+            /// returning default option functions for `ui_attach` hooks.
             /// The request owns its strings and slices.
             attach: struct {
                 version: u32 = version,
                 replay: bool = false,
                 name: []const u8 = "",
                 options: []const u8 = "",
+                defaults: []const u8 = "",
                 actions: []const core.UiAction = &.{},
             },
             /// When the sender is attached, the response is the last message
@@ -529,6 +531,7 @@ pub const ui = struct {
                 .attach => |attach| {
                     gpa.free(attach.name);
                     gpa.free(attach.options);
+                    gpa.free(attach.defaults);
                     @import("ui/actions.zig").freeUiActions(gpa, attach.actions);
                 },
                 .detach,

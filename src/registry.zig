@@ -34,7 +34,13 @@ pub const Prompt = struct {
     run: tools.Context.Metadata = .{},
 };
 
-pub const Ui = struct { name: []const u8, options_json: []const u8 };
+pub const Ui = struct {
+    name: []const u8,
+    options_json: []const u8,
+    /// Lua chunk returning the UI's default option functions, exposed as
+    /// `ui.defaults` in `ui_attach` hooks.
+    defaults: []const u8 = "",
+};
 
 /// Lifecycle hook with optional callbacks. Errors emit a notice using
 /// `Diagnostics` (omitted for `tool_call` and `tool_result` to avoid leaking

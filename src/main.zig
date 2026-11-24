@@ -1937,25 +1937,21 @@ fn stopReason(arena: std.mem.Allocator, what: []const u8, output: []const u8, dr
 const content = @import("ui/content.zig");
 const tui_chrome = @import("tui/chrome.zig");
 const tui_options = @import("tui/options.zig");
+const Ui = @import("registry.zig").Ui;
 
-test "examples/tui make the footer and the editor borders of the TUI with one item added" {
+test "the Lua defaults of the TUI make the footer and the editor borders that the TUI makes" {
     var t: extension.TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
-    // The tests run in the root of the repository.
-    try t.host.setModuleDirs(&.{"examples"});
-    try t.loadClean("require(\"tui.footer\") require(\"tui.editor\")");
+    try t.loadClean(
+        \\jig.on("ui_attach", function(_, ui)
+        \\  ui.options.footer = ui.defaults.footer
+        \\  ui.options.editor = ui.defaults.editor
+        \\end)
+    );
     const arena = t.dir.arena();
-    const ui = t.builder.registry().uiAttach(arena, .{ .name = tui_options.name, .options_json = "{}" }, null);
-    const sample: ui_status.Status = .{
-        .model = "fake/model",
-        .level = .high,
-        .cwd = "/work",
-        .usage = .{ .input = 12_000, .output = 1_200, .cache_read = 8_300 },
-        .cost = .{ .usd = 0.0123 },
-        .context = .{ .tokens = 1_000_000, .window = 1_048_576 },
-    };
-    var acting = sample;
+    const ui = attachTui(&t);
+    var acting = sample_status;
     acting.activity = .{ .text = "Working", .progress = 45 };
     acting.actions = &.{
         .{ .name = "bash.stop", .label = "stop", .key = "alt+x" },
@@ -1963,7 +1959,7 @@ test "examples/tui make the footer and the editor borders of the TUI with one it
         .{ .name = "interrupt", .label = "interrupt", .key = "esc" },
     };
     const statuses = [_]ui_status.Status{
-        sample,
+        sample_status,
         acting,
         .{ .model = "m", .cwd = "/" },
         .{
@@ -1976,29 +1972,73 @@ test "examples/tui make the footer and the editor borders of the TUI with one it
         .{ .model = "m", .cwd = "/home/u/src", .home = "/home/u/" },
     };
     for (statuses) |status| {
-        const evaluated = (try t.host.evaluateOptions(arena, ui.options_json, status)).?;
-        var problem: []const u8 = "";
-        const options = try tui_options.read(arena, evaluated.json, &problem);
+        const options = (try tuiOptions(&t, ui, status)).options;
         const footer = try tui_chrome.footer(arena, status);
-        try testing.expectEqual(2, footer.len);
-        try testing.expectEqual(2, options.footer.?.len);
-        try expectSameRow(arena, footer[0], options.footer.?[0].segments);
-        var bottom = options.footer.?[1].segments;
-        if (ui_status.cacheHit(status.usage) != null) {
-            try testing.expectEqualStrings("cache 40%", bottom[1][0].text);
-            bottom = try std.mem.concat(arena, content.Content, &.{ bottom[0..1], bottom[2..] });
-        }
-        try expectSameRow(arena, footer[1], bottom);
-        var top = options.editor.?.top.segments;
-        if (status.activity != null) {
-            const working = top[0];
-            try testing.expectEqualStrings("0:00 ", working[working.len - 1].text);
-            top = try std.mem.concat(arena, content.Content, &.{ &.{working[0 .. working.len - 1]}, top[1..] });
-        }
+        try testing.expectEqual(footer.len, options.footer.?.len);
+        for (footer, options.footer.?) |row, made| try expectSameRow(arena, row, made.segments);
         const borders = try tui_chrome.borders(arena, status);
-        try expectSameRow(arena, borders[0], top);
+        try expectSameRow(arena, borders[0], options.editor.?.top.segments);
         try expectSameRow(arena, borders[1], options.editor.?.bottom.segments);
     }
+}
+
+test "examples/tui add the cache hit rate and the time of the run to the defaults of the TUI" {
+    var t: extension.TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    // The tests run in the root of the repository.
+    try t.host.setModuleDirs(&.{"examples"});
+    try t.loadClean("require(\"tui.footer\") require(\"tui.editor\")");
+    const arena = t.dir.arena();
+    const ui = attachTui(&t);
+
+    const cached = (try tuiOptions(&t, ui, sample_status)).options.footer.?;
+    const footer = try tui_chrome.footer(arena, sample_status);
+    try expectSameRow(arena, footer[0], cached[0].segments);
+    const bottom = cached[1].segments;
+    try testing.expectEqual(3, bottom.len);
+    try testing.expectEqualStrings("cache 40%", bottom[1][0].text);
+    try expectSameRow(arena, footer[1], try std.mem.concat(arena, content.Content, &.{ bottom[0..1], bottom[2..] }));
+    const uncached = (try tuiOptions(&t, ui, .{ .model = "m", .cwd = "/" })).options.footer.?;
+    try expectSameRow(arena, (try tui_chrome.footer(arena, .{ .model = "m", .cwd = "/" }))[1], uncached[1].segments);
+
+    var running = sample_status;
+    running.activity = .{ .text = "Working" };
+    running.now_ms = 1_000_000;
+    try testing.expectEqual(@as(?i64, 1_001_000), (try tuiOptions(&t, ui, running)).expires_ms);
+    running.now_ms = 1_083_500;
+    const timed = try tuiOptions(&t, ui, running);
+    const working = timed.options.editor.?.top.segments[0];
+    try testing.expectEqualStrings("1:23 ", working[working.len - 1].text);
+    const borders = try tui_chrome.borders(arena, running);
+    try expectSameRow(arena, borders[0][0..1], &.{working[0 .. working.len - 1]});
+    try testing.expectEqual(@as(?i64, 1_084_000), timed.expires_ms);
+    try testing.expectEqual(null, (try tuiOptions(&t, ui, sample_status)).expires_ms);
+}
+
+const sample_status: ui_status.Status = .{
+    .model = "fake/model",
+    .level = .high,
+    .cwd = "/work",
+    .usage = .{ .input = 12_000, .output = 1_200, .cache_read = 8_300 },
+    .cost = .{ .usd = 0.0123 },
+    .context = .{ .tokens = 1_000_000, .window = 1_048_576 },
+};
+
+/// Runs the ui_attach hooks for the TUI with its default options.
+fn attachTui(t: *extension.TestHost) Ui {
+    const attaching: Ui = .{ .name = tui_options.name, .options_json = "{}", .defaults = tui_options.defaults };
+    return t.builder.registry().uiAttach(t.dir.arena(), attaching, null);
+}
+
+const TuiOptions = struct { options: tui_options.Options, expires_ms: ?i64 };
+
+/// The TUI options of `ui` with the values of their functions for `status`.
+fn tuiOptions(t: *extension.TestHost, ui: Ui, status: ui_status.Status) !TuiOptions {
+    const arena = t.dir.arena();
+    const evaluated = (try t.host.evaluateOptions(arena, ui.options_json, status)).?;
+    var problem: []const u8 = "";
+    return .{ .options = try tui_options.read(arena, evaluated.json, &problem), .expires_ms = evaluated.expires_ms };
 }
 
 /// Expects the segments of `row` to have the spans of `expected`, without

@@ -1007,15 +1007,22 @@ pub const Tui = struct {
             self.gpa.free(name);
             return err;
         };
+        const defaults = self.gpa.dupe(u8, tui_options.defaults) catch |err| {
+            self.gpa.free(name);
+            self.gpa.free(options);
+            return err;
+        };
         const own = actions.dupeUiActions(self.gpa, &own_actions) catch |err| {
             self.gpa.free(name);
             self.gpa.free(options);
+            self.gpa.free(defaults);
             return err;
         };
         const method: protocol.ui.Request.Method = .{ .attach = .{
             .replay = self.session == null or self.rebuild,
             .name = name,
             .options = options,
+            .defaults = defaults,
             .actions = own,
         } };
         if (!self.request(method, null)) {
@@ -3470,6 +3477,7 @@ test "TUI attaches with default options and renders with core-returned options" 
     const attach = harness.sent.requests.items[0].method.attach;
     try testing.expectEqualStrings("tui", attach.name);
     try testing.expectEqualStrings(try std.json.Stringify.valueAlloc(tui.look_arena.allocator(), tui_options.Options{}, .{}), attach.options);
+    try testing.expectEqualStrings(tui_options.defaults, attach.defaults);
     // Oldest first, so that clear_prompt on the same key comes before quit.
     try testing.expectEqualStrings("quit", attach.actions[0].name);
     try testing.expectEqualStrings("clear_prompt", attach.actions[1].name);

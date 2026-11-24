@@ -1141,7 +1141,8 @@ test "built jig gives the values of the functions in UI options" {
         \\jig.model = "fake"
         \\jig.on("ui_attach", function(_, ui)
         \\  ui.options.footer = function(ctx)
-        \\    return { { ctx.model .. " " .. (jig.usage().output == ctx.usage.output and "same" or "other") } }
+        \\    local usage = jig.usage().output == ctx.usage.output and "same" or "other"
+        \\    return { { ctx.model .. " " .. ui.defaults.footer(ctx)[1][1] .. " " .. usage } }
         \\  end
         \\end)
     });
@@ -1149,7 +1150,7 @@ test "built jig gives the values of the functions in UI options" {
 
     for ([_]struct { []const []const u8, []const u8 }{
         .{ &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "fake" }, "{\"footer\":null}" },
-        .{ &.{ exe, "--stdio", "--no-session" }, "{\"footer\":[[\"fake/fake same\"]]}" },
+        .{ &.{ exe, "--stdio", "--no-session" }, "{\"footer\":[[\"fake/fake default same\"]]}" },
     }) |case| {
         var messages: Messages = .{};
         defer messages.deinit();
@@ -1158,7 +1159,9 @@ test "built jig gives the values of the functions in UI options" {
         const child = try Child.start(testing.allocator, io, case[0], .{ .dir = tmp.dir }, &environ, null, messages.sink(), ending.sink());
         defer child.stop();
         const options = try testing.allocator.dupe(u8, "{\"footer\":null}");
-        const attach: Request = .{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{ .options = options } } };
+        const defaults = try testing.allocator.dupe(u8, "return { footer = function() return { { 'default' } } end }");
+        const method: Request.Method = .{ .attach = .{ .options = options, .defaults = defaults } };
+        const attach: Request = .{ .id = 0, .from = messages.sink(), .method = method };
         try testing.expect(child.sink().send(attach));
         try messages.waitFor(.response, 1);
         for (messages.events.items) |event| if (event == .response) {

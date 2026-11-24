@@ -30,7 +30,7 @@ Supported `attrs` fields:
 
 ## Options
 
-Each UI declares its own options. When a UI attaches, `ui_attach` hooks receive `event = { name, options }` and change `event.options` in place:
+Each UI declares its own options. When a UI attaches, `ui_attach` hooks receive `event = { name, options, defaults }` and change `event.options` in place:
 
 ```lua
 jig.on("ui_attach", function(_, event)
@@ -91,12 +91,23 @@ The TUI's `footer` option is a list of rows, where each row is a list of segment
 
 The `editor` option is `{ top = segments, bottom = segments }`. The TUI fills each border with `─` and keeps one cell of `─` at each end. Include leading and trailing spaces in segment text.
 
-Usually both are functions of `ctx`. To change them, start from the examples. Each example makes the TUI's default in Lua and adds one item:
+Usually both are functions of `ctx`. `event.defaults.footer(ctx)` and `event.defaults.editor(ctx)` return the TUI's default values when the options are `nil`. Call them to extend the defaults:
+
+```lua
+jig.on("ui_attach", function(_, event)
+  if event.name ~= "tui" then return end
+  event.options.footer = function(ctx)
+    local rows = event.defaults.footer(ctx)
+    table.insert(rows, { "", string.format("%d tokens out", ctx.usage.output) })
+    return rows
+  end
+end)
+```
+
+More examples:
 
 - [examples/tui/footer.lua](../examples/tui/footer.lua) adds the cache hit rate to the footer.
-- [examples/tui/editor.lua](../examples/tui/editor.lua) adds the run time to the top border of the editor.
-
-Copy an example into `init.lua` or require it as a module.
+- [examples/tui/editor.lua](../examples/tui/editor.lua) adds the run time to the editor's top border.
 
 These functions help to make segments:
 
