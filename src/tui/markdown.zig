@@ -58,6 +58,8 @@ pub const Block = union(enum) {
 /// Parsed blocks and their source constructs.
 pub const Document = struct {
     blocks: []const Block,
+    /// Byte offset in the input where each block's first line starts.
+    starts: []const usize,
     /// Inner constructs appear before their enclosing constructs.
     nodes: []const Node,
 };
@@ -75,10 +77,11 @@ pub fn parse(arena: Allocator, text: []const u8, options: Options) Allocator.Err
     defer trace_span.end();
     std.debug.assert(text.len <= std.math.maxInt(u32) / 4);
     var parser: Parser = .{ .arena = arena, .buffer = text, .sources = options.sources };
-    if (indentHasTab(text)) {
-        const expanded = try expandTabs(arena, text, options.sources);
-        parser.buffer = expanded.text;
-        if (options.sources) parser.map = expanded.pieces;
+    const expanded = indentHasTab(text);
+    if (expanded) {
+        const tabs = try expandTabs(arena, text, options.sources);
+        parser.buffer = tabs.text;
+        if (options.sources) parser.map = tabs.pieces;
     }
     var lines: std.ArrayList([]const u8) = .empty;
     var rest = parser.buffer;
@@ -87,35 +90,26 @@ pub fn parse(arena: Allocator, text: []const u8, options: Options) Allocator.Err
         try lines.append(arena, std.mem.trimEnd(u8, rest[0..end], "\r"));
         rest = rest[@min(end + 1, rest.len)..];
     }
-    const parsed = try parseBlocks(&parser, lines.items);
-    return .{ .blocks = parsed.blocks, .nodes = parser.nodes.items };
+    var starts: std.ArrayList(usize) = .empty;
+    const parsed = try parseBlocks(&parser, lines.items, &starts);
+    std.debug.assert(parsed.blocks.len == starts.items.len);
+    if (expanded) {
+        mapLinesToOffsets(text, starts.items);
+    } else {
+        for (starts.items) |*at| at.* = parser.offset(lines.items[at.*].ptr);
+    }
+    return .{ .blocks = parsed.blocks, .starts = starts.items, .nodes = parser.nodes.items };
 }
 
-/// Byte offset of the final block in `text` that may still grow. Earlier blocks
-/// end with a blank line outside a code fence followed by a left-aligned line,
-/// so splitting here produces the same parse as parsing the full text.
-pub fn stableEnd(text: []const u8) usize {
-    var stable: usize = 0;
-    var fence: ?Fence = null;
-    var blank = false;
-    var start: usize = 0;
-    while (start < text.len) {
-        const end = std.mem.findScalarPos(u8, text, start, '\n') orelse break;
-        const line = text[start..end];
-        if (fence) |open| {
-            if (closesFence(line, open)) fence = null;
-        } else if (isBlank(line)) {
-            blank = true;
-        } else {
-            if (blank and line[0] != ' ' and line[0] != '\t') stable = start;
-            blank = false;
-            fence = openFence(line);
+fn mapLinesToOffsets(text: []const u8, starts: []usize) void {
+    var line: usize = 0;
+    var offset: usize = 0;
+    for (starts) |*at| {
+        while (line < at.*) : (line += 1) {
+            offset = std.mem.findScalarPos(u8, text, offset, '\n').? + 1;
         }
-        start = end + 1;
+        at.* = offset;
     }
-    // A line that is not done yet starts a new block once its first character shows that.
-    if (start < text.len and fence == null and blank and text[start] != ' ' and text[start] != '\t') stable = start;
-    return stable;
 }
 
 const Parsed = struct {
@@ -391,7 +385,7 @@ fn interruptsParagraph(line: []const u8) bool {
     return false;
 }
 
-fn parseBlocks(p: *Parser, lines: []const []const u8) Allocator.Error!Parsed {
+fn parseBlocks(p: *Parser, lines: []const []const u8, starts: ?*std.ArrayList(usize)) Allocator.Error!Parsed {
     const arena = p.arena;
     var blocks: std.ArrayList(Block) = .empty;
     var extent: ?Span = null;
@@ -405,6 +399,7 @@ fn parseBlocks(p: *Parser, lines: []const []const u8) Allocator.Error!Parsed {
             index += 1;
             continue;
         }
+        if (starts) |list| try list.append(arena, index);
         if (blank_before) gap = true;
         blank_before = false;
         const indent = indentOf(line);
@@ -487,7 +482,7 @@ fn parseBlocks(p: *Parser, lines: []const []const u8) Allocator.Error!Parsed {
                     try inner.append(arena, quoted);
                 } else break;
             }
-            const parsed = try parseBlocks(p, inner.items);
+            const parsed = try parseBlocks(p, inner.items, null);
             const outer: Span = .{ .start = line_start, .end = p.lineEnd(lines[end - 1]) };
             if (parsed.extent) |found| try p.node(outer, found);
             try blocks.append(arena, .{ .quote = parsed.blocks });
@@ -606,7 +601,7 @@ fn parseList(p: *Parser, lines: []const []const u8, begin: usize, first: Marker)
             _ = item.pop();
             trailing += 1;
         }
-        const parsed = try parseBlocks(p, item.items);
+        const parsed = try parseBlocks(p, item.items, null);
         if (parsed.gap) tight = false;
         try items.append(arena, parsed.blocks);
         const marker_start = p.startOf(line.ptr + indentOf(line));
@@ -1657,54 +1652,18 @@ test "many adjacent inline pieces fit in bounded memory" {
     try testing.expectEqualStrings(" tail", inlines[2].text.text);
 }
 
-test "a part that the stable end leaves out parses to the same blocks as all of it" {
+test "document starts record the input offset of each top-level block" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const reply =
-        \\# Title
-        \\
-        \\Some *text* that
-        \\goes on.
-        \\
-        \\```zig
-        \\const a = 1;
-        \\
-        \\const b = 2;
-        \\```
-        \\
-        \\- one
-        \\- two
-        \\
-        \\  more of two
-        \\
-        \\| a | b |
-        \\| - | - |
-        \\| 1 | 2 |
-        \\
-        \\> quoted
-        \\
-        \\last line
-    ;
-    // Every prefix, as a stream gives it.
-    for (0..reply.len + 1) |end| {
-        const text = reply[0..end];
-        const stable = stableEnd(text);
-        const whole = try toHtml(arena, (try parse(arena, text, .{})).blocks);
-        const parts = try std.mem.concat(arena, u8, &.{
-            try toHtml(arena, (try parse(arena, text[0..stable], .{})).blocks),
-            try toHtml(arena, (try parse(arena, text[stable..], .{})).blocks),
-        });
-        errdefer std.debug.print("at {d}, stable {d}:\n{s}\n", .{ end, stable, text });
-        try testing.expectEqualStrings(whole, parts);
-    }
-    // A blank line inside a fence ends nothing.
-    try testing.expectEqual(0, stableEnd("```\na\n\nb\n"));
-    try testing.expectEqual(3, stableEnd("a\n\nb\n"));
-    try testing.expectEqual(3, stableEnd("a\n\nb"));
-    try testing.expectEqual(0, stableEnd("a\n\n"));
-    try testing.expectEqual(0, stableEnd("- a\n\n  b\n"));
+    const plain = "\n# Title\n\n  para\n\n- item\n";
+    const plain_doc = try parse(arena, plain, .{ .sources = false });
+    try testing.expectEqualSlices(usize, &.{ 1, 10, 18 }, plain_doc.starts);
+
+    const tabbed = "\tcode\r\n\r\n  para\r\n";
+    const tabbed_doc = try parse(arena, tabbed, .{ .sources = false });
+    try testing.expectEqualSlices(usize, &.{ 0, 9 }, tabbed_doc.starts);
 }
 
 /// Why an example of the CommonMark spec does not pass.

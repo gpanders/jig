@@ -474,18 +474,48 @@ pub const Parse = struct {
         self.known = self.stable.items.len;
         const arena = self.arena.allocator();
         const done = self.stable_text.items.len;
-        const stable = markdown.stableEnd(text);
-        if (stable > done) {
+        const rest = text[done..];
+        const parsed = try markdown.parse(frame, rest, .{ .sources = false });
+        const cut = try stableCut(frame, rest, parsed);
+        if (cut > 0) {
+            std.debug.assert(cut < rest.len);
             const start = self.stable_text.items.len;
-            try self.stable_text.appendSlice(arena, text[done..stable]);
+            try self.stable_text.appendSlice(arena, rest[0..cut]);
             // The copy grows, so the new part gets a copy of its own that never moves.
             const part = try arena.dupe(u8, self.stable_text.items[start..]);
             try self.stable.appendSlice(arena, (try markdown.parse(arena, part, .{ .sources = false })).blocks);
+            const tail = try markdown.parse(frame, rest[cut..], .{ .sources = false });
+            return std.mem.concat(frame, Block, &.{ self.stable.items, tail.blocks });
         }
-        const tail = try markdown.parse(frame, text[self.stable_text.items.len..], .{ .sources = false });
-        return std.mem.concat(frame, Block, &.{ self.stable.items, tail.blocks });
+        return std.mem.concat(frame, Block, &.{ self.stable.items, parsed.blocks });
     }
 };
+
+/// Offset in `rest` where finished blocks end. Blocks before this point cannot
+/// change as more bytes stream in.
+fn stableCut(frame: Allocator, rest: []const u8, parsed: markdown.Document) Allocator.Error!usize {
+    if (parsed.starts.len <= 1) return 0;
+    const complete = if (std.mem.findScalarLast(u8, rest, '\n')) |nl| nl + 1 else 0;
+    if (complete == 0) return 0;
+    if (complete == rest.len) return parsed.starts[parsed.starts.len - 1];
+    const last = parsed.starts[parsed.starts.len - 1];
+    // An incomplete line after a blank line closes any block before it except
+    // a list, which the line could still continue once more bytes arrive.
+    if (last == complete and endsWithBlankLine(rest[0..complete]) and parsed.blocks[parsed.blocks.len - 2] != .list) {
+        return last;
+    }
+    if (parsed.starts[1] >= complete) return 0;
+    const finished = try markdown.parse(frame, rest[0..complete], .{ .sources = false });
+    return if (finished.starts.len > 1) finished.starts[finished.starts.len - 1] else 0;
+}
+
+fn endsWithBlankLine(text: []const u8) bool {
+    std.debug.assert(text.len > 0);
+    std.debug.assert(text[text.len - 1] == '\n');
+    const body = text[0 .. text.len - 1];
+    const line_start = if (std.mem.findScalarLast(u8, body, '\n')) |nl| nl + 1 else 0;
+    return std.mem.findNone(u8, body[line_start..], " \t\r") == null;
+}
 
 fn testContext(arena: Allocator, width: u16) vxfw.DrawContext {
     return .{ .arena = arena, .min = .{}, .max = .{ .width = width, .height = null }, .cell_size = .{} };
@@ -619,6 +649,7 @@ test "a growing reply parses its finished blocks once and its last block each ti
     @memset(text.items, 'x');
     const second = try parse.blocks(arena, moved.items);
     try testing.expectEqual(3, second.len);
+    try testing.expectEqualStrings("# One\n\nparagraph\n\n", parse.stable_text.items);
     try testing.expectEqualStrings("One", second[0].heading.content[0].text.text);
     try testing.expectEqualStrings("paragraph", second[1].paragraph[0].text.text);
     try testing.expectEqualStrings(try toHtmlOf(arena, moved.items), try markdown.toHtml(arena, second));
@@ -627,6 +658,94 @@ test "a growing reply parses its finished blocks once and its last block each ti
     const other = try parse.blocks(arena, "plain");
     try testing.expectEqual(1, other.len);
     try testing.expectEqualStrings("plain", other[0].paragraph[0].text.text);
+}
+
+test "a streamed reply parses to the same blocks as all of it" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const reply =
+        \\# Title
+        \\
+        \\**Tests:** some *text* that
+        \\goes on.
+        \\
+        \\```zig
+        \\const a = 1;
+        \\
+        \\const b = 2;
+        \\```
+        \\
+        \\- one
+        \\- two
+        \\
+        \\  more of two
+        \\
+        \\| a | b |
+        \\| - | - |
+        \\| 1 | 2 |
+        \\foo | bar
+        \\
+        \\foo
+        \\| a | b |
+        \\| -x
+        \\
+        \\foo
+        \\***x
+        \\
+        \\1. first
+        \\   - sub
+        \\
+        \\2. second
+        \\
+        \\- x
+        \\
+        \\* y
+        \\
+        \\> quoted
+        \\-x
+    ++ "\n\n\tcode\n\nlast line";
+    const Example = struct { markdown: []const u8 };
+    const examples = try std.json.parseFromSliceLeaky([]const Example, arena, @embedFile("../testdata/commonmark/spec.json"), .{ .ignore_unknown_fields = true });
+    const texts = try arena.alloc([]const u8, examples.len + 1);
+    texts[0] = reply;
+    for (examples, texts[1..]) |example, *text| text.* = example.markdown;
+    var frame_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer frame_state.deinit();
+    for (texts) |text| {
+        var parse: Parse = .init(testing.allocator);
+        defer parse.deinit();
+        for (0..text.len + 1) |end| {
+            _ = frame_state.reset(.retain_capacity);
+            const frame = frame_state.allocator();
+            const prefix = text[0..end];
+            errdefer std.debug.print("at {d}, stable {d}:\n{s}\n", .{ end, parse.stable_text.items.len, prefix });
+            try testing.expectEqualStrings(try toHtmlOf(frame, prefix), try markdown.toHtml(frame, try parse.blocks(frame, prefix)));
+        }
+    }
+}
+
+test "a streamed reply finishes each block once the next one starts" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parse: Parse = .init(testing.allocator);
+    defer parse.deinit();
+
+    _ = try parse.blocks(arena, "**A** one\n\n**B**");
+    try testing.expectEqual(1, parse.stable.items.len);
+    _ = try parse.blocks(arena, "**A** one\n\n**B** two\n\n* c\n\n");
+    try testing.expectEqual(2, parse.stable.items.len);
+    // The list goes on, so it is not finished.
+    _ = try parse.blocks(arena, "**A** one\n\n**B** two\n\n* c\n\n* d\n");
+    try testing.expectEqual(2, parse.stable.items.len);
+    // An incomplete line after a list could still continue it.
+    _ = try parse.blocks(arena, "**A** one\n\n**B** two\n\n* c\n\n* d\n\ne");
+    try testing.expectEqual(2, parse.stable.items.len);
+    _ = try parse.blocks(arena, "**A** one\n\n**B** two\n\n* c\n\n* d\n\ne\n");
+    try testing.expectEqual(3, parse.stable.items.len);
+    try testing.expect(!parse.stable.items[2].list.tight);
 }
 
 fn toHtmlOf(arena: Allocator, text: []const u8) ![]const u8 {
