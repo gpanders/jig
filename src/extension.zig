@@ -586,6 +586,10 @@ pub const Host = struct {
                         c.lua_rawset(state, -3);
                     }
                     c.lua_setfield(state, -2, "headers");
+                    if (catalog.credential) {
+                        c.lua_pushboolean(state, 1);
+                        c.lua_setfield(state, -2, "credential");
+                    }
                     if (catalog.parse) |parse| {
                         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, parse);
                         c.lua_setfield(state, -2, "parse");
@@ -1064,14 +1068,23 @@ pub const Host = struct {
         defer c.lua_settop(state, at - 1);
         if (kind == c.LUA_TNIL) return null;
         if (kind != c.LUA_TTABLE) lua.raise(state, "{s} must be a table", .{who});
-        const Fields = struct { url: []const u8, headers: ?std.json.ArrayHashMap([]const u8) = null };
+        const Fields = struct {
+            url: []const u8,
+            headers: ?std.json.ArrayHashMap([]const u8) = null,
+            credential: bool = false,
+        };
         const fields = readAt(state, arena, copyWithout(state, at, "parse"), Fields, who);
         const parse: ?i32 = switch (c.lua_getfield(state, at, "parse")) {
             c.LUA_TNIL => null,
             c.LUA_TFUNCTION => c.luaL_ref(state, c.LUA_REGISTRYINDEX),
             else => lua.raise(state, "{s}: parse must be a function", .{who}),
         };
-        return .{ .url = fields.url, .headers = headersOf(state, arena, fields.headers), .parse = parse };
+        return .{
+            .url = fields.url,
+            .headers = headersOf(state, arena, fields.headers),
+            .credential = fields.credential,
+            .parse = parse,
+        };
     }
 
     fn headersOf(state: State, arena: Allocator, given: ?std.json.ArrayHashMap([]const u8)) []const config.Header {
@@ -5390,7 +5403,10 @@ test "provider catalog parse function builds models and survives round trip" {
         \\    end,
         \\  },
         \\}
-        \\jig.providers.plain = { url = "https://p.example/", catalog = { url = "https://list.example/m.json" } }
+        \\jig.providers.plain = {
+        \\  url = "https://p.example/",
+        \\  catalog = { url = "https://list.example/m.json", credential = true },
+        \\}
     );
     const read = try t.host.readSettings(arena, .{});
     try testing.expectEqual(0, t.host.notices.items.len);
@@ -5402,7 +5418,9 @@ test "provider catalog parse function builds models and survives round trip" {
     try testing.expectEqualStrings("models", gw.catalog.?.url);
     try testing.expectEqualStrings("x-list", gw.catalog.?.headers[0].name);
     try testing.expectEqualStrings("all", gw.catalog.?.headers[0].value);
+    try testing.expectEqual(false, gw.catalog.?.credential);
     try testing.expectEqualStrings("https://list.example/m.json", plain.catalog.?.url);
+    try testing.expectEqual(true, plain.catalog.?.credential);
     try testing.expectEqual(null, plain.catalog.?.parse);
 
     var reason: []const u8 = "";

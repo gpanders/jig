@@ -160,6 +160,7 @@ function jig.notify(text, level) end
 ---@class jig.Catalog A remote list of models. Jig caches a copy on startup and refreshes it in the background.
 ---@field url string Catalog URL, resolved and expanded against the provider URL. Same-origin URLs receive the provider's headers and credentials.
 ---@field headers? table<string, string> Sent with the request, expanded as the headers of the provider.
+---@field credential? boolean Send the provider's credential also to a URL at another origin. Default: false.
 ---@field parse? fun(doc: any): table<string, jig.Model> Makes the models of the decoded body. The default reads `{ data = { { id = ... } } }`, the form of OpenAI `GET /models`.
 
 ---@class jig.SandboxPaths

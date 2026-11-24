@@ -80,6 +80,8 @@ pub const Catalog = struct {
     url: []const u8,
     /// Sent with the request, expanded as provider headers are.
     headers: []const Header = &.{},
+    /// Sends the provider credential also to a url at another origin.
+    credential: bool = false,
     /// A Lua function that makes models of the decoded body. Null reads the
     /// OpenAI form `{"data":[{"id":...}]}`.
     parse: ?i32 = null,
@@ -464,7 +466,7 @@ fn resolve(
         try sent.appendSlice(arena, own);
         const placement = entry.credential_header orelse models.defaultCredentialHeader(entry.shape);
         var with: ?Header = null;
-        if (trusted and !hasHeader(sent.items, placement.name)) if (token) |value| {
+        if ((trusted or source.credential) and !hasHeader(sent.items, placement.name)) if (token) |value| {
             with = .{
                 .name = placement.name,
                 .value = if (placement.scheme) |scheme|
@@ -1175,7 +1177,7 @@ test "a model of a catalog stays marked as one" {
     try testing.expect(!built.models[1].remote);
 }
 
-test "catalog url resolves against provider and sends credentials only to same origin" {
+test "catalog url resolves against provider and sends credentials only to same origin or when asked" {
     var fixture: Fixture = undefined;
     try fixture.init(&.{.{ "ORG", "o1" }});
     defer fixture.deinit();
@@ -1213,6 +1215,13 @@ test "catalog url resolves against provider and sends credentials only to same o
                 .catalog = .{ .url = "https://gw.example:8443/models" },
             },
             .{
+                .name = "trusted",
+                .url = "https://gw.example/v1/",
+                .headers = &headers,
+                .credential_header = .{ .name = "x-key" },
+                .catalog = .{ .url = "https://list.example/models", .credential = true },
+            },
+            .{
                 .name = "anthropic",
                 .url = "https://gw.example/v1/messages",
                 .shape = .anthropic_messages,
@@ -1229,6 +1238,7 @@ test "catalog url resolves against provider and sends credentials only to same o
             .{ .provider = "explicit", .token = "secret" },
             .{ .provider = "other", .token = "secret" },
             .{ .provider = "port", .token = "secret" },
+            .{ .provider = "trusted", .token = "secret" },
             .{ .provider = "anthropic", .token = "secret" },
         },
     });
@@ -1257,6 +1267,11 @@ test "catalog url resolves against provider and sends credentials only to same o
     try testing.expectEqualStrings("x-list", other.headers[0].name);
 
     try testing.expectEqual(null, built.provider("port").?.catalog.?.credential);
+
+    const trusted = built.provider("trusted").?.catalog.?;
+    try testing.expectEqualStrings("x-key", trusted.credential.?.name);
+    try testing.expectEqualStrings("secret", trusted.credential.?.value);
+    try testing.expectEqual(0, trusted.headers.len);
 
     const anthropic = built.provider("anthropic").?.catalog.?;
     try testing.expectEqualStrings("x-api-key", anthropic.credential.?.name);

@@ -168,6 +168,7 @@ jig.providers["my-gateway"].catalog = {
 Catalog rules:
 
 - `catalog.headers` are sent with the catalog request. Jig adds provider headers and credentials only when the catalog URL has the same origin (scheme, host, and port) as the provider `url`.
+- Set `catalog.credential = true` to send the provider credential to a catalog URL at another origin. Jig does not send the provider headers there.
 - If a provider sends a credential, custom headers, or a session header, Jig excludes catalog models whose resolved URL points to a different origin.
 - A model in `models` takes precedence over a catalog model with the same name.
 - Jig caches catalogs in `$XDG_CACHE_HOME/jig/catalogs` (default: `~/.cache/jig/catalogs`) and refreshes them in the background. Without a cached copy, the first prompt to a catalog model waits for the download.
