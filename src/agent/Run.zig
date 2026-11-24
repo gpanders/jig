@@ -164,14 +164,14 @@ pub fn handle(self: *Run, event: Event, out: *Commands) void {
         .tools_ready => {
             assert(self.state == .waiting_tools);
             self.state = .preparing;
-            give(out, .take_prompts);
-            give(out, .prepare);
+            out.appendAssumeCapacity(.take_prompts);
+            out.appendAssumeCapacity(.prepare);
         },
         .prepared => {
             assert(self.state == .preparing);
             if (self.interrupted) return self.stop(out);
             self.state = .streaming;
-            give(out, .stream);
+            out.appendAssumeCapacity(.stream);
         },
         .streamed => |streamed| self.streamEnded(streamed, out),
         .called => |count| self.callsEnded(count, out),
@@ -180,8 +180,8 @@ pub fn handle(self: *Run, event: Event, out: *Commands) void {
 
 fn ask(self: *Run, out: *Commands) void {
     self.state = .waiting_model;
-    give(out, .take_wakes);
-    give(out, .check_model);
+    out.appendAssumeCapacity(.take_wakes);
+    out.appendAssumeCapacity(.check_model);
 }
 
 fn interrupt(self: *Run, out: *Commands) void {
@@ -190,7 +190,7 @@ fn interrupt(self: *Run, out: *Commands) void {
     self.interrupted = true;
     switch (self.state) {
         .waiting_model, .waiting_tools => self.stop(out),
-        .compacting, .preparing, .streaming, .calling => give(out, .cancel),
+        .compacting, .preparing, .streaming, .calling => out.appendAssumeCapacity(.cancel),
         .done => unreachable,
     }
 }
@@ -198,9 +198,9 @@ fn interrupt(self: *Run, out: *Commands) void {
 fn fail(self: *Run, out: *Commands) void {
     switch (self.state) {
         .waiting_model, .waiting_tools, .done => {},
-        .compacting, .preparing, .streaming, .calling => if (!self.interrupted) give(out, .cancel),
+        .compacting, .preparing, .streaming, .calling => if (!self.interrupted) out.appendAssumeCapacity(.cancel),
     }
-    if (self.state == .streaming or self.unkept_reply) give(out, .drop_shown);
+    if (self.state == .streaming or self.unkept_reply) out.appendAssumeCapacity(.drop_shown);
     self.unkept_reply = false;
     self.finish(.out_of_memory, out);
 }
@@ -210,11 +210,11 @@ fn modelKnown(self: *Run, model: Model, out: *Commands) void {
     switch (model) {
         .pending => {},
         .unavailable => {
-            give(out, .{ .notice = .model_unavailable });
+            out.appendAssumeCapacity(.{ .notice = .model_unavailable });
             self.finish(.done, out);
         },
         .ready => |known| {
-            give(out, .record_selection);
+            out.appendAssumeCapacity(.record_selection);
             if (known.over_limit and !self.spent.contains(.auto)) {
                 self.compact(.auto, out);
             } else {
@@ -227,13 +227,13 @@ fn modelKnown(self: *Run, model: Model, out: *Commands) void {
 fn compact(self: *Run, why: Compaction, out: *Commands) void {
     self.state = .compacting;
     self.compacting = why;
-    give(out, .{ .compact = why });
+    out.appendAssumeCapacity(.{ .compact = why });
 }
 
 fn compacted(self: *Run, result: @FieldType(Event, "compacted"), out: *Commands) void {
     assert(self.state == .compacting);
     // A failed or interrupted summary request was billed too.
-    give(out, .record_summary);
+    out.appendAssumeCapacity(.record_summary);
     if (self.interrupted) return self.stop(out);
     switch (self.compacting) {
         .auto => {
@@ -254,22 +254,22 @@ fn compacted(self: *Run, result: @FieldType(Event, "compacted"), out: *Commands)
 
 fn waitTools(self: *Run, out: *Commands) void {
     self.state = .waiting_tools;
-    give(out, .wait_tools);
+    out.appendAssumeCapacity(.wait_tools);
 }
 
 fn streamEnded(self: *Run, streamed: Streamed, out: *Commands) void {
     assert(self.state == .streaming);
     // Failed and interrupted requests still incur billing.
-    give(out, .record_usage);
+    out.appendAssumeCapacity(.record_usage);
     switch (streamed) {
         .out_of_memory => {
-            give(out, .drop_shown);
+            out.appendAssumeCapacity(.drop_shown);
             self.finish(.out_of_memory, out);
         },
         .failed => |failed| {
-            give(out, .drop_shown);
+            out.appendAssumeCapacity(.drop_shown);
             if (self.interrupted) return self.stop(out);
-            give(out, .{ .notice = .provider_error });
+            out.appendAssumeCapacity(.{ .notice = .provider_error });
             if (failed.overflow and !self.spent.contains(.overflow)) {
                 self.spent.insert(.overflow);
                 return self.compact(.overflow, out);
@@ -279,11 +279,11 @@ fn streamEnded(self: *Run, streamed: Streamed, out: *Commands) void {
         .finished => |reply| {
             // A partial reply can hold incomplete calls.
             if (self.interrupted) {
-                give(out, .drop_shown);
+                out.appendAssumeCapacity(.drop_shown);
                 return self.stop(out);
             }
             self.unkept_reply = true;
-            give(out, .keep_reply);
+            out.appendAssumeCapacity(.keep_reply);
             self.replied(reply, out);
         },
     }
@@ -292,25 +292,25 @@ fn streamEnded(self: *Run, streamed: Streamed, out: *Commands) void {
 fn replied(self: *Run, reply: @FieldType(Streamed, "finished"), out: *Commands) void {
     switch (reply.reason) {
         .filtered, .other => {
-            give(out, .{ .answer_calls = .ended_early });
-            give(out, .{ .notice = if (reply.reason == .filtered) .filtered else .ended_early });
+            out.appendAssumeCapacity(.{ .answer_calls = .ended_early });
+            out.appendAssumeCapacity(.{ .notice = if (reply.reason == .filtered) .filtered else .ended_early });
             return self.finish(.done, out);
         },
         .stop, .length, .tool_calls => {},
     }
     if (reply.calls == 0) {
-        if (reply.reason == .length) give(out, .{ .notice = .token_limit });
+        if (reply.reason == .length) out.appendAssumeCapacity(.{ .notice = .token_limit });
         if (reply.wakes) return self.ask(out);
         return self.finish(.done, out);
     }
     if (reply.reason == .length) {
-        give(out, .{ .answer_calls = .truncated });
+        out.appendAssumeCapacity(.{ .answer_calls = .truncated });
         return self.ask(out);
     }
     self.state = .calling;
     self.calls = reply.calls;
     self.next = 0;
-    give(out, .{ .call = 0 });
+    out.appendAssumeCapacity(.{ .call = 0 });
 }
 
 fn callsEnded(self: *Run, count: u32, out: *Commands) void {
@@ -319,25 +319,21 @@ fn callsEnded(self: *Run, count: u32, out: *Commands) void {
     assert(self.next + count <= self.calls);
     self.next += count;
     if (self.interrupted) {
-        if (self.next < self.calls) give(out, .{ .skip_calls = self.next });
+        if (self.next < self.calls) out.appendAssumeCapacity(.{ .skip_calls = self.next });
         return self.stop(out);
     }
-    if (self.next < self.calls) return give(out, .{ .call = self.next });
+    if (self.next < self.calls) return out.appendAssumeCapacity(.{ .call = self.next });
     self.ask(out);
 }
 
 fn stop(self: *Run, out: *Commands) void {
-    give(out, .{ .notice = .interrupted });
+    out.appendAssumeCapacity(.{ .notice = .interrupted });
     self.finish(.done, out);
 }
 
 fn finish(self: *Run, outcome: Outcome, out: *Commands) void {
     self.state = .done;
-    give(out, .{ .end = outcome });
-}
-
-fn give(out: *Commands, command: Command) void {
-    out.appendAssumeCapacity(command);
+    out.appendAssumeCapacity(.{ .end = outcome });
 }
 
 const testing = std.testing;

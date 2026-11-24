@@ -4733,7 +4733,7 @@ fn driveRun(session: *Session) !void {
                 },
                 .call => |index| callBatch(session, exchange.calls, index),
                 .take_prompts, .take_wakes, .cancel => null,
-                else => session.carry(&exchange, command) catch .out_of_memory,
+                else => session.execute(&exchange, command) catch .out_of_memory,
             };
             if (answer) |found| break found;
         } else unreachable;

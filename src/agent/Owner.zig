@@ -1363,7 +1363,7 @@ fn execute(self: *Owner, driven: *Driven, commands: []const Run.Command) ?Step {
             self.endRun(driven, outcome);
             return .ended;
         },
-        else => if (session.carry(&driven.exchange.?, command) catch return .{ .next = .out_of_memory }) |event| {
+        else => if (session.execute(&driven.exchange.?, command) catch return .{ .next = .out_of_memory }) |event| {
             return .{ .next = event };
         },
     };
@@ -1386,7 +1386,7 @@ fn runCommand(self: *Owner, driven: *Driven, command: Run.Command) ?Run.Event {
 
 fn worker(driven: *Driven, command: Run.Command) void {
     const agent = driven.session.agent;
-    const event: Run.Event = if (driven.session.carry(&driven.exchange.?, command)) |answered|
+    const event: Run.Event = if (driven.session.execute(&driven.exchange.?, command)) |answered|
         answered.?
     else |err| switch (err) {
         error.OutOfMemory => .out_of_memory,
@@ -1479,7 +1479,7 @@ fn compacted(self: *Owner, event: Run.Event) void {
     const conversation = &self.conversation;
     if (event == .out_of_memory) return self.endRun(conversation, .out_of_memory);
     const exchange = &conversation.exchange.?;
-    _ = conversation.session.carry(exchange, .record_summary) catch return self.endRun(conversation, .out_of_memory);
+    _ = conversation.session.execute(exchange, .record_summary) catch return self.endRun(conversation, .out_of_memory);
     if (self.agent.abort.isSet()) self.sendNotice(.interrupted, "interrupted");
     self.endRun(conversation, .done);
 }

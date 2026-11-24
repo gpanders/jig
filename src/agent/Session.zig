@@ -219,7 +219,7 @@ fn endStream(self: *Session, exchange: *Exchange) void {
 /// Runs one `Run.Command`. Returns the run's next event when the command
 /// has an answer. The owner runs `call`, `take_prompts`,
 /// `take_wakes`, `cancel` and `end` itself.
-pub fn carry(self: *Session, exchange: *Exchange, command: Run.Command) !?Run.Event {
+pub fn execute(self: *Session, exchange: *Exchange, command: Run.Command) !?Run.Event {
     const agent = self.agent;
     switch (command) {
         .check_model => return .{ .model = self.checkModel(exchange) },
