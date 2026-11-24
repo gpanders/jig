@@ -2870,7 +2870,7 @@ fn pushSpan(state: State, span: tools.content.Span) void {
     c.lua_rawseti(state, -2, 1);
     c.lua_createtable(state, 0, 3);
     if (span.style.role != .normal) setString(state, "role", span.style.role.name());
-    inline for (.{ "bold", "italic", "gutter" }) |name| if (@field(span.style, name)) {
+    inline for (.{ "bold", "italic", "prefix" }) |name| if (@field(span.style, name)) {
         c.lua_pushboolean(state, 1);
         c.lua_setfield(state, -2, name);
     };
@@ -3371,8 +3371,8 @@ fn readStyle(state: State, who: []const u8) tools.content.Style {
             style.italic = c.lua_toboolean(state, -1) != 0;
         } else if (std.mem.eql(u8, key, "spinner")) {
             style.spinner = .{ .interval_ms = spinnerInterval(state, -1, who) };
-        } else if (std.mem.eql(u8, key, "gutter")) {
-            style.gutter = c.lua_toboolean(state, -1) != 0;
+        } else if (std.mem.eql(u8, key, "prefix")) {
+            style.prefix = c.lua_toboolean(state, -1) != 0;
         } else {
             lua.raise(state, "{s}: a span has an unknown attribute {s}", .{ who, key });
         }
@@ -4601,7 +4601,7 @@ test "ctx.tools exposes tool renderers as functions returning spans" {
     try testing.expectEqual(tools.content.Role.muted, result.summary[0].style.role);
     try testing.expectEqual(tools.content.Role.accent, result.summary[1].style.role);
     try testing.expectEqualStrings("1  hello\n", try tools.content.plain(arena, result.expanded));
-    try testing.expect(result.expanded[0].style.gutter);
+    try testing.expect(result.expanded[0].style.prefix);
     const made = t.builder.registry();
     const call = (try made.renderCall(arena, .{ .cwd = t.dir.root }, "look", args)).?;
     try testing.expectEqualStrings("look a.txt", try tools.content.plain(arena, call.summary));

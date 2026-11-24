@@ -528,7 +528,7 @@ pub fn plainResult(arena: Allocator, text: []const u8, is_error: bool) Result {
     };
 }
 
-/// Appends `text` to `out` as lines behind a muted gutter with their
+/// Appends `text` to `out` as lines behind a muted prefix with their
 /// numbers from `first`, right-aligned to the widest number.
 pub fn appendNumberedLines(
     arena: Allocator,
@@ -545,7 +545,7 @@ pub fn appendNumberedLines(
         const end = if (std.mem.findScalar(u8, rest, '\n')) |newline| newline + 1 else rest.len;
         out.appendAssumeCapacity(.{
             .text = try arena.print("{d: >[1]}  ", .{ number, width }),
-            .style = .{ .role = .muted, .gutter = true },
+            .style = .{ .role = .muted, .prefix = true },
         });
         out.appendAssumeCapacity(.{ .text = rest[0..end] });
         rest = rest[end..];
@@ -742,7 +742,7 @@ pub const TestDir = struct {
 
 const testing = std.testing;
 
-test "numbered lines are aligned behind a muted gutter" {
+test "numbered lines are aligned behind a muted prefix" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -751,7 +751,7 @@ test "numbered lines are aligned behind a muted gutter" {
     try testing.expectEqualStrings(" 9  i\n10  j\n11  k", try content.plain(arena, spans.items));
     try testing.expectEqual(@as(usize, 6), spans.items.len);
     for (spans.items, 0..) |span, index| {
-        try testing.expectEqual(index % 2 == 0, span.style.gutter);
+        try testing.expectEqual(index % 2 == 0, span.style.prefix);
         try testing.expectEqual(if (index % 2 == 0) content.Role.muted else content.Role.normal, span.style.role);
     }
     try appendNumberedLines(arena, &spans, "", 1);

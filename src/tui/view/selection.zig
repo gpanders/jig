@@ -532,14 +532,14 @@ test "a selection inside one of two regions side by side stays in it" {
     try testing.expectEqualStrings("aaa bbb", try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 1, .col = 2 } }, .source));
 }
 
-test "a line number marked as a gutter indents the rows that wrap and a selection leaves it out" {
+test "prefix spans indent wrapped rows and stay excluded from selection" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const block: @import("../../ui/content.zig").Block = try .init(arena, &.{
-        .{ .text = "1\u{2502} ", .style = .{ .gutter = true } },
+        .{ .text = "1\u{2502} ", .style = .{ .prefix = true } },
         .{ .text = "aaa bbb\n" },
-        .{ .text = "2\u{2502} ", .style = .{ .gutter = true } },
+        .{ .text = "2\u{2502} ", .style = .{ .prefix = true } },
         .{ .text = "ccc" },
     });
     var drawn: Drawn = undefined;

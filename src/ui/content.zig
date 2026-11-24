@@ -43,9 +43,9 @@ pub const Style = struct {
     role: Role = .normal,
     /// Animates lines of `text` as spinner frames at the configured interval.
     spinner: ?Spinner = null,
-    /// Non-content prefix (such as a line number). Wrapped continuations indent
-    /// past it; selection omits it.
-    gutter: bool = false,
+    /// Text at the start of a line that is not content, such as a line
+    /// number. Wrapped lines align after it. Selection leaves it out.
+    prefix: bool = false,
 };
 
 pub const Spinner = struct {

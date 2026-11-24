@@ -25,7 +25,7 @@ Supported `attrs` fields:
 | `role` | `"normal"`, `"muted"`, `"accent"`, `"added"`, `"removed"`, `"warning"`, `"error"`, or `"hint"`. The UI chooses colors for each role. |
 | `bold` | `boolean` |
 | `italic` | `boolean` |
-| `gutter` | `boolean`. Marks non-content text at the start of a line (such as a line number). Wrapped lines align after it. Mouse selection omits it. |
+| `prefix` | `boolean`. Marks text at the start of a line that is not content, such as a line number. Wrapped lines align after it. Mouse selection omits it. |
 | `spinner` | `number` (`0.05` to `60`). Animates each line of the span text as a frame at this interval in seconds. Prefer `jig.ui.spinner()`. |
 
 ## Options

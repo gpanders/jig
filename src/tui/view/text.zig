@@ -34,8 +34,8 @@ pub fn segmentsOf(arena: std.mem.Allocator, block: Block, theme: *const Theme) s
 }
 
 /// Builds a wrapped text block, or null if empty. Newlines start new lines
-/// wrapped to the available width. Lines starting with gutter spans indent
-/// wrapped continuations past the gutter and exclude it from selection.
+/// wrapped to the available width. Lines starting with prefix spans indent
+/// wrapped continuations past the prefix and exclude it from selection.
 pub fn layout(
     arena: std.mem.Allocator,
     block: Block,
@@ -46,7 +46,7 @@ pub fn layout(
     }
     const segments = try segmentsOf(arena, block, theme);
     for (block.runs) |run| {
-        if (run.style.gutter) break;
+        if (run.style.prefix) break;
     } else {
         return try text(arena, segments, .{}, true);
     }
@@ -58,7 +58,7 @@ pub fn layout(
             const newline = std.mem.findScalar(u8, rest, '\n');
             const piece = rest[0 .. newline orelse rest.len];
             if (piece.len > 0) {
-                const line = if (run.style.gutter and lines.body.items.len == 0) &lines.prefix else &lines.body;
+                const line = if (run.style.prefix and lines.body.items.len == 0) &lines.prefix else &lines.body;
                 try line.append(arena, .{ .text = piece, .style = segment.style, .link = segment.link });
             }
             const end = newline orelse break;
@@ -73,8 +73,8 @@ pub fn layout(
     return column.widget();
 }
 
-/// The rows of a block with gutters as they build up: the lines without a
-/// gutter join until a line with one comes.
+/// Accumulates rows for a block with prefixed lines, batching adjacent
+/// unprefixed lines together.
 const Lines = struct {
     arena: std.mem.Allocator,
     rows: std.ArrayList(vxfw.Widget) = .empty,

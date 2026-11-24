@@ -316,19 +316,18 @@ test "the edit result counts the changed lines and shows them in a hunk with thr
         "@@ -7,7 +7,7 @@\n 7   l7\n 8   l8\n 9   l9\n10 - l10\n10 + L10\n11   l11\n12   l12\n13   l13",
         try tools.content.plain(arena, result.expanded),
     );
-    // The numbers and the signs are a gutter, which a selection leaves out.
     var roles: std.ArrayList(tools.content.Role) = .empty;
-    var gutter: std.ArrayList(u8) = .empty;
+    var prefix: std.ArrayList(u8) = .empty;
     for (result.expanded) |span| {
-        if (span.style.gutter) {
-            try gutter.appendSlice(arena, span.text);
+        if (span.style.prefix) {
+            try prefix.appendSlice(arena, span.text);
         } else if (span.style.role != .normal) {
             try roles.append(arena, span.style.role);
         }
     }
     // The part that changed is bold: `l` and `L`.
     try testing.expectEqualSlices(tools.content.Role, &.{ .muted, .removed, .removed, .added, .added }, roles.items);
-    try testing.expectEqualStrings(" 7    8    9   10 - 10 + 11   12   13   ", gutter.items);
+    try testing.expectEqualStrings(" 7    8    9   10 - 10 + 11   12   13   ", prefix.items);
 }
 
 test "nearby edits share a hunk while distant edits get separate hunks" {
@@ -537,8 +536,11 @@ pub fn renderResult(arena: std.mem.Allocator, _: []const u8, data: Data) std.mem
             new_number += @intFromBool(line[0] != '-');
             try spans.appendSlice(arena, &.{
                 .{ .text = "\n" },
-                .{ .text = try arena.print("{d: >[1]} ", .{ number, width }), .style = .{ .role = .muted, .gutter = true } },
-                .{ .text = try arena.print("{c} ", .{line[0]}), .style = .{ .role = role, .gutter = true } },
+                .{
+                    .text = try arena.print("{d: >[1]} ", .{ number, width }),
+                    .style = .{ .role = .muted, .prefix = true },
+                },
+                .{ .text = try arena.print("{c} ", .{line[0]}), .style = .{ .role = role, .prefix = true } },
             });
             const text = std.mem.trimEnd(u8, line[1..], "\r");
             const other = if (partner) |at| std.mem.trimEnd(u8, hunk.lines[at][1..], "\r") else "";
