@@ -242,7 +242,9 @@ const Toggle = struct {
             else => return,
         };
         if (mouse.button != .left or mouse.type != .release) return;
-        switch (self.place.transcript.items.items[self.place.index]) {
+        const items = self.place.transcript.items.items;
+        if (self.place.index >= items.len) return;
+        switch (items[self.place.index]) {
             .tool => |*tool| tool.full = !tool.full,
             else => return,
         }
@@ -294,7 +296,9 @@ const Region = struct {
             else => return,
         };
         const place = self.place orelse return;
-        const tool = switch (place.transcript.items.items[place.index]) {
+        const items = place.transcript.items.items;
+        if (place.index >= items.len) return;
+        const tool = switch (items[place.index]) {
             .tool => |*tool| tool,
             else => return,
         };

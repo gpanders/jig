@@ -299,6 +299,7 @@ pub const View = struct {
     /// Draws what follows with `look`.
     pub fn setLook(self: *View, look: Look) void {
         self.look = look;
+        self.last = null;
         self.memo.clear();
         self.unselect();
     }
@@ -896,6 +897,23 @@ test "a click on a tool block expands only that block" {
     try target.widget.handleEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 2, .button = .left, .mods = .{}, .type = .press } });
     try target.widget.handleEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 2, .button = .right, .mods = .{}, .type = .release } });
     try testing.expect(draw_state.transcript.items.items[0].tool.open);
+}
+
+test "hitTest after setLook does not walk cleared memo surfaces" {
+    var draw_state: Draw = undefined;
+    try draw_state.init(20, 40);
+    defer draw_state.deinit();
+    draw_state.assistant("hello world");
+    try draw_state.redraw();
+    try testing.expect(draw_state.view.last != null);
+
+    draw_state.view.setLook(draw_state.view.look);
+    try testing.expect(draw_state.view.last == null);
+
+    var hits: std.ArrayList(vxfw.HitResult) = .empty;
+    defer hits.deinit(testing.allocator);
+    try draw_state.view.hitTest(testing.allocator, .{ .row = 0, .col = 2 }, &hits);
+    try testing.expectEqual(@as(usize, 0), hits.items.len);
 }
 
 test "a drawn item shows its changes in the next frame" {

@@ -239,6 +239,7 @@ const Item = struct {
         event: vxfw.Event,
     ) anyerror!void {
         const self: *Item = @ptrCast(@alignCast(ptr));
+        if (self.index >= self.transcript.items.items.len) return;
         switch (event) {
             .mouse => |mouse| {
                 const toggles = self.opens();

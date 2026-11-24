@@ -863,6 +863,7 @@ pub const Tui = struct {
                     // The replay that follows clears the transcript.
                     .resync => {},
                     .tool_call => |call| {
+                        self.view.last = null;
                         const id = call.id.ptr;
                         self.transcript.apply(update);
                         const items = self.transcript.items.items;
@@ -879,7 +880,10 @@ pub const Tui = struct {
                     .tool_output,
                     .tool_result,
                     .event,
-                    => self.transcript.apply(update),
+                    => {
+                        self.view.last = null;
+                        self.transcript.apply(update);
+                    },
                 }
                 switch (tag) {
                     .tool_call, .tool_result, .agent_start, .agent_end, .replay_end => try self.animate(),
@@ -4295,4 +4299,25 @@ test "copy_to_prompt with unknown arguments says so" {
     try testing.expect(harness.tui.editor.isEmpty());
     const items = harness.tui.transcript.items.items;
     try testing.expect(std.mem.startsWith(u8, items[items.len - 1].notice.text, "tui:copy_to_prompt takes"));
+}
+
+test "mouse click after stream_discard before redraw skips stale frame surface" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    var screen: Fixture = undefined;
+    try screen.init(14, 50);
+    defer screen.deinit();
+
+    try harness.apply(.{ .thinking_delta = try dupe("draft") });
+    try harness.apply(.{ .text_delta = try dupe("partial") });
+    try tui.draw(screen.win);
+    try testing.expect(tui.view.last != null);
+
+    try harness.apply(.{ .stream_discard = .{ .thinking = 5, .text = 7 } });
+    try testing.expect(tui.view.last == null);
+    try testing.expectEqual(0, tui.transcript.items.items.len);
+
+    _ = try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .left, .mods = .{}, .type = .release } });
 }
