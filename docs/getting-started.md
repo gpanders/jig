@@ -73,6 +73,7 @@ If the core stops unexpectedly during a saved session, the terminal UI starts a 
 | `ctrl+shift+r` | Restart Jig and reload `init.lua`. |
 | `ctrl+z` | Suspend Jig and return to the shell. Run `fg` to resume it. |
 | `pageup`, `pagedown` | Scroll the transcript. |
+| `ctrl+y` | Quote the selected transcript text in the prompt. |
 
 See [Keys and actions](keys.md) to change bindings or add custom actions.
 
@@ -89,7 +90,7 @@ Press `alt+up` to move queued prompts back into the editor while the run continu
 - An expanded running call shows its output as it comes, such as the output of `bash`. The body follows the end of the output until you scroll it up. Scroll it down to the end to follow the end again.
 - An expanded `read` shows the lines read with line numbers. An expanded `write` shows the written content with line numbers. An expanded `edit` shows changes as hunks with three lines of context, like `git diff`.
 - Hold `ctrl` or `alt` and click anywhere on a tool call or thinking block to expand or collapse it. Keep holding and drag to give every block the drag moves over the same state.
-- Drag across the transcript to select text and copy it on release. Copied text omits gutter marks and joins wrapped lines. Scroll with the mouse wheel while dragging to select across screens.
+- Drag across the transcript to select text and copy it on release. Copied text omits gutter marks and joins wrapped lines. Scroll with the mouse wheel while dragging to select across screens. The selection stays after the copy, so `ctrl+y` can quote it in the prompt.
 - Rendered Markdown, such as a reply, copies as Markdown source. If the selection covers an entire element (bold text, a link, a list item, or a code block), the copy includes its markup. Tool output copies as displayed.
 - Double-click to copy a word. Triple-click to copy a paragraph, code block, or table cell.
 

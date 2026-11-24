@@ -158,6 +158,8 @@ pub const core = struct {
         /// The name of an action. Empty for a function of an extension,
         /// which the core runs.
         action: []const u8,
+        /// Action arguments as JSON, or empty.
+        args: []const u8 = "",
     };
 
     /// The model that answers the next request.
@@ -455,6 +457,7 @@ pub const core = struct {
                     for (bindings) |binding| {
                         gpa.free(binding.key);
                         gpa.free(binding.action);
+                        gpa.free(binding.args);
                     }
                     gpa.free(bindings);
                 },

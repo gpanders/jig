@@ -61,6 +61,11 @@ The TUI has these actions, with their default keys:
 - `tui:cycle_model` (`ctrl+p`), `tui:cycle_level` (`ctrl+t`), `tui:pick_model` (`ctrl+l`)
 - `tui:restart` (`ctrl+shift+r`)
 - `tui:suspend` (`ctrl+z`)
+- `tui:copy_to_prompt` (`ctrl+y`): available while transcript text is selected. Quotes the selected text at the cursor on its own lines, followed by a blank line. Selected Markdown copies as source by default (`{ as = "source" }`). Use `{ as = "rendered" }` to copy text as displayed:
+
+```lua
+jig.bind("ctrl+y", "tui:copy_to_prompt", { as = "rendered" })
+```
 
 ### Core actions
 

@@ -458,7 +458,7 @@ test "every message is one line and reads back as the same message" {
         .{ .notice = .{ .kind = .info, .text = "kimi" } },
         .{ .selection = .{ .model = "kimi", .level = .off } },
         .{ .selection = .{ .model = "plain", .level = null } },
-        .{ .bindings = &.{ .{ .id = 1, .key = "ctrl+c", .action = "quit" }, .{ .id = 4_000_000_000, .key = "f5", .action = "" } } },
+        .{ .bindings = &.{ .{ .id = 1, .key = "ctrl+y", .action = "tui:copy_to_prompt", .args = "{\"as\":\"rendered\"}" }, .{ .id = 4_000_000_000, .key = "f5", .action = "" } } },
         .{ .bindings = &.{} },
         .{ .actions = &.{ .{ .name = "bash.stop", .label = "stop" }, .{ .name = "interrupt", .label = "interrupt" } } },
         .{ .actions = &.{} },

@@ -440,7 +440,8 @@ jig.actions = {}
 ---"tui:submit"), a core action ("interrupt", "recall", or "compact", which
 ---takes `{ instructions = "..." }`), a tool action ("bash.stop",
 ---"bash.background"), or a function that receives `args` and always handles
----its key. A UI binds the default keys of its actions when it attaches,
+---its key. "tui:copy_to_prompt" takes `{ as = "rendered" }` to copy text as
+---displayed. A UI binds the default keys of its actions when it attaches,
 ---before these bindings.
 ---@param key string
 ---@param action string|fun(ctx: jig.Context, args: table?)

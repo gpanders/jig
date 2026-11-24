@@ -115,6 +115,17 @@ const Box = struct {
     }
 };
 
+fn firstShownColumn(surface: vxfw.Surface, col: i32) ?struct { width: u16, col: i32 } {
+    if (transcript_view.indexOf(surface) != null) {
+        if (surface.size.height == 0) return null;
+        return .{ .width = surface.size.width, .col = col };
+    }
+    for (surface.children) |child| {
+        if (firstShownColumn(child.surface, col + child.origin.col)) |found| return found;
+    }
+    return null;
+}
+
 fn shownItems(arena: std.mem.Allocator, surface: vxfw.Surface, transcript: *const transcripts.Transcript) ![]const Shown {
     var out: std.ArrayList(Shown) = .empty;
     try collectShown(arena, surface, 0, 0, transcript, &out);
@@ -378,7 +389,7 @@ pub const View = struct {
                     return ctx.consumeEvent();
                 }
                 const selection = self.selection orelse return;
-                const copied = try self.copy(arena, shown, selection.anchor, selection.head, .source);
+                const copied = if (shown.len == 0) "" else try self.copy(arena, shown[0].width, shown[0].col, selection.anchor, selection.head, .source);
                 if (copied.len > 0) try ctx.addCmd(.{ .copy_to_clipboard = copied });
                 ctx.consumeEvent();
             },
@@ -423,12 +434,19 @@ pub const View = struct {
         return true;
     }
 
-    /// The text from `anchor` to `head`, also where it is not on screen.
-    fn copy(self: *View, arena: std.mem.Allocator, shown: []const Shown, anchor: Spot, head: Spot, how: selections.Copy) ![]const u8 {
-        if (shown.len == 0) return "";
+    /// Returns the selected text copied according to `how`, or null when
+    /// nothing is selected. Valid until the next frame.
+    pub fn selectedText(self: *View, how: selections.Copy) !?[]const u8 {
+        const selection = self.selection orelse return null;
+        const column = firstShownColumn(self.last orelse return null, 0) orelse return null;
+        const copied = try self.copy(self.arena.allocator(), column.width, column.col, selection.anchor, selection.head, how);
+        return if (copied.len == 0) null else copied;
+    }
+
+    /// Copies text from `anchor` to `head`, including off-screen items.
+    fn copy(self: *View, arena: std.mem.Allocator, width: u16, col: i32, anchor: Spot, head: Spot, how: selections.Copy) ![]const u8 {
         const low = @min(anchor.item, head.item);
         const high = @max(anchor.item, head.item);
-        const width = shown[0].width;
         // Each open call shows all of its body, so the rows of the spots hold.
         var builder = self.builder;
         builder.memo = null;
@@ -446,7 +464,7 @@ pub const View = struct {
                 .max = .{ .width = width, .height = null },
                 .cell_size = .{},
             });
-            out.* = .{ .surface = surface, .row = row, .col = shown[0].col };
+            out.* = .{ .surface = surface, .row = row, .col = col };
             row += surface.size.height;
         }
         const frame = try selections.Frame.init(arena, placed);

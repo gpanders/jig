@@ -641,7 +641,13 @@ fn bindingsMessage(self: *Owner) ?protocol.core.Message {
             gpa.free(key);
             break;
         };
-        out.* = .{ .id = binding.id, .key = key, .action = name };
+        // A function's arguments stay with the core, which runs it.
+        const args: []const u8 = if (binding.action == .function) "" else gpa.dupe(u8, binding.args_json) catch {
+            gpa.free(key);
+            gpa.free(name);
+            break;
+        };
+        out.* = .{ .id = binding.id, .key = key, .action = name, .args = args };
         made += 1;
     }
     if (made < list.len) {

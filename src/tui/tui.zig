@@ -14,6 +14,7 @@ const editors = @import("editor.zig");
 const transcripts = @import("transcript.zig");
 const View = @import("view/root.zig").View;
 const view_tool = @import("view/tool.zig");
+const selections = @import("view/selection.zig");
 const tui_options = @import("options.zig");
 const ProgramStatus = vaxis.Vaxis.ProgramStatus;
 const dialog_view = @import("view/dialog.zig");
@@ -47,6 +48,8 @@ const Bound = struct {
     mods: vaxis.Key.Modifiers,
     /// Empty for a function of an extension.
     action: []const u8,
+    /// Action arguments as JSON, or empty.
+    args: []const u8,
 
     fn of(binding: protocol.core.Binding) ?Bound {
         const key = keys.parse(binding.key) catch return null;
@@ -58,6 +61,7 @@ const Bound = struct {
             },
             .mods = .{ .ctrl = key.mods.ctrl, .alt = key.mods.alt, .shift = key.mods.shift, .super = key.mods.super },
             .action = binding.action,
+            .args = binding.args,
         };
     }
 
@@ -100,6 +104,7 @@ const own_actions = [_]actions.UiAction{
     .{ .name = "pick_model", .keys = &.{"ctrl+l"} },
     .{ .name = "restart", .keys = &.{"ctrl+shift+r"} },
     .{ .name = "suspend", .keys = &.{"ctrl+z"} },
+    .{ .name = "copy_to_prompt", .keys = &.{"ctrl+y"} },
 };
 
 /// The name of an action of the TUI that `action` names, as `tui:name`.
@@ -1304,7 +1309,7 @@ pub const Tui = struct {
             const bound = self.bindings.items[index];
             if (!key.matches(bound.codepoint, bound.mods)) continue;
             if (ownAction(bound.action)) |name| {
-                const result = try self.runUiAction(name);
+                const result = try self.runUiAction(name, bound.args);
                 if (result == .passed) continue;
                 return result;
             }
@@ -1408,7 +1413,7 @@ pub const Tui = struct {
         try self.ask(.{ .set_thinking = levels[(at + 1) % levels.len] });
     }
 
-    fn runUiAction(self: *Tui, name: []const u8) !KeyResult {
+    fn runUiAction(self: *Tui, name: []const u8, args: []const u8) !KeyResult {
         const Name = enum {
             submit,
             newline,
@@ -1423,11 +1428,12 @@ pub const Tui = struct {
             pick_model,
             restart,
             @"suspend",
+            copy_to_prompt,
         };
         const action = std.meta.stringToEnum(Name, name) orelse return .passed;
         // The prompt is hidden under an open dialog.
         switch (action) {
-            .submit, .newline, .clear_prompt, .pick_model => if (!self.dialogs.isEmpty()) return .passed,
+            .submit, .newline, .clear_prompt, .pick_model, .copy_to_prompt => if (!self.dialogs.isEmpty()) return .passed,
             else => {},
         }
         switch (action) {
@@ -1457,8 +1463,46 @@ pub const Tui = struct {
             .@"suspend" => return .@"suspend",
             .page_up => self.view.pageUp(),
             .page_down => self.view.pageDown(),
+            .copy_to_prompt => {
+                if (self.view.selection == null) return .passed;
+                const how = copyOf(self.gpa, args) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    try self.note(.err, "tui:copy_to_prompt takes { as = \"source\" } or { as = \"rendered\" }");
+                    return .handled;
+                };
+                const text = try self.view.selectedText(how) orelse return .passed;
+                try self.quote(text);
+            },
         }
         return .handled;
+    }
+
+    /// Parses `{ as = "source" | "rendered" }`. Defaults to `.source`.
+    fn copyOf(gpa: std.mem.Allocator, args: []const u8) !selections.Copy {
+        if (args.len == 0) return .source;
+        const parsed = try std.json.parseFromSlice(struct { as: selections.Copy = .source }, gpa, args, .{});
+        defer parsed.deinit();
+        return parsed.value.as;
+    }
+
+    /// Inserts `text` at the cursor as a Markdown blockquote on its own lines,
+    /// followed by a blank line.
+    fn quote(self: *Tui, text: []const u8) !void {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(self.gpa);
+        const before = self.editor.slice()[0..self.editor.cursor];
+        if (before.len > 0 and before[before.len - 1] != '\n') try out.append(self.gpa, '\n');
+        var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, text, "\r\n"), '\n');
+        while (lines.next()) |raw| {
+            const line = std.mem.trimEnd(u8, raw, "\r");
+            try out.appendSlice(self.gpa, if (line.len == 0) ">" else "> ");
+            for (line) |byte| {
+                if (byte == '\t') try out.appendSlice(self.gpa, "    ") else try out.append(self.gpa, byte);
+            }
+            try out.append(self.gpa, '\n');
+        }
+        try out.append(self.gpa, '\n');
+        try self.editor.insert(out.items);
     }
 
     /// Whether the prompt shows the open paste. A dialog shows none.
@@ -3388,4 +3432,141 @@ test "tool action key triggers action when offered and goes to editor otherwise"
     try testing.expectEqualStrings("one Xtwo", harness.tui.editor.slice());
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "bash.background", "bash.stop" }), try harness.pressed(arena_state.allocator()));
     try testing.expectEqual(@as(usize, 0), harness.tui.transcript.items.items.len);
+}
+
+/// The default bindings with one more, the oldest or the newest.
+fn withBinding(oldest: bool, key: []const u8, action: []const u8, args: []const u8) !protocol.core.Message {
+    const defaults = (try defaultBindings()).bindings;
+    defer testing.allocator.free(defaults);
+    const list = try testing.allocator.alloc(protocol.core.Binding, defaults.len + 1);
+    const extra: protocol.core.Binding = .{ .id = 1000, .key = try dupe(key), .action = try dupe(action), .args = try dupe(args) };
+    if (oldest) {
+        list[0] = extra;
+        @memcpy(list[1..], defaults);
+    } else {
+        @memcpy(list[0..defaults.len], defaults);
+        list[defaults.len] = extra;
+    }
+    return .{ .bindings = list };
+}
+
+/// Shows a reply of two paragraphs and selects both.
+fn selectReply(tui: *Tui, screen: *Fixture) !void {
+    const md = "First **bold** line\r\n\r\nSecond `code` line";
+    try tui.transcript.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, md)) });
+    try tui.draw(screen.win);
+    _ = try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .left, .mods = .{}, .type = .press } });
+    _ = try tui.handle(.{ .mouse = .{ .col = 30, .row = 2, .button = .left, .mods = .{}, .type = .drag } });
+    _ = try tui.handle(.{ .mouse = .{ .col = 30, .row = 2, .button = .left, .mods = .{}, .type = .release } });
+    try tui.draw(screen.win);
+}
+
+test "copy_to_prompt quotes the selection at the cursor" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    var screen: Fixture = undefined;
+    try screen.init(14, 50);
+    defer screen.deinit();
+    try selectReply(tui, &screen);
+    const quoted = "> First **bold** line\n>\n> Second `code` line\n\n";
+
+    _ = try tui.handle(ctrl('y'));
+    try testing.expectEqualStrings(quoted, tui.editor.slice());
+    try testing.expectEqual(0, tui.editor.pasteCount());
+    try testing.expect(tui.view.selection != null);
+
+    tui.editor.clear();
+    try tui.editor.insert("check this:");
+    _ = try tui.handle(ctrl('y'));
+    try testing.expectEqualStrings("check this:\n" ++ quoted, tui.editor.slice());
+
+    tui.editor.clear();
+    try tui.editor.insert("intro\n");
+    _ = try tui.handle(ctrl('y'));
+    try testing.expectEqualStrings("intro\n" ++ quoted, tui.editor.slice());
+
+    tui.editor.clear();
+    try tui.editor.insert("before after");
+    tui.editor.cursor = "before".len;
+    _ = try tui.handle(ctrl('y'));
+    try testing.expectEqualStrings("before\n" ++ quoted ++ " after", tui.editor.slice());
+}
+
+test "copy_to_prompt passes the key to an older binding without a selection" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    try harness.apply(try withBinding(true, "ctrl+y", "recall", ""));
+    try harness.allow(&.{"recall"});
+    var screen: Fixture = undefined;
+    try screen.init(14, 50);
+    defer screen.deinit();
+    try harness.tui.draw(screen.win);
+
+    _ = try harness.tui.handle(ctrl('y'));
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"recall"}), try harness.pressed(arena_state.allocator()));
+
+    try selectReply(harness.tui, &screen);
+    _ = try harness.tui.handle(ctrl('y'));
+    try testing.expectEqual(1, (try harness.pressed(arena_state.allocator())).len);
+    try testing.expect(!harness.tui.editor.isEmpty());
+}
+
+test "copy_to_prompt expands tabs in quoted text" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    var screen: Fixture = undefined;
+    try screen.init(14, 50);
+    defer screen.deinit();
+    const md = "```go\n\tfmt.Println()\n```";
+    try tui.transcript.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, md)) });
+    try tui.draw(screen.win);
+    _ = try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .left, .mods = .{}, .type = .press } });
+    _ = try tui.handle(.{ .mouse = .{ .col = 30, .row = 1, .button = .left, .mods = .{}, .type = .drag } });
+    _ = try tui.handle(.{ .mouse = .{ .col = 30, .row = 1, .button = .left, .mods = .{}, .type = .release } });
+    try tui.draw(screen.win);
+
+    _ = try tui.handle(ctrl('y'));
+    try testing.expectEqualStrings("> ```go\n>     fmt.Println()\n> ```\n\n", tui.editor.slice());
+}
+
+test "copy_to_prompt with as rendered quotes the text as displayed" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    try harness.apply(try withBinding(false, "ctrl+y", "tui:copy_to_prompt", "{\"as\":\"rendered\"}"));
+    var screen: Fixture = undefined;
+    try screen.init(14, 50);
+    defer screen.deinit();
+    try selectReply(harness.tui, &screen);
+
+    _ = try harness.tui.handle(ctrl('y'));
+    try testing.expectEqualStrings("> First bold line\n> Second code line\n\n", harness.tui.editor.slice());
+}
+
+test "copy_to_prompt with unknown arguments says so" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    try harness.apply(try withBinding(false, "ctrl+y", "tui:copy_to_prompt", "{\"as\":\"renderd\"}"));
+    var screen: Fixture = undefined;
+    try screen.init(14, 50);
+    defer screen.deinit();
+    try harness.tui.draw(screen.win);
+
+    // Without a selection the binding passes and emits no notice.
+    _ = try harness.tui.handle(ctrl('y'));
+    try testing.expectEqual(0, harness.tui.transcript.items.items.len);
+
+    try selectReply(harness.tui, &screen);
+    _ = try harness.tui.handle(ctrl('y'));
+    try testing.expect(harness.tui.editor.isEmpty());
+    const items = harness.tui.transcript.items.items;
+    try testing.expect(std.mem.startsWith(u8, items[items.len - 1].notice.text, "tui:copy_to_prompt takes"));
 }
