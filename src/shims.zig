@@ -10,7 +10,7 @@ const protocol = @import("protocol.zig");
 const sandbox = @import("sandbox.zig");
 const denials = @import("denials.zig");
 const wire = @import("wire.zig");
-const Abort = @import("abort.zig").Abort;
+const Latch = @import("Latch.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -25,7 +25,7 @@ pub const Check = protocol.ui.SandboxRun;
 pub const Checked = protocol.core.Checked;
 
 /// Set when the waiting shim disconnects or is no longer listening.
-pub const Abandoned = Abort;
+pub const Abandoned = Latch;
 
 /// Policy decision callback for a command run. Callable from any task once per
 /// run; allocates the result in `arena`.

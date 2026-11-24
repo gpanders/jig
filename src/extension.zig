@@ -21,7 +21,7 @@ const widgets = @import("ui/widgets.zig");
 const overlays = @import("ui/overlay.zig");
 const actions = @import("ui/actions.zig");
 const keys = @import("ui/keys.zig");
-const Abort = @import("abort.zig").Abort;
+const Latch = @import("Latch.zig");
 const Ended = @import("ui/Ended.zig");
 
 const Allocator = std.mem.Allocator;
@@ -118,7 +118,7 @@ pub const Host = struct {
     session: []const u8 = "",
     start_model: []const u8 = "",
     start_thinking: models.Level = models.default_level,
-    abort: ?*const Abort = null,
+    abort: ?*const Latch = null,
     tool_registry: ?*const registry.Registry = null,
     /// Hash of the last failure for each widget. Zero after a successful render.
     failures: std.EnumArray(WidgetRun.Kind, u64) = .initFill(0),
@@ -146,7 +146,7 @@ pub const Host = struct {
         delivering: ?u32 = null,
         arg: *anyopaque = undefined,
 
-        pub fn init(self: *Job, host: *Host, kind: LuaActor.Kind, abort: ?*const Abort) void {
+        pub fn init(self: *Job, host: *Host, kind: LuaActor.Kind, abort: ?*const Latch) void {
             self.* = .{
                 .request = .{
                     .kind = kind,
@@ -1386,7 +1386,7 @@ pub const Host = struct {
         ended: Ended,
         run: union(enum) { key: BoundRun, delivery: DeliverRun },
 
-        fn create(host: *Host, abort: ?*const Abort, ended: Ended) error{OutOfMemory}!*Posted {
+        fn create(host: *Host, abort: ?*const Latch, ended: Ended) error{OutOfMemory}!*Posted {
             const self = try host.gpa.create(Posted);
             self.* = .{ .work = undefined, .ended = ended, .run = undefined };
             self.work.init(host, .task, abort);
@@ -1558,11 +1558,11 @@ pub const Host = struct {
         arena: Allocator,
         id: u32,
         answered: *Io.Event,
-        stop: ?*const Abort,
+        stop: ?*const Latch,
     ) ?[]const u8 {
         var canceled = false;
         if (stop) |flag| {
-            var listener: Abort.Listener = .{ .event = answered };
+            var listener: Latch.Listener = .{ .event = answered };
             flag.listen(self.io, &listener);
             defer flag.unlisten(self.io, &listener);
             answered.wait(self.io) catch |err| switch (err) {
@@ -4303,7 +4303,7 @@ pub const TestHost = struct {
     }
 
     /// Runs `source`, which `abort` stops, and fails when it fails.
-    pub fn loadWith(self: *TestHost, source: []const u8, abort: *const Abort) !void {
+    pub fn loadWith(self: *TestHost, source: []const u8, abort: *const Latch) !void {
         var run: Host.SourceRun = .{ .source = source, .name = "=test" };
         var work: Host.Job = undefined;
         work.init(self.host, .task, abort);
@@ -4497,7 +4497,7 @@ test "interrupted Lua tool stops promptly and leaves VM usable" {
         \\end }
     );
     const Setter = struct {
-        fn run(flag: *Abort) void {
+        fn run(flag: *Latch) void {
             Io.sleep(testing.io, .fromMilliseconds(50), .awake) catch {};
             flag.set(testing.io);
         }
@@ -4997,7 +4997,7 @@ test "a render function that fails shows as a tool without one, with a notice" {
     );
     t.host.abort = &t.dir.abort;
     const Late = struct {
-        fn abort(target: *Abort) void {
+        fn abort(target: *Latch) void {
             testing.io.sleep(.fromSeconds(5), .awake) catch return;
             target.set(testing.io);
         }
@@ -5438,7 +5438,7 @@ test "a Lua tool_call hook that fails keeps the call from running" {
 }
 
 fn interruptAndLeak(tool_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
-    const abort: *Abort = @ptrCast(@alignCast(tool_.ctx.?));
+    const abort: *Latch = @ptrCast(@alignCast(tool_.ctx.?));
     abort.set(testing.io);
     return tools.plainResult(arena, "partial output sk-1", true);
 }
@@ -7272,7 +7272,7 @@ test "an interrupt ends the wait of a tool_call hook for its dialog and closes i
     var fake: FakeOverlayer = .{};
     defer fake.deinit();
     t.host.overlayer = fake.overlayer();
-    var abort: Abort = .{};
+    var abort: Latch = .{};
     t.host.abort = &abort;
     try t.loadClean(
         \\jig.tool { name = "act", execute = function() return "acted" end }

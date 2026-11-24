@@ -8,11 +8,11 @@ const tools = @import("../tools.zig");
 const sessions = @import("../sessions.zig");
 
 const ToolCall = provider.ToolCall;
-const Run = @import("Run.zig");
+const Session = @import("Session.zig");
 
 const Stream = @This();
 
-run: *Run,
+session: *Session,
 text: std.ArrayList(u8) = .empty,
 thinking: std.ArrayList(u8) = .empty,
 calls: std.ArrayList(ToolCall) = .empty,
@@ -27,7 +27,7 @@ state: ?provider.State = null,
 out_of_memory: bool = false,
 
 pub fn deinit(self: *Stream) void {
-    const gpa = self.run.agent.gpa;
+    const gpa = self.session.agent.gpa;
     self.text.deinit(gpa);
     self.thinking.deinit(gpa);
     for (self.calls.items) |call| call.deinit(gpa);
@@ -48,7 +48,7 @@ fn onUsage(ctx: *anyopaque, usage: provider.Usage) void {
 
 fn onState(ctx: *anyopaque, state: provider.State) void {
     const self: *Stream = @ptrCast(@alignCast(ctx));
-    const gpa = self.run.agent.gpa;
+    const gpa = self.session.agent.gpa;
     const kept = (provider.State{ .shape = state.shape, .model = self.model, .json = state.json }).dupe(gpa) catch
         return self.lose();
     if (self.state) |old| old.deinit(gpa);
@@ -57,39 +57,39 @@ fn onState(ctx: *anyopaque, state: provider.State) void {
 
 fn onText(ctx: *anyopaque, delta: []const u8) void {
     const self: *Stream = @ptrCast(@alignCast(ctx));
-    const gpa = self.run.agent.gpa;
+    const gpa = self.session.agent.gpa;
     if (self.text.items.len == 0 and self.thinking.items.len == 0) {
         trace.mark("agent.first_token");
     }
     self.text.appendSlice(gpa, delta) catch return self.lose();
-    if (self.run.parent != null) return;
+    if (self.session.parent != null) return;
     const copy = gpa.dupe(u8, delta) catch return;
-    self.run.send(.{ .text_delta = copy });
+    self.session.send(.{ .text_delta = copy });
 }
 
 fn onThinking(ctx: *anyopaque, delta: []const u8) void {
     const self: *Stream = @ptrCast(@alignCast(ctx));
-    const gpa = self.run.agent.gpa;
+    const gpa = self.session.agent.gpa;
     if (self.text.items.len == 0 and self.thinking.items.len == 0) {
         trace.mark("agent.first_token");
     }
     self.thinking.appendSlice(gpa, delta) catch return self.lose();
-    if (self.run.parent != null) return;
+    if (self.session.parent != null) return;
     const copy = gpa.dupe(u8, delta) catch return;
-    self.run.send(.{ .thinking_delta = copy });
+    self.session.send(.{ .thinking_delta = copy });
 }
 
 fn onCall(ctx: *anyopaque, call: ToolCall) void {
     const self: *Stream = @ptrCast(@alignCast(ctx));
-    const gpa = self.run.agent.gpa;
+    const gpa = self.session.agent.gpa;
     const owned = call.dupe(gpa) catch return self.lose();
     self.calls.append(gpa, owned) catch {
         owned.deinit(gpa);
         return self.lose();
     };
-    const shown = renderCall(self.arena.allocator(), self.run, call.name, call.args_json) catch null;
+    const shown = renderCall(self.arena.allocator(), self.session, call.name, call.args_json) catch null;
     self.shown.append(self.arena.allocator(), shown) catch return self.lose();
-    if (self.run.quiet) return;
+    if (self.session.quiet) return;
     if (shown) |rendered| switch (rendered) {
         .view => |view| self.show(call, view) catch {},
         .nothing => {},
@@ -101,17 +101,17 @@ fn lose(self: *Stream) void {
 }
 
 fn show(self: *Stream, call: ToolCall, shown: sessions.Assistant.View) !void {
-    const gpa = self.run.agent.gpa;
-    const id = try self.run.uiId(call.id);
+    const gpa = self.session.agent.gpa;
+    const id = try self.session.uiId(call.id);
     errdefer gpa.free(id);
-    const parent: ?[]const u8 = if (self.run.parent) |call_id| try gpa.dupe(u8, call_id) else null;
+    const parent: ?[]const u8 = if (self.session.parent) |call_id| try gpa.dupe(u8, call_id) else null;
     errdefer if (parent) |owned| gpa.free(owned);
     const name = try gpa.dupe(u8, shown.name orelse call.name);
     errdefer gpa.free(name);
     const summary = try shown.summary.dupe(gpa);
     errdefer summary.deinit(gpa);
     const expanded = try shown.expanded.dupe(gpa);
-    self.run.send(.{ .tool_call = .{
+    self.session.send(.{ .tool_call = .{
         .id = id,
         .parent = parent,
         .name = name,
@@ -121,11 +121,11 @@ fn show(self: *Stream, call: ToolCall, shown: sessions.Assistant.View) !void {
 }
 
 /// How a UI shows a call of the tool `name`.
-fn renderCall(arena: std.mem.Allocator, run: *const Run, name: []const u8, args_json: []const u8) !sessions.Assistant.Shown {
+fn renderCall(arena: std.mem.Allocator, session: *const Session, name: []const u8, args_json: []const u8) !sessions.Assistant.Shown {
     const span = trace.begin("agent.render_call");
     defer span.end();
-    const agent = run.agent;
-    const ctx: tools.RenderContext = .{ .cwd = agent.cwd, .tools = .{ .registry = agent.registry, .ctx = run, .allows = Run.allows } };
+    const agent = session.agent;
+    const ctx: tools.RenderContext = .{ .cwd = agent.cwd, .tools = .{ .registry = agent.registry, .ctx = session, .allows = Session.allows } };
     const rendered = try agent.registry.renderCall(arena, ctx, name, args_json) orelse return .nothing;
     const renamed = if (rendered.name) |shown| !std.mem.eql(u8, shown, name) else false;
     return .{ .view = .{
@@ -140,14 +140,14 @@ test "onState replaces an earlier state without leaking it" {
     const Agent = @import("agent.zig").Agent;
     var fake_agent: Agent = undefined;
     fake_agent.gpa = testing.allocator;
-    var run: Run = .{
+    var session: Session = .{
         .agent = &fake_agent,
         .base_prompt = "",
         .known = .init(testing.allocator, ""),
     };
-    defer run.known.deinit();
+    defer session.known.deinit();
     var stream: Stream = .{
-        .run = &run,
+        .session = &session,
         .arena = .init(testing.allocator),
         .model = "fake/model",
     };

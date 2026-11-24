@@ -671,7 +671,6 @@ pub const Tui = struct {
                 const tag = std.meta.activeTag(update);
                 switch (update) {
                     .response => |response| if (try self.receive(response)) {
-                        // The core that restarts detached this TUI.
                         self.attached = false;
                         self.outcome = .restart;
                         return false;
@@ -798,7 +797,8 @@ pub const Tui = struct {
         return true;
     }
 
-    /// Whether the core restarts.
+    /// Receive a response from the core. Returns true if the core restarted in
+    /// response to a restart request.
     fn receive(self: *Tui, response: protocol.core.Response) !bool {
         const index = for (self.pending.items, 0..) |sent, at| {
             if (sent.id == response.id) break at;
@@ -845,9 +845,18 @@ pub const Tui = struct {
                 },
                 .sandbox_run => |checked| checked.deinit(self.gpa),
                 .restart => return true,
-                .detach, .interrupt, .set_model, .set_thinking, .press, .overlay_event, .pick_model, .stop => {},
+                .detach,
+                .interrupt,
+                .set_model,
+                .set_thinking,
+                .press,
+                .overlay_event,
+                .pick_model,
+                .stop,
+                => {},
             },
         }
+
         return false;
     }
 
@@ -858,7 +867,11 @@ pub const Tui = struct {
         // A TUI that shows nothing yet, or what the core that ended showed,
         // asks for the conversation of the session.
         const name = try self.gpa.dupe(u8, tui_options.name);
-        const options = std.json.Stringify.valueAlloc(self.gpa, tui_options.Options{}, .{}) catch |err| {
+        const options = std.json.Stringify.valueAlloc(
+            self.gpa,
+            tui_options.Options{},
+            .{},
+        ) catch |err| {
             self.gpa.free(name);
             return err;
         };

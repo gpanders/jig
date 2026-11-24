@@ -1706,7 +1706,7 @@ test "why jig stops names what the core wrote and keeps the prompt that was not 
 }
 
 test {
-    _ = @import("abort.zig");
+    _ = @import("Latch.zig");
     _ = @import("library.zig");
     _ = @import("ui/widgets.zig");
     _ = @import("ui/keys.zig");
@@ -1716,7 +1716,7 @@ test {
     _ = @import("agent/agent.zig");
     _ = @import("agent/Outbox.zig");
     _ = @import("agent/Doorbell.zig");
-    _ = @import("agent/Turn.zig");
+    _ = @import("agent/Run.zig");
     _ = @import("child.zig");
     _ = @import("denials.zig");
     _ = @import("compaction.zig");

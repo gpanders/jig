@@ -188,7 +188,7 @@ Every hook is `function(ctx, event)`. `ctx` describes the execution context (see
 
 ### `before_request`
 
-Runs before every provider request, including main turns, subagents, and compaction. `event.prompt` maps section names to section values. Edits apply to that request only.
+Runs before every provider request: in the main session, in subagents, and for compaction. `event.prompt` maps section names to section values. Edits apply to that request only.
 
 A section is a string or a table. In a table, array elements are the section lines and string keys are nested subsections. Top-level sections render as `<section name="...">` tags, with `jig` first and the rest sorted by name. Nested subsections render as Markdown headings sorted by name, one heading level deeper per level. Empty sections are omitted.
 

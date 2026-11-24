@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const lua = @import("lua.zig");
-const Abort = @import("abort.zig").Abort;
+const Latch = @import("Latch.zig");
 
 const assert = std.debug.assert;
 const mem = std.mem;
@@ -52,7 +52,7 @@ pub const Request = struct {
     start: *const fn (ctx: *anyopaque, state: State) ?u16,
     /// Reads `results` return values from the stack. May raise Lua errors; must not yield.
     finish: *const fn (ctx: *anyopaque, state: State, results: c_int) void,
-    abort: ?*const Abort = null,
+    abort: ?*const Latch = null,
     /// Arena used to allocate `failure`.
     arena: Allocator,
     /// Error message and traceback if the request failed.
@@ -60,7 +60,7 @@ pub const Request = struct {
     /// Stop reason if execution was interrupted or timed out, even if Lua caught the error.
     stopped: ?lua.Vm.Stop = null,
     /// Set by `call` when the caller stops waiting.
-    cancel: Abort = .{},
+    cancel: Latch = .{},
     done: Io.Event = .unset,
 
     phase: Phase = .queued,
@@ -382,7 +382,7 @@ test "a request stops when its abort is set while it runs" {
     try t.init();
     defer t.deinit();
 
-    var abort: Abort = .{};
+    var abort: Latch = .{};
     var endless: Script = .{ .source = "while true do end" };
     endless.request.abort = &abort;
     var caller = try testing.io.concurrent(TestActor.run, .{ &t, &endless });

@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const tools = @import("../tools.zig");
-const Abort = @import("../abort.zig").Abort;
+const Latch = @import("../Latch.zig");
 const schema = @import("schema.zig");
 const sandbox = @import("../sandbox.zig");
 const denials = @import("../denials.zig");
@@ -215,7 +215,7 @@ const Tail = struct {
 
 pub const Spilled = OutputFile.Spilled;
 
-fn waitForStop(io: std.Io, abort: *Abort, timeout: std.Io.Timeout) Killed {
+fn waitForStop(io: std.Io, abort: *Latch, timeout: std.Io.Timeout) Killed {
     return if (abort.wait(io, timeout)) .aborted else .timed_out;
 }
 
@@ -885,7 +885,7 @@ fn bash(dir: *tools.TestDir, command: []const u8, timeout: u32) tools.Result {
     return dir.call("bash", .{ .command = command, .timeout = timeout, .cwd = dir.root });
 }
 
-fn setFlagAfter(flag: *Abort, ms: u64) void {
+fn setFlagAfter(flag: *Latch, ms: u64) void {
     std.Io.sleep(testing.io, .fromMilliseconds(@intCast(ms)), .awake) catch {};
     flag.set(testing.io);
 }
@@ -1617,7 +1617,7 @@ test "explain formats process-exec denials as running" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var abort: Abort = .{};
+    var abort: Latch = .{};
     const ctx: tools.Context = .{ .io = testing.io, .environ = .empty, .abort = &abort };
     const lines = try explain(ctx, arena, &.{.{
         .process = "bash",

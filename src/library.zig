@@ -7,7 +7,7 @@ const extension = @import("extension.zig");
 const LuaActor = @import("LuaActor.zig");
 const sandbox = @import("sandbox.zig");
 const tools = @import("tools.zig");
-const Abort = @import("abort.zig").Abort;
+const Latch = @import("Latch.zig");
 
 const c = lua.c;
 const State = lua.State;
@@ -613,7 +613,7 @@ fn writeInput(io: std.Io, file: std.Io.File, input: []const u8) void {
 
 const Stop = enum { timed_out, aborted };
 
-fn waitForStop(io: std.Io, abort: ?*const Abort, timeout: std.Io.Timeout) Stop {
+fn waitForStop(io: std.Io, abort: ?*const Latch, timeout: std.Io.Timeout) Stop {
     const given = abort orelse {
         timeout.sleep(io) catch |err| switch (err) {
             error.Canceled => {},
@@ -687,8 +687,8 @@ const CommandRun = struct {
     input: []const u8,
     seconds: f64,
     read_limit: usize,
-    abort: ?*const Abort,
-    cancel: ?*const Abort,
+    abort: ?*const Latch,
+    cancel: ?*const Latch,
     outcome: Outcome = undefined,
     wait: LuaActor.Wait,
 
@@ -1258,9 +1258,9 @@ test "run passes stdin, cwd and env and kills its process group on timeout" {
     );
     t.host.read_limit = max_read;
 
-    var abort: Abort = .{};
+    var abort: Latch = .{};
     const Setter = struct {
-        fn run(target: *Abort) void {
+        fn run(target: *Latch) void {
             testing.io.sleep(.fromMilliseconds(30), .awake) catch return;
             target.set(testing.io);
         }

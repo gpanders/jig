@@ -2,7 +2,7 @@ const std = @import("std");
 
 const Allocator = std.mem.Allocator;
 
-const Abort = @import("abort.zig").Abort;
+const Latch = @import("Latch.zig");
 
 pub const read = @import("tools/read.zig");
 pub const write = @import("tools/write.zig");
@@ -37,7 +37,7 @@ pub const Context = struct {
     io: std.Io,
     /// The environment of child processes.
     environ: std.process.Environ,
-    abort: *Abort,
+    abort: *Latch,
     /// Receives the detail of a failed call; the shared layer prefers it over the error name.
     detail: ?*?[]const u8 = null,
     /// Tells the user something about the call.
@@ -656,7 +656,7 @@ pub const TestDir = struct {
     tmp: testing.TmpDir,
     arena_state: std.heap.ArenaAllocator,
     root: []const u8,
-    abort: Abort = .{},
+    abort: Latch = .{},
     sandbox: ?*const sandbox.Sandbox = null,
     actions: ?*Actions = null,
     jobs: ?*Jobs = null,

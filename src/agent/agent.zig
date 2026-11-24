@@ -11,7 +11,7 @@ const HookCall = @import("../registry.zig").Call;
 const Prompt = @import("../registry.zig").Prompt;
 const Ui = @import("../registry.zig").Ui;
 const system_prompt = @import("../prompt.zig");
-const Abort = @import("../abort.zig").Abort;
+const Latch = @import("../Latch.zig");
 const Sandbox = @import("../sandbox.zig").Sandbox;
 const Jobs = tools.Jobs;
 const protocol = @import("../protocol.zig");
@@ -32,8 +32,8 @@ const ToolCall = provider.ToolCall;
 const Owner = @import("Owner.zig");
 const Doorbell = @import("Doorbell.zig");
 const Outbox = @import("Outbox.zig");
+const Session = @import("Session.zig");
 const Run = @import("Run.zig");
-const Turn = @import("Turn.zig");
 
 pub const Agent = struct {
     // The owner holds the conversation, the attached UI and the queued prompts.
@@ -77,7 +77,7 @@ pub const Agent = struct {
     restart: ?Restart,
     /// The conversation with the user. Only the owner uses it, or a worker
     /// during one of the owner's jobs.
-    conversation: Run,
+    conversation: Session,
     compaction: compaction.Settings,
     /// Per-model usage for this session. Guarded by `usage_lock` along with `last`.
     used: models.Used = .{},
@@ -86,7 +86,7 @@ pub const Agent = struct {
     usage_lock: std.Io.Mutex = .init,
     /// Ends the running prompt. The owner clears it only before it starts a
     /// run, when nothing waits on it.
-    abort: Abort = .{},
+    abort: Latch = .{},
     /// Where the workers send their messages for the UI.
     out: UiSink,
     /// Rings when `inbox` or `events` gets an item.
@@ -124,11 +124,11 @@ pub const Agent = struct {
         message: protocol.core.Message,
         /// The `run_end` hooks ran.
         done,
-        /// A worker's answer to a job.
-        turn: Owner.Answer,
+        /// A worker's answer to a command.
+        run: Owner.Answer,
         /// A turn's calls ended.
         calls_ended: *Owner.Driven,
-        /// A subagent waits for the owner to drive its turn.
+        /// A subagent waits for the owner to drive its run.
         spawn: *Spawn,
         /// Something happened that the model should hear. The owner owns it.
         wake: provider.Event,
@@ -577,7 +577,7 @@ pub const Agent = struct {
             .overlay_open => |open| open.overlay.deinit(self.gpa),
             .overlay_update => |overlay| overlay.deinit(self.gpa),
             .attached => |attached| attached.deinit(self.gpa),
-            .done, .turn, .calls_ended, .end, .chosen, .rebound => {},
+            .done, .run, .calls_ended, .end, .chosen, .rebound => {},
             .spawn => |spawned| spawned.ended.set(self.io),
             .overlay_close, .catalog, .models, .compacting => {},
             .key_ended, .delivered, .painted, .outbox => {},
@@ -719,7 +719,7 @@ pub const Agent = struct {
     /// Shows a confirmation dialog for `question` and waits for the answer.
     /// Callable from any task outside the agent's own tasks. Returns false on
     /// rejection, missing UI, interrupt or if `abandoned` is set first.
-    pub fn confirm(self: *Agent, question: []const u8, abandoned: ?*const Abort) bool {
+    pub fn confirm(self: *Agent, question: []const u8, abandoned: ?*const Latch) bool {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const nodes = overlays.confirmNodes(arena_state.allocator(), &.{.{ .text = question }}) catch return false;
@@ -736,10 +736,10 @@ pub const Agent = struct {
             defer self.confirms_lock.unlock(self.io);
             _ = self.confirms.remove(id);
         }
-        var interrupted: Abort.Listener = .{ .event = &reply.done };
+        var interrupted: Latch.Listener = .{ .event = &reply.done };
         self.abort.listen(self.io, &interrupted);
         defer self.abort.unlisten(self.io, &interrupted);
-        var gone: Abort.Listener = .{ .event = &reply.done };
+        var gone: Latch.Listener = .{ .event = &reply.done };
         if (abandoned) |flag| flag.listen(self.io, &gone);
         defer if (abandoned) |flag| flag.unlisten(self.io, &gone);
         self.openOverlayAs(id, .{ .id = id, .nodes = nodes }, .{ .ctx = self, .deliver = confirmEvent }) catch return false;
@@ -1042,7 +1042,7 @@ pub const Agent = struct {
             break :recorded true;
         } else false;
         defer if (recorded) journal.close();
-        var run: Run = .{
+        var session: Session = .{
             .agent = self,
             .journal = if (recorded) &journal else null,
             .base_prompt = definition.base,
@@ -1052,15 +1052,15 @@ pub const Agent = struct {
             .allowed = definition.tools,
             .known = .init(self.gpa, self.cwd),
         };
-        defer run.deinit();
+        defer session.deinit();
         const out_of_memory = "the subagent ran out of memory";
         const prompt = self.gpa.dupe(u8, task) catch return tools.plainResult(arena, out_of_memory, true);
-        run.addPrompt(prompt) catch return tools.plainResult(arena, out_of_memory, true);
-        var spawned: Spawn = .{ .run = &run };
+        session.addPrompt(prompt) catch return tools.plainResult(arena, out_of_memory, true);
+        var spawned: Spawn = .{ .session = &session };
         self.events.putUncancelable(self.io, .{ .spawn = &spawned }) catch unreachable;
         spawned.ended.waitUncancelable(self.io);
         if (spawned.outcome == .out_of_memory) return tools.plainResult(arena, out_of_memory, true);
-        return subagentResult(arena, &run, self.abort.isSet());
+        return subagentResult(arena, &session, self.abort.isSet());
     }
 
     /// The model and level of a subagent: those of its definition, or else
@@ -1081,10 +1081,10 @@ pub const Agent = struct {
         return now;
     }
 
-    /// A subagent's run. The owner drives it until its turn ends.
+    /// A subagent's session. The owner drives its run until it ends.
     pub const Spawn = struct {
-        run: *Run,
-        outcome: Turn.Outcome = .out_of_memory,
+        session: *Session,
+        outcome: Run.Outcome = .out_of_memory,
         ended: std.Io.Event = .unset,
     };
 
@@ -1148,12 +1148,12 @@ pub const Notes = struct {
 
 /// Formats a subagent's final reply, appending a status line if interrupted
 /// or failed.
-fn subagentResult(arena: std.mem.Allocator, run: *const Run, interrupted: bool) tools.Result {
+fn subagentResult(arena: std.mem.Allocator, session: *const Session, interrupted: bool) tools.Result {
     var reply: []const u8 = "";
-    var index = run.history.items.len;
+    var index = session.history.items.len;
     while (index > 0) {
         index -= 1;
-        switch (run.history.items[index]) {
+        switch (session.history.items[index]) {
             .assistant => |said| if (std.mem.trim(u8, said.text, &std.ascii.whitespace).len > 0) {
                 reply = std.mem.trim(u8, said.text, &std.ascii.whitespace);
                 break;
@@ -1161,12 +1161,12 @@ fn subagentResult(arena: std.mem.Allocator, run: *const Run, interrupted: bool) 
             else => {},
         }
     }
-    // The run frees its history and its problem when it ends.
+    // The session frees its history and its problem when it ends.
     reply = arena.dupe(u8, reply) catch "";
     const ending: []const u8 = if (interrupted)
         "the user interrupted the subagent"
-    else if (run.problem.items.len > 0)
-        arena.dupe(u8, run.problem.items) catch "the subagent failed"
+    else if (session.problem.items.len > 0)
+        arena.dupe(u8, session.problem.items) catch "the subagent failed"
     else
         "";
     if (ending.len == 0) return tools.plainResult(arena, if (reply.len > 0) reply else "(the subagent gave no reply)", false);
@@ -3430,7 +3430,7 @@ test "an overlay is cancelled if it cannot be displayed or the UI detaches" {
 }
 
 const ConfirmAsk = struct {
-    fn run(agent: *Agent, answer: *?bool, abandoned: ?*const Abort) void {
+    fn run(agent: *Agent, answer: *?bool, abandoned: ?*const Latch) void {
         answer.* = agent.confirm("Run jj?", abandoned);
     }
 };
@@ -3472,7 +3472,7 @@ test "confirm returns false on interrupt, abandon or missing UI" {
     try harness.log.waitFor(.overlay_close, 1);
     harness.agent.abort.reset();
 
-    var gone: Abort = .{};
+    var gone: Latch = .{};
     var abandoned = try testing.io.concurrent(ConfirmAsk.run, .{ harness.agent, &answer, &gone });
     try harness.log.waitFor(.overlay_open, 2);
     const late = harness.log.events.items[harness.log.events.items.len - 1].overlay_open.id;
@@ -3807,10 +3807,18 @@ test "a result tells the model which files that it read changed or are gone sinc
     try harness.run("go");
 
     const messages = harness.request(3).messages;
-    try testing.expect(std.mem.endsWith(u8, resultText(messages, "b1"), try arena.print("\n\n[2 files you read changed since you read them: {s}, {s}. Read them again before you edit them.]", .{ paths[0], paths[2] })));
+    try testing.expectStringEndsWith(
+        resultText(messages, "b1"),
+        try arena.print(
+            "\n\n[2 files you read changed since you read them: {s}, {s}. Read them again before you edit them.]",
+            .{ paths[0], paths[2] },
+        ),
+    );
+
     for ([_][]const u8{ "r1", "r2", "r3", "r4", "e", "b2" }) |id| {
         try testing.expect(std.mem.find(u8, resultText(messages, id), "changed since") == null);
     }
+
     for (harness.log.events.items) |event| {
         if (event == .tool_result) try testing.expect(std.mem.find(u8, event.tool_result.expanded.text, "changed since") == null);
     }
@@ -4305,42 +4313,42 @@ const OneFailure = struct {
     }
 };
 
-/// Drives `run`'s turn on the test's task until it ends.
-fn driveTurn(run: *Run) !void {
-    var exchange: Run.Exchange = .{ .waited = null, .prompt_arena = .init(run.agent.gpa) };
-    defer run.endExchange(&exchange);
-    var turn: Turn = .{};
-    var buffer: [Turn.max_commands]Turn.Command = undefined;
-    var out: Turn.Commands = .initBuffer(&buffer);
-    turn.begin(&out);
+/// Drives `session`'s run on the test's task until it ends.
+fn driveRun(session: *Session) !void {
+    var exchange: Session.Exchange = .{ .waited = null, .prompt_arena = .init(session.agent.gpa) };
+    defer session.endExchange(&exchange);
+    var run: Run = .{};
+    var buffer: [Run.max_commands]Run.Command = undefined;
+    var out: Run.Commands = .initBuffer(&buffer);
+    run.begin(&out);
     while (true) {
-        const event: Turn.Event = for (out.items) |command| {
-            const answer: ?Turn.Event = switch (command) {
+        const event: Run.Event = for (out.items) |command| {
+            const answer: ?Run.Event = switch (command) {
                 .end => |outcome| return switch (outcome) {
                     .done => {},
                     .out_of_memory => error.OutOfMemory,
                 },
-                .call => |index| callBatch(run, exchange.calls, index),
+                .call => |index| callBatch(session, exchange.calls, index),
                 .take_prompts, .take_wakes, .cancel => null,
-                else => run.carry(&exchange, command) catch .out_of_memory,
+                else => session.carry(&exchange, command) catch .out_of_memory,
             };
             if (answer) |found| break found;
         } else unreachable;
         out.clearRetainingCapacity();
-        turn.handle(event, &out);
+        run.handle(event, &out);
     }
 }
 
-fn callBatch(run: *Run, calls: []const ToolCall, index: u32) Turn.Event {
-    var batch: Run.Batch = Run.Batch.init(run, calls[index..][0..run.together(calls[index..])]) catch
+fn callBatch(session: *Session, calls: []const ToolCall, index: u32) Run.Event {
+    var batch: Session.Batch = Session.Batch.init(session, calls[index..][0..session.together(calls[index..])]) catch
         return .out_of_memory;
     defer batch.deinit();
     for (batch.calls) |call| {
         // ziglint-ignore: Z026
-        run.sendStart(call) catch {};
+        session.sendStart(call) catch {};
     }
-    run.runBatch(&batch);
-    run.recordBatch(&batch) catch return .out_of_memory;
+    session.runBatch(&batch);
+    session.recordBatch(&batch) catch return .out_of_memory;
     return .{ .called = @intCast(batch.calls.len) };
 }
 
@@ -4362,7 +4370,7 @@ test "allocation failure during a run leaks nothing" {
         agent.out = log.sink();
         const prompt = gpa.dupe(u8, "go") catch continue;
         agent.conversation.addPrompt(prompt) catch continue;
-        driveTurn(&agent.conversation) catch |err| {
+        driveRun(&agent.conversation) catch |err| {
             try testing.expectEqual(error.OutOfMemory, err);
             continue;
         };

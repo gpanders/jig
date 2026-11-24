@@ -2,7 +2,7 @@ const std = @import("std");
 const models = @import("models.zig");
 const tools = @import("tools.zig");
 const compaction = @import("compaction.zig");
-const Abort = @import("abort.zig").Abort;
+const Latch = @import("Latch.zig");
 
 pub const ToolCall = struct {
     id: []const u8,
@@ -26,8 +26,8 @@ pub const ToolCall = struct {
 
 pub const Assistant = struct {
     text: []const u8,
-    /// Reasoning trace emitted before this reply, sent back on multi-step turns
-    /// for models that require it.
+    /// Reasoning trace emitted before this reply, sent back on the run's later
+    /// requests for models that require it.
     thinking: []const u8 = "",
     tool_calls: []const ToolCall,
     state: ?State = null,
@@ -280,13 +280,13 @@ pub const Diagnostics = struct {
 
 pub const Provider = struct {
     ctx: *anyopaque,
-    streamFn: *const fn (ctx: *anyopaque, request: Request, out: StreamSink, abort: *Abort, diagnostics: *Diagnostics) StreamError!Finish,
+    streamFn: *const fn (ctx: *anyopaque, request: Request, out: StreamSink, abort: *Latch, diagnostics: *Diagnostics) StreamError!Finish,
 
     /// Streams one reply to `out` and returns how it ended. Once `abort` is
     /// set, it should return `error.Aborted` soon; `out` may already have
     /// received part of the reply. After `error.Http`, `error.Provider` or an
     /// `other` finish, `diagnostics` may explain why.
-    pub fn stream(self: Provider, request: Request, out: StreamSink, abort: *Abort, diagnostics: *Diagnostics) StreamError!Finish {
+    pub fn stream(self: Provider, request: Request, out: StreamSink, abort: *Latch, diagnostics: *Diagnostics) StreamError!Finish {
         return self.streamFn(self.ctx, request, out, abort, diagnostics);
     }
 };

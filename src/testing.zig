@@ -6,8 +6,7 @@ const std = @import("std");
 const protocol = @import("protocol.zig");
 const provider = @import("provider.zig");
 const models = @import("models.zig");
-const Abort = @import("abort.zig").Abort;
-const expired = @import("abort.zig").expired;
+const Latch = @import("Latch.zig");
 
 const test_options = @import("test_options");
 
@@ -80,7 +79,7 @@ pub const Scripted = struct {
         ctx: *anyopaque,
         request: provider.Request,
         out: provider.StreamSink,
-        abort: *Abort,
+        abort: *Latch,
         diagnostics: *provider.Diagnostics,
     ) provider.StreamError!provider.Finish {
         const self: *Scripted = @ptrCast(@alignCast(ctx));
@@ -227,8 +226,10 @@ pub fn EventLog(comptime T: type) type {
                 }
                 self.arrived.waitTimeout(io, deadline) catch |err| switch (err) {
                     // A spurious wakeup also reports a timeout.
-                    error.Timeout => if (expired(io, deadline)) {
-                        return error.Timeout;
+                    error.Timeout => if (deadline.toDurationFromNow(io)) |left| {
+                        if (left.raw.nanoseconds <= 0) {
+                            return error.Timeout;
+                        }
                     },
                     error.Canceled => unreachable,
                 };

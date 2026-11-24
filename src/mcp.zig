@@ -13,7 +13,7 @@ const tools = @import("tools.zig");
 const registry = @import("registry.zig");
 const sse = @import("providers/sse.zig");
 const helpers = @import("testing.zig");
-const Abort = @import("abort.zig").Abort;
+const Latch = @import("Latch.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -88,6 +88,8 @@ pub const Servers = struct {
     /// Serializes interactive OAuth login flows so only one prompts at a time.
     auth_lock: Io.Mutex = .init,
     connecting: Io.Group = .init,
+    /// Set once no server is connecting.
+    settled: Latch = .{},
     notify: ?tools.Notify = null,
 
     pub const Options = struct {
@@ -182,12 +184,28 @@ pub const Servers = struct {
 
     /// Waits until no server is still connecting, `timeout` is over, or
     /// `abort` is set.
-    fn settle(ctx: *anyopaque, abort: *Abort, timeout: Io.Duration) void {
+    fn settle(ctx: *anyopaque, abort: *Latch, timeout: Io.Duration) void {
         const self: *Servers = @ptrCast(@alignCast(ctx));
-        const deadline = Io.Clock.awake.now(self.io).addDuration(timeout);
-        while (self.anyConnecting() and !abort.isSet()) {
-            if (Io.Clock.awake.now(self.io).nanoseconds >= deadline.nanoseconds) return;
-            Io.sleep(self.io, .fromMilliseconds(20), .awake) catch return;
+        var wake: Io.Event = .unset;
+        var on_abort: Latch.Listener = .{ .event = &wake };
+        var on_settled: Latch.Listener = .{ .event = &wake };
+        abort.listen(self.io, &on_abort);
+        defer abort.unlisten(self.io, &on_abort);
+        self.settled.listen(self.io, &on_settled);
+        defer self.settled.unlisten(self.io, &on_settled);
+        if (!self.anyConnecting()) return;
+        const limit: Io.Timeout = .{ .duration = .{ .raw = timeout, .clock = .awake } };
+        const deadline = limit.toDeadline(self.io);
+        while (!wake.isSet()) {
+            wake.waitTimeout(self.io, deadline) catch |err| switch (err) {
+                error.Canceled => return,
+                // A spurious wakeup also reports a timeout.
+                error.Timeout => if (deadline.toDurationFromNow(self.io)) |left| {
+                    if (left.raw.nanoseconds <= 0) {
+                        return;
+                    }
+                },
+            };
         }
     }
 
@@ -397,7 +415,7 @@ const StdioClient = struct {
         arena: Allocator,
         id: u64,
         body: []const u8,
-        abort: ?*Abort,
+        abort: ?*Latch,
         diagnostics: *Diagnostics,
     ) !std.json.Value {
         const io = self.owner.io;
@@ -708,7 +726,7 @@ const StdioClient = struct {
     }
 };
 
-fn waitEventOrAbort(io: Io, done: *Io.Event, abort: ?*Abort) bool {
+fn waitEventOrAbort(io: Io, done: *Io.Event, abort: ?*Latch) bool {
     const stop = abort orelse {
         done.wait(io) catch return done.isSet();
         return true;
@@ -720,7 +738,7 @@ fn waitEventOrAbort(io: Io, done: *Io.Event, abort: ?*Abort) bool {
     defer select.cancelDiscard();
     const started = blk: {
         select.concurrent(.answered, Io.Event.wait, .{ done, io }) catch break :blk false;
-        select.concurrent(.aborted, Abort.wait, .{ stop, io, .none }) catch break :blk false;
+        select.concurrent(.aborted, Latch.wait, .{ stop, io, .none }) catch break :blk false;
         break :blk true;
     };
     if (!started) {
@@ -755,7 +773,7 @@ const Connection = struct {
     problem: ?[]const u8 = null,
     client: http_client.Client,
     /// Guarded by `Servers.lock`.
-    state: enum { connecting, authorizing, ready, failed } = .connecting,
+    state: State = .connecting,
     /// Guarded by `session_lock`; allocated on `owner.gpa`.
     session_lock: Io.Mutex = .init,
     session: ?[]const u8 = null,
@@ -767,6 +785,8 @@ const Connection = struct {
     tools: []Tool = &.{},
     remotes: []Remote = &.{},
     next_id: std.atomic.Value(u64) = .init(1),
+
+    const State = enum { connecting, authorizing, ready, failed };
 
     fn init(self: *Connection, owner: *Servers, server: Server, env: *const std.process.Environ.Map) !void {
         self.* = .{
@@ -959,9 +979,19 @@ const Connection = struct {
 
     fn fail(self: *Connection, why: []const u8) void {
         self.notifyErr("the MCP server {s} cannot be used: {s}", .{ self.name, why });
-        self.owner.lock.lockUncancelable(self.owner.io);
-        defer self.owner.lock.unlock(self.owner.io);
-        self.state = .failed;
+        self.enter(.failed);
+    }
+
+    /// Wakes `settle` when the last server stops connecting.
+    fn enter(self: *Connection, state: State) void {
+        const owner = self.owner;
+        owner.lock.lockUncancelable(owner.io);
+        defer owner.lock.unlock(owner.io);
+        self.state = state;
+        for (owner.connections) |connection| {
+            if (connection.state == .connecting) return;
+        }
+        owner.settled.set(owner.io);
     }
 
     fn connect(self: *Connection) void {
@@ -978,10 +1008,7 @@ const Connection = struct {
                 error.Canceled => return,
                 else => return self.fail(if (diagnostics.len > 0) diagnostics.message() else @errorName(err)),
             };
-            self.owner.lock.lockUncancelable(self.owner.io);
-            defer self.owner.lock.unlock(self.owner.io);
-            self.state = .ready;
-            return;
+            return self.enter(.ready);
         }
         if (!self.has_static_auth) self.loadStoredToken();
         var challenge_arena: std.heap.ArenaAllocator = .init(self.owner.gpa);
@@ -995,9 +1022,7 @@ const Connection = struct {
             },
             else => return self.fail(if (diagnostics.len > 0) diagnostics.message() else @errorName(err)),
         };
-        self.owner.lock.lockUncancelable(self.owner.io);
-        defer self.owner.lock.unlock(self.owner.io);
-        self.state = .ready;
+        self.enter(.ready);
     }
 
     fn loadStoredToken(self: *Connection) void {
@@ -1018,11 +1043,7 @@ const Connection = struct {
     fn authorizeAndConnect(self: *Connection, challenge: ?oauth.Challenge) void {
         // Move out of `.connecting` immediately so `settle()` does not block chat
         // while waiting for the user to click the login URL.
-        {
-            self.owner.lock.lockUncancelable(self.owner.io);
-            defer self.owner.lock.unlock(self.owner.io);
-            self.state = .authorizing;
-        }
+        self.enter(.authorizing);
         var oauth_diag: Diagnostics = .{};
         self.runInteractiveLogin(challenge, &oauth_diag) catch |err| switch (err) {
             error.Canceled => return,
@@ -1045,11 +1066,7 @@ const Connection = struct {
             error.Canceled => return,
             else => return self.fail(if (diagnostics.len > 0) diagnostics.message() else @errorName(err)),
         };
-        {
-            self.owner.lock.lockUncancelable(self.owner.io);
-            defer self.owner.lock.unlock(self.owner.io);
-            self.state = .ready;
-        }
+        self.enter(.ready);
         self.notifyInfo("MCP server {s} connected", .{self.name});
     }
 
@@ -1065,11 +1082,7 @@ const Connection = struct {
             error.Canceled => return,
             else => return self.fail(if (oauth_diag.len > 0) oauth_diag.message() else @errorName(err)),
         };
-        {
-            self.owner.lock.lockUncancelable(self.owner.io);
-            defer self.owner.lock.unlock(self.owner.io);
-            self.state = .ready;
-        }
+        self.enter(.ready);
         self.notifyInfo("MCP server {s} reconnected", .{self.name});
     }
 
@@ -1237,7 +1250,7 @@ const Connection = struct {
         arena: Allocator,
         method: []const u8,
         params: anytype,
-        abort: ?*Abort,
+        abort: ?*Latch,
         diagnostics: *Diagnostics,
     ) !std.json.Value {
         if (self.stdio != null) try self.ensureStdioRunning(abort, diagnostics);
@@ -1245,7 +1258,7 @@ const Connection = struct {
         return self.rpcInner(arena, method, params, abort, diagnostics, true, arena, &challenge);
     }
 
-    fn ensureStdioRunning(self: *Connection, abort: ?*Abort, diagnostics: *Diagnostics) !void {
+    fn ensureStdioRunning(self: *Connection, abort: ?*Latch, diagnostics: *Diagnostics) !void {
         const st = &(self.stdio orelse return);
         const io = self.owner.io;
         {
@@ -1294,7 +1307,7 @@ const Connection = struct {
         arena: Allocator,
         method: []const u8,
         params: anytype,
-        abort: ?*Abort,
+        abort: ?*Latch,
         diagnostics: *Diagnostics,
         mid_session: bool,
         challenge_arena: Allocator,
@@ -1348,7 +1361,7 @@ const Connection = struct {
         arena: Allocator,
         body: []const u8,
         id: ?u64,
-        abort: ?*Abort,
+        abort: ?*Latch,
         diagnostics: *Diagnostics,
         mid_session: bool,
         challenge_arena: Allocator,
@@ -1415,7 +1428,7 @@ const Connection = struct {
             .params = .{ .requestId = id, .reason = "the user interrupted" },
         }, .{}) catch return;
         var diagnostics: Diagnostics = .{};
-        var never: Abort = .{};
+        var never: Latch = .{};
         var ignored: ?oauth.Challenge = null;
         const tok = self.currentBearer(arena) catch null;
         _ = self.postAbortable(
@@ -1436,7 +1449,7 @@ const Connection = struct {
         arena: Allocator,
         body: []const u8,
         id: ?u64,
-        abort: *Abort,
+        abort: *Latch,
         timeout: ?Io.Duration,
         bearer: ?[]const u8,
         diagnostics: *Diagnostics,
@@ -1453,7 +1466,7 @@ const Connection = struct {
         var buffer: [3]Done = undefined;
         var select: Io.Select(Done) = .init(self.owner.io, &buffer);
         defer select.cancelDiscard();
-        try select.concurrent(.stop, Abort.wait, .{ abort, self.owner.io, .none });
+        try select.concurrent(.stop, Latch.wait, .{ abort, self.owner.io, .none });
         if (timeout) |limit| try select.concurrent(.late, Io.sleep, .{ self.owner.io, limit, .awake });
         try select.concurrent(
             .reply,
@@ -2146,7 +2159,7 @@ const Heard = struct {
 };
 
 fn settled(servers: *Servers) void {
-    var abort: Abort = .{};
+    var abort: Latch = .{};
     servers.dynamic().settle(servers, &abort, .fromSeconds(10));
 }
 
@@ -2198,7 +2211,7 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
     try testing.expect(!listed[1].isReadOnly());
     try testing.expectEqual(tools.Tool.Concurrency.serial, listed[1].concurrency());
 
-    var abort: Abort = .{};
+    var abort: Latch = .{};
     const context: tools.Context = .{ .io = testing.io, .environ = .empty, .abort = &abort };
     const found = listed[0].execute(listed[0], context, arena, "{\"q\":\"cats\"}");
     try testing.expect(!found.is_error);
@@ -2216,6 +2229,45 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
         \\
     , fake.requests());
     try testing.expectEqual(0, heard.texts.items.len);
+}
+
+fn unstarted(names: []const []const u8) !*Servers {
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    var configs: [2]Server = undefined;
+    for (names, configs[0..names.len]) |name, *made| {
+        made.* = .{ .name = name, .transport = .{ .http = .{ .url = "http://127.0.0.1:1/mcp" } } };
+    }
+    return Servers.init(testing.allocator, testing.io, configs[0..names.len], &env, .{});
+}
+
+fn finishConnecting(servers: *Servers) void {
+    servers.connections[0].enter(.ready);
+    servers.connections[1].enter(.failed);
+}
+
+test "settle waits until no server is connecting" {
+    const servers = try unstarted(&.{ "one", "two" });
+    defer servers.deinit();
+    var task = try testing.io.concurrent(finishConnecting, .{servers});
+    defer task.cancel(testing.io);
+    var abort: Latch = .{};
+    servers.dynamic().settle(servers, &abort, .fromSeconds(60));
+    try testing.expect(!servers.anyConnecting());
+}
+
+fn interrupt(abort: *Latch) void {
+    abort.set(testing.io);
+}
+
+test "an interrupt ends settle while a server connects" {
+    const servers = try unstarted(&.{"slow"});
+    defer servers.deinit();
+    var abort: Latch = .{};
+    var task = try testing.io.concurrent(interrupt, .{&abort});
+    defer task.cancel(testing.io);
+    servers.dynamic().settle(servers, &abort, .fromSeconds(60));
+    try testing.expect(servers.anyConnecting());
 }
 
 test "an interrupt ends a call that waits for its server" {
@@ -2239,9 +2291,9 @@ test "an interrupt ends a call that waits for its server" {
     const arena = arena_state.allocator();
     const tool = (try servers.dynamic().list(servers, arena))[0];
 
-    var abort: Abort = .{};
+    var abort: Latch = .{};
     const Interrupt = struct {
-        fn after(set: *Abort) void {
+        fn after(set: *Latch) void {
             Io.sleep(testing.io, .fromMilliseconds(100), .awake) catch return;
             set.set(testing.io);
         }
@@ -2377,7 +2429,7 @@ test "MCP concurrent tool calls update mcp-session-id safely without leaking" {
         fn run(t: *const Tool) void {
             var local_arena: std.heap.ArenaAllocator = .init(testing.allocator);
             defer local_arena.deinit();
-            var abort: Abort = .{};
+            var abort: Latch = .{};
             const ctx: tools.Context = .{ .io = testing.io, .environ = .empty, .abort = &abort };
             const res = t.execute(t, ctx, local_arena.allocator(), "{\"q\":\"ok\"}");
             std.debug.assert(!res.is_error);
@@ -2477,7 +2529,7 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
         fake.required_token = "acc-2";
         fake.lock.unlock(testing.io);
     }
-    var abort: Abort = .{};
+    var abort: Latch = .{};
     const ctx: tools.Context = .{ .io = testing.io, .environ = .empty, .abort = &abort };
     const refreshed_call = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"cats\"}");
     try testing.expect(!refreshed_call.is_error);
@@ -2569,7 +2621,7 @@ test "MCP stdio server handles handshake, ping, calls, abort, crash auto-restart
     try testing.expectEqualStrings("local__echo", listed[0].name);
     try testing.expectEqual(0, heard.texts.items.len);
 
-    var abort: Abort = .{};
+    var abort: Latch = .{};
     const ctx: tools.Context = .{ .io = testing.io, .environ = .empty, .abort = &abort };
     const first = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"ok\"}");
     try testing.expect(!first.is_error);
@@ -2586,7 +2638,7 @@ test "MCP stdio server handles handshake, ping, calls, abort, crash auto-restart
     try testing.expect(std.mem.find(u8, after_restart.text, "env=hello42") != null);
 
     const Interrupt = struct {
-        fn after(set: *Abort) void {
+        fn after(set: *Latch) void {
             Io.sleep(testing.io, .fromMilliseconds(100), .awake) catch return;
             set.set(testing.io);
         }
@@ -2760,7 +2812,7 @@ test "MCP stdio server filters inherited env under sandbox, passes explicit env,
 
     const listed = try servers.dynamic().list(servers, arena);
     try testing.expectEqual(@as(usize, 1), listed.len);
-    var abort: Abort = .{};
+    var abort: Latch = .{};
     const ctx: tools.Context = .{ .io = testing.io, .environ = .empty, .abort = &abort };
     const result = listed[0].execute(listed[0], ctx, arena, "{}");
     try testing.expect(!result.is_error);

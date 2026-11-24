@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const provider = @import("../provider.zig");
-const Abort = @import("../abort.zig").Abort;
+const Latch = @import("../Latch.zig");
 
 pub const Fake = struct {
     io: std.Io,
@@ -19,7 +19,7 @@ pub const Fake = struct {
         ctx: *anyopaque,
         request: provider.Request,
         out: provider.StreamSink,
-        abort: *Abort,
+        abort: *Latch,
         diagnostics: *provider.Diagnostics,
     ) provider.StreamError!provider.Finish {
         _ = diagnostics;
@@ -67,7 +67,7 @@ pub const Fake = struct {
         return .tool_calls;
     }
 
-    fn slow(self: *Fake, out: provider.StreamSink, abort: *Abort) provider.StreamError!provider.Finish {
+    fn slow(self: *Fake, out: provider.StreamSink, abort: *Latch) provider.StreamError!provider.Finish {
         var index: usize = 0;
         while (index < 60) : (index += 1) {
             out.textDelta(".");

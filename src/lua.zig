@@ -1,7 +1,7 @@
 //! Memory-bounded Lua VM wrapper and Lua/JSON conversion helpers.
 
 const std = @import("std");
-const Abort = @import("abort.zig").Abort;
+const Latch = @import("Latch.zig");
 const trace = @import("trace.zig");
 
 pub const c = @import("lua_c");
@@ -31,8 +31,8 @@ pub const Vm = struct {
     main: State,
     limit: usize,
     used: usize = 0,
-    abort: ?*const Abort = null,
-    cancel: ?*const Abort = null,
+    abort: ?*const Latch = null,
+    cancel: ?*const Latch = null,
     deadline: ?Io.Timestamp = null,
     /// Stop reason if execution was interrupted or timed out. Stays set even
     /// if Lua catches the error until the caller resets it.
@@ -567,11 +567,11 @@ test "memory-limit error leaves Lua VM usable" {
 test "a loop without an end stops soon after the interrupt" {
     const vm = try Vm.create(testing.allocator, testing.io, 16 * megabyte);
     defer vm.destroy();
-    var abort: Abort = .{};
+    var abort: Latch = .{};
     vm.abort = &abort;
 
     const Setter = struct {
-        fn run(flag: *Abort) void {
+        fn run(flag: *Latch) void {
             Io.sleep(testing.io, .fromMilliseconds(50), .awake) catch |err| switch (err) {
                 error.Canceled => return,
             };
@@ -669,7 +669,7 @@ test "Lua code that runs past its deadline stops with an error" {
 test "Lua code stops once its request is canceled" {
     const vm = try Vm.create(testing.allocator, testing.io, 16 * megabyte);
     defer vm.destroy();
-    var cancel: Abort = .{};
+    var cancel: Latch = .{};
     cancel.set(testing.io);
     vm.cancel = &cancel;
 

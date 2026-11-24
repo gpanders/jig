@@ -4,7 +4,7 @@ const std = @import("std");
 const http_client = @import("../http.zig");
 const models = @import("../models.zig");
 const provider = @import("../provider.zig");
-const Abort = @import("../abort.zig").Abort;
+const Latch = @import("../Latch.zig");
 const chat_completions = @import("chat_completions.zig");
 const anthropic_messages = @import("anthropic_messages.zig");
 const openai_responses = @import("openai_responses.zig");
@@ -61,7 +61,7 @@ pub const Http = struct {
         return .{ .ctx = self, .streamFn = stream };
     }
 
-    fn stream(ctx: *anyopaque, request: provider.Request, out: provider.StreamSink, abort: *Abort, diagnostics: *Diagnostics) provider.StreamError!provider.Finish {
+    fn stream(ctx: *anyopaque, request: provider.Request, out: provider.StreamSink, abort: *Latch, diagnostics: *Diagnostics) provider.StreamError!provider.Finish {
         const self: *Http = @ptrCast(@alignCast(ctx));
 
         // A blocked socket read sees neither the abort nor the idle timeout, so
@@ -75,7 +75,7 @@ pub const Http = struct {
         var done_buffer: [3]Done = undefined;
         var select: std.Io.Select(Done) = .init(self.io, &done_buffer);
         defer select.cancelDiscard();
-        select.concurrent(.stop, Abort.wait, .{ abort, self.io, .none }) catch |err| return diagnostics.fail("{s}", .{@errorName(err)});
+        select.concurrent(.stop, Latch.wait, .{ abort, self.io, .none }) catch |err| return diagnostics.fail("{s}", .{@errorName(err)});
         select.concurrent(.idle, Progress.waitIdle, .{ &progress, self.io, self.options.idle_timeout }) catch |err| return diagnostics.fail("{s}", .{@errorName(err)});
         select.concurrent(.reply, receive, .{ self, request, out, abort, diagnostics, &progress }) catch |err| return diagnostics.fail("{s}", .{@errorName(err)});
         while (true) switch (select.await() catch return error.Aborted) {
@@ -92,7 +92,7 @@ pub const Http = struct {
         };
     }
 
-    fn receive(self: *Http, request: provider.Request, out: provider.StreamSink, abort: *Abort, diagnostics: *Diagnostics, progress: *Progress) provider.StreamError!provider.Finish {
+    fn receive(self: *Http, request: provider.Request, out: provider.StreamSink, abort: *Latch, diagnostics: *Diagnostics, progress: *Progress) provider.StreamError!provider.Finish {
         // One wait for a rate limit per reply, whichever body was refused.
         var rate_retried = false;
         return switch (request.model.shape) {
@@ -112,7 +112,7 @@ pub const Http = struct {
         };
     }
 
-    fn receiveAs(self: *Http, comptime api: type, request: provider.Request, out: provider.StreamSink, abort: *Abort, diagnostics: *Diagnostics, progress: *Progress, rate_retried: *bool, chain: ChainOf(api)) provider.StreamError!provider.Finish {
+    fn receiveAs(self: *Http, comptime api: type, request: provider.Request, out: provider.StreamSink, abort: *Latch, diagnostics: *Diagnostics, progress: *Progress, rate_retried: *bool, chain: ChainOf(api)) provider.StreamError!provider.Finish {
         const uri: std.Uri = if (request.model.url.len > 0)
             std.Uri.parse(request.model.url) catch return diagnostics.fail("the url of {s} is not valid", .{request.model.name})
         else
@@ -454,7 +454,7 @@ pub const Recorder = struct {
     usage_reports: usize = 0,
     state: ?provider.State = null,
     /// Set when the first text arrives.
-    abort: ?*Abort = null,
+    abort: ?*Latch = null,
 
     pub fn deinit(self: *Recorder) void {
         self.text.deinit(self.gpa);
@@ -515,7 +515,7 @@ const TestServer = struct {
     /// Keeps the connection open after the response until `deinit`, or for 10 s at most.
     stall: bool,
     /// Set once the request arrives.
-    abort: ?*Abort = null,
+    abort: ?*Latch = null,
     request: std.ArrayList(u8) = .empty,
     task: std.Io.Future(anyerror!void),
     url_buffer: [64]u8 = undefined,
@@ -602,11 +602,11 @@ fn dropSecondReply(server: *std.Io.net.Server, response: []const u8, requests: *
 const stream_head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
 
 /// Streams one request with a user prompt to `url`.
-fn ask(recorder: *Recorder, url: []const u8, abort: *Abort, diagnostics: *Diagnostics) provider.StreamError!provider.Finish {
+fn ask(recorder: *Recorder, url: []const u8, abort: *Latch, diagnostics: *Diagnostics) provider.StreamError!provider.Finish {
     return askWithin(recorder, .{ .url = url, .token = "secret" }, abort, diagnostics);
 }
 
-fn askWithin(recorder: *Recorder, options: Options, abort: *Abort, diagnostics: *Diagnostics) provider.StreamError!provider.Finish {
+fn askWithin(recorder: *Recorder, options: Options, abort: *Latch, diagnostics: *Diagnostics) provider.StreamError!provider.Finish {
     var chat = Http.init(testing.allocator, testing.io, options) catch unreachable;
     defer chat.deinit();
     const client = chat.asProvider();
@@ -628,7 +628,7 @@ test "a streamed reply reaches the sink and the request carries the token and th
     defer server.deinit();
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
-    var abort: Abort = .{};
+    var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
 
     try testing.expectEqual(provider.Finish.tool_calls, try ask(&recorder, server.url(), &abort, &diagnostics));
@@ -647,7 +647,7 @@ test "a redirect of a generation request is not followed, so the credential stay
     defer server.deinit();
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
-    var abort: Abort = .{};
+    var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
 
     try testing.expectError(error.Provider, ask(&recorder, server.url(), &abort, &diagnostics));
@@ -665,7 +665,7 @@ test "a model with a url of its own is asked there" {
     defer server.deinit();
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
-    var abort: Abort = .{};
+    var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
 
     var chat = try Http.init(testing.allocator, testing.io, .{ .url = "http://127.0.0.1:1/unused", .token = null });
@@ -688,7 +688,7 @@ test "a request without a token carries no authorization header" {
     defer server.deinit();
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
-    var abort: Abort = .{};
+    var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
 
     _ = try askWithin(&recorder, .{ .url = server.url(), .token = null }, &abort, &diagnostics);
@@ -710,7 +710,7 @@ test "a model of the Anthropic shape is asked with its API version and the token
     defer server.deinit();
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
-    var abort: Abort = .{};
+    var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
 
     var client = try Http.init(testing.allocator, testing.io, .{ .url = server.url(), .token = "secret" });
@@ -738,7 +738,7 @@ test "a provider header replaces the header of the shape with the same name" {
     defer server.deinit();
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
-    var abort: Abort = .{};
+    var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
 
     const options: Options = .{
@@ -783,7 +783,7 @@ test "credential header uses provider override, shape default or winning extra h
         defer server.deinit();
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
-        var abort: Abort = .{};
+        var abort: Latch = .{};
         var diagnostics: Diagnostics = .{};
         var options = case.options;
         options.url = server.url();
@@ -816,7 +816,7 @@ test "every shape parses SSE framing, skips empty events and rejects truncated s
         defer server.deinit();
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
-        var abort: Abort = .{};
+        var abort: Latch = .{};
         var diagnostics: Diagnostics = .{};
         var client = try Http.init(testing.allocator, testing.io, .{ .url = server.url(), .token = null });
         defer client.deinit();
@@ -846,7 +846,7 @@ test "the request carries the extra headers" {
     defer server.deinit();
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
-    var abort: Abort = .{};
+    var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
     const options: Options = .{
         .url = server.url(),
@@ -869,7 +869,7 @@ test "an error status gives the message from the error body" {
     defer server.deinit();
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
-    var abort: Abort = .{};
+    var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
 
     try testing.expectError(error.Provider, ask(&recorder, server.url(), &abort, &diagnostics));
@@ -887,7 +887,7 @@ test "a refusal of a context that is too long is a context overflow, with the me
         defer server.deinit();
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
-        var abort: Abort = .{};
+        var abort: Latch = .{};
         var diagnostics: Diagnostics = .{};
         try testing.expectError(error.ContextOverflow, ask(&recorder, server.url(), &abort, &diagnostics));
         try testing.expect(std.mem.startsWith(u8, diagnostics.message(), "HTTP 400: "));
@@ -902,7 +902,7 @@ test "an abort ends a stream that the server keeps open" {
         \\
     , true);
     defer server.deinit();
-    var abort: Abort = .{};
+    var abort: Latch = .{};
     var recorder: Recorder = .{ .gpa = testing.allocator, .abort = &abort };
     defer recorder.deinit();
     var diagnostics: Diagnostics = .{};
@@ -923,7 +923,7 @@ test "an abort stops the events that are already buffered and the calls at the e
         \\
     , false);
     defer server.deinit();
-    var abort: Abort = .{};
+    var abort: Latch = .{};
     var recorder: Recorder = .{ .gpa = testing.allocator, .abort = &abort };
     defer recorder.deinit();
     var diagnostics: Diagnostics = .{};
@@ -945,7 +945,7 @@ test "a reply that is complete does not wait for the rest of a body that stays o
     defer server.deinit();
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
-    var abort: Abort = .{};
+    var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
 
     try testing.expectEqual(provider.Finish.stop, try askWithin(&recorder, .{ .url = server.url(), .token = null, .idle_timeout = .fromMilliseconds(300) }, &abort, &diagnostics));
@@ -964,7 +964,7 @@ test "complete reply returns without waiting for an incomplete trailing chunk" {
         defer server.deinit();
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
-        var abort: Abort = .{};
+        var abort: Latch = .{};
         var diagnostics: Diagnostics = .{};
         try testing.expectEqual(provider.Finish.stop, try askWithin(&recorder, .{ .url = server.url(), .token = null, .idle_timeout = .fromMilliseconds(300) }, &abort, &diagnostics));
         try testing.expectEqualStrings("a", recorder.text.items);
@@ -979,7 +979,7 @@ test "an aborted stream reports the usage it received" {
         \\
     , true);
     defer server.deinit();
-    var abort: Abort = .{};
+    var abort: Latch = .{};
     var recorder: Recorder = .{ .gpa = testing.allocator, .abort = &abort };
     defer recorder.deinit();
     var diagnostics: Diagnostics = .{};
@@ -999,7 +999,7 @@ test "a stream that sends nothing for the idle timeout fails with an HTTP error"
     defer server.deinit();
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
-    var abort: Abort = .{};
+    var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
 
     const options: Options = .{ .url = server.url(), .token = "secret", .idle_timeout = .fromMilliseconds(100) };
@@ -1033,7 +1033,7 @@ test "a stream that keeps sending runs longer than the idle timeout" {
     defer task.cancel(testing.io) catch {};
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
-    var abort: Abort = .{};
+    var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
 
     const options: Options = .{ .url = url, .token = "secret", .idle_timeout = .fromMilliseconds(450) };
@@ -1043,7 +1043,7 @@ test "a stream that keeps sending runs longer than the idle timeout" {
 
 test "an abort before the response head ends the request without a retry" {
     var server: TestServer = undefined;
-    var abort: Abort = .{};
+    var abort: Latch = .{};
     try server.start("", true);
     server.abort = &abort;
     defer server.deinit();
@@ -1077,7 +1077,7 @@ test "a generation request reuses the connection without resending after a lost 
     defer chat.deinit();
     const client = chat.asProvider();
     const messages = [_]provider.Message{.{ .user = "hi" }};
-    var abort: Abort = .{};
+    var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
@@ -1116,7 +1116,7 @@ test "an invalid response head fails without a retry" {
 
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
-    var abort: Abort = .{};
+    var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
 
     try testing.expectError(error.Http, ask(&recorder, url, &abort, &diagnostics));
@@ -1157,7 +1157,7 @@ test "a generation request retries once after a rate limit with a short Retry-Af
         const url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
-        var abort: Abort = .{};
+        var abort: Latch = .{};
         var diagnostics: Diagnostics = .{};
         const result = askWithin(&recorder, .{ .url = url, .token = null, .idle_timeout = .fromMilliseconds(case.idle_ms) }, &abort, &diagnostics);
         if (case.err) |detail| {
@@ -1174,7 +1174,7 @@ test "a generation request retries once after a rate limit with a short Retry-Af
 
 test "an abort cancels the Retry-After wait even if the rejected response body stalls" {
     const Wait = struct {
-        var abort: Abort = .{};
+        var abort: Latch = .{};
         var canceled: bool = false;
         var connections: usize = 0;
 
@@ -1264,7 +1264,7 @@ test "a thread that the server cannot continue is created again, with the beta h
     var model = test_model;
     model.shape = .anthropic_messages;
     model.anthropic = .{ .threads = true };
-    var abort: Abort = .{};
+    var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
 
     var first: Recorder = .{ .gpa = testing.allocator };
@@ -1337,7 +1337,7 @@ test "rejected continuation retries full history once with a single rate-limit w
         var model = test_model;
         model.shape = .openai_responses;
         model.responses = .{ .store = true };
-        var abort: Abort = .{};
+        var abort: Latch = .{};
         var diagnostics: Diagnostics = .{};
 
         var first: Recorder = .{ .gpa = testing.allocator };
@@ -1381,7 +1381,7 @@ test "a refused connection is an HTTP error with a detail" {
 
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
-    var abort: Abort = .{};
+    var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
 
     try testing.expectError(error.Http, ask(&recorder, url, &abort, &diagnostics));

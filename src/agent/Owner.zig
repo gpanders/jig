@@ -20,8 +20,8 @@ const UiSink = protocol.Sink(protocol.core.Message, .blocking);
 const Agent = @import("agent.zig").Agent;
 const Notes = @import("agent.zig").Notes;
 const Outbox = @import("Outbox.zig");
+const Session = @import("Session.zig");
 const Run = @import("Run.zig");
-const Turn = @import("Turn.zig");
 
 const Owner = @This();
 
@@ -43,9 +43,9 @@ restarting: ?Restarting = null,
 queued: std.ArrayList([]const u8),
 /// Active prompt run or compaction.
 running: bool = false,
-/// The conversation's turn.
+/// The conversation's run.
 conversation: Driven,
-/// The subagents' turns.
+/// The subagents' runs.
 children: std.ArrayList(*Driven) = .empty,
 /// The conversation's reply so far, as sent to the UI, for a replay.
 streaming: Streaming = .{},
@@ -57,7 +57,7 @@ compacting: bool = false,
 stopping: bool = false,
 /// The agent stops. The owner ends once its work ended.
 ending: bool = false,
-/// The worker tasks that the owner started (turns, jobs, painting, and UI attach).
+/// The worker tasks that the owner started (runs, jobs, painting, and UI attach).
 workers: std.Io.Group = .init,
 /// The workers that have not told that they ended.
 working: u32 = 0,
@@ -81,7 +81,7 @@ open_overlays: std.ArrayList(OpenOverlay) = .empty,
 /// The user interrupted the last run, so events wait for their next prompt.
 waiting_for_user: bool = false,
 /// Events for the model. The conversation hears them before its next request.
-held: std.ArrayList(provider.Event) = .empty,
+events: std.ArrayList(provider.Event) = .empty,
 /// The notices that came while no UI was attached, for the next one.
 unseen: std.ArrayList(Notice) = .empty,
 /// Prompts that an interrupt returned while no UI was attached, for the next one.
@@ -113,16 +113,16 @@ const Restarting = struct {
 
 const Reply = struct { id: protocol.RequestId, to: UiSink };
 
-/// The owner's state for one turn: the conversation's or a subagent's.
+/// The owner's state for one run: the conversation's or a subagent's.
 pub const Driven = struct {
-    run: *Run,
-    turn: ?Turn = null,
-    exchange: ?Run.Exchange = null,
-    /// A worker owns a job. The owner must not touch `run` until it answers.
-    job_out: bool = false,
+    session: *Session,
+    run: ?Run = null,
+    exchange: ?Session.Exchange = null,
+    /// A worker holds `run`. The owner must not touch it until the worker answers.
+    handed_off: bool = false,
     /// Calls running on a worker.
-    batch: ?Run.Batch = null,
-    /// Waits until a subagent's turn ends. Null for the conversation.
+    batch: ?Session.Batch = null,
+    /// Waits until a subagent's run ends. Null for the conversation.
     spawn: ?*Agent.Spawn = null,
 };
 
@@ -149,7 +149,7 @@ const Streaming = struct {
 };
 
 /// A worker's answer to one of `driven`'s jobs.
-pub const Answer = struct { driven: *Driven, event: Turn.Event };
+pub const Answer = struct { driven: *Driven, event: Run.Event };
 
 const OpenOverlay = struct { id: u32, handler: Agent.OverlayHandler };
 
@@ -172,7 +172,7 @@ pub fn main(agent: *Agent) void {
         .agent = agent,
         .queued = .initBuffer(&buffer),
         .display = agent.activity_display,
-        .conversation = .{ .run = &agent.conversation },
+        .conversation = .{ .session = &agent.conversation },
     };
     std.debug.assert(self.display.current() == null);
     defer self.children.deinit(agent.gpa);
@@ -219,13 +219,13 @@ pub fn main(agent: *Agent) void {
                 self.forgetCall();
                 self.finish();
             },
-            .turn => |answered| {
+            .run => |answered| {
                 self.working -= 1;
-                self.jobAnswered(answered.driven, answered.event);
+                self.workerAnswered(answered.driven, answered.event);
             },
             .calls_ended => |driven| {
                 self.working -= 1;
-                self.jobAnswered(driven, self.recordCalls(driven));
+                self.workerAnswered(driven, self.recordCalls(driven));
             },
             .spawn => |spawn| self.startChild(spawn),
             .end => {
@@ -289,8 +289,8 @@ pub fn main(agent: *Agent) void {
     };
     std.debug.assert(self.children.items.len == 0);
     self.forgetCall();
-    for (self.held.items) |event| event.deinit(agent.gpa);
-    self.held.deinit(agent.gpa);
+    for (self.events.items) |event| event.deinit(agent.gpa);
+    self.events.deinit(agent.gpa);
     for (self.unseen.items) |notice| agent.gpa.free(notice.text);
     self.unseen.deinit(agent.gpa);
     if (self.returned) |text| agent.gpa.free(text);
@@ -679,7 +679,7 @@ fn interrupt(self: *Owner) bool {
     if (self.keys > 0) if (agent.caller) |caller| caller.stop(caller.ctx);
     if (self.running) {
         agent.abort.set(agent.io);
-        self.interruptTurn();
+        self.interruptRun();
     }
     return true;
 }
@@ -938,7 +938,7 @@ fn replay(self: *Owner) void {
         self.sendNotice(.err, std.mem.print(&text, "cannot show the earlier conversation: {t}", .{err}) catch unreachable);
     };
     const gpa = self.agent.gpa;
-    for (self.held.items) |event| {
+    for (self.events.items) |event| {
         const copy = wire.own(
             gpa,
             @FieldType(protocol.core.Message, "event"),
@@ -1036,7 +1036,7 @@ fn attach(self: *Owner, reply: Reply, request: @FieldType(Request.Method, "attac
         (Request{ .id = id, .from = ui, .method = .{ .attach = request } }).deinit(gpa);
         return self.fail(reply, .busy);
     };
-    self.pending = .{ .id = id, .outbox = outbox, .session = self.session() };
+    self.pending = .{ .id = id, .outbox = outbox, .session = self.describeSession() };
     {
         self.budget = .exempt;
         defer self.budget = .limited;
@@ -1138,7 +1138,7 @@ fn startedWith(self: *const Owner, notice: Notice) bool {
 
 /// A copy of the session for a UI. Empty when memory runs out, because
 /// the attach must still get its answer.
-fn session(self: *Owner) protocol.core.Session {
+fn describeSession(self: *Owner) protocol.core.Session {
     const gpa = self.agent.gpa;
     const selected = self.selection();
     const entry: ?*const models.Entry = if (selected.isNone()) null else &self.agent.models[selected.model];
@@ -1207,7 +1207,7 @@ fn wake(self: *Owner, event: provider.Event) void {
         self.send(.{ .event = .{ .source = shown.source, .text = shown.text } });
     } else |_| {}
     if (self.stopping) return event.deinit(gpa);
-    self.held.append(gpa, event) catch return event.deinit(gpa);
+    self.events.append(gpa, event) catch return event.deinit(gpa);
     if (!self.running and !self.waiting_for_user and !self.selection().isNone()) {
         self.send(.agent_start);
         self.startRun(.{});
@@ -1216,7 +1216,7 @@ fn wake(self: *Owner, event: provider.Event) void {
 
 fn startRun(self: *Owner, prompts: Agent.Prompts) void {
     std.debug.assert(!self.running);
-    std.debug.assert(self.conversation.turn == null);
+    std.debug.assert(self.conversation.run == null);
     const agent = self.agent;
     const gpa = agent.gpa;
     self.setActivityText(null);
@@ -1230,13 +1230,13 @@ fn startRun(self: *Owner, prompts: Agent.Prompts) void {
         break :blk gpa.dupe(u8, agent.full_names[now.model]) catch null;
     };
     self.conversation.exchange = .{ .waited = self.waited, .prompt_arena = .init(gpa) };
-    self.conversation.turn = .{};
+    self.conversation.run = .{};
     self.running = true;
     self.publish();
     self.showActivity();
     agent.conversation.out = self.ownSink();
     self.addInput(prompts) catch {
-        self.endTurn(&self.conversation, .out_of_memory);
+        self.endRun(&self.conversation, .out_of_memory);
         return;
     };
     _ = self.advance(&self.conversation, null);
@@ -1244,64 +1244,64 @@ fn startRun(self: *Owner, prompts: Agent.Prompts) void {
 
 /// Takes ownership of `self.held` and `prompts`.
 fn addInput(self: *Owner, prompts: Agent.Prompts) !void {
-    self.hearHeld() catch |err| {
+    self.addEvents() catch |err| {
         for (prompts.items()) |prompt| self.agent.gpa.free(prompt);
         return err;
     };
     try self.agent.conversation.addPrompts(prompts.items());
 }
 
-/// Adds the held events to the conversation's history.
-fn hearHeld(self: *Owner) !void {
+/// Add events to the conversation's history.
+fn addEvents(self: *Owner) !void {
     const gpa = self.agent.gpa;
-    defer self.held.clearRetainingCapacity();
-    for (self.held.items, 0..) |event, index| {
-        self.agent.conversation.hear(event) catch |err| {
-            for (self.held.items[index + 1 ..]) |rest| rest.deinit(gpa);
+    defer self.events.clearRetainingCapacity();
+    for (self.events.items, 0..) |event, index| {
+        self.agent.conversation.addEvent(event) catch |err| {
+            for (self.events.items[index + 1 ..]) |rest| rest.deinit(gpa);
             return err;
         };
     }
 }
 
-/// Drives a subagent's turn until it ends, then wakes `spawn`.
+/// Drives a subagent's run until it ends, then wakes `spawn`.
 fn startChild(self: *Owner, spawn: *Agent.Spawn) void {
     if (self.agent.abort.isSet()) return endSpawn(spawn, .done);
     const gpa = self.agent.gpa;
     self.children.ensureUnusedCapacity(gpa, 1) catch return endSpawn(spawn, .out_of_memory);
     const child = gpa.create(Driven) catch return endSpawn(spawn, .out_of_memory);
     child.* = .{
-        .run = spawn.run,
-        .turn = .{},
+        .session = spawn.session,
+        .run = .{},
         .exchange = .{ .waited = null, .prompt_arena = .init(gpa) },
         .spawn = spawn,
     };
     self.children.appendAssumeCapacity(child);
-    child.run.out = self.ownSink();
+    child.session.out = self.ownSink();
     _ = self.advance(child, null);
 }
 
-fn endSpawn(spawn: *Agent.Spawn, outcome: Turn.Outcome) void {
-    const io = spawn.run.agent.io;
+fn endSpawn(spawn: *Agent.Spawn, outcome: Run.Outcome) void {
+    const io = spawn.session.agent.io;
     spawn.outcome = outcome;
     spawn.ended.set(io);
 }
 
 const Step = union(enum) {
-    next: Turn.Event,
+    next: Run.Event,
     ended,
 };
 
 /// Advances `driven` through `initial` (or `begin` when null). Returns false
-/// if the turn ended (and `driven` was freed for a subagent).
-fn advance(self: *Owner, driven: *Driven, initial: ?Turn.Event) bool {
-    var buffer: [Turn.max_commands]Turn.Command = undefined;
-    var out: Turn.Commands = .initBuffer(&buffer);
-    if (initial) |event| driven.turn.?.handle(event, &out) else driven.turn.?.begin(&out);
-    while (self.carryOut(driven, out.items)) |step| {
+/// if the run ended (and `driven` was freed for a subagent).
+fn advance(self: *Owner, driven: *Driven, initial: ?Run.Event) bool {
+    var buffer: [Run.max_commands]Run.Command = undefined;
+    var out: Run.Commands = .initBuffer(&buffer);
+    if (initial) |event| driven.run.?.handle(event, &out) else driven.run.?.begin(&out);
+    while (self.execute(driven, out.items)) |step| {
         switch (step) {
             .next => |event| {
                 out.clearRetainingCapacity();
-                driven.turn.?.handle(event, &out);
+                driven.run.?.handle(event, &out);
             },
             .ended => return false,
         }
@@ -1309,11 +1309,11 @@ fn advance(self: *Owner, driven: *Driven, initial: ?Turn.Event) bool {
     return true;
 }
 
-fn carryOut(self: *Owner, driven: *Driven, commands: []const Turn.Command) ?Step {
-    const run = driven.run;
+fn execute(self: *Owner, driven: *Driven, commands: []const Run.Command) ?Step {
+    const session = driven.session;
     for (commands) |command| switch (command) {
         .compact, .wait_tools, .prepare, .stream => {
-            if (self.startJob(driven, command)) |event| return .{ .next = event };
+            if (self.runCommand(driven, command)) |event| return .{ .next = event };
             return null;
         },
         .call => |index| {
@@ -1323,52 +1323,51 @@ fn carryOut(self: *Owner, driven: *Driven, commands: []const Turn.Command) ?Step
         .take_prompts => {
             // After an interrupt, queued prompts return to the user instead of steering.
             if (driven == &self.conversation and !self.agent.abort.isSet()) {
-                run.addPrompts(self.takeQueued().items()) catch return .{ .next = .out_of_memory };
+                session.addPrompts(self.takeQueued().items()) catch return .{ .next = .out_of_memory };
             }
         },
         .take_wakes => if (driven == &self.conversation) {
-            self.hearHeld() catch return .{ .next = .out_of_memory };
+            self.addEvents() catch return .{ .next = .out_of_memory };
         },
         .cancel => {},
         .end => |outcome| {
-            self.endTurn(driven, outcome);
+            self.endRun(driven, outcome);
             return .ended;
         },
-        else => if (run.carry(&driven.exchange.?, command) catch return .{ .next = .out_of_memory }) |event| {
+        else => if (session.carry(&driven.exchange.?, command) catch return .{ .next = .out_of_memory }) |event| {
             return .{ .next = event };
         },
     };
     return null;
 }
 
-/// Gives `command` to a worker, which answers with `turn`.
-fn startJob(self: *Owner, driven: *Driven, command: Turn.Command) ?Turn.Event {
+fn runCommand(self: *Owner, driven: *Driven, command: Run.Command) ?Run.Event {
     const io = self.agent.io;
-    std.debug.assert(!driven.job_out);
-    driven.run.out = null;
-    self.workers.concurrent(io, workJob, .{ driven, command }) catch {
-        driven.run.out = self.ownSink();
-        driven.run.say(.err, "no task is free to run the request");
+    std.debug.assert(!driven.handed_off);
+    driven.session.out = null;
+    self.workers.concurrent(io, worker, .{ driven, command }) catch {
+        driven.session.out = self.ownSink();
+        driven.session.say(.err, "no task is free to run the request");
         return .out_of_memory;
     };
-    driven.job_out = true;
+    driven.handed_off = true;
     self.working += 1;
     return null;
 }
 
-fn workJob(driven: *Driven, command: Turn.Command) void {
-    const agent = driven.run.agent;
-    const event: Turn.Event = if (driven.run.carry(&driven.exchange.?, command)) |answered|
+fn worker(driven: *Driven, command: Run.Command) void {
+    const agent = driven.session.agent;
+    const event: Run.Event = if (driven.session.carry(&driven.exchange.?, command)) |answered|
         answered.?
     else |err| switch (err) {
         error.OutOfMemory => .out_of_memory,
     };
-    agent.events.putUncancelable(agent.io, .{ .turn = .{ .driven = driven, .event = event } }) catch unreachable;
+    agent.events.putUncancelable(agent.io, .{ .run = .{ .driven = driven, .event = event } }) catch unreachable;
 }
 
 fn workBatch(driven: *Driven) void {
-    const agent = driven.run.agent;
-    driven.run.runBatch(&driven.batch.?);
+    const agent = driven.session.agent;
+    driven.session.runBatch(&driven.batch.?);
     agent.events.putUncancelable(agent.io, .{ .calls_ended = driven }) catch unreachable;
 }
 
@@ -1377,9 +1376,9 @@ fn workEnd(agent: *Agent) void {
     agent.events.putUncancelable(agent.io, .done) catch unreachable;
 }
 
-/// Gives each turn an interrupt. While a job runs, the turn gets the
-/// interrupt with the job's answer. The abort makes the job end early.
-fn interruptTurn(self: *Owner) void {
+/// Gives each run an interrupt. While a worker holds the run, the run gets
+/// the interrupt with the worker's answer. The abort makes the worker end early.
+fn interruptRun(self: *Owner) void {
     self.interruptOne(&self.conversation);
     var index = self.children.items.len;
     while (index > 0) {
@@ -1389,71 +1388,71 @@ fn interruptTurn(self: *Owner) void {
 }
 
 fn interruptOne(self: *Owner, driven: *Driven) void {
-    if (driven.turn == null or driven.job_out) return;
+    if (driven.run == null or driven.handed_off) return;
     _ = self.advance(driven, .interrupt);
 }
 
-fn startCalls(self: *Owner, driven: *Driven, index: u32) ?Turn.Event {
+fn startCalls(self: *Owner, driven: *Driven, index: u32) ?Run.Event {
     const agent = self.agent;
-    const run = driven.run;
+    const session = driven.session;
     const calls = driven.exchange.?.calls;
-    std.debug.assert(!driven.job_out);
+    std.debug.assert(!driven.handed_off);
     std.debug.assert(driven.batch == null);
     std.debug.assert(index < calls.len);
     std.debug.assert(!agent.abort.isSet());
-    driven.batch = Run.Batch.init(run, calls[index..][0..run.together(calls[index..])]) catch return .out_of_memory;
+    driven.batch = Session.Batch.init(session, calls[index..][0..session.together(calls[index..])]) catch return .out_of_memory;
     const batch = &driven.batch.?;
     for (batch.calls) |call| {
         // ziglint-ignore: Z026
-        run.sendStart(call) catch {};
+        session.sendStart(call) catch {};
     }
-    driven.job_out = true;
-    run.out = null;
+    driven.handed_off = true;
+    session.out = null;
     self.workers.concurrent(agent.io, workBatch, .{driven}) catch {
         const text = "not run: no task is free to run the call";
         for (batch.results) |*outcome| outcome.result = tools.plainResult(outcome.arena.allocator(), text, true);
-        driven.job_out = false;
+        driven.handed_off = false;
         return self.recordCalls(driven);
     };
     self.working += 1;
     return null;
 }
 
-fn recordCalls(self: *Owner, driven: *Driven) Turn.Event {
-    const run = driven.run;
+fn recordCalls(self: *Owner, driven: *Driven) Run.Event {
+    const session = driven.session;
     var batch = driven.batch.?;
     driven.batch = null;
     defer batch.deinit();
-    run.out = self.ownSink();
-    run.recordBatch(&batch) catch return .out_of_memory;
+    session.out = self.ownSink();
+    session.recordBatch(&batch) catch return .out_of_memory;
     return .{ .called = @intCast(batch.calls.len) };
 }
 
-fn jobAnswered(self: *Owner, driven: *Driven, event: Turn.Event) void {
-    std.debug.assert(driven.job_out);
-    driven.job_out = false;
-    driven.run.out = self.ownSink();
+fn workerAnswered(self: *Owner, driven: *Driven, event: Run.Event) void {
+    std.debug.assert(driven.handed_off);
+    driven.handed_off = false;
+    driven.session.out = self.ownSink();
     // The reply goes to the session file in this step, or is dropped.
     if (driven == &self.conversation and event == .streamed) self.streaming.clear(self.agent.gpa);
-    if (driven.turn == null) return self.compacted(event);
-    if (self.agent.abort.isSet() and !driven.turn.?.interrupted and event != .out_of_memory) {
+    if (driven.run == null) return self.compacted(event);
+    if (self.agent.abort.isSet() and !driven.run.?.interrupted and event != .out_of_memory) {
         if (!self.advance(driven, .interrupt)) return;
     }
     var next = event;
     if (driven == &self.conversation and next == .streamed and next.streamed == .finished) {
-        next.streamed.finished.wakes = self.held.items.len > 0;
+        next.streamed.finished.wakes = self.events.items.len > 0;
     }
     _ = self.advance(driven, next);
 }
 
 /// Ends a manual compaction.
-fn compacted(self: *Owner, event: Turn.Event) void {
+fn compacted(self: *Owner, event: Run.Event) void {
     const conversation = &self.conversation;
-    if (event == .out_of_memory) return self.endTurn(conversation, .out_of_memory);
+    if (event == .out_of_memory) return self.endRun(conversation, .out_of_memory);
     const exchange = &conversation.exchange.?;
-    _ = conversation.run.carry(exchange, .record_summary) catch return self.endTurn(conversation, .out_of_memory);
+    _ = conversation.session.carry(exchange, .record_summary) catch return self.endRun(conversation, .out_of_memory);
     if (self.agent.abort.isSet()) self.sendNotice(.interrupted, "interrupted");
-    self.endTurn(conversation, .done);
+    self.endRun(conversation, .done);
 }
 
 fn checkModelAgain(self: *Owner) void {
@@ -1466,17 +1465,17 @@ fn checkModelAgain(self: *Owner) void {
 }
 
 fn checkModel(self: *Owner, driven: *Driven) void {
-    const turn = driven.turn orelse return;
-    if (turn.state != .waiting_model) return;
-    _ = self.advance(driven, .{ .model = driven.run.checkModel(&driven.exchange.?) });
+    const run = driven.run orelse return;
+    if (run.state != .waiting_model) return;
+    _ = self.advance(driven, .{ .model = driven.session.checkModel(&driven.exchange.?) });
 }
 
-fn endTurn(self: *Owner, driven: *Driven, outcome: Turn.Outcome) void {
+fn endRun(self: *Owner, driven: *Driven, outcome: Run.Outcome) void {
     const agent = self.agent;
-    std.debug.assert(!driven.job_out);
-    driven.turn = null;
-    driven.run.endExchange(&driven.exchange.?);
-    driven.run.out = null;
+    std.debug.assert(!driven.handed_off);
+    driven.run = null;
+    driven.session.endExchange(&driven.exchange.?);
+    driven.session.out = null;
     driven.exchange = null;
     if (driven.spawn) |spawn| {
         for (self.children.items, 0..) |child, index| {
@@ -1527,7 +1526,7 @@ fn startCompact(self: *Owner, args_json: []const u8) bool {
     self.running = true;
     self.publish();
     self.showActivity();
-    if (self.startJob(&self.conversation, .{ .compact = .manual })) |event| self.compacted(event);
+    if (self.runCommand(&self.conversation, .{ .compact = .manual })) |event| self.compacted(event);
     return true;
 }
 
@@ -1575,7 +1574,7 @@ fn finish(self: *Owner) void {
     if (self.queued.items.len > 0) {
         return self.startRun(self.takeQueued());
     }
-    if (self.held.items.len > 0 and !self.waiting_for_user and !self.stopping) {
+    if (self.events.items.len > 0 and !self.waiting_for_user and !self.stopping) {
         return self.startRun(.{});
     }
     self.send(.agent_end);
@@ -1591,7 +1590,7 @@ fn stop(self: *Owner) void {
     self.cancelOverlays();
     agent.abort.set(agent.io);
     if (agent.caller) |caller| caller.stop(caller.ctx);
-    self.interruptTurn();
+    self.interruptRun();
 }
 
 /// Sends the text of every queued prompt back and takes them off the queue.

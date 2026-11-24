@@ -7,7 +7,7 @@ const tools = @import("tools.zig");
 
 const Allocator = std.mem.Allocator;
 const Tool = tools.Tool;
-const Abort = @import("abort.zig").Abort;
+const Latch = @import("Latch.zig");
 
 /// Dynamic tool provider (e.g. MCP servers). Returned tools must live as long
 /// as the registry.
@@ -15,7 +15,7 @@ pub const Dynamic = struct {
     ctx: *anyopaque,
     list: *const fn (ctx: *anyopaque, arena: Allocator) Allocator.Error![]const *const Tool,
     /// Waits for pending dynamic tools until ready, `timeout` expires, or `abort` is set.
-    settle: *const fn (ctx: *anyopaque, abort: *Abort, timeout: std.Io.Duration) void,
+    settle: *const fn (ctx: *anyopaque, abort: *Latch, timeout: std.Io.Duration) void,
 };
 
 pub const Call = struct {
@@ -141,7 +141,7 @@ pub const Registry = struct {
         return false;
     }
 
-    pub fn settle(self: *const Registry, abort: *Abort, timeout: std.Io.Duration) void {
+    pub fn settle(self: *const Registry, abort: *Latch, timeout: std.Io.Duration) void {
         const more = self.dynamic orelse return;
         more.settle(more.ctx, abort, timeout);
     }
@@ -479,7 +479,7 @@ const BrokenHook = struct {
 
     /// Allows the call, as the user interrupts it.
     fn allowLate(ctx: ?*anyopaque, _: Allocator, _: Call, _: *Diagnostics) anyerror!?[]const u8 {
-        const abort: *@import("abort.zig").Abort = @ptrCast(@alignCast(ctx.?));
+        const abort: *@import("Latch.zig") = @ptrCast(@alignCast(ctx.?));
         abort.set(testing.io);
         return null;
     }
@@ -614,7 +614,7 @@ const Coming = struct {
         return self.tools;
     }
 
-    fn settle(ctx: *anyopaque, _: *Abort, _: std.Io.Duration) void {
+    fn settle(ctx: *anyopaque, _: *Latch, _: std.Io.Duration) void {
         const self: *Coming = @ptrCast(@alignCast(ctx));
         self.settled = true;
     }
@@ -634,7 +634,7 @@ test "dynamic tools append after static tools without shadowing existing names" 
     try testing.expectEqualStrings("work__search", definitions[5].name);
     try testing.expectEqualStrings("work__search!{}", registry.call(dir.context(), dir.arena(), "work__search", "{}").text);
     try testing.expect(registry.find("read") != &clash);
-    var abort: Abort = .{};
+    var abort: Latch = .{};
     registry.settle(&abort, .fromSeconds(1));
     try testing.expect(coming.settled);
 }
