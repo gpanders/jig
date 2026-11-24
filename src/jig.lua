@@ -67,8 +67,8 @@ function jig.tool(tool) end
 ---@class jig.event.RunEnd
 
 ---@class jig.event.UiAttach Attaching UI metadata and options.
----@field name string UI name (e.g. `"tui"`).
----@field options table UI-specific options table (e.g. `jig.ui.TuiOptions` for the TUI). Any value can be a function of a `jig.UiContext`, which returns the value and an optional `jig.Expiry`. Jig calls it again when a field of `ctx` other than `now` changes, and at its expiry after at least 0.1 seconds. It must not depend on other state that changes. A function that fails gives nil.
+---@field name string UI name.
+---@field options table UI-specific options table. Any value can be a function of a `jig.UiContext`, which returns the value and an optional `jig.Expiry`. Jig calls it again when a field of `ctx` other than `now` changes, and at its expiry after at least 0.1 seconds. It must not depend on other state that changes. A function that fails gives nil.
 ---@field defaults table<string, fun(ctx: jig.UiContext): any> Functions that give the default values of the UI's options. Empty when the UI has none.
 
 ---Adds a hook during init. Hooks run in registration order. Mutate `event` to
@@ -339,21 +339,21 @@ jig.prompt = {}
 ---@return jig.Usage
 function jig.usage() end
 
----@class jig.UiContext: jig.Context Session context passed to the functions in UI options.
+---@class jig.UiContext: jig.Context Session context passed to UI option functions.
 ---@field model string "provider/name". Empty when no model can be used.
 ---@field thinking? "off"|"low"|"medium"|"high"|"max" Active thinking level. Nil for a model without thinking.
----@field home? string The home directory of the user. Nil when it is unknown.
+---@field home? string The user's home directory. Nil when unknown.
 ---@field activity? { text: string, progress?: integer } Current core activity (such as "Working" during a run), with optional percent progress. Nil when idle. Brief activities are debounced; once shown, an activity stays visible briefly.
 ---@field usage jig.Usage Same structure as `jig.usage()`.
----@field actions jig.Action[] Currently available actions (without `trigger`), ordered as: running tool actions, `recall`, then `interrupt` (while running) or `compact` (while idle with a model).
+---@field actions jig.Action[] Currently available core and tool actions (excludes extension actions and `trigger`), ordered as: running tool actions, `recall`, then `interrupt` (while running) or `compact` (while idle with a model).
 
--- Dialogs, and helpers for the values of UI options.
+-- Dialogs and UI option helpers.
 jig.ui = {}
 
 ---@class jig.Expiry
 ---@field expires? number When to call the function again, in Unix time in seconds.
 
----Writes a count of tokens as the TUI does, such as `"950"`, `"1.2k"`, `"12k"` or `"1M"`.
+---Formats a token count, such as `"950"`, `"1.2k"`, `"12k"`, or `"1M"`.
 ---@param count integer
 ---@return string
 function jig.ui.tokens(count) end
@@ -396,21 +396,21 @@ function jig.ui.ask(prompt, opts, fn) end
 ---@return jig.Span
 function jig.ui.spinner(opts) end
 
----@class jig.Action An action that can run now.
----@field name string Such as "interrupt", or "bash.background" for an action of a tool.
+---@class jig.Action Currently available action.
+---@field name string Such as `"interrupt"`, or `"bash.background"` for a tool action.
 ---@field label string Human-readable label.
----@field description? string Optional longer description shown in pickers and palettes.
----@field key? string The newest key bound to it, such as "esc". Nil when none is.
----@field trigger? fun(): boolean Runs it. Returns false when it cannot run any more. Only in `jig.actions`.
+---@field description? string Optional longer description shown in UI action pickers.
+---@field key? string Newest key bound to this action, such as `"esc"`. Nil if unbound.
+---@field trigger? fun(): boolean Runs the action. Returns false if it can no longer run. Only present in `jig.actions`.
 
 ---@class jig.ActionSpec Definition passed to `jig.action`.
 ---@field name string Unique action name (must not contain `:` or reuse built-in core names).
----@field label string Short human-readable label shown in the command palette.
----@field description? string Optional description shown in the command palette.
----@field execute fun(ctx: jig.Context, args: table?) Runs asynchronously when invoked from the palette, a key binding, or `jig.actions`.
+---@field label string Short human-readable label.
+---@field description? string Optional longer description.
+---@field execute fun(ctx: jig.Context, args: table?) Runs asynchronously when invoked from a UI, a key binding, or `jig.actions`.
 
----Registers a named action that appears in the command palette and `jig.actions`,
----and can be bound with `jig.bind`. Registering an existing name replaces it.
+---Registers a named action exposed to UIs, `jig.actions`, and `jig.bind`.
+---Registering an existing name replaces it.
 ---@param action jig.ActionSpec
 function jig.action(action) end
 
@@ -424,16 +424,14 @@ jig.actions = {}
 ---Binds a key: modifiers and one key joined by "+", such as
 ---"ctrl+shift+r", "alt+b" or "esc", in any case and order. A key can have
 ---multiple bindings: the newest active binding handles it. Unhandled keys go
----to the editor.
+---to the UI.
 ---
----The action is an action of a UI, named "ui:action" (such as
----"tui:submit" or "tui:command_palette"), a core action ("interrupt", "recall",
----or "compact", which takes `{ instructions = "..." }`), a tool action
----("bash.stop", "bash.background"), an action registered with `jig.action`, or
----a function that receives `args` and always handles its key.
----"tui:copy_to_prompt" takes `{ as = "rendered" }` to copy text as displayed.
----A UI binds the default keys of its actions when it attaches, before these
----bindings.
+---The action is a UI action named `"ui:action"`, a core action
+---(`"interrupt"`, `"recall"`, or `"compact"`, which takes
+---`{ instructions = "..." }`), a tool action (`"bash.stop"`, `"bash.background"`),
+---an action registered with `jig.action`, or a function that receives `args`
+---and always handles its key.
+---A UI binds its default keys when it attaches, before user bindings.
 ---@param key string
 ---@param action string|fun(ctx: jig.Context, args: table?)
 ---@param args? table

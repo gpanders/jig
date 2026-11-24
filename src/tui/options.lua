@@ -1,13 +1,16 @@
 ---@meta
--- The options of the TUI, which `ui_attach` hooks change. `zig build`
--- installs this file next to jig.lua.
+-- TUI options modified by `ui_attach` hooks. `zig build` installs this file
+-- next to `jig.lua`.
+
+---@alias jig.ui.TuiFooterFn fun(ctx: jig.UiContext): (jig.Segment[][]?, jig.Expiry?)
+---@alias jig.ui.TuiEditorFn fun(ctx: jig.UiContext): (jig.ui.TuiEditor?, jig.Expiry?)
 
 ---@class jig.ui.TuiOptions
 ---@field marks jig.ui.TuiMarks
 ---@field cursor jig.ui.TuiCursor
 ---@field open_call_rows integer Maximum rows shown in an expanded tool call body (`0` shows all).
----@field footer jig.Segment[][]? Rows below the editor. Nil shows the directory, the usage and the model.
----@field editor jig.ui.TuiEditor? Borders of the editor. Nil shows the activity and the keys of the actions that can run now.
+---@field footer (jig.Segment[][]|jig.ui.TuiFooterFn)? Rows below the editor. Nil shows directory, usage, and model.
+---@field editor (jig.ui.TuiEditor|jig.ui.TuiEditorFn)? Editor borders. Nil shows active status and available action keys.
 
 ---@class jig.ui.TuiMarks Gutter marks, each one cell wide. Each mark uses its kind's default color unless `role` is set. Only `running` animates a spinner.
 ---@field user jig.Span User prompt.
@@ -17,7 +20,7 @@
 ---@field done jig.Span Completed tool call.
 ---@field failed jig.Span Failed tool call.
 
----@class jig.ui.TuiEditor Borders of the editor.
+---@class jig.ui.TuiEditor Editor borders.
 ---@field top jig.Segment[]?
 ---@field bottom jig.Segment[]?
 
