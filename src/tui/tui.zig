@@ -1476,6 +1476,7 @@ pub const Tui = struct {
             },
             .answered => |answered| return try self.answer(answered),
         }
+        const dialog_open = outcome == .ignored;
         var index = self.bindings.items.len;
         while (index > 0) {
             index -= 1;
@@ -1486,6 +1487,7 @@ pub const Tui = struct {
                 if (result == .passed) continue;
                 return result;
             }
+            if (dialog_open) continue;
             if (bound.action.len > 0 and !self.canRun(bound.action)) continue;
             try self.ask(.{ .press = bound.id });
             return .handled;
@@ -1918,22 +1920,12 @@ pub const Tui = struct {
             copy_to_prompt,
         };
         const action = std.meta.stringToEnum(Name, name) orelse return .passed;
-        // The prompt is hidden under an open dialog.
-        switch (action) {
-            .submit,
-            .newline,
-            .clear_prompt,
-            .cycle_model,
-            .cycle_level,
-            .pick_model,
-            .pick_thinking,
-            .command_palette,
-            .new_session,
-            .resume_session,
-            .copy_to_prompt,
-            => if (!self.dialogs.isEmpty()) return .passed,
-            else => {},
-        }
+        // Modal dialogs block global bindings except terminal job control and
+        // read-only transcript inspection needed while answering a dialog.
+        if (!self.dialogs.isEmpty()) switch (action) {
+            .@"suspend", .page_up, .page_down, .toggle_expanded, .toggle_thinking => {},
+            else => return .passed,
+        };
         switch (action) {
             .quit => return .quit,
             .clear_prompt => {
@@ -2697,6 +2689,33 @@ test "an open dialog takes a paste, clicks and prompt keys without changing the 
     }
     try testing.expectEqualDeep(scroll, tui.view.bars.scroll_view.scroll);
     try testing.expect(tui.view.follow);
+}
+
+test "open modal dialogs block global bindings except allowlisted TUI actions" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try appendTool(tui);
+
+    try harness.apply(try withBinding(false, "ctrl+g", "", ""));
+    try harness.apply(try dialogOpen(.{ .id = 5, .body = .{ .input = .{ .value = "x" } } }));
+
+    // Global Lua binding and restart are blocked while the dialog is open.
+    try testing.expect(try tui.handle(ctrl('g')));
+    try testing.expectEqual(0, harness.sent.count(.press));
+    try testing.expect(try tui.handle(restart_key));
+    try testing.expectEqual(0, harness.sent.count(.restart));
+
+    // Quit on an unbound-by-dialog key is also blocked while a dialog is open.
+    try harness.apply(try withBinding(false, "ctrl+q", "tui:quit", ""));
+    try testing.expect(try tui.handle(ctrl('q')));
+
+    // Allowlisted view inspection and suspend actions still work.
+    try testing.expect(!tui.transcript.items.items[0].tool.open);
+    try testing.expect(try tui.handle(ctrl('o')));
+    try testing.expect(tui.transcript.items.items[0].tool.open);
+    try testing.expectEqual(KeyResult.@"suspend", try tui.pressKey(.{ .codepoint = 'z', .mods = .{ .ctrl = true } }));
 }
 
 test "a paste goes only to the dialog that had the focus when it started" {
