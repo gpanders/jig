@@ -740,15 +740,17 @@ test "http.Client pools a connection only after a complete response" {
                 var w = conn.writer(io_arg, &w_buf);
                 requests: while (next < responses.len) {
                     while (true) {
+                        // A client that closes without reading its response resets the connection.
                         const line = r.interface.takeDelimiterInclusive('\n') catch |err| switch (err) {
-                            error.EndOfStream => break :requests,
+                            error.EndOfStream, error.ReadFailed => break :requests,
                             else => return err,
                         };
                         if (std.mem.eql(u8, line, "\r\n")) break;
                     }
-                    try w.interface.writeAll(responses[next]);
-                    try w.interface.flush();
+                    const response = responses[next];
                     next += 1;
+                    w.interface.writeAll(response) catch break :requests;
+                    w.interface.flush() catch break :requests;
                 }
             }
         }
