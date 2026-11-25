@@ -49,7 +49,7 @@ pub const Scripted = struct {
         messages: []const provider.Message,
         tools: []const []const u8,
         model: []const u8,
-        /// The name the provider knows the model by.
+        /// The model's name in the provider's API.
         id: []const u8,
         level: models.Level,
     };
@@ -184,7 +184,7 @@ pub fn EventLog(comptime T: type) type {
         incoming: std.ArrayList(T) = .empty,
         events: std.ArrayList(T) = .empty,
         arrived: std.Io.Event = .unset,
-        /// Says which events to drop, for a test that does not care when they come.
+        /// Says which events to drop, for a test that ignores when they come.
         skip: ?*const fn (event: T) bool = null,
 
         pub const Tag = std.meta.Tag(T);

@@ -52,9 +52,9 @@ allowed: ?[]const []const u8 = null,
 problem: std.ArrayList(u8) = .empty,
 /// Whether the UI shows nothing of the session.
 quiet: bool = false,
-/// The files whose contents the session's model knows. Only the session's
+/// The files whose contents went to the session's model. Only the session's
 /// calls change it, one at a time.
-known: tools.Known,
+seen: tools.Seen,
 /// Takes the session's messages for the UI. Null uses the agent's sink.
 out: ?UiSink = null,
 
@@ -63,7 +63,7 @@ pub fn deinit(self: *Session) void {
     for (self.history.items) |message| message.deinit(gpa);
     self.history.deinit(gpa);
     self.problem.deinit(gpa);
-    self.known.deinit();
+    self.seen.deinit();
     self.* = undefined;
 }
 
@@ -476,7 +476,7 @@ fn callContext(
         .call_id = scoped_call_id,
         .hidden = hidden,
         .tools = .{ .registry = agent.registry, .ctx = self, .allows = allows },
-        .known = &self.known,
+        .seen = &self.seen,
         .output = if (hidden) null else agent.outputSender(),
         .spill = agent.spill,
         .metadata = metadata,
@@ -527,7 +527,7 @@ pub const Batch = struct {
     }
 };
 
-/// Executes `batch`'s calls and populates each result. Mutates only `self.known`.
+/// Executes `batch`'s calls and populates each result. Mutates only `self.seen`.
 pub fn runBatch(self: *Session, batch: *Batch) void {
     const agent = self.agent;
     if (batch.calls.len == 1) {
@@ -607,14 +607,14 @@ fn runCall(
 /// `result` with a note at the end of its text, for the model, when files
 /// that the model read changed since it read them.
 fn noteChanges(self: *Session, arena: std.mem.Allocator, result: tools.Result) !tools.Result {
-    const note = try self.known.check(self.agent.io, arena) orelse return result;
+    const note = try self.seen.check(self.agent.io, arena) orelse return result;
     var noted = result;
     const gap = if (result.text.len == 0) "" else if (std.mem.endsWith(u8, result.text, "\n")) "\n" else "\n\n";
     noted.text = try std.mem.concat(arena, u8, &.{ result.text, gap, note });
     return noted;
 }
 
-/// The id that a UI knows a call by. The calls of a subagent are under
+/// The id of a call for a UI. The calls of a subagent are under
 /// its own call, so that two sessions cannot give one id.
 pub fn uiId(self: *const Session, call_id: []const u8) ![]u8 {
     const gpa = self.agent.gpa;

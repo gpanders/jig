@@ -1,4 +1,4 @@
-//! The models jig knows, as plain data.
+//! The models built into jig, as plain data.
 
 const std = @import("std");
 const Usage = @import("provider.zig").Usage;
@@ -69,7 +69,7 @@ pub const CompactionLimits = struct {
 pub const Entry = struct {
     /// The short name that a user types and a UI shows.
     name: []const u8,
-    /// The name the provider knows the model by.
+    /// The model's name in the provider's API.
     id: []const u8,
     /// The name of the provider that serves the model.
     provider: []const u8,
@@ -93,7 +93,7 @@ pub const Entry = struct {
     pending: bool = false,
     /// Came from a catalog.
     remote: bool = false,
-    /// Whether the model sees images in tool results.
+    /// Whether the model accepts images in tool results.
     images: bool = false,
 
     /// Whether `name` is the full name of the model, `provider/name`.

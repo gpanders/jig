@@ -62,10 +62,10 @@ pub const Data = struct {
 };
 
 pub const Output = struct {
-    /// The text the model sees.
+    /// The text for the model.
     text: []const u8,
     details: Details,
-    /// The image the file holds, which the model sees too.
+    /// The image in the file, also for the model.
     images: []const tools.Image = &.{},
 };
 
@@ -159,7 +159,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     } else if (more) {
         try out.print(arena, "[continue with offset={d}]\n", .{line});
     }
-    if (ctx.known) |known| known.record(ctx.io, path, stat) catch {};
+    if (ctx.seen) |seen| seen.record(ctx.io, path, stat) catch {};
     return .{ .text = out.items, .details = .{ .first = first, .last = last, .newline = newline, .truncated = cut or more } };
 }
 

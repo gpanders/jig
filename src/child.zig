@@ -220,7 +220,7 @@ pub const Child = struct {
         const Done = union(enum) { exited: std.process.Child.WaitError!std.process.Child.Term, late: Io.Cancelable!void };
         var buffer: [2]Done = undefined;
         var select: Io.Select(Done) = .init(io, &buffer);
-        // A canceled wait forgets the id without reaping the child.
+        // A canceled wait drops the id without reaping the child.
         const id = self.process.id;
         select.concurrent(.exited, std.process.Child.wait, .{ &self.process, io }) catch {
             killNow(&self.process, io);

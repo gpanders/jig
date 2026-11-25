@@ -23,7 +23,7 @@ pub const Levels = struct {
 pub const Model = struct {
     /// The short name that a user types and a UI shows.
     name: []const u8,
-    /// The name the provider knows the model by.
+    /// The model's name in the provider's API.
     id: []const u8,
     /// Where the model is asked, resolved against the url of its provider.
     /// Null for the url of the provider. Expanded as that url is.
@@ -47,7 +47,7 @@ pub const Model = struct {
     cost: ?models.Cost = null,
     /// Came from a catalog.
     remote: bool = false,
-    /// Whether the model sees images in tool results.
+    /// Whether the model accepts images in tool results.
     images: bool = false,
 };
 

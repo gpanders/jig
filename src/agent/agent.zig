@@ -491,7 +491,7 @@ pub const Agent = struct {
                 .history = .fromOwnedSlice(options.history),
                 .journal = options.journal,
                 .base_prompt = options.base_prompt,
-                .known = .init(gpa, owned_cwd),
+                .seen = .init(gpa, owned_cwd),
             },
             .compaction = options.compaction,
             .used = used,
@@ -554,7 +554,7 @@ pub const Agent = struct {
     pub const Chosen = struct { entry: *const models.Entry, name: []const u8, selection: Selection };
 
     /// The selection and its model, from any task. Null when no model can
-    /// be used, which a run never sees.
+    /// be used. A run never gets null.
     pub fn chosen(self: *Agent) ?Chosen {
         self.status_lock.lockUncancelable(self.io);
         defer self.status_lock.unlock(self.io);
@@ -1173,7 +1173,7 @@ pub const Agent = struct {
             .parent = call_id,
             .quiet = hidden,
             .allowed = definition.tools,
-            .known = .init(self.gpa, self.cwd),
+            .seen = .init(self.gpa, self.cwd),
         };
         defer session.deinit();
         const out_of_memory = "the subagent ran out of memory";
@@ -1670,7 +1670,7 @@ const Harness = struct {
         }
     }
 
-    /// Interrupts the agent and waits until the running prompt sees it.
+    /// Interrupts the agent and waits until the abort reaches the running prompt.
     fn interrupt(self: *Harness) !void {
         try self.send(.interrupt);
         if (!self.agent.abort.wait(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } })) {
@@ -3406,7 +3406,7 @@ test "auto-compaction summarizes history above the token limit before the next r
     try testing.expect(std.mem.startsWith(u8, asked.messages[2].user, compaction.default_prompt));
     try expectMessages(&.{ .{ .summary = "the summary" }, .{ .user = "second" } }, harness.request(2).messages);
     try testing.expect(hasNotice(&harness, "compacted 1k to 1k tokens"));
-    // The summary is no reply: the UI never sees its text.
+    // The summary is no reply: its text never goes to the UI.
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const shown = try harness.log.text(arena_state.allocator());
@@ -3787,7 +3787,7 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
         try testing.expectEqual(@as(usize, 0), harness.agent.conversation.history.items.len);
     }
 
-    // A prompt on the new session sees empty prior history (only the new prompt).
+    // A prompt on the new session has empty prior history (only the new prompt).
     try testing.expectEqual(.ok, try harness.ask(.{ .submit = try testing.allocator.dupe(u8, "fresh prompt") }));
     try harness.log.waitFor(.agent_end, 2);
     const last_req = harness.request(harness.script.requests.items.len - 1);

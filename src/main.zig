@@ -1776,7 +1776,7 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
             },
             .core_ended => {
                 const session = ui.session.?;
-                // A new core would not know the conversation.
+                // A new core would not have the conversation.
                 if (session.id.len == 0) {
                     return .{ .failure = try stopReason(
                         arena,
@@ -2312,7 +2312,7 @@ test "initial core gets UI flags while restarted core resumes session and select
     const none = try coreArgs(arena, "/bin/jig", &args, "new", .{ .model = "", .level = null });
     try testing.expectEqualStrings("/bin/jig --stdio --no-session --session new", try std.mem.join(arena, " ", none));
 
-    // A UI that starts again learns the session and the selection from its core.
+    // A UI that starts again gets the session and the selection from its core.
     const ui = try uiArgs(arena, "/bin/jig", 5, &args);
     try testing.expectEqualStrings("/bin/jig attach fd://5 --no-session", try std.mem.join(arena, " ", ui));
 }

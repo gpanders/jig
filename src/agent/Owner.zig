@@ -2008,8 +2008,8 @@ fn resetConversation(
     conv.journal = journal;
     conv.journaled = null;
     conv.context_tokens = context_tokens;
-    conv.known.deinit();
-    conv.known = .init(gpa, agent.cwd);
+    conv.seen.deinit();
+    conv.seen = .init(gpa, agent.cwd);
     conv.problem.clearRetainingCapacity();
     agent.resetUsage(used, last_request);
 

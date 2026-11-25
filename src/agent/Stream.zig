@@ -150,9 +150,9 @@ test "onState replaces an earlier state without leaking it" {
     var session: Session = .{
         .agent = &fake_agent,
         .base_prompt = "",
-        .known = .init(testing.allocator, ""),
+        .seen = .init(testing.allocator, ""),
     };
-    defer session.known.deinit();
+    defer session.seen.deinit();
     var stream: Stream = .{
         .session = &session,
         .arena = .init(testing.allocator),

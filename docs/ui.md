@@ -42,7 +42,7 @@ jig.on("ui_attach", function(_, event)
 end)
 ```
 
-Each hook sees changes made by earlier hooks. Unknown option keys emit a notice while keeping valid options. An invalid option value emits a notice and reverts all TUI options to their defaults.
+Each hook gets the changes made by earlier hooks. Unknown option keys emit a notice while keeping valid options. An invalid option value emits a notice and reverts all TUI options to their defaults.
 
 `share/jig/types/tui.lua` declares the TUI options for the Lua language server:
 

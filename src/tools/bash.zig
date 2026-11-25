@@ -53,7 +53,7 @@ pub const Details = struct {
 };
 
 pub const Output = struct {
-    /// The text the model sees.
+    /// The text for the model.
     text: []const u8,
     details: Details = .{ .exit_code = null, .elapsed_ms = 0, .killed = .none },
     /// The job that the call started, read or stopped.

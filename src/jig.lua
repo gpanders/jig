@@ -71,7 +71,7 @@ function jig.tool(tool) end
 ---@field options table UI-specific options table. Any value can be a function of a `jig.UiContext`, which returns the value and an optional `jig.Expiry`. Jig calls it again when a field of `ctx` other than `now` changes, and at its expiry after at least 0.1 seconds. It must not depend on other state that changes. A function that fails gives nil.
 
 ---Adds a hook during init. Hooks run in registration order. Mutate `event` to
----change the outcome; each hook sees changes from earlier hooks.
+---change the outcome; each hook gets the changes from earlier hooks.
 ---
 ---`before_request` can edit sections in `event.prompt` and tools in
 ---`event.tools` for one request.
@@ -123,7 +123,7 @@ function jig.notify(text, level) end
 ---@field threads? boolean Keeps the conversation in a message thread on the server, so that each request sends only the new messages. Default: false.
 
 ---@class jig.Model
----@field id? string The name the provider knows the model by. The default is the name of the model.
+---@field id? string The model's name in the provider's API. The default is the name of the model.
 ---@field url? string Endpoint URL for the model, resolved against the provider's URL: `"/v1/messages"` replaces the path while `"v1/messages"` replaces the segment after the last "/". Expands environment variables like the provider URL. Drops any provider query string. Defaults to the provider URL.
 ---@field shape? jig.Shape The default is the shape of the provider.
 ---@field chat_completions? jig.ChatCompletionsOptions Wins over the options of the provider, field by field.

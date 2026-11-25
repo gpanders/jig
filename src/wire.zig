@@ -193,7 +193,7 @@ pub fn writeMessage(writer: *std.Io.Writer, message: Message) std.Io.Writer.Erro
     try writer.writeByte('\n');
 }
 
-/// Method tag of each in-flight request so the reader knows how to decode its
+/// Method tag of each in-flight request so the reader can decode its
 /// response payload.
 pub const Methods = struct {
     ctx: ?*anyopaque = null,

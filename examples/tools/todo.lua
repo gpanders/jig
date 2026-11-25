@@ -1,7 +1,7 @@
 -- A tool with arguments, state that lives as long as the core, and its own
 -- look in the transcript.
 
--- The list lives in this module, so every call of the tool sees it. A restart
+-- The list lives in this module, so every call of the tool uses it. A restart
 -- of the core starts with an empty list.
 local items = {}
 
@@ -38,7 +38,7 @@ end
 jig.tool {
   name = "todo",
   description = "Keep a list of steps for the current task. Add a step, mark one done, or list them.",
-  -- The JSON schema of the arguments, as the model sees it.
+  -- The JSON schema of the arguments, as sent to the model.
   parameters = {
     type = "object",
     properties = {
@@ -50,7 +50,7 @@ jig.tool {
   },
 
   -- The text for the model, or nil and a message, and details that only
-  -- renderresult sees.
+  -- renderresult gets.
   execute = function(_, args)
     local text, err = run(args)
     return text, err, { open = open() }

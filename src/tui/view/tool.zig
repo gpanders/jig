@@ -190,7 +190,7 @@ const Body = struct {
 };
 
 /// The row of an open call over its body. The body is laid out first, so
-/// the row knows whether the body is taller than its limit.
+/// the row can show whether the body is taller than its limit.
 const OpenCall = struct {
     header: *Header,
     region: Region,

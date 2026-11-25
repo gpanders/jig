@@ -15,7 +15,7 @@ pub const content = @import("ui/content.zig");
 const Registry = @import("registry.zig").Registry;
 const sandbox = @import("sandbox.zig");
 pub const Jobs = @import("tools/bash/jobs.zig").Jobs;
-pub const Known = @import("tools/known.zig").Known;
+pub const Seen = @import("tools/seen.zig").Seen;
 
 /// The most lines and bytes of text that one call returns by default.
 pub const max_output_lines = 2000;
@@ -57,8 +57,8 @@ pub const Context = struct {
     hidden: bool = false,
     /// The tools that the call may run itself. Null when it may run none.
     tools: ?Tools = null,
-    /// The files whose contents the model knows. Null when nothing keeps them.
-    known: ?*Known = null,
+    /// The files whose contents went to the model. Null when nothing tracks them.
+    seen: ?*Seen = null,
     /// Shows the output of the call to the user while it runs. Null when
     /// nothing shows it.
     output: ?Output = null,
@@ -138,7 +138,7 @@ pub const Notify = struct {
 
 /// Result of a tool call. `text` goes to the model. `summary`, `expanded` and
 /// `details_json` are for the UI and extensions only (never sent to the model).
-/// An image that a model sees.
+/// An image for a model.
 pub const Image = struct {
     /// Such as `image/png`.
     media_type: []const u8,
@@ -237,7 +237,7 @@ pub const Tool = struct {
         args_json: []const u8,
     ) Allocator.Error!?RenderedCall = null,
     /// How a UI shows a result of this tool that did not fail, from its text
-    /// and details, or null when only `execute` knows.
+    /// and details, or null when only `execute` sets how it shows.
     render_result: ?*const fn (
         tool: *const Tool,
         arena: Allocator,

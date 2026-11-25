@@ -3,8 +3,8 @@ const tools = @import("../tools.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// The files whose contents a model knows, each in the version it knows.
-pub const Known = struct {
+/// The files whose contents went to a model, each in the version that went.
+pub const Seen = struct {
     gpa: Allocator,
     /// The directory that relative paths start from.
     cwd: []const u8,
@@ -21,18 +21,18 @@ pub const Known = struct {
         }
     };
 
-    pub fn init(gpa: Allocator, cwd: []const u8) Known {
+    pub fn init(gpa: Allocator, cwd: []const u8) Seen {
         return .{ .gpa = gpa, .cwd = cwd };
     }
 
-    pub fn deinit(self: *Known) void {
+    pub fn deinit(self: *Seen) void {
         for (self.files.keys()) |path| self.gpa.free(path);
         self.files.deinit(self.gpa);
         self.* = undefined;
     }
 
-    /// Records that the model knows `path` as `stat` describes it.
-    pub fn record(self: *Known, io: std.Io, path: []const u8, stat: std.Io.File.Stat) Allocator.Error!void {
+    /// Marks `path` as seen in the version that `stat` describes.
+    pub fn record(self: *Seen, io: std.Io, path: []const u8, stat: std.Io.File.Stat) Allocator.Error!void {
         const key = try std.Io.Dir.path.resolveAlloc(self.gpa, &.{ self.cwd, path });
         self.lock.lockUncancelable(io);
         defer self.lock.unlock(io);
@@ -44,15 +44,15 @@ pub const Known = struct {
         entry.value_ptr.* = .of(stat);
     }
 
-    /// Records that the model knows `path` as it is now.
-    pub fn recordNow(self: *Known, io: std.Io, path: []const u8) Allocator.Error!void {
+    /// Marks `path` as seen in its current version.
+    pub fn recordNow(self: *Seen, io: std.Io, path: []const u8) Allocator.Error!void {
         const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return;
         try self.record(io, path, stat);
     }
 
-    /// Forgets the files that changed or are gone since they were recorded.
+    /// Removes the files that changed or are gone since they were recorded.
     /// Returns a note for the model that names them, or null when none did.
-    pub fn check(self: *Known, io: std.Io, arena: Allocator) Allocator.Error!?[]const u8 {
+    pub fn check(self: *Seen, io: std.Io, arena: Allocator) Allocator.Error!?[]const u8 {
         self.lock.lockUncancelable(io);
         defer self.lock.unlock(io);
         var names: std.ArrayList([]const u8) = .empty;
@@ -98,15 +98,15 @@ pub const Known = struct {
 test "the note names the changed files in path order, whatever order they were read in" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
-    var known: Known = .init(std.testing.allocator, dir.root);
-    defer known.deinit();
+    var seen: Seen = .init(std.testing.allocator, dir.root);
+    defer seen.deinit();
     for ([_][]const u8{ "c.txt", "b.txt", "a.txt" }) |name| {
-        try known.recordNow(std.testing.io, try dir.write(name, "old\n"));
+        try seen.recordNow(std.testing.io, try dir.write(name, "old\n"));
     }
     _ = try dir.write("a.txt", "new text\n");
     _ = try dir.write("c.txt", "new text\n");
     try std.testing.expectEqualStrings(
         "[2 files you read changed since you read them: a.txt, c.txt. Read them again before you edit them.]",
-        (try known.check(std.testing.io, dir.arena())) orelse "",
+        (try seen.check(std.testing.io, dir.arena())) orelse "",
     );
 }

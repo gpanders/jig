@@ -387,7 +387,7 @@ test "UI remote forwards messages and stops on unreadable line" {
     var messages: Messages = .{};
     defer messages.deinit();
 
-    // The UI asked something, so the end knows what the answer to it holds.
+    // The UI asked something, so the end can decode the answer to it.
     try testing.expect(end.sink().send(.{ .id = 3, .from = no_reply, .method = .interrupt }));
     var in: Io.Reader = .fixed(
         \\{"method":"text_delta","params":"hi"}

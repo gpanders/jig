@@ -66,7 +66,7 @@ pub const Http = struct {
     fn stream(ctx: *anyopaque, request: provider.Request, out: provider.StreamSink, abort: *Latch, diagnostics: *Diagnostics) provider.StreamError!provider.Finish {
         const self: *Http = @ptrCast(@alignCast(ctx));
 
-        // A blocked socket read sees neither the abort nor the idle timeout, so
+        // A blocked socket read ignores both the abort and the idle timeout, so
         // the reply runs in its own task and either one cancels it.
         const Done = union(enum) {
             reply: provider.StreamError!provider.Finish,

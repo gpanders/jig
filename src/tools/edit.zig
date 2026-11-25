@@ -31,7 +31,7 @@ pub const Args = struct {
 };
 
 pub const Output = struct {
-    /// The text the model sees.
+    /// The text for the model.
     text: []const u8,
     path: []const u8,
     /// The changes in file order.
@@ -127,7 +127,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     const hunks = try hunksOf(arena, data, edits, starts, order);
 
     target.replace(ctx.io, content.items) catch |err| return tools.pathError(ctx, arena, path, err);
-    if (ctx.known) |known| known.recordNow(ctx.io, path) catch {};
+    if (ctx.seen) |seen| seen.recordNow(ctx.io, path) catch {};
     return .{
         .text = try arena.print("edited {s}: {d} edit(s)", .{ path, edits.len }),
         .path = path,

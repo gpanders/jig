@@ -548,7 +548,7 @@ pub const Host = struct {
         mcp: []const mcp.Server = &.{},
     };
 
-    /// Puts `defaults` on `jig`, so that `init.lua` sees them and can change them.
+    /// Puts `defaults` on `jig`, so that `init.lua` can read and change them.
     pub fn setSettings(self: *Host, defaults: Settings) error{OutOfMemory}!void {
         self.start_model = try self.kept.allocator().dupe(u8, defaults.model);
         self.start_thinking = defaults.thinking;
@@ -3593,7 +3593,7 @@ fn pushList(state: State, items: []const []const u8) void {
 fn pushCall(state: State, arena: Allocator, call: registry.Call) void {
     c.lua_createtable(state, 0, 2);
     setString(state, "name", call.name);
-    // Arguments that are not JSON stay away, and the hook sees a call without them.
+    // Arguments that are not JSON stay away, and the hook gets a call without them.
     if (std.json.parseFromSliceLeaky(std.json.Value, arena, call.args_json, .{})) |args| {
         lua.pushJson(state, args);
         c.lua_setfield(state, -2, "args");
@@ -4697,16 +4697,16 @@ test "ctx.tools runs allowed tools through hooks without UI output" {
         \\end }
     );
     const made = t.builder.registry();
-    var known: tools.Known = .init(testing.allocator, t.dir.root);
-    defer known.deinit();
+    var seen: tools.Seen = .init(testing.allocator, t.dir.root);
+    defer seen.deinit();
     var ctx = t.dir.context();
     ctx.tools = .{ .registry = &made, .allows = Native.allows };
-    ctx.known = &known;
+    ctx.seen = &seen;
     const result = made.call(ctx, t.dir.arena(), "probe", try t.dir.arena().print("{{\"path\":\"{s}\"}}", .{path}));
     try testing.expectEqualStrings("ok", result.text);
     try testing.expectEqualStrings("hello\n", try t.dir.read("a.txt"));
     _ = try t.dir.write("a.txt", "hello again\n");
-    try testing.expectEqualStrings("[1 file you read changed since you read it: a.txt. Read it again before you edit it.]", (try known.check(testing.io, t.dir.arena())) orelse "");
+    try testing.expectEqualStrings("[1 file you read changed since you read it: a.txt. Read it again before you edit it.]", (try seen.check(testing.io, t.dir.arena())) orelse "");
 }
 
 test "ctx.activity updates run activity text and is a no-op outside runs" {
@@ -6181,7 +6181,7 @@ test "example extensions load and run their tools and hooks" {
     try testing.expectEqualStrings("ls", try tools.content.plain(arena, (try made.renderCall(arena, .{}, "bash", "{\"command\":\"ls\"}")).?.summary));
     try testing.expectEqual(2, made.find("bash").?.actions.len);
 
-    // A hook that refuses a call and says why.
+    // A hook that refuses a call and gives a reason.
     const pushed = t.call("bash", try arena.print("{{\"command\":\"git push --force\",\"timeout\":10,\"cwd\":\"{s}\"}}", .{t.dir.root}));
     try testing.expect(pushed.is_error);
     try testing.expect(std.mem.find(u8, pushed.text, "push") != null);

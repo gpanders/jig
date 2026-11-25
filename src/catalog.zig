@@ -44,7 +44,7 @@ pub fn load(io: Io, arena: Allocator, path: []const u8) error{OutOfMemory}!?Cach
     return .{ .body = body, .etag = etag };
 }
 
-/// Keeps `cached` at `path`. A reader sees the old copy or the new one.
+/// Keeps `cached` at `path`. A reader gets the old copy or the new one.
 pub fn save(io: Io, arena: Allocator, path: []const u8, cached: Cached) !void {
     const cwd = Io.Dir.cwd();
     _ = try cwd.createDirPathStatus(io, Io.Dir.path.dirname(path) orelse ".", .default_dir);

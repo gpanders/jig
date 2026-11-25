@@ -444,7 +444,7 @@ const Event = struct {
         id: []const u8 = "",
         status: []const u8 = "",
         store: ?bool = null,
-        /// Stays false when the server does not know the field.
+        /// Stays false when the server does not support the field.
         previous_response_id: std.json.Value = .{ .bool = false },
         incomplete_details: ?struct { reason: []const u8 = "" } = null,
         usage: ?struct {
