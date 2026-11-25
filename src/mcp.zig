@@ -2010,8 +2010,10 @@ const FakeServer = struct {
                 const expected = try arena.print("Bearer {s}", .{tok});
                 if (!std.mem.eql(u8, auth_hdr, expected)) {
                     var body_buf: [1024]u8 = undefined;
+                    const body = request.readerExpectNone(&body_buf);
+                    // A request with no body gets the shared `Reader.ending`, which is read-only.
                     // ziglint-ignore: Z026
-                    _ = request.readerExpectNone(&body_buf).discardRemaining() catch {};
+                    if (body != Io.Reader.ending) _ = body.discardRemaining() catch {};
                     const www = try arena.print(
                         "Bearer realm=\"OAuth\", resource_metadata=\"{s}/.well-known/custom-prm/mcp\"",
                         .{self.baseUrl()},
