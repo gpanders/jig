@@ -1059,10 +1059,15 @@ test "tls.Stream distinguishes require_close_notify vs allow_truncation on abrup
                 try server.writeAll(&sw.interface, "hi");
                 // Close without close_notify.
             }
-            // Third connection: close mid-handshake.
+            // Third connection: close mid-handshake. Closing with the client's
+            // hello unread would reset the connection instead of ending it.
             {
                 var conn = try l.accept(io_arg);
-                conn.close(io_arg);
+                defer conn.close(io_arg);
+                try conn.shutdown(io_arg, .send);
+                var r_buf: [4096]u8 = undefined;
+                var sr = conn.reader(io_arg, &r_buf);
+                _ = try sr.interface.discardRemaining();
             }
         }
     };
