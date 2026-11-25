@@ -9,6 +9,7 @@ const vxfw = vaxis.vxfw;
 const content = @import("../../ui/content.zig");
 const Block = content.Block;
 const Theme = @import("theme.zig").Theme;
+const themes = @import("theme.zig");
 const transcripts = @import("../transcript.zig");
 const Look = @import("../options.zig").Look;
 const Memo = @import("Memo.zig");
@@ -719,7 +720,7 @@ fn context(arena: std.mem.Allocator) vxfw.DrawContext {
     };
 }
 
-const default_theme = &@import("theme.zig").default;
+const default_theme = &themes.default;
 
 /// A tool call that the model's transcript owns, for a test.
 const TestTool = struct {

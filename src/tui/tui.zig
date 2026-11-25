@@ -311,9 +311,11 @@ const PasteBuffer = struct {
 /// The key that types `text`, a grapheme.
 fn keyOf(text: []const u8) vaxis.Key {
     const len = std.unicode.utf8ByteSequenceLength(text[0]) catch 1;
-    const codepoint = if (len == text.len) std.unicode.utf8Decode(
-        text,
-    ) catch std.unicode.replacement_character else vaxis.Key.multicodepoint;
+    const codepoint: u21 = if (len == text.len) blk: {
+        const view = std.unicode.Utf8View.init(text) catch break :blk std.unicode.replacement_character;
+        var chars = view.iterator();
+        break :blk chars.nextCodepoint().?;
+    } else vaxis.Key.multicodepoint;
     return .{ .codepoint = codepoint, .text = text };
 }
 
@@ -3337,7 +3339,7 @@ test "a prompt submitted during a run waits below the transcript and then runs" 
     try tui.draw(screen.win);
     var line: u16 = 0;
     while (!std.mem.startsWith(u8, try screen.row(line, arena_state.allocator()), "\u{21b3} second")) line += 1;
-    try testing.expectEqual(@import("view/theme.zig").default.queued.fg, screen.style(2, line).fg);
+    try testing.expectEqual(view_theme.default.queued.fg, screen.style(2, line).fg);
     var reply: u16 = 0;
     while (!std.mem.startsWith(u8, try screen.row(reply, arena_state.allocator()), "\u{25b6} one")) reply += 1;
     try testing.expect(reply < line);

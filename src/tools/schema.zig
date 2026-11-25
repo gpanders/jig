@@ -145,7 +145,7 @@ pub const Options = struct {
 
 /// One of the tags of `E`, as a string.
 pub fn Enum(comptime E: type, comptime options: Options) type {
-    const names = std.meta.fieldNames(E);
+    const names = @typeInfo(E).@"enum".field_names;
     return struct {
         value: E = @fromBackingInt(@intCast(0)),
 

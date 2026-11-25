@@ -7,6 +7,9 @@ const actions = @import("ui/actions.zig");
 const ui_status = @import("ui/status.zig");
 const dialogs = @import("ui/dialog.zig");
 const Child = @import("child.zig").Child;
+const noSigpipe = @import("child.zig").noSigpipe;
+const Message = @import("provider.zig").Message;
+const helpers = @import("testing.zig");
 const auth = @import("auth.zig");
 const compaction = @import("compaction.zig");
 const config = @import("config.zig");
@@ -866,7 +869,7 @@ pub fn main(init: std.process.Init) !void {
         if (std.c.fcntl(handle, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0) {
             fail("jig attach: fd://{d} is not open", .{handle});
         }
-        @import("child.zig").noSigpipe(handle);
+        noSigpipe(handle);
     }
 
     if (!flags.stdio) {
@@ -893,7 +896,7 @@ pub fn main(init: std.process.Init) !void {
 
         return;
     }
-    @import("child.zig").noSigpipe(std.posix.STDOUT_FILENO);
+    noSigpipe(std.posix.STDOUT_FILENO);
     if (flags.log_file) |path| logTo(io, path) catch |err| fail("cannot write to {s}: {t}", .{ path, err });
 
     const config_dir: ?[]const u8 = config.dir(arena, init.environ_map) catch |err| switch (err) {
@@ -1839,7 +1842,7 @@ const Core = struct {
     on_session: ?agent.Agent.SessionChange = null,
     pid: u32,
     journal: ?*sessions.Journal,
-    history: []@import("provider.zig").Message,
+    history: []Message,
     used: models.Used,
     last_request: ?sessions.Request,
     compaction: compaction.Settings = .{},
@@ -2835,7 +2838,7 @@ test "fetched catalog updates running agent and caches copy for next start" {
     try catalogs.addPending(arena, &loaded, "mock/m1");
     try testing.expect(loaded.models[0].pending);
 
-    var script: @import("testing.zig").Scripted = .init(&.{});
+    var script: helpers.Scripted = .init(&.{});
     defer script.deinit();
     var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
     defer bindings.deinit();
@@ -2879,8 +2882,8 @@ const CatalogTest = struct {
     notices: std.ArrayList(protocol.core.Notice) = .empty,
     catalogs: Catalogs,
     loaded: config.Config,
-    script: @import("testing.zig").Scripted,
-    log: @import("testing.zig").EventLog(protocol.core.Message),
+    script: helpers.Scripted,
+    log: helpers.EventLog(protocol.core.Message),
     bindings: actions.Bindings,
     core: *agent.Agent,
 
@@ -2922,7 +2925,7 @@ const CatalogTest = struct {
         const name = if (copy == null) "mock/late" else "mock/s1";
         try self.catalogs.addPending(arena, &self.loaded, name);
         self.script = .init(&.{});
-        self.log = .{ .skip = @import("testing.zig").isState };
+        self.log = .{ .skip = helpers.isState };
         self.bindings = try .init(testing.allocator, testing.io);
         self.core = try agent.Agent.init(testing.allocator, testing.io, .{
             .environ = .empty,

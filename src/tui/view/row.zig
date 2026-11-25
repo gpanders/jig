@@ -9,6 +9,7 @@ const vxfw = vaxis.vxfw;
 const content = @import("../../ui/content.zig");
 const Block = content.Block;
 const Theme = @import("theme.zig").Theme;
+const themes = @import("theme.zig");
 const styleOf = @import("text.zig").styleOf;
 const merge = @import("theme.zig").merge;
 
@@ -147,7 +148,7 @@ test "spinner span renders current frame in widest-frame width" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
-    var theme = @import("theme.zig").default;
+    var theme = themes.default;
     theme.spinner = .{ .fg = .{ .index = 2 } };
     const working: Block = try .init(arena, &.{ content.spinner("x\nyy", 100), .{ .text = " Working" } });
     const ctx: vxfw.DrawContext = .{
@@ -183,7 +184,7 @@ test "a spinner whose frames differ widely in width keeps the text after it in p
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
-    const theme = @import("theme.zig").default;
+    const theme = themes.default;
     const working: Block = try .init(
         arena,
         &.{ content.spinner("x\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy", 100), .{ .text = " Working" } },

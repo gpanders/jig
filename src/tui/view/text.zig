@@ -9,6 +9,7 @@ const vxfw = vaxis.vxfw;
 const content = @import("../../ui/content.zig");
 const Block = content.Block;
 const Theme = @import("theme.zig").Theme;
+const themes = @import("theme.zig");
 const selections = @import("selection.zig");
 
 const testing = std.testing;
@@ -453,7 +454,7 @@ fn context(arena: std.mem.Allocator) vxfw.DrawContext {
     };
 }
 
-const default_theme = &@import("theme.zig").default;
+const default_theme = &themes.default;
 
 test "a block takes the style of each run's role from the theme" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);

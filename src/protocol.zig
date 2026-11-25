@@ -8,6 +8,7 @@ const tools = @import("tools.zig");
 const provider = @import("provider.zig");
 const dialogs = @import("ui/dialog.zig");
 const actions = @import("ui/actions.zig");
+const ui_content = @import("ui/content.zig");
 const sessions = @import("sessions.zig");
 
 /// Picked by the UI. The response to a request carries the same id.
@@ -30,8 +31,8 @@ pub const core = struct {
         pub const Kind = enum { err, interrupted, info };
     };
 
-    pub const Block = @import("ui/content.zig").Block;
-    pub const Content = @import("ui/content.zig").Content;
+    pub const Block = ui_content.Block;
+    pub const Content = ui_content.Content;
     pub const Usage = provider.Usage;
     pub const Used = models.Used;
 
@@ -81,8 +82,8 @@ pub const core = struct {
     pub const Dialog = dialogs.Dialog;
     pub const SessionSummary = sessions.Summary;
     /// An action of the core that can run now.
-    pub const Available = @import("ui/actions.zig").Available;
-    pub const UiAction = @import("ui/actions.zig").UiAction;
+    pub const Available = actions.Available;
+    pub const UiAction = actions.UiAction;
 
     /// A key binding entry sent to a UI.
     pub const Binding = struct {
@@ -529,7 +530,7 @@ pub const ui = struct {
                 .attach => |attach| {
                     gpa.free(attach.name);
                     gpa.free(attach.options);
-                    @import("ui/actions.zig").freeUiActions(gpa, attach.actions);
+                    actions.freeUiActions(gpa, attach.actions);
                 },
                 .detach,
                 .interrupt,

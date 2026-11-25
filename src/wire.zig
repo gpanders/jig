@@ -11,6 +11,7 @@ const trace = @import("trace.zig");
 
 const protocol = @import("protocol.zig");
 const dialogs = @import("ui/dialog.zig");
+const actions = @import("ui/actions.zig");
 const Request = protocol.ui.Request;
 const Message = protocol.core.Message;
 const Result = protocol.core.Response.Result;
@@ -120,7 +121,7 @@ pub fn readRequest(
                 .replay = params.replay,
                 .name = name,
                 .options = options,
-                .actions = try @import("ui/actions.zig").dupeUiActions(gpa, params.actions),
+                .actions = try actions.dupeUiActions(gpa, params.actions),
             } };
         },
         .detach => .detach,

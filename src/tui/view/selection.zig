@@ -460,6 +460,9 @@ fn blank(grapheme: []const u8) bool {
 const testing = std.testing;
 const Fixture = @import("testing.zig").Fixture;
 const view_text = @import("text.zig");
+const content = @import("../../ui/content.zig");
+const themes = @import("theme.zig");
+const view_markdown = @import("markdown.zig");
 
 /// Draws `widget` into a screen of `rows` by `cols` and keeps the frame.
 const Drawn = struct {
@@ -586,14 +589,14 @@ test "prefix spans indent wrapped rows and stay excluded from selection" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const block: @import("../../ui/content.zig").Block = try .init(arena, &.{
+    const block: content.Block = try .init(arena, &.{
         .{ .text = "1\u{2502} ", .style = .{ .prefix = true } },
         .{ .text = "aaa bbb\n" },
         .{ .text = "2\u{2502} ", .style = .{ .prefix = true } },
         .{ .text = "ccc" },
     });
     var drawn: Drawn = undefined;
-    try drawn.init(arena, (try view_text.layout(arena, block, &@import("theme.zig").default)).?, 3, 6);
+    try drawn.init(arena, (try view_text.layout(arena, block, &themes.default)).?, 3, 6);
     defer drawn.deinit();
 
     try testing.expectEqualStrings("1\u{2502} aaa", try drawn.fixture.row(0, arena));
@@ -606,7 +609,7 @@ test "prefix spans indent wrapped rows and stay excluded from selection" {
 }
 
 fn markdownWidget(arena: Allocator, text: []const u8) !vxfw.Widget {
-    return @import("markdown.zig").widget(arena, text, &@import("theme.zig").default, .{}, .join, true);
+    return view_markdown.widget(arena, text, &themes.default, .{}, .join, true);
 }
 
 test "a cell of a table that fits is a region of its own" {

@@ -8,6 +8,7 @@ const denials = @import("../denials.zig");
 const Jobs = @import("bash/jobs.zig").Jobs;
 const Registry = @import("../registry.zig").Registry;
 const OutputFile = @import("bash/OutputFile.zig");
+const helpers = @import("../testing.zig");
 
 pub const definition = .{
     .name = "bash",
@@ -1525,7 +1526,7 @@ test "bash runs its command inside the sandbox" {
     defer dir.deinit();
     const arena = dir.arena();
     const io = testing.io;
-    const exe = try @import("../testing.zig").builtJig(arena);
+    const exe = try helpers.builtJig(arena);
     _ = try dir.write("open/fixed/keep.txt", "kept");
     _ = try dir.write("closed/keep.txt", "kept");
     _ = try dir.write("secret/s.txt", "TOPSECRET");
@@ -1580,7 +1581,7 @@ test "bash result reports sandbox denials and which command is allowed" {
     defer dir.deinit();
     const arena = dir.arena();
     const io = testing.io;
-    const exe = try @import("../testing.zig").builtJig(arena);
+    const exe = try helpers.builtJig(arena);
     _ = try dir.write("secret/s.txt", "x");
 
     var problems: std.ArrayList([]const u8) = .empty;
@@ -1670,7 +1671,7 @@ test "bash says why a command did not start when the sandbox profile is bad" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     const arena = dir.arena();
-    const exe = try @import("../testing.zig").builtJig(arena);
+    const exe = try helpers.builtJig(arena);
     const limits: sandbox.Sandbox = .{
         .cwd = dir.root,
         .policy = .{},

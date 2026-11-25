@@ -69,7 +69,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
 /// directory must be open to writes in the sandbox.
 fn makeParents(ctx: tools.Context, arena: std.mem.Allocator, path: []const u8) !void {
     const io = ctx.io;
-    const root_len = if (std.Io.Dir.path.isAbsolute(path)) std.Io.Dir.path.diskDesignator(path).len + 1 else 0;
+    const root_len = if (std.Io.Dir.path.isAbsolute(path)) std.Io.Dir.path.parsePath(path).root.len else 0;
     var dir = if (root_len > 0) try std.Io.Dir.openDirAbsolute(io, path[0..root_len], .{}) else std.Io.Dir.cwd();
     var owned = root_len > 0;
     defer if (owned) dir.close(io);

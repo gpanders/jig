@@ -13,6 +13,8 @@ const Ui = @import("../registry.zig").Ui;
 const system_prompt = @import("../prompt.zig");
 const Latch = @import("../Latch.zig");
 const Sandbox = @import("../sandbox.zig").Sandbox;
+const http = @import("../providers/http.zig");
+const chat_completions = @import("../providers/chat_completions.zig");
 const Jobs = tools.Jobs;
 const protocol = @import("../protocol.zig");
 const ui_status = @import("../ui/status.zig");
@@ -6810,7 +6812,7 @@ test "an event with bytes that are not UTF-8 reaches the user, the provider and 
     const shown = harness.log.events.items[0].event;
     try testing.expectEqualStrings("ba\u{FFFD}sh", shown.source);
     try testing.expectEqualStrings("job \u{FFFD} ended \u{FFFD}", shown.text);
-    const body = try @import("../providers/http.zig").bodyOf(@import("../providers/chat_completions.zig"), arena, .{
+    const body = try http.bodyOf(chat_completions, arena, .{
         .system = "system",
         .messages = harness.request(0).messages,
         .tools = .empty,

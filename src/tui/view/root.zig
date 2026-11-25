@@ -17,7 +17,8 @@ const transcripts = @import("../transcript.zig");
 const view_tool = @import("tool.zig");
 const selections = @import("selection.zig");
 const gutters = @import("gutter.zig");
-const theme: *const @import("theme.zig").Theme = &@import("theme.zig").default;
+const themes = @import("theme.zig");
+const theme: *const themes.Theme = &themes.default;
 const tui_options = @import("../options.zig");
 const Look = tui_options.Look;
 

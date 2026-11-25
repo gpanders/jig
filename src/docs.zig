@@ -17,7 +17,7 @@ pub fn dir(io: Io, arena: Allocator, program: []const u8) Allocator.Error!?[]con
     else |_|
         program;
     const bin = Io.Dir.path.dirname(real) orelse return null;
-    const path = try Io.Dir.path.resolve(arena, &.{ bin, "..", below_prefix });
+    const path = try Io.Dir.path.resolveAlloc(arena, &.{ bin, "..", below_prefix });
     var docs = Io.Dir.cwd().openDir(io, path, .{}) catch return null;
     defer docs.close(io);
     docs.access(io, "index.md", .{}) catch return null;

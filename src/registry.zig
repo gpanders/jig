@@ -518,7 +518,7 @@ const BrokenHook = struct {
 
     /// Allows the call, as the user interrupts it.
     fn allowLate(ctx: ?*anyopaque, _: Allocator, _: Call) anyerror!?[]const u8 {
-        const abort: *@import("Latch.zig") = @ptrCast(@alignCast(ctx.?));
+        const abort: *Latch = @ptrCast(@alignCast(ctx.?));
         abort.set(testing.io);
         return null;
     }

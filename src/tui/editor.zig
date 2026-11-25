@@ -50,6 +50,7 @@ pub const Editor = struct {
             self.gpa.free(paste.content);
         }
         self.pastes.deinit(self.gpa);
+        self.* = undefined;
     }
 
     pub fn pasteCount(self: *const Editor) usize {

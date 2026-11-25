@@ -2914,7 +2914,7 @@ fn isSpan(state: State, index: c_int) bool {
 
 /// Pushes a span as Lua code writes it: a string, or `{ text, attrs }`.
 fn pushSpan(state: State, span: tools.content.Span) void {
-    if (std.meta.eql(span.style, tools.content.Style{})) {
+    if (std.meta.eql(span.style, .{})) {
         return lua.pushString(state, span.text);
     }
     c.lua_createtable(state, 2, 0);

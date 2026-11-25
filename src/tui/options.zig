@@ -442,7 +442,8 @@ test "the defaults written as JSON read back as the defaults" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const json = try std.json.Stringify.valueAlloc(arena, Options{}, .{});
+    const defaults: Options = .{};
+    const json = try std.json.Stringify.valueAlloc(arena, defaults, .{});
     var problem: []const u8 = "";
     try testing.expectEqualDeep(Options{}, try read(arena, json, &problem));
 }

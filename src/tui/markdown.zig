@@ -840,8 +840,9 @@ fn classAt(text: []const u8, index: usize) Class {
     if (index >= text.len) return .space;
     const length = std.unicode.utf8ByteSequenceLength(text[index]) catch return .other;
     if (index + length > text.len) return .other;
-    const code = std.unicode.utf8Decode(text[index..][0..length]) catch return .other;
-    return classOf(code);
+    const view = std.unicode.Utf8View.init(text[index..][0..length]) catch return .other;
+    var chars = view.iterator();
+    return classOf(chars.nextCodepoint().?);
 }
 
 /// The class of the character that ends before `index`; the start of the text is space.

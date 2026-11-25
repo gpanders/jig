@@ -13,7 +13,7 @@ const protocol = @import("../protocol.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Message = protocol.core.Message;
-const UiSink = protocol.Sink(Message, .blocking);
+pub const UiSink = protocol.Sink(Message, .blocking);
 const assert = std.debug.assert;
 
 const Outbox = @This();

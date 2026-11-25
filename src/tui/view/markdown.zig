@@ -11,6 +11,7 @@ const source = @import("../source.zig");
 const Block = markdown.Block;
 const Inline = markdown.Inline;
 const Theme = @import("theme.zig").Theme;
+const themes = @import("theme.zig");
 const view_text = @import("text.zig");
 const merge = @import("theme.zig").merge;
 const Memo = @import("Memo.zig");
@@ -635,7 +636,7 @@ fn rowText(arena: Allocator, surface: vxfw.Surface, row: u16) ![]const u8 {
     return std.mem.trimEnd(u8, out.items, " ");
 }
 
-const default_theme = &@import("theme.zig").default;
+const default_theme = &themes.default;
 
 fn drawText(arena: Allocator, text: []const u8, width: u16) !vxfw.Surface {
     return (try widget(arena, text, default_theme, .{}, .join, false)).draw(testContext(arena, width));

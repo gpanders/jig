@@ -4,6 +4,7 @@
 const std = @import("std");
 const content = @import("../../ui/content.zig");
 const OutputFile = @import("OutputFile.zig");
+const max_output_lines = @import("../../tools.zig").max_output_lines;
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -255,7 +256,7 @@ const Job = struct {
         // The bytes kept hold all of the output until long after it passes
         // what the text for the model keeps, so they can start the file.
         if (self.file) |*file| {
-            const many_lines = self.lines > @import("../../tools.zig").max_output_lines;
+            const many_lines = self.lines > max_output_lines;
             file.save(jobs.io, self.kept.items, bytes, self.total, many_lines);
         }
         if (self.kept.items.len > max_kept) {

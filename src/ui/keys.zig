@@ -109,7 +109,9 @@ fn base(part: []const u8) ParseError!Key.Base {
         if (part.len == 0) return error.InvalidKey else part[0],
     ) catch return error.InvalidKey;
     if (len == part.len) {
-        const char = std.unicode.utf8Decode(part) catch return error.InvalidKey;
+        const view = std.unicode.Utf8View.init(part) catch return error.InvalidKey;
+        var chars = view.iterator();
+        const char = chars.nextCodepoint().?;
         if (char < ' ' or char == 0x7f) return error.InvalidKey;
         if (char == ' ') return .{ .named = .space };
         return .{ .char = if (char < 0x80) std.ascii.toLower(@intCast(char)) else char };

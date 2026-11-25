@@ -83,7 +83,7 @@ pub fn build(b: *std.Build) void {
         );
         sign.addFileArg(exe.getEmittedBin());
         sign.addFileArg(entitlements);
-        const signed = sign.addOutputFileArg("jig");
+        const signed = sign.addOutputFileArg2("jig", .{});
         b.getInstallStep().dependOn(&b.addInstallBinFile(signed, "jig").step);
     } else {
         b.installArtifact(exe);
