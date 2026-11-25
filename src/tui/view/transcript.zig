@@ -276,7 +276,7 @@ const Item = struct {
     }
 
     pub fn draw(self: *const Item, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-        // A scroll view leaves the width open for scrolling sideways, and gives it as the least width.
+        // A scroll view leaves the width open for scrolling sideways, and sets it as the least width.
         const width = ctx.max.width orelse ctx.min.width;
         if (width == 0) return vxfw.Surface.empty(self.widget());
         const surface = if (self.memo) |memo| surface: {

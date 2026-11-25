@@ -378,7 +378,7 @@ pub fn pushJsonWith(state: State, value: std.json.Value, strings: ?StringReader)
 }
 
 pub const EncodeError = error{
-    /// `Encoder.problem` says what.
+    /// `Encoder.problem` describes the problem.
     Unsupported,
     WriteFailed,
 };

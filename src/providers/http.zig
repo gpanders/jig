@@ -275,7 +275,7 @@ pub const Http = struct {
         return parser.end(out);
     }
 
-    /// Whether the provider gives a header with this name, which replaces the one of the shape.
+    /// Whether the provider sets a header with this name, which replaces the one of the shape.
     fn given(self: *const Http, name: []const u8) bool {
         for (self.options.headers) |header| {
             if (std.ascii.eqlIgnoreCase(header.name, name)) return true;
@@ -322,7 +322,7 @@ fn eventError(
 }
 
 /// Whether an error response says that the request has more context than
-/// the model takes. The APIs say it in their own words.
+/// the model takes. Each API words it differently.
 fn contextOverflow(status: std.http.Status, body: []const u8) bool {
     if (status != .bad_request and status != .payload_too_large) return false;
     const phrases = [_][]const u8{
@@ -520,7 +520,7 @@ fn bodyError(req: *http_client.Request, response: *http_client.Response) anyerro
 }
 
 /// The items of the state array of `assistant`, without its brackets, when
-/// `model` gave the state; else empty.
+/// `model` produced the state; else empty.
 pub fn stateItems(assistant: provider.Assistant, model: *const models.Entry) []const u8 {
     const state = assistant.state orelse return "";
     if (state.shape != model.shape or !model.isNamed(state.model)) return "";
@@ -803,16 +803,16 @@ fn dropSecondReply(server: *std.Io.net.Server, response: []const u8, requests: *
 const stream_head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
 
 /// Streams one request with a user prompt to `url`.
-fn ask(
+fn streamPrompt(
     recorder: *Recorder,
     url: []const u8,
     abort: *Latch,
     diagnostics: *Diagnostics,
 ) provider.StreamError!provider.Finish {
-    return askWithin(recorder, .{ .url = url, .token = "secret" }, abort, diagnostics);
+    return streamPromptWithin(recorder, .{ .url = url, .token = "secret" }, abort, diagnostics);
 }
 
-fn askWithin(
+fn streamPromptWithin(
     recorder: *Recorder,
     options: Options,
     abort: *Latch,
@@ -848,7 +848,10 @@ test "a streamed reply reaches the sink and the request carries the token and th
     var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
 
-    try testing.expectEqual(provider.Finish.tool_calls, try ask(&recorder, server.url(), &abort, &diagnostics));
+    try testing.expectEqual(
+        provider.Finish.tool_calls,
+        try streamPrompt(&recorder, server.url(), &abort, &diagnostics),
+    );
     try testing.expectEqualStrings("hi", recorder.text.items);
     try testing.expectEqualStrings("bash", recorder.calls.items[0].name);
 
@@ -877,7 +880,7 @@ test "a redirect of a generation request is not followed, so the credential stay
     var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
 
-    try testing.expectError(error.Provider, ask(&recorder, server.url(), &abort, &diagnostics));
+    try testing.expectError(error.Provider, streamPrompt(&recorder, server.url(), &abort, &diagnostics));
     try testing.expectEqualStrings("HTTP 307: ", diagnostics.message());
     try testing.expectEqual(1, std.mem.count(u8, try server.received(), "POST "));
 }
@@ -923,7 +926,7 @@ test "a request without a token carries no authorization header" {
     var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
 
-    _ = try askWithin(&recorder, .{ .url = server.url(), .token = null }, &abort, &diagnostics);
+    _ = try streamPromptWithin(&recorder, .{ .url = server.url(), .token = null }, &abort, &diagnostics);
     try testing.expectEqualStrings("hi", recorder.text.items);
     try testing.expectEqual(null, std.mem.find(u8, try server.received(), "uthorization"));
 }
@@ -1225,7 +1228,7 @@ test "the request carries the extra headers" {
         .headers = &.{ .{ .name = "x-one", .value = "1" }, .{ .name = "x-two", .value = "2" } },
     };
 
-    _ = try askWithin(&recorder, options, &abort, &diagnostics);
+    _ = try streamPromptWithin(&recorder, options, &abort, &diagnostics);
 
     const request = try server.received();
     try testing.expect(std.mem.find(u8, request, "\r\nx-one: 1\r\n") != null);
@@ -1246,7 +1249,7 @@ test "an error status gives the message from the error body" {
     var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
 
-    try testing.expectError(error.Provider, ask(&recorder, server.url(), &abort, &diagnostics));
+    try testing.expectError(error.Provider, streamPrompt(&recorder, server.url(), &abort, &diagnostics));
     try testing.expect(
         std.mem.startsWith(u8, diagnostics.message(), "HTTP 400: AiError: No such model: No such model @cf/nope/nope"),
     );
@@ -1273,7 +1276,7 @@ test "a refusal of a context that is too long is a context overflow, with the me
         defer recorder.deinit();
         var abort: Latch = .{};
         var diagnostics: Diagnostics = .{};
-        try testing.expectError(error.ContextOverflow, ask(&recorder, server.url(), &abort, &diagnostics));
+        try testing.expectError(error.ContextOverflow, streamPrompt(&recorder, server.url(), &abort, &diagnostics));
         try testing.expect(std.mem.startsWith(u8, diagnostics.message(), "HTTP 400: "));
     }
 }
@@ -1292,7 +1295,7 @@ test "an abort ends a stream that the server keeps open" {
     var diagnostics: Diagnostics = .{};
 
     const started = std.Io.Clock.awake.now(testing.io);
-    try testing.expectError(error.Aborted, ask(&recorder, server.url(), &abort, &diagnostics));
+    try testing.expectError(error.Aborted, streamPrompt(&recorder, server.url(), &abort, &diagnostics));
     try testing.expect(started.untilNow(testing.io, .awake).toSeconds() < 2);
     try testing.expectEqualStrings("a", recorder.text.items);
 }
@@ -1313,7 +1316,7 @@ test "an abort stops the events that are already buffered and the calls at the e
     defer recorder.deinit();
     var diagnostics: Diagnostics = .{};
 
-    try testing.expectError(error.Aborted, ask(&recorder, server.url(), &abort, &diagnostics));
+    try testing.expectError(error.Aborted, streamPrompt(&recorder, server.url(), &abort, &diagnostics));
     try testing.expectEqualStrings("a", recorder.text.items);
     try testing.expectEqual(0, recorder.calls.items.len);
 }
@@ -1335,7 +1338,7 @@ test "a reply that is complete does not wait for the rest of a body that stays o
 
     try testing.expectEqual(
         provider.Finish.stop,
-        try askWithin(
+        try streamPromptWithin(
             &recorder,
             .{ .url = server.url(), .token = null, .idle_timeout = .fromMilliseconds(300) },
             &abort,
@@ -1365,7 +1368,7 @@ test "complete reply returns without waiting for an incomplete trailing chunk" {
         var diagnostics: Diagnostics = .{};
         try testing.expectEqual(
             provider.Finish.stop,
-            try askWithin(
+            try streamPromptWithin(
                 &recorder,
                 .{ .url = server.url(), .token = null, .idle_timeout = .fromMilliseconds(300) },
                 &abort,
@@ -1389,7 +1392,7 @@ test "an aborted stream reports the usage it received" {
     defer recorder.deinit();
     var diagnostics: Diagnostics = .{};
 
-    try testing.expectError(error.Aborted, ask(&recorder, server.url(), &abort, &diagnostics));
+    try testing.expectError(error.Aborted, streamPrompt(&recorder, server.url(), &abort, &diagnostics));
     try testing.expectEqual(@as(usize, 1), recorder.usage_reports);
     try testing.expectEqual(provider.Usage{ .input = 12, .output = 1 }, recorder.usage.?);
 }
@@ -1408,7 +1411,7 @@ test "a stream that sends nothing for the idle timeout fails with an HTTP error"
     var diagnostics: Diagnostics = .{};
 
     const options: Options = .{ .url = server.url(), .token = "secret", .idle_timeout = .fromMilliseconds(100) };
-    try testing.expectError(error.Http, askWithin(&recorder, options, &abort, &diagnostics));
+    try testing.expectError(error.Http, streamPromptWithin(&recorder, options, &abort, &diagnostics));
     try testing.expectEqualStrings("the server sent nothing for 100ms", diagnostics.message());
 }
 
@@ -1442,7 +1445,7 @@ test "a stream that keeps sending runs longer than the idle timeout" {
     var diagnostics: Diagnostics = .{};
 
     const options: Options = .{ .url = url, .token = "secret", .idle_timeout = .fromMilliseconds(450) };
-    try testing.expectEqual(provider.Finish.stop, try askWithin(&recorder, options, &abort, &diagnostics));
+    try testing.expectEqual(provider.Finish.stop, try streamPromptWithin(&recorder, options, &abort, &diagnostics));
     try testing.expectEqualStrings("aaaaaa", recorder.text.items);
 }
 
@@ -1457,7 +1460,7 @@ test "an abort before the response head ends the request without a retry" {
     var diagnostics: Diagnostics = .{};
 
     const started = std.Io.Clock.awake.now(testing.io);
-    try testing.expectError(error.Aborted, ask(&recorder, server.url(), &abort, &diagnostics));
+    try testing.expectError(error.Aborted, streamPrompt(&recorder, server.url(), &abort, &diagnostics));
     try testing.expect(started.untilNow(testing.io, .awake).toSeconds() < 2);
 }
 
@@ -1531,7 +1534,7 @@ test "an invalid response head fails without a retry" {
     var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
 
-    try testing.expectError(error.Http, ask(&recorder, url, &abort, &diagnostics));
+    try testing.expectError(error.Http, streamPrompt(&recorder, url, &abort, &diagnostics));
     task.cancel(testing.io) catch |err| if (err != error.Canceled) return err;
     try testing.expectEqual(@as(usize, 1), requests);
 }
@@ -1565,7 +1568,7 @@ test "HTTP 429 reports retryable diagnostics and numeric Retry-After without sle
     defer recorder.deinit();
     var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
-    try testing.expectError(error.Provider, ask(&recorder, url, &abort, &diagnostics));
+    try testing.expectError(error.Provider, streamPrompt(&recorder, url, &abort, &diagnostics));
     try testing.expect(diagnostics.retryable);
     try testing.expectEqual(@as(?u64, 5000), diagnostics.retry_after_ms);
     try testing.expectEqualStrings("HTTP 429 (retry after 5s): wait", diagnostics.message());
@@ -1825,7 +1828,7 @@ test "a refused connection is an HTTP error with a detail" {
     var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
 
-    try testing.expectError(error.Http, ask(&recorder, url, &abort, &diagnostics));
+    try testing.expectError(error.Http, streamPrompt(&recorder, url, &abort, &diagnostics));
     try testing.expect(diagnostics.message().len > 0);
     try testing.expect(diagnostics.retryable);
 }
@@ -1910,7 +1913,7 @@ test "retryable HTTP statuses, HTML error body cleanup, and transient SSE errors
         defer recorder.deinit();
         var abort: Latch = .{};
         var diagnostics: Diagnostics = .{};
-        try testing.expectError(case.err, ask(&recorder, url, &abort, &diagnostics));
+        try testing.expectError(case.err, streamPrompt(&recorder, url, &abort, &diagnostics));
         try testing.expectEqual(case.retryable, diagnostics.retryable);
         try testing.expectEqual(case.retry_after_ms, diagnostics.retry_after_ms);
         try testing.expect(std.mem.find(u8, diagnostics.message(), case.contains) != null);

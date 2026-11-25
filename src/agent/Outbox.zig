@@ -53,7 +53,7 @@ pub const Report = struct {
     ctx: *anyopaque,
     run: *const fn (ctx: *anyopaque, seq: u32, news: News) void,
 
-    fn tell(self: Report, seq: u32, news: News) void {
+    fn deliver(self: Report, seq: u32, news: News) void {
         self.run(self.ctx, seq, news);
     }
 };
@@ -120,13 +120,13 @@ pub fn put(self: *Outbox, message: Message, budget: Budget) void {
     const size: u32 = if (budget == .limited) sizeOf(message) else 0;
     if (self.limit_bytes -| self.bytes < size) {
         const dropped = self.dropAll();
-        if (dropped > 0 or droppable) self.lose();
+        if (dropped > 0 or droppable) self.markMissed();
         if (droppable) return message.deinit(self.gpa);
     }
     defer self.changed.signal(self.io);
     if (self.join(message, budget, size)) return;
     self.entries.append(self.gpa, .{ .message = message, .budget = budget, .bytes = size }) catch {
-        if (droppable) self.lose();
+        if (droppable) self.markMissed();
         return message.deinit(self.gpa);
     };
     self.bytes +|= size;
@@ -193,12 +193,12 @@ pub fn write(self: *Outbox) void {
                 } else if (!self.sink.send(message)) {
                     message.deinit(gpa);
                     refused = true;
-                    self.report.tell(self.seq, .gone);
+                    self.report.deliver(self.seq, .gone);
                 }
             }
             batch.clearRetainingCapacity();
         },
-        .stale => self.report.tell(self.seq, .stale),
+        .stale => self.report.deliver(self.seq, .stale),
         .end => break,
     };
     batch.deinit(gpa);
@@ -206,7 +206,7 @@ pub fn write(self: *Outbox) void {
     const seq = self.seq;
     self.entries.deinit(gpa);
     gpa.destroy(self);
-    report.tell(seq, .ended);
+    report.deliver(seq, .ended);
 }
 
 const Next = enum { batch, stale, end };
@@ -251,7 +251,7 @@ fn dropAll(self: *Outbox) u32 {
 
 /// Notes that the UI misses messages. Once the writer reported `stale`,
 /// the state that the owner sends covers them.
-fn lose(self: *Outbox) void {
+fn markMissed(self: *Outbox) void {
     if (self.sync == .current) self.sync = .lost;
 }
 
@@ -349,10 +349,10 @@ const Reports = struct {
     }
 
     fn report(self: *Reports) Report {
-        return .{ .ctx = self, .run = tell };
+        return .{ .ctx = self, .run = deliver };
     }
 
-    fn tell(ctx: *anyopaque, seq: u32, news: News) void {
+    fn deliver(ctx: *anyopaque, seq: u32, news: News) void {
         const self: *Reports = @ptrCast(@alignCast(ctx));
         assert(seq == 7);
         self.lock.lockUncancelable(testing.io);

@@ -214,7 +214,7 @@ pub const Frame = struct {
     pub fn init(arena: Allocator, surfaces: []const Placed) Allocator.Error!Frame {
         var regions: std.ArrayList(Placed) = .empty;
         for (surfaces) |placed| try collect(arena, placed, &regions);
-        // Layouts give their regions in the order of the rows they show from,
+        // Layouts list their regions in the order of the rows they show from,
         // so the sort only checks it. A layout that broke the order would make
         // the sort quadratic, so a debug build stops at once.
         if (builtin.mode == .debug and !std.sort.isSorted(Placed, regions.items, {}, Placed.before)) {
@@ -507,7 +507,7 @@ test "a selection inside one region copies its text as it was before it wrapped"
         "quick brown fox jumps\nov",
         try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 4 }, .head = .{ .row = 3, .col = 1 } }, .source),
     );
-    // Backwards gives the same text.
+    // Backwards selects the same text.
     try testing.expectEqualStrings(
         "quick brown",
         try drawn.frame.text(arena, .{ .anchor = .{ .row = 1, .col = 4 }, .head = .{ .row = 0, .col = 4 } }, .source),

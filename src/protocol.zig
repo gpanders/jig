@@ -132,7 +132,7 @@ pub const core = struct {
         /// The id of the session file. Empty when the core keeps none.
         id: []const u8 = "",
         /// `provider/name`. Empty until a model can be used; a `selection`
-        /// tells when one is.
+        /// arrives when one is.
         model: []const u8,
         /// How much the model reasons. Null for a model without reasoning.
         level: ?Level = null,
@@ -142,7 +142,7 @@ pub const core = struct {
         /// The models that can be selected, in the order to cycle through them.
         models: []const Choice = &.{},
         /// The options of the UI as JSON, after the `ui_attach` hooks. Empty
-        /// when the UI gave none.
+        /// when the UI sent none.
         options: []const u8 = "",
         /// The process ID of the core. Zero when it is unknown.
         pid: u32 = 0,
@@ -343,7 +343,7 @@ pub const core = struct {
         /// A dialog closes. A UI ignores an id that is not open.
         dialog_close: u32,
         /// The options of the UI as JSON, which take the place of the ones
-        /// before. Sent when a function in them gives another value.
+        /// before. Sent when a function in them returns another value.
         options: []const u8,
         /// Current core status. Sent on change and after the `attach` response.
         status: Status,

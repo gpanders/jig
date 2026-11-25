@@ -1829,7 +1829,7 @@ fn chainedBody(arena: Allocator, request: provider.Request, chain: *Chain) !std.
     return (try std.json.parseFromSliceLeaky(std.json.Value, arena, body.written(), .{})).object;
 }
 
-/// Parses `events` as the reply to a request of `chain` and returns its state, as the model gpt gave it.
+/// Parses `events` as the reply to a request of `chain` and returns its state, as the model gpt produced it.
 fn chainedReply(recorder: *Recorder, chain: *const Chain, events: []const u8) !?provider.State {
     var diagnostics: Diagnostics = .{};
     var parser: Parser = .init(testing.allocator, &diagnostics);

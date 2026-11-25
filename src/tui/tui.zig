@@ -562,7 +562,7 @@ pub const Tui = struct {
         self.width = size.cols;
     }
 
-    /// Stops the timers and the input and gives the terminal back.
+    /// Stops the timers and the input and restores the terminal.
     pub fn close(self: *Tui) void {
         if (!self.opened) return;
         self.opened = false;
@@ -646,7 +646,7 @@ pub const Tui = struct {
             }
 
             if (!self.replaying) try self.reportStatus();
-            if (!self.wantsFrame()) {
+            if (!self.needsFrame()) {
                 continue;
             }
 
@@ -711,7 +711,7 @@ pub const Tui = struct {
         try self.vx.reportProgramStatus(self.tty.writer(), report);
     }
 
-    /// The status to tell the terminal, or null when it has not changed.
+    /// The status to send to the terminal, or null when it has not changed.
     fn nextStatus(self: *Tui) ?ProgramStatus {
         var report = self.programStatus();
         if (report.msg) |msg| if (msg.len > self.reported_msg.len) {
@@ -734,7 +734,7 @@ pub const Tui = struct {
     }
 
     /// Whether the next frame shows something new. A replay shows only its end.
-    pub fn wantsFrame(self: *const Tui) bool {
+    pub fn needsFrame(self: *const Tui) bool {
         return self.dirty and !self.replaying;
     }
 
@@ -1549,7 +1549,7 @@ pub const Tui = struct {
             }
             if (dialog_open) continue;
             if (bound.action.len > 0 and !self.canRun(bound.action)) continue;
-            try self.ask(.{ .press = bound.id });
+            try self.tryRequest(.{ .press = bound.id });
             return .handled;
         }
         if (outcome == .none) _ = try self.editor.handleKey(key, self.width);
@@ -1592,7 +1592,7 @@ pub const Tui = struct {
                     .select => |index| {
                         const items = self.dialogs.top().?.dialog.body.select.items;
                         if (std.meta.stringToEnum(protocol.core.Level, items[index].label)) |level| {
-                            try self.ask(.{ .set_thinking = level });
+                            try self.tryRequest(.{ .set_thinking = level });
                         }
                     },
                     else => {},
@@ -1935,7 +1935,7 @@ pub const Tui = struct {
 
     /// Sends a request that needs no more than its response, or tells the
     /// user that the core is busy.
-    fn ask(self: *Tui, method: protocol.ui.Request.Method) !void {
+    fn tryRequest(self: *Tui, method: protocol.ui.Request.Method) !void {
         if (!self.canRequest() or !self.request(method, null)) {
             try self.notify(busy);
         }
@@ -1965,7 +1965,7 @@ pub const Tui = struct {
         } else return;
         if (levels.len < 2) return;
         const at = std.mem.findScalar(protocol.core.Level, levels, current) orelse levels.len - 1;
-        try self.ask(.{ .set_thinking = levels[(at + 1) % levels.len] });
+        try self.tryRequest(.{ .set_thinking = levels[(at + 1) % levels.len] });
     }
 
     fn runUiAction(self: *Tui, name: []const u8, args: []const u8) !KeyResult {
@@ -2017,11 +2017,11 @@ pub const Tui = struct {
             .pick_model => try self.pickModel(),
             .pick_thinking => try self.pickThinking(),
             .command_palette => try self.openCommandPalette(),
-            .new_session => try self.ask(.new_session),
+            .new_session => try self.tryRequest(.new_session),
             .resume_session => try self.requestSessions(false),
             .restart => {
                 const id = self.next_id;
-                try self.ask(.restart);
+                try self.tryRequest(.restart);
                 if (self.next_id != id) self.restart_id = id;
             },
             .@"suspend" => return .@"suspend",
@@ -3539,7 +3539,7 @@ test "a core that ends during a replay draws again" {
     try harness.apply(.replay_start);
     try testing.expect(!try harness.tui.handle(.{ .core_ended = try dupe("") }));
 
-    try testing.expect(harness.tui.wantsFrame());
+    try testing.expect(harness.tui.needsFrame());
 }
 
 test "a core that ends without output is reported without a colon" {
@@ -3724,11 +3724,11 @@ test "a replay takes the place of the transcript and shows each prompt" {
     try harness.apply(.{ .user_message = try dupe("go") });
     try harness.apply(.{ .text_delta = try dupe("done") });
     try harness.apply(.{ .user_message = try dupe("more") });
-    try testing.expect(!tui.wantsFrame());
+    try testing.expect(!tui.needsFrame());
     try harness.key(vaxis.Key.down);
-    try testing.expect(!tui.wantsFrame());
+    try testing.expect(!tui.needsFrame());
     try harness.apply(.replay_end);
-    try testing.expect(tui.wantsFrame());
+    try testing.expect(tui.needsFrame());
 
     const items = tui.transcript.items.items;
     try testing.expectEqual(3, items.len);

@@ -32,7 +32,7 @@ pub const Output = struct {
     bytes: usize,
 };
 
-/// What `resultData` gives for a write.
+/// What `resultData` returns for a write.
 pub const Data = struct {
     path: []const u8,
     bytes: usize,

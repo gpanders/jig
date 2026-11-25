@@ -146,7 +146,7 @@ pub fn find(
     return start;
 }
 
-/// The link of type `kind` that ends the state of `message`, if `model` gave it.
+/// The link of type `kind` that ends the state of `message`, if `model` produced it.
 fn linkIn(message: provider.Message, model: *const models.Entry, kind: []const u8) ?Link {
     const assistant = switch (message) {
         .assistant => |assistant| assistant,

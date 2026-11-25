@@ -261,7 +261,7 @@ test "a model is found by provider/name, or by its name alone when one provider 
     try testing.expectEqual(2, indexOf(&list, "gateway/b").?);
     try testing.expectEqual(3, indexOf(&list, "p/org/c").?);
     try testing.expectEqual(3, indexOf(&list, "org/c").?);
-    // Two providers have it, so the name alone does not say which.
+    // Two providers have it, so the name alone does not pick one.
     try testing.expectEqual(null, indexOf(&list, "b"));
     try testing.expectEqual(2, count(&list, "b"));
     // The id of a model is not its name.

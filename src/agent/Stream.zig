@@ -64,7 +64,7 @@ fn onState(ctx: *anyopaque, state: provider.State) void {
     const self: *Stream = @ptrCast(@alignCast(ctx));
     const gpa = self.session.agent.gpa;
     const kept = (provider.State{ .shape = state.shape, .model = self.model, .json = state.json }).dupe(gpa) catch
-        return self.lose();
+        return self.failOutOfMemory();
     if (self.state) |old| old.deinit(gpa);
     self.state = kept;
 }
@@ -75,7 +75,7 @@ fn onText(ctx: *anyopaque, delta: []const u8) void {
     if (self.text.items.len == 0 and self.thinking.items.len == 0) {
         trace.mark("agent.first_token");
     }
-    self.text.appendSlice(gpa, delta) catch return self.lose();
+    self.text.appendSlice(gpa, delta) catch return self.failOutOfMemory();
     if (self.session.parent != null) return;
     const copy = gpa.dupe(u8, delta) catch return;
     self.session.send(.{ .text_delta = copy });
@@ -87,7 +87,7 @@ fn onThinking(ctx: *anyopaque, delta: []const u8) void {
     if (self.text.items.len == 0 and self.thinking.items.len == 0) {
         trace.mark("agent.first_token");
     }
-    self.thinking.appendSlice(gpa, delta) catch return self.lose();
+    self.thinking.appendSlice(gpa, delta) catch return self.failOutOfMemory();
     if (self.session.parent != null) return;
     const copy = gpa.dupe(u8, delta) catch return;
     self.session.send(.{ .thinking_delta = copy });
@@ -96,21 +96,21 @@ fn onThinking(ctx: *anyopaque, delta: []const u8) void {
 fn onCall(ctx: *anyopaque, call: ToolCall) void {
     const self: *Stream = @ptrCast(@alignCast(ctx));
     const gpa = self.session.agent.gpa;
-    const owned = call.dupe(gpa) catch return self.lose();
+    const owned = call.dupe(gpa) catch return self.failOutOfMemory();
     self.calls.append(gpa, owned) catch {
         owned.deinit(gpa);
-        return self.lose();
+        return self.failOutOfMemory();
     };
     const shown = renderCall(self.arena.allocator(), self.session, call.name, call.args_json) catch null;
-    self.shown.append(self.arena.allocator(), shown) catch return self.lose();
+    self.shown.append(self.arena.allocator(), shown) catch return self.failOutOfMemory();
     if (self.session.quiet) return;
     if (shown) |rendered| switch (rendered) {
-        .view => |view| self.show(call, view) catch self.lose(),
+        .view => |view| self.show(call, view) catch self.failOutOfMemory(),
         .nothing => {},
     };
 }
 
-fn lose(self: *Stream) void {
+fn failOutOfMemory(self: *Stream) void {
     self.out_of_memory = true;
 }
 

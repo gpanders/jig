@@ -84,7 +84,7 @@ fn sendNotice(self: *const Session, kind: Notice.Kind, text: []const u8) void {
 }
 
 /// Tells the user, or keeps the problem of a subagent for its result.
-pub fn say(self: *Session, kind: Notice.Kind, text: []const u8) void {
+pub fn notify(self: *Session, kind: Notice.Kind, text: []const u8) void {
     if (self.parent == null) return self.sendNotice(kind, text);
     if (kind != .err) return;
     self.problem.clearRetainingCapacity();
@@ -262,7 +262,7 @@ pub fn execute(self: *Session, ctx: *RunContext, command: Run.Command) !?Run.Eve
             for (stream.kept_calls) |call| try self.recordPlain(stream, call.id, text);
         },
         .skip_calls => |index| try self.skipRemaining(&ctx.stream.?, index),
-        .notice => |problem| self.tell(ctx, problem),
+        .notice => |problem| self.showProblem(ctx, problem),
         .call, .add_prompts, .add_events, .cancel, .end => unreachable,
     }
     return null;
@@ -395,25 +395,25 @@ fn waitRetry(self: *Session, ctx: *const RunContext, attempt: u8) void {
     }
 }
 
-fn tell(self: *Session, ctx: *const RunContext, problem: Run.Problem) void {
+fn showProblem(self: *Session, ctx: *const RunContext, problem: Run.Problem) void {
     const detail = if (ctx.stream) |*stream| stream.diagnostics.message() else "";
     switch (problem) {
-        .interrupted => self.say(.interrupted, "interrupted"),
+        .interrupted => self.notify(.interrupted, "interrupted"),
         .model_unavailable => {
             var buffer: [256]u8 = undefined;
             const text = "the prompt did not run: the model {s} is not available";
             const fallback = "the prompt did not run: its model is not available";
-            self.say(.err, std.mem.print(&buffer, text, .{ctx.unavailable}) catch fallback);
+            self.notify(.err, std.mem.print(&buffer, text, .{ctx.unavailable}) catch fallback);
         },
-        .provider_error => self.say(.err, if (detail.len == 0) "provider error" else detail),
-        .filtered => self.say(.err, "the provider's content filter stopped the reply"),
+        .provider_error => self.notify(.err, if (detail.len == 0) "provider error" else detail),
+        .filtered => self.notify(.err, "the provider's content filter stopped the reply"),
         .ended_early => {
-            if (detail.len == 0) return self.say(.err, "the reply ended early");
+            if (detail.len == 0) return self.notify(.err, "the reply ended early");
             const prefix = "the reply ended early: ";
             var buffer: [prefix.len + @sizeOf(@FieldType(provider.Diagnostics, "buffer"))]u8 = undefined;
-            self.say(.err, std.mem.print(&buffer, prefix ++ "{s}", .{detail}) catch unreachable);
+            self.notify(.err, std.mem.print(&buffer, prefix ++ "{s}", .{detail}) catch unreachable);
         },
-        .token_limit => self.say(.err, "the reply reached the token limit"),
+        .token_limit => self.notify(.err, "the reply reached the token limit"),
     }
 }
 
@@ -626,7 +626,7 @@ fn noteChanges(self: *Session, arena: std.mem.Allocator, result: tools.Result) !
 }
 
 /// The id of a call for a UI. The calls of a subagent are under
-/// its own call, so that two sessions cannot give one id.
+/// its own call, so that two sessions cannot produce the same id.
 pub fn uiId(self: *const Session, call_id: []const u8) ![]u8 {
     const gpa = self.agent.gpa;
     const parent = self.parent orelse return gpa.dupe(u8, call_id);
@@ -691,7 +691,7 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
     const now = ctx.now;
     const limits = compaction.limits(agent.compaction, now.entry);
     const at = compaction.cut(self.history.items, limits.keep_recent) orelse {
-        self.say(
+        self.notify(
             if (why == .manual) .info else .err,
             "nothing to compact: the conversation is not longer than what compaction keeps",
         );
@@ -700,7 +700,7 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
     const writer = agent.summaryWriter(now) orelse {
         var buffer: [256]u8 = undefined;
         const model = agent.compaction.model.?;
-        self.say(.err, std.mem.print(&buffer, "cannot compact: the model {s} is not available", .{model}) catch
+        self.notify(.err, std.mem.print(&buffer, "cannot compact: the model {s} is not available", .{model}) catch
             "cannot compact: its model is not available");
         return false;
     };
@@ -783,7 +783,7 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
             "the model wrote no summary")
     else |_| if (detail.len == 0) "provider error" else detail;
     var buffer: [64 + diagnostics.buffer.len]u8 = undefined;
-    self.say(.err, std.mem.print(&buffer, "compaction failed: {s}", .{failure}) catch "compaction failed");
+    self.notify(.err, std.mem.print(&buffer, "compaction failed: {s}", .{failure}) catch "compaction failed");
     return false;
 }
 
@@ -812,7 +812,7 @@ fn keepSummary(self: *Session, ctx: *RunContext) void {
     }
     self.context_tokens = after;
     var buffer: [64]u8 = undefined;
-    self.say(.info, compaction.describe(&buffer, before, after));
+    self.notify(.info, compaction.describe(&buffer, before, after));
 }
 
 fn skipRemaining(self: *Session, stream: *const Stream, index: u32) !void {

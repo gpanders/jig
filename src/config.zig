@@ -619,7 +619,7 @@ fn resolveUrl(
 }
 
 /// `text` with the value of the environment variable NAME in the place of
-/// each `${NAME}`. `${NAME:-text}` gives `text` when NAME is not set or
+/// each `${NAME}`. `${NAME:-text}` expands to `text` when NAME is not set or
 /// empty. With `error.NotSet`, `missing` is the name of the variable.
 pub fn expand(
     arena: Allocator,

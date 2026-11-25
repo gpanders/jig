@@ -1,4 +1,4 @@
-//! The options that a UI gives when it attaches.
+//! The options that a UI sends when it attaches.
 
 const std = @import("std");
 

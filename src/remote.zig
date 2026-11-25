@@ -555,7 +555,7 @@ pub const TestLink = struct {
         self.pumping = null;
     }
 
-    /// Starts the task that reads `ui_in` and gives its messages to `ui`.
+    /// Starts the task that reads `ui_in` and passes its messages to `ui`.
     pub fn pump(self: *TestLink, ui: protocol.Sink(Message, .blocking)) !void {
         self.pumping = try testing.io.concurrent(UiEnd.pump, .{
             &self.ui_end,

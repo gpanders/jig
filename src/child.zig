@@ -260,7 +260,7 @@ pub const Child = struct {
         const failure: ?[]const u8 = if (self.end.pump(&self.in.interface, self.ui)) |_| null else |err| switch (err) {
             error.Untrusted => "the core sent a line that this UI cannot read",
             error.ReadFailed => if (self.in.err != null and self.in.err.? == error.Canceled) {
-                // `stop` gave up on the output; no one waits for the end any more.
+                // `stop` stopped waiting for the output; no one waits for the end any more.
                 _ = self.listening.cancel(io);
                 return;
             } else "cannot read what the core sends",

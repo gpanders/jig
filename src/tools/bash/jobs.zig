@@ -9,7 +9,7 @@ const max_output_lines = @import("../../tools.zig").max_output_lines;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-/// The most new output that one read gives back.
+/// The most new output returned by one read.
 const max_read = 50 * 1024;
 const max_kept = 2 * max_read;
 

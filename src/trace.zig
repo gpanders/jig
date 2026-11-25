@@ -35,8 +35,8 @@ pub const begin = Impl.begin;
 pub const mark = Impl.mark;
 
 /// Marks one moment named `name` with a number, such as a size in bytes.
-/// The number is computed even in a build without `-Dtrace`, so give one
-/// that is cheap to get.
+/// The number is computed even in a build without `-Dtrace`, so pass one
+/// that is cheap to compute.
 pub const count = Impl.count;
 
 const Off = struct {
@@ -79,7 +79,7 @@ const Signposts = struct {
     var log: c.os_log_t = undefined;
     /// Where the program's image starts. The system finds the names and
     /// formats from it. `__dso_handle` has the wrong address in Zig, so
-    /// `dladdr` gives it.
+    /// `dladdr` provides it.
     var image: *anyopaque = undefined;
 
     /// No arguments: a summary byte and a count of zero.

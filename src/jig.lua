@@ -68,7 +68,7 @@ function jig.tool(tool) end
 
 ---@class jig.event.UiAttach Attaching UI metadata and options.
 ---@field name string UI name.
----@field options table UI-specific options table. Any value can be a function of a `jig.UiContext`, which returns the value and an optional `jig.Expiry`. Jig calls it again when a field of `ctx` other than `now` changes, and at its expiry after at least 0.1 seconds. It must not depend on other state that changes. A function that fails gives nil.
+---@field options table UI-specific options table. Any value can be a function of a `jig.UiContext`, which returns the value and an optional `jig.Expiry`. Jig calls it again when a field of `ctx` other than `now` changes, and at its expiry after at least 0.1 seconds. It must not depend on other state that changes. If a function fails, the value is nil.
 
 ---Adds a hook during init. Hooks run in registration order. Mutate `event` to
 ---change the outcome; each hook gets the changes from earlier hooks.
@@ -305,7 +305,7 @@ jig.thinking = "medium"
 ---@type table<string, jig.Section>
 jig.prompt = {}
 
----@class jig.Attrs How a span looks. A UI gives each role its colors.
+---@class jig.Attrs How a span looks. A UI assigns each role its colors.
 ---@field role? "normal"|"muted"|"accent"|"added"|"removed"|"warning"|"error"|"hint"
 ---@field bold? boolean
 ---@field italic? boolean

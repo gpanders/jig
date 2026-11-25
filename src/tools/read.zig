@@ -51,7 +51,7 @@ pub const Details = struct {
     bytes: usize = 0,
 };
 
-/// What `resultData` gives: the lines of a text file, or the type and size of
+/// What `resultData` returns: the lines of a text file, or the type and size of
 /// an image.
 pub const Data = struct {
     /// The lines read, without their numbers.

@@ -725,7 +725,7 @@ pub const Selected = struct { model: []const u8, level: ?models.Level };
 /// The arguments of a core, from the arguments of the UI or of the core
 /// before it. With an `id`, the new core goes on with that session. With
 /// `selected`, it starts with that model and level, whatever the arguments
-/// or the session say.
+/// or the session select.
 pub fn coreArgs(
     arena: std.mem.Allocator,
     exe: []const u8,
@@ -737,7 +737,7 @@ pub fn coreArgs(
 }
 
 /// The arguments of a UI that starts again and attaches to the core on
-/// `fd`. The core tells the UI its session and selection, so they are left
+/// `fd`. The core sends the UI its session and selection, so they are left
 /// out.
 pub fn uiArgs(
     arena: std.mem.Allocator,
@@ -1523,7 +1523,7 @@ const Catalogs = struct {
     io: std.Io,
     env: *const std.process.Environ.Map,
     host: ?*extension.Host,
-    /// As `init.lua` gave them, without the models of their catalogs.
+    /// As `init.lua` set them, without the models of their catalogs.
     given: []const config.ProviderEntry,
     /// The providers with the models of the copies, for `config.build`.
     merged: []config.ProviderEntry,
@@ -1548,7 +1548,7 @@ const Catalogs = struct {
         /// Null without a place for the copy.
         path: ?[]const u8,
         etag: ?[]const u8 = null,
-        /// Null until a copy or the server gave them.
+        /// Null until a copy or the server provides them.
         remote: ?[]const config.Model = null,
         /// The models came from a copy at the start.
         copied: bool = false,
@@ -1713,7 +1713,7 @@ const Catalogs = struct {
             );
         }
         // ziglint-ignore: Z026
-        self.give(core, null) catch {};
+        self.publish(core, null) catch {};
     }
 
     fn refresh(
@@ -1750,7 +1750,7 @@ const Catalogs = struct {
                     .err,
                     try scratch.print("the catalog of {s} could not be fetched: {s}; {s}", .{ name, reason, after }),
                 );
-                return if (first) self.give(core, name) else {};
+                return if (first) self.publish(core, name) else {};
             },
             else => |e| return e,
         };
@@ -1766,7 +1766,7 @@ const Catalogs = struct {
                     .err,
                     try scratch.print("the catalog of {s} cannot be read: {s}; {s}", .{ name, reason, after }),
                 );
-                return if (first) self.give(core, name) else {};
+                return if (first) self.publish(core, name) else {};
             },
         };
         if (parsed.cut) notify.send(notify.ctx, .err, try cutText(scratch, name));
@@ -1778,7 +1778,7 @@ const Catalogs = struct {
                 try scratch.print("cannot keep a copy of the catalog of {s}: {t}", .{ name, err }),
             );
         };
-        try self.give(core, name);
+        try self.publish(core, name);
     }
 
     fn report(ctx: *anyopaque, percent: u8) void {
@@ -1788,7 +1788,7 @@ const Catalogs = struct {
 
     /// Publishes the combined model list to the agent. Marks `done` (or all
     /// providers if null) as no longer pending.
-    fn give(self: *Catalogs, core: *agent.Agent, done: ?[]const u8) error{OutOfMemory}!void {
+    fn publish(self: *Catalogs, core: *agent.Agent, done: ?[]const u8) error{OutOfMemory}!void {
         const arena = self.kept.allocator();
         var index: usize = 0;
         while (index < self.pending.items.len) {
@@ -1934,7 +1934,7 @@ fn runCore(init: std.process.Init, options: Core) !void {
     try core.start();
     defer core.stop();
     if (options.servers) |servers| servers.start(core.notifier());
-    // Before the core stops, so that no server tells a core that is gone.
+    // Before the core stops, so that no server sends to a core that is gone.
     defer if (options.servers) |servers| servers.stop();
     var refresh: ?std.Io.Future(
         void,

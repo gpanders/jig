@@ -1571,7 +1571,7 @@ fn escape(arena: Allocator, out: *std.ArrayList(u8), text: []const u8) Allocator
 const testing = std.testing;
 
 /// Markdown and the HTML that the CommonMark reference renderer, or GFM for
-/// tables and strikethrough, gives for it.
+/// tables and strikethrough, produces for it.
 const Case = struct { []const u8, []const u8 };
 
 const conformance = [_]Case{

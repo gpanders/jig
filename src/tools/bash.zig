@@ -33,7 +33,7 @@ pub const definition = .{
     },
 };
 
-/// Seconds that a command runs when the call gives no timeout.
+/// Seconds that a command runs when the call sets no timeout.
 const default_timeout = 120;
 
 pub const Args = struct {
@@ -76,7 +76,7 @@ pub const Output = struct {
     file_total: u64 = 0,
 };
 
-/// What `resultData` gives for a call. Fields that do not apply are null.
+/// What `resultData` returns for a call. Fields that do not apply are null.
 pub const Data = struct {
     output: ?[]const u8 = null,
     code: ?i32 = null,

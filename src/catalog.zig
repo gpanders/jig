@@ -78,7 +78,7 @@ fn etagPath(arena: Allocator, path: []const u8) error{OutOfMemory}![]const u8 {
 }
 
 /// Receives how much of the body arrived, in whole percents, each time that
-/// number grows. Only for a body whose length the server gave.
+/// number grows. Only for a body whose length the server sent.
 pub const Progress = struct {
     ctx: *anyopaque,
     report: *const fn (ctx: *anyopaque, percent: u8) void,
@@ -93,7 +93,7 @@ pub const Fetched = union(enum) {
 pub const FetchError = error{ Failed, OutOfMemory, Canceled };
 
 /// Asks for the catalog, with `etag` as the tag of the copy that jig has.
-/// The body lives in `arena`. With `error.Failed`, `reason` tells why.
+/// The body lives in `arena`. With `error.Failed`, `reason` describes the failure.
 pub fn fetch(
     client: *http_client.Client,
     arena: Allocator,
@@ -205,7 +205,7 @@ fn receive(
 }
 
 /// The models of a body in the OpenAI form, `{"data":[{"id":...}]}`, each
-/// with its id as its name. With `error.Invalid`, `reason` tells why.
+/// with its id as its name. With `error.Invalid`, `reason` describes the problem.
 pub fn parseOpenAi(
     arena: Allocator,
     body: []const u8,

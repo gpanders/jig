@@ -77,7 +77,7 @@ pub const Places = struct {
     closed: []const []const u8 = &.{},
     /// Absolute paths that commands may read but not write.
     sealed: []const []const u8 = &.{},
-    /// Absolute paths that commands may read, whatever the rules say, but
+    /// Absolute paths that commands may read, regardless of the rules, but
     /// not write.
     readable: []const []const u8 = &.{},
 };
@@ -115,7 +115,7 @@ pub const Policy = struct {
         return false;
     }
 
-    /// The Seatbelt profile that gives a process the limits of the policy.
+    /// The Seatbelt profile that applies the limits of the policy to a process.
     pub fn profile(self: *const Policy, arena: Allocator) Allocator.Error![:0]const u8 {
         var out: std.ArrayList(u8) = .empty;
         try out.appendSlice(

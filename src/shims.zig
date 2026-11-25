@@ -598,7 +598,7 @@ fn runOrFail(
     var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const cwd = cwd_buffer[0..try std.process.currentPath(io, &cwd_buffer)];
     const call = std.fmt.parseInt(u64, env.get(sandbox.call_variable) orelse "0", 10) catch 0;
-    const outcome = ask(
+    const outcome = query(
         arena,
         io,
         socket,
@@ -645,7 +645,7 @@ fn runOrFail(
 
 /// Queries the core socket at `socket` for `check`, returning the outcome in
 /// `arena`.
-fn ask(arena: Allocator, io: Io, socket: []const u8, check: Check) !protocol.core.Response.Outcome {
+fn query(arena: Allocator, io: Io, socket: []const u8, check: Check) !protocol.core.Response.Outcome {
     const stream = try (try net.UnixAddress.init(socket)).connect(io);
     defer stream.close(io);
     var out_buffer: [4096]u8 = undefined;
@@ -1109,7 +1109,7 @@ test "a shim reports a missing answer" {
         }
     };
     var answering = try io.concurrent(Answer.once, .{ &server, "" });
-    const asked = ask(arena, io, socket, .{ .command = "tool" });
+    const asked = query(arena, io, socket, .{ .command = "tool" });
     // ziglint-ignore: Z026
     answering.cancel(io) catch {};
     try testing.expectError(error.NoAnswer, asked);

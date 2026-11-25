@@ -38,7 +38,7 @@ pub const Output = struct {
     hunks: []const Hunk,
 };
 
-/// What `resultData` gives for an edit.
+/// What `resultData` returns for an edit.
 pub const Data = struct {
     path: []const u8,
     added: usize,
@@ -65,7 +65,7 @@ pub const Hunk = struct {
     new_start: usize,
     old_lines: usize,
     new_lines: usize,
-    /// Each line with its sign, as `git diff` gives it: " ", "-" or "+".
+    /// Each line with its sign, as `git diff` prints it: " ", "-" or "+".
     lines: []const []const u8,
 };
 

@@ -215,7 +215,7 @@ pub const Methods = struct {
 };
 
 /// Reads one response or notification from a line without its line break.
-/// `methods` gives the method of a response's request; a response to no
+/// `methods` holds the method of a response's request; a response to no
 /// request is invalid. A response whose error or result does not fit its
 /// method fails the request with `unreadable`. The caller owns the message.
 pub fn readMessage(gpa: Allocator, line: []const u8, methods: Methods) ReadError!Message {

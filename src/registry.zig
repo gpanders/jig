@@ -269,9 +269,9 @@ pub const Registry = struct {
 
     pub fn runEnd(self: *const Registry, notify: ?tools.Notify) void {
         for (self.hooks) |hook| {
-            const tell = hook.run_end orelse continue;
+            const on_end = hook.run_end orelse continue;
             var diagnostics: Diagnostics = .{};
-            tell(hook.ctx, &diagnostics) catch |err| failed(notify, hook, "run_end", err, &diagnostics);
+            on_end(hook.ctx, &diagnostics) catch |err| failed(notify, hook, "run_end", err, &diagnostics);
         }
     }
 

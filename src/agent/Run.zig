@@ -2,10 +2,10 @@
 //! until the model replies without calls. Each request, with its reply and
 //! that reply's calls, is one turn.
 //!
-//! A run only decides. It takes events and gives commands. The loop runs
-//! the commands and answers with events. When a command fails for lack of
-//! memory, the loop skips the commands after it and gives the run
-//! `out_of_memory`.
+//! A run only decides. It receives events and returns commands. The loop
+//! runs the commands and sends their results back as events. When a command
+//! fails for lack of memory, the loop skips the commands after it and sends
+//! the run `out_of_memory`.
 
 const std = @import("std");
 
@@ -64,7 +64,7 @@ pub const Compaction = enum {
     auto,
     /// The provider refused the request as too long.
     overflow,
-    /// The user asked for it. Only the owner gives it, outside a run.
+    /// The user asked for it. Only the owner sends it, outside a run.
     manual,
 };
 
@@ -164,7 +164,7 @@ pub const Outcome = enum { done, out_of_memory };
 /// Starts the run. Give `out` room for `max_commands`.
 pub fn begin(self: *Run, out: *Commands) void {
     assert(self.state == .waiting_model);
-    self.ask(out);
+    self.requestModel(out);
 }
 
 /// Processes `event` and appends resulting commands to `out` (capacity
@@ -200,7 +200,7 @@ pub fn handle(self: *Run, event: Event, out: *Commands) void {
     }
 }
 
-fn ask(self: *Run, out: *Commands) void {
+fn requestModel(self: *Run, out: *Commands) void {
     self.state = .waiting_model;
     self.retries = 0;
     out.appendAssumeCapacity(.add_events);
@@ -269,7 +269,7 @@ fn compacted(self: *Run, result: @FieldType(Event, "compacted"), out: *Commands)
             .ok => {
                 // Skip auto compaction on the retry so a still-large context does not compact twice.
                 self.spent.insert(.auto);
-                self.ask(out);
+                self.requestModel(out);
             },
             .failed => self.finish(.done, out),
         },
@@ -334,14 +334,14 @@ fn replied(self: *Run, reply: @FieldType(Streamed, "finished"), out: *Commands) 
     if (reply.reason != .length) self.truncations = 0;
     if (reply.calls == 0) {
         if (reply.reason == .length) out.appendAssumeCapacity(.{ .notice = .token_limit });
-        if (reply.events_pending) return self.ask(out);
+        if (reply.events_pending) return self.requestModel(out);
         return self.finish(.done, out);
     }
     if (reply.reason == .length) {
         out.appendAssumeCapacity(.{ .answer_calls = .truncated });
         if (self.truncations < self.max_truncations) {
             self.truncations += 1;
-            return self.ask(out);
+            return self.requestModel(out);
         }
         out.appendAssumeCapacity(.{ .notice = .token_limit });
         return self.finish(.done, out);
@@ -362,7 +362,7 @@ fn callsEnded(self: *Run, count: u32, out: *Commands) void {
         return self.stop(out);
     }
     if (self.next < self.calls) return out.appendAssumeCapacity(.{ .call = self.next });
-    self.ask(out);
+    self.requestModel(out);
 }
 
 fn stop(self: *Run, out: *Commands) void {
@@ -379,7 +379,7 @@ const testing = std.testing;
 
 const Step = struct { Event, []const Command };
 
-/// Begins a run and gives it each event, checking the commands for each.
+/// Begins a run and sends it each event, checking the commands for each.
 fn expectSteps(run: *Run, steps: []const Step) !void {
     var buffer: [max_commands]Command = undefined;
     var out: Commands = .initBuffer(&buffer);

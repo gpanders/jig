@@ -33,11 +33,11 @@ pub const Assistant = struct {
     state: ?State = null,
 };
 
-/// Data that an API gave with a reply and needs back in later requests,
+/// Data that an API sent with a reply and needs back in later requests,
 /// such as signed reasoning. Only an API of the same shape reads it.
 pub const State = struct {
     shape: models.Shape,
-    /// The full name of the model that gave it. Another model does not read it.
+    /// The full name of the model that produced it. Another model does not read it.
     model: []const u8 = "",
     /// A JSON value.
     json: []const u8,

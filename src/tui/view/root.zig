@@ -274,7 +274,7 @@ pub const View = struct {
     selection: ?struct { anchor: Spot, head: Spot } = null,
     /// The press that went down cleared a selection.
     dismissed: bool = false,
-    /// The state that a drag with ctrl or alt held gives each item it moves over.
+    /// The state that a drag with ctrl or alt held sets on each item it moves over.
     folding: ?bool = null,
     /// The last press of the left button, which a quick press at the same
     /// place counts on from.

@@ -26,12 +26,12 @@ pub const Fake = struct {
         const self: *Fake = @ptrCast(@alignCast(ctx));
         // A message after a tool result is the closing answer of the script.
         if (request.messages.len > 0 and request.messages[request.messages.len - 1] == .tool_result) {
-            return say(out, "done");
+            return replyText(out, "done");
         }
         const prompt = lastUser(request.messages);
 
         if (std.mem.eql(u8, prompt, "ping")) {
-            return say(out, "pong");
+            return replyText(out, "pong");
         }
         if (std.mem.eql(u8, prompt, "tools")) {
             return self.toolTour(out);
@@ -107,7 +107,7 @@ pub const Fake = struct {
         return .stop;
     }
 
-    fn say(out: provider.StreamSink, text: []const u8) provider.Finish {
+    fn replyText(out: provider.StreamSink, text: []const u8) provider.Finish {
         out.textDelta(text);
         return .stop;
     }

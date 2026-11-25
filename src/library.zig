@@ -13,7 +13,7 @@ const c = lua.c;
 const State = lua.State;
 const Host = extension.Host;
 
-/// The most bytes that a read gives.
+/// The most bytes returned by a read.
 pub const max_read = 64 * 1024 * 1024;
 
 pub const fs_functions = .{
@@ -45,7 +45,7 @@ pub const global_functions = .{
     .{ "dofile", luaDofile },
 };
 
-/// The most bytes that `jig.crypto.randombytes` gives.
+/// The most bytes returned by `jig.crypto.randombytes`.
 const max_random = 1024 * 1024;
 
 /// Seconds that `jig.process.run` waits for a command when it is given no timeout.

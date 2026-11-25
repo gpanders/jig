@@ -213,7 +213,7 @@ pub fn main(agent: *Agent) void {
             },
             .done => {
                 self.working -= 1;
-                self.forgetCall();
+                self.clearCall();
                 self.finish();
             },
             .run => |answered| {
@@ -303,7 +303,7 @@ pub fn main(agent: *Agent) void {
         error.Canceled => unreachable,
     };
     std.debug.assert(self.children.items.len == 0);
-    self.forgetCall();
+    self.clearCall();
     for (self.pending_events.items) |event| event.deinit(agent.gpa);
     self.pending_events.deinit(agent.gpa);
     for (self.unseen.items) |notice| agent.gpa.free(notice.text);
@@ -549,7 +549,7 @@ fn refreshAt(self: *Owner, expires: ?i64) void {
 fn observe(self: *Owner, message: protocol.core.Message) void {
     switch (message) {
         .tool_start => |start| {
-            self.forgetCall();
+            self.clearCall();
             const gpa = self.agent.gpa;
             const id = gpa.dupe(u8, start.call_id) catch return;
             const copy = actions.copyList(gpa, start.actions) catch return gpa.free(id);
@@ -558,7 +558,7 @@ fn observe(self: *Owner, message: protocol.core.Message) void {
         },
         .tool_result => |result| if (self.call) |call| {
             if (std.mem.eql(u8, call.id, result.call_id)) {
-                self.forgetCall();
+                self.clearCall();
                 self.publish();
             }
         },
@@ -621,7 +621,7 @@ fn cancelDialogs(self: *Owner) void {
     if (before != null) self.sendStatus();
 }
 
-fn forgetCall(self: *Owner) void {
+fn clearCall(self: *Owner) void {
     if (self.call) |call| call.deinit(self.agent.gpa);
     self.call = null;
 }
@@ -1462,7 +1462,7 @@ fn runCommand(self: *Owner, driven: *Driven, command: Run.Command) ?Run.Event {
     driven.session.out = null;
     self.workers.concurrent(io, worker, .{ driven, command }) catch {
         driven.session.out = self.ownSink();
-        driven.session.say(.err, "no task is free to run the request");
+        driven.session.notify(.err, "no task is free to run the request");
         return .out_of_memory;
     };
     driven.handed_off = true;

@@ -220,7 +220,7 @@ pub const Agent = struct {
         }
     };
 
-    /// The owner gives the taker the prompts and then sets `done`.
+    /// The owner passes the prompts to the taker and then sets `done`.
     /// Whether a catalog of models downloads that no copy stands in for.
     pub const CatalogState = union(enum) {
         idle,
@@ -1011,7 +1011,7 @@ pub const Agent = struct {
         }
     };
 
-    /// Evaluates the functions in the options of `job` and gives the owner
+    /// Evaluates the functions in the options of `job` and sends the owner
     /// the result. Owns `job` and frees it before returning.
     pub fn paintWorker(self: *Agent, job: *PaintJob) void {
         defer job.deinit(self.gpa);
@@ -1027,7 +1027,7 @@ pub const Agent = struct {
         self.events.putUncancelable(self.io, .{ .painted = painted }) catch unreachable;
     }
 
-    /// Runs the ui_attach hooks of `attach` and gives the owner what they
+    /// Runs the ui_attach hooks of `attach` and sends the owner what they
     /// made. Runs on a task of its own, which the owner started.
     pub fn attachWorker(self: *Agent, attach: Attach) void {
         defer attach.deinit(self.gpa);
@@ -1541,7 +1541,7 @@ test "a UI that attaches later gets the selection and the usage of the session" 
     try harness.agent.fillUsage(arena_state.allocator(), &status);
     try testing.expectEqual(@as(u64, 7), status.usage.input);
 
-    _ = try harness.ask(.{ .set_model = try testing.allocator.dupe(u8, "plain") });
+    _ = try harness.roundTrip(.{ .set_model = try testing.allocator.dupe(u8, "plain") });
     try harness.agent.choose("narrow", .low);
     try harness.log.waitFor(.selection, 2);
 
@@ -1682,12 +1682,12 @@ const Harness = struct {
     }
 
     /// Sends a request and returns whether it was done, or why it failed.
-    fn ask(self: *Harness, method: Request.Method) !Answered {
-        return self.askFrom(self.log.sink(), method);
+    fn roundTrip(self: *Harness, method: Request.Method) !Answered {
+        return self.roundTripFrom(self.log.sink(), method);
     }
 
-    /// `ask` from `from`, whose responses reach the log.
-    fn askFrom(self: *Harness, from: UiSink, method: Request.Method) !Answered {
+    /// `roundTrip` from `from`, whose responses reach the log.
+    fn roundTripFrom(self: *Harness, from: UiSink, method: Request.Method) !Answered {
         self.log.collect();
         const answered = self.log.count(.response);
         const id = self.next_id;
@@ -2219,7 +2219,7 @@ const Valve = struct {
 
     /// Attaches in place of the log of `harness`, then shuts.
     fn attach(self: *Valve, harness: *Harness) !void {
-        try testing.expectEqual(.ok, try harness.ask(.detach));
+        try testing.expectEqual(.ok, try harness.roundTrip(.detach));
         self.open.set(testing.io);
         try harness.sendFrom(self.sink(), .{ .attach = .{} });
         try self.log.waitFor(.response, 1);
@@ -2342,7 +2342,7 @@ test "the messages for a UI whose ui_attach hooks run wait in its outbox, with i
     defer harness.deinit();
     defer gate.open.set(testing.io);
 
-    try testing.expectEqual(.ok, try harness.ask(.detach));
+    try testing.expectEqual(.ok, try harness.roundTrip(.detach));
     try harness.sendFrom(next.sink(), .{ .attach = .{ .options = try testing.allocator.dupe(u8, "{}") } });
     gate.entered.waitUncancelable(testing.io);
     const sent = 8;
@@ -3092,7 +3092,7 @@ test "tool call metadata includes session, model and level" {
     try harness.run("go");
     const first = harness.request(1).messages;
     try testing.expectEqualStrings(session_id ++ " fake/wide high", first[first.len - 1].tool_result.text);
-    _ = try harness.ask(.{ .set_model = try testing.allocator.dupe(u8, "plain") });
+    _ = try harness.roundTrip(.{ .set_model = try testing.allocator.dupe(u8, "plain") });
     try harness.run("again");
     const second = harness.request(3).messages;
     try testing.expectEqualStrings(session_id ++ " fake/plain none", second[second.len - 1].tool_result.text);
@@ -3189,7 +3189,7 @@ test "restart while busy returns busy without interrupting the prompt" {
 
     try harness.submit("ping");
     try harness.log.waitFor(.text_delta, 1);
-    try testing.expectEqual(.busy, try harness.ask(.restart));
+    try testing.expectEqual(.busy, try harness.roundTrip(.restart));
     harness.script.release();
     try harness.log.waitFor(.agent_end, 1);
 
@@ -3208,8 +3208,8 @@ test "idle restart runs hook with selection and reports failure" {
 
     // The model that was selected last and the level that the user asked
     // for, also when no prompt used them.
-    _ = try harness.ask(.{ .set_model = try testing.allocator.dupe(u8, "plain") });
-    try testing.expectEqual(.ok, try harness.ask(.restart));
+    _ = try harness.roundTrip(.{ .set_model = try testing.allocator.dupe(u8, "plain") });
+    try testing.expectEqual(.ok, try harness.roundTrip(.restart));
 
     try restart.called.waitTimeout(
         testing.io,
@@ -3220,10 +3220,10 @@ test "idle restart runs hook with selection and reports failure" {
     try testing.expectEqualStrings("fake/plain", restart.model.?);
     try testing.expectEqual(models.default_level, restart.level.?);
     // After a restart result no UI is attached.
-    try testing.expectEqual(.not_primary, try harness.ask(.restart));
-    try testing.expectEqual(.ok, try harness.ask(.{ .attach = .{} }));
+    try testing.expectEqual(.not_primary, try harness.roundTrip(.restart));
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .attach = .{} }));
     // Its response follows what the attach sent.
-    try testing.expectEqual(.ok, try harness.ask(.interrupt));
+    try testing.expectEqual(.ok, try harness.roundTrip(.interrupt));
     try testing.expect(hasNotice(&harness, "cannot restart: FileNotFound"));
 }
 
@@ -3254,7 +3254,7 @@ test "stop succeeds from primary UI and is refused from another UI" {
     try harness.sendFrom(other.sink(), .stop);
     try other.waitFor(.response, 1);
     try testing.expectEqual(.not_primary, other.events.items[0].response.outcome.err.code);
-    try testing.expectEqual(.ok, try harness.ask(.stop));
+    try testing.expectEqual(.ok, try harness.roundTrip(.stop));
     try harness.sendFrom(other.sink(), .{ .submit = try testing.allocator.dupe(u8, "late") });
     try other.waitFor(.response, 2);
     try testing.expectEqual(.refused, other.events.items[1].response.outcome.err.code);
@@ -3264,7 +3264,7 @@ test "restart of a core that cannot restart fails" {
     var harness: Harness = undefined;
     try harness.init(&.{});
     defer harness.deinit();
-    try testing.expectEqual(.restart_failed, try harness.ask(.restart));
+    try testing.expectEqual(.restart_failed, try harness.roundTrip(.restart));
 }
 
 /// The message of the last response.
@@ -3563,7 +3563,7 @@ test "running call exposes namespaced tool actions and interrupt via key or trig
     const stop = try bindingOf(&harness, "waiter.stop");
 
     try expectActions(&harness, &.{"compact"});
-    try testing.expectEqual(.unknown_action, try harness.ask(.{ .press = stop }));
+    try testing.expectEqual(.unknown_action, try harness.roundTrip(.{ .press = stop }));
     try testing.expect(!harness.agent.trigger("waiter.stop"));
 
     try harness.submit("go");
@@ -3577,13 +3577,13 @@ test "running call exposes namespaced tool actions and interrupt via key or trig
 
     // An action of a UI and a name the call lacks are no actions of the core.
     try harness.agent.bindings.bind(keys.parse("ctrl+q") catch unreachable, .{ .name = "tui:quit" }, "");
-    try testing.expectEqual(.unknown_action, try harness.ask(.{ .press = try bindingOf(&harness, "tui:quit") }));
-    try testing.expectEqual(.unknown_action, try harness.ask(.{ .press = 999 }));
+    try testing.expectEqual(.unknown_action, try harness.roundTrip(.{ .press = try bindingOf(&harness, "tui:quit") }));
+    try testing.expectEqual(.unknown_action, try harness.roundTrip(.{ .press = 999 }));
     try testing.expect(!harness.agent.trigger("waiter.fly"));
 
     try testing.expect(harness.agent.trigger("waiter.background"));
     try harness.log.waitFor(.tool_start, 2);
-    try testing.expectEqual(.ok, try harness.ask(.{ .press = stop }));
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .press = stop }));
     try harness.log.waitFor(.agent_end, 1);
     try testing.expectEqualStrings("got background", harness.request(1).messages[2].tool_result.text);
     try testing.expectEqualStrings("got stop", harness.request(2).messages[4].tool_result.text);
@@ -3662,7 +3662,7 @@ test "compact action summarizes with binding instructions for subsequent prompts
     try harness.run("first");
     try expectActions(&harness, &.{"compact"});
     const ends = harness.log.count(.agent_end);
-    try testing.expectEqual(.ok, try harness.ask(.{ .press = key }));
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .press = key }));
     try harness.log.waitFor(.agent_end, ends + 1);
     const asked = harness.request(1).messages;
     try testing.expectEqual(2, asked.len);
@@ -3810,11 +3810,14 @@ test "dialog replies route once to handler and close rejects further replies" {
     try testing.expectEqual(id, shown.id);
     try testing.expectEqualStrings("b", shown.body.select.items[1].label);
 
-    try testing.expectEqual(.ok, try harness.ask(.{ .dialog_reply = .{ .id = id, .answer = .{ .select = 1 } } }));
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .dialog_reply = .{ .id = id, .answer = .{ .select = 1 } } }));
     const submitted = try received.waitFor(1);
     try testing.expectEqual(dialogs.Answer{ .select = 1 }, submitted.answer);
     // A reply closes the dialog.
-    try testing.expectEqual(.unknown_action, try harness.ask(.{ .dialog_reply = .{ .id = id, .answer = .cancel } }));
+    try testing.expectEqual(
+        .unknown_action,
+        try harness.roundTrip(.{ .dialog_reply = .{ .id = id, .answer = .cancel } }),
+    );
 
     const second = try harness.agent.openDialog(picked_dialog, received.handler());
     try testing.expect(second != id);
@@ -3824,7 +3827,7 @@ test "dialog replies route once to handler and close rejects further replies" {
     try testing.expectEqual(second, harness.log.events.items[harness.log.events.items.len - 1].dialog_close);
     try testing.expectEqual(
         .unknown_action,
-        try harness.ask(.{ .dialog_reply = .{ .id = second, .answer = .cancel } }),
+        try harness.roundTrip(.{ .dialog_reply = .{ .id = second, .answer = .cancel } }),
     );
     try testing.expectEqual(@as(usize, 1), received.replies.items.len);
 }
@@ -3839,7 +3842,7 @@ test "core reports blocked status for open dialogs and restores status on close"
 
     const id = try harness.agent.openDialog(picked_dialog, received.handler());
     try expectStatus(&harness.log, .{ .blocked = .question });
-    try testing.expectEqual(.ok, try harness.ask(.{ .dialog_reply = .{ .id = id, .answer = .{ .select = 0 } } }));
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .dialog_reply = .{ .id = id, .answer = .{ .select = 0 } } }));
     try expectStatus(&harness.log, .idle);
 
     var answer: ?bool = null;
@@ -3850,7 +3853,7 @@ test "core reports blocked status for open dialogs and restores status on close"
     } else unreachable;
     try testing.expectEqual(
         .ok,
-        try harness.ask(.{ .dialog_reply = .{ .id = shown, .answer = .{ .confirm = true } } }),
+        try harness.roundTrip(.{ .dialog_reply = .{ .id = shown, .answer = .{ .confirm = true } } }),
     );
     task.await(testing.io);
     try testing.expectEqual(true, answer.?);
@@ -3940,7 +3943,10 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
     defer harness.deinit();
 
     // Run one turn on initial session.
-    try testing.expectEqual(.ok, try harness.ask(.{ .submit = try testing.allocator.dupe(u8, "initial prompt") }));
+    try testing.expectEqual(
+        .ok,
+        try harness.roundTrip(.{ .submit = try testing.allocator.dupe(u8, "initial prompt") }),
+    );
     try harness.log.waitFor(.agent_end, 1);
 
     // list_sessions(all=false) returns work sessions, marking active session unlocked and other lock locked.
@@ -4039,7 +4045,7 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
     }
 
     // A prompt on the new session has empty prior history (only the new prompt).
-    try testing.expectEqual(.ok, try harness.ask(.{ .submit = try testing.allocator.dupe(u8, "fresh prompt") }));
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .submit = try testing.allocator.dupe(u8, "fresh prompt") }));
     try harness.log.waitFor(.agent_end, 2);
     const last_req = harness.request(harness.script.requests.items.len - 1);
     try testing.expectEqual(@as(usize, 1), last_req.messages.len);
@@ -4057,11 +4063,11 @@ test "new_session in unrecorded mode clears history and rotates affinity" {
     const first_affinity = try testing.allocator.dupe(u8, harness.agent.affinityId());
     defer testing.allocator.free(first_affinity);
 
-    try testing.expectEqual(.ok, try harness.ask(.{ .submit = try testing.allocator.dupe(u8, "hello") }));
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .submit = try testing.allocator.dupe(u8, "hello") }));
     try harness.log.waitFor(.agent_end, 1);
     try testing.expectEqual(@as(usize, 2), harness.agent.conversation.history.items.len);
 
-    try testing.expectEqual(.ok, try harness.ask(.new_session));
+    try testing.expectEqual(.ok, try harness.roundTrip(.new_session));
     try testing.expectEqual(@as(usize, 0), harness.agent.conversation.history.items.len);
     try testing.expect(!std.mem.eql(u8, first_affinity, harness.agent.affinityId()));
 }
@@ -4116,14 +4122,14 @@ test "run_action invokes core and custom extension actions by name and supports 
     try testing.expect(saw_custom);
 
     // run_action invokes it with args_json.
-    try testing.expectEqual(.ok, try harness.ask(.{ .run_action = .{
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .run_action = .{
         .name = try testing.allocator.dupe(u8, "custom.greet"),
         .args_json = try testing.allocator.dupe(u8, "{\"who\":\"world\"}"),
     } }));
     try testing.expectEqualStrings("42:{\"who\":\"world\"};", custom.called.items);
 
     // Unknown action fails with unknown_action.
-    try testing.expectEqual(.unknown_action, try harness.ask(.{ .run_action = .{
+    try testing.expectEqual(.unknown_action, try harness.roundTrip(.{ .run_action = .{
         .name = try testing.allocator.dupe(u8, "nope"),
     } }));
 
@@ -4135,7 +4141,7 @@ test "run_action invokes core and custom extension actions by name and supports 
         "{\"via\":\"key\"}",
     );
     const binding_id = try bindingOf(&harness, "custom.greet");
-    try testing.expectEqual(.ok, try harness.ask(.{ .press = binding_id }));
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .press = binding_id }));
     try testing.expectEqualStrings("42:{\"who\":\"world\"};42:{\"via\":\"key\"};", custom.called.items);
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -4162,7 +4168,7 @@ test "a dialog is cancelled if it cannot be displayed or the UI detaches" {
 
     const open = try harness.agent.openDialog(picked_dialog, received.handler());
     try harness.log.waitFor(.dialog_open, 1);
-    try testing.expectEqual(.ok, try harness.ask(.detach));
+    try testing.expectEqual(.ok, try harness.roundTrip(.detach));
     const detached = try received.waitFor(1);
     try testing.expectEqual(open, detached.id);
     try testing.expectEqual(dialogs.Answer.cancel, detached.answer);
@@ -4174,14 +4180,14 @@ test "a dialog is cancelled if it cannot be displayed or the UI detaches" {
     try testing.expectEqual(@as(usize, 1), harness.log.count(.dialog_open));
 
     const reject: UiSink = .{ .ctx = &harness.log, .sendFn = Reject.send };
-    try testing.expectEqual(.ok, try harness.askFrom(reject, .{ .attach = .{} }));
+    try testing.expectEqual(.ok, try harness.roundTripFrom(reject, .{ .attach = .{} }));
     const rejected = try harness.agent.openDialog(picked_dialog, received.handler());
     const cancelled = try received.waitFor(3);
     try testing.expectEqual(rejected, cancelled.id);
     try testing.expectEqual(dialogs.Answer.cancel, cancelled.answer);
     // A UI that refuses a message is detached.
     const late: dialogs.Reply = .{ .id = rejected, .answer = .{ .select = 0 } };
-    try testing.expectEqual(.not_attached, try harness.askFrom(reject, .{ .dialog_reply = late }));
+    try testing.expectEqual(.not_attached, try harness.roundTripFrom(reject, .{ .dialog_reply = late }));
 }
 
 const ConfirmAsk = struct {
@@ -4209,7 +4215,10 @@ test "confirm maps yes, no and cancel dialog answers" {
         try harness.log.waitFor(.dialog_open, round);
         const shown = harness.log.events.items[harness.log.events.items.len - 1].dialog_open;
         try testing.expectEqualStrings("Run jj?", shown.body.confirm.text.text);
-        try testing.expectEqual(.ok, try harness.ask(.{ .dialog_reply = .{ .id = shown.id, .answer = case[0] } }));
+        try testing.expectEqual(
+            .ok,
+            try harness.roundTrip(.{ .dialog_reply = .{ .id = shown.id, .answer = case[0] } }),
+        );
         task.await(testing.io);
         try testing.expectEqual(case[1], answer.?);
     }
@@ -4239,7 +4248,7 @@ test "confirm returns false on interrupt, abandon or missing UI" {
     try harness.log.waitFor(.dialog_close, 2);
     try testing.expectEqual(
         .unknown_action,
-        try harness.ask(.{ .dialog_reply = .{ .id = late, .answer = .{ .confirm = true } } }),
+        try harness.roundTrip(.{ .dialog_reply = .{ .id = late, .answer = .{ .confirm = true } } }),
     );
 
     try harness.send(.detach);
@@ -4274,7 +4283,7 @@ test "confirm answers while a function bound to a key runs" {
     const shown = harness.log.events.items[harness.log.events.items.len - 1].dialog_open;
     try testing.expectEqual(
         .ok,
-        try harness.ask(.{ .dialog_reply = .{ .id = shown.id, .answer = .{ .confirm = true } } }),
+        try harness.roundTrip(.{ .dialog_reply = .{ .id = shown.id, .answer = .{ .confirm = true } } }),
     );
     try answering.done.waitTimeout(testing.io, within);
     try testing.expect(answering.answer);
@@ -4292,7 +4301,7 @@ test "esc stops a function bound to a key while no prompt runs" {
     try expectActions(&harness, &.{"compact"});
     _ = try holdKey(&harness, &holding);
     try expectActions(&harness, &.{"interrupt"});
-    try testing.expectEqual(.ok, try harness.ask(.{ .press = try bindingOf(&harness, "interrupt") }));
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .press = try bindingOf(&harness, "interrupt") }));
     try holding.stopped.waitTimeout(testing.io, within);
     try expectActions(&harness, &.{"compact"});
 }
@@ -4359,7 +4368,7 @@ test "a key bound to a function runs it with the arguments of the binding" {
         if (binding.action == .name) testing.allocator.free(binding.action.name);
     };
 
-    try testing.expectEqual(.ok, try harness.ask(.{ .press = id }));
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .press = id }));
     for (0..2000) |_| {
         calls.mutex.lockUncancelable(testing.io);
         const done = calls.seen.items.len > 0;
@@ -5667,7 +5676,7 @@ test "replaceModels keeps selection by full name and notifies UI of selectable m
     var harness: Harness = undefined;
     try harness.initModels(&.{.{ .text = &.{"hi"} }}, &catalog_models, .high);
     defer harness.deinit();
-    try testing.expectEqual(.ok, try harness.ask(.{ .set_model = try testing.allocator.dupe(u8, "b") }));
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .set_model = try testing.allocator.dupe(u8, "b") }));
 
     const next = [_]models.Entry{
         .{ .name = "c", .id = "c", .provider = "fake", .max_output = 0 },
@@ -5700,8 +5709,8 @@ test "core without a model refuses work until models arrive" {
     defer harness.deinit();
 
     try testing.expectEqualStrings("", harness.agent.current().model);
-    try testing.expectEqual(.no_model, try harness.ask(.{ .submit = try testing.allocator.dupe(u8, "go") }));
-    try testing.expectEqual(.no_model, try harness.ask(.{ .set_thinking = .high }));
+    try testing.expectEqual(.no_model, try harness.roundTrip(.{ .submit = try testing.allocator.dupe(u8, "go") }));
+    try testing.expectEqual(.no_model, try harness.roundTrip(.{ .set_thinking = .high }));
     try testing.expectError(error.NoModel, harness.agent.choose(null, .high));
     try testing.expect(!harness.agent.trigger(actions.compact.name));
 
@@ -5728,7 +5737,7 @@ test "core without a model restarts with null model" {
     try harness.initOptions(&.{}, options);
     defer harness.deinit();
 
-    try testing.expectEqual(.ok, try harness.ask(.restart));
+    try testing.expectEqual(.ok, try harness.roundTrip(.restart));
     try restart.called.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
     try testing.expect(restart.asked);
     try testing.expectEqual(null, restart.model);
@@ -5910,7 +5919,7 @@ fn holdKey(harness: *Harness, holding: *Holding) !u32 {
     try harness.agent.bindings.bind(keys.parse("f5") catch unreachable, .{ .function = 1 }, "");
     const all = try harness.agent.bindings.snapshot(arena_state.allocator());
     const key = all[all.len - 1].id;
-    try testing.expectEqual(.ok, try harness.ask(.{ .press = key }));
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .press = key }));
     try holding.entered.waitTimeout(testing.io, within);
     return key;
 }
@@ -6044,12 +6053,12 @@ test "set_thinking selects the level, or the nearest one that the model supports
     try harness.initModels(&.{}, &choices, .high);
     defer harness.deinit();
 
-    try testing.expectEqual(.ok, try harness.ask(.{ .set_thinking = .off }));
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .set_thinking = .off }));
     try expectSelection(&harness, "fake/wide", .off);
-    _ = try harness.ask(.{ .set_thinking = .low });
+    _ = try harness.roundTrip(.{ .set_thinking = .low });
     try expectSelection(&harness, "fake/wide", .low);
     // Wide has no medium, so it reasons at high.
-    _ = try harness.ask(.{ .set_thinking = .medium });
+    _ = try harness.roundTrip(.{ .set_thinking = .medium });
     try expectSelection(&harness, "fake/wide", .high);
 }
 
@@ -6080,9 +6089,9 @@ test "non-reasoning model stays off while preserving requested level for later m
     try harness.initModels(&.{}, &choices, .low);
     defer harness.deinit();
 
-    _ = try harness.ask(.{ .set_model = try testing.allocator.dupe(u8, "plain") });
+    _ = try harness.roundTrip(.{ .set_model = try testing.allocator.dupe(u8, "plain") });
     try expectSelection(&harness, "fake/plain", null);
-    _ = try harness.ask(.{ .set_model = try testing.allocator.dupe(u8, "narrow") });
+    _ = try harness.roundTrip(.{ .set_model = try testing.allocator.dupe(u8, "narrow") });
     try expectSelection(&harness, "fake/narrow", .low);
 }
 
@@ -6091,19 +6100,25 @@ test "model selection accepts full or short name and rejects unknown or unavaila
     try harness.initModels(&.{}, &choices, .high);
     defer harness.deinit();
 
-    try testing.expectEqual(.ok, try harness.ask(.{ .set_model = try testing.allocator.dupe(u8, "narrow") }));
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .set_model = try testing.allocator.dupe(u8, "narrow") }));
     try expectSelection(&harness, "fake/narrow", .medium);
 
-    try testing.expectEqual(.ok, try harness.ask(.{ .set_model = try testing.allocator.dupe(u8, "fake/plain") }));
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .set_model = try testing.allocator.dupe(u8, "fake/plain") }));
     try expectSelection(&harness, "fake/plain", null);
-    try testing.expectEqual(.ok, try harness.ask(.{ .set_model = try testing.allocator.dupe(u8, "narrow") }));
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .set_model = try testing.allocator.dupe(u8, "narrow") }));
 
-    try testing.expectEqual(.unknown_model, try harness.ask(.{ .set_model = try testing.allocator.dupe(u8, "nope") }));
     try testing.expectEqual(
         .unknown_model,
-        try harness.ask(.{ .set_model = try testing.allocator.dupe(u8, "away/narrow") }),
+        try harness.roundTrip(.{ .set_model = try testing.allocator.dupe(u8, "nope") }),
     );
-    try testing.expectEqual(.unknown_model, try harness.ask(.{ .set_model = try testing.allocator.dupe(u8, "away") }));
+    try testing.expectEqual(
+        .unknown_model,
+        try harness.roundTrip(.{ .set_model = try testing.allocator.dupe(u8, "away/narrow") }),
+    );
+    try testing.expectEqual(
+        .unknown_model,
+        try harness.roundTrip(.{ .set_model = try testing.allocator.dupe(u8, "away") }),
+    );
     try testing.expectEqual(@as(usize, 3), harness.log.count(.selection));
     try expectSelection(&harness, "fake/narrow", .medium);
 }
@@ -6133,7 +6148,7 @@ test "external model choice notifies UI and applies to next request" {
     try testing.expectEqual(models.Level.low, harness.request(0).level);
 
     // The level that was chosen comes back with a model that has it.
-    _ = try harness.ask(.{ .set_model = try testing.allocator.dupe(u8, "wide") });
+    _ = try harness.roundTrip(.{ .set_model = try testing.allocator.dupe(u8, "wide") });
     try expectSelection(&harness, "fake/wide", .low);
 }
 
@@ -6147,8 +6162,8 @@ test "a change during a request applies from the next request of the same prompt
 
     try harness.submit("go");
     try harness.log.waitFor(.text_delta, 1);
-    _ = try harness.ask(.{ .set_thinking = .off });
-    _ = try harness.ask(.{ .set_model = try testing.allocator.dupe(u8, "narrow") });
+    _ = try harness.roundTrip(.{ .set_thinking = .off });
+    _ = try harness.roundTrip(.{ .set_model = try testing.allocator.dupe(u8, "narrow") });
     harness.script.release();
     try harness.log.waitFor(.agent_end, 1);
 
@@ -7098,7 +7113,7 @@ test "compaction retries transient provider failures" {
 
     try harness.run("first prompt with enough content to exceed keep_recent");
     try harness.run("second prompt");
-    try testing.expectEqual(.ok, try harness.ask(.{ .run_action = .{
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .run_action = .{
         .name = try testing.allocator.dupe(u8, actions.compact.name),
         .args_json = try testing.allocator.dupe(u8, ""),
     } }));

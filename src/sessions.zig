@@ -511,7 +511,7 @@ fn compact(gpa: Allocator, history: *std.ArrayList(Message), record: Compaction)
 }
 
 /// A request with a call that has no result fails. When the conversation ends
-/// with calls and not all of their results, gives the other calls a result.
+/// with calls and not all of their results, adds a result for the other calls.
 fn addMissingResults(gpa: Allocator, history: *std.ArrayList(Message)) Allocator.Error!void {
     var last = history.items.len;
     while (last > 0 and history.items[last - 1] == .tool_result) last -= 1;
@@ -543,7 +543,7 @@ const Calls = struct {
     }
 };
 
-/// The longest name that `safeName` gives.
+/// The longest name returned by `safeName`.
 pub const max_safe_name = 128;
 
 /// `call_id` as a file name: its first `max_safe_name` bytes, where each
@@ -1122,7 +1122,7 @@ const max_header_len = ("{\"type\":\"session\",\"version\":4294967295,\"id\":\"\
 
 /// Whether the session file holds only a valid header. A file that is in
 /// use, cannot be read, or is not valid is not empty, so that opening it
-/// says why.
+/// reports the reason.
 fn isEmpty(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8) bool {
     const file = dir.openFile(io, name, .{ .lock = .shared, .lock_nonblocking = true }) catch return false;
     defer file.close(io);
@@ -1692,7 +1692,7 @@ test "equivalent cwd paths map to same session directory while distinct paths di
         journal.close();
         try setModified(io, dir, "20260103T000000-00000000", 3);
 
-        // A damaged session is not skipped, so that opening it says what is wrong.
+        // A damaged session is not skipped, so that opening it reports what is wrong.
         const newer = "20260102T120000-00000000";
         const long_cwd: [max_header_len]u8 = @splat('w');
         const long_header = "{\"type\":\"session\",\"version\":1,\"id\":\"" ++ newer ++
@@ -1718,7 +1718,7 @@ test "equivalent cwd paths map to same session directory while distinct paths di
         try testing.expectEqualStrings("20260102T000000-00000000", &(try lastUsed(testing.allocator, io, dir)).?);
         try dir.deleteFile(io, newer ++ extension);
 
-        // A session that another core writes is not skipped, so that opening it says so.
+        // A session that another core writes is not skipped, so that opening it reports that.
         for ([_]bool{ false, true }) |has_record| {
             var held: Journal = undefined;
             try held.create(io, dir, newer, project);

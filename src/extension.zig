@@ -714,7 +714,7 @@ pub const Host = struct {
     };
 
     /// What `init.lua` made of the settings on `jig`. A value that cannot
-    /// be read gives a notice and its default, except a sandbox, which then
+    /// be read produces a notice and takes its default, except a sandbox, which then
     /// has no rules of the user: a mistake in it must not turn the sandbox off.
     /// The catalog `parse` functions of the result stay valid until the next read.
     pub fn readSettings(self: *Host, arena: Allocator, defaults: Settings) error{OutOfMemory}!Settings {
@@ -1400,7 +1400,7 @@ pub const Host = struct {
     fn reportOptionsFailure(self: *Host, failure: []const u8) void {
         const hash = std.hash.Wyhash.hash(0, failure) | 1;
         if (self.options_failure.swap(hash, .acq_rel) != hash) {
-            self.tell(.err, failure);
+            self.showLine(.err, failure);
         }
     }
 
@@ -1536,7 +1536,7 @@ pub const Host = struct {
                 host.posted.remove(&self.node);
             }
             if (request.failure != null) switch (self.run) {
-                .key => host.tell(.err, work.message()),
+                .key => host.showLine(.err, work.message()),
                 .delivery => |delivery| host.failedDelivery(delivery.reply, work.message()),
             };
             const ended = self.ended;
@@ -1576,8 +1576,8 @@ pub const Host = struct {
             var buffer: [256]u8 = undefined;
             const text = std.mem.print(&buffer, "the dialog of the hook {s} failed", .{name}) catch
                 "the dialog of a hook failed";
-            self.tell(.err, text);
-        } else self.tell(.err, message);
+            self.showLine(.err, text);
+        } else self.showLine(.err, message);
         var forget: DialogForget = .{ .host = self, .id = reply.id };
         self.vm.protect(DialogForget, DialogForget.body, &forget) catch |err| switch (err) {
             // Table deletion does not allocate; only a finalizer can fail.
@@ -1585,7 +1585,7 @@ pub const Host = struct {
         };
     }
 
-    fn forgetDialog(self: *Host, id: u32) void {
+    fn removeDialog(self: *Host, id: u32) void {
         var forget: DialogForget = .{ .host = self, .id = id };
         var work: Job = undefined;
         work.init(self, .task, null);
@@ -1701,7 +1701,7 @@ pub const Host = struct {
             if (!wait.done) break :blk null;
             break :blk self.waits.fetchRemove(id).?.value;
         } orelse {
-            // Drop before recanceling so `forgetDialog` runs on the actor.
+            // Drop before recanceling so `removeDialog` runs on the actor.
             self.dropWait(id);
             if (canceled) self.io.recancel();
             return "interrupted by the user";
@@ -1726,7 +1726,7 @@ pub const Host = struct {
     /// Closes dialog `id` and ends its hook's wait. Runs outside the VM.
     fn dropWait(self: *Host, id: u32) void {
         if (self.dialoger) |dialoger| dialoger.close(dialoger.ctx, id);
-        self.forgetDialog(id);
+        self.removeDialog(id);
         self.waits_lock.lockUncancelable(self.io);
         defer self.waits_lock.unlock(self.io);
         const ended = self.waits.fetchRemove(id).?.value;
@@ -1734,7 +1734,7 @@ pub const Host = struct {
     }
 
     /// Shows one line to the user: at once when the core runs.
-    fn tell(self: *Host, level: tools.Notify.Level, text: []const u8) void {
+    fn showLine(self: *Host, level: tools.Notify.Level, text: []const u8) void {
         if (self.sink) |sink| {
             sink.send(sink.ctx, level, text);
         } else {
@@ -1773,7 +1773,7 @@ pub const Host = struct {
             if (run.wait) |id| self.dropWait(id);
             if (run.pending_dialog) |id| if (self.awaitedBy(id) == null) {
                 if (self.dialoger) |dialoger| dialoger.close(dialoger.ctx, id);
-                self.forgetDialog(id);
+                self.removeDialog(id);
             };
         }
         var work: Job = undefined;
@@ -1782,14 +1782,14 @@ pub const Host = struct {
         self.runWith(&work, SandboxRun, &run) catch {
             if (work.request.stopped == .interrupted or abandoned.isSet()) return null;
             const message = try commandError(arena, check.command, work.message());
-            self.tell(.err, message);
+            self.showLine(.err, message);
             return .{ .deny = message };
         };
         if (abandoned.isSet()) return null;
         if (work.request.stopped) |stop| {
             if (stop == .interrupted) return null;
             const message = try commandError(arena, check.command, "timed out");
-            self.tell(.err, message);
+            self.showLine(.err, message);
             return .{ .deny = message };
         }
         if (run.wait) |id| {
@@ -2057,7 +2057,10 @@ const ToolRun = struct {
                 if (renderWithin(host.vm, ResultShow, ResultShow.body, &show)) {
                     result.summary = show.shown.summary;
                     result.expanded = show.shown.expanded;
-                } else |_| host.tell(.err, renderFailure(arena, self.tool.name, "renderresult", host.vm.takeMessage()));
+                } else |_| host.showLine(
+                    .err,
+                    renderFailure(arena, self.tool.name, "renderresult", host.vm.takeMessage()),
+                );
             },
             .tool => |found| if (!is_error) {
                 const render = found.render_result.?;
@@ -2297,7 +2300,7 @@ fn methodOf(state: State) struct { *const tools.Tool, Method } {
 }
 
 /// `ctx.tools.<name>`: the methods of the tool `name` when the call may use
-/// it, else nil. The name of the tool itself gives the tool that it took
+/// it, else nil. The name of the tool itself returns the tool that it took
 /// the place of, whose `execute` runs as part of the same call, without the
 /// hooks again.
 fn findTool(state_or_null: ?State) callconv(.c) c_int {
@@ -2684,7 +2687,7 @@ fn showCall(
     host.runBody(&work, CallShow, CallShow.body, &show) catch {
         // A render that no one waits for any more fails quietly.
         if (work.request.stopped != .interrupted) {
-            host.tell(.err, renderFailure(arena, self.name, "rendercall", work.message()));
+            host.showLine(.err, renderFailure(arena, self.name, "rendercall", work.message()));
         }
         return try rawCall(arena, args_json);
     };
@@ -2697,7 +2700,7 @@ fn rawCall(arena: Allocator, args_json: []const u8) Allocator.Error!tools.Render
 
 const usage_fields = .{ "input", "output", "cache_read", "cache_write" };
 
-/// A count that Lua code gave, at `index`. Raises when it is no count.
+/// A count that Lua code passed, at `index`. Raises when it is no count.
 fn countAt(state: State, index: c_int, comptime who: []const u8) u64 {
     var is_number: c_int = 0;
     const number = c.lua_tonumberx(state, index, &is_number);
@@ -4298,7 +4301,7 @@ pub const TestHost = struct {
         try self.host.loadSource(source, "@init.lua");
     }
 
-    /// Runs `source`, which must give no notice.
+    /// Runs `source`, which must produce no notice.
     pub fn loadClean(self: *TestHost, source: []const u8) !void {
         const before = self.host.notices.items.len;
         try self.load(source);
@@ -4424,7 +4427,7 @@ test "Lua tool exposes schema, receives table args and returns text" {
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings("hello you 3", result.text);
     try testing.expectEqualStrings("hello you 3", result.expanded[0].text);
-    // A tool that returns nothing gives an empty text.
+    // A tool that returns nothing produces an empty text.
     try testing.expectEqualStrings("", t.call("quiet", "{}").text);
     try testing.expectEqual(0, c.lua_gettop(t.host.vm.state));
 }
@@ -5385,7 +5388,7 @@ test "functions in UI options reach later ui_attach hooks and give their values 
         try testing.expect(cursor.get("blink").?.bool);
         try testing.expectEqual(.null, std.meta.activeTag(cursor.get("style").?));
     }
-    // A function that fails gives null and reports its error once.
+    // If a function fails, the value is null and its error is reported once.
     try testing.expectEqual(1, t.host.notices.items.len);
     try testing.expectEqualStrings("the UI option cursor.style failed: broken", t.lastNotice());
     try testing.expectEqual(null, try t.host.evaluateOptions(arena, "{\"cursor\":{\"blink\":true}}", status));
@@ -5440,7 +5443,7 @@ test "failing Lua hook reports its location and failed tool_result withholds res
     );
 }
 
-/// The system prompt that `made` gives a request whose only section is `jig`,
+/// The system prompt that `made` builds for a request whose only section is `jig`,
 /// with one line and a section `context`.
 fn renderRequest(made: registry.Registry, arena: Allocator, notices: ?tools.Notify) ![]const u8 {
     const sections = [_]system_prompt.Section{
@@ -6206,7 +6209,7 @@ test "jig.sandbox.commands gives each command its rules or a deny with a reason,
     try testing.expectEqualStrings("~/**/.jj", commands[1].decision.rules.write.allow[0]);
     try testing.expectEqualStrings("JJ_EDITOR", commands[1].decision.rules.env.allow[0]);
     try testing.expectEqualStrings("use the timeout of bash", commands[2].decision.deny);
-    // Without a reason, a deny gives the reason of a plain "deny".
+    // Without a reason, a deny uses the reason of a plain "deny".
     try testing.expectEqualStrings("the sandbox does not run wget", commands[3].decision.deny);
     try testing.expectEqualStrings("the sandbox does not run xh", commands[4].decision.deny);
 }
@@ -6575,7 +6578,7 @@ test "example extensions load and run their tools and hooks" {
     );
     try testing.expectEqual(2, made.find("bash").?.actions.len);
 
-    // A hook that refuses a call and gives a reason.
+    // A hook that refuses a call with a reason.
     const pushed = t.call(
         "bash",
         try arena.print("{{\"command\":\"git push --force\",\"timeout\":10,\"cwd\":\"{s}\"}}", .{t.dir.root}),
@@ -6809,7 +6812,7 @@ test "a function in UI options that fails gives one notice for each message" {
         try testing.expectStringEndsWith(notices.lines.items[count - 1].text, case[1]);
     }
 
-    // A function that gives a value ends it, and the same mistake is news again after it.
+    // A function that returns a value ends it, and the same mistake is news again after it.
     try t.loadClean("outcome = function() return {} end");
     _ = try t.uiOptions(status);
     try t.loadClean("outcome = function() return {}, 1 end");
@@ -7332,7 +7335,7 @@ test "tool_call hook returning a dialog awaits and applies its answer" {
     };
     var answer: tools.Result = .{ .text = "unset", .is_error = false };
     var waiting = try testing.io.concurrent(Check.run, .{ &t, &answer });
-    // The hook gave up the VM while it waits, so a deliver can enter it.
+    // The hook released the VM while it waits, so a deliver can enter it.
     for (0..2000) |_| {
         if (fake.opened.items.len > 0) break;
         try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
@@ -7389,7 +7392,7 @@ test "a dialog that a tool_call hook waits for blocks the call once unless it ga
             .ran = 0,
             .answered = 1,
         },
-        // The user or a detach cancels it, and the function gives no reason.
+        // The user or a detach cancels it, and the function returns no reason.
         .{ .args = "{}", .event = .{ .id = 2, .answer = .cancel }, .want = no_answer, .ran = 0, .answered = 2 },
         // Without a function, no is no and yes is yes.
         .{
@@ -7429,7 +7432,7 @@ test "a dialog that a tool_call hook waits for blocks the call once unless it ga
         );
         try t.loadClean(check);
     }
-    // The failed function gave one notice, without its message: it can hold the arguments.
+    // The failed function produced one notice, without its message: it can hold the arguments.
     try testing.expectEqual(1, t.host.notices.items.len);
     try testing.expectEqualStrings("the dialog of the hook init.lua:3 failed", t.host.notices.items[0].text);
 }
